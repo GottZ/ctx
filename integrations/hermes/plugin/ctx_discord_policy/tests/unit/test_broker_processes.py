@@ -320,7 +320,7 @@ def test_without_the_operator_no_conversation_begins_again(make, start):
     (world.home / "start").write_text(start)
     os.kill(world.status()["pid"], signal.SIGKILL)
     status = world.until("paused", 40, starts=4)
-    assert "in a row answered nobody" in status["why"] and "into that, with the gateway stopped" in status["why"]
+    assert "in a row answered nobody" in status["why"] and "with the gateway stopped" in status["why"]
     assert status["set_aside"] == [] and "not available" in world.ask("two")["text"]
     (world.home / "start").unlink()
     world.until("up", 20, starts=5)

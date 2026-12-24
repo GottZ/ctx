@@ -260,7 +260,19 @@ def test_a_port_is_kept_for_one_second_hermes_after_the_other():
     with socket.create_server(("127.0.0.1", number)):
         assert port.take() != number
     port.let_go()
+    with socket.socket() as out:                        # not kept, a connection can have it: no server gets in then
+        out.connect(target.getsockname())
+        port.number = out.getsockname()[1]
+        assert port.lost()
     target.close()
+
+
+async def test_its_port_is_given_back_at_the_end(tmp_path):
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    number = second.port.take()
+    await second.close()
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", number))
 
 
 def test_a_full_log_is_put_aside_and_never_copied(tmp_path):
@@ -1399,12 +1411,13 @@ def test_no_conversation_begins_again_unless_the_operator_says_so(tmp_path, monk
             said = second._what_helps()
             assert "99 in a row answered nobody" in said and "with the gateway stopped" in said
         assert _large(tmp_path) == ["run"] and second.laid_aside() == [] and second.trial == ""
-    assert f"make one in {tmp_path / 'set-aside'} and move {tmp_path / 'run'} into that" in said
-    (tmp_path / "set-aside" / "mine").mkdir(parents=True)
-    os.rename(tmp_path / "run", tmp_path / "set-aside" / "mine" / "run")
+    assert f"make one in {tmp_path / 'set-aside'} and move {tmp_path / 'run'} into it, and what there is of runs.json" in said
+    second.runs.begin_anew("old")
+    assert os.system(f"cd {tmp_path} && mkdir -p set-aside/old && mv run runs.json run.limit.json set-aside/old/") == 0       # as the README says
     second._folder()
     assert _large(tmp_path) == ["set-aside/run"] and (tmp_path / "run" / "hermes").is_dir()
-    assert [said["folder"] for said in second.laid_aside()] == [str(tmp_path / "set-aside" / "mine")]
+    assert [said["folder"] for said in second.laid_aside()] == [str(tmp_path / "set-aside" / "old")]
+    assert second.runs.name("old") == "old" and "old~" in (tmp_path / "set-aside" / "old" / "runs.json").read_text()
 
 
 @pytest.mark.parametrize("trial,fruitless,says", [("", 2, False), ("", 3, True), ("over", 9, False), ("new", 9, False)])
@@ -1444,6 +1457,7 @@ def test_what_others_take_makes_no_folder_too_large(tmp_path, monkeypatch):
     assert second_hermes.folder_room(Settings(), tmp_path, 1).fits()    # nobody knows what it was given
     assert not second_hermes.folder_room(Settings(member_folder_mb=1000), tmp_path, 1, given).fits()
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    second.run.mkdir()
     second._might = given
     assert second._folder().may[0] < 60 << 30 and second._last_limit()[0] == 60 << 30      # and it is not forgotten
     has = (61 << 30, 7)

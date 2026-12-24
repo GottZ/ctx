@@ -1183,7 +1183,7 @@ What there will be on your machine then:
   |---|---|
   | 5.13 | read, change or delete other files: not the Hermes root with your configuration and keys |
   | 6.2 | empty other files |
-  | 6.7 | open a port of its choice, another program's among them (with the filter below: over MPTCP and SMC it still could) |
+  | 6.7 | open a port of its choice, such as another program's (together with the filter below) |
   | 6.12 | end processes of the gateway's user, the gateway among them |
   | 7.1 | use local sockets of other programs |
 
@@ -1238,7 +1238,9 @@ What there will be on your machine then:
   is so where the disk is nearly full, where the folder grew too large, and where something in it cannot be read by
   the gateway's user. Where a second Hermes answers nobody, however often, it is started again in the same folder, with
   a pause of up to 300 seconds in between (`member_restart_pause_seconds`): whatever the reason was, the profile goes on
-  once it is gone. If the reason is in the folder, that is after you mended it.
+  once it is gone. If the reason is in the folder, that is after you mended it. (One conversation can still begin again
+  by itself: where Hermes never lets go of an answer in it that was cut off, as after the member profile's key was
+  changed. Else every later message in it would wait forever.)
 
   What is up to you: the state (`broker.json` in the plugin's folder) names each member profile that is held (`state`,
   `why`, `since`, `folder`) and each folder that was laid aside (`set_aside`: `folder`, `why`, `since`; the one with
@@ -1249,28 +1251,28 @@ What there will be on your machine then:
   - *The disk is nearly full.* Make room, or remove a folder that was laid aside and that you do not need, at any time, as
     a whole: `rm -r <member profile's folder>/set-aside/<time>`.
   - *To begin the conversations again in a new folder,* lay the old one aside:
-    `cd <member profile's folder> && mkdir -p set-aside/old && mv run set-aside/old/`. While the profile is held you can do that
-    at any time, else stop the gateway first. The next start makes a new one.
+    `cd <member profile's folder> && mkdir -p set-aside/old && mv run runs.json run.limit.json set-aside/old/`. (The two
+    files belong to it; `runs.json` is there from the first message on.) While the profile is held you can do that at
+    any time, else stop the gateway first. The next start makes a new one.
 
   With `member_new_folders` the plugin does the last of these by itself, for as many folders as you say (one that you
   remove counts no more): where the folder grew too large, and where three in a row answered nobody
   (`member_lives_before_new_folder`). In the second case the new folder is on trial: if it does no better, the old one comes
   back. An end counts only where nobody else is seen to be the reason: not where a signal, the plugin's own limits,
   the disk, the number of processes, the processor or its port had a part in it. A reason elsewhere that nobody sees can
-  still cost a profile its conversations then; the old ones are in `set-aside`. The plugin does not do it where the
-  disk has less than twice what a start needs.
+  still cost a profile its conversations then; the old ones are in `set-aside`. Each new folder can grow as large as the
+  limit says, so each takes more of the disk; where that has less than twice what a start needs, no new one is begun.
 
   `set-aside` has to stay on the same disk; what was laid aside can be moved anywhere. To take a folder back, stop the
-  gateway and swap
-  `run`, `runs.json` and `run.limit.json` in the member profile's folder with those in `set-aside/<time>`, and remove
-  `run.on-trial` there if it exists: that ends the trial of what you just swapped out. Remove `why.json` in
-  `set-aside/<time>` too: it was about the folder you took back. One that had grown too large needs a larger
-  `member_folder_mb` or `member_folder_files` first, else it is laid aside again.
+  gateway and swap `run`, `runs.json` and `run.limit.json` in the member profile's folder with those in
+  `set-aside/<time>`, and remove `run.on-trial` there if it exists: that ends the trial of what you just swapped out.
+  Remove `why.json` in `set-aside/<time>` too: it was about the folder you took back. One that had grown too large needs a
+  larger `member_folder_mb` or `member_folder_files` first, else it is held or laid aside again.
 - **What one member profile can do to another.** Code that runs in its second Hermes can fill the disk, take the
   processor, or open connections to another second Hermes until that has more than it may and is ended. This costs the
-  other profile answers, again and again, and holds it for as long as the disk is full, which can be until you make room. It does not
-  cost it a conversation: none begins again without you. With `member_new_folders` that holds for all that is named here,
-  and not for what nobody thought of.
+  other profile answers, again and again, and holds it for as long as the disk is full, which can be until you make
+  room. It does not cost it a conversation: none begins again without you. With `member_new_folders` above 0 that holds
+  for all that is named here, and not for what nobody thought of.
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections

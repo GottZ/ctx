@@ -275,7 +275,7 @@ class Port:
         return self.number
 
     def lost(self, pid: int = 0) -> bool:
-        """Whether somebody else has it: nobody can listen there. Not ``pid``, which does."""
+        """Whether somebody else has it: listens there, or is connected from there. Not ``pid``, which may listen."""
         with suppress(ProcessLookupError):              # it has ended, and has it no more
             if pid and listens(pid, self.number) is not False:
                 return False
@@ -284,7 +284,6 @@ class Port:
                 if os.name == "posix":
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", self.number))
-                sock.listen()
             except OSError as exc:
                 return exc.errno == errno.EADDRINUSE
         return False
@@ -914,7 +913,8 @@ class SecondHermes:
             self.reserve.let_go(self.member.name)
             self.reserve.give_back()
             raise Held(f"the disk is nearly full: {full}. {self._size()}")
-        if self._tidy() or self.runs.retired:           # retired: it could not be laid aside after all
+        # Read anew: what could not be laid aside after all, and where the operator moved the folder away with its runs.
+        if self._tidy() or self.runs.retired or not os.path.lexists(self.run):
             self.runs, self._might = Runs(self.runs.path, self.way), self._last_limit()
         self._see_trial()
         if self.trial == "new" and not os.path.lexists(self.run):       # a broker ended before one of the two was there
@@ -991,7 +991,7 @@ class SecondHermes:
 
     def _by_hand(self) -> str:
         return (f"To begin members' conversations again in a new folder, make one in {self.aside} and move {self.run} "
-                "into that")
+                f"into it, and what there is of {' and '.join(_WITH_IT)} beside it")
 
     def _what_helps(self) -> str:
         """Where one after the other answered nobody, and a new folder was not tried: it may be the reason or not."""
