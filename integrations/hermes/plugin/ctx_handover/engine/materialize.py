@@ -197,7 +197,8 @@ def map_state_of(state: GitState | Mapping | None, branch: str | None = None) ->
 
     Git: a ``GitState``, its wire form or the nested ``{"git": …, "branch": …}`` form ⇒ flat
     ``{"head", "index_tree", "worktree_tree", "branch", "exclude_pathspecs"}`` (``branch`` overrides when given).
-    File tree: a fingerprint (``filetree.pack_tree``, ``TreeApplyState.fingerprint``) or ``{"tree": fp}`` ⇒ ``{"tree": fp}``. None ⇒ None. Idempotent.
+    File tree: a fingerprint (``filetree.pack_tree``, ``TreeApplyState.fingerprint``) or ``{"tree": fp}`` ⇒
+    ``{"tree": fp}``. None ⇒ None. Idempotent.
     ``BadRequest`` (``field=state…``) for anything else."""
     if state is None:
         return None
