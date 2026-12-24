@@ -413,8 +413,16 @@ func otherIndexAdvice(name string, spec IndexSpec, live LiveSnapshot) string {
 			"DROP INDEX IF EXISTS public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s;")+" "+
 		"The swap drops the other index, whose definition is the live one above. It needs the table to itself for a moment (ACCESS EXCLUSIVE): "+
 		"behind a transaction that has read the table it ends at the lock_timeout, whose 200ms are an example, with nothing changed, and is run again by itself. "+
-		"Where a constraint holds the other index PostgreSQL refuses the swap: drop that constraint, then run the swap again.%[7]s The migration that builds it: %[4]s",
-		build, quoteIdent(name), beside, file, setStatistics(beside, spec.Statistics, nil), undo, chunks)
+		"Where a constraint holds the other index PostgreSQL refuses the swap. Drop the constraint, which has the same name: %[8]s Then run the swap again.%[7]s The migration that builds it: %[4]s",
+		build, quoteIdent(name), beside, file, setStatistics(beside, spec.Statistics, nil), undo, chunks,
+		briefly("ALTER TABLE "+tableOf(live.IndexDefs[name])+" DROP CONSTRAINT "+quoteIdent(name)+";"))
+}
+
+// tableOf is the table of an index, as its definition names it.
+func tableOf(def string) string {
+	_, on, _ := strings.Cut(def, " ON ")
+	table, _, _ := strings.Cut(on, " USING ")
+	return table
 }
 
 // missingIndexAdvice is the build of a declared index that is not there: ctxd

@@ -45,6 +45,10 @@ func TestCheck_WhatNoDefinitionShows(t *testing.T) {
 			want: map[string]string{sources: "inactive_object/param"}, object: sources, after: "As a superuser: ", before: " (Behind", busy: "context_sources"},
 		{what: "an heir in another schema", damage: []string{`CREATE TABLE zz."Mine" (x int) INHERITS (public.context_sources)`},
 			want: map[string]string{`table:zz."Mine"`: "unknown_object/param"}, object: `table:zz."Mine"`, after: "its rows too. ", before: " (Behind", busy: "context_sources"},
+		{what: "a publication of every table", damage: []string{`CREATE PUBLICATION "zz All" FOR ALL TABLES`},
+			want: map[string]string{"publication:zz All": "unknown_object/param"}, object: "publication:zz All", after: "to itself for a moment: ", before: " (Behind", busy: "context_temporal"},
+		{what: "a publication of a table that has a key and does not use it", damage: []string{`DROP PUBLICATION "zz All"`, `ALTER TABLE context_blocks REPLICA IDENTITY FULL`, `CREATE PUBLICATION zz_blocks FOR TABLE context_blocks`},
+			want: map[string]string{"publication:zz_blocks": "unknown_object/param"}, object: "publication:zz_blocks", after: "to itself for a moment: ", before: " (Behind", busy: "context_blocks"},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			execAll(t, pool, tc.damage...)
@@ -57,6 +61,12 @@ func TestCheck_WhatNoDefinitionShows(t *testing.T) {
 			follow(t, dsn, detail, tc.after, tc.before)
 			reportHolds(t, pool, "after the advice", nil, nil)
 		})
+	}
+	// The key is enough for the last one: nothing more goes to its subscriber.
+	var identity, generated string
+	if err := pool.QueryRow(context.Background(), `SELECT (SELECT relreplident::text FROM pg_class WHERE oid = 'context_blocks'::regclass), pubgencols::text
+		FROM pg_publication WHERE pubname = 'zz_blocks'`).Scan(&identity, &generated); err != nil || identity != "d" || generated != "n" {
+		t.Errorf("after the advice: replica identity %s, generated columns %s (%v), want the default of both", identity, generated, err)
 	}
 }
 

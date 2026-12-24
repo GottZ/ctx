@@ -134,13 +134,13 @@ func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
 	spec := Embedded().Indexes[name]
 	m := Manifest{Indexes: map[string]IndexSpec{name: spec}}
 	live := LiveSnapshot{Indexes: map[string]IndexSpec{name: {DefHash: "b"}},
-		IndexDefs: map[string]string{name: "CREATE INDEX " + name + " ON context_blocks (sensitivity)"}}
+		IndexDefs: map[string]string{name: "CREATE INDEX " + name + ` ON public."Else" USING btree (sensitivity)`}}
 	drifts := Diff(m, live)
 	if len(drifts) != 1 || drifts[0].Class != ClassDefinitionDrift || drifts[0].Severity != SeverityParam {
 		t.Fatalf("drifts %+v, want one definition_drift/param", drifts)
 	}
 	for _, want := range []string{"Declared: " + spec.Def, "Live: " + live.IndexDefs[name],
-		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "SET LOCAL lock_timeout = '200ms'", "200ms are an example", "The swap drops the other index", "ACCESS EXCLUSIVE", "drop that constraint, then run the swap again",
+		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "SET LOCAL lock_timeout = '200ms'", "200ms are an example", "The swap drops the other index", "ACCESS EXCLUSIVE", `ALTER TABLE public."Else" DROP CONSTRAINT ` + name + "; END $$; Then run the swap again",
 		"DROP INDEX IF EXISTS public." + name + "; ALTER INDEX public." + name + "_declared RENAME TO " + name + "; END $$",
 		"The migration that builds it: "} {
 		if !strings.Contains(drifts[0].Detail, want) {

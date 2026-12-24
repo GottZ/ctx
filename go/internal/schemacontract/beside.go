@@ -65,15 +65,20 @@ SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(pn.n
 	// a generated column, where the whole old row is the identity and a column that
 	// is not published cannot be a part of it.
 	rows, err = q.Query(ctx, `
-SELECT p.pubname::text, array_agg(c.relname::text ORDER BY c.relname)
+SELECT p.pubname::text, array_agg(c.relname::text ORDER BY c.relname),
+       array_agg(CASE WHEN has.key THEN 'DEFAULT' ELSE 'FULL' END ORDER BY c.relname),
+       CASE WHEN bool_or(NOT has.key AND has.generated AND p.pubgencols <> 's') THEN quote_ident(p.pubname) ELSE '' END
   FROM pg_publication p
   JOIN pg_class c ON c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' AND c.relpersistence = 'p' AND c.relname = ANY($1::text[])
+ CROSS JOIN LATERAL (
+       SELECT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary),
+              EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND NOT a.attisdropped AND a.attgenerated = 's')) has(key, generated)
  WHERE (p.pubupdate OR p.pubdelete)
    AND (p.puballtables
         OR EXISTS (SELECT 1 FROM pg_publication_rel r WHERE r.prpubid = p.oid AND r.prrelid = c.oid)
         OR EXISTS (SELECT 1 FROM pg_publication_namespace s WHERE s.pnpubid = p.oid AND s.pnnspid = c.relnamespace))
    AND (c.relreplident = 'n'
-        OR c.relreplident = 'd' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary)
+        OR c.relreplident = 'd' AND NOT has.key
         OR c.relreplident = 'i' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident)
         OR c.relreplident = 'f' AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND NOT a.attisdropped
                AND (a.attgenerated = 'v' OR a.attgenerated = 's' AND p.pubgencols <> 's')))
@@ -115,11 +120,20 @@ func diffBeside(live LiveSnapshot) []Drift {
 		drifts = append(drifts, Drift{Class: ClassUnknownObject, Severity: SeverityParam, Object: "table:" + h.Name, Detail: detail})
 	}
 	for _, p := range live.Publications {
+		stmts, whole := make([]string, len(p.Tables)), "FULL sends its old rows to the WAL whole"
+		for i, table := range p.Tables {
+			stmts[i] = briefly("ALTER TABLE public." + quoteIdent(table) + " REPLICA IDENTITY " + p.Identities[i] + ";")
+		}
+		if p.Generated != "" {
+			stmts = append(stmts, "ALTER PUBLICATION "+p.Generated+" SET (publish_generated_columns = stored);")
+			whole += ", for which a generated column has to be published too"
+		}
 		drifts = append(drifts, Drift{
 			Class: ClassUnknownObject, Severity: SeverityParam, Object: "publication:" + p.Name,
 			Detail: fmt.Sprintf("it publishes updates or deletes of %s, which have no replica identity (no primary key, for most), and PostgreSQL refuses those on such a table, "+
-				"ctx's as well. Publish the tables you want by their names and leave these out, or give each of them REPLICA IDENTITY FULL "+
-				"(its old rows go to the WAL whole then, and one with a generated column needs publish_generated_columns = stored besides)", strings.Join(p.Tables, ", ")),
+				"ctx's as well. Publish the tables you want by their names and leave these out: one FOR ALL TABLES has to be dropped and made again for that, and its subscribers do not get the changes in between. "+
+				"Or give each of them an identity (%s), which needs the table (ACCESS EXCLUSIVE) to itself for a moment: %s%s",
+				strings.Join(p.Tables, ", "), whole, strings.Join(stmts, " "), briefNote),
 		})
 	}
 	return drifts

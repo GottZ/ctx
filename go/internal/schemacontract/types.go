@@ -440,6 +440,12 @@ type ForeignKeysOff struct {
 type Publication struct {
 	Name   string
 	Tables []string
+	// Identities: the replica identity for each of Tables, DEFAULT where a primary
+	// key is there to be it.
+	Identities []string
+	// Generated is the publication, quoted, when one of Tables has to be FULL and
+	// has a generated column that is not published; else "".
+	Generated string
 }
 
 // EventTrigger is one row of pg_event_trigger.

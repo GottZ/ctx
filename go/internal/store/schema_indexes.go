@@ -221,8 +221,11 @@ const (
 const ownNames = `quote_all_identifiers = off`
 
 // indexStateSQL reads what holds the name $1 in the public schema: whether it
-// is an index, its definition and whether it is valid.
-const indexStateSQL = `SELECT c.relkind = 'i', COALESCE(pg_get_indexdef(ix.indexrelid), ''), COALESCE(ix.indisvalid, false)
+// is an index, its definition, whether it is valid and the table whose constraint
+// it belongs to.
+const indexStateSQL = `SELECT c.relkind = 'i', COALESCE(pg_get_indexdef(ix.indexrelid), ''), COALESCE(ix.indisvalid, false),
+	       COALESCE((SELECT 'public.' || quote_ident(t.relname) FROM pg_constraint con JOIN pg_class t ON t.oid = con.conrelid
+	                  WHERE con.conindid = c.oid AND con.contype IN ('p', 'u', 'x')), '')
 	  FROM pg_class c
 	  JOIN pg_namespace n ON n.oid = c.relnamespace
 	  LEFT JOIN pg_index ix ON ix.indexrelid = c.oid
@@ -231,12 +234,12 @@ const indexStateSQL = `SELECT c.relkind = 'i', COALESCE(pg_get_indexdef(ix.index
 // indexState is what indexStateSQL found.
 type indexState struct {
 	exists, index, valid bool
-	def                  string
+	def, constraintOf    string
 }
 
 func readIndexState(ctx context.Context, q pgxdb.Rower, name string) (indexState, error) {
 	s := indexState{exists: true}
-	err := q.QueryRow(ctx, indexStateSQL, name).Scan(&s.index, &s.def, &s.valid)
+	err := q.QueryRow(ctx, indexStateSQL, name).Scan(&s.index, &s.def, &s.valid, &s.constraintOf)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return indexState{}, nil
 	}
@@ -316,7 +319,7 @@ func dropRetiredIndex(ctx context.Context, pool *pgxpool.Pool, x retiredIndex) e
 			return err
 		}
 		if !x.is(s.def) {
-			return nameHeld(s, notDeclared(x.name))
+			return nameHeld(s, x.name, notDeclared)
 		}
 		if x.after != nil {
 			next, err := readIndexState(ctx, tx, x.after.name)
@@ -449,31 +452,45 @@ func withSettleLock(ctx context.Context, pool *pgxpool.Pool, wait time.Duration,
 }
 
 // nameHeld is the error for a name of ctx's that something else has, with what an
-// operator does about it: about says it for an index.
-func nameHeld(s indexState, about string) error {
+// operator does about it: about says it for an index. Any other relation is not
+// ctx's to drop, and another name leaves it whole.
+func nameHeld(s indexState, name string, about func(s indexState, name string) string) error {
 	if s.def == "" {
-		return errors.New("the name is held by a relation of public that is no index: drop it, or move it to another schema, and the next attempt goes on")
+		return errors.New("the name is held by a relation of public that is no index; the next attempt goes on once it has another name: " +
+			briefly("ALTER TABLE public."+name+" RENAME TO "+name+"_other;") + briefNote)
 	}
-	return fmt.Errorf("the name is held by another index, %q%s", s.def, about)
+	return fmt.Errorf("the name is held by another index, %q%s", s.def, about(s, name))
 }
 
 // declaredElsewise is nameHeld's about for an index the contract declares: its
 // finding shows both definitions and has the statements that put the declared one
 // in the other's place, which serves until then. To rename the other would leave
 // it behind as an index nobody declared.
-func declaredElsewise(name string) string {
+func declaredElsewise(_ indexState, name string) string {
 	return ": the finding index:" + name + " of `ctx contract` has the statements that put the declared one in its place"
 }
 
-// notDeclared is nameHeld's about for a name the contract does not declare.
-func notDeclared(name string) string {
-	return ", which ctx neither built nor reads: once nobody needs it, DROP INDEX CONCURRENTLY public." + name + "; ends this (where a constraint holds it, drop that instead)"
+// notDeclared is nameHeld's about for a name the contract does not declare. A
+// constraint has the name of its index, which goes with it and not alone.
+func notDeclared(s indexState, name string) string {
+	if s.constraintOf != "" {
+		return ", which ctx neither built nor reads: once nobody needs it, " + briefly("ALTER TABLE "+s.constraintOf+" DROP CONSTRAINT "+name+";") + " ends this" + briefNote
+	}
+	return ", which ctx neither built nor reads: once nobody needs it, DROP INDEX CONCURRENTLY public." + name + "; ends this"
 }
+
+// briefly is stmt, to be pasted, under the bound of a retired index's drop: who
+// comes to the table behind it waits no longer. briefNote is said behind it.
+func briefly(stmt string) string {
+	return fmt.Sprintf("DO $$ BEGIN SET LOCAL lock_timeout = '%dms'; %s END $$;", retiredLockTimeout.Milliseconds(), stmt)
+}
+
+const briefNote = " (Behind a transaction that is still at it this ends at the lock_timeout, an example, with nothing changed: run it again.)"
 
 // ensureIndex builds x unless it stands. What an aborted CONCURRENTLY build left
 // of it is dropped first; anything else that holds the name stays, and held says
 // what to do about an index that does.
-func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex, held func(name string) string) (built bool, err error) {
+func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex, held func(s indexState, name string) string) (built bool, err error) {
 	s, err := readIndexState(ctx, conn, x.name)
 	if err != nil {
 		return false, err
@@ -486,7 +503,7 @@ func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex, held func(n
 			return replaceIndex(ctx, conn, x)
 		}
 		if !x.is(s.def) && !x.wasBefore(s.def) {
-			return false, nameHeld(s, held(x.name))
+			return false, nameHeld(s, x.name, held)
 		}
 		// An operator's own build looks the same until it is done.
 		var building bool

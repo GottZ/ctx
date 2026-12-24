@@ -188,7 +188,7 @@ func TestAdvice_TheSwapBehindAReader(t *testing.T) {
 }
 
 // TestAdvice_AConstraintHoldsTheOtherIndex: the swap is refused and nothing
-// changes; without the constraint it ends the finding.
+// changes; without the constraint, which the detail drops, it ends the finding.
 func TestAdvice_AConstraintHoldsTheOtherIndex(t *testing.T) {
 	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	const name = "uq_blocks_identity"
@@ -202,7 +202,10 @@ func TestAdvice_AConstraintHoldsTheOtherIndex(t *testing.T) {
 	if valid, _ := indexState(t, pool, name); !valid {
 		t.Errorf("%s no longer serves", name)
 	}
-	execAll(t, pool, `ALTER TABLE context_blocks DROP CONSTRAINT `+name, swap)
+	const after, before = "which has the same name: ", " Then run"
+	givesUp(t, pool, dsn, `SELECT count(*) FROM context_blocks`, statementsOf(t, detail, after, before))
+	follow(t, dsn, detail, after, before)
+	execAll(t, pool, swap)
 	reportHolds(t, pool, "without the constraint", nil, nil)
 }
 
@@ -237,11 +240,14 @@ func TestAdvice_WhatCtxdSays(t *testing.T) {
 	})
 	t.Run("no index", func(t *testing.T) {
 		const name = "idx_blobs_scope_updated"
-		execAll(t, pool, `DROP INDEX `+name, `CREATE VIEW `+name+` AS SELECT 1 AS x`, `CREATE SCHEMA zz_elsewhere`)
-		if err := settle(pool); err == nil || !strings.Contains(err.Error(), "move it to another schema") {
-			t.Fatalf("ctxd says %v, want what to do about a view", err)
+		execAll(t, pool, `DROP INDEX `+name, `CREATE VIEW `+name+` AS SELECT 1 AS x`)
+		err := settle(pool)
+		if err == nil {
+			t.Fatal("ctxd says nothing about a view")
 		}
-		execAll(t, pool, `ALTER VIEW `+name+` SET SCHEMA zz_elsewhere`)
+		const after, before = "once it has another name: ", " (Behind"
+		givesUp(t, pool, dsn, `SELECT count(*) FROM `+name, statementsOf(t, err.Error(), after, before))
+		follow(t, dsn, err.Error(), after, before)
 		if err := settle(pool); err != nil {
 			t.Errorf("ctxd afterwards: %v", err)
 		}
@@ -262,6 +268,20 @@ func TestAdvice_WhatCtxdSays(t *testing.T) {
 			t.Errorf("ctxd afterwards: %v", err)
 		}
 		reportHolds(t, pool, "under a name of the way there", nil, nil)
+	})
+	t.Run("under a retired name, held by a constraint", func(t *testing.T) {
+		execAll(t, pool, `ALTER TABLE context_blocks ADD CONSTRAINT uq_context_category_title_scope UNIQUE (category, title, scope)`)
+		err := settle(pool)
+		if err == nil {
+			t.Fatal("ctxd says nothing")
+		}
+		const after, before = "once nobody needs it, ", " ends this"
+		givesUp(t, pool, dsn, `SELECT count(*) FROM context_blocks`, statementsOf(t, err.Error(), after, before))
+		follow(t, dsn, err.Error(), after, before)
+		if err := settle(pool); err != nil {
+			t.Errorf("ctxd afterwards: %v", err)
+		}
+		reportHolds(t, pool, "under a retired name, held by a constraint", nil, nil)
 	})
 	t.Run("nothing but a setting", func(t *testing.T) {
 		quoting := testdb.WithSessionSettings(t, pool, map[string]string{"quote_all_identifiers": "on"})
