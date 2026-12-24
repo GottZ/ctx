@@ -19,15 +19,15 @@ class Settings:
     # of 140 Discord, Telegram and app turns with one or two model calls (a member's turn has one tool) 138 ended
     # within 223 s, half of them within 4.1 s, 95 % within 27 s; the other two were chains of an operator's follow-ups.
     member_turn_seconds: float = 300.0
-    # How long a member waits for a second Hermes that is starting, and how long a start may stand still. Measured:
-    # 3 to 14 s, 20 s confined, 29 s with nothing compiled yet.
+    # How long a member waits for a second Hermes that is starting, and how long a start may stand still (one that
+    # works: ten times as long). Measured: 3 to 20 s, 23 to 54 s with nothing compiled yet on a loaded machine.
     member_start_seconds: float = 60.0
     # How long a second Hermes may answer nothing at all before it counts as hung. A healthy one that had just started
     # was silent for 5 s.
     member_silence_seconds: float = 30.0
     # How long a turn may take to stop after it was asked to. Measured: 0.4 s in the middle of a slow model call.
     member_stop_seconds: float = 5.0
-    # How long the second Hermes has to end by itself when the gateway stops or nobody writes.
+    # How long the second Hermes has to end by itself when the gateway stops or nobody writes. Measured: 0.4 to 8 s.
     member_end_seconds: float = 10.0
     # End the second Hermes after so many minutes without a message; the next one waits for a start. 0 = never.
     member_idle_minutes: float = 30.0

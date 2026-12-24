@@ -62,14 +62,14 @@ class Hung(Exception):
 
 
 class Turns:
-    def __init__(self, seconds: Mapping[str, SecondHermes]) -> None:
-        self.seconds = dict(seconds)
+    def __init__(self, helpers: Mapping[str, SecondHermes]) -> None:
+        self.helpers = dict(helpers)
         self._active: set[str] = set()                  # keys of the turns running now
         self._after: set[asyncio.Task] = set()
 
     def place(self, turn: Turn) -> SecondHermes:
         """Which second Hermes a turn runs in: the one of its member profile. The one place that says so."""
-        return self.seconds[turn.member]
+        return self.helpers[turn.member]
 
     async def run(self, turn: Turn) -> Answer:
         """Never raises but for a cancellation (whoever waited has gone): the run is then stopped as well."""

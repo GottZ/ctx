@@ -54,13 +54,13 @@ class Broker:
         self.port, self.gateway, self.status, self.log, self.settings = port, gateway, status, log, settings
         self.over = asyncio.Event()
         self._written: dict[str, Any] = {}
-        self.seconds = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name)) for m in members}
-        self.turns = Turns(self.seconds)
+        self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name)) for m in members}
+        self.turns = Turns(self.helpers)
         self.server = Server({m.name: m for m in members}, self.turns)
 
     def _up(self, name: str) -> Any:
         async def settle(life: Any) -> None:
-            await self.turns.settle(self.seconds[name], life)
+            await self.turns.settle(self.helpers[name], life)
         return settle
 
     async def serve(self) -> None:
@@ -75,7 +75,7 @@ class Broker:
                     raise OSError(f"port {self.port}: {exc}") from exc
                 await asyncio.sleep(0.2)
         logger.info("listening on 127.0.0.1:%d", self.port)
-        for second in self.seconds.values():
+        for second in self.helpers.values():
             second.start_now()
         try:
             while not self.over.is_set():
@@ -85,19 +85,19 @@ class Broker:
                     pass
                 if os.name == "posix" and os.getppid() != self.gateway:
                     self.over.set()                     # its pipe may be held open by a process it forked
-                for second in self.seconds.values():
+                for second in self.helpers.values():
                     second.rest()
                 trim(self.log)
                 self._write_status()
         finally:
-            await asyncio.gather(self.server.close(), *(second.close() for second in self.seconds.values()),
+            await asyncio.gather(self.server.close(), *(second.close() for second in self.helpers.values()),
                                  return_exceptions=True)
             self._write_status()
 
     def _write_status(self) -> None:
         """What ``status`` and ``/policy`` can show without asking this process. No key, no message."""
         members = {}
-        for name, second in self.seconds.items():
+        for name, second in self.helpers.items():
             life = second.life
             members[name] = {
                 "state": second.state, "why": second.why, "starts": second.starts, "failures": second.failures,

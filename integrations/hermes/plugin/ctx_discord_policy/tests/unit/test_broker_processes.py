@@ -286,14 +286,20 @@ def test_a_gateway_that_restarts_during_the_trial_loses_nothing(make):
     assert [p.read_text() for p in kept] == ["theirs"], world.log()
 
 
-def test_deaths_from_outside_say_nothing_about_the_folder(make):
-    """The kernel's, where memory runs out: it is the first in line, whatever takes the memory."""
+@pytest.mark.parametrize("which", ["second", "keeper"])
+def test_deaths_from_outside_say_nothing_about_the_folder(make, which):
+    """The kernel's, where memory runs out: it is the first in line, whatever takes the memory. Also in the middle of
+    an answer."""
     world = make({"member_lives_before_new_folder": 1})
     world.broker.start()
     world.until("up", 20)
     assert world.ask("one")["text"] == "heard 1"
     for starts in range(1, 5):
-        os.kill(world.until("up", 20, starts=starts)["pid"], signal.SIGKILL)
+        second = world.until("up", 20, starts=starts)["pid"]
+        asked = world.ask_meanwhile("SLOW 60", "beside")
+        time.sleep(0.5)
+        os.kill(second if which == "second" else processes()[second][0], signal.SIGKILL)
+        assert "interrupted" in asked.answer(5)["text"]
     world.until("up", 20, starts=5)
     assert world.ask("two")["text"] == "heard 2" and "new folder" not in world.log()
 
@@ -415,15 +421,18 @@ def test_two_of_them_never_share_a_folder(world, make):
     twin.broker.stop(10)
 
 
-def test_the_end_in_the_middle_of_a_start(make):
+def test_the_end_in_the_middle_of_a_start(make, monkeypatch, tmp_path):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
     world = make(start="slow 4")
     world.broker.start()
     world.until("starting", 10, starts=1)
     time.sleep(1)
     every = below(world.broker.process.pid)
-    assert len(every) == 2
+    assert len(every) == 2 and len(list(runtime.iterdir())) == 1
     world.broker.stop(10)
-    assert not gone(every, 0.5), world.log()
+    assert not gone(every, 0.5) and not list(runtime.iterdir()), world.log()
 
 
 def test_started_again_right_after_it_was_told_to_end(world):

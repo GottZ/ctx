@@ -252,6 +252,10 @@ class Life:
             data = {}
         return status, data if isinstance(data, dict) else {}
 
+    def killed(self) -> bool:
+        """Whether it went by a signal from outside, or its keeper did (then nobody has said how it went)."""
+        return self.exit is None or self.exit in FROM_OUTSIDE
+
     async def pause(self, seconds: float) -> None:
         """Wait, or until it is ended."""
         try:
@@ -462,7 +466,7 @@ class SecondHermes:
         if self.settings.member_confinement_required and not confined(life.limits):
             return StartFailed("it cannot be confined to its own folder here, and the settings require it",
                                of_the_folder=False)
-        return StartFailed(life.why, of_the_folder=life.exit not in FROM_OUTSIDE)
+        return StartFailed(life.why, of_the_folder=not life.killed())
 
     async def _listen(self, life: Life) -> None:
         """The keeper's lines, to its end, which is the second Hermes' end."""
@@ -477,23 +481,25 @@ class SecondHermes:
                     self.changed()
                 if "exit" in word:
                     life.exit = word["exit"]
-            await life.process.wait()
-            KEEPERS.discard(life.process.pid)
-            if life.exit is None:                       # its keeper was killed: see to what that one looked after
-                await _sweep()
-            await life.close()
-            await asyncio.to_thread(clear_short_folders, self.folder)
-        finally:                                        # whoever waits for its end must hear of it
+        finally:
             by_itself = not life.ended.is_set()
-            if by_itself:
+            if by_itself:                               # said first: a turn that asks it now hears that it has ended
                 life.why = f"it ended by itself (exit {life.exit})"
                 life.ended.set()
-            life.over.set()
+            try:
+                await life.process.wait()
+                KEEPERS.discard(life.process.pid)
+                if life.exit is None:                   # its keeper was killed: see to what that one looked after
+                    await _sweep()
+                await life.close()
+                await asyncio.to_thread(clear_short_folders, self.folder)
+            finally:
+                life.over.set()                         # whoever waits for that must hear of it, whatever failed here
         logger.info("%s: process %d is gone: %s", self.member.name, life.pid, life.why)
         if self.life is life:
             self.why = life.why
-            if by_itself or self.state == "up":
-                self._after(life)
+            if by_itself:
+                self._after(life, life.killed())
 
     # ── end ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -529,14 +535,14 @@ class SecondHermes:
             except ProcessLookupError:
                 pass
 
-    def _after(self, life: Life) -> None:
+    def _after(self, life: Life, from_outside: bool = False) -> None:
         """The next one. One that answered nobody counts as a failure; as one of its folder only where somebody had
         asked and nothing from outside had ended it."""
         if self._closed:
             return
         if not life.answered:
             self.failures += 1
-            self.fruitless += bool(life.asked) and life.exit not in FROM_OUTSIDE
+            self.fruitless += bool(life.asked) and not from_outside
         self._say("starting", life.why)
         self.start_now()
 
