@@ -136,3 +136,21 @@ func TestCheck_AnExtensionHidesNothingOnATableOfCtx(t *testing.T) {
 		t.Errorf("finding %+v, want the extension named that holds the table", d)
 	}
 }
+
+// TestCheck_AnOIDOfAnotherCatalogIsNoMember: an OID is unique within one catalog
+// only, so the member of an extension that a pg_depend row names is told by its
+// catalog too. Without that, a table or a function whose OID a member of another
+// catalog happens to have goes unnamed.
+func TestCheck_AnOIDOfAnotherCatalogIsNoMember(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	execAll(t, pool, `CREATE EXTENSION pageinspect`,
+		`CREATE TABLE zz_tab (id int)`, `CREATE INDEX zz_tab_id ON zz_tab (id)`,
+		`CREATE FUNCTION zz_fn() RETURNS int LANGUAGE sql AS 'SELECT 1'`,
+		`INSERT INTO pg_depend (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype)
+			SELECT c.classid, c.objid, 0, 'pg_extension'::regclass, e.oid, 0, 'e'
+			  FROM pg_extension e, (VALUES ('pg_type'::regclass, 'zz_tab'::regclass::oid), ('pg_type'::regclass, 'zz_fn'::regproc::oid)) c (classid, objid)
+			 WHERE e.extname = 'pageinspect'`)
+	reportHolds(t, pool, "OIDs of another catalog", map[string]string{
+		"table:zz_tab": "unknown_object/param", "index:zz_tab_id": "unknown_object/param", "function:zz_fn()": "unknown_active_object/breaking",
+	}, map[string]string{"extension:pageinspect": "undeclared_extension"})
+}
