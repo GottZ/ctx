@@ -53,11 +53,14 @@ export class ChatStore {
   loadingSession = $state(false)
   streaming = $state(false)
 
-  // Live turn state — rendered below the persisted messages while streaming.
+  // Live turn state — rendered below the persisted messages, from the first
+  // event until the stored turn has replaced it: a turn that failed, or whose
+  // session could not be read again, stays in view (issue #750).
   liveAssistant = $state('')
   liveTools = $state<LiveTool[]>([])
   liveBackend = $state<BackendEvent | null>(null)
-  liveUsage = $state<UsageEvent[]>([])
+  /** The turn's finished calls, each with the window of the backend that answered it. */
+  liveUsage = $state<(UsageEvent & Pick<BackendEvent, 'window'>)[]>([])
   done = $state<DoneEvent | null>(null)
 
   /**
@@ -124,13 +127,13 @@ export class ChatStore {
     this.loadingSession = true
     this.turnError = null
     this.cancelSaturation()
-    this.#clearLive()
     try {
       const detail = await getSession(id)
       this.currentId = id
       this.messages = detail.messages
       this.floor = detail.floor_check ?? null
       this.loadError = null
+      this.#clearLive()
     } catch (err) {
       const e = toApiError(err)
       if (e.code === 'not_found') {
@@ -221,9 +224,9 @@ export class ChatStore {
     this.liveQueued = false
     // Stream ended. Keep the partial in view on an `error` event (turnError) or
     // a mid-stream `saturated` event (saturation); otherwise reload the
-    // persisted truth (server seq/sensitivity/tool_calls are authoritative).
-    if (this.turnError === null && this.saturation === null && this.currentId) {
-      await this.#reloadCurrent()
+    // persisted truth (server seq/sensitivity/tool_calls are authoritative),
+    // and keep the live turn where that read fails.
+    if (this.turnError === null && this.saturation === null && this.currentId && (await this.#reloadCurrent(this.currentId))) {
       this.#clearLive()
     }
     this.streaming = false
@@ -238,12 +241,14 @@ export class ChatStore {
     if (last) await this.send(last.text, last.opts)
   }
 
-  /** Give up on a saturated turn: clear the notice, timer and pending message. */
+  /** Give up on a saturated turn: clear the notice, timer, pending message and live part. */
   cancelSaturation(): void {
     this.#clearSatTimer()
-    this.saturation = null
     this.#lastTurn = null
+    if (this.saturation === null) return
+    this.saturation = null
     this.messages = this.messages.filter((m) => m.seq !== OPTIMISTIC_SEQ)
+    this.#clearLive()
   }
 
   /**
@@ -318,7 +323,7 @@ export class ChatStore {
         break
       }
       case 'usage':
-        this.liveUsage = [...this.liveUsage, data as UsageEvent]
+        this.liveUsage = [...this.liveUsage, { ...(data as UsageEvent), window: this.liveBackend?.window }]
         break
       case 'done':
         this.done = data as DoneEvent
@@ -340,14 +345,16 @@ export class ChatStore {
     }
   }
 
-  async #reloadCurrent(): Promise<void> {
-    if (!this.currentId) return
+  /** Read the open session again; false: it could not be read. */
+  async #reloadCurrent(id: string): Promise<boolean> {
     try {
-      const detail = await getSession(this.currentId)
+      const detail = await getSession(id)
       this.messages = detail.messages
       this.floor = detail.floor_check ?? null
+      return true
     } catch (err) {
       this.loadError = toApiError(err)
+      return false
     }
   }
 

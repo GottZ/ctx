@@ -14,7 +14,7 @@ vi.mock('./api', () => ({
 
 import { ApiError } from '../api'
 import { getSession } from './api'
-import { floorKey } from './status'
+import { floorKey, statusLine } from './status'
 import { streamTurn } from './stream'
 import { ChatStore } from './store.svelte'
 import type { FloorCheck } from './types'
@@ -79,5 +79,70 @@ describe('ChatStore floor check (#750)', () => {
     await s.selectSession('s1')
     await s.send('go on')
     expect(s.floorSent).toBeNull()
+  })
+})
+
+describe('ChatStore live turn after its stream (#750)', () => {
+  const backend = (name: string, window: number) => ({ backend: name, model: 'm', trust: 'full-trust', tools_active: true, fallback: false, window })
+  const usage = (iteration: number, prompt: number) => ({ iteration, prompt_tokens: prompt, completion_tokens: 30, draft_accept: 0, duration_ms: 1000 })
+
+  beforeEach(() => {
+    streamMock.mockReset()
+    getMock.mockReset()
+  })
+
+  it("counts a call against the window of the backend that answered it, not the next call's", () => {
+    const s = new ChatStore(() => 'k')
+    s.applyEvent('backend', backend('small', 8192))
+    s.applyEvent('usage', usage(1, 1200))
+    s.applyEvent('backend', backend('large', 32768)) // the next call has begun
+    expect(statusLine(s).usage).toBe('Context 1200 / 8192 tok · answer 30 tok · 30.0 tok/s')
+    s.applyEvent('usage', usage(2, 1500))
+    expect(statusLine(s).usage).toBe('Context 1500 / 32768 tok · answer 60 tok · 30.0 tok/s')
+  })
+
+  it('keeps the answer and its numbers when the stored turn cannot be read', async () => {
+    getMock.mockRejectedValueOnce(new ApiError(502, 'internal', 'bad gateway', null, null))
+    streamMock.mockImplementationOnce(async (_req, _csrf, on) => {
+      on('session', { session_id: 's1', user_seq: 1 })
+      on('backend', backend('small', 8192))
+      on('delta', { text: 'The answer.' })
+      on('usage', usage(1, 1200))
+      on('done', { finish_reason: 'stop', assistant_seq: 2, iterations: 1, total_ms: 1000 })
+    })
+    const s = new ChatStore(() => 'k')
+    await s.send('q')
+    expect(s.streaming).toBe(false)
+    expect(s.liveAssistant).toBe('The answer.')
+    expect(statusLine(s).usage).toBe('Context 1200 / 8192 tok · answer 30 tok · 30.0 tok/s')
+
+    // Opened again while it still cannot be read, it stays, with its question.
+    getMock.mockRejectedValueOnce(new ApiError(502, 'internal', 'bad gateway', null, null))
+    await s.selectSession('s1')
+    expect(s.messages.map((m) => m.content)).toEqual(['q'])
+    expect(s.liveAssistant).toBe('The answer.')
+    expect(s.liveUsage).toHaveLength(1)
+
+    // The next read of the session replaces it.
+    getMock.mockResolvedValueOnce(detail({ state: 'ok', route: 'public' }))
+    await s.selectSession('s1')
+    expect(s.liveAssistant).toBe('')
+    expect(s.liveUsage).toEqual([])
+  })
+
+  it('starts a new chat without the turn that stayed in view', () => {
+    const s = new ChatStore(() => 'k')
+    s.applyEvent('delta', { text: 'The answer.' })
+    s.newSession()
+    expect(s.liveAssistant).toBe('')
+  })
+
+  it('drops the live part of a saturated turn that is given up, with its question', () => {
+    const s = new ChatStore(() => 'k')
+    s.applyEvent('tool_call', { iteration: 1, id: 'c1', name: 'ctx_query', arguments: {} })
+    s.applyEvent('error', { code: 'saturated', retryable: true })
+    expect(s.liveTools).toHaveLength(1)
+    s.cancelSaturation()
+    expect(s.liveTools).toEqual([])
   })
 })
