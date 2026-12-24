@@ -1102,6 +1102,86 @@ Hermes root whatever `gateway.strict` says; the only other switch, its host feat
 hosted scope alone, not by a setting of a profile). Until then only the loaded plugin holds those back ("Without
 the plugin").
 
+## Members' turns in a process of their own (not switched on yet)
+
+This version carries the first half of a change to how members' turns run. **Nothing starts it: no hook, no command, no
+setting and no page of this version uses it, and none of the processes, ports or files below exist on your machine.**
+It is described here because its code is in the plugin (`dsp/broker/`) and you can read it.
+
+Today a member's turn runs inside the gateway. Whoever can write a member profile's files on the host can hold the whole
+gateway up with a file that keeps its reader waiting, and the member-profile check has to name each such file in
+advance. Once this is switched on, members' turns run in a second Hermes, one for each member profile, with a time
+limit on every answer. What goes wrong in it costs that process, and the gateway does not read its files.
+
+What there will be on your machine then:
+
+- **Background processes that stay.** One small process of the plugin (about 50 MB), and for each member profile one
+  second Hermes (300 to 450 MB) with a small process that watches it. They are started by the gateway and end with it,
+  also when the gateway is killed, and with them everything a second Hermes started. (On kernels before 6.12 that is
+  not certain for programs that keep starting others faster than they can be ended.) A second Hermes nobody writes to
+  for 30 minutes ends (`member_idle_minutes`, 0 keeps it) and starts with the next message, which then waits for the
+  start.
+- **Local ports.** One port of 127.0.0.1 for the plugin, and another for each second Hermes. The gateway opens the first
+  one itself and keeps it as long as it runs, so that a member profile's key and messages reach no other program there;
+  while the plugin's process is not running, callers are turned away. If another program has the port when the gateway
+  starts, members get no answers until it is free. Without a key both ports say that they are alive, and nothing else.
+  Nothing listens on an address other machines reach.
+- **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
+  that process puts them into the second Hermes' environment. No key is written to a file or a command line. The second
+  Hermes gets none of the gateway's other keys: of the gateway's environment it gets the user's name, search paths,
+  language, time zone, certificates and proxy (with the password, if the proxy's address holds one). It does not read
+  the settings an administrator made for all of the machine's Hermes (`/etc/hermes`), and no `AGENTS.md` from outside of
+  its folder. A `.env` in the folder of Hermes' own code would reach every Hermes on the machine, and there is no switch
+  for it: with one there the second Hermes does not run, and the state names the file. Move its lines to the `.env` of
+  your Hermes root.
+- **What it can reach.** On Linux with Landlock the second Hermes, and all it starts, can write its own folder and read
+  the system's programs and Hermes' code with all that lies in that folder. How far it holds depends on the kernel:
+
+  | From kernel | It can not |
+  |---|---|
+  | 5.13 | read, change or delete other files: not the Hermes root with your configuration and keys |
+  | 6.2 | empty other files |
+  | 6.7 | open a port it knows of in another program's place |
+  | 6.12 | end processes of the gateway's user, the gateway among them |
+  | 7.1 | use local sockets of other programs |
+
+  On x86-64 and ARM64 a filter on system calls also keeps it from putting limits on the gateway's processes until they
+  end, and from leaving memory in use that belongs to no process.
+
+  The state calls it confined only where all of this holds, and else names what is open. By default it runs all the
+  same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.1, macOS or
+  Windows. On no kernel are its connections limited: it has to reach its model, and so it also reaches programs that
+  listen on this machine, and could use up the ports the system gives out for connections. Nor is it kept from the
+  names of your files, from changing their mode and times, or from the command lines of other processes. Do not pass a
+  key to a program on its command line.
+- **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
+  conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
+  answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
+  moment until Hermes has taken it. Where a second Hermes answers nobody three times in a row, it gets a new folder on
+  trial, and members' conversations begin again in it; if that helps, the old folder is kept beside it
+  (`run.set-aside`), else it comes back. A small folder for sockets lies in `$XDG_RUNTIME_DIR` or the system's
+  temporary folder while it runs.
+- **Room on the disk.** A second Hermes' folder has about 120 MB at first and grows with the conversations. It may take a
+  quarter of the space there is, shared between the member profiles, or what `member_folder_mb` says, and a quarter of
+  the files the disk has room for. One that grows beyond that is ended, its folder is laid aside in the place of an
+  earlier one, and members' conversations begin again in a new one. Where the space shrinks because something else
+  fills the disk, the folder stays as it is, and the second Hermes does not start again until there is room. The folder
+  is weighed every few seconds, so what is written in between comes on top, and a deleted file that is still open is
+  not seen. The logs take 16 MB for each second Hermes and as much for the plugin's process (`member_log_mb`).
+- **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
+  (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
+  first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
+  (`member_open_files`) is ended; they are counted twice a second, and until then it can use up what a container allows
+  the gateway to start. For the processor it comes behind the
+  gateway, but many processes at work can still slow the gateway down.
+- **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
+  and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
+  answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members
+  who waited for an answer from it are asked to try again. `dsp/broker/settings.py` has all of the settings, with what
+  most of them were measured on.
+
+Tested on Linux only.
+
 ## Safety in short
 
 - **The boundary is Hermes' configuration**, in a pattern Hermes documents. It is not a tenant boundary:

@@ -1,0 +1,669 @@
+"""The broker's parts without a process: settings, when a second Hermes counts as hung, what is written into its folder,
+what it may reach, which key it has."""
+
+import asyncio
+import json
+import os
+import socket
+import stat
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from dsp.broker import confine, keeper, launch, second_hermes
+from dsp.broker.runs import Runs
+from dsp.broker.settings import LEAST, OR_ZERO, Settings, read
+from dsp.broker.turns import FULL, Turns
+
+
+# ── settings ──────────────────────────────────────────────────────────────────────────────────────
+
+def test_every_setting_has_a_least_value_and_a_default_above_it():
+    for name, value in Settings().__dict__.items():
+        assert isinstance(value, bool) or value >= LEAST[name] or not value and name in OR_ZERO, name
+
+
+def test_the_settings_as_written():
+    settings, wrong = read({"member_turn_seconds": 90, "member_idle_minutes": 0, "member_confinement_required": True,
+                            "member_lives_before_new_folder": 2.0, "operators": "1"})
+    assert not wrong
+    assert (settings.member_turn_seconds, settings.member_idle_minutes) == (90, 0)
+    assert settings.member_confinement_required is True and settings.member_lives_before_new_folder == 2
+    assert settings.member_start_seconds == Settings().member_start_seconds
+
+
+@pytest.mark.parametrize("name,value", [
+    ("member_turn_seconds", 0), ("member_turn_seconds", -3), ("member_turn_seconds", "300"),
+    ("member_turn_seconds", True), ("member_turn_seconds", float("nan")), ("member_turn_seconds", float("inf")),
+    ("member_silence_seconds", 0), ("member_folder_mb", 100), ("member_confinement_required", "yes"), ("member_answer_bytes", 10)])
+def test_a_value_that_says_nothing_counts_as_the_default_and_is_named(name, value):
+    settings, wrong = read({name: value})
+    assert settings == Settings() and len(wrong) == 1 and wrong[0].startswith(name)
+
+
+# ── hung ──────────────────────────────────────────────────────────────────────────────────────────
+
+class Play:
+    """A clock, a processor time and a process that wants one or not, all moved by the test."""
+
+    def __init__(self, uses=0.0, wants=False, said=True):
+        self.now, self.used, self.uses, self.wants, self.said = 100.0, 5.0, uses, wants, said
+
+    def go(self, seconds):
+        self.now += seconds
+        self.used += self.uses * seconds
+
+    def clock(self):
+        return self.now
+
+    def work(self, pid):
+        return second_hermes.Work(pid, self.clock, lambda pid: self.used if self.said else None, lambda pid: self.wants)
+
+    def watch(self, silence=30.0):
+        return second_hermes.Watch(1, silence, self.clock, self.work)
+
+
+def silent_for(play, watch, seconds, step=5.0):
+    until = play.now + seconds
+    while play.now < until:
+        asked = play.now
+        play.go(step)
+        watch.not_heard(asked)
+        if watch.hung():
+            return True
+    return False
+
+
+def test_silence_without_work_is_hung_and_not_before_its_time():
+    play = Play()
+    watch = play.watch()
+    assert not silent_for(play, watch, 25)
+    assert silent_for(play, watch, 10)
+
+
+@pytest.mark.parametrize("said", [True, False])
+def test_one_question_says_nothing_however_long_it_took(said):
+    """Nor a second one right after it: the broker itself was held up in the first. Also where the system says nothing
+    about the work of a process."""
+    play = Play(said=said)
+    watch = play.watch()
+    asked = play.now
+    play.go(1000)
+    watch.not_heard(asked)
+    assert not watch.hung()
+    asked = play.now
+    play.go(1)
+    watch.not_heard(asked)
+    assert not watch.hung()
+
+
+def test_the_silence_begins_with_the_first_question_not_with_the_last_answer():
+    """Nobody asked for a long time (nobody wrote, or the broker was held up): that says nothing."""
+    play = Play()
+    watch = play.watch()
+    watch.heard()
+    play.go(1000)
+    assert not silent_for(play, watch, 15, step=1.0)
+
+
+def test_an_answer_begins_the_silence_anew():
+    play = Play()
+    watch = play.watch()
+    assert not silent_for(play, watch, 25)
+    watch.heard()
+    assert not silent_for(play, watch, 25)
+
+
+@pytest.mark.parametrize("how", [{"uses": 0.5}, {"wants": True}])
+def test_one_that_works_or_would_is_not_hung_and_is_once_it_stands_still(how):
+    """``wants``: it gets no processor time at all, as in a container that has used up its share."""
+    play = Play(**how)
+    watch = play.watch()
+    assert not silent_for(play, watch, 300)
+    play.uses, play.wants = 0.026, False                # what an idle one was measured to use
+    assert silent_for(play, watch, 70)
+
+
+def test_where_the_system_says_nothing_about_work_silence_alone_counts():
+    play = Play(said=False)
+    assert silent_for(play, play.watch(), 40)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="no /proc")
+def test_work_as_the_system_reports_it(tmp_path):
+    """A process that computes, one that waits on a FIFO, one that is stopped, and none."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    os.mkfifo(tmp_path / "fifo")
+    started = []
+    try:
+        for code in ("while True: pass", f"open({str(tmp_path / 'fifo')!r})", "while True: pass"):
+            started.append(subprocess.Popen([sys.executable, "-c", code]))
+        busy, waits, stopped = started
+        time.sleep(1)
+        stopped.send_signal(signal.SIGSTOP)
+        time.sleep(0.2)
+        works = {p: second_hermes.Work(p.pid) for p in (busy, waits, stopped)}
+        for _ in range(20):
+            time.sleep(0.05)
+            for work in works.values():
+                work.look()
+        assert [works[p].enough() for p in (busy, waits, stopped)] == [True, False, False]
+    finally:
+        for process in started:
+            process.kill()
+            process.wait()
+    gone = second_hermes.Work(busy.pid)
+    gone.look()
+    assert not gone.enough()
+
+
+# ── its folder, its key ───────────────────────────────────────────────────────────────────────────
+
+def test_files_are_written_whole_and_nothing_in_their_place_is_followed(tmp_path):
+    home, outside = tmp_path / "home", tmp_path / "outside"
+    home.mkdir()
+    outside.mkdir()
+    (outside / "file").write_text("untouched")
+    (home / "config.yaml").symlink_to(outside / "file")
+    second_hermes.put(home, "config.yaml", "a: 1\n")
+    second_hermes.put(home, "plugins/x/plugin.yaml", "name: x\n")
+    assert (home / "config.yaml").read_text() == "a: 1\n" and not (home / "config.yaml").is_symlink()
+    assert (home / "plugins/x/plugin.yaml").read_text() == "name: x\n"
+    assert stat.S_IMODE((home / "config.yaml").stat().st_mode) == 0o600
+    assert (outside / "file").read_text() == "untouched"
+    os.unlink(home / "config.yaml")
+    os.mkfifo(home / "config.yaml")
+    second_hermes.put(home, "config.yaml", "a: 2\n")
+    assert (home / "config.yaml").read_text() == "a: 2\n"
+
+
+@pytest.mark.parametrize("what", ["link", "fifo", "file"])
+def test_a_folder_that_is_none_is_refused_and_not_waited_for(tmp_path, what):
+    home, outside = tmp_path / "home", tmp_path / "outside"
+    home.mkdir()
+    outside.mkdir()
+    place = home / "plugins"
+    {"link": lambda: place.symlink_to(outside), "fifo": lambda: os.mkfifo(place),
+     "file": lambda: place.write_text("")}[what]()
+    with pytest.raises(OSError):
+        second_hermes.put(home, "plugins/plugin.yaml", "x")
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("name", ["/etc/x", "../x", "a/../../x", ""])
+def test_a_name_that_leads_out_is_refused(tmp_path, name):
+    with pytest.raises(ValueError):
+        second_hermes.put(tmp_path, name, "x")
+
+
+def test_its_key_is_its_own_and_always_the_same():
+    """A run can only be settled with the key that started it."""
+    assert second_hermes.second_key("a") == second_hermes.second_key("a") != second_hermes.second_key("b")
+    assert "a-long-key" not in second_hermes.second_key("a-long-key") and len(second_hermes.second_key("a")) == 64
+
+
+def test_the_mark_of_a_key_is_not_the_key():
+    assert second_hermes.key_mark("a") == second_hermes.key_mark("a") != second_hermes.key_mark("b")
+    assert second_hermes.key_mark("a") not in second_hermes.second_key("a")
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="Linux")
+def test_who_listens_on_a_port():
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        port = sock.getsockname()[1]
+        assert second_hermes.listens(os.getpid(), port) is True
+        assert second_hermes.listens(os.getppid(), port) in (False, None)
+    assert second_hermes.listens(os.getpid(), port) is False
+
+
+def test_a_full_log_is_put_aside_and_never_copied(tmp_path):
+    """What it holds and the one before are never more than it may, whatever comes; the last of it is what stays."""
+    import subprocess
+
+    code = f"""
+import io, sys
+sys.path.insert(0, {str(second_hermes.HERE.parents[1])!r})
+from dsp.broker.keeper import Log
+log = Log({str(tmp_path / "log")!r}, 200)
+log.take(io.BytesIO(b"a" * 90))
+log.take(io.BytesIO(b"b" * 20))
+log.take(io.BytesIO(b"c" * 1000 + b"last"))
+sys.stderr.write("its own")
+"""
+    (tmp_path / "log").write_text("of an earlier one")
+    subprocess.run([sys.executable, "-c", code], check=True)
+    assert (tmp_path / "log").read_bytes() == b"c" * 96 + b"lastits own"
+    assert (tmp_path / "log.1").read_bytes() == b"b" * 20
+    assert (tmp_path / "log").stat().st_mode & 0o777 == 0o600
+
+
+def test_the_memory_it_gets(monkeypatch):
+    gib = 1 << 30
+    assert second_hermes.memory_bytes(Settings(member_memory_mb=700)) == 700 << 20
+    for machine, given in ((1, 2), (8, 2), (16, 4), (64, 6)):
+        monkeypatch.setattr(os, "sysconf", lambda name, m=machine: m * gib if name == "SC_PHYS_PAGES" else 1)
+        monkeypatch.setattr(Path, "read_text", lambda *a, **k: "max")
+        assert second_hermes.memory_bytes(Settings()) == given * gib, machine
+
+
+# ── the runs it left ──────────────────────────────────────────────────────────────────────────────
+
+def test_the_message_is_kept_only_until_hermes_has_named_the_run(tmp_path):
+    runs = Runs(tmp_path / "runs.json")
+    runs.handing_over("k1", "s1", {"input": "a private word", "session_id": "s1"}, "mark")
+    assert Runs(tmp_path / "runs.json").left("s1")["k1"]["body"]["input"] == "a private word"
+    runs.accepted("k1", "run_1")
+    assert "a private word" not in (tmp_path / "runs.json").read_text()
+    assert runs.left("s1")["k1"] == {"session": "s1", "by": "mark", "run_id": "run_1"}
+    runs.handing_over("k2", "s2", {"input": "b"})
+    assert set(runs.left()) == {"k1", "k2"} and set(runs.left("s1")) == {"k1"}
+    runs.settled("k1")
+    runs.settled("k1")
+    assert set(Runs(tmp_path / "runs.json").left()) == {"k2"}
+    assert stat.S_IMODE((tmp_path / "runs.json").stat().st_mode) == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == ["runs.json"]
+
+
+def test_a_conversation_nobody_can_let_go_begins_anew_and_stays_there(tmp_path):
+    runs = Runs(tmp_path / "runs.json")
+    runs.handing_over("k1", "s1", {})
+    runs.handing_over("k2", "s2", {})
+    assert runs.name("s1") == "s1"
+    runs.begin_anew("s1")
+    name = runs.name("s1")
+    assert name != "s1" and set(runs.left()) == {"k2"}
+    assert Runs(tmp_path / "runs.json").name("s1") == name and runs.name("s2") == "s2"
+
+
+@pytest.mark.parametrize("content", ["", "[]", "{", '{"k": 1}', '{"runs": {"k": 1}, "names": {}}'])
+def test_a_damaged_file_stops_nothing(tmp_path, content):
+    (tmp_path / "runs.json").write_text(content)
+    runs = Runs(tmp_path / "runs.json")
+    runs.handing_over("k", "s", {})
+    assert "k" in json.loads((tmp_path / "runs.json").read_text())["runs"]
+
+
+class Scripted:
+    """A second Hermes that answers what the test says, one after the other; ``None`` is no answer."""
+
+    def __init__(self, *answers):
+        self.answers, self.watch = list(answers), second_hermes.Watch(os.getpid(), 1000)
+
+    async def ask(self, method, path, body=None, *, headers=None, seconds=0):
+        answer = self.answers.pop(0) if self.answers else None
+        if answer is None:
+            raise second_hermes.NoAnswer(path)
+        self.watch.heard()                              # as an answer to anybody does
+        return answer
+
+    async def pause(self, seconds):
+        await asyncio.sleep(min(seconds, 0.02))
+
+
+@pytest.mark.parametrize("answers,handed", [
+    ([(202, {"run_id": "r"})], ("r", "", False)),
+    ([(429, {}), (202, {"run_id": "r"})], ("r", "", False)),
+    ([None, None, (202, {"run_id": "r"})], ("r", "", False)),
+    ([(400, {"error": "no"})], ("", "HTTP 400: no", True)),
+    ([(500, {"error": "oh"})], ("", "HTTP 500: oh", False)),
+    ([None] * 99, ("", "", False)),
+    ([(429, {})] * 99, ("", FULL, True)),
+    ([(429, {})] * 3 + [None] * 99, ("", "", False)),
+])
+async def test_what_became_of_handing_a_message_over(answers, handed):
+    """Only what certainly made no run is forgotten: a place may have come free just as the answer was lost."""
+    said = await Turns({})._hand_over(Scripted(*answers), "k", {}, time.monotonic() + 0.3)
+    assert tuple(said) == handed
+
+
+@pytest.mark.parametrize("left", ["beginning", "ending"])
+def test_a_trial_cut_off_between_two_steps(tmp_path, left):
+    """The runs were laid aside and the folder not yet; or the folder is back and they are not."""
+    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
+    (tmp_path / "run" / "hermes").mkdir(parents=True)
+    stored = {"runs": {"k": {"session": "s", "by": "b", "run_id": "r"}}, "names": {"s1": "s1~x"}}
+    (tmp_path / "runs.before-trial.json").write_text(json.dumps(stored))
+    if left == "ending":
+        (tmp_path / "runs.json").write_text(json.dumps({"runs": {}, "names": {}}))
+    second = second_hermes.SecondHermes(member, Settings())
+    assert second.runs.left() == stored["runs"] and second.runs.name("s1") == "s1~x" and second.trial == ""
+    assert not (tmp_path / "runs.before-trial.json").exists()
+
+
+# ── how much its folder may hold ──────────────────────────────────────────────────────────────────
+
+def test_a_folder_is_weighed_as_the_disk_does(tmp_path):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "file").write_bytes(b"x" * 100_000)
+    with open(tmp_path / "a" / "sparse", "wb") as sparse:
+        sparse.truncate(1 << 30)                        # takes next to nothing
+    (tmp_path / "a" / "loop").symlink_to(tmp_path)      # not followed
+    size, count = keeper.weigh([str(tmp_path)])
+    assert 100_000 <= size < 200_000 and count == 5
+    assert keeper.weigh([str(tmp_path / "gone")]) == (0, 0)
+    for number in range(1000):
+        (tmp_path / "a" / f"empty-{number}").touch()    # they take none of the bytes, but of the disk's files
+    assert keeper.weigh([str(tmp_path)])[1] == 1005
+    assert keeper.weigh([str(tmp_path)], most_entries=10)[1] == 11 and keeper.weigh([str(tmp_path)], 10)[0] < 200_000
+
+
+def test_a_folder_too_deep_to_look_through_is_said_to_be(tmp_path):
+    here = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        for _ in range(30):
+            os.mkdir("d" * 200)
+            os.chdir("d" * 200)
+    finally:
+        os.chdir(here)
+    with pytest.raises(OSError):
+        keeper.weigh([str(tmp_path)])
+
+
+@pytest.mark.skipif(not hasattr(os, "fwalk"), reason="no such folders there")
+def test_a_folder_is_removed_whatever_was_made_of_it(tmp_path):
+    """Deeper than a path is long, read-only, closed: nothing of it stays, nor gathers from one folder to the next."""
+    run, here = tmp_path / "run", os.getcwd()
+    run.mkdir()
+    (run / "elsewhere").symlink_to(tmp_path / "kept")
+    (tmp_path / "kept").mkdir(mode=0o500)
+    os.chdir(run)
+    try:
+        for _ in range(30):
+            os.mkdir("d" * 200)
+            os.chdir("d" * 200)
+        Path("file").write_text("deep down")
+        os.chmod(".", 0)
+    finally:
+        os.chdir(here)
+    second_hermes._discard(run)
+    assert [p.name for p in tmp_path.iterdir()] == ["kept"]
+    assert (tmp_path / "kept").stat().st_mode & 0o777 == 0o500
+
+
+def test_folders_are_not_made_behind_a_link(tmp_path):
+    """The broker makes them, and nothing holds the broker back."""
+    (tmp_path / "run").mkdir()
+    (tmp_path / "theirs").mkdir()
+    (tmp_path / "run" / "home").symlink_to(tmp_path / "theirs")
+    with pytest.raises(OSError) as refused:
+        second_hermes.folder_in(tmp_path / "run", ("home", ".git"))
+    assert refused.value.errno in second_hermes.MADE_WRONG and not list((tmp_path / "theirs").iterdir())
+    os.close(second_hermes.folder_in(tmp_path / "run", ("a", "b")))
+    assert (tmp_path / "run" / "a" / "b").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("when", ["", "over", "next broker"])
+def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, when):
+    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
+    second = second_hermes.SecondHermes(member, Settings())
+    second._folder()
+    (tmp_path / "run" / "hermes" / "large").touch()
+    if when == "next broker":
+        second.grew.touch()
+        second = second_hermes.SecondHermes(member, Settings())
+    else:
+        second.outgrown, second.trial = True, when
+    second._folder()
+    assert not second.grew.exists()
+    assert (tmp_path / "run.set-aside" / "hermes" / "large").exists()
+    assert (tmp_path / "run" / "hermes").is_dir() and not (tmp_path / "run" / "hermes" / "large").exists()
+
+
+def test_a_folder_that_cannot_be_removed_ends_it(tmp_path, monkeypatch):
+    (tmp_path / "run").mkdir()
+    monkeypatch.setattr(keeper.shutil, "rmtree", lambda *a, **k: None)
+    with pytest.raises(OSError):
+        second_hermes._discard(tmp_path / "run")
+    with pytest.raises(OSError):                        # and again, though the folder itself is out of the way
+        second_hermes._discard(tmp_path / "run")
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_the_most_a_folder_may_hold(tmp_path, monkeypatch):
+    disk = SimpleNamespace(f_favail=8_000_000, f_files=9_000_000)
+    monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=80 << 30))
+    monkeypatch.setattr(os, "statvfs", lambda _: disk)
+    assert second_hermes.folder_room(Settings(member_folder_mb=100), tmp_path, 1) == (0, 100 << 20, 2_000_000)
+    assert second_hermes.folder_room(Settings(), tmp_path, 1) == (0, 20 << 30, 2_000_000)
+    assert second_hermes.folder_room(Settings(), tmp_path, 4) == (0, 5 << 30, 500_000)
+    monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    disk.f_favail = 0
+    assert second_hermes.folder_room(Settings(), tmp_path, 1)[1:] == (second_hermes.LEAST_FOLDER,
+                                                                      second_hermes.LEAST_FILES)
+    disk.f_files = 0                                    # it does not count them
+    assert second_hermes.folder_room(Settings(), tmp_path, 1)[2] == sys.maxsize
+
+
+# ── what it may reach, where Hermes is ────────────────────────────────────────────────────────────
+
+def test_a_root_below_what_it_may_read_stays_open(tmp_path):
+    code, root = tmp_path / "root" / "hermes-agent", tmp_path / "root"
+    code.mkdir(parents=True)
+    assert confine.left_open([str(code)], [str(root)]) == []            # Hermes' code in the root: the usual install
+    assert confine.left_open([str(root)], [str(code)]) == [str(code)]
+    assert confine.left_open([str(tmp_path / "ro")], [str(root)]) == []
+
+
+def _confined_with(abi: int, folder: Path, port: int) -> dict:
+    """What a process confined with that version of Landlock can do to ``folder``, which is not its own."""
+    files = {name: folder / f"{name}-{abi}" for name in ("read", "change", "empty")}
+    for path in files.values():
+        path.write_text("the operator's")
+    door, away = socket.socket(socket.AF_UNIX), os.getcwd()
+    os.chdir(folder)                                    # the whole path may be too long for a socket
+    door.bind(f"socket-{abi}")
+    door.listen()
+    out, into = os.pipe()
+    if not (child := os.fork()):
+        done = {}
+
+        def can(name, what):
+            try:
+                what()
+                done[name] = True
+            except OSError as exc:
+                done[name] = False if isinstance(exc, PermissionError) else repr(exc)
+
+        try:
+            confine.landlock_abi = lambda: abi
+            assert confine.landlock([*confine.SYSTEM_READS, sys.prefix, sys.base_prefix], [], port) == abi
+            can("read", lambda: open(files["read"]).close())
+            can("change", lambda: open(files["change"], "a").close())
+            can("empty", lambda: os.truncate(files["empty"], 0))
+            can("port", lambda: socket.socket().bind(("127.0.0.1", second_hermes._free_port())))
+            can("end", lambda: os.kill(os.getppid(), 0))
+            can("socket", lambda: socket.socket(socket.AF_UNIX).connect(f"socket-{abi}"))
+            can("its own port", lambda: socket.socket().bind(("127.0.0.1", port)))
+            can("some port", lambda: socket.socket().bind(("127.0.0.1", 0)))
+            os.write(into, json.dumps(done).encode())
+        finally:
+            os._exit(0)
+    os.close(into)
+    os.waitpid(child, 0)
+    os.chdir(away)
+    door.close()
+    with os.fdopen(out) as said:
+        return json.loads(said.read())
+
+
+@pytest.mark.skipif(not confine.landlock_abi(), reason="no Landlock here")
+@pytest.mark.parametrize("abi", range(1, 12))
+def test_what_it_says_is_left_open_is_that_and_nothing_else(tmp_path, abi):
+    """For every version the running kernel can stand in for: a setting that requires the limits goes by these words."""
+    if abi > confine.landlock_abi():
+        pytest.skip(f"this kernel has version {confine.landlock_abi()}")
+    can = _confined_with(abi, tmp_path, second_hermes._free_port())
+    says = " ".join(confine.missing(abi, True))
+    assert can.pop("its own port") is True and can.pop("some port") is True
+    assert can == {"read": False, "change": False, "empty": "empty files" in says, "port": "free port" in says,
+                   "end": "end processes" in says, "socket": "local sockets" in says}
+    assert second_hermes.confined({"open": confine.missing(abi, True)}) == (abi >= 9)
+
+
+@pytest.mark.parametrize("limits,confined", [({}, False), ({"landlock": 11}, False), ({"open": []}, True),
+                                             ({"open": confine.missing(0, True)}, False),
+                                             ({"open": confine.missing(99, False)}, False)])
+def test_only_one_that_said_so_counts_as_confined(limits, confined):
+    assert second_hermes.confined(limits) is confined and len(confine.missing(0, True)) == len(confine.SINCE)
+
+
+CALLS = """
+import ctypes, json, os, resource, sys, time
+sys.path.insert(0, {root!r})
+from dsp.broker import confine
+libc, other, me = ctypes.CDLL(None, use_errno=True), os.getppid(), os.getpid()
+def can(what):
+    try:
+        return what() is not False
+    except PermissionError:
+        return False
+def made(call, *args):
+    number = getattr(libc, call)(*args)
+    if number >= 0:
+        {{"shmget": libc.shmctl, "msgget": libc.msgctl}}.get(call, lambda *_: libc.semctl(number, 0, 0))(number, 0, None)
+    return number >= 0
+def tries():
+    core = resource.RLIMIT_CORE
+    return {{
+        "limits of another": can(lambda: resource.prlimit(other, core, resource.getrlimit(core))),
+        "processors of another": can(lambda: os.sched_setaffinity(other, os.sched_getaffinity(other))),
+        "priority of another": can(lambda: os.setpriority(os.PRIO_PROCESS, other, os.getpriority(os.PRIO_PROCESS, other))),
+        "of all of the user": can(lambda: os.setpriority(os.PRIO_USER, 0, 19)) if len(sys.argv) > 1 else False,
+        "policy of another": can(lambda: os.sched_setscheduler(other, os.SCHED_OTHER, os.sched_param(0))),
+        "shared memory": made("shmget", 0, 4096, 0o1600), "semaphores": made("semget", 0, 1, 0o1600),
+        "messages": made("msgget", 0, 0o1600),
+        "its own limits": can(lambda: resource.setrlimit(core, resource.getrlimit(core))),
+        "its own priority": can(lambda: os.nice(0) + 1), "its own processors": can(lambda: os.sched_setaffinity(0, os.sched_getaffinity(0)))}}
+before = tries()
+print(json.dumps([before, confine.refuse_calls(), tries(), os.system("true")]))
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or os.uname().machine not in ("x86_64", "aarch64"),
+                    reason="no filter there, and it says so")
+def test_calls_that_reach_other_processes_without_a_file_are_refused():
+    """All of them go through before, with what is set already; after it none does, but for what concerns itself."""
+    import subprocess
+
+    said = subprocess.run([sys.executable, "-c", CALLS.format(root=str(second_hermes.HERE.parents[1]))],
+                          capture_output=True, text=True)
+    before, filtered, after, works = json.loads(said.stdout or said.stderr)
+    others = {name for name in after if not name.startswith("its own")}
+    assert filtered and works == 0 and {name for name in before if before[name]} >= set(before) - {"of all of the user"}
+    assert {name for name in after if after[name]} == set(after) - others, after
+
+
+def test_etc_as_a_whole_is_not_given():
+    assert "/etc" not in confine.SYSTEM_READS and "/run" not in confine.SYSTEM_READS
+    assert not [p for p in confine.SYSTEM_WRITES if not p.startswith("/dev/")]
+
+
+def test_hermes_code_is_found_and_the_root_is_not_on_the_path(tmp_path, monkeypatch):
+    root, code = tmp_path / "root", tmp_path / "code"
+    (code / "hermes_cli").mkdir(parents=True)
+    (code / "hermes_cli" / "__init__.py").write_text("")
+    (root / "plugins" / "x").mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(root / "plugins" / "x"))
+    monkeypatch.syspath_prepend(str(code))
+    monkeypatch.delitem(__import__("sys").modules, "hermes_cli", raising=False)
+    monkeypatch.syspath_prepend(str(root))
+    found = launch.hermes_code(root)
+    assert found[0] == str(code) and str(root / "plugins" / "x") not in found and str(root) not in found
+
+
+def test_folders_are_named_from_where_the_gateway_is(tmp_path, monkeypatch):
+    """The broker works in a folder of its own."""
+    monkeypatch.chdir(tmp_path)
+    broker = launch.Broker(port=0, folder=Path("b"), settings={},
+                           members=[second_hermes.Member(name="m", folder=Path("b/m"), key="k")])
+    assert broker._orders["status_file"] == str(tmp_path / "b" / "broker.json")
+    assert broker._orders["members"][0]["folder"] == str(tmp_path / "b" / "m")
+    monkeypatch.syspath_prepend("b")
+    (tmp_path / "b").mkdir()
+    assert str(tmp_path / "b") in launch.hermes_code(tmp_path / "root")
+
+
+def test_a_run_that_cannot_be_written_down_is_not_begun(tmp_path, monkeypatch):
+    runs = Runs(tmp_path / "runs.json")
+    runs.handing_over("k1", "s", {"input": "one"})
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("dsp.broker.runs.json.dump", full)
+    with pytest.raises(OSError):
+        runs.handing_over("k2", "s", {"input": "two"})
+    monkeypatch.undo()
+    assert set(runs.left()) == {"k1"} == set(Runs(tmp_path / "runs.json").left())
+    assert [p.name for p in tmp_path.iterdir()] == ["runs.json"]
+
+
+def test_a_trial_that_was_cut_off_while_the_new_folder_was_kept(tmp_path, monkeypatch):
+    """Its runs go with the old folder at every moment: where that comes back after all, they do too."""
+    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
+    (tmp_path / "run.before-trial" / "hermes").mkdir(parents=True)
+    (tmp_path / "run" / "hermes").mkdir(parents=True)
+    stored = {"runs": {}, "names": {"s1": "s1~x"}}
+    (tmp_path / "runs.before-trial.json").write_text(json.dumps(stored))
+    second, replace = second_hermes.SecondHermes(member, Settings()), os.replace
+
+    def cut_off(source, target):
+        if Path(source).name == "run.before-trial":
+            raise KeyboardInterrupt
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        second._trial_passed()
+    monkeypatch.undo()
+    second = second_hermes.SecondHermes(member, Settings())
+    assert second.trial == "new" and json.loads((tmp_path / "runs.before-trial.json").read_text()) == stored
+    second._trial_passed()
+    assert (tmp_path / "run.set-aside" / "hermes").is_dir() and not (tmp_path / "run.before-trial").exists()
+    assert second_hermes.SecondHermes(member, Settings()).trial == ""
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
+def test_the_folder_is_free_when_the_last_process_in_it_is_gone(tmp_path):
+    """The lock is the second Hermes' own as well: it outlives a killed keeper as long as that one does."""
+    import fcntl
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    orders = {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": {}, "cwd": str(tmp_path),
+              "log": str(tmp_path / "log"), "lock": str(tmp_path / "lock"), "lock_seconds": 1, "end_seconds": 1,
+              "inside_env": "INSIDE", "inside": {}, "short_name": "dsp-test-", "short_places": [str(tmp_path)],
+              "log_bytes": 1000, "places": [str(tmp_path)], "folder_bytes": 1 << 30, "folder_entries": 1000,
+              "processes": 100, "open_files": 256}
+    watcher = subprocess.Popen([sys.executable, "-P", str(second_hermes.HERE / "keeper.py")], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)
+    watcher.stdin.write(json.dumps(orders) + "\n")
+    watcher.stdin.flush()
+    child = json.loads(watcher.stdout.readline())["pid"]
+    watcher.kill()
+    watcher.wait()
+    with open(tmp_path / "lock") as lock:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.kill(child, signal.SIGKILL)
+        for _ in range(100):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        else:
+            pytest.fail("the lock outlived the last process")
