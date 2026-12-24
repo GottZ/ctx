@@ -24,7 +24,8 @@
 #       OVER_BUDGET=error it fails then (the nightly run, ci.yml)
 #   bash .github/scripts/test-parts.sh record <dir>...
 #       writes test-parts.seconds from runs of ci.yml, one directory per run
-#       with the artifacts integration-tests-* (docs/development.md)
+#       with the artifacts integration-tests-* somewhere below it
+#       (docs/development.md)
 #
 # Inputs of `complete` (env): GITHUB_RUN_ATTEMPT, and PARTS_RESULT, the result
 # of the job integration-tests in this attempt.
@@ -194,11 +195,10 @@ cmd_record() {
     for run in "$@"; do
       : >"$tmp/run"
       : >"$tmp/listed"
-      for d in "$run/integration-tests-$shard"-[0-9]*; do
-        [ -s "$d/seconds.txt" ] || continue
+      while read -r d; do
         cat "$d/seconds.txt" >>"$tmp/run"
         LC_ALL=C sort -u "$d/listed.txt" >"$tmp/listed"
-      done
+      done < <(find "$run" -path "*/integration-tests-$shard-[0-9]*/seconds.txt" -printf '%h\n')
       [ -s "$tmp/run" ] || continue
       if [ -n "$(LC_ALL=C comm -23 "$tmp/listed" <(awk '{ print $1 }' "$tmp/run" | LC_ALL=C sort -u))" ]; then
         echo "$run: not every test of $shard has its seconds, the run does not count for it" >&2

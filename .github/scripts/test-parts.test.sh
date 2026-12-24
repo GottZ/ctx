@@ -43,20 +43,20 @@ says() { [ "$rc" = "$1" ] && grep -qF -- "$2" <<<"$out"; } # <rc> <text>
 
 export GITHUB_RUN_ATTEMPT=1 PARTS_RESULT=success
 
-# Five tests: one takes as long as all others together, and TestNew has no
-# row, so it counts 1 s, as the row `*` says.
+# Five tests: the one with the last name takes longer than the others
+# together, and TestNew has no row, so it counts 1 s, as the row `*` says.
 cat >"$RECORD" <<'TXT'
 # head
 handler * 1.000
-handler TestBig 12.0
 handler TestMid 6.0
 handler TestSmallA 2.0
 handler TestSmallB 2.0
+handler TestWorst 12.0
 store TestMid 100.0
 TXT
-printf '%s\n' TestSmallA TestBig TestMid TestNew TestSmallB BenchmarkX "ok  	example.com/x	0.1s" >"$WORK/five.log"
+printf '%s\n' TestSmallA TestWorst TestMid TestNew TestSmallB BenchmarkX "ok  	example.com/x	0.1s" >"$WORK/five.log"
 run flags handler-1 "$WORK/five.log"
-check "the slowest test fills a part" says 0 "-run=^(TestBig)\$"
+check "the slowest test fills a part" says 0 "-run=^(TestWorst)\$"
 run flags handler-2 "$WORK/five.log"
 check "the others share the next part, a test without a row among them" says 0 "-run=^(TestMid|TestNew|TestSmallA|TestSmallB)\$"
 check "a part says how much the record gives it" says 0 "handler-2 runs 4 of 5 tests, 11 s by the record"

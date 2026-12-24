@@ -808,9 +808,9 @@ jobs:
   # Every row says how much of its package budget it took (its last step). Past
   # half of it that is an annotation, and in the nightly run it is red, so
   # nightly-report opens an issue while there is still room: a migration made
-  # one test of handler-2 fifteen times as slow on 2026-12-23, 360s became 730s
-  # of 900, and nothing said so before it ran into its 15m three times the day
-  # after (runs 51575000660, 51639422040, 51647453661).
+  # one test of handler-2 fifteen times as slow on 2026-12-23, 340s became 720s
+  # of 900, and nothing said so before it ran into its 15m four times the day
+  # after (runs 51575000660, 51631256838, 51639422040, 51647453661).
   integration-tests:
     name: Integration Tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -1075,12 +1075,13 @@ jobs:
       - name: List the tests of the part
         if: matrix.part
         run: |
-          mkdir -p "$RUNNER_TEMP/part"
-          bash .github/scripts/test-parts.sh ran "$RUNNER_TEMP/go-test.log" > "$RUNNER_TEMP/part/ran.txt"
-          bash .github/scripts/test-parts.sh seconds "$RUNNER_TEMP/go-test.log" > "$RUNNER_TEMP/part/seconds.txt"
-          bash .github/scripts/test-parts.sh listed "$RUNNER_TEMP/list.log" > "$RUNNER_TEMP/part/listed.txt"
-          echo "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/part/attempt.txt"
-          wc -l "$RUNNER_TEMP"/part/*.txt
+          lists="$RUNNER_TEMP/part/integration-tests-${{ matrix.shard }}"
+          mkdir -p "$lists"
+          bash .github/scripts/test-parts.sh ran "$RUNNER_TEMP/go-test.log" > "$lists/ran.txt"
+          bash .github/scripts/test-parts.sh seconds "$RUNNER_TEMP/go-test.log" > "$lists/seconds.txt"
+          bash .github/scripts/test-parts.sh listed "$RUNNER_TEMP/list.log" > "$lists/listed.txt"
+          echo "$GITHUB_RUN_ATTEMPT" > "$lists/attempt.txt"
+          wc -l "$lists"/*.txt
 
       - name: Upload the lists of the part
         if: matrix.part
@@ -1160,11 +1161,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # merge-multiple, and in each artifact a directory with its name: left
+      # to itself the action makes that directory for two artifacts but not for
+      # one, so of a shard with a single green part the green one was reported
+      # as red too (run 51647453661).
       - name: Download the lists of the parts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: integration-tests-${{ matrix.shard }}-*
           path: ${{ runner.temp }}/parts
+          merge-multiple: true
 
       - name: Every part passed and every test ran in one of them
         env:
