@@ -107,10 +107,13 @@ func TestGenerateManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generator: introspect: %v", err)
 	}
-	// Introspect reads the constraints of the tables the manifest of before
+	// Introspect reads the definitions on the tables the manifest of before
 	// declares; the chain may have made more.
-	if err := introspectConstraints(ctx, pool, &live, slices.Collect(maps.Keys(live.Tables))); err != nil {
-		t.Fatalf("generator: introspect constraints: %v", err)
+	if err := underFixedSettings(ctx, pool, func(q Querier) (err error) {
+		live, err = introspect(ctx, q, slices.Collect(maps.Keys(live.Tables)))
+		return err
+	}); err != nil {
+		t.Fatalf("generator: introspect what the chain made: %v", err)
 	}
 	// The definitions a restore makes where they differ (issue #666, point
 	// 6): a store restored from a dump declares the same objects.

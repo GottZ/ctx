@@ -202,13 +202,17 @@ func TestCheck_RightsOnTheTables(t *testing.T) {
 	reportHolds(t, pool, "tables of another owner", map[string]string{}, map[string]string{})
 }
 
-// TestCheck_ALockedTableOfSomebodyElse: the check reads no constraint of a table
-// that is not ctx's, so it does not wait for whoever rebuilds or drops that one.
+// TestCheck_ALockedTableOfSomebodyElse: the check reads no definition of what
+// stands on a table that is not ctx's, so it does not wait for whoever rebuilds
+// or drops that one.
 func TestCheck_ALockedTableOfSomebodyElse(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testdb.CommitHoldBound)
 	defer cancel()
 	pool := testdb.SetupTestDB(t)
-	execAll(t, pool, `CREATE TABLE zz_other (id int, CONSTRAINT zz_pos CHECK (id > 0))`)
+	execAll(t, pool, `CREATE FUNCTION zz_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`,
+		`CREATE TABLE zz_other (id int DEFAULT 1, twice int GENERATED ALWAYS AS (id * 2) STORED, CONSTRAINT zz_pos CHECK (id > 0))`,
+		`CREATE INDEX zz_idx ON zz_other (id) WHERE id > 1`, `CREATE TRIGGER zz_trg AFTER INSERT ON zz_other FOR EACH ROW WHEN (NEW.id > 0) EXECUTE FUNCTION zz_fn()`,
+		`CREATE RULE zz_rule AS ON DELETE TO zz_other WHERE OLD.id > 0 DO INSTEAD NOTHING`, `CREATE POLICY zz_pol ON zz_other USING (id > 0)`)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -217,8 +221,14 @@ func TestCheck_ALockedTableOfSomebodyElse(t *testing.T) {
 	if _, err := tx.Exec(ctx, `LOCK TABLE zz_other IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	if report, err := Check(ctx, pool); err != nil || findDrift(report.Drifts, "table:zz_other") == nil {
-		t.Errorf("beside a locked table: %v, drifts %+v; want the table named", err, report.Drifts)
+	report, err := Check(ctx, pool)
+	if err != nil {
+		t.Fatalf("beside a locked table: %v", err)
+	}
+	for _, object := range []string{"table:zz_other", "index:zz_idx", "trigger:zz_other.zz_trg", "rule:zz_other.zz_rule", "policy:zz_other.zz_pol"} {
+		if findDrift(report.Drifts, object) == nil {
+			t.Errorf("%s is not named: %+v", object, report.Drifts)
+		}
 	}
 }
 
