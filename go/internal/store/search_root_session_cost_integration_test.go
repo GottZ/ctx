@@ -7,8 +7,8 @@
 // checkpoint in the whole store. No full-text index holds a row of that type,
 // so the search read the stored vectors of every one of them, whichever session
 // it was after. With root_session it reads idx_blocks_checkpoint_root for the
-// session's head, manifests and older parts, the listed parts by primary key,
-// and computes their vectors.
+// session's head, manifests and older parts and the listed parts by primary
+// key, with the vectors of these alone.
 //
 // TestSearchRootSessionCost seeds rootSessions sessions of rootBlocks blocks
 // beside small tenants, sends each search through store.SearchBlocksPage and
