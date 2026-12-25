@@ -45,7 +45,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, NamedTuple, Opti
 
 from . import confine
 from .inside import ORDERS
-from .keeper import GIVEN_OUT, TOO_DEEP, WEIGH, _free, adopt_orphans, end_strays, nearly_full, regain, weigh
+from .keeper import TOO_DEEP, WEIGH, _free, adopt_orphans, end_strays, given_out, nearly_full, regain, weigh
 from .runs import Runs
 from .settings import GIB, Settings
 
@@ -315,18 +315,20 @@ def _close(kept: Optional[socket.socket]) -> None:
         kept.close()
 
 
-def share_of_ports(which: int, members: int, given: str = GIVEN_OUT) -> Optional[tuple[int, int]]:
+def share_of_ports(which: int, members: int, given: str) -> Optional[tuple[int, int]]:
     """The first and the last port of those that the system may give to the sockets of member profile number ``which``: of
-    those it gives out all together a quarter, shared between the member profiles, as with the disk. The rest is out of
-    their reach, whatever they do (``confine.ask_for_sockets``), and so is each other's part. None: the system does not
-    say (it is not Linux)."""
+    those it gives out (``given``: ``keeper.given_out``) all together a quarter, shared between the member profiles, as
+    with the disk. The rest is out of their reach, whatever they do (``confine.ask_for_sockets``), and so is each other's
+    part. None: the system does not say (it is not Linux). Raises ``OSError`` where that is not one for each."""
     try:
-        first, last = map(int, Path(given).read_text(encoding="ascii").split())
-    except (OSError, ValueError):
+        first, last = map(int, given.split())
+    except ValueError:
         return None
-    each = max((last - first + 1) // (4 * max(members, 1)), 1)
-    first += which * each % (last - first + 1)
-    return first, first + each - 1
+    each = (last - first + 1) // (4 * max(members, 1))
+    if not each:
+        raise OSError(errno.EADDRNOTAVAIL, f"the system gives out {last - first + 1} (ip_local_port_range), and a quarter of "
+                                           f"those is not one for each of {members} member profiles")
+    return first + which * each, first + (which + 1) * each - 1
 
 
 def processes_left(mine: str = "/proc/self/cgroup", groups: str = "/sys/fs/cgroup") -> float:
@@ -710,7 +712,8 @@ class SecondHermes:
     async def _begin(self, room: Space) -> Life:
         self.starts, self._short = self.starts + 1, ""
         try:
-            port, member, settings = self.port.take(), self.member, self.settings
+            port, member, settings, given = self.port.take(), self.member, self.settings, given_out()
+            ports = share_of_ports(self.which, self.members, given)
         except OSError as exc:
             raise StartFailed(f"this machine has no port left for it: {exc}", of_the_folder=False) from exc
         (has, files), (most, most_files) = room.has, room.may
@@ -722,7 +725,7 @@ class SecondHermes:
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
             "log_bytes": int(settings.member_log_mb * (1 << 20)), "places": [str(self.run)], "way": self.way, "folder_bytes": most,
             "folder_entries": most_files, "folder_has": [has, files], "processes": settings.member_processes,
-            "open_files": settings.member_open_files, "disk_free": list(settings.disk_free()),
+            "open_files": settings.member_open_files, "disk_free": list(settings.disk_free()), "given_out": given,
             "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
                              if p and os.path.isabs(p)],
@@ -737,7 +740,7 @@ class SecondHermes:
                                                                  *member.code])],
                 "writes": [*confine.SYSTEM_WRITES, str(self.run)], "port": port, "keep_out": list(member.keep_out),
                 "shut": sorted({number for number in self.shut() if number not in (0, port)}),
-                "ports": share_of_ports(self.which, self.members),
+                "ports": ports,
                 "python": {"cwd": str(self.run / "home"), "path": list(member.code), "environ": {
                     "PYTHONPATH": os.pathsep.join(member.code), "PYTHONUNBUFFERED": "1",
                     "PYTHONPYCACHEPREFIX": str(self.run / "pycache")}},

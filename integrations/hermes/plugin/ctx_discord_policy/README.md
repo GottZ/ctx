@@ -1293,8 +1293,7 @@ What there is on your machine then:
   together, each with a part of its own. The other three quarters are the gateway's and everybody else's, whatever a second
   Hermes does. A second Hermes that opens more connections to one address within a minute than it has ports (7 000 where
   there is one member profile) gets no further ones there until the minute is over. Where you change what the system gives
-  out (`net.ipv4.ip_local_port_range`), each second Hermes is ended and started anew with a share of that, if its own is not
-  among it any more.
+  out (`net.ipv4.ip_local_port_range`), every second Hermes is ended and started anew with a share of that.
 
   The state calls it confined only where all of this holds, and else names what is open. By default it runs all the
   same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.2, macOS or

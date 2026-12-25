@@ -205,11 +205,12 @@ class Keeper:
         connections take of the other, are shared with the gateway. The same where one of its processes lives and does
         not let itself be looked into, seen at two looks in a row: a program nobody may read, but only run, is one, and
         a healthy second Hermes may have started such a one for a moment. And where the system gives out other ports by
-        now, for the next one to have a share of those: one that is not among them counts for nothing to the kernel."""
+        now than its share was made of, all of them at once: a share that is not among those counts for nothing to the
+        kernel, and one of the old and one of the new could have the same port."""
         most, most_files, unseen = int(self.orders["processes"]), int(self.orders["open_files"]), 0
-        ports = self.orders["inside"].get("ports")
+        given = self.orders.get("given_out")
         while not self.gone.wait(LOOK):
-            if ports and not given_out(ports):
+            if given and given_out() not in ("", given):
                 return self._too_much("the system gives out other ports than when it started (ip_local_port_range), and it "
                                       "is to have a share of those")
             tasks, files, closed = below(most, most_files)
@@ -618,14 +619,13 @@ def _free(place: str) -> "tuple[int | None, int | None, int | None]":
         return None, None, None
 
 
-def given_out(ports: "tuple[int, int]") -> bool:
-    """Whether the system still gives out all of these, the first to the last; also where it does not say."""
+def given_out() -> str:
+    """The first and the last port of those the system gives out, as it says it; nothing where it does not."""
     try:
         with open(GIVEN_OUT, encoding="ascii") as said:
-            first, last = map(int, said.read().split())
+            return said.read().strip()
     except (OSError, ValueError):
-        return True
-    return first <= ports[0] and ports[1] <= last
+        return ""
 
 
 def nearly_full(free: tuple, least: tuple) -> str:

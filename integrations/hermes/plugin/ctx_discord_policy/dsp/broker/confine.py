@@ -373,7 +373,7 @@ def make_sockets(asked: int, ports: "tuple[int, int]") -> None:
 
     waiting = select.poll()
     waiting.register(asked, select.POLLIN)
-    while waiting.poll()[0][1] & select.POLLIN:
+    while not waiting.poll()[0][1] & (select.POLLHUP | select.POLLNVAL):      # an error (POLLERR) is one of the moment
         call = bytearray(80)
         try:
             ioctl(asked, _RECEIVE, call)

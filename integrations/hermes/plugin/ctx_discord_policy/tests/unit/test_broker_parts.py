@@ -311,21 +311,24 @@ async def test_its_port_is_given_back_at_the_end(tmp_path):
             other.bind(("127.0.0.1", number))
 
 
-def test_the_ports_member_profiles_have(tmp_path):
+def test_the_ports_member_profiles_have(tmp_path, monkeypatch):
     """A quarter of what the system gives out for all of them together, and none is another's."""
     said = tmp_path / "range"
     said.write_text("32768\t60999\n")
-    assert second_hermes.share_of_ports(0, 1, str(said)) == (32768, 39825)
-    for members in (2, 3, 40):
-        shares = [second_hermes.share_of_ports(which, members, str(said)) for which in range(members)]
+    monkeypatch.setattr(keeper, "GIVEN_OUT", str(said))
+    assert second_hermes.share_of_ports(0, 1, keeper.given_out()) == (32768, 39825)
+    for members in (2, 3, 40, 28232 // 4):
+        shares = [second_hermes.share_of_ports(which, members, keeper.given_out()) for which in range(members)]
         assert all(first <= last for first, last in shares)
         assert all(before[1] + 1 == after[0] for before, after in zip(shares, shares[1:]))
         assert shares[0][0] == 32768 and shares[-1][1] <= 32768 + 28232 // 4
-    said.write_text("50000 50009")                          # fewer than there are member profiles
-    assert {second_hermes.share_of_ports(which, 30, str(said)) for which in range(30)} == {
-        (number, number) for number in range(50000, 50010)}
-    said.write_text("nothing")
-    assert second_hermes.share_of_ports(0, 1, str(said)) is second_hermes.share_of_ports(0, 1, str(tmp_path / "x")) is None
+    with pytest.raises(OSError, match="gives out 11 .*not one for each of 3 "):
+        second_hermes.share_of_ports(0, 3, "50000 50010")
+    for text in ("nothing", ""):
+        said.write_text(text)
+        assert second_hermes.share_of_ports(0, 1, keeper.given_out()) is None
+    said.unlink()
+    assert keeper.given_out() == ""
 
 
 def test_a_full_log_is_put_aside_and_never_copied(tmp_path):
@@ -827,15 +830,15 @@ def test_one_that_has_no_part_in_it_and_no_more_than_it_may_is_ended_on_a_full_d
     assert said and "nearly full" in said[0]["too_much"] and "folder" not in said[0] and said[1] == 9
 
 
-@pytest.mark.parametrize("given,ended", [("100 200", False), ("120 150", False), ("121 150", True), ("120 149", True),
-                                         ("1 9", True), ("", False), (None, False)])
-def test_one_whose_ports_the_system_does_not_give_out_any_more_is_ended(tmp_path, monkeypatch, given, ended):
-    """The kernel takes no notice of such a share, and gives its sockets any port there is."""
+@pytest.mark.parametrize("given,ended", [("100\t200\n", False), ("100\t150\n", True), ("90\t200\n", True), ("300\t400\n", True),
+                                         ("", False), (None, False)])
+def test_all_are_ended_where_the_system_gives_out_other_ports(tmp_path, monkeypatch, given, ended):
+    """The kernel takes no notice of a share outside of those, and one inside of them may be another's by now."""
     said, left = tmp_path / "given", [1] * 5
     if given is not None:
         said.write_text(given)
     watcher, heard, watch = _watched(monkeypatch, "watch_processes", {
-        "processes": 9, "open_files": 9, "inside": {"ports": [120, 150]}}, GIVEN_OUT=str(said), below=lambda *_: (1, 1, False))
+        "processes": 9, "open_files": 9, "given_out": "100\t200"}, GIVEN_OUT=str(said), below=lambda *_: (1, 1, False))
     monkeypatch.setattr(watcher.gone, "wait", lambda _: not left or not left.pop())
     watch()
     assert [event for event in heard if isinstance(event, dict) and "other ports" in event["too_much"]] == heard[:1]
@@ -2075,9 +2078,10 @@ def _with_a_keeper(what, ports) -> list:
         return what()
 
     def makes():
-        asked = socket.recv_fds(here, 1, 1)[1][0]
-        confine.make_sockets(asked, ports)
-        os.close(asked)
+        there.close()                                   # else nobody is told that the other one has ended
+        for asked in socket.recv_fds(here, 1, 1)[1]:    # none: it could not ask, and says so
+            confine.make_sockets(asked, ports)
+            os.close(asked)
 
     with here, there:
         return _in_a_child(confined, makes)
@@ -2111,7 +2115,7 @@ def _asks(port: int) -> socket.socket:
 def test_all_its_sockets_together_have_no_more_ports_than_its_share(way):
     """However it gets them and wherever it hides them: closed and mapped into memory, those that can be, which nobody
     counts. (Never without a share: that takes this machine all of its ports.)"""
-    first, last = second_hermes.share_of_ports(0, 1)
+    first, last = second_hermes.share_of_ports(0, 1, keeper.given_out())
     share = 2 * last - first, 2 * last - first + 7      # in the middle of all: others begin with the first
 
     def takes():
@@ -2137,7 +2141,7 @@ def test_all_its_sockets_together_have_no_more_ports_than_its_share(way):
 
 @ASKS
 def test_its_share_goes_on_to_what_is_accepted_and_cannot_be_said_anew():
-    share = second_hermes.share_of_ports(1, 2)
+    share = second_hermes.share_of_ports(1, 2, keeper.given_out())
 
     def says():
         door, own = _bound(), socket.IPPROTO_IP
@@ -2186,7 +2190,7 @@ def test_a_socket_from_the_keeper_is_as_one_of_its_own():
         confine.give_up_privileges()
         return uses()
 
-    said = _with_a_keeper(rights, second_hermes.share_of_ports(0, 1))
+    said = _with_a_keeper(rights, second_hermes.share_of_ports(0, 1, keeper.given_out()))
     assert said == [[True, True, blocks, False] for blocks in (True, True, False, False, True, True)] + [errno.EMFILE]
 
 
@@ -2203,13 +2207,15 @@ def test_the_keeper_makes_none_of_a_kind_it_is_not_there_for(monkeypatch, family
 
     def ioctl(file, what, data):
         if what == confine._RECEIVE:
+            if len(looks) == 2:
+                raise OSError(errno.ENOENT, "nobody asks")
             data[:] = asked.pop()
         else:
             there.append((what, data))
 
     monkeypatch.setattr(fcntl, "ioctl", ioctl)
-    monkeypatch.setattr(select, "poll", lambda: SimpleNamespace(
-        register=lambda *_: None, poll=lambda: [(5, select.POLLIN if asked else select.POLLHUP)]))
+    looks = [select.POLLHUP, select.POLLIN, select.POLLERR]         # an error comes first, and is not the end
+    monkeypatch.setattr(select, "poll", lambda: SimpleNamespace(register=lambda *_: None, poll=lambda: [(5, looks.pop())]))
     monkeypatch.setattr(socket, "socket", lambda *which: there.append(which) or contextlib.nullcontext(
         SimpleNamespace(setsockopt=lambda *_: None, fileno=lambda: 9)))
     confine.make_sockets(5, (1, 2))
