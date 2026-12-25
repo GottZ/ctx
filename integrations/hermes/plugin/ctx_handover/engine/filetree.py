@@ -1417,7 +1417,6 @@ def _undo_update(state: TreeApplyState, late: Collection[Path] = ()) -> None:
     for final in written - dict(state.backups).keys() - opened:
         os.unlink(final)
     stays = {f for f in back if os.path.lexists(f) and f not in written and _stamp(f) != originals.get(f)} | opened
-    stays |= {final for some, partners in _beside(state, back) if not stays.isdisjoint(partners) for final in some}
     for final, backup in back.items():
         if final not in stays:
             _move(backup, final)
