@@ -141,3 +141,60 @@ func TestTenantWideKeysAreTheOnesReadPerTenant(t *testing.T) {
 		}
 	}
 }
+
+// TestRequestPathsAskWhatBindsTheKey: settings.OwnerFloor answers what the
+// owner of a scope sets. What the key's own tenant sets for a scope another
+// tenant shares is callerFloor's, and a request path that folds the owners in
+// without it sends below that floor (rule 1 of issue #750). The test finds the
+// functions that fold the owners in and the AuthResults a handler builds
+// itself: a new one turns it red and asks the question. One that runs for a key
+// takes its floor from callerFloor, and an AuthResult without the key's tenant
+// keeps the key's own beside it (askingKey).
+func TestRequestPathsAskWhatBindsTheKey(t *testing.T) {
+	want := map[string]string{
+		"backfill_owner_floor.go backfillFloor":      "of the query path, whose callers start from callerFloor",
+		"backfill_owner_floor.go searchCeilingFloor": "calls callerFloor",
+		"chat.go toolFloor":                          "calls callerFloor",
+		"query.go granteeScopeFloor":                 "of the query path, over the grantee's own scopes",
+		"synthesize.go dailyFloor":                   "calls callerFloor",
+		"embed_migration_probe.go migrationFloor":    "the operator's migration, for no key",
+		"chat.go RunQuery: AuthResult":               "without the tenant, askingKey keeps the key",
+	}
+	got := map[string]bool{}
+	eachSourceFile(t, func(path string, file *ast.File) {
+		name, ok := strings.CutPrefix(path, "handler/")
+		if !ok {
+			return
+		}
+		for _, d := range file.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.CallExpr:
+					if f := types.ExprString(n.Fun); strings.HasPrefix(f, "settings.OwnerFloor") {
+						got[name+" "+fn.Name.Name] = true
+					}
+				case *ast.CompositeLit:
+					// One with a key in it: the others are refusals.
+					if n.Type != nil && types.ExprString(n.Type) == "auth.AuthResult" && len(n.Elts) > 1 {
+						got[name+" "+fn.Name.Name+": AuthResult"] = true
+					}
+				}
+				return true
+			})
+		}
+	})
+	for where := range got {
+		if want[where] == "" {
+			t.Errorf("%s folds the owners' floors in, or builds an AuthResult, and is not named here: does it ask callerFloor what binds the key?", where)
+		}
+	}
+	for where := range want {
+		if !got[where] {
+			t.Errorf("%s: not found, the census looks in the wrong place", where)
+		}
+	}
+}
