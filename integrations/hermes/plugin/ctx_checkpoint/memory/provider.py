@@ -1970,9 +1970,11 @@ class CtxMemoryProvider(MemoryProvider):
         return int(self._config.get("prefetch_session_digest_results") or 0)
 
     def _recall_entry(self, lease: _Lease | None) -> _cp.EntryState | None:
-        """The server entry of the binding ``lease`` was taken from, for the recall's second query,
-        taken with its client; None while that query is off (no lookup of the entry then)."""
-        return _cp.entry_state(self._entry_key_of(lease)) if self._session_digest_recall_results() > 0 else None
+        """The server entry of the binding ``lease`` was taken from, for the recall's second query (digests, or
+        insights in ``prefetch_mode: search``), taken with its client; None while that query is off (no lookup of the
+        entry then)."""
+        second = self._session_digest_recall_results() > 0 or self._config.get("prefetch_mode") == "search"
+        return _cp.entry_state(self._entry_key_of(lease)) if second else None
 
     def _session_digest_sources(
         self,

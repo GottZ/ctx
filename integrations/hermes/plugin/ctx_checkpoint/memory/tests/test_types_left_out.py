@@ -201,14 +201,16 @@ def test_over_rest_the_search_for_insights_ends_within_the_hosts_wait(spent, bou
     assert bound - 0.2 < ctx.timeouts[1] <= bound
 
 
-def test_over_mcp_a_hanging_search_for_insights_keeps_the_recall_and_pauses(make_provider, monkeypatch):
-    """Given up on, it holds the entry (no grant for Hermes' ``call_mcp`` here): the next recall sends none."""
+@pytest.mark.parametrize("digests", [3, 0], ids=["digests recalled", "digests off"])
+def test_over_mcp_a_hanging_search_for_insights_keeps_the_recall_and_pauses(digests, make_provider, monkeypatch):
+    """Given up on, it holds the entry (no grant for Hermes' ``call_mcp`` here): the next recall sends none, also where
+    no digests are recalled, whose second query the pause was made for."""
     monkeypatch.setattr(provider_mod, "SESSION_DIGEST_RECALL_TIMEOUT_S", 0.2)
-    provider, _fake = make_provider(config={"prefetch_mode": "search"})
-    ctx, entry = Ctx([KNOWLEDGE, INSIGHT]), provider_mod._cp.entry_state("k342")
+    provider, _fake = make_provider(config={"prefetch_mode": "search", "prefetch_session_digest_results": digests})
+    ctx = Ctx([KNOWLEDGE, INSIGHT])
     ctx.hangs = 1.5
-    client = _client("mcp", ctx, monkeypatch)
+    provider._client = _client("mcp", ctx, monkeypatch)
     for searches in (2, 3):
         began = time.monotonic()
-        assert "[c] Proxy" in provider._recall("proxy", client, entry, within_host_wait=True)[0]
+        assert "[c] Proxy" in provider.prefetch("proxy")
         assert time.monotonic() - began < 1.2 and len(ctx.searches) == searches
