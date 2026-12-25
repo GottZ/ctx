@@ -68,6 +68,9 @@ const (
 	// never both: each door refuses a context the other one filled
 	// (design/01 §4.2 stage 0 and its counterpart in Auth).
 	consumerAuthKey contextKey = "consumer_auth"
+	// askingKeyKey carries the AuthResult of the key a request runs for when
+	// its own AuthResult is not that key's (askingKey).
+	askingKeyKey contextKey = "asking_key"
 )
 
 // RequestIDFromContext extracts the request ID from the context.
@@ -84,6 +87,18 @@ func AuthResultFromContext(ctx context.Context) *auth.AuthResult {
 		return ar
 	}
 	return nil
+}
+
+// askingKey is the AuthResult of the key a request runs for. That is the
+// request's own, but for a request a handler makes under a narrower AuthResult
+// it builds itself (chatQueryRunner: the session's scopes, no tenant), which
+// keeps the key's beside it. What a tenant sets for all of its keys is asked of
+// this one (callerFloor); what the request may read never is.
+func askingKey(ctx context.Context) *auth.AuthResult {
+	if ar, ok := ctx.Value(askingKeyKey).(*auth.AuthResult); ok {
+		return ar
+	}
+	return AuthResultFromContext(ctx)
 }
 
 // ConsumerAuthFromContext extracts the ConsumerAuth of a model-key request
