@@ -1639,7 +1639,8 @@ def _refuse_companions(
         mine = sorted(path for path, change in changes.items() if change.status != b"A")
         companions.refuse_unfinished(mine, left.names, repo, kind="dirty")
     rules = PlatformRules(windows=False, case_insensitive=case_insensitive)
-    pairs = [(rels[0], p) for rels, p in companions.beside(repo, sorted(changes), rules) if p not in changes]
+    beside = companions.beside(repo, sorted(changes), rules)
+    pairs = [(some[0], p) for some, partners in beside for p in partners if p not in changes]
     if not pairs:
         return
     there = {
@@ -2518,14 +2519,14 @@ def _opened(
     changes = _step(git, [], base, item, cwd=repo, spec=spec, env=alt)
     trees = (base, item.worktree_tree, received.worktree_tree)
     rules = PlatformRules(windows=False, case_insensitive=state.case_insensitive)
-    known: dict[bytes, bool] = {}
-    found: set[bytes] = set()
-    for rels, p in companions.beside(repo, sorted(changes), rules):
-        if p not in known:
-            known[p] = any(_is_part_of(git, repo, tree, p, spec, alt, lfs=True) for tree in trees)
-        if not known[p]:
-            found.update(rels)
-    return found
+    groups = list(companions.beside(repo, sorted(changes), rules))
+    strange = {p for _, partners in groups for p in partners}
+    for tree in trees if strange else ():
+        there = _tree_entries(git, [], tree, cwd=repo, spec=spec, env=alt)
+        asked = {p: _Change(b"M", there[p], there[p]) for p in strange & there.keys()}
+        strange -= asked.keys() - set(_private_changes(git, repo, asked, env=alt, scratch=state.tmp))
+    strange = {p for p in strange if not any(_is_part_of(git, repo, t, p, spec, alt, lfs=True) for t in trees)}
+    return {p for some, partners in groups if not strange.isdisjoint(partners) for p in some}
 
 
 def _foreign(
@@ -2564,7 +2565,7 @@ def _foreign(
     # nor does the log from before come back beside a database that stays as it is now
     rules = PlatformRules(windows=False, case_insensitive=state.case_insensitive)
     beside = companions.beside(repo, sorted(before), rules)
-    return foreign | {p for some, partner in beside if partner in foreign for p in some}
+    return foreign | {p for some, partners in beside if not foreign.isdisjoint(partners) for p in some}
 
 
 def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[bytes]) -> list[tuple[str, Path]]:

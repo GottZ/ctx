@@ -351,7 +351,7 @@ def assess(
     if not os.path.lexists(d):
         # the folder is this machine's own: a log beside a database that is not the one it was written for destroys it
         names = [os.fsencode(d.name)] if item.kind is ItemKind.EXTRA_FILE else []
-        partner = next((p for _, p in companions.beside(d.parent, names, cfg.platform_rules())), None)
+        partner = next((p for _, near in companions.beside(d.parent, names, cfg.platform_rules()) for p in near), None)
         if partner is not None:
             what = f"{os.fsdecode(partner)[:200]!r} lies beside the destination and makes one database with the file"
             return conflict("exists_file", what)

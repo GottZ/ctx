@@ -1062,13 +1062,13 @@ def prepare_update(
         )
     companions.refuse_unfinished(newer, left.names, dest, kind="foreign")
     replaced = {c.rel for c in todo} | set(gone)
-    pairs = list(companions.beside(dest, sorted(replaced), rules))
+    pairs = [(some[0], p) for some, near in companions.beside(dest, sorted(replaced), rules) for p in near]
     came = [c.rel for c in checked if c.entry["type"] != "dir"] if pairs else []
     settled = {fold_key(os.fsdecode(rel), rules) for rel in (*came, *gone)}
     partners: list[tuple[Path, int, int, int]] = []
-    for rels, partner in pairs:
+    for rel, partner in pairs:
         if fold_key(os.fsdecode(partner), rules) not in settled:  # held back, kept or refused here, or new
-            raise companions.refusal(rels[0], partner, dest, kind="foreign")
+            raise companions.refusal(rel, partner, dest, kind="foreign")
         if partner not in replaced:  # as the other machine has it, and it has to be that at commit too
             partners.append((_join(dest, partner), *looked_at(_join(dest, partner))))
     check_room(_file_bytes(checked), dest, max_bytes=max_bytes, write_bytes=_file_bytes(todo), what="folder", room=room)
@@ -1275,11 +1275,11 @@ _AS_ON_DISK = PlatformRules(windows=False, case_insensitive=False)
 """Names as they are; a file system without upper and lower case finds them in other letters by itself."""
 
 
-def _beside(state: TreeApplyState, finals: Iterable[Path]) -> Iterator[tuple[list[Path], Path]]:
+def _beside(state: TreeApplyState, finals: Iterable[Path]) -> Iterator[tuple[list[Path], list[Path]]]:
     """``companions.beside`` for files of ``state.dest``."""
     rels = sorted(os.fsencode(final.relative_to(state.dest)) for final in finals)
-    for some, partner in companions.beside(state.dest, rels, _AS_ON_DISK):
-        yield [_join(state.dest, rel) for rel in some], _join(state.dest, partner)
+    for some, partners in companions.beside(state.dest, rels, _AS_ON_DISK):
+        yield [_join(state.dest, rel) for rel in some], [_join(state.dest, rel) for rel in partners]
 
 
 def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
@@ -1287,9 +1287,12 @@ def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
     there: a program has written to that database since."""
     known = {(size, mtime, ino) for _, size, mtime, ino in (*state.expect, *state.partners)}
     known |= {(size, mtime, ino) for ino, size, mtime, _ in state.staged_meta}
-    return {
-        final: partner for some, partner in _beside(state, finals) if _stamp(partner) not in known for final in some
-    }
+    found: dict[Path, Path] = {}
+    for some, partners in _beside(state, finals):
+        since = next((partner for partner in partners if _stamp(partner) not in known), None)
+        if since is not None:
+            found |= dict.fromkeys(some, since)
+    return found
 
 
 def commit(state: TreeApplyState) -> dict:
@@ -1411,7 +1414,7 @@ def _undo_update(state: TreeApplyState) -> None:
     stays = {
         f for f in back if os.path.lexists(f) and (f in opened or (f not in written and _stamp(f) != originals.get(f)))
     }
-    stays |= {final for some, partner in _beside(state, back) if partner in stays for final in some}
+    stays |= {final for some, partners in _beside(state, back) if not stays.isdisjoint(partners) for final in some}
     for final, backup in back.items():
         if final not in stays:
             _move(backup, final)
