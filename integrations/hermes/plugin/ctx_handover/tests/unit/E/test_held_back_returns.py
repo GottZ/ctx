@@ -52,8 +52,9 @@ def _digest(root: Path) -> dict[str, tuple[str, str]]:
     return {os.fsdecode(rel): what for rel, what in tree_digest(root, exclude=()).items()}
 
 
-def _everything(t: Trip):
-    """B sends all it has, whatever a policy or an ignore rule there would say (other settings, another version)."""
+def _everything(t: Trip, folders: bool = True):
+    """B sends all it has, whatever a policy or an ignore rule there would say (other settings, another version).
+    ``folders``: False leaves the folders out of the manifest, they only show in the names of the files."""
 
     def doc(d: dict) -> dict:
         entries = []
@@ -62,6 +63,8 @@ def _everything(t: Trip):
             if path.is_symlink():
                 entry = ("symlink", "120000", 0, st.st_mtime_ns, None, os.readlink(path))
             elif path.is_dir():
+                if not folders:
+                    continue
                 entry = ("dir", "040755", 0, st.st_mtime_ns, None, None)
             else:
                 entry = ("file", "100644", st.st_size, st.st_mtime_ns, None, None)
@@ -278,6 +281,42 @@ def test_nothing_that_arrives_replaces_what_was_held_back(trip, arrives, since):
     _stays(t, name, doc=_everything(t))
 
 
+def test_nothing_goes_into_a_held_back_folder_that_the_manifest_does_not_name(trip):  # noqa: F811
+    t = _start(trip, *HELD)
+    _put(t.b, "node_modules/y/new.js")
+    _stays(t, "node_modules", doc=_everything(t, folders=False))
+    shutil.rmtree(t.a / "node_modules")
+    before = _digest(t.a)
+    txn = t.prepare_back(doc=_everything(t, folders=False))
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    assert txn.dests()[0][1] == str(t.a) and (t.a / "node_modules/y/new.js").read_text() == MINE
+    inverse()
+    assert _digest(t.a) == before
+
+
+def test_a_file_that_was_gone_when_the_folder_was_packed_is_a_new_one(trip, monkeypatch):  # noqa: F811
+    real = filetree.pack_tree
+
+    def late(entries, root, *args, **kw):
+        (Path(root) / "gone.txt").unlink(missing_ok=True)
+        return real(entries, root, *args, **kw)
+
+    monkeypatch.setattr(filetree, "pack_tree", late)
+    t = _start(trip, ".env", "gone.txt")
+    assert t.row.state["tree"]["held"] == [".env"]
+    _put(t.a, "gone.txt", "made since\n")
+    _stays(t, "new file gone.txt")
+
+
+def test_a_copy_that_only_arrived_knows_what_is_new_in_it(trip):  # noqa: F811
+    t = _start(trip, ".env")
+    _put(t.b, ".env")
+    t.a, t.b = t.b, t.a
+    detail = _assess(t, None, t.row_b.state).conflict.detail
+    assert "new file .env" in detail and "older version" not in detail
+
+
 def _nfd(name: str) -> str:
     return unicodedata.normalize("NFD", name)
 
@@ -317,6 +356,21 @@ def test_the_same_place_in_other_letters(trip, monkeypatch, here, there, told): 
         same = {unicodedata.normalize("NFC", up).casefold(): up for up in ups}
         monkeypatch.setattr(os, "lstat", lstat)
     _stays(t, "node_modules" if here.startswith("node") else here, doc=_everything(t))
+
+
+def test_a_folder_in_a_folder_that_was_refused_for_its_letters_is_made(trip):  # noqa: F811
+    """Of ``New`` and ``new`` this machine takes one name; what lies in the other one arrives all the same."""
+    t = _with_rules(_start(trip, ".env"), NO_CASE)
+    for rel in ("New/a.txt", "new/deep/b.txt"):
+        _put(t.b, rel)
+    assert t.back() == t.a, t.warnings
+    assert (t.a / "New/a.txt").read_text() == (t.a / "new/deep/b.txt").read_text() == MINE
+    shutil.rmtree(t.a / "new")
+    shutil.rmtree(t.b)
+    _put(t.a, "new")
+    t.go()
+    (t.b / "new/deep").mkdir(parents=True)
+    _stays(t, "new/deep")
 
 
 def test_what_took_a_free_place_is_an_ordinary_file_from_then_on(trip):  # noqa: F811

@@ -162,7 +162,7 @@ and the final message names it.
 |---|---|---|
 | Take the server session to the laptop before a flight | laptop chat | `/handover take` (picks the only paired gateway; shows offers and the 20 most recent sessions to choose from) |
 | …or start it from the server session | server chat | `/handover to laptop` — leaves an offer (2 h); then `/handover take` on the laptop |
-| Back to the server after landing | the laptop session | `/handover to server` — projects return into their original folders when nothing changed there meanwhile; otherwise (also when something that was held back or that git ignores there is in the way) they land in a fresh folder — `<folder>-handover-<time>` beside it when that lies under `allow_roots`, else `<workspace_root>/<name>-handover-<time>` — which the final message names |
+| Back to the server after landing | the laptop session | `/handover to server` — repositories return into their original folders when nothing changed there meanwhile; otherwise (also when a file git ignores there is in the way) they land in a fresh folder — `<folder>-handover-<time>` beside it when that lies under `allow_roots`, else `<workspace_root>/<name>-handover-<time>` — which the final message names |
 | Before closing time, let the agent keep working | the session | `/handover to server --continue "run the tests and fix what fails"` (needs `allow_remote_continue` on the server) |
 | A turn is still running | the session | add `--wait` to hand over as soon as it finishes |
 | No connection | source / target | `/handover export` writes one `.ctxh.tar`; `/handover import <file>` on the other machine (`export --keep` leaves this session active and marks the bundle as a copy; status and the final message say so) |

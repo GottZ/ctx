@@ -738,9 +738,9 @@ def is_own_staged(rel: bytes, tag: str) -> bool:
 
 def held_keys(names: Mapping[bytes, str]) -> list[str]:
     """``held`` of a fingerprint: what lay in the folder when it was packed and was not sent (``names`` as
-    ``gitops.LeftOut`` has them; the name of a folder stands for everything in it). What was gone by then is not in it,
-    nor is a folder of which nothing could be read."""
-    return sorted(fp_key(rel) for rel, why in names.items() if why != "missing" and rel != b".")
+    ``gitops.LeftOut`` has them; the name of a folder stands for everything in it). What was gone by then is not in it:
+    a file made there later is a new one."""
+    return sorted(fp_key(rel) for rel, why in names.items() if why != "missing")
 
 
 def held_back(fingerprint: Mapping | None) -> frozenset[bytes] | None:
@@ -845,9 +845,9 @@ def _in_the_way(
     adds to it.
 
     Two names are one place when ``rules`` say so (upper and lower case, Unicode form) or the file system does: a disk
-    without upper and lower case is not always known as one. A folder that arrives where a folder lies takes no place
-    (one that could not be read here was sent as an empty one). A file or link that arrives in the place of a folder
-    with such an entry in it needs no look here: no folder is ever replaced."""
+    without upper and lower case is not always known as one. Not looked at here, because nothing is replaced: a folder
+    that arrives in the very place of an entry (one that could not be read here was sent as an empty one; where no
+    folder lies it is a conflict of its own), and a file or link in the place of a folder with such an entry in it."""
     here: list[bytes] = []
     by_name: dict[str, bytes] = {}
     by_identity: dict[tuple[int, int] | None, bytes] = {}
@@ -881,18 +881,20 @@ def _in_the_way(
 
     for c in checked if here else ():
         name = at(c.rel)
-        if name is None:
-            continue
-        final = _join(dest, c.rel)
-        if (
-            c.entry["type"] == "dir"
-            and at(c.rel.rpartition(b"/")[0]) is None
-            and final.is_dir()
-            and not final.is_symlink()
-        ):
-            continue
-        return name, here
+        if name is not None and (c.entry["type"] != "dir" or at(c.rel.rpartition(b"/")[0]) is not None):
+            return name, here
     return None, here
+
+
+def _make_folder(path: Path, created: list[Path]) -> None:
+    """Make ``path`` and the folders above it that are missing (a manifest may leave them out, or one of two names that
+    are one folder here was refused); all of them go into ``created``."""
+    missing = [path]
+    while not missing[-1].parent.exists():
+        missing.append(missing[-1].parent)
+    for folder in reversed(missing):
+        os.mkdir(folder, 0o777)
+        created.append(folder)
 
 
 def _staged_name(final: Path, tag: str) -> Path:
@@ -951,7 +953,7 @@ def prepare_update(
         )
     new_fp: dict[str, list] = {}
     todo: list[_Checked] = []
-    for c in (c for c in checked if c.entry["type"] in ("file", "symlink")):  # read-only: what must be staged
+    for c in checked:  # read-only: what must be staged
         final = _join(dest, c.rel)
         try:
             _parents_real(dest, c.rel)
@@ -959,6 +961,8 @@ def prepare_update(
             raise ConflictError(
                 f"a file at the destination is where the handover needs a folder ({_quoted(c.rel)})", kind="foreign"
             ) from exc
+        if c.entry["type"] == "dir":
+            continue
         rec = recorded.get(c.key)
         if c.entry["type"] == "file":
             m: ObjectManifest = object_manifest(store, c.entry["object"])
@@ -1009,8 +1013,7 @@ def prepare_update(
             path = _join(dest, c.rel)
             _parents_real(dest, c.rel)
             if not os.path.lexists(path):
-                os.mkdir(path, 0o777)
-                created.append(path)
+                _make_folder(path, created)
             elif not stat.S_ISDIR(os.lstat(path).st_mode):
                 raise ConflictError(
                     f"a file at the destination is where the handover needs a folder ({_quoted(c.rel)})", kind="foreign"
@@ -1020,8 +1023,7 @@ def prepare_update(
             final = _join(dest, c.rel)
             _parents_real(dest, c.rel)
             if not final.parent.exists():
-                final.parent.mkdir(parents=True, exist_ok=True)
-                created.append(final.parent)
+                _make_folder(final.parent, created)
             temp = _staged_name(final, tag)
             if os.path.lexists(temp):
                 if temp not in own_staged:
