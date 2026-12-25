@@ -84,6 +84,9 @@ HAS = {
     "everybody in .env": (dict(allow_all_users=False), dict(CONNECTED_AGAIN_WITH=""), dict(dotenv="DISCORD_ALLOWED_USERS=*\n")),
     "nothing in .env, after an empty list there as the bot was connected again": (
         dict(allow_from=[OP], allow_all_users=True), dict(CONNECTED_AGAIN_WITH="DISCORD_ALLOWED_USERS=','\n"), dict(dotenv="")),
+    "a user in a ${VAR}, after an empty one as the bot was connected again": (
+        dict(allow_from="${OPERATORS}", allow_all_users=True), dict(CONNECTED_AGAIN_WITH="OPERATORS=','\n", OPERATORS=OP),
+        dict(dotenv=f"OPERATORS={OP}\n")),
 }
 BOTH = f"DISCORD_ALLOWED_USERS={OP}\nDISCORD_ALLOW_ALL_USERS=true\n"
 LATER = {        # shut in the running gateway as it is, and in one that starts by the files alone: .env as it starts, and since

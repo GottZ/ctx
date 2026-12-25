@@ -771,6 +771,8 @@ def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], 
         if has.how != SCOPED:
             out.append(View(now, has.dotenv, has.how, settled))
             out.append(View({**later, **has.dotenv, **files}, own, None))
+        else:                                          # config.yaml's ${NAME}s are read before .env is laid over the copy
+            out.append(View(now, {**has.dotenv, **written}, has.how, settled))
         if has.how != UNSCOPED:
             out.append(View(later, {**has.dotenv, **written}, has.how, settled))
     # what config.yaml said once, handed on by the gateway that started this one: Hermes replaces or drops it by the file

@@ -103,7 +103,7 @@ def known(root: Path, start: GatewayStart, names: Iterable[str]) -> Optional[Kno
         environment = dict(started)
         for name in names:
             environment.pop(name, None)
-            if hermes_api.is_gate(name) or has["how"] == hermes_api.SCOPED and name in files:   # known, or read from the file
+            if hermes_api.is_gate(name):                       # written out
                 continue
             digest = has["named"].get(name, "")
             value = next((place[name] for place in (files, started, top)
