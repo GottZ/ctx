@@ -33,15 +33,18 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import companions
 from .contracts import BlockSink, BlockSource
 from .errors import BadRequest, BlockCorrupt, ConflictError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
     LeftOut,
     dec_path,
     enc_path,
+    keep_mode,
     kept_warnings,
     may_not_have_arrived,
     object_manifest,
+    one_file_for_two,
     open_partial,
     prepared_by_older,
     put_stream,
@@ -106,6 +109,8 @@ class TreeApplyState:
     fallback: Path | None = None
     staged_meta: tuple[tuple[int, int, int, str], ...] = ()
     warnings: tuple[str, ...] = ()
+    partners: tuple[tuple[Path, int, int, int], ...] = ()
+    """As ``expect``, for files that stay as they are and belong to one that is replaced or removed (``companions``)."""
     proven: bool = True
     """``removed`` holds only what the sender deleted. False: a snapshot of a version before 0.1.9, which took every
     file the pack did not hold for deleted."""
@@ -599,14 +604,29 @@ def _perm(entry: dict) -> int:
     return 0o755 if value & 0o111 else 0o644
 
 
-def _write_file(store: BlockSource, entry: dict, path: Path, cancelled: Callable[[], bool]) -> tuple[int, str]:
+def _perm_after(path: Path, entry: dict) -> int | None:
+    """The permissions of the regular file ``path`` once ``entry`` has replaced it: its own, a pack carries no others
+    than whether the file can be executed. None when no regular file lies there (or the system has none)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if os.name == "nt" or not stat.S_ISREG(st.st_mode):
+        return None
+    return keep_mode(st.st_mode, executable=_perm(entry) == 0o755)
+
+
+def _write_file(
+    store: BlockSource, entry: dict, path: Path, cancelled: Callable[[], bool], perm: int | None = None
+) -> tuple[int, str]:
+    """``perm``: the permissions as they shall be; without it those of the entry, as the umask has it."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags, 0o600)
     try:
         size, digest = write_object_to(store, entry["object"], fd, cancelled=cancelled, max_size=int(entry["size"]) + 1)
         if size != entry.get("size"):
             raise BlockCorrupt("file size does not match the manifest", path=str(entry.get("path"))[:200])
-        os.fchmod(fd, _perm(entry) & ~_umask())
+        os.fchmod(fd, _perm(entry) & ~_umask() if perm is None else perm)
     except BaseException:
         os.close(fd)
         with contextlib.suppress(OSError):
@@ -815,11 +835,17 @@ def _folders(root: Path, passed: Collection[bytes] = ()) -> Iterator[str]:
 
 
 def _left_out_there(
-    dest: Path, recorded: Mapping[str, list], lost: Sequence[str], checked: Sequence[_Checked], held: Collection[bytes]
+    dest: Path,
+    recorded: Mapping[str, list],
+    lost: Sequence[str],
+    checked: Sequence[_Checked],
+    held: Collection[bytes],
+    replaced: Collection[str] = (),
 ) -> set[str]:
     """The names of the files and links of ``dest`` that did not come back (``lost``, keys of ``recorded``) and that the
     other machine may have left out when it got the folder: by the name (``gitops.may_not_have_arrived``), or a link
-    that leads through such a link (``links_through_left_out``: a chain is left out as a whole)."""
+    that leads through such a link (``links_through_left_out``: a chain is left out as a whole). Such links also among
+    ``replaced``, names that came back with something else."""
     if not lost:
         return set()
     handed = {key: os.fsdecode(_key_bytes(key)) for key in recorded}
@@ -829,7 +855,7 @@ def _left_out_there(
     links = {handed[key]: str(rec[3]) for key, rec in recorded.items() if rec[0] == "symlink"}
     rules = PlatformRules(windows=False, case_insensitive=True)
     chained = set(links_through_left_out(links, doubtful & links.keys(), key=lambda s: fold_key(s, rules)))
-    return doubtful | {name for name in names if fold_key(name, rules) in chained}
+    return doubtful | {name for name in names.union(replaced) if fold_key(name, rules) in chained}
 
 
 def _identity(path: Path) -> tuple[int, int] | None:
@@ -956,6 +982,17 @@ def prepare_update(
         raise ConflictError(
             f"the folder at the destination changed since the plugin last wrote it ({why})", kind="foreign", detail=why
         )
+
+    def looked_at(path: Path) -> tuple[int, int, int]:
+        """What ``path`` was when it was compared with ``fingerprint``, and still is."""
+        st = os.lstat(path)
+        stamp = stamps.get((st.st_dev, st.st_ino))
+        if stamp is None:
+            raise _appeared(path)
+        if stamp != (st.st_size, st.st_mtime_ns, st.st_ino):
+            raise _changed(path)
+        return stamp
+
     entries = load_manifest(store, manifest_id, max_files=max_files)
     checked, skipped = _check_entries(entries, rules)
     taken, stay = _in_the_way(dest, checked, held or (), recorded, rules)
@@ -997,13 +1034,17 @@ def prepare_update(
     gone: list[bytes] = []
     kept: list[tuple[str, str | None]] = []
     lost = sorted(set(recorded) - {c.key for c in checked if c.entry["type"] != "dir"})
-    doubtful = _left_out_there(dest, recorded, lost, checked, held or ())
+    came_anew = {os.fsdecode(c.rel) for c in todo if c.key in recorded}
+    doubtful = _left_out_there(dest, recorded, lost, checked, held or (), came_anew)
+    absent: set[str] = set()
     for key in lost:
         rel = _key_bytes(key)
         if fold_key(os.fsdecode(rel), rules) in arrives:
             continue  # one file here, its name comes back in other letters: replaced below
         shown = _name_fields(rel)[0]
         why = "refused" if shown[:300] in refused else left.why(rel)
+        if why is None:
+            absent.add(os.fsdecode(rel))
         if why is None and os.fsdecode(rel) in doubtful:
             why = "name"
         if why is None and left.complete:
@@ -1011,15 +1052,23 @@ def prepare_update(
         else:
             new_fp[key] = recorded[key]
             kept.append((shown, why))
-    here = set(stay)
-    for rel in (*(c.rel for c in todo), *gone):
-        partner = next((name for name in _belongs_to(rel) if name in here), None)
-        if partner is not None:
-            raise ConflictError(
-                f"{_quoted(partner)} was held back here when the folder was handed over, and the other machine changed "
-                f"or deleted {_quoted(rel)}, which makes one database with it",
-                kind="foreign",
-            )
+    never_there = one_file_for_two(came_anew, came_anew | absent) | (came_anew & doubtful)
+    if never_there:
+        raise ConflictError(
+            "names that differ only in upper and lower case came back changed; the other machine may have had one file "
+            f"for both ({_quoted(os.fsencode(min(never_there)))})",
+            kind="foreign",
+        )
+    replaced = {c.rel for c in todo} | set(gone)
+    settled = {
+        fold_key(os.fsdecode(rel), rules) for rel in (*(c.rel for c in checked if c.entry["type"] != "dir"), *gone)
+    }
+    partners: list[tuple[Path, int, int, int]] = []
+    for rel, partner in companions.beside(dest, sorted(replaced), rules):
+        if fold_key(os.fsdecode(partner), rules) not in settled:  # held back, kept or refused here, or new
+            raise companions.refusal(rel, partner, dest, kind="foreign")
+        if partner not in replaced:  # as the other machine has it, and it has to be that at commit too
+            partners.append((_join(dest, partner), *looked_at(_join(dest, partner))))
     check_room(_file_bytes(checked), dest, max_bytes=max_bytes, write_bytes=_file_bytes(todo), what="folder", room=room)
     staging = Path(staging)
     staging.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1033,12 +1082,7 @@ def prepare_update(
 
     def goes(final: Path) -> None:
         """``final`` is replaced or removed at commit: only as it was when it was compared with ``fingerprint``."""
-        st = os.lstat(final)
-        stamp = stamps.get((st.st_dev, st.st_ino))
-        if stamp is None:
-            raise _appeared(final)
-        if stamp != (st.st_size, st.st_mtime_ns, st.st_ino):
-            raise _changed(final)
+        stamp = looked_at(final)
         backups.append((final, staging / f"b{len(backups) + 1:07d}"))
         expect.append((final, *stamp))
 
@@ -1063,7 +1107,7 @@ def prepare_update(
                     raise _appeared(temp)
                 os.unlink(temp)
             if c.entry["type"] == "file":
-                size, digest = _write_file(store, c.entry, temp, cancelled)
+                size, digest = _write_file(store, c.entry, temp, cancelled, _perm_after(final, c.entry))
                 st_t = os.lstat(temp)
                 new_fp[c.key] = _fp_file(size, st_t.st_mtime_ns, digest)
                 staged_meta.append((st_t.st_ino, size, st_t.st_mtime_ns, digest))
@@ -1104,6 +1148,7 @@ def prepare_update(
         expect=tuple(expect),
         created_dirs=tuple(created),
         staged_meta=tuple(staged_meta),
+        partners=tuple(partners),
         warnings=(*refused_warnings(dest, skipped), *kept_warnings(dest, kept)),
     )
 
@@ -1224,6 +1269,25 @@ def _ours(final: Path, meta: tuple[int, int, int, str] | None) -> bool:
     return (st.st_size, st.st_mtime_ns) == (size, mtime_ns) or (st.st_size == size and sha256_file(final) == digest)
 
 
+_AS_ON_DISK = PlatformRules(windows=False, case_insensitive=False)
+"""Names as they are; a file system without upper and lower case finds them in other letters by itself."""
+
+
+def _beside(state: TreeApplyState, finals: Iterable[Path]) -> Iterator[tuple[Path, Path]]:
+    """``companions.beside`` for files of ``state.dest``."""
+    rels = sorted(os.fsencode(final.relative_to(state.dest)) for final in finals)
+    for rel, partner in companions.beside(state.dest, rels, _AS_ON_DISK):
+        yield _join(state.dest, rel), _join(state.dest, partner)
+
+
+def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
+    """Those of ``finals`` with a partner beside them that PREPARE did not see like that and this step did not put
+    there: a program has written to that database since."""
+    known = {(size, mtime, ino) for _, size, mtime, ino in (*state.expect, *state.partners)}
+    known |= {(size, mtime, ino) for ino, size, mtime, _ in state.staged_meta}
+    return {final: partner for final, partner in _beside(state, finals) if _stamp(partner) not in known}
+
+
 def commit(state: TreeApplyState) -> dict:
     """Forward c1 step: fresh ⇒ permissions from the umask and ``rename(partial, dest)`` (``fallback`` when the
     destination appeared meanwhile); update ⇒ re-check ``(size, mtime_ns, inode)`` of every file about to be
@@ -1286,6 +1350,10 @@ def commit(state: TreeApplyState) -> dict:
                 raise _appeared(final)
             if not os.path.lexists(temp) and (final in waiting or not os.path.lexists(final)):  # not swapped in either
                 raise _changed(temp)
+        goes = {final for temp, final in state.staged if os.path.lexists(temp)} | waiting
+        for final, partner in _opened(state, goes).items():
+            rel, other = (os.fsencode(path.relative_to(state.dest)) for path in (final, partner))
+            raise companions.refusal(rel, other, state.dest, kind="foreign")
         for final, backup in pending:
             _move(final, backup, expected[final])
         for final, backup in state.backups:  # a cross-device move that stopped after the copy left the original
@@ -1319,8 +1387,9 @@ def _undo_update(state: TreeApplyState) -> None:
     """Put an update-mode destination back as PREPARE found it, from wherever the forward step stopped:
     swapped-in new files go — only while they are the file this step put there (inode and content, ``_ours``; a
     file replaced or edited since stays, H10) — and every backup returns. The staged files stay (``discard`` drops
-    them). A backup does not return over a file somebody changed since the step: that file stays, the rest returns,
-    then ``ConflictError`` (``needs_attention``) names both."""
+    them). A backup does not return over a file somebody changed since the step, nor over or beside a database a program
+    has written to since (``_opened``): that file stays, the rest returns, then ``ConflictError`` (``needs_attention``)
+    names both."""
     metas: list[tuple[int, int, int, str] | None] = list(state.staged_meta)
     if len(metas) != len(state.staged):
         metas = [None] * len(state.staged)
@@ -1331,16 +1400,18 @@ def _undo_update(state: TreeApplyState) -> None:
         linked = not os.path.lexists(temp) or _same_file(temp, final)
         if linked and os.path.lexists(final) and _ours(final, meta):
             written.add(final)
-    for final in written - dict(state.backups).keys():
+    opened = _opened(state, written).keys()  # what a program has written to that database lies beside it
+    for final in written - dict(state.backups).keys() - opened:
         os.unlink(final)
-    changed: list[tuple[Path, Path]] = []
-    for final, backup in state.backups:
-        if not os.path.lexists(backup):
-            continue
-        if os.path.lexists(final) and final not in written and _stamp(final) != originals.get(final):
-            changed.append((final, backup))
-            continue
-        _move(backup, final)
+    back = {final: backup for final, backup in state.backups if os.path.lexists(backup)}
+    stays = {
+        f for f in back if os.path.lexists(f) and (f in opened or (f not in written and _stamp(f) != originals.get(f)))
+    }
+    stays |= {final for final, partner in _beside(state, back) if partner in stays}
+    for final, backup in back.items():
+        if final not in stays:
+            _move(backup, final)
+    changed = [(final, backup) for final, backup in back.items() if final in stays]
     if changed:
         final, backup = changed[0]
         raise ConflictError(
@@ -1448,6 +1519,7 @@ def state_to_dict(s: TreeApplyState) -> dict:
         "created_dirs": [_ps(p) for p in s.created_dirs],
         "fallback": _ps(s.fallback),
         "staged_meta": [list(m) for m in s.staged_meta],
+        "partners": [[_ps(p), size, mtime, ino] for p, size, mtime, ino in s.partners],
         "proven": s.proven,
     }
 
@@ -1467,5 +1539,6 @@ def state_from_dict(d: dict) -> TreeApplyState:
         created_dirs=tuple(_pl(p) for p in d.get("created_dirs") or ()),  # type: ignore[misc]
         fallback=_pl(d.get("fallback")),
         staged_meta=tuple((int(a), int(b), int(c), str(t)) for a, b, c, t in d.get("staged_meta") or ()),
+        partners=tuple((_pl(p), int(a), int(b), int(c)) for p, a, b, c in d.get("partners") or ()),  # type: ignore[misc]
         proven=d.get("proven") is True,
     )

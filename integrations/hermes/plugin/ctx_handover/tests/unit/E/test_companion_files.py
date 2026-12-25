@@ -1,0 +1,517 @@
+"""What lies beside a file here and belongs to it: a database and the log its program keeps next to it (0.1.12).
+
+The log is ignored almost everywhere, so it does not travel and the other machine never sees it. A return that puts
+another version of the database beside it, or takes the database away, destroys what was written last or the whole
+database. Before a return replaces, removes or adds a file it therefore looks at the disk for such a partner that did
+not come from the other machine, and the project goes to a new folder. The databases here are real ones.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from ctx_handover.engine.errors import ConflictError
+from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
+from ctx_handover.engine.paths import PlatformRules
+from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
+from ctx_handover.tests.unit.E._support import make_cfg
+from ctx_handover.tests.unit.E.test_return_keeps import Trip, _assess, _item, _resumed, trip  # noqa: F401 (fixture)
+
+NO_CASE = PlatformRules(windows=False, case_insensitive=True)
+IGNORED = "*-wal\n*-shm\n*-journal\n*.wal\n*.log\n"
+KINDS = pytest.mark.parametrize("kind", [ItemKind.FILE_TREE, ItemKind.GIT_REPO], ids=["folder", "repo"])
+
+
+@pytest.fixture
+def programs():
+    """Connections that stay open until the test is over, as those of a running program."""
+    opened: list[sqlite3.Connection] = []
+    yield opened
+    for con in opened:
+        con.close()
+
+
+def _connect(path: Path, journal: str) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path, isolation_level=None)
+    con.execute(f"pragma journal_mode={journal}")
+    con.execute("pragma wal_autocheckpoint=0")
+    con.execute("create table if not exists t(id integer primary key, text)")
+    return con
+
+
+def _add(con: sqlite3.Connection, first: int, count: int, text: str) -> None:
+    con.execute("begin")
+    con.executemany(
+        "insert into t values(?, ?)", [(n, f"{text} {n} " + "x" * 200) for n in range(first, first + count)]
+    )
+    con.execute("commit")
+
+
+def _with_log(path: Path, text: str = "here") -> sqlite3.Connection:
+    """400 rows in the database, 200 more in its write-ahead log only; the program has it open."""
+    con = _connect(path, "wal")
+    _add(con, 0, 400, text)
+    con.execute("pragma wal_checkpoint(truncate)")
+    _add(con, 400, 200, text)
+    assert Path(f"{path}-wal").stat().st_size > 0
+    return con
+
+
+def _in_a_transaction(path: Path) -> sqlite3.Connection:
+    """600 rows and a transaction that has written to the database already: the journal has what was there before."""
+    con = _connect(path, "delete")
+    _add(con, 0, 600, "here")
+    con.execute("pragma cache_size=5")
+    con.execute("begin immediate")
+    con.execute("update t set text = 'half done'")
+    assert Path(f"{path}-journal").read_bytes()[:1] == b"\xd9"
+    return con
+
+
+def _edit(path: Path) -> None:
+    """The program there: other rows, the database closed again."""
+    con = sqlite3.connect(path, isolation_level=None)
+    con.execute("delete from t where id % 3 = 0")
+    con.execute("create table there(id integer primary key, text)")
+    con.executemany("insert into there values(?, ?)", [(n, "there " + "y" * 300) for n in range(500)])
+    con.execute("vacuum")
+    con.close()
+    assert not Path(f"{path}-wal").exists()
+
+
+def _anew(path: Path) -> None:
+    path.unlink()
+    con = _connect(path, "delete")
+    _add(con, 0, 900, "there")
+    con.close()
+
+
+ACTS = {"edited": _edit, "written anew": _anew, "deleted": Path.unlink, "unchanged": None}
+
+
+def _rows(path: Path, tmp: Path) -> set:
+    """What a program reads when it opens the database after a restart (a copy: the one here stays as it is)."""
+    where = tmp / f"read{len(list(tmp.glob('read*')))}"
+    where.mkdir()
+    for end in ("", "-wal", "-journal"):
+        if os.path.lexists(f"{path}{end}"):
+            shutil.copy2(f"{path}{end}", where / f"copy.db{end}")
+    con = sqlite3.connect(where / "copy.db")
+    try:
+        assert con.execute("pragma integrity_check").fetchall() == [("ok",)]
+        return set(con.execute("select id, text from t"))
+    finally:
+        con.close()
+
+
+def _digest(root: Path) -> dict[str, tuple[str, str]]:
+    return {os.fsdecode(rel): what for rel, what in tree_digest(root, exclude=(b".git",)).items()}
+
+
+def _project(make, kind: ItemKind, *, ignored: str = IGNORED) -> Trip:
+    """A's folder, not handed over yet: ``w.txt`` and an ignore file (committed in a repository)."""
+    t = make(kind)
+    t.a.mkdir()
+    (t.a / ".gitignore").write_text(ignored)
+    (t.a / "w.txt").write_text("one\n")
+    if kind is ItemKind.GIT_REPO:
+        t.ra = RepoBuilder.init(t.a)
+        t.ra.commit_all("one")
+    return t
+
+
+def _stays(t: Trip, name: str) -> None:
+    """The copy went to a new folder, A's folder is as it was, and the message names the partner."""
+    before = _digest(t.a)
+    assert t.back() != t.a, t.warnings
+    assert _digest(t.a) == before
+    assert any("new folder instead" in w and name in w for w in t.warnings), t.warnings
+
+
+# -- SQLite -----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("there", ACTS)
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+@pytest.mark.parametrize("make_db", [_with_log, _in_a_transaction], ids=["wal", "journal"])
+@KINDS
+def test_a_database_keeps_every_row_that_was_readable_here(trip, tmp_path, programs, kind, make_db, tracked, there):  # noqa: F811
+    if tracked and kind is ItemKind.FILE_TREE:
+        pytest.skip("no git, nothing tracked")
+    t = _project(trip, kind)
+    programs.append(make_db(t.a / "data/app.db"))
+    if tracked:
+        t.ra.commit_all("the database")
+    before = _rows(t.a / "data/app.db", tmp_path)
+    assert len(before) == 600
+    t.go()
+    assert not list(t.b.glob("data/app.db-*")), "the log did not travel"
+    (t.b / "w.txt").write_text("edited there\n")
+    act = ACTS[there]
+    if act is _edit and make_db is _in_a_transaction:
+        act = _anew  # what arrived there is half a transaction
+    if act is None:
+        assert t.back() == t.a, t.warnings
+        assert (t.a / "w.txt").read_text() == "edited there\n"
+    else:
+        act(t.b / "data/app.db")
+        _stays(t, f"data/app.db-{'wal' if make_db is _with_log else 'journal'}")
+    assert _rows(t.a / "data/app.db", tmp_path) >= before
+
+
+@pytest.mark.parametrize("there", ["edited", "deleted", "unchanged"])
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+def test_a_log_that_was_written_after_the_handover_counts_too(trip, tmp_path, programs, tracked, there):  # noqa: F811
+    """git ignores it, so the repository is unchanged as far as git can tell."""
+    t = _project(trip, ItemKind.GIT_REPO)
+    con = _with_log(t.a / "app.db")
+    con.close()
+    if tracked:
+        t.ra.commit_all("the database")
+    t.go()
+    programs.append(_connect(t.a / "app.db", "wal"))
+    _add(programs[0], 600, 200, "since")
+    before = _rows(t.a / "app.db", tmp_path)
+    assert len(before) == 800
+    (t.b / "w.txt").write_text("edited there\n")
+    if ACTS[there] is None:
+        assert t.back() == t.a, t.warnings
+    else:
+        ACTS[there](t.b / "app.db")
+        _stays(t, "app.db-wal")
+    assert _rows(t.a / "app.db", tmp_path) >= before
+
+
+def test_an_update_of_a_copy_leaves_its_database_alone_too(trip, tmp_path, programs):  # noqa: F811
+    """The clean copy at B gets new commits; the program there has written to the database since."""
+    t = _project(trip, ItemKind.GIT_REPO)
+    _with_log(t.a / "app.db").close()
+    t.ra.commit_all("the database")
+    t.go()
+    programs.append(_connect(t.b / "app.db", "wal"))
+    _add(programs[0], 600, 100, "at B")
+    before = _rows(t.b / "app.db", tmp_path)
+    _edit(t.a / "app.db")
+    t.ra.commit_all("another version")
+    pack = t.pack(t.a, basis=t.basis(t.b))
+    txn = t.txn()
+    decision = TargetDecision("w0", str(t.b), DestMode.UPDATE, "map")
+    txn.prepare_item(_item(t.kind, t.a), decision, pack.doc, out_row=t.row_b)
+    t.commit(txn)
+    assert txn.dests()[0][1] != str(t.b) and any("app.db-wal" in w for w in txn.warnings), txn.warnings
+    assert _rows(t.b / "app.db", tmp_path) == before and len(before) == 700
+
+
+def _left_by_a_crash(path: Path, text: str = "here") -> None:
+    """The database and its log as a program leaves them that was killed."""
+    path.unlink(missing_ok=True)
+    con, aside = _with_log(path, text), path.parent.parent / "aside"
+    aside.mkdir(exist_ok=True)
+    for end in ("", "-wal"):
+        shutil.copy2(f"{path}{end}", aside)
+    con.close()
+    for end in ("", "-wal"):
+        shutil.copy2(aside / f"{path.name}{end}", f"{path}{end}")
+    shutil.rmtree(aside)
+
+
+@pytest.mark.parametrize("there", ["changed", "deleted"])
+@KINDS
+def test_both_parts_travel_and_come_back_together(trip, tmp_path, kind, there):  # noqa: F811
+    t = _project(trip, kind, ignored="*-shm\n")
+    _left_by_a_crash(t.a / "app.db")
+    t.go()
+    for path in t.b.glob("app.db*"):
+        path.unlink()
+    if there == "changed":
+        _left_by_a_crash(t.b / "app.db", "there")
+    assert t.back() == t.a, t.warnings
+    if there == "changed":
+        assert _rows(t.a / "app.db", tmp_path) == _rows(t.b / "app.db", tmp_path) and (t.a / "app.db-wal").exists()
+    else:
+        assert not list(t.a.glob("app.db*"))
+
+
+@KINDS
+def test_a_part_the_other_machine_has_and_did_not_send(trip, tmp_path, kind):  # noqa: F811
+    """The log grew over the limit there: it stays here as it is, so its database has to stay as well."""
+    t = _project(trip, kind, ignored="*-shm\n")
+    _left_by_a_crash(t.a / "app.db")
+    before = _rows(t.a / "app.db", tmp_path)
+    t.go()
+    _anew(t.b / "app.db")
+    (t.b / "app.db-wal").write_bytes(b"\0" * 900_000)
+    t.cfg = make_cfg(t.home, t.hermes_home, max_file_bytes=500_000)
+    _stays(t, "app.db-wal")
+    assert _rows(t.a / "app.db", tmp_path) == before
+
+
+@KINDS
+def test_a_log_that_arrives_does_not_go_beside_a_database_of_this_machine(trip, tmp_path, kind):  # noqa: F811
+    t = _project(trip, kind, ignored="*.db\n")
+    _with_log(t.a / "app.db").close()
+    before = _rows(t.a / "app.db", tmp_path)
+    t.go()
+    _with_log(t.b / "app.db").close()
+    (t.b / "app.db-wal").write_bytes(b"\x37\x7f\x06\x82" + b"\1" * 5000)
+    _stays(t, "app.db")
+    assert _rows(t.a / "app.db", tmp_path) == before
+
+
+def test_git_a_log_with_changes_git_is_told_not_to_look_at(trip, tmp_path):  # noqa: F811
+    t = _project(trip, ItemKind.GIT_REPO, ignored="*-shm\n")
+    _with_log(t.a / "app.db").close()
+    (t.a / "app.db-wal").write_bytes(b"")
+    t.ra.commit_all("both")
+    t.ra.run("update-index", "--assume-unchanged", "app.db-wal")
+    con = _connect(t.a / "app.db", "wal")
+    _add(con, 600, 100, "hidden")
+    before = _rows(t.a / "app.db", tmp_path)
+    t.go()
+    _edit(t.b / "app.db")
+    (t.b / "app.db-wal").write_bytes(b"")
+    _stays(t, "app.db-wal")
+    assert _rows(t.a / "app.db", tmp_path) == before and len(before) == 700
+    con.close()
+
+
+@pytest.mark.parametrize("journal", ["truncate", "persist"])
+@KINDS
+def test_a_journal_with_nothing_in_it_is_in_nobodys_way(trip, tmp_path, kind, journal):  # noqa: F811
+    """These modes leave the journal beside the database for good."""
+    t = _project(trip, kind)
+    con = _connect(t.a / "app.db", journal)
+    _add(con, 0, 600, "here")
+    con.close()
+    left = (t.a / "app.db-journal").read_bytes()
+    assert not left.strip(b"\0")[:1] or left[:1] == b"\0"
+    t.go()
+    _edit(t.b / "app.db")
+    assert t.back() == t.a, t.warnings
+    assert _rows(t.a / "app.db", tmp_path) == _rows(t.b / "app.db", tmp_path)
+    assert (t.a / "app.db-journal").read_bytes() == left
+
+
+@pytest.mark.parametrize("ci", [True, False], ids=["no case", "case"])
+@KINDS
+def test_the_partner_in_other_letters(trip, kind, ci):  # noqa: F811
+    t = _project(trip, kind)
+    (t.a / "app.db").write_text("one\n")
+    (t.a / "App.DB-wal").write_text("only here\n")
+    t.go()
+    (t.b / "app.db").write_text("two\n")
+    real = t.txn
+
+    def txn(n=None):
+        made = real(n)
+        made.rules = NO_CASE if ci else made.rules
+        return made
+
+    t.txn = txn
+    if ci:
+        _stays(t, "App.DB-wal")
+    else:
+        assert t.back() == t.a, t.warnings
+
+
+# -- other programs ---------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("end", [".wal", ".wal.checkpoint", ".wal.recovery"])
+@KINDS
+def test_duckdb(trip, kind, end):  # noqa: F811
+    t = _project(trip, kind, ignored="*.wal*\n")
+    (t.a / "sales.duckdb").write_text("one\n")
+    (t.a / f"sales.duckdb{end}").write_text("only here\n")
+    t.go()
+    (t.b / "sales.duckdb").write_text("two\n")
+    _stays(t, f"sales.duckdb{end}")
+
+
+@pytest.mark.parametrize("current", ["MANIFEST-000004\n", "release 4\n", None])
+@pytest.mark.parametrize("act", ["written", "a table deleted"])
+@KINDS
+def test_a_folder_that_is_a_database(trip, kind, act, current):  # noqa: F811
+    """LevelDB, RocksDB: the log is ``000003.log``, and ``*.log`` is ignored in many projects. Files that only look like
+    it belong to nothing."""
+    t = _project(trip, kind)
+    store = t.a / "cache/store"
+    store.mkdir(parents=True)
+    names = ["MANIFEST-000004", "000005.ldb", "000003.log", "LOG", "readme.txt"]
+    for name in names:
+        (store / name).write_text(f"{name} here\n")
+    if current is not None:
+        (store / "CURRENT").write_text(current)
+    t.go()
+    assert not (t.b / "cache/store/000003.log").exists() and (t.b / "cache/store/LOG").exists()
+    (t.b / "cache/store/readme.txt").write_text("edited there\n")
+    if act == "written":
+        (t.b / "cache/store/MANIFEST-000004").write_text("two\n")
+    else:
+        (t.b / "cache/store/000005.ldb").unlink()
+    if current == "MANIFEST-000004\n":
+        _stays(t, "cache/store/000003.log")
+    else:
+        assert t.back() == t.a, t.warnings
+
+
+@KINDS
+def test_a_database_folder_whose_log_is_not_touched(trip, kind):  # noqa: F811
+    t = _project(trip, kind)
+    (t.a / "CURRENT").write_text("MANIFEST-000004\n")
+    (t.a / "000003.log").write_text("only here\n")
+    (t.a / "LOG").write_text("one\n")
+    t.go()
+    (t.b / "LOG").write_text("two\n")
+    assert t.back() == t.a, t.warnings
+
+
+@KINDS
+def test_a_folder_or_a_pipe_with_such_a_name_is_no_partner(trip, kind):  # noqa: F811
+    t = _project(trip, kind)
+    (t.a / "app.db").write_text("one\n")
+    (t.a / "app.db-wal").mkdir()
+    (t.a / "app.db-wal/x").write_text("only here\n")
+    t.go()
+    (t.b / "app.db").write_text("two\n")
+    assert t.back() == t.a, t.warnings
+    assert (t.a / "app.db").read_text() == "two\n" and (t.a / "app.db-wal/x").read_text() == "only here\n"
+
+
+# -- between the look and the step, and on the way back ---------------------------------------------------------------
+
+
+@KINDS
+def test_a_program_that_opens_the_database_while_the_copy_is_made(trip, tmp_path, programs, kind):  # noqa: F811
+    t = _project(trip, kind)
+    _with_log(t.a / "app.db").close()
+    t.go()
+    _edit(t.b / "app.db")
+    txn = t.prepare_back()
+    programs.append(_connect(t.a / "app.db", "wal"))
+    _add(programs[0], 600, 100, "since")
+    before = _rows(t.a / "app.db", tmp_path)
+    with pytest.raises(ConflictError, match=r"app\.db-wal"):
+        t.commit(txn)
+    txn.discard()
+    assert _rows(t.a / "app.db", tmp_path) == before and len(before) == 700
+
+
+@pytest.mark.parametrize("since", [False, True], ids=["unchanged", "written to"])
+@KINDS
+def test_a_partner_that_stays_has_to_be_the_same_at_the_last_step(trip, tmp_path, kind, since):  # noqa: F811
+    """Both parts travelled, the other machine changed one of them only. The step runs in another process."""
+    t = _project(trip, kind, ignored="*-shm\n")
+    _left_by_a_crash(t.a / "app.db")
+    t.go()
+    (t.b / "app.db").write_bytes((t.b / "app.db").read_bytes() + b"\0" * 4096)
+    before = _digest(t.a)
+    txn = t.prepare_back()
+    again = _resumed(t, txn.snapshot(), txn.staging)
+    if not since:
+        t.commit(again)
+        assert again.dests()[0][1] == str(t.a), again.warnings
+        assert (t.a / "app.db").read_bytes() == (t.b / "app.db").read_bytes()
+        return
+    with open(t.a / "app.db-wal", "ab") as fh:
+        fh.write(b"written since")
+    with pytest.raises(ConflictError):
+        t.commit(again)
+    again.discard()
+    now = _digest(t.a)
+    assert now.pop("app.db-wal") != before.pop("app.db-wal") and now == before
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+@pytest.mark.parametrize("new", [False, True], ids=["replaced", "new"])
+@KINDS
+def test_undoing_a_return_leaves_a_database_that_was_written_to_since(trip, tmp_path, programs, kind, new, tracked):  # noqa: F811
+    """The step is over, another one of the handover fails, and a program has the database open by then: putting the old
+    version beside its log, or removing it, would destroy what was just written."""
+    if tracked and (new or kind is ItemKind.FILE_TREE):
+        pytest.skip("nothing tracked")
+    t = _project(trip, kind)
+    if not new:
+        _with_log(t.a / "app.db").close()
+    if tracked:
+        t.ra.commit_all("the database")
+    t.go()
+    if new:
+        _with_log(t.b / "app.db").close()
+    else:
+        _edit(t.b / "app.db")
+    (t.b / "w.txt").write_text("edited there\n")
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    assert txn.dests()[0][1] == str(t.a), txn.warnings
+    programs.append(_connect(t.a / "app.db", "wal"))
+    _add(programs[0], 5000, 50, "typed since")
+    now = _rows(t.a / "app.db", tmp_path)
+    if new or tracked:  # nothing of before to come back for, or git has it
+        inverse()
+    else:
+        with pytest.raises(ConflictError, match=r"app\.db") as stopped:
+            inverse()
+        assert stopped.value.details["needs_attention"]
+    assert _rows(t.a / "app.db", tmp_path) == now and {n for n, _ in now} >= {5000, 5049}
+    assert (t.a / "w.txt").read_text() == "one\n", "everything else is as it was"
+
+
+@KINDS
+def test_undoing_a_return_with_the_log_untouched_puts_the_database_back(trip, tmp_path, kind):  # noqa: F811
+    t = _project(trip, kind, ignored="*-shm\n")
+    _left_by_a_crash(t.a / "app.db")
+    t.go()
+    _left_by_a_crash(t.b / "app.db", "there")
+    before = _digest(t.a)
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    forward()
+    inverse()
+    assert _digest(t.a) == before
+
+
+def test_folder_a_log_does_not_come_back_beside_a_database_changed_since(trip, tmp_path):  # noqa: F811
+    """Both parts were replaced and the program has closed the database again: its log is gone, and the one from before
+    belongs to the version from before."""
+    t = _project(trip, ItemKind.FILE_TREE, ignored="*-shm\n")
+    _left_by_a_crash(t.a / "app.db")
+    t.go()
+    _left_by_a_crash(t.b / "app.db", "there")
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    forward()
+    con = _connect(t.a / "app.db", "wal")
+    _add(con, 5000, 50, "typed since")
+    con.close()
+    now = _rows(t.a / "app.db", tmp_path)
+    assert len(now) == 650 and not (t.a / "app.db-wal").exists()
+    with pytest.raises(ConflictError):
+        inverse()
+    assert _rows(t.a / "app.db", tmp_path) == now
+
+
+# -- a single file beside the project ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("here", "arrives", "taken"),
+    [
+        ("notes.db", "notes.db-wal", True),
+        ("notes.db-journal", "notes.db", True),
+        ("notes.db", "other.db-wal", False),
+        ("CURRENT", "000003.log", True),
+    ],
+)
+def test_a_single_file_does_not_go_beside_its_partner(trip, here, arrives, taken):  # noqa: F811
+    t = trip(ItemKind.EXTRA_FILE)
+    (t.home / here).write_text("MANIFEST-000004\n")
+    t.a = t.home / arrives
+    found = _assess(t, None)
+    assert found.mode is DestMode.FRESH and (found.conflict is not None) is taken
+    assert not taken or here in found.conflict.detail

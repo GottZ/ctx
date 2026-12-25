@@ -367,6 +367,118 @@ def test_git_one_file_for_two_names_does_not_replace_either(trip):
     assert tree_digest(t.a) == before
 
 
+SENT_BACK = {
+    "renamed": lambda b: (b / "Foo.txt").rename(b / "foo.txt"),
+    "renamed and edited": lambda b: ((b / "Foo.txt").unlink(), (b / "foo.txt").write_text("edited there\n")),
+    "a file for the folder": lambda b: (shutil.rmtree(b / "Pack"), (b / "pack").write_text("edited there\n")),
+}
+
+
+@pytest.mark.parametrize("act", SENT_BACK)
+def test_folder_a_file_the_other_machine_had_no_place_for_is_not_replaced(trip, act):
+    """There one file has the place of ``Foo.txt`` and ``foo.txt``, and only one of them arrived. What comes back under
+    the name of the other one is no newer version of it."""
+    t = trip(ItemKind.FILE_TREE)
+    (t.a / "Pack").mkdir(parents=True)
+    names = {"Foo.txt": "arrived\n", "Pack/x.txt": "arrived\n", "foo.txt": MINE, "pack": MINE}
+    for rel, text in names.items():
+        (t.a / rel).write_text(text)
+    t.go(rules=PlatformRules(windows=False, case_insensitive=True))
+    assert sorted(p.relative_to(t.b).as_posix() for p in t.b.rglob("*.txt")) == ["Foo.txt", "Pack/x.txt"]
+    SENT_BACK[act](t.b)
+    before = tree_digest(t.a, exclude=())
+    assert t.back() != t.a
+    assert tree_digest(t.a, exclude=()) == before
+    assert any("new folder instead" in w and "upper and lower case" in w for w in t.warnings), t.warnings
+
+
+@pytest.mark.parametrize("other", ["came back", "too large there"])
+def test_folder_two_names_that_both_are_there_are_two_files(trip, other):
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir()
+    for rel in ("Foo.txt", "foo.txt"):
+        (t.a / rel).write_text(MINE)
+    t.go()
+    (t.b / "foo.txt").write_text("edited there\n")
+    if other == "too large there":
+        (t.b / "Foo.txt").write_text("x" * 20_000)
+        t.cfg = make_cfg(t.home, t.hermes_home, max_file_bytes=10_000)
+    assert t.back() == t.a, t.warnings
+    assert (t.a / "foo.txt").read_text() == "edited there\n" and (t.a / "Foo.txt").read_text() == MINE
+
+
+def test_folder_a_link_that_did_not_arrive_with_its_target_is_not_replaced(trip):
+    """``b`` leads through ``Link``, which had no place there: both links were left out."""
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir()
+    (t.a / "LINK").write_text("arrived\n")
+    (t.a / "Link").symlink_to("w.txt")
+    (t.a / "b").symlink_to("Link")
+    (t.a / "w.txt").write_text(MINE)
+    t.go(rules=PlatformRules(windows=False, case_insensitive=True))
+    assert not os.path.lexists(t.b / "b") and not os.path.lexists(t.b / "Link")
+    (t.b / "b").write_text("made there\n")
+    assert t.back() != t.a and os.readlink(t.a / "b") == "Link"
+
+
+MODES = {
+    # here before, executable there now -> here after
+    "private": (0o600, None, 0o600),
+    "private, made executable": (0o600, 0o755, 0o700),
+    "private, not executable any more": (0o700, 0o644, 0o600),
+    "for the group": (0o664, None, 0o664),
+    "for the group, made executable": (0o640, 0o755, 0o750),
+    "read only": (0o444, None, 0o444),
+    "ordinary": (0o644, None, 0o644),
+    "ordinary, made executable": (0o644, 0o755, 0o755),
+}
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+@pytest.mark.parametrize("name", MODES)
+@pytest.mark.parametrize("kind", [ItemKind.FILE_TREE, ItemKind.GIT_REPO], ids=["folder", "repo"])
+def test_a_replaced_file_keeps_its_permissions(trip, kind, name, tracked):
+    """A pack says of a file only whether it can be executed; a private file became readable for everybody."""
+    if tracked and kind is ItemKind.FILE_TREE:
+        pytest.skip("nothing tracked")
+    here, there, after = MODES[name]
+    t = trip(kind)
+    t.a.mkdir()
+    for rel in ("w.txt", "gone.txt", "same.txt"):
+        (t.a / rel).write_text(MINE)
+    if kind is ItemKind.GIT_REPO:
+        r = RepoBuilder.init(t.a)
+        if tracked:
+            r.add_all()
+        r.commit("one", allow_empty=True)
+    for rel in ("w.txt", "gone.txt", "same.txt"):
+        (t.a / rel).chmod(here)
+    t.go()
+    (t.b / "w.txt").chmod(0o644)
+    (t.b / "w.txt").write_text("edited there\n")
+    (t.b / "w.txt").chmod(there or (0o755 if here & 0o100 else 0o644))
+    (t.b / "gone.txt").unlink()
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    assert txn.dests()[0][1] == str(t.a), txn.warnings
+    assert (t.a / "w.txt").read_text() == "edited there\n" and not (t.a / "gone.txt").exists()
+    assert oct((t.a / "w.txt").stat().st_mode & 0o7777) == oct(after)
+    assert (t.a / "same.txt").stat().st_mode & 0o777 == here
+    inverse()
+    for rel in ("w.txt", "gone.txt", "same.txt"):
+        assert (t.a / rel).read_text() == MINE and (t.a / rel).stat().st_mode & 0o777 == here, rel
+
+
+def test_folder_no_set_uid_bit_goes_over_to_content_from_elsewhere(folder):
+    (folder.a / "w.txt").chmod(0o4755)
+    shutil.rmtree(folder.b)
+    folder.go()
+    (folder.b / "w.txt").write_text("edited there\n")
+    assert folder.back() == folder.a
+    assert (folder.a / "w.txt").stat().st_mode & 0o7777 == 0o755
+
+
 def _assess(t: Trip, state: dict | None, came: dict | None = None) -> materialize.Assessment:
     """The decision before anything moves: ``state`` of the ``out`` row, ``came`` of the ``in`` row."""
     info = GitProbe(t.git).info(str(t.a), t.cfg) if t.kind is ItemKind.GIT_REPO else None

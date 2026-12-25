@@ -2068,6 +2068,16 @@ def _with_parents(name: str) -> Iterator[str]:
         name = name.rpartition("/")[0]
 
 
+def keep_mode(mode: int, *, executable: bool) -> int:
+    """The permissions of a file here (``st_mode``) for the version that replaces it: a file nobody else may read stays
+    like that. The other machine says of a file only whether it can be executed: by those who may read it. No set-uid
+    bit goes over to content from elsewhere."""
+    perm = mode & 0o777
+    if executable == bool(perm & 0o111):
+        return perm
+    return perm | (perm & 0o444) >> 2 if executable else perm & ~0o111
+
+
 def one_file_for_two(some: Iterable[str], names: Iterable[str]) -> set[str]:
     """Those of ``some`` (files and links of a tree, all of them in ``names``) that a file system without upper and
     lower case cannot keep beside another one: the same name in other letters, or a file ``build`` beside a folder
