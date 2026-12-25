@@ -331,30 +331,24 @@ def test_int_two_folders_of_one_handover_do_not_stand_in_for_each_other(online):
     """A project and an older copy of it go to the server together, and there the older copy takes the place of the
     project. Both came with the same handover; what the older one never had was not deleted."""
     server, laptop, _listener, peer = online
-    origin, data, old = (laptop.home / n for n in ("proj", "data", "data-old"))
-    for folder, names in ((origin, ("a.txt",)), (data, ("x.txt", "new.txt")), (old, ("x.txt",))):
+    origin, old, there = laptop.home / "proj", laptop.home / "proj-old", server.home / "hermes-handover" / "proj"
+    for folder in (origin, old):
         folder.mkdir()
-        for name in names:
-            (folder / name).write_text(MINE)
+        (folder / "x.txt").write_text("both have it\n")
+    (origin / "today.txt").write_text(MINE)
 
-    def carry(mode: Mode, home, folder, *include) -> None:
-        hints = PlanHints(include=tuple(str(p) for p in include))
-        job = run_job(
-            laptop,
-            mode,
-            peer,
-            SessionRef(id=session_in(home, folder, f"Two folders, {mode}")),
-            confirm=lambda q: "yes",
-            options=Options(refine="off", yes=True, hints=hints),
-        )
+    def carry(mode: Mode, sid: str, *include: str) -> None:
+        options = Options(refine="off", yes=True, hints=PlanHints(include=include))
+        job = run_job(laptop, mode, peer, SessionRef(id=sid), confirm=lambda q: "yes", options=options)
         assert job.rc == 0, job.why()
 
-    carry(Mode.PUSH, laptop, origin, data, old)
-    there = {p.name: p for p in server.home.rglob("data*") if p.is_dir()}
-    there["data"].rename(there["data"].parent / "parked")
-    there["data-old"].rename(there["data"])
-    carry(Mode.PULL, server, server.home / "hermes-handover" / "proj", there["data"])
-    assert (data / "new.txt").read_text() == MINE
+    carry(Mode.PUSH, session_in(laptop, origin, "There"), str(old))
+    (copy,) = (p for p in server.home.rglob("proj-old") if p.is_dir())
+    there.rename(there.parent / "parked")
+    copy.rename(there)
+    carry(Mode.PULL, session_in(server, there, "Back"))
+    assert (origin / "today.txt").read_text() == MINE
+    assert len(list(laptop.home.rglob("proj-handover-*"))) == 1
 
 
 @pytest.mark.parametrize("git", [True, False], ids=["repository", "folder"])
