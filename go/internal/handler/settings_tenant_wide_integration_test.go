@@ -166,8 +166,9 @@ func (a *ssAPI) crossKey(base *tenantAPI, other ssTenant, home, role string) str
 
 // TestTenantWideRowOfAKeyHomedInAnotherTenantsScope: a key of one tenant
 // homed in a scope of another one neither sets nor removes the row there,
-// which holds for that whole tenant (the rule of the write budget since #794).
-// Its other settings at that scope stay its own.
+// which holds for that whole tenant (the rule of the write budget since #794,
+// of every setting since: TestForeignHomeSetsNoSetting), and reads it without
+// the tenant's other rows.
 func TestTenantWideRowOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 	a, base := newSSAPI(t)
 	tn, other := a.tenant("ssa"), a.tenant("ssb")
@@ -226,9 +227,6 @@ func TestTenantWideRowOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 				t.Errorf("an admin of the tenant with the same home scope reads %s, want the %s in effect", got.Value, c.strictV)
 			}
 		})
-	}
-	if code, body := a.do(keys["owner"], http.MethodPut, "/api/settings/rerank.blend_weight", map[string]any{"value": 0.6}); code != http.StatusOK {
-		t.Errorf("a setting of the scope alone: %d %s, want 200", code, body)
 	}
 }
 

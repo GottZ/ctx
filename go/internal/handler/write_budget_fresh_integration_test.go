@@ -504,13 +504,9 @@ func TestWriteBudgetOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 	if v, _ := scopeRowValue(t, base.pool, settings.WriteBudgetKey, home); v != "5" {
 		t.Errorf("the row at %s is %q, want the 5 of its tenant", home, v)
 	}
-	// It owns its tenant, whose rows it writes by name, and its other settings
-	// stay the ones at its home scope.
+	// It owns its tenant, whose rows it writes by name.
 	a.budgetOK(cross, http.MethodPut, "?scope="+other.home, 4)
 	budgets("the key lowers its own tenant's limit", 4, 1, 4)
-	if code, body := a.do(cross, http.MethodPut, "/api/settings/rerank.blend_weight", map[string]any{"value": 0.6}); code != http.StatusOK {
-		t.Errorf("another key at the home scope: %d %s, want 200", code, body)
-	}
 }
 
 // TestWriteBudgetRowOfAScopeThatMoves: a write of the budget at a scope that

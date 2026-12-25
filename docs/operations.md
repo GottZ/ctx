@@ -1782,6 +1782,28 @@ SELECT created_at, id, path, op, model, stream, state, status, code,
 
 **Retention.** Both bodies of a recording are NULLed after `scheduler.llmlog_retention_days` (90 days) by the same janitor that NULLs `context_llm_log`'s (`request_bytes`, `response_bytes`, the outcome and the row stay) — a refusal's answer of a request without a body included. A row that is still open when the retention clears it takes its outcome and the answer's size later, not the answer. Read them out before that if they are needed longer.
 
+### Keys homed in a scope of another tenant
+
+A key whose home scope belongs to another tenant than the key itself changes no settings, secrets, backends, aliases, types or other configuration there: `403` ([multi-tenancy](multi-tenancy.md#keys-homed-in-a-scope-of-another-tenant)). Up to 5.103.100 it was refused `query.rate_limit_write` alone. Only a server-admin mints such a key (`api-key-create` without `tenant_id`, with a `home_scope` of another tenant). Before upgrading, list the ones that administer:
+
+```sql
+SELECT k.id, k.label, k.home_scope, k.tenant_role, k.active
+  FROM context_api_keys k
+  JOIN context_tenant_scopes ts ON ts.scope = k.home_scope
+ WHERE k.tenant_id <> ts.tenant_id AND k.tenant_role <> 'member' AND NOT k.is_admin;
+```
+
+A script that configures a scope with one of them needs an admin key of the tenant that owns the scope: mint it with `tenant_id`. Rows such a key wrote stay in effect. This lists its writes at its home scope, for that tenant's admin to keep or remove:
+
+```sql
+SELECT a.created_at, a.entity_type, a.entity_key, a.action, a.scope, k.label
+  FROM context_settings_audit a
+  JOIN context_api_keys k ON k.id = a.api_key_id
+  JOIN context_tenant_scopes ts ON ts.scope = k.home_scope
+ WHERE k.tenant_id <> ts.tenant_id AND a.scope = k.home_scope AND NOT k.is_admin
+ ORDER BY a.created_at;
+```
+
 ### Upgrading to 5.33.1: the image's `GOMEMLIMIT` is 768MiB
 
 The image sets `GOMEMLIMIT=768MiB` (it was `200MiB`): the gateway's in-flight budget default of 512 MiB (5.33.0) plus the process's own base, measured idle at 21–32 MiB. The shipped `docker-compose.yml` gives the `ctx` service `memory: 1536M`, which holds that soft limit with room for the runtime's overshoot. **An own compose file (or an older copy of the shipped one) that still caps the container at 512M or 1G must raise the limit before this image runs** — a Go soft limit above the cgroup hard limit means the kernel kills the container under load while the collector still believes it has room. Either raise `memory:` to at least 1536M, or size the pair for the smaller container: set `GOMEMLIMIT` in the service's `environment:` (it beats the image's `ENV`) to about the container limit minus 128 MiB, and `CTX_GATEWAY_INFLIGHT_BUDGET` to at most that value minus the base — V39 refuses a budget under the floor (257 MiB at the default caps), so a 512M container cannot hold the default caps and needs `CTX_GATEWAY_MAX_REQUEST_BYTES` lowered as well. Check with `docker inspect ctx --format '{{.HostConfig.Memory}}'` against `docker inspect ctx --format '{{range .Config.Env}}{{println .}}{{end}}' | grep GOMEMLIMIT`.

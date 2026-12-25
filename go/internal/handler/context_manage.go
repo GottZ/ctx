@@ -40,7 +40,11 @@ type OverviewController interface {
 
 // ManageHandler handles POST /api/manage.
 type ManageHandler struct {
-	pool            *pgxpool.Pool
+	pool *pgxpool.Pool
+	// ownsHome is administersHome over pool, for the actions that write at the
+	// caller's home scope (manageAction.configuresHome). A test without a
+	// database replaces it.
+	ownsHome        func(http.ResponseWriter, *http.Request) bool
 	cfg             ConfigStore
 	dreamController DreamController
 	backendPool     *backends.Pool
@@ -171,7 +175,11 @@ func (h *ManageHandler) guardCheckTypes() []string {
 // is the synchronous post-write config reload for gaming-mode (F3-P6).
 func NewManageHandler(pool *pgxpool.Pool, cfg ConfigStore, dreamController DreamController, backendPool *backends.Pool, auditController AuditController, settingsReload func(context.Context) error, quota *backends.QuotaAccountant, blocktypes *blocktype.Registry) *ManageHandler {
 	return &ManageHandler{pool: pool, cfg: cfg, dreamController: dreamController, backendPool: backendPool, auditController: auditController, settingsReload: settingsReload, quota: quota, blocktypes: blocktypes,
-		dreamQueue: newDreamQueueCache(dream.QueueDepth)}
+		dreamQueue: newDreamQueueCache(dream.QueueDepth),
+		ownsHome: func(w http.ResponseWriter, r *http.Request) bool {
+			_, ok := administersHome(w, r, pool)
+			return ok
+		}}
 }
 
 type manageRequest struct {
