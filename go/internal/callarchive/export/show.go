@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -37,7 +38,7 @@ func Show(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options, vi
 	if view.ContentMax <= 0 {
 		view.ContentMax = 4096
 	}
-	wk, err := open(ctx, pool, opts, true)
+	wk, err := open(ctx, pool, opts, "newest first")
 	if err != nil {
 		return sum, err
 	}
@@ -119,7 +120,7 @@ func (h *headerText) UnmarshalJSON(b []byte) error {
 
 func showRow(w io.Writer, r *Row, view ShowOptions) error {
 	var m showMeta
-	if err := json.Unmarshal(r.Meta, &m); err != nil {
+	if err := exact(r.Meta, &m); err != nil {
 		return fmt.Errorf("call archive show: row %s: columns: %w", r.ID, err)
 	}
 	scopes := esc(strings.Join(m.Scopes, ","))
@@ -310,11 +311,10 @@ func compactJSON(raw json.RawMessage) string {
 
 // digest is "<n>B:sha256:<prefix>" for a content, "-" for NULL.
 func digest(b []byte) string {
-	h := sha256Hex(b)
-	if h == nil {
+	if b == nil {
 		return "-"
 	}
-	return strconv.Itoa(len(b)) + "B:sha256:" + (*h)[:hashPrefix]
+	return strconv.Itoa(len(b)) + "B:sha256:" + fmt.Sprintf("%x", sha256.Sum256(b))[:hashPrefix]
 }
 
 // capped is the content escaped and cut at max bytes of the original, on a
@@ -364,6 +364,22 @@ func EscapeTerminal(b []byte) string {
 		i += size
 	}
 	return sb.String()
+}
+
+// EscapeJSON writes the characters of b, valid JSON, that EscapeTerminal
+// escapes as \uNNNN: the same JSON, and nothing in it acts on a terminal.
+func EscapeJSON(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); {
+		r, size := utf8.DecodeRune(b[i:])
+		if r > ' ' && unsafeRune(r) {
+			out = fmt.Appendf(out, `\u%04x`, r)
+		} else {
+			out = append(out, b[i:i+size]...)
+		}
+		i += size
+	}
+	return out
 }
 
 func unsafeRune(r rune) bool {

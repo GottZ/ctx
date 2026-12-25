@@ -105,7 +105,8 @@ func seed(t *testing.T, pool *pgxpool.Pool) []fixtureRow {
 }
 
 // readArchive decompresses a .ctxarc stream and splits it into header, rows
-// and trailer, failing on any structural deviation.
+// and trailer, failing on any structural deviation. It reads the file the way
+// a reader without internal/callarchive/arcfile does.
 func readArchive(t *testing.T, data []byte) (header map[string]json.RawMessage, rows []map[string]json.RawMessage, trailer map[string]json.RawMessage, raw []byte) {
 	t.Helper()
 	dec, err := zstd.NewReader(bytes.NewReader(data))
@@ -135,7 +136,7 @@ func readArchive(t *testing.T, data []byte) (header map[string]json.RawMessage, 
 		t.Fatalf("an archive has at least header and trailer, got %d lines", len(lines))
 	}
 	header, trailer = lines[0], lines[len(lines)-1]
-	if string(header["format"]) != `"ctxarc"` || string(header["version"]) != `1` {
+	if string(header["format"]) != `"ctxarc"` || string(header["version"]) != `2` {
 		t.Fatalf("header: %v", header)
 	}
 	if !strings.Contains(string(header["private"]), "do not share") {
@@ -175,12 +176,17 @@ func liveColumns(t *testing.T, pool *pgxpool.Pool) []string {
 	return cols
 }
 
-// content decodes one base64 content field; nil for JSON null.
+// content is one content field: text, or base64 under <key>_b64; nil for JSON
+// null.
 func content(t *testing.T, row map[string]json.RawMessage, key string) []byte {
 	t.Helper()
-	raw, ok := row[key]
-	if !ok {
-		t.Fatalf("row without %s", key)
+	raw, isText := row[key]
+	b64, isB64 := row[key+"_b64"]
+	if isText == isB64 {
+		t.Fatalf("row with text %v and base64 %v for %s", isText, isB64, key)
+	}
+	if isB64 {
+		raw = b64
 	}
 	if string(raw) == "null" {
 		return nil
@@ -189,12 +195,12 @@ func content(t *testing.T, row map[string]json.RawMessage, key string) []byte {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		t.Fatalf("%s: %v", key, err)
 	}
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		t.Fatalf("%s: base64: %v", key, err)
-	}
-	if b == nil {
-		b = []byte{}
+	b := []byte(s)
+	if isB64 {
+		var err error
+		if b, err = base64.StdEncoding.DecodeString(s); err != nil {
+			t.Fatalf("%s: base64: %v", key, err)
+		}
 	}
 	return b
 }
@@ -285,7 +291,8 @@ func TestExportCredentialsAndBytes(t *testing.T) {
 			t.Fatal("export order is not oldest first")
 		}
 		// The field set: every live column but the three compressed ones,
-		// plus the three contents and their hashes.
+		// plus the three contents and their hashes, the owners of the scopes
+		// and the caller.
 		var wantKeys []string
 		for _, c := range liveColumns(t, pool) {
 			switch c {
@@ -294,7 +301,7 @@ func TestExportCredentialsAndBytes(t *testing.T) {
 			}
 			wantKeys = append(wantKeys, c)
 		}
-		wantKeys = append(wantKeys, "request", "request_sha256", "response", "response_sha256", "inputs", "inputs_sha256")
+		wantKeys = append(wantKeys, "request", "request_sha256", "response", "response_sha256", "inputs", "inputs_sha256", "scope_tenants", "log")
 		sort.Strings(wantKeys)
 		keys := make([]string, 0, len(rows[0]))
 		for k := range rows[0] {
@@ -366,16 +373,23 @@ func TestExportCredentialsAndBytes(t *testing.T) {
 	})
 }
 
-// refusingWriter is a target that takes nothing (a full disk).
-type refusingWriter struct{}
+// refusingWriter is a target with room for that many bytes (a full disk).
+type refusingWriter int
 
-var errRefused = errors.New("the target takes no byte")
+var errRefused = errors.New("the target takes no byte more")
 
-func (refusingWriter) Write([]byte) (int, error) { return 0, errRefused }
+func (w *refusingWriter) Write(p []byte) (int, error) {
+	if len(p) > int(*w) {
+		return 0, errRefused
+	}
+	*w -= refusingWriter(len(p))
+	return len(p), nil
+}
 
 // TestExportCountsWhatItWrote is #698 point 15: a row whose write failed is in
-// no count of the summary. The row is larger than what the writer buffers and
-// does not compress, so the error comes back while the row is written.
+// no count of the summary. The header finds room; the row is larger than what
+// the encoder buffers and does not compress, so the error comes back while
+// the row is written.
 func TestExportCountsWhatItWrote(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
@@ -392,7 +406,8 @@ func TestExportCountsWhatItWrote(t *testing.T) {
 	  VALUES ('dream', ARRAY['private'], 'credentials', $1, 1)`, enc.EncodeAll(big, nil)); err != nil {
 		t.Fatal(err)
 	}
-	sum, err := export.Export(ctx, pool, refusingWriter{}, export.Options{IncludeCredentials: true})
+	room := refusingWriter(64 << 10)
+	sum, err := export.Export(ctx, pool, &room, export.Options{IncludeCredentials: true})
 	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "write row") {
 		t.Fatalf("export onto a target that takes nothing: %v, want the row's write to fail", err)
 	}

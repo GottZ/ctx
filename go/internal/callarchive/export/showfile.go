@@ -1,0 +1,139 @@
+package export
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+
+	"github.com/google/uuid"
+
+	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+)
+
+// ErrNoOwners reports a tenant filter on a row whose file does not say who
+// owned its scopes.
+var ErrNoOwners = errors.New("the file does not name the owners of the scopes: filter by scope")
+
+// errLimit ends a read at Options.Limit.
+var errLimit = errors.New("limit reached")
+
+// ShowFile is Show over a .ctxarc file, of either version, in place of the
+// database: the same lines and filters, and the same rows held back without
+// IncludeCredentials. The rows come in the order of the file. The tenant
+// filter takes the owners the file names; a file of version 1 names none.
+//
+// The read ends at the limit, so the counts are those of the rows up to it,
+// and only a read without a limit has checked the file to its end
+// (arcfile.Read).
+func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arcfile.ReaderOptions) (sum Summary, err error) {
+	if view.ContentMax <= 0 {
+		view.ContentMax = 4096
+	}
+	if opts.TenantID != "" {
+		id, err := uuid.Parse(opts.TenantID)
+		if err != nil {
+			return sum, fmt.Errorf("%w: %w", ErrTenantID, err)
+		}
+		opts.TenantID = id.String()
+	}
+	if opts.CallID != "" {
+		id, err := uuid.Parse(opts.CallID)
+		if err != nil {
+			return sum, fmt.Errorf("%w: %w", ErrCallID, err)
+		}
+		opts.CallID = id.String()
+	}
+	sum.Filters = opts.filters("as in the file")
+	c := &sum.Counts
+	tenants, unowned := map[string]bool{}, map[string]bool{}
+	bw := bufio.NewWriter(w)
+	_, err = arcfile.Read(src, ro, func(r *arcfile.Row) error {
+		var m fileMeta
+		if err := exact(r.Columns, &m); err != nil {
+			return fmt.Errorf("call archive show: row %s: columns: %w", r.ID(), err)
+		}
+		if in, err := opts.window(r, &m); err != nil || !in {
+			return err
+		}
+		held, err := credentialHeaders(r.Columns)
+		if err != nil {
+			return fmt.Errorf("call archive show: row %s: header columns: %w", r.ID(), err)
+		}
+		if !opts.IncludeCredentials && c.hold(m.Sensitivity, held) {
+			return nil
+		}
+		row := &Row{CreatedAt: r.CreatedAt(), ID: r.ID(), Sensitivity: m.Sensitivity, Meta: r.Columns,
+			Request: r.Request, Response: r.Response, Inputs: r.Inputs, CredentialHeaders: held}
+		if err := showRow(bw, row, view); err != nil {
+			return err
+		}
+		c.add(row)
+		for i, t := range r.ScopeTenants {
+			if t == "" {
+				unowned[m.Scopes[i]] = true
+			} else {
+				tenants[t] = true
+			}
+		}
+		if opts.Limit > 0 && c.Rows >= int64(opts.Limit) {
+			return errLimit
+		}
+		return nil
+	})
+	if errors.Is(err, errLimit) {
+		c.LimitReached, err = true, nil
+	}
+	c.Tenants, c.ScopesWithoutTenant = int64(len(tenants)), int64(len(unowned))
+	if ferr := bw.Flush(); ferr != nil && err == nil {
+		err = fmt.Errorf("call archive show: write: %w", ferr)
+	}
+	return sum, err
+}
+
+// fileMeta are the columns the filters read.
+type fileMeta struct {
+	Pipeline    string   `json:"pipeline"`
+	CallID      string   `json:"call_id"`
+	Scopes      []string `json:"scopes"`
+	Sensitivity *string  `json:"sensitivity"`
+}
+
+// window is windowClauses over a row of a file.
+func (o *Options) window(r *arcfile.Row, m *fileMeta) (bool, error) {
+	at := r.CreatedAt()
+	switch {
+	case !o.Since.IsZero() && at.Before(o.Since),
+		!o.Until.IsZero() && !at.Before(o.Until),
+		len(o.Pipelines) > 0 && !slices.Contains(o.Pipelines, m.Pipeline),
+		o.CallID != "" && o.CallID != m.CallID:
+		return false, nil
+	}
+	if len(o.Scopes) > 0 && slices.ContainsFunc(m.Scopes, func(s string) bool { return !slices.Contains(o.Scopes, s) }) {
+		return false, nil
+	}
+	if o.TenantID == "" {
+		return true, nil
+	}
+	if r.ScopeTenants == nil {
+		return false, fmt.Errorf("row %s: %w", r.ID(), ErrNoOwners)
+	}
+	return !slices.ContainsFunc(r.ScopeTenants, func(t string) bool { return t != o.TenantID }), nil
+}
+
+// hold counts a row the credentials rule leaves out and reports whether it
+// does.
+func (c *Counts) hold(sensitivity *string, credentialHeaders bool) bool {
+	if !admitted(sensitivity) {
+		if sensitivity != nil && *sensitivity == "credentials" {
+			c.SkippedCredentials++
+		} else {
+			c.SkippedUnclassified++
+		}
+	}
+	if credentialHeaders {
+		c.SkippedCredentialHeaders++
+	}
+	return credentialHeaders || !admitted(sensitivity)
+}
