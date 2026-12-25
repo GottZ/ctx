@@ -556,7 +556,7 @@ class LocalSource:
                 state=row["state"],
             )
         self._epoch(job)
-        # a release under way (the janitor's, of a hold whose owner died) runs in a thread of its own: it would undo this
+        # a release under way (the janitor's, of a hold whose owner died) runs in its own thread: it would undo this
         # lock under the running handover. The conductor waits and asks again (V38)
         if any(o["op"] == "release" and self._running(job, o["op_id"]) for o in self.ledger.ops_for_job(job.job_id)):
             raise InvalidState(

@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from ctx_handover.engine import plan, surfaces
-from ctx_handover.engine.model import Mode, NotTransferred
+from ctx_handover.engine.model import Hello, Mode, NotTransferred
 from ctx_handover.tests.fakes.surfaces_fake import sample_final_plan
 
 SUB, NESTED = "/srv/app/vendor/lib", "/srv/app/tools/x"
@@ -70,6 +70,31 @@ def test_rv_f_m12_presend_names_an_unknown_context_window():
     assert "context window of the model there unknown" in surfaces.render_presend(nameless, "server", Mode.PUSH)
     none = _view(final, context_unknown=None)
     assert "context window" not in surfaces.render_presend(none, "server", Mode.PUSH)
+
+
+def test_an_older_plugin_on_one_side_is_named_before_anything_moves():
+    """Before 0.1.9 the machine that gets a project back deletes what the other one did not send, and the one that sends
+    it does not say what it kept."""
+
+    def hello(name: str, version: str) -> Hello:
+        return Hello(name, (1,), 0, name, "", plugin_version=version, name=name)
+
+    final = _final()
+    here = hello("laptop", "0.1.10")
+    for version, warns in (("0.1.8", True), ("0.1.7", True), ("0.1.9", False), ("0.2.0", False), ("", False)):
+        for hellos in ((here, hello("server", version)), (hello("server", version), here)):
+            entry = plan.presend_summary(final, hellos=hellos)["older_plugin"]
+            assert entry == ({"name": "server", "version": version} if warns else None)
+            view = _view(final, older_plugin=entry)
+            for text in (
+                surfaces.render_presend(view, "server", Mode.PUSH),
+                surfaces.confirm_question(view, "server"),
+                surfaces.render_plan(view),
+            ):
+                assert (f"server has ctx_handover {version}: before 0.1.9" in text) is warns, text
+    assert plan.presend_summary(final, hellos=(None, None))["older_plugin"] is None
+    nothing = replace(final, plan=replace(final.plan, items=()))
+    assert plan.presend_summary(nothing, hellos=(hello("server", "0.1.8"),))["older_plugin"] is None
 
 
 def test_rv_f_m37_confirm_question_names_paths():

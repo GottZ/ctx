@@ -1269,7 +1269,12 @@ class Conductor:
             choice = None
             if interactive and self.confirm is not None:
                 summary = planner.presend_summary(
-                    final, instructions=instructions, target_facts=tf, source_facts=sf, include=self._includes()
+                    final,
+                    instructions=instructions,
+                    target_facts=tf,
+                    source_facts=sf,
+                    include=self._includes(),
+                    hellos=(self._hello_of("source"), self._hello_of("target")),
                 )
                 choice = self.confirm(
                     {
@@ -1339,6 +1344,7 @@ class Conductor:
             target_facts=self._get("target_facts", EnvFacts),
             source_facts=self._get("source_facts", EnvFacts),
             include=self._includes(),
+            hellos=(self._hello_of("source"), self._hello_of("target")),
         )
         self._go(S.LOCKING, presend=dict(presend))
 
