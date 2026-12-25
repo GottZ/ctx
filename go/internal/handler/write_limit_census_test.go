@@ -85,12 +85,11 @@ func TestTenantWideKeysAreTheOnesReadPerTenant(t *testing.T) {
 		"callarchive/record/writer.go": {"SQL"}, // optedOutSQL: OptOutKey
 		"settings/write_budget.go":     {"TenantSettingRows(WriteBudgetKey)"},
 		"settings/tenant_floor.go": {"ConfigScopeOwnedScopes", "ScopeOwnerConfigs(AuditMinKey)", "ScopeOwnerConfigs(ScopeFloorKey)",
-			"SettingRowsForKeys", "TenantScopesOf"}, // the last two and the first: ScopeFloorKey
+			"SettingRowsForKeys", "TenantScopesOf", "TenantSettingRows(ScopeFloorKey)"}, // the last three and the first: ScopeFloorKey
 		"settings/tenant_wide.go": {"TenantSettingRows(key)"}, // the settings API's view of the keys
 		// _global and one scope: that scope's own configuration.
 		"settings/reload.go":              {"LoadSettingOverridesMulti"},
 		"handler/settings.go":             {"LoadSettingOverridesMulti", "LoadSettingOverridesMulti", "LoadSettingOverridesMulti"},
-		"handler/backfill_owner_floor.go": {"SettingScopesWithRow(settings.ScopeFloorKey)"},
 		// Not what holds for a tenant: the references to a _global secret, and
 		// the boot's lists of rows on keys that count no more.
 		"handler/sealbox.go":   {"LoadSettingOverridesMulti"},
@@ -99,7 +98,7 @@ func TestTenantWideKeysAreTheOnesReadPerTenant(t *testing.T) {
 	}
 	// The store functions, and the position of the key among their arguments.
 	readers := map[string]int{"ConfigScopeOwnedScopes": -1, "LoadSettingOverridesMulti": -1, "ScopeOwnerConfigs": 2, "SettingRowsForKeys": -1,
-		"SettingScopesWithRow": 2, "TenantScopesOf": -1, "TenantSettingRows": 2}
+		"TenantScopesOf": -1, "TenantSettingRows": 2}
 	settingsTable, scopesTable := regexp.MustCompile(`\bcontext_settings\b`), regexp.MustCompile(`\bcontext_tenant_scopes\b`)
 	got := map[string][]string{}
 	eachSourceFile(t, func(path string, file *ast.File) {

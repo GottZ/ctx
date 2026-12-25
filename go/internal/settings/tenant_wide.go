@@ -21,7 +21,7 @@ import (
 // holds:
 //
 //   - WriteBudgetKey (ReadWriteBudget, issue #597);
-//   - ScopeFloorKey (OwnerFloor, OwnerFloorEveryScope, issue #750);
+//   - ScopeFloorKey (KeyFloor, OwnerFloor, OwnerFloorEveryScope, issue #750);
 //   - AuditMinKey (OwnerAuditMin, issue #750);
 //   - OptOutKey: true at one scope stops the call archive for the tenant
 //     (callarchive/record, optedOutSQL, issue #677).
@@ -75,7 +75,8 @@ type TenantView struct {
 // read and c's value stays.
 //
 // The value is the one the readers of the key apply: the folds of the two
-// floors, over every scope of the tenant, and the statement of the call
+// floors, over every scope of the tenant and, on the scope floor, every scope
+// a row of the tenant names (KeyFloor), and the statement of the call
 // archive's writer. An error (a failed statement, a generation the folds could
 // not read) leaves no value to show. The rows count with the override layer
 // switched off (EnvDisable) as well: it takes the _global rows out of the
@@ -129,7 +130,14 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	if err != nil {
 		return v, err
 	}
-	floor, err := OwnerFloor(ctx, pool, gens, c.Pool.ScopeSensitivityFloor, scopes)
+	// As a request of a key of the tenant homed at scope reads it: what binds
+	// the key, a scope another tenant shares included, and what holds for the
+	// tenant's own scopes.
+	floor, err := KeyFloor(ctx, pool, gens, c.Pool.ScopeSensitivityFloor, tenantID, scope)
+	if err != nil {
+		return v, err
+	}
+	floor, err = OwnerFloor(ctx, pool, gens, floor, scopes)
 	if err == nil && !maps.Equal(floor, c.Pool.ScopeSensitivityFloor) {
 		v.Config = c.WithValue(key, floor, config.SourceTenant)
 	}
