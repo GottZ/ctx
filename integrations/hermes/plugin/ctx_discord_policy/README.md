@@ -1238,19 +1238,20 @@ What there is on your machine then:
   not certain for programs that keep starting others faster than they can be ended.) A second Hermes nobody writes to
   for 30 minutes ends (`member_idle_minutes`, 0 keeps it) and starts with the next message, which then waits for the
   start.
-- **Local ports.** Two ports of 127.0.0.1 for the plugin, and another for each second Hermes. The gateway opens the
+- **Local ports.** Two ports of 127.0.0.1 for the plugin, and two for each second Hermes, one in use. The gateway opens the
   plugin's two itself and keeps them as long as it runs, so that a member profile's key and messages reach no other
   program there; while the plugin's process is not running, callers are turned away. The first one, which the front's
   messages go to, is chosen once and stands in `plugin-data/ctx_discord_policy/second_hermes.json`. Before each message
   the plugin asks whether it is the gateway that answers there. If another program has the port when the gateway starts,
   members get no answers until it is free. The second one leads to the plugin's process, and the system picks it when the
-  gateway starts. It picks the port of a second Hermes as well, which stays its own as long as the plugin's process runs,
-  also between two starts (Linux). Where another program has it all the same, nothing is sent there and the next start
-  gets another one.
+  gateway starts. It picks the ports of a second Hermes as well, which stay its own as long as the plugin's process runs,
+  also between two starts (Linux). Where another program has the first one all the same, nothing is sent there and the next
+  start gets the second, with a new one kept beside it.
 
-  From Linux 6.7 on a second Hermes connects neither to the plugin's second port nor to that of another second Hermes. To
-  the plugin's first port, in the gateway, it can, and to a port that another second Hermes got instead of its own while
-  this one was running, until this one is started anew. The kernel does not ask on which machine: a model on another one,
+  From Linux 6.7 on a second Hermes connects neither to the plugin's second port nor to those two of another second Hermes.
+  To the plugin's first port, in the gateway, it can. What it is shut out from is said when it starts: if other programs
+  take one port after the other from another second Hermes while this one runs, it can reach the third one that gets,
+  until this one is started anew. The kernel does not ask on which machine: a model on another one,
   at a port that has one of the refused numbers, is out of reach until the gateway is started anew. Without a key all of
   these ports say that they are alive, and nothing else. Nothing listens on an address other machines reach.
 - **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
@@ -1269,24 +1270,33 @@ What there is on your machine then:
   |---|---|
   | 5.13 | read, change or delete other files: not the Hermes root with your configuration and keys |
   | 6.2 | empty other files |
-  | 6.7 | open a port of its choice, such as another program's, and connect to the plugin's process or to the second Hermes of another member profile (together with the filter below) |
+  | 6.7 | open a port of its choice, such as another program's, take more than its share of the ports this machine gives out, and connect to the plugin's process or to the second Hermes of another member profile (together with the filter below) |
   | 6.12 | end processes of the gateway's user, the gateway among them |
   | 7.1 | use local sockets of other programs |
+  | 7.2 | open a port of its choice for UDP, or all of them |
 
   On x86-64 and ARM64 a filter on system calls also keeps it from putting limits on the gateway's processes until they
   end, from leaving memory in use that belongs to no process, from closing your files to you or making you wait for
   them (`chmod` and `chown` change nothing in it, on its own files either; what it makes is closed to others from the
   start), from using up the watches on files (`inotify`) that the system gives to one user, from choosing the port a
-  connection goes out from, and from hiding its open files from being counted. Of the internet's protocols it has TCP, UDP
-  and ping. The filter is a list of what is refused; everything else goes through. Where the gateway
+  connection goes out from, from opening a connection by its first message (TCP Fast Open), which Landlock on many
+  kernels before 7.2 does not look at, and from hiding its open files from being counted. Of the internet's protocols it
+  has TCP, UDP and ping, and beside those sockets on this machine and to the kernel. The filter is a list of what is
+  refused; everything else goes through. Where the gateway
   runs as root, or with some of root's rights, the second Hermes has none of them, and it can make no device in its
   folder.
 
+  Each connection has one of the ports this machine gives out (28 000 by default), for a minute longer than it lasts, and
+  so has each question to a name server. The system asks the small process that watches a second Hermes for each socket, and
+  that one gives it the ports of a share: a quarter of all for the member profiles together, each with a part of its own. The
+  other three quarters are the gateway's and everybody else's, whatever a second Hermes does. It takes 14 instead of 2
+  millionths of a second for a socket. A second Hermes that opens more connections to one address within a minute than it
+  has ports (7 000 where there is one member profile) gets no further ones there until the minute is over.
+
   The state calls it confined only where all of this holds, and else names what is open. By default it runs all the
-  same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.1, macOS or
+  same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.2, macOS or
   Windows. On no kernel are its other connections limited: it has to reach its model, and so it also reaches programs that
-  listen on this machine, and could use up the ports the system gives out for connections: one that a program only
-  waits on, or has mapped into its memory, stays without an open file, and is not counted. Nor is it kept from the names of your files, from changing
+  listen on this machine. Nor is it kept from the names of your files, from changing
   their times, from locks (`flock`) on files it may read, which make another program wait that asks for the same lock,
   from other things the system gives to a user as a whole (memory for pipes, what `epoll` watches), or from the command
   lines of other processes. Do not pass a key to a program on its command line. Python code that makes a
@@ -1361,12 +1371,14 @@ What there is on your machine then:
   processor. This costs the other profile answers, again and again, and holds it for as long as the disk is full, which
   can be until you make room. On kernels before 6.7, or on a processor without the filter, it can also open connections
   to another second Hermes, until that has more than it may and is ended, or to the plugin's process, until that can
-  take no more: then no member profile gets answers, until its own second Hermes ends.
+  take no more: then no member profile gets answers, until its own second Hermes ends. And it can take all the ports this
+  machine gives out there: then no new connection goes out from the same network, the gateway's own to Discord and to its
+  model neither, until a minute after that second Hermes has ended. (Between 6.7 and 7.2 the same is possible for UDP alone:
+  then no program there finds the address of a name.) The state says so, and names the reason where the system does not let
+  the plugin give out a share.
 
-  Two more things are open on every kernel. With sockets that it has mapped into its memory and closed, which nobody counts,
-  it can take all the ports this machine gives out: then no new connection goes out from the same network, the gateway's
-  own to Discord and to its model neither, for as long as that second Hermes runs. And it can keep connections open to
-  the plugin's first port, each of which is an open file of the gateway.
+  One more thing is open on every kernel: it can keep connections open to the plugin's first port, each of which is an open
+  file of the gateway.
 
   None of this costs another profile a conversation: none begins again without you. With `member_new_folders` above 0
   that is not certain (above).

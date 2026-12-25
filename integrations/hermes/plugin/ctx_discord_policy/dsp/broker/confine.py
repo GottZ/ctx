@@ -12,7 +12,9 @@ change what another process of the same user may use, until the kernel ends that
 belong to no process and stay in memory when all are gone; ``chmod`` and what else could close a file of the same user to
 that user or make it wait for it, the plugin's own, Hermes' code and the Hermes root among them; and those by which a
 process has files open that are not in the list the keeper counts by. (One way stays: a connection or a pipe that a
-program waits on, or has mapped into its memory, is not gone when it is closed, and in no list.)
+program waits on, or has mapped into its memory, is not gone when it is closed, and in no list. So nobody counts the ports
+those have. They are out of a part of all there are: the second Hermes makes no socket for the internet's protocols
+itself, its keeper does, and gives it that part to have ports from, :func:`ask_for_sockets`.)
 
 A gateway that runs as root hands none of root's rights on (:func:`give_up_privileges`), and no device can be made in the
 second Hermes' folder: one would lead past all of this.
@@ -38,7 +40,7 @@ _CREATE, _ADD_RULE, _RESTRICT = 444, 445, 446
 _EXECUTE, _WRITE_FILE, _READ_FILE, _READ_DIR = 1 << 0, 1 << 1, 1 << 2, 1 << 3
 _REFER, _TRUNCATE, _IOCTL_DEV, _RESOLVE_UNIX = 1 << 13, 1 << 14, 1 << 15, 1 << 16      # since ABI 2, 3, 5 and 9
 _BASE = (1 << 13) - 1                                              # the thirteen rights of ABI 1
-_BIND_TCP, _CONNECT_TCP = 1 << 0, 1 << 1                            # since ABI 4
+_BIND_TCP, _CONNECT_TCP, _BIND_UDP = 1 << 0, 1 << 1, 1 << 2          # since ABI 4, the last since ABI 10
 _SCOPE_ABSTRACT_UNIX, _SCOPE_SIGNAL = 1 << 0, 1 << 1               # since ABI 6
 _RULE_PATH, _RULE_PORT = 1, 2
 _READ = _EXECUTE | _READ_FILE | _READ_DIR
@@ -46,9 +48,11 @@ _FOR_SOCKETS = _READ | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 9            # remove, ma
 _DEVICES = 1 << 6 | 1 << 11                                         # make devices
 _ON_FILES = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE | _IOCTL_DEV
 _NO_NEW_PRIVS, _PDEATHSIG, _SECCOMP, _FILTER, _BOUNDS_DROP = 38, 1, 22, 2, 24          # prctl
+_IP4, _IP6, _STREAM, _DATAGRAM, _KIND = 2, 10, 1, 2, 0xF             # sockets: families, types, and where the type stands
+_PORT_RANGE = 51                                                    # an option of a socket: IP_LOCAL_PORT_RANGE
 
 # The filter's own steps (linux/filter.h, linux/seccomp.h): each ends the look at a call, or goes on to the next.
-_ALLOW = (0x06, 0, 0, 0x7FFF0000)
+_ALLOW, _ASK = (0x06, 0, 0, 0x7FFF0000), (0x06, 0, 0, 0x7FC00000)
 
 
 def _end(number: int) -> "tuple[int, int, int, int]":
@@ -68,7 +72,7 @@ def _only(*wanted: "tuple[int, int]") -> list:
     return [*steps, _ALLOW]
 
 
-def _not(*cases: tuple) -> list:
+def _not(*cases: tuple, error: int = errno.EPERM) -> list:
     """It goes through but in these cases. Each is a list of ``(place, bits, value)``: those bits of that argument have
     that value, or for None, one of them is set."""
     steps = []
@@ -77,21 +81,28 @@ def _not(*cases: tuple) -> list:
             away = 3 * (len(case) - number - 1) + 1
             steps += [_load(16 + 8 * place), (0x54, 0, 0, bits),
                       (0x15, away, 0, 0) if value is None else (0x15, 0, away, value)]
-        steps.append(_end(errno.EPERM))
+        steps.append(_end(error))
     return [*steps, _ALLOW]
 
 
+def _one_of(*values: int) -> list:
+    """Goes on at the step after the next where what was loaded is one of them, and at the next where not."""
+    return [(0x15, len(values) - place, 0, value) for place, value in enumerate(values)]
+
+
 def _plain_sockets() -> list:
-    """For IP nothing but TCP, UDP and ping. Landlock's rule about ports is for TCP and for nothing that is like it: over
-    MPTCP or SMC a process opens the port of its choice all the same, and whoever connects with TCP reaches it."""
-    ip4, ip6, smc, plain = 2, 10, 43, (0, 1, 6, 17, 58)             # SMC is a family of its own, too
-    steps = [_load(16), (0x15, 4, 0, ip4), (0x15, 3, 0, ip6), (0x15, 0, 1, smc), _end(errno.EAFNOSUPPORT), _ALLOW,
-             _load(16 + 8 * 2)]
-    steps += [(0x15, len(plain) - place, 0, number) for place, number in enumerate(plain)]
-    return [*steps, _end(errno.EPROTONOSUPPORT), _ALLOW]
+    """Local ones, those to the kernel (a program asks it for the machine's addresses), and for IP nothing but TCP, UDP and
+    ping. The limits on ports are for these and for nothing that is like them: over MPTCP or SMC a process opens the port
+    of its choice all the same, and whoever connects with TCP reaches it, and other families have the kernel open one."""
+    local, kernel, tcp, udp, ping, ping6 = 1, 16, 6, 17, 1, 58
+    plain = [_load(16 + 8 * 2), *_one_of(0, ping, tcp, udp, ping6), _end(errno.EPROTONOSUPPORT),
+             _load(16 + 8), (0x54, 0, 0, _KIND), (0x15, 0, 1, 5), _end(errno.EPROTONOSUPPORT)]      # 5: SCTP by its type
+    return [_load(16), *_one_of(_IP4, _IP6, local, kernel), _end(errno.EAFNOSUPPORT),
+            (0x15, 0, 1, local), _ALLOW, (0x15, 0, 1, kernel), _ALLOW, *plain, _ALLOW]
 
 
 _ALL, _OWN_NAMESPACE, _THREAD, _SHARED_FILES = 0xFFFFFFFF, 0x7E020000, 0x10000, 0x400      # arguments, clone's flags
+_FAST_OPEN = 0x20000000                                             # sendmsg's
 _REFUSED = [_end(errno.EPERM)]
 # As if it had been done. A copy of a file with its mode, or a program that makes sure that a file is closed to others,
 # goes on; what the second Hermes makes is closed to others from the start (``inside.py`` sets the umask).
@@ -132,10 +143,18 @@ _CALLS = {
     "clone3":             (435, 435, [_end(errno.ENOSYS)]),         # its flags are out of sight; clone is asked then
     "close_range":        (436, 436, _not([(2, 2, None)])),         # 2: with a list of its own from here on
     "io_uring_setup":     (425, 425, _REFUSED), "io_setup": (206, 0, _REFUSED),
-    # From which port a connection goes out is for the system to pick (51: IP_LOCAL_PORT_RANGE): a program that opens the
-    # port of its own then finds it taken.
+    # From which port a connection goes out is for the system to pick, out of what the keeper gave the socket: a program
+    # that opens the port of its own then finds it taken, and all of them together have no more ports than that.
     "socket":             (41, 198, _plain_sockets()),
-    "setsockopt":         (54, 208, _not([(1, _ALL, 0), (2, _ALL, 51)])),
+    # TCP_FASTOPEN_CONNECT and, below, MSG_FASTOPEN: a first message that opens the connection. Landlock looks at the
+    # second since Linux 7.2 (and in the later ones of 6.12 and 6.18): before that the ports that are shut were open. The
+    # answers are those of a kernel that cannot do it, and a program connects the usual way then. The flags are the
+    # call's own: those in a message (``msg_flags``) are not taken from there.
+    "setsockopt":         (54, 208, [*_not([(1, _ALL, 0), (2, _ALL, _PORT_RANGE)])[:-1],
+                                     *_not([(1, _ALL, 6), (2, _ALL, 30)], error=errno.ENOPROTOOPT)]),
+    "sendto":             (44, 206, _not([(3, _FAST_OPEN, None)], error=errno.EOPNOTSUPP)),
+    "sendmsg":            (46, 211, _not([(2, _FAST_OPEN, None)], error=errno.EOPNOTSUPP)),
+    "sendmmsg":           (307, 269, _not([(3, _FAST_OPEN, None)], error=errno.EOPNOTSUPP)),
     # A user has a fixed number of these, all processes together: 1 000 open here, and the gateway gets none any more.
     "inotify_init": (253, None, [_end(errno.EMFILE)]), "inotify_init1": (294, 26, [_end(errno.EMFILE)]),
 }
@@ -185,12 +204,16 @@ def _inside(path: str, folder: str) -> bool:
 # files between folders, which ABI 1 refuses altogether) and ABI 5 (commands to devices; it has no device but those of
 # SYSTEM_READS and SYSTEM_WRITES, and no terminal, which take none that matter).
 OTHERS_CONNECTIONS = "take up the connections other member profiles need"
+ALL_PORTS = "take up all ports this machine gives out, so that no other program gets a connection"
 SINCE = (
     (1, "read, change and delete any file of the gateway's user (no Landlock: Linux 5.13, and turned on)"),
     (3, "empty files of the gateway's user, its settings and conversations among them (Linux 6.2)"),
-    (4, f"open any free port of this machine that it knows of and answer there, and {OTHERS_CONNECTIONS} (Linux 6.7)"),
+    (4, f"open any free port of this machine that it knows of and answer there, {ALL_PORTS}, and {OTHERS_CONNECTIONS} "
+        "(Linux 6.7)"),
     (6, "end processes of the gateway's user, the gateway among them (Linux 6.12)"),
     (9, "use local sockets of other programs of the gateway's user (Linux 7.1)"),
+    (10, "answer at any port for UDP that nobody has, or take up all of them, so that no program can look up a name "
+         "(Linux 7.2)"),
 )
 
 
@@ -203,7 +226,7 @@ def missing(abi: int, filtered: bool, unprivileged: bool) -> list[str]:
 
 UNFILTERED = ("limit other processes of the gateway's user until they end, close files to that user, fill memory "
               "with what outlives it, have more files open than are counted, open any free port of this machine that it "
-              f"knows of, and {OTHERS_CONNECTIONS} (no filter on system calls for this processor or system)")
+              f"knows of, {ALL_PORTS}, and {OTHERS_CONNECTIONS} (no filter on system calls for this processor or system)")
 PRIVILEGED = "do what only root may: the gateway has rights of root, and they could not be given up"
 
 
@@ -219,8 +242,9 @@ def landlock(reads: Iterable[str], writes: Iterable[str], port: int, for_sockets
     """Close everything but ``reads`` (read and execute), ``writes`` (everything but to make devices) and ``for_sockets``
     (sockets and folders for them, no files) for this process and its children, and every TCP port to being opened but
     ``port`` and those the system picks: it cannot take the place of a program whose port it knows. (Hermes needs the
-    others: a library it uses looks for IPv6 that way.) Nor does it connect to the ports ``shut``, on whatever machine: those
-    of the broker and of the other second Hermes, which many connections would leave without an answer for their own.
+    others: a library it uses looks for IPv6 that way.) The same for UDP, but for ``port``. Nor does it connect to the ports
+    ``shut``, on whatever machine: those of the broker and of the other second Hermes, which many connections would leave
+    without an answer for their own.
     Returns the ABI used; raises ``OSError`` where the kernel refuses. Paths that do not exist are left out."""
     abi, shut = landlock_abi(), frozenset(shut)
     if not abi:
@@ -230,7 +254,7 @@ def landlock(reads: Iterable[str], writes: Iterable[str], port: int, for_sockets
         | sockets
     attr = struct.pack("=Q", every)
     if abi >= 4:
-        attr += struct.pack("=Q", _BIND_TCP | (_CONNECT_TCP if shut else 0))
+        attr += struct.pack("=Q", _BIND_TCP | (_CONNECT_TCP if shut else 0) | (_BIND_UDP if abi >= 10 else 0))
     if abi >= 6:
         attr += struct.pack("=Q", _SCOPE_ABSTRACT_UNIX | _SCOPE_SIGNAL)
     ruleset = _syscall(_CREATE, attr, len(attr), 0)
@@ -241,8 +265,8 @@ def landlock(reads: Iterable[str], writes: Iterable[str], port: int, for_sockets
                               (for_sockets, _FOR_SOCKETS | sockets)):
             for path in paths:
                 _allow(ruleset, path, access)
-        for number in (port, 0) if abi >= 4 else ():
-            if _syscall(_ADD_RULE, ruleset, _RULE_PORT, struct.pack("=QQ", _BIND_TCP, number), 0):
+        for number, access in ((port, _BIND_TCP), (0, _BIND_TCP | (_BIND_UDP if abi >= 10 else 0))) if abi >= 4 else ():
+            if _syscall(_ADD_RULE, ruleset, _RULE_PORT, struct.pack("=QQ", access, number), 0):
                 raise OSError(ctypes.get_errno(), f"landlock_add_rule port {number}")
         if abi >= 4 and shut:
             _connect_but(ruleset, shut)
@@ -281,10 +305,87 @@ def refuse_calls() -> bool:
         if call[column] is not None:
             program += [(0x15, 0, len(call[2]), call[column]), *call[2]]
     program.append(_ALLOW)
-    steps = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *step) for step in program))
-    whole = struct.pack("@HP", len(program), ctypes.addressof(steps))
+    whole, _steps = _program(program)
     libc = _libc()
     return libc.prctl(_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 and libc.prctl(_SECCOMP, _FILTER, whole, 0, 0) == 0
+
+
+def _program(steps: list) -> tuple:
+    """As the kernel takes it, and what has to stay in memory until it did."""
+    all_of_them = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *step) for step in steps))
+    return struct.pack("@HP", len(steps), ctypes.addressof(all_of_them)), all_of_them
+
+
+# ── the internet's sockets, made by the keeper ────────────────────────────────────────────────────
+#
+# Nobody can count the ports the second Hermes has: one stays with a socket that is closed and mapped into memory, or that
+# a thread waits on, and for a minute with a connection that is over, which is in no process. Measured: with twelve open
+# files all 28 000 a machine gives out were gone in 25 seconds, and the gateway had no connection any more. What the
+# kernel does know is from which ports it may pick one for a socket (``IP_LOCAL_PORT_RANGE``): that is said when the
+# socket is made, goes on to those accepted from it, and the filter keeps it from being said anew. So the kernel asks
+# the keeper for each, with the call's numbers alone: nothing in the memory of who asks is read, or could be changed.
+
+_NEW_LISTENER, _KILLABLE = 1 << 3, 1 << 5                           # of seccomp(2): SECCOMP_FILTER_FLAG_…
+_RECEIVE, _ANSWER, _HAND_OVER = 0xC0502100, 0xC0182101, 0x40182103  # ioctl: SECCOMP_IOCTL_NOTIF_…
+
+
+def _port_range(ports: "tuple[int, int]") -> bytes:
+    return struct.pack("=I", ports[0] | ports[1] << 16)
+
+
+def ask_for_sockets(ports: "tuple[int, int]") -> int:
+    """From here on this process and all it starts make no socket for TCP, UDP or ping: the kernel asks whoever has the
+    open file returned here (:func:`make_sockets`), which is for the keeper and not to be kept. Before
+    :func:`refuse_calls`, which keeps the ports of a socket as they are. Raises ``OSError`` where the kernel cannot (before
+    Linux 6.3)."""
+    import socket
+
+    machine = os.uname().machine if sys.platform.startswith("linux") else ""
+    if machine not in _PROCESSORS or struct.calcsize("P") != 8:
+        raise OSError(errno.ENOSYS, "not on this processor or system")
+    with socket.socket() as some:
+        some.setsockopt(socket.IPPROTO_IP, _PORT_RANGE, _port_range(ports))
+    column, processor = _PROCESSORS[machine]
+    program, _steps = _program([
+        _load(4), (0x15, 1, 0, processor), _ALLOW, _load(0), (0x15, 1, 0, _CALLS["socket"][column]), _ALLOW,
+        _load(16), *_one_of(_IP4, _IP6), _ALLOW,
+        _load(16 + 8), (0x54, 0, 0, _KIND), *_one_of(_STREAM, _DATAGRAM), _ALLOW, _ASK])
+    if _libc().prctl(_NO_NEW_PRIVS, 1, 0, 0, 0):
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
+    asked = _syscall({"x86_64": 317, "aarch64": 277}[machine], 1, _NEW_LISTENER | _KILLABLE, program)
+    if asked < 0:
+        raise OSError(ctypes.get_errno(), "seccomp")
+    return asked
+
+
+def make_sockets(asked: int, ports: "tuple[int, int]") -> None:
+    """Make each socket that is asked for, with a port out of ``ports`` whenever it gets one, until nobody is left who could
+    ask. What the kernel says against it is the answer. This process may be root: so none but those of
+    :func:`ask_for_sockets`, whoever asks."""
+    import select
+    import socket
+    from fcntl import ioctl
+
+    waiting = select.poll()
+    waiting.register(asked, select.POLLIN)
+    while waiting.poll()[0][1] & select.POLLIN:
+        call = bytearray(80)
+        try:
+            ioctl(asked, _RECEIVE, call)
+        except OSError:                                             # who asked is gone
+            continue
+        number, family, kind, protocol = struct.unpack_from("=Q24xi4xi4xi", call)        # a C int each, as there
+        try:
+            if family not in (_IP4, _IP6) or kind & _KIND not in (_STREAM, _DATAGRAM):
+                raise OSError(errno.EPERM, "not asked for")
+            with socket.socket(family, kind, protocol) as made:
+                made.setsockopt(socket.IPPROTO_IP, _PORT_RANGE, _port_range(ports))
+                ioctl(asked, _HAND_OVER, struct.pack("=QIIII", number, 2, made.fileno(), 0, kind & os.O_CLOEXEC))
+        except OSError as exc:                                      # one for who is gone goes nowhere
+            try:
+                ioctl(asked, _ANSWER, struct.pack("=QqiI", number, 0, -(exc.errno or errno.EPERM), 0))
+            except OSError:
+                pass
 
 
 def give_up_privileges() -> bool:

@@ -25,6 +25,9 @@ Hermes prints comes through a pipe into a log of bounded size (:class:`Log`), it
 it" for "it is gone": what is there and does not let itself be looked at ends the second Hermes, and what it hides from
 the scales shows in the space the disk has left (:meth:`Keeper.watch_disk`).
 
+And between it and the ports of this machine: the kernel asks here for each of its sockets, and each gets the ports of its
+share (``confine.make_sockets``).
+
 A keeper that is killed itself takes the second Hermes with it (``confine.end_with``). What that one had started is the
 broker's child then and ended there (:func:`end_strays`).
 """
@@ -39,6 +42,7 @@ import os
 import random
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -135,9 +139,9 @@ class Keeper:
             env["XDG_RUNTIME_DIR"] = self.sockets
             inside["for_sockets"] = [self.sockets]
         if POSIX:
-            read, write = os.pipe()
-            inside["report_fd"] = write
-            extra = {"start_new_session": True, "pass_fds": [fd for fd in (write, lock) if fd is not None]}
+            read, write = socket.socketpair()
+            inside["report_fd"] = write.fileno()
+            extra = {"start_new_session": True, "pass_fds": [fd for fd in (write.fileno(), lock) if fd is not None]}
         else:
             extra = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
         env[self.orders["inside_env"]] = json.dumps(inside)
@@ -150,7 +154,7 @@ class Keeper:
         say(pid=self.child.pid, first_out_of_memory=self._first_out_of_memory())
         self.logs.append(_beside(log.take, self.child.stdout))
         if read is not None:
-            os.close(write)
+            write.close()
             self.reports.append(_beside(self._report, read))
         _beside(self._watch, self.watch_processes)
         _beside(self._watch, self.watch_folder)
@@ -166,11 +170,26 @@ class Keeper:
         except OSError:
             return False
 
-    def _report(self, fd: int) -> None:
-        with os.fdopen(fd, encoding="utf-8", errors="replace") as lines:
-            line = lines.readline()
+    def _report(self, there: socket.socket) -> None:
+        """What it says of its limits, and with that the open file by which it asks for its sockets."""
+        with there:
+            line, asked, *_ = socket.recv_fds(there, 1 << 16, 1)
+            if asked:                                               # at once: it goes on only when it gets them
+                _beside(self._make_sockets, asked[0])
+            while line and not line.endswith(b"\n") and (more := there.recv(1 << 16)):
+                line += more
         if line:
             say(limits=json.loads(line))
+
+    def _make_sockets(self, asked: int) -> None:
+        """Comes behind the gateway for the processor as the second Hermes does: that one says how often it has to."""
+        with contextlib.suppress(OSError):
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(),
+                           min(os.getpriority(os.PRIO_PROCESS, 0) + int(self.orders["inside"]["nice"]), 19))
+        try:
+            _confine().make_sockets(asked, self.orders["inside"]["ports"])
+        except Exception as exc:                                    # health: allow BLE001 -- else it would wait forever
+            self._too_much(f"no socket can be made for it: {exc!r}")
 
     # ── how much it takes ─────────────────────────────────────────────────────────────────────────
 

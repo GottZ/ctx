@@ -22,6 +22,7 @@ from dsp.broker import confine, inside, keeper, launch, main, second_hermes
 from dsp.broker.runs import Runs
 from dsp.broker.settings import LEAST, OR_ZERO, Settings, read
 from dsp.broker.turns import FULL, Turn, Turns
+from fakes.broker_world import makes_sockets_elsewhere
 
 MIB = 1 << 20
 LEAST_FREE = 118 * MIB, 5400                            # what has to be left of the disk, as the settings say it
@@ -52,10 +53,11 @@ def test_the_settings_as_written():
 @pytest.mark.parametrize("name,value", [
     ("member_turn_seconds", 0), ("member_turn_seconds", -3), ("member_turn_seconds", "300"),
     ("member_turn_seconds", True), ("member_turn_seconds", float("nan")), ("member_turn_seconds", float("inf")),
+    ("member_turn_seconds", 10 ** 400), ("member_processes", -10 ** 400),
     ("member_silence_seconds", 0), ("member_folder_mb", 100), ("member_confinement_required", "yes"), ("member_answer_bytes", 10)])
 def test_a_value_that_says_nothing_counts_as_the_default_and_is_named(name, value):
     settings, wrong = read({name: value})
-    assert settings == Settings() and len(wrong) == 1 and wrong[0].startswith(name)
+    assert settings == Settings() and len(wrong) == 1 and wrong[0].startswith(name) and len(wrong[0]) < 200
 
 
 # ── hung ──────────────────────────────────────────────────────────────────────────────────────────
@@ -274,12 +276,55 @@ def test_a_port_is_kept_for_one_second_hermes_after_the_other():
     target.close()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="no port can be kept there")
+def test_the_port_it_gets_instead_was_kept_for_it_all_along(monkeypatch):
+    """Those that run were shut out from the ports that were known when they started. So the next one is one of them, for
+    as long as nobody has that one too, and there is another beside it for the time after."""
+    port = second_hermes.Port()
+    first, known = port.take(), port.all()
+    assert first == known[0] and len(set(known)) == 2 and port.take() == first and port.all() == known
+    with socket.socket() as other, pytest.raises(OSError):
+        other.bind(("127.0.0.1", known[1]))
+    with socket.create_server(("127.0.0.1", first)):
+        assert port.take() == known[1] and port.all()[0] == known[1] and len(set(port.all())) == 2
+        assert first not in port.all()
+        with socket.create_server(("127.0.0.1", port.all()[0])), socket.create_server(("127.0.0.1", port.all()[1])):
+            assert port.take() not in known + port.all()[1:] and len(set(port.all())) == 2
+    known = port.all()
+    with socket.create_server(("127.0.0.1", known[1])):     # nobody waits until it is needed
+        assert port.take() == known[0] and port.all()[1] not in known
+    monkeypatch.setattr(second_hermes, "_a_port", lambda: (_ for _ in ()).throw(OSError(errno.EADDRINUSE, "none left")))
+    with socket.create_server(("127.0.0.1", port.number)):
+        assert port.take() and len(port.all()) == 1         # no other to be had: this one is enough
+    port.let_go()
+    assert port.all() == []
+
+
 async def test_its_port_is_given_back_at_the_end(tmp_path):
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
-    number = second.port.take()
+    second.port.take()
+    kept = second.port.all()
     await second.close()
-    with socket.socket() as other:
-        other.bind(("127.0.0.1", number))
+    for number in kept:
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", number))
+
+
+def test_the_ports_member_profiles_have(tmp_path):
+    """A quarter of what the system gives out for all of them together, and none is another's."""
+    said = tmp_path / "range"
+    said.write_text("32768\t60999\n")
+    assert second_hermes.share_of_ports(0, 1, str(said)) == (32768, 39825)
+    for members in (2, 3, 40):
+        shares = [second_hermes.share_of_ports(which, members, str(said)) for which in range(members)]
+        assert all(first <= last for first, last in shares)
+        assert all(before[1] + 1 == after[0] for before, after in zip(shares, shares[1:]))
+        assert shares[0][0] == 32768 and shares[-1][1] <= 32768 + 28232 // 4
+    said.write_text("50000 50009")                          # fewer than there are member profiles
+    assert {second_hermes.share_of_ports(which, 30, str(said)) for which in range(30)} == {
+        (number, number) for number in range(50000, 50010)}
+    said.write_text("nothing")
+    assert second_hermes.share_of_ports(0, 1, str(said)) is second_hermes.share_of_ports(0, 1, str(tmp_path / "x")) is None
 
 
 def test_a_full_log_is_put_aside_and_never_copied(tmp_path):
@@ -1671,6 +1716,9 @@ def _confined_with(abi: int, folder: Path, port: int) -> dict:
     out, into = os.pipe()
     shut, open_one = (socket.create_server(("127.0.0.1", 0)) for _ in range(2))
     other = shut.getsockname()[1]
+    with socket.socket(type=socket.SOCK_DGRAM) as udp:
+        udp.bind(("127.0.0.1", 0))
+        free = udp.getsockname()[1]
     if not (child := os.fork()):
         done = {}
 
@@ -1694,6 +1742,9 @@ def _confined_with(abi: int, folder: Path, port: int) -> dict:
             can("connect elsewhere", lambda: socket.create_connection(open_one.getsockname()))
             can("its own port", lambda: socket.socket().bind(("127.0.0.1", port)))
             can("some port", lambda: socket.socket().bind(("127.0.0.1", 0)))
+            can("UDP", lambda: socket.socket(type=socket.SOCK_DGRAM).bind(("127.0.0.1", free)))
+            can("some port for UDP", lambda: socket.socket(type=socket.SOCK_DGRAM).bind(("127.0.0.1", 0)))
+            can("ask by UDP", lambda: socket.socket(type=socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", 53)))
             os.write(into, json.dumps(done).encode())
         finally:
             os._exit(0)
@@ -1715,9 +1766,11 @@ def test_what_it_says_is_left_open_is_that_and_nothing_else(tmp_path, abi):
     can = _confined_with(abi, tmp_path, a_free_port())
     says = " ".join(confine.missing(abi, True, True))
     assert can.pop("its own port") is True and can.pop("some port") is True and can.pop("connect elsewhere") is True
+    assert can.pop("some port for UDP") is True and can.pop("ask by UDP") is True
     assert can == {"read": False, "change": False, "empty": "empty files" in says, "port": "free port" in says, "connect": "connections other" in says,
-                   "end": "end processes" in says, "socket": "local sockets" in says}
-    assert second_hermes.confined({"open": confine.missing(abi, True, True)}) == (abi >= 9)
+                   "end": "end processes" in says, "socket": "local sockets" in says, "UDP": "port for UDP" in says}
+    assert second_hermes.confined({"open": confine.missing(abi, True, True)}) == (abi >= 10)
+    assert (confine.ALL_PORTS in says) == (abi < 4)         # by their numbers, one after the other
 
 
 @pytest.mark.parametrize("limits,confined", [({}, False), ({"landlock": 11}, False), ({"open": []}, True),
@@ -1729,7 +1782,7 @@ def test_only_one_that_said_so_counts_as_confined(limits, confined):
     assert second_hermes.confined(limits) is confined and len(confine.missing(0, True, True)) == len(confine.SINCE)
 
 
-def _in_a_child(what) -> list:
+def _in_a_child(what, meanwhile=lambda: None) -> list:
     """What ``what`` says in a process of its own, which can give up what this one needs."""
     out, into = os.pipe()
     if not (child := os.fork()):
@@ -1740,6 +1793,7 @@ def _in_a_child(what) -> list:
         finally:
             os._exit(0)
     os.close(into)
+    meanwhile()
     os.waitpid(child, 0)
     with os.fdopen(out) as said:
         return json.loads(said.read())
@@ -1858,6 +1912,7 @@ def tries():
         "watches on files": error("syscall", watch, 0) != 24, "the same by the old call": error("inotify_init") != 24,
         "TCP by another name": error("socket", 2, 1, 262) != 93, "the same for IPv6": error("socket", 10, 1, 262) != 93,
         "one more": error("socket", 2, 1, 256) != 93, "and as a family": error("socket", 43, 1, 0) != 97,
+        "another family": error("socket", 44, 3, 0) != 97, "SCTP by its type": error("socket", 2, 5, 0) != 93,
         "the port it goes out by": error("setsockopt", door, 0, 51, some, 4) != 1,
         "its own sockets": not any(error("socket", *which) for which in (
             (1, 1, 0), (2, 1, 0), (2, 1 | 0x80000, 6), (2, 2, 17), (10, 1, 0), (10, 2, 0), (16, 3, 0))),
@@ -1886,7 +1941,7 @@ def test_calls_that_reach_other_processes_without_a_file_are_refused(tmp_path):
     assert filtered and works == 0 and {name for name in before if before[name]} >= set(before) - {
         "TCP by another name", "the same for IPv6", "one more", "and as a family",      # where the kernel has them
         "of all of the user", "own files", "a ring", "own users", "clone3", "a list of who may", "closes it by the new call",
-        "another ring"}
+        "another ring", "another family"}
     assert {name for name in after if after[name]} == set(after) - others, after
 
 
@@ -1913,6 +1968,247 @@ def test_no_port_of_its_choice_is_opened_by_any_kind_of_socket(tmp_path, filtere
     can = _in_a_child(opens)
     assert can[-1] == 0 and can.count(0) == 1 and (not filtered or can == [0])
     assert ("free port" in " ".join(confine.missing(4, filtered, True))) is not filtered
+
+
+FILTER = pytest.mark.skipif(not sys.platform.startswith("linux") or os.uname().machine not in ("x86_64", "aarch64"),
+                            reason="no filter there, and it says so")
+
+
+def _by_a_message(call: str, flags: int, in_the_message: int, port: int) -> None:
+    """One message to there from a socket that is not connected, by the system call itself."""
+    import ctypes
+
+    libc, some = ctypes.CDLL(None, use_errno=True), socket.socket()
+    text = ctypes.create_string_buffer(b"in")
+    to = ctypes.create_string_buffer(struct.pack("=H", 2) + struct.pack("!H", port) + socket.inet_aton("127.0.0.1") + bytes(8), 16)
+    part = ctypes.create_string_buffer(struct.pack("@PN", ctypes.addressof(text), 2))
+    message = ctypes.create_string_buffer(struct.pack("@PI4xPNPNi4xI4x", ctypes.addressof(to), 16, ctypes.addressof(part), 1,
+                                                      0, 0, in_the_message, 0))
+    done = {"sendto": lambda: libc.sendto(some.fileno(), text, 2, flags, to, 16),
+            "sendmsg": lambda: libc.sendmsg(some.fileno(), message, flags),
+            "sendmmsg": lambda: libc.sendmmsg(some.fileno(), message, 1, flags)}[call]()
+    if done < 0:
+        raise OSError(ctypes.get_errno(), call)
+
+
+@FILTER
+def test_no_connection_is_opened_by_a_message(tmp_path):
+    """TCP Fast Open: a first message to somewhere opens the connection, and on many kernels before 7.2 Landlock does not
+    look at that. So the filter has to, and is alone here: without it each of these is let in. What stands in the message itself opens
+    none, which nothing refuses."""
+    ways = [(call, 0x20000000, 0) for call in ("sendto", "sendmsg", "sendmmsg")]
+    in_the_message = [(call, 0x4000, 0x20000000) for call in ("sendmsg", "sendmmsg")]      # 0x4000: no SIGPIPE
+    if not int(Path("/proc/sys/net/ipv4/tcp_fastopen").read_text()) & 1:
+        pytest.skip("this machine has it turned off")
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+
+        def tries(filtered):
+            assert not filtered or confine.refuse_calls()
+            said = []
+            for way in ways + in_the_message:
+                try:
+                    _by_a_message(*way, port)
+                    said.append(0)
+                except OSError as exc:
+                    said.append(exc.errno)
+            with socket.socket() as some:                   # said beforehand: then the first message goes with it
+                try:
+                    some.setsockopt(socket.IPPROTO_TCP, 30, 1)
+                    some.connect(("127.0.0.1", port))
+                    some.send(b"in")
+                    said.append(0)
+                except OSError as exc:
+                    said.append(exc.errno)
+            socket.create_connection(("127.0.0.1", port)).close()
+            return said
+
+        def came():
+            server.settimeout(0.5)
+            count = 0
+            with contextlib.suppress(TimeoutError):
+                while True:
+                    server.accept()[0].close()
+                    count += 1
+            return count
+
+        no = errno.EPIPE
+        assert _in_a_child(lambda: tries(False)) == [0, 0, 0, no, no, 0] and came() == 5
+        assert _in_a_child(lambda: tries(True)) == [errno.EOPNOTSUPP] * 3 + [no, no, errno.ENOPROTOOPT] and came() == 1
+
+
+def _with_a_keeper(what, ports) -> list:
+    """What ``what`` says in a process that asks for its sockets, which are made here for as long as somebody could ask."""
+    here, there = socket.socketpair()
+
+    def confined():
+        asked = confine.ask_for_sockets(ports)
+        assert confine.refuse_calls()
+        socket.send_fds(there, [b"x"], [asked])
+        os.close(asked)
+        return what()
+
+    def makes():
+        asked = socket.recv_fds(here, 1, 1)[1][0]
+        confine.make_sockets(asked, ports)
+        os.close(asked)
+
+    with here, there:
+        return _in_a_child(confined, makes)
+
+
+ASKS = pytest.mark.skipif(not makes_sockets_elsewhere(), reason="a kernel before 6.3, and the state says so")
+
+
+def _bound(**kind) -> socket.socket:
+    some = socket.socket(**kind)
+    some.bind(("127.0.0.1", 0))
+    return some
+
+
+def _listens(**kind) -> socket.socket:
+    some = socket.socket(**kind)                        # nobody asked for a port, and it gets one
+    some.listen()
+    return some
+
+
+def _asks(port: int) -> socket.socket:
+    some = socket.socket(type=socket.SOCK_DGRAM)
+    some.connect(("127.0.0.1", port))
+    return some
+
+
+@ASKS
+@pytest.mark.parametrize("way", [_bound, _listens, lambda: _listens(family=socket.AF_INET6), lambda: _bound(type=socket.SOCK_DGRAM),
+                                 lambda: _asks(53), None],
+                         ids=["asks for any", "listens", "listens for IPv6", "UDP", "asks by UDP", "connects"])
+def test_all_its_sockets_together_have_no_more_ports_than_its_share(way):
+    """However it gets them and wherever it hides them: closed and mapped into memory, those that can be, which nobody
+    counts. (Never without a share: that takes this machine all of its ports.)"""
+    first, _ = second_hermes.share_of_ports(0, 1)
+    share = first, first + 7
+
+    def takes():
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, *[ctypes.c_int] * 3, ctypes.c_long]
+        server, took, kept = socket.create_server(("127.0.0.1", 0)) if way is None else None, [], []
+        for _ in range(32):
+            with contextlib.suppress(OSError):
+                some = way() if way else socket.create_connection(server.getsockname())
+                took.append(some.getsockname()[1])
+                if some.type == socket.SOCK_STREAM:
+                    assert libc.mmap(None, 4096, 1, 1, some.fileno(), 0) not in (None, 2 ** 64 - 1)
+                    some.close()
+                else:
+                    kept.append(some)
+        return took
+
+    took = _with_a_keeper(takes, share)
+    assert took and len(took) == len(set(took)) <= 8 and set(took) <= set(range(share[0], share[1] + 1)), took
+    _bound().close()                                    # and another program has all the others
+
+
+@ASKS
+def test_its_share_goes_on_to_what_is_accepted_and_cannot_be_said_anew():
+    share = second_hermes.share_of_ports(1, 2)
+
+    def says():
+        import ctypes
+
+        door, own = _bound(), socket.IPPROTO_IP
+        door.listen()
+        out, some = socket.create_connection(door.getsockname()), door.accept()[0]
+        said = [struct.unpack("=I", each.getsockopt(own, 51, 4))[0] for each in (door, out, some)]
+        ctypes.CDLL(None).connect(some.fileno(), bytes(16), 16)          # to nobody (AF_UNSPEC): then it may listen
+        door.close()
+        some.listen()
+        for each in (out, some):
+            with pytest.raises(PermissionError):
+                each.setsockopt(own, 51, struct.pack("=I", 0))
+        return said
+
+    assert _with_a_keeper(says, share) == [share[0] | share[1] << 16] * 3
+
+
+@ASKS
+def test_a_socket_from_the_keeper_is_as_one_of_its_own():
+    """What it asked for, no more than it could have by itself (the keeper may be root and may make others), and the
+    kernel's own answer where there is none to be had."""
+    import resource
+
+    def uses():
+        said = []
+        for kind in (socket.SOCK_STREAM, socket.SOCK_STREAM | socket.SOCK_NONBLOCK, socket.SOCK_DGRAM):
+            for family in (socket.AF_INET, socket.AF_INET6):
+                with socket.socket(family, kind) as some:
+                    said.append([some.family == family, some.type == kind & 0xF, os.get_blocking(some.fileno()),
+                                 os.get_inheritable(some.fileno())])
+        with contextlib.suppress(OSError):
+            socket.socket(socket.AF_INET, socket.SOCK_RAW, 1)
+            said.append("raw")
+        with socket.socket(socket.AF_UNIX) as some:
+            some.bind(b"\0" + os.urandom(8))
+            some.listen()
+        socket.getaddrinfo("127.0.0.1", 80, type=socket.SOCK_STREAM)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
+        try:
+            socket.socket()
+        except OSError as exc:
+            said.append(exc.errno)
+        return said
+
+    def rights():
+        confine.give_up_privileges()
+        return uses()
+
+    said = _with_a_keeper(rights, second_hermes.share_of_ports(0, 1))
+    assert said == [[True, True, blocks, False] for blocks in (True, True, False, False, True, True)] + [errno.EMFILE]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux")
+@pytest.mark.parametrize("family,kind,made", [(2, 1, True), (10, 2 | os.O_NONBLOCK, True), (2, 3, False), (2, 5, False),
+                                              (17, 3, False), (1, 1, False)])
+def test_the_keeper_makes_none_of_a_kind_it_is_not_there_for(monkeypatch, family, kind, made):
+    """A gateway that is root may listen to the whole network (SOCK_RAW, AF_PACKET), and so may its keeper. Whatever
+    the kernel lets through to it."""
+    import fcntl
+    import select
+
+    asked, there = [struct.pack("=QIIiIQ6Q", 7, 0, 0, 41, 0, 0, family, kind, 0, 0, 0, 0)], []
+
+    def ioctl(file, what, data):
+        if what == confine._RECEIVE:
+            data[:] = asked.pop()
+        else:
+            there.append((what, data))
+
+    monkeypatch.setattr(fcntl, "ioctl", ioctl)
+    monkeypatch.setattr(select, "poll", lambda: SimpleNamespace(
+        register=lambda *_: None, poll=lambda: [(5, select.POLLIN if asked else select.POLLHUP)]))
+    monkeypatch.setattr(socket, "socket", lambda *which: there.append(which) or contextlib.nullcontext(
+        SimpleNamespace(setsockopt=lambda *_: None, fileno=lambda: 9)))
+    confine.make_sockets(5, (1, 2))
+    if made:
+        assert there == [(family, kind, 0), (confine._HAND_OVER, struct.pack("=QIIII", 7, 2, 9, 0, 0))]
+    else:
+        assert there == [(confine._ANSWER, struct.pack("=QqiI", 7, 0, -errno.EPERM, 0))]
+
+
+@pytest.mark.parametrize("ports,fails,opened", [([1, 2], "", ""), ([1, 2], "seccomp", "seccomp"), (None, "", "does not say")])
+def test_the_state_says_where_it_makes_its_sockets_itself(ports, fails, opened):
+    def ask_for_sockets(asked):
+        if fails:
+            raise OSError(errno.EBUSY, fails)
+        return 77
+
+    done = {}
+    here = SimpleNamespace(ask_for_sockets=ask_for_sockets, ALL_PORTS=confine.ALL_PORTS)
+    files, says = inside._share(here, {"ports": ports}, done)
+    assert files == ([] if opened else [77]) and len(says) == bool(opened) and ("ports" in done) == (not opened)
+    assert not opened or says[0].startswith(confine.ALL_PORTS) and opened in says[0]
 
 
 @pytest.mark.parametrize("fails,asked,landlock,opened", [
