@@ -105,8 +105,10 @@ func (h *SessionHandler) HandleSessionKeys(w http.ResponseWriter, r *http.Reques
 //  1. Ziel-Key laden: active=true UND principal_id == Session-Principal,
 //     sonst 403 (fremder Key; malformed UUID faltet in dieselbe 403 —
 //     kein 22P02, kein Oracle zwischen „fremd" und „kaputt").
-//  2. Neues MintTokenPair auf den Ziel-Key (Audiences wie Login: /mcp +
-//     /web, issued_via='login'), neues csrf_secret, neue Overlay-Row.
+//  2. Neues Paar auf den Ziel-Key (Audiences wie Login: /mcp + /web,
+//     issued_via='login'), neues csrf_secret, neue Overlay-Row. Die Wahl ist
+//     keine Anmeldung: das Paar trägt den Anfang der laufenden weiter
+//     (MintSessionTokenPair). Ist deren Obergrenze erreicht, 401.
 //  3. ERST wenn die neue Session voll etabliert ist, stirbt die alte
 //     Familie (DestroyWebSession) — schlägt das fehl, wird geloggt, nicht
 //     abgebrochen: der User hat nie ein Fenster ganz ohne Session.
@@ -160,18 +162,26 @@ func (h *SessionHandler) HandleSelectKey(w http.ResponseWriter, r *http.Request)
 	}
 
 	// (2) Mint-fresh auf den Ziel-Key — dieselbe Login-Prägung wie
-	// HandleLogin (issued_via='login', beide Audiences), neue Familie.
+	// HandleLogin (issued_via='login', beide Audiences), neue Familie, aber
+	// der Anfang der laufenden Anmeldung.
 	base := h.audienceBase(r)
-	pair, err := store.MintTokenPair(r.Context(), h.pool, store.OAuthToken{
+	pair, ok, err := store.MintSessionTokenPair(r.Context(), h.pool, oldSessionID, store.OAuthToken{
 		APIKeyID:    targetKeyID,
 		PrincipalID: ar.PrincipalID,
 		ClientID:    "", // Web-Session hat keinen OAuth-Client (wie Login)
 		Audiences:   []string{base + "/mcp", base + "/web"},
 		IssuedVia:   "login",
-	}, accessTokenTTL(), refreshTokenTTL())
+	}, accessTokenTTL(), refreshTokenTTL(), refreshFamilyCap())
 	if err != nil {
 		logRequestError(r.Context(), "session select-key: mint pair", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "internal error"})
+		return
+	}
+	if !ok {
+		// Die Cookies bleiben: hat eine zweite Wahl neben dieser die Session
+		// ersetzt, sind es schon deren neue. Eine abgelaufene Anmeldung räumt
+		// der /auth/refresh ab, der auf die 401 folgt.
+		sessionError(w, http.StatusUnauthorized)
 		return
 	}
 
