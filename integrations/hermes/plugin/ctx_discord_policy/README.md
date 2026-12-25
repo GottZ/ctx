@@ -1556,7 +1556,7 @@ Tested on Linux only.
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Twenty names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Thirty-four names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -1599,6 +1599,19 @@ Tested on Linux only.
     `hermes_cli.runtime_provider_custom.named_custom_provider_config_path`: which providers a member profile's fallback
     chain names, and whether a provider name is an endpoint of the profile's own, so that a main provider from a plugin
     turned off for members is a finding only where nothing else answers; where either cannot be asked, it counts as no;
+  - `gateway.run.load_gateway_config_for_runner`, `gateway.run._profile_runtime_scope` and
+    `plugins.platforms.discord.adapter.DiscordAdapter`, only in the process that asks whom Hermes lets in by a
+    `config.yaml` that is not written yet: the way of a gateway's start and the adapter's own decision; where one is
+    missing or fails, there is no answer and no member role is taken out;
+  - what the environment says there, and who put it there: `tui_gateway.launch_profile_policy.owner_secret_scope` and
+    `tui_gateway.launch_profile_policy.capture_launch_env` (a profile's own environment, and the one a gateway of several
+    profiles froze), `gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX` with `gateway.bridged_env.bridged_env_digest` and
+    `gateway.config_loader.bridged_allow_all_users` (what Hermes wrote there from `config.yaml`),
+    `hermes_cli.env_loader.has_nonblank_dotenv_value` and `hermes_cli.env_loader.get_secret_source_values` (what came from
+    `.env` or a secret source), and `hermes_cli.managed_scope.get_managed_dir` (where the administrator's files are);
+  - `hermes_cli.plugins._resolve_hook_callback_timeout` (how long Hermes waits for a hook), and
+    `hermes_cli.plugins.discover_plugins` with `hermes_cli.plugins.get_plugin_manager` (a member profile's plugins, loaded in
+    the checker's process with the call Hermes' gateway makes);
   - the write: `hermes_cli.config_backups.backup_config` with `hermes_cli.config_backups.list_config_backups`,
     after an apply wrote a member
     profile's `config.yaml` (of a file that parses only): the good copy Hermes falls back to when the file breaks,

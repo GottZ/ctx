@@ -22,7 +22,9 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``hermes_cli.managed_scope.get_managed_dir`` (:func:`files_beside_config`: whether the administrator's files changed),
 ``gateway.run.load_gateway_config_for_runner``, ``gateway.run._profile_runtime_scope`` and
 ``plugins.platforms.discord.adapter.DiscordAdapter`` (:func:`who_gets_in`, in a process of its own: whom Hermes lets in by a
-configuration that is not written yet), and what the running gateway goes by there (:func:`launched`, which names them),
+configuration that is not written yet), ``tui_gateway.launch_profile_policy.capture_launch_env``,
+``hermes_cli.env_loader.has_nonblank_dotenv_value``, ``hermes_cli.env_loader.get_secret_source_values`` and
+``gateway.config_loader.bridged_allow_all_users`` (:func:`launched`: what the running gateway goes by there),
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
 process's environment reads it),
 ``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
@@ -677,9 +679,7 @@ class Launched:
 
 def launched(home: os.PathLike | str) -> Launched:
     """:class:`Launched` of this process, a gateway whose bot profile is ``home``. Raises ``HermesUnavailable`` where Hermes
-    does not say (``tui_gateway.launch_profile_policy.capture_launch_env``, ``hermes_cli.env_loader``'s
-    ``has_nonblank_dotenv_value`` and ``get_secret_source_values``, ``gateway.config_loader.bridged_allow_all_users``: not on
-    the published plugin API, read-only)."""
+    does not say."""
     try:
         from agent.secret_scope import is_multiplex_active
         from gateway.config_loader import bridged_allow_all_users
@@ -777,9 +777,9 @@ def profile_files(home: os.PathLike | str) -> dict[str, str]:
 
 
 def in_gateway(pid: Optional[int]) -> bool:
-    """Whether this process is the gateway: ``pid`` (the one Hermes' record names) is its own, or there is none and this
-    process has loaded a gateway's code."""
-    return pid == os.getpid() or pid is None and "gateway.run" in sys.modules
+    """Whether this process is the gateway: ``pid`` (the one Hermes' record names) is its own, or there is none and Hermes'
+    mark of a gateway is in this process' environment (``gateway.run`` sets it as it is imported)."""
+    return pid == os.getpid() or pid is None and os.environ.get("_HERMES_GATEWAY") == "1"
 
 
 def started_with(pid: int) -> dict[str, str]:
