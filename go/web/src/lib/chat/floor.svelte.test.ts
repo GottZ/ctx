@@ -130,6 +130,26 @@ describe('ChatStore live turn after its stream (#750)', () => {
     expect(s.liveUsage).toEqual([])
   })
 
+  it('keeps the open session when a turn was sent while another one loaded', async () => {
+    getMock.mockResolvedValueOnce(detail(below))
+    const s = new ChatStore(() => 'k')
+    await s.selectSession('s1')
+    let loaded: (d: ReturnType<typeof detail>) => void = () => {}
+    getMock.mockReturnValueOnce(new Promise((resolve) => (loaded = resolve)))
+    const opening = s.selectSession('s2')
+    streamMock.mockImplementationOnce(async (_req, _csrf, on) => {
+      on('delta', { text: 'Half an ans' })
+      loaded(detail({ state: 'ok', route: 'public' }))
+      await opening
+      on('error', { code: 'internal', retryable: true })
+    })
+    await s.send('q')
+    expect(s.currentId).toBe('s1') // the partial below is of this session
+    expect(s.messages.map((m) => m.content)).toEqual(['q'])
+    expect(s.liveAssistant).toBe('Half an ans')
+    expect(s.loadingSession).toBe(false)
+  })
+
   it('starts a new chat without the turn that stayed in view', () => {
     const s = new ChatStore(() => 'k')
     s.applyEvent('delta', { text: 'The answer.' })

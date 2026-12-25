@@ -121,7 +121,11 @@ export class ChatStore {
     }
   }
 
-  /** Open a session: load its full message history. A 404 clears the selection. */
+  /**
+   * Open a session: load its full message history. A 404 clears the selection.
+   * A turn sent while it loads wins: its live part belongs to the session that
+   * was open.
+   */
   async selectSession(id: string): Promise<void> {
     if (this.streaming) return
     this.loadingSession = true
@@ -129,6 +133,7 @@ export class ChatStore {
     this.cancelSaturation()
     try {
       const detail = await getSession(id)
+      if (this.streaming) return
       this.currentId = id
       this.messages = detail.messages
       this.floor = detail.floor_check ?? null
