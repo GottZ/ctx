@@ -32,8 +32,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
 
-# The shards. One package per explicit shard, each a package whose suite takes
-# minutes on the production image; `rest` is every other package whose
+# The shards. The explicit ones name the packages whose suites take minutes on
+# the production image; `rest` is every other package whose
 # integration tests start a database container, computed at run time, so a new
 # such package always runs somewhere. A package named here that starts no
 # container (renamed, moved, its tests gone) fails `packages` instead of
@@ -291,11 +291,15 @@ cmd_jit_tests() {
 
 # Every shard in parts, also after a red one: the log names each.
 cmd_complete() {
-  local dir=${1:?directory} s t bad=0
+  local dir=${1:?directory} s n t bad=0
   check_table
   for s in "${SHARD_NAMES[@]}"; do
-    [ "$(parts_of "$s")" -gt 0 ] || continue
-    bash "$TEST_PARTS" complete "production-$s" "$dir" || bad=1
+    n=$(parts_of "$s")
+    [ "$n" -gt 0 ] || continue
+    if ! bash "$TEST_PARTS" complete "production-$s" "$dir"; then
+      bad=1
+      continue
+    fi
     [[ " ${SHARD_PACKAGES[$s]:-} " == *" $JIT_PACKAGE "* ]] || continue
     for t in "${JIT_TESTS[@]}"; do
       cat "$dir/integration-tests-production-$s"-*/ran.txt 2>/dev/null | grep -xF "$t" >/dev/null && continue

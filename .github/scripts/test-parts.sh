@@ -140,7 +140,7 @@ cmd_complete() {
   for ((i = 1; i <= n; i++)); do
     d="$dir/integration-tests-$shard-$i"
     if [ ! -s "$d/ran.txt" ] || [ ! -s "$d/listed.txt" ]; then
-      echo "::error::part $shard-$i left no list of its tests: it did not end green, or the matrix of integration-tests has no such row"
+      echo "::error::part $shard-$i left no list of its tests: it did not end green, or the matrix has no such row"
       bad=1
       continue
     fi

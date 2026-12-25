@@ -270,6 +270,9 @@ check "production image: a part names the JIT tests it ran, and those it did not
 echo "--- SKIP: ${jit[1]} (0.00s)" >>"$WORK/jit.log"
 image jit-tests store-1 "$WORK/jit.log"
 check "production image: a JIT test that a part skipped is red" says 1 "::error::${jit[1]} skipped"
+printf '%s\n' '=== RUN   TestNewJit' '    new_test.go:1: the server has no JIT (pg_jit_available() is false)' '--- SKIP: TestNewJit (0.00s)' >"$WORK/skip.log"
+image jit-tests events-1 "$WORK/skip.log"
+check "production image: any test that skipped for want of JIT is red" says 1 "a test skipped for want of JIT"
 sed 's/ \[production-store\]=3//' "$WORK/image-parts.sh" >"$WORK/store-whole.sh"
 PARTS_SCRIPT="$WORK/store-whole.sh" image jit-tests store "$WORK/jit.log"
 check "production image: of the whole shard each JIT test has to run" says 1 "::error::${jit[2]} did not run"
@@ -304,12 +307,17 @@ check "production image: a test in no part is red and named" says 1 "in no part:
 image_lists
 rm -r "$I-store-1"
 image complete "$WORK/image"
-red_and_goes_on() { says 1 "part production-store-1 left no list" && says 1 "the 2 parts of production-events ran every test"; }
+red_and_goes_on() {
+  says 1 "part production-store-1 left no list" && says 1 "the 2 parts of production-events ran every test" &&
+    ! grep -qF "ran in no part of" <<<"$out" # the JIT test of the missing part was not renamed
+}
 check "production image: a part without its lists is red, and the other shards are checked" red_and_goes_on
 image_lists
 sed -i "s/^${jit[1]}$/TestRenamed/" "$I"-store-*/{ran,listed}.txt
 image complete "$WORK/image"
 check "production image: a JIT test that was renamed is red" says 1 "::error::${jit[1]} ran in no part of store"
+PARTS_SCRIPT="$WORK/none.sh" image complete "$WORK/image"
+check "production image: without the numbers of parts it is red, not empty and green" test "$rc" != 0
 
 # ci.yml: a row in integration-tests for every part of every shard, and a row
 # for the shard in integration-tests-complete; the jobs of the production image
@@ -330,6 +338,11 @@ rows_match_the_parts() {
   [ -n "$shards" ] && [ "$(tr ' ' '\n' <<<"$have" | sort)" = "$(tr ' ' '\n' <<<"$want" | sort)" ]
 }
 check "ci.yml runs every part and checks the shard" rows_match_the_parts
+rest_leaves_out_the_rows() {
+  out=$(diff <(job integration-tests | sed -n 's/^ *packages: "\(.*\)"$/\1/p' | tr ' ' '\n' | sed -n 's#^\./\(.*\)/\.\.\.$#\1#p' | sort -u) \
+    <(job integration-tests | sed -n "s#.*grep -vE '/(\(.*\))(/|[$])'.*#\1#p" | tr '|' '\n' | sort))
+}
+check "ci.yml: rest leaves out what the other rows name, and nothing else" rest_leaves_out_the_rows
 image_rows_match_the_parts() {
   local want run whole line
   want=$(sed -n 's/^production-//p' <<<"$all_shards" | while read -r shard n; do seq -f "$shard-%.0f" 1 "$n"; done | sort)
@@ -345,6 +358,7 @@ MATRIX=$(bash .github/scripts/production-image.sh matrix)
 matrix: ${{ fromJSON(needs.integration-production-image-shards.outputs.matrix) }}
 PART: ${{ matrix.part && format('production-{0}', matrix.shard) || '' }}
 -timeout="$PKG_TIMEOUT" "${part_flags[@]}" "${packages[@]}"
+production-image.sh jit-tests "$SHARD" "$RUNNER_TEMP/go-test.log"
 name: integration-tests-production-${{ matrix.shard }}
 YML
   while read -r line; do

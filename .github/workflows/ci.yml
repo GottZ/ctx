@@ -905,7 +905,7 @@ jobs:
             # day and the day before (46 green runs, median 1055), 212s of it
             # this package, and distill 351 at most (66 runs, median 281). The
             # 30m that ctxcheckpoint had since 2026-08-29 came from 615s on
-            # another host; here it takes 182-284s, a third of 15m.
+            # another host; here it takes 157-286s, a third of 15m.
             packages: "./internal/distillsource/... ./cmd/ctxd/..."
             pkg_timeout: 15m
             job_timeout: 25
@@ -984,14 +984,15 @@ jobs:
           # The alternation below is that construction's ONLY moving part and
           # must name every explicitly-sharded path: a missing entry runs its
           # package TWICE (once in its own shard, once here), a stale entry
-          # drops it from every shard and it goes silently untested.
+          # drops it from every shard and it goes silently untested;
+          # test-parts.test.sh (lint job) compares it with the rows.
           # `go list` carries the same tag as the test run: a package that
           # exists only under -tags=integration (internal/testdb) is invisible
           # to an untagged `go list` and its own tests would run nowhere.
           if [ -n "${{ matrix.packages }}" ]; then
             PKGS="${{ matrix.packages }}"
           else
-            PKGS=$(go list -tags=integration ./... | grep -vE '/(internal/(handler|store|overview|guard|events|rrf|dream|forge|distillsource|oai)|cmd/ctxd)(/|$)' | tr '\n' ' ')
+            PKGS=$(go list -tags=integration ./... | grep -vE '/(internal/handler|internal/store|internal/guard|internal/overview|internal/rrf|internal/dream|internal/forge|internal/events|internal/oai|internal/distillsource|cmd/ctxd)(/|$)' | tr '\n' ' ')
           fi
           echo "Shard '${{ matrix.shard }}' packages: ${PKGS}"
           echo "packages=${PKGS}" >> "$GITHUB_OUTPUT"
@@ -1267,8 +1268,8 @@ jobs:
   # build is itself the nightly check that db-image/ still builds (its
   # TimescaleDB packages come from packagecloud, pinned by version).
   #
-  # Budget: 20m per package. The same tests cost 1.2-1.3x of what they cost on
-  # the CI image, and a night's runner is up to 1.8x slower than another's: the
+  # Budget: 20m per package. On one host the same tests cost 1.2-1.3x of what
+  # they cost on the CI image, and one runner is up to 1.8x slower than another: the
   # 884 tests of store that ran in all three nights took 861 s on 2026-12-23,
   # 1225 s the night after and 1568 s the third, nearly all of them slower, and
   # with 231 s of new tests the package ran into the 30m it had (issue #889).
