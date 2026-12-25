@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from . import capabilities, config, hermes_api
 from .managed import admission, checker, docpath, restricted
-from .managed.apply import Refused, Report, apply, configuration_lock, environment, release_profiles
+from .managed.apply import Refused, Report, apply, configuration_lock, environment, opening, release_profiles
 from .managed.desired import Desired, Server, route_name
 from .managed.liveness import gateway_start
 from .managed.reconcile import own_routes
@@ -575,6 +575,9 @@ def uninstall_problems(plan: Report, root: Optional[Path] = None) -> list[str]:
             out.append(f"uninstall leaves the admin list discord.{name} empty, which turns Hermes' command gating "
                        f"off (everyone is an admin of the bot's commands), while Hermes lets in people besides the "
                        f"operators ({who})")
+    opens = None if out else opening(base, after, plan.changes)       # what the apply would refuse once the servers are out
+    if opens:
+        out.append(f"uninstall takes the member roles out: {opens}")
     return out
 
 

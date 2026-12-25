@@ -414,7 +414,7 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
     ``hand_over``: single values of the default profile the plugin hands over to the operator instead of giving
     them back (``uninstall``): they stay in the file as they are, and the ledger no longer claims them.
     A run never leaves Hermes' Discord allowlist without users and roles while allow-all or allowed channels would
-    then let everyone in (:func:`_opening`): such a run is refused, and so is such a write of a failed run's
+    then let everyone in (:func:`opening`): such a run is refused, and so is such a write of a failed run's
     removals. ``open_admission``: the caller accepts that (``uninstall --yes``, which names it among its findings)."""
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
@@ -764,7 +764,7 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
             changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
         except docpath.Conflict as exc:
             raise Refused([f"default profile: {exc}; the default profile is not written"]) from exc
-        opens = None if open_admission else _opening(root, default_doc, changes)
+        opens = None if open_admission else opening(root, default_doc, changes)
         if opens:
             raise Refused([f"the member roles are not taken out: {opens}; the default profile is not written. "
                            f"{admission.REMEDY}, then apply (with the plugin loaded, the members of a server the policy "
@@ -882,7 +882,7 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
     return report
 
 
-def _opening(root: Path, doc: Any, changes: list[Change]) -> Optional[str]:
+def opening(root: Path, doc: Any, changes: list[Change]) -> Optional[str]:
     """Why the default profile's file must not become ``doc``, whose ``changes`` take a role out of the allowlist: Hermes
     would then let everyone in, or cannot be asked (:func:`.admission.ask`). None where it may, and where no role goes:
     nothing else the plugin writes there lets anyone in."""
@@ -905,7 +905,7 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
     def edit(doc: Any) -> list[Change]:
         entry = copy.deepcopy(base)
         changes = take_out(doc, entry, remove)
-        opens = _opening(root, doc, changes)
+        opens = opening(root, doc, changes)
         result.update(entry=entry, opens=opens)
         return [] if opens else changes
 

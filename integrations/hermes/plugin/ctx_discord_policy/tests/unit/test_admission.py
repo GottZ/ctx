@@ -132,14 +132,44 @@ def test_from_outside_what_the_running_gateway_started_with_is_not_guessed(world
     assert admission.ask(world.root, {"b": 1}).unknown is None              # older than the gateway
     os.utime(world.root / name, (started + 60, started + 60))
     assert "restart the gateway" in admission.ask(world.root, {"b": 2}).unknown
+    os.utime(world.root / name, (started - 60, started - 60))
+    monkeypatch.setattr("dsp.managed.liveness.gateway_start", lambda root: GatewayStart(os.getpid() + 2, started, ()))
+    assert admission.ask(world.root, {"b": 2}).unknown is None              # another gateway is another question
     world.answer = LISTED                                                    # a user is left on the list: it decides
     assert admission.ask(world.root, {"b": 3}).unknown is None
 
 
-def test_somebody_new_at_the_next_start_counts_where_the_running_gateway_is_open_already(world, monkeypatch, tmp_path):  # noqa: F811
-    """The two environments are two answers: an open door in one hides nothing in the other."""
-    shut, open_ = {"everyone": None, "roles": [ROLE], "listed": True}, {"everyone": "'*'", "roles": [], "listed": True}
-    told = iter([{"before": open_, "after": [open_, open_]}, {"before": shut, "after": [open_, open_]}])
+def test_from_outside_a_dotenv_taken_away_since_the_gateway_started_is_not_guessed(world, asked, monkeypatch):  # noqa: F811
+    started = time.time()
+    monkeypatch.setattr("dsp.managed.liveness.gateway_start", lambda root: GatewayStart(os.getpid() + 1, started, ()))
+    for path in (world.root / "config.yaml", world.root):                    # no .env, and none taken away since
+        os.utime(path, (started - 60, started - 60))
+    assert admission.ask(world.root, {"b": 1}).unknown is None
+    os.utime(world.root, (started + 60, started + 60))
+    assert "restart the gateway" in admission.ask(world.root, {"b": 2}).unknown
+
+
+def test_uninstall_names_what_the_apply_after_it_would_refuse(let_in, monkeypatch):
+    """Also where it leaves the catch-all route and the admin lists as they are: the servers would be out in the policy by then
+    and still let in by Hermes."""
+    from dsp.managed.apply import Report
+    from dsp.managed.reconcile import Change
+
+    monkeypatch.setattr(admission, "ask", lambda root, doc: NO_ANSWER)
+    plan = Report(changes=[Change("default", "discord.allowed_roles", "remove", before=[ROLE])])
+    plan.default_doc = let_in.read("default")
+    problems = manage.uninstall_problems(plan, let_in.root)
+    assert len(problems) == 1 and "takes the member roles out" in problems[0] and "status 1" in problems[0], problems
+
+
+SHUT = {"everyone": None, "roles": [ROLE], "listed": True}
+OPEN = {"everyone": "'*'", "roles": [], "listed": True}
+
+
+@pytest.mark.parametrize("next_start, anew", [(SHUT, "'*'"), (OPEN, None)])
+def test_the_two_environments_are_two_answers(world, monkeypatch, next_start, anew):  # noqa: F811
+    """The running gateway lets everybody in already: that hides nobody new at the next start, and is nobody new itself."""
+    told = iter([{"before": OPEN, "after": [OPEN, OPEN]}, {"before": next_start, "after": [OPEN, OPEN]}])
 
     class Process:
         def __init__(self, bound, root, *, home, environment):
@@ -152,4 +182,5 @@ def test_somebody_new_at_the_next_start_counts_where_the_running_gateway_is_open
             pass
     monkeypatch.setattr(checker, "Process", Process)
     monkeypatch.setattr(checker, "limits", lambda root: None)
-    assert admission._answers(world.root, {}, [({}, b"x"), ({}, b"x")]).anew == "'*'"
+    answer = admission._answers(world.root, {}, [({}, b"x"), ({}, b"x")])
+    assert answer.anew == anew and answer.everyone == "'*'"

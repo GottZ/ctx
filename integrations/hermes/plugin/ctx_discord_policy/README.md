@@ -1523,7 +1523,8 @@ Tested on Linux only.
   `GATEWAY_MULTIPLEX_PROFILES`, `DISCORD_ALLOWED_USERS`, `DISCORD_ALLOW_ALL_USERS`, `GATEWAY_ALLOW_ALL_USERS`,
   `DISCORD_IGNORED_CHANNELS`, `DISCORD_FREE_RESPONSE_CHANNELS`, `DISCORD_ALLOW_BOTS`); the same keys from the
   environment of the running gateway process (`psutil` returns all of it; the plugin keeps these keys only, and none
-  Hermes wrote there itself from `config.yaml`); for
+  Hermes wrote there itself from `config.yaml`; before it takes a role out it hands all of it to the process in which Hermes
+  says who gets in then, in memory only); for
   `uninstall` and the withdrawal, which ask whom Hermes lets in without a member role, also `GATEWAY_ALLOWED_USERS`
   and `DISCORD_ALLOWED_CHANNELS` from both, and for `uninstall` Hermes' pairing approvals for Discord
   (`platforms/pairing/discord-approved.json`, or `pairing/discord-approved.json` of older Hermes; counted, never

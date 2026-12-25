@@ -197,6 +197,20 @@ def test_status_says_so_while_the_gateway_cannot_record_its_checks(world, monkey
     assert "checks every" in _state(world) and ROLE not in roles(world)
 
 
+def test_a_check_not_recorded_counts_as_none_where_the_folder_keeps_the_mark_of_the_last(world, monkeypatch):
+    from dsp.managed import ledger
+
+    folder = hermes_api.plugin_data_dir(world.root)
+    ledger.checked(folder, True)
+    assert ledger.record_holds(folder, 120)
+
+    def kept(self, missing_ok=False):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(type(folder), "unlink", kept)
+    ledger.checked(folder, False)
+    assert (folder / ledger.CHECKED).exists() and not ledger.record_holds(folder, 120)
+
+
 def test_status_says_so_when_no_check_has_run_for_a_while(world):
     """The folder is read-only, or the timer is gone: nothing can say so but the time of the last check."""
     from dsp.managed import ledger

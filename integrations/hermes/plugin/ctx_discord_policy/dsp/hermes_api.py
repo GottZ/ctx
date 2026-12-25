@@ -742,17 +742,16 @@ LEGACY_CONFIG = "gateway.json"     # what the gateway read before config.yaml ha
 def environment_written_since(home: os.PathLike | str, started: Optional[float]) -> bool:
     """Whether a file a gateway of ``home`` takes its environment from when it starts was written since one did at
     ``started`` (its ``.env``, config.yaml, whose top-level values Hermes exports then, the administrator's ``.env`` and the
-    one of Hermes' own folder), or either cannot be told."""
+    one of Hermes' own folder), or either cannot be told. For one that is not there its folder answers: taking a file away
+    is a change of the folder."""
     if started is None:
         return True
     folder, own = _managed_folder(), project_root()
     paths = [Path(home) / ".env", config_path(home), *([folder / ".env"] if folder else []), *([own / ".env"] if own else [])]
     for path in paths:
         try:
-            if path.stat().st_mtime >= started:
+            if (path if path.exists() else path.parent).stat().st_mtime >= started:
                 return True
-        except (FileNotFoundError, NotADirectoryError):
-            continue
         except OSError:
             return True
     return False

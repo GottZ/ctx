@@ -100,7 +100,7 @@ def _ask(root: Path, after: Any) -> Answer:
             if content is None:
                 return Answer(unknown=f"{hermes_api.LEGACY_CONFIG} cannot be read")
             files[hermes_api.LEGACY_CONFIG] = content
-    asked = hashlib.sha256(repr((files, beside, [(sorted(e.items()), lines) for e, lines in environments])).encode()).hexdigest()
+    asked = hashlib.sha256(repr((files, beside, start.pid, start.started_at, [(sorted(e.items()), lines) for e, lines in environments])).encode()).hexdigest()
     with _LOCK:
         digest, answer, tries, again = _LAST.get(str(root), ("", Answer(), 0, 0.0))
     if digest == asked and (answer.unknown is None or time.monotonic() < again):

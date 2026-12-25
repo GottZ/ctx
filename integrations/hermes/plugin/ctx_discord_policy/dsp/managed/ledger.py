@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -59,8 +60,8 @@ ARMED_AFTER = "armed_after"
 RUNNING_CHECK = "running_check"
 # An empty file beside the ledger whose time is that of the timer's last check with nothing left to record: what the
 # ledger says of it holds. It takes no room, so it can be touched on a full disk, where the ledger cannot be written;
-# a check that could not record what it met takes it away, and one that cannot do that either leaves it behind
-# (:func:`record_holds`).
+# a check that could not record what it met takes it away, or sets it back where the folder keeps it; where it can do
+# neither, its time runs out (:func:`record_holds`).
 CHECKED = "withdraw-checked"
 # ``admission``: ``{guild: {"roles": [...], "channels": [...]}}``, the member roles and conversation channels an
 # apply wrote into Hermes' Discord allowlist for each server it let in (``apply``: the record of the run, widened by
@@ -194,8 +195,13 @@ def checked(directory: Path, recorded: bool) -> None:
     with contextlib.suppress(OSError):
         if recorded:
             path.touch()
-        else:
+            return
+        try:
             path.unlink()
+        except FileNotFoundError:
+            return
+        except OSError:
+            os.utime(path, (0, 0))
 
 
 def record_holds(directory: Path, within: float) -> bool:
