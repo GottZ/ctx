@@ -80,7 +80,7 @@ def build(port: int) -> None:
 class Gateway:
     """Started as ``hermes gateway run`` starts it (``gateway/run_bootstrap.py:start_gateway``), as far as that needs no
     connection: the homes reserved, a session authority for each of them, the Discord adapter made and wired by the runner,
-    every served profile's plugins loaded. The authority is what keeps the messages that come in while a turn runs: without it
+    the bot connected, and only then every other served profile's plugins loaded. The authority is what keeps the messages that come in while a turn runs: without it
     Hermes' code takes another way with them (the adapter's slot and the runner's overflow), which no gateway of a supported
     version goes."""
 
@@ -98,6 +98,7 @@ class Gateway:
         runner = GatewayRunner(config)
         await initialize_gateway_runtime(runner)
         gateway = cls(runner)
+        gateway.connect()
         await runner._start_secondary_profile_adapters()
         return gateway
 
@@ -153,17 +154,17 @@ class Gateway:
         adapter.send_typing = adapter.stop_typing = nothing
 
     @staticmethod
-    def _modules(name: str) -> list:
-        """A module of each loaded copy of the plugin, in the order they were loaded: the bot profile's, the front's."""
-        place = str((ROOT / "plugins" / "ctx_discord_policy" / "dsp" / (name.replace(".", "/") + ".py")).resolve())
-        return [m for key, m in list(sys.modules.items()) if key.endswith(f"dsp.{name}")
-                and os.path.realpath(str(getattr(m, "__file__", ""))) == place]
+    def module(name: str, home: Path = ROOT):
+        """A module of the copy of the plugin that is loaded in ``home``; None where none is."""
+        from hermes_cli.plugins import get_plugin_manager
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-    def module(self, name: str):
-        return self._modules(name)[0]
-
-    def front_module(self, name: str):
-        return self._modules(name)[-1]
+        token = set_hermes_home_override(str(home))
+        try:
+            loaded = [p.module for p in get_plugin_manager()._plugins.values() if p.manifest.name == "ctx_discord_policy"]
+        finally:
+            reset_hermes_home_override(token)
+        return sys.modules[f"{loaded[0].__name__}.dsp.{name}"] if loaded and loaded[0] else None
 
     def connect(self) -> None:
         """What Hermes does with the platform handler of the bot profile's copy when the bot connects."""
@@ -238,7 +239,6 @@ async def main() -> None:
     gateway = await Gateway.start()
     gateway.asked = Model.seen
     d, tell = gateway.d, gateway.tell
-    gateway.connect()
     relay, front = gateway.module("second.relay"), gateway.module("second.front")
     gateway.module("managed.withdraw").INTERVAL = 3600      # what is spoiled below is written again when the test says so
     ann, ben = d.member, d.role_holder
@@ -255,7 +255,7 @@ async def main() -> None:
     await tell("Ben's and Ann's pictures in one", ("mine", ben), ("mine too", ann), attached="a picture", joined=True)
     await gateway.meanwhile("while a turn runs", ("SLOW 4", ann), ("meanwhile one", ann), ("meanwhile two", ben),
                             ("meanwhile three", ann), ("meanwhile four", ben))
-    declined = gateway.front_module("policy.hooks")._DECLINED          # else the same member is told once a minute
+    declined = gateway.module("policy.hooks", FRONT)._DECLINED         # else the same member is told once a minute
     for name, text in (("a turn in the background", "/bg do it"), ("the same by its long name", "/background do it"),
                        ("a side question", "/btw do it")):
         declined.clear()
@@ -278,8 +278,12 @@ async def main() -> None:
             (FRONT / ".env").write_bytes(re.sub(rb"KEY=\w+", b"KEY=wrong", kept[".env"]))
 
     def unload():
-        (FRONT / "plugins" / "ctx_discord_policy").unlink()
+        """Hermes looked for the front's plugins and found none. The files are all there."""
+        link = FRONT / "plugins" / "ctx_discord_policy"
+        target = os.readlink(link)
+        link.unlink()
         load_in(FRONT)
+        link.symlink_to(target)
 
     def restore():
         for name, content in kept.items():
@@ -290,14 +294,15 @@ async def main() -> None:
     gateway.connect()
     spoil("config.yaml", ".env")
     for more, text in (("", "hello"), (", in the background", "/bg do it"), (", a picture", "what is this")):
-        gateway.front_module("policy.hooks")._DECLINED.clear()
+        if copy := gateway.module("policy.hooks", FRONT):
+            copy._DECLINED.clear()
         await tell("nothing but the connection loaded it, neither" + more, (text, ann),
                    attached="a picture" if "picture" in more else "")
     restore()
 
     # The files of the front, one after the other, with the plugin's copy loaded and then without it
     load_in(FRONT)
-    declined = gateway.front_module("policy.hooks")._DECLINED
+    declined = gateway.module("policy.hooks", FRONT)._DECLINED
     await tell("the relay is back", ("hello again", ann))
     changes = {"no config.yaml": lambda: spoil("config.yaml"), "no .env": lambda: spoil(".env"),
                "neither": lambda: spoil("config.yaml", ".env"), "a wrong key": lambda: spoil(key=True)}

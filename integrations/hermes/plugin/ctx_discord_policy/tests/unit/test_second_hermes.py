@@ -171,6 +171,16 @@ def test_the_port_and_the_keys_are_made_once(world):
 
 # ── an apply ─────────────────────────────────────────────────────────────────────────────────────────
 
+def test_without_its_record_an_apply_makes_another_one_and_the_front_fits_it(world):
+    """The README's way to another port."""
+    applied(world)
+    before = profiles.load(world.root)
+    profiles.path(world.root).unlink()
+    applied(world)
+    after = profiles.load(world.root)
+    assert after.port and after.keys["members"] != before.keys["members"] and front.problems("members", world.root) == []
+
+
 def applied(world):
     manage.reconcile(BOT, root=world.root)
     world.restart()
@@ -427,6 +437,9 @@ def test_no_turn_of_a_members_runs_in_the_gateway_where_nobody_can_read_whose_it
     if ended:
         assert begun == {"action": "block", "message": hooks.TURN_REFUSED}
         assert hooks.make_pre_tool_call(where)(tool_name="terminal", args={}, turn_id="t")["message"] == hooks.BLOCK_ELSEWHERE
+    elif profile == "other":                            # on a server it ends all the same: nobody can say who is an operator
+        world.env_session.pop("HERMES_SESSION_SCOPE_ID")
+        assert hooks.make_pre_llm_call(where)(platform=platform, user_message="hi", turn_id="t") is None
     assert hooks.elsewhere(where, SimpleNamespace(is_discord=platform == "discord")) is ended
 
 
@@ -665,6 +678,52 @@ def loads(world, monkeypatch):
     return done
 
 
+def test_when_the_gateway_starts_the_fronts_plugins_are_loaded_before_the_relay(world, loads):
+    applied(world)
+    relay.start(world.root)
+    assert loads == [("members-front", True, False)]
+
+
+def test_a_front_that_is_gone_as_a_whole_is_not_loaded(world, loads):
+    applied(world)
+    shutil.rmtree(world.home("members-front"))
+    front.load(world.root)
+    assert loads == []
+
+
+@pytest.mark.parametrize("why", ["cannot be written", "its marker is gone too"])
+def test_a_front_that_is_open_is_told_to_the_operators_once(world, loads, monkeypatch, why):
+    """No files, no plugin, and nothing the gateway can do: Hermes would run its members' turns by itself."""
+    applied(world)
+    told: list[str] = []
+    withdraw.set_messenger(world.root, told.append)
+    there = {"loaded": False}
+    monkeypatch.setattr(hermes_api, "load_plugins", lambda folder: there["loaded"])
+    folder = world.home("members-front")
+    (folder / ".env").unlink()
+    write = front.write
+
+    def refused(profile, root):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(front, "write", refused)
+    front.mend(world.root)
+    assert told == []                                   # one of the two still leads to the relay
+    (folder / "config.yaml").unlink()
+    if why != "cannot be written":
+        (folder / front.MARKER).unlink()
+        monkeypatch.setattr(front, "write", write)
+    front.mend(world.root)
+    front.mend(world.root)
+    assert len(told) == 1 and "Stop the gateway" in told[0] and str(folder) in told[0] and "tools" in told[0]
+    there["loaded"] = True
+    front.mend(world.root)
+    there["loaded"] = False
+    front.mend(world.root)
+    assert len(told) == 2                               # it was closed in between
+    withdraw.set_messenger(world.root, None)
+
+
 def test_when_the_bot_connects_the_front_is_whole_and_its_plugins_are_loaded_first(world, loads):
     applied(world)
     for name in ("config.yaml", ".env"):
@@ -832,6 +891,10 @@ def test_the_broker_itself_takes_what_the_relay_gives_it(world, monkeypatch):
     hold.keep("members")
     assert started == [hold.broker] * 2 and hold.broker._orders["settings"] == {"member_disk_free_mb": 300}
     assert hold.broker._orders["shut"] == orders["shut"]
+    record = json.loads(profiles.path(world.root).read_text(encoding="utf-8"))
+    profiles.path(world.root).write_text(json.dumps(dict(record, port=record["port"] + 1)), encoding="utf-8")
+    hold.keep("members")
+    assert hold.broker._orders["shut"] == [record["port"] + 1]          # an apply made the record anew
     assert hold.broker.status() == {}
     hold.close()
     assert hold.broker is None

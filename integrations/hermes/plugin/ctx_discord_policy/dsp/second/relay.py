@@ -110,18 +110,16 @@ class Hold:
                     logger.warning("ctx_discord_policy: no second Hermes for member profile %r: %s", name, why[name])
             self.why = why
             settings = broker_settings(self.root)
-            serves = (settings, members)
-            # Not this one either: a second Hermes has nothing to look for at the port this very relay listens on.
-            port = profiles.load(self.root).port
+            # A second Hermes has nothing to look for at the port this very relay listens on.
+            serves = {"settings": settings, "members": members, "shut": (profiles.load(self.root).port,)}
             if self.broker is not None and serves != self._serves:
-                self.broker.change(settings=settings, members=members)
+                self.broker.change(**serves)
                 self.broker.stop()
             if not members:
                 self._serves = serves
                 return {}
             if self.broker is None:
-                self.broker = Broker(port=0, folder=profiles.broker_folder(self.root), settings=settings, members=members,
-                                     shut=(port,))
+                self.broker = Broker(port=0, folder=profiles.broker_folder(self.root), **serves)
             self._serves = serves
             self.broker.start()                         # harmless while it runs
             return {m.name: m.key for m in members if m.name not in why} if self.broker.running() else {}

@@ -1206,13 +1206,21 @@ What happens then:
   taken out of an answer. The guidance of the server and what a message quotes reach the model as before. Where Hermes
   joins messages of several people into one turn, nobody's quoted messages are added and the answer pings nobody.
 - **Anything missing means no answer, not a turn in the gateway**: no process, no port, a changed front, a wrong key, a
-  front in which the plugin is not loaded. The member is told to try again later. When the bot connects, the gateway writes
-  the front again where it has to and loads the plugin in it, before it takes a message; from then on the plugin ends a turn
-  there whatever becomes of the files. One case is left: where `config.yaml` and `.env` of the front are both deleted while
-  the gateway runs, and Hermes loads the plugins of that profile anew before the gateway has written the two files again,
-  which takes it half a minute at most. Hermes does so when a plugin is installed, updated or switched on in that profile.
-  A message in that time would run in the gateway as in any profile without a configuration: with a login of the default
-  profile, and with the tools Hermes gives such a profile, which can run commands and read and write files on your machine.
+  front in which the plugin is not loaded. The member is told to try again later. When the bot connects, the gateway
+  writes the front again where it has to and loads the plugin in it, before it takes a message; from then on the plugin
+  ends a turn there whatever becomes of the files.
+
+  Two cases are left, both with `config.yaml` and `.env` of the front gone and the plugin not loaded in it. A message
+  then runs in the gateway as in any profile without a configuration: with a login of the default profile, and with the
+  tools Hermes gives such a profile, which can run commands and read and write files on your machine. In the first case
+  Hermes loads the plugins of that profile anew, as it does when a plugin is installed, updated or switched on in it,
+  after somebody deleted the two files and before the gateway has written them again, which takes it half a minute at
+  most. In the second one the gateway cannot write them, as in a folder that no longer belongs to its user: then the
+  operators get a direct message that says to stop the gateway.
+
+  Where the two files are gone before the gateway starts, Hermes does not serve the front and drops its members' messages
+  without an answer. The gateway writes the files, and the next start has them.
+
   An administrator's managed settings (`/etc/hermes`) that name a model lie over the front's: there only the plugin's
   copy in the front keeps a command or a picture from that model.
 
@@ -1255,8 +1263,9 @@ What there is on your machine then:
   From Linux 6.7 on a second Hermes connects neither to the plugin's two ports nor to that of another second Hermes. To a
   port that another second Hermes got instead of its own while this one was running it can, until this one is started
   anew. The kernel does not ask on which machine: a model on another one, at a port that has one of the refused numbers,
-  is out of reach until the gateway is started anew. Without a key all of these ports say that they are alive, and
-  nothing else. Nothing listens on an address other machines reach.
+  is out of reach until the gateway is started anew, and one at the number of the plugin's first port for good (`port` in
+  `second_hermes.json`; for another one stop the gateway, remove that file, apply, and start it again). Without a key all
+  of these ports say that they are alive, and nothing else. Nothing listens on an address other machines reach.
 - **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
   that process puts them into the second Hermes' environment. No key is written to a file or a command line. The second
   Hermes gets none of the gateway's other keys: of the gateway's environment it gets the user's name, search paths,
