@@ -288,7 +288,7 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		}
 	}
 	if res.DryRun {
-		res.ColdArchives, err = purgeWouldReach(ctx, pool, match, args, unfiltered)
+		res.ColdArchives, err = purgeWouldReach(ctx, pool, match, args, unfiltered, tenantID)
 		return res, err
 	}
 	if *q.ConfirmBlocks != c.Blocks {

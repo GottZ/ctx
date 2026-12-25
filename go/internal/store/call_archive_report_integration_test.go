@@ -118,8 +118,8 @@ func TestArchiveReport(t *testing.T) {
 	if i < 0 {
 		t.Fatal("the cold file is missing")
 	}
-	if m := r.Files[i].Matches; !maps.Equal(m.Scope, map[string]int64{f.scope: 6, f.other: 1}) || !maps.Equal(m.APIKeyID, map[string]int64{f.key: 3}) || m.TenantID != nil {
-		t.Errorf("rows per value %+v, want 6 of the scope over both its owners, 1 of the other, 3 of the key", m)
+	if m := r.Files[i].Matches; !maps.EqualFunc(m.Scope, map[string]map[string]int64{f.scope: {f.tenant: 4, f.next: 2}, f.other: {f.tenant: 1}}, maps.Equal) || !maps.Equal(m.APIKeyID, map[string]int64{f.key: 3}) || m.TenantID != nil {
+		t.Errorf("rows per value %+v, want 4 and 2 of the scope by its owners, 1 of the other, 3 of the key", m)
 	}
 	if m := r.InTable.Matches; !maps.Equal(m.Scope, map[string]int64{f.scope: 1, f.other: 1}) || !maps.Equal(m.APIKeyID, map[string]int64{f.key: 1}) {
 		t.Errorf("rows per value in the table %+v", m)

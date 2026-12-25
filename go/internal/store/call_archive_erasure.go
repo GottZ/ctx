@@ -69,7 +69,10 @@ type archiveDeletion struct {
 	id     string
 	reason string // context_call_archive_erasures.reason
 	// tenantID is the tenant whose data goes; "" for a scope nobody owns, and
-	// for a clear of a scope by its name.
+	// for a clear of a scope by its name, whoever owns it. A scope name can have
+	// had another owner before, and its files stay: an order over scopes takes
+	// only rows whose scope was the tenant's, or nobody's, when their file was
+	// written. Those of the former owner have the order of its own delete.
 	tenantID string
 	stamp    AuditStamp
 }
@@ -118,14 +121,15 @@ type archiveOrder struct {
 // still owns, and none when it owns none of them any more: a second, late
 // delete of a tenant finds the names in the hands of the next one ("SECOND
 // DELETE" at PruneTenant). With $2 empty the names count, whoever owns them.
-// The time is read before the statement's snapshot, so whoever gets a scope
-// after that writes only rows younger than the order.
+//
+// as_of does not keep the next owner's rows out by itself: a row carries the
+// start of its call, and a call for a /v1 consumer without a tenant scope names
+// the scopes its tenant holds when the row is written, one it got meanwhile
+// among them. The owner the file gives such a row is the next one.
 const openOrderSQL = `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of, tenant_id, actor_key_id, request_id)
- SELECT $3::uuid, $4, $5, s.scopes, coalesce($6::timestamptz, statement_timestamp()), s.owner, NULLIF($7, '')::uuid, NULLIF($8, '')
-   FROM (SELECT array_agg(u.scope ORDER BY u.scope) AS scopes,
-                CASE WHEN count(DISTINCT ts.tenant_id) = 1 THEN min(ts.tenant_id::text)::uuid END AS owner
-           FROM unnest($1::text[]) AS u(scope) LEFT JOIN context_tenant_scopes ts ON ts.scope = u.scope
-          WHERE $2 = '' OR ts.tenant_id = NULLIF($2, '')::uuid) s
+ SELECT $3::uuid, $4, $5, s.scopes, coalesce($6::timestamptz, statement_timestamp()), NULLIF($2, '')::uuid, NULLIF($7, '')::uuid, NULLIF($8, '')
+   FROM (SELECT array_agg(u.scope ORDER BY u.scope) AS scopes FROM unnest($1::text[]) AS u(scope)
+          WHERE $2 = '' OR EXISTS (SELECT 1 FROM context_tenant_scopes ts WHERE ts.scope = u.scope AND ts.tenant_id = NULLIF($2, '')::uuid)) s
   WHERE s.scopes IS NOT NULL
  RETURNING id::text`
 
@@ -139,13 +143,16 @@ func (o *archiveOrder) open(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// nameFilesSQL names for the order $1 every published file its rows may be in.
+// nameFilesSQL names for the order $1 every published file its rows may be in:
+// one with rows of a scope of the order that was the tenant's or nobody's, or,
+// for an order without a tenant, anybody's.
 // A file whose every row is younger than the order holds none of them; a row
 // that shows no block goes by the start of its call, which the index of a file
 // does not carry, so such an order names a file without asking for its time.
 const nameFilesSQL = `INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id)
  SELECT e.id, c.id FROM context_call_archive_erasures e, context_call_archive_cold c
   WHERE e.id = $1::uuid AND ` + publishedFile + ` AND c.scopes ?| e.scopes
+    AND (e.tenant_id IS NULL OR EXISTS (SELECT 1 FROM unnest(e.scopes) AS s(scope) WHERE c.scopes->s.scope ?| ARRAY[e.tenant_id::text, '']))
     AND CASE e.covers WHEN 'scopes' THEN (c.first_row > e.as_of) IS NOT TRUE ELSE c.rows_without_block_ids > 0 END
  ON CONFLICT DO NOTHING`
 
@@ -214,18 +221,22 @@ func TenantColdArchives(ctx context.Context, pool *pgxpool.Pool, tenantID string
 }
 
 // purgeFilesSQL counts, for a dry run, the files a purge would name: behind
-// purgeGoneSQL, those with one of its blocks, and with $%d those with rows of the
-// scope that show no block. Pending: those that wait for an order of an earlier
-// deletion.
+// purgeGoneSQL, those with one of its blocks, and with $%[1]d those with rows of
+// the scope that show no block and were the owner's ($%[2]d) or nobody's. Pending:
+// those that wait for an order of an earlier deletion of the same owner; the
+// caller may be its admin, whom the deletions of others are none of the business.
 const purgeFilesSQL = `, f AS (
   SELECT c.id FROM ctx_call_archive_files_of(ARRAY(SELECT id FROM gone)) AS b(id) JOIN context_call_archive_cold c ON c.id = b.id WHERE ` + publishedFile + `
   UNION
-  SELECT c.id FROM context_call_archive_cold c WHERE $%d::bool AND ` + publishedFile + ` AND c.scopes ? $1::text AND c.rows_without_block_ids > 0
+  SELECT c.id FROM context_call_archive_cold c WHERE $%[1]d::bool AND ` + publishedFile + ` AND c.scopes ? $1::text AND c.rows_without_block_ids > 0
+     AND ($%[2]d::text = '' OR c.scopes->$1::text ?| ARRAY[$%[2]d::text, ''])
 )
-SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM context_call_archive_erasure_targets g WHERE g.archive_id = f.id AND g.applied_at IS NULL)) FROM f`
+SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM context_call_archive_erasure_targets g JOIN context_call_archive_erasures e ON e.id = g.erasure_id
+         WHERE g.archive_id = f.id AND g.applied_at IS NULL AND e.tenant_id IS NOT DISTINCT FROM NULLIF($%[2]d::text, '')::uuid)) FROM f`
 
-// purgeWouldReach is a dry run's ColdArchives; match and args are purgeMatch's.
-func purgeWouldReach(ctx context.Context, pool *pgxpool.Pool, match string, args []any, unfiltered bool) (*ColdArchives, error) {
+// purgeWouldReach is a dry run's ColdArchives; match and args are purgeMatch's,
+// owner is the scope's ("": nobody).
+func purgeWouldReach(ctx context.Context, pool *pgxpool.Pool, match string, args []any, unfiltered bool, owner string) (*ColdArchives, error) {
 	c := &ColdArchives{}
 	have, err := haveErasures(ctx, pool)
 	if err != nil || !have {
@@ -236,8 +247,8 @@ func purgeWouldReach(ctx context.Context, pool *pgxpool.Pool, match string, args
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold c WHERE `+publishedFile+`)`).Scan(&published); err != nil || !published {
 		return c, err
 	}
-	sql := fmt.Sprintf(purgeGoneSQL, match) + fmt.Sprintf(purgeFilesSQL, len(args)+1)
-	if err := pool.QueryRow(ctx, sql, append(append([]any{}, args...), unfiltered)...).Scan(&c.Matched, &c.Pending); err != nil {
+	sql := fmt.Sprintf(purgeGoneSQL, match) + fmt.Sprintf(purgeFilesSQL, len(args)+1, len(args)+2)
+	if err := pool.QueryRow(ctx, sql, append(append([]any{}, args...), unfiltered, owner)...).Scan(&c.Matched, &c.Pending); err != nil {
 		return c, fmt.Errorf("store: purge count files: %w", err)
 	}
 	return c, nil

@@ -108,46 +108,48 @@ type erasurePath struct {
 	covers string
 	// blocks: the path's rows show f.block; else they show none.
 	blocks bool
+	// byName: a server admin's, of a scope whoever owns it.
+	byName bool
 	run    func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error)
 }
 
 var erasurePaths = []erasurePath{
-	{"a filtered purge", "purge", "blocks", true, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
+	{"a filtered purge", "purge", "blocks", true, false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
 		res, err := f.purge(ctx, store.PurgeQuery{Scope: f.scope, Filter: store.PurgeFilter{Category: "learnings"}})
 		if err != nil {
 			return nil, err
 		}
 		return res.ColdArchives, nil
 	}},
-	{"a purge of a whole scope, its blocks", "purge", "blocks", true, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
+	{"a purge of a whole scope, its blocks", "purge", "blocks", true, false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
 		res, err := f.purge(ctx, store.PurgeQuery{Scope: f.scope})
 		if err != nil {
 			return nil, err
 		}
 		return res.ColdArchives, nil
 	}},
-	{"a purge of a whole scope, its rows without blocks", "purge", "scopes_without_blocks", false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
+	{"a purge of a whole scope, its rows without blocks", "purge", "scopes_without_blocks", false, false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
 		res, err := f.purge(ctx, store.PurgeQuery{Scope: f.scope})
 		if err != nil {
 			return nil, err
 		}
 		return res.ColdArchives, nil
 	}},
-	{"a clear of a tenant", "clear", "scopes", true, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
+	{"a clear of a tenant", "clear", "scopes", true, false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
 		res, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{TenantID: f.tenant, Scopes: []string{f.scope, f.other}, Stamp: f.stamp})
 		return res.ColdArchives, err
 	}},
-	{"a clear of a scope by its name", "clear", "scopes", false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
+	{"a clear of a scope by its name", "clear", "scopes", false, true, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
 		res, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{f.scope}, Stamp: f.stamp})
 		return res.ColdArchives, err
 	}},
-	{"the delete of a tenant, its blocks", "tenant_delete", "blocks", true, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
+	{"the delete of a tenant, its blocks", "tenant_delete", "blocks", true, false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
 		if err := store.PruneTenant(ctx, f.pool, f.tenant, f.stamp); err != nil {
 			return nil, err
 		}
 		return store.TenantColdArchives(ctx, f.pool, f.tenant), nil
 	}},
-	{"the delete of a tenant, its scopes", "tenant_delete", "scopes", false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
+	{"the delete of a tenant, its scopes", "tenant_delete", "scopes", false, false, func(ctx context.Context, f *erasureFixture) (*store.ColdArchives, error) {
 		if err := store.PruneTenant(ctx, f.pool, f.tenant, f.stamp); err != nil {
 			return nil, err
 		}
@@ -218,9 +220,13 @@ func TestErasureOrdersNameTheFiles(t *testing.T) {
 			if len(all) == 0 {
 				t.Fatal("no order")
 			}
+			tenant := f.tenant
+			if p.byName { // whoever owned the scope
+				tenant = ""
+			}
 			for _, o := range all {
-				if o.Deletion != all[0].Deletion || o.Reason != p.reason || o.Tenant != f.tenant || o.Actor != f.stamp.ActorKeyID || o.Request != f.stamp.RequestID || !o.Complete {
-					t.Errorf("order %+v, want one deletion, reason %s, tenant %s, the stamp %+v, complete", o, p.reason, f.tenant, f.stamp)
+				if o.Deletion != all[0].Deletion || o.Reason != p.reason || o.Tenant != tenant || o.Actor != f.stamp.ActorKeyID || o.Request != f.stamp.RequestID || !o.Complete {
+					t.Errorf("order %+v, want one deletion, reason %s, tenant %s, the stamp %+v, complete", o, p.reason, tenant, f.stamp)
 				}
 				if o.AsOf.Before(before.Add(-time.Minute)) || o.AsOf.After(time.Now().Add(time.Minute)) {
 					t.Errorf("an order as of %s", o.AsOf)
@@ -293,11 +299,66 @@ func TestErasureOrderDryRun(t *testing.T) {
 	if os := f.orders(t, ""); len(os) != 0 {
 		t.Errorf("dry runs wrote orders: %+v", os)
 	}
-	if _, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{f.scope}}); err != nil {
+	if _, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{TenantID: f.tenant, Scopes: []string{f.scope}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := dry(store.PurgeFilter{}); got != (store.ColdArchives{Matched: 2, Pending: 1}) {
 		t.Errorf("a dry run after a clear: %+v, want 2 files, one of them waiting for the clear's order", got)
+	}
+}
+
+// TestErasureLeavesTheFormerOwnersFiles: a scope name that belonged to another
+// tenant before, whose files are still there: no deletion of the tenant that has
+// it now names a file with rows of the former one alone, nor counts it, nor says
+// that it waits for that one's delete. A file written while nobody owned the
+// scope is named, and a server admin's clear by name reaches all of them.
+func TestErasureLeavesTheFormerOwnersFiles(t *testing.T) {
+	ctx := context.Background()
+	for _, p := range erasurePaths {
+		if p.covers == "blocks" {
+			continue // a block has one owner for good
+		}
+		t.Run(p.name, func(t *testing.T) {
+			f := newErasureFixture(t)
+			former := "0195a000-0000-7000-8000-00000000f0f0"
+			file := func(day int, owners map[string]int64) string {
+				return testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay.AddDate(0, 0, day), State: "cold",
+					Scopes: map[string]map[string]int64{f.scope: owners, "er-former": {former: 1}}, WithoutBlocks: 2})
+			}
+			formers, both, nobodys := file(0, map[string]int64{former: 2}), file(1, map[string]int64{former: 1, f.tenant: 1}), file(2, map[string]int64{"": 2})
+			// The former owner's delete, and one of a block of a third tenant in
+			// the file of both: this tenant's dry run speaks of neither.
+			if _, err := f.pool.Exec(ctx, `WITH e AS (INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of, completed_at, tenant_id)
+			    VALUES (uuidv7(), 'tenant_delete', 'scopes', ARRAY[$1::text], now(), now(), $2::uuid) RETURNING id)
+			  INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id) SELECT e.id, a::uuid FROM e, unnest($3::text[]) a`,
+				f.scope, former, []string{formers, both}); err != nil {
+				t.Fatal(err)
+			}
+			dry, err := store.PurgeScope(ctx, f.pool, store.PurgeQuery{Scope: f.scope, TenantID: f.tenant})
+			if err != nil || *dry.ColdArchives != (store.ColdArchives{Matched: 2}) {
+				t.Errorf("the dry run: %+v, %v; want 2 files, and nothing of what waits for others", dry.ColdArchives, err)
+			}
+			got, err := p.run(ctx, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]int{formers: 1, both: 2, nobodys: 1}
+			if p.byName {
+				want[formers] = 2
+			}
+			if n := int64(2 + want[formers] - 1); *got != (store.ColdArchives{Matched: n, Pending: n}) {
+				t.Errorf("the answer: %+v, want %d files", got, n)
+			}
+			for file, n := range want {
+				deletions := map[string]bool{}
+				for _, o := range f.orders(t, file) {
+					deletions[o.Deletion] = true
+				}
+				if len(deletions) != n {
+					t.Errorf("file %s waits for %d deletions, want %d (former %s, both %s, nobody's %s)", file, len(deletions), n, formers, both, nobodys)
+				}
+			}
+		})
 	}
 }
 

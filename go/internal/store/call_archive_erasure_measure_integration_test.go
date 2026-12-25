@@ -144,6 +144,14 @@ func TestErasureOrderCost(t *testing.T) {
 		}
 		t.Logf("%-58s %s: %d rows, %d files", "a clear of "+scope, time.Since(start).Round(100*time.Microsecond), res.Rows, res.ColdArchives.Matched)
 	}
+	if _, err := store.AssignTenantScope(ctx, f.pool, f.tenant, "er-many-9", nil); err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	if res, err = store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{TenantID: f.tenant, Scopes: []string{"er-many-9"}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%-58s %s: %d files", "the same for its owner", time.Since(start).Round(100*time.Microsecond), res.ColdArchives.Matched)
 	var id string
 	if err := f.pool.QueryRow(ctx, `SELECT id::text FROM er_ids WHERE n = 5000`).Scan(&id); err != nil {
 		t.Fatal(err)

@@ -30,10 +30,11 @@ type ArchiveQuestion struct {
 	Since, Until *time.Time
 }
 
-// ArchiveMatches is the number of rows per asked value that is there.
-type ArchiveMatches[B any] struct {
+// ArchiveMatches is the number of rows per asked value that is there; S and B
+// are what is known of a scope and of a block.
+type ArchiveMatches[S, B any] struct {
 	TenantID   map[string]int64 `json:"tenant_id,omitempty"`
-	Scope      map[string]int64 `json:"scope,omitempty"`
+	Scope      map[string]S     `json:"scope,omitempty"`
 	APIKeyID   map[string]int64 `json:"api_key_id,omitempty"`
 	ConsumerID map[string]int64 `json:"consumer_id,omitempty"`
 	BlockID    B                `json:"block_id,omitempty"`
@@ -61,8 +62,8 @@ type ArchiveReport struct {
 
 // ArchiveTableRows counts rows of context_call_archive.
 type ArchiveTableRows struct {
-	Rows    int64                            `json:"rows"`
-	Matches ArchiveMatches[map[string]int64] `json:"matches"`
+	Rows    int64                                   `json:"rows"`
+	Matches ArchiveMatches[int64, map[string]int64] `json:"matches"`
 	// RowsWithoutLog, for a question about a caller alone: rows of the range
 	// whose caller is not known, because their call has no context_llm_log row.
 	RowsWithoutLog *int64 `json:"rows_without_log,omitempty"`
@@ -82,9 +83,11 @@ type ArchiveFile struct {
 	LastRow    *time.Time `json:"last_row"`
 	Bytes      int64      `json:"bytes"`
 	SHA256     string     `json:"sha256"`
-	// Matches counts rows of the whole file; of a block the index says that it
-	// is in there, not how often.
-	Matches ArchiveMatches[[]string] `json:"matches"`
+	// Matches counts rows of the whole file: of a scope by the tenant that owned
+	// it when the file was written ("": nobody), because the name can have had
+	// several owners; of a block the index says that it is in there, not how
+	// often.
+	Matches ArchiveMatches[map[string]int64, []string] `json:"matches"`
 	// Unknown counts, per question asked, the rows that do not say it.
 	Unknown map[string]int64 `json:"rows_that_do_not_say,omitempty"`
 	// OnlyInFile: the rows are not in the table any more.
@@ -147,7 +150,7 @@ const reportFilesSQL = `WITH b AS (
 )
 SELECT c.id::text, c.state, c.generation, c.range_start, c.range_end, c.part, c.rows, c.first_row, c.last_row, c.file_bytes, encode(c.file_sha256, 'hex'),
        (SELECT jsonb_object_agg(k, c.tenants->k) FROM unnest($1::text[]) k WHERE c.tenants ? k),
-       (SELECT jsonb_object_agg(k, (SELECT sum(n::bigint) FROM jsonb_each_text(c.scopes->k) AS o(tenant, n))) FROM unnest($2::text[]) k WHERE c.scopes ? k),
+       (SELECT jsonb_object_agg(k, c.scopes->k) FROM unnest($2::text[]) k WHERE c.scopes ? k),
        (SELECT jsonb_object_agg(k, c.api_keys->k) FROM unnest($3::text[]) k WHERE c.api_keys ? k),
        (SELECT jsonb_object_agg(k, c.consumers->k) FROM unnest($4::text[]) k WHERE c.consumers ? k),
        b.ids, c.rows_without_tenant, c.rows_without_scope, c.rows_without_log, c.rows_without_block_ids,

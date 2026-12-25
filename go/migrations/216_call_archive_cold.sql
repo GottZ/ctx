@@ -50,8 +50,13 @@
 --                          to as_of
 --   scopes_without_blocks  every row that names one of scopes and shows no
 --                          block, of a call that began up to as_of
--- A scope name can get another owner later; as_of keeps the rows of that one
--- out. deletion_id is one purge, one clear or one tenant delete, which writes
+-- A scope name can pass from one tenant to the next. An order with a tenant_id
+-- over scopes therefore takes only rows whose scope belonged to that tenant, or to
+-- nobody, when their file was written (the owners in the maps under scopes, and
+-- scope_tenants of a row in the file); one without takes the names, whoever owned
+-- them. as_of alone does not keep the next owner out: a row carries the start of
+-- its call, and can name a scope its tenant got while the call ran.
+-- deletion_id is one purge, one clear or one tenant delete, which writes
 -- several orders. completed_at is NULL while the deletion runs, and stays NULL
 -- when it stopped part-way. Orders are the record of what was deleted, so
 -- nothing removes one, applied or not. No foreign key leads out of these five
@@ -190,7 +195,8 @@ CREATE TABLE IF NOT EXISTS context_call_archive_erasures (
     block_ids    UUID[]      STORAGE EXTERNAL,
     scopes       TEXT[],
     as_of        TIMESTAMPTZ NOT NULL,
-    -- The tenant whose data goes; NULL: a scope nobody owned.
+    -- The tenant whose data goes; NULL: a scope nobody owned, or one that a
+    -- server admin named, whoever owned it.
     tenant_id    UUID,
     -- Who asked for the deletion, and in which request.
     actor_key_id UUID,
