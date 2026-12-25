@@ -343,7 +343,7 @@ def test_int_two_folders_of_one_handover_do_not_stand_in_for_each_other(online):
             laptop,
             mode,
             peer,
-            SessionRef(id=session_in(home, folder, "T")),
+            SessionRef(id=session_in(home, folder, f"Two folders, {mode}")),
             confirm=lambda q: "yes",
             options=Options(refine="off", yes=True, hints=hints),
         )
