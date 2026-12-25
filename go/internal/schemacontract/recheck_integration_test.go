@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/testdb"
@@ -65,6 +64,67 @@ func TestRunCheckSingleFlight_ModeSourceDBOff(t *testing.T) {
 	}
 	if stored.ModeSource != SourceDB || findDrift(stored.Drifts, "contract.mode") == nil {
 		t.Errorf("stored report does not carry the same mode/finding: %+v", stored)
+	}
+}
+
+// TestRunCheckSingleFlight_WhatItsAgeCountsBy: a check hands its report a time of
+// the clock that nobody sets, and how long the check before it took.
+func TestRunCheckSingleFlight_WhatItsAgeCountsBy(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	before := latestReport.Load()
+	t.Cleanup(func() { latestReport.Store(before) })
+	StoreReport(Report{Status: StatusOK, took: time.Hour})
+	report, err := RunCheckSingleFlight(context.Background(), pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(report.read.String(), " m=") || !report.read.After(report.CheckedAt) {
+		t.Errorf("read %s, checked_at %s: want the end of the check, with its monotonic reading, behind its begin", report.read, report.CheckedAt)
+	}
+	if report.took <= 0 || report.tookBefore != time.Hour {
+		t.Errorf("took %s, the one before %s; want its own and the stored one's", report.took, report.tookBefore)
+	}
+}
+
+// TestLatestReport_AfterACheckThatWaited: a check behind a lock reads the schema
+// once the lock is gone, so its report is of now, however long it waited, and no
+// re-check is overdue. Counted from the begin of the check, an ok of this moment
+// read as unchecked until the next one.
+func TestLatestReport_AfterACheckThatWaited(t *testing.T) {
+	t.Setenv(EnvContractMode, "")
+	ctx, cancel := context.WithTimeout(context.Background(), testdb.CommitHoldBound)
+	defer cancel()
+	pool := testdb.SetupTestDB(t)
+	stored, every := latestReport.Load(), recheckEvery.Load()
+	t.Cleanup(func() { latestReport.Store(stored); recheckEvery.Store(every) })
+	first, err := RunCheckSingleFlight(ctx, pool)
+	if err != nil || first.Status != StatusOK {
+		t.Fatalf("first check: status=%s err=%v, want ok", first.Status, err)
+	}
+	const pause = time.Second
+	recheckEvery.Store(&cadence{pause: pause, since: time.Now().Add(-time.Hour)})
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	checked := runCheckAsync(ctx, pool)
+	time.Sleep(staleAfter*(pause+first.took) + pause) // a report does not live that long
+	if got, _ := LatestReport(); got.Status != StatusUnchecked {
+		t.Fatalf("behind the lock: status %s, want unchecked: not the case under test", got.Status)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if own := <-checked; own.err != nil || own.report.Status != StatusOK {
+		t.Fatalf("the check that waited: status=%s err=%v, want ok", own.report.Status, own.err)
+	}
+	if got, _ := LatestReport(); got.Status != StatusOK || got.Stale != "" || time.Duration(got.AgeSeconds)*time.Second >= got.took {
+		t.Errorf("once the lock is gone: status %s, age %d s after a check of %s, stale %q; want ok, of now", got.Status, got.AgeSeconds, got.took, got.Stale)
 	}
 }
 
@@ -202,63 +262,91 @@ func (c *cancelOnQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data p
 
 func (c *cancelOnQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// TestRunCheckSingleFlight_DatabaseFailureThenCallerGoneStoresUnchecked
-// (issue #761, point 2): a check that failed on the database, whose caller
-// went away afterwards, during the read of contract.mode, is a check that
-// could not run. Its report replaces the stored one with unchecked. The
-// exception for a gone caller decided by the context's state when the run
-// ended, not by the error Check returned, and kept the stored ok.
-func TestRunCheckSingleFlight_DatabaseFailureThenCallerGoneStoresUnchecked(t *testing.T) {
+// waitCheckOver waits until no check runs.
+func waitCheckOver(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); checkBegan.Load() != nil; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a check still runs after 30 s")
+		}
+	}
+}
+
+// TestRunCheckSingleFlight_CallerGoneAtTheModeStoresAWholeReport: a caller goes
+// away in the last read of its check, that of contract.mode. The check stores
+// what it found, with the mode the database holds. Before, the read failed with
+// the caller, and the report was stored with the mode warn that an unset
+// contract.mode has. A check that had failed on the database by then is one
+// that could not run (issue #761, point 2): unchecked.
+func TestRunCheckSingleFlight_CallerGoneAtTheModeStoresAWholeReport(t *testing.T) {
 	t.Setenv(EnvContractMode, "")
 	admin, dsn := testdb.SetupTestDBWithDSN(t)
 	bg := context.Background()
-	if _, err := RunCheckSingleFlight(bg, admin); err != nil {
-		t.Fatalf("first check: %v", err)
+	if _, err := admin.Exec(bg, `INSERT INTO context_settings (scope, key, value) VALUES ('_global', 'contract.mode', '"enforce"')`); err != nil {
+		t.Fatalf("contract.mode: %v", err)
 	}
-	if stored, ok := LatestReport(); !ok || stored.Status != StatusOK {
-		t.Fatalf("stored after the first check: ok=%v status=%s, want ok", ok, stored.Status)
-	}
-
 	// A role that may not read _migrations: Check fails on the database
 	// (42501) in its migration-integrity step, after the introspection.
 	const role = "contract_nomig_761"
 	if _, err := admin.Exec(bg, `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '`+role+
-		`') THEN CREATE ROLE `+role+` LOGIN PASSWORD 'role761' NOSUPERUSER; END IF; END $$`); err != nil {
+		`') THEN CREATE ROLE `+role+` LOGIN PASSWORD 'role761' NOSUPERUSER; END IF; END $$;
+		GRANT SELECT ON context_settings TO `+role); err != nil {
 		t.Fatalf("role: %v", err)
 	}
 	u, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatalf("parse dsn: %v", err)
 	}
-	u.User = url.UserPassword(role, "role761")
-	cfg, err := pgxpool.ParseConfig(u.String())
-	if err != nil {
-		t.Fatalf("pool config: %v", err)
-	}
-	ctx, cancel := context.WithCancel(bg)
-	defer cancel()
-	tracer := &cancelOnQuery{needle: "FROM context_settings WHERE scope = '_global' AND key = 'contract.mode'", cancel: cancel}
-	cfg.ConnConfig.Tracer = tracer
-	pool, err := pgxpool.NewWithConfig(bg, cfg)
-	if err != nil {
-		t.Fatalf("pool of %s: %v", role, err)
-	}
-	t.Cleanup(pool.Close)
+	noMigrations := *u
+	noMigrations.User = url.UserPassword(role, "role761")
+	for _, tc := range []struct{ name, dsn, status string }{
+		{"the check found nothing", u.String(), StatusOK},
+		{"the check had failed", noMigrations.String(), StatusUnchecked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if r, err := RunCheckSingleFlight(bg, admin); err != nil || r.Status != StatusOK || r.Mode != ModeEnforce {
+				t.Fatalf("first check: status=%s mode=%s err=%v, want ok in mode enforce", r.Status, r.Mode, err)
+			}
+			first, _ := LatestReport()
+			cfg, err := pgxpool.ParseConfig(tc.dsn)
+			if err != nil {
+				t.Fatalf("pool config: %v", err)
+			}
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			tracer := &cancelOnQuery{needle: "FROM context_settings WHERE scope = '_global' AND key = 'contract.mode'", cancel: cancel}
+			cfg.ConnConfig.Tracer = tracer
+			pool, err := pgxpool.NewWithConfig(bg, cfg)
+			if err != nil {
+				t.Fatalf("pool: %v", err)
+			}
+			t.Cleanup(pool.Close)
 
-	report, err := RunCheckSingleFlight(ctx, pool)
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "42501" || errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want the database's 42501 and no cancellation", err)
+			_, _ = RunCheckSingleFlight(ctx, pool) // its answer goes to nobody
+			waitCheckOver(t)
+			if !tracer.fired {
+				t.Fatal("the caller did not go away during the read of contract.mode: not the case under test")
+			}
+			stored, _ := LatestReport()
+			if stored.CheckedAt.Equal(first.CheckedAt) || stored.Status != tc.status || stored.Mode != ModeEnforce {
+				t.Errorf("stored: new=%v status=%s mode=%s, want the check's own, %s in mode enforce",
+					!stored.CheckedAt.Equal(first.CheckedAt), stored.Status, stored.Mode, tc.status)
+			}
+		})
 	}
-	if !tracer.fired || !errors.Is(ctx.Err(), context.Canceled) {
-		t.Fatalf("the caller did not go away during the read of contract.mode (fired=%v ctx=%v): not the case under test", tracer.fired, ctx.Err())
-	}
-	if report.Status != StatusUnchecked {
-		t.Errorf("returned status = %s, want unchecked", report.Status)
-	}
-	stored, ok := LatestReport()
-	if !ok || stored.Status != StatusUnchecked {
-		t.Errorf("stored report: ok=%v status=%s, want unchecked (the check failed on the database before its caller went away)", ok, stored.Status)
+}
+
+// TestRunCheckSingleFlight_CallerGoneKnowsTheMode: a caller whose context has
+// ended gets no report of a check, but the mode of the environment: a boot that
+// is stopped during its check still refuses to start in mode enforce.
+func TestRunCheckSingleFlight_CallerGoneKnowsTheMode(t *testing.T) {
+	t.Setenv(EnvContractMode, ModeEnforce)
+	pool := testdb.SetupTestDB(t)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	r, err := RunCheckSingleFlight(gone, pool)
+	if !errors.Is(err, context.Canceled) || r.Status != StatusUnchecked || r.Mode != ModeEnforce || r.ModeSource == "" {
+		t.Errorf("status=%s mode=%q source=%q err=%v, want unchecked in mode enforce", r.Status, r.Mode, r.ModeSource, err)
 	}
 }
 
@@ -348,26 +436,10 @@ func staleOKBeforeALeftover(t *testing.T) *pgxpool.Pool {
 // TestRunCheckSingleFlight_RefreshWaitsForTheCheckInFlight (issue #761,
 // point 3): a caller that asks for a check while one runs waits for it and
 // answers its report. It answered the stored report at once, and since #757
-// that can be the ok from before a refresh whose caller went away: ctx
-// contract, test.sh T07 and state.sh read ok while the check in flight finds
-// the leftover.
+// that can be an ok from before the change the check in flight finds.
 func TestRunCheckSingleFlight_RefreshWaitsForTheCheckInFlight(t *testing.T) {
 	pool := staleOKBeforeALeftover(t)
 	bg := context.Background()
-
-	// The refresh whose caller goes away in the pause: the stored ok stays.
-	gone, cancel := context.WithCancel(bg)
-	saved := recheckInvalidIndexWait
-	countSecondReads(t, func(ctx context.Context) error {
-		cancel()
-		return saved(ctx)
-	})
-	if _, err := RunCheckSingleFlight(gone, pool); !errors.Is(err, context.Canceled) {
-		t.Fatalf("the refresh whose caller went away: err=%v, want context.Canceled", err)
-	}
-	if stored, _ := LatestReport(); stored.Status != StatusOK {
-		t.Fatalf("stored after the cancelled refresh: %s, want the ok from before: not the case under test", stored.Status)
-	}
 
 	entered, release := holdCheckInPause(t)
 	before := checkRunCount.Load()
@@ -390,11 +462,10 @@ func TestRunCheckSingleFlight_RefreshWaitsForTheCheckInFlight(t *testing.T) {
 	}
 }
 
-// TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayRunsItsOwn
-// (issue #761, point 3): the check a caller waits for can end without a
-// report, because its own caller went away; the waiter then runs a check of
-// its own instead of answering the stored report.
-func TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayRunsItsOwn(t *testing.T) {
+// TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayGetsItsReport: the
+// caller that started a check goes away while another waits for it. The check
+// goes on, and the waiter gets its report: no second one runs.
+func TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayGetsItsReport(t *testing.T) {
 	pool := staleOKBeforeALeftover(t)
 	bg := context.Background()
 	gone, cancel := context.WithCancel(bg)
@@ -407,21 +478,21 @@ func TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayRunsItsOwn(t *tes
 	waiter := runCheckAsync(bg, pool)
 	answeredWhileHeld(t, waiter, release, held)
 	cancel()
+	if f := <-held; !errors.Is(f.err, context.Canceled) || f.report.Status != StatusUnchecked {
+		t.Errorf("the caller that went away: status=%s err=%v, want unchecked and context.Canceled at once", f.report.Status, f.err)
+	}
 	close(release)
 
-	if f := <-held; !errors.Is(f.err, context.Canceled) {
-		t.Fatalf("the check whose caller went away: err=%v, want context.Canceled", f.err)
-	}
 	w := <-waiter
 	if w.err != nil {
 		t.Fatalf("the waiter: %v", w.err)
 	}
 	wantInactive(t, w.report, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
 	if stored, _ := LatestReport(); !stored.CheckedAt.Equal(w.report.CheckedAt) {
-		t.Errorf("stored a report of %v, the waiter's check one of %v: want the waiter's", stored.CheckedAt, w.report.CheckedAt)
+		t.Errorf("stored a report of %v, the waiter's is one of %v: want the same", stored.CheckedAt, w.report.CheckedAt)
 	}
-	if n := checkRunCount.Load() - before; n != 2 {
-		t.Errorf("%d checks ran, want 2 (the one whose caller went away and the waiter's own)", n)
+	if n := checkRunCount.Load() - before; n != 1 {
+		t.Errorf("%d checks ran, want the one", n)
 	}
 }
 

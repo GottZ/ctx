@@ -3752,7 +3752,9 @@ const ActionBlobWrite = "blob-write"
 // blobID may be empty. A blob write books its row BEFORE the upsert runs, as
 // an INTENT: the expensive work must cost budget even when it ends in a
 // constraint violation, and the id it would carry is not known yet. The caller
-// fills it in afterwards via AttributeAccessBlob, addressing the returned id.
+// fills it in afterwards via AttributeAccessBlob, addressing the returned id, or
+// takes the row back (TakeBackAccess) when the write ends with nothing stored
+// for a cause that is not the request's.
 //
 // principal_id is derived from the acting key in SQL exactly as in LogAccess.
 func LogAccessRef(ctx context.Context, pool *pgxpool.Pool, apiKeyID, blobID, action string) (string, error) {
@@ -3761,17 +3763,30 @@ func LogAccessRef(ctx context.Context, pool *pgxpool.Pool, apiKeyID, blobID, act
 		blob = &blobID
 	}
 	var logID string
-	err := pool.QueryRow(ctx,
-		`INSERT INTO context_access_log (api_key_id, blob_id, action, metadata, principal_id)
-		 VALUES ($1::uuid, $2::uuid, $3, '{}'::jsonb,
-		         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))
-		 RETURNING id::text`,
-		apiKeyID, blob, action,
-	).Scan(&logID)
+	// In a bracket, so that a request that ends in the commit learns the id of
+	// the row (pgxdb.WithAwaitedCommit): without it nobody can take it back.
+	err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`INSERT INTO context_access_log (api_key_id, blob_id, action, metadata, principal_id)
+			 VALUES ($1::uuid, $2::uuid, $3, '{}'::jsonb,
+			         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))
+			 RETURNING id::text`,
+			apiKeyID, blob, action,
+		).Scan(&logID)
+	})
 	if err != nil {
 		return "", fmt.Errorf("store: log access ref: %w", requestKeyGoneOr(err))
 	}
 	return logID, nil
+}
+
+// TakeBackAccess removes an intent booked by LogAccessRef whose write ended with
+// nothing stored. By primary key, like the attribution.
+func TakeBackAccess(ctx context.Context, pool *pgxpool.Pool, logID string) error {
+	if _, err := pool.Exec(ctx, `DELETE FROM context_access_log WHERE id = $1::uuid`, logID); err != nil {
+		return fmt.Errorf("store: take back access: %w", err)
+	}
+	return nil
 }
 
 // AttributeAccessBlob attaches a blob id to an access log row booked earlier by
@@ -4421,7 +4436,11 @@ func GuardResolveBatch(ctx context.Context, pool *pgxpool.Pool, ids []string, re
 		return nil, nil, err
 	}
 	if !archive {
-		resolved, skipped = keepVerdictArchives(ctx, pool, resolved, skipped, writeScopes)
+		// The list is committed: the blocks after it are not left out for a
+		// client that has gone, whose call would have ended half done.
+		kctx, stop := pgxdb.Outlive(ctx, followUp)
+		defer stop()
+		resolved, skipped = keepVerdictArchives(kctx, pool, resolved, skipped, writeScopes)
 	}
 	return resolved, skipped, nil
 }
@@ -4431,10 +4450,16 @@ func GuardResolveBatch(ctx context.Context, pool *pgxpool.Pool, ids []string, re
 // (keepVerdictArchive, one transaction per block — each is independent), so a
 // tenant can take back a whole page of the guard list's archived_dup view at
 // once (review M2 of #635). A live twin keeps the id skipped as
-// "live_twin"; an error keeps it skipped as before, logged.
+// "live_twin"; an error keeps it skipped as before, logged. Once ctx is over
+// the ids left stay skipped, in one line.
 func keepVerdictArchives(ctx context.Context, pool *pgxpool.Pool, resolved []Block, skipped []GuardSkip, writeScopes []string) ([]Block, []GuardSkip) {
 	kept := skipped[:0:0]
-	for _, sk := range skipped {
+	for i, sk := range skipped {
+		if err := ctx.Err(); err != nil {
+			slog.Warn("store: guard resolve batch: keep of verdict archives given up", "ids_left", len(skipped)-i, "error", err)
+			kept = append(kept, skipped[i:]...)
+			break
+		}
 		if sk.Reason != "already_archived" {
 			kept = append(kept, sk)
 			continue

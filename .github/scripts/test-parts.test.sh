@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Checks test-parts.sh: the flags of the parts, that `go test` with them runs
-# every test of a package once (a throwaway module, its test names chosen to
-# lie on both sides of the cut and outside its alphabet), that `complete`
-# fails on every way a test can be lost, and that ci.yml has a row for every
-# part and the job that checks them. Runs in the lint job of ci.yml and locally:
+# Checks test-parts.sh: that the parts share a shard's tests by their recorded
+# seconds, that `go test` with their flags runs every test of a package once (a
+# throwaway module), that `complete` fails on every way a test can be lost,
+# that `budget` speaks up past half of the time and names the tests that grew,
+# that `record` writes what the next cut reads, and that ci.yml has a row for
+# every part and the job that checks them. Runs in the lint job of ci.yml and
+# locally:
 #
 #   bash .github/scripts/test-parts.test.sh
 #
@@ -18,11 +20,12 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 failed=0 case_no=0 out="" rc=0
-# The cases run on cuts of their own, so moving the real cut does not touch
-# them: cut_as writes the script with the patterns given for handler.
-cut_as() { sed "s/^  \[handler\]=.*/  [handler]='$1'/" "$SCRIPT"; } # <patterns>
-cut_as '^Test[A-F]' >"$WORK/two.sh"
-cut_as '^TestA ^Test[A-F]' >"$WORK/three.sh"
+# The cases run on numbers of parts and a record of their own, so a new part or
+# a new record does not touch them.
+in_parts() { sed "s/^  \[handler\]=.*/  [handler]=$1/" "$SCRIPT"; } # <parts>
+in_parts 2 >"$WORK/two.sh"
+in_parts 3 >"$WORK/three.sh"
+export RECORD="$WORK/seconds"
 run() { out=$(bash "$WORK/two.sh" "$@" 2>&1) && rc=0 || rc=$?; }
 check() { # name function [args]
   local name=$1
@@ -40,26 +43,47 @@ says() { [ "$rc" = "$1" ] && grep -qF -- "$2" <<<"$out"; } # <rc> <text>
 
 export GITHUB_RUN_ATTEMPT=1 PARTS_RESULT=success
 
-run flags handler-1
-check "the first part runs its pattern" says 0 "-run=^Test[A-F]"
-run flags handler-2
-check "the last part runs what the pattern leaves" says 0 "-skip=^Test[A-F]"
-run flags handler-3
+# Five tests: the one with the last name takes longer than the others
+# together, and TestNew has no row, so it counts 1 s, as the row `*` says.
+cat >"$RECORD" <<'TXT'
+# head
+handler * 1.000
+handler TestMid 6.0
+handler TestSmallA 2.0
+handler TestSmallB 2.0
+handler TestWorst 12.0
+store TestMid 100.0
+TXT
+printf '%s\n' TestSmallA TestWorst TestMid TestNew TestSmallB BenchmarkX "ok  	example.com/x	0.1s" >"$WORK/five.log"
+run flags handler-1 "$WORK/five.log"
+check "the slowest test fills a part" says 0 "-run=^(TestWorst)\$"
+run flags handler-2 "$WORK/five.log"
+check "the others share the next part, a test without a row among them" says 0 "-run=^(TestMid|TestNew|TestSmallA|TestSmallB)\$"
+check "a part says how much the record gives it" says 0 "handler-2 runs 4 of 5 tests, 11 s by the record"
+run flags handler-3 "$WORK/five.log"
 check "a part behind the last is refused" says 1 "handler has the parts 1 to 2"
-run flags oai-1
-check "a shard without a cut is refused" says 1 "shard oai is not cut into parts"
-
-# The rule for more than two parts: part 2 skips part 1,
-# part 3 skips both.
-three() {
-  [ "$(bash "$WORK/three.sh" flags handler-1)" = "-run=^TestA" ] &&
-    [ "$(bash "$WORK/three.sh" flags handler-2)" = "-run=^Test[A-F] -skip=^TestA" ] &&
-    [ "$(bash "$WORK/three.sh" flags handler-3)" = "-skip=^TestA|^Test[A-F]" ]
+run flags rest-1 "$WORK/five.log"
+check "a shard that does not run in parts is refused" says 1 "shard rest does not run in parts"
+echo TestOne >"$WORK/one.log"
+run flags handler-2 "$WORK/one.log"
+check "a part without a test is refused, not run as a whole" says 1 "no test for handler-2"
+# Tests of one initial, as a new feature brings them: no part gets them all.
+growth() {
+  local i n
+  for ((i = 1; i <= 90; i++)); do echo "TestSearchNew$i"; done >"$WORK/growth.log"
+  for i in 1 2 3; do
+    n=$(bash "$WORK/three.sh" flags "handler-$i" "$WORK/growth.log" 2>/dev/null | tr '|' '\n' | grep -c New)
+    [ "$n" = 30 ] || { out="part $i has $n of 90 new tests"; return 1; }
+  done
 }
-check "three parts skip what the parts before them run" three
+check "ninety new tests of one initial spread over the parts" growth
+printf '# head\n' >"$RECORD"
+run flags handler-1 "$WORK/growth.log"
+check "without a record the parts are even by number" says 0 "handler-1 runs 45 of 90 tests"
 
-# A shard of two packages that share a test name, with names no letter range
-# covers, a fuzz target, an example and a benchmark (listed, never run).
+# A shard of two packages that share a test name, with names outside ASCII, a
+# subtest named like a test, a fuzz target, an example and a benchmark (listed,
+# never run).
 mkdir -p "$WORK/mod/sub"
 printf 'module example.com/parts\n\ngo 1.24\n' >"$WORK/mod/go.mod"
 cat >"$WORK/mod/a_test.go" <<'GO'
@@ -88,21 +112,22 @@ import "testing"
 func TestAlpha(t *testing.T) {}
 func TestZulu(t *testing.T)  {}
 GO
-# parts <cut script>: runs every part of the module as ci.yml runs a shard and
+# parts <script> <n>: runs every part of the module as ci.yml runs a shard and
 # leaves the lists where the complete job finds them.
 parts() {
-  local script=$1 i n=$2 d
-  local -a flags
+  local script=$1 i n=$2 d flag
   rm -rf "$WORK/lists"
+  (cd "$WORK/mod" && go test -list . ./... >"$WORK/list.log") || return 1
   for ((i = 1; i <= n; i++)); do
     d="$WORK/lists/integration-tests-handler-$i"
     mkdir -p "$d"
-    read -r -a flags <<<"$(bash "$script" flags "handler-$i")"
-    (cd "$WORK/mod" && go test -v -count=1 "${flags[@]}" ./... >"$WORK/run.log" 2>&1 && go test -list . ./... >"$WORK/list.log") || {
+    flag=$(bash "$script" flags "handler-$i" "$WORK/list.log" 2>/dev/null) || return 1
+    (cd "$WORK/mod" && go test -v -count=1 "$flag" ./... >"$WORK/run.log" 2>&1) || {
       cat "$WORK/run.log"
       return 1
     }
-    bash "$script" ran "$WORK/run.log" >"$d/ran.txt" && bash "$script" listed "$WORK/list.log" >"$d/listed.txt" || return 1
+    bash "$script" ran "$WORK/run.log" >"$d/ran.txt" && bash "$script" seconds "$WORK/run.log" >"$d/seconds.txt" &&
+      bash "$script" listed "$WORK/list.log" >"$d/listed.txt" || return 1
     echo 1 >"$d/attempt.txt"
   done
 }
@@ -110,7 +135,7 @@ two_parts() {
   parts "$WORK/two.sh" 2 || return 1
   run complete handler "$WORK/lists"
   says 0 "the 2 parts of handler ran every test of the shard exactly once" &&
-    says 0 "handler-1 ran 3 of 10 tests" && says 0 "handler-2 ran 7 of 10 tests"
+    says 0 "handler-1 ran 5 of 10 tests in 0 s" && says 0 "handler-2 ran 5 of 10 tests in 0 s"
 }
 check "two parts of a real go test run every test once" two_parts
 cp -r "$WORK/lists" "$WORK/good"
@@ -124,15 +149,15 @@ check "three parts of a real go test run every test once" three_parts
 broken() { rm -rf "$WORK/lists"; cp -r "$WORK/good" "$WORK/lists"; } # a fresh copy to break
 P=$WORK/lists/integration-tests-handler
 broken
-sed -i '/^TestZulu$/d' "$P-2/ran.txt"
+sed -i '/^TestZulu$/d' "$P-1/ran.txt"
 run complete handler "$WORK/lists"
 check "a listed test that no part ran is red and named" says 1 "in no part: TestZulu"
 broken
-sed -i '0,/^TestAlpha$/{/^TestAlpha$/d}' "$P-1/ran.txt"
+sed -i '0,/^TestAlpha$/{/^TestAlpha$/d}' "$P-2/ran.txt"
 run complete handler "$WORK/lists"
 check "one of two tests of the same name missing is red" says 1 "in no part: TestAlpha"
 broken
-echo TestAlpha >>"$P-2/ran.txt"
+echo TestAlpha >>"$P-1/ran.txt"
 run complete handler "$WORK/lists"
 check "a test that two parts ran is red and named" says 1 "more often than listed: TestAlpha"
 broken
@@ -158,25 +183,94 @@ echo "ok  	example.com/parts	0.1s" >"$WORK/quiet.log"
 run ran "$WORK/quiet.log"
 check "a log without -v is no list of tests" says 1 "no test ran in"
 
-# ci.yml: a row in integration-tests for every part of every cut shard, and a
-# row for the shard in integration-tests-complete.
+# The time against the budget, from the log of a package that ran into its
+# -timeout of 15 minutes: one test grew, one is new, one took its usual time.
+cat >"$RECORD" <<'TXT'
+# head
+handler * 0.100
+handler TestBig 10.0
+handler TestMid 6.0
+TXT
+log_of() { # <the package's line>
+  printf '%s\n' '=== RUN   TestBig' '--- PASS: TestBig (400.25s)' '    --- PASS: TestBig/sub (400.00s)' '--- PASS: TestNew (20.00s)' \
+    '--- FAIL: TestMid (3.00s)' '--- PASS: TestMid (2.00s)' "$1" 'ok  	example.com/small	1.0s' 'FAIL	example.com/broken [build failed]' >"$WORK/budget.log"
+}
+log_of 'FAIL	example.com/handler	900.2s'
+run seconds "$WORK/budget.log"
+check "the seconds of a log are those of its top-level tests, two of one name together" test "$out" = "$(printf '%s\n' 'TestBig 400.25' 'TestMid 5.00' 'TestNew 20.00')"
+run budget handler-2 15m "$WORK/budget.log"
+check "past half of the budget there is an annotation, and no red" says 0 "::warning title=handler-2 is past half of its time budget::example.com/handler took 900 s of the 900 s of go test -timeout (100 %)"
+check "it names the tests that are slower than recorded, the worst first" says 0 "Slower than recorded: TestBig 400 s (10 s recorded), TestNew 20 s (not recorded)."
+OVER_BUDGET=error run budget handler-2 15m "$WORK/budget.log"
+check "the nightly run is red then" says 1 "::error title=handler-2 is past half of its time budget::"
+log_of 'ok  	example.com/handler	450.0s	coverage: 50.0% of statements'
+OVER_BUDGET=error run budget handler-2 15m "$WORK/budget.log"
+in_budget() { says 0 "handler-2: example.com/handler took 450 s of the 900 s" && ! says 0 "::"; }
+check "up to half of it there is the number alone" in_budget
+log_of 'ok  	example.com/handler	450.9s	coverage: 50.0% of statements'
+run budget handler-2 15m "$WORK/budget.log"
+check "a green package just past half of it is one too" says 0 "::warning title=handler-2 is past half of its time budget::example.com/handler took 451 s"
+printf 'ok  	example.com/second	500.0s\n' >>"$WORK/budget.log"
+run budget rest 15m "$WORK/budget.log"
+unrecorded() { says 0 "::example.com/handler took 451 s" && says 0 "::example.com/second took 500 s" && ! says 0 "Slower than recorded"; }
+check "a shard without a record says the time of each such package" unrecorded
+run budget handler-2 15m "$WORK/none.log"
+check "without a log there is nothing to add to the red step before" says 0 "no test ran"
+run budget handler-2 1h "$WORK/budget.log"
+check "a budget in another unit is refused" says 1 "want whole minutes"
+
+# The record: the median of the runs, a row for each test slower than the
+# average, the others in the row `*`; a run that lacks a part does not count,
+# and a shard without a run keeps its rows.
+ran_as() { # <run> <part> <seconds of TestBig> <of TestMid>
+  mkdir -p "$WORK/runs/$1/integration-tests-handler-$2"
+  printf '%s\n' TestBig TestMid TestNew >"$WORK/runs/$1/integration-tests-handler-$2/listed.txt"
+  printf '%s\n' "TestBig $3" "TestMid $4" >"$WORK/runs/$1/integration-tests-handler-$2/seconds.txt"
+}
+big=(0 9.00 10.00 50.00)
+for i in 1 2 3; do
+  ran_as "$i" 1 "${big[i]}" 1.00
+  mkdir -p "$WORK/runs/$i/integration-tests-handler-2"
+  cp "$WORK/runs/$i/integration-tests-handler-1/listed.txt" "$WORK/runs/$i/integration-tests-handler-2/"
+  echo "TestNew 0.50" >"$WORK/runs/$i/integration-tests-handler-2/seconds.txt"
+done
+ran_as 4 1 1000.00 1.00
+printf 'store * 2.000\nstore TestKept 7.0\n' >>"$RECORD"
+run record "$WORK"/runs/[1-4]
+check "a run without one of the parts does not count" says 0 "runs/4: not every test of handler has its seconds"
+check "the record is the median of the runs, and a shard without one keeps its rows" \
+  diff "$RECORD" <(printf '%s\n' '# head' 'handler * 0.750' 'handler TestBig 10.0' 'store * 2.000' 'store TestKept 7.0')
+unset RECORD
+
+# ci.yml: a row in integration-tests for every part of every shard, and a row
+# for the shard in integration-tests-complete. And the record that is in the
+# repository has rows for each of the shards and for no other.
 job() { awk -v j="  $1:" '$0 == j { on = 1; next } on && /^  [A-Za-z_][A-Za-z0-9_-]*:$/ { exit } on' "$CI_YML"; }
-rows_match_the_cut() {
-  local shard part i want="" have
-  while read -r shard; do
-    i=1
-    while part="$shard-$i" && bash "$SCRIPT" flags "$part" >/dev/null 2>&1; do
-      want+="$part "
-      i=$((i + 1))
-    done
+shards=$(sed -n 's/^  \[\([a-z]*\)\]=\([0-9]*\)$/\1 \2/p' "$SCRIPT")
+rows_match_the_parts() {
+  local shard n i want="" have
+  while read -r shard n; do
+    for ((i = 1; i <= n; i++)); do want+="$shard-$i "; done
     out="no row for $shard in integration-tests-complete"
     job integration-tests-complete | grep -qE "^ +shard: \[(.*, )?$shard(, .*)?\]$" || return 1
-  done < <(sed -n "s/^  \[\([a-z]*\)\]='.*/\1/p" "$SCRIPT")
+  done <<<"$shards"
   have=$(job integration-tests | awk '$1 == "-" && $2 == "shard:" { s = $3 } $1 == "part:" && $2 == "true" { printf "%s ", s }')
-  out="ci.yml has the parts: $have— the cut: $want"
-  [ -n "$want" ] && [ "$(tr ' ' '\n' <<<"$have" | sort)" = "$(tr ' ' '\n' <<<"$want" | sort)" ]
+  out="ci.yml has the parts: $have— the script: $want"
+  [ -n "$shards" ] && [ "$(tr ' ' '\n' <<<"$have" | sort)" = "$(tr ' ' '\n' <<<"$want" | sort)" ]
 }
-check "ci.yml runs every part of the cut and checks the shard" rows_match_the_cut
+check "ci.yml runs every part and checks the shard" rows_match_the_parts
+every_job_says_its_time() {
+  out=$(job integration-tests | grep -A6 'name: The time against the package budget')
+  grep -qF "if: \${{ !cancelled() && steps.tests.outcome != 'skipped' }}" <<<"$out" &&
+    grep -qF "OVER_BUDGET: \${{ github.event_name == 'schedule' && 'error' || 'warning' }}" <<<"$out" &&
+    grep -qF 'test-parts.sh budget "${{ matrix.shard }}" "${{ matrix.pkg_timeout }}"' <<<"$out"
+}
+check "every integration job ends with its time, red in the nightly run alone" every_job_says_its_time
+recorded_shards() {
+  out=$(diff <(awk '!/^#/ && NF == 3 && $2 == "*" { print $1 }' "$HERE/test-parts.seconds" | sort) <(cut -d' ' -f1 <<<"$shards" | sort)) &&
+    out=$(awk '!/^#/ && !(NF == 3 && $2 ~ /^([A-Z]|\*$)/ && $3 ~ /^[0-9]+\.[0-9]+$/)' "$HERE/test-parts.seconds") && [ -z "$out" ]
+}
+check "the record has every shard, and no other" recorded_shards
 
 echo "test-parts.test: $failed failed"
 [ "$failed" = 0 ]

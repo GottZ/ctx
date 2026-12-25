@@ -34,6 +34,11 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   configuration. Any failure blocks (Hermes treats a raising ``pre_tool_call`` as a block as well).
 * ``transform_llm_output`` (member profiles): a member's final answer loses attachment directives, host paths
   and pings (``dsp.turn.answer``); registered with ``hold_stream`` there, so nothing unfiltered streams to Discord.
+
+Where the operator has members' turns run in a second Hermes (``dsp.second``, off unless a profile is named), the message
+is routed to the profile's front: ``pre_gateway_dispatch`` there asks the same questions, then marks the text with whose
+message it is and lets it go to the relay, if that answers. Hermes hands such a turn on before it builds an agent; one that
+comes to a front, or to the member profile behind it, all the same is ended by each of the other three hooks.
 """
 
 from __future__ import annotations
@@ -48,9 +53,11 @@ import threading
 import time
 from typing import Any, Optional
 
-from .. import config, manage
+from .. import config, hermes_api, manage
 from ..instance import Instance
 from ..managed import checker
+from ..second import front, mark, relay
+from ..second import profiles as second
 from ..turn import answer, identity
 
 logger = logging.getLogger("ctx_discord_policy")
@@ -61,6 +68,7 @@ BLOCK_NOT_OPERATOR = ("BLOCKED by ctx_discord_policy: this Discord turn was writ
                       "operator, and it runs in an operators' profile.")
 BLOCK_UNCHECKED = ("BLOCKED by ctx_discord_policy: the member profile of this Discord turn was not checked before the turn, "
                    "so no tool runs in it.")
+BLOCK_ELSEWHERE = "BLOCKED by ctx_discord_policy: members' turns of this profile run in another process, never here."
 BLOCK_INTERNAL = "BLOCKED by ctx_discord_policy: the policy check failed internally, so the tool call is refused."
 TURN_REFUSED = ("This server's members are answered in their own profile, and this message did not reach it. "
                 "Please try again later.")
@@ -70,6 +78,10 @@ HOST_CONTENT_REFUSED = ("This message was not passed on: references that start w
 # Anything that looks like the start of one of Hermes' references: what its parser is asked about first, and all there
 # is to go by when it cannot be asked (fail closed). The start is only looked at (``(?=...)``), so one that is the value
 # of another (``@note:@file:x``) is found as well.
+# What of Hermes' own commands a member may use where their turns run in a second Hermes: these ask no model. Others may,
+# in the gateway, which is what the second Hermes is there against; so no command counts that is not named here.
+FRONT_COMMANDS = frozenset({"new", "reset", "stop", "help", "commands", "whoami"})
+ATTACHED = "[The sender attached {} file(s). What the message does not quote of them cannot be read here.]"
 _REFERENCE_LIKE = re.compile(r"(?<![\w/])(?=(@[A-Za-z][A-Za-z0-9_-]*:\S|@(?:diff|staged)\b))")
 DECLINE_WINDOW = 60.0     # seconds after a short reply before the same member gets another one in the same chat
 DECLINE_KEEP = 1024       # replies remembered for that window, per process
@@ -151,7 +163,15 @@ def member_profile(name: str, root: Any, since: float, landed: Optional[checker.
     if not manage.serves_members(name, root):
         logger.warning("ctx_discord_policy: profile %r is not named by the policy", name)
         return False
-    answer = manage.look_at_member_profile(name, root, since, landed)
+    behind = second.behind(name, root)
+    if behind is None and second.switched_on(name, root):
+        logger.warning("ctx_discord_policy: members' turns of profile %r run in a second Hermes, and the running gateway "
+                       "still routes them to the profile itself; an apply and a restart of the gateway change that", name)
+        return False
+    if behind is not None and (wrong := front.problems(behind, root)):
+        logger.warning("ctx_discord_policy: member profile %r cannot be reached: %s", behind, wrong[0])
+        return False
+    answer = manage.look_at_member_profile(behind or name, root, since, landed)
     if isinstance(answer, checker.Answer) and not answer.check.ok:
         logger.warning("ctx_discord_policy: member profile %r fails its check: %s", name, answer.check.problems[0])
     return answer
@@ -173,6 +193,27 @@ def member_profile_ok(name: str, root: Any, wait: Optional[float] = None) -> boo
                            "take; the turn is ended", name, wait)
             return False
         landed = found
+
+
+def is_front(profile: str, root: Any) -> bool:
+    """Whether ``profile`` is a front: of a profile that is switched on, or one the plugin made for one that was."""
+    return profile.endswith(second.SUFFIX) and (second.behind(profile, root) is not None or front.is_one(
+        hermes_api.profile_home(profile, root)))
+
+
+def elsewhere(instance: Instance, turn: Any) -> bool:
+    """Whether a turn that got here belongs into the second Hermes: every one of a front, whoever's it is and wherever it
+    comes from, and every Discord turn of the member profile behind it. A front counts while its files are there, also
+    after its profile was switched off. Where nobody can say, a front's turn does."""
+    if instance.is_bot_profile:
+        return False
+    if instance.profile.endswith(second.SUFFIX):
+        try:
+            return is_front(instance.profile, instance.root)
+        except Exception:
+            logger.warning("ctx_discord_policy: whether profile %r is a front cannot be read", instance.profile, exc_info=True)
+            return True
+    return turn.is_discord and second.switched_on(instance.profile, instance.root)
 
 
 def _slug(name: str) -> str:
@@ -320,7 +361,11 @@ def stopped_server(guild_id: Any, root: Any) -> bool:
     return state is not None and state != "active"
 
 
-def member_turn_refusal(instance: Instance, user_message: Any, guild_id: Optional[str] = None) -> Optional[str]:
+_WITHIN_THE_HOOK = object()
+
+
+def member_turn_refusal(instance: Instance, user_message: Any, guild_id: Optional[str] = None,
+                        wait: Any = _WITHIN_THE_HOOK) -> Optional[str]:
     """Why a non-operator's Discord turn in member profile ``instance`` must end before the model runs, or None:
     the profile fails its check now (a turn can reach the profile without ``pre_gateway_dispatch``: a command sent
     while the session ran a turn, a turn Hermes takes from its queue after a restart); the policy knows the turn's
@@ -333,11 +378,13 @@ def member_turn_refusal(instance: Instance, user_message: Any, guild_id: Optiona
 
     Hermes runs this hook within a limit of its own (``plugins.hook_callback_timeout``, 30 seconds unless set): a turn whose
     hook takes longer runs without its answer. So the check, which may take longer than that, is waited for half of it
-    only, and the turn is ended where it is not done; the next one finds it."""
+    only, and the turn is ended where it is not done; the next one finds it. ``wait``: another limit, for a caller that is no
+    hook (None: the check's own)."""
     from .. import hermes_api
 
     try:
-        if not member_profile_ok(instance.profile, instance.root, wait=hermes_api.hook_wait()):
+        if not member_profile_ok(instance.profile, instance.root,
+                                 wait=hermes_api.hook_wait() if wait is _WITHIN_THE_HOOK else wait):
             return TURN_REFUSED
         if guild_id and stopped_server(guild_id, instance.root):
             return TURN_REFUSED
@@ -426,7 +473,7 @@ def _may_decline(source: Any) -> bool:
     return True
 
 
-def _decline(gateway: Any, event: Any, source: Any) -> None:
+def _decline(gateway: Any, event: Any, source: Any, text: str = HOST_CONTENT_REFUSED) -> None:
     """A short reply through the gateway's own adapter (``gateway.adapters[platform].send``, what Hermes' hook
     documentation names for side-channel replies), scheduled on the gateway's loop; nothing without one, nothing
     when the member got one in this chat within :data:`DECLINE_WINDOW`. The reply is a fixed text."""
@@ -438,7 +485,7 @@ def _decline(gateway: Any, event: Any, source: Any) -> None:
         loop = asyncio.get_running_loop()
         if not _may_decline(source):
             return
-        task = loop.create_task(adapter.send(str(chat_id), HOST_CONTENT_REFUSED,
+        task = loop.create_task(adapter.send(str(chat_id), text,
                                              reply_to=getattr(event, "message_id", None)))
         _REPLIES.add(task)
         task.add_done_callback(_REPLIES.discard)
@@ -455,17 +502,38 @@ def _is_operator(root: Any, user_id: Any) -> bool:
 
 # ── hooks ────────────────────────────────────────────────────────────────────────────────────────────
 
+def _onward(instance: Instance, event: Any, source: Any) -> Optional[dict]:
+    """What a message that may go on needs on its way: nothing in the gateway's own turn; to a front's relay, the mark that
+    says whose it is (:mod:`dsp.second.mark`). A command keeps its words: Hermes answers it itself. Attachments do not go
+    along yet, and are taken off the message: Hermes would have a model describe a picture, or write down what is said in a
+    recording, before it hands the text on."""
+    behind = second.behind(str(getattr(source, "profile", None) or ""), instance.root)
+    if behind is None or command(event):
+        return None
+    text, attached = str(getattr(event, "text", None) or ""), len(getattr(event, "media_urls", None) or ())
+    for name in ("media_urls", "media_types", "media_filenames"):
+        if isinstance(there := getattr(event, name, None), list):
+            there.clear()
+    if attached:
+        text = f"{text}\n\n{ATTACHED.format(attached)}".strip()
+    return {"action": "rewrite", "text": mark.add(
+        text, second.load(instance.root).keys[behind],
+        message=getattr(event, "message_id", None), user=getattr(source, "user_id", None),
+        guild=getattr(source, "scope_id", None) or getattr(source, "guild_id", None),
+        channel=getattr(source, "parent_chat_id", None) or getattr(source, "chat_id", None))}
+
+
 def dispatch_decision(instance: Instance, event: Any, source: Any, since: Optional[float] = None,
                       landed: Optional[checker.Flight] = None) -> Any:
     """What ``pre_gateway_dispatch`` answers for a Discord message of ``source``, and whether the sender gets the
-    short reply: everything that reads files (the policy store, the ledger, the configuration, the signatures of what the
+    short reply (or which other one): everything that reads files (the policy store, the ledger, the configuration, the signatures of what the
     member-profile check looked at, Hermes' parser), so it runs off the gateway's loop. Where the check has to
     run first, the flight to wait for instead: the caller waits on the loop, not in one of its threads, and asks again.
     Raises on a failure (the caller drops the message)."""
     if not managing(instance.root):
         return None, False
     if _is_operator(instance.root, getattr(source, "user_id", None)):
-        return None, False
+        return _onward(instance, event, source), False
     guild_id = str(getattr(source, "scope_id", None) or getattr(source, "guild_id", None) or "")
     state = manage.server_state(guild_id, instance.root) if guild_id else None
     if state is not None and state != "active":
@@ -481,15 +549,19 @@ def dispatch_decision(instance: Instance, event: Any, source: Any, since: Option
         return found
     if found and found.check.ok:
         why = host_content(event, found.commands)
+        if why is None and (word := command(event)) and word not in FRONT_COMMANDS \
+                and second.behind(profile, instance.root) is not None:
+            why = f"the command /{word}, which is not available in a second Hermes"
         if why is None:
             _CHECKED.note("message", _message_key(getattr(event, "message_id", None), getattr(source, "chat_id", None),
                                                   getattr(source, "user_id", None)), True)
-            return None, False
+            return _onward(instance, event, source), False
         logger.info("ctx_discord_policy: a non-operator's Discord message with %s was dropped", why)
         return {"action": "skip", "reason": f"ctx_discord_policy: a non-operator's Discord message with {why}"}, True
     return {"action": "skip",
             "reason": f"ctx_discord_policy: a non-operator's Discord message routed to profile {profile!r}, "
-                      "which is not a member profile that passes its check"}, False
+                      "which is not a member profile that passes its check"}, \
+        TURN_REFUSED if second.switched_on(profile, instance.root) or is_front(profile, instance.root) else False
 
 
 def make_pre_gateway_dispatch(instance: Instance):
@@ -515,7 +587,11 @@ def make_pre_gateway_dispatch(instance: Instance):
                 landed = decided
             result, reply = decided
             if reply:
-                _decline(gateway, event, source)
+                _decline(gateway, event, source, *([reply] if isinstance(reply, str) else []))
+            elif result is not None and result["action"] == "rewrite" and not await relay.ready(
+                    await asyncio.to_thread(second.behind, source.profile, instance.root), instance.root):
+                _decline(gateway, event, source, TURN_REFUSED)
+                return {"action": "skip", "reason": "ctx_discord_policy: the second Hermes for this message cannot be reached"}
             return result
         except Exception:
             logger.exception("ctx_discord_policy: pre_gateway_dispatch failed; the message is dropped")
@@ -540,6 +616,10 @@ def _as_a_members(instance: Instance, turn: Any, member: Optional[bool]) -> bool
 def make_pre_llm_call(instance: Instance):
     def on_pre_llm_call(*, platform: str = "", user_message: Any = None, turn_id: str = "", **_: Any) -> Optional[dict]:
         turn = identity.current(platform)
+        if elsewhere(instance, turn):
+            logger.warning("ctx_discord_policy: a turn that belongs into the second Hermes began in profile %r and was ended",
+                           instance.profile)
+            return {"action": "block", "message": TURN_REFUSED}
         if not turn.is_discord:
             return None
         member = runs_as_member(instance, turn)
@@ -592,6 +672,8 @@ def make_pre_tool_call(instance: Instance):
     def on_pre_tool_call(*, tool_name: str = "", args: Any = None, turn_id: str = "", **_: Any) -> Optional[dict]:
         try:
             turn = identity.current()
+            if elsewhere(instance, turn):
+                return {"action": "block", "message": BLOCK_ELSEWHERE}
             if not turn.is_discord:
                 return None
             member = instance.is_member_profile()
@@ -619,6 +701,8 @@ def make_transform_llm_output(instance: Instance):
                                 **_: Any) -> Optional[str]:
         try:
             turn = identity.current(platform)
+            if response_text != TURN_REFUSED and elsewhere(instance, turn):
+                return TURN_REFUSED
             if not turn.is_discord or not runs_as_member(instance, turn):
                 return None
             if response_text in (TURN_REFUSED, HOST_CONTENT_REFUSED):

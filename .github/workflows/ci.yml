@@ -793,17 +793,24 @@ jobs:
   # (which needs lint + unit-tests) AND every shard, and the ruleset requires
   # each check by name, so a red unit job blocks a merge and a push exactly as
   # before — the shards merely no longer idle until it is green.
-  # handler, store, guard and events run in parts since 2026-12-22, each part a
-  # job of its own with the package budget of 15m. Their packages run test
-  # after test in one process and grow: handler took 480s in the nightly of
-  # 2026-11-24 (1374 tests) and 650-883s in fourteen runs of 2026-12-22
-  # (1631 tests), and that day it ran into its 15m twice in a row on one pull
-  # request without a red test (run 51002953032). The slowest runs of the
-  # others that day: store 1249s of 25m, events 706s and guard 641s of 15m.
-  # `part: true` marks such a row; the cut by test names is in
+  # handler, store, guard and events run in parts since 2026-12-22, oai since
+  # 2026-12-24, each part a job of its own with the package budget of 15m. Their
+  # packages run test after test in one process and grow: handler took 480s in
+  # the nightly of 2026-11-24 (1374 tests) and 650-883s in fourteen runs of
+  # 2026-12-22 (1631 tests), and that day it ran into its 15m twice in a row on
+  # one pull request without a red test (run 51002953032). The slowest runs of
+  # the others that day: store 1249s of 25m, events 706s and guard 641s of 15m.
+  # `part: true` marks such a row; how many parts a shard has, and by the
+  # measured seconds of its tests which one runs where, is in
   # .github/scripts/test-parts.sh, and integration-tests-complete checks that
   # the parts together ran every test. Its jobs carry the shards' names, which
   # the ruleset requires.
+  # Every row says how much of its package budget it took (the last step). Past
+  # half of it that is an annotation, and in the nightly run it is red, so
+  # nightly-report opens an issue while there is still room: a migration made
+  # one test of handler-2 fifteen times as slow on 2026-12-23, 340s became 720s
+  # of 900, and nothing said so before it ran into its 15m four times the day
+  # after (runs 51575000660, 51631256838, 51639422040, 51647453661).
   integration-tests:
     name: Integration Tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -827,9 +834,14 @@ jobs:
             packages: "./internal/handler/..."
             pkg_timeout: 15m
             job_timeout: 25
-          # 15m again, in three parts: from 2026-11-25 to 2026-12-22 the package
-          # had 25m, because it ran into its 15m without a red test on PR #554
-          # (run 45512143969), and by then it took up to 1249s of those 1500.
+          - shard: handler-3
+            part: true
+            packages: "./internal/handler/..."
+            pkg_timeout: 15m
+            job_timeout: 25
+          # 15m again, in parts: from 2026-11-25 to 2026-12-22 the package had
+          # 25m, because it ran into its 15m without a red test on PR #554 (run
+          # 45512143969), and by then it took up to 1249s of those 1500.
           - shard: store-1
             part: true
             packages: "./internal/store/..."
@@ -841,6 +853,11 @@ jobs:
             pkg_timeout: 15m
             job_timeout: 25
           - shard: store-3
+            part: true
+            packages: "./internal/store/..."
+            pkg_timeout: 15m
+            job_timeout: 25
+          - shard: store-4
             part: true
             packages: "./internal/store/..."
             pkg_timeout: 15m
@@ -872,7 +889,13 @@ jobs:
             packages: "./internal/events/..."
             pkg_timeout: 15m
             job_timeout: 25
-          - shard: oai
+          - shard: oai-1
+            part: true
+            packages: "./internal/oai/..."
+            pkg_timeout: 15m
+            job_timeout: 25
+          - shard: oai-2
+            part: true
             packages: "./internal/oai/..."
             pkg_timeout: 15m
             job_timeout: 25
@@ -985,7 +1008,15 @@ jobs:
           echo "Shard '${{ matrix.shard }}' packages: ${PKGS}"
           echo "packages=${PKGS}" >> "$GITHUB_OUTPUT"
 
+      # What the parts are cut from, and what integration-tests-complete
+      # compares the tests they ran with.
+      - name: List the tests of the shard
+        if: matrix.part
+        working-directory: go
+        run: go test -tags=integration -list . ${{ steps.shard.outputs.packages }} > "$RUNNER_TEMP/list.log" || { cat "$RUNNER_TEMP/list.log"; exit 1; }
+
       - name: Run integration tests
+        id: tests
         working-directory: go
         env:
           # The planner input (issue #514): a pull request or push runs at the
@@ -1013,14 +1044,13 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             EXTRA_FLAGS="-v -coverprofile=coverage-integration.out -covermode=atomic"
           fi
-          # A part of a shard: its -run/-skip flags, and -v in every run,
-          # because the next step reads the names of the tests from the log.
+          # A part of a shard: the -run flag that names its tests, and -v in
+          # every run, because the next step reads them and their seconds from
+          # the log.
           PART_FLAGS=()
           if [ "${{ matrix.part }}" = "true" ]; then
-            FLAGS=$(bash ../.github/scripts/test-parts.sh flags "${{ matrix.shard }}")
-            echo "part ${{ matrix.shard }}: ${FLAGS}"
-            read -r -a PART_FLAGS <<<"$FLAGS"
-            PART_FLAGS+=(-v)
+            RUN_FLAG=$(bash ../.github/scripts/test-parts.sh flags "${{ matrix.shard }}" "$RUNNER_TEMP/list.log")
+            PART_FLAGS=("$RUN_FLAG" -v)
           fi
           # -p 1: one package binary — and therefore ONE shared Postgres
           # container — at a time. The default (= NumCPU = 2 on these
@@ -1040,17 +1070,18 @@ jobs:
             ${{ steps.shard.outputs.packages }} 2>&1 | tee "$RUNNER_TEMP/go-test.log"
 
       # What integration-tests-complete compares: the tests this part ran and
-      # the tests the shard has. Only a part that passed leaves them.
+      # the tests the shard has. Only a part that passed leaves them, and beside
+      # them the seconds that the next cut is made by (test-parts.sh record).
       - name: List the tests of the part
         if: matrix.part
-        working-directory: go
         run: |
-          mkdir -p "$RUNNER_TEMP/part"
-          go test -tags=integration -list . ${{ steps.shard.outputs.packages }} > "$RUNNER_TEMP/list.log"
-          bash ../.github/scripts/test-parts.sh ran "$RUNNER_TEMP/go-test.log" > "$RUNNER_TEMP/part/ran.txt"
-          bash ../.github/scripts/test-parts.sh listed "$RUNNER_TEMP/list.log" > "$RUNNER_TEMP/part/listed.txt"
-          echo "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/part/attempt.txt"
-          wc -l "$RUNNER_TEMP"/part/*.txt
+          lists="$RUNNER_TEMP/part/integration-tests-${{ matrix.shard }}"
+          mkdir -p "$lists"
+          bash .github/scripts/test-parts.sh ran "$RUNNER_TEMP/go-test.log" > "$lists/ran.txt"
+          bash .github/scripts/test-parts.sh seconds "$RUNNER_TEMP/go-test.log" > "$lists/seconds.txt"
+          bash .github/scripts/test-parts.sh listed "$RUNNER_TEMP/list.log" > "$lists/listed.txt"
+          echo "$GITHUB_RUN_ATTEMPT" > "$lists/attempt.txt"
+          wc -l "$lists"/*.txt
 
       - name: Upload the lists of the part
         if: matrix.part
@@ -1095,6 +1126,16 @@ jobs:
           path: go/coverage-integration.out
           retention-days: 7
 
+      # After a red run too: of a package that ran into its -timeout it names
+      # the tests that ended slower than recorded. On a push and a pull request
+      # no more than an annotation: the runner may be a slow one, the change not
+      # the cause.
+      - name: The time against the package budget
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        env:
+          OVER_BUDGET: ${{ github.event_name == 'schedule' && 'error' || 'warning' }}
+        run: bash .github/scripts/test-parts.sh budget "${{ matrix.shard }}" "${{ matrix.pkg_timeout }}" "$RUNNER_TEMP/go-test.log"
+
   # ─── Stage 3b: a shard in parts, whole ────────────────────────────────────────
   # One job per shard that integration-tests runs in parts, under the name the
   # ruleset requires. Green when every part left the lists of a passed run and
@@ -1116,16 +1157,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [handler, store, guard, events]
+        shard: [handler, store, guard, events, oai]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # merge-multiple, and in each artifact a directory with its name: left
+      # to itself the action makes that directory for two artifacts but not for
+      # one, so of a shard with a single green part the green one was reported
+      # as red too (run 51647453661).
       - name: Download the lists of the parts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: integration-tests-${{ matrix.shard }}-*
           path: ${{ runner.temp }}/parts
+          merge-multiple: true
 
       - name: Every part passed and every test ran in one of them
         env:

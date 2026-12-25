@@ -11,12 +11,13 @@ package oai
 // image_url, a hull, logit_bias), and long keys of literal UTF-8 with two-,
 // three- and four-byte runes (Delta-Review 2 F-3). The prefix forms
 // (Delta-Review 3 R3-0) are two keys sharing one prefix across the whole
-// body: their gate is the growth of the cost with the body, not only the
-// ratio.
+// body: their gate is that the cost is linear in the prefix, not the ratio
+// against the base parse (gatePrefixForms).
 
 import (
 	"fmt"
 	"strings"
+	"testing"
 	"time"
 )
 
@@ -45,19 +46,13 @@ const parseCPURatioMax = 2
 // rather than the bound raised.
 const parseCPURatioMaxUTF8 = 4
 
-// cpuGrowthMax bounds the cost of a prefix form at 4 × the body against the
-// same form at 1 × (the minimum of the rounds each): a linear cost grows 4 ×,
-// a quadratic one 16 × — 8 halves either way. Measured (bau report FOLGE-P
-// §Härtung 3): 2.71–4.82 on every prefix form, 1 080 measurements; 17.2–18.2
-// on the forms of invalid bytes with hardening 2's run copy, 15.7–15.8 on
-// those of é before 0xff with an early exit at an invalid first rune added
-// to it (the reviewer's partial fix). Under load single measurements of the
-// linear cost pass it: beside ten busy loops on 12 cores up to 14.89
-// (Delta-Review 4 R4-1) and 12.37 (hardening 4, 10 of 1 811 over 8, the
-// valid é forms among them), in the CI form at a host load of about 45 9.9
-// (message_lone_ff, Delta-Review 4); against the base parse the prefix
-// forms of invalid bytes reached 2.02 and 2.52 there (bound 2). A form over
-// a bound is measured again (cpuPasses).
+// cpuGrowthMax bounds the cost of an input form of the embeddings parse at
+// 4 × the body against the same form at 1 × (TestEmbedInputCPUIsLinear, the
+// minimum of the rounds each): a linear cost grows 4 ×, a quadratic one 16 ×
+// — 8 halves either way. Under load single measurements of a linear cost pass
+// it: beside ten busy loops on 12 cores up to 14.89 (Delta-Review 4 R4-1, on
+// the prefix forms, which this bound judged until 2026-12-24). A form over
+// the bound is measured again (cpuPasses).
 const cpuGrowthMax = 8
 
 // cpuPasses is how many passes a CPU gate gives a form at most (Delta-Review
@@ -69,13 +64,28 @@ const cpuGrowthMax = 8
 // forms needed the third pass (hardening 4). A cost that is not linear goes
 // over in each pass: the quadratic copy (growth 12.4–23.1 under that load,
 // Delta-Review 4), and a backslash scan over a 32nd of the rest at every
-// invalid byte — growth 5.6–6.4 and so caught by the base bound on the
-// top-level forms — stayed red in 10 of 10 runs quiet and loaded alike.
+// invalid byte: growth 5.6–6.4 from 64 to 256 KiB, then over the bound against
+// the base, and 20 to 42 × the linear cost at 8 MiB in the gate of today
+// (gatePrefixForms).
 const cpuPasses = 3
 
-// cpuPrefixBytes is the smaller body of the prefix forms; the gate parses
-// each at it and at 4 ×.
-const cpuPrefixBytes = 64 << 10
+// cpuPrefixParts is how many parses of a small body the gate of the prefix
+// forms sets against one parse of a body that many times as large
+// (gatePrefixForms): 1 × for a linear cost, cpuPrefixParts × for a quadratic
+// one, so the more, the further apart — with the small body of the first size
+// still 4 KiB, where the keys and not the frame around them are the cost.
+const cpuPrefixParts = 64
+
+// cpuPrefixSizes are the large bodies of that gate: 256 KiB, where a cost
+// quadratic in the prefix shows at once, and 8 MiB, the largest body the
+// route takes (the default of gateway.max_request_bytes), where one shows
+// that has a small factor. -short runs the first alone.
+func cpuPrefixSizes() []int {
+	if testing.Short() {
+		return []int{256 << 10}
+	}
+	return []int{256 << 10, 8 << 20}
+}
 
 // escU is the JSON escape of r (built at run time: the source holds no
 // escape sequence an editor could decode).
@@ -186,8 +196,7 @@ var cpuPrefixUnits = []struct{ name, unit string }{
 // both keys are refused and compared with each other through the whole
 // prefix (cmpKeys: the smaller refused key is the one named), so a cost per
 // shared byte that grows with the rest of the prefix makes the parse
-// quadratic in the body. The forms with a valid rune in their unit carry
-// the UTF-8 bound.
+// quadratic in the body.
 func prefixForms(size int) []cpuForm {
 	levels := []struct{ name, pre, suf string }{
 		{"top", `{"model":"chat","messages":[{"role":"user","content":"x"}],`, `}`},
@@ -196,14 +205,10 @@ func prefixForms(size int) []cpuForm {
 	}
 	var out []cpuForm
 	for _, u := range cpuPrefixUnits {
-		var bound float64
-		if strings.ContainsRune(u.unit, 'é') {
-			bound = parseCPURatioMaxUTF8
-		}
 		for _, lv := range levels {
 			p := strings.Repeat(u.unit, max((size-len(lv.pre)-len(lv.suf)-12)/2/len(u.unit), 1))
 			body := lv.pre + `"` + p + `1":0,"` + p + `2":0` + lv.suf
-			out = append(out, cpuForm{lv.name + "_" + u.name, []byte(body), diffLimits[0], bound})
+			out = append(out, cpuForm{lv.name + "_" + u.name, []byte(body), diffLimits[0], 0})
 		}
 	}
 	return out

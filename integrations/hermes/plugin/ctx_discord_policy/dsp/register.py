@@ -4,8 +4,9 @@
   ``pre_tool_call`` and ``transform_llm_output`` (``dsp.policy.hooks``; Hermes runs ``pre_gateway_dispatch`` with
   the plugins of the profile a message is routed to), the members' channel-history tool (``dsp.tools``);
 * the default profile (the bot's) also: the Discord platform handler (``/policy``, the listener that prepares
-  each message's facts, and the timer that withdraws a server whose member profile lost the plugin's second line,
-  ``dsp.managed.withdraw``) and the read-only RPC methods of the settings page.
+  each message's facts, the timer that withdraws a server whose member profile lost the plugin's second line,
+  ``dsp.managed.withdraw``, and, where a member profile is switched on for it, the relay to the second Hermes its members'
+  turns run in, ``dsp.second``) and the read-only RPC methods of the settings page.
 
 Each part registers on its own; a part that fails is logged and the others still register. Nothing here
 protects members' access: that is Hermes' configuration (``dsp.managed``).
@@ -48,6 +49,7 @@ def register(ctx: Any) -> None:
     except Exception:
         logger.exception("ctx_discord_policy: loading the channel-history tool failed")
     if instance.is_bot_profile:
+        _step("the end of the relay for members' turns", _when_unloaded, ctx, instance.root)
         _step("the Discord platform handler", ctx.register_platform_handler, "discord", platform_handler(instance))
         try:
             from . import rpc
@@ -91,8 +93,22 @@ def platform_handler(instance: Instance) -> Any:
                   instance.root)
         except Exception:
             logger.exception("ctx_discord_policy: loading the check of the member profiles' second line failed")
+        try:
+            from .second import relay
+            _step("the relay for members' turns in a second Hermes", relay.start, instance.root)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading the relay for members' turns failed")
 
     return discord_platform_handler
+
+
+def _when_unloaded(ctx: Any, root: Any) -> None:
+    """A copy of the plugin that goes takes its port and the broker with it; the next one opens them again."""
+    from .second import relay
+
+    on_unload = getattr(ctx, "on_unload", None)
+    if callable(on_unload):
+        on_unload(lambda: relay.stop(root))
 
 
 def _second_line_check(withdraw: Any, native: Any, root: Any) -> None:

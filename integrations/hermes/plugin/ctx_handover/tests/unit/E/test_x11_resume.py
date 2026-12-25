@@ -119,6 +119,7 @@ class Scenario:
             "item_id": "t1",
             "kind": "file_tree",
             "manifest": filetree.pack_tree(entries, self.notes_src, store, cfg=cfg),
+            "left": gitops.put_left(store, {}),
         }
         todo = user_home / "todo.txt"
         todo.write_text("todo\n")

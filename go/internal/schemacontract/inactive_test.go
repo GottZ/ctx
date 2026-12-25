@@ -134,18 +134,26 @@ func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
 	spec := Embedded().Indexes[name]
 	m := Manifest{Indexes: map[string]IndexSpec{name: spec}}
 	live := LiveSnapshot{Indexes: map[string]IndexSpec{name: {DefHash: "b"}},
-		IndexDefs: map[string]string{name: "CREATE INDEX " + name + " ON context_blocks (sensitivity)"}}
+		IndexDefs: map[string]string{name: "CREATE INDEX " + name + ` ON public."Else" USING btree (sensitivity)`}}
 	drifts := Diff(m, live)
 	if len(drifts) != 1 || drifts[0].Class != ClassDefinitionDrift || drifts[0].Severity != SeverityParam {
 		t.Fatalf("drifts %+v, want one definition_drift/param", drifts)
 	}
 	for _, want := range []string{"Declared: " + spec.Def, "Live: " + live.IndexDefs[name],
-		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "SET LOCAL lock_timeout = '200ms'", "200ms are an example", "The swap drops the other index", "ACCESS EXCLUSIVE", "drop that constraint, then run the swap again",
+		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "SET LOCAL lock_timeout = '200ms'", "200ms are an example", "The swap drops the other index", "ACCESS EXCLUSIVE", `ALTER TABLE public."Else" DROP CONSTRAINT ` + name + "; END $$; Then run the swap again",
 		"DROP INDEX IF EXISTS public." + name + "; ALTER INDEX public." + name + "_declared RENAME TO " + name + "; END $$",
-		"The migration that builds it, and sets what else it needs: "} {
+		"The migration that builds it: "} {
 		if !strings.Contains(drifts[0].Detail, want) {
 			t.Errorf("detail %q lacks %q", drifts[0].Detail, want)
 		}
+	}
+	if strings.Contains(drifts[0].Detail, "23505") {
+		t.Errorf("the detail of an index that is not unique speaks of 23505: %s", drifts[0].Detail)
+	}
+	const unique = "uq_blocks_identity"
+	if detail := otherIndexAdvice(unique, Embedded().Indexes[unique], LiveSnapshot{}); !strings.Contains(detail, "23505") || !strings.Contains(detail, "42P10") ||
+		strings.Index(detail, "23505") > strings.Index(detail, "swap the two: ") {
+		t.Errorf("the detail of a unique index does not say before its statements what they cost: %s", detail)
 	}
 	tuned := map[string]string{"ef_construction": "64"}
 	live.Indexes[name] = IndexSpec{DefHash: "b", Def: strings.Replace(spec.Def, ") WHERE", ") WITH (ef_construction='64') WHERE", 1), RelOptions: tuned}

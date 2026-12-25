@@ -258,7 +258,7 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 		return errResult(err.Error()) // 422-equivalent: policy-validated transition
 	default:
 		noteToolStatement(ctx, err)
-		slog.Error("mcp "+tool+" error", "error", err, "write_outcome", statementOutcome(err))
+		logRequestError(ctx, "mcp "+tool+" error", "error", err, "write_outcome", statementOutcome(err))
 		return errResult("issue write failed")
 	}
 }

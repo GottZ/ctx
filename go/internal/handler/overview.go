@@ -130,7 +130,9 @@ func (h *GraphOverviewHandler) HandleOverview(w http.ResponseWriter, r *http.Req
 	}
 
 	// Read rate limit (0 = disabled) — own action bucket "graph-overview".
-	if rateLimitBlocked(w, ctx, h.pool, authResult.ApiKeyID, "graph-overview", "overview: rate limit check error", "graph reads", cfg.Query.RateLimitRead) {
+	readOver, blocked := graphReadBlocked(w, ctx, h.pool, authResult.ApiKeyID, "graph-overview", "overview: rate limit check error", cfg.Query.RateLimitRead)
+	defer readOver()
+	if blocked {
 		return
 	}
 
@@ -153,6 +155,8 @@ func (h *GraphOverviewHandler) HandleOverview(w http.ResponseWriter, r *http.Req
 	// path here: an empty map is a legitimate 200 (overview has no focus block).
 	if err := store.LogGraphOverviewAccess(ctx, h.pool, authResult.ApiKeyID, len(result.Nodes), len(result.Edges)); err != nil {
 		logRequestError(ctx, "overview: access log error", "error", err, "request_id", reqID)
+	} else {
+		readOver() // its row counts from here on
 	}
 
 	writeJSON(w, http.StatusOK, buildOverviewResponse(result, params, elapsedMs))

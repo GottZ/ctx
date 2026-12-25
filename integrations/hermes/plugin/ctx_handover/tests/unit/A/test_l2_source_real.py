@@ -22,15 +22,17 @@ from ctx_handover.engine.errors import NotFound, PolicyDenied, SessionBusy
 from ctx_handover.engine.gitops import Git
 from ctx_handover.engine.ids import ulid
 from ctx_handover.engine.jsonutil import from_wire, loads_bounded
-from ctx_handover.engine.ledger import Ledger
+from ctx_handover.engine.ledger import Ledger, folder_number
 from ctx_handover.engine.local_source import LocalSource
 from ctx_handover.engine.model import (
+    CommitAck,
     DestMode,
     FinalPlan,
     HermesPaths,
     Include,
     ItemKind,
     ItemRole,
+    MapRow,
     Mode,
     OpState,
     Options,
@@ -241,6 +243,10 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
     info = env.source.lock(job, env.ref, plan.revision)
     assert not info.revision_changed
     capsule = env.source.start_export(job).result
+    came, root = ulid(), env.repo.root
+    state = {"head": "0" * 40, "index_tree": "1" * 40, "worktree_tree": "1" * 40, "checked_out": False}
+    state["inode"] = folder_number(root)
+    env.ledger.map_put(MapRow(str(root), env.peer.peer_id, "/there", "in", state=state, last_job_id=came))
     pack = env.source.start_pack(job, env.final(plan)).result
     make_session.user(env.sid, "typed while the transfer ran")
     prepared = PreparedInfo(
@@ -262,6 +268,8 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
     expected = _closure(env, capsule["capsule_id"]) | _closure(env, pack["pack_id"]) | _closure(env, delta)
     pack_doc = env.doc(pack["pack_id"])
     assert {i["kind"] for i in pack_doc["items"]} >= {"git_repo", "extra_file"}
+    (repo,) = [i for i in pack_doc["items"] if i["kind"] == "git_repo"]
+    assert repo["checked_out"] is False and repo["copy_of"] == [came], "what this machine knows of the folder travels"
     leaves = {i.get("pack") or i.get("object") for i in pack_doc["items"]} - {None}
     assert leaves and leaves <= expected  # the git pack and the extra file object, beside the three roots
     assert len(expected - {capsule["capsule_id"], pack["pack_id"], delta}) >= len(leaves) + 1  # + capsule pages
@@ -288,6 +296,117 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
             scope.manifests([foreign.object_id])
     finally:
         dst_ledger.close()
+
+
+@pytest.mark.parametrize("mode", [DestMode.FRESH, DestMode.NO_CHECKOUT])
+def test_l2_source_remembers_a_repository_that_was_not_checked_out_there(mk, mode):
+    """The answer of the receiving machine says so in every version: what comes back from there cannot say what was
+    deleted (``materialize.assess``)."""
+    env = mk(remote_driven=True)
+    job = env.job()
+    plan = env.plan(job)
+    env.source.lock(job, env.ref, plan.revision)
+    assert env.source.start_pack(job, env.final(plan)).state is OpState.DONE
+    repo = next(i for i in plan.items if i.kind is ItemKind.GIT_REPO)
+    ack = CommitAck(
+        session_id="n",
+        root_id="n",
+        title="T",
+        dests=((repo.item_id, "/there/proj", mode),),
+        path_map=(),
+        model=None,
+        offline_capable=False,
+        warnings=(),
+        committed_at=1.0,
+    )
+    (row,) = env.source._out_rows(job, ack)
+    assert row.state["index_tree"] and row.state["checked_out"] is (mode is not DestMode.NO_CHECKOUT)
+    assert row.state["inode"] == folder_number(repo.source_path)
+
+
+def test_l2_source_says_whether_the_files_were_ever_here(mk):
+    """``LocalSource._checked_out``: from the ``in`` row, for a row of an older plugin from the answer it gave then, and
+    True once somebody checked the repository out."""
+    env = mk(remote_driven=True)
+    repo = env.repo
+    repo.run("reset", "-q", "--hard")
+    head = repo.head()
+    path, ask = str(repo.root), env.source._checked_out
+    assert ask(path) is True, "made here"
+
+    def row(job: str, state: dict) -> None:
+        env.ledger.map_put(MapRow(path, "peer", "/here/proj", "in", state=state, last_job_id=job))
+
+    repo.run("rm", "-q", "-r", "--cached", ".")
+    state = {"head": head, "index_tree": "1" * 40, "worktree_tree": "1" * 40}
+    row(ulid(), {**state, "checked_out": False})
+    assert ask(path) is False
+    row(ulid(), {**state, "checked_out": None})
+    assert ask(path) is None
+    for mode, said in (("no_checkout", False), ("fresh", None)):
+        job = ulid()
+        env.ledger.create_job(job, Role.TARGET, Mode.PUSH, None, {})
+        epoch = env.ledger.claim_owner(job, Role.TARGET, "o", 60.0)
+        ack = {"dests": [["w0", path, mode]]}
+        env.ledger.event(job, Role.TARGET, "ctx", {"ctx": {"ack": ack}}, epoch=epoch)
+        env.ledger.event(job, Role.TARGET, "ctx", {"ctx": {"other": 1}}, epoch=epoch)
+        row(job, state)
+        assert ask(path) is said, mode
+        if said is False:
+            repo.run("reset", "-q", "--hard")
+            assert ask(path) is True
+            for name in ("README.md", "src/main.py"):
+                repo.remove(name)
+            assert ask(path) is False, "in the index only"
+            repo.run("rm", "-q", "-r", "--cached", ".")
+
+    # moved after it came: the folder itself is known, or nobody knows
+    row(ulid(), {**state, "checked_out": False, "inode": folder_number(repo.root)})
+    moved = repo.root.rename(repo.root.parent / "moved")
+    assert ask(str(moved)) is False
+    row(ulid(), {**state, "checked_out": False})
+    assert ask(str(moved)) is None
+    repo.root.mkdir()
+    assert ask(str(moved)) is True, "the older row is about a folder that is still there"
+
+
+def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
+    """``LocalSource._copy_of``: by the folder itself, not by its path. A row of an older plugin does not know the
+    folder and says nothing against it."""
+    env = mk(remote_driven=True)
+    home = env.repo.root.parent
+    one, two = home / "one", home / "two"
+
+    def ask(path: str) -> list[str] | None:
+        return env.source._copy_of(path, "peer")
+
+    for folder in (one, two):
+        folder.mkdir()
+
+    def row(path, direction: str, remote: str, inode: str | None) -> str:
+        job, state = ulid(), {"tree": {"v": 1, "files": {}}}
+        state = state if inode is None else {**state, "inode": inode}
+        env.ledger.map_put(MapRow(str(path), "peer", remote, direction, state=state, last_job_id=job))
+        return job
+
+    assert ask(str(one)) is None
+    old = row(one, "in", "/a", None)
+    assert ask(str(one)) is None
+    new = row(one, "out", "/b", folder_number(one))
+    second = row(two, "in", "/a", folder_number(two))
+    assert ask(str(one)) == sorted([old, new]) and ask(str(two)) == [second]
+    third = ulid()
+    env.ledger.map_put(MapRow(str(two), "other", "/a", "out", state={"inode": folder_number(two)}, last_job_id=third))
+    assert ask(str(two)) == [second] and env.source._copy_of(str(two), None) == sorted([second, third])
+    one.rename(home / "before")
+    two.rename(one)
+    assert ask(str(one)) == sorted([old, second]), "the older row may be about it, the newer one is not"
+    row(one, "in", "/a", "1")
+    assert ask(str(one)) == [second] and ask(str(two)) is None
+    keep = home / "keep"
+    one.rename(keep)
+    one.mkdir()
+    assert ask(str(one)) == []
 
 
 def test_l2_source_remote_hints_never_add(mk):

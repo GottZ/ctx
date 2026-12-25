@@ -147,7 +147,12 @@ TARGET_PRE_COMMIT = frozenset(
     {"open", "context_staged", "negotiated", "data_staged", "preparing", "prepared", "delta_applying", "resetting"}
 )
 """Target states before ``committing`` (DESIGN §3.3): the target has not entered its commit."""
-_LOST = {"size": "too large", "special": "special file", "unreadable": "unreadable"}
+_LOST = {
+    "size": "too large",
+    "special": "special file",
+    "unreadable": "unreadable",
+    "unwatched": "git is told not to look at its changes",
+}
 """Reasons of a pack item's ``skipped`` list that name a file the user has and the copy lacks, in the words of the plan.
 The others are no loss: ignored by the project's rules, or gone while the folder was read."""
 BUSY_ELSEWHERE = "busy_elsewhere"

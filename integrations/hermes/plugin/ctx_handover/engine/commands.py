@@ -204,7 +204,7 @@ class Backend(Protocol):
     ) -> dict: ...
     def remote_choices(self, peer: Peer, *, limit: int) -> dict: ...
     def reclaim(self, session_id: str, *, force: bool) -> dict: ...
-    def gc(self, *, job_id: str | None, all_jobs: bool) -> dict: ...
+    def gc(self, *, job_id: str | None, all_jobs: bool, force: bool = False) -> dict: ...
     def logs(self, job_id: str) -> list[dict]: ...
     def session_state(self, session_id: str) -> dict: ...
     def session_source(self, session_id: str) -> str | None: ...
@@ -1378,14 +1378,21 @@ class Plugin:
 
     def _verb_gc(self, parsed: surfaces.Parsed, call: Call) -> None:
         job = self._resolve_job(parsed.args.get("job"), call) or None
-        result = self.backend.gc(job_id=job, all_jobs=bool(parsed.args.get("all")))
+        force = {"force": True} if parsed.args.get("force") else {}
+        result = self.backend.gc(job_id=job, all_jobs=bool(parsed.args.get("all")), **force)
         call.data["gc"] = result
         text = f"Freed {surfaces.human_bytes(result.get('freed_bytes', 0))} of handover data"
         if parsed.args.get("job") or parsed.args.get("all"):
             text += f"; removed everything of {result.get('jobs', 0)} handovers"
         if result.get("skipped"):
             text += f"; kept {result['skipped']} unfinished handovers (/handover status lists them)"
+        if result.get("deleted"):
+            from .materialize import files_named
+
+            text += f"; deleted with it, the only copy of: {files_named(result['deleted'])}"
         call.say(text + ".")
+        for kept in result.get("only_copy") or ():  # one line each: what somebody has to put back or give up
+            call.say(f"Kept: {kept['message']}.")
 
     def _verb_logs(self, parsed: surfaces.Parsed, call: Call) -> None:
         job = self._resolve_job(parsed.args["job"], call)
@@ -2543,14 +2550,15 @@ class EngineBackend:
                 out["export"] = isinstance(row, Mapping) and str(row.get("mode")) == str(Mode.EXPORT)
         return out
 
-    def gc(self, *, job_id: str | None, all_jobs: bool) -> dict:
+    def gc(self, *, job_id: str | None, all_jobs: bool, force: bool = False) -> dict:
         """``/handover gc`` (SEC 6.3, BO §6 #21): per job cluster A's one implementation ``jobs.gc_job`` (its blocks
         and manifests through ``BlockStore.release_job``, staging with quarantine, report, continuation log, then
         journal and rows), then one cache pass ``BlockStore.gc`` (``--all``: everything not needed by a live job).
         ``--job`` of an unfinished job raises ``InvalidState``; ``--all`` keeps unfinished jobs (``skipped``). An
         id that is not a ULID never reaches a path. Without ``--job`` the source staging of finished holds goes too
-        (``local_source.purge_source_staging``; ``staging`` = jobs cleaned). ``freed_bytes`` = bytes on disk before
-        minus after."""
+        (``local_source.purge_source_staging``; ``staging`` = jobs cleaned). A job whose staging has the only copy of
+        files of this machine stays: ``--job`` raises, ``--all`` lists it in ``only_copy``; ``--job`` with ``force``
+        deletes it and names the files in ``deleted``. ``freed_bytes`` = bytes on disk before minus after."""
         from . import jobs
         from .ids import ULID_RE
         from .model import Role
@@ -2576,13 +2584,18 @@ class EngineBackend:
         else:
             ids = []
         done = skipped = 0
+        deleted: list[str] = []
+        only_copy: list[dict] = []
         for jid in ids:
             try:
-                jobs.gc_job(rt.ledger, jid, data_dir=data, store=rt.store)
-            except InvalidState:
+                deleted += jobs.gc_job(rt.ledger, jid, data_dir=data, store=rt.store, force=bool(job_id) and force)
+            except InvalidState as exc:
                 if job_id:
                     raise
-                skipped += 1
+                if exc.details.get("reason") == "only_copy":
+                    only_copy.append({"job_id": jid, "files": exc.details["files"], "message": exc.message})
+                else:
+                    skipped += 1
                 continue
             done += 1
         staging = 0
@@ -2597,7 +2610,14 @@ class EngineBackend:
             keep_days=0 if all_jobs else int(s["block_cache_days"]),
             max_bytes=0 if all_jobs else int(float(s["block_cache_gb"]) * surfaces.GiB),
         )
-        return {"freed_bytes": max(0, before - _gc_usage(data)), "jobs": done, "skipped": skipped, "staging": staging}
+        return {
+            "freed_bytes": max(0, before - _gc_usage(data)),
+            "jobs": done,
+            "skipped": skipped,
+            "staging": staging,
+            "only_copy": only_copy,
+            "deleted": deleted,
+        }
 
     def logs(self, job_id: str) -> list[dict]:
         from .model import Role

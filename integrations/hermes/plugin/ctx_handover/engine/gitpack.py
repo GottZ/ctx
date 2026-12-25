@@ -11,7 +11,7 @@ credential, content sniff, size); tracked paths with a denied name and modified 
 tree or staged, sniffs as a key or that are a second name of a credential are excluded (a staged copy is reset to HEAD
 in the temporary index); every stash entry is checked over its work-tree, index and untracked commits and withheld as a
 whole when it carries a denied path or key that differs from its base. git reads the work tree by itself; the check runs
-again after it, and what came in meanwhile sends both back to the start. Everything left behind is reported
+again after it, and what came in meanwhile is taken out of what git read. Everything left behind is reported
 (``excluded``/``skipped``).
 """
 
@@ -38,6 +38,8 @@ from .gitops import (
     GitCommandError,
     GitEnvSpec,
     GitProbe,
+    StateWork,
+    add_unsent,
     compute_state,
     display_path,
     encode_pathspec,
@@ -45,10 +47,12 @@ from .gitops import (
     head_info,
     in_progress_op,
     is_sha,
+    leave_out,
     lfs_pointer_blobs,
     name_report,
     object_format,
     put_bytes,
+    put_left,
     put_stream,
     worktree_state,
 )
@@ -92,6 +96,8 @@ class GitPackResult:
     reused: bool = False
     case_collisions: tuple[tuple[str, str], ...] = ()
     ntfs_invalid: tuple[str, ...] = ()
+    left: str | None = None
+    """Object that lists everything still here that was not sent (``gitops.LeftOut``)."""
 
 
 @dataclass
@@ -99,15 +105,23 @@ class _Scan:
     excluded: list[NotTransferred] = field(default_factory=list)
     skipped: list[NotTransferred] = field(default_factory=list)
     pathspecs: set[str] = field(default_factory=set)
-    withheld: dict[str, NotTransferred] = field(default_factory=dict)
+    withheld: dict[bytes, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    names: dict[bytes, str] = field(default_factory=dict)
+    """Raw path and reason of everything left out (``gitops.LeftOut``)."""
 
-    def withhold(self, spec: str, left: NotTransferred) -> None:
-        """What the policy does not release: named as left behind, and a reason to read the repository again when it
-        came in while git did (``pack_repo``)."""
-        self.excluded.append(left)
-        self.pathspecs.add(spec)
-        self.withheld[spec] = left
+    def withhold(self, rec: bytes, why: str) -> None:
+        """What the policy does not release: named as left behind, and taken out of what git read when it came in
+        meanwhile (``pack_repo``)."""
+        self.excluded.append(NotTransferred(display_path(rec), why))
+        self.pathspecs.add(encode_pathspec(rec))
+        self.withheld[rec] = self.names[rec] = why
+
+    def skip(self, rec: bytes, why: str) -> None:
+        """What cannot travel for what it is (too large, gone, unreadable …)."""
+        self.skipped.append(NotTransferred(display_path(rec), why))
+        self.pathspecs.add(encode_pathspec(rec))
+        self.names[rec] = why
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -135,6 +149,7 @@ def _scan_untracked(
             continue
         if rec.endswith(b"/"):
             out.excluded.append(NotTransferred(display_path(rec.rstrip(b"/")), "nested_repo"))
+            out.names[rec.rstrip(b"/")] = "nested_repo"
             continue
         count += 1
         top = rec.split(b"/", 1)[0] if b"/" in rec else b"."
@@ -145,16 +160,14 @@ def _scan_untracked(
         try:
             st = os.lstat(path)
         except OSError:
-            out.skipped.append(NotTransferred(display_path(rec), "missing"))
-            out.pathspecs.add(encode_pathspec(rec))
+            out.skip(rec, "missing")
             continue
         if stat.S_ISLNK(st.st_mode):
             if is_denied_name(os.fsdecode(rec), case_insensitive=cfg.case_insensitive) and not _lifted(cfg, path):
-                out.withhold(encode_pathspec(rec), NotTransferred(display_path(rec), "secret"))
+                out.withhold(rec, "secret")
             continue
         if not stat.S_ISREG(st.st_mode):
-            out.skipped.append(NotTransferred(display_path(rec), "special"))
-            out.pathspecs.add(encode_pathspec(rec))
+            out.skip(rec, "special")
             continue
         explicit = os.path.normpath(str(path)) in include
         verdict = check_source_file(path, cfg, explicit=explicit, item_root=root, cache=policy_cache)
@@ -162,10 +175,9 @@ def _scan_untracked(
             continue
         why = verdict.reason or "special"
         if why in {"size", "missing", "unreadable", "special"}:
-            out.skipped.append(NotTransferred(display_path(rec), why))
-            out.pathspecs.add(encode_pathspec(rec))
+            out.skip(rec, why)
         else:
-            out.withhold(encode_pathspec(rec), NotTransferred(display_path(rec), why))
+            out.withhold(rec, why)
     if count > cfg.max_untracked_files:
         top = [name for name, _ in per_dir.most_common(5)]
         raise PolicyDenied(
@@ -182,13 +194,37 @@ _WITHHOLDS = frozenset({"secret", "hermes", "unreadable"})
 reads nothing through a linked folder."""
 
 
+def _unwatched_changes(
+    git: Git, root: Path, marked: set[bytes], spec: GitEnvSpec, cancelled: Callable[[], bool]
+) -> list[bytes]:
+    """The files among ``marked`` (``assume-unchanged``, ``skip-worktree``) whose content is not the one in the index.
+    git packs the index's and says nothing."""
+    here = []
+    for rec in sorted(marked):
+        with contextlib.suppress(OSError):
+            if stat.S_ISREG(os.lstat(_abs(root, rec)).st_mode):
+                here.append(rec)
+    if not here:
+        return []
+    staged: dict[bytes, bytes] = {}
+    for entry in git.iter_z(["ls-files", "-s", "-z"], cwd=root, spec=spec, cancelled=cancelled):
+        meta, _, path = entry.partition(b"\t")
+        if path in marked:
+            staged[path] = meta.split()[1]
+    named = [rec for rec in here if b"\n" not in rec]
+    lines = b"".join(rec + b"\n" for rec in named)
+    proc = git.run(["hash-object", "--stdin-paths"], cwd=root, spec=spec, input=lines, check=False, cancelled=cancelled)
+    now = dict(zip(named, proc.stdout.split(), strict=False)) if proc.returncode == 0 else {}
+    return [rec for rec in here if now.get(rec) != staged.get(rec)]
+
+
 def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled: Callable[[], bool]) -> None:
     """Tracked files that must not leave as they are now: a denied name, a changed file the policy refuses for what it
     is — a private key, or a second name (hard link) of a credential file —, and a private key that only the index still
     holds, because the file was changed or deleted after ``git add`` or git was told not to look at it. Changed means
     against the last commit, or against nothing in a repository without one. The size limit does not apply to what git
     tracks, and a file with two names is refused only when it is known to be a credential (``proven_only``): what is
-    left out here arrives as the last commit has it, also where it returns to."""
+    left out here arrives as the last commit has it. Changes git is told not to look at do not travel either."""
     spec = GitEnvSpec(profile="source", ceiling=root.parent)
     denied: dict[bytes, str] = {}
     unwatched: set[bytes] = set()
@@ -212,6 +248,8 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
     hidden = [r for r in staged if r in edited or r in unwatched]  # what the work tree shows is not what is staged
     keys = _secret_blobs(git, root, (staged[r] for r in hidden))
     denied.update((r, "secret") for r in hidden if staged[r] in keys and not _lifted(cfg, _abs(root, r)))
+    for rec in _unwatched_changes(git, root, unwatched - denied.keys(), spec, cancelled):
+        out.skip(rec, "unwatched")
     doubtful: list[str] = []
     for rec in sorted(edited | staged.keys()):
         if rec in denied:
@@ -222,6 +260,8 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
         except OSError:
             continue
         if not stat.S_ISREG(st.st_mode):
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                out.skip(rec, "special")  # git fails on a pipe or socket in place of a tracked file
             continue
 
         def judge(proven_only: bool, path: Path = path) -> str | None:
@@ -245,13 +285,28 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
         in_head = head is not None and (
             git.run(["cat-file", "-e", b"HEAD:" + rec], cwd=root, spec=spec, check=False).returncode == 0
         )
-        out.withhold(encode_pathspec(rec), NotTransferred(display_path(rec), why))
+        out.withhold(rec, why)
         if in_head:
             is_what = "cannot be read" if why == "unreadable" else "looks like a secret file"
             out.warnings.append(
                 f"{display_path(rec)} {is_what}, but git tracks it: the version in the last commit "
                 "travels with the git history, its uncommitted changes do not travel"
             )
+
+
+def _ignored(git: Git, root: Path, cancelled: Callable[[], bool]) -> dict[bytes, str]:
+    """What git ignores in the work tree: a folder the rules name as one entry, elsewhere each file. git lists a folder
+    that merely holds nothing else too, with its files after it: the files say it."""
+    spec = GitEnvSpec(profile="source", ceiling=root.parent)
+    args = ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"]
+    found = [rec for rec in git.iter_z(args, cwd=root, spec=spec, cancelled=cancelled) if rec]
+    above: set[bytes] = set()
+    for rec in found:
+        folder = rec[: rec.rfind(b"/", 0, -1) + 1]
+        while folder and folder not in above:
+            above.add(folder)
+            folder = folder[: folder.rfind(b"/", 0, -1) + 1]
+    return {rec.rstrip(b"/"): "ignored" for rec in found if rec not in above}
 
 
 def _scan_all(git: Git, root: Path, cfg: PolicyConfig, include: frozenset[str], cancelled: Callable[[], bool]) -> _Scan:
@@ -358,6 +413,35 @@ def _entries(raw: bytes) -> list[tuple[str, bytes]]:
     return out
 
 
+def _stash_sides(git: Git, root: Path, commit: str) -> list[tuple[str, str]]:
+    """``(before, after)`` trees of a stash entry: its work tree, its index and its untracked files; empty for a commit
+    that is no stash entry."""
+    spec = GitEnvSpec(profile="source", ceiling=root.parent)
+    line = git.out(["rev-list", "--parents", "-n", "1", "--end-of-options", commit], cwd=root, spec=spec)
+    parents = [f"{sha}^{{tree}}" for sha in line.split()[1:]]
+    if not parents:
+        return []
+    sides = [(parents[0], f"{commit}^{{tree}}"), *((parents[0], index) for index in parents[1:2])]
+    return sides + [(_empty_tree(git, root), untracked) for untracked in parents[2:3]]
+
+
+def _stashed_away(git: Git, root: Path, commits: Sequence[str], state: StateWork, objects: Path) -> dict[bytes, str]:
+    """What the stash entries ``commits`` took out of the repository and what is sent (``state``, with the objects made
+    for it in ``objects``) does not have either (``gitops.LeftOut``)."""
+    spec = GitEnvSpec(profile="source", ceiling=root.parent)
+    env = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects)}
+
+    def differ(a: str, b: str) -> set[bytes]:
+        args = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--end-of-options", a, b]
+        return {p for p in git.iter_z(args, cwd=root, spec=spec, env_extra=env) if p}
+
+    found: set[bytes] = set()
+    for commit in commits:
+        for before, after in _stash_sides(git, root, commit):
+            found |= differ(before, after) & differ(after, state.worktree_tree) & differ(after, state.index_tree)
+    return dict.fromkeys(found, "stash")
+
+
 def filter_stash(
     git: Git, root: str, entries: Sequence[dict], cfg: PolicyConfig, *, scratch: Path | None = None
 ) -> tuple[list[dict], list[NotTransferred]]:
@@ -366,25 +450,15 @@ def filter_stash(
     whole and listed, unless the path was released locally with ``--include-secret``. Blobs are sniffed in memory
     (``policy.sniff_bytes``); ``scratch`` is accepted for compatibility and no longer written to."""
     r = Path(root)
-    spec = GitEnvSpec(profile="source", ceiling=r.parent)
     kept: list[dict] = []
     withheld: list[NotTransferred] = []
-    empty = _empty_tree(git, r)
     for n, entry in enumerate(entries):
         commit = entry.get("commit")
         if not is_sha(commit):
             continue
-        parents = git.out(["rev-list", "--parents", "-n", "1", "--end-of-options", commit], cwd=r, spec=spec).split()[
-            1:
-        ]
-        if not parents:
+        pairs = _stash_sides(git, r, commit)
+        if not pairs:
             continue
-        base = parents[0]
-        pairs = [(base + "^{tree}", commit + "^{tree}")]
-        if len(parents) > 1:
-            pairs.append((base + "^{tree}", parents[1] + "^{tree}"))
-        if len(parents) > 2:
-            pairs.append((empty, parents[2] + "^{tree}"))
         bad: str | None = None
         for left, right in pairs:
             for oid, path in _changed_entries(git, r, left, right):
@@ -408,15 +482,15 @@ def filter_stash(
 
 def _stash_entries(git: Git, root: Path) -> list[dict]:
     proc = git.run(  # rc 0 also without any stash; a failure must not read as "no stash"
-        ["stash", "list", "-z", "--format=%H %gs"],
+        ["stash", "list", "-z", "--format=%H %ct %gs"],
         cwd=root,
         spec=GitEnvSpec(profile="source", ceiling=root.parent),
     )
     out = []
     for rec in proc.stdout.decode("utf-8", errors="replace").split("\x00"):
-        sha, _, msg = rec.partition(" ")
+        sha, at, msg = (*rec.split(" ", 2), "", "")[:3]
         if is_sha(sha):
-            out.append({"commit": sha, "message": msg})
+            out.append({"commit": sha, "message": msg, "at": int(at)})
     return out
 
 
@@ -683,10 +757,13 @@ def pack_repo(
     force: bool,
     cancelled: Callable[[], bool] = _never,
     include: frozenset[str] = frozenset(),
+    since: float | None = None,
 ) -> GitPackResult:
     """Pack the repository whose work-tree root is ``root`` (DESIGN §9.3). ``workdir`` is
     ``staging/<job>/git/<item>`` (created 0700); ``basis_candidates`` are the target's ``git_have`` commits;
-    ``include`` holds absolute paths released from the size limit (``--include``). Never writes into ``root``.
+    ``include`` holds absolute paths released from the size limit (``--include``); ``since``: when the repository last
+    arrived here from the machine it goes to, an older stash entry took nothing of what that one has. Never writes into
+    ``root``.
 
     Raises ``CapabilityMissing`` (git below 2.38, shallow or partial clone — such repositories travel as file
     trees), ``ConflictError(kind=in_progress)`` for an in-progress operation or unmerged paths without ``force``,
@@ -714,27 +791,31 @@ def pack_repo(
     _init_temp_repo(git, repo, common, fmt)
 
     scan = _scan_all(git, r, cfg, include, cancelled)
-    while True:
-        excl = tuple(sorted(scan.pathspecs))
-        sw = compute_state(git, r, excl, repo / "objects", workdir / "state", force=force, cancelled=cancelled)
-        # git reads the files itself, by name: what the policy refuses now and did not refuse before came in meanwhile
-        again = _scan_all(git, r, cfg, include, cancelled)
-        if again.withheld.keys() <= scan.withheld.keys():
-            break
-        for path, left in scan.withheld.items():  # once withheld, withheld: names that come and go end this too
-            if path not in again.withheld:
-                again.withhold(path, left)
-        scan = again
+    objects, scratch = repo / "objects", workdir / "state"
+    excl = tuple(sorted(scan.pathspecs))
+    sw = compute_state(git, r, excl, objects, scratch, force=force, cancelled=cancelled)
+    # git reads the files itself, by name: what the policy refuses now and did not refuse before came in meanwhile. It
+    # leaves what git read; nothing is read once more, so this ends however many more such files appear
+    again = _scan_all(git, r, cfg, include, cancelled)
+    came_in = {path: why for path, why in again.withheld.items() if path not in scan.withheld}
+    if came_in:
+        sw = leave_out(git, r, sw, [encode_pathspec(p) for p in came_in], objects, scratch, cancelled=cancelled)
+        for path, why in came_in.items():
+            scan.withhold(path, why)
+        scan.warnings = list(dict.fromkeys([*scan.warnings, *again.warnings]))
     state = GitState(
         head=sw.head or "",
         index_tree=sw.index_tree,
         worktree_tree=sw.worktree_tree,
         branch=sw.branch,
-        exclude_pathspecs=excl,
+        exclude_pathspecs=sw.exclude_pathspecs,
     )
     refs = _refs(git, r)
     stash_all = _stash_entries(git, r)
-    stash, withheld = filter_stash(git, str(r), stash_all, cfg, scratch=workdir / "sniff")
+    stash, withheld = filter_stash(git, str(r), stash_all, cfg)
+    sent = {s["commit"] for s in stash}
+    recent = (s["commit"] for s in stash_all if since is None or s["at"] >= int(since))
+    stashed = _stashed_away(git, r, [c for c in recent if c not in sent], sw, objects)
     remotes, upstreams = _remotes(git, r)
     basis = tuple(sorted(b for b in set(basis_candidates) if probe.has_commit(str(r), b)))
     lfs_wanted = (common / "lfs").is_dir()
@@ -788,10 +869,11 @@ def pack_repo(
         )
         reused = False
     head_doc = {"ref": sw.branch, "commit": sw.head}
-    case_pairs, ntfs_invalid, name_warnings = name_report(
-        GitProbe(git, profile="received").ls_tree_paths(str(repo), state.worktree_tree)
-    )
+    paths = GitProbe(git, profile="received").ls_tree_paths(str(repo), state.worktree_tree)
+    case_pairs, ntfs_invalid, name_warnings = name_report(paths)
     warnings += name_warnings
+    names = {**stashed, **_ignored(git, r, cancelled), **again.names, **scan.names}
+    add_unsent(r, {os.fsencode(p) for p in paths}, names, cancelled)
     return GitPackResult(
         state=state,
         index_commit=index_commit,
@@ -812,6 +894,7 @@ def pack_repo(
         reused=reused,
         case_collisions=tuple((a, b) for a, b in case_pairs),
         ntfs_invalid=tuple(ntfs_invalid),
+        left=put_left(store, names),
     )
 
 
@@ -836,6 +919,7 @@ def pack_item(item_id: str, result: GitPackResult) -> dict:
         "excluded": [{"path": n.path, "why": n.why} for n in result.excluded],
         "skipped": [{"path": n.path, "why": n.why} for n in result.skipped],
         "exclude_pathspecs": list(result.state.exclude_pathspecs),
+        "left": result.left,
         "lfs_objects": result.lfs_manifest,
         "case_collisions": [list(pair) for pair in result.case_collisions],
         "ntfs_invalid": list(result.ntfs_invalid),

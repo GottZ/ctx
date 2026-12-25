@@ -2218,7 +2218,7 @@ func (s *Scheduler) runWebChatRetention(ctx context.Context) {
 
 // runOAuthCodeGC sweeps expired OAuth authorization codes (098, design 03 §4;
 // shares the embed-cache janitor tick). Correctness never depends on this
-// sweep — TakeOAuthCode rejects stale codes regardless; the GC only keeps the
+// sweep — the grant rejects stale codes regardless; the GC only keeps the
 // table from accumulating dead 5-minute rows.
 func (s *Scheduler) runOAuthCodeGC(ctx context.Context) {
 	defer guardPanic("oauth code gc")

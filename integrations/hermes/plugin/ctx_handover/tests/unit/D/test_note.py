@@ -247,7 +247,10 @@ def test_note_model_without_change_and_skip_modes():
     )
     assert "Model: qwen3 (llamacpp, 64k context) — works offline: yes" in text
     assert "- /srv/app → /Users/u/app (files)" in text
-    assert "objects only, not checked out" in text
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("- /srv/other")]
+    assert "only the history is here and no files" in line
+    assert "restored" not in line, "nothing uncommitted is there"
+    assert "uncommitted changes and untracked files are only on the previous machine" in line
 
 
 def test_note_redacts_free_text_only():

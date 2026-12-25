@@ -151,7 +151,9 @@ Stays here:
 - The session itself, locked (see section 1). `/handover reclaim` unlocks it.
 
 Nothing on the other machine is overwritten: when a project folder there has changes of its own, the copy goes into a
-fresh folder, and the final message names it.
+fresh folder, and the final message names it. A project that returns to its folder deletes there what you deleted here,
+and nothing else: a file you did not send (a secret, one over the size limit, one ignored here) stays there as it was,
+and the final message names it.
 
 ## Use in detail
 
@@ -230,7 +232,9 @@ them in a terminal (`--json` for scripts, `--session <id>` names the session; ex
 busy/conflict, 4 auth/gate, 5 in-doubt/suspended; a refusal carries `ok: false` and `error.code` in `--json` — a
 `reclaim` refused while a handover is being committed exits 3, and so does a `cancel` that cancels nothing because
 the handover is done, aborted or past its commit point; the answer names which). `status`, `cancel`, `resume`, `logs`
-and `gc --job` take the six-character job id the messages print (or any other unique start or end of the id). A
+and `gc --job` take the six-character job id the messages print (or any other unique start or end of the id). `gc`
+deletes no file of yours that only a stopped handover still has: `--all` keeps that handover and names the files,
+`--job` refuses it, and `--job <id> --force` deletes them. A
 handover stuck cancelling because the other gateway does not confirm (it is unreachable, it removed or revoked this
 machine on its side, or it no longer knows the job) ends here with `/handover cancel <job> --force`: this machine's
 side is released or discarded the normal way, the answer says what may remain on the other gateway, and a handover

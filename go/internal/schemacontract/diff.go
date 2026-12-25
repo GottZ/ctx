@@ -3,6 +3,7 @@ package schemacontract
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -59,6 +60,7 @@ func diffDetailed(m Manifest, live LiveSnapshot) ([]Drift, int) {
 	drifts = append(drifts, diffRules(m, live)...)
 	drifts = append(drifts, diffPolicies(live)...)
 	drifts = append(drifts, diffHypertables(m, live)...)
+	drifts = append(drifts, diffBeside(live)...)
 
 	sort.Slice(drifts, func(i, j int) bool {
 		if drifts[i].Class != drifts[j].Class {
@@ -186,7 +188,8 @@ func diffTables(m Manifest, live LiveSnapshot) ([]Drift, int) {
 			drifts = append(drifts, Drift{
 				Class: ClassMissingObject, Severity: SeverityBreaking, Object: "table:" + name,
 				Detail: fmt.Sprintf("the table belongs to extension %[1]s: DROP EXTENSION drops it, and pg_dump leaves it and its rows out. "+
-					"ALTER EXTENSION %[1]s DROP TABLE public.%[2]s gives it back", quoteIdent(extension), quoteIdent(name)),
+					"ALTER EXTENSION %[1]s DROP TABLE public.%[2]s; That leaves the table and its rows as they are and takes them out of the extension",
+					quoteIdent(extension), quoteIdent(name)),
 			})
 		}
 
@@ -196,6 +199,14 @@ func diffTables(m Manifest, live LiveSnapshot) ([]Drift, int) {
 				Class: ClassDefinitionDrift, Severity: SeverityBreaking,
 				Object: "table:" + name,
 				Detail: fmt.Sprintf("row_security: manifest=%v live=%v", spec.RowSecurity, liveT.RowSecurity),
+			})
+		}
+
+		if liveT.Unlogged {
+			drifts = append(drifts, Drift{
+				Class: ClassDefinitionDrift, Severity: SeverityParam, Object: "table:" + name,
+				Detail: fmt.Sprintf("the table is UNLOGGED: a crash of the server empties it, and no replica has its rows. %s It writes the table anew and keeps readers and writers out until it has, and PostgreSQL refuses it while the table refers to another UNLOGGED one: that one first.%s",
+					briefly("ALTER TABLE public."+quoteIdent(name)+" SET LOGGED;"), briefNote),
 			})
 		}
 
@@ -221,6 +232,9 @@ func diffTables(m Manifest, live LiveSnapshot) ([]Drift, int) {
 			if diff := describeColumnDiff(mc, lc); diff != "" {
 				if unvalidated {
 					diff += "; not-null constraint " + constraint + " is NOT VALID"
+				}
+				if mc.Statistics != "" && lc.Statistics == "" {
+					diff += fmt.Sprintf("; ALTER TABLE public.%s ALTER COLUMN %s SET STATISTICS %s;", quoteIdent(name), quoteIdent(colName), mc.Statistics)
 				}
 				drifts = append(drifts, Drift{
 					Class: ClassDefinitionDrift, Severity: SeverityParam,
@@ -276,6 +290,12 @@ func describeColumnDiff(mc, lc ColumnSpec) string {
 	if mc.Storage != lc.Storage {
 		parts = append(parts, fmt.Sprintf("storage: manifest=%s live=%s", mc.Storage, lc.Storage))
 	}
+	if mc.Collation != lc.Collation {
+		parts = append(parts, fmt.Sprintf("collation: manifest=%s live=%s", cmp.Or(mc.Collation, "(the type's)"), cmp.Or(lc.Collation, "(the type's)")))
+	}
+	if mc.Statistics != "" && lc.Statistics == "" { // another one than the migration's is the operator's own
+		parts = append(parts, fmt.Sprintf("statistics target: manifest=%s live=(default)", mc.Statistics))
+	}
 	return strings.Join(parts, "; ")
 }
 
@@ -286,7 +306,7 @@ func diffIndexes(m Manifest, live LiveSnapshot) []Drift {
 		if !ok {
 			drifts = append(drifts, Drift{
 				Class: ClassMissingObject, Severity: SeverityBreaking,
-				Object: "index:" + name, Detail: "index missing",
+				Object: "index:" + name, Detail: "index missing" + missingIndexAdvice(name, spec, live),
 			})
 			continue
 		}
@@ -299,7 +319,7 @@ func diffIndexes(m Manifest, live LiveSnapshot) []Drift {
 			if def := live.IndexDefs[name]; diff == otherIndexDef && spec.definedAs(sha256Hex(sinceParked(def))) {
 				diff += supersededIndex
 			} else if diff == otherIndexDef {
-				diff += otherIndexAdvice(name, spec.Def, live)
+				diff += otherIndexAdvice(name, spec, live)
 			}
 			if invalid {
 				diff += "; " + invalidState(inv)
@@ -309,7 +329,12 @@ func diffIndexes(m Manifest, live LiveSnapshot) []Drift {
 				Object: "index:" + name, Detail: diff,
 			})
 		} else if invalid {
-			drifts = append(drifts, invalidIndexDrift(name, inv, onHypertable(live, inv.TableName)))
+			drifts = append(drifts, invalidIndexDrift(name, spec, inv, onHypertable(live, inv.TableName)))
+		} else if stmts := setStatistics(quoteIdent(name), spec.Statistics, liveI.Statistics); stmts != "" {
+			drifts = append(drifts, Drift{
+				Class: ClassDefinitionDrift, Severity: SeverityParam,
+				Object: "index:" + name, Detail: "the statistics target a migration sets is the default one again, and an ANALYZE goes by it:" + stmts,
+			})
 		}
 	}
 	for name := range live.Indexes {
@@ -363,28 +388,72 @@ const besideSuffix = "_declared"
 // queues behind it. An index a migration does not build by its name comes with a
 // primary key, a unique constraint or a hypertable; what a change of those takes
 // depends on what refers to them, so for one there is no statement to give.
-func otherIndexAdvice(name, declared string, live LiveSnapshot) string {
-	s := fmt.Sprintf(": another definition has the name, and the statements that read the declared one run without it. Declared: %s. Live: %s. ", declared, live.IndexDefs[name])
+//
+// The statements stand together, each with its semicolon and nothing between them
+// that is not SQL: they are pasted as they are.
+func otherIndexAdvice(name string, spec IndexSpec, live LiveSnapshot) string {
+	s := fmt.Sprintf(": another definition has the name, and the statements that read the declared one run without it. Declared: %s. Live: %s. ", spec.Def, live.IndexDefs[name])
 	file := migrationBuilding(name)
-	head, on, ok := strings.Cut(declared, " "+quoteIdent(name)+" ON ")
+	head, on, ok := strings.Cut(spec.Def, " "+quoteIdent(name)+" ON ")
 	if file == "" || !ok {
 		return s + "It comes with a primary key, a unique constraint or a hypertable, so what puts it right is a change of the table"
 	}
 	beside := quoteIdent(name + besideSuffix)
-	build := head + " " + beside + " ON " + on
+	build, chunks, undo := head+" "+beside+" ON "+on, "", "DROP INDEX CONCURRENTLY public."+beside+";"
 	table, _, _ := strings.Cut(strings.TrimPrefix(on, "public."), " ")
 	if onHypertable(live, table) {
-		build += " (on a hypertable TimescaleDB refuses CONCURRENTLY, so writers wait for the build)"
+		build, chunks, undo = chunkwiseBuild(build), " "+hypertableBuild, bounded("DROP INDEX public."+beside)
 	} else {
-		build = concurrentBuild(build)
+		build = concurrentBuild(build) + ";"
 	}
-	return s + fmt.Sprintf("Build the declared one beside it, then swap the two: %[1]s; "+
-		"DO $$ BEGIN SET LOCAL lock_timeout = '200ms'; IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.%[3]s'::regclass) THEN "+
-		"RAISE EXCEPTION 'the build of %[3]s failed: DROP INDEX public.%[3]s and build it again'; END IF; "+
-		"DROP INDEX IF EXISTS public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s; END $$. "+
+	undo = strings.ReplaceAll(undo, "'", "''") // it stands in the text of an exception
+	return s + uniqueBuild(build) + fmt.Sprintf("Build the declared one beside it, then swap the two: %[1]s%[5]s "+
+		briefly("IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.%[3]s'::regclass) THEN "+
+			"RAISE EXCEPTION 'the build of %[3]s did not come about. %[6]s Then build it again'; END IF; "+
+			"DROP INDEX IF EXISTS public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s;")+" "+
 		"The swap drops the other index, whose definition is the live one above. It needs the table to itself for a moment (ACCESS EXCLUSIVE): "+
 		"behind a transaction that has read the table it ends at the lock_timeout, whose 200ms are an example, with nothing changed, and is run again by itself. "+
-		"Where a constraint holds the other index PostgreSQL refuses the swap: drop that constraint, then run the swap again. The migration that builds it, and sets what else it needs: %[4]s", build, quoteIdent(name), beside, file)
+		"Where a constraint holds the other index PostgreSQL refuses the swap. Drop the constraint, which has the same name: %[8]s Then run the swap again.%[7]s The migration that builds it: %[4]s",
+		build, quoteIdent(name), beside, file, setStatistics(beside, spec.Statistics, nil), undo, chunks,
+		briefly("ALTER TABLE "+tableOf(live.IndexDefs[name])+" DROP CONSTRAINT "+quoteIdent(name)+";"))
+}
+
+// tableOf is the table of an index, as its definition names it.
+func tableOf(def string) string {
+	_, on, _ := strings.Cut(def, " ON ")
+	table, _, _ := strings.Cut(on, " USING ")
+	return table
+}
+
+// missingIndexAdvice is the build of a declared index that is not there: ctxd
+// builds some of them itself (contract.build_indexes) and the others not. "" for
+// one that no migration builds by its name (otherIndexAdvice).
+func missingIndexAdvice(name string, spec IndexSpec, live LiveSnapshot) string {
+	file := migrationBuilding(name)
+	if file == "" {
+		return ""
+	}
+	_, on, _ := strings.Cut(spec.Def, " ON public.")
+	table, _, _ := strings.Cut(on, " ")
+	build, chunks := concurrentBuild(spec.Def)+";", ""
+	if onHypertable(live, table) {
+		build, chunks = chunkwiseBuild(spec.Def), " "+hypertableBuild
+	}
+	return ". " + uniqueBuild(build) + "Build it: " + build + setStatistics(quoteIdent(name), spec.Statistics, nil) + " The migration that builds it: " + file + "." + chunks
+}
+
+// setStatistics are the statements that give an index the statistics targets
+// want, by the number of its column, that have lacks: what a migration sets on an
+// index once it is built, so no definition shows it and no build brings it. A
+// target of the operator's own is no finding.
+func setStatistics(index string, want, have map[string]string) string {
+	var stmts strings.Builder
+	for _, column := range slices.Sorted(maps.Keys(want)) {
+		if have[column] == "" {
+			fmt.Fprintf(&stmts, " ALTER INDEX public.%s ALTER COLUMN %s SET STATISTICS %s;", index, column, want[column])
+		}
+	}
+	return stmts.String()
 }
 
 func describeIndexDiff(spec, liveI IndexSpec) string {

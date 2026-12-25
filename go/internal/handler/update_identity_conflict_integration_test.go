@@ -390,7 +390,7 @@ func TestUpdateIdentityConflict(t *testing.T) {
 				}
 			case "http_confirm":
 				if got.status != http.StatusInternalServerError || got.code != "" ||
-					got.text != "confirmed update failed to execute — the stage token is consumed; re-stage the update" {
+					got.text != "confirmed update failed to execute — "+confirmAgain {
 					t.Errorf("answer = %+v, want the uncoded 500 execute error", got)
 				}
 			}

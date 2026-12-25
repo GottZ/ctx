@@ -86,17 +86,17 @@ func CreateWebSession(ctx context.Context, pool *pgxpool.Pool, accessToken, prin
 	return sessionID, nil
 }
 
-// RepointWebSession moves a session's access_token_id onto the rotated
+// repointWebSession moves a session's access_token_id onto the rotated
 // access token (R3 refresh, 05 §4.3) — bound INSIDE the predicate to the
 // session's OWN refresh_family: a refresh token of family A can never
 // repoint a session of family B (cross-session hijack shape), it is a
 // side-effect-free miss instead. csrf_secret deliberately survives the
 // rotation (it hangs on the session, not the access token).
-func RepointWebSession(ctx context.Context, pool *pgxpool.Pool, sessionID, newAccessToken string) (bool, error) {
+func repointWebSession(ctx context.Context, tx pgx.Tx, sessionID, newAccessToken string) (bool, error) {
 	if uuid.Validate(sessionID) != nil {
 		return false, nil //nolint:nilerr // deliberate: malformed id folds into the same silent miss (no oracle)
 	}
-	tag, err := pool.Exec(ctx,
+	tag, err := tx.Exec(ctx,
 		`UPDATE context_web_sessions ws
 		    SET access_token_id = t.id, last_used_at = now()
 		   FROM context_access_tokens t

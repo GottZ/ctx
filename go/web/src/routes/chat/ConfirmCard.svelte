@@ -1,3 +1,14 @@
+<script module lang="ts">
+  /**
+   * What a failed confirm leaves of the card. A lost answer (status 0) or a
+   * server fault is no verdict on it: the server spends it only together with
+   * its write, so asking again executes the write or says that it was executed.
+   */
+  export function phaseAfterFailure(status: number): 'open' | 'failed' {
+    return status === 0 || status >= 500 ? 'open' : 'failed'
+  }
+</script>
+
 <script lang="ts">
   // Write-confirmation card (F6-C6 D-W6b, design 06 §3.8 pending_action line):
   // the human-in-the-loop mechanism of the chat harness. Rendered for every
@@ -28,13 +39,15 @@
 
   async function confirm(): Promise<void> {
     phase = 'confirming'
+    resultText = ''
     try {
       const res = await confirmWrite(staged.payload_hash)
       resultText = `${isUpdate ? 'updated' : 'saved'}: ${res.block.title} (${res.block.id.slice(0, 8)}…)`
       phase = 'confirmed'
     } catch (err) {
-      resultText = toApiError(err).message
-      phase = 'failed'
+      const e = toApiError(err)
+      resultText = e.message
+      phase = phaseAfterFailure(e.status)
     }
   }
 
@@ -70,6 +83,7 @@
       <button class="no" type="button" disabled={phase === 'confirming'} onclick={dismiss}>Dismiss</button>
       <span class="expiry">{expiry}</span>
     </div>
+    {#if resultText}<div class="result err-text" role="alert">✗ {resultText}</div>{/if}
   {:else if phase === 'confirmed'}
     <div class="result ok-text" role="status">✓ {resultText}</div>
   {:else if phase === 'dismissed'}

@@ -213,18 +213,22 @@ func UpdateBlobBlockRef(ctx context.Context, pool *pgxpool.Pool, id, contextBloc
 		return nil, err
 	}
 	bm := &BlobMeta{}
-	err := pool.QueryRow(ctx,
-		`UPDATE context_blobs
-		SET context_block_id = NULLIF($2, '')::uuid
-		WHERE id = $1::uuid AND scope = ANY($3::text[])
-		RETURNING id, context_block_id, category, title, filename, mime_type, file_size,
-			COALESCE(checksum, ''), storage_type, tags, metadata, scope, created_at, updated_at`,
-		id, contextBlockID, writeScopes,
-	).Scan(
-		&bm.ID, &bm.ContextBlockID, &bm.Category, &bm.Title, &bm.Filename, &bm.MimeType,
-		&bm.FileSize, &bm.Checksum, &bm.StorageType, &bm.Tags, &bm.Metadata,
-		&bm.Scope, &bm.CreatedAt, &bm.UpdatedAt,
-	)
+	// In a bracket, so that a request that ends in its commit learns of it
+	// (pgxdb.WithAwaitedCommit).
+	err := pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "begin", Commit: "commit"}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`UPDATE context_blobs
+			SET context_block_id = NULLIF($2, '')::uuid
+			WHERE id = $1::uuid AND scope = ANY($3::text[])
+			RETURNING id, context_block_id, category, title, filename, mime_type, file_size,
+				COALESCE(checksum, ''), storage_type, tags, metadata, scope, created_at, updated_at`,
+			id, contextBlockID, writeScopes,
+		).Scan(
+			&bm.ID, &bm.ContextBlockID, &bm.Category, &bm.Title, &bm.Filename, &bm.MimeType,
+			&bm.FileSize, &bm.Checksum, &bm.StorageType, &bm.Tags, &bm.Metadata,
+			&bm.Scope, &bm.CreatedAt, &bm.UpdatedAt,
+		)
+	})
 	if pgxdb.AbsentOrMalformed(err) {
 		return nil, nil
 	}

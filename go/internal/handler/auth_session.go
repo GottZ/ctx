@@ -253,7 +253,7 @@ func (h *SessionHandler) isOwnOrigin(r *http.Request, raw string) bool {
 }
 
 // HandleRefresh implements POST /auth/refresh: rotate the refresh cookie
-// through 03's RotateRefreshToken (client binding "" ↔ the login rows'
+// through 03's rotation (RotateWebSession; client binding "" ↔ the login rows'
 // NULL client_id; reuse detection and the family kill are 03's code — the
 // LOOP gate "Refresh-Replay → Familien-Revoke" is exactly that path) and
 // repoint the overlay onto the fresh access row. The repoint is family-
@@ -268,7 +268,7 @@ func (h *SessionHandler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pair, outcome, err := store.RotateRefreshToken(r.Context(), h.pool, refreshC.Value, "",
+	pair, outcome, repointed, err := store.RotateWebSession(r.Context(), h.pool, refreshC.Value, sessionC.Value,
 		accessTokenTTL(), refreshTokenTTL(), refreshFamilyCap())
 	if err != nil {
 		logRequestError(r.Context(), "session: rotate refresh", "error", err)
@@ -285,12 +285,8 @@ func (h *SessionHandler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ok, err := store.RepointWebSession(r.Context(), h.pool, sessionC.Value, pair.AccessToken)
-	if err != nil || !ok {
+	if !repointed {
 		// Family mismatch or vanished overlay — fail closed, force re-login.
-		if err != nil {
-			logRequestError(r.Context(), "session: repoint overlay", "error", err)
-		}
 		h.clearSessionCookies(w)
 		sessionError(w, http.StatusUnauthorized)
 		return

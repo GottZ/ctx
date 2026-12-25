@@ -137,11 +137,73 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   repository (power loss, killed process) can leave `.git/index.lock` behind. The plugin never removes it (it may
   belong to another git process): the step that resumes the handover refuses that repository and the handover
   ends marked `needs_attention`. Remove the lock once no git process runs there, then hand over again.
-- **A stash made while a handover writes.** When the first writing step into an existing destination repository
-  fails, the plugin rolls that repository back and drops every stash entry beyond the number it found when it
-  prepared the step. A `git stash` you make there in that window is dropped with them; it stays recoverable until
-  git's garbage collection (`git gc`) prunes it — `git fsck --unreachable` lists it, as git's stash manual
-  describes.
+- **What a handover takes away in a folder that is already there.** A project that returns to its folder, or a later
+  handover into the same folder, deletes a file there only when the other machine deleted it. Everything the other
+  machine still has and did not send stays here as it was: too large, held back as a possible secret, ignored there, no
+  regular file, unreadable, inside a repository of its own, hidden from git, in a stash entry that was held back,
+  changed while it was read. The final
+  message and `/handover status` name it ("kept here, the other machine did not send it"); the newer content is only on
+  the other machine. In detail:
+  - *Repositories.* Uncommitted and staged changes of a tracked file stay when the other machine held back its changes
+    to that file. A file it took out of the repository and kept (`git rm --cached`) stays as an untracked one; the
+    repository then counts as changed here until you ignore, commit or delete that file, and a later handover into it
+    goes to a new folder. Branches, tags and stash entries are never deleted.
+  - *What never arrived there.* A repository with one name that is not valid on the other machine (a control character;
+    on Windows `<>:"|?*`, `aux.txt` and others) arrives without any of its files: only the history, and the note to the
+    agent says so. When it comes back it goes to a new folder, also when somebody checked it out or committed there
+    meanwhile. This machine knows it from the answer the other one gave when it received the project, whichever versions
+    ran then. Where that answer is missing (the project reaches this machine by way of a third one that does not know it
+    either), such a name in the repository here is enough for a new folder as soon as a file is missing. Without git only that
+    file is missing there; it stays here and is named ("its name may not have been accepted there"), also when it was
+    really deleted there. So does a link that leads through such a link, and a file whose name comes back in another
+    Unicode form (then both are here).
+  - *Upper and lower case.* Of two names that differ only in case, or a file `build` and a folder `Build`, the other
+    machine may have had only one: a repository in which one of them changed or is missing goes to a new folder; without
+    git both stay. Without git, two such folders become one there; their files come back in that one and stay here in the
+    other too.
+  - *One folder handed over more than once.* When its copy there has changes, the next one lands beside it. Each copy is
+    compared with what went into it. The one that does not fit what lies here now goes to a new folder. The other machine
+    also says whether the folder is still the one that got the project: when somebody put another copy or a new clone in
+    its place, the project goes to a new folder (also after the folder was restored from a backup, or on a file system
+    that gives a folder a new number now and then). It goes by the number of the folder (its inode, with its generation or
+    the time it was made). A file system that gives a new folder the number of a deleted one and has neither hides the
+    change; then what the new folder lacks counts as deleted. A handover file does not say it to a machine that is not paired: when the exporter replaced
+    the folder between two files, the second import takes the missing files away. 0.1.8 and older do not say it either.
+    Before anything moves only the path is known, so a later copy with other content is always enough for a new folder.
+  - *Names count, not contents.* A file renamed there is deleted here under its old name. When the new name does not
+    travel (`.env`, an ignored folder), nothing arrives for it.
+  - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has. From a folder without git its
+    lists of files not sent stand in, unless one is full (1000 names). In a repository only git's own record counts: an
+    untracked file that was really deleted there stays here and is named ("… and did not say that it deleted it");
+    delete it yourself. A file a commit there took out of the repository goes when it has no changes here, also when
+    that machine still has it as an ignored file; the history keeps it. When that machine held back a stash entry, the
+    message names the files with uncommitted changes that were replaced here. The same holds when the list cannot be
+    read. A folder without git that 0.1.8 or older handed over goes to a new folder when a file in it was saved, moved or
+    given other rights after the handover had begun: that version did not notice when an older one had travelled.
+  - *A new folder* takes the project where the plugin cannot decide: a link or a repository of its own has the place of a
+    folder with uncommitted files, or anything the place of a submodule that has files here; without git, a file has the
+    place of a folder or the reverse; the other machine sends
+    a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
+    replace changes here that were not handed over; the branch checked out there has other commits here.
+  - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
+    and the other machine still has the one from before ("kept here as this machine has it"). In a folder without git,
+    and when both changed the file, the project goes to a new folder.
+  - Without git, folders that are empty afterwards stay.
+  - **A receiving machine with 0.1.8 or older deletes** what the sender does not send, whatever version the sender has.
+    Update the machine that gets a project back first. Until then, hand back with `--no-workspace` and copy the files
+    yourself when something in the project is on the secrets list, over `max_file_mb` or ignored only on this machine.
+- **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never was
+  part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
+  committed, the handover ends marked `needs_attention` and the message says where that version lies. The same mark, and
+  nothing is changed, when you committed, checked out another branch or started a merge in the meantime. The staging
+  folder of such a handover stays. `/handover gc --all` passes over it and names the files (the first 20; `--json` has all
+  of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover gc --job <id> --force` deletes
+  them.
+- **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel; the
+  final message names the file. The marks themselves do not survive a return on the machine that gets the project back.
+- **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)
+  counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to
+  the folder of the same name in another profile, is followed.
 - **Your own git filters run without your environment.** git runs with a small fixed set of environment variables
   (see **Commands** under [Disclosure](security.md#disclosure)). A clean filter from your own git configuration that takes its keys from
   environment variables (for example an encryption filter for sops) runs without them while the plugin packs a

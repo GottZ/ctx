@@ -7,10 +7,15 @@ and the hand-over (the workspace transaction's warnings — conflict fallbacks, 
 from __future__ import annotations
 
 import dataclasses
+import shutil
+from types import SimpleNamespace
 
 import pytest
 
-from ctx_handover.engine.model import OpState, Role
+from ctx_handover.engine import jobs, materialize
+from ctx_handover.engine.errors import ConflictError, InvalidState
+from ctx_handover.engine.ids import ulid
+from ctx_handover.engine.model import MapRow, Mode, OpState, Role
 from ctx_handover.tests.fakes.apis_fake import SimulatedCrash
 from ctx_handover.tests.unit.A import standins
 from ctx_handover.tests.unit.A.test_local_target import WorkspaceTxn, env  # noqa: F401  (fixture)
@@ -50,7 +55,7 @@ def test_rv_a_workspace_warnings_reach_the_commit_ack(env):  # noqa: F811
     is told at the end: ``CommitAck.warnings``."""
 
     class WarningTxn(WorkspaceTxn):
-        def prepare_item(self, item, decision, pack_item, *, out_row) -> None:
+        def prepare_item(self, item, decision, pack_item, *, out_row, in_row=None) -> None:
             super().prepare_item(item, decision, pack_item, out_row=out_row)
             self.warnings = [
                 *getattr(self, "warnings", []),
@@ -63,6 +68,120 @@ def test_rv_a_workspace_warnings_reach_the_commit_ack(env):  # noqa: F811
     st = env.wait(env.target.start_commit(env.job))
     assert st.state is OpState.DONE, st.error
     assert any("went to a new folder" in w for w in st.result["warnings"])
+
+
+@pytest.mark.parametrize("marked", [True, False])
+@pytest.mark.parametrize("ends", ["commit", "abort"])
+def test_rv_a_the_staging_stays_while_it_has_the_only_copy_of_a_file(env, ends, marked):  # noqa: F811
+    """The workspace transaction cannot put back what it moved aside. Until 0.1.8 the staging went all the same. What
+    lies in the folder decides, also when the failure does not carry the mark; the job says where the file is, and
+    ``gc`` does not take the folder with it."""
+
+    class HoldingTxn(WorkspaceTxn):
+        def discard(self) -> None:
+            details = {"needs_attention": True} if marked else {}
+            raise ConflictError("the file from before is in the staging", kind="foreign", **details)
+
+        def commit_steps(self):
+            def fails() -> None:
+                raise ConflictError("a file at the destination changed", kind="foreign")
+
+            return [("c1:w0", fails, lambda *_: None)]
+
+    env.target.ports.materialize.WorkspaceTxn = HoldingTxn
+    env.target.ports.materialize.only_copies = materialize.only_copies
+    env.prepared()
+    staging = env.target.data_dir / "staging" / env.job.job_id
+    shutil.rmtree(staging / "partial")  # a folder of the stand-in's own
+    copy = staging / "tree-backup" / "w0" / "b0000001"
+    copy.parent.mkdir(parents=True)
+    copy.write_text("from before")
+    if ends == "commit":
+        assert env.wait(env.target.start_commit(env.job)).state is OpState.FAILED
+    else:
+        env.target.abort(env.job, "cancelled")
+    row = env.ledger.job(env.job.job_id, Role.TARGET)
+    assert row["state"] == "aborted" and staging.is_dir()
+    assert [a["step"] for a in row["last_error"]["needs_attention"]] == ["discard"]
+    assert "the file from before is in the staging" in row["last_error"]["message"]
+    with pytest.raises(InvalidState, match="only its folder") as kept:
+        jobs.gc_job(env.ledger, env.job.job_id, data_dir=env.target.data_dir)
+    assert kept.value.details["files"] == [str(copy)] and copy.read_text() == "from before"
+    copy.rename(staging / "of a kind this version does not know")
+    with pytest.raises(InvalidState):
+        jobs.gc_job(env.ledger, env.job.job_id, data_dir=env.target.data_dir)
+    (staging / "of a kind this version does not know").unlink()
+    assert jobs.gc_job(env.ledger, env.job.job_id, data_dir=env.target.data_dir) == [] and not staging.exists()
+
+
+def test_rv_a_the_base_of_a_return_is_the_folder_it_comes_from(env):  # noqa: F811
+    """One folder here went into two folders there. What comes back from one is compared with what went into that one,
+    and what a row of an older plugin leaves open is read from the hold of its handover."""
+    env.target.ports.materialize.older_out_state = materialize.older_out_state
+    state = {"head": "", "index_tree": "1" * 40, "worktree_tree": "1" * 40}
+    item = dataclasses.replace(env.plan().items[0], source_path="/there/one")
+    other = dataclasses.replace(item, source_path="/there/three")
+    peer = env.target._peer_key()
+
+    def row(remote: str, direction: str, job: str, said: str) -> None:
+        kept = {**state, "branch": said, "worktree_tree": ("1" if said == "first" else "2") * 40}
+        env.ledger.map_put(MapRow("/here", peer, remote, direction, state=kept, last_job_id=job))
+
+    ack = {"dests": [["w0", "/there/one", "no_checkout"]]}
+    session = SimpleNamespace(root_id="root", tip_id="tip", lineage_ids=("tip",), title=None)
+    job = ulid()
+    env.ledger.source_lock(job, session, "h", None)
+    env.ledger.source_set(job, "retired", ack=ack)
+    for direction in ("out", "in"):
+        row("/there/one", direction, job, "first")
+        row("/there/two", direction, ulid(), "second")
+    out_row, in_row = env.target._map_rows("/here", item)
+    assert (out_row.state["branch"], in_row.state["branch"]) == ("first", "first")
+    assert out_row.state["checked_out"] is False and "checked_out" not in in_row.state
+    assert env.target._map_rows("/here", other) == (None, None)
+    # the folder there can be the other copy by now, put in the place of this one
+    unsure = materialize.ANOTHER_COPY
+    assert out_row.state["unsure"] == unsure, "the later copy has another content"
+    env.clock.advance(1)
+    row("/there/one", "out", job, "first")
+    for copy_of, said in ((None, None), ([job], None), ([ulid()], unsure), ([], unsure)):
+        assert env.target._map_rows("/here", item, copy_of)[0].state.get("unsure") == said, copy_of
+
+
+@pytest.mark.parametrize("mode", ["push", "import"])
+def test_rv_a_an_update_starts_from_the_copy_it_belongs_to(env, mode):  # noqa: F811
+    """The same for what was delivered here. The id of an import is this machine's own: the exporter cannot name it."""
+    came = ulid()
+    env.ledger.create_job(came, Role.TARGET, Mode(mode), None, {})
+    peer, item = env.target._peer_key(), dataclasses.replace(env.plan().items[0], source_path="/there/one")
+    tree = {"v": 1, "files": {"a": ["file", 1, 5, "x"]}}
+    env.ledger.map_put(MapRow("/here", peer, "/there/one", "in", state={"tree": tree}, last_job_id=came))
+    for copy_of, sure in ((None, True), ([came], True), ([ulid()], mode == "import")):
+        _, in_row = env.target._map_rows("/here", item, copy_of)
+        assert ("unsure" not in in_row.state) is sure, copy_of
+    # ``gc`` has taken the job: the row says itself whether it came in a file
+    for said, sure in (({"file": True}, True), ({"file": False}, False), ({}, False)):
+        row = MapRow("/here", peer, "/there/one", "in", state={"tree": tree, **said}, last_job_id=ulid())
+        env.ledger.map_put(row)
+        assert ("unsure" not in env.target._map_rows("/here", item, [came])[1].state) is sure, said
+    # sent back since, without a file that was held back: a later handover may bring the folder that never had it
+    less = {"v": 1, "files": {}}
+    env.ledger.map_put(MapRow("/here", peer, "/there/new", "out", state={"tree": less}, last_job_id=ulid()))
+    assert "unsure" in env.target._map_rows("/here", item)[1].state
+    same = {"v": 1, "files": {"a": ["file", 1, 9, "x"]}, "packed": True}
+    env.ledger.map_put(MapRow("/here", peer, "/there/new", "out", state={"tree": same}, last_job_id=ulid()))
+    assert "unsure" not in env.target._map_rows("/here", item)[1].state, "the same content, whatever its time"
+
+
+def test_rv_a_two_unpaired_machines_are_not_one(env):  # noqa: F811
+    """Handover files that no paired device signed: each exporter has its own rows, or a folder of the one is updated
+    with the folder of the other."""
+    env.target.source_peer_id = None
+    assert env.target._peer_key() == "local"
+    env.target.exporter_id = "01MACHINEA"
+    assert env.target._peer_key() == "file:01MACHINEA"
+    env.target.source_peer_id = "PEER1"
+    assert env.target._peer_key() == "PEER1"
 
 
 def test_rv_a_m8_sessions_of_an_interrupted_import_are_discarded_on_abort(env):  # noqa: F811

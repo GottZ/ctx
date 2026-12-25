@@ -138,6 +138,21 @@ const (
 // The family absolute cap (E-TTL 90d) is measured from this anchor row's
 // created_at — RotateRefreshToken enforces it on every rotation.
 func MintTokenPair(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, accessTTL, refreshTTL time.Duration) (*TokenPair, error) {
+	var pair *TokenPair
+	if err := pgxdb.Write(ctx, pool,
+		pgxdb.Stages{Begin: "oauth tokens: begin mint pair", Commit: "oauth tokens: commit mint pair"},
+		func(tx pgx.Tx) error {
+			var err error
+			pair, err = mintTokenPair(ctx, tx, t, accessTTL, refreshTTL)
+			return err
+		}); err != nil {
+		return nil, err
+	}
+	return pair, nil
+}
+
+// mintTokenPair is MintTokenPair in the caller's transaction.
+func mintTokenPair(ctx context.Context, tx pgx.Tx, t OAuthToken, accessTTL, refreshTTL time.Duration) (*TokenPair, error) {
 	access, err := newOpaqueToken(AccessTokenPrefix)
 	if err != nil {
 		return nil, err
@@ -163,40 +178,33 @@ func MintTokenPair(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, access
 	if t.Scope != "" {
 		scope = t.Scope
 	}
-	if err := pgxdb.Write(ctx, pool,
-		pgxdb.Stages{Begin: "oauth tokens: begin mint pair", Commit: "oauth tokens: commit mint pair"},
-		func(tx pgx.Tx) error {
-			for _, row := range []struct {
-				hash, typ string
-				expires   time.Time
-			}{
-				{TokenHash(access), "access", pair.AccessExpires},
-				{TokenHash(refresh), "refresh", pair.RefreshExpires},
-			} {
-				if _, err := tx.Exec(ctx,
-					`INSERT INTO context_access_tokens
-					     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, refresh_family, issued_via, expires_at)
-					 VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8::uuid, $9, $10)`,
-					row.hash, row.typ, t.APIKeyID, t.PrincipalID, clientID, t.Audiences, scope, family, t.IssuedVia, row.expires,
-				); err != nil {
-					return fmt.Errorf("oauth tokens: mint pair (%s): %w", row.typ, err)
-				}
-			}
-			return nil
-		}); err != nil {
-		return nil, err
+	for _, row := range []struct {
+		hash, typ string
+		expires   time.Time
+	}{
+		{TokenHash(access), "access", pair.AccessExpires},
+		{TokenHash(refresh), "refresh", pair.RefreshExpires},
+	} {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO context_access_tokens
+			     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, refresh_family, issued_via, expires_at)
+			 VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8::uuid, $9, $10)`,
+			row.hash, row.typ, t.APIKeyID, t.PrincipalID, clientID, t.Audiences, scope, family, t.IssuedVia, row.expires,
+		); err != nil {
+			return nil, fmt.Errorf("oauth tokens: mint pair (%s): %w", row.typ, err)
+		}
 	}
 	return pair, nil
 }
 
-// MintAccessToken mints a lone access row — no refresh token, no family
+// mintAccessToken mints a lone access row — no refresh token, no family
 // (refresh_family NULL): the authorization_code grant for a client whose
 // registered grant_types lack refresh_token (RFC 7591 §2 grant_types is the
 // contract; RFC 6749 §5.1 makes refresh_token OPTIONAL in the response). The
 // returned pair carries an empty RefreshToken. Revocation stays the same as
 // for pair rows: key soft-revoke and principal deactivation gate it in
 // ctx_auth_by_id, expiry bounds it.
-func MintAccessToken(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, accessTTL time.Duration) (*TokenPair, error) {
+func mintAccessToken(ctx context.Context, tx pgx.Tx, t OAuthToken, accessTTL time.Duration) (*TokenPair, error) {
 	access, err := newOpaqueToken(AccessTokenPrefix)
 	if err != nil {
 		return nil, err
@@ -213,7 +221,7 @@ func MintAccessToken(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, acce
 	if t.Scope != "" {
 		scope = t.Scope
 	}
-	if _, err := pool.Exec(ctx,
+	if _, err := tx.Exec(ctx,
 		`INSERT INTO context_access_tokens
 		     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, issued_via, expires_at)
 		 VALUES ($1, 'access', $2::uuid, $3::uuid, $4, $5, $6, $7, $8)`,
@@ -242,6 +250,28 @@ func MintAccessToken(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, acce
 // created_at) bounds how long rolling rotation can keep a family alive: a
 // capped-out family is revoked (hygiene) and the attempt is a miss.
 func RotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clientID string, accessTTL, refreshTTL, capAge time.Duration) (*TokenPair, RotateOutcome, error) {
+	return rotateRefreshToken(ctx, pool, presented, clientID, accessTTL, refreshTTL, capAge, nil)
+}
+
+// RotateWebSession is RotateRefreshToken for the refresh cookie of a web
+// session (a login's token, which has no client) and repoints the session onto
+// the new access token in the same transaction (repointWebSession). In one of
+// its own, a client that left between the two had spent its refresh token with
+// the session still on the old one, and its next refresh looked like a theft
+// and revoked the family. repointed is false for a session of another family
+// or none; the rotation stands then, as it always did.
+func RotateWebSession(ctx context.Context, pool *pgxpool.Pool, presented, sessionID string, accessTTL, refreshTTL, capAge time.Duration) (pair *TokenPair, outcome RotateOutcome, repointed bool, err error) {
+	pair, outcome, err = rotateRefreshToken(ctx, pool, presented, "", accessTTL, refreshTTL, capAge, func(tx pgx.Tx, pair *TokenPair) error {
+		var err error
+		repointed, err = repointWebSession(ctx, tx, sessionID, pair.AccessToken)
+		return err
+	})
+	return pair, outcome, repointed, err
+}
+
+// rotateRefreshToken is RotateRefreshToken; then, when set, is the last step of
+// the transaction of a successful rotation.
+func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clientID string, accessTTL, refreshTTL, capAge time.Duration, then func(pgx.Tx, *TokenPair) error) (*TokenPair, RotateOutcome, error) {
 	var (
 		pair    *TokenPair
 		outcome = RotateMiss
@@ -379,6 +409,9 @@ func RotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 				}
 			}
 			outcome = Rotated
+			if then != nil {
+				return then(tx, pair)
+			}
 			return nil
 		}); err != nil && !errors.Is(err, pgxdb.ErrRollback) && !errors.Is(err, errTxCommitted) {
 		return nil, RotateMiss, err

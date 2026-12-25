@@ -176,8 +176,9 @@ def test_import_binds_only_the_verified_paired_exporter(runtime_env, monkeypatch
     gone = _dial("revoked")
     rt.ledger.upsert_peer(gone)
     rt.ledger.revoke_peer(gone.name)
-    target = SimpleNamespace(peer_verified=None, source_peer_id=None, peer_name=None)
-    bundle_source = SimpleNamespace(verified=verified, signer=signer)
+    target = SimpleNamespace(peer_verified=None, source_peer_id=None, peer_name=None, exporter_id=None)
+    manifest = {"exporter": {"instance_id": "01EXPORTER", "name": signer}}
+    bundle_source = SimpleNamespace(verified=verified, signer=signer, manifest=manifest)
     monkeypatch.setattr(jobs, "make_local_apis", lambda *a, **kw: (object(), target))
     monkeypatch.setattr(jobs, "apis_for", lambda *a, **kw: (bundle_source, target))
     runner = jobs.JobRunner(rt.ledger, None, keepalive=False)
@@ -188,6 +189,7 @@ def test_import_binds_only_the_verified_paired_exporter(runtime_env, monkeypatch
     assert target.peer_verified is (verified is True)
     want = (server.peer_id, server.name) if bound else (None, None)
     assert (target.source_peer_id, target.peer_name) == want
+    assert target.exporter_id == (None if bound else "01EXPORTER"), "its rows are kept apart from those of others"
     (origin,) = [e for e in rt.ledger.events(job_id, Role.CONDUCTOR) if e["kind"] == "origin"]
     assert origin["data"]["origin"].startswith("verified" if verified is True else "unverified")
 

@@ -3,8 +3,8 @@
 // since D-W6c, op 'update'; any other staged op of the same key as well — the
 // core is shared), selected by payload hash, strictly per-key.
 //
-// The sequence itself (lookup → validate → D1-M1/D1-M3 re-checks → atomic
-// consume → execute) lives in confirm_core.go, shared with the MCP confirm
+// The sequence itself (lookup → validate → D1-M1/D1-M3 re-checks → execute,
+// which consumes the stage) lives in confirm_core.go, shared with the MCP confirm
 // tool (the D-W6b duplication note is redeemed, D-W6c). This handler only
 // maps the typed outcome onto HTTP statuses and laundered bodies.
 //
@@ -45,7 +45,8 @@ type confirmRequest struct {
 // HandleConfirm executes a staged write (op 'store' AND — since D-W6c — op
 // 'update'). The sequence lives in confirm_core.go, shared byte-for-byte with
 // the MCP confirm tool; this handler only maps the typed outcome onto HTTP.
-// The four miss cases answer ONE generic 404 (no oracle, D1-M4); infra and
+// A miss answers ONE generic 404 (no oracle, D1-M4), a stage of this key that
+// expired or was refused a 404 that says so; infra and
 // execute errors are LAUNDERED to generic bodies (unlike MCP, this surface
 // reaches a browser). Scope- (D1-M1) and TOCTOU-rejects (D1-M3) happen on the
 // un-consumed row — the stage token survives them.
@@ -109,15 +110,15 @@ func (h *ConfirmHandler) HandleConfirm(w http.ResponseWriter, r *http.Request) {
 			resp["supersedes"] = strings.ToLower(out.Supersedes)
 		}
 		writeJSON(w, http.StatusOK, resp)
-	case confirmMiss:
-		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": confirmNotFoundMsg})
+	case confirmMiss, confirmLapsed:
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": out.missMsg()})
 	case confirmScopeRejected:
 		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": out.scopeRejectMsg()})
 	case confirmClaimRejected, confirmExecRejected:
 		// The class the stage gates (claim) or the direct update (#227
 		// identity collision, 409 constraint) would have answered — same
 		// status, same code. After a claim rejection the stage row is intact;
-		// after an execute rejection it is consumed, which the message says.
+		// an execute rejection ended it, which the message says.
 		writeJSONReject(w, out.Reject)
 	case confirmTOCTOUGone:
 		// 409: the stage is intact but the world moved — re-read and re-stage.
@@ -131,22 +132,23 @@ func (h *ConfirmHandler) HandleConfirm(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "staged payload unreadable"})
 	case confirmExecErr:
 		logRequestError(r.Context(), "confirm: confirmed write execute failed", "error", out.Err, "op", out.Op, "request_id", reqID)
-		verb, noun := "write", "write"
+		noun := "write"
 		if out.Op == "update" || out.Op == store.OpArchive {
-			verb = confirmBlockOpNoun(out.Op)
-			noun = verb
+			noun = confirmBlockOpNoun(out.Op)
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"success": false,
-			"error":   fmt.Sprintf("confirmed %s failed to execute — the stage token is consumed; re-stage the %s", verb, noun),
+			"error":   fmt.Sprintf("confirmed %s failed to execute — %s", noun, confirmAgain),
 		})
 	case confirmExecGone:
+		// 409 like the same cause before the execute (confirmTOCTOUGone): the
+		// card is ended, so this is a verdict and no fault to ask again for.
 		noun := confirmBlockOpNoun(out.Op)
 		gone := out.Item + fmt.Sprintf("confirmed %s failed to execute — block no longer accessible; the stage token is consumed; re-stage the %s", noun, noun)
 		if out.Op == store.OpBlobLink {
 			gone = "confirmed blob_link failed to execute — blob no longer accessible; the stage token is consumed; re-stage the link"
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": gone})
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": gone})
 	default: // confirmInfraErr
 		logRequestError(r.Context(), "confirm: infrastructure error", "error", out.Err, "request_id", reqID)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "internal error"})
