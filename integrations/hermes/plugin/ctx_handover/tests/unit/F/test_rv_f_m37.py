@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from ctx_handover.engine import plan, surfaces
-from ctx_handover.engine.model import Hello, Mode, NotTransferred
+from ctx_handover.engine.model import Hello, Include, ItemKind, Mode, NotTransferred
 from ctx_handover.tests.fakes.surfaces_fake import sample_final_plan
 
 SUB, NESTED = "/srv/app/vendor/lib", "/srv/app/tools/x"
@@ -93,6 +93,11 @@ def test_an_older_plugin_on_one_side_is_named_before_anything_moves():
             ):
                 assert (f"server has ctx_handover {version}: before 0.1.9" in text) is warns, text
     assert plan.presend_summary(final, hellos=(None, None))["older_plugin"] is None
+    folders = [replace(i, include=Include.PROPOSED) for i in final.plan.items if i.kind is ItemKind.GIT_REPO]
+    asked = replace(final, plan=replace(final.plan, items=tuple(folders)))
+    assert folders and plan.presend_summary(asked, hellos=(hello("server", "0.1.8"),))["older_plugin"], "yes takes it"
+    refused = replace(final, plan=replace(final.plan, items=(replace(folders[0], include=Include.NO),)))
+    assert plan.presend_summary(refused, hellos=(hello("server", "0.1.8"),))["older_plugin"] is None
     nothing = replace(final, plan=replace(final.plan, items=()))
     assert plan.presend_summary(nothing, hellos=(hello("server", "0.1.8"),))["older_plugin"] is None
 

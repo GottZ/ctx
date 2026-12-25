@@ -9,6 +9,8 @@ wrote do not say which folder they are about, or not on which file system it lie
   new clone, had taken the place of its folder on the other machine. It still updated the folder here, and deleted what
   the new one lacked, when the row there was from 0.1.8 or older or was lost (a ledger from a backup). Now the other
   machine names only the handovers its folder is known to have taken part in, and everything else goes to a new folder.
+  A sender with 0.1.8 or older does not say anything about its folder and is still taken at its word: update it before it
+  hands a project back.
 - **An update of a repository** that came here earlier has the same guard. It took a tracked file out of the folder here
   when another clone without it had the place of the first one there.
 - **Handover files name their folder.** The second file of a machine that is not paired updated the folder here even when
@@ -26,11 +28,13 @@ wrote do not say which folder they are about, or not on which file system it lie
   nothing about it coming in. Without any row it was taken for one that was made here, and its missing files for deleted.
 - **`/handover resume` right after a crash** could end the handover with "the session is not locked for this step
   (released)": the clean-up after the dead process took the lock away again. Nothing was lost. The resume waits for it now.
-- **The plan names a machine with a version before 0.1.9**: a project that goes back to its folder can lose files there.
+- **The plan and the first message name a machine with a version before 0.1.9**: a project that goes back to its folder
+  can lose files there. The first message says all that the question says now, also when nothing was asked (`--yes`).
 - An update of a repository no longer fails with "not uptodate" when a file here was touched without a change.
 - Everything taken out of the index there (`git rm -r --cached .`) comes back in place when the files had been there.
 - A file whose name begins with `b64:` no longer ends the way back of a folder that 0.1.8 or older handed over.
-- `/handover gc --job <id> --force` says which files it could not delete, and keeps the handover. It called them deleted.
+- `/handover gc --job <id> --force` says which of the files it holds the only copy of it could not delete, and keeps the
+  handover. It called them deleted.
 
 ## 0.1.9
 

@@ -1800,17 +1800,22 @@ def only_copy_of(ledger: Ledger, job_id: str, data_dir: Path) -> list[str]:
     """What only the staging folder of a handover that did not finish here still has of the destination's files
     (``needs_attention``): a line per file, with the place it was moved away from while the journal knows it. Asked at
     the folder, not at the job's mark: a file somebody put back is no longer in it."""
+    return list(_only_copies(ledger, job_id, data_dir))
+
+
+def _only_copies(ledger: Ledger, job_id: str, data_dir: Path) -> dict[str, Path]:
+    """The lines of ``only_copy_of`` and the file each is about."""
     row = ledger.job(job_id, Role.TARGET)
     staging = Path(data_dir) / "staging" / job_id
     if row is not None and row["state"] == "committed":
-        return []  # what is left there are the versions this handover replaced
+        return {}  # what is left there are the versions this handover replaced
     found = materialize.only_copies(staging)
     if not found and row is not None and isinstance(row["last_error"], dict) and row["last_error"].get(_MARK):
         found = materialize.unknown_entries(staging)
     if not found:
-        return []
+        return {}
     origins = materialize.backup_origins(_journal_ctx(ledger, job_id, Role.TARGET).get("ws_snapshot"))
-    return [f"{path} (was {origins[str(path)]})" if str(path) in origins else str(path) for path in found]
+    return {f"{p} (was {origins[str(p)]})" if str(p) in origins else str(p): Path(p) for p in found}
 
 
 _MARK = "needs_attention"
@@ -1850,7 +1855,8 @@ def gc_job(ledger: Ledger, job_id: str, *, data_dir: Path, store=None, force: bo
             reason="active",
             state=src["state"],
         )
-    only = only_copy_of(ledger, job_id, Path(data_dir))
+    kept = _only_copies(ledger, job_id, Path(data_dir))
+    only = list(kept)
     if only and not force:
         raise InvalidState(
             f"handover {short(job_id)} stopped half way and could not be undone, and only its folder still has these "
@@ -1863,7 +1869,7 @@ def gc_job(ledger: Ledger, job_id: str, *, data_dir: Path, store=None, force: bo
     if store is not None and callable(getattr(store, "release_job", None)):
         store.release_job(job_id, keep=False)
     shutil.rmtree(Path(data_dir) / "staging" / job_id, ignore_errors=True)
-    still = [line for line in only if os.path.lexists(line.partition(" (was ")[0])]
+    still = [line for line, path in kept.items() if os.path.lexists(path)]
     if still:
         gone = [line for line in only if line not in still]
         raise InvalidState(

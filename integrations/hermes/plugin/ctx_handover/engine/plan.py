@@ -1571,8 +1571,10 @@ was deleted (CHANGELOG 0.1.9)."""
 
 
 def older_plugin(final: FinalPlan, hellos: Iterable[Hello | None]) -> dict | None:
-    """``{"name", "version"}`` of a machine whose plugin is older than that, when a project travels; else None."""
-    if not any(i.kind in {ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR} for i in _included(final)):
+    """``{"name", "version"}`` of a machine whose plugin is older than that, when a folder travels, or a proposed one
+    that the answer can take along; else None."""
+    folders = {ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR}
+    if not any(i.kind in folders and i.include is not Include.NO for i in final.plan.items):
         return None
     for hello in hellos:
         version = _clean(hello.plugin_version, 32) if hello is not None else ""

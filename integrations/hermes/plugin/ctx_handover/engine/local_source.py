@@ -47,6 +47,7 @@ from . import settings as settings_mod
 from .contracts import OWNER_DIED, JobContext
 from .errors import (
     Cancelled,
+    ConflictError,
     HandoverError,
     InvalidState,
     LeaseLost,
@@ -744,7 +745,8 @@ class LocalSource:
                 raise Cancelled("cancelled")
             decision = decisions.get(item.item_id)
             arrived = self.ledger.map_in(item.source_path, job.peer.peer_id) if job.peer is not None else None
-            folders[item.item_id] = folder_number(item.source_path)  # the one that travels: another can take its place
+            is_folder = item.kind in (ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR)
+            folder = folders[item.item_id] = folder_number(item.source_path) if is_folder else None
             packed = p.materialize.pack_plan_item(
                 item,
                 git=self.git,
@@ -764,6 +766,12 @@ class LocalSource:
                 folder=self._folder_id(item.source_path),
                 packed_at=self._clock(),
             )
+            if is_folder and folder_number(item.source_path) != folder:  # the pack is of one, its number of another
+                raise ConflictError(
+                    f"another folder took the place of {item.source_path} while it was packed; hand over again",
+                    kind="in_progress",
+                    path=item.source_path,
+                )
             items.append(dict(packed.doc))
             if packed.state is not None:
                 states[item.item_id] = packed.state

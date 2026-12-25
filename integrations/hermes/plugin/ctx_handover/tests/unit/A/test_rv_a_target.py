@@ -185,6 +185,13 @@ def test_rv_a_an_update_starts_from_the_copy_it_belongs_to(env):  # noqa: F811
     for at, said in ((101.0, None), (100.0, None), (99.0, materialize.AN_OLDER_ONE), (None, materialize.AN_OLDER_ONE)):
         _, in_row = env.target._map_rows("/here", item, {**pack, "packed_at": at})
         assert in_row.state.get("unsure") == said, at
+    # the same when this folder went out from here before
+    env.ledger.map_put(MapRow("/here", peer, "/there/one", "out", state={"tree": tree}, last_job_id=came))
+    for at, said in ((101.0, None), (99.0, materialize.AN_OLDER_ONE)):
+        out_row, _ = env.target._map_rows("/here", item, {**pack, "copy_of": [came], "packed_at": at})
+        assert out_row.direction == "out" and out_row.state.get("unsure") == said, at
+    with env.ledger._w() as c:
+        c.execute("DELETE FROM workspace_map WHERE direction='out'")
     env.ledger.map_put(MapRow("/other", peer, "/there/none", "in", state=None, last_job_id=came))
     lost = dataclasses.replace(item, source_path="/there/none")
     assert env.target._map_rows("/other", lost, {"left": None})[1].state == {"unsure": materialize.ANOTHER_COPY}

@@ -373,6 +373,26 @@ def test_l2_source_a_pull_that_was_resumed_is_not_released(mk, monkeypatch):
     assert janitor.recover(stale()) == "released"
 
 
+def test_l2_source_a_folder_replaced_while_it_is_packed_does_not_travel(mk, monkeypatch):
+    """Its number was read before, its files after: the row would be about another folder than the files."""
+    env = mk(remote_driven=False)
+    job = env.job()
+    plan = env.plan(job)
+    env.source.lock(job, env.ref, plan.revision)
+    real, root = env.source.ports.materialize.pack_plan_item, env.repo.root
+
+    def replaced_first(item, **kw):
+        if item.kind is ItemKind.GIT_REPO:
+            shutil.copytree(root, root.parent / "anew")
+            shutil.rmtree(root)
+            (root.parent / "anew").rename(root)
+        return real(item, **kw)
+
+    monkeypatch.setattr(env.source.ports.materialize, "pack_plan_item", replaced_first)
+    st = env.source.start_pack(job, env.final(plan))
+    assert st.state is OpState.FAILED and "another folder took the place of" in st.error["message"]
+
+
 def test_l2_source_the_row_is_about_the_folder_that_was_packed(mk):
     """The answer of the other machine can come late. Another clone that has the place of the folder by then took no
     part in the handover."""

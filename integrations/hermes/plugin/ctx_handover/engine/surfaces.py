@@ -1040,7 +1040,7 @@ def older_plugin_text(entry: Mapping) -> str:
     name = entry.get("name") or "the other machine"
     return (
         f"{name} has ctx_handover {entry['version']}: before 0.1.9 a project that goes back to its folder can lose "
-        f"files there (update {name} first, or use --no-workspace)"
+        f"files there (update {name} first, or leave the folders out: --no-workspace, no --include of a folder)"
     )
 
 
