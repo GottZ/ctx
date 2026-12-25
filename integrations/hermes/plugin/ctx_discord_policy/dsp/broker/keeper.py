@@ -441,11 +441,13 @@ class Log:
         regain(os.path.realpath(os.path.dirname(self.path)))
         fresh = self.path + ".new"                                  # first: where there is none to be had, nothing changes
         fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
-        if os.path.exists(self.path):
-            os.replace(self.path, self.path + ".1")
-        os.replace(fresh, self.path)
-        os.dup2(fd, 2)                                              # an error of this process belongs there as well
-        os.close(fd)
+        try:
+            if os.path.exists(self.path):
+                os.replace(self.path, self.path + ".1")
+            os.replace(fresh, self.path)
+            os.dup2(fd, 2)                                          # an error of this process belongs there as well
+        finally:                                                    # else each try, one for all that is read, costs one
+            os.close(fd)
         self.size = 0
 
     def take(self, pipe) -> None:

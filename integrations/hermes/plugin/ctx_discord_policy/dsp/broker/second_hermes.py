@@ -594,8 +594,9 @@ class SecondHermes:
         """Until one is up, or the broker closes. The first try again is at once; from the second on, each pause is as
         long as the last start took, and twice as long as the pause before."""
         took = 1.0
-        with suppress(OSError):                         # before any second Hermes runs that could take them all; else then
-            self.port.take()
+        if self.life is None:                           # else the last one may still listen there: nobody else has it
+            with suppress(OSError):                     # before any second Hermes runs that could take them all; else then
+                self.port.take()
         while not self._closed:
             if self.life is not None:                   # the last one is still on its way out
                 try:
@@ -993,8 +994,8 @@ class SecondHermes:
         return no_room_for_another(room.free, self.settings.disk_free())
 
     def _by_hand(self) -> str:
-        return (f"To begin members' conversations again in a new folder, make one in {self.aside} and move {self.run} "
-                f"into it, and what there is of {' and '.join(_WITH_IT)} beside it")
+        return (f"To begin members' conversations again in a new folder, make one in {self.aside} and move into it what "
+                f"there is of {' and '.join(_WITH_IT)} in {self.folder}, and then {self.run}")
 
     def _what_helps(self) -> str:
         """Where one after the other answered nobody, and a new folder was not tried: it may be the reason or not."""

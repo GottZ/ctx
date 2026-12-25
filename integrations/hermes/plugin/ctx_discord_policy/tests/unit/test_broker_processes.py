@@ -421,6 +421,17 @@ def test_it_has_the_same_port_after_every_start(world):
     assert len(ports) == 1
 
 
+def test_it_has_the_same_port_after_the_broker_ended_it(make):
+    """It still listens there when the next start begins, and is not taken for somebody else: the others are kept from
+    this port, not from one it would get instead."""
+    world = make({"member_folder_mb": 256})
+    world.broker.start()
+    port = _port_of(world.until("up", 20)["pid"])
+    with open(world.home / "large", "wb") as large:
+        os.posix_fallocate(large.fileno(), 0, 300 << 20)
+    assert _port_of(world.until("up", 20, starts=2)["pid"]) == port, world.log()
+
+
 @pytest.mark.parametrize("which", ["second", "keeper"])
 def test_deaths_from_outside_say_nothing_about_the_folder(make, which):
     """The kernel's, where memory runs out: it is the first in line, whatever takes the memory. Also in the middle of

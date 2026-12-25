@@ -6,10 +6,12 @@ import contextlib
 import errno
 import json
 import os
+import re
 import shutil
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -248,9 +250,14 @@ def test_a_port_is_kept_for_one_second_hermes_after_the_other():
     assert port.take() == number and not port.lost()
     with socket.socket() as other, pytest.raises(OSError):
         other.bind(("127.0.0.1", number))
-    with socket.socket() as other, pytest.raises(OSError):
-        other.setsockopt(socket.IPPROTO_IP, 51, struct.pack("=I", number | number << 16))      # IP_LOCAL_PORT_RANGE
-        other.connect(target.getsockname())
+    with socket.socket() as other:
+        try:
+            other.setsockopt(socket.IPPROTO_IP, 51, struct.pack("=I", number | number << 16))  # IP_LOCAL_PORT_RANGE
+        except OSError as exc:                          # a kernel before 6.3 does not know it: then nobody asks like that
+            assert exc.errno == errno.ENOPROTOOPT
+        else:
+            with pytest.raises(OSError):
+                other.connect(target.getsockname())
     for _ in range(2):                                  # the second Hermes, and the next one
         with socket.create_server(("127.0.0.1", number)) as listening:
             socket.create_connection(("127.0.0.1", number)).close()
@@ -294,6 +301,19 @@ sys.stderr.write("its own")
     assert (tmp_path / "log").read_bytes() == b"c" * 96 + b"lastits own"
     assert (tmp_path / "log.1").read_bytes() == b"b" * 20
     assert (tmp_path / "log").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_log_that_cannot_be_put_aside_takes_no_open_file_each_time(tmp_path, monkeypatch):
+    """It is tried again with everything that is printed."""
+    monkeypatch.setattr(keeper.os, "dup2", lambda *_: None)
+    log = keeper.Log(str(tmp_path / "log"), 100)
+    (tmp_path / "log.1").mkdir()                        # no file goes in the place of a folder
+    before = set(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else set()
+    for _ in range(5):
+        with pytest.raises(OSError):
+            log.begin()
+    assert not before or set(os.listdir("/proc/self/fd")) == before
+    assert (tmp_path / "log").exists()
 
 
 def test_a_log_that_cannot_be_begun_anew_stays_where_it_is(tmp_path, monkeypatch):
@@ -1513,13 +1533,27 @@ def test_no_conversation_begins_again_unless_the_operator_says_so(tmp_path, monk
             said = second._what_helps()
             assert "99 in a row answered nobody" in said and "with the gateway stopped" in said
         assert _large(tmp_path) == ["run"] and second.laid_aside() == [] and second.trial == ""
-    assert f"make one in {tmp_path / 'set-aside'} and move {tmp_path / 'run'} into it, and what there is of runs.json" in said
+    assert f"make one in {tmp_path / 'set-aside'} and move into it what there is of runs.json and run.limit.json" in said
+    assert said.split("run.limit.json")[1].startswith(f" in {tmp_path}, and then {tmp_path / 'run'}")
     second.runs.begin_anew("old")
-    assert os.system(f"cd {tmp_path} && mkdir -p set-aside/old && mv run runs.json run.limit.json set-aside/old/") == 0       # as the README says
+    readme = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
+    by_hand = " ".join(re.search(r"`cd <member profile's folder> && ([^`]*)`", readme)[1].split())
+    if why == "too large":                              # the broker looks again and again, also in the middle of it
+        aside = [(tmp_path / name).rename(tmp_path / f"{name}.aside") for name in ("runs.json", "run.limit.json")]
+        with pytest.raises(second_hermes.Held):
+            second._folder()
+        for file in aside:
+            assert not file.with_suffix("").exists() and file.rename(file.with_suffix(""))
+        assert by_hand.endswith("mv runs.json run.limit.json run set-aside/old/")
+    assert subprocess.run(["sh", "-c", by_hand], cwd=tmp_path).returncode == 0
     second._folder()
     assert _large(tmp_path) == ["set-aside/run"] and (tmp_path / "run" / "hermes").is_dir()
     assert [said["folder"] for said in second.laid_aside()] == [str(tmp_path / "set-aside" / "old")]
     assert second.runs.name("old") == "old" and "old~" in (tmp_path / "set-aside" / "old" / "runs.json").read_text()
+    second.runs.begin_anew("later")                     # a second time: what was laid aside first is not touched
+    assert subprocess.run(["sh", "-c", by_hand], cwd=tmp_path, stderr=subprocess.DEVNULL).returncode != 0
+    assert "later" not in (tmp_path / "set-aside" / "old" / "runs.json").read_text()
+    assert (tmp_path / "run").is_dir() and (tmp_path / "runs.json").exists()
 
 
 @pytest.mark.parametrize("trial,fruitless,says", [("", 2, False), ("", 3, True), ("over", 9, False), ("new", 9, False)])

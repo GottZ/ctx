@@ -1246,10 +1246,13 @@ What there is on your machine then:
   members get no answers until it is free. The second one leads to the plugin's process, and the system picks it when the
   gateway starts. It picks the port of a second Hermes as well, which stays its own as long as the plugin's process runs,
   also between two starts (Linux). Where another program has it all the same, nothing is sent there and the next start
-  gets another one. From Linux 6.7 on a second Hermes connects neither to the plugin's second port nor to that of
-  another second Hermes; to the first one, in the gateway, it can. The kernel does not ask on which machine: a model on
-  another one, at a port that has one of these numbers, is out of reach until the gateway is started anew. Without a key
-  all of them say that they are alive, and nothing else. Nothing listens on an address other machines reach.
+  gets another one.
+
+  From Linux 6.7 on a second Hermes connects neither to the plugin's second port nor to that of another second Hermes. To
+  the plugin's first port, in the gateway, it can, and to a port that another second Hermes got instead of its own while
+  this one was running, until this one is started anew. The kernel does not ask on which machine: a model on another one,
+  at a port that has one of the refused numbers, is out of reach until the gateway is started anew. Without a key all of
+  these ports say that they are alive, and nothing else. Nothing listens on an address other machines reach.
 - **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
   that process puts them into the second Hermes' environment. No key is written to a file or a command line. The second
   Hermes gets none of the gateway's other keys: of the gateway's environment it gets the user's name, search paths,
@@ -1334,9 +1337,10 @@ What there is on your machine then:
   - *The disk is nearly full.* Make room, or remove a folder that was laid aside and that you do not need, at any time, as
     a whole: `rm -r <member profile's folder>/set-aside/<time>`.
   - *To begin the conversations again in a new folder,* lay the old one aside:
-    `cd <member profile's folder> && mkdir -p set-aside/old && mv run runs.json run.limit.json set-aside/old/`. (The two
-    files belong to it; `runs.json` is there from the first message on.) While the profile is held you can do that at
-    any time, else stop the gateway first. The next start makes a new one.
+    `cd <member profile's folder> && mkdir -p set-aside && mkdir set-aside/old && mv runs.json run.limit.json run set-aside/old/`.
+    (The two files belong to it, and `run` goes last; `runs.json` is there from the first message on. Where there is an
+    `old` already nothing is moved: take another name.) While the profile is held you can do that at any time, else stop
+    the gateway first. The next start makes a new one.
 
   With `member_new_folders` the plugin does the last of these by itself, for as many folders as you say (one that you
   remove counts no more): where the folder grew too large, and where three in a row answered nobody
