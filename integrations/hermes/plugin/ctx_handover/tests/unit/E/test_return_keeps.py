@@ -473,6 +473,26 @@ def test_a_replaced_file_keeps_its_permissions(trip, kind, name, tracked):
         assert (t.a / rel).read_text() == MINE and (t.a / rel).stat().st_mode & 0o777 == here, rel
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="only root gives files away")
+@pytest.mark.parametrize("kind", ["folder", "repo"])
+def test_a_replaced_file_keeps_its_owner(kind, request):
+    """Hermes runs as root and the file is a service's: private and root's, the service could not read it any more."""
+    t = request.getfixturevalue(kind)
+    for rel in ("u.txt", "gone.txt"):
+        os.chown(t.a / rel, 33, 34)
+        (t.a / rel).chmod(0o600)
+    (t.b / "u.txt").write_text("edited there\n")
+    (t.b / "gone.txt").unlink()
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    for step, text in ((forward, "edited there\n"), (inverse, MINE)):
+        step()
+        st = (t.a / "u.txt").stat()
+        assert (t.a / "u.txt").read_text() == text
+        assert (st.st_uid, st.st_gid, st.st_mode & 0o777) == (33, 34, 0o600)
+    st = (t.a / "gone.txt").stat()
+    assert (st.st_uid, st.st_gid, st.st_mode & 0o777) == (33, 34, 0o600)
+
+
 def test_folder_no_set_uid_bit_goes_over_to_content_from_elsewhere(folder):
     (folder.a / "w.txt").chmod(0o4755)
     shutil.rmtree(folder.b)

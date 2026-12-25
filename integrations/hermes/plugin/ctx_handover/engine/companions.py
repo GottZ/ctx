@@ -16,6 +16,7 @@ import contextlib
 import os
 import re
 import stat
+import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from .errors import ConflictError
@@ -23,8 +24,8 @@ from .paths import PlatformRules, fold_key
 
 ENDINGS: tuple[tuple[bytes, ...], ...] = (
     # SQLite: "if the journal file does exist, it must be kept together with the database to avoid corruption"
-    # (sqlite.org/howtocorrupt.html, 1.4; the names: sqlite.org/tempfiles.html, 2.1 and 2.2). Not ``-shm``: it
-    # has "no database content" and is built anew (sqlite.org/walformat.html, 1.3).
+    # (sqlite.org/howtocorrupt.html, 1.4; the names: sqlite.org/tempfiles.html, 2.1 and 2.2). ``-shm`` is no part of
+    # it (sqlite.org/walformat.html, 1.3), but see ``in_use``.
     (b"-wal", b"-journal"),
     # DuckDB: "if DuckDB crashes, the WAL file is required to recover data" (duckdb.org/docs, "Files Created by
     # DuckDB"; the page beside it advises to ignore ``*.wal``); the last two only while it checkpoints or recovers
@@ -33,12 +34,15 @@ ENDINGS: tuple[tuple[bytes, ...], ...] = (
 )
 """What a program adds to the name of its database for the files beside it, one tuple per program."""
 
-_STORE_FILE = re.compile(rb"CURRENT|MANIFEST-\d+|\d+\.(?:log|ldb|sst|blob)")
+_STORE_FILE = re.compile(rb"CURRENT|MANIFEST-\d+|marker\.[a-z-]+\.\d+\..+|\d+\.(?:log|ldb|sst|blob)")
+_STORE_MARK = re.compile(rb"marker\.manifest\.\d+\.MANIFEST-\d+")
 """LevelDB and RocksDB: a database is a folder, and ``CURRENT`` in it names its ``MANIFEST-…``, which names the tables
-and the number of the log (github.com/google/leveldb, ``doc/impl.md``; RocksDB ``file/filename.cc``). The log is
-``000003.log``, which many projects ignore with ``*.log``. Not ``LOG``, ``LOCK`` and the other files nothing is lost
-with."""
+and the number of the log (github.com/google/leveldb, ``doc/impl.md``; RocksDB ``file/filename.cc``). Pebble has a file
+``marker.manifest.000001.MANIFEST-000001`` for that (``vfs/atomicfs/marker.go``). The log is ``000003.log``, which many
+projects ignore with ``*.log``. Not ``LOG``, ``LOCK`` and the other files nothing is lost with."""
 
+
+_SHARED = b"-shm"
 
 UNFINISHED = "unfinished"
 """The reason ``mark_unfinished`` gives."""
@@ -97,7 +101,10 @@ def beside(
                 if partner != name and not _idle(os.path.join(where, partner)):
                     yield (up + name,), (up + partner,)
         store = [up + n for n in names if _STORE_FILE.fullmatch(n)]
-        if store and _begins(os.path.join(where, b"CURRENT"), 9) == b"MANIFEST-":
+        if store and (
+            _begins(os.path.join(where, b"CURRENT"), 9) == b"MANIFEST-"
+            or any(_STORE_MARK.fullmatch(n) for n in here or ())
+        ):
             yield store, [up + n for n in sorted(here or ()) if _STORE_FILE.fullmatch(n)]
 
 
@@ -117,26 +124,57 @@ def _named_after(
             if not found and (near or here is None) and os.path.lexists(full) and not os.path.isdir(full):
                 found = [partner]  # a disk without upper and lower case is not always known as one
             yield from ((name, n) for n in found)
+            log = next((n for n in (*found, name) if _ends(n, (b"-wal",))), None) if found else None
+            if log is not None:
+                shared = log[: -len(b"-wal")] + _SHARED
+                if all(os.path.lexists(os.path.join(where, n)) for n in (log, shared)):
+                    yield name, shared
+
+
+def in_use(partner: bytes) -> bool:
+    """Does ``beside`` name this file only because a program here has the database open? SQLite removes ``-wal`` and
+    ``-shm`` when the last program closes it (sqlite.org/wal.html, 2.2). Such a program goes on with the files it has
+    open, whatever takes their place, so it does not count that the other machine has this one too."""
+    return partner.endswith(_SHARED)
+
+
+def _half_copied(wal: bytes) -> bool:
+    """Is a part of this write-ahead log in its database already, and another one not? Then the database alone cannot be
+    read. The index beside the log says how far a checkpoint came (sqlite.org/walformat.html, 2.1: ``mxFrame``,
+    ``nBackfill``, ``nBackfillAttempted``, in the byte order of the machine)."""
+    if _begins(wal, 1) in (b"", None):
+        return False
+    said = []
+    try:
+        with open(wal[: -len(b"-wal")] + _SHARED, "rb", buffering=0) as fh:
+            for at in (16, 96, 128):  # not in one go: Windows locks what lies between
+                fh.seek(at)
+                said.append(int.from_bytes(fh.read(4), sys.byteorder))
+    except OSError:
+        return True  # nobody can say
+    last, done, tried = said
+    return tried > 0 and done < last
 
 
 def mark_unfinished(root: str | os.PathLike, names: dict[bytes, str]) -> None:
-    """In the list of what the sender keeps back (``gitops.LeftOut``): the journals of transactions that are not over.
-    The database is half written then and only its journal can put it right."""
+    """In the list of what the sender keeps back (``gitops.LeftOut``): the logs without which their database is half
+    written, the journal of a transaction that is not over and a write-ahead log that was copied back in part."""
     base = os.fsencode(root)
     for name in names:
         path = os.path.join(base, name)
-        if _ends(name, (b"-journal",)) and not _idle(path) and os.path.isfile(path):
+        journal = _ends(name, (b"-journal",)) and _begins(path, 1) not in (b"", b"\0", None)
+        if journal or (_ends(name, (b"-wal",)) and _half_copied(path)):
             names[name] = UNFINISHED
 
 
 def refuse_unfinished(paths: Iterable[bytes], left: Mapping[bytes, str], root: str | os.PathLike, *, kind: str) -> None:
-    """``ConflictError`` when one of ``paths``, files here that something newer replaces, was sent without such a
-    journal: the version here can be read, the one that arrived cannot."""
+    """``ConflictError`` when one of ``paths``, files here that something newer replaces, was sent without such a log:
+    the version here can be read, the one that arrived cannot."""
     for path in paths:
-        if left.get(path + b"-journal") == UNFINISHED:
+        if UNFINISHED in (left.get(path + b"-journal"), left.get(path + b"-wal")):
             raise ConflictError(
-                f"the other machine sent {os.fsdecode(path)[:200]!r} in the middle of a transaction, without the "
-                "journal that belongs to it",
+                f"the other machine sent {os.fsdecode(path)[:200]!r} half written: a program was working with it "
+                "there, and the log that belongs to it stayed there",
                 kind=kind,
                 path=str(root),
             )

@@ -2183,7 +2183,7 @@ _WHY_LEFT = {
     "stash": "in a stash entry that was held back",
     "name": "its name may not have been accepted there",
     "refused": "not accepted here",
-    "unfinished": "the journal of a transaction that was not over there",
+    "unfinished": "the log of a database a program was working with there",
 }
 _KEPT_LINE = 450
 """Names of one warning line (characters): the report cuts a warning at 600."""

@@ -138,9 +138,9 @@ class GitApplyState:
     staged: tuple[tuple[str, str, str], ...] = ()
     """What is staged here of the files this machine held back itself: ``(mode, blob, path)``, mode ``000000`` for a
     staged deletion. No tree of the handover holds it, so it goes back into the index after each one read into it."""
-    modes: tuple[tuple[str, int, int], ...] = ()
-    """``(path, permissions here, permissions of what replaces it)`` of files whose permissions are not what git gives
-    a file: git writes them anew and knows only whether they can be executed."""
+    modes: tuple[tuple[str, int, int, int, int], ...] = ()
+    """``(path, permissions here, permissions of what replaces it, owner, group)`` of files where these are not what a
+    file gets that git writes: it writes them anew and knows only whether they can be executed."""
     proven: bool = True
     """False: a snapshot of a version before 0.1.9, which took every path the pack did not hold for deleted."""
 
@@ -1590,26 +1590,31 @@ def _step(
     return _changes(git, listing, cwd=cwd, spec=spec, env=env)
 
 
-def _own_modes(repo: Path, changes: Mapping[bytes, _Change]) -> tuple[tuple[str, int, int], ...]:
+def _own_modes(repo: Path, changes: Mapping[bytes, _Change]) -> tuple[tuple[str, int, int, int, int], ...]:
     """``GitApplyState.modes``"""
-    root, usual, out = os.fsencode(repo), 0o777 & ~_umask(), []
-    for path, change in changes.items() if os.name != "nt" else ():
+    if os.name == "nt":
+        return ()
+    root, usual, me, out = os.fsencode(repo), 0o777 & ~_umask(), (os.geteuid(), os.getegid()), []
+    for path, change in changes.items():
         with contextlib.suppress(OSError):
-            mode = os.lstat(os.path.join(root, path)).st_mode
-            if stat.S_ISREG(mode) and mode & 0o777 != (usual if mode & 0o111 else usual & ~0o111):
+            st = os.lstat(os.path.join(root, path))
+            mode, owner = st.st_mode & 0o777, (st.st_uid, st.st_gid)
+            if stat.S_ISREG(st.st_mode) and (mode, owner) != (usual if mode & 0o111 else usual & ~0o111, me):
                 after = keep_mode(mode, executable=change.new[0] == b"100755")
-                out.append((enc_path(os.fsdecode(path)), mode & 0o777, after))
+                out.append((enc_path(os.fsdecode(path)), mode, after, *owner))
     return tuple(out)
 
 
 def _set_modes(git: Git, repo: Path, state: GitApplyState, *, after: bool, but: Collection[bytes] = ()) -> None:
-    """The permissions of ``GitApplyState.modes``: of what replaced the files, or (the inverse) as they were."""
+    """``GitApplyState.modes``: of what replaced the files, or (the inverse) as they were."""
     root = os.fsencode(repo)
-    for name, before, now in state.modes:
+    for name, before, now, *owner in state.modes:
         path = os.fsencode(dec_path(name))
         with contextlib.suppress(OSError):
             full = os.path.join(root, path)
             if path not in but and stat.S_ISREG(os.lstat(full).st_mode):
+                with contextlib.suppress(OSError):  # only root gives a file away
+                    os.chown(full, *owner)
                 os.chmod(full, now if after else before)
     if state.modes:
         git.run(
@@ -1640,7 +1645,7 @@ def _refuse_companions(
         companions.refuse_unfinished(mine, left.names, repo, kind="dirty")
     rules = PlatformRules(windows=False, case_insensitive=case_insensitive)
     beside = companions.beside(repo, sorted(changes), rules)
-    pairs = [(some[0], p) for some, partners in beside for p in partners if p not in changes]
+    pairs = [(some[0], p) for some, partners in beside for p in partners if p not in changes or companions.in_use(p)]
     if not pairs:
         return
     there = {
@@ -1651,7 +1656,7 @@ def _refuse_companions(
     known = {p: _Change(b"M", entry, entry) for p, entry in same.items() if entry is not None and entry[0] != _GITLINK}
     differs = set(_private_changes(git, repo, known, env=env, scratch=scratch))
     for rel, partner in pairs:
-        if partner not in known or partner in differs:
+        if partner not in known or partner in differs or companions.in_use(partner):
             raise companions.refusal(rel, partner, repo, kind="dirty")
 
 
@@ -2392,12 +2397,13 @@ def commit(
         _store_tree(git, repo, state.index_tree, spec, alt, state.tmp)
     if mark is not None:
         mark()
+    late: set[bytes] = set()
     try:
         if state.mode is DestMode.UPDATE:
             # a file that was only touched is no change (checked before), but this step goes by its times
             git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=alt, check=False)
             git.run(
-                ["read-tree", "-u", "-m", "--end-of-options", state.h0, item.worktree_tree],
+                ["read-tree", "-u", "-m", "--no-sparse-checkout", "--end-of-options", state.h0, item.worktree_tree],
                 cwd=repo,
                 spec=spec,
                 env_extra=alt,
@@ -2409,10 +2415,26 @@ def commit(
             )
             git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=alt, check=False)
             git.run(
-                ["read-tree", "-u", "-m", "--end-of-options", state.out_state.worktree_tree, item.worktree_tree],
+                [
+                    "read-tree",
+                    "-u",
+                    "-m",
+                    "--no-sparse-checkout",
+                    "--end-of-options",
+                    state.out_state.worktree_tree,
+                    item.worktree_tree,
+                ],
                 cwd=repo,
                 spec=spec,
                 env_extra=alt,
+            )
+        late = _opened(git, repo, state, received, spec, alt)  # written while git wrote: it belongs to what lay here
+        if late:
+            raise ConflictError(
+                "a program wrote to a database at the destination while the handover was in progress "
+                f"({display_path(min(late))!r})",
+                kind="dirty",
+                path=str(repo),
             )
         git.run(["read-tree", "--end-of-options", item.index_tree], cwd=repo, spec=spec, env_extra=alt)
         _restage(git, repo, state, spec, alt)
@@ -2425,7 +2447,7 @@ def commit(
         # undo the partial change; an undo that fails (an orphaned index.lock of the killed git, …) is reported as
         # such — the caller must not take the repository for untouched
         try:
-            _step_back(git, state, item_pack, repo, scratch / "resume", peer)
+            _step_back(git, state, item_pack, repo, scratch / "resume", peer, late)
         except Exception as undo:
             raise undo_failed(exc, undo, path=repo) from exc
         raise
@@ -2454,7 +2476,15 @@ def half_done(state: GitApplyState, cause: BaseException | None = None) -> Confl
     )
 
 
-def _step_back(git: Git, state: GitApplyState, item_pack: dict, repo: Path, scratch: Path, peer: Sequence[str]) -> None:
+def _step_back(
+    git: Git,
+    state: GitApplyState,
+    item_pack: dict,
+    repo: Path,
+    scratch: Path,
+    peer: Sequence[str],
+    late: Collection[bytes] = (),
+) -> None:
     """Undo what a forward step that stopped somewhere did. One that only read a tree into the index left the prepared
     state, except for what is staged outside the handover (``GitApplyState.staged``)."""
     if _pre_state(git, state, repo, scratch, peer):
@@ -2463,7 +2493,7 @@ def _step_back(git: Git, state: GitApplyState, item_pack: dict, repo: Path, scra
             _store_tree(git, repo, state.out_state.index_tree, spec, alt, state.tmp)
         _restage(git, repo, state, spec, alt)
     else:
-        rollback(git, state, item_pack, partial=True)
+        rollback(git, state, item_pack, partial=True, late=late)
 
 
 def _tail(git: Git, repo: Path, item: _Item) -> None:
@@ -2614,7 +2644,12 @@ def _reset(
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(git_dirs(git, repo)[1] / "objects"),
             }
         target = _graft(git, [], tree, none, cwd=repo, spec=spec, env=env, scratch=state.tmp)
-    git.run(["read-tree", "-u", "--reset", "--end-of-options", target], cwd=repo, spec=spec, env_extra=alt)
+    git.run(
+        ["read-tree", "-u", "--reset", "--no-sparse-checkout", "--end-of-options", target],
+        cwd=repo,
+        spec=spec,
+        env_extra=alt,
+    )
     if foreign:
         git.run(["read-tree", "--end-of-options", tree], cwd=repo, spec=spec, env_extra=alt)
         git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=alt, check=False)
@@ -2715,7 +2750,14 @@ def _refuse_moved(git: Git, repo: Path, state: GitApplyState, item: _Item | None
         )
 
 
-def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, partial: bool = False) -> None:
+def rollback(
+    git: Git,
+    state: GitApplyState,
+    item_pack: dict | None = None,
+    *,
+    partial: bool = False,
+    late: Collection[bytes] = (),
+) -> None:
     """Inverse of ``commit`` (DESIGN §3.4 c1 inverse); idempotent. For fresh mode ``state.dest`` must be the path
     ``commit`` returned. ``partial=True``: the forward step may have stopped anywhere (an exception or a crash in
     its middle); return mode then resets the work tree to the out-state from an index that holds every path of
@@ -2725,7 +2767,8 @@ def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, p
     untracked file (``_keep_changed``, B2). The added paths are removed by the inverse itself, before git resets or
     merges, and of their parent directories only those the forward step created (``_release_added``, R2-L3). With
     ``item_pack`` a reset passes over every file that holds neither side's content (``_foreign``); a branch that moved
-    on since the step (someone committed) stops the inverse before it changes anything (``needs_attention``)."""
+    on since the step (someone committed) stops the inverse before it changes anything (``needs_attention``). ``late``:
+    databases with a log that was written while the step ran: that one belongs to what comes back."""
     if state.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
         if state.partial is not None and not state.partial.exists() and state.dest.is_dir():
             os.rename(state.dest, state.partial)
@@ -2741,6 +2784,7 @@ def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, p
     saved: list[tuple[str, Path]] = []
     foreign: set[bytes] = set()
     opened = _opened(git, repo, state, parse_item(item_pack), spec, alt) if item_pack is not None else set()
+    opened -= set(late)
     if state.mode is DestMode.RETURN and (partial or opened) and item is not None:
         out = state.out_state
         assert out is not None  # noqa: S101 - return states carry it
@@ -2774,7 +2818,7 @@ def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, p
                 # would refuse a kept file as "untracked, would be removed", and it deletes nothing (R2-L3)
                 w_in = git.out(["write-tree"], cwd=repo, spec=spec, env_extra=alt)
             git.run(
-                ["read-tree", "-u", "-m", "--end-of-options", w_in, out.worktree_tree],
+                ["read-tree", "-u", "-m", "--no-sparse-checkout", "--end-of-options", w_in, out.worktree_tree],
                 cwd=repo,
                 spec=spec,
                 env_extra=alt,
@@ -2937,6 +2981,6 @@ def state_from_dict(d: dict) -> GitApplyState:
         worktree_tree=d.get("worktree_tree"),
         index_tree=d.get("index_tree"),
         staged=tuple((str(m), str(o), str(p)) for m, o, p in d.get("staged") or ()),
-        modes=tuple((str(p), int(a), int(b)) for p, a, b in d.get("modes") or ()),
+        modes=tuple((str(p), int(a), int(b), int(u), int(g)) for p, a, b, u, g in d.get("modes") or ()),
         proven=d.get("proven") is True,
     )

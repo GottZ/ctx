@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from ctx_handover.engine import filetree
 from ctx_handover.engine.errors import ConflictError, HandoverError
 from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
 from ctx_handover.engine.paths import PlatformRules
@@ -342,9 +343,95 @@ def test_a_database_sent_in_the_middle_of_a_transaction_replaces_nothing(trip, t
     (t.b / "data/app.db").unlink()
     programs.append(_in_a_transaction(t.b / "data/app.db"))
     assert t.back() != t.a
-    assert any("'data/app.db' in the middle of a transaction" in w for w in t.warnings), t.warnings
+    assert any("'data/app.db' half written" in w for w in t.warnings), t.warnings
     assert _rows(t.a / "data/app.db", tmp_path) == before
     programs[0].execute("rollback")
+
+
+def _alone(path: Path, tmp: Path) -> bool:
+    """Can the database be read without its log?"""
+    try:
+        return bool(_rows(Path(shutil.copy2(path, tmp / "alone.db")), tmp))
+    except (sqlite3.DatabaseError, AssertionError):
+        return False
+
+
+@pytest.mark.parametrize("copied", ["a part", "nothing", "all"])
+@KINDS
+def test_a_write_ahead_log_that_stayed_there(trip, tmp_path, programs, kind, copied):  # noqa: F811
+    """A checkpoint stops where a reader stands: the database there is made of two versions then, and only its log puts
+    it right. When nothing or all of the log is in the database, that is a version of its own."""
+    t = _project(trip, kind)
+    _with_log(t.a / "app.db").close()
+    before = _rows(t.a / "app.db", tmp_path)
+    t.go()
+    there = _connect(t.b / "app.db", "wal")
+    programs.append(there)
+    n, half = 1000, False
+    for start in range(0, 500, 9):
+        reader = sqlite3.connect(t.b / "app.db", isolation_level=None)
+        programs.append(reader)
+        there.execute("delete from t where id between ? and ?", (start, start + 90))
+        if copied == "a part":
+            reader.execute("begin")
+            reader.execute("select count(*) from t").fetchone()
+        n += 40
+        _add(there, n, 5, "there")
+        if copied != "nothing":
+            there.execute("pragma wal_checkpoint(passive)")
+        half = not _alone(t.b / "app.db", tmp_path)
+        if half or copied != "a part":
+            break
+        reader.execute("commit")
+    assert half is (copied == "a part") and (t.b / "app.db-wal").stat().st_size
+    if copied == "a part":
+        assert t.back() != t.a
+        assert any("'app.db' half written" in w for w in t.warnings), t.warnings
+        assert _rows(t.a / "app.db", tmp_path) == before
+    else:
+        (t.b / "w.txt").write_text("edited there\n")
+        assert t.back() == t.a, t.warnings
+        assert _alone(t.a / "app.db", tmp_path)
+
+
+@KINDS
+def test_a_program_that_has_both_parts_open_goes_on_with_them(trip, tmp_path, programs, kind):  # noqa: F811
+    """Nothing is ignored and all of it travelled, so nothing here is unknown there. But the program here would go on
+    writing into the files that were replaced."""
+    t = _project(trip, kind, ignored="nothing\n")
+    programs.append(_with_log(t.a / "app.db"))
+    t.go()
+    for path in t.b.glob("app.db*"):
+        path.unlink()
+    _left_by_a_crash(t.b / "app.db", "there")
+    before = _digest(t.a)
+    assert t.back() != t.a
+    assert _digest(t.a) == before and any("app.db-shm" in w for w in t.warnings), t.warnings
+    _add(programs[0], 5000, 50, "typed since")
+    assert len(_rows(t.a / "app.db", tmp_path)) == 650
+
+
+def test_git_a_database_outside_of_a_sparse_checkout_stays(trip, tmp_path, programs):  # noqa: F811
+    """The step took it off the disk although nobody had touched it there, and left its log behind."""
+    t = _project(trip, ItemKind.GIT_REPO)
+    _with_log(t.a / "big/app.db").close()
+    t.ra.commit_all("two")
+    t.ra.run("config", "core.sparseCheckout", "true")
+    (t.a / ".git/info").mkdir(exist_ok=True)
+    (t.a / ".git/info/sparse-checkout").write_text("/*\n!/big/\n")
+    programs.append(_connect(t.a / "big/app.db", "wal"))
+    _add(programs[0], 600, 100, "only here")
+    before = _rows(t.a / "big/app.db", tmp_path)
+    t.go()
+    (t.b / "w.txt").write_text("edited there\n")
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    assert txn.dests()[0][1] == str(t.a), txn.warnings
+    assert (t.a / "w.txt").read_text() == "edited there\n"
+    assert _rows(t.a / "big/app.db", tmp_path) == before and len(before) == 700
+    inverse()
+    assert _rows(t.a / "big/app.db", tmp_path) == before and (t.a / "w.txt").read_text() == "one\n"
 
 
 # -- other programs ---------------------------------------------------------------------------------------------------
@@ -361,19 +448,21 @@ def test_duckdb(trip, kind, end):  # noqa: F811
     _stays(t, f"sales.duckdb{end}")
 
 
-@pytest.mark.parametrize("current", ["MANIFEST-000004\n", "release 4\n", None])
+@pytest.mark.parametrize("current", ["MANIFEST-000004\n", "release 4\n", None, "marker"])
 @pytest.mark.parametrize("act", ["written", "a table deleted"])
 @KINDS
 def test_a_folder_that_is_a_database(trip, kind, act, current):  # noqa: F811
-    """LevelDB, RocksDB: the log is ``000003.log``, and ``*.log`` is ignored in many projects. Files that only look like
-    it belong to nothing."""
+    """LevelDB, RocksDB, Pebble: the log is ``000003.log``, and ``*.log`` is ignored in many projects. Files that only
+    look like it belong to nothing."""
     t = _project(trip, kind)
     store = t.a / "cache/store"
     store.mkdir(parents=True)
     names = ["MANIFEST-000004", "000005.ldb", "000003.log", "LOG", "readme.txt"]
     for name in names:
         (store / name).write_text(f"{name} here\n")
-    if current is not None:
+    if current == "marker":
+        (store / "marker.manifest.000001.MANIFEST-000004").write_text("")
+    elif current is not None:
         (store / "CURRENT").write_text(current)
     t.go()
     assert not (t.b / "cache/store/000003.log").exists() and (t.b / "cache/store/LOG").exists()
@@ -382,7 +471,7 @@ def test_a_folder_that_is_a_database(trip, kind, act, current):  # noqa: F811
         (t.b / "cache/store/MANIFEST-000004").write_text("two\n")
     else:
         (t.b / "cache/store/000005.ldb").unlink()
-    if current == "MANIFEST-000004\n":
+    if current in ("MANIFEST-000004\n", "marker"):
         _stays(t, "cache/store/000003.log")
     else:
         assert t.back() == t.a, t.warnings
@@ -428,6 +517,36 @@ def test_a_program_that_opens_the_database_while_the_copy_is_made(trip, tmp_path
         t.commit(txn)
     txn.discard()
     assert _rows(t.a / "app.db", tmp_path) == before and len(before) == 700
+
+
+@pytest.mark.parametrize("parts", ["the log stays here", "both travel"])
+@KINDS
+def test_a_program_that_writes_while_the_files_are_moved(trip, tmp_path, programs, monkeypatch, kind, parts):  # noqa: F811
+    """Between the last look and the step: what is written then belongs to the version that lay here, so that one comes
+    back."""
+    t = _project(trip, kind, ignored=IGNORED if parts == "the log stays here" else "*-shm\n")
+    _with_log(t.a / "app.db").close()
+    t.go()
+    _edit(t.b / "app.db")
+    (t.b / "w.txt").write_text("edited there\n")
+    txn = t.prepare_back()
+
+    def write() -> None:
+        if not programs:
+            programs.append(_connect(t.a / "app.db", "wal"))
+            _add(programs[0], 5000, 50, "typed")
+
+    move, run = filetree._move, t.git.run
+    monkeypatch.setattr(filetree, "_move", lambda *a, **k: (write(), move(*a, **k))[1])
+    monkeypatch.setattr(
+        t.git, "run", lambda a, **k: (write() if a[:3] == ["read-tree", "-u", "-m"] else 0, run(a, **k))[1]
+    )
+    with pytest.raises(ConflictError):
+        t.commit(txn)
+    monkeypatch.undo()
+    txn.discard()
+    assert programs and {n for n, _ in _rows(t.a / "app.db", tmp_path)} >= {0, 599, 5000, 5049}
+    assert (t.a / "w.txt").read_text() == "one\n"
 
 
 @pytest.mark.parametrize("since", [False, True], ids=["unchanged", "written to"])
