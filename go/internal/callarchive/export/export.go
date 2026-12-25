@@ -1,7 +1,7 @@
 // Package export is the operator's reader of the call archive
-// (context_call_archive, migration 204, issue #677): the two commands of
-// cmd/ctx-callarchive, show and export, over one keyset walk. It reads and
-// never writes. Every statement runs in a pgxdb.Read transaction (READ ONLY),
+// (context_call_archive, migration 204, issue #677): the commands show and
+// export of cmd/ctx-callarchive, and show over a file (ShowFile). It reads
+// the table and never writes it. Every statement runs in a pgxdb.Read transaction (READ ONLY),
 // and the fence of the DB-direct tools (cmd/dbaccess_test.go) judges this
 // package like every other tool package: no server binary reaches it.
 //
@@ -26,50 +26,49 @@
 //
 // # The .ctxarc file
 //
-// export writes one zstd stream (github.com/klauspost/compress/zstd) of JSON
-// lines:
-//
-//	line 1      the header: {"format":"ctxarc","version":1,"private":"…","filters":{…}}
-//	line 2..n   one archive row each, oldest first: every column of the row
-//	            as to_jsonb renders it, except request_z, response_z and
-//	            inputs_z. In their place stand request, response and inputs
-//	            (the DECOMPRESSED bytes, base64, null where the column is
-//	            NULL) and request_sha256, response_sha256, inputs_sha256
-//	            (lower-case hex over the decompressed bytes, null likewise).
-//	last line   the trailer: {"trailer":true,"counts":{…}}
-//
-// From migration 205 on a row line carries the request headers too
-// (request_headers, header_level, credential_headers, headers_withheld): at
-// archive.headers = all the values of every header as they went on the
-// wire, the backend key in Authorization or x-api-key included.
+// export writes a .ctxarc file of version 2: JSON lines in zstd, a header, one
+// line per row, a trailer. internal/callarchive/arcfile and
+// docs/ctxarc-format.md describe the format; what the export puts in it:
 //
 // The header carries the filters because they are known at the start, with
-// until as the walk pinned it. The counts are known only at the end, so they
-// stand in the trailer. They are no snapshot: every page is a READ ONLY
-// transaction of its own, and the rows left out are counted before the first
-// one. An export holds no snapshot over its whole length, which would hold
-// back the janitor's drop of a day and the vacuum of every table. So rows
-// that a purge, a clear, a tenant delete or the retention takes while it
-// runs are missing from the file, rows says what the file holds, and
-// skipped_* what the window held at the start (#698 point 12). A row of the
-// window can come in late as well: created_at is the start of the attempt,
-// and its row is written after its answer, so an attempt that began before
-// until and had not ended is in neither the file nor the counts. A file
-// without a trailer is not whole: the export
-// failed or was cut, and cmd/ctx-callarchive removes such a file. The file
-// is written 0600, never over an existing one, never into a group- or
-// other-readable directory, never under a shared temp root and, unless the
-// caller says so, never inside a git working tree (CreateFile).
+// until as the walk pinned it, and the range they span. A row line has every
+// column of the row as to_jsonb renders it, except request_z, response_z and
+// inputs_z: in their place stand the decompressed contents. From migration
+// 205 on that includes the request headers (request_headers, header_level,
+// credential_headers, headers_withheld): at archive.headers = all the values
+// of every header as they went on the wire, the backend key in Authorization
+// or x-api-key included. scope_tenants names who owned the row's scopes when
+// the export began. log stays null: the export does not look for the call's
+// row in the LLM log, so an index of the file counts every row under
+// rows_without_log.
+//
+// The rows come one tenant group after the other, each oldest first (plan):
+// all rows oldest first where one tenant owns every scope.
+//
+// The counts are known only at the end, so they stand in the trailer. They
+// are no snapshot: the rows are listed in one statement and then read page by
+// page, every page a READ ONLY transaction of its own, and the rows left out
+// are counted before the first one. An export holds no snapshot over its
+// whole length, which would hold back the janitor's drop of a day and the
+// vacuum of every table. So rows that a purge, a clear, a tenant delete or
+// the retention takes while it runs are missing from the file, rows says what
+// the file holds, and skipped_* what the window held at the start (#698 point
+// 12). A row of the window can come in late as well: created_at is the start
+// of the attempt, and its row is written after its answer, so an attempt that
+// began before until and had not ended is in neither the file nor the counts.
+// A file without a trailer is not whole: the export failed or was cut, and
+// cmd/ctx-callarchive removes such a file. The file is written 0600, never
+// over an existing one, never into a group- or other-readable directory,
+// never under a shared temp root and, unless the caller says so, never inside
+// a git working tree (CreateFile).
 //
 // Source: https://github.com/GottZ/ctx
 package export
 
 import (
-	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -78,20 +77,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/provenance"
 )
-
-// Format and Version name the file format in the header line.
-const (
-	Format  = "ctxarc"
-	Version = 1
-)
-
-// PrivateNote is the header's word to whoever finds the file.
-const PrivateNote = "contains prompts and answers of real calls; do not share, do not commit"
 
 // maxDecoded caps what one compressed column may decompress to. A frame that
 // claims more is an error, not an allocation.
@@ -129,7 +122,9 @@ type Options struct {
 	// (credentialHeadersSQL). Without it they stay in the database and are
 	// counted.
 	IncludeCredentials bool
-	BatchSize          int // keyset page; <= 0: 100
+	BatchSize          int // rows per page; <= 0: 100
+	// File is how Export packs the file.
+	File arcfile.WriterOptions
 }
 
 // ErrCallID reports a call id that is not a uuid.
@@ -148,13 +143,31 @@ var ErrCodec = errors.New("call archive export: unknown codec")
 type Filters struct {
 	Pipelines          []string   `json:"pipelines,omitempty"`
 	Since              *time.Time `json:"since,omitempty"`
-	Until              time.Time  `json:"until"`
+	Until              time.Time  `json:"until,omitzero"`
 	CallID             string     `json:"call_id,omitempty"`
 	TenantID           string     `json:"tenant_id,omitempty"`
 	Scopes             []string   `json:"scopes,omitempty"`
 	Limit              int        `json:"limit,omitempty"`
 	IncludeCredentials bool       `json:"include_credentials"`
 	Order              string     `json:"order"`
+}
+
+// trimEdges cuts the edges of the window to microseconds, as the database
+// does before it compares, so that the filters state what is compared.
+func (o *Options) trimEdges() {
+	o.Since, o.Until = o.Since.Truncate(time.Microsecond), o.Until.Truncate(time.Microsecond)
+}
+
+// filters states o with the reading order.
+func (o *Options) filters(order string) Filters {
+	f := Filters{
+		Pipelines: o.Pipelines, Until: o.Until, CallID: o.CallID, TenantID: o.TenantID, Scopes: o.Scopes,
+		Limit: max(o.Limit, 0), IncludeCredentials: o.IncludeCredentials, Order: order,
+	}
+	if !o.Since.IsZero() {
+		f.Since = &o.Since
+	}
+	return f
 }
 
 // Counts is what a walk saw.
@@ -184,6 +197,10 @@ type Counts struct {
 	// ScopesWithoutTenant counts their scopes no tenant owns (any more).
 	Tenants             int64 `json:"tenants"`
 	ScopesWithoutTenant int64 `json:"scopes_without_tenant"`
+	// RowsWithoutOwners counts the rows among Rows of a file that does not
+	// name the owners of their scopes (version 1): Tenants does not know
+	// them. Only ShowFile sets it.
+	RowsWithoutOwners int64 `json:"rows_without_owners,omitempty"`
 }
 
 // Summary is the account of one command (the CLI's stderr line).
@@ -227,11 +244,11 @@ type rawRow struct {
 	reqZ, respZ, inZ []byte
 }
 
-// walker is one keyset walk over the window.
+// walker is one walk over the window: run's keyset walk, newest first, or
+// follow's over a plan.
 type walker struct {
 	pool    *pgxpool.Pool
 	opts    Options
-	desc    bool
 	where   string
 	args    []any
 	filters Filters
@@ -242,8 +259,9 @@ type walker struct {
 }
 
 // open validates the options, pins the window's right edge to the
-// database's now(), and counts what the filter leaves in the database.
-func open(ctx context.Context, pool *pgxpool.Pool, opts Options, desc bool) (*walker, error) {
+// database's now(), and counts what the filter leaves in the database. order
+// is the reading order as the filters state it.
+func open(ctx context.Context, pool *pgxpool.Pool, opts Options, order string) (*walker, error) {
 	if opts.CallID != "" {
 		if _, err := uuid.Parse(opts.CallID); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrCallID, err)
@@ -257,6 +275,8 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, desc bool) (*wa
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 100
 	}
+	opts.trimEdges()
+	w := &walker{pool: pool, opts: opts}
 	var pin time.Time
 	if err := pgxdb.Read(ctx, pool, pgxdb.Stages{Begin: "call archive export: pin: begin"}, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT now()`).Scan(&pin)
@@ -267,18 +287,8 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, desc bool) (*wa
 	if until.IsZero() || until.After(pin) {
 		until = pin
 	}
-	w := &walker{pool: pool, opts: opts, desc: desc}
-	w.filters = Filters{
-		Pipelines: opts.Pipelines, Until: until, CallID: opts.CallID, TenantID: opts.TenantID, Scopes: opts.Scopes,
-		Limit: max(opts.Limit, 0), IncludeCredentials: opts.IncludeCredentials, Order: "oldest first",
-	}
-	if desc {
-		w.filters.Order = "newest first"
-	}
-	if !opts.Since.IsZero() {
-		s := opts.Since
-		w.filters.Since = &s
-	}
+	w.filters = opts.filters(order)
+	w.filters.Until = until.UTC()
 	window, args := windowClauses(opts, until)
 	if !opts.IncludeCredentials {
 		q := `SELECT count(*) FILTER (WHERE t.sensitivity = 'credentials'),
@@ -306,17 +316,18 @@ func (w *walker) close() { w.dec.Close() }
 
 // noteScopes remembers the scopes of a row handed on.
 func (w *walker) noteScopes(meta json.RawMessage) {
-	var m struct {
-		Scopes []string `json:"scopes"`
-	}
-	if json.Unmarshal(meta, &m) != nil {
+	scopes, err := rowScopes(meta)
+	if err != nil {
 		return
 	}
 	if w.scopes == nil {
 		w.scopes = map[string]bool{}
 	}
-	for _, s := range m.Scopes {
-		w.scopes[s] = true
+	for _, s := range scopes {
+		if s == nil {
+			s = new(string)
+		}
+		w.scopes[*s] = true
 	}
 }
 
@@ -373,29 +384,25 @@ const pageSelect = `SELECT t.created_at, t.id::text, t.codec, t.sensitivity,
 FROM context_call_archive t
 WHERE `
 
-// pageSQL is the page query. The cursor repeats the plain created_at bound
-// next to the row comparison: the plain bound is the form the planner uses
-// for the time index and the chunk exclusion of the hypertable (the same
-// reasoning as internal/llmlogexport).
+// pageSQL is the page query, newest first. The cursor repeats the plain
+// created_at bound next to the row comparison: the plain bound is the form
+// the planner uses for the time index and the chunk exclusion of the
+// hypertable (the same reasoning as internal/llmlogexport).
 func (w *walker) pageSQL(cursor bool, lastTS time.Time, lastID string, limit int) (string, []any) {
 	args := append([]any(nil), w.args...)
 	where := w.where
-	cmp, bound, dir := ">", ">=", "ASC"
-	if w.desc {
-		cmp, bound, dir = "<", "<=", "DESC"
-	}
 	if cursor {
 		args = append(args, lastTS, lastID)
-		where += fmt.Sprintf(" AND t.created_at %s $%d AND (t.created_at, t.id) %s ($%d::timestamptz, $%d::uuid)",
-			bound, len(args)-1, cmp, len(args)-1, len(args))
+		where += fmt.Sprintf(" AND t.created_at <= $%d AND (t.created_at, t.id) < ($%d::timestamptz, $%d::uuid)",
+			len(args)-1, len(args)-1, len(args))
 	}
 	args = append(args, limit)
-	return pageSelect + where + fmt.Sprintf(" ORDER BY t.created_at %s, t.id %s LIMIT $%d", dir, dir, len(args)), args
+	return pageSelect + where + fmt.Sprintf(" ORDER BY t.created_at DESC, t.id DESC LIMIT $%d", len(args)), args
 }
 
-// run walks the window page by page and hands every row to emit, in order,
-// until the window or the limit ends. Each page is its own short READ ONLY
-// transaction; rows are decoded and emitted after it ended.
+// run walks the window page by page, newest first, and hands every row to
+// emit until the window or the limit ends. Each page is its own short READ
+// ONLY transaction; rows are decoded and emitted after it ended.
 func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
 	var lastTS time.Time
 	var lastID string
@@ -416,27 +423,40 @@ func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
 			return err
 		}
 		for i := range page {
-			row, err := w.decode(&page[i])
-			if err != nil {
+			if err := w.hand(&page[i], emit); err != nil {
 				return err
 			}
-			if err := emit(row); err != nil {
-				return err
-			}
-			w.counts.Rows++
-			if !admitted(row.Sensitivity) {
-				w.counts.IncludedCredentials++
-			}
-			if row.CredentialHeaders {
-				w.counts.IncludedCredentialHeaders++
-			}
-			w.noteScopes(row.Meta)
 			lastTS, lastID = page[i].createdAt, page[i].id
 		}
 		cursor = true
 		if len(page) < want {
 			return nil
 		}
+	}
+}
+
+// hand decodes a row, hands it to emit and counts it once emit has it.
+func (w *walker) hand(r *rawRow, emit func(*Row) error) error {
+	row, err := w.decode(r)
+	if err != nil {
+		return err
+	}
+	if err := emit(row); err != nil {
+		return err
+	}
+	w.counts.add(row)
+	w.noteScopes(row.Meta)
+	return nil
+}
+
+// add counts one row handed on.
+func (c *Counts) add(row *Row) {
+	c.Rows++
+	if !admitted(row.Sensitivity) {
+		c.IncludedCredentials++
+	}
+	if row.CredentialHeaders {
+		c.IncludedCredentialHeaders++
 	}
 }
 
@@ -510,7 +530,7 @@ func credentialHeaders(meta []byte) (bool, error) {
 		Headers           json.RawMessage `json:"headers"`
 		RequestHeaders    json.RawMessage `json:"request_headers"`
 	}
-	if err := json.Unmarshal(meta, &m); err != nil {
+	if err := exact(meta, &m); err != nil {
 		return false, err
 	}
 	present := func(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
@@ -533,98 +553,92 @@ func admitted(sensitivity *string) bool {
 // comment) and returns its account. Bytes is set on every path; on an error
 // the stream has no trailer.
 func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) (sum Summary, err error) {
-	wk, err := open(ctx, pool, opts, false)
+	wk, err := open(ctx, pool, opts, "by tenant group, oldest first")
 	if err != nil {
 		return sum, err
 	}
 	defer wk.close()
 	sum.Filters = wk.filters
-
-	cw := &countingWriter{w: w}
-	bw := bufio.NewWriterSize(cw, 1<<20)
-	zw, err := zstd.NewWriter(bw, zstd.WithEncoderConcurrency(1))
+	order, err := wk.plan(ctx)
 	if err != nil {
-		return sum, fmt.Errorf("call archive export: zstd encoder: %w", err)
+		return sum, err
 	}
-	defer func() {
-		if cerr := zw.Close(); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("call archive export: zstd close: %w", cerr))
-		}
-		if ferr := bw.Flush(); ferr != nil {
-			err = errors.Join(err, fmt.Errorf("call archive export: flush: %w", ferr))
-		}
-		sum.Counts = wk.counts
-		sum.Bytes = cw.n
-	}()
-	enc := json.NewEncoder(zw)
-	enc.SetEscapeHTML(false)
-
-	if err := enc.Encode(header{Format: Format, Version: Version, Private: PrivateNote, Filters: wk.filters}); err != nil {
-		return sum, fmt.Errorf("call archive export: header: %w", err)
+	head, err := wk.header(ctx)
+	if err != nil {
+		return sum, err
 	}
-	if err := wk.run(ctx, func(r *Row) error {
-		line, err := exportLine(r)
+	cw := &countingWriter{w: w}
+	defer func() { sum.Counts, sum.Bytes = wk.counts, cw.n }()
+	aw, err := arcfile.NewWriter(cw, head, opts.File)
+	if err != nil {
+		return sum, fmt.Errorf("call archive export: %w", err)
+	}
+	if err := wk.follow(ctx, order, func(r *Row) error {
+		row := arcfile.Row{Columns: r.Meta, Request: r.Request, Response: r.Response, Inputs: r.Inputs}
+		scopes, err := rowScopes(r.Meta)
 		if err != nil {
-			return err
+			return fmt.Errorf("call archive export: row %s: scopes: %w", r.ID, err)
 		}
-		if err := enc.Encode(line); err != nil {
-			return fmt.Errorf("call archive export: write row %s: %w", r.ID, err)
-		}
-		return nil
+		row.ScopeTenants = order.owners(scopes)
+		return aw.Write(&row)
 	}); err != nil {
 		return sum, err
 	}
-	if err := wk.tallyTenants(ctx); err != nil {
-		return sum, fmt.Errorf("call archive export: tenants: %w", err)
+	tenants := map[string]bool{}
+	for s := range wk.scopes {
+		if t, owned := order.owner[s]; owned {
+			tenants[t] = true
+		} else {
+			wk.counts.ScopesWithoutTenant++
+		}
 	}
-	if err := enc.Encode(trailer{Trailer: true, Counts: wk.counts}); err != nil {
-		return sum, fmt.Errorf("call archive export: trailer: %w", err)
+	wk.counts.Tenants = int64(len(tenants))
+	if _, err := aw.Close(wk.counts); err != nil {
+		return sum, fmt.Errorf("call archive export: %w", err)
 	}
 	return sum, nil
 }
 
-type header struct {
-	Format  string  `json:"format"`
-	Version int     `json:"version"`
-	Private string  `json:"private"`
-	Filters Filters `json:"filters"`
+// header is what the file says about itself.
+func (w *walker) header(ctx context.Context) (arcfile.Header, error) {
+	migration, err := w.migration(ctx)
+	if err != nil {
+		return arcfile.Header{}, err
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return arcfile.Header{}, fmt.Errorf("call archive export: file id: %w", err)
+	}
+	filters, err := json.Marshal(w.filters)
+	if err != nil {
+		return arcfile.Header{}, fmt.Errorf("call archive export: filters: %w", err)
+	}
+	now := time.Now()
+	return arcfile.Header{
+		CreatedAt: &now, CtxVersion: provenance.BuildVersion(), Migration: migration, Filters: filters,
+		Archive: &arcfile.Archive{ID: id.String(), RangeStart: w.filters.Since, RangeEnd: &w.filters.Until, Part: 1, Generation: 1},
+	}, nil
 }
 
-type trailer struct {
-	Trailer bool   `json:"trailer"`
-	Counts  Counts `json:"counts"`
+// migration is the highest schema migration of the database; 0, which the
+// header leaves out, for a role that may read the archive and not
+// _migrations.
+func (w *walker) migration(ctx context.Context) (version int, err error) {
+	err = pgxdb.Read(ctx, w.pool, pgxdb.Stages{Begin: "call archive export: migration: begin"}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT coalesce(max(version), 0)::int FROM _migrations`).Scan(&version)
+	})
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == sqlstateInsufficientPrivilege {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("call archive export: migration: %w", err)
+	}
+	return version, nil
 }
 
-// exportLine is the row's line: the to_jsonb columns plus the three
-// decompressed contents and their hashes. A map marshals with sorted keys.
-func exportLine(r *Row) (map[string]any, error) {
-	var cols map[string]json.RawMessage
-	if err := json.Unmarshal(r.Meta, &cols); err != nil {
-		return nil, fmt.Errorf("call archive export: row %s: columns: %w", r.ID, err)
-	}
-	line := make(map[string]any, len(cols)+6)
-	for k, v := range cols {
-		line[k] = v
-	}
-	for _, c := range []struct {
-		name string
-		data []byte
-	}{{"request", r.Request}, {"response", r.Response}, {"inputs", r.Inputs}} {
-		line[c.name] = c.data // []byte marshals as base64, nil as null
-		line[c.name+"_sha256"] = sha256Hex(c.data)
-	}
-	return line, nil
-}
-
-// sha256Hex is the hex digest of b, nil for nil (a NULL column).
-func sha256Hex(b []byte) *string {
-	if b == nil {
-		return nil
-	}
-	sum := sha256.Sum256(b)
-	s := hex.EncodeToString(sum[:])
-	return &s
-}
+// sqlstateInsufficientPrivilege: the role has no right to the table.
+const sqlstateInsufficientPrivilege = "42501"
 
 type countingWriter struct {
 	w io.Writer
@@ -635,4 +649,21 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
+}
+
+// rowScopes are the scopes of a row; nil for an entry that is NULL.
+func rowScopes(meta json.RawMessage) ([]*string, error) {
+	var m struct {
+		Scopes []*string `json:"scopes"`
+	}
+	err := exact(meta, &m)
+	return m.Scopes, err
+}
+
+// exact reads a row's columns by their names as they are spelled.
+// encoding/json would take "Scopes" for "scopes" as well, and a row of a file
+// somebody else wrote could then show one value here and another in the
+// file's index.
+func exact(meta []byte, into any) error {
+	return jsonv2.Unmarshal(meta, into, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false))
 }
