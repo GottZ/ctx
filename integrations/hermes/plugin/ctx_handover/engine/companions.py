@@ -171,10 +171,11 @@ def refuse_unfinished(paths: Iterable[bytes], left: Mapping[bytes, str], root: s
     """``ConflictError`` when one of ``paths``, files here that something newer replaces, was sent without such a log:
     the version here can be read, the one that arrived cannot."""
     for path in paths:
-        if UNFINISHED in (left.get(path + b"-journal"), left.get(path + b"-wal")):
+        log = next((path + end for end in (b"-wal", b"-journal") if left.get(path + end) == UNFINISHED), None)
+        if log is not None:
             raise ConflictError(
                 f"the other machine sent {os.fsdecode(path)[:200]!r} half written: a program was working with it "
-                "there, and the log that belongs to it stayed there",
+                f"there, and its log {os.fsdecode(log)[:200]!r} stayed there",
                 kind=kind,
                 path=str(root),
             )

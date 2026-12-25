@@ -1300,7 +1300,7 @@ def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
     for some, partners in _beside(state, finals):
         since = next((partner for partner in partners if _stamp(partner) not in known), None)
         if since is not None:
-            found |= dict.fromkeys(some, since)
+            found = dict.fromkeys(some, since) | found
     return found
 
 

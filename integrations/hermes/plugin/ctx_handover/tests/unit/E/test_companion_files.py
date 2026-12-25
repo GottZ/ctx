@@ -247,17 +247,14 @@ def test_both_parts_travel_and_come_back_together(trip, tmp_path, kind, there): 
 
 
 @KINDS
-def test_a_part_the_other_machine_has_and_did_not_send(trip, tmp_path, kind):  # noqa: F811
+def test_a_part_the_other_machine_has_and_did_not_send(trip, kind):  # noqa: F811
     """The log grew over the limit there: it stays here as it is, so its database has to stay as well."""
-    t = _project(trip, kind, ignored="*-shm\n")
-    _left_by_a_crash(t.a / "app.db")
-    before = _rows(t.a / "app.db", tmp_path)
+    t = _project(trip, kind, ignored="nothing\n")
+    _files(t.a, {"sales.duckdb": "one\n", "sales.duckdb.wal": "of one\n"})
     t.go()
-    _anew(t.b / "app.db")
-    (t.b / "app.db-wal").write_bytes(b"\0" * 900_000)
+    _files(t.b, {"sales.duckdb": "two\n", "sales.duckdb.wal": "of two\n" * 90_000})
     t.cfg = make_cfg(t.home, t.hermes_home, max_file_bytes=500_000)
-    _stays(t, "app.db-wal")
-    assert _rows(t.a / "app.db", tmp_path) == before
+    _stays(t, "'sales.duckdb.wal' of this machine")
 
 
 @KINDS
