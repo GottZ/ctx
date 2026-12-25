@@ -65,11 +65,10 @@ const scopeOwnerConfigsSQL = `SELECT t.scopes,
 // tenant's scopes capped by its max_scopes). An empty scopes list reads
 // nothing.
 //
-// The rows of an owner are read with one array search on the unique index
-// of context_settings (key, scope) over the owner's scope list, not with a
-// probe of that index per scope of the owner (issue #750: a third of the
-// buffers for a reader of scopes of many tenants, at the same answer;
-// TestScopeOwnerConfigsReadsTheRowsByOneArraySearch).
+// The rows of an owner are read with one array search on an index of
+// context_settings over the owner's scope list, not with a probe per scope of
+// the owner nor with a pass over the rows of every tenant on the key (issue
+// #750; TestScopeOwnerConfigsReadsTheRowsByOneArraySearch).
 func ScopeOwnerConfigs(ctx context.Context, db pgxdb.Querier, key string, scopes []string) (map[string]ScopeOwnerConfig, error) {
 	out := make(map[string]ScopeOwnerConfig, len(scopes))
 	if len(scopes) == 0 {

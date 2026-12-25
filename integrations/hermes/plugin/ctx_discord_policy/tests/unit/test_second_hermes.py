@@ -5,13 +5,18 @@ real second Hermes is ``tests/second_hermes/test_members_turn.py``."""
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
+import importlib
 import json
 import os
+import re
 import shutil
 import socket
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +30,7 @@ from dsp.policy import hooks
 from dsp.second import front, home, mark, needs, profiles, relay
 from dsp.store import ops
 
+PLUGIN = Path(__file__).resolve().parents[2]
 OP, ANN, BEN = "100000000000000001", "100000000000000002", "100000000000000003"
 GUILD, BOT, CHAN = "200000000000000001", "300000000000000001", "400000000000000001"
 KEY = "k" * 64
@@ -121,6 +127,28 @@ def test_switched_off_nothing_exists_and_nothing_starts(world, monkeypatch):
     assert not profiles.path(world.root).exists() and not world.home("members-front").exists()
     result, _ = dispatch(world, message(profile="members"))
     assert result is None                                       # the member's text goes on as they wrote it
+
+
+def test_switched_off_the_commands_need_nothing_of_the_broker_and_say_what_they_said(world, monkeypatch, capsys):
+    """``status``, ``check-profile`` and a dry run of ``apply``: with the setting empty as without it, and with a broker
+    nothing can be taken from."""
+    for file in (PLUGIN / "dsp" / "broker").glob("*.py"):
+        if file.stem != "__init__":
+            monkeypatch.setitem(sys.modules, f"dsp.broker.{file.stem}", None)       # importing it raises ImportError
+    world.served = ("default", "members", "other")
+    parser = argparse.ArgumentParser()
+    cli.setup(parser)
+    said = []
+    for written in (None, ""):
+        settle(world, written)
+        for command in (["status"], ["check-profile", "members"], ["apply", "--dry-run"]):
+            code = cli.handler(parser.parse_args(command))
+            out, err = capsys.readouterr()
+            assert (code, err) == (0, "") and out, (command, out, err)
+            assert "second Hermes" not in out and "-front" not in out, (command, out)
+            said.append(out)
+    assert said[:3] == said[3:]
+    assert not profiles.path(world.root).exists() and not world.home("members-front").exists()
 
 
 def test_the_name_of_a_front_fits_hermes():
@@ -641,6 +669,75 @@ def test_a_held_profile_is_told_to_the_operators_once(world, monkeypatch):
     withdraw.set_messenger(world.root, None)
 
 
+def _taken_from_the_broker():
+    """(file, module, name) of every import from ``dsp.broker`` in the plugin's code outside of it, those inside of
+    functions too: one that is gone would be noticed by whoever calls the function, and by nobody before."""
+    for file in sorted((PLUGIN / "dsp").rglob("*.py")):
+        here = file.relative_to(PLUGIN).with_suffix("").parts
+        if here[:2] == ("dsp", "broker"):
+            continue
+        for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom):
+                above = here[:len(here) - node.level] if node.level else ()
+                module = ".".join([*above, *(node.module or "").split(".")]).strip(".")
+                for alias in node.names:
+                    if f"{module}.{alias.name}".startswith("dsp.broker"):
+                        yield file.name, module, alias.name
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("dsp.broker"):
+                        yield file.name, alias.name, ""
+
+
+def test_what_the_plugin_takes_from_the_broker_is_there():
+    taken = list(_taken_from_the_broker())
+    assert {(file, name) for file, _, name in taken} >= {("needs.py", "processes_left"), ("relay.py", "Broker")}
+    gone = [entry for entry in taken if entry[2] and not hasattr(importlib.import_module(entry[1]), entry[2])]
+    assert gone == []
+
+
+def test_the_broker_itself_takes_what_the_relay_gives_it(world, monkeypatch):
+    """The real one, but for its process: that it can be made, changed, asked and closed with what :class:`relay.Hold`
+    hands it."""
+    from dsp.broker import launch
+
+    applied(world)
+    started = []
+    monkeypatch.setattr(launch.Broker, "start", lambda self: started.append(self))
+    settle(world, "members", member_disk_free_mb=200, member_new_folders=2)
+    hold = relay.Hold(world.root)
+    assert hold.keep() == {} and not hold.running()             # no process, so no key is given out
+    orders = started[0]._orders
+    assert orders["settings"] == {"member_disk_free_mb": 200, "member_new_folders": 2}
+    assert [(m["name"], m["folder"], m["keep_out"]) for m in orders["members"]] == [
+        ("members", str(profiles.member_folder(world.root, "members")), (str(world.root),))]
+    settle(world, "members", member_disk_free_mb=300)
+    hold.keep("members")
+    assert started == [hold.broker] * 2 and hold.broker._orders["settings"] == {"member_disk_free_mb": 300}
+    assert hold.broker.status() == {}
+    hold.close()
+    assert hold.broker is None
+
+
+def test_the_manifest_lists_the_brokers_settings_as_it_reads_them():
+    import yaml
+
+    from dsp.broker.settings import LEAST, Settings
+
+    schema = yaml.safe_load((PLUGIN / "plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
+    listed = {name: entry for name, entry in schema.items() if name in Settings.__dataclass_fields__}
+    assert {name: entry["default"] for name, entry in listed.items()} == {
+        name: getattr(Settings(), name) for name in listed}
+    others = {name for name in schema if name.startswith("member_")} - set(listed)
+    assert others == {"member_second_hermes", "member_check_seconds", "member_check_megabytes", "member_search",
+                      "member_profile_keys"}                    # a name the broker does not know would do nothing
+    assert set(listed) >= {"member_new_folders", "member_lives_before_new_folder", "member_disk_free_mb",
+                           "member_disk_free_files", "member_processes", "member_folder_mb"}
+    for name, entry in listed.items():
+        told = re.search(r"[Aa]t least (\d+)\.", entry["description"])
+        assert told is None or int(told[1]) == LEAST[name], name
+
+
 # ── what the operator is told ────────────────────────────────────────────────────────────────────────
 
 def test_status_names_what_is_held_and_too_little_room(world, monkeypatch):
@@ -664,6 +761,20 @@ def test_status_names_what_is_held_and_too_little_room(world, monkeypatch):
     assert "no effect: 'Members'" in lines and "no effect: 'nobody'" in lines
     settle(world, None)
     assert needs.lines(world.root, world.pid) == []
+
+
+def test_the_note_about_the_disk_names_what_the_broker_reckons_with(world, monkeypatch):
+    free = {"MB": 0}
+    monkeypatch.setattr(needs.shutil, "disk_usage", lambda folder: SimpleNamespace(free=free["MB"] << 20))
+    for written, least in (({}, 118), ({"member_disk_free_mb": 200}, 200)):
+        settle(world, "members", **written)
+        free["MB"] = 3 * least
+        assert not any("MB are free" in note for note in needs.notes(world.root))
+        free["MB"] -= 1
+        note, = (note for note in needs.notes(world.root) if "MB are free" in note)
+        assert f"needs {2 * least}, and {least} are kept" in note and "member_disk_free_mb" in note
+    (profiles.member_folder(world.root, "members") / "run").mkdir(parents=True)
+    assert not any("MB are free" in note for note in needs.notes(world.root))        # not its first start
 
 
 def test_check_profile_says_whether_the_second_hermes_is_ready(world, capsys):

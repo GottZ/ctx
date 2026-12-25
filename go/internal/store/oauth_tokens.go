@@ -249,6 +249,10 @@ func mintAccessToken(ctx context.Context, tx pgx.Tx, t OAuthToken, accessTTL tim
 // The family absolute cap (E-TTL, capAge from the family anchor row's
 // created_at) bounds how long rolling rotation can keep a family alive: a
 // capped-out family is revoked (hygiene) and the attempt is a miss.
+//
+// Both revokes stand once they are decided, whether or not the client waits
+// for the answer (refusalContext), and they leave no token of a rotation
+// beside them live (lockFamilySQL).
 func RotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clientID string, accessTTL, refreshTTL, capAge time.Duration) (*TokenPair, RotateOutcome, error) {
 	return rotateRefreshToken(ctx, pool, presented, clientID, accessTTL, refreshTTL, capAge, nil)
 }
@@ -269,6 +273,22 @@ func RotateWebSession(ctx context.Context, pool *pgxpool.Pool, presented, sessio
 	return pair, outcome, repointed, err
 }
 
+// lockFamilySQL, completed by the row that names the family, lets one
+// transaction at a time work on a token family: a rotation, which writes the
+// next pair, and what ends the family (a logout, the revoke for a replayed
+// refresh token). A revoke updates the rows that were committed when its
+// statement began. Beside a rotation it waited for the token that one had
+// taken, and the pair written meanwhile stayed live.
+//
+// It is an advisory lock and not the lock of the session's row: rows are locked
+// from the token to the session, by a rotation (take, repoint) and by every
+// delete of a token (the sweep, a key's or a tenant's, through the cascade),
+// and a logout that held the session and waited for a token would close a lock
+// cycle with them. It is taken before any row, so its holder never waits for
+// one who waits for it, and in a statement of its own, so the next one sees
+// what the holder before committed.
+const lockFamilySQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:token-family'), hashtext(refresh_family::text)) FROM `
+
 // rotateRefreshToken is RotateRefreshToken; then, when set, is the last step of
 // the transaction of a successful rotation.
 func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clientID string, accessTTL, refreshTTL, capAge time.Duration, then func(pgx.Tx, *TokenPair) error) (*TokenPair, RotateOutcome, error) {
@@ -282,6 +302,16 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 			var presentedClient any
 			if clientID != "" {
 				presentedClient = clientID
+			}
+
+			// With the client binding of the take: who only knows the token's
+			// value holds nobody up.
+			if _, err := tx.Exec(ctx, lockFamilySQL+`context_access_tokens
+				  WHERE token_hash = $1
+				    AND token_type = 'refresh'
+				    AND client_id IS NOT DISTINCT FROM $2`,
+				TokenHash(presented), presentedClient); err != nil {
+				return fmt.Errorf("oauth tokens: lock family: %w", err)
 			}
 
 			// Atomic take: of two racing rotations exactly one gets the row. The
@@ -325,7 +355,9 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 				if err != nil {
 					return fmt.Errorf("oauth tokens: reuse probe: %w", err)
 				}
-				if _, err := tx.Exec(ctx,
+				rctx, cancel := refusalContext(ctx)
+				defer cancel()
+				if _, err := tx.Exec(rctx,
 					`UPDATE context_access_tokens SET revoked_at = now()
 					  WHERE refresh_family = $1::uuid AND revoked_at IS NULL`, reuseFamily); err != nil {
 					return fmt.Errorf("oauth tokens: family revoke: %w", err)
@@ -333,7 +365,7 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 				// The reuse exit commits HERE: its commit failure carries its own
 				// wording, which one Stages pair cannot hold beside the tail
 				// commit's. errTxCommitted stops the helper committing again.
-				if cerr := tx.Commit(ctx); cerr != nil {
+				if cerr := tx.Commit(rctx); cerr != nil {
 					return fmt.Errorf("oauth tokens: commit family revoke: %w", cerr)
 				}
 				outcome = RotateReuse
@@ -353,13 +385,15 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 			}
 			capEnd := familyStart.Add(capAge)
 			if !time.Now().Before(capEnd) {
-				if _, err := tx.Exec(ctx,
+				rctx, cancel := refusalContext(ctx)
+				defer cancel()
+				if _, err := tx.Exec(rctx,
 					`UPDATE context_access_tokens SET revoked_at = now()
 					  WHERE refresh_family = $1::uuid AND revoked_at IS NULL`, family); err != nil {
 					return fmt.Errorf("oauth tokens: cap revoke: %w", err)
 				}
 				// Same shape as the reuse exit: own commit wording, own stop.
-				if cerr := tx.Commit(ctx); cerr != nil {
+				if cerr := tx.Commit(rctx); cerr != nil {
 					return fmt.Errorf("oauth tokens: commit cap revoke: %w", cerr)
 				}
 				return errTxCommitted // capped out — re-authorize; no theft signal

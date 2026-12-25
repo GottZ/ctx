@@ -460,7 +460,9 @@ def test_cancel_of_a_finished_job_says_that_nothing_was_requested(led):
     assert led.cancel_requested(done) is False
 
 
-@pytest.mark.parametrize(("op_state", "want"), [(OpState.DONE, "released"), (OpState.RUNNING, "release_started")])
+@pytest.mark.parametrize(
+    ("op_state", "want"), [(OpState.DONE, "released"), (OpState.RUNNING, "release_started"), (OpState.FAILED, "kept")]
+)
 def test_recover_reports_released_only_for_a_finished_release(led, clock, op_state, want):
     """★ The janitor's recovery of a dead participant source reports ``released`` only when the release operation
     finished; a release still running is ``release_started`` (it is not confirmed yet).
