@@ -5,7 +5,7 @@
 #
 #   bash .github/scripts/production-image.sh matrix
 #       the shard matrix as JSON (one line, for $GITHUB_OUTPUT)
-#   bash .github/scripts/production-image.sh packages <shard>
+#   bash .github/scripts/production-image.sh packages <shard or part>
 #       the packages of a shard, space-separated
 #   bash .github/scripts/production-image.sh record <events.log>
 #       starts a background `docker events` recorder of the containers
@@ -16,9 +16,14 @@
 #   bash .github/scripts/production-image.sh containers <events.log>
 #       fails unless every container the tests started (the reaper aside) came
 #       from $CTX_TEST_PG_IMAGE, and unless at least one did
-#   bash .github/scripts/production-image.sh jit-tests <shard> <go-test.log>
-#       fails when a test of the shard skipped for want of JIT, and in the
-#       shard of internal/store when one of its JIT tests did not run
+#   bash .github/scripts/production-image.sh jit-tests <shard or part> <go-test.log>
+#       fails when a test skipped for want of JIT, and in the shard of
+#       internal/store when one of its JIT tests did not run; a part names
+#       those it did not run, and `complete` checks that another did
+#   bash .github/scripts/production-image.sh complete <dir>
+#       fails unless the parts of every shard in parts left their lists below
+#       <dir> and ran each test of the shard exactly once (test-parts.sh
+#       complete, with its inputs), the JIT tests among them
 #
 # Inputs (env): CTX_TEST_PG_IMAGE — the image internal/testdb starts and the
 # one `probe` and `containers` hold the run to; GITHUB_STEP_SUMMARY (optional).
@@ -34,20 +39,24 @@ SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
 # container (renamed, moved, its tests gone) fails `packages` instead of
 # silently dropping out. Timeouts per shard: the package budget (go test
 # -timeout) and the job cap above it, as in the per-PR integration-tests job;
-# the measurements behind them are in the job's comment in ci.yml.
-SHARD_NAMES=(store handler oai events guard rest)
+# the measurements behind them are in the job's comment in ci.yml. A shard
+# that has a number of parts in test-parts.sh, as production-<shard>, is that
+# many jobs (store-1, store-2, …), each with these timeouts.
+TEST_PARTS=${TEST_PARTS:-$ROOT/.github/scripts/test-parts.sh}
+SHARD_NAMES=(store handler oai events guard heavy rest)
 declare -A SHARD_PACKAGES=(
   [store]="internal/store"
   [handler]="internal/handler"
   [oai]="internal/oai"
   [events]="internal/events"
   [guard]="internal/guard internal/rrf"
+  [heavy]="internal/distillsource/ctxcheckpoint internal/forge internal/dream internal/overview"
 )
 declare -A SHARD_PKG_TIMEOUT=(
-  [store]=30m [handler]=20m [oai]=20m [events]=20m [guard]=20m [rest]=20m
+  [store]=20m [handler]=20m [oai]=20m [events]=20m [guard]=20m [heavy]=20m [rest]=20m
 )
 declare -A SHARD_JOB_TIMEOUT=(
-  [store]=40 [handler]=30 [oai]=30 [events]=30 [guard]=35 [rest]=40
+  [store]=30 [handler]=30 [oai]=30 [events]=30 [guard]=35 [heavy]=40 [rest]=40
 )
 
 # The JIT tests: they need pg_jit_available(), which the CI image does not
@@ -91,12 +100,29 @@ container_packages() {
   )
 }
 
+# parts_of prints the number of parts of a shard, 0 when it runs as one job.
+parts_of() {
+  bash "$TEST_PARTS" parts | awk -v shard="production-$1" '$1 == shard { n = $2 } END { print n + 0 }'
+}
+
+# shard_of prints the shard of a row of the matrix: store of store-1.
+shard_of() {
+  local shard=$1
+  [[ " ${SHARD_NAMES[*]} " == *" $shard "* ]] || shard=${1%-*}
+  [[ " ${SHARD_NAMES[*]} " == *" $shard "* ]] || fail "unknown shard $1 (known: ${SHARD_NAMES[*]})"
+  echo "$shard"
+}
+
 # check_table fails when the shard table contradicts itself: a shard with
 # packages that SHARD_NAMES (and so the matrix) leaves out would take its
-# packages out of `rest` and run them nowhere, and a JIT_PACKAGE in no explicit
-# shard would leave JIT_TESTS checked nowhere.
+# packages out of `rest` and run them nowhere, a JIT_PACKAGE in no explicit
+# shard would leave JIT_TESTS checked nowhere, and parts of a shard that is not
+# in the table would have no job.
 check_table() {
   local s jit=0
+  for s in $(bash "$TEST_PARTS" parts | sed -n 's/^production-\([^ ]*\) .*/\1/p'); do
+    [[ " ${SHARD_NAMES[*]} " == *" $s "* ]] || fail "production-$s has parts in test-parts.sh, but there is no shard $s"
+  done
   for s in "${!SHARD_PACKAGES[@]}"; do
     [[ " ${SHARD_NAMES[*]} " == *" $s "* ]] || fail "shard $s has packages but is not in SHARD_NAMES"
     [[ " ${SHARD_PACKAGES[$s]} " != *" $JIT_PACKAGE "* ]] || jit=$((jit + 1))
@@ -110,17 +136,26 @@ check_table() {
 }
 
 cmd_matrix() {
-  local out="" s
+  local out="" s n i part row
+  local -a rows
   check_table
   for s in "${SHARD_NAMES[@]}"; do
-    out+="${out:+,}{\"shard\":\"$s\",\"pkg_timeout\":\"${SHARD_PKG_TIMEOUT[$s]}\",\"job_timeout\":${SHARD_JOB_TIMEOUT[$s]}}"
+    n=$(parts_of "$s")
+    rows=("$s") part=false
+    if [ "$n" -gt 0 ]; then
+      rows=() part=true
+      for ((i = 1; i <= n; i++)); do rows+=("$s-$i"); done
+    fi
+    for row in "${rows[@]}"; do
+      out+="${out:+,}{\"shard\":\"$row\",\"part\":$part,\"pkg_timeout\":\"${SHARD_PKG_TIMEOUT[$s]}\",\"job_timeout\":${SHARD_JOB_TIMEOUT[$s]}}"
+    done
   done
   echo "{\"include\":[$out]}"
 }
 
 cmd_packages() {
-  local shard=${1:?shard}
-  local all explicit="" s p
+  local shard all explicit="" s p
+  shard=$(shard_of "${1:?shard}")
   check_table
   all=$(container_packages)
   [ -n "$all" ] || fail "go list found no package with database tests"
@@ -134,11 +169,9 @@ cmd_packages() {
   if [ "$shard" = rest ]; then
     grep -vxF -f <(printf '%s' "$explicit") <<<"$all" | sed 's#^#./#' | tr '\n' ' ' | sed 's/ $//'
     echo
-  elif [ -n "${SHARD_PACKAGES[$shard]:-}" ]; then
+  else
     for p in ${SHARD_PACKAGES[$shard]}; do printf './%s ' "$p"; done | sed 's/ $//'
     echo
-  else
-    fail "unknown shard $shard (known: ${SHARD_NAMES[*]})"
   fi
 }
 
@@ -223,12 +256,13 @@ cmd_containers() {
 
 # Every shard: no test skipped for want of JIT. The shard that holds
 # JIT_PACKAGE (read from the table; check_table keeps it in exactly one): each
-# of JIT_TESTS passed or failed.
+# of JIT_TESTS passed or failed. Of a part those it ran: cmd_complete has the
+# lists of all of them.
 cmd_jit_tests() {
-  local shard=${1:?shard} log=${2:?go test log} t bad=0
+  local row=${1:?shard} log=${2:?go test log} shard t bad=0
   [ -f "$log" ] || fail "no test log at $log"
+  shard=$(shard_of "$row")
   check_table
-  [[ " ${SHARD_NAMES[*]} " == *" $shard "* ]] || fail "unknown shard $shard (known: ${SHARD_NAMES[*]})"
   if grep -qF "$JIT_SKIP_MESSAGE" "$log"; then
     echo "::error::a test skipped for want of JIT:"
     awk -v m="$JIT_SKIP_MESSAGE" 'index($0, m) && n++ < 20' "$log"
@@ -241,6 +275,8 @@ cmd_jit_tests() {
         bad=1
       elif grep -qE "^[[:space:]]*--- (PASS|FAIL): $t " "$log"; then
         echo "ran: $t"
+      elif [ "$row" != "$shard" ]; then
+        echo "not in $row: $t"
       else
         echo "::error::$t did not run (renamed or removed? update JIT_TESTS in $0)"
         bad=1
@@ -253,6 +289,23 @@ cmd_jit_tests() {
   echo "ok: no test skipped for want of JIT"
 }
 
+# Every shard in parts, also after a red one: the log names each.
+cmd_complete() {
+  local dir=${1:?directory} s t bad=0
+  check_table
+  for s in "${SHARD_NAMES[@]}"; do
+    [ "$(parts_of "$s")" -gt 0 ] || continue
+    bash "$TEST_PARTS" complete "production-$s" "$dir" || bad=1
+    [[ " ${SHARD_PACKAGES[$s]:-} " == *" $JIT_PACKAGE "* ]] || continue
+    for t in "${JIT_TESTS[@]}"; do
+      cat "$dir/integration-tests-production-$s"-*/ran.txt 2>/dev/null | grep -xF "$t" >/dev/null && continue
+      echo "::error::$t ran in no part of $s (renamed or removed? update JIT_TESTS in $0)"
+      bad=1
+    done
+  done
+  [ "$bad" = 0 ] || fail "a shard on ${CTX_TEST_PG_IMAGE:-the production image} is not complete"
+}
+
 case "${1:-}" in
   matrix) cmd_matrix ;;
   packages) cmd_packages "${2:-}" ;;
@@ -260,8 +313,9 @@ case "${1:-}" in
   probe) cmd_probe ;;
   containers) cmd_containers "${2:-}" ;;
   jit-tests) cmd_jit_tests "${2:-}" "${3:-}" ;;
+  complete) cmd_complete "${2:-}" ;;
   *)
-    echo "usage: $0 matrix | packages <shard> | record <log> | probe | containers <log> | jit-tests <shard> <log>" >&2
+    echo "usage: $0 matrix | packages <shard or part> | record <log> | probe | containers <log> | jit-tests <shard or part> <log> | complete <dir>" >&2
     exit 2
     ;;
 esac

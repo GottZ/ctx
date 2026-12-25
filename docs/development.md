@@ -153,7 +153,10 @@ every test binary that links `internal/testdb` or the Testcontainers postgres
 module under `-tags=integration`, computed at run time, so a new package joins
 by itself. The shard table, the `rest` shard (every such package no other shard
 names) and the timeouts are in `.github/scripts/production-image.sh`; the job
-reads its matrix from there. Three commands of that script keep a run from
+reads its matrix from there. `store`, `handler`, `guard` and `events` run in
+parts ("A package in parts" below), and
+`integration-production-image-complete` checks that the parts ran every test
+once. Three commands of that script keep a run from
 passing on the wrong image: `probe` starts the built image once, writes its
 version, `pg_jit_available()`, `random_page_cost`, `work_mem`,
 `effective_cache_size` and collation to the log and the job summary, and fails
@@ -161,7 +164,8 @@ without JIT; `containers` fails unless every container the tests started (the
 Testcontainers reaper aside) came from `CTX_TEST_PG_IMAGE` (`testdb` would
 start the CI image if the variable were empty); `jit-tests` fails when a test
 skipped for want of JIT, or when one of the three JIT tests named below did not
-run in the shard of `internal/store`. Each command runs locally as in the job:
+run in the shard of `internal/store` (of its parts, `complete` checks that one
+ran it). Each command runs locally as in the job:
 
 ```bash
 CTX_TEST_PG_IMAGE=pgvector-timescaledb:pg18 bash .github/scripts/production-image.sh probe
@@ -404,13 +408,18 @@ cd go && go test -tags=integration -list . ./internal/handler/... > /var/tmp/han
 go test -tags=integration -p 1 -count=1 "$(bash ../.github/scripts/test-parts.sh flags handler-1 /var/tmp/handler.log)" ./internal/handler/...
 ```
 
-The last step of every job of `integration-tests`, "The time against the package
-budget", says how much of its budget a package took. Past half of it that is an
-annotation of the run which names the tests that are slower than recorded, and
-the nightly run is red, so the issue of the red nightly opens. Half, because the
-same tests take up to 1.5 times as long from one runner to the next. (The nightly
-jobs on the production image have budgets of their own and no such step.) In this
-order:
+The nightly jobs on the production image run in parts by the same script, with
+numbers and rows of their own (`production-store` and so on), because tests that
+skip on the CI image take minutes there. Its shards are in
+`.github/scripts/production-image.sh`, which makes the matrix from both.
+
+The last step of every integration job, on either image, "The time against the
+package budget", says how much of its budget a package took. Past half of it that
+is an annotation of the run which names the tests that are slower than recorded,
+and the nightly run is red, so the issue of the red nightly opens. Half, because
+the same tests take up to 1.5 times as long from one runner to the next, and in
+the nightly run on the production image up to 1.8 times (three nights of December
+2026). In this order:
 
 1. A test that got much slower than its record has a cause, in the test or in what
    it tests. Find that first.
@@ -423,9 +432,13 @@ order:
      xargs -I{} gh run download {} --pattern 'integration-tests-*' --dir "$runs/{}"
    bash .github/scripts/test-parts.sh record "$runs"/*
    ```
+
+   For the rows of the production image take `--event schedule` and
+   `--pattern 'integration-tests-production-*'`.
 3. All parts take about as long: one more part. That is a number in
    `test-parts.sh` plus a row (`part: true`) in the matrix of `integration-tests`;
-   `.github/scripts/test-parts.test.sh` (lint job) fails when the two differ.
+   `.github/scripts/test-parts.test.sh` (lint job) fails when the two differ. For
+   the production image it is the number alone.
 
 #### Integration packages side by side
 

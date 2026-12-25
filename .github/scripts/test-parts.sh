@@ -3,8 +3,12 @@
 # one runner and one package budget (go test -timeout), per part. A shard
 # `guard` in two parts has the jobs guard-1 and guard-2 (job
 # integration-tests) and the job guard (integration-tests-complete), which is
-# green when both parts are and every test of the shard ran once.
+# green when both parts are and every test of the shard ran once. The nightly
+# run on the production image has its shards in parts here too
+# (production-store and so on); production-image.sh makes their jobs.
 #
+#   bash .github/scripts/test-parts.sh parts
+#       the shards in parts and how many each has, one per line
 #   bash .github/scripts/test-parts.sh flags <part> <list.log>
 #       the go test flag that runs a part (guard-1) of the tests that
 #       `go test -list .` lists
@@ -52,6 +56,15 @@ declare -A PARTS=(
   [guard]=2
   [events]=2
   [oai]=2
+  # The nightly run on the production image (production-image.sh), with rows of
+  # their own: two tests that skip on the CI image took 134 of the 1303 s of
+  # store there on 2026-12-24. So many parts that one takes about a third of
+  # its 20m on a slow runner: the same 884 tests of store took 861, 1225 and
+  # 1568 s in the nights of 2026-12-23 to 25.
+  [production-store]=5
+  [production-handler]=2
+  [production-guard]=2
+  [production-events]=2
 )
 RECORD=${RECORD:-${BASH_SOURCE[0]%.sh}.seconds}
 
@@ -78,6 +91,11 @@ assign() { # <shard> <list.log>
     LC_ALL=C sort -k1,1gr -k2,2 | awk -v n="$n" '
       { p = 1; for (i = 2; i <= n; i++) if (sum[i] < sum[p]) p = i
         sum[p] += $1; print p, $1, $2 }'
+}
+
+cmd_parts() {
+  local shard
+  for shard in "${!PARTS[@]}"; do echo "$shard ${PARTS[$shard]}"; done | LC_ALL=C sort
 }
 
 cmd_flags() {
@@ -232,6 +250,7 @@ cmd_record() {
 }
 
 case "${1:-}" in
+  parts) cmd_parts ;;
   flags) cmd_flags "${2:-}" "${3:-}" ;;
   ran) cmd_ran "${2:-}" ;;
   seconds) cmd_seconds "${2:-}" ;;
@@ -240,7 +259,7 @@ case "${1:-}" in
   budget) cmd_budget "${2:-}" "${3:-}" "${4:-}" ;;
   record) cmd_record "${@:2}" ;;
   *)
-    echo "usage: $0 flags <part> <list.log> | ran <go-test.log> | seconds <go-test.log> | listed <list.log> | complete <shard> <dir> | budget <shard or part> <-timeout> <go-test.log> | record <dir>..." >&2
+    echo "usage: $0 parts | flags <part> <list.log> | ran <go-test.log> | seconds <go-test.log> | listed <list.log> | complete <shard> <dir> | budget <shard or part> <-timeout> <go-test.log> | record <dir>..." >&2
     exit 2
     ;;
 esac

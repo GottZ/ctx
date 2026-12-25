@@ -814,9 +814,10 @@ jobs:
   integration-tests:
     name: Integration Tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # 25 for the standard shards (was 20): the handler package alone may take up
-    # to its 15m package budget on slow nightly runners — see the -timeout note
-    # below. distill runs on 40; the reasoning sits in its matrix entry.
+    # 25 (was 20): the handler package alone may take up to its 15m package
+    # budget on slow nightly runners — see the -timeout note below. The job cap
+    # is above the package budget on purpose: the package timeout fires first
+    # and dumps every goroutine, a job kill leaves nothing to diagnose.
     timeout-minutes: ${{ matrix.job_timeout }}
     permissions:
       contents: read
@@ -900,27 +901,14 @@ jobs:
             pkg_timeout: 15m
             job_timeout: 25
           - shard: distill
-            # ctxcheckpoint: 615s locally, isolated and green (2026-08-29). The
-            # 30m package budget is 2.9x that — it survives a runner up to 2.9x
-            # slower than that host, while a real hang still fails inside the
-            # job. For scale: the measured CI/local ratio of the other shards in
-            # run 33230621555 was 1.03-1.09 (guard 218s CI vs 211s local; heavy
-            # 306s vs 282s), but that ratio comes from many short,
-            # container-bound tests — not from one long seed-heavy scale test on
-            # a 7GB runner — so this budget is sized for the pessimistic ~2x
-            # envelope (1231s), not for 1.1x.
-            # job_timeout 40 > 30m + the 37-64s of per-job overhead measured in
-            # that same run (+ headroom for a cold image cache, whose key is the
-            # manifest hash, and for the post-mortem step). Keeping the job cap
-            # ABOVE the package budget is deliberate: the package timeout fires
-            # first and dumps every goroutine, whereas a job kill leaves nothing
-            # to diagnose.
-            # The two sibling packages carry no integration-tagged tests and
-            # cost 0.09s together (measured 2026-08-29), so this shard's budget
-            # is effectively ctxcheckpoint's alone.
-            packages: "./internal/distillsource/..."
-            pkg_timeout: 30m
-            job_timeout: 40
+            # cmd/ctxd since 2026-12-25: rest took up to 1239s of its 1500 that
+            # day and the day before (46 green runs, median 1055), 212s of it
+            # this package, and distill 351 at most (66 runs, median 281). The
+            # 30m that ctxcheckpoint had since 2026-08-29 came from 615s on
+            # another host; here it takes 182-284s, a third of 15m.
+            packages: "./internal/distillsource/... ./cmd/ctxd/..."
+            pkg_timeout: 15m
+            job_timeout: 25
           - shard: rest
             # Complement of the explicit shards above — computed at run time.
             packages: ""
@@ -1003,7 +991,7 @@ jobs:
           if [ -n "${{ matrix.packages }}" ]; then
             PKGS="${{ matrix.packages }}"
           else
-            PKGS=$(go list -tags=integration ./... | grep -vE '/internal/(handler|store|overview|guard|events|rrf|dream|forge|distillsource|oai)(/|$)' | tr '\n' ' ')
+            PKGS=$(go list -tags=integration ./... | grep -vE '/(internal/(handler|store|overview|guard|events|rrf|dream|forge|distillsource|oai)|cmd/ctxd)(/|$)' | tr '\n' ' ')
           fi
           echo "Shard '${{ matrix.shard }}' packages: ${PKGS}"
           echo "packages=${PKGS}" >> "$GITHUB_OUTPUT"
@@ -1029,8 +1017,7 @@ jobs:
         run: |
           echo "planner input: ${PGOPTIONS:-random_page_cost 4 of the test container}"
           # -timeout is PER PACKAGE, and since 2026-08-29 per shard
-          # (matrix.pkg_timeout): 15m everywhere, 30m for distill — see that
-          # matrix entry for the measurement the 30m comes from.
+          # (matrix.pkg_timeout), 15m everywhere.
           # Historically internal/handler exceeded 10m on nightly runners twice
           # (2026-07-26 + 2026-08-02) when the suite still booted ~500
           # containers; since the template-database harness (internal/testdb,
@@ -1269,7 +1256,8 @@ jobs:
   #               a run of the wrong image that would otherwise be green.
   #   jit-tests   no test of the shard skipped for want of JIT, and in the
   #               shard of internal/store the three JIT tests ran (passed or
-  #               failed).
+  #               failed); in which part is up to the cut, that they ran in
+  #               one is checked by integration-production-image-complete.
   #
   # The image is built in every shard, without a layer cache: `docker build
   # --no-cache` took 23 s locally with the layers of the digest-pinned base at
@@ -1279,20 +1267,16 @@ jobs:
   # build is itself the nightly check that db-image/ still builds (its
   # TimescaleDB packages come from packagecloud, pinned by version).
   #
-  # Budget (issue #514; package seconds as go test prints them). On the CI
-  # image in run 45085564665: store 648, handler 426, oai 418, events 388,
-  # guard 308 + rrf 214, the rest's packages about 700 together. Locally, Go
-  # pinned to two cores, each package once on each image back to back: store
-  # 1007 on the production image against 832 on the CI image (the three JIT
-  # tests, which skip on the CI image, take 161 s of it), handler 1104 against
-  # 840 — the production image costs 1.2-1.3x. Expected per shard on a
-  # runner: store about 13 min, rest about 15, every other shard 11 or less;
-  # each package budget is at least twice that, each job cap above it. All 35
-  # packages ran once on the production image that way: red only in store
-  # (the two cost pins of #512/#513, fixed since) and rrf
-  # (TestVW4TrigramInnerTiebreak, whose index plan random_page_cost 4 did not
-  # choose; it forces the plan since), plus one oai timing test once under
-  # host load (green 5 of 5 on its own, on either image).
+  # Budget: 20m per package. The same tests cost 1.2-1.3x of what they cost on
+  # the CI image, and a night's runner is up to 1.8x slower than another's: the
+  # 884 tests of store that ran in all three nights took 861 s on 2026-12-23,
+  # 1225 s the night after and 1568 s the third, nearly all of them slower, and
+  # with 231 s of new tests the package ran into the 30m it had (issue #889).
+  # That night, in seconds: store past 1800, handler 609, events 569, guard 566
+  # + rrf 310, oai 400, the packages of rest 1578 together. So the shards past
+  # or near half of 20m run in parts, as in integration-tests and by the same
+  # script, and heavy took 776 of the 1578 s of rest. The last step says how
+  # much of its budget a package took, and a schedule run is red past half.
   #
   # The shard list, the `rest` complement (every other package that starts a
   # database, computed at run time) and the timeouts live in the script; the
@@ -1372,18 +1356,30 @@ jobs:
           echo "Shard '${SHARD}' packages: ${PKGS}"
           echo "packages=${PKGS}" >> "$GITHUB_OUTPUT"
 
-      # -v always: the jit-tests guard reads the per-test lines. -p 1 and the
-      # per-package -timeout as in integration-tests.
+      - name: List the tests of the shard
+        if: matrix.part
+        working-directory: go
+        run: go test -tags=integration -list . ${{ steps.shard.outputs.packages }} > "$RUNNER_TEMP/list.log" || { cat "$RUNNER_TEMP/list.log"; exit 1; }
+
+      # -v always: the jit-tests guard reads the per-test lines. -p 1, the
+      # per-package -timeout and the -run flag of a part as in
+      # integration-tests.
       - name: Run integration tests
         id: tests
         working-directory: go
         env:
           PKGS: ${{ steps.shard.outputs.packages }}
           PKG_TIMEOUT: ${{ matrix.pkg_timeout }}
+          PART: ${{ matrix.part && format('production-{0}', matrix.shard) || '' }}
         run: |
           set -o pipefail
           read -r -a packages <<<"$PKGS"
-          go test -v -tags=integration -count=1 -p 1 -timeout="$PKG_TIMEOUT" "${packages[@]}" 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+          part_flags=()
+          if [ -n "$PART" ]; then
+            run_flag=$(bash ../.github/scripts/test-parts.sh flags "$PART" "$RUNNER_TEMP/list.log")
+            part_flags=("$run_flag")
+          fi
+          go test -v -tags=integration -count=1 -p 1 -timeout="$PKG_TIMEOUT" "${part_flags[@]}" "${packages[@]}" 2>&1 | tee "$RUNNER_TEMP/go-test.log"
 
       # Right after the tests: the reaper of a package removes its container
       # about 10 s after the test binary exits.
@@ -1410,6 +1406,63 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: bash .github/scripts/production-image.sh jit-tests "$SHARD" "$RUNNER_TEMP/go-test.log"
+
+      # As in integration-tests, behind the guards: a part leaves its lists only
+      # when they passed too.
+      - name: List the tests of the part
+        if: matrix.part
+        run: |
+          lists="$RUNNER_TEMP/part/integration-tests-production-${{ matrix.shard }}"
+          mkdir -p "$lists"
+          bash .github/scripts/test-parts.sh ran "$RUNNER_TEMP/go-test.log" > "$lists/ran.txt"
+          bash .github/scripts/test-parts.sh seconds "$RUNNER_TEMP/go-test.log" > "$lists/seconds.txt"
+          bash .github/scripts/test-parts.sh listed "$RUNNER_TEMP/list.log" > "$lists/listed.txt"
+          echo "$GITHUB_RUN_ATTEMPT" > "$lists/attempt.txt"
+          wc -l "$lists"/*.txt
+
+      - name: Upload the lists of the part
+        if: matrix.part
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-tests-production-${{ matrix.shard }}
+          path: ${{ runner.temp }}/part/
+          if-no-files-found: error
+          overwrite: true
+
+      - name: The time against the package budget
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        env:
+          OVER_BUDGET: ${{ github.event_name == 'schedule' && 'error' || 'warning' }}
+        run: bash .github/scripts/test-parts.sh budget "production-${{ matrix.shard }}" "${{ matrix.pkg_timeout }}" "$RUNNER_TEMP/go-test.log"
+
+  # The shards in parts, whole: what integration-tests-complete is for
+  # integration-tests, for every such shard in one job, since no ruleset
+  # requires a name here.
+  integration-production-image-complete:
+    name: Integration Tests on the production image (every test in one part, nightly)
+    needs: [integration-production-image]
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the lists of the parts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: integration-tests-production-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: true
+
+      - name: Every part passed and every test ran in one of them
+        env:
+          PARTS_RESULT: ${{ needs.integration-production-image.result }}
+        run: bash .github/scripts/production-image.sh complete "$RUNNER_TEMP/parts"
 
   # ─── Nightly: one issue while the nightly is red (#514, not required) ────────
   # A red scheduled run used to reach nobody but the account that last changed
@@ -1445,6 +1498,7 @@ jobs:
       - guard-index-miss-rate
       - integration-production-image-shards
       - integration-production-image
+      - integration-production-image-complete
       - build
     if: >-
       !cancelled() &&
