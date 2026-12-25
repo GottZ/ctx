@@ -2288,6 +2288,8 @@ def commit(
         mark()
     try:
         if state.mode is DestMode.UPDATE:
+            # a file that was only touched is no change (checked before), but this step goes by its times
+            git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=alt, check=False)
             git.run(
                 ["read-tree", "-u", "-m", "--end-of-options", state.h0, item.worktree_tree],
                 cwd=repo,

@@ -409,6 +409,8 @@ def test_git_an_update_replaces_only_the_copy_it_belongs_to(trip, sure):
     t.ra.commit_all("one")
     t.go()
     (t.b / "gone.txt").unlink()
+    (t.b / "w.txt").write_text("edited there\n")
+    os.utime(t.a / "w.txt", (1, 1))  # touched here, not changed: that ended the handover ("not uptodate")
     came = {**t.row.state} if sure else {**t.row.state, "unsure": "why"}
     planned = _assess(t, None, came)
     assert planned.mode is (DestMode.UPDATE if sure else DestMode.FRESH)
@@ -419,6 +421,7 @@ def test_git_an_update_replaces_only_the_copy_it_belongs_to(trip, sure):
     txn.prepare_item(_item(t.kind, t.b), decision, out.doc, out_row=row, in_row=row)
     t.commit(txn)
     assert (txn.dests()[0][1] == str(t.a)) is sure and (t.a / "gone.txt").exists() is not sure
+    assert (t.a / "w.txt").read_text() == ("edited there\n" if sure else "committed\n")
     assert sure or any("why; the copy went to a new folder" in w for w in txn.warnings)
 
 
