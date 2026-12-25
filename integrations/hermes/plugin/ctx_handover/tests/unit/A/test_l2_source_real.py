@@ -500,7 +500,7 @@ def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
     one, two = home / "one", home / "two"
 
     def ask(path: str) -> list[str]:
-        return env.source._copy_of(path, "peer")
+        return env.source._copy_of(path, folder_number(path), "peer")
 
     for folder in (one, two):
         folder.mkdir()
@@ -521,7 +521,9 @@ def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
     assert ask(str(one)) == [new] and ask(str(two)) == [second]
     third = ulid()
     env.ledger.map_put(MapRow(str(two), "other", "/a", "out", state={"inode": folder_number(two)}, last_job_id=third))
-    assert ask(str(two)) == [second] and env.source._copy_of(str(two), None) == sorted([second, third])
+    assert ask(str(two)) == [second] and env.source._copy_of(str(two), folder_number(two), None) == sorted(
+        [second, third]
+    )
     one.rename(home / "before")
     two.rename(one)
     assert ask(str(one)) == ask(str(two)) == [], "nothing of the folder that was here before"

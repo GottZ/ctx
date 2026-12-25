@@ -1871,7 +1871,7 @@ def gc_job(ledger: Ledger, job_id: str, *, data_dir: Path, store=None, force: bo
     shutil.rmtree(Path(data_dir) / "staging" / job_id, ignore_errors=True)
     still = [line for line, path in kept.items() if os.path.lexists(path)]
     if still:
-        gone = [line for line in only if line not in still]
+        gone = [line for line, path in kept.items() if not os.path.lexists(path)]
         raise InvalidState(
             f"the folder of handover {short(job_id)} could not be deleted, these files are still there: "
             f"{materialize.files_named(still)}"

@@ -762,8 +762,8 @@ class LocalSource:
                 cache=cache,
                 since=arrived.at if arrived is not None else None,
                 checked_out=self._checked_out(item.source_path) if item.kind is ItemKind.GIT_REPO else None,
-                copy_of=self._copy_of(item.source_path, job.peer.peer_id if job.peer is not None else None),
-                folder=self._folder_id(item.source_path),
+                copy_of=self._copy_of(item.source_path, folder, job.peer.peer_id if job.peer is not None else None),
+                folder=self._folder_id(folder),
                 packed_at=self._clock(),
             )
             if is_folder and folder_number(item.source_path) != folder:  # the pack is of one, its number of another
@@ -879,19 +879,17 @@ class LocalSource:
             return True  # somebody checked it out since
         return said
 
-    def _copy_of(self, source_path: str, peer_id: str | None) -> list[str]:
-        """The handovers with this peer (None: with anybody) that this folder is known to have taken part in at this
-        path, going by the folder itself (``folder_number``, kept in the rows): somebody may have put another copy, or a
-        new clone, in the place of the one a row is about. Also one that came in the same handover under another path:
-        the receiver knows its folders by the path here. A row that does not know its folder proves nothing, and neither
-        does a missing one: what is not named here goes to a new folder there."""
-        here = folder_number(source_path)
+    def _copy_of(self, source_path: str, here: str | None, peer_id: str | None) -> list[str]:
+        """The handovers with this peer (None: with anybody) that the folder ``here`` (``folder_number``, kept in the
+        rows) is known to have taken part in at this path: somebody may have put another copy, or a new clone, in the
+        place of the one a row is about. Also one that came in the same handover under another path: the receiver knows
+        its folders by the path here. A row that does not know its folder proves nothing, and neither does a missing
+        one: what is not named here goes to a new folder there."""
         same = [r for r, n in self.ledger.map_folders() if r.local_path == source_path and n is not None and n == here]
         return sorted({r.last_job_id for r in same if peer_id in (None, r.peer_id)})
 
-    def _folder_id(self, source_path: str) -> str | None:
+    def _folder_id(self, here: str | None) -> str | None:
         """The folder in a word for a machine that keeps it and compares it with the next one (``pack_plan_item``)."""
-        here = folder_number(source_path)
         return None if here is None else sha256_hex(f"{self.ledger.instance_id()} {here}".encode())
 
     def _out_rows(self, job: JobContext, ack: CommitAck) -> list[MapRow]:
