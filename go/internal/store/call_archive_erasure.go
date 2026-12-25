@@ -87,13 +87,13 @@ func haveErasures(ctx context.Context, q pgxdb.Rower) (bool, error) {
 
 // orderBlocksSQL writes the order for the deleted blocks $1 and names every
 // published file that shows one of them, whichever scopes its rows name, as
-// archiveOfBlocksSQL does in the table (idx_call_archive_cold_block_ids).
+// archiveOfBlocksSQL does in the table.
 const orderBlocksSQL = `WITH o AS (
  INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, block_ids, as_of, completed_at, tenant_id, actor_key_id, request_id)
  VALUES ($2::uuid, $3, 'blocks', $1::uuid[], statement_timestamp(), statement_timestamp(), NULLIF($4, '')::uuid, NULLIF($5, '')::uuid, NULLIF($6, ''))
  RETURNING id
 ) INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id)
-  SELECT o.id, c.id FROM o, context_call_archive_cold c WHERE ` + publishedFile + ` AND c.block_ids && $1::uuid[]`
+  SELECT o.id, c.id FROM o, ctx_call_archive_files_of($1::uuid[]) AS f(id) JOIN context_call_archive_cold c ON c.id = f.id WHERE ` + publishedFile
 
 func (d archiveDeletion) orderBlocks(ctx context.Context, tx pgx.Tx, ids []string) error {
 	if _, err := tx.Exec(ctx, orderBlocksSQL, ids, d.id, d.reason, d.tenantID, d.stamp.ActorKeyID, d.stamp.RequestID); err != nil {
@@ -214,15 +214,13 @@ func TenantColdArchives(ctx context.Context, pool *pgxpool.Pool, tenantID string
 }
 
 // purgeFilesSQL counts, for a dry run, the files a purge would name: behind
-// purgeGoneSQL, whose blocks it takes in lists of a batch each, as the run does
-// (a GIN index compares every two of the ids it is asked for), and with $%[1]d
-// the files with rows of the scope that show no block. Pending: those that wait
-// for an order of an earlier deletion.
-const purgeFilesSQL = `, batch AS (SELECT array_agg(n.id) AS ids FROM (SELECT id, (row_number() OVER () - 1) / $%[2]d AS g FROM gone) n GROUP BY n.g),
-f AS (
-  SELECT c.id FROM batch b JOIN context_call_archive_cold c ON c.block_ids && b.ids WHERE ` + publishedFile + `
+// purgeGoneSQL, those with one of its blocks, and with $%d those with rows of the
+// scope that show no block. Pending: those that wait for an order of an earlier
+// deletion.
+const purgeFilesSQL = `, f AS (
+  SELECT c.id FROM ctx_call_archive_files_of(ARRAY(SELECT id FROM gone)) AS b(id) JOIN context_call_archive_cold c ON c.id = b.id WHERE ` + publishedFile + `
   UNION
-  SELECT c.id FROM context_call_archive_cold c WHERE $%[1]d::bool AND ` + publishedFile + ` AND c.scopes ? $1::text AND c.rows_without_block_ids > 0
+  SELECT c.id FROM context_call_archive_cold c WHERE $%d::bool AND ` + publishedFile + ` AND c.scopes ? $1::text AND c.rows_without_block_ids > 0
 )
 SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM context_call_archive_erasure_targets g WHERE g.archive_id = f.id AND g.applied_at IS NULL)) FROM f`
 
@@ -238,8 +236,8 @@ func purgeWouldReach(ctx context.Context, pool *pgxpool.Pool, match string, args
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold c WHERE `+publishedFile+`)`).Scan(&published); err != nil || !published {
 		return c, err
 	}
-	sql := fmt.Sprintf(purgeGoneSQL, match) + fmt.Sprintf(purgeFilesSQL, len(args)+1, len(args)+2)
-	if err := pool.QueryRow(ctx, sql, append(append([]any{}, args...), unfiltered, pruneBatchSize)...).Scan(&c.Matched, &c.Pending); err != nil {
+	sql := fmt.Sprintf(purgeGoneSQL, match) + fmt.Sprintf(purgeFilesSQL, len(args)+1)
+	if err := pool.QueryRow(ctx, sql, append(append([]any{}, args...), unfiltered)...).Scan(&c.Matched, &c.Pending); err != nil {
 		return c, fmt.Errorf("store: purge count files: %w", err)
 	}
 	return c, nil

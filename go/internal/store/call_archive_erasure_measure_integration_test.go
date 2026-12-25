@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -94,33 +92,35 @@ func TestErasureOrderCost(t *testing.T) {
 	exec("one more file of 100 000 ids, as its publication pays it", `INSERT INTO context_call_archive_cold
 	  SELECT (jsonb_populate_record(c, jsonb_build_object('id', uuidv7(), 'part', 2))).* FROM context_call_archive_cold c WHERE rows = 100000 ORDER BY range_start LIMIT 1`)
 
-	// The naming statement by itself, over lists of a batch and longer.
-	for _, n := range []int{2000, 2000, 2000, 10000, 50000} {
-		if err := func() error {
-			tx, err := f.pool.Begin(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = tx.Rollback(ctx) }()
-			rows, err := tx.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF) SELECT c.id FROM context_call_archive_cold c
-			   WHERE c.state IN ('packed', 'cold') AND c.block_ids && (SELECT array_agg(id) FROM (SELECT id FROM er_ids ORDER BY n LIMIT $1) x)`, n)
-			if err != nil {
-				return err
-			}
-			lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
-			if err != nil {
-				return err
-			}
-			plan := strings.Join(lines, "\n")
-			if !strings.Contains(plan, "idx_call_archive_cold_block_ids") {
-				t.Errorf("%d ids: the files are not found by the index:\n%s", n, plan)
-			}
-			t.Logf("%-58s %s", fmt.Sprintf("the files of %d blocks", n), lines[len(lines)-1])
-			return nil
-		}(); err != nil {
+	// The files of n blocks, by the function, by a scan of the catalog, and by
+	// the index asked for all of them at once.
+	exec("the forms to compare", `CREATE FUNCTION er_at_once(p uuid[]) RETURNS SETOF uuid LANGUAGE sql STABLE SET enable_seqscan = off AS
+	    'SELECT c.id FROM context_call_archive_cold c WHERE c.block_ids && p';
+	  CREATE FUNCTION er_scan(p uuid[]) RETURNS SETOF uuid LANGUAGE sql STABLE SET enable_bitmapscan = off AS
+	    'SELECT c.id FROM context_call_archive_cold c WHERE c.block_ids && p'`)
+	for _, n := range []int{1, 100, 2000, 5000, 10000, 20000, 50000} {
+		var ids []string
+		if err := f.pool.QueryRow(ctx, `SELECT array_agg(id::text) FROM (SELECT id FROM er_ids ORDER BY n LIMIT $1) x`, n).Scan(&ids); err != nil {
 			t.Fatal(err)
 		}
+		line := ""
+		for _, fn := range []string{"ctx_call_archive_files_of", "er_at_once", "er_scan"} {
+			best, files := time.Hour, 0
+			for range 3 {
+				start := time.Now()
+				if err := f.pool.QueryRow(ctx, `SELECT count(*)::int FROM `+fn+`($1::text[]::uuid[])`, ids).Scan(&files); err != nil {
+					t.Fatal(err)
+				}
+				best = min(best, time.Since(start))
+			}
+			line += fmt.Sprintf("  %s %s (%d)", fn, best.Round(100*time.Microsecond), files)
+		}
+		t.Logf("the files of %-7d blocks, best of 3 %s", n, line)
 	}
+	for _, fn := range []string{"ctx_call_archive_files_of", "er_at_once", "er_scan"} {
+		exec("20 blocks no file has, "+fn, `SELECT count(*) FROM `+fn+`(ARRAY(SELECT gen_random_uuid() FROM generate_series(1, 20)))`)
+	}
+	exec("2000 blocks no file has, the function", `SELECT count(*) FROM ctx_call_archive_files_of(ARRAY(SELECT gen_random_uuid() FROM generate_series(1, 2000)))`)
 	purge("a purge of 2000 blocks beside 366 files")
 	blocks(f.other, 10000)
 	purge("a purge of 10000 new blocks beside them")

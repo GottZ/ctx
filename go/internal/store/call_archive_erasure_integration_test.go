@@ -780,3 +780,63 @@ func TestErasureClearOfALostScope(t *testing.T) {
 		t.Errorf("the clear names the next owner's file: %+v", os)
 	}
 }
+
+// TestErasureFilesOfBlocksReadsNoList: the files of a list of blocks are found
+// by the index alone, whatever the planner thinks of a catalog of this size: no
+// file's list is read. Each is 16 bytes per block of its day, and the planner
+// does not count what reading it costs: a scan of the catalog took seconds for a
+// purge batch beside a year of files, and minutes for blocks no file has.
+func TestErasureFilesOfBlocksReadsNoList(t *testing.T) {
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay})
+	if _, err := f.pool.Exec(ctx, `CREATE TABLE er_ids AS SELECT n, gen_random_uuid() AS id FROM generate_series(1, 20000) n;
+	  INSERT INTO context_call_archive_cold SELECT (jsonb_populate_record(c, jsonb_build_object('id', gen_random_uuid(), 'part', 1 + p))).* FROM context_call_archive_cold c, generate_series(1, 40) p WHERE part = 1;
+	  UPDATE context_call_archive_cold SET block_ids = (SELECT array_agg(id ORDER BY id) FROM er_ids WHERE n % 10 = part % 10) WHERE part > 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `VACUUM ANALYZE context_call_archive_cold`); err != nil {
+		t.Fatal(err)
+	}
+	// read runs sql, which counts files, and says how many lists were read for it.
+	read := func(t *testing.T, sql string) (files, lists int) {
+		t.Helper()
+		tx, err := f.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		// Of this session, with what it has not reported yet: the difference counts.
+		scans := func() (n int) {
+			if err := tx.QueryRow(ctx, `SELECT coalesce(sum(coalesce(s.seq_scan, 0) + coalesce(s.idx_scan, 0)), 0)::int FROM pg_stat_xact_all_tables s
+			   JOIN pg_class c ON c.reltoastrelid = s.relid WHERE c.relname = 'context_call_archive_cold'`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		before := scans()
+		if err := tx.QueryRow(ctx, sql).Scan(&files); err != nil {
+			t.Fatal(err)
+		}
+		return files, scans() - before
+	}
+	for _, c := range []struct {
+		name, blocks string
+		files        int
+	}{
+		{"one block", `SELECT id FROM er_ids WHERE n = 3`, 4},
+		{"a hundred blocks", `SELECT id FROM er_ids WHERE n <= 100`, 40},
+		{"five batches of blocks", `SELECT id FROM er_ids WHERE n <= 10000`, 40},
+		{"blocks no file has", `SELECT gen_random_uuid() FROM generate_series(1, 5000)`, 0},
+		{"no block", `SELECT id FROM er_ids WHERE false`, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if files, lists := read(t, `SELECT count(*)::int FROM ctx_call_archive_files_of(ARRAY(`+c.blocks+`))`); files != c.files || lists != 0 {
+				t.Errorf("%d files, %d lists read; want %d and none", files, lists, c.files)
+			}
+		})
+	}
+	if files, lists := read(t, `SELECT count(*)::int FROM context_call_archive_cold WHERE cardinality(block_ids) + length(block_ids::text) > 10`); files != 40 || lists < 40 {
+		t.Fatalf("premise: a scan that reads %d lists counts as %d", files, lists)
+	}
+}

@@ -137,13 +137,13 @@ type UnfinishedErasure struct {
 
 // reportFilesSQL reads the published files whose range overlaps [$6, $7), each
 // with what it holds of the asked tenants ($1), scopes ($2), API keys ($3),
-// consumers ($4) and blocks ($5, by idx_call_archive_cold_block_ids), and with
+// consumers ($4) and blocks ($5), and with
 // the rows that do not say it. A packed file is a copy as long as its day is in
 // the table; where the table holds no row of the range any more (a day dropped
 // for its age before the catalog knew), the file is what is left.
 const reportFilesSQL = `WITH b AS (
-  SELECT c.id, array_agg(q.id::text ORDER BY q.id) AS ids
-    FROM unnest($5::uuid[]) AS q(id) JOIN context_call_archive_cold c ON c.block_ids @> ARRAY[q.id] GROUP BY c.id
+  SELECT f.id, array_agg(q.id::text ORDER BY q.id) AS ids
+    FROM unnest($5::uuid[]) AS q(id), ctx_call_archive_files_of(ARRAY[q.id]) AS f(id) GROUP BY f.id
 )
 SELECT c.id::text, c.state, c.generation, c.range_start, c.range_end, c.part, c.rows, c.first_row, c.last_row, c.file_bytes, encode(c.file_sha256, 'hex'),
        (SELECT jsonb_object_agg(k, c.tenants->k) FROM unnest($1::text[]) k WHERE c.tenants ? k),
