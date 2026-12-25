@@ -1639,7 +1639,7 @@ def _refuse_companions(
         mine = sorted(path for path, change in changes.items() if change.status != b"A")
         companions.refuse_unfinished(mine, left.names, repo, kind="dirty")
     rules = PlatformRules(windows=False, case_insensitive=case_insensitive)
-    pairs = [(rel, p) for rel, p in companions.beside(repo, sorted(changes), rules) if p not in changes]
+    pairs = [(rels[0], p) for rels, p in companions.beside(repo, sorted(changes), rules) if p not in changes]
     if not pairs:
         return
     there = {
@@ -2519,12 +2519,12 @@ def _opened(
     trees = (base, item.worktree_tree, received.worktree_tree)
     rules = PlatformRules(windows=False, case_insensitive=state.case_insensitive)
     known: dict[bytes, bool] = {}
-    found = set()
-    for rel, p in companions.beside(repo, sorted(changes), rules):
+    found: set[bytes] = set()
+    for rels, p in companions.beside(repo, sorted(changes), rules):
         if p not in known:
             known[p] = any(_is_part_of(git, repo, tree, p, spec, alt, lfs=True) for tree in trees)
         if not known[p]:
-            found.add(rel)
+            found.update(rels)
     return found
 
 
@@ -2563,7 +2563,8 @@ def _foreign(
     foreign |= opened
     # nor does the log from before come back beside a database that stays as it is now
     rules = PlatformRules(windows=False, case_insensitive=state.case_insensitive)
-    return foreign | {p for p, partner in companions.beside(repo, sorted(before), rules) if partner in foreign}
+    beside = companions.beside(repo, sorted(before), rules)
+    return foreign | {p for some, partner in beside if partner in foreign for p in some}
 
 
 def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[bytes]) -> list[tuple[str, Path]]:

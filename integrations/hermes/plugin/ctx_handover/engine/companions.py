@@ -16,7 +16,7 @@ import contextlib
 import os
 import re
 import stat
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from .errors import ConflictError
 from .paths import PlatformRules, fold_key
@@ -76,10 +76,12 @@ def _idle(path: bytes) -> bool:
     return _ends(path, (b"-journal",)) and _begins(path, 1) in (b"", b"\0")
 
 
-def beside(root: str | os.PathLike, paths: Iterable[bytes], rules: PlatformRules) -> Iterator[tuple[bytes, bytes]]:
-    """``(path, partner)`` for those of ``paths`` (raw, relative to ``root``, there or not) that have a partner on the
-    disk. The caller knows which partners came from the other machine as well. Two names are the same when ``rules`` or
-    the file system say so. In the folder of a LevelDB every partner comes once, with the first of ``paths`` in it."""
+def beside(
+    root: str | os.PathLike, paths: Iterable[bytes], rules: PlatformRules
+) -> Iterator[tuple[Sequence[bytes], bytes]]:
+    """The partners on the disk of ``paths`` (raw, relative to ``root``, there or not): those of ``paths`` a partner
+    belongs to, and the partner. The caller knows which ones came from the other machine as well. Two names are the same
+    when ``rules`` or the file system say so. In the folder of a LevelDB each file belongs to all of them."""
     base = os.fsencode(root)
     folders: dict[bytes, list[bytes]] = {}
     for path in paths:
@@ -93,11 +95,10 @@ def beside(root: str | os.PathLike, paths: Iterable[bytes], rules: PlatformRules
         if here is None or any(_ends(n, _ALL_ENDINGS) for n in (*here, *names)):
             for name, partner in _named_after(where, names, here, rules):
                 if partner != name and not _idle(os.path.join(where, partner)):
-                    yield up + name, up + partner
-        first = next((n for n in names if _STORE_FILE.fullmatch(n)), None)
-        if first is not None and _begins(os.path.join(where, b"CURRENT"), 9) == b"MANIFEST-":
-            others = {n for n in here or () if _STORE_FILE.fullmatch(n)} - set(names)
-            yield from ((up + first, up + n) for n in sorted(others))
+                    yield (up + name,), up + partner
+        store = [up + n for n in names if _STORE_FILE.fullmatch(n)]
+        if store and _begins(os.path.join(where, b"CURRENT"), 9) == b"MANIFEST-":
+            yield from ((store, up + n) for n in sorted(here or ()) if _STORE_FILE.fullmatch(n))
 
 
 def _named_after(

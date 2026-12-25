@@ -8,6 +8,7 @@ not come from the other machine, and the project goes to a new folder. The datab
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -108,6 +109,12 @@ def _rows(path: Path, tmp: Path) -> set:
         return set(con.execute("select id, text from t"))
     finally:
         con.close()
+
+
+def _files(folder: Path, texts: dict[str, str]) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, text in texts.items():
+        (folder / name).write_text(text)
 
 
 def _digest(root: Path) -> dict[str, tuple[str, str]]:
@@ -519,6 +526,32 @@ def test_a_log_does_not_come_back_beside_a_database_changed_since(trip, tmp_path
         inverse()
     assert stopped.value.details["needs_attention"]
     assert _rows(t.a / "app.db", tmp_path) == now
+
+
+@KINDS
+def test_undoing_a_return_leaves_a_whole_folder_that_is_a_database(trip, kind):  # noqa: F811
+    """LevelDB: a program opened what arrived. It wrote a new list of its tables, and those are all needed."""
+    t = _project(trip, kind)
+    store = {"CURRENT": "MANIFEST-000004\n", "MANIFEST-000004": "4", "000005.ldb": "5", "000006.ldb": "6"}
+    _files(t.a / "store", store)
+    t.go()
+    (t.b / "store/000005.ldb").unlink()
+    (t.b / "store/MANIFEST-000004").unlink()
+    there = {"CURRENT": "MANIFEST-000007\n", "MANIFEST-000007": "7", "000008.ldb": "8", "000006.ldb": "6 there"}
+    _files(t.b / "store", there)
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    forward()
+    since = {"CURRENT": "MANIFEST-000009\n", "MANIFEST-000009": "9", "000010.log": "typed since"}
+    _files(t.a / "store", since)
+    (t.a / "store/MANIFEST-000007").unlink()
+    if kind is ItemKind.GIT_REPO:
+        with contextlib.suppress(HandoverError):
+            inverse()
+    with pytest.raises(ConflictError):
+        inverse()
+    now = {path.name: path.read_text() for path in (t.a / "store").iterdir()}
+    assert {**now, "000006.ldb": "6 there", "000008.ldb": "8", **since} == now
+    assert "000005.ldb" not in now and "MANIFEST-000004" not in now
 
 
 # -- a single file beside the project ---------------------------------------------------------------------------------

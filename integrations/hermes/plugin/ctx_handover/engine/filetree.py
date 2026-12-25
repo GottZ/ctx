@@ -40,11 +40,11 @@ from .gitops import (
     LeftOut,
     dec_path,
     enc_path,
+    in_place_of,
     keep_mode,
     kept_warnings,
     may_not_have_arrived,
     object_manifest,
-    one_file_for_two,
     open_partial,
     prepared_by_older,
     put_stream,
@@ -1034,7 +1034,8 @@ def prepare_update(
     gone: list[bytes] = []
     kept: list[tuple[str, str | None]] = []
     lost = sorted(set(recorded) - {c.key for c in checked if c.entry["type"] != "dir"})
-    came_anew = {os.fsdecode(c.rel) for c in todo if c.key in recorded}
+    newer = [c.rel for c in todo if c.key in recorded]
+    came_anew = {os.fsdecode(rel) for rel in newer}
     doubtful = _left_out_there(dest, recorded, lost, checked, held or (), came_anew)
     absent: set[str] = set()
     for key in lost:
@@ -1052,23 +1053,22 @@ def prepare_update(
         else:
             new_fp[key] = recorded[key]
             kept.append((shown, why))
-    never_there = one_file_for_two(came_anew, came_anew | absent) | (came_anew & doubtful)
+    never_there = in_place_of(came_anew, absent) | (came_anew & doubtful)
     if never_there:
         raise ConflictError(
             "names that differ only in upper and lower case came back changed; the other machine may have had one file "
             f"for both ({_quoted(os.fsencode(min(never_there)))})",
             kind="foreign",
         )
-    came_new = sorted(c.rel for c in todo if c.key in recorded)
-    companions.refuse_unfinished(came_new, left.names, dest, kind="foreign")
+    companions.refuse_unfinished(newer, left.names, dest, kind="foreign")
     replaced = {c.rel for c in todo} | set(gone)
-    settled = {
-        fold_key(os.fsdecode(rel), rules) for rel in (*(c.rel for c in checked if c.entry["type"] != "dir"), *gone)
-    }
+    pairs = list(companions.beside(dest, sorted(replaced), rules))
+    came = [c.rel for c in checked if c.entry["type"] != "dir"] if pairs else []
+    settled = {fold_key(os.fsdecode(rel), rules) for rel in (*came, *gone)}
     partners: list[tuple[Path, int, int, int]] = []
-    for rel, partner in companions.beside(dest, sorted(replaced), rules):
+    for rels, partner in pairs:
         if fold_key(os.fsdecode(partner), rules) not in settled:  # held back, kept or refused here, or new
-            raise companions.refusal(rel, partner, dest, kind="foreign")
+            raise companions.refusal(rels[0], partner, dest, kind="foreign")
         if partner not in replaced:  # as the other machine has it, and it has to be that at commit too
             partners.append((_join(dest, partner), *looked_at(_join(dest, partner))))
     check_room(_file_bytes(checked), dest, max_bytes=max_bytes, write_bytes=_file_bytes(todo), what="folder", room=room)
@@ -1275,11 +1275,11 @@ _AS_ON_DISK = PlatformRules(windows=False, case_insensitive=False)
 """Names as they are; a file system without upper and lower case finds them in other letters by itself."""
 
 
-def _beside(state: TreeApplyState, finals: Iterable[Path]) -> Iterator[tuple[Path, Path]]:
+def _beside(state: TreeApplyState, finals: Iterable[Path]) -> Iterator[tuple[list[Path], Path]]:
     """``companions.beside`` for files of ``state.dest``."""
     rels = sorted(os.fsencode(final.relative_to(state.dest)) for final in finals)
-    for rel, partner in companions.beside(state.dest, rels, _AS_ON_DISK):
-        yield _join(state.dest, rel), _join(state.dest, partner)
+    for some, partner in companions.beside(state.dest, rels, _AS_ON_DISK):
+        yield [_join(state.dest, rel) for rel in some], _join(state.dest, partner)
 
 
 def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
@@ -1287,7 +1287,9 @@ def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
     there: a program has written to that database since."""
     known = {(size, mtime, ino) for _, size, mtime, ino in (*state.expect, *state.partners)}
     known |= {(size, mtime, ino) for ino, size, mtime, _ in state.staged_meta}
-    return {final: partner for final, partner in _beside(state, finals) if _stamp(partner) not in known}
+    return {
+        final: partner for some, partner in _beside(state, finals) if _stamp(partner) not in known for final in some
+    }
 
 
 def commit(state: TreeApplyState) -> dict:
@@ -1409,7 +1411,7 @@ def _undo_update(state: TreeApplyState) -> None:
     stays = {
         f for f in back if os.path.lexists(f) and (f in opened or (f not in written and _stamp(f) != originals.get(f)))
     }
-    stays |= {final for final, partner in _beside(state, back) if partner in stays}
+    stays |= {final for some, partner in _beside(state, back) if partner in stays for final in some}
     for final, backup in back.items():
         if final not in stays:
             _move(backup, final)

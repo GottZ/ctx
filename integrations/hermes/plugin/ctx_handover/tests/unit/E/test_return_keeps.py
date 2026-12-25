@@ -392,7 +392,7 @@ def test_folder_a_file_the_other_machine_had_no_place_for_is_not_replaced(trip, 
     assert any("new folder instead" in w and "upper and lower case" in w for w in t.warnings), t.warnings
 
 
-@pytest.mark.parametrize("other", ["came back", "too large there"])
+@pytest.mark.parametrize("other", ["came back", "edited as well", "too large there"])
 def test_folder_two_names_that_both_are_there_are_two_files(trip, other):
     t = trip(ItemKind.FILE_TREE)
     t.a.mkdir()
@@ -400,11 +400,14 @@ def test_folder_two_names_that_both_are_there_are_two_files(trip, other):
         (t.a / rel).write_text(MINE)
     t.go()
     (t.b / "foo.txt").write_text("edited there\n")
+    if other == "edited as well":
+        (t.b / "Foo.txt").write_text(MINE + "\n")
     if other == "too large there":
         (t.b / "Foo.txt").write_text("x" * 20_000)
         t.cfg = make_cfg(t.home, t.hermes_home, max_file_bytes=10_000)
     assert t.back() == t.a, t.warnings
-    assert (t.a / "foo.txt").read_text() == "edited there\n" and (t.a / "Foo.txt").read_text() == MINE
+    assert (t.a / "foo.txt").read_text() == "edited there\n"
+    assert (t.a / "Foo.txt").read_text() == (MINE + "\n" if other == "edited as well" else MINE)
 
 
 def test_folder_a_link_that_did_not_arrive_with_its_target_is_not_replaced(trip):

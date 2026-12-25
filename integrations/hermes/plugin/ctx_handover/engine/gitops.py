@@ -2093,6 +2093,21 @@ def one_file_for_two(some: Iterable[str], names: Iterable[str]) -> set[str]:
     return found
 
 
+def in_place_of(some: Iterable[str], absent: Collection[str]) -> set[str]:
+    """Those of ``some`` that have the place of one of ``absent`` on a file system without upper and lower case: the
+    same name in other letters, or a file for a folder or the reverse."""
+    if not absent:
+        return set()
+    files = {fold_key(name, _CASE_FOLDING) for name in absent}
+    folders = {fold_key(up, _CASE_FOLDING) for name in absent for up in _with_parents(name.rpartition("/")[0])}
+    return {
+        name
+        for name in some
+        if fold_key(name, _CASE_FOLDING) in folders
+        or any(fold_key(part, _CASE_FOLDING) in files for part in _with_parents(name))
+    }
+
+
 def may_not_have_arrived(
     lost: Collection[str], names: Iterable[str], folders: Iterable[str] = (), arrived: Iterable[str] = ()
 ) -> set[str]:
