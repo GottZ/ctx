@@ -10,6 +10,10 @@ goes to the relay, and there it gets no answer.
 is parsed. A front that differs lets nobody through until it is written again (:func:`write`): by an apply, and by the
 gateway itself when the bot connects and every half minute after that (:func:`mend`), as ``hermes update`` rewrites the
 configuration of every profile.
+
+The files are not enough while nothing is loaded: Hermes reads them for every turn, so with both gone a turn would run in the
+gateway as in any profile without a configuration. The plugin's copy in the front ends such a turn, and once loaded it stays,
+whatever becomes of the files. So it is loaded before a message can come (:func:`load`), not with the first one.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ import os
 import shutil
 import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from .. import hermes_api
 from ..managed import allowed, workspace
@@ -168,9 +172,27 @@ def mend(root: Any) -> None:
             changed = write(profile, root)
             logger.warning("ctx_discord_policy: %s was not what the plugin had written there (%s) and has been written again",
                            folder, ", ".join(changed))
+            load(root, profile)                         # Hermes may have looked for its plugins meanwhile, and found none
         except (OSError, ValueError, profiles.RecordError) as exc:
             logger.warning("ctx_discord_policy: %s is not what the plugin had written there, and it cannot be written again: "
                            "%s", folder, exc)
+
+
+def load(root: Any, only: Optional[str] = None) -> None:
+    """The plugins of every front, or of that of ``only``, are loaded in this process, the plugin's own copy among them:
+    Hermes would do it itself, later. Costs nothing where they are."""
+    for profile in profiles.chosen(root) if only is None else (only,):
+        folder = home(profile, root)
+        if not is_one(folder):
+            continue
+        try:
+            loaded = hermes_api.load_plugins(folder)
+        except Exception:  # health: allow BLE001 -- another plugin's code runs here too; the other fronts' turn comes
+            logger.exception("ctx_discord_policy: loading the plugins of %s failed", folder)
+            continue
+        if not loaded:
+            logger.warning("ctx_discord_policy: the plugin does not load in %s; members of profile %r get no answers", folder,
+                           profile)
 
 
 def _listed(folder: Path) -> list[str]:

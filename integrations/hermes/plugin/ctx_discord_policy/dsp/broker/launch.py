@@ -77,10 +77,13 @@ def _listen(port: int) -> socket.socket:
 
 
 class Broker:
-    """``port`` 0: one the system picks, in :attr:`port` after the first start."""
+    """``port`` 0: one the system picks, in :attr:`port` after the first start. ``shut``: ports of the gateway's own that no
+    second Hermes may connect to, besides those the broker keeps them from by itself."""
 
-    def __init__(self, *, port: int, folder: Path, settings: Mapping[str, Any], members: Iterable[Member]) -> None:
+    def __init__(self, *, port: int, folder: Path, settings: Mapping[str, Any], members: Iterable[Member],
+                 shut: Iterable[int] = ()) -> None:
         self.port, self.folder = port, Path(folder).absolute()  # the broker works in a folder of its own
+        self._shut = sorted(shut)
         self.status_file, self.log_file = self.folder / "broker.json", self.folder / "broker.log"
         self.change(settings=settings, members=members)
         self.process: Optional[subprocess.Popen] = None
@@ -92,7 +95,7 @@ class Broker:
 
     def change(self, *, settings: Mapping[str, Any], members: Iterable[Member]) -> None:
         """What the next broker serves: ``stop()`` and ``start()`` put it into effect, and the port stays ours."""
-        self._orders = {"status_file": str(self.status_file), "log_file": str(self.log_file),
+        self._orders = {"status_file": str(self.status_file), "log_file": str(self.log_file), "shut": self._shut,
                         "settings": dict(settings), "members": [dict(asdict(m), folder=str(Path(m.folder).absolute()))
                                                              for m in members]}
 

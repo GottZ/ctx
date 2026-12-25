@@ -19,6 +19,8 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
 process's environment reads it),
 ``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
+``hermes_cli.plugins.discover_plugins`` and ``hermes_cli.plugins.get_plugin_manager`` (:func:`load_plugins`: loads a
+profile's plugins, which Hermes' gateway does with the same call),
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
 ``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
@@ -201,6 +203,26 @@ def plugin_data_dir(home: Optional[Path] = None) -> Path:
     with contextlib.suppress(OSError):
         path.chmod(0o700)
     return path
+
+
+def load_plugins(home: os.PathLike | str) -> bool:
+    """The plugins of the profile at ``home`` are loaded in this process, as Hermes loads them for the first message there
+    (``hermes_cli.plugins.discover_plugins``: does nothing where they are); whether this plugin's copy is among them. Where
+    Hermes looked for them before and did not find it, as the profile had no configuration then, it looks once more."""
+    try:
+        from hermes_cli.plugins import discover_plugins, get_plugin_manager
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_cli.plugins.discover_plugins: {exc}") from exc
+
+    def there() -> bool:
+        return any(p.get("name") == PLUGIN and p.get("enabled") and not p.get("error")
+                   for p in get_plugin_manager().list_plugins())
+
+    with home_override(home):
+        discover_plugins()
+        if not there():
+            discover_plugins(force=True)
+        return there()
 
 
 # ── configuration ────────────────────────────────────────────────────────────────────────────────────

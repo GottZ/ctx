@@ -204,16 +204,18 @@ def is_front(profile: str, root: Any) -> bool:
 def elsewhere(instance: Instance, turn: Any) -> bool:
     """Whether a turn that got here belongs into the second Hermes: every one of a front, whoever's it is and wherever it
     comes from, and every Discord turn of the member profile behind it. A front counts while its files are there, also
-    after its profile was switched off. Where nobody can say, a front's turn does."""
+    after its profile was switched off. Where nobody can say, a front's turn does, and so does a Discord turn of every profile
+    but one that surely has no members. Never raises: Hermes goes on with a turn whose ``pre_llm_call`` failed."""
     if instance.is_bot_profile:
         return False
-    if instance.profile.endswith(second.SUFFIX):
-        try:
+    try:
+        if instance.profile.endswith(second.SUFFIX):
             return is_front(instance.profile, instance.root)
-        except Exception:
-            logger.warning("ctx_discord_policy: whether profile %r is a front cannot be read", instance.profile, exc_info=True)
-            return True
-    return turn.is_discord and second.switched_on(instance.profile, instance.root)
+        return turn.is_discord and second.switched_on(instance.profile, instance.root)
+    except Exception:
+        logger.warning("ctx_discord_policy: whether turns of profile %r belong into a second Hermes cannot be read",
+                       instance.profile, exc_info=True)
+        return instance.profile.endswith(second.SUFFIX) or instance.is_member_profile() is not False
 
 
 def _slug(name: str) -> str:
@@ -510,15 +512,21 @@ def _onward(instance: Instance, event: Any, source: Any) -> Optional[dict]:
     behind = second.behind(str(getattr(source, "profile", None) or ""), instance.root)
     if behind is None or command(event):
         return None
+    # Hermes' word for "one input of several people" is an empty name beside the first one's in the source: then neither the
+    # sender nor the message is told, as what one of them replied to is not the others'.
+    sender = getattr(event, "user_id", None)
+    if sender is None:
+        sender = getattr(source, "user_id", None)
     text, attached = str(getattr(event, "text", None) or ""), len(getattr(event, "media_urls", None) or ())
-    for name in ("media_urls", "media_types", "media_filenames"):
-        if isinstance(there := getattr(event, name, None), list):
+    # All that is kept beside media_urls, one entry for each: Hermes refuses a message in which two of them differ in length.
+    for name, there in list(vars(event).items()):
+        if name.startswith("media_") and isinstance(there, list):
             there.clear()
     if attached:
         text = f"{text}\n\n{ATTACHED.format(attached)}".strip()
     return {"action": "rewrite", "text": mark.add(
         text, second.load(instance.root).keys[behind],
-        message=getattr(event, "message_id", None), user=getattr(source, "user_id", None),
+        message=getattr(event, "message_id", None) if sender else None, user=sender,
         guild=getattr(source, "scope_id", None) or getattr(source, "guild_id", None),
         channel=getattr(source, "parent_chat_id", None) or getattr(source, "chat_id", None))}
 
