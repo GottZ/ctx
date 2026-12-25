@@ -166,12 +166,14 @@ func optOutView(v TenantView, rows []store.SettingOverride) TenantView {
 		tenant = tenant || on
 		v.Rows = append(v.Rows, TenantRow{Scope: row.Scope, Value: on})
 	}
+	// The true at _global first: beside it no row of the tenant changes what
+	// holds.
 	source := v.Config.Source(OptOutKey)
 	switch {
-	case tenant:
-		source = config.SourceTenant
 	case global:
 		source = config.SourceSettings
+	case tenant:
+		source = config.SourceTenant
 	}
 	v.Config = v.Config.WithValue(OptOutKey, tenant || global, source)
 	return v

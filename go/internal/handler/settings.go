@@ -1016,14 +1016,18 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Every row of the four sensitivity keys counts, so what a removal changes
+	// is read from the rows that stay; the scope floor has no confirm.
 	lv.guarded = info.Guard == guardSensitivityDowngrade
 	var rm removal
-	if lv.guarded {
+	if config.MergesByMax(key) {
 		var err error
 		if rm, err = h.removalOf(r, key, lv); err != nil {
 			internalError(w, r.Context(), "settings: load overrides failed", err)
 			return
 		}
+	}
+	if lv.guarded {
 		lv.seen = rm.rows
 		if refusal := removalGuard(r, info, lv, rm); refusal != "" {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal})
@@ -1058,7 +1062,7 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		"value":   value,
 		"source":  apiSource(c.Source(key)),
 	}
-	if lv.guarded {
+	if config.MergesByMax(key) {
 		if warnings := h.removalWarnings(r, info, lv, rm, v); len(warnings) > 0 {
 			resp["warnings"] = warnings
 		}

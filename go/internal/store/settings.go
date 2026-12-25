@@ -538,7 +538,7 @@ const settingLockSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:setting'), ha
 func HoldSettingRows(ctx context.Context, tx pgx.Tx, key string, scopes []string, seen []SettingOverride) error {
 	// The request's key first, as in every write that names a scope
 	// (holdRequestKey, issue #555).
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, scopes...); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, settingLockSQL, key); err != nil {

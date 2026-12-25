@@ -349,6 +349,13 @@ func TestTenantWideRowThatCannotBeRead(t *testing.T) {
 				!strings.Contains(put.Warnings[0], "the row at "+tn.side+" does not take effect") || !strings.Contains(put.Warnings[0], "nothing is sent on it") {
 				t.Errorf("the owner's PUT beside it warns %q", put.Warnings)
 			}
+			// So does the DELETE of its own row: what it answers with is not in
+			// effect while the other row stands.
+			if del := a.setting(tn.owner, http.MethodDelete, c.key, "?"+twConfirmed, nil); len(del.Warnings) != 1 ||
+				!strings.Contains(del.Warnings[0], "the row at "+tn.side+" does not take effect") || !strings.Contains(del.Warnings[0], "nothing is sent on it") {
+				t.Errorf("the owner's DELETE beside it warns %q", del.Warnings)
+			}
+			a.setting(tn.owner, http.MethodPut, c.key, "", c.lax)
 			// Its own admin overwrites it: that write mends the row.
 			if put := a.setting(tn.admin, http.MethodPut, c.key, "", c.strict); len(put.Warnings) != 0 || string(put.Value) != c.strictV {
 				t.Errorf("the admin's PUT over its unreadable row answers %s and warns %q", put.Value, put.Warnings)
@@ -636,6 +643,13 @@ func TestTenantWideOptOutOfTheOperator(t *testing.T) {
 	got := a.setting(tn.owner, http.MethodGet, settings.OptOutKey, "", nil).Setting
 	if string(got.Value) != "true" || got.Source != "db" || string(got.TenantRows) != `[{"scope":"`+tn.home+`","value":false,"in_effect":false}]` {
 		t.Errorf("the owner sees %s from %s, rows %s; want the server-admin's true", got.Value, got.Source, got.TenantRows)
+	}
+	// Both say so: removing the tenant's row changes nothing, so it is not the
+	// one in effect.
+	a.setting(tn.owner, http.MethodPut, settings.OptOutKey, "", true)
+	got = a.setting(tn.owner, http.MethodGet, settings.OptOutKey, "", nil).Setting
+	if string(got.Value) != "true" || got.Source != "db" || string(got.TenantRows) != `[{"scope":"`+tn.home+`","value":true,"in_effect":false}]` {
+		t.Errorf("beside a true of its own the owner sees %s from %s, rows %s; want the server-admin's true", got.Value, got.Source, got.TenantRows)
 	}
 
 	// The writer takes the JSON true alone; the string is none (only an edit
