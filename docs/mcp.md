@@ -300,11 +300,24 @@ so naming one narrows the answer to them. With the server's settings key
 `search.leave_out_never_ranked` on (default off), a search with a `query` and without
 `types` leaves out every type `query` never ranks (`checkpoint`, `system-meta` and the
 derived layers `insight` and `catalog` on a stock registry); naming the type is then the
-only way to find such blocks by text. An answer without rows names the types it did not
-search as `types_left_out`: in the page object, or beside the array in the result's
-`_meta` under `ctx/search_page`, where the other signals of the array form are (below).
-The text of the array form stays `[]`, so a client that shows its model only the text
-does not show the names. A listing (empty `query`) keeps every type. A client that looks for its checkpoint blocks
+only way to find such blocks by text. The answer of such a search says so in its text,
+the part every client shows its model, with rows and without. The text is then an object
+instead of the array:
+
+```json
+{
+  "limit": 10,
+  "types_left_out": ["catalog", "checkpoint", "insight", "system-meta"],
+  "note": "Not searched: the block types in types_left_out. To search one of them, name it in types.",
+  "results": []
+}
+```
+
+It says what was not searched, not that a block of these types matches: ctx did not look.
+A search that names `types` answers the array, and so does every search with the key off; a
+type the call excludes itself is not listed. A program that parses the text takes the rows
+from the array or from `results`. A listing (empty `query`) keeps every type. A client that
+looks for its checkpoint blocks
 (a checkpoint head, a passage of a saved transcript) names `checkpoint`. Unlike
 `POST /api/search`, where an unknown name matches nothing, an unknown name is an error
 here; a type that another tenant registered for itself is unknown. Older ctx servers
@@ -324,7 +337,7 @@ can go on until it reaches them. The narrowing keeps a row that carries no `type
 server older than that field answers, so it is not a strict type filter either;
 `ctx_handover` takes such a row as the checkpoint head when its title is the head's
 title. **Answer:** a JSON array of compact
-rows — `id`, `category`, `tags`, `title`, `content_preview`, `content_length`, `scope`,
+rows (or the object above, or the page object below) — `id`, `category`, `tags`, `title`, `content_preview`, `content_length`, `scope`,
 `sensitivity`, `type`, `lifecycle_state`, `type_source`, `untrusted`, `score`,
 `created_at`, `updated_at` (empty fields are omitted).
 
@@ -381,12 +394,13 @@ empty `query` and page through them.
 instead of the array: `next_after` (absent on the last page and always with a
 `query`), `limit` (the effective page size), `requested_limit` (the `limit` sent, only
 when it was lowered), `truncated` (only when the 64 KiB bound ended the page),
-`types_left_out` (only without rows: the types the search left out on its own), and
-`results`, the rows. A call with neither keeps the array byte for byte; when its
-`limit` was lowered, more rows follow or nothing was found with types left out, the
+`types_left_out` and `note` (only when the search left types out on its own, see above),
+and `results`, the rows. A call with neither keeps the array byte for byte, unless the
+search left types out: then its text is this object as well. When the `limit` of such a
+call was lowered, more rows follow or nothing was found with types left out, the
 same `next_after`, `limit`, `requested_limit` and `types_left_out` ride beside the
-array in the result's `_meta`, under the key `ctx/search_page` — not in `structuredContent`, which a client may take for the result
-itself. A client that reads only the text never sees them.
+text in the result's `_meta`, under the key `ctx/search_page` — not in `structuredContent`, which a client may take for the result
+itself. Next to an array, a client that reads only the text never sees them.
 
 ### get
 

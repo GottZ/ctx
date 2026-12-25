@@ -6,6 +6,24 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.6] — 2026-12-25
+
+- **`ctx_search` says which types were not searched** (`tools.py`, `client.types_left_out`; GottZ/ctx#342). With
+  `search.leave_out_never_ranked` on, ctx leaves the types its query never ranks out of a search that names no type. It
+  says so in its answer, and the tool dropped that: an agent that looked for a saved turn or an insight read
+  `{"count": 0, "results": []}`. Now `types_left_out` and `types_note` stand in front of the rows, with hits and
+  without. The list also holds the types of `prefetch_types_exclude` when the tool sent them without being asked; without
+  `checkpoint` it would read as if the saved turns had been searched. Where ctx lists nothing, the answer is unchanged.
+- **Over MCP the client takes the object ctx answers then** (`mcp_client.py`, `_search_rows`) and keeps its
+  `types_left_out`. The rows were read from it before already, so an older plugin loses nothing on a newer ctx.
+- **`prefetch_mode: search` recalls insights again** (`provider.py`, `_with_insights`). Its search names no type, so with
+  that setting on it never found one. Where ctx says that it left `insight` out and the first search left places of
+  `max_prefetch_results`, a second search names the type; its rows stand behind the others, labelled untrusted as before.
+  It is not sent with `prefetch_untrusted: drop`, with `insight` in `prefetch_types_exclude`, or over MCP after a first
+  search of more than a second. It gets 2 seconds (through Hermes' `call_mcp` one more where Hermes does not return in
+  time), and then the first answer stands. Over MCP it takes a ctx after 5.103.105. `prefetch_mode: query` is unchanged: ctx's query never ranks an insight, and the search that stands in
+  for a failed query names no type either.
+
 ## [ctx_checkpoint 0.21.5] — 2026-12-24
 
 - **A passage is searched inside its conversation** (`root_session` of `search` in both clients; `checkpoint.py`,
