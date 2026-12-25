@@ -52,10 +52,11 @@ func SearchTypesExclude(set *blocktype.Set, leaveOutNeverRanked bool, query stri
 
 // SearchTypesLeftOut are the types SearchTypesExclude adds on its own, without
 // the ones the caller named in typesExclude: nil when it adds none. It is what
-// a surface tells the caller of a search that found nothing (issue #342): these
-// types were not searched, and naming one in `types` searches it. The names are
-// those of set, the caller's registry snapshot, so no answer names a type of
-// another tenant.
+// a surface tells the caller of a search (issue #342): these types were not
+// searched, and naming one in `types` searches it. It comes from the snapshot
+// alone and costs no statement, so it does not say whether a block of these
+// types matches, or exists. The names are those of set, the caller's registry
+// snapshot, so no answer names a type of another tenant.
 func SearchTypesLeftOut(set *blocktype.Set, leaveOutNeverRanked bool, query string, types, typesExclude []string) []string {
 	if !leaveOutNeverRanked || query == "" || len(types) > 0 || set == nil {
 		return nil

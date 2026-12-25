@@ -21,6 +21,20 @@ func StdoutIsTTY() bool {
 	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
+// stderrIsStdout reports whether stderr goes where stdout goes and something
+// other than a terminal reads it (`2>&1`), and whether that is a pipe.
+func stderrIsStdout() (shared, pipe bool) {
+	out, err := os.Stdout.Stat()
+	if err != nil || out.Mode()&os.ModeCharDevice != 0 {
+		return false, false
+	}
+	errOut, err := os.Stderr.Stat()
+	if err != nil || !os.SameFile(out, errOut) {
+		return false, false
+	}
+	return true, out.Mode()&os.ModeNamedPipe != 0
+}
+
 // StdinIsTTY reports whether stdin is an interactive terminal (not piped or
 // redirected). Mirrors StdoutIsTTY via os.ModeCharDevice. Used by the project
 // detect/init flow: a mismatched .ctx-project file or a missing git identity
