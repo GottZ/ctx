@@ -107,7 +107,7 @@ type anthropicRedactedThinkingBlock struct {
 // orphan sits in the persisted history for the rest of the session, so
 // without this repair every later turn of that session would 400. The OpenAI
 // wire gives the same answer (answeredToolCalls).
-const orphanToolResult = "no result recorded: the turn was interrupted before this tool ran"
+const orphanToolResult = "no result recorded: the turn was interrupted before this tool's result was stored"
 
 // anthropicMessages converts the multi-turn history: the joined system text
 // and the alternating message list. Blank text (empty or whitespace-only,
