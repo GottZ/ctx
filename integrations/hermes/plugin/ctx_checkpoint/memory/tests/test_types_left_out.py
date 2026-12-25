@@ -9,6 +9,7 @@ is one of those types, and it is searched by name then.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,12 +42,16 @@ class Ctx:
     def __init__(self, rows: list[dict], *, on: bool = True) -> None:
         self.rows, self.on = rows, on
         self.searches: list[dict] = []
+        self.timeouts: list[float] = []  # of the requests over REST
+        self.hangs = 0.0  # how long a search that names a type takes
 
     def _answer(self, args: dict) -> tuple[list[dict], list[str]]:
         self.searches.append(dict(args))
         named, excluded = args.get("types") or [], args.get("types_exclude") or []
         left_out = [t for t in LEFT_OUT if t not in excluded] if self.on and not named else []
         rows = [r for r in self.rows if r["type"] not in [*excluded, *left_out] and (not named or r["type"] in named)]
+        if named:
+            time.sleep(self.hangs)
         return rows, left_out
 
     def dispatch(self, name: str, args: dict) -> str:
@@ -58,6 +63,7 @@ class Ctx:
         return json.dumps({"result": json.dumps(answer, indent=2)})
 
     def rest(self, request, *, timeout: float):
+        self.timeouts.append(timeout)
         rows, left_out = self._answer(json.loads(request.data))
         filters = {"types_left_out": left_out} if left_out else {}
         return _Answer({"success": True, "count": len(rows), "filters": filters, "results": rows})
@@ -178,8 +184,31 @@ def test_a_failed_search_for_insights_keeps_the_recall(transport, recall, monkey
     assert "[c] Proxy" in recall(transport, ctx) and len(ctx.searches) == 2
 
 
-def test_over_mcp_a_slow_ctx_is_not_asked_twice(recall, monkeypatch):
+@transports
+def test_only_over_mcp_a_slow_ctx_is_not_asked_twice(transport, recall, monkeypatch):
     """The transport owns the time of a recall over MCP: a second slow search would cost the whole recall."""
-    ctx, clock = Ctx([KNOWLEDGE, INSIGHT]), iter([0.0, provider_mod.SESSION_DIGEST_RECALL_FAST_MAIN_S + 0.1])
-    monkeypatch.setattr(provider_mod.CtxMemoryProvider, "_now", lambda self: next(clock))
-    assert "[c] Proxy" in recall("mcp", ctx) and len(ctx.searches) == 1
+    ctx, start = Ctx([KNOWLEDGE, INSIGHT]), time.monotonic()
+    late = provider_mod.SESSION_DIGEST_RECALL_FAST_MAIN_S + 0.1
+    monkeypatch.setattr(provider_mod.CtxMemoryProvider, "_now", lambda self: start + (late if ctx.searches else 0))
+    assert "[c] Proxy" in recall(transport, ctx) and len(ctx.searches) == (1 if transport == "mcp" else 2)
+
+
+@pytest.mark.parametrize(("spent", "bound"), [(0.0, 2.0), (7.0, 0.5)], ids=["its own bound", "what the wait leaves"])
+def test_over_rest_the_search_for_insights_ends_within_the_hosts_wait(spent, bound, recall, monkeypatch):
+    ctx, start = Ctx([KNOWLEDGE, INSIGHT]), time.monotonic()
+    monkeypatch.setattr(provider_mod.CtxMemoryProvider, "_now", lambda self: start + (spent if ctx.searches else 0))
+    assert "[c] Proxy" in recall("rest", ctx) and len(ctx.timeouts) == 2
+    assert bound - 0.2 < ctx.timeouts[1] <= bound
+
+
+def test_over_mcp_a_hanging_search_for_insights_keeps_the_recall_and_pauses(make_provider, monkeypatch):
+    """Given up on, it holds the entry (no grant for Hermes' ``call_mcp`` here): the next recall sends none."""
+    monkeypatch.setattr(provider_mod, "SESSION_DIGEST_RECALL_TIMEOUT_S", 0.2)
+    provider, _fake = make_provider(config={"prefetch_mode": "search"})
+    ctx, entry = Ctx([KNOWLEDGE, INSIGHT]), provider_mod._cp.entry_state("k342")
+    ctx.hangs = 1.5
+    client = _client("mcp", ctx, monkeypatch)
+    for searches in (2, 3):
+        began = time.monotonic()
+        assert "[c] Proxy" in provider._recall("proxy", client, entry, within_host_wait=True)[0]
+        assert time.monotonic() - began < 1.2 and len(ctx.searches) == searches

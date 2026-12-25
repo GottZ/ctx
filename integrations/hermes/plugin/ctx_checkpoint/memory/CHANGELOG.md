@@ -20,8 +20,9 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   that setting on it never found one. Where ctx says that it left `insight` out and the first search left places of
   `max_prefetch_results`, a second search names the type; its rows stand behind the others, labelled untrusted as before.
   It is not sent with `prefetch_untrusted: drop`, with `insight` in `prefetch_types_exclude`, or over MCP after a first
-  search of more than a second. Over MCP it takes a ctx after 5.103.105. `prefetch_mode: query` is unchanged: ctx's query
-  never ranks an insight.
+  search of more than a second; it ends after 2 seconds and then the first answer stands. Over MCP it takes a ctx after
+  5.103.105. `prefetch_mode: query` is unchanged: ctx's query never ranks an insight, and the search that stands in
+  for a failed query names no type either.
 
 ## [ctx_checkpoint 0.21.5] — 2026-12-24
 

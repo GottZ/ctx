@@ -70,6 +70,22 @@ func TestSearchLinesPrintsOneHitPerLine(t *testing.T) {
 	}
 }
 
+// A terminal is read by a person: one stream there hides nothing. The null
+// device stands in for it, a character device like a terminal.
+func TestStderrIsStdoutOnATerminal(t *testing.T) {
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = null.Close() }()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	defer func() { os.Stdout, os.Stderr = oldOut, oldErr }()
+	os.Stdout, os.Stderr = null, null
+	if shared, pipe := stderrIsStdout(); shared || pipe {
+		t.Errorf("one character device: shared %t, pipe %t, want neither", shared, pipe)
+	}
+}
+
 // runCLIOnOneStream runs argv with stdout and stderr on one file, as `2>&1`
 // leaves them.
 func runCLIOnOneStream(t *testing.T, f *os.File, args ...string) {

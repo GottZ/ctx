@@ -125,6 +125,18 @@ func TestRenderMCPSearchForms(t *testing.T) {
 		}
 	})
 
+	// A lowered limit still rides in _meta next to hits, where it did before.
+	t.Run("a_lowered_limit_stays_in_meta", func(t *testing.T) {
+		res, _ := renderMCPSearch(searchInput{Query: "q", Limit: 200}, searchPage{Rows: rows, Limit: 50, TypesLeftOut: []string{"insight"}})
+		var got mcpSearchAnswer
+		if err := json.Unmarshal([]byte(mcpTextOf(res)), &got); err != nil || got.RequestedLimit != 200 {
+			t.Errorf("text: %v, requested_limit %d, want 200", err, got.RequestedLimit)
+		}
+		if sig, ok := res.Meta[mcpSearchPageMetaKey].(mcpSearchSignals); !ok || sig.Limit != 50 || sig.RequestedLimit != 200 {
+			t.Errorf("_meta = %#v, want limit 50 and requested_limit 200", res.Meta)
+		}
+	})
+
 	// Nothing left out: the array of before, byte for byte, and no note.
 	t.Run("nothing_left_out_says_nothing", func(t *testing.T) {
 		res, _ := renderMCPSearch(searchInput{Query: "q"}, searchPage{Rows: []store.BlockPreview{}, Limit: 10})

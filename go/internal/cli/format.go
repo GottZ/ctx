@@ -22,14 +22,15 @@ func StdoutIsTTY() bool {
 }
 
 // stderrIsStdout reports whether stderr goes where stdout goes and something
-// other than a terminal reads it (`2>&1`), and whether that is a pipe.
+// other than a terminal reads it (`2>&1`), and whether that is a pipe. Windows
+// gives a pipe no identity: two pipes count as one stream there.
 func stderrIsStdout() (shared, pipe bool) {
 	out, err := os.Stdout.Stat()
 	if err != nil || out.Mode()&os.ModeCharDevice != 0 {
 		return false, false
 	}
 	errOut, err := os.Stderr.Stat()
-	if err != nil || !os.SameFile(out, errOut) {
+	if err != nil || out.Mode().Type() != errOut.Mode().Type() || !os.SameFile(out, errOut) {
 		return false, false
 	}
 	return true, out.Mode()&os.ModeNamedPipe != 0

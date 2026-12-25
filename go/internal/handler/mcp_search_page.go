@@ -32,8 +32,8 @@ import (
 // how to search it, and most clients show a model the text alone: `[]` read as
 // "nothing there" (#342). The object is the form the clients known to parse the
 // text already take (ctx_checkpoint since it speaks MCP, ctx_handover); a second
-// text block or a sentence behind the array would leave them no JSON. Its _meta
-// is the one the array carried.
+// text block or a sentence behind the array would leave them no JSON. What rode
+// in _meta beside the array still does.
 
 // mcpSearchPageMetaKey is the _meta key of the signals of an array answer. The
 // "ctx/" prefix keeps it out of the names the protocol reserves.

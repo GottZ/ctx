@@ -412,12 +412,12 @@ class _PacedFactStore:
         )
 
 
-def _bounded_through_host(client: Any) -> bool:
-    """Whether ``client``'s bounded MCP query goes through Hermes' call_mcp (the grant), which frees the
+def _bounded_through_host(client: Any, tool: str = "query") -> bool:
+    """Whether ``client``'s bounded MCP call of ``tool`` goes through Hermes' call_mcp (the grant), which frees the
     entry when it gives up; False for any other client."""
     check = getattr(client, "bounded_through_host", None)
     try:
-        return bool(check("query")) if callable(check) else False
+        return bool(check(tool)) if callable(check) else False
     except Exception:
         return False
 
@@ -1904,7 +1904,7 @@ class CtxMemoryProvider(MemoryProvider):
 
         if self._config.get("prefetch_mode") == "search":
             data = client.search(text, types_exclude=types_exclude, **bound(started))
-            return self._format_search_results(self._with_insights(text, client, data, started, bound))
+            return self._format_search_results(self._with_insights(text, client, entry, data, started, bound))
         try:
             data = client.query(
                 text, synthesize=False, include_content=True, types_exclude=types_exclude, **bound(started)
@@ -1925,27 +1925,39 @@ class CtxMemoryProvider(MemoryProvider):
                 return "", 0
 
     def _with_insights(
-        self, text: str, client: Any, data: dict[str, Any], started: float, bound: Callable[[], dict[str, float]]
+        self,
+        text: str,
+        client: Any,
+        entry: _cp.EntryState | None,
+        data: dict[str, Any],
+        started: float,
+        bound: Callable[[], dict[str, float]],
     ) -> dict[str, Any]:
         """The answer of the recall's search, and behind its rows the insights where ctx left that type out of a search
         that names no type (``search.leave_out_never_ranked``, GottZ/ctx#342; ctx says so). ``types`` keeps only the
         types it names, so they take a second search, for the places the first one left. Not sent when they would be
-        dropped (``prefetch_untrusted: drop``; ctx does not list a type of ``prefetch_types_exclude``), nor over MCP,
-        where the transport owns the time, after a first one slower than :data:`SESSION_DIGEST_RECALL_FAST_MAIN_S`. A
-        failure keeps the first answer."""
+        dropped (``prefetch_untrusted: drop``; ctx does not list a type of ``prefetch_types_exclude``).
+
+        It has the time of the recall's other second read (:meth:`_session_digest_sources`): a bound of its own, and
+        over MCP only behind a fast first search, with the same pause after one that held the entry. A failure or a
+        timeout keeps the first answer."""
         rows = data.get("results") or []
         places = int(self._config.get("max_prefetch_results", 5)) - len(rows)
-        slow = getattr(client, "transport", "") == "mcp" and self._now() - started > SESSION_DIGEST_RECALL_FAST_MAIN_S
-        if (
-            INSIGHT_TYPE not in types_left_out(data)
-            or places <= 0
-            or slow
-            or self._config.get("prefetch_untrusted") == "drop"
+        if INSIGHT_TYPE not in types_left_out(data) or places <= 0 or self._config.get("prefetch_untrusted") == "drop":
+            return data
+        mcp = getattr(client, "transport", "") == "mcp"
+        if mcp and (
+            self._now() - started > SESSION_DIGEST_RECALL_FAST_MAIN_S
+            or (entry is not None and entry.recall_extra_paused())
         ):
             return data
         try:
-            more = client.search(text, types=[INSIGHT_TYPE], limit=places, **bound())
+            timeout = min(SESSION_DIGEST_RECALL_TIMEOUT_S, bound().get("timeout", SESSION_DIGEST_RECALL_TIMEOUT_S))
+            more = client.search(text, types=[INSIGHT_TYPE], limit=places, timeout=timeout)
         except Exception as exc:
+            abandoned = mcp and getattr(exc, "code", "") == "timeout" and not _bounded_through_host(client, "search")
+            if abandoned and entry is not None:
+                entry.pause_recall_extra(SESSION_DIGEST_RECALL_PAUSE_S)
             logger.debug("CTX recall of insights failed (non-fatal): %s", self._error_text(exc))
             return data
         return {**data, "results": [*rows, *(more.get("results") or [])]}
