@@ -601,7 +601,7 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		was = own
 	}
 	if refusal := downgradeGuard(r, info, raw, was, body.ConfirmSensitivityDowngrade); refusal != "" {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal})
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal + confirmCommand("set "+key+" "+raw, lv)})
 		return
 	}
 
@@ -702,6 +702,18 @@ func downgradeGuard(r *http.Request, info config.KeyInfo, raw string, own *confi
 	return fmt.Sprintf(
 		"validation: %s: lowering %s → %s marks new unclassified content as eligible for lower-trust backends — repeat with \"confirm_sensitivity_downgrade\": true",
 		key, curSens, newSens)
+}
+
+// confirmCommand names the command that confirms the write a guard refused, as
+// it was sent: the web settings page shows the refusal and has no way to
+// confirm (web/src/lib/settings.ts), so the parameter of the API alone led
+// nowhere from there.
+func confirmCommand(write string, lv settingsLevel) string {
+	scope := ""
+	if lv.tenant != "" {
+		scope = " --scope " + lv.write
+	}
+	return fmt.Sprintf(" (the settings page cannot confirm it, the CLI does: ctx settings %s%s --confirm-sensitivity-downgrade)", write, scope)
 }
 
 // guardSensitivityDowngrade is the registry's guard of a key whose value is not
@@ -809,8 +821,11 @@ func (h *SettingsHandler) effectWarnings(r *http.Request, s *settingReader, info
 	if err != nil {
 		return nil, err
 	}
-	out := append(loweredInEffect(info, raw, lv, own, cand, v), held...)
-	return append(out, h.heldByTenantRows(r, info.Key, raw, lv, v)...), nil
+	byRows, err := h.heldByTenantRows(r, s, info.Key, raw, lv, v)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Concat(loweredInEffect(info, raw, lv, own, cand, v), held, byRows), nil
 }
 
 // loweredInEffect is downgradeWarning for what a write at lv changed in effect
@@ -1030,7 +1045,7 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	if lv.guarded {
 		lv.seen = rm.rows
 		if refusal := removalGuard(r, info, lv, rm); refusal != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal})
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal + confirmCommand("unset "+key, lv)})
 			return
 		}
 	}
@@ -1158,9 +1173,15 @@ const settingChangedMsg = "the setting changed while the request ran; nothing wa
 
 // writeSettingError answers a failed writeSetting or deleteSetting: 409 for a
 // row of a tenant whose delete has begun, for one at a scope that left its
-// tenant meanwhile and for one whose guard read rows that changed since
-// (settingsLevel.hold), else a fault.
+// tenant meanwhile, for one whose guard read rows that changed since
+// (settingsLevel.hold) and for one PostgreSQL ended as a deadlock's victim
+// (writeConflictReject: the one transaction is rolled back whole, so the same
+// request can be sent again), else a fault.
 func writeSettingError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	if rej := writeConflictReject(err); rej != nil {
+		writeJSONReject(w, rej)
+		return
+	}
 	switch {
 	case errors.Is(err, store.ErrSettingChanged):
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": settingChangedMsg})

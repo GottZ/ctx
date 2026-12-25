@@ -79,8 +79,9 @@ func TestSettingsFloorIsNoOracle(t *testing.T) {
 		ask(first, http.MethodPut, key, `{"`+snFree+`":"internal","`+tfrOther+`":"internal","`+tfrHome+`":"personal"}`)
 		all()
 
-		// What they say: the levels of the row at the scope shown, and of the
-		// other one those of the tenant's own scopes.
+		// What they say: per scope the strictest level of the two rows, the
+		// scopes of others included, since each row binds every key of the
+		// tenant (rule 1 of issue #750).
 		m := func(s string) (v any) {
 			if err := json.Unmarshal([]byte(s), &v); err != nil {
 				t.Fatal(err)
@@ -93,9 +94,9 @@ func TestSettingsFloorIsNoOracle(t *testing.T) {
 			who         *auth.AuthResult
 			path, value string
 		}{
-			{f.admin, key, `{"` + snFree + `":"public","` + tfrFirst + `":"personal","` + tfrHome + `":"personal","` + tfrFloored + `":"internal"}`},
+			{f.admin, key, `{"` + snFree + `":"internal","` + tfrOther + `":"internal","` + tfrFirst + `":"personal","` + tfrHome + `":"personal","` + tfrFloored + `":"internal"}`},
 			{first, key, `{"` + snFree + `":"internal","` + tfrOther + `":"internal","` + tfrFirst + `":"personal","` + tfrHome + `":"personal","` + tfrFloored + `":"internal"}`},
-			{away, key + "?scope=" + tfrHome, `{"` + snFree + `":"public","` + tfrFirst + `":"personal","` + tfrHome + `":"personal","` + tfrFloored + `":"internal"}`},
+			{away, key + "?scope=" + tfrHome, `{"` + snFree + `":"internal","` + tfrFirst + `":"personal","` + tfrHome + `":"personal","` + tfrFloored + `":"internal"}`},
 		} {
 			resp := snDo(t, f, c.who, http.MethodGet, c.path, nil, http.StatusOK)
 			got := resp["setting"].(map[string]any)
@@ -152,10 +153,8 @@ func TestSettingsRowBesideAnUnreadableOperatorRow(t *testing.T) {
 	snDo(t, f, first, http.MethodPut, key, `{"`+tfrFirst+`":"personal"}`, http.StatusOK)
 	snDo(t, f, f.admin, http.MethodPut, key, row, http.StatusOK)
 	lbBreakRow(t, f, settings.ScopeFloorKey, store.GlobalScope, `"{\"`+tfrOther+`\":\"classified\"}"`)
-	var want any
-	if err := json.Unmarshal([]byte(row), &want); err != nil {
-		t.Fatal(err)
-	}
+	// What the tenant's rows say, both of them.
+	want := map[string]any{snFree: "internal", tfrHome: "personal", tfrFirst: "personal"}
 	// The second time with the override layer off: the base has no row then,
 	// and the tenant's generation reads the one at _global all the same.
 	for _, off := range []string{"", "1"} {

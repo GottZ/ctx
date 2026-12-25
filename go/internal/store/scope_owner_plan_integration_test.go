@@ -251,7 +251,10 @@ func TestTenantSettingRowsReadsItsOwnRows(t *testing.T) {
 			t.Errorf("tenant %q: %d rows, %v; want the home scope's and the _global one", id, len(rows), err)
 		}
 	}
-	got := testdb.ExplainGeneric(t, pool, store.TenantSettingRowsSQLForTest, key, tenant, "tr0007:03", store.GlobalScope)
+	if rows, err := store.TenantSettingRows(ctx, pool, key, tenant, "tr0007:03", "tr0009:01", "tr0042:07"); err != nil || len(rows) != 53 {
+		t.Errorf("three scopes, one of them the tenant's: %d rows, %v; want 53, each once", len(rows), err)
+	}
+	got := testdb.ExplainGeneric(t, pool, store.TenantSettingRowsSQLForTest, key, tenant, []string{"tr0007:03", store.GlobalScope})
 	all := testdb.ExplainGeneric(t, pool, `SELECT r.key, r.scope, r.value FROM context_settings r WHERE r.key = $1 ORDER BY r.scope`, key)
 	t.Logf("the tenant's rows %s, every tenant's %s", got, all)
 	if got.Buffers*2 > all.Buffers {

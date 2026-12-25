@@ -21,7 +21,7 @@ import (
 // holds:
 //
 //   - WriteBudgetKey (ReadWriteBudget, issue #597);
-//   - ScopeFloorKey (OwnerFloor, OwnerFloorEveryScope, issue #750);
+//   - ScopeFloorKey (KeyFloor, OwnerFloor, OwnerFloorEveryScope, issue #750);
 //   - AuditMinKey (OwnerAuditMin, issue #750);
 //   - OptOutKey: true at one scope stops the call archive for the tenant
 //     (callarchive/record, optedOutSQL, issue #677).
@@ -57,7 +57,7 @@ type TenantRow struct {
 type TenantView struct {
 	// Config is the scope's generation with the value in effect in place of
 	// its own; its source is config.SourceTenant where a row of the tenant
-	// changed it.
+	// changed it, or names a scope the tenant does not own on the scope floor.
 	Config *config.Config
 	// Rows are the rows beside the _global one that were counted, in scope
 	// order.
@@ -75,7 +75,8 @@ type TenantView struct {
 // read and c's value stays.
 //
 // The value is the one the readers of the key apply: the folds of the two
-// floors, over every scope of the tenant, and the statement of the call
+// floors, over every scope of the tenant and, on the scope floor, every scope
+// a row of the tenant names (KeyFloor), and the statement of the call
 // archive's writer. An error (a failed statement, a generation the folds could
 // not read) leaves no value to show. The rows count with the override layer
 // switched off (EnvDisable) as well: it takes the _global rows out of the
@@ -129,11 +130,31 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	if err != nil {
 		return v, err
 	}
-	floor, err := OwnerFloor(ctx, pool, gens, c.Pool.ScopeSensitivityFloor, scopes)
-	if err == nil && !maps.Equal(floor, c.Pool.ScopeSensitivityFloor) {
+	// As a request of a key of the tenant homed at scope reads it: what binds
+	// the key, a scope another tenant shares included, and what holds for the
+	// tenant's own scopes.
+	floor, err := KeyFloor(ctx, pool, gens, c.Pool.ScopeSensitivityFloor, tenantID, scope)
+	if err != nil {
+		return v, err
+	}
+	floor, err = OwnerFloor(ctx, pool, gens, floor, scopes)
+	if err != nil {
+		return v, err
+	}
+	// A level a row sets for a scope of others is in effect whether or not the
+	// operator holds a higher one there, and the source must not tell which.
+	others := slices.ContainsFunc(v.Rows, func(row TenantRow) bool {
+		for s := range row.Value.(config.ScopeFloor) {
+			if !slices.Contains(scopes, s) {
+				return true
+			}
+		}
+		return false
+	})
+	if others || !maps.Equal(floor, c.Pool.ScopeSensitivityFloor) {
 		v.Config = c.WithValue(key, floor, config.SourceTenant)
 	}
-	return v, err
+	return v, nil
 }
 
 // rowValue is the value of a row on one of the two floors; ok is false when it
