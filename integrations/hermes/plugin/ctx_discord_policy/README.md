@@ -1258,18 +1258,42 @@ What happens then:
 - **The checks are the same**: the profile's check, the servers you let in, `@` references and skill commands, what is
   taken out of an answer. The guidance of the server and what a message quotes reach the model as before. Where Hermes
   joins messages of several people into one turn, nobody's quoted messages are added and the answer pings nobody.
+- **The model has one tool, the channel's recent messages** (`policy_channel_history`), under the same rules as in the
+  gateway: only where the server allows it, only what the sender and everyone who sees the answer may read, and only of the
+  channel the message was written in. The second Hermes does not load this plugin for it, nor any of yours. The tool is one
+  file, which is written into the second Hermes' own folder with its configuration; for as long as an answer is worked on,
+  the plugin lays the snapshot of that message beside it, under the name of the conversation, and takes it away when the
+  answer is there. So nothing of your Hermes folder is opened to the second Hermes, it gets no login of the bot, and it
+  connects to nothing for it. Where a turn joins messages of several people, the tool says that there is no history.
+- **Pictures reach the model as in the gateway** (PNG, JPEG, GIF, WebP): the plugin opens exactly the files Hermes fetched
+  for this message, in the picture cache of the bot's profile (or of the front), and hands them over inside of the request. A model that takes no
+  pictures gets a description, if `auxiliary.vision` in your member profile names one that does. Hermes takes 10 pictures and
+  10 MB for one request, which is about 7 MB of pictures; what is over that is left out, and the model is told. Turns
+  with pictures wait for each other where together they would carry more than one request may; a message without one waits
+  for none of them. Hermes keeps each picture with the conversation, in the second Hermes' folder, where it takes two to
+  three times its size. Pictures get half of
+  what it may hold (`member_folder_mb`): once it is that full, pictures are left out, the model is told, the text is
+  answered as before, and the operators get a direct message. (Of the least it may be set to, 256 MB, Hermes' own files take
+  nearly half: then there are no pictures.) That half counts the pictures of turns that are answered. It does not count
+  what Hermes writes down when the model's provider refuses a request: on Hermes before v1.1.1 a conversation that holds a
+  refused picture grows the folder with every later message, text too, until the profile is held and nobody in it is
+  answered; and on every version such a conversation gets no further answer. Both are open, and one reason more to leave
+  the switch off. Of a text file the model reads what Hermes quotes in the message (up to 100 KB); of any other
+  file it is told name and type.
 - **Anything missing means no answer, not a turn in the gateway**: no process, no port, a changed front, a wrong key, a
   front in which the plugin is not loaded. The member is told to try again later. When the bot connects, the gateway
   writes the front again where it has to and loads the plugin in it, before it takes a message; from then on the plugin
   ends a turn there whatever becomes of the files.
 
-  Two cases are left, both with `config.yaml` and `.env` of the front gone and the plugin not loaded in it. A message
-  then runs in the gateway as in any profile without a configuration: with a login of the default profile, and with the
-  tools Hermes gives such a profile, which can run commands and read and write files on your machine. In the first case
-  Hermes loads the plugins of that profile anew, as it does when a plugin is installed, updated or switched on in it,
-  after somebody deleted the two files and before the gateway has written them again, which takes it half a minute at
-  most. In the second one the gateway cannot write them, as in a folder that no longer belongs to its user: then the
-  operators get a direct message that says to stop the gateway.
+  When Hermes loads the plugins of the front anew, as it does when a plugin is installed, updated or switched on in it, the
+  copy that is unloaded writes `config.yaml` and `.env` first if they are gone or changed, so Hermes finds the plugin again.
+
+  One case is left: both files are gone, the gateway cannot write them, as in a folder that no longer belongs to its user,
+  and the plugin is not loaded in the front, or Hermes loads its plugins anew. (The same holds where somebody deletes both
+  files once more in the very moment between that writing and Hermes' reading; there it lasts half a minute at most.) A
+  message then runs in the gateway as in any profile without a configuration: with a login of the default profile, and with
+  the tools Hermes gives such a profile, which can run commands and read and write files on your machine. The operators get
+  a direct message that says to stop the gateway.
 
   Where the two files are gone before the gateway starts, Hermes does not serve the front and drops its members' messages
   without an answer. The gateway writes the files, and the next start has them.
@@ -1279,10 +1303,9 @@ What happens then:
 
 Not there yet:
 
-- the tool for the channel's recent messages (`policy_channel_history`);
-- images, documents and voice messages: they are taken off the message before Hermes has a model look at them, and the
-  answering model is told that something was attached. The text of a text file, which Hermes quotes in the message,
-  arrives;
+- voice messages, recordings and videos: the answering model is told that something was attached. In the gateway Hermes
+  writes down what is said in a voice message;
+- pictures in other formats (HEIC, AVIF, BMP and the like), which Hermes converts in the gateway: here the model is told;
 - commands, but for `/new`, `/reset`, `/stop`, `/help`, `/commands` and `/whoami`: others can ask a model in the gateway,
   so members of such a profile cannot use them, whatever `group_user_allowed_commands` says;
 - logins (OAuth, `auth.json`): the profile needs an API key;
@@ -1371,7 +1394,8 @@ What there is on your machine then:
 - **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
   conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
   answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
-  moment until Hermes has taken it, and stays with a folder that is laid aside in that moment. A small folder for sockets
+  moment until Hermes has taken it, and stays with a folder that is laid aside in that moment. While an answer is worked
+  on, the channel's recent messages lie in the second Hermes' folder for the tool that reads them. A small folder for sockets
   lies in `$XDG_RUNTIME_DIR` or the system's temporary folder while it runs. If these files or folders lose the rights they were made with, they get them back
   before each use and every few seconds. On a processor without the filter a second Hermes could take them away again
   and again, those of other member profiles too, and hold them up for as long as it runs.

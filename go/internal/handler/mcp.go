@@ -215,7 +215,8 @@ type searchInput struct {
 	// After and IncludeContent (#206, #207) are POST /api/search's keyset
 	// cursor and the inverse of its `compact`, through the same core. Either one
 	// present switches the answer to the page object (mcp_search_page.go); a
-	// call with neither keeps the row array byte for byte.
+	// call with neither keeps the row array byte for byte, except a search that
+	// left types out (#342).
 	After          *store.SearchCursor `json:"after,omitempty" jsonschema:"page through a listing with an empty query: {} for the first page, then the next_after of the previous answer; the answer is then an object with next_after (absent on the last page), limit and results"`
 	IncludeContent bool                `json:"include_content,omitempty" jsonschema:"answer each block's full content and metadata instead of a 200-character preview; the answer is then an object with results, and a page ends early once its rows reach 64 KiB of JSON (truncated true, next_after continues with an empty query)"`
 	// Cluster is the C6 topic facet — a FIELD on the existing tool, not an
@@ -333,7 +334,7 @@ func registerTools(server *mcp.Server, cfg MCPConfig) {
 	// search
 	addMCPTool(server, &mcp.Tool{
 		Name:        "search",
-		Description: "Lightweight search without LLM synthesis. Returns matching blocks with preview, at most 50 per call. With an empty query it lists the blocks of the filters newest first; pass after to page through all of them, and include_content to read their full text.",
+		Description: "Lightweight search without LLM synthesis. Returns matching blocks with preview, at most 50 per call. With an empty query it lists the blocks of the filters newest first; pass after to page through all of them, and include_content to read their full text. A search with a query and without types can leave out the block types that query never ranks, such as saved conversations and insights: the answer then names them in types_left_out, next to the rows in results. Name one in types to search it.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, mcpSearchHandler(cfg))
 

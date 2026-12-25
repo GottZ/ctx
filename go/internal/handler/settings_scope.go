@@ -205,8 +205,10 @@ func (h *SettingsHandler) generation(r *http.Request, lv settingsLevel) *config.
 // (settings.ReadWriteBudget). The other three hold for the scopes of a
 // tenant, so it is the tenant that owns the scope shown: the named one, or the
 // caller's home scope (a server-admin's too). A key homed in a scope of a
-// tenant it does not administer sees its own level alone, no row and no value
-// of that tenant's other scopes.
+// tenant it does not administer, or in one no tenant owns, sees its own level
+// alone, no row and no value of the owner's other scopes. On the scope floor it
+// sees the rows of its own tenant beside it: they bind the key wherever it is
+// homed (callerFloor).
 func (h *SettingsHandler) inEffect(r *http.Request, c *config.Config, key string, lv settingsLevel) (settings.TenantView, error) {
 	ar := AuthResultFromContext(r.Context())
 	if !settings.TenantWide(key) || ar == nil {
@@ -231,6 +233,9 @@ func (h *SettingsHandler) inEffect(r *http.Request, c *config.Config, key string
 		}
 		if tenant = owner; !ar.IsTenantAdminOf(owner) {
 			tenant = ""
+			if key == settings.ScopeFloorKey {
+				tenant = ar.TenantID
+			}
 		}
 	}
 	return settings.ReadTenantView(r.Context(), h.pool, h.cfg, c, key, tenant, scope)
@@ -319,32 +324,43 @@ func setsValue(row, effective any) bool {
 // stricter row to name. On every key but the write budget the _global value
 // bounds the tenant's, so a row is named only where it is above that:
 // removing another one changes nothing, and heldByGlobalFloor names the bound.
-func (h *SettingsHandler) heldByTenantRows(r *http.Request, key, raw string, lv settingsLevel, v settings.TenantView) []string {
+// At a scope the caller does not know (settingReader.knows) the _global level
+// is left out, as in the value: that the row is not named would tell of it. An
+// error means that no warning can be said to be all of them.
+func (h *SettingsHandler) heldByTenantRows(r *http.Request, s *settingReader, key, raw string, lv settingsLevel, v settings.TenantView) ([]string, error) {
 	ar := AuthResultFromContext(r.Context())
 	if !settings.TenantWide(key) || ar == nil {
-		return nil
+		return nil, nil
 	}
 	parsed, err := config.ParseValue(key, raw)
 	if err != nil {
-		return nil // the candidate build accepted it, so this does not happen
+		return nil, err // the candidate build accepted it, so this does not happen
 	}
 	lift := fmt.Sprintf("(the tenant's owner or a server admin removes such a row with DELETE /api/settings/%s?scope=<its scope>)", key)
 	effective, _ := config.RenderValue(v.Config, key)
 	global, _ := config.RenderValue(h.cfg.Snapshot(), key) //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global value, the bound of every tenant's, never in place of the caller's.
 	if floor, ok := parsed.(config.ScopeFloor); ok {
-		held := heldScopes(floor, global.(config.ScopeFloor), effective.(config.ScopeFloor), v.Rows)
+		shown, err := s.floor(effective.(config.ScopeFloor), strictestOf(v.Rows))
+		if err != nil {
+			return nil, err
+		}
+		bound, err := s.floor(global.(config.ScopeFloor), nil)
+		if err != nil {
+			return nil, err
+		}
+		held := heldScopes(floor, bound, shown, v.Rows)
 		if len(held) == 0 {
-			return nil
+			return nil, nil
 		}
 		return []string{fmt.Sprintf("%s: the strictest level the tenant sets for a scope at one of its scopes holds: %s %s",
-			key, strings.Join(held, ", "), lift)}
+			key, strings.Join(held, ", "), lift)}, nil
 	}
 	written := parsed
 	if level, ok := parsed.(backends.Sensitivity); ok {
 		written = string(level)
 	}
 	if written == effective {
-		return nil
+		return nil, nil
 	}
 	var stricter []string
 	for _, row := range v.Rows {
@@ -353,7 +369,7 @@ func (h *SettingsHandler) heldByTenantRows(r *http.Request, key, raw string, lv 
 		}
 	}
 	if len(stricter) == 0 && (lv.write == store.GlobalScope || key != settings.WriteBudgetKey) {
-		return nil
+		return nil, nil
 	}
 	_, shown := lv.key(ar)
 	what := "scope"
@@ -366,7 +382,7 @@ func (h *SettingsHandler) heldByTenantRows(r *http.Request, key, raw string, lv 
 	if len(stricter) > 0 {
 		text += "; stricter: " + strings.Join(stricter, ", ") + " " + lift
 	}
-	return []string{text}
+	return []string{text}, nil
 }
 
 // stricterValue reports whether a, a row's value of a settings.TenantWide key

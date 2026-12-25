@@ -313,7 +313,7 @@ def test_tree_rows_accept_both_forms(git, user_home, tmp_path, cfg, store, hando
     packed = _pack(git, _item(ItemKind.FILE_TREE, root, "x1"), store, cfg, tmp_path)
     mtime = (root / "a.txt").stat().st_mtime_ns
     entry = ["file", 2, mtime, hashlib.sha256(b"a\n").hexdigest()]
-    assert packed.state == {"tree": {"v": filetree.FP_VERSION, "files": {"a.txt": entry}, "packed": True}}
+    assert packed.state == {"tree": {"v": filetree.FP_VERSION, "files": {"a.txt": entry}, "packed": True, "held": []}}
     txn = materialize.WorkspaceTxn(
         "01JOBX09000000000000000003", tmp_path / "t", git, store, RecordingJournal(), cfg=cfg
     )

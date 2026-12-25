@@ -552,6 +552,73 @@ func TestSensitivityRowRemovedNeedsTheConfirm(t *testing.T) {
 	}
 }
 
+// TestGuardedRefusalNamesTheCommand: the 422 of a guarded setting names the
+// command that confirms the write, as it was sent. The web settings page shows
+// the text and cannot confirm (finding L4 of the check of PR #812).
+func TestGuardedRefusalNamesTheCommand(t *testing.T) {
+	a, _ := newSSAPI(t)
+	tn := a.tenant("ssa")
+	const key = settings.AuditMinKey
+	path := "/api/settings/" + key
+	for _, c := range []struct {
+		what, who, query string
+		method           string
+		body             any
+		command          string
+	}{
+		{"PUT at the own scope", tn.owner, "", http.MethodPut, map[string]any{"value": "internal"},
+			"ctx settings set " + key + " internal --confirm-sensitivity-downgrade"},
+		{"DELETE at the own scope", tn.owner, "", http.MethodDelete, nil,
+			"ctx settings unset " + key + " --confirm-sensitivity-downgrade"},
+		{"PUT at a named scope", tn.owner, "?scope=" + tn.side, http.MethodPut, map[string]any{"value": "internal"},
+			"ctx settings set " + key + " internal --scope " + tn.side + " --confirm-sensitivity-downgrade"},
+		{"DELETE at a named scope", ssOperatorKey, "?scope=" + tn.side, http.MethodDelete, nil,
+			"ctx settings unset " + key + " --scope " + tn.side + " --confirm-sensitivity-downgrade"},
+	} {
+		a.setting(tn.owner, http.MethodPut, key, "", "credentials")
+		a.setting(tn.admin, http.MethodPut, key, "", "credentials")
+		code, answer := a.do(c.who, c.method, path+c.query, c.body)
+		var resp struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(answer), &resp); err != nil || code != http.StatusUnprocessableEntity || !strings.Contains(resp.Error, c.command) {
+			t.Errorf("%s: %d %s, want a 422 that names %q", c.what, code, answer, c.command)
+		}
+	}
+}
+
+// TestGuardedWriteThatLosesADeadlock: a guarded write takes the setting's lock
+// and then the key's rows; a transaction in SQL that holds a row and then asks
+// for the lock closes a cycle, and PostgreSQL ends the request's transaction
+// (40P01). That is contention and answers 409 write_conflict as every other
+// write surface does, where it was a 500 (finding L3 of the check of PR #812).
+func TestGuardedWriteThatLosesADeadlock(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn := a.tenant("ssa")
+	const key = settings.AuditMinKey
+	a.setting(ssOperatorKey, http.MethodPut, key, "", "internal")
+	a.setting(tn.owner, http.MethodPut, key, "", "personal")
+	f := &sbFixture{pool: base.pool}
+	for _, c := range []struct {
+		method, query string
+		body          any
+	}{
+		{http.MethodPut, "", map[string]any{"value": "credentials"}},
+		{http.MethodDelete, "?" + twConfirmed, nil},
+	} {
+		wcsDeadlock(t, f, `SELECT 1 FROM context_settings WHERE key = $1 AND scope = '_global' FOR UPDATE`, []any{key},
+			`SELECT pg_advisory_xact_lock(hashtext('ctx:setting'), hashtext($1::text))`, []any{key}, func() wcsAnswer {
+				code, answer := a.do(tn.owner, c.method, "/api/settings/"+key+c.query, c.body)
+				var resp struct{ Code, Error string }
+				_ = json.Unmarshal([]byte(answer), &resp)
+				return wcsAnswer{status: code, code: resp.Code, error: resp.Error, rest: true}
+			}, "")
+		if v, _ := scopeRowValue(t, base.pool, key, tn.home); v != `"personal"` {
+			t.Errorf("%s beside a deadlock left %s at %s, want the row as it was", c.method, v, tn.home)
+		}
+	}
+}
+
 // joinQuery is query with one more parameter.
 func joinQuery(query, param string) string {
 	if query == "" {
@@ -572,15 +639,16 @@ func TestTenantWideFloorOfTheOperator(t *testing.T) {
 	}
 	memb := "ssa:memb"
 	a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "personal", memb: "personal"}))
-	// Of a row the levels of the tenant's own scopes count, of every one.
+	// Every level of a row counts for every key of the tenant, the one of a
+	// scope the tenant does not own as well (rule 1 of issue #750).
 	a.setting(tn.admin, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "credentials", tn.side: "internal", "ssb-none": "credentials"}))
 	put := a.setting(tn.owner, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "internal", memb: "internal"}))
-	if want := floor(map[string]string{tn.home: "credentials", memb: "personal", tn.side: "internal"}); string(put.Value) != want {
+	if want := floor(map[string]string{tn.home: "credentials", memb: "personal", tn.side: "internal", "ssb-none": "credentials"}); string(put.Value) != want {
 		t.Errorf("in effect: %s, want %s", put.Value, want)
 	}
 	if len(put.Warnings) != 2 || !strings.HasSuffix(put.Warnings[0], ": "+memb+" stays personal") || strings.Contains(put.Warnings[1], memb) ||
-		!strings.Contains(put.Warnings[1], tn.home+" stays credentials (the row at "+tn.side+"), "+tn.side+" stays internal (the row at "+tn.side+") ") {
-		t.Errorf("warnings %q; want %s held by _global, %s and %s held by the row at %s", put.Warnings, memb, tn.home, tn.side, tn.side)
+		!strings.Contains(put.Warnings[1], tn.home+" stays credentials (the row at "+tn.side+"), "+tn.side+" stays internal (the row at "+tn.side+"), ssb-none stays credentials (the row at "+tn.side+") ") {
+		t.Errorf("warnings %q; want %s held by _global, %s, %s and ssb-none held by the row at %s", put.Warnings, memb, tn.home, tn.side, tn.side)
 	}
 	// The own row left empty still leaves the other one in effect.
 	if w := a.setting(tn.owner, http.MethodPut, settings.ScopeFloorKey, "", "{}").Warnings; len(w) != 1 || !strings.Contains(w[0], tn.home+" stays credentials") {
@@ -596,10 +664,12 @@ func TestTenantWideFloorOfTheOperator(t *testing.T) {
 	}
 
 	// Where _global holds the level as well, removing the row changes nothing:
-	// no row is named, and none is marked as the one in effect.
+	// no row is named, and none is marked as the one in effect. At a scope the
+	// tenant does not know the row is named all the same: leaving it out would
+	// tell that the operator floors the scope.
 	a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "credentials", "ssb-none": "credentials"}))
-	if w := a.setting(tn.owner, http.MethodPut, settings.ScopeFloorKey, "", "{}").Warnings; len(w) != 1 || strings.Contains(w[0], tn.home) || strings.Contains(w[0], "ssb-none") || !strings.Contains(w[0], tn.side+" stays internal") {
-		t.Errorf("an empty floor beside the level both hold warns %q, want the one scope the row alone holds", w)
+	if w := a.setting(tn.owner, http.MethodPut, settings.ScopeFloorKey, "", "{}").Warnings; len(w) != 1 || strings.Contains(w[0], tn.home) || !strings.Contains(w[0], "ssb-none stays credentials (the row at "+tn.side+")") || !strings.Contains(w[0], tn.side+" stays internal") {
+		t.Errorf("an empty floor beside the level both hold warns %q, want the scope the row alone holds and the one the tenant does not know", w)
 	}
 	a.setting(ssOperatorKey, http.MethodPut, settings.AuditMinKey, "", "credentials")
 	a.setting(tn.admin, http.MethodPut, settings.AuditMinKey, "", "credentials")

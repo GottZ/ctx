@@ -58,15 +58,18 @@ import (
 // backend was invisible to it (§C2). TenantID stays empty on purpose: in the
 // query handler it only switches on block grants (and the per-tenant dispatch
 // cap), and every other chat tool reads scope-only without grants — a set
-// TenantID would make ctx_query see more than ctx_search/ctx_get.
+// TenantID would make ctx_query see more than ctx_search/ctx_get. The floor
+// rows of the key's tenant bind the query all the same: they are asked of the
+// key itself, which stays in the context beside the injected one (askingKey).
 type chatQueryRunner struct {
 	handler http.Handler // queryHandler.HandleQuery, scheduler-wrapped
 }
 
 func (q *chatQueryRunner) RunQuery(ctx context.Context, scope string, readScopes []string, query string, limit int) (chat.QueryResult, error) {
 	apiKeyID := ""
-	if ar := AuthResultFromContext(ctx); ar != nil {
+	if ar := askingKey(ctx); ar != nil {
 		apiKeyID = ar.ApiKeyID
+		ctx = context.WithValue(ctx, askingKeyKey, ar)
 	}
 	injected := &auth.AuthResult{ApiKeyID: apiKeyID, HomeScope: scope, ReadScopes: readScopes, IsValid: true}
 	ctx = context.WithValue(ctx, authResultKey, injected)

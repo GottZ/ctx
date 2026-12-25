@@ -5,7 +5,8 @@ profile that is switched on for a second Hermes, an apply before the start, and 
 ``build``: the Hermes root as an operator leaves it. ``run``: the messages of :func:`main`, sent through the handler Hermes
 gives its Discord adapter; what came of each is printed as one line of JSON (``name``, ``said``: what the member read,
 ``messages``: their ids, ``answers``: the message each answer in the channel replies to and its text, ``asked``: the calls the
-model got meanwhile, ``here``: what the agents were asked that were begun in this process)."""
+model got meanwhile, ``here``: what the agents were asked that were begun in this process, ``left``: the channel histories
+that still lie in the second Hermes' folder then)."""
 
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ from fakes.hermes_homes import edit_config, install_plugin, load_in  # noqa: E40
 FOLDER = Path(sys.argv[1])
 ROOT = FOLDER / "root"
 FRONT = ROOT / "profiles" / "members-front"
+RUN = ROOT / "plugin-data" / "ctx_discord_policy" / "members" / "members" / "run"
 KEY = "sk-of-the-member-profile"
 PICTURE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
@@ -62,7 +64,8 @@ def build(port: int) -> None:
     members = ROOT / "profiles" / "members"
     install_in(members)
     edit_config(members, lambda doc: doc.update(model={
-        "default": "test-model", "provider": "custom", "base_url": f"http://127.0.0.1:{port}/v1", "api_key": KEY}))
+        "default": "test-model", "provider": "custom", "base_url": f"http://127.0.0.1:{port}/v1", "api_key": KEY,
+        "supports_vision": True}))
     store = manage.store(ROOT)
     ops.activate(store, BOT, GUILD, by="cli")
     ops.set_profiles(store, BOT, GUILD, members="members", by="cli")
@@ -201,20 +204,30 @@ class Gateway:
             return None
         await self._told(name, events, [all_of_them()])
 
+    @staticmethod
+    def fetched(what: str) -> tuple:
+        """As Hermes' adapter hands on what it fetched from Discord, in the cache Hermes itself puts it in."""
+        from gateway.platforms.base import cache_document_from_bytes, cache_image_from_bytes
+
+        if what == "a text file":
+            return ([cache_document_from_bytes(b"what the notes say", "notes.txt")], ["text/plain"], [True],
+                    "[Content of notes.txt]:\nwhat the notes say")
+        if what == "a document":
+            return [cache_document_from_bytes(b"%PDF-1.7", "plan.pdf")], ["application/pdf"], [False], None
+        pictures = [PICTURE, PICTURE + b"another"][:2 if what == "two pictures" else 1]
+        return [cache_image_from_bytes(p, ".png") for p in pictures], ["image/png"] * len(pictures), [False] * len(pictures), None
+
     async def tell(self, name: str, *messages, limit: float = 120, attached: str = "", joined: bool = False) -> None:
-        """``attached``: "a picture" or "a text file". ``joined``: by Hermes, before anybody has seen one of them."""
+        """``attached``: what :meth:`fetched` knows. ``joined``: by Hermes, before anybody has seen one of them."""
         from gateway.platforms.base import MessageType, merge_pending_message_event
 
         events = []
-        for number, (text, author) in enumerate(messages):
+        for text, author in messages:
             if attached:
-                file = FOLDER / f"attached-{number}"
-                file.write_bytes(PICTURE)
-                self.attached = ([str(file)], ["image/png"], [False], None) if attached == "a picture" else (
-                    [str(file)], ["text/plain"], [True], "[Content of notes.txt]:\nwhat the notes say")
+                self.attached = self.fetched(attached)
             events.append(event := await self.event(text, author))
             if attached:
-                event.message_type = MessageType.PHOTO if attached == "a picture" else MessageType.DOCUMENT
+                event.message_type = MessageType.PHOTO if "picture" in attached else MessageType.DOCUMENT
         self.attached = ()
         if joined:
             slot: dict = {}
@@ -231,6 +244,7 @@ class Gateway:
         print(json.dumps({"name": name, "said": [str(a) for a in answers if a is not None] + self.sent[sent:],
                           "messages": [str(e.message_id) for e in events], "answers": self.answers[answered:],
                           "asked": self.asked[asked:], "here": self.begun[begun:],
+                          "left": len(list((RUN / "hermes/plugin-data/ctx_discord_policy/history").glob("*"))),
                           "seconds": round(time.monotonic() - began, 1),
                           "routed": sorted({str(getattr(e.source, "profile", None)) for e in events})}), flush=True)
 
@@ -260,8 +274,43 @@ async def main() -> None:
                        ("a side question", "/btw do it")):
         declined.clear()
         await tell(name, (text, ann))
-    await tell("a picture", ("what is this", ann), attached="a picture")
-    await tell("a text file", ("what is this", ann), attached="a text file")
+    for what in ("a picture", "two pictures", "a text file", "a document"):
+        await tell(what, ("what is this", ann), attached=what)
+    took = gateway.module("second.attachments")
+    taken = took.taken
+
+    def gone(files, homes, room):                       # after the front has noted them, and before the relay opens them
+        for file in files:
+            (homes[file.home] / file.place / file.file).unlink()
+        return taken(files, homes, room)
+    took.taken = gone
+    await tell("a picture that is gone", ("what is this", ann), attached="a picture")
+    took.taken = taken
+
+    # The channel's history: the tool in the second Hermes, called by the model
+    history = {"available": True, "denied": False, "reason": "", "max_limit": 50, "messages": [
+        {"id": str(9 * 10 ** 17 + n), "author": "Ben", "at": "2026-12-25T10:00Z", "text": f"line {n}", "attachments": []}
+        for n in (3, 2, 1)]}
+    here = {"guild_id": GUILD, "channel_id": str(d.channel.id), "parent_channel_id": None, "history": history}
+    call = 'CALL policy_channel_history {"limit": 2}'
+    gateway.numbers = iter([9950, 9951, 9952, 9953, 9954, *range(9960, 9999)])
+    facts.write(ROOT, "9950", {**here, "author_id": MEMBER})
+    facts.write(ROOT, "9952", {**here, "author_id": MEMBER, "channel_id": "970000000000009999"})
+    facts.write(ROOT, "9953", {**here, "author_id": ROLE_HOLDER, "history": {
+        "available": False, "denied": True, "reason": "not everybody here may read it", "max_limit": 50, "messages": []}})
+    await tell("the history", (call, ann))
+    await tell("the history, and nothing written down", (call, ann))
+    await tell("the history, of another channel", (call, ann))
+    await tell("the history, and Ben may not read it", (call, ben))
+    # Both files gone, and Hermes loads the plugins of that profile anew before the gateway has written them again
+    kept = {name: (FRONT / name).read_bytes() for name in ("config.yaml", ".env")}
+    for name in kept:
+        (FRONT / name).unlink()
+    load_in(FRONT)
+    await tell("its plugins loaded anew, neither", ("hello", ann))
+    print(json.dumps({"name": "after that", "same": {name: (FRONT / name).read_bytes() == was for name, was in kept.items()}}),
+          flush=True)
+    declined = gateway.module("policy.hooks", FRONT)._DECLINED
 
     relay.stop(ROOT)
     relay._RELAYS.clear()
@@ -278,7 +327,10 @@ async def main() -> None:
             (FRONT / ".env").write_bytes(re.sub(rb"KEY=\w+", b"KEY=wrong", kept[".env"]))
 
     def unload():
-        """Hermes looked for the front's plugins and found none. The files are all there."""
+        """Hermes looked for the front's plugins and found none, and the copy that was there could not write them again. The
+        files are all there."""
+        if there := gateway.module("second.front", FRONT):
+            there.last_look = lambda *_: None
         link = FRONT / "plugins" / "ctx_discord_policy"
         target = os.readlink(link)
         link.unlink()
@@ -347,7 +399,9 @@ class Model(standin_model.Model):
             "key": self.headers.get("Authorization", "").removeprefix("Bearer "),
             "system": "\n".join(str(m.get("content")) for m in said if m.get("role") == "system"),
             "users": [m["content"] if isinstance(m["content"], str) else json.dumps(m["content"]) for m in said
-                      if m.get("role") == "user"], "tools": [t["function"]["name"] for t in request.get("tools") or []]})
+                      if m.get("role") == "user"], "tools": [t["function"]["name"] for t in request.get("tools") or []],
+            "results": [m["content"] if isinstance(m["content"], str) else json.dumps(m["content"]) for m in said
+                        if m.get("role") == "tool"]})
         import io
         self.rfile = io.BytesIO(body)
         super().do_POST()

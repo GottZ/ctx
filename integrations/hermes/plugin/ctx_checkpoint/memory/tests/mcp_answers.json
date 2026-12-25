@@ -38,7 +38,15 @@
     "tags": ["checkpoint-head"],
     "types": ["checkpoint"],
     "row_keys": ["id", "title", "category", "type", "scope"],
-    "types_refused": "block type \"checkpoint\" is not retrieval-visible"
+    "types_refused": "block type \"checkpoint\" is not retrieval-visible",
+    "left_out": {
+      "about": [
+        "With search.leave_out_never_ranked on, a search that names no type is answered by this object instead of the array",
+        "(GottZ/ctx#342): the types ctx did not search, how to search them, and the rows. text is the whole answer of a search",
+        "without a hit on a stock registry; with hits results holds the rows and nothing else changes."
+      ],
+      "text": "{\n  \"limit\": 10,\n  \"types_left_out\": [\n    \"catalog\",\n    \"checkpoint\",\n    \"insight\",\n    \"system-meta\"\n  ],\n  \"note\": \"Not searched: the block types in types_left_out. To search one of them, name it in types.\",\n  \"results\": []\n}"
+    }
   },
   "session_digest": {
     "about": [

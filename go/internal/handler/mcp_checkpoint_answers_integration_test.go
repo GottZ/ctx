@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,11 @@ type checkpointAnswers struct {
 		// TypesRefused is the answer of a server before #342 to Types; the
 		// plugins fall back on exactly this text.
 		TypesRefused string `json:"types_refused"`
+		// LeftOut.Text is the answer of a search without a hit that left types
+		// out (#342): the plugin reads the types and the rows from this object.
+		LeftOut struct {
+			Text string `json:"text"`
+		} `json:"left_out"`
 	} `json:"search"`
 }
 
@@ -80,7 +86,7 @@ func loadCheckpointAnswers(t *testing.T) checkpointAnswers {
 		t.Fatalf("parse %s: %v", checkpointAnswersFixture, err)
 	}
 	if fx.Store.Stored == "" || fx.Store.NoChange == "" || fx.Write.Title == "" || len(fx.Get.Keys) == 0 ||
-		len(fx.Search.RowKeys) == 0 || len(fx.Search.Types) == 0 || fx.Search.TypesRefused == "" {
+		len(fx.Search.RowKeys) == 0 || len(fx.Search.Types) == 0 || fx.Search.TypesRefused == "" || fx.Search.LeftOut.Text == "" {
 		t.Fatalf("%s lacks a template, the write or the key lists: %+v", checkpointAnswersFixture, fx)
 	}
 	return fx
@@ -225,6 +231,37 @@ func TestMCPAnswerFormsMatchCheckpointPluginFixture(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("search types=%v for the head title did not return the head %s: %v", types, id, rows)
+		}
+	}
+
+	// The same tool with search.leave_out_never_ranked on and no type named: the
+	// fixture's object, byte for byte without a hit. The head is a checkpoint, so
+	// its title finds nothing either; a block of knowledge stands in results.
+	onCfg := mcpCfg
+	onCfg.Cfg = staticConfigStore{cfg: &config.Config{Search: config.SearchConfig{LeaveOutNeverRanked: true}}}
+	if _, _, err = mcpStoreHandler(mcpCfg)(keyCtx, nil, storeInput{Category: "i342-left-out", Title: "Quarzkopf", Content: "Quarzkopf knowledge", Sensitivity: w.Sensitivity}); err != nil {
+		t.Fatalf("mcp store: %v", err)
+	}
+	for query, hits := range map[string]int{fx.Search.Query: 0, "quarzkopf": 1} {
+		r, _, err = mcpSearchHandler(onCfg)(keyCtx, nil, searchInput{Query: query})
+		if err != nil || r.IsError {
+			t.Fatalf("mcp search %q: err=%v answer=%s", query, err, resultText(t, r))
+		}
+		var got, want map[string]any
+		if err := json.Unmarshal([]byte(resultText(t, r)), &got); err != nil {
+			t.Fatalf("search answer is not a JSON object: %v", err)
+		}
+		if err := json.Unmarshal([]byte(fx.Search.LeftOut.Text), &want); err != nil {
+			t.Fatalf("the fixture's text: %v", err)
+		}
+		rows, _ := got["results"].([]any)
+		if len(rows) != hits || (hits == 0 && resultText(t, r) != fx.Search.LeftOut.Text) {
+			t.Errorf("search %q answers %d rows, want %d:\n%s\nthe fixture says\n%s", query, len(rows), hits, resultText(t, r), fx.Search.LeftOut.Text)
+		}
+		delete(got, "results")
+		delete(want, "results")
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("search %q says %v beside the rows, the fixture %v", query, got, want)
 		}
 	}
 
