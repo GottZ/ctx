@@ -464,6 +464,7 @@ class PackStandIn:
         since=None,
         checked_out=None,
         copy_of=None,
+        folder=None,
     ):
         from ctx_handover.engine.policy import check_source_file
 

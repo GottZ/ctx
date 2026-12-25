@@ -556,8 +556,8 @@ class LocalSource:
                 state=row["state"],
             )
         self._epoch(job)
-        # a release under way (the janitor's of a hold whose owner died) runs in its own thread: this lock would be taken
-        # for the hold it frees, and undone under the running handover. The conductor waits and asks again (V38)
+        # a release under way (the janitor's, of a hold whose owner died) runs in a thread of its own: it would undo this
+        # lock under the running handover. The conductor waits and asks again (V38)
         if any(o["op"] == "release" and self._running(job, o["op_id"]) for o in self.ledger.ops_for_job(job.job_id)):
             raise InvalidState(
                 "the lock of an earlier attempt of this handover is still being undone on this machine",
@@ -760,6 +760,7 @@ class LocalSource:
                 since=arrived.at if arrived is not None else None,
                 checked_out=self._checked_out(item.source_path) if item.kind is ItemKind.GIT_REPO else None,
                 copy_of=self._copy_of(item.source_path, job.peer.peer_id if job.peer is not None else None),
+                folder=self._folder_id(item.source_path),
             )
             items.append(dict(packed.doc))
             if packed.state is not None:
@@ -844,13 +845,16 @@ class LocalSource:
     def _checked_out(self, source_path: str) -> bool | None:
         """Were the files of this repository ever put in place here, and where it came from? None when nobody knows."""
         rows = [r for r in self.ledger.map_by_local(source_path) if r.direction == "in"]
-        if not rows:  # made here, or moved here after it came
-            came = [(r, n) for r, n in self.ledger.map_folders() if r.direction == "in"]
-            here = folder_number(source_path)
-            paths = [r.local_path for r, n in came if n is not None and n == here]
-            if not paths:  # an older row does not know its folder: one that is gone from its place may be this one
-                return None if any(n is None and not os.path.lexists(r.local_path) for r, n in came) else True
-            rows = [r for r in self.ledger.map_by_local(paths[-1]) if r.direction == "in"]
+        if not rows:  # made here, or moved here after it came, or the ledger lost the row
+            here, known = folder_number(source_path), self.ledger.map_folders()
+            mine = [r for r, n in known if n is not None and n == here]
+            came = [r.local_path for r in mine if r.direction == "in"]
+            if not came:
+                # made here only if the ledger goes back to an earlier handover of this folder and has nothing of it
+                # coming in; an older row does not know its folder: one that is gone from its place may be this one
+                moved = any(r.direction == "in" and n is None and not os.path.lexists(r.local_path) for r, n in known)
+                return True if mine and not moved else None
+            rows = [r for r in self.ledger.map_by_local(came[-1]) if r.direction == "in"]
         state = rows[-1].state or {}
         if "checked_out" in state:
             said = state["checked_out"]
@@ -864,15 +868,19 @@ class LocalSource:
             return True  # somebody checked it out since
         return said
 
-    def _copy_of(self, source_path: str, peer_id: str | None) -> list[str] | None:
-        """The handovers with this peer (None: with anybody) that this folder took part in, going by the folder itself
-        (its inode, kept in the rows): somebody may have put another copy, or a new clone, in the place of the one a row
-        is about. A row of an older plugin does not know its folder and may be about it. None when no row can tell."""
-        here, rows = folder_number(source_path), self.ledger.map_folders()
-        if here is None or not any(n for r, n in rows if r.local_path == source_path):
-            return None
-        same = [r for r, n in rows if n == here or (n is None and r.local_path == source_path)]
+    def _copy_of(self, source_path: str, peer_id: str | None) -> list[str]:
+        """The handovers with this peer (None: with anybody) that this folder is known to have taken part in, going by
+        the folder itself (``folder_number``, kept in the rows): somebody may have put another copy, or a new clone, in
+        the place of the one a row is about. A row that does not know its folder proves nothing, and neither does a
+        missing one: the receiver puts what is not named here in a new folder."""
+        here = folder_number(source_path)
+        same = [r for r, n in self.ledger.map_folders() if n is not None and n == here]
         return sorted({r.last_job_id for r in same if peer_id in (None, r.peer_id)})
+
+    def _folder_id(self, source_path: str) -> str | None:
+        """The folder in a word for a machine that keeps it and compares it with the next one (``pack_plan_item``)."""
+        here = folder_number(source_path)
+        return None if here is None else sha256_hex(f"{self.ledger.instance_id()} {here}".encode())
 
     def _out_rows(self, job: JobContext, ack: CommitAck) -> list[MapRow]:
         """r3: workspace-map ``out`` rows incl. the outgoing git state / tree fingerprint per item (R4, §9.8)."""

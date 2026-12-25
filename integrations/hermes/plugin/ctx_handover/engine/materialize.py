@@ -216,8 +216,8 @@ _SAVED_WHILE_PACKED = (
     "the version before"
 )
 ANOTHER_COPY = (
-    "this folder was handed over more than once, or replaced on the other machine, and what comes back may not be the "
-    "copy that this state belongs to"
+    "the other machine cannot say that its folder is the copy that belongs to this one (it was replaced or restored "
+    "there, handed over more than once, or last handed over by an older version of the plugin)"
 )
 
 
@@ -371,7 +371,7 @@ def assess(
         out_state = git_state_of(out_row.state) if out_row is not None and out_row.direction == "out" else None
         if out_state is not None and (out_row.state or {}).get("checked_out") is False:
             return conflict("dirty", "its files were never put in place on the other machine")
-        if out_state is not None and doubt:
+        if doubt:
             return conflict("dirty", doubt)
         if not (roots & theirs) and out_state is None:
             return conflict("foreign", "a different repository is at the destination")
@@ -935,6 +935,8 @@ class WorkspaceTxn:
         if decision.mode in (DestMode.UPDATE, DestMode.RETURN) and decision.conflict is None:
             dest = Path(decision.dest)
             try:
+                if _doubt(out_row):
+                    raise ConflictError(str(_doubt(out_row)), kind="dirty")
                 if decision.mode is DestMode.RETURN:
                     out_state = git_state_of(out_row.state if out_row else None)
                     if out_state is None:
@@ -943,8 +945,6 @@ class WorkspaceTxn:
                             "cannot be updated in place",
                             kind="changed_since_handover",
                         )
-                    if _doubt(out_row):
-                        raise ConflictError(str(_doubt(out_row)), kind="dirty")
                     state = gitapply.prepare_return(
                         self.git,
                         self.store,
@@ -1436,6 +1436,9 @@ class WorkspaceTxn:
             else:
                 continue
             if state is not None:
+                folder = p.pack_item.get("folder")
+                if is_sha(folder):  # which one there it came from (``_map_rows``)
+                    state["from"] = folder
                 out[p.item_id] = state
         return out
 
@@ -1506,6 +1509,7 @@ def pack_plan_item(
     since: float | None = None,
     checked_out: bool | None = None,
     copy_of: Sequence[str] | None = None,
+    folder: str | None = None,
 ) -> PackedItem:
     """Pack one included plan item into ``store`` and build its pack-document item (DESIGN §9.1, §9.3, §9.6).
 
@@ -1527,14 +1531,15 @@ def pack_plan_item(
     where it came from, without its files (``DestMode.NO_CHECKOUT``): it travels with the item, because what is missing
     in it was not deleted by anybody; None when nobody knows. ``copy_of``: the handovers this folder took part in, as
     far as it is still the same folder (``local_source``); it travels too, so that the receiver does not take another
-    copy of its project for the one that a row of its map is about.
+    copy of its project for the one that a row of its map is about. ``folder``: the folder in a word (a digest of what
+    the file system knows it by), for a receiver that got an earlier copy in a file and has no handover to name.
     A single file the policy refuses at pack time becomes ``{"item_id", "kind", "object": None, "skipped": why}``
     (the target skips it; the conductor reports it as left behind).
 
     Raises like ``gitpack.pack_repo`` (``CapabilityMissing`` for shallow/partial clones,
     ``ConflictError(in_progress)``, ``PolicyDenied(untracked_count)``), ``filetree.scan`` (``max_files``) and
     ``Cancelled``; ``PolicyDenied(reason=special)`` for an unknown item kind."""
-    copies = {} if copy_of is None else {"copy_of": list(copy_of)}
+    copies = ({} if copy_of is None else {"copy_of": list(copy_of)}) | ({} if folder is None else {"folder": folder})
     if item.kind is ItemKind.GIT_REPO:
         res = gitpack.pack_repo(
             git,

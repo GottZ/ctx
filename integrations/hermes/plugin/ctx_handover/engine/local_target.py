@@ -427,23 +427,25 @@ class LocalTarget:
         peer_id = self._peer_key()
         return lambda remote_path, direction: self.ledger.map_find(peer_id, remote_path, direction)
 
-    def _map_rows(self, dest: str, item: PlanItem, copy_of: object = None) -> tuple[MapRow | None, MapRow | None]:
+    def _map_rows(self, dest: str, item: PlanItem, pack: dict | None = None) -> tuple[MapRow | None, MapRow | None]:
         """What this host's ``out`` and ``in`` rows say about ``dest`` and the folder ``item`` comes from: the state a
         return or an update starts from. Another folder of the peer that went to or came from ``dest`` is no base.
 
         A row that a plugin before 0.1.9 wrote does not say everything a return has to know; the ledger does
         (``materialize.older_out_state``): the answer of the peer is kept with the source's hold.
 
-        The peer's folder may have changed places with another copy since. ``copy_of`` (the pack item's: the handovers
-        the folder there took part in) tells. Until the pack is here, or without it, a later row of another folder there
-        with another content is reason enough to put the copy elsewhere (``unsure``)."""
+        The peer's folder may have changed places with another copy since. ``pack`` (the pack item) tells: it names the
+        handovers the folder there took part in (``copy_of``), and the folder (``folder``, kept in the ``in`` row as
+        ``from``: the job of an import is this host's own, the exporter does not know its id). What it does not vouch
+        for goes elsewhere (``unsure``); a plugin before 0.1.9 vouches for nothing and is taken at its word. Until the
+        pack is here, a later row of another folder there with another content is reason enough."""
         ws, peer_id = self.ports.materialize, self._peer_key()
         out_row = self.ledger.map_out(dest, peer_id, item.source_path)
         in_row = self.ledger.map_in(dest, peer_id, item.source_path)
         base = out_row or in_row
-        if base is None or not isinstance(base.state, dict):
+        if base is None:
             return out_row, in_row
-        said: dict = {}
+        state, said = base.state if isinstance(base.state, dict) else {}, {}
         if out_row is not None:
             hold = self.ledger.source_state(out_row.last_job_id) or {}
             said = ws.older_out_state(out_row, hold.get("ack"), hold.get("at"))
@@ -452,19 +454,18 @@ class LocalTarget:
             for r in self.ledger.map_by_local(dest)
             if r.peer_id == peer_id and r.remote_path != item.source_path and (r.at or 0) >= (base.at or 0)
         ]
-        other = isinstance(copy_of, list) and base.last_job_id not in copy_of and not self._came_in_a_file(base)
+        other = False
+        if pack is not None and "left" in pack:
+            jobs = pack.get("copy_of")
+            came = state.get("from") if base.direction == "in" else None
+            other = not (isinstance(jobs, list) and base.last_job_id in jobs) and (
+                came is None or came != pack.get("folder")
+            )
         if other or not all(ws.same_state(r, base) for r in later):
             said["unsure"] = ws.ANOTHER_COPY
-        base = dataclasses.replace(base, state={**base.state, **said})
+        if said:
+            base = dataclasses.replace(base, state={**state, **said})
         return (base, in_row) if out_row is not None else (None, base)
-
-    def _came_in_a_file(self, row: MapRow) -> bool:
-        """The job of an import is this host's own: the exporter does not know its id. The row says it, or the job while
-        ``gc`` has not taken it."""
-        if row.direction != "in":
-            return False
-        job = self.ledger.job(row.last_job_id, Role.TARGET)
-        return (row.state or {}).get("file") is True or (job is not None and job["mode"] == str(Mode.IMPORT))
 
     def _fallback_for(self, job: JobContext, item: PlanItem, sf: EnvFacts | None, tf: EnvFacts | None, now):
         """``assess``'s fallback for one item: extras go to ``<workspace_root>/_handover/<job6>/<home-relative>``
@@ -801,7 +802,7 @@ class LocalTarget:
                 if item.kind is ItemKind.HERMES_FILE:
                     hermes_files.append(pack_item)
                     continue
-                out_row, in_row = self._map_rows(decision.dest, item, pack_item.get("copy_of"))
+                out_row, in_row = self._map_rows(decision.dest, item, pack_item)
                 txn.prepare_item(item, decision, pack_item, out_row=out_row or in_row, in_row=in_row)
             dests = [list(d) for d in txn.dests()]
             # what the workspace fell back to (a conflict ⇒ fresh directory, no git-lfs …) is told at the end
@@ -1366,7 +1367,7 @@ class LocalTarget:
                 continue
             state = states.get(item_id)
             if state is not None:
-                state = {**state, "inode": folder_number(dest), "file": job.mode is Mode.IMPORT}
+                state = {**state, "inode": folder_number(dest)}
             self.ledger.map_put(
                 MapRow(
                     local_path=dest,

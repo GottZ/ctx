@@ -15,7 +15,7 @@ import pytest
 from ctx_handover.engine import jobs, materialize
 from ctx_handover.engine.errors import ConflictError, InvalidState
 from ctx_handover.engine.ids import ulid
-from ctx_handover.engine.model import MapRow, Mode, OpState, Role
+from ctx_handover.engine.model import MapRow, OpState, Role
 from ctx_handover.tests.fakes.apis_fake import SimulatedCrash
 from ctx_handover.tests.unit.A import standins
 from ctx_handover.tests.unit.A.test_local_target import WorkspaceTxn, env  # noqa: F401  (fixture)
@@ -144,26 +144,44 @@ def test_rv_a_the_base_of_a_return_is_the_folder_it_comes_from(env):  # noqa: F8
     assert out_row.state["unsure"] == unsure, "the later copy has another content"
     env.clock.advance(1)
     row("/there/one", "out", job, "first")
-    for copy_of, said in ((None, None), ([job], None), ([ulid()], unsure), ([], unsure)):
-        assert env.target._map_rows("/here", item, copy_of)[0].state.get("unsure") == said, copy_of
+    for pack, said in (
+        (None, None),  # the plan: the pack is not here yet
+        ({}, None),  # a sender before 0.1.9 does not say it
+        ({"left": None, "copy_of": [job]}, None),
+        ({"left": None, "copy_of": [ulid()]}, unsure),
+        ({"left": None, "copy_of": []}, unsure),
+        ({"left": None}, unsure),  # 0.1.9 left it out where it could not tell
+        ({"left": None, "copy_of": job}, unsure),
+        ({"left": None, "copy_of": [], "folder": "f" * 64}, unsure),
+    ):
+        assert env.target._map_rows("/here", item, pack)[0].state.get("unsure") == said, pack
 
 
-@pytest.mark.parametrize("mode", ["push", "import"])
-def test_rv_a_an_update_starts_from_the_copy_it_belongs_to(env, mode):  # noqa: F811
-    """The same for what was delivered here. The id of an import is this machine's own: the exporter cannot name it."""
+def test_rv_a_an_update_starts_from_the_copy_it_belongs_to(env):  # noqa: F811
+    """The same for what was delivered here. The id of an import is this machine's own: the exporter cannot name it, so
+    the row keeps the folder it came from."""
     came = ulid()
-    env.ledger.create_job(came, Role.TARGET, Mode(mode), None, {})
     peer, item = env.target._peer_key(), dataclasses.replace(env.plan().items[0], source_path="/there/one")
     tree = {"v": 1, "files": {"a": ["file", 1, 5, "x"]}}
+    one, two = "1" * 64, "2" * 64
+    for kept, pack, sure in (
+        (None, None, True),
+        (None, {"folder": one}, True),  # a sender before 0.1.9
+        (None, {"left": None, "copy_of": [came]}, True),
+        (None, {"left": None, "copy_of": [ulid()], "folder": one}, False),  # a row of 0.1.9
+        (None, {"left": None, "copy_of": [ulid()]}, False),
+        (one, {"left": None, "copy_of": [ulid()], "folder": one}, True),
+        (one, {"left": None, "copy_of": [ulid()], "folder": two}, False),
+        (one, {"left": None, "copy_of": [ulid()]}, False),
+    ):
+        state = {"tree": tree} if kept is None else {"tree": tree, "from": kept}
+        env.ledger.map_put(MapRow("/here", peer, "/there/one", "in", state=state, last_job_id=came))
+        _, in_row = env.target._map_rows("/here", item, pack)
+        assert ("unsure" not in in_row.state) is sure, (kept, pack)
+    env.ledger.map_put(MapRow("/other", peer, "/there/none", "in", state=None, last_job_id=came))
+    lost = dataclasses.replace(item, source_path="/there/none")
+    assert env.target._map_rows("/other", lost, {"left": None})[1].state == {"unsure": materialize.ANOTHER_COPY}
     env.ledger.map_put(MapRow("/here", peer, "/there/one", "in", state={"tree": tree}, last_job_id=came))
-    for copy_of, sure in ((None, True), ([came], True), ([ulid()], mode == "import")):
-        _, in_row = env.target._map_rows("/here", item, copy_of)
-        assert ("unsure" not in in_row.state) is sure, copy_of
-    # ``gc`` has taken the job: the row says itself whether it came in a file
-    for said, sure in (({"file": True}, True), ({"file": False}, False), ({}, False)):
-        row = MapRow("/here", peer, "/there/one", "in", state={"tree": tree, **said}, last_job_id=ulid())
-        env.ledger.map_put(row)
-        assert ("unsure" not in env.target._map_rows("/here", item, [came])[1].state) is sure, said
     # sent back since, without a file that was held back: a later handover may bring the folder that never had it
     less = {"v": 1, "files": {}}
     env.ledger.map_put(MapRow("/here", peer, "/there/new", "out", state={"tree": less}, last_job_id=ulid()))

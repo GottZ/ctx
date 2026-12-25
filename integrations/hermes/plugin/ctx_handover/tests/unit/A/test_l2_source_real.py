@@ -364,12 +364,19 @@ def test_l2_source_remembers_a_repository_that_was_not_checked_out_there(mk, mod
 
 def test_l2_source_says_whether_the_files_were_ever_here(mk):
     """``LocalSource._checked_out``: from the ``in`` row, for a row of an older plugin from the answer it gave then, and
-    True once somebody checked the repository out."""
+    True once somebody checked the repository out. Without a row nobody knows, unless the ledger goes back to an
+    earlier handover of this folder and has nothing of it coming in."""
     env = mk(remote_driven=True)
     repo = env.repo
     repo.run("reset", "-q", "--hard")
     head = repo.head()
     path, ask = str(repo.root), env.source._checked_out
+    assert ask(path) is None, "made here, or the ledger lost the row"
+    out = {"index_tree": "1" * 40, "worktree_tree": "1" * 40}
+    env.ledger.map_put(MapRow(path, "peer", "/there", "out", state=out, last_job_id=ulid()))
+    assert ask(path) is None, "an older row does not know its folder"
+    out["inode"] = folder_number(path)
+    env.ledger.map_put(MapRow(path, "peer", "/there", "out", state=out, last_job_id=ulid()))
     assert ask(path) is True, "made here"
 
     def row(job: str, state: dict) -> None:
@@ -403,19 +410,19 @@ def test_l2_source_says_whether_the_files_were_ever_here(mk):
     moved = repo.root.rename(repo.root.parent / "moved")
     assert ask(str(moved)) is False
     row(ulid(), {**state, "checked_out": False})
-    assert ask(str(moved)) is None
+    assert ask(str(moved)) is None, "the older row may be about this one"
     repo.root.mkdir()
-    assert ask(str(moved)) is True, "the older row is about a folder that is still there"
+    assert ask(str(moved)) is True, "it is about a folder that is still there, and this one went out from here"
 
 
 def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
-    """``LocalSource._copy_of``: by the folder itself, not by its path. A row of an older plugin does not know the
-    folder and says nothing against it."""
+    """``LocalSource._copy_of``: by the folder itself, not by its path. What no row proves is not named: a row of an
+    older plugin, or of 0.1.9, does not know its folder, and neither does a ledger without one."""
     env = mk(remote_driven=True)
     home = env.repo.root.parent
     one, two = home / "one", home / "two"
 
-    def ask(path: str) -> list[str] | None:
+    def ask(path: str) -> list[str]:
         return env.source._copy_of(path, "peer")
 
     for folder in (one, two):
@@ -427,20 +434,22 @@ def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
         env.ledger.map_put(MapRow(str(path), "peer", remote, direction, state=state, last_job_id=job))
         return job
 
-    assert ask(str(one)) is None
-    old = row(one, "in", "/a", None)
-    assert ask(str(one)) is None
+    assert ask(str(one)) == [], "no row"
+    row(one, "in", "/a", None)
+    assert ask(str(one)) == []
+    row(one, "in", "/a", folder_number(one).partition(":")[2])
+    assert ask(str(one)) == [], "0.1.9 did not say on which file system"
     new = row(one, "out", "/b", folder_number(one))
     second = row(two, "in", "/a", folder_number(two))
-    assert ask(str(one)) == sorted([old, new]) and ask(str(two)) == [second]
+    assert ask(str(one)) == [new] and ask(str(two)) == [second]
     third = ulid()
     env.ledger.map_put(MapRow(str(two), "other", "/a", "out", state={"inode": folder_number(two)}, last_job_id=third))
     assert ask(str(two)) == [second] and env.source._copy_of(str(two), None) == sorted([second, third])
     one.rename(home / "before")
     two.rename(one)
-    assert ask(str(one)) == sorted([old, second]), "the older row may be about it, the newer one is not"
-    row(one, "in", "/a", "1")
-    assert ask(str(one)) == [second] and ask(str(two)) is None
+    assert ask(str(one)) == [second], "nothing of the folder that was here before"
+    row(one, "in", "/a", "1:1")
+    assert ask(str(one)) == [second] and ask(str(two)) == []
     keep = home / "keep"
     one.rename(keep)
     one.mkdir()
