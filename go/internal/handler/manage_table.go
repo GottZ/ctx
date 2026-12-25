@@ -59,11 +59,26 @@ type manageActionFunc func(*ManageHandler, http.ResponseWriter, *http.Request, *
 // (answer_deadline.go). An action that reads in one shape and writes in
 // another, or audits its read before it answers, stays without the mark and
 // runs to its end.
+//
+// ownTenant marks an action of a tenant admin whose payload names what it
+// works on and whose handler holds that to the key's own tenant, wherever the
+// key is homed. Every other action of a tenant admin that is not marked reads
+// writes at the caller's home scope (dream-backoff-restamp at its allowed
+// scopes as well), so the dispatcher asks administersHome first
+// (configuresHome). A row that forgets the mark refuses a key homed in a scope
+// of another tenant too much, never too little.
 type manageAction struct {
-	tier   adminTier
-	tierFn func(manageRequest) adminTier
-	reads  bool
-	handle manageActionFunc
+	tier      adminTier
+	tierFn    func(manageRequest) adminTier
+	reads     bool
+	ownTenant bool
+	handle    manageActionFunc
+}
+
+// configuresHome reports whether the action, run at tier, writes at the
+// caller's home scope.
+func (a manageAction) configuresHome(tier adminTier) bool {
+	return (tier == tierTenantAdmin || tier == tierSelfService) && !a.reads && !a.ownTenant
 }
 
 // dropAuth adapts a handler that takes no AuthResult (it reads what it needs
@@ -192,10 +207,10 @@ func gamingModeTier(req manageRequest) adminTier {
 // deliberate classification instead of a fall-through, which is what makes
 // the enumeration gate meaningful.
 var manageActions = map[string]manageAction{
-	"api-key-create":         {tier: tierTenantAdmin, handle: dropAuth((*ManageHandler).handleApiKeyCreate)},
-	"api-key-delete":         {tier: tierTenantAdmin, handle: dropAuth((*ManageHandler).handleApiKeyDelete)},
+	"api-key-create":         {tier: tierTenantAdmin, ownTenant: true, handle: dropAuth((*ManageHandler).handleApiKeyCreate)},
+	"api-key-delete":         {tier: tierTenantAdmin, ownTenant: true, handle: dropAuth((*ManageHandler).handleApiKeyDelete)},
 	"api-key-list":           {tier: tierTenantAdmin, reads: true, handle: dropAuth((*ManageHandler).handleApiKeyList)},
-	"api-key-update":         {tier: tierTenantAdmin, handle: dropAuth((*ManageHandler).handleApiKeyUpdate)},
+	"api-key-update":         {tier: tierTenantAdmin, ownTenant: true, handle: dropAuth((*ManageHandler).handleApiKeyUpdate)},
 	"backend-create":         {tier: tierTenantAdmin, handle: (*ManageHandler).handleBackendCreate},
 	"backend-delete":         {tier: tierTenantAdmin, handle: (*ManageHandler).handleBackendDelete},
 	"backend-list":           {tier: tierTenantAdmin, reads: true, handle: (*ManageHandler).handleBackendList},
@@ -213,7 +228,7 @@ var manageActions = map[string]manageAction{
 	"blocks-dates-status":    {tier: tierServerAdmin, reads: true, handle: dropAuthReq((*ManageHandler).handleBlocksDatesStatus)},
 	// call-archive-clear (#677): the archive rows of the own tenant or of one
 	// owned scope (a server-admin: any), by the purge's reader rule.
-	"call-archive-clear":     {tier: tierTenantAdmin, handle: (*ManageHandler).handleCallArchiveClear},
+	"call-archive-clear":     {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleCallArchiveClear},
 	"delete":                 {tier: tierOpen, handle: (*ManageHandler).handleDelete},
 	"disable-profile-create": {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileCreate},
 	"disable-profile-delete": {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileDelete},
@@ -228,7 +243,7 @@ var manageActions = map[string]manageAction{
 	// eject-mode is the canonical shim surface, gaming-mode its shape-compatible
 	// alias (AM-7) — one handler, two names, one shape-dependent tier rule.
 	"eject-mode":                {tierFn: gamingModeTier, handle: dropAuth((*ManageHandler).handleGamingMode)},
-	"embed-backfill-release":    {tier: tierTenantAdmin, handle: (*ManageHandler).handleEmbedBackfillRelease},
+	"embed-backfill-release":    {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleEmbedBackfillRelease},
 	"embed-migration-abort":     {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationAbort)},
 	"embed-migration-calibrate": {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationCalibrate)},
 	"embed-migration-cleanup":   {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationCleanup)},
@@ -247,15 +262,15 @@ var manageActions = map[string]manageAction{
 	"embed-migration-serving":      {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationServing)},
 	"embed-migration-status":       {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationStatus)},
 	"forge-conflict-list":          {tier: tierTenantAdmin, reads: true, handle: forgeResolverGated((*ManageHandler).handleForgeConflictList)},
-	"forge-conflict-resolve":       {tier: tierTenantAdmin, handle: forgeResolverGated((*ManageHandler).handleForgeConflictResolve)},
-	"forge-stamp-reset":            {tier: tierTenantAdmin, handle: forgeResolverGated((*ManageHandler).handleForgeStampReset)},
-	"forge-sync-start":             {tier: tierTenantAdmin, handle: forgeGated((*ManageHandler).handleForgeSyncStart)},
+	"forge-conflict-resolve":       {tier: tierTenantAdmin, ownTenant: true, handle: forgeResolverGated((*ManageHandler).handleForgeConflictResolve)},
+	"forge-stamp-reset":            {tier: tierTenantAdmin, ownTenant: true, handle: forgeResolverGated((*ManageHandler).handleForgeStampReset)},
+	"forge-sync-start":             {tier: tierTenantAdmin, ownTenant: true, handle: forgeGated((*ManageHandler).handleForgeSyncStart)},
 	"forge-sync-status":            {tier: tierTenantAdmin, reads: true, handle: forgeGated((*ManageHandler).handleForgeSyncStatus)},
-	"forge-token-set":              {tier: tierTenantAdmin, handle: forgeGated((*ManageHandler).handleForgeTokenSet)},
+	"forge-token-set":              {tier: tierTenantAdmin, ownTenant: true, handle: forgeGated((*ManageHandler).handleForgeTokenSet)},
 	"gaming-mode":                  {tierFn: gamingModeTier, handle: dropAuth((*ManageHandler).handleGamingMode)},
-	"gateway-limits-delete":        {tier: tierTenantAdmin, handle: (*ManageHandler).handleGatewayLimitsDelete},
-	"gateway-limits-get":           {tier: tierTenantAdmin, handle: (*ManageHandler).handleGatewayLimitsGet},
-	"gateway-limits-set":           {tier: tierTenantAdmin, handle: (*ManageHandler).handleGatewayLimitsSet},
+	"gateway-limits-delete":        {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleGatewayLimitsDelete},
+	"gateway-limits-get":           {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleGatewayLimitsGet},
+	"gateway-limits-set":           {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleGatewayLimitsSet},
 	"get":                          {tier: tierOpen, reads: true, handle: (*ManageHandler).handleGet},
 	"guard-list":                   {tier: tierOpen, reads: true, handle: (*ManageHandler).handleGuardList},
 	"guard-resolve":                {tier: tierOpen, handle: (*ManageHandler).handleGuardResolve},
@@ -269,7 +284,7 @@ var manageActions = map[string]manageAction{
 	"issue-update":                 {tier: tierOpen, handle: (*ManageHandler).handleIssueUpdate},
 	// keyset-provision (Achse 02 C-3): scope-create and api-key-create for a
 	// whole set in one transaction, with both actions' tenant gates.
-	"keyset-provision":  {tier: tierTenantAdmin, handle: (*ManageHandler).handleKeysetProvision},
+	"keyset-provision":  {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleKeysetProvision},
 	"list-categories":   {tier: tierOpen, reads: true, handle: dropReq((*ManageHandler).handleListCategories)},
 	"list-meta":         {tier: tierOpen, reads: true, handle: (*ManageHandler).handleListMeta},
 	"mcp-client-create": {tier: tierServerAdmin, handle: (*ManageHandler).handleMCPClientCreate},
@@ -287,14 +302,14 @@ var manageActions = map[string]manageAction{
 	// (design/05 B-8) — server-admin only.
 	"model-alias-preview":   {tier: tierServerAdmin, reads: true, handle: (*ManageHandler).handleModelAliasPreview},
 	"model-alias-update":    {tier: tierTenantAdmin, handle: (*ManageHandler).handleModelAliasUpdate},
-	"model-consumer-create": {tier: tierSelfService, handle: (*ManageHandler).handleModelConsumerCreate},
-	"model-consumer-delete": {tier: tierTenantAdmin, handle: (*ManageHandler).handleModelConsumerDelete},
+	"model-consumer-create": {tier: tierSelfService, ownTenant: true, handle: (*ManageHandler).handleModelConsumerCreate},
+	"model-consumer-delete": {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleModelConsumerDelete},
 	"model-consumer-get":    {tier: tierTenantAdmin, reads: true, handle: (*ManageHandler).handleModelConsumerGet},
 	"model-consumer-list":   {tier: tierTenantAdmin, reads: true, handle: (*ManageHandler).handleModelConsumerList},
-	"model-consumer-update": {tier: tierTenantAdmin, handle: (*ManageHandler).handleModelConsumerUpdate},
+	"model-consumer-update": {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleModelConsumerUpdate},
 	"model-key-history":     {tier: tierTenantAdmin, reads: true, handle: (*ManageHandler).handleModelKeyHistory},
-	"model-key-revoke":      {tier: tierTenantAdmin, handle: (*ManageHandler).handleModelKeyRevoke},
-	"model-key-rotate":      {tier: tierSelfService, handle: (*ManageHandler).handleModelKeyRotate},
+	"model-key-revoke":      {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleModelKeyRevoke},
+	"model-key-rotate":      {tier: tierSelfService, ownTenant: true, handle: (*ManageHandler).handleModelKeyRotate},
 	// model-recording-* (#575): the recordings of the recording consumers
 	// (#571) — a recording can carry credentials in clear text, so the view
 	// is server-admin only, its content reads audited in the handler.
@@ -315,8 +330,8 @@ var manageActions = map[string]manageAction{
 	// because the store's reader rule binds it to the caller's own tenant
 	// (store.PurgeQuery: a foreign and an unknown scope are one 404); a key
 	// without an admin role never reaches it, not even for its home scope.
-	"purge":          {tier: tierTenantAdmin, handle: (*ManageHandler).handlePurge},
-	"scope-create":   {tier: tierTenantAdmin, handle: (*ManageHandler).handleScopeCreate},
+	"purge":          {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handlePurge},
+	"scope-create":   {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleScopeCreate},
 	"scope-list":     {tier: tierTenantAdmin, reads: true, handle: (*ManageHandler).handleScopeList},
 	"scope-overview": {tier: tierServerAdmin, reads: true, handle: dropAuthReq((*ManageHandler).handleScopeOverview)},
 	"stats":          {tier: tierOpen, reads: true, handle: (*ManageHandler).handleStats},
@@ -478,6 +493,9 @@ func (h *ManageHandler) handleManage(w http.ResponseWriter, r *http.Request, act
 
 	// MT T25 (05-A8): two-tier admin gate before dispatch (design 05 §4.4).
 	if !enforceManageActionTier(w, action, req, authResult, reqID, h.selfServiceOpen) {
+		return
+	}
+	if action.configuresHome(manageActionTier(action, req)) && !h.ownsHome(w, r) {
 		return
 	}
 	// Issue #519: a NUL character is a value the database cannot store, in any

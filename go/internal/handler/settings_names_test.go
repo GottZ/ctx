@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/settings"
 )
 
 // settingsWithoutNames are the keys with a value of text that names neither
@@ -65,11 +67,12 @@ func TestSettingReaderByLayer(t *testing.T) {
 	info, _ := config.KeyByName("scheduler.read_scopes")
 	reader := func(ar *auth.AuthResult, owned []string, err error) *settingReader {
 		return &settingReader{ar: ar, owned: func() ([]string, error) { return owned, err },
-			foreignHome: func() (bool, error) { return false, errors.New("not asked") }}
+			foreign: func() (bool, error) { return false, errors.New("not asked") }}
 	}
 	t.Setenv("CTX_READ_SCOPES", "")
 	c, _ := config.FromEnv()
-	if v, err := reader(admin, nil, errors.New("not asked")).value(c, info, nil); err != nil || !reflect.DeepEqual(v, []string{"private", "shared", "work"}) {
+	view := func() settings.TenantView { return settings.TenantView{Config: c} }
+	if v, err := reader(admin, nil, errors.New("not asked")).value(view(), info, nil); err != nil || !reflect.DeepEqual(v, []string{"private", "shared", "work"}) {
 		t.Errorf("the default: %v, %v", v, err)
 	}
 	t.Setenv("CTX_READ_SCOPES", "a:main,b:main,a:more")
@@ -83,11 +86,31 @@ func TestSettingReaderByLayer(t *testing.T) {
 		{"a server-admin", reader(&auth.AuthResult{IsValid: true, IsAdmin: true}, nil, errors.New("not asked")), []string{"a:main", "b:main", "a:more"}},
 		{"nobody", reader(nil, nil, nil), []string{}},
 	} {
-		if v, err := k.r.value(c, info, nil); err != nil || !reflect.DeepEqual(v, k.want) {
+		if v, err := k.r.value(view(), info, nil); err != nil || !reflect.DeepEqual(v, k.want) {
 			t.Errorf("%s reads %v (%v), want %v", k.name, v, err, k.want)
 		}
 	}
-	if v, err := reader(admin, nil, errors.New("down")).value(c, info, nil); err == nil || v != nil {
+	if v, err := reader(admin, nil, errors.New("down")).value(view(), info, nil); err == nil || v != nil {
 		t.Errorf("scopes that cannot be read: %v, %v; want an error and no value", v, err)
+	}
+}
+
+// TestSettingReaderFloorBesideAnOlderGeneration: the generation an answer is
+// built from can be from before the tenant's row was written (another instance,
+// or this one before its reload). A scope the caller does not know is in the
+// answer with the level of the row, whether the operator's floor in that
+// generation has it or not.
+func TestSettingReaderFloorBesideAnOlderGeneration(t *testing.T) {
+	r := &settingReader{ar: &auth.AuthResult{IsValid: true, ReadScopes: []string{"a:main"}, TenantID: "t", TenantRole: auth.RoleAdmin},
+		owned: func() ([]string, error) { return []string{"a:main", "a:side"}, nil }}
+	own := config.ScopeFloor{"a:main": backends.SensPersonal, "b:main": backends.SensPublic}
+	want := config.ScopeFloor{"a:main": backends.SensInternal, "a:side": backends.SensPersonal, "b:main": backends.SensPublic}
+	for name, older := range map[string]config.ScopeFloor{
+		"it floors the scope": {"a:main": backends.SensInternal, "a:side": backends.SensPersonal, "b:main": backends.SensCredentials, "b:more": backends.SensInternal},
+		"it does not":         {"a:main": backends.SensInternal, "a:side": backends.SensPersonal},
+	} {
+		if got, err := r.floor(older, own); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %v (%v), want %v", name, got, err, want)
+		}
 	}
 }

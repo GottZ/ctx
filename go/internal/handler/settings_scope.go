@@ -7,33 +7,29 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 )
 
-// The tenant's rows on the write budget in the settings API (finding M1 of the
-// check of PR #794).
+// The tenant's rows in the settings API, on the settings of which the
+// strictest row a tenant keeps at one of its scopes holds for the whole tenant
+// (settings.TenantWide: the write budget, issue #597, the two sensitivity
+// floors, issue #750, and archive.opt_out, issue #677).
 //
-// Of the rows a tenant keeps on query.rate_limit_write at its scopes the
-// strictest holds for every key of the tenant (settings.ReadWriteBudget, issue
-// #597). A tenant admin writes at its key's home scope, so an admin homed at
-// another scope can lower the budget of the whole tenant, its owner's keys
-// included, and the owner's own row lifts nothing. So GET shows the tenant's
-// rows on the key (settingView.TenantRows) and a PUT names the stricter ones
-// in its warning, and ?scope= addresses the row at another scope of the
-// tenant, for the tenant's owner and a server-admin. A key of another tenant
-// homed in one of the scopes does not write the row there: it would set the
-// limit of a tenant that is not its own. The two sensitivity
-// floors follow the same rule (settings.OwnerFloor, settings.OwnerAuditMin)
-// and are not covered here: neither shows its rows at other scopes.
+// A tenant admin writes at its key's home scope, so an admin homed at another
+// scope sets what holds for the whole tenant, its owner included, and the
+// owner's own row lifts nothing. So GET shows the value in effect and the
+// tenant's rows on the key (settingView.TenantRows), a PUT names the stricter
+// ones in its warning, and ?scope= addresses the row at another scope of the
+// tenant, for the tenant's owner and a server-admin.
 
 // settingsLevel is what a request on /api/settings/{key} addresses.
 type settingsLevel struct {
@@ -46,9 +42,16 @@ type settingsLevel struct {
 	// tenant is the tenant that owns the named scope; "" without ?scope=.
 	tenant string
 	// owner is the tenant that has to own write still when the row is written
-	// (hold): the named scope's, and on settings.WriteBudgetKey the home
-	// scope's, whose row holds for the whole tenant. "" holds nothing.
+	// (hold): the named scope's or the home scope's. "" holds nothing.
 	owner string
+	// confirmed: a DELETE with ?confirm_sensitivity_downgrade=true
+	// (removalGuard).
+	confirmed bool
+	// guarded: whether the write needs the confirm was decided on seen, the
+	// rows at read (downgradeGuard, removalGuard), so they have to be the same
+	// still when the row is written (hold).
+	guarded bool
+	seen    []store.SettingOverride
 }
 
 // scopeRefusedText is the 403 of a named scope the caller does not administer
@@ -56,19 +59,19 @@ type settingsLevel struct {
 // one of the caller's own tenant (an admin), so it tells nothing about it.
 const scopeRefusedText = "scope: only the owner of the tenant the scope belongs to, or a server admin, addresses the row at another scope"
 
-// foreignHomeText is the 403 of a write of the budget at a home scope another
-// tenant owns.
-const foreignHomeText = settings.WriteBudgetKey + ": the key's home scope belongs to another tenant, and the row there holds for every key of that tenant: only its owner, its admins or a server admin write it"
+// confirmParam is the query parameter of a DELETE that stands for the
+// confirm_sensitivity_downgrade of a PUT's body.
+const confirmParam = "confirm_sensitivity_downgrade"
 
 // level resolves what the request addresses. Without ?scope= that is
 // mutationScope and readScopes, as for every key; naming the scope the
-// request writes at anyway is the same. Any other scope is taken on
-// settings.WriteBudgetKey alone, and only from a caller that administers the
+// request writes at anyway is the same. Any other scope is taken on the
+// settings.TenantWide keys alone, and only from a caller that administers the
 // tenant that owns it: its owner — not an admin, whose reach stays its home
-// scope — or a server-admin. A write of that key at the request's own level is
-// refused when another tenant owns the home scope (ownBudgetRow). A narrowed
-// request is a member and does not get here. ok=false means the refusal has
-// been written.
+// scope — or a server-admin. A write at the request's own level is refused
+// when another tenant owns the home scope (administersHome). A narrowed request
+// is a member and does not get here.
+// ok=false means the refusal has been written.
 func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key string) (lv settingsLevel, ok bool) {
 	ar := AuthResultFromContext(r.Context())
 	lv = settingsLevel{write: mutationScope(ar), read: readScopes(ar)}
@@ -83,14 +86,24 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 	if err != nil {
 		return refuse(http.StatusBadRequest, "malformed query")
 	}
+	takes := []string{"scope"}
+	if r.Method == http.MethodDelete {
+		takes = append(takes, confirmParam)
+	}
 	for _, name := range slices.Sorted(maps.Keys(query)) {
-		if name != "scope" {
-			return refuse(http.StatusBadRequest, fmt.Sprintf("unknown query parameter %q: this route takes scope only", name))
+		if !slices.Contains(takes, name) {
+			return refuse(http.StatusBadRequest, fmt.Sprintf("unknown query parameter %q: this route takes %s only", name, strings.Join(takes, " and ")))
 		}
+	}
+	if confirm, given := query[confirmParam]; given {
+		if len(confirm) != 1 || confirm[0] != "true" && confirm[0] != "false" {
+			return refuse(http.StatusBadRequest, confirmParam+" must be true or false")
+		}
+		lv.confirmed = confirm[0] == "true"
 	}
 	named, given := query["scope"]
 	if !given {
-		return h.ownBudgetRow(w, r, key, lv)
+		return h.home(w, r, lv)
 	}
 	if len(named) != 1 || named[0] == "" || !utf8.ValidString(named[0]) {
 		return refuse(http.StatusBadRequest, "scope must name one scope")
@@ -98,10 +111,11 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 	scope := named[0]
 	switch {
 	case scope == lv.write:
-		return h.ownBudgetRow(w, r, key, lv)
-	case key != settings.WriteBudgetKey:
+		return h.home(w, r, lv)
+	case !settings.TenantWide(key):
 		return refuse(http.StatusUnprocessableEntity, fmt.Sprintf(
-			"validation: %s: scope is taken on %s only", key, settings.WriteBudgetKey))
+			"validation: %s: scope is taken only on the settings of which a row at one scope holds for the whole tenant: %s",
+			key, strings.Join(settings.TenantWideKeys(), ", ")))
 	case ar == nil || (!ar.IsServerAdmin() && !ar.TenantRole.Delegates()):
 		return refuse(http.StatusForbidden, scopeRefusedText)
 	}
@@ -113,18 +127,24 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 	if !ar.IsTenantAdminOf(tenant) {
 		return refuse(http.StatusForbidden, scopeRefusedText)
 	}
-	return settingsLevel{write: scope, read: []string{store.GlobalScope, scope}, tenant: tenant, owner: tenant}, true
+	return settingsLevel{write: scope, read: []string{store.GlobalScope, scope}, tenant: tenant, owner: tenant, confirmed: lv.confirmed}, true
 }
 
 // hold is the first step of a write at lv in its transaction: the scope is
 // held with the tenant level found it in (store.HoldScopeTenant), so a scope
 // that is given to another tenant meanwhile takes no row the caller may not
-// write there.
-func (lv settingsLevel) hold(ctx context.Context, tx pgx.Tx) error {
-	if lv.owner == "" {
+// write there. A guarded write holds key's rows as well: a level somebody
+// raised after the guard read them is not lowered without a confirm.
+func (lv settingsLevel) hold(ctx context.Context, tx pgx.Tx, key string) error {
+	if lv.owner != "" {
+		if err := store.HoldScopeTenant(ctx, tx, lv.owner, lv.write); err != nil {
+			return err
+		}
+	}
+	if !lv.guarded {
 		return nil
 	}
-	return store.HoldScopeTenant(ctx, tx, lv.owner, lv.write)
+	return store.HoldSettingRows(ctx, tx, key, lv.read, lv.seen)
 }
 
 // stillNamed reports whether the tenant level found the named scope in owns it
@@ -146,27 +166,14 @@ func (h *SettingsHandler) stillNamed(w http.ResponseWriter, r *http.Request, lv 
 	return true
 }
 
-// ownBudgetRow is the request's own level lv, unless it may not go on there:
-// it may for any read, for any other key, and for a write of the budget at
-// _global or at a scope that no other tenant owns. A key homed in a scope of
-// another tenant (only a server-admin mints one) would set or lift the limit
-// of every key of that tenant (settings.ReadWriteBudget). ok=false means the
-// refusal has been written.
-func (h *SettingsHandler) ownBudgetRow(w http.ResponseWriter, r *http.Request, key string, lv settingsLevel) (_ settingsLevel, ok bool) {
-	if key != settings.WriteBudgetKey || r.Method == http.MethodGet || lv.write == store.GlobalScope {
+// home is the request's own level lv; a write there is the business of an admin
+// of the tenant that owns the scope (administersHome).
+func (h *SettingsHandler) home(w http.ResponseWriter, r *http.Request, lv settingsLevel) (_ settingsLevel, ok bool) {
+	if r.Method == http.MethodGet {
 		return lv, true
 	}
-	owner, _, owned, err := store.TenantOfScope(r.Context(), h.pool, lv.write)
-	if err != nil {
-		internalError(w, r.Context(), "settings: tenant of the home scope failed", err)
-		return settingsLevel{}, false
-	}
-	if owned && !AuthResultFromContext(r.Context()).IsTenantAdminOf(owner) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": foreignHomeText})
-		return settingsLevel{}, false
-	}
-	lv.owner = owner
-	return lv, true
+	lv.owner, ok = administersHome(w, r, h.pool)
+	return lv, ok
 }
 
 // key is the tenant and the home scope of the key an answer at lv shows the
@@ -188,22 +195,45 @@ func (h *SettingsHandler) generation(r *http.Request, lv settingsLevel) *config.
 	return h.cfg.SnapshotForRequest(r.Context())
 }
 
-// withBudget is c, the generation lv shows, as it answers for key: on
-// settings.WriteBudgetKey with the budget in effect in place of the scope's
-// own value, and the rows it was read from (settings.ReadWriteBudget); on
-// every other key c itself. An error means that the budget could not be read:
-// no value may be shown for it.
-func (h *SettingsHandler) withBudget(r *http.Request, c *config.Config, key string, lv settingsLevel) (*config.Config, []settings.WriteBudgetRow, error) {
+// inEffect is c, the generation lv shows, as it answers for key: on a
+// settings.TenantWide key with the value in effect in place of the scope's
+// own, and the rows of the tenant it was read from; on every other key c
+// itself. An error means that the rows could not be read: no value may be
+// shown for the key then.
+//
+// The write budget is that of the tenant the caller's key is bound to
+// (settings.ReadWriteBudget). The other three hold for the scopes of a
+// tenant, so it is the tenant that owns the scope shown: the named one, or the
+// caller's home scope (a server-admin's too). A key homed in a scope of a
+// tenant it does not administer sees its own level alone, no row and no value
+// of that tenant's other scopes.
+func (h *SettingsHandler) inEffect(r *http.Request, c *config.Config, key string, lv settingsLevel) (settings.TenantView, error) {
 	ar := AuthResultFromContext(r.Context())
-	if key != settings.WriteBudgetKey || ar == nil {
-		return c, nil, nil
+	if !settings.TenantWide(key) || ar == nil {
+		return settings.TenantView{Config: c}, nil
 	}
 	tenant, scope := lv.key(ar)
-	b, err := writeBudgetOf(r.Context(), h.pool, h.cfg, tenant, scope)
-	if err != nil {
-		return nil, nil, err
+	if key == settings.WriteBudgetKey {
+		b, err := writeBudgetOf(r.Context(), h.pool, h.cfg, tenant, scope)
+		if err != nil {
+			return settings.TenantView{}, err
+		}
+		v := settings.TenantView{Config: c.WithValue(key, b.Limit, b.Source)}
+		for _, row := range b.Rows {
+			v.Rows = append(v.Rows, settings.TenantRow{Scope: row.Scope, Value: row.Limit})
+		}
+		return v, nil
 	}
-	return c.WithWriteLimit(b.Limit, b.Source), b.Rows, nil
+	if lv.tenant == "" {
+		owner, _, _, err := store.TenantOfScope(r.Context(), h.pool, scope)
+		if err != nil {
+			return settings.TenantView{}, err
+		}
+		if tenant = owner; !ar.IsTenantAdminOf(owner) {
+			tenant = ""
+		}
+	}
+	return settings.ReadTenantView(r.Context(), h.pool, h.cfg, c, key, tenant, scope)
 }
 
 // maskServerAdmins puts auditRedactedActorLabel in place of the actor's label
@@ -225,58 +255,154 @@ func maskServerAdmins(ar *auth.AuthResult, audit []store.SettingAudit) []store.S
 	return audit
 }
 
-// tenantRowView is one row a tenant keeps on settings.WriteBudgetKey.
+// tenantRowView is one row a tenant keeps on a settings.TenantWide key.
 type tenantRowView struct {
 	Scope string `json:"scope"`
-	Value int    `json:"value"`
-	// InEffect: Value is the value in effect at the scope the answer shows,
-	// and one of the rows shown set it.
+	Value any    `json:"value"`
+	// InEffect: Value is the value the answer shows as the one in effect, on
+	// the scope floor the level of at least one scope, and one of the rows
+	// shown set it.
 	InEffect bool `json:"in_effect"`
 }
 
-// tenantRows is settingView.TenantRows: rows, those the budget of c was read
-// from (withBudget), nil when there are none. They are the rows of the tenant
-// the caller administers and the one at the shown scope, its home scope or
-// the named one, so no row names a scope the caller could not see otherwise.
-func tenantRows(c *config.Config, rows []settings.WriteBudgetRow) []tenantRowView {
+// tenantRows is settingView.TenantRows: the rows of v (inEffect), nil when
+// there are none. They are the rows of the tenant the caller administers and
+// the one at the shown scope, its home scope or the named one, so no row names
+// a scope the caller could not see otherwise. At a home scope of another tenant
+// the row's value is without the names the caller does not know, as the value
+// is. InEffect compares with value, what the answer shows the caller
+// (settingReader.value) and not with v's: a level of the row that is not in
+// effect because the operator holds a higher one, at a scope the caller does
+// not know, would tell so.
+func (s *settingReader) tenantRows(key string, v settings.TenantView, value any) ([]tenantRowView, error) {
 	var out []tenantRowView
-	for _, row := range rows {
-		out = append(out, tenantRowView{Scope: row.Scope, Value: row.Limit,
-			InEffect: c.Source(settings.WriteBudgetKey) == config.SourceTenant && row.Limit == c.Query.RateLimitWrite})
+	for _, row := range v.Rows {
+		shown := row.Value
+		if floor, ok := shown.(config.ScopeFloor); ok && !s.ar.IsServerAdmin() {
+			foreign, err := s.foreign()
+			if err != nil {
+				return nil, err
+			}
+			if foreign {
+				if shown, err = s.floor(floor, nil); err != nil {
+					return nil, err
+				}
+			}
+		}
+		out = append(out, tenantRowView{Scope: row.Scope, Value: shown,
+			InEffect: v.Config.Source(key) == config.SourceTenant && setsValue(shown, value)})
 	}
-	return out
+	return out, nil
 }
 
-// heldByTenantWriteBudget names the write budget in effect when the written
-// value is not it: the tenant holds a stricter one at another of its scopes,
-// and the strictest counts for every key (settings.ReadWriteBudget, issue
-// #597). In effect is the value of now at the scope the answer shows, which
-// the text names. The stricter ones of rows, those now was read from, are
-// named with their value, and how to remove one. A write at _global is a
-// default the tenants' rows go before: it is warned about only with a
-// stricter row to name.
-func (h *SettingsHandler) heldByTenantWriteBudget(r *http.Request, key, raw string, lv settingsLevel, now *config.Config, rows []settings.WriteBudgetRow) []string {
+// setsValue reports whether a row's value is the one in effect, for a floor
+// the level of at least one scope.
+func setsValue(row, effective any) bool {
+	floor, ok := row.(config.ScopeFloor)
+	if !ok {
+		return row == effective
+	}
+	for scope, level := range floor {
+		if effective.(config.ScopeFloor)[scope] == level {
+			return true
+		}
+	}
+	return false
+}
+
+// heldByTenantRows names what is in effect when the written value of a
+// settings.TenantWide key is not it, because the tenant holds a stricter one
+// at another of its scopes. In effect is v, read after the write, at the scope
+// the answer shows, which the text names. The stricter rows are named with
+// their value, and how to remove one. A write at _global is a default, or a
+// lower bound, the tenants' rows go before: it is warned about only with a
+// stricter row to name. On every key but the write budget the _global value
+// bounds the tenant's, so a row is named only where it is above that:
+// removing another one changes nothing, and heldByGlobalFloor names the bound.
+func (h *SettingsHandler) heldByTenantRows(r *http.Request, key, raw string, lv settingsLevel, v settings.TenantView) []string {
 	ar := AuthResultFromContext(r.Context())
-	written, err := strconv.Atoi(raw)
-	if key != settings.WriteBudgetKey || ar == nil || err != nil || written == now.Query.RateLimitWrite {
+	if !settings.TenantWide(key) || ar == nil {
+		return nil
+	}
+	parsed, err := config.ParseValue(key, raw)
+	if err != nil {
+		return nil // the candidate build accepted it, so this does not happen
+	}
+	lift := fmt.Sprintf("(the tenant's owner or a server admin removes such a row with DELETE /api/settings/%s?scope=<its scope>)", key)
+	effective, _ := config.RenderValue(v.Config, key)
+	global, _ := config.RenderValue(h.cfg.Snapshot(), key) //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global value, the bound of every tenant's, never in place of the caller's.
+	if floor, ok := parsed.(config.ScopeFloor); ok {
+		held := heldScopes(floor, global.(config.ScopeFloor), effective.(config.ScopeFloor), v.Rows)
+		if len(held) == 0 {
+			return nil
+		}
+		return []string{fmt.Sprintf("%s: the strictest level the tenant sets for a scope at one of its scopes holds: %s %s",
+			key, strings.Join(held, ", "), lift)}
+	}
+	written := parsed
+	if level, ok := parsed.(backends.Sensitivity); ok {
+		written = string(level)
+	}
+	if written == effective {
 		return nil
 	}
 	var stricter []string
-	for _, row := range rows {
-		if row.Limit != written && config.StricterWriteLimit(written, row.Limit) == row.Limit {
-			stricter = append(stricter, fmt.Sprintf("%s = %d", row.Scope, row.Limit))
+	for _, row := range v.Rows {
+		if stricterValue(row.Value, written) && (key == settings.WriteBudgetKey || stricterValue(row.Value, global)) {
+			stricter = append(stricter, fmt.Sprintf("%s = %v", row.Scope, row.Value))
 		}
 	}
-	if len(stricter) == 0 && lv.write == store.GlobalScope {
+	if len(stricter) == 0 && (lv.write == store.GlobalScope || key != settings.WriteBudgetKey) {
 		return nil
 	}
 	_, shown := lv.key(ar)
+	what := "scope"
+	if key == settings.WriteBudgetKey {
+		what = "key"
+	}
 	text := fmt.Sprintf(
-		"%s: %d is stored, %d is in effect at %s: the strictest value its tenant sets at one of its scopes holds for every key of the tenant",
-		key, written, now.Query.RateLimitWrite, shown)
+		"%s: %v is stored, %v is in effect at %s: the strictest value its tenant sets at one of its scopes holds for every %s of the tenant",
+		key, written, effective, shown, what)
 	if len(stricter) > 0 {
-		text += fmt.Sprintf("; stricter: %s (the tenant's owner or a server admin removes such a row with DELETE /api/settings/%s?scope=<its scope>)",
-			strings.Join(stricter, ", "), key)
+		text += "; stricter: " + strings.Join(stricter, ", ") + " " + lift
 	}
 	return []string{text}
+}
+
+// stricterValue reports whether a, a row's value of a settings.TenantWide key
+// that is no map, is stricter than b.
+func stricterValue(a, b any) bool {
+	switch a := a.(type) {
+	case int:
+		return a != b.(int) && config.StricterWriteLimit(a, b.(int)) == a
+	case string:
+		return backends.Sensitivity(a).Rank() > backends.Sensitivity(b.(string)).Rank()
+	case bool:
+		return a && a != b.(bool)
+	}
+	return false
+}
+
+// heldScopes lists the scopes whose level in effect is above the one written
+// and above the _global one, and is the one a row of the tenant sets, with the
+// scopes of these rows: not the written row, which holds the lower level. A
+// scope the written floor leaves out is written as no floor.
+func heldScopes(written, global, effective config.ScopeFloor, rows []settings.TenantRow) []string {
+	var held []string
+	for _, scope := range slices.Sorted(maps.Keys(effective)) {
+		level := effective[scope]
+		if level.Rank() <= global.Apply(written.Apply(backends.SensPublic, scope), scope).Rank() {
+			continue
+		}
+		var by []string
+		for _, row := range rows {
+			if row.Value.(config.ScopeFloor)[scope] == level {
+				by = append(by, row.Scope)
+			}
+		}
+		if len(by) > 0 {
+			held = append(held, fmt.Sprintf("%s stays %s (the row at %s)", scope, level, strings.Join(by, " and at ")))
+		}
+	}
+	return held
 }

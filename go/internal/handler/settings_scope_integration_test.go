@@ -463,10 +463,11 @@ func TestTenantWriteBudgetRowOfATenantThatGoes(t *testing.T) {
 	a, base := newSSAPI(t)
 	ctx := context.Background()
 	other := a.tenant("ssb")
-	for i, change := range []string{
-		`UPDATE context_tenants SET status = 'offboarding' WHERE id = $1::uuid`,
-		`UPDATE context_tenant_scopes SET tenant_id = '` + other.id + `' WHERE tenant_id = $1::uuid AND scope LIKE '%:side'`,
+	for i, step := range []struct{ change, says string }{
+		{`UPDATE context_tenants SET status = 'offboarding' WHERE id = $1::uuid`, tenantOffboardingMsg},
+		{`UPDATE context_tenant_scopes SET tenant_id = '` + other.id + `' WHERE tenant_id = $1::uuid AND scope LIKE '%:side'`, scopeLeftTenantMsg},
 	} {
+		change := step.change
 		for _, method := range []string{http.MethodPut, http.MethodDelete} {
 			tn := a.tenant(fmt.Sprintf("ssg%d%s", i, strings.ToLower(method[:1])))
 			a.budgetOK(tn.admin, http.MethodPut, "", 5)
@@ -516,8 +517,8 @@ func TestTenantWriteBudgetRowOfATenantThatGoes(t *testing.T) {
 				g := <-done
 				got = &g
 			}
-			if got.code != http.StatusConflict {
-				t.Errorf("%s after %q: %d %s, want 409", method, change, got.code, got.body)
+			if got.code != http.StatusConflict || !strings.Contains(got.body, step.says) {
+				t.Errorf("%s after %q: %d %s, want 409 %q", method, change, got.code, got.body, step.says)
 			}
 			if v, _ := scopeRowValue(t, base.pool, settings.WriteBudgetKey, tn.side); v != "5" {
 				t.Errorf("%s after %q: the row is %q, want the 5 it held", method, change, v)
