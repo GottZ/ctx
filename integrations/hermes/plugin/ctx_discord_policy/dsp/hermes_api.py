@@ -17,7 +17,8 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``hermes_cli.config_effective._effective`` (:func:`effective_config`: the configuration as Hermes loads it),
 ``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env),
 ``tui_gateway.launch_profile_policy.owner_secret_scope`` (:func:`env_values`: a profile's own environment) and
-``gateway.bridged_env`` (:func:`exported_from_config`: which of it Hermes wrote there from config.yaml),
+``gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX`` with ``gateway.bridged_env.bridged_env_digest``
+(:func:`exported_from_config`: which of it Hermes wrote there from config.yaml),
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
 process's environment reads it),
 ``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
