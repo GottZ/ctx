@@ -80,6 +80,10 @@ func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 			t.Fatalf("seed: %v\n%s", err, st)
 		}
 	}
+	var total int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_tenant_scopes`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
 	spread := func(n int) []string {
 		var s []string
 		for i := 1; i <= n; i++ {
@@ -151,21 +155,29 @@ func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 				}
 			}
 			cost := testdb.ExplainGeneric(t, pool, store.ScopeOwnerConfigsSQLForTest, args...)
-			searches, visited := settingsReads(t, cost.Plan)
-			t.Logf("%s: %d searches, %d rows, %s", c.name, searches, visited, cost)
+			searches, visited := tableReads(t, cost.Plan, "context_settings")
+			_, listed := tableReads(t, cost.Plan, "context_tenant_scopes")
+			t.Logf("%s: %d searches, %d rows, %d rows of the scope lists, %s", c.name, searches, visited, listed, cost)
 			// A second search of an owner only where its rows cross a page of
 			// the index.
 			if searches < c.owners || searches > 2*c.owners || visited != 5*c.owners {
 				t.Errorf("%s: the statement searches the indexes of context_settings %d times and visits %d of its rows for %d owners; want one search per owner, two at most, and the five rows each owner has:\n%s",
 					c.name, searches, visited, c.owners, cost.Plan)
 			}
+			// The scope list of an owner twice, for its first scope and for the
+			// search, and the asked scopes in one pass over the table at most.
+			if most := perTenant*2*c.owners + total; listed > most {
+				t.Errorf("%s: the statement visits %d rows of context_tenant_scopes for %d owners, want %d at most:\n%s", c.name, listed, c.owners, most, cost.Plan)
+			}
 		})
 	}
 }
 
-// settingsReads is what the execution behind a plan read of context_settings:
-// the searches of its indexes, and the rows its scans visited, kept or not.
-func settingsReads(t *testing.T, plan string) (searches, visited int64) {
+// tableReads is what the execution behind a plan read of a table: the searches
+// of its indexes, and the rows its scans visited, kept or not. EXPLAIN rounds
+// the rows a scan left out to whole ones per loop, so a scan of many loops may
+// hide less than half a row of each.
+func tableReads(t *testing.T, plan, name string) (searches, visited int64) {
 	t.Helper()
 	type node struct {
 		Relation  string  `json:"Relation Name"`
@@ -183,11 +195,11 @@ func settingsReads(t *testing.T, plan string) (searches, visited int64) {
 	// The index scans of a bitmap scan name no table: theirs is the one above.
 	var walk func(n node, above string)
 	walk = func(n node, above string) {
-		if n.Relation == "context_settings" {
+		if n.Relation == name {
 			visited += int64(math.Round((n.Rows + n.Filtered + n.Rechecked) * n.Loops))
 		}
 		table := cmp.Or(n.Relation, above)
-		if table == "context_settings" {
+		if table == name {
 			searches += n.Searches
 		}
 		for _, k := range n.Plans {
