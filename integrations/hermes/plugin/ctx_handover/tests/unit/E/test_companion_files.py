@@ -353,6 +353,9 @@ def test_a_write_ahead_log_that_stayed_there(trip, tmp_path, programs, kind, cop
     t.go()
     there = _connect(t.b / "app.db", "wal")
     programs.append(there)
+    if copied == "nothing":  # of the log as it is now
+        _add(there, 900, 5, "there")
+        there.execute("pragma wal_checkpoint(truncate)")
     n, half = 1000, False
     for start in range(0, 500, 9):
         reader = sqlite3.connect(t.b / "app.db", isolation_level=None)
