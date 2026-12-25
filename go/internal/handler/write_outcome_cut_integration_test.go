@@ -21,6 +21,7 @@ package handler
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +70,10 @@ type cutProxy struct {
 	mu      sync.Mutex
 	conns   []net.Conn
 	refused bool
+	// inReach: a cut breaks the connections it finds and refuses only the
+	// cancel request that follows; what the handler does next reaches the
+	// database. Set before the first cut.
+	inReach bool
 }
 
 func newCutProxy(t *testing.T, target string) *cutProxy {
@@ -95,11 +100,22 @@ func (p *cutProxy) serve() {
 		p.mu.Lock()
 		refused := p.refused
 		p.mu.Unlock()
+		var head []byte
+		if refused && p.inReach {
+			// The first message of a connection: its length, then the version or
+			// the code of a cancel request (80877102).
+			head = make([]byte, 8)
+			_, err := io.ReadFull(c, head)
+			refused = err != nil || binary.BigEndian.Uint32(head[4:]) == 80877102
+		}
 		if refused {
 			_ = c.Close()
 			continue
 		}
 		s, err := net.Dial("tcp", p.target)
+		if err == nil {
+			_, err = s.Write(head)
+		}
 		if err != nil {
 			_ = c.Close()
 			continue
@@ -236,6 +252,9 @@ func (f *cutFixture) cutDuring(t *testing.T, table string, call func()) {
 	}()
 	waitLockWaiters(t, f.direct, 1)
 	f.waiters = f.activity(t, `wait_event_type = 'Lock'`)
+	if f.proxy.inReach {
+		f.pool.Reset() // an idle connection would break with the others and fail what comes next
+	}
 	f.proxy.cut()
 	select {
 	case <-done:

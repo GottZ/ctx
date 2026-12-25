@@ -115,12 +115,17 @@ func repointWebSession(ctx context.Context, tx pgx.Tx, sessionID, newAccessToken
 // DestroyWebSession implements logout (R3, 05 §4.3): revoke the session's
 // WHOLE token family (access + refresh, the same kill 03's reuse detection
 // uses) and delete the overlay row — one transaction, no half-dead session.
+// A refresh beside it comes before or after it (lockFamilySQL): the logout
+// revokes the pair of the one before, and the one after finds its token revoked.
 // A miss (unknown/malformed id) is silently fine: logout is idempotent.
 func DestroyWebSession(ctx context.Context, pool *pgxpool.Pool, sessionID string) error {
 	if uuid.Validate(sessionID) != nil {
 		return nil //nolint:nilerr // deliberate: logout of a malformed id is a no-op, not an oracle
 	}
 	return pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "web sessions: begin destroy"}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, lockFamilySQL+`context_web_sessions WHERE id = $1`, sessionID); err != nil {
+			return fmt.Errorf("web sessions: lock family: %w", err)
+		}
 		if _, err := tx.Exec(ctx,
 			`UPDATE context_access_tokens
 			    SET revoked_at = now()
