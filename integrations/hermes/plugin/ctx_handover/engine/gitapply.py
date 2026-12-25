@@ -1644,7 +1644,7 @@ def _refuse_companions(
         mine = sorted(path for path, change in changes.items() if change.status != b"A")
         companions.refuse_unfinished(mine, left.names, repo, kind="dirty")
     rules = PlatformRules(windows=False, case_insensitive=case_insensitive)
-    beside = companions.beside(repo, sorted(changes), rules)
+    beside = companions.beside(repo, sorted(changes))
     pairs = [(some[0], p) for some, partners in beside for p in partners if p not in changes or companions.in_use(p)]
     if not pairs:
         return
@@ -2548,8 +2548,7 @@ def _opened(
     item = _applied(received, state)
     changes = _step(git, [], base, item, cwd=repo, spec=spec, env=alt)
     trees = (base, item.worktree_tree, received.worktree_tree)
-    rules = PlatformRules(windows=False, case_insensitive=state.case_insensitive)
-    groups = list(companions.beside(repo, sorted(changes), rules))
+    groups = list(companions.beside(repo, sorted(changes)))
     strange = {p for _, partners in groups for p in partners}
     for tree in trees if strange else ():
         there = _tree_entries(git, [], tree, cwd=repo, spec=spec, env=alt)
@@ -2593,8 +2592,7 @@ def _foreign(
     foreign = {p for p in found if not any(_is_part_of(git, repo, t, p, spec, alt, lfs=lfs) for t, lfs in trees)}
     foreign |= opened
     # nor does the log from before come back beside a database that stays as it is now
-    rules = PlatformRules(windows=False, case_insensitive=state.case_insensitive)
-    beside = companions.beside(repo, sorted(before), rules)
+    beside = companions.beside(repo, sorted(before))
     return foreign | {p for some, partners in beside if not foreign.isdisjoint(partners) for p in some}
 
 

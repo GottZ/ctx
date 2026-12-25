@@ -20,7 +20,7 @@ from ctx_handover.engine.errors import ConflictError
 from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
 from ctx_handover.engine.paths import PlatformRules
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
-from ctx_handover.tests.unit.E._support import make_cfg
+from ctx_handover.tests.unit.E._support import make_cfg, windows_listings
 from ctx_handover.tests.unit.E.test_return_keeps import MINE, Trip, _assess, _item, trip  # noqa: F401 (fixture)
 
 NO_CASE = PlatformRules(windows=False, case_insensitive=True)
@@ -447,6 +447,24 @@ def test_a_file_changed_while_the_copy_is_written_stays(trip, monkeypatch, there
     assert mine.read_text() == "typed in that moment\n" and (t.a / "a.txt").read_text() == MINE
 
 
+@pytest.mark.parametrize("held", [(), (".env",)], ids=["nothing held back", "a secret"])
+@pytest.mark.parametrize("there", ["edited", "deleted", "new", "same"])
+def test_a_return_where_a_listing_has_no_file_numbers(trip, monkeypatch, there, held):  # noqa: F811
+    """Windows: what is compared with the recorded state is known by its number all the same."""
+    t = _start(trip, *held)
+    if there in ("edited", "new"):
+        _put(t.b, "w.txt" if there == "edited" else "new.txt", "there\n")
+    elif there == "deleted":
+        (t.b / "w.txt").unlink()
+    windows_listings(monkeypatch)
+    assert t.back() == t.a, t.warnings
+    assert {p.name: p.read_text() for p in t.a.iterdir() if p.is_file()} == {
+        **dict.fromkeys(held, MINE),
+        **({} if there == "deleted" else {"w.txt": "there\n" if there == "edited" else MINE}),
+        **({"new.txt": "there\n"} if there == "new" else {}),
+    }
+
+
 @pytest.mark.parametrize("gone", ["w.txt", "new.txt"])
 def test_a_staged_file_somebody_removed_is_not_taken_for_one_in_its_place(trip, gone):  # noqa: F811
     """A tidy-up tool between PREPARE and the last step: the file here would be gone, and the new one too."""
@@ -486,6 +504,8 @@ def test_what_was_typed_into_a_new_file_survives_the_way_back_from_a_crash(trip,
         ("app.db-journal", "app.db", "deleted"),
         ("app.db", "app.db-wal", "deleted"),
         ("app.db-wal", "app.db", None),
+        ("x.duckdb.wal", "x.duckdb", "edited"),
+        ("x.duckdb", "x.duckdb.wal", "deleted"),
     ],
 )
 def test_half_a_database_is_not_replaced(trip, held, sent, act):  # noqa: F811
@@ -500,6 +520,23 @@ def test_half_a_database_is_not_replaced(trip, held, sent, act):  # noqa: F811
         assert t.back() == t.a, t.warnings
     else:
         _stays(t, held)
+
+
+@pytest.mark.parametrize("told", [True, False], ids=["by the rules", "a disk nobody knows"])
+@pytest.mark.parametrize(
+    ("held", "sent", "back"),
+    [
+        ("app.db-wal", "app.db", "App.db"),
+        ("app.db", "app.db-journal", "APP.DB-JOURNAL"),
+        ("X.duckdb.WAL", "x.duckdb", "x.duckdb"),
+        ("\u00fc.db-wal", "\u00fc.db", _nfd("\u00fc.db")),
+    ],
+)
+def test_half_a_database_in_other_letters(trip, held, sent, back, told):  # noqa: F811
+    t = _start(trip, sent, held, prepare=lambda a: _put(a, ".handoverignore", f"/{held}\n"))
+    (t.b / sent).rename(t.b / back)
+    _put(t.b, back, "edited there\n")
+    _stays(_with_rules(t, NO_CASE) if told else t, held)
 
 
 def test_a_return_that_died_while_it_wrote_leaves_nothing_behind(trip, monkeypatch):  # noqa: F811

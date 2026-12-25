@@ -60,6 +60,7 @@ from .paths import PlatformRules, check_rel, fold_key
 from .policy import (
     PolicyConfig,
     SourceCheckCache,
+    _entry_stat,
     check_source_file,
     check_tree_entry,
     is_denied_name,
@@ -72,6 +73,7 @@ FILE_MEDIA = "application/octet-stream"
 FP_VERSION = 1
 DEFAULT_MAX_BYTES = 10 * 1024**3  # ``Options.max_total_bytes``; callers pass the target's own cap
 _DISK_MARGIN = 1.1
+_NO_CASE = PlatformRules(windows=False, case_insensitive=True)  # to be careful: not every such disk is known as one
 
 
 def _never() -> bool:
@@ -736,7 +738,8 @@ def prepare_fresh(
 
 
 def _walk_files(root: Path, passed: Collection[bytes] = ()) -> Iterator[tuple[bytes, os.stat_result]]:
-    """``passed``: names that are neither listed nor entered."""
+    """Every file and link below ``root`` with its stat, on every platform with the file's identity (``_entry_stat``).
+    ``passed``: names that are neither listed nor entered."""
     base = os.fsencode(root)
     stack = [b""]
     while stack:
@@ -746,7 +749,7 @@ def _walk_files(root: Path, passed: Collection[bytes] = ()) -> Iterator[tuple[by
                 rel = os.path.join(rel_dir, child.name) if rel_dir else child.name
                 if rel in passed:
                     continue
-                st = child.stat(follow_symlinks=False)
+                st = _entry_stat(child, follow=False)
                 if stat.S_ISDIR(st.st_mode):
                     stack.append(rel)
                 else:
@@ -861,9 +864,8 @@ def _left_out_there(
     came = {os.fsdecode(c.rel) for c in checked if c.entry["type"] != "dir"}
     doubtful = may_not_have_arrived(names, handed.values(), _folders(dest, held), came)
     links = {handed[key]: str(rec[3]) for key, rec in recorded.items() if rec[0] == "symlink"}
-    rules = PlatformRules(windows=False, case_insensitive=True)
-    chained = set(links_through_left_out(links, doubtful & links.keys(), key=lambda s: fold_key(s, rules)))
-    return doubtful | {name for name in names.union(replaced) if fold_key(name, rules) in chained}
+    chained = set(links_through_left_out(links, doubtful & links.keys(), key=lambda s: fold_key(s, _NO_CASE)))
+    return doubtful | {name for name in names.union(replaced) if fold_key(name, _NO_CASE) in chained}
 
 
 def _identity(path: Path) -> tuple[int, int] | None:
@@ -922,15 +924,6 @@ def _in_the_way(
         if name is not None and (c.entry["type"] != "dir" or at(c.rel.rpartition(b"/")[0]) is not None):
             return name, here
     return None, here
-
-
-def _belongs_to(rel: bytes) -> Iterator[bytes]:
-    """The names of the files that make one SQLite database with ``rel``: the database beside its log or journal, or
-    the reverse. One of them alone, put beside another version of the other, destroys it."""
-    for end in (b"-wal", b"-journal"):
-        yield rel + end
-        if rel.endswith(end):
-            yield rel[: -len(end)]
 
 
 def _make_folder(path: Path, created: list[Path]) -> None:
@@ -1070,7 +1063,7 @@ def prepare_update(
         )
     companions.refuse_unfinished(newer, left.names, dest, kind="foreign")
     replaced = {c.rel for c in todo} | set(gone)
-    pairs = [(some[0], p) for some, near in companions.beside(dest, sorted(replaced), rules) for p in near]
+    pairs = [(some[0], p) for some, near in companions.beside(dest, sorted(replaced)) for p in near]
     came = [c.rel for c in checked if c.entry["type"] != "dir"] if pairs else []
     settled = {fold_key(os.fsdecode(rel), rules) for rel in (*came, *gone)}
     partners: list[tuple[Path, int, int, int]] = []
@@ -1280,14 +1273,10 @@ def _ours(final: Path, meta: tuple[int, int, int, str] | None) -> bool:
     return (st.st_size, st.st_mtime_ns) == (size, mtime_ns) or (st.st_size == size and sha256_file(final) == digest)
 
 
-_AS_ON_DISK = PlatformRules(windows=False, case_insensitive=False)
-"""Names as they are; a file system without upper and lower case finds them in other letters by itself."""
-
-
 def _beside(state: TreeApplyState, finals: Iterable[Path]) -> Iterator[tuple[list[Path], list[Path]]]:
     """``companions.beside`` for files of ``state.dest``."""
     rels = sorted(os.fsencode(final.relative_to(state.dest)) for final in finals)
-    for some, partners in companions.beside(state.dest, rels, _AS_ON_DISK):
+    for some, partners in companions.beside(state.dest, rels):
         yield [_join(state.dest, rel) for rel in some], [_join(state.dest, rel) for rel in partners]
 
 

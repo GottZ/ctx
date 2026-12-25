@@ -207,23 +207,22 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     something back.
   - *A database and its log.* Some programs keep what they wrote last in a file beside the database: SQLite
     (`app.db-wal`, `app.db-journal`), DuckDB (`sales.duckdb.wal`), LevelDB, RocksDB and Pebble (`000003.log` in the
-    folder that is the database). Most projects ignore these files, so they stay behind. When such a file lies here that the other
-    machine does not have like that, also one that was written after the handover, and what comes back changes or deletes
-    its database (or the reverse), the project goes to a new folder. The final message names both files, and the folder
-    here stays as it is. The same holds when a program here has a SQLite database open in WAL mode (`app.db-shm` lies
-    there), and when the other machine sent a SQLite database that cannot be read without the log it kept: in the middle
-    of a transaction, or with only a part of the log copied back. An empty journal (SQLite's `journal_mode` `TRUNCATE` and `PERSIST` leave one) changes nothing.
-    What the plugin cannot see: a program that has a database open without such a file, and other programs whose files
-    belong together (Berkeley DB, HSQLDB, the data folder of a database server) when only a part of them travels. And a
-    database whose log stayed behind arrives without what is only in the log. So close the program that uses a database
-    before you hand over, on either machine.
+    folder that is the database). Most projects ignore these files, so they stay behind. When such a file lies here that
+    the other machine does not have like that, also one that was written after the handover, and what comes back changes
+    or deletes its database (or the reverse), the project goes to a new folder. The final message names both files, and
+    the folder here stays as it is. The same holds when a program here has a SQLite database open in WAL mode
+    (`app.db-shm` lies there), and when the other machine sent a SQLite database that cannot be read without the log it
+    kept: in the middle of a transaction, or with only a part of the log copied back. An empty journal (SQLite's
+    `journal_mode` `TRUNCATE` and `PERSIST` leave one) changes nothing. What the plugin cannot see: a program that has a
+    database open without such a file, and other programs whose files belong together (Berkeley DB, HSQLDB, the data
+    folder of a database server) when only a part of them travels. And a database whose log stayed behind arrives
+    without what is only in the log. So close the program that uses a database before you hand over, on either machine.
   - *Two folders of one handover, one in the other* (the conversation used `~/data` and `~/data/raw`): only one of them
     goes back to its place, the other one into a new folder. A repository goes first, then the folder the plan names
     first.
   - *Permissions.* A file that is replaced keeps the permissions it has here, and its owner when Hermes runs as root
-    (not on Windows). Of those on the other
-    machine only one thing travels: whether the file can be executed. A file that is new here gets the usual ones, also
-    when only you could read it there.
+    (not on Windows). Of those on the other machine only one thing travels: whether the file can be executed. A file
+    that is new here gets the usual ones, also when only you could read it there.
   - *What counts as a change.* Without git a file counts as unchanged when its size and its modification time are. A
     program that keeps both while it changes the content (some tag editors) goes unnoticed, and the file is replaced.
   - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time

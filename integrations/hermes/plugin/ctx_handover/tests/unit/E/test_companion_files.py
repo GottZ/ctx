@@ -22,6 +22,7 @@ from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
 from ctx_handover.engine.paths import PlatformRules
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
 from ctx_handover.tests.unit.E._support import make_cfg
+from ctx_handover.tests.unit.E.test_held_back_returns import _with_rules
 from ctx_handover.tests.unit.E.test_return_keeps import Trip, _assess, _item, _resumed, trip  # noqa: F401 (fixture)
 
 NO_CASE = PlatformRules(windows=False, case_insensitive=True)
@@ -303,26 +304,14 @@ def test_a_journal_with_nothing_in_it_is_in_nobodys_way(trip, tmp_path, kind, jo
     assert (t.a / "app.db-journal").read_bytes() == left
 
 
-@pytest.mark.parametrize("ci", [True, False], ids=["no case", "case"])
+@pytest.mark.parametrize("ci", [True, False], ids=["by the rules", "a disk nobody knows"])
 @KINDS
 def test_the_partner_in_other_letters(trip, kind, ci):  # noqa: F811
     t = _project(trip, kind)
-    (t.a / "app.db").write_text("one\n")
-    (t.a / "App.DB-wal").write_text("only here\n")
+    _files(t.a, {"app.db": "one\n", "App.DB-wal": "only here\n"})
     t.go()
     (t.b / "app.db").write_text("two\n")
-    real = t.txn
-
-    def txn(n=None):
-        made = real(n)
-        made.rules = NO_CASE if ci else made.rules
-        return made
-
-    t.txn = txn
-    if ci:
-        _stays(t, "App.DB-wal")
-    else:
-        assert t.back() == t.a, t.warnings
+    _stays(_with_rules(t, NO_CASE) if ci else t, "App.DB-wal")
 
 
 @pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
@@ -501,7 +490,7 @@ def test_a_folder_or_a_pipe_with_such_a_name_is_no_partner(trip, kind):  # noqa:
 
 
 @KINDS
-def test_a_program_that_opens_the_database_while_the_copy_is_made(trip, tmp_path, programs, kind):  # noqa: F811
+def test_a_program_that_opens_the_database_while_the_copy_is_made(trip, tmp_path, programs, monkeypatch, kind):  # noqa: F811
     t = _project(trip, kind)
     _with_log(t.a / "app.db").close()
     t.go()
@@ -510,8 +499,14 @@ def test_a_program_that_opens_the_database_while_the_copy_is_made(trip, tmp_path
     programs.append(_connect(t.a / "app.db", "wal"))
     _add(programs[0], 600, 100, "since")
     before = _rows(t.a / "app.db", tmp_path)
+    run = t.git.run
+    monkeypatch.setattr(filetree, "_move", lambda *a, **k: pytest.fail("nothing is touched"))
+    monkeypatch.setattr(
+        t.git, "run", lambda a, **k: pytest.fail("nor here") if a[:2] == ["read-tree", "-u"] else run(a, **k)
+    )
     with pytest.raises(ConflictError, match=r"app\.db-wal"):
         t.commit(txn)
+    monkeypatch.undo()
     txn.discard()
     assert _rows(t.a / "app.db", tmp_path) == before and len(before) == 700
 

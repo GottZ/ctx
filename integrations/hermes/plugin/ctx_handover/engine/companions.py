@@ -80,12 +80,11 @@ def _idle(path: bytes) -> bool:
     return _ends(path, (b"-journal",)) and _begins(path, 1) in (b"", b"\0")
 
 
-def beside(
-    root: str | os.PathLike, paths: Iterable[bytes], rules: PlatformRules
-) -> Iterator[tuple[Sequence[bytes], Sequence[bytes]]]:
+def beside(root: str | os.PathLike, paths: Iterable[bytes]) -> Iterator[tuple[Sequence[bytes], Sequence[bytes]]]:
     """What belongs together: some of ``paths`` (raw, relative to ``root``, there or not) and all their partners on the
-    disk. The caller knows which ones came from the other machine as well. Two names are the same
-    when ``rules`` or the file system say so. In the folder of a LevelDB each file belongs to all of them."""
+    disk. The caller knows which ones came from the other machine as well. Upper and lower case and the Unicode form
+    make no difference: not every disk without them is known as one. In the folder of a LevelDB each file belongs to all
+    of them."""
     base = os.fsencode(root)
     folders: dict[bytes, list[bytes]] = {}
     for path in paths:
@@ -97,7 +96,7 @@ def beside(
         with contextlib.suppress(OSError), os.scandir(where) as it:
             here = [entry.name for entry in it if not entry.is_dir(follow_symlinks=False)]
         if here is None or any(_ends(n, _ALL_ENDINGS) for n in (*here, *names)):
-            for name, partner in _named_after(where, names, here, rules):
+            for name, partner in _named_after(where, names, here):
                 if partner != name and not _idle(os.path.join(where, partner)):
                     yield (up + name,), (up + partner,)
         store = [up + n for n in names if _STORE_FILE.fullmatch(n)]
@@ -108,21 +107,18 @@ def beside(
             yield store, [up + n for n in sorted(here or ()) if _STORE_FILE.fullmatch(n)]
 
 
-def _named_after(
-    where: bytes, names: Iterable[bytes], here: Iterable[bytes] | None, rules: PlatformRules
-) -> Iterator[tuple[bytes, bytes]]:
+def _named_after(where: bytes, names: Iterable[bytes], here: Iterable[bytes] | None) -> Iterator[tuple[bytes, bytes]]:
     """``here``: the files of the folder ``where``, None when it cannot be listed."""
     alike: dict[str, list[bytes]] = {}
     for n in here or ():
         alike.setdefault(fold_key(os.fsdecode(n), _NO_CASE), []).append(n)
     for name in names:
         for partner in _partners(name):
-            text = os.fsdecode(partner)
-            near = alike.get(fold_key(text, _NO_CASE), [])
-            found = [n for n in near if fold_key(os.fsdecode(n), rules) == fold_key(text, rules)]
             full = os.path.join(where, partner)
-            if not found and (near or here is None) and os.path.lexists(full) and not os.path.isdir(full):
-                found = [partner]  # a disk without upper and lower case is not always known as one
+            if here is not None:
+                found = alike.get(fold_key(os.fsdecode(partner), _NO_CASE), [])
+            else:
+                found = [partner] if os.path.lexists(full) and not os.path.isdir(full) else []
             yield from ((name, n) for n in found)
             log = next((n for n in (*found, name) if _ends(n, (b"-wal",))), None) if found else None
             if log is not None:
@@ -149,10 +145,12 @@ def _half_copied(wal: bytes) -> bool:
         with open(wal[: -len(b"-wal")] + _SHARED, "rb", buffering=0) as fh:
             for at in (16, 96, 128):  # not in one go: Windows locks what lies between
                 fh.seek(at)
-                said.append(int.from_bytes(fh.read(4), sys.byteorder))
+                said.append(fh.read(4))
     except OSError:
+        said = []
+    if [len(part) for part in said] != [4, 4, 4]:
         return True  # nobody can say
-    last, done, tried = said
+    last, done, tried = (int.from_bytes(part, sys.byteorder) for part in said)
     return tried > 0 and done < last
 
 
