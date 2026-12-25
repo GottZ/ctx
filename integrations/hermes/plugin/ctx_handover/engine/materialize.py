@@ -1591,6 +1591,7 @@ def pack_plan_item(
             entries = [e for e in entries if not (e.type == "file" and e.path in gone)]
             left = [*left, *dropped]
         add_unsent(root, {filetree.entry_rel_bytes(e) for e in entries if e.type != "dir"}, names, cancelled)
+        companions.mark_unfinished(root, names)
         pairs, invalid, warnings = name_report(os.fsdecode(filetree.entry_rel_bytes(e)) for e in entries)
         excluded = tuple(n for n in left if n.why in _LEFT_BEHIND)
         # what the project ignores comes last: the list is cut at ``DOC_LIST_CAP``, and that is no loss

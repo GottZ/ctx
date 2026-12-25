@@ -1059,6 +1059,8 @@ def prepare_update(
             f"for both ({_quoted(os.fsencode(min(never_there)))})",
             kind="foreign",
         )
+    came_new = sorted(c.rel for c in todo if c.key in recorded)
+    companions.refuse_unfinished(came_new, left.names, dest, kind="foreign")
     replaced = {c.rel for c in todo} | set(gone)
     settled = {
         fold_key(os.fsdecode(rel), rules) for rel in (*(c.rel for c in checked if c.entry["type"] != "dir"), *gone)

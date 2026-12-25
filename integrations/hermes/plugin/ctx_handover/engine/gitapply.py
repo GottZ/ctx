@@ -1629,10 +1629,15 @@ def _refuse_companions(
     spec: GitEnvSpec,
     env: dict | None,
     scratch: Path | None,
+    left: LeftOut | None = None,
 ) -> None:
     """``ConflictError`` when ``changes`` (``_step``) would put another version of a file beside a partner
     (``companions``) that the other machine does not have like that, or take the file away from it. ``received`` is what
-    arrived: a partner that is neither replaced nor removed has to be here as it is there."""
+    arrived: a partner that is neither replaced nor removed has to be here as it is there. The same when a database was
+    sent half written (``left``: ``companions.refuse_unfinished``)."""
+    if left is not None:
+        mine = sorted(path for path, change in changes.items() if change.status != b"A")
+        companions.refuse_unfinished(mine, left.names, repo, kind="dirty")
     rules = PlatformRules(windows=False, case_insensitive=case_insensitive)
     pairs = [(rel, p) for rel, p in companions.beside(repo, sorted(changes), rules) if p not in changes]
     if not pairs:
@@ -1948,12 +1953,14 @@ def prepare_update(
             )
         _, found = _common_checks(git, q, item, dest, cfg, rules, room, store=store, common=common)
         ci = (rules or cfg.platform_rules()).case_insensitive
-        applied, kept = _spare(git, q, item, h0, h0, h0, read_left(store, item_pack), tmp, case_insensitive=ci)
+        left = read_left(store, item_pack)
+        applied, kept = _spare(git, q, item, h0, h0, h0, left, tmp, case_insensitive=ci)
         applied, added = _leave_own(git, q, dest, h0, applied, received, tmp, kept)
         _refuse_obstructions(git, dest, h0, added, case_insensitive=ci)
         env = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(_out_objects(Path(tmp)))} if tmp is not None else None
-        changes = _step(git, _bare(q), h0, applied, cwd=None, spec=RECEIVED, env=env)
-        _refuse_companions(git, _bare(q), dest, changes, item, ci, cwd=None, spec=RECEIVED, env=env, scratch=tmp)
+        look = {"cwd": None, "spec": RECEIVED, "env": env}
+        changes = _step(git, _bare(q), h0, applied, **look)
+        _refuse_companions(git, _bare(q), dest, changes, item, ci, scratch=tmp, left=left, **look)
         new_dirs = _new_dirs(dest, added)
         lfs_warnings = place_lfs(git, dest, store, item.lfs, checkout=False) if item.lfs else []
         lfs_warnings += _lfs_tool_warnings(git, q, item, dest, h0)
@@ -2103,7 +2110,7 @@ def prepare_return(
         _refuse_obstructions(git, dest, out_state.worktree_tree, added, case_insensitive=ci, env=alt)
         look = {"cwd": None, "spec": RECEIVED, "env": alt}
         changes = _step(git, _bare(q), out_state.worktree_tree, applied, **look)
-        _refuse_companions(git, _bare(q), dest, changes, item, ci, scratch=Path(tmp), **look)
+        _refuse_companions(git, _bare(q), dest, changes, item, ci, scratch=Path(tmp), left=left, **look)
         new_dirs = _new_dirs(dest, added)
         lfs_warnings = place_lfs(git, dest, store, item.lfs, checkout=False) if item.lfs else []
         lfs_warnings += _lfs_tool_warnings(git, q, item, dest, out_state.worktree_tree, env_extra=alt)
@@ -2533,8 +2540,8 @@ def _foreign(
 ) -> set[bytes]:
     """The files that hold neither what was here before the step (``base``) nor what the step writes (``item``):
     somebody changed them after the step stopped, or they never were part of the handover (a tracked file this machine
-    held back, with changes of its own); and those of ``opened`` the step wrote. Leaves the index at the received work
-    tree, refreshed."""
+    held back, with changes of its own); those of ``opened`` the step wrote; and what belongs to one of them
+    (``companions``), there or not. Leaves the index at the received work tree, refreshed."""
 
     def differ(tree: str) -> set[bytes]:
         git.run(["read-tree", "--end-of-options", tree], cwd=repo, spec=spec, env_extra=alt)
@@ -2552,7 +2559,11 @@ def _foreign(
         found &= after | (found - {p for p in git.iter_z(args, cwd=repo, spec=spec, env_extra=alt)})
     # a large file as it was here before the step is not in the way: the step left it alone, and so does the inverse
     trees = ((item.worktree_tree, True), (base, False))
-    return opened | {p for p in found if not any(_is_part_of(git, repo, t, p, spec, alt, lfs=lfs) for t, lfs in trees)}
+    foreign = {p for p in found if not any(_is_part_of(git, repo, t, p, spec, alt, lfs=lfs) for t, lfs in trees)}
+    foreign |= opened
+    # nor does the log from before come back beside a database that stays as it is now
+    rules = PlatformRules(windows=False, case_insensitive=state.case_insensitive)
+    return foreign | {p for p, partner in companions.beside(repo, sorted(before), rules) if partner in foreign}
 
 
 def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[bytes]) -> list[tuple[str, Path]]:

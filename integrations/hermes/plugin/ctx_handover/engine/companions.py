@@ -16,7 +16,7 @@ import contextlib
 import os
 import re
 import stat
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 
 from .errors import ConflictError
 from .paths import PlatformRules, fold_key
@@ -39,6 +39,9 @@ and the number of the log (github.com/google/leveldb, ``doc/impl.md``; RocksDB `
 ``000003.log``, which many projects ignore with ``*.log``. Not ``LOG``, ``LOCK`` and the other files nothing is lost
 with."""
 
+
+UNFINISHED = "unfinished"
+"""The reason ``mark_unfinished`` gives."""
 
 _ALL_ENDINGS = tuple(end for endings in ENDINGS for end in endings)
 _NO_CASE = PlatformRules(windows=False, case_insensitive=True)
@@ -113,6 +116,29 @@ def _named_after(
             if not found and (near or here is None) and os.path.lexists(full) and not os.path.isdir(full):
                 found = [partner]  # a disk without upper and lower case is not always known as one
             yield from ((name, n) for n in found)
+
+
+def mark_unfinished(root: str | os.PathLike, names: dict[bytes, str]) -> None:
+    """In the list of what the sender keeps back (``gitops.LeftOut``): the journals of transactions that are not over.
+    The database is half written then and only its journal can put it right."""
+    base = os.fsencode(root)
+    for name in names:
+        path = os.path.join(base, name)
+        if _ends(name, (b"-journal",)) and not _idle(path) and os.path.isfile(path):
+            names[name] = UNFINISHED
+
+
+def refuse_unfinished(paths: Iterable[bytes], left: Mapping[bytes, str], root: str | os.PathLike, *, kind: str) -> None:
+    """``ConflictError`` when one of ``paths``, files here that something newer replaces, was sent without such a
+    journal: the version here can be read, the one that arrived cannot."""
+    for path in paths:
+        if left.get(path + b"-journal") == UNFINISHED:
+            raise ConflictError(
+                f"the other machine sent {os.fsdecode(path)[:200]!r} in the middle of a transaction, without the "
+                "journal that belongs to it",
+                kind=kind,
+                path=str(root),
+            )
 
 
 def refusal(path: bytes, partner: bytes, root: str | os.PathLike, *, kind: str) -> ConflictError:

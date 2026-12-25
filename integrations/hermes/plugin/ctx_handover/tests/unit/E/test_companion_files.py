@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine.errors import ConflictError
+from ctx_handover.engine.errors import ConflictError, HandoverError
 from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
 from ctx_handover.engine.paths import PlatformRules
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
@@ -320,6 +320,26 @@ def test_the_partner_in_other_letters(trip, kind, ci):  # noqa: F811
         assert t.back() == t.a, t.warnings
 
 
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+@KINDS
+def test_a_database_sent_in_the_middle_of_a_transaction_replaces_nothing(trip, tmp_path, programs, kind, tracked):  # noqa: F811
+    """What arrives cannot be read without the journal that stayed there."""
+    if tracked and kind is ItemKind.FILE_TREE:
+        pytest.skip("no git, nothing tracked")
+    t = _project(trip, kind)
+    _with_log(t.a / "data/app.db").close()
+    if tracked:
+        t.ra.commit_all("the database")
+    before = _rows(t.a / "data/app.db", tmp_path)
+    t.go()
+    (t.b / "data/app.db").unlink()
+    programs.append(_in_a_transaction(t.b / "data/app.db"))
+    assert t.back() != t.a
+    assert any("'data/app.db' in the middle of a transaction" in w for w in t.warnings), t.warnings
+    assert _rows(t.a / "data/app.db", tmp_path) == before
+    programs[0].execute("rollback")
+
+
 # -- other programs ---------------------------------------------------------------------------------------------------
 
 
@@ -477,10 +497,11 @@ def test_undoing_a_return_with_the_log_untouched_puts_the_database_back(trip, tm
     assert _digest(t.a) == before
 
 
-def test_folder_a_log_does_not_come_back_beside_a_database_changed_since(trip, tmp_path):  # noqa: F811
+@KINDS
+def test_a_log_does_not_come_back_beside_a_database_changed_since(trip, tmp_path, kind):  # noqa: F811
     """Both parts were replaced and the program has closed the database again: its log is gone, and the one from before
     belongs to the version from before."""
-    t = _project(trip, ItemKind.FILE_TREE, ignored="*-shm\n")
+    t = _project(trip, kind, ignored="*-shm\n")
     _left_by_a_crash(t.a / "app.db")
     t.go()
     _left_by_a_crash(t.b / "app.db", "there")
@@ -491,8 +512,12 @@ def test_folder_a_log_does_not_come_back_beside_a_database_changed_since(trip, t
     con.close()
     now = _rows(t.a / "app.db", tmp_path)
     assert len(now) == 650 and not (t.a / "app.db-wal").exists()
-    with pytest.raises(ConflictError):
+    if kind is ItemKind.GIT_REPO:
+        with pytest.raises(HandoverError):  # git does not merge over a changed file; the next try passes over it
+            inverse()
+    with pytest.raises(ConflictError) as stopped:
         inverse()
+    assert stopped.value.details["needs_attention"]
     assert _rows(t.a / "app.db", tmp_path) == now
 
 
