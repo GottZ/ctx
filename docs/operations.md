@@ -4126,6 +4126,28 @@ DELETE FROM _migrations WHERE version = 215;
 
 To keep the release and take back the limit alone, run the two `ALTER INDEX` and leave the row in `_migrations`, or the next start sets it again.
 
+### Migration 216: a deletion names the call archive's files
+
+Issue #698. Five new, empty tables: the catalog of the [call archive](#the-call-archive-context_call_archive-and-ctx-callarchive)'s files (`context_call_archive_cold`, `context_call_archive_copies`, `context_call_archive_stores`) and the erasure orders (`context_call_archive_erasures`, `context_call_archive_erasure_targets`). Nothing has to be done before or after the upgrade. No release writes a file into the catalog yet; from this one on every hard deletion of archive rows leaves its order ([Erasure orders](#erasure-orders-and-the-report-manage-call-archive-report)).
+
+**Locks and duration.** `CREATE TABLE` and `CREATE INDEX` on new tables, with foreign keys among the five only. No table that was there is read or locked, `context_call_archive` and its chunks included, so the size of the archive does not matter: the file goes through beside a transaction that holds `context_call_archive`, `context_blocks`, `context_tenants`, `context_tenant_scopes`, `context_api_keys` and `context_llm_log` in `ACCESS EXCLUSIVE` mode (`TestMigration216LocksNoTableThatWasThere`).
+
+**An older release beside this schema, or after a step back to one,** knows none of the tables and writes no order. As long as no file exists nothing is missed. **Once files exist, delete nothing with such a release:** no purge, no `call-archive-clear`, no `tenant-delete`. A deletion made with one is repeated after the step forward, where that is still possible: a clear is; a purge of the same blocks and the delete of the same tenant are not, because there is nothing left to name. The schema contract of an older release reports the five tables and `_migrations:216` without an embedded file: in `contract.mode` `enforce` it does not start here before the way back below, in `warn` it logs them.
+
+**Way back** (`TestMigration216WayBack`). To take the schema back to 215, stop every instance of a release that embeds 216, then run this with `psql -v ON_ERROR_STOP=1`. **Once files exist, save the report first** (`ctx manage call-archive-report '' '{"since":"2000-01-01T00:00:00Z"}'`): the files and their index files stay where they are, the orders still open go with the tables.
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+DROP TABLE IF EXISTS context_call_archive_erasure_targets;
+DROP TABLE IF EXISTS context_call_archive_erasures;
+DROP TABLE IF EXISTS context_call_archive_copies;
+DROP TABLE IF EXISTS context_call_archive_stores;
+DROP TABLE IF EXISTS context_call_archive_cold;
+DELETE FROM _migrations WHERE version = 216;
+COMMIT;
+```
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.

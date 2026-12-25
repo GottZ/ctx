@@ -58,9 +58,9 @@ func TestCallArchivePassReachesEveryRow(t *testing.T) {
 	if kept, other := archiveRows(t, pool, `scopes = ARRAY['ap-a']`), archiveRows(t, pool, `scopes = ARRAY['ap-b']`); kept != n/6 || other != n/3 {
 		t.Errorf("%d rows of ap-a and %d of ap-b left, want the %d that show a block and all %d", kept, other, n/6, n/3)
 	}
-	deleted, err := store.ClearCallArchive(ctx, pool, []string{"ap-b"})
-	if err != nil || deleted != n/3 || archiveRows(t, pool, `true`) != n/6 {
-		t.Errorf("the clear deleted %d (err %v), %d rows left; want %d and %d", deleted, err, archiveRows(t, pool, `true`), n/3, n/6)
+	deleted, err := store.ClearCallArchive(ctx, pool, store.ArchiveClear{Scopes: []string{"ap-b"}})
+	if err != nil || deleted.Rows != n/3 || archiveRows(t, pool, `true`) != n/6 {
+		t.Errorf("the clear deleted %d (err %v), %d rows left; want %d and %d", deleted.Rows, err, archiveRows(t, pool, `true`), n/3, n/6)
 	}
 }
 

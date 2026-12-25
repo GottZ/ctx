@@ -1,0 +1,246 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/pgxdb"
+)
+
+// The erasure orders of the call archive (migration 216, issue #698). A day of
+// the archive can leave the table for a file (docs/ctxarc-format.md), and a
+// DELETE does not reach a file. So every hard deletion of archive rows writes
+// what it deletes as an order, and names each published file whose index says
+// that it may hold such rows (a target). An order is applied to a file by
+// rewriting it; until then the target is open.
+//
+// Every transaction that looks for archive rows to delete, or deletes some,
+// does three things in this order:
+//
+//  1. it takes the erase lock, shared (holdEraseLock), before it takes any other
+//     lock (a tenant delete's transaction its turn before it);
+//  2. it deletes;
+//  3. it reads the catalog and names the files (archiveOrder.name, orderBlocks).
+//
+// The transactions that publish a file and that take its day out of the table
+// hold the same lock exclusively, from their first statement on. So each of
+// them is wholly before a deletion or wholly after it. Before it: the deletion
+// sees the file in the catalog and names it, and its DELETE is planned after
+// the rows the file came too early for were put back. After it: the rows the
+// deletion took are missing in the table, and the packer finds them in its file
+// and packs again. A transaction that asked for the chunk first and for the
+// lock second would miss the rows that were put back.
+//
+// A row that a file holds is named by what the deletion took in the table, with
+// one difference: a purge also deletes rows that show a block which no longer
+// exists (purgeCallArchiveSQL), and no order says so. After an old dump was
+// restored, blocks are missing that nobody deleted, and any purge would then
+// take history out of the files.
+//
+// Orders are the record of what was deleted. Nothing deletes one.
+
+// eraseLockSQL: see above. One lock for the database: a deletion holds it for
+// one batch, a drop for a fraction of a second. The exclusive side is
+// pg_advisory_xact_lock with the same keys.
+const eraseLockSQL = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`
+
+func holdEraseLock(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, eraseLockSQL); err != nil {
+		return fmt.Errorf("store: call archive erase lock: %w", err)
+	}
+	return nil
+}
+
+// publishedFile is a file of the catalog c that holds rows: one whose first
+// generation is still being written is checked against the table before it is
+// published, and one that is empty or expired has no file any more.
+const publishedFile = `c.state IN ('packed', 'cold')`
+
+// archiveDeletion is one deletion as its orders name it: a purge, a clear or a
+// tenant delete, whatever number of transactions it takes.
+type archiveDeletion struct {
+	id     string
+	reason string // context_call_archive_erasures.reason
+	// tenantID is the tenant whose data goes; "" for a scope nobody owns, and
+	// for a clear of a scope by its name.
+	tenantID string
+	stamp    AuditStamp
+}
+
+func newArchiveDeletion(reason, tenantID string, stamp AuditStamp) archiveDeletion {
+	return archiveDeletion{id: uuid.Must(uuid.NewV7()).String(), reason: reason, tenantID: tenantID, stamp: stamp}
+}
+
+// haveErasures: the schema has the orders (from migration 216 on). Tests of
+// earlier migrations run the deletions on the schema of theirs.
+func haveErasures(ctx context.Context, q pgxdb.Rower) (bool, error) {
+	have, err := pruneExisting(ctx, q, []string{"context_call_archive_erasures"})
+	return have["context_call_archive_erasures"], err
+}
+
+// orderBlocksSQL writes the order for the deleted blocks $1 and names every
+// published file that shows one of them, whichever scopes its rows name, as
+// archiveOfBlocksSQL does in the table (idx_call_archive_cold_block_ids).
+const orderBlocksSQL = `WITH o AS (
+ INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, block_ids, as_of, completed_at, tenant_id, actor_key_id, request_id)
+ VALUES ($2::uuid, $3, 'blocks', $1::uuid[], statement_timestamp(), statement_timestamp(), NULLIF($4, '')::uuid, NULLIF($5, '')::uuid, NULLIF($6, ''))
+ RETURNING id
+) INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id)
+  SELECT o.id, c.id FROM o, context_call_archive_cold c WHERE ` + publishedFile + ` AND c.block_ids && $1::uuid[]`
+
+func (d archiveDeletion) orderBlocks(ctx context.Context, tx pgx.Tx, ids []string) error {
+	if _, err := tx.Exec(ctx, orderBlocksSQL, ids, d.id, d.reason, d.tenantID, d.stamp.ActorKeyID, d.stamp.RequestID); err != nil {
+		return fmt.Errorf("store: erasure order for blocks: %w", err)
+	}
+	return nil
+}
+
+// archiveOrder is an order over scopes, which a pass of several transactions
+// works through: opened in its first one, complete in its last.
+type archiveOrder struct {
+	archiveDeletion
+	covers string // context_call_archive_erasures.covers
+	scopes []string
+	// asOf is the time a purge counted at; nil: the time the order is opened,
+	// which is after the pass has read its rows.
+	asOf *time.Time
+	id   string // set by open
+}
+
+// openOrderSQL writes the order over those of the scopes $1 that the tenant $2
+// still owns, and none when it owns none of them any more: a second, late
+// delete of a tenant finds the names in the hands of the next one ("SECOND
+// DELETE" at PruneTenant). With $2 empty the names count, whoever owns them.
+// The time is read before the statement's snapshot, so whoever gets a scope
+// after that writes only rows younger than the order.
+const openOrderSQL = `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of, tenant_id, actor_key_id, request_id)
+ SELECT $3::uuid, $4, $5, s.scopes, coalesce($6::timestamptz, statement_timestamp()), s.owner, NULLIF($7, '')::uuid, NULLIF($8, '')
+   FROM (SELECT array_agg(u.scope ORDER BY u.scope) AS scopes,
+                CASE WHEN count(DISTINCT ts.tenant_id) = 1 THEN min(ts.tenant_id::text)::uuid END AS owner
+           FROM unnest($1::text[]) AS u(scope) LEFT JOIN context_tenant_scopes ts ON ts.scope = u.scope
+          WHERE $2 = '' OR ts.tenant_id = NULLIF($2, '')::uuid) s
+  WHERE s.scopes IS NOT NULL
+ RETURNING id::text`
+
+// open writes the order; o.id stays empty when none of its scopes is left.
+func (o *archiveOrder) open(ctx context.Context, tx pgx.Tx) error {
+	err := tx.QueryRow(ctx, openOrderSQL, o.scopes, o.tenantID, o.archiveDeletion.id, o.reason, o.covers, o.asOf,
+		o.stamp.ActorKeyID, o.stamp.RequestID).Scan(&o.id)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("store: open erasure order: %w", err)
+	}
+	return nil
+}
+
+// nameFilesSQL names for the order $1 every published file its rows may be in.
+// A file whose every row is younger than the order holds none of them; a row
+// that shows no block goes by the start of its call, which the index of a file
+// does not carry, so such an order names a file without asking for its time.
+const nameFilesSQL = `INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id)
+ SELECT e.id, c.id FROM context_call_archive_erasures e, context_call_archive_cold c
+  WHERE e.id = $1::uuid AND ` + publishedFile + ` AND c.scopes ?| e.scopes
+    AND CASE e.covers WHEN 'scopes' THEN (c.first_row > e.as_of) IS NOT TRUE ELSE c.rows_without_block_ids > 0 END
+ ON CONFLICT DO NOTHING`
+
+func (o *archiveOrder) name(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, nameFilesSQL, o.id); err != nil {
+		return fmt.Errorf("store: name the files of an erasure order: %w", err)
+	}
+	return nil
+}
+
+func (o *archiveOrder) complete(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `UPDATE context_call_archive_erasures SET completed_at = statement_timestamp() WHERE id = $1::uuid`, o.id); err != nil {
+		return fmt.Errorf("store: complete an erasure order: %w", err)
+	}
+	return nil
+}
+
+// orderScopes is the order of a deletion by scope that is one statement of tx,
+// which has run by now: opened, its files named, complete.
+func (d archiveDeletion) orderScopes(ctx context.Context, tx pgx.Tx, scopes []string) error {
+	o := &archiveOrder{archiveDeletion: d, covers: "scopes", scopes: scopes}
+	if err := o.open(ctx, tx); err != nil || o.id == "" {
+		return err
+	}
+	if err := o.name(ctx, tx); err != nil {
+		return err
+	}
+	return o.complete(ctx, tx)
+}
+
+// ColdArchives says how many files of the call archive a deletion reaches.
+type ColdArchives struct {
+	// Matched: the files its orders name.
+	Matched int64 `json:"matched"`
+	// Pending: those of them that an order still has to be applied to.
+	Pending int64 `json:"pending"`
+}
+
+const (
+	countFilesSQL = `SELECT count(DISTINCT g.archive_id), count(DISTINCT g.archive_id) FILTER (WHERE g.applied_at IS NULL)
+  FROM context_call_archive_erasures e JOIN context_call_archive_erasure_targets g ON g.erasure_id = e.id WHERE `
+	countDeletionFilesSQL = countFilesSQL + `e.deletion_id = $1::uuid`
+	countTenantFilesSQL   = countFilesSQL + `e.reason = 'tenant_delete' AND e.tenant_id = $1::uuid`
+)
+
+// coldArchives counts the files of a deletion that has ended, or stopped. It
+// answers nil when they cannot be counted: the deletion stands, and its answer
+// must not say that it reached no file.
+func coldArchives(ctx context.Context, pool *pgxpool.Pool, sql, id string) *ColdArchives {
+	have, err := haveErasures(ctx, pool)
+	c := &ColdArchives{}
+	if err == nil && have {
+		err = pool.QueryRow(ctx, sql, id).Scan(&c.Matched, &c.Pending)
+	}
+	if err != nil {
+		slog.Warn("call archive: the files a deletion reaches could not be counted; manage call-archive-report names them", "id", id, "error", err)
+		return nil
+	}
+	return c
+}
+
+// TenantColdArchives is the files the delete of the tenant reached: by all its
+// runs, when it took more than one. nil: they could not be counted.
+func TenantColdArchives(ctx context.Context, pool *pgxpool.Pool, tenantID string) *ColdArchives {
+	return coldArchives(ctx, pool, countTenantFilesSQL, tenantID)
+}
+
+// purgeFilesSQL counts, for a dry run, the files a purge would name: behind
+// purgeGoneSQL, whose blocks it takes in lists of a batch each, as the run does
+// (a GIN index compares every two of the ids it is asked for), and with $%[1]d
+// the files with rows of the scope that show no block. Pending: those that wait
+// for an order of an earlier deletion.
+const purgeFilesSQL = `, batch AS (SELECT array_agg(n.id) AS ids FROM (SELECT id, (row_number() OVER () - 1) / $%[2]d AS g FROM gone) n GROUP BY n.g),
+f AS (
+  SELECT c.id FROM batch b JOIN context_call_archive_cold c ON c.block_ids && b.ids WHERE ` + publishedFile + `
+  UNION
+  SELECT c.id FROM context_call_archive_cold c WHERE $%[1]d::bool AND ` + publishedFile + ` AND c.scopes ? $1::text AND c.rows_without_block_ids > 0
+)
+SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM context_call_archive_erasure_targets g WHERE g.archive_id = f.id AND g.applied_at IS NULL)) FROM f`
+
+// purgeWouldReach is a dry run's ColdArchives; match and args are purgeMatch's.
+func purgeWouldReach(ctx context.Context, pool *pgxpool.Pool, match string, args []any, unfiltered bool) (*ColdArchives, error) {
+	c := &ColdArchives{}
+	have, err := haveErasures(ctx, pool)
+	if err != nil || !have {
+		return c, err
+	}
+	// Without a file there is nothing to walk the scope's blocks again for.
+	var published bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold c WHERE `+publishedFile+`)`).Scan(&published); err != nil || !published {
+		return c, err
+	}
+	sql := fmt.Sprintf(purgeGoneSQL, match) + fmt.Sprintf(purgeFilesSQL, len(args)+1, len(args)+2)
+	if err := pool.QueryRow(ctx, sql, append(append([]any{}, args...), unfiltered, pruneBatchSize)...).Scan(&c.Matched, &c.Pending); err != nil {
+		return c, fmt.Errorf("store: purge count files: %w", err)
+	}
+	return c, nil
+}
