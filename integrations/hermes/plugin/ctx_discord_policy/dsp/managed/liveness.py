@@ -22,7 +22,7 @@ from typing import Callable, Collection, Optional
 
 from .. import hermes_api
 
-MARGIN = 1.0              # seconds; clock granularity between our time.time() and the process start time
+MARGIN = hermes_api.MARGIN
 RELOAD_GRACE = 5.0        # seconds a live-reloading Hermes gets to pick a write up
 
 

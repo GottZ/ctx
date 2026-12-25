@@ -354,10 +354,15 @@ that: Hermes takes it first) or remove that setting, then apply.
 Whether anyone is left on the list is for Hermes to say: before a run takes a role out, the plugin has Hermes read the
 configuration as it would be, on the way a gateway's start takes, in a process of its own (a few seconds; the limits are those
 of "Limits of the check"), and asks Hermes' Discord adapter whether it lets someone in who has no role and is on no list. A
-user's name counts for nobody there: Hermes drops a name Discord does not know. In the gateway (`/policy`, the check below) that
-covers its environment and the one its next start has. On the command line and the settings page nobody can read what `.env`
-said when the gateway started: where no user would be left on the list and `.env` or `config.yaml` was changed since, do it in
-`/policy`, or restart the gateway first. Where Hermes gives no answer, the role stays, and the run says why.
+user's name counts for nobody there: Hermes drops a name Discord does not know. It asks for the gateway that runs and for the
+one that starts next, and a role goes only where nobody gets in anew by either: a gateway takes `.env` and the top-level values
+of `config.yaml` into its environment as it starts and keeps them, so a user you name in one of them later can count for the
+next one only. Restart the gateway after such a change. The gateway knows what it has; for the command line and the settings
+page it writes that down (`running-gateway.json`, when the bot connects and every 30 seconds where it changed). Without that (an
+older version of the plugin runs in the gateway) a role goes there only where `.env` and `config.yaml` are older than the
+gateway: else do it in `/policy`, or restart the gateway first. Where Hermes gives no answer, the role stays, and the run says
+why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is taken again for the write, and what
+changed meanwhile is asked anew.
 
 **When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable (one beyond a
 bound of the check's look counts as unreadable: larger than 1 MiB, nested more than 100 deep, more than 100 000 values
@@ -1616,7 +1621,9 @@ Tested on Linux only.
   `config.yaml`, the member profiles a replaced route led to until the gateway restarts, the servers it took out by
   itself, the member roles and conversation channels an apply wrote for each server, the version whose apply turned
   that on, and the version and process of the gateway whose timer runs the check) and its lock file, `withdraw-checked`
-  (empty; its time is that of the timer's last check),
+  (empty; its time is that of the timer's last check), `running-gateway.json` (readable by you alone: the variables of the
+  running gateway that let people in, as `DISCORD_ALLOWED_USERS`, and of others that `config.yaml` names in such a setting a
+  salted hash; for the command line and the settings page),
   `checker-bytecode/` (Hermes' modules as Python compiled them, about 26 MB; only where the gateway runs with
   `PYTHONDONTWRITEBYTECODE`, as Hermes' container images do, where every process would compile Hermes anew; it can be removed
   at any time), `bot.json` (the bot's application id), `facts/` (one file per message that can become a turn in a server that is

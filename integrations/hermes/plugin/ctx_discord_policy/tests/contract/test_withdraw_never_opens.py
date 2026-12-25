@@ -9,6 +9,7 @@ gateway's start and two more processes; these are the ways to be wrong, not ever
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -63,7 +64,101 @@ def _stays(out: dict) -> None:
 def test_the_last_role_stays_where_the_next_gateway_would_let_everybody_in_by_what_it_exports(root):  # noqa: F811
     """Hermes takes config.yaml's top-level values into its environment as it starts, never later."""
     _discord(root, beside="Moderators")
-    _stays(gateway(root, "lost", TOP_LEVEL_SINCE_THE_START="DISCORD_ALLOW_ALL_USERS"))
+    _stays(gateway(root, "lost", CONFIG_SINCE_THE_START='{"DISCORD_ALLOW_ALL_USERS": true}'))
+
+
+# The gateway that runs goes by the environment it has, not by what the files say since. How the bot's profile is set as the
+# gateway starts, its environment then, what is written since; ``ALONE``: it serves one profile.
+ALONE = {"ALONE": "1", "GATEWAY_MULTIPLEX_PROFILES": "false"}
+USERS = {"DISCORD_ALLOWED_USERS": OP}
+HAS = {
+    "a user at the top of config.yaml": (dict(allow_all_users=True), {}, dict(config=USERS)),
+    "a user at the top of config.yaml, with an allowed channel": (dict(allowed_channels=[CHANNEL]), {}, dict(config=USERS)),
+    "a user in .env, in a gateway of one profile": (dict(allow_all_users=True), ALONE, dict(dotenv=f"DISCORD_ALLOWED_USERS={OP}\n")),
+    "a user in config.yaml, after an empty list in the environment": (
+        dict(allow_all_users=True), {"DISCORD_ALLOWED_USERS": " , "}, dict(config={"discord": {"allow_from": [OP]}})),
+    "a user in a ${VAR}, in a gateway of one profile": (
+        dict(allow_from="${OPERATORS}", allow_all_users=True), {**ALONE, "OPERATORS": ","}, dict(dotenv=f"OPERATORS={OP}\n")),
+    "everybody in .env": (dict(allow_all_users=False), {}, dict(dotenv="DISCORD_ALLOWED_USERS=*\n")),
+}
+BOTH = f"DISCORD_ALLOWED_USERS={OP}\nDISCORD_ALLOW_ALL_USERS=true\n"
+LATER = {        # shut in the running gateway as it is, and in one that starts by the files alone: .env as it starts, and since
+    "the next turn of a gateway of one profile": (dict(), ALONE, BOTH, "DISCORD_ALLOWED_USERS=','\n"),
+    "the gateway it starts itself": (dict(allow_from=["nobody.knows"]), {}, BOTH, ""),
+}
+
+
+def _since(written) -> dict:
+    return {**({"CONFIG_SINCE_THE_START": json.dumps(written["config"])} if "config" in written else {}),
+            **({"WRITTEN_SINCE_THE_START": written["dotenv"]} if "dotenv" in written else {})}
+
+
+@pytest.mark.parametrize("since", list(HAS))
+def test_the_running_gateway_is_asked_by_what_it_has(root, since):  # noqa: F811
+    """Up to the first version of this check the last role went for each: by the files of now someone is on the list."""
+    keys, environment, written = HAS[since]
+    _discord(root, **keys)
+    out = gateway(root, "lost", **environment, **_since(written))
+    assert out["before"] is True and out["stranger before"] is False
+    assert GUILD in out["roles"] and out["stranger after"] is False, out
+    assert out["withdrawn"] == [] and len(out["told"]) == 1 and "not taken out" in out["told"][0], out
+
+
+@pytest.mark.parametrize("later", list(LATER))
+def test_what_the_running_gateway_keeps_counts_for_what_comes_of_it(root, later):  # noqa: F811
+    """At a turn, a gateway of one profile takes ``.env`` over what it has; one it starts gets what it has."""
+    keys, environment, dotenv, since = LATER[later]
+    _discord(root, **keys)
+    (root / ".env").write_text(dotenv, encoding="utf-8")
+    out = gateway(root, "lost", **environment, WRITTEN_SINCE_THE_START=since)
+    assert GUILD in out["roles"] and out["withdrawn"] == [] and "everyone in" in out["told"][0], out
+
+
+def test_a_gateway_that_would_be_another_than_the_one_that_runs_gives_no_answer(root, tmp_path):  # noqa: F811
+    """The administrator's ``.env`` names a user since the gateway started, which one of several profiles reads itself and one
+    of one profile has not."""
+    from dsp import hermes_api
+    from dsp.managed import admission
+
+    managed = _administrator(tmp_path / "managed", "")
+    (tmp_path / "managed" / ".env").write_text(f"DISCORD_ALLOWED_USERS={OP}\n", encoding="utf-8")
+    _discord(root, allow_all_users=True)
+    now = hermes_api.config_path(root).read_bytes()
+    doc = hermes_api.read_config_raw(root)
+    doc["discord"]["allowed_roles"].remove(GUILD)
+    files = {hermes_api.NOW: now, hermes_api.THEN: hermes_api.config_as_written(root, doc)}
+    environment = {**{k: v for k, v in os.environ.items() if not hermes_api.is_gate(k)}, **managed}
+    for gates, why in (({}, "DISCORD_ALLOWED_USERS would read otherwise"), ({"DISCORD_ALLOWED_USERS": OP}, None)):
+        view = hermes_api.View(environment, gates, False)
+        answer = admission._answers(root, admission._Question(files, frozenset(), [view], ""))
+        assert why in answer.unknown if why else answer == admission.Answer(), answer
+
+
+@pytest.mark.parametrize("since", list(HAS)[:4])
+def test_the_command_line_knows_what_the_running_gateway_has(root, since):  # noqa: F811
+    keys, environment, written = HAS[since]
+    _discord(root, **keys)
+    out = gateway(root, "paused_outside", **environment, **_since(written))
+    assert out["before"]["stranger"] is False and out["after"]["stranger"] is False, out
+    assert GUILD in out["roles"] and out["said"].startswith("refused:") and "everyone in" in out["said"], out
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_the_command_line_takes_the_last_role_out_where_a_user_is_left(root, record):  # noqa: F811
+    """config.yaml was written since the gateway started, as by every apply that let members in. Without the gateway's own
+    word (an older version of the plugin runs in it) nobody outside knows what it goes by."""
+    _discord(root, allow_from=[OP], allow_all_users=True)
+    out = gateway(root, "paused_outside", CONFIG_SINCE_THE_START='{"timezone": "UTC"}', **({} if record else {"NO_RECORD": "1"}))
+    assert (out["roles"] == []) is record and out["after"]["stranger"] is False and out["after"]["operator"] is True, out
+    assert out["said"].startswith("paused") if record else "restart the gateway" in out["said"], out
+
+
+def test_a_user_named_0_is_one_on_the_list(root):  # noqa: F811
+    """The one Hermes is asked about is on no list, whatever is."""
+    _discord(root, allow_from=["0"], allow_all_users=True)
+    out = gateway(root, "lost")
+    assert out["roles"] == [] and out["withdrawn"] == [GUILD] and "taken out" in out["told"][0], out
+    assert "not taken out" not in out["told"][0], out["told"]
 
 
 def test_the_last_role_stays_where_the_administrator_empties_the_users_list(root, tmp_path):  # noqa: F811

@@ -17,11 +17,11 @@ profile, fix what it finds and run it again until the profile passes, restart th
   anything. Affected is a bot with one of the two settings and no user id on the list Hermes goes by: `DISCORD_ALLOWED_USERS`
   where the environment or `.env` sets it, else `discord.allow_from`, the administrator's before yours. Look whether
   `discord.allowed_roles` still names a role, and name a user by id. Now the plugin has Hermes load the configuration as it would
-  be, in a process of its own, and asks Hermes' Discord adapter whether someone without a role gets in: in the gateway with its
-  environment and with the one its next start has, on the command line with the latter. Where Hermes gives no answer, no role is
-  taken out; the apply, the message to the operators and `status` say why. The withdrawal, an apply, a pause, the removals of a refused run and
-  `uninstall` all ask this way. The contract suite takes the members out in a running gateway in the configurations found, on
-  every Hermes version it tests.
+  be, in a process of its own, and asks Hermes' Discord adapter whether someone without a role gets in: for the gateway that runs,
+  by the environment that one has, and for the one that starts next. Where the two differ, the role goes only if nobody gets in anew
+  by either; where Hermes gives no answer, or what the running gateway has is not known, it stays. The apply, the message to the
+  operators and `status` say why. The withdrawal, an apply, a pause, the removals of a refused run and `uninstall` all ask this way.
+  The contract suite takes the members out in a running gateway in the configurations found, on every Hermes version it tests.
 - **Members are called taken out only when they are.** Where everyone gets in anyway, or an allowed channel lets them in, the
   gateway says that instead.
 
@@ -35,9 +35,12 @@ profile, fix what it finds and run it again until the profile passes, restart th
 
 ### Changed
 
-- An apply, a pause or a removal that takes a role out takes a few seconds longer. On the command line and the settings page it is
-  refused where no user would be left on Hermes' list and `.env` or `config.yaml` was changed since the gateway started: do it in
-  `/policy`, or restart the gateway first.
+- An apply, a pause or a removal that takes a role out takes a few seconds longer: it asks Hermes without holding the plugin's
+  configuration lock, then starts again under it. Other writers do not wait for Hermes, also where it hangs.
+- The gateway writes down which of its variables let people in (`running-gateway.json` in the plugin's data folder, readable by you
+  alone), because nothing outside it can read them. On the command line and the settings page a run that takes a role out goes by
+  that. While an older version of the plugin runs in the gateway, such a run is refused there if `.env` or `config.yaml` was changed
+  since the gateway started: do it in `/policy`, or restart the gateway first.
 - User names alone in `discord.allow_from` do not count as a list, because Hermes drops a name Discord does not know. Where
   `allow_all_users` or allowed channels are set beside them, the last role stays.
 

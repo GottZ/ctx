@@ -19,7 +19,8 @@ Who asks for a check: the bot profile's timer (:func:`start`, every :data:`INTER
 started by the platform handler when the bot connects), and :func:`nudge` (the platform handler when the bot
 connects, the listener on a non-operator's message in a configured server), which wakes that timer at most once per
 interval. The member profiles' files are looked at without the configuration lock; only when one has lost the
-second line is the lock taken and everything read again before the one write.
+second line is the lock taken and everything read again before the one write. Hermes is asked who gets in then
+without the lock (:func:`.admission.unlocked`).
 """
 
 from __future__ import annotations
@@ -220,13 +221,12 @@ def _enabled(base: Path) -> bool:
     return bool(config.setting(base, SETTING))
 
 
-def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = None,
-        lock_held: bool = False) -> WithdrawReport:
+def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = None) -> WithdrawReport:
     """One check: every server whose members Hermes' configuration lets in (``ledger.let_in``) and whose member
     profile :func:`lost_second_line`, unless :func:`skip` names it, is withdrawn in **one** write of the default
     profile (``apply.write_default``, from a fresh read), and recorded under ``ledger.WITHDRAWN``. The ledger is
     written before (the record, nothing else) and after the write (the server's entries and its admission out).
-    ``lock_held``: the caller holds ``apply.configuration_lock``. Raises what reading the ledger or writing the file
+    Raises what reading the ledger or writing the file
     raises (``ledger.LedgerError``, ``apply.Refused``); the timer logs it and checks again.
 
     Left as it is, with the reason in ``report.skipped`` (the server stays in ``let_in``, so the next check tries
@@ -236,17 +236,25 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
     or where Hermes cannot be asked (:func:`.admission.ask`): then nothing is written."""
     from .. import hermes_api
     from . import admission, ledger
-    from . import apply as apply_mod
 
     base = _base(root)
-    now = now or hermes_api.now
     report = WithdrawReport()
     if not _enabled(base):
         return report
     data_dir = hermes_api.plugin_data_dir(base)
     if not _lost(base, ledger.load(data_dir), report):      # the usual answer, without the configuration lock
         return report
-    with (apply_mod.configuration_lock(base) if not lock_held else contextlib.nullcontext()):
+    return admission.unlocked(lambda: _run(base, now or hermes_api.now))
+
+
+def _run(base: Path, now: Callable[[], float]) -> WithdrawReport:
+    """:func:`run`, once a member profile seems to have lost the second line."""
+    from .. import hermes_api
+    from . import admission, ledger
+    from . import apply as apply_mod
+
+    data_dir = hermes_api.plugin_data_dir(base)
+    with apply_mod.configuration_lock(base):
         report = WithdrawReport()
         if not _enabled(base):          # the settings page writes the setting under this lock: read it again
             return report
@@ -272,12 +280,6 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
         found = [item for item in found if item[0] not in report.skipped]
         if not found:
             return report
-        stamp = now()
-        intent = ledger.clone(led)
-        intent[ledger.WITHDRAWN] = {**ledger.withdrawn(led),
-                                    **{guild_id: {"at": stamp, "reason": why, "profile": profile, "roles": [],
-                                                  "channels": []} for guild_id, profile, why, _server in found}}
-        ledger.save(data_dir, intent)
         remove = {apply_mod.ROLES_KEY: set(), apply_mod.FREE_KEY: set(), apply_mod.SHARED_KEY: set()}
         for _guild_id, _profile, _why, server in found:
             remove[apply_mod.ROLES_KEY] |= server.roles
@@ -293,6 +295,13 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
             result.update(entry=entry, opens=answer.opens, then=answer)
             return [] if answer.opens else changes
 
+        edit(hermes_api.read_config_raw(base))             # a question not asked yet ends the run here, with nothing written
+        stamp = now()
+        intent = ledger.clone(led)
+        intent[ledger.WITHDRAWN] = {**ledger.withdrawn(led),
+                                    **{guild_id: {"at": stamp, "reason": why, "profile": profile, "roles": [],
+                                                  "channels": []} for guild_id, profile, why, _server in found}}
+        ledger.save(data_dir, intent)
         done = apply_mod.write_default(base, edit)
         if result.get("opens"):
             for guild_id, profile, why, _server in found:
@@ -432,9 +441,10 @@ def _stamp(base: Path, trouble: dict[str, Any]) -> None:
 def _check(base: Path) -> None:
     """One check of the timer; never raises (logged, and the next interval checks again)."""
     from .. import hermes_api
-    from . import ledger
+    from . import ledger, running
 
     report = None
+    running.record(base)
     try:
         report = run(base)
         left = {g: why for g, why in report.skipped.items() if why != GOVERNED}

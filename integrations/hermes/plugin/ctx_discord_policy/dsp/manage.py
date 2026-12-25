@@ -291,13 +291,16 @@ def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False
 
     A run that writes reads the store and the operators under the configuration lock and writes under the same
     hold: of two runs at once (the CLI and ``/policy``, or two operators), the one that writes last read the
-    store last, so a run that read the store before a pause cannot let the paused server's members back in."""
-    with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
-        snapshot = store(root).read()
-        if not snapshot.writable and snapshot.state != "missing":
-            raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
-                           "is repaired"])
-        return _planned(snapshot, bot_id, root=root, dry_run=dry_run, lock_held=not dry_run, **kwargs)
+    store last, so a run that read the store before a pause cannot let the paused server's members back in. Where a role
+    goes, Hermes is asked who gets in then without the lock, and the run starts again (:func:`.managed.admission.unlocked`)."""
+    def run() -> Report:
+        with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
+            snapshot = store(root).read()
+            if not snapshot.writable and snapshot.state != "missing":
+                raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
+                               "is repaired"])
+            return _planned(snapshot, bot_id, root=root, dry_run=dry_run, lock_held=not dry_run, **kwargs)
+    return run() if dry_run else admission.unlocked(run)
 
 
 def _planned(snapshot: Snapshot, bot_id: str, *, root: Optional[Path], dry_run: bool, **kwargs: Any) -> Report:
@@ -511,6 +514,10 @@ def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: boo
         report = _unbound_plan(s, bot_id, root)
         report.problems += uninstall_problems(report, root)
         return report
+    return admission.unlocked(lambda: _uninstall(s, bot_id, by, root, force))
+
+
+def _uninstall(s: PolicyStore, bot_id: str, by: str, root: Optional[Path], force: bool) -> Report:
     with configuration_lock(root):
         found = uninstall_problems(_unbound_plan(s, bot_id, root), root)
         if found and not force:

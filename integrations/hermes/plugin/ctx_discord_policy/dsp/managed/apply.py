@@ -373,9 +373,19 @@ def apply(desired: Desired, *, dry_run: bool = False, **options: Any) -> Report:
     """:func:`_apply`, the run itself (its keywords are this function's); a refusal or a failed write that ends it after
     a profile's file was written names that profile. The member profiles are written before anything is decided (#730),
     so a refusal no longer means that nothing was written, whatever raises it (#738)."""
-    report = Report(dry_run=dry_run)
+    if not dry_run and not options.get("lock_held"):
+        return admission.unlocked(lambda: _told(desired, dry_run=dry_run, **options))
+    return _told(desired, dry_run=dry_run, **options)
+
+
+def _told(desired: Desired, *, dry_run: bool, **options: Any) -> Report:
+    # a run that starts again once Hermes was asked tells what it had written before, too (the member profiles)
+    report = Report(dry_run=dry_run, **({} if dry_run else admission.done_before() or {}))
     try:
         return _apply(desired, report, dry_run=dry_run, **options)
+    except admission.Unasked as asked:
+        asked.done = {"written": list(report.written), "changes": [c for c in report.changes if c.profile in report.written]}
+        raise
     except Refused as exc:
         if report.written:
             exc.problems[-1:] = [exc.problems[-1] + _written_note(report.written)]
