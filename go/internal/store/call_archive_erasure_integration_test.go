@@ -540,16 +540,32 @@ func TestErasureHoldsTheLockInEveryTransaction(t *testing.T) {
 	}
 }
 
-// commitHook runs do after the nth commit that follows a delete from the
-// archive on the pool it traces.
+// commitHook runs do after the nth commit that follows a statement with after
+// in it on the pool it traces.
 type commitHook struct {
+	after  string
 	seen   atomic.Int32
 	within atomic.Bool
 	do     func(n int)
 }
 
+func (h *commitHook) pool(t *testing.T, dsn string) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.Tracer = h
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
 func (h *commitHook) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	if strings.Contains(d.SQL, "DELETE FROM context_call_archive x") {
+	if strings.Contains(d.SQL, h.after) {
 		h.within.Store(true)
 	}
 	return context.WithValue(ctx, commitHookKey{}, d.SQL == "commit" && h.within.Swap(false))
@@ -578,21 +594,12 @@ func TestErasureOrderOfAStoppedPass(t *testing.T) {
 	first := testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay, Scopes: owned(f.scope, f.tenant, 4500), WithoutBlocks: 4500})
 	deletes := eraseLockProbe(t, f.pool, 3) // batches of 2000: two go, the third breaks
 	var between, younger string
-	cfg, err := pgxpool.ParseConfig(f.dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Tracer = &commitHook{do: func(n int) {
+	hooked := (&commitHook{after: "DELETE FROM context_call_archive x", do: func(n int) {
 		if n == 1 {
 			between = testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay, Part: 2, Scopes: owned(f.scope, f.tenant, 2500), WithoutBlocks: 2500})
 			younger = testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: time.Now().AddDate(0, 0, 2), Scopes: owned(f.scope, f.tenant, 1), WithoutBlocks: 1})
 		}
-	}}
-	hooked, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hooked.Close()
+	}}).pool(t, f.dsn)
 	clearing := store.ArchiveClear{TenantID: f.tenant, Scopes: []string{f.scope, f.other}}
 	res, err := store.ClearCallArchive(ctx, hooked, clearing)
 	if err == nil || deletes() != 3 || res.Rows != 4000 {
@@ -623,6 +630,67 @@ func TestErasureOrderOfAStoppedPass(t *testing.T) {
 	}
 	if all := f.orders(t, ""); len(all) != 2 || all[0].Complete || !all[1].Complete {
 		t.Errorf("orders: %+v, want the first as it was and a complete one", all)
+	}
+}
+
+// TestErasureNamesAFileFromTheMiddleOfATenantDelete: a file that is published
+// after the delete's pass over the archive, or after its sweeps, holds rows the
+// pass or the sweeps came too late for in the table; the next step names it.
+func TestErasureNamesAFileFromTheMiddleOfATenantDelete(t *testing.T) {
+	for name, after := range map[string]string{
+		"after the pass":   "SET completed_at = statement_timestamp()", // of the pass's order
+		"after the sweeps": "DELETE FROM context_settings_audit",       // the last sweep
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newErasureFixture(t)
+			var file string
+			h := &commitHook{after: after, do: func(n int) {
+				if n == 1 {
+					file = testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay, Scopes: owned(f.scope, f.tenant, 1), WithoutBlocks: 1})
+				}
+			}}
+			if err := store.PruneTenant(context.Background(), h.pool(t, f.dsn), f.tenant, f.stamp); err != nil {
+				t.Fatal(err)
+			}
+			if file == "" {
+				t.Fatal("premise: no file was published")
+			}
+			if os := f.orders(t, file); len(os) == 0 {
+				t.Error("no order names the file")
+			}
+		})
+	}
+}
+
+// TestErasureOrderOfAPurgeIsAsOfItsCount: what a whole-scope purge covers
+// besides its blocks ends at the time it counted at, as in the table, not at
+// the time it got to the archive.
+func TestErasureOrderOfAPurgeIsAsOfItsCount(t *testing.T) {
+	f := newErasureFixture(t)
+	res, err := f.purge(context.Background(), store.PurgeQuery{Scope: f.scope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	os := f.orders(t, "")
+	if i := slices.IndexFunc(os, func(o erasureOrder) bool { return o.Covers == "scopes_without_blocks" }); i < 0 || !os[i].AsOf.Equal(res.AsOf) {
+		t.Errorf("orders %+v, want one of the scope as of %s", os, res.AsOf)
+	}
+}
+
+// TestErasureLockWithoutACallersHelp: the delete of the rows of blocks takes
+// the lock itself: a caller that forgot it still deletes under it.
+func TestErasureLockWithoutACallersHelp(t *testing.T) {
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	f.row(t, erasureDay, []string{f.scope}, f.block)
+	deletes := eraseLockProbe(t, f.pool, 0)
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if n, err := store.DeleteArchiveOfBlocks(ctx, tx, f.tenant, []string{f.block}); err != nil || n != 1 || deletes() != 1 {
+		t.Errorf("%d rows deleted, %v; want the one, under the lock", n, err)
 	}
 }
 
