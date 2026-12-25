@@ -48,6 +48,7 @@ from .client import (
     response_code,
     store_action,
     store_block_id,
+    types_left_out,
 )
 from .config import (
     _MAX_TAG_LEN,
@@ -55,6 +56,7 @@ from .config import (
     CATEGORY_LEARNINGS,
     CATEGORY_MEMORY,
     CATEGORY_USER,
+    INSIGHT_TYPE,
     ORIGIN_NOTE_PREFIX,
     SESSION_DIGEST_TYPE,
     UNTRUSTED_LABEL,
@@ -1901,7 +1903,8 @@ class CtxMemoryProvider(MemoryProvider):
             return {"timeout": min(float(self._config.get("api_timeout") or 10.0), left)}
 
         if self._config.get("prefetch_mode") == "search":
-            return self._format_search_results(client.search(text, types_exclude=types_exclude, **bound(started)))
+            data = client.search(text, types_exclude=types_exclude, **bound(started))
+            return self._format_search_results(self._with_insights(text, client, data, started, bound))
         try:
             data = client.query(
                 text, synthesize=False, include_content=True, types_exclude=types_exclude, **bound(started)
@@ -1920,6 +1923,32 @@ class CtxMemoryProvider(MemoryProvider):
                 return self._format_search_results(client.search(text, types_exclude=types_exclude, **bound()))
             except Exception:
                 return "", 0
+
+    def _with_insights(
+        self, text: str, client: Any, data: dict[str, Any], started: float, bound: Callable[[], dict[str, float]]
+    ) -> dict[str, Any]:
+        """The answer of the recall's search, and behind its rows the insights where ctx left that type out of a search
+        that names no type (``search.leave_out_never_ranked``, GottZ/ctx#342; ctx says so). ``types`` keeps only the
+        types it names, so they take a second search, for the places the first one left. Not sent when they would be
+        dropped (``prefetch_untrusted: drop``; ctx does not list a type of ``prefetch_types_exclude``), nor over MCP,
+        where the transport owns the time, after a first one slower than :data:`SESSION_DIGEST_RECALL_FAST_MAIN_S`. A
+        failure keeps the first answer."""
+        rows = data.get("results") or []
+        places = int(self._config.get("max_prefetch_results", 5)) - len(rows)
+        slow = getattr(client, "transport", "") == "mcp" and self._now() - started > SESSION_DIGEST_RECALL_FAST_MAIN_S
+        if (
+            INSIGHT_TYPE not in types_left_out(data)
+            or places <= 0
+            or slow
+            or self._config.get("prefetch_untrusted") == "drop"
+        ):
+            return data
+        try:
+            more = client.search(text, types=[INSIGHT_TYPE], limit=places, **bound())
+        except Exception as exc:
+            logger.debug("CTX recall of insights failed (non-fatal): %s", self._error_text(exc))
+            return data
+        return {**data, "results": [*rows, *(more.get("results") or [])]}
 
     def _session_digest_recall_results(self) -> int:
         """How many blocks the recall's second query adds (``prefetch_session_digest_results``); 0 when
