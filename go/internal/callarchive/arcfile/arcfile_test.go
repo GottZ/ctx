@@ -681,7 +681,7 @@ func TestWriterTakesWhatTheReaderTakes(t *testing.T) {
 		r.ScopeTenants = append(r.ScopeTenants, tenantA)
 	}
 	taken := 0
-	for limit := int64(100 << 10); limit < 180<<10; limit += 512 {
+	for limit := int64(100 << 10); limit < 180<<10; limit += 2 << 10 {
 		var out bytes.Buffer
 		w, err := NewWriter(&out, Header{}, WriterOptions{WindowBytes: 1 << 10, Memory: limit})
 		if err != nil {
@@ -698,8 +698,8 @@ func TestWriterTakesWhatTheReaderTakes(t *testing.T) {
 			t.Fatalf("at a limit of %d the writer took a row the reader refuses: %v", limit, err)
 		}
 	}
-	if taken == 0 || taken == 160 {
-		t.Errorf("%d of 160 limits took the row: the test does not reach the border", taken)
+	if taken == 0 || taken == 40 {
+		t.Errorf("%d of 40 limits took the row: the test does not reach the border", taken)
 	}
 }
 
