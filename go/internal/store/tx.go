@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // The generic commit-less exit of this package is pgxdb.ErrRollback, not a
@@ -47,7 +49,8 @@ func commitThenStop(ctx context.Context, tx pgx.Tx) error {
 // included, once the refusal is decided: what it takes from the one it refuses
 // (the authorization code, the family of a replayed refresh token) is taken
 // whether or not the client is still there. On the request's context a client
-// that left before the COMMIT kept both.
+// that left before the COMMIT kept both. A client that stays sets no bound: the
+// followUp runs from the moment it leaves.
 func refusalContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), followUp)
+	return pgxdb.Outlive(ctx, followUp)
 }

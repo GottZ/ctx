@@ -137,8 +137,13 @@ func TestTheEndOfATokenFamilyBesideItsRotation(t *testing.T) {
 			if _, outcome, err := f.rotate(ctx, rotator, pair.RefreshToken, session); err != nil || outcome != store.Rotated {
 				t.Errorf("the rotation: %v, %v", outcome, err)
 			}
-			if err := <-ended; err != nil {
-				t.Errorf("the end of the family: %v", err)
+			select {
+			case err := <-ended:
+				if err != nil {
+					t.Errorf("the end of the family: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("the end of the family never came")
 			}
 			if n := f.live(t, first); n != 0 {
 				t.Errorf("%d tokens of the ended family are live", n)
@@ -167,8 +172,13 @@ func TestTheEndOfATokenFamilyBesideItsRotation(t *testing.T) {
 		if err := store.DestroyWebSession(ctx, leaver, session); err != nil {
 			t.Errorf("the logout: %v", err)
 		}
-		if a := <-rotated; a.err != nil || a.pair != nil || a.outcome == store.Rotated {
-			t.Errorf("a rotation after the logout: %+v", a)
+		select {
+		case a := <-rotated:
+			if a.err != nil || a.pair != nil || a.outcome == store.Rotated {
+				t.Errorf("a rotation after the logout: %+v", a)
+			}
+		case <-ctx.Done():
+			t.Fatal("the rotation never came")
 		}
 		if n := f.live(t, refresh); n != 0 {
 			t.Errorf("%d tokens live after the logout", n)
@@ -183,8 +193,7 @@ func TestTheEndOfATokenFamilyBesideItsRotation(t *testing.T) {
 // found its session leaves nothing of the family live.
 func TestRotationLogoutAndSweepAtOnce(t *testing.T) {
 	f := newFamilyFixture(t)
-	ctx, cancel := context.WithTimeout(testdb.HangGuard(t), 2*time.Minute)
-	defer cancel()
+	ctx := testdb.HangGuard(t)
 	for round := range 40 {
 		refresh, session := f.login(ctx, t)
 		// Every other browser comes back after more than a week: the sweep is
