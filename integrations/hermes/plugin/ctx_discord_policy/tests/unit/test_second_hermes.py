@@ -10,6 +10,7 @@ import asyncio
 import importlib
 import json
 import os
+import re
 import shutil
 import socket
 import threading
@@ -693,6 +694,25 @@ def test_the_broker_itself_takes_what_the_relay_gives_it(world, monkeypatch):
     assert hold.broker.status() == {}
     hold.close()
     assert hold.broker is None
+
+
+def test_the_manifest_lists_the_brokers_settings_as_it_reads_them():
+    import yaml
+
+    from dsp.broker.settings import LEAST, Settings
+
+    schema = yaml.safe_load((PLUGIN / "plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
+    listed = {name: entry for name, entry in schema.items() if name in Settings.__dataclass_fields__}
+    assert {name: entry["default"] for name, entry in listed.items()} == {
+        name: getattr(Settings(), name) for name in listed}
+    others = {name for name in schema if name.startswith("member_")} - set(listed)
+    assert others == {"member_second_hermes", "member_check_seconds", "member_check_megabytes", "member_search",
+                      "member_profile_keys"}                    # a name the broker does not know would do nothing
+    assert set(listed) >= {"member_new_folders", "member_lives_before_new_folder", "member_disk_free_mb",
+                           "member_disk_free_files", "member_processes", "member_folder_mb"}
+    for name, entry in listed.items():
+        told = re.search(r"[Aa]t least (\d+)\.", entry["description"])
+        assert told is None or int(told[1]) == LEAST[name], name
 
 
 # ── what the operator is told ────────────────────────────────────────────────────────────────────────

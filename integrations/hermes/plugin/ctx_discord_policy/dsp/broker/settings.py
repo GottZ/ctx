@@ -2,8 +2,8 @@
 Not measured, but chosen: ``member_idle_minutes``, ``member_restart_pause_seconds``, ``member_new_folders``,
 ``member_lives_before_new_folder``.
 
-The names are those the plugin's settings (``plugins.entries.ctx_discord_policy.settings.<name>``) take once the broker
-is switched on; ``plugin.yaml`` does not list them before that. A value that is no number, or below its least value,
+The names are those of the plugin's settings (``plugins.entries.ctx_discord_policy.settings.<name>``). ``plugin.yaml`` lists
+most of them, with the same defaults; the others are read as well. A value that is no number, or below its least value,
 counts as the default and is named by :func:`read`.
 """
 
