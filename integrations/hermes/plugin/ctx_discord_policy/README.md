@@ -1236,9 +1236,10 @@ What happens then:
 - **Pictures reach the model as in the gateway** (PNG, JPEG, GIF, WebP): the plugin opens exactly the files Hermes fetched
   for this message, in the bot profile's picture cache, and hands them over inside of the request. A model that takes no
   pictures gets a description, if `auxiliary.vision` in your member profile names one that does. Hermes takes 10 pictures and
-  10 MB for one request, which is about 7 MB of pictures; what is over that is left out, and the model is told. Each picture
-  stays in the second Hermes' folder with its conversation and counts for `member_folder_mb`. Of a text file the model
-  reads what Hermes quotes in the message (up to 100 KB); of any other file it is told name and type.
+  10 MB for one request, which is about 7 MB of pictures; what is over that is left out, and the model is told. Hermes keeps
+  each picture with the conversation, in the second Hermes' folder, where it takes two to three times its size and counts
+  for `member_folder_mb`. Of a text file the model reads what Hermes quotes in the message (up to 100 KB); of any other
+  file it is told name and type.
 - **Anything missing means no answer, not a turn in the gateway**: no process, no port, a changed front, a wrong key, a
   front in which the plugin is not loaded. The member is told to try again later. When the bot connects, the gateway
   writes the front again where it has to and loads the plugin in it, before it takes a message; from then on the plugin
@@ -1353,7 +1354,8 @@ What there is on your machine then:
 - **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
   conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
   answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
-  moment until Hermes has taken it, and stays with a folder that is laid aside in that moment. A small folder for sockets
+  moment until Hermes has taken it, and stays with a folder that is laid aside in that moment. While an answer is worked
+  on, the channel's recent messages lie in the second Hermes' folder for the tool that reads them. A small folder for sockets
   lies in `$XDG_RUNTIME_DIR` or the system's temporary folder while it runs. If these files or folders lose the rights they were made with, they get them back
   before each use and every few seconds. On a processor without the filter a second Hermes could take them away again
   and again, those of other member profiles too, and hold them up for as long as it runs.
