@@ -1234,11 +1234,15 @@ What happens then:
   answer is there. So nothing of your Hermes folder is opened to the second Hermes, it gets no login of the bot, and it
   connects to nothing for it. Where a turn joins messages of several people, the tool says that there is no history.
 - **Pictures reach the model as in the gateway** (PNG, JPEG, GIF, WebP): the plugin opens exactly the files Hermes fetched
-  for this message, in the bot profile's picture cache, and hands them over inside of the request. A model that takes no
+  for this message, in the picture cache of the bot's profile (or of the front), and hands them over inside of the request. A model that takes no
   pictures gets a description, if `auxiliary.vision` in your member profile names one that does. Hermes takes 10 pictures and
-  10 MB for one request, which is about 7 MB of pictures; what is over that is left out, and the model is told. Hermes keeps
-  each picture with the conversation, in the second Hermes' folder, where it takes two to three times its size and counts
-  for `member_folder_mb`. Of a text file the model reads what Hermes quotes in the message (up to 100 KB); of any other
+  10 MB for one request, which is about 7 MB of pictures; what is over that is left out, and the model is told. Turns
+  with pictures wait for each other where together they would carry more than one request may; a message without one waits
+  for none of them. Hermes keeps each picture with the conversation, in the second Hermes' folder, where it takes two to
+  three times its size. So that members cannot fill the folder with pictures and stop everybody's answers, these get half of
+  what it may hold (`member_folder_mb`): once it is that full, pictures are left out, the model is told, the text is
+  answered as before, and the operators get a direct message. (Of the least it may be set to, 256 MB, Hermes' own files take
+  nearly half: then there are no pictures.) Of a text file the model reads what Hermes quotes in the message (up to 100 KB); of any other
   file it is told name and type.
 - **Anything missing means no answer, not a turn in the gateway**: no process, no port, a changed front, a wrong key, a
   front in which the plugin is not loaded. The member is told to try again later. When the bot connects, the gateway

@@ -4,24 +4,30 @@ Hermes' Discord adapter has fetched it into the cache of the bot's profile befor
 off the message, as Hermes would have a model look at it in the gateway, and says in the message's mark what it was
 (:func:`noted`): for a picture which file of which cache, and by what the system tells that file from every other. The relay
 opens exactly that file, once, to read (:func:`taken`), and hands the pictures over inside of the request, as Hermes itself
-hands pictures to a model (:func:`content`). The second Hermes gets no path, and nothing of the cache is opened to it.
+hands pictures to a model (:func:`content`). The second Hermes gets no path of the cache, and nothing of it is opened to it.
 
 What reaches the model is what would in the gateway: pictures, and the text of a text file, which Hermes has quoted in the
-message by then. Of anything else it is told that it is there."""
+message by then. Of anything else it is told that it is there.
+
+A picture is a thousand times as large as an answer, and Hermes keeps it. So pictures get no more than half of what the second
+Hermes' folder may hold (:func:`room`): with more in it than it may, nobody of the profile would get an answer."""
 
 from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from ..discord_side.hydrate import defuse
 from ..prompts.render import sanitize_value
+
+logger = logging.getLogger("ctx_discord_policy")
 
 # Where Hermes keeps the pictures it fetched, below a profile's home (``gateway/platforms/base.py:IMAGE_CACHE_DIR``: the
 # second name in homes that had it before there was the first).
@@ -35,11 +41,13 @@ PICTURES = 10
 # Discord says of it count for nothing.
 _BEGINS = (("image/png", re.compile(rb"\x89PNG\r\n\x1a\n")), ("image/jpeg", re.compile(rb"\xff\xd8\xff")),
            ("image/gif", re.compile(rb"GIF8[79]a")), ("image/webp", re.compile(rb"RIFF....WEBP", re.DOTALL)))
+KEPT = 3                            # times its size a picture takes of the second Hermes' folder. Measured: two to three
 _CACHED_AS = re.compile(r"\Adoc_[0-9a-f]{12}_")        # Hermes puts it before a document's name
 
 GONE = "The sender attached a picture that is not there any more"
 TOO_MUCH = "The sender attached a picture that is too large to be passed on, or one too many"
 NO_PICTURE = "The sender attached a picture in a format that cannot be looked at here (PNG, JPEG, GIF and WebP can)"
+NO_ROOM = "The sender attached a picture, and there is no room for any at the moment"
 OTHER = "The sender attached a file that cannot be read here"
 
 
@@ -68,7 +76,8 @@ class File:
 
     def note(self, what: str) -> str:
         """One line that says so to the model, in brackets, as the plugin and Hermes say such things."""
-        name, kind = (defuse(sanitize_value(text, limit=100)) for text in (self.name, self.kind))
+        # After an "@" nothing that Hermes would take for a reference: it reads the text once more in the second Hermes.
+        name, kind = (defuse(sanitize_value(text, limit=100)).replace("@", "@\u200b") for text in (self.name, self.kind))
         about = f"{name} ({kind})" if name and kind else name or kind
         return f"[{what}{': ' + about if about else ''}.]"
 
@@ -122,27 +131,61 @@ class Taken:
     file: File
     data: bytes = b""               # a picture
     kind: str = ""                  # and which one it is
-    note: str = ""                  # or what the model is told instead
+    why: str = ""                   # or what the model is told instead
+
+    @property
+    def note(self) -> str:
+        return self.file.note(self.why) if self.why else ""
 
 
-def taken(files: Iterable[File], homes: Mapping[str, Path]) -> list[Taken]:
-    """The pictures among ``files``, read; of the others what there is to say. Never raises."""
+def room(run: Path) -> Optional[int]:
+    """How many bytes of pictures there is room for in the second Hermes' folder ``run``: until it is half as full as it may
+    get, the other half is the conversations'. None before its first start, when nobody has said yet how much that is."""
+    from ..broker.keeper import weigh
+
+    try:
+        most, files = json.loads(run.with_name(run.name + ".limit.json").read_text(encoding="utf-8"))
+        half = int(most) // 2
+        has, _ = weigh([str(run)], half, files)
+        return max(0, half - has) // KEPT
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, OverflowError):
+        logger.warning("ctx_discord_policy: how full %s is cannot be said; pictures are left out", run, exc_info=True)
+        return 0
+
+
+def carried(files: Iterable[File]) -> int:
+    """What a turn's pictures take of a request at most, before one of them is opened."""
+    return min(REQUEST_BYTES, sum(_as_text(_size(file) or 0) for file in files if file.picture and not file.quoted))
+
+
+def taken(files: Iterable[File], homes: Mapping[str, Path], room: Optional[int] = None) -> list[Taken]:
+    """The pictures among ``files``, read, as far as there is ``room`` (None: enough); of the others what there is to say.
+    Never raises."""
     out, pictures, left = [], 0, REQUEST_BYTES
     for file in files:
+        size = _size(file) or 0
         if file.quoted:
             out.append(Taken(file))
         elif not file.picture:
-            out.append(Taken(file, note=file.note(OTHER)))
-        elif pictures == PICTURES or (size := _size(file)) is not None and 4 * size > 3 * left:   # as text it is a third more
-            out.append(Taken(file, note=file.note(TOO_MUCH)))
+            out.append(Taken(file, why=OTHER))
+        elif pictures == PICTURES or _as_text(size) > left:
+            out.append(Taken(file, why=TOO_MUCH))
+        elif room is not None and size > room:
+            out.append(Taken(file, why=NO_ROOM))
         else:
             data = _read(file, homes)
             kind = next((kind for kind, begins in _BEGINS if data and begins.match(data)), "")
             if kind:
-                pictures, left = pictures + 1, left - 4 * len(data) // 3
-            out.append(Taken(file, data or b"", kind) if kind else
-                       Taken(file, note=file.note(GONE if data is None else NO_PICTURE)))
+                pictures, left, room = pictures + 1, left - _as_text(size), None if room is None else room - size
+            out.append(Taken(file, data or b"", kind) if kind else Taken(file, why=GONE if data is None else NO_PICTURE))
     return out
+
+
+def _as_text(size: int) -> int:
+    """How long so many bytes are inside of a request."""
+    return (size + 2) // 3 * 4
 
 
 def _size(file: File) -> Optional[int]:
@@ -180,26 +223,31 @@ def text_of(text: str, attached: Iterable[Taken]) -> str:
     return "\n".join([text, *([""] if text else []), *notes]) if (notes := [t.note for t in attached if t.note]) else text
 
 
+def longest(text: str, attached: Iterable[Taken]) -> str:
+    """:func:`text_of`, were every picture left out in the end: all there is to check of what the model may be told."""
+    return text_of(text, [replace(t, why=t.why or TOO_MUCH) if t.data else t for t in attached])
+
+
 def content(text: str, attached: list[Taken], beside: Mapping[str, Any]) -> Any:
     """What the broker hands to Hermes' ``/v1/runs`` as ``input``: the text, or one message of text and pictures.
     ``beside``: what else the request holds. A picture for which it has no room is left out, and the model is told."""
-    pictures = [t for t in attached if t.data]
-    if not pictures:
+    if not any(t.data for t in attached):
         return text_of(text, attached)
-    known = text_of(text, attached)
-    spare = "\n".join(t.file.note(TOO_MUCH) for t in pictures)          # what might have to be added
-    left = REQUEST_BYTES - len(json.dumps({**beside, "input": [_message([_words(known + "\n\n" + spare)])]}))
-    parts, too_much = [], []
-    for picture in pictures:
+    left = REQUEST_BYTES - len(json.dumps({**beside, "input": [_message([_words(longest(text, attached))])]}))
+    parts, said = [], []
+    for picture in attached:
+        if not picture.data:
+            said.append(picture)
+            continue
         part = {"type": "image_url", "image_url": {
             "url": f"data:{picture.kind};base64,{base64.b64encode(picture.data).decode()}"}}
         size = len(json.dumps(part)) + 2                                # and what stands between two
         if size > left:
-            too_much.append(Taken(picture.file, note=picture.file.note(TOO_MUCH)))
+            said.append(Taken(picture.file, why=TOO_MUCH))
         else:
             left -= size
             parts.append(part)
-    known = text_of(text, [t for t in attached if t.note] + too_much)
+    known = text_of(text, said)
     return [_message([_words(known), *parts])] if parts else known
 
 

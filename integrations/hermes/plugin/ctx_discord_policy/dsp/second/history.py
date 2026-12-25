@@ -52,28 +52,28 @@ def plugin_files() -> dict[str, str]:
 
 class Snapshot:
     """What the tool answers from during one turn. ``said``: what ``dsp.tools.prepared`` made; None where there is nothing,
-    and then the tool says so. Called from the relay's worker threads."""
+    and then the tool says so. ``number``: which turn it is, in the order they came. Called from the relay's worker threads."""
 
-    def __init__(self, run: Path, session: str, said: Optional[Mapping[str, Any]], until: float) -> None:
+    def __init__(self, run: Path, session: str, said: Optional[Mapping[str, Any]], until: float, number: int = 0) -> None:
         self.run, self.said = Path(run), None if said is None else {**said, "until": until}
         self.name = history_tool.file_name(session)
         self._of = _FOLDERS.setdefault(str(self.run), _Folder())
+        self.number = number
         self.there = said is None                   # nothing (more) to be written
 
     def begin(self) -> None:
         """What an earlier turn of the conversation left is gone when this returns: it may be of another message. Raises
-        ``OSError`` where it cannot be taken away."""
+        ``OSError`` where it cannot be taken away. One that comes to it after the turn that followed it (Hermes has given it
+        up by then) leaves the place to that."""
         with self._of.lock:
+            there = self._of.now.get(self.name)
+            if there is not None and there.number > self.number:
+                return
             self._of.now[self.name] = self
-            if not self._of.swept:                  # a gateway that was killed took nothing away
-                try:
-                    for name in _names(self.run):
-                        _remove(self.run, name)
-                except OSError:                     # no other conversation's keeps this turn from its answer
-                    logger.warning("ctx_discord_policy: what an earlier gateway left in %s could not be taken away", self.run,
-                                   exc_info=True)
-                self._of.swept = True
             _remove(self.run, self.name)
+            swept, self._of.swept = self._of.swept, True
+        if not swept:                               # a gateway that was killed took nothing away
+            threading.Thread(target=_sweep, args=(self.run, self._of), name="ctx-discord-policy-sweep", daemon=True).start()
 
     def write(self) -> None:
         """Does nothing once it is there, and where the second Hermes' folder is not there yet: then once more."""
@@ -114,17 +114,24 @@ def _folder(run: Path) -> Optional[int]:
         return None
 
 
-def _names(run: Path) -> list[str]:
-    if os.name != "posix":
-        folder = run.joinpath("hermes", *history_tool.PLACE)
-        return os.listdir(folder) if folder.is_dir() else []
-    folder = _folder(run)
-    if folder is None:
-        return []
+def _sweep(run: Path, of: _Folder) -> None:
+    """What no turn of this process has put there is taken away. Beside the turns, however much it is: how much that is, is up
+    to the second Hermes."""
+    folder = None
     try:
-        return os.listdir(folder)
+        folder = run.joinpath("hermes", *history_tool.PLACE) if os.name != "posix" else _folder(run)
+        if folder is None:
+            return
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                with of.lock:
+                    if entry.name not in of.now and not entry.is_dir(follow_symlinks=False):
+                        os.unlink(entry.path) if os.name != "posix" else os.unlink(entry.name, dir_fd=folder)
+    except OSError:
+        logger.warning("ctx_discord_policy: what an earlier gateway left in %s could not be taken away", run, exc_info=True)
     finally:
-        os.close(folder)
+        if isinstance(folder, int):
+            os.close(folder)
 
 
 def _remove(run: Path, name: str) -> None:

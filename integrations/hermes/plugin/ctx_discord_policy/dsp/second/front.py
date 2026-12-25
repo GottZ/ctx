@@ -187,7 +187,7 @@ def mend(root: Any) -> None:
 def _again(root: Any, profile: str) -> bool:
     """:func:`mend` for one profile, as far as its files go; whether there was something to write. Hermes calls this with its
     plugins locked (:func:`last_look`), so nothing here loads any, and nobody waits for that lock who holds this one."""
-    with _MENDING:                                      # the gateway's loop when the bot connects, and the relay's thread
+    with _MENDING:                                      # of this copy's threads one at a time; the other copy: _fresh
         if profile not in profiles.load(root).keys or not unlike(profile, root):
             return False
         folder = home(profile, root)
@@ -244,8 +244,14 @@ def _listed(folder: Path) -> list[str]:
         return [folder.name]
 
 
+def _fresh(file: Path) -> Path:
+    """A name beside ``file`` that nobody else writes to: the copies of the plugin in the bot's profile and in the front are two
+    modules with a lock each, and both may write at the same time. What they write is the same."""
+    return file.with_name(f"{file.name}.{os.getpid()}.{threading.get_ident()}.new")
+
+
 def _put(file: Path, content: bytes) -> None:
-    fresh = file.with_name(file.name + ".new")
+    fresh = _fresh(file)
     fresh.unlink(missing_ok=True)
     handle = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(handle, "wb") as out:
@@ -271,14 +277,16 @@ def _plugin_there(folder: Path, root: Any) -> bool:
 def _place_plugin(place: Path, source: Path) -> None:
     """A link to the bot profile's copy: one install, one version, and no update that forgets the front."""
     place.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if place.is_symlink() or place.is_file():
-        place.unlink()
-    elif place.is_dir():
+    if place.is_dir() and not place.is_symlink():
         shutil.rmtree(place)
+    fresh = _fresh(place.parents[1] / place.name)       # not among the plugins, where Hermes might come by
     try:
-        place.symlink_to(source.resolve(), target_is_directory=True)
+        fresh.unlink(missing_ok=True)
+        fresh.symlink_to(source.resolve(), target_is_directory=True)
+        os.replace(fresh, place)
     except OSError:
         if os.name == "posix":
             raise
         # Windows without the right to make links
+        place.unlink(missing_ok=True)
         shutil.copytree(source, place, ignore=shutil.ignore_patterns("__pycache__", "tests"))

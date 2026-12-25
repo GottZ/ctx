@@ -23,10 +23,13 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import functools
 import hashlib
 import hmac
+import itertools
 import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -74,6 +77,46 @@ def broker_settings(root: Any) -> dict[str, Any]:
 
     said = hermes_api.plugin_settings(root) or {}
     return {name: said[name] for name in Settings.__dataclass_fields__ if name in said}
+
+
+class Line:
+    """The turns with pictures of one profile, in the order they came: as many at a time as together carry no more than one
+    request may (or one alone). The broker writes every open request down at each step and Hermes keeps several copies of it,
+    so many large ones at once would hold everybody's answers up. Of the relay's loop only."""
+
+    def __init__(self) -> None:
+        self.carried = 0
+        self.waiting: collections.deque[tuple[int, asyncio.Future]] = collections.deque()
+
+    def _on(self) -> None:
+        while self.waiting and (not self.carried or self.carried + self.waiting[0][0] <= attachments.REQUEST_BYTES):
+            size, go = self.waiting.popleft()
+            self.carried += size
+            go.set_result(None)
+
+    async def enter(self, size: int, beat: Any) -> None:
+        """Returns when it is this one's turn. ``beat``: called every second until then; what it raises ends the waiting."""
+        from ..broker.server import BEAT as SECONDS
+
+        place = size, asyncio.get_running_loop().create_future()
+        self.waiting.append(place)
+        self._on()
+        try:
+            while not place[1].done():
+                await asyncio.wait({place[1]}, timeout=SECONDS)
+                if not place[1].done():
+                    await beat()
+        except BaseException:
+            if place[1].done():
+                self.leave(size)
+            else:
+                self.waiting.remove(place)
+                self._on()
+            raise
+
+    def leave(self, size: int) -> None:
+        self.carried -= size
+        self._on()
 
 
 class Hold:
@@ -156,6 +199,9 @@ class Relay:
         self.port = 0
         self._seen: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._told: dict[str, Any] = {}
+        self._full: set[str] = set()                    # profiles whose pictures are left out, and the operators know it
+        self._lines: dict[str, Line] = {}
+        self._turns = itertools.count(1)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._over: Optional[asyncio.Event] = None
         self._up = threading.Event()
@@ -300,14 +346,30 @@ class Relay:
     async def _turn(self, name: str, key: str, session: str, sent: str, response: Any) -> str:
         from ..policy.hooks import TURN_REFUSED
 
+        number = next(self._turns)
         text, marks = await asyncio.to_thread(mark.take, sent, key)
         if not session or not marks or not self._first_time(marks):
             logger.warning("ctx_discord_policy: a turn of profile %r reached the relay without having passed its front's "
                            "check; it gets no answer", profiles.front_name(name))
             return TURN_REFUSED
-        attached = await asyncio.to_thread(attachments.taken, [file for m in marks for file in m.files],
-                                           front.homes_of_pictures(name, self.root))
-        looked = await asyncio.to_thread(self._look, name, attachments.text_of(text, attached), marks)
+        files = [file for m in marks for file in m.files]
+        size = attachments.carried(files)
+        if not size:
+            return await self._run_turn(name, session, text, marks, files, number, response)
+        line = self._lines.setdefault(name, Line())
+        await line.enter(size, functools.partial(_beat, response))
+        try:
+            return await self._run_turn(name, session, text, marks, files, number, response)
+        finally:
+            line.leave(size)
+
+    async def _run_turn(self, name: str, session: str, text: str, marks: list[mark.Mark], files: list[attachments.File],
+                        number: int, response: Any) -> str:
+        from ..policy.hooks import TURN_REFUSED
+
+        run = profiles.member_folder(self.root, name) / "run"
+        attached = await asyncio.to_thread(self._attached, name, run, files) if files else []
+        looked = await asyncio.to_thread(self._look, name, attachments.longest(text, attached), marks)
         if looked.refused is not None:
             logger.info("ctx_discord_policy: a member's turn for the second Hermes of %r was ended", name)
             return looked.refused
@@ -317,7 +379,7 @@ class Relay:
         # A conversation the broker has to begin anew gets a longer name.
         beside = {"session_id": f"{session}~{'0' * 8}", "instructions": looked.instructions}
         said = await asyncio.to_thread(attachments.content, text, attached, beside)
-        snapshot = history.Snapshot(profiles.member_folder(self.root, name) / "run", session, looked.history, looked.until)
+        snapshot = history.Snapshot(run, session, looked.history, looked.until, number)
         try:
             await asyncio.to_thread(snapshot.begin)
             await asyncio.to_thread(snapshot.write)
@@ -325,11 +387,25 @@ class Relay:
                                      snapshot.write)
         finally:
             await asyncio.to_thread(snapshot.end)
+        for folder in {f"{run}{os.sep}", f"{os.path.realpath(run)}{os.sep}"}:       # Hermes tells the model where it keeps
+            answer = answer.replace(folder, "")                                     # a picture, and that is nobody's business
         try:
             return await asyncio.to_thread(answer_filter.member_answer, answer, looked.asker) or WITHHELD
         except Exception:
             logger.exception("ctx_discord_policy: a member's answer could not be filtered; it is withheld")
             return WITHHELD
+
+    def _attached(self, name: str, run: Path, files: list[attachments.File]) -> list[attachments.Taken]:
+        room = attachments.room(run) if any(file.picture for file in files) else None
+        attached = attachments.taken(files, front.homes_of_pictures(name, self.root), room)
+        if not any(one.why == attachments.NO_ROOM for one in attached):
+            if room:
+                self._full.discard(name)
+        elif name not in self._full:
+            self._full.add(name)
+            logger.warning("ctx_discord_policy: %s is more than half full; members' pictures are left out", run)
+            withdraw.tell_operators(self.root, needs.full_notice(name, run), f"profile {name}, whose pictures are left out")
+        return attached
 
     def _first_time(self, marks: list[mark.Mark]) -> bool:
         """A mark is good for one turn: a text with a mark in it that somebody got hold of says nothing about who sends it."""
@@ -391,10 +467,7 @@ class Relay:
                     raise RuntimeError(f"the broker said {heard.status}")
                 async for line in heard.content:
                     if line.startswith(b":"):
-                        try:
-                            await response.write(BEAT)
-                        except ConnectionError as exc:
-                            raise GivenUp from exc
+                        await _beat(response)
                         await asyncio.to_thread(meanwhile)
                     elif line.startswith(b"data: [DONE]"):
                         done = True
@@ -404,6 +477,13 @@ class Relay:
         if not done or not "".join(parts).strip():
             raise RuntimeError("the broker ended in the middle of an answer" if not done else "an empty answer")
         return "".join(parts)
+
+
+async def _beat(response: Any) -> None:
+    try:
+        await response.write(BEAT)
+    except ConnectionError as exc:
+        raise GivenUp from exc
 
 
 def _history(about: Optional[Mapping[str, Any]], of: mark.Mark) -> dict[str, Any]:
