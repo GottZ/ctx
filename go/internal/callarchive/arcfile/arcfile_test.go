@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -673,33 +674,36 @@ func TestWriterRefuses(t *testing.T) {
 }
 
 // TestWriterTakesWhatTheReaderTakes: a row is booked the same on both ways,
-// so at any limit the reader takes a file the writer finished.
+// so the reader takes a file at the lowest limit the writer took it at.
 func TestWriterTakesWhatTheReaderTakes(t *testing.T) {
 	const scopes = 700
 	r := &Row{Columns: columnsOf(1, "p", `["s"`+strings.Repeat(`,"s"`, scopes-1)+`]`, `null`, `null`), Log: &Log{}}
 	for range scopes {
 		r.ScopeTenants = append(r.ScopeTenants, tenantA)
 	}
-	taken := 0
-	for limit := int64(100 << 10); limit < 180<<10; limit += 2 << 10 {
+	write := func(limit int64) ([]byte, error) {
 		var out bytes.Buffer
 		w, err := NewWriter(&out, Header{}, WriterOptions{WindowBytes: 1 << 10, Memory: limit})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := w.Write(r); err != nil {
-			continue
+			return nil, err
 		}
-		taken++
-		if _, err := w.Close(nil); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Read(bytes.NewReader(out.Bytes()), ReaderOptions{Memory: limit}, nil); err != nil {
-			t.Fatalf("at a limit of %d the writer took a row the reader refuses: %v", limit, err)
-		}
+		_, err = w.Close(nil)
+		return out.Bytes(), err
 	}
-	if taken == 0 || taken == 40 {
-		t.Errorf("%d of 40 limits took the row: the test does not reach the border", taken)
+	const from, to = 64 << 10, 256 << 10
+	lowest := from + sort.Search(to-from, func(i int) bool { _, err := write(int64(from + i)); return err == nil })
+	if lowest == from || lowest == to {
+		t.Fatalf("the border lies outside %d to %d", from, to)
+	}
+	data, err := write(int64(lowest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(bytes.NewReader(data), ReaderOptions{Memory: int64(lowest)}, nil); err != nil {
+		t.Fatalf("at a limit of %d the writer took a row the reader refuses: %v", lowest, err)
 	}
 }
 
