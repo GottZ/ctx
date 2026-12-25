@@ -279,10 +279,10 @@ async def main() -> None:
     took = gateway.module("second.attachments")
     taken = took.taken
 
-    def gone(files, homes):                             # after the front has noted them, and before the relay opens them
+    def gone(files, homes, room):                       # after the front has noted them, and before the relay opens them
         for file in files:
             (homes[file.home] / file.place / file.file).unlink()
-        return taken(files, homes)
+        return taken(files, homes, room)
     took.taken = gone
     await tell("a picture that is gone", ("what is this", ann), attached="a picture")
     took.taken = taken
