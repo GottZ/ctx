@@ -1227,8 +1227,8 @@ Not there yet:
 - the members' conversations begin anew when you switch it on, and again when you switch it off.
 
 You need Hermes 0.23.2 or newer, about 0.5 GB of memory for each profile, 236 MB of free disk for the first start of each
-and 118 MB more that are kept for the gateway, and room for `member_processes` (300) times the profiles, besides the
-gateway's own, under the container's limit of processes (`pids_limit`). `status` says where one of these does not hold.
+and 118 MB more that are kept for the gateway (twice and once `member_disk_free_mb`), and room for `member_processes`
+(300) times the profiles, besides the gateway's own, under the container's limit of processes (`pids_limit`). `status` says where one of these does not hold.
 
 What there is on your machine then:
 
@@ -1357,8 +1357,15 @@ What there is on your machine then:
   processor. This costs the other profile answers, again and again, and holds it for as long as the disk is full, which
   can be until you make room. On kernels before 6.7, or on a processor without the filter, it can also open connections
   to another second Hermes, until that has more than it may and is ended, or to the plugin's process, until that can
-  take no more: then no member profile gets answers, until its own second Hermes ends. None of this costs another profile
-  a conversation: none begins again without you. With `member_new_folders` above 0 that is not certain (above).
+  take no more: then no member profile gets answers, until its own second Hermes ends.
+
+  Two more things are open on every kernel. With sockets that it has mapped into its memory and closed, which nobody counts,
+  it can take all the ports this machine gives out: then no new connection goes out from the same network, the gateway's
+  own to Discord and to its model neither, for as long as that second Hermes runs. And it can keep connections open to
+  the plugin's first port, each of which is an open file of the gateway.
+
+  None of this costs another profile a conversation: none begins again without you. With `member_new_folders` above 0
+  that is not certain (above).
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
