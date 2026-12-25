@@ -409,8 +409,9 @@ def test_l2_source_says_whether_the_files_were_ever_here(mk):
     row(ulid(), {**state, "checked_out": False, "inode": folder_number(repo.root)})
     moved = repo.root.rename(repo.root.parent / "moved")
     assert ask(str(moved)) is False
-    row(ulid(), {**state, "checked_out": False})
-    assert ask(str(moved)) is None, "the older row may be about this one"
+    for older in ({}, {"inode": folder_number(moved).partition(":")[2]}):  # 0.1.8, and 0.1.9 without the file system
+        row(ulid(), {**state, "checked_out": False, **older})
+        assert ask(str(moved)) is None, "the older row may be about this one"
     repo.root.mkdir()
     assert ask(str(moved)) is True, "it is about a folder that is still there, and this one went out from here"
 

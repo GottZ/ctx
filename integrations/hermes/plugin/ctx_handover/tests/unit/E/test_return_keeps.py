@@ -398,6 +398,30 @@ def test_a_base_nobody_is_sure_of_is_named_before_anything_moves(kind, request):
         assert _assess(t, None, {**t.row.state, "unsure": "why"}).conflict.detail == "why"
 
 
+@pytest.mark.parametrize("sure", [True, False])
+def test_git_an_update_replaces_only_the_copy_it_belongs_to(trip, sure):
+    """A repository that came from the other machine and is clean here takes the next handover in place, but not that of
+    another clone that has the place of the first one there by now: what that one lacks was not deleted in this one."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for name in ("w.txt", "gone.txt"):
+        t.ra.write(name, "committed\n")
+    t.ra.commit_all("one")
+    t.go()
+    (t.b / "gone.txt").unlink()
+    came = {**t.row.state} if sure else {**t.row.state, "unsure": "why"}
+    planned = _assess(t, None, came)
+    assert planned.mode is (DestMode.UPDATE if sure else DestMode.FRESH)
+    assert sure or planned.conflict.detail == "why"
+    out, txn = t.pack(t.b, basis=t.basis(t.a)), t.txn()
+    row = MapRow(str(t.a), "peer", str(t.b), "in", state=came)
+    decision = TargetDecision("w0", str(t.a), DestMode.UPDATE, "map")
+    txn.prepare_item(_item(t.kind, t.b), decision, out.doc, out_row=row, in_row=row)
+    t.commit(txn)
+    assert (txn.dests()[0][1] == str(t.a)) is sure and (t.a / "gone.txt").exists() is not sure
+    assert sure or any("why; the copy went to a new folder" in w for w in txn.warnings)
+
+
 def test_git_a_repository_never_checked_out_there_is_not_updated_in_place(trip):
     """Also when somebody checked it out by hand there since: it has the last commit then, not what was uncommitted
     here. This machine knows from the answer of the handover, whatever version the other one runs."""
