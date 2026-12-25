@@ -641,8 +641,8 @@ def env_value(home: os.PathLike | str, key: str) -> Optional[str]:
 def exported_from_config(name: str, env: Mapping[str, str]) -> bool:
     """Whether Hermes wrote ``name`` into ``env`` itself, from the bot profile's config.yaml: its loader exports
     ``discord.allowed_roles`` as ``DISCORD_ALLOWED_ROLES`` (and the other gates likewise) and puts a marker beside each
-    (``gateway.bridged_env``, not on the published plugin API, read-only). Such a value says nothing config.yaml does not
-    say, and it stays for a while when the key is gone: the member role the plugin wrote is no entry of the operator's."""
+    (``gateway.bridged_env``, not on the published plugin API, read-only). Such a value is no setting of its own: it follows
+    config.yaml as Hermes loads it (:func:`as_loaded` says what that is now), and stays for a while when the key is gone."""
     try:
         from gateway.bridged_env import BRIDGED_ENV_MARKER_PREFIX, bridged_env_digest
     except ImportError:
@@ -2479,23 +2479,31 @@ def toolset_names() -> Optional[frozenset[str]]:
         return None
 
 
-def effective_config(config: dict[str, Any]) -> Optional[dict[str, Any]]:
+def effective_config(config: dict[str, Any], *, distinct: bool = True) -> Optional[dict[str, Any]]:
     """``config`` (a profile's ``config.yaml`` as plain data, as written) the way Hermes loads it for a routed turn:
     ``${VAR}`` references expanded, the administrator's managed overlay applied over every leaf, root model keys
     moved under ``model`` (``hermes_cli.config_effective._effective``, the pipeline of ``load_user_config_effective``
     that the gateway reads a routed profile with, ``gateway/run.py:_load_gateway_config``, applied to data in memory:
     without reading the file again, its last-good recovery or the backup it writes). Not on the published plugin
     API, and there is no public way to ask what Hermes makes of a profile's file; read-only. None without Hermes or
-    when it fails. Values stay in memory: callers show paths only."""
+    when it fails (``distinct`` as for :func:`to_plain`). Values stay in memory: callers show paths only."""
     try:
         from hermes_cli.config_effective import _effective
     except ImportError:
         return None
     try:
         out = _effective(dict(config))
-        return to_plain(out) if isinstance(out, dict) else None
+        return to_plain(out, distinct=distinct) if isinstance(out, dict) else None
     except Exception:
         return None
+
+
+def as_loaded(document: Any) -> Any:
+    """The bot profile's ``document`` as Hermes loads it (:func:`effective_config`): a user, a role or an allow-all that only
+    a ``${VAR}`` or the administrator's managed overlay sets is not in the file as written, and Hermes lets people in by it.
+    ``document`` itself where Hermes cannot say."""
+    loaded = effective_config(to_plain(document or {}, distinct=False), distinct=False)
+    return document if loaded is None else loaded
 
 
 def managed_env_values() -> Optional[dict[str, str]]:

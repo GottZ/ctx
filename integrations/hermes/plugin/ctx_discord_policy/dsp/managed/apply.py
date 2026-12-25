@@ -44,7 +44,7 @@ import hashlib
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Collection, Mapping, Optional
 
 from .. import __version__, hermes_api
 from ..store.file import _file_lock
@@ -202,6 +202,15 @@ def allowlist_roles(doc: Any) -> set[str]:
     return out
 
 
+def roles_let_in(doc: Any, without: Collection[str] = ()) -> set[str]:
+    """The roles Hermes lets in by ``doc`` (the default profile's file) once the entries ``without`` are out of it: its lists
+    as written, and as Hermes loads them (``hermes_api.as_loaded``)."""
+    doc = hermes_api.to_plain(doc or {}, distinct=False)
+    for path in docpath.discord_places(doc, ROLES_KEY[len(docpath.DISCORD_PREFIX):]):
+        docpath.set_(doc, path, [r for r in docpath.read_list(docpath.get(doc, path)[1])[0] if r not in without])
+    return allowlist_roles(doc) | allowlist_roles(hermes_api.as_loaded(doc))
+
+
 def owned_roles(led: dict) -> set[str]:
     """The member roles the ledger says the plugin added to the default profile's allowlist."""
     return owned(led, ROLES_KEY)
@@ -256,8 +265,11 @@ def _held(doc: Any, record: dict, key: str) -> set[str]:
 
 def _outside_roles(default_doc: Any, led: dict, env: dict[str, str]) -> dict[str, str]:
     """Roles in Hermes' Discord allowlist the plugin cannot take out -> where they are: entries of the file it did
-    not write, and ``DISCORD_ALLOWED_ROLES``."""
-    out = {role: "discord.allowed_roles" for role in allowlist_roles(default_doc) - owned_roles(led)}
+    not write, what Hermes makes of the file beside them, and ``DISCORD_ALLOWED_ROLES``."""
+    mine = owned_roles(led)
+    out = {role: "discord.allowed_roles" for role in allowlist_roles(default_doc) - mine}
+    for role in roles_let_in(default_doc, mine):
+        out.setdefault(role, "discord.allowed_roles as Hermes loads it (a ${VAR}, or the administrator's configuration)")
     for role in docpath.read_list(env.get("DISCORD_ALLOWED_ROLES"))[0]:
         out.setdefault(role, "DISCORD_ALLOWED_ROLES in the environment")
     return out

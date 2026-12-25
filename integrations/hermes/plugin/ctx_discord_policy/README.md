@@ -381,14 +381,16 @@ the server), or under `plugins.isolation: host` (no listener, no timer). `status
 the running gateway runs this version's check (its timer records version and process in `managed.json`), "on after
 the next gateway restart" when the gateway still runs an older version's, and "on from the next apply" before
 that; the gateway's log says once that it stands still while servers are let in and no apply of its version has
-run. Where the check itself fails, `status` says "NOT WORKING" and why, until one gets through, the operators get one
-direct message, and the log has the details; a server whose members it could not take out has a line of its own there.
-Messages that arrive before the check still run with the lost
+run. Where the check itself fails, `status` says "NOT WORKING" and why, until one gets through; the operators get a direct
+message when that begins, and the log has the details. A server whose members it could not take out has a line of its own
+in `status`. Messages that arrive before the check still run with the lost
 profile's settings, and where the lost profile is the general member profile, so does everyone else the catch-all
 route takes there (users on Hermes' allowlist, pairing, allowed bots): no member role lets them in. The
 last member role is not taken out where Hermes would then let everyone in (`allow_all_users`, allowed channels,
 with no user allowlist): the gateway says so instead, and the same when the role stays in the allowlist by an entry
-the plugin did not write or when neither the policy store nor the plugin's record names it.
+the plugin did not write or when neither the policy store nor the plugin's record names it. For both the plugin reads the
+default profile's `config.yaml` as Hermes loads it: a `${VAR}` in it, and what the administrator's managed configuration
+sets over it, count.
 
 ## What the plugin writes into Hermes' configuration
 
@@ -775,6 +777,10 @@ Up to 4.2.13 the gateway did not take members out when their member profile lost
 member profile loses the plugin"). Now it does: where a member profile of yours has lost one of them, its members are out
 after that apply, or after the first check that follows it. `hermes ctx-discord-policy status` says after the restart and the
 apply whether the check works.
+
+Up to 4.2.13 an apply from `/policy` in a gateway that had been restarted since the members were let in took them out again. Now it
+keeps them. If your `config.yaml` sets `allow_all_users` or allowed channels and no `discord.allow_from`, look whether
+`discord.allowed_roles` still names a role: without either list Hermes lets everyone in.
 
 ## Upgrading from 4.2.12
 

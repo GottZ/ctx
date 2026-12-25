@@ -293,7 +293,7 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
             entry = copy.deepcopy(base_entry)
             changes = apply_mod.take_out(doc, entry, remove)
             result.update(entry=entry, opens=manage.opened_without_lists(doc, env) if changes else None,
-                          held=apply_mod.allowlist_roles(doc) | held_by_env)
+                          held=apply_mod.roles_let_in(doc) | held_by_env)
             return [] if result["opens"] else changes
 
         done = apply_mod.write_default(base, edit)
@@ -315,8 +315,9 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
         for guild_id, profile, why, server in found:
             if server.roles & result.get("held", set()):
                 report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but its member role stays in Hermes' "
-                                            "allowlist by an entry the plugin did not write (discord.allowed_roles or "
-                                            "DISCORD_ALLOWED_ROLES): take it out there by hand")
+                                            "allowlist by an entry the plugin did not write (discord.allowed_roles, also "
+                                            "in the administrator's configuration, or DISCORD_ALLOWED_ROLES): take it out "
+                                            "there by hand")
                 final[ledger.WITHDRAWN].pop(guild_id, None)
                 continue
             roles = tuple(sorted(server.roles & removed.get(apply_mod.ROLES_KEY, set())))
@@ -396,7 +397,7 @@ _TIMERS: dict[str, _Timer] = {}
 _MESSENGERS: dict[str, Callable[[str], None]] = {}
 _TOLD: set[tuple[str, str, str]] = set()     # (home, server, why) of a server left as it is, told already
 _IDLE_TOLD: set[str] = set()                 # homes whose idle check (``WithdrawReport.idle``) was logged, until it acts
-_FAILING: dict[str, str] = {}                # home -> why its last check failed, while none has got through since
+_FAILING: dict[str, tuple[type, str]] = {}   # home -> what its last check failed with, while none has got through since
 
 
 def _stamp(base: Path, trouble: dict[str, Any]) -> None:
@@ -464,17 +465,19 @@ def _check(base: Path) -> None:
 
 
 def _tell_failed(base: Path, exc: Exception) -> str:
-    """Why a check failed, for ``status``. The log names each reason once until a check gets through, with its traceback;
-    the operators are told of the first (the timer checks every :data:`INTERVAL` seconds)."""
+    """Why a check failed, for ``status``. Until one gets through, the log has each kind of failure once, with its traceback,
+    and the operators are told of the first (the timer checks every :data:`INTERVAL` seconds, and a text can differ each
+    time: the name of a temporary file)."""
     from . import ledger
 
     why = f"{ledger.FILENAME} {exc.reason}" if isinstance(exc, ledger.LedgerError) else f"{type(exc).__name__}: {exc}"
     with _GUARD:
         before = _FAILING.get(str(base))
-        _FAILING[str(base)] = why
-    if why != before:
-        logger.error("ctx_discord_policy: the check whether a member profile lost the second line failed; until one gets "
-                     "through, no member is taken out (the next runs within %.0f s)", INTERVAL, exc_info=exc)
+        if before is not None and before[0] is type(exc):
+            return before[1]
+        _FAILING[str(base)] = (type(exc), why)
+    logger.error("ctx_discord_policy: the check whether a member profile lost the second line failed; until one gets "
+                 "through, no member is taken out (the next runs within %.0f s)", INTERVAL, exc_info=exc)
     if before is None:
         tell_operators(base, _FAILED.format(why=why)[:NOTICE_LIMIT], "the failed check of the member profiles")
     return why

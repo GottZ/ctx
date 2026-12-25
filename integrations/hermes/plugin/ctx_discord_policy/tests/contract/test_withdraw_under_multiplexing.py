@@ -63,6 +63,49 @@ def test_a_role_the_operator_set_in_the_environment_is_named_and_not_called_take
     assert len(out["told"]) == 1 and "DISCORD_ALLOWED_ROLES" in out["told"][0], out["told"]
 
 
+def _administrator(folder: Path, text: str) -> dict:
+    """The environment of a gateway whose administrator manages ``text`` of every profile's configuration."""
+    folder.mkdir()
+    (folder / "config.yaml").write_text(text, encoding="utf-8")
+    return {"HERMES_MANAGED_DIR": str(folder)}
+
+
+def test_a_role_the_administrator_sets_is_named_and_not_called_taken_out(root, tmp_path):
+    """Hermes lays the administrator's list over the profile's: the role is let in whatever config.yaml says."""
+    out = gateway(root, "lost", **_administrator(tmp_path / "managed", f"discord:\n  allowed_roles: ['{GUILD}']\n"))
+    assert out["after"] is True and out["withdrawn"] == [] and out["let_in"] == [GUILD], out
+    assert len(out["told"]) == 1 and "the administrator's configuration" in out["told"][0], out["told"]
+
+
+def _open_without_a_list(root: Path, value) -> None:
+    """Everybody is let in as soon as neither a user nor a role is on a list."""
+    def edit(doc):
+        doc["discord"].pop("allow_from")
+        if value is not None:
+            doc["discord"]["allow_all_users"] = value
+    edit_config(root, edit)
+
+
+@pytest.mark.parametrize("where", ["config.yaml", "a ${VAR}", "the administrator"])
+def test_the_last_role_stays_where_everybody_would_be_let_in_without_it(root, tmp_path, where):
+    _open_without_a_list(root, {"config.yaml": True, "a ${VAR}": "${EVERYBODY}"}.get(where))
+    env = {}
+    if where == "a ${VAR}":
+        (root / ".env").write_text("EVERYBODY=true\n", encoding="utf-8")
+    elif where == "the administrator":
+        env = _administrator(tmp_path / "managed", "discord:\n  allow_all_users: true\n")
+    out = gateway(root, "lost", **env)
+    assert out["roles"] == [GUILD] and out["withdrawn"] == [], out
+    assert len(out["told"]) == 1 and "lets everyone in" in out["told"][0], out["told"]
+
+
+def test_pausing_the_last_server_from_the_gateway_does_not_let_everybody_in(root):
+    """Red on 4.2.13: the role Hermes had exported counted as one that stays on the list."""
+    _open_without_a_list(root, True)
+    out = gateway(root, "paused")
+    assert out["roles"] == [GUILD] and "let everyone in" in out["said"], out
+
+
 def test_a_variable_reads_the_same_wherever_the_plugin_asks(root):
     (root / ".env").write_text(f"DISCORD_ALLOWED_ROLES={ANOTHER_ROLE}\n", encoding="utf-8")
     (root / "profiles" / "members" / ".env").write_text("DISCORD_ALLOWED_ROLES=1\nDISCORD_ALLOWED_USERS=2\n",

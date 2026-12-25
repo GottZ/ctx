@@ -15,12 +15,18 @@ restart the gateway, then apply.
   (`withdraw_on_lost_second_line`, on by default) failed each time in a gateway that serves several profiles: it asked Hermes for
   the environment's allowlists outside of any profile, which Hermes refuses there. The members of such a server kept their access,
   in a profile without the plugin's checks or with Hermes' default tools. Affected is a bot whose member profile lost one of the
-  two while the gateway ran; the gateway's log then names `UnscopedSecretError` every 30 seconds. The plugin now names the profile
-  whose environment it asks for, in every place it reads one. The contract suite runs this in a gateway process that Hermes itself
-  set up for several profiles, on every Hermes version it tests.
+  two while the gateway ran; the gateway's log then names `UnscopedSecretError` every 30 seconds. The plugin now asks for the
+  environment of a profile by its name, wherever it decides who is let in. The contract suite runs this in a gateway process that
+  Hermes itself set up for several profiles, on every Hermes version it tests.
+- **An apply from `/policy` no longer takes the last role out where that lets everybody in.** Where `allow_all_users` or allowed
+  channels are set and no user allowlist is, Hermes lets everyone in once the last role is off its list. The plugin refuses to write
+  that; in the running gateway it did not notice, because Hermes keeps a copy of the list in its own environment (below). If you
+  have such a setting and applied, paused or removed a server from Discord, look whether `discord.allowed_roles` still names a role,
+  and set `discord.allow_from`. The same guard now also sees such a setting, or a role, that comes from a `${VAR}` in `config.yaml`
+  or from the administrator's managed configuration.
 - **A check that fails is no longer silent.** `status` says "NOT WORKING" and why, until a check gets through, and it names each
-  server whose members could not be taken out, with the reason. The operators get one direct message. Before, only the gateway's
-  log said so, and `status` said "on".
+  server whose members could not be taken out, with the reason. The operators get a direct message when it begins. Before, only the
+  gateway's log said so, and `status` said "on".
 
 ### Fixed
 

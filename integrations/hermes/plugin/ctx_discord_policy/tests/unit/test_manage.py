@@ -570,9 +570,10 @@ def test_a_configuration_that_cannot_be_read_counts_as_managed_where_the_plugin_
     assert not hooks.managing(world.root)
 
 
-@pytest.mark.parametrize("action, where", [("uninstall", "file"), ("apply", "file"), ("apply", "environment")])
+@pytest.mark.parametrize("action, where", [("uninstall", "file"), ("apply", "file"), ("apply", "environment"),
+                                           ("apply", "administrator")])
 def test_with_the_store_and_the_ledger_lost_the_routes_stay_while_the_allowlist_holds_an_entry_the_plugin_did_not_write(
-        world, action, where):
+        world, monkeypatch, action, where):
     """The plugin's data directory is lost (``policy.json`` and ``managed.json`` together): nobody knows the member
     role any more, and its entry in Hermes' allowlist is foreign now. The plugin's routes in config.yaml, which the
     ledger does not know, stay then, with the catch-all route and multiplexing, run after run, or the role's
@@ -584,17 +585,22 @@ def test_with_the_store_and_the_ledger_lost_the_routes_stay_while_the_allowlist_
 
     admitted(world)
     shutil.rmtree(hermes_api.plugin_data_dir(world.root))
-    if where == "environment":                       # the file holds no foreign entry; the environment does
+    if where in ("environment", "administrator"):    # the file holds no foreign entry; one of these does
         cfg = world.read("default")
         cfg["discord"]["allowed_roles"] = []
         world.write("default", cfg)
+    managed = {"administrator": [ROLE]}.get(where, [])
+    if where == "environment":
         world.env["DISCORD_ALLOWED_ROLES"] = ROLE
+    elif where == "administrator":                   # Hermes lays the administrator's list over the file's
+        monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {
+            **config, "discord": {**(config.get("discord") or {}), **({"allowed_roles": list(managed)} if managed else {})}})
     for _ in range(2):
         if action == "uninstall":
             report = manage.uninstall(BOT, by=OP, root=world.root)
         else:
             report = manage.reconcile(BOT, root=world.root)
-        assert ROLE in (roles(world) if where == "file" else [world.env["DISCORD_ALLOWED_ROLES"]])
+        assert ROLE in {"file": roles(world), "environment": [world.env.get("DISCORD_ALLOWED_ROLES")]}.get(where, managed)
         own = _own_routes(world)
         assert "ctx_discord_policy:catch-all" in own and f"ctx_discord_policy:server:{GUILD}:members" in own, own
         assert world.read("default")["multiplex_profiles"] is True
@@ -606,6 +612,7 @@ def test_with_the_store_and_the_ledger_lost_the_routes_stay_while_the_allowlist_
     cfg["discord"]["allowed_roles"] = []
     world.write("default", cfg)
     world.env.pop("DISCORD_ALLOWED_ROLES", None)
+    managed.clear()
     report = manage.reconcile(BOT, root=world.root)
     assert _own_routes(world) == [] and not any("managed.json" in p for p in report.problems)
 

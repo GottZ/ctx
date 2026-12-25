@@ -580,11 +580,11 @@ def uninstall_problems(plan: Report, root: Optional[Path] = None) -> list[str]:
 
 def admitted_without_role(root: Path, doc: Any) -> list[str]:
     """Who Hermes lets into the bot without a member role written by the plugin, operators aside (the setting, and
-    the ids the plugin wrote into the admin lists as operators), by ``doc`` (the default profile's config.yaml) and
-    the environment (the default home's and the running gateway's): users on its allowlist, everyone, other bots,
+    the ids the plugin wrote into the admin lists as operators), by ``doc`` (the default profile's config.yaml, as Hermes
+    loads it: ``hermes_api.as_loaded``) and the environment (the default home's and the running gateway's): users on its allowlist, everyone, other bots,
     roles in its allowlist, the members of allowed channels, pairing. Each reason as text; none: nobody but the
     operators and the plugin's member roles."""
-    env = admission_env(root)
+    doc, env = hermes_api.as_loaded(doc), admission_env(root)
     operators = set(config.operators(root)) | _written_operators(root)
     out = []
     users = _discord_users(doc, env) + _env_list(env, "GATEWAY_ALLOWED_USERS")
@@ -623,7 +623,9 @@ def opened_without_lists(doc: Any, env: dict[str, str]) -> Optional[str]:
     """Why Hermes would let everyone in (or everyone in some channels) by ``doc`` (the default profile's
     config.yaml) and ``env`` (:func:`admission_env`), because neither a user nor a role allowlist is left for Discord
     (``adapter.py:_discord_message_admission``: allow-all and allowed channels count only then); None when one is
-    left, or nothing would open. Taking the last member role out must not open the bot that way."""
+    left, or nothing would open. Taking the last member role out must not open the bot that way. Read as Hermes loads the
+    file (``hermes_api.as_loaded``)."""
+    doc = hermes_api.as_loaded(doc)
     if _discord_users(doc, env) or _discord_roles(doc, env):
         return None
     if _allow_all(doc, env):

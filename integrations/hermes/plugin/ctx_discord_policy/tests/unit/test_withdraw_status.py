@@ -124,8 +124,10 @@ def test_a_check_that_fails_is_named_by_status_and_told_once_until_one_gets_thro
     monkeypatch.setattr(withdraw, "_FAILING", {})
     caplog.set_level(logging.WARNING, logger="ctx_discord_policy")
 
-    def unreadable(home, keys):
-        raise RuntimeError("no profile scope")
+    numbers = iter(range(1, 9))
+
+    def unreadable(home, keys):                            # the text differs each time, as with a temporary file's name
+        raise RuntimeError(f"no profile scope ({next(numbers)})")
 
     def logged(part: str) -> int:
         return sum(part in r.getMessage() for r in caplog.records)
@@ -136,7 +138,7 @@ def test_a_check_that_fails_is_named_by_status_and_told_once_until_one_gets_thro
             withdraw._check(world.root)
     assert ROLE in roles(world)                            # they are still let in: that is what has to be said
     state = _state(world)
-    assert "NOT WORKING" in state and "RuntimeError: no profile scope" in state and "keep their access" in state, state
+    assert "NOT WORKING" in state and "RuntimeError: no profile scope (1)" in state and "keep their access" in state, state
     assert "checks every 30 s and" not in state, state
     assert len(told) == 1 and "no profile scope" in told[0] and "discord.allowed_roles" in told[0], told
     assert logged("lost the second line failed") == 1
