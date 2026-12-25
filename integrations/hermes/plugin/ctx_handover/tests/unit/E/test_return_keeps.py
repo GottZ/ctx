@@ -876,6 +876,56 @@ def test_git_a_link_in_place_of_the_folder_of_a_file_hidden_from_git_arrives(tri
     assert (landed == t.a) == (not mine) and (not mine or r.path(name).read_text() == MINE)
 
 
+@pytest.mark.parametrize("behind", ["nothing", "another file", "a file in its place"])
+@pytest.mark.parametrize("why", ["ignored", "held back"])
+def test_git_a_link_that_stays_there_does_not_undo_the_file_hidden_from_git_behind_it(trip, why, behind):
+    """The link has the place of the file's folder. It is not in the pack, so the index's version of the file is."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    folder = "conf" if why == "ignored" else "id_rsa"
+    r.write(folder + "/deep/l.txt", "committed\n")
+    r.write("other/o.txt", "o\n")
+    r.commit_all("one")
+    r.write(folder + "/deep/l.txt", MINE)
+    t.go()
+    far = RepoBuilder(t.b)
+    far.run("update-index", "--skip-worktree", folder + "/deep/l.txt")
+    if why == "ignored":
+        far.write(".git/info/exclude", "/conf\n")
+    shutil.rmtree(t.b / folder)
+    if behind == "a file in its place":
+        far.write(folder, KEY)
+    else:
+        far.path(folder).symlink_to("other")
+    if behind == "another file":
+        far.write("other/deep/l.txt", "there\n")
+    assert t.back() == t.a
+    assert r.path(folder + "/deep/l.txt").read_text() == MINE and t.named(folder + "/deep/l.txt")
+
+
+@pytest.mark.parametrize("link", ["travels", "is ignored"])
+def test_git_a_tracked_secret_behind_a_link_there_stays_there(trip, link):
+    """git refuses to be told of a path behind a link. What was staged of the file does not leave either."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write("conf/.env", "A=committed\n")
+    r.write("other/o.txt", "o\n")
+    r.commit_all("one")
+    t.go()
+    far = RepoBuilder(t.b)
+    far.write("conf/.env", "TOKEN=staged there\n")
+    far.add("conf/.env")
+    oid = far.out("rev-parse", ":conf/.env").strip()
+    shutil.rmtree(t.b / "conf")
+    far.path("conf").symlink_to("other")
+    if link == "is ignored":
+        far.write(".git/info/exclude", "/conf\n")
+    assert t.back() == t.a
+    assert (os.path.islink(t.a / "conf")) == (link == "travels")
+    known = r.out("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
+    assert oid and oid not in known and r.out("rev-parse", "HEAD:conf/.env").strip() in known
+
+
 @pytest.mark.parametrize("filemode", ["true", "false"])
 def test_git_an_executable_bit_the_other_machine_hides_from_git_stays_here(trip, filemode):
     """No commit has it. A repository that is told not to look at that bit has no change in it."""

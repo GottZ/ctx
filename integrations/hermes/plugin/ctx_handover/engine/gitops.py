@@ -351,6 +351,20 @@ def pathspec_path(spec: str) -> bytes:
     return decode_pathspec(spec)[len(b":(exclude,literal)") :]
 
 
+def no_folder_above(root: Path, rel: bytes, known: dict[bytes, bool]) -> bool:
+    """Has a link or a file the place of a folder above ``rel``? What lies behind such a link is not the path git
+    tracks. ``known`` keeps the answer for each folder."""
+    above = rel.rpartition(b"/")[0]
+    if not above:
+        return False
+    if above not in known:
+        known[above] = no_folder_above(root, above, known)
+        if not known[above]:
+            with contextlib.suppress(OSError):  # nothing there
+                known[above] = not stat.S_ISDIR(os.lstat(os.path.join(os.fsencode(root), above)).st_mode)
+    return known[above]
+
+
 # ---------------------------------------------------------------------------------------------------------
 # Environment spec and runner
 # ---------------------------------------------------------------------------------------------------------
@@ -1153,8 +1167,9 @@ def compute_state(
     The work tree's index is copied into ``scratch``; every new object goes to ``objdir`` (``GIT_OBJECT_DIRECTORY``;
     the repository's objects are an alternate). Paths named by ``exclude_pathspecs`` are reset to HEAD in the index
     copy (a denied file staged in the index never leaves) and skipped by ``git add -A`` (they keep the index
-    copy's content in the work-tree tree). Unmerged entries are refused unless ``force`` (then their work-tree
-    content is taken).
+    copy's content in the work-tree tree). One with a link or a file above it is only reset: git finds nothing to add
+    there and refuses to be told of a path behind a link. Unmerged entries are refused unless ``force`` (then their
+    work-tree content is taken).
 
     ``profile``/``filter_names`` (M22): the source uses the default (the user's own repository, the user's own
     drivers). A target recomputing a destination that may hold received files passes the filter names the
@@ -1210,11 +1225,16 @@ def compute_state(
     if idx1.is_file():
         shutil.copy2(idx1, idx2)
     nested = nested_repositories(git, root, cancelled=cancelled, spec=spec)
+    folders: dict[bytes, bool] = {}
     ps_w = _write_pathspec_file(
         scratch / "add.ps",
         [
             b":(top)",
-            *(decode_pathspec(s) for s in exclude_pathspecs),
+            *(
+                decode_pathspec(s)
+                for s, path in zip(exclude_pathspecs, excluded_paths, strict=True)
+                if not no_folder_above(root, path, folders)
+            ),
             *(b":(exclude,literal)" + n for n in nested),
         ],
     )

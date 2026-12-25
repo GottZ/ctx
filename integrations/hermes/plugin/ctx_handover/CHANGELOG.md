@@ -10,8 +10,8 @@
   Nobody was told. The way back then put the last commit's version over uncommitted changes to it here. It is named now
   and stays here as it is, like a file that was edited there. In a sparse checkout git takes such files away itself;
   there a missing one is no change.
-- **A handover from a repository with such a file** failed ("beyond a symbolic link") when a link had the place of a
-  folder above it and another file lay behind that link.
+- **A link in place of a folder** above such a file, or above a tracked `.env`, ended the handover ("beyond a symbolic
+  link"). When git ignores the link, or it is held back, the file is named and stays here as it is.
 
 ## 0.1.10
 

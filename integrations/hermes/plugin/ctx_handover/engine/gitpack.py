@@ -50,6 +50,7 @@ from .gitops import (
     leave_out,
     lfs_pointer_blobs,
     name_report,
+    no_folder_above,
     object_format,
     put_bytes,
     put_left,
@@ -194,16 +195,6 @@ _WITHHOLDS = frozenset({"secret", "hermes", "unreadable"})
 reads nothing through a linked folder."""
 
 
-def _behind_link(root: Path, rel: bytes, known: dict[bytes, bool]) -> bool:
-    """Is a folder above ``rel`` a link here? ``known`` keeps the answer for each folder."""
-    above = rel.rpartition(b"/")[0]
-    if not above:
-        return False
-    if above not in known:
-        known[above] = _behind_link(root, above, known) or _abs(root, above).is_symlink()
-    return known[above]
-
-
 def _unwatched_changes(
     git: Git,
     root: Path,
@@ -214,10 +205,10 @@ def _unwatched_changes(
 ) -> list[bytes]:
     """The paths among ``marked`` (``assume-unchanged``, ``skip-worktree``, each with its tag of ``ls-files -v``) that
     are not what the index has: another content, target or executable bit, something else in their place, or nothing
-    there. git packs the index's and says nothing. Not named are a folder in their place of which git packs a file
-    (``left``: the untracked ones it does not) and a path behind a link that took the place of a folder: the index's is
-    gone from the pack then, and git refuses a pathspec behind a link. Nor is what a sparse checkout does not have: git
-    took it away itself."""
+    there. git packs the index's and says nothing. A path below a link or a file that took the place of a folder is
+    named too: git packs the index's when it does not pack what is there (ignored, held back). Not named are a folder in
+    their place of which git packs a file (``left``: the untracked ones it does not), then the index's is gone, and what
+    a sparse checkout does not have: git took it away itself."""
     if not marked:
         return []
     staged: dict[bytes, list[bytes]] = {}
@@ -227,10 +218,11 @@ def _unwatched_changes(
             staged[path] = meta.split()
     asked = ["config", "--type=bool", "--get-regexp", r"^core\.(sparsecheckout|filemode|symlinks)$"]
     core = dict(line.split() for line in git.run(asked, cwd=root, spec=spec, check=False).stdout.splitlines())
-    links: dict[bytes, bool] = {}
+    folders: dict[bytes, bool] = {}
     here, changed = [], []
     for rec, (kind, oid, *_) in sorted(staged.items()):
-        if _behind_link(root, rec, links):
+        if no_folder_above(root, rec, folders):
+            changed.append(rec)
             continue
         path = _abs(root, rec)
         try:
