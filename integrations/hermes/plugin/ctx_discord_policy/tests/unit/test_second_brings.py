@@ -172,9 +172,10 @@ def test_without_a_snapshot_the_tool_says_so(second, how):
 
 
 def test_of_two_messages_of_one_person_the_last_ones_counts(second):
-    second.facts.update(m1=facts(count=1), m2=facts(count=2))
+    second.facts.update(m1=facts(count=1, quotes_member="[of one]"), m2=facts(count=2, quotes_member="[of two]"))
     second.turn(marked("one", key=second.running.key) + "\n" + marked("two", id="m2", key=second.running.key))
     assert second.answers[0]["count"] == 2
+    assert "[of " not in second.running.broker.asked[0]["system"]           # which of them quoted it, nobody could tell
 
 
 def test_what_an_earlier_turn_left_is_taken_away_first(second):
@@ -197,6 +198,47 @@ def test_what_cannot_be_taken_away_ends_the_turn(second, monkeypatch):
         raise PermissionError(name)
     monkeypatch.setattr(history, "_remove", refused)
     assert second.turn(marked("hello", key=second.running.key)) == hooks.TURN_REFUSED and second.running.broker.asked == []
+
+
+@pytest.mark.parametrize("written", [True, False])
+def test_the_next_turns_snapshot_stays_when_the_one_before_ends_late(tmp_path, written):
+    """Hermes gives a turn up and begins the next one of the conversation, while the relay still ends the first."""
+    (tmp_path / "run").mkdir()
+    until = time.time() + 900
+    first, second = (history.Snapshot(tmp_path / "run", "s1", {"refusal": word}, until) for word in ("one", "two"))
+    folder = tmp_path.joinpath("run", "hermes", *history_tool.PLACE)
+    first.begin()
+    if written:
+        first.write()
+    second.begin()
+    assert list(folder.iterdir()) == []
+    first.write()                                       # its last sign of life
+    assert list(folder.iterdir()) == []
+    second.write()
+    first.end()
+    assert json.loads((folder / history_tool.file_name("s1")).read_text(encoding="utf-8"))["refusal"] == "two"
+    second.end()
+    assert list(folder.iterdir()) == []
+
+
+def test_what_lies_in_one_profiles_folder_keeps_no_other_waiting(tmp_path, monkeypatch):
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+    names, going, done = history._names, threading.Event(), []
+
+    def slowly(run):
+        if run.name == "a":
+            going.wait(30)
+        return names(run)
+    monkeypatch.setattr(history, "_names", slowly)
+    slow = threading.Thread(target=history.Snapshot(tmp_path / "a", "s1", None, 0).begin)
+    slow.start()
+    other = threading.Thread(target=lambda: (history.Snapshot(tmp_path / "b", "s1", None, 0).begin(), done.append(True)))
+    other.start()
+    other.join(20)
+    assert done == [True]
+    going.set()
+    slow.join(20)
 
 
 def test_a_disk_that_is_full_costs_the_history_and_not_the_answer(second, monkeypatch):
@@ -407,6 +449,22 @@ def test_another_file_in_the_place_of_the_picture_is_not_read(second, cache, wha
         Path(path).write_bytes({"another picture": PNG, "longer": PNG + b"more", "shorter": PNG[:-1]}[what])
     text, pictures = sent(second, files)
     assert pictures == [] and attachments.GONE in text
+
+
+@posix
+@pytest.mark.parametrize("what", ["a link to it", "a FIFO"])
+def test_what_takes_the_pictures_place_after_the_look_at_it_is_not_read_either(world, cache, monkeypatch, what):  # noqa: F811
+    path = picture(cache)
+    (file,) = attachments.noted(event_with([path], ["image/png"]), homes(world))
+    before = os.lstat(path)
+    os.rename(path, world.root / "elsewhere.png")
+    os.symlink(world.root / "elsewhere.png", path) if what == "a link to it" else os.mkfifo(path)
+    monkeypatch.setattr(attachments, "os", SimpleNamespace(**{**vars(os), "lstat": lambda _: before}))
+    read = []
+    thread = threading.Thread(target=lambda: read.append(attachments._read(file, homes(world))), daemon=True)
+    thread.start()
+    thread.join(20)                                     # nobody ever writes into the FIFO
+    assert read == [None]
 
 
 @posix

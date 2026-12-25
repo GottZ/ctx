@@ -30,9 +30,17 @@ description: "The recent messages of the Discord channel a member wrote in. Writ
 provides_tools: [{history_tool.HISTORY_TOOL}]
 """
 
-_LOCK = threading.Lock()
-_NOW: dict[tuple[str, str], "Snapshot"] = {}        # whose snapshot lies there: run folder and file -> the turn
-_SWEPT: set[str] = set()                            # the run folders nothing of an earlier process is left in
+
+class _Folder:
+    """One second Hermes' folder. A lock of its own: what lies in one keeps no other profile's turns waiting."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.now: dict[str, "Snapshot"] = {}        # file -> the turn whose snapshot lies there
+        self.swept = False                          # nothing of an earlier process is left in it
+
+
+_FOLDERS: dict[str, _Folder] = {}
 
 
 @functools.cache
@@ -49,30 +57,30 @@ class Snapshot:
     def __init__(self, run: Path, session: str, said: Optional[Mapping[str, Any]], until: float) -> None:
         self.run, self.said = Path(run), None if said is None else {**said, "until": until}
         self.name = history_tool.file_name(session)
-        self._place = (str(self.run), self.name)
+        self._of = _FOLDERS.setdefault(str(self.run), _Folder())
         self.there = said is None                   # nothing (more) to be written
 
     def begin(self) -> None:
         """What an earlier turn of the conversation left is gone when this returns: it may be of another message. Raises
         ``OSError`` where it cannot be taken away."""
-        with _LOCK:
-            _NOW[self._place] = self
-            if str(self.run) not in _SWEPT:         # a gateway that was killed took nothing away
+        with self._of.lock:
+            self._of.now[self.name] = self
+            if not self._of.swept:                  # a gateway that was killed took nothing away
                 try:
                     for name in _names(self.run):
                         _remove(self.run, name)
                 except OSError:                     # no other conversation's keeps this turn from its answer
                     logger.warning("ctx_discord_policy: what an earlier gateway left in %s could not be taken away", self.run,
                                    exc_info=True)
-                _SWEPT.add(str(self.run))
+                self._of.swept = True
             _remove(self.run, self.name)
 
     def write(self) -> None:
         """Does nothing once it is there, and where the second Hermes' folder is not there yet: then once more."""
         from ..broker.second_hermes import put
 
-        with _LOCK:
-            if self.there or _NOW.get(self._place) is not self:
+        with self._of.lock:
+            if self.there or self._of.now.get(self.name) is not self:
                 return
             try:
                 put(self.run, os.path.join("hermes", *history_tool.PLACE, self.name), json.dumps(self.said))
@@ -84,10 +92,10 @@ class Snapshot:
             self.there = True
 
     def end(self) -> None:
-        with _LOCK:
-            if _NOW.get(self._place) is not self:   # the next turn's by now
+        with self._of.lock:
+            if self._of.now.get(self.name) is not self:         # the next turn's by now
                 return
-            del _NOW[self._place]
+            del self._of.now[self.name]
             try:
                 _remove(self.run, self.name)
             except OSError:

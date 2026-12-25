@@ -68,8 +68,7 @@ class File:
 
     def note(self, what: str) -> str:
         """One line that says so to the model, in brackets, as the plugin and Hermes say such things."""
-        name = defuse(sanitize_value(self.name, limit=100))
-        kind = defuse(sanitize_value(self.kind, limit=60))
+        name, kind = (defuse(sanitize_value(text, limit=100)) for text in (self.name, self.kind))
         about = f"{name} ({kind})" if name and kind else name or kind
         return f"[{what}{': ' + about if about else ''}.]"
 
