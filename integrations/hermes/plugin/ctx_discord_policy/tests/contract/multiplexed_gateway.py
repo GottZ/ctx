@@ -2,14 +2,15 @@
 
 Hermes' configuration loaded as a starting gateway loads it (``gateway.run.load_gateway_config_for_runner``): with a member
 profile there it multiplexes, and from then on Hermes refuses to read a credential or an allowlist from the environment
-outside a profile's scope (``agent.secret_scope.UnscopedSecretError``). The Discord adapter's gates are taken in the bot
-profile's scope, as ``connect()`` does. A process of its own, because Hermes keeps that mode, and the environment it froze
+outside a profile's scope (``agent.secret_scope.UnscopedSecretError``). The gateway connects its bot without such a scope as
+it starts (``GatewayRunner.start``), and every event of the bot runs like its connection: in :data:`CONNECTION`. With
+``CONNECTED_AGAIN_WITH`` set the bot is connected anew in the scope of its profile, while ``.env`` says that. A process of its own, because Hermes keeps that mode, and the environment it froze
 for it, as long as the process lives. With ``ALONE`` set it serves the bot's profile only, as where another profile has a
 gateway of its own. Prints one line of JSON."""
 
 from __future__ import annotations
 
-import contextlib
+import contextvars
 import json
 import os
 import subprocess
@@ -68,9 +69,16 @@ def roles() -> list:
     return (hermes_api.read_config_raw(ROOT).get("discord") or {}).get("allowed_roles") or []
 
 
-def bots_scope():
-    """Where every event of the connected adapter runs."""
-    return contextlib.nullcontext() if "ALONE" in os.environ else _profile_runtime_scope(ROOT)
+CONNECTION = contextvars.copy_context()        # where the bot is connected, and each of its events runs
+
+
+def connected_again(world) -> None:
+    """After trouble on the line, or by Hermes' own watch over its adapters. The scope stays as long as the connection."""
+    global CONNECTION
+    (ROOT / ".env").write_text(os.environ["CONNECTED_AGAIN_WITH"], encoding="utf-8")
+    CONNECTION = contextvars.copy_context()
+    CONNECTION.run(_profile_runtime_scope(ROOT).__enter__)
+    CONNECTION.run(world.adapter._derive_connect_gates)
 
 
 def who_comes_in(world, number: int) -> dict:
@@ -79,8 +87,7 @@ def who_comes_in(world, number: int) -> dict:
     for name, who, channel in (("member", world.d.member, world.d.channel), ("operator", world.d.operator, world.d.channel),
                                ("stranger", world.d.stranger, world.d.other_channel)):
         number += 1
-        with bots_scope():
-            out[name] = admit(world, message(world, who, channel, number, "hi"))[0]
+        out[name] = CONNECTION.run(admit, world, message(world, who, channel, number, "hi"))[0]
     return out
 
 
@@ -98,10 +105,12 @@ def lost(world) -> dict:
     """The member profile's config.yaml goes while the bot profile's timer runs, on its own thread."""
     told: list = []
     withdraw.set_messenger(ROOT, told.append)
+    if "CONNECTED_AGAIN_WITH" in os.environ:
+        connected_again(world)
     before = who_comes_in(world, 320)
     since_the_start()
     (MEMBERS / "config.yaml").unlink()
-    withdraw.start(ROOT, interval=0.1)
+    CONNECTION.run(withdraw.start, ROOT, interval=0.1)
     until = time.monotonic() + 90                                   # up to four processes that load Hermes, one after the other
     while time.monotonic() < until and not told:
         time.sleep(0.05)
@@ -167,7 +176,7 @@ except apply.Refused as exc:
 def paused_outside(world) -> dict:
     """The operator pauses the only server on the command line, once the timer has run in the gateway."""
     before = who_comes_in(world, 340)
-    withdraw.start(ROOT, interval=0.1)
+    CONNECTION.run(withdraw.start, ROOT, interval=0.1)
     record = hermes_api.plugin_data_dir(ROOT) / running.FILENAME
     until = time.monotonic() + 20
     while time.monotonic() < until and not record.exists():
@@ -189,8 +198,7 @@ def main() -> None:
     if "ALONE" in os.environ:
         gateway_multiplex_mode.implicit_multiplex_blocker = lambda *_, **__: "a profile has a gateway of its own"
     config = load_gateway_config_for_runner()
-    with bots_scope():
-        world = _hermes_objects(ROOT, config)
+    world = CONNECTION.run(_hermes_objects, ROOT, config)
     out = {"multiplexes": bool(config.multiplex_profiles) and is_multiplex_active(),
            **{"lost": lost, "reads": reads, "started_with": started_with, "applies": applies,
               "paused": paused, "paused_outside": paused_outside}[sys.argv[2]](world)}

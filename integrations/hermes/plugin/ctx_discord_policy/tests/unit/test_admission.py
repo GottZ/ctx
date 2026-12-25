@@ -81,15 +81,15 @@ def asked(world, monkeypatch):  # noqa: F811
         asked.append(question)
         return world.answer() if callable(world.answer) else world.answer
 
-    def views(home, pid, has, names) -> list:
-        asked.has = has
+    def views(home, pid, held, settled, names) -> list:
+        asked.has = held
         return [hermes_api.View(dict(world.env_now), {}, None)]
 
     asked = type("Asked", (list,), {})()
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hermes_api, "config_as_written", lambda home, doc: repr(doc).encode())
     monkeypatch.setattr(hermes_api, "views", views)
-    monkeypatch.setattr(running, "known", lambda root, start, names: world.has)
+    monkeypatch.setattr(running, "known", lambda root, start, names: world.has or (running.Known() if start.pid is None else None))
     monkeypatch.setattr(admission, "_answers", answers)
     monkeypatch.setattr("dsp.managed.liveness.gateway_start", lambda root: world.start)
     monkeypatch.setattr(admission, "_LAST", {})
@@ -137,8 +137,8 @@ def test_from_outside_what_the_running_gateway_started_with_is_not_guessed(world
     assert admission.ask(world.root, {"b": 1}).unknown is None              # older than the gateway, which goes by them
     os.utime(world.root / name, (started + 60, started + 60))
     assert "restart the gateway" in admission.ask(world.root, {"b": 1}).unknown
-    world.has = "what it wrote down"
-    assert admission.ask(world.root, {"b": 1}).unknown is None and asked.has == "what it wrote down"
+    world.has = running.Known(("what it wrote down",))
+    assert admission.ask(world.root, {"b": 1}).unknown is None and asked.has == ("what it wrote down",)
 
 
 def test_a_link_that_leads_elsewhere_now_counts_as_changed(world):  # noqa: F811
@@ -214,6 +214,21 @@ def test_a_run_tells_what_it_wrote_before_hermes_was_asked(let_in, monkeypatch):
     assert [c.profile for c in report.changes].count("members") == 1, report.changes
 
 
+def test_an_uninstall_refused_late_does_not_say_that_nothing_was_written(let_in, monkeypatch):
+    """The question before the last write is another than the one before the first."""
+    def ask(root, after) -> Answer:
+        current = admission._ROUND.get()
+        if current.done is None and guild(let_in)["state"] == "unbound":
+            raise admission.Unasked(root, after)
+        return Answer() if current.done is None else NO_ANSWER
+    monkeypatch.setattr(admission, "ask", ask)
+    monkeypatch.setattr(admission, "_asked", lambda root, after: (NO_ANSWER, "its digest"))
+    _someone_writes(let_in, "default", allowed_roles=[ROLE], unauthorized_dm_behavior="ignore")    # nobody else gets in
+    with pytest.raises(Refused) as refused:
+        manage.uninstall(BOT, by=OP, root=let_in.root)
+    assert "nothing was written" not in str(refused.value) and "out of the plugin's policy by now" in str(refused.value)
+
+
 def test_a_hanging_process_holds_nobody_up(let_in, asked, monkeypatch):
     """As long as it may take, and then the role stays."""
     hung = threading.Event()
@@ -257,27 +272,32 @@ def test_a_file_that_never_rests_is_no_answer(let_in, asked):
 
 # ── what the running gateway writes down ─────────────────────────────────────────────────────────────
 
+HELD = hermes_api.Held(hermes_api.UNSCOPED, {"OPS": "1", "T0KEN": "secret"}, {"DISCORD_ALLOWED_USERS": "2"}, {})
+
+
 @pytest.fixture
 def gateway(world, monkeypatch):  # noqa: F811
-    """A gateway that wrote down what it goes by (``world.has``), and the environment it was started with."""
-    world.has = hermes_api.Launched(False, {"OPS": "1", "T0KEN": "secret"}, {"DISCORD_ALLOWED_USERS": "2"}, {})
+    """A gateway that wrote down what it goes by (``world.held``), and the environment it was started with."""
+    world.held, world.outside = [HELD], True
     world.started, world.files = {"OPS": "1", "DISCORD_ALLOWED_USERS": "3"}, {}
-    monkeypatch.setattr(hermes_api, "launched", lambda home: world.has)
+    monkeypatch.setattr(hermes_api, "held", lambda home, bound: list(world.held))
     monkeypatch.setattr(hermes_api, "started_with", lambda pid: dict(world.started))
     monkeypatch.setattr(hermes_api, "profile_files", lambda home: dict(world.files))
     monkeypatch.setattr(hermes_api, "process_started_at", lambda pid: 100.0)
+    monkeypatch.setattr(hermes_api, "in_gateway", lambda pid: pid in (None, os.getpid()) and not world.outside)
     (world.root / "config.yaml").write_text("discord: {allow_from: '${OPS}', token: '${T0KEN}'}\n", encoding="utf-8")
     running.record(world.root)
-    monkeypatch.setattr(hermes_api, "in_gateway", lambda pid: pid in (None, os.getpid()) and not world.outside)
-    world.start, world.outside = GatewayStart(os.getpid(), 100.0, ()), False
+    world.start = GatewayStart(os.getpid(), 100.0, ())
     return world
 
 
+def _known(gateway, names=("OPS",), start=None):
+    return running.known(gateway.root, start or gateway.start, set(names))
+
+
 def test_the_gateways_record_says_what_it_goes_by(gateway):
-    gateway.outside = True
-    has = running.known(gateway.root, gateway.start, {"OPS"})
-    assert (has.multiplexed, has.dotenv, has.gates) == (False, {"DISCORD_ALLOWED_USERS": "2"}, {})
-    assert has.environment["OPS"] == "1"
+    has, = _known(gateway).held
+    assert (has.how, has.dotenv, has.gates) == (HELD.how, HELD.dotenv, HELD.gates) and has.environment["OPS"] == "1"
     path = hermes_api.plugin_data_dir(gateway.root) / running.FILENAME
     text = path.read_text(encoding="utf-8")
     assert "secret" not in text and "T0KEN" not in text and path.stat().st_mode & 0o077 == 0
@@ -287,16 +307,35 @@ def test_the_gateways_record_says_what_it_goes_by(gateway):
 
 
 def test_the_gateway_itself_is_asked_by_what_it_has(gateway):
-    gateway.has = hermes_api.Launched(False, {"OPS": "9"}, {}, {})             # since its record
-    for start in (GatewayStart(os.getpid(), 100.0, ()), GatewayStart(None, None, ())):
-        assert running.known(gateway.root, start, {"OPS"}).environment == {"OPS": "9"}
+    gateway.outside = False
+    gateway.held = [HELD, hermes_api.Held(hermes_api.SCOPED, {}, {}, {})]     # since its record
+    for start in (gateway.start, GatewayStart(None, None, ())):
+        assert _known(gateway, start=start).held == tuple(gateway.held)
+
+
+def test_what_hermes_bound_for_the_bots_connection_is_what_its_adapter_reads(gateway, monkeypatch):
+    """The handlers and the events of the bot run where it is connected, the timer does not."""
+    asked: list = []
+    monkeypatch.setattr(hermes_api, "bound_scope", lambda: "bound" if threading.current_thread() is here else None)
+    monkeypatch.setattr(hermes_api, "held", lambda home, bound: asked.append(bound) or [])
+    monkeypatch.setattr(running, "_BOUND", {})
+    here = threading.current_thread()
+    withdraw.nudge(gateway.root)
+    timer = threading.Thread(target=running.record, args=(gateway.root,))
+    timer.start()
+    timer.join()
+    assert asked == ["bound"]
+    monkeypatch.setattr(running, "_BOUND", {})
+    withdraw.start(gateway.root, interval=60)
+    withdraw.stop(gateway.root)
+    assert running._BOUND == {str(gateway.root): "bound"}
 
 
 def test_an_adapter_goes_by_a_dotenv_only_as_the_gateway_found_it(gateway):
     """A home without one is as good, also when something else is written there."""
     def settled() -> bool:
         running.record(gateway.root)
-        return running.known(gateway.root, gateway.start, {"OPS"}).settled
+        return _known(gateway).settled
     (gateway.root / "something").touch()
     assert settled()
     (gateway.root / ".env").touch()
@@ -309,49 +348,38 @@ def test_a_dotenv_written_between_the_start_and_the_first_look_settles_nothing(g
     (gateway.root / ".env").touch()
     monkeypatch.setattr(hermes_api, "process_started_at", lambda pid: 200.0)    # another gateway, long before the file
     running.record(gateway.root)
-    assert not running.known(gateway.root, GatewayStart(os.getpid(), 200.0, ()), {"OPS"}).settled
+    assert not _known(gateway, start=GatewayStart(os.getpid(), 200.0, ())).settled
 
 
 def test_the_record_of_another_gateway_says_nothing(gateway):
-    gateway.outside = True
     for pid, started in ((os.getpid(), 200.0), (os.getpid() + 1, 100.0), (os.getpid(), None)):
-        assert running.known(gateway.root, GatewayStart(pid, started, ()), {"OPS"}) is None
+        assert _known(gateway, start=GatewayStart(pid, started, ())) is None
 
 
 @pytest.mark.parametrize("since", ["a file", "a name it does not know"])
 def test_a_variable_that_is_another_in_the_gateway_is_not_guessed(gateway, since):
-    gateway.outside = True
-    names = {"OPS"}
     if since == "a file":
-        gateway.has.environment["OPS"] = "what .env said once"
+        gateway.held = [hermes_api.Held(HELD.how, {"OPS": "what .env said once"}, {}, {})]
         running.record(gateway.root)
-    else:
-        names.add("NEW")
     with pytest.raises(hermes_api.HermesUnavailable, match="restart the gateway"):
-        running.known(gateway.root, gateway.start, names)
+        _known(gateway, ["OPS"] if since == "a file" else ["OPS", "NEW"])
 
 
 def test_a_dotenv_the_gateway_has_not_looked_at_since_is_not_guessed(gateway):
-    """A gateway of one profile takes it into its environment at any turn; one of several reads the file itself."""
-    gateway.outside = True
+    """It may have taken it, and something else before."""
     (gateway.root / ".env").touch()
     with pytest.raises(hermes_api.HermesUnavailable, match="a moment ago"):
-        running.known(gateway.root, gateway.start, {"OPS"})
+        _known(gateway)
     running.record(gateway.root)
-    assert running.known(gateway.root, gateway.start, {"OPS"})
-    gateway.has = hermes_api.Launched(True, gateway.has.environment, {}, {})
-    running.record(gateway.root)
-    (gateway.root / ".env").write_text("A=b\n", encoding="utf-8")
-    assert running.known(gateway.root, gateway.start, {"OPS"}).multiplexed
+    assert _known(gateway).held
 
 
 def test_without_a_record_that_holds_none_is_left(gateway, monkeypatch):
-    gateway.outside = True
-    def says_nothing(home):
+    def says_nothing(home, bound):
         raise hermes_api.HermesUnavailable("a name is gone")
-    monkeypatch.setattr(hermes_api, "launched", says_nothing)
+    monkeypatch.setattr(hermes_api, "held", says_nothing)
     running.record(gateway.root)
-    assert running.known(gateway.root, gateway.start, {"OPS"}) is None
+    assert _known(gateway) is None
 
 
 def test_the_timer_keeps_the_record(let_in, monkeypatch):
@@ -398,13 +426,13 @@ def test_each_gateway_is_an_answer_of_its_own(world, monkeypatch, now, next_star
             assert (home / ".env").read_bytes() == b"DISCORD_ALLOWED_USERS='2'\n"
 
         def tell(self, order):
-            assert order["has"] == {"DISCORD_ALLOWED_USERS": "2", "OPS": "3"} and order["running"] in (True, None)
+            assert order["has"] == {"DISCORD_ALLOWED_USERS": "2", "OPS": "3"} and order["running"] in (hermes_api.UNSCOPED, None)
             return checker.Told(next(told), 0.1)
 
         def end(self):
             pass
     monkeypatch.setattr(checker, "Process", Process)
     monkeypatch.setattr(checker, "limits", lambda root: None)
-    views = [hermes_api.View({"OPS": "3", "X": "y"}, {"DISCORD_ALLOWED_USERS": "2"}, of, connected) for of in (True, None)]
+    views = [hermes_api.View({"OPS": "3", "X": "y"}, {"DISCORD_ALLOWED_USERS": "2"}, of, connected) for of in (hermes_api.UNSCOPED, None)]
     answer = admission._answers(world.root, admission._Question({}, frozenset({"OPS"}), views, ""))
     assert answer.anew == anew and answer.everyone == "'*'"

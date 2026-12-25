@@ -74,16 +74,21 @@ USERS = {"DISCORD_ALLOWED_USERS": OP}
 HAS = {
     "a user at the top of config.yaml": (dict(allow_all_users=True), {}, dict(config=USERS)),
     "a user at the top of config.yaml, with an allowed channel": (dict(allowed_channels=[CHANNEL]), {}, dict(config=USERS)),
-    "a user in .env, in a gateway of one profile": (dict(allow_all_users=True), ALONE, dict(dotenv=f"DISCORD_ALLOWED_USERS={OP}\n")),
+    "a user in .env": (dict(allow_all_users=True), {}, dict(dotenv=f"DISCORD_ALLOWED_USERS={OP}\n")),
+    "a user in .env, in a gateway of one profile": (dict(allow_all_users=True), ALONE,
+                                                    dict(dotenv=f"DISCORD_ALLOWED_USERS={OP}\n")),
     "a user in config.yaml, after an empty list in the environment": (
         dict(allow_all_users=True), {"DISCORD_ALLOWED_USERS": " , "}, dict(config={"discord": {"allow_from": [OP]}})),
     "a user in a ${VAR}, in a gateway of one profile": (
         dict(allow_from="${OPERATORS}", allow_all_users=True), {**ALONE, "OPERATORS": ","}, dict(dotenv=f"OPERATORS={OP}\n")),
-    "everybody in .env": (dict(allow_all_users=False), {}, dict(dotenv="DISCORD_ALLOWED_USERS=*\n")),
+    "everybody in .env": (dict(allow_all_users=False), dict(CONNECTED_AGAIN_WITH=""), dict(dotenv="DISCORD_ALLOWED_USERS=*\n")),
+    "nothing in .env, after an empty list there as the bot was connected again": (
+        dict(allow_from=[OP], allow_all_users=True), dict(CONNECTED_AGAIN_WITH="DISCORD_ALLOWED_USERS=','\n"), dict(dotenv="")),
 }
 BOTH = f"DISCORD_ALLOWED_USERS={OP}\nDISCORD_ALLOW_ALL_USERS=true\n"
 LATER = {        # shut in the running gateway as it is, and in one that starts by the files alone: .env as it starts, and since
-    "the next turn of a gateway of one profile": (dict(), ALONE, BOTH, "DISCORD_ALLOWED_USERS=','\n"),
+    "the next turn of a gateway of one profile": (dict(allow_from=[OP]), ALONE, "DISCORD_ALLOWED_USERS=','\n",
+                                                  "DISCORD_ALLOW_ALL_USERS=true\n"),
     "the gateway it starts itself": (dict(allow_from=["nobody.knows"]), {}, BOTH, ""),
 }
 
@@ -129,12 +134,12 @@ def test_a_gateway_that_would_be_another_than_the_one_that_runs_gives_no_answer(
     files = {hermes_api.NOW: now, hermes_api.THEN: hermes_api.config_as_written(root, doc)}
     environment = {**{k: v for k, v in os.environ.items() if not hermes_api.is_gate(k)}, **managed}
     for gates, why in (({}, "DISCORD_ALLOWED_USERS would read otherwise"), ({"DISCORD_ALLOWED_USERS": OP}, None)):
-        view = hermes_api.View(environment, gates, False)
+        view = hermes_api.View(environment, gates, hermes_api.ALONE)
         answer = admission._answers(root, admission._Question(files, frozenset(), [view], ""))
         assert why in answer.unknown if why else answer == admission.Answer(), answer
 
 
-@pytest.mark.parametrize("since", list(HAS)[:4])
+@pytest.mark.parametrize("since", list(HAS)[:5])
 def test_the_command_line_knows_what_the_running_gateway_has(root, since):  # noqa: F811
     keys, environment, written = HAS[since]
     _discord(root, **keys)
@@ -174,10 +179,10 @@ def test_members_whom_an_allowed_channel_lets_in_are_not_called_taken_out(root):
 
 
 def test_the_last_role_goes_where_a_user_is_left_on_the_list(root):  # noqa: F811
-    """Allow-all counts for nobody then: the members are out, and nobody else is in. The user is in ``.env`` alone, and only
-    since the gateway started."""
+    """Allow-all counts for nobody then: the members are out, and nobody else is in. The user is in ``.env`` alone."""
     _discord(root, allow_from="${OPERATORS}", allow_all_users=True)
-    out = gateway(root, "lost", WRITTEN_SINCE_THE_START=f"OPERATORS={OP}\n")
+    (root / ".env").write_text(f"OPERATORS={OP}\n", encoding="utf-8")
+    out = gateway(root, "lost")
     assert out["roles"] == [] and out["withdrawn"] == [GUILD] and out["operator"] is True, out
     assert out["after"] is False and out["stranger after"] is False, out
 

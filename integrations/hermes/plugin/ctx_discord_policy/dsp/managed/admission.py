@@ -172,11 +172,13 @@ def _question(root: Path, after: Any) -> _Question:
     names = frozenset(hermes_api.named_by_gates(settings) - {"HOME", "LOCALAPPDATA", "HERMES_HOME"})    # the folder's there
     start = gateway_start(root)
     has = running.known(root, start, names)
-    if has is None and start.pid is not None and hermes_api.environment_written_since(root, start.started_at):
+    if has is None:
         # what .env and config.yaml said when that gateway started is still in its environment
-        raise hermes_api.HermesUnavailable(".env or config.yaml was changed since the gateway started, and it has not said "
-                                           "what it goes by: do this in /policy, or restart the gateway first")
-    views = hermes_api.views(root, start.pid, has, names)
+        if hermes_api.environment_written_since(root, start.started_at):
+            raise hermes_api.HermesUnavailable(".env or config.yaml was changed since the gateway started, and it has not said "
+                                               "what it goes by: do this in /policy, or restart the gateway first")
+        has = running.Known()
+    views = hermes_api.views(root, start.pid, has.held, has.settled, names)
     parts = files, beside, start.pid, start.started_at, [view.key(names) for view in views]
     return _Question(files, names, views, hashlib.sha256(repr(parts).encode()).hexdigest())
 

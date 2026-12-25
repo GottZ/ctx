@@ -521,8 +521,9 @@ def _uninstall(s: PolicyStore, bot_id: str, by: str, root: Optional[Path], force
     with configuration_lock(root):
         found = uninstall_problems(_unbound_plan(s, bot_id, root), root)
         if found and not force:
-            raise Refused(found + ["nothing was written; `hermes ctx-discord-policy uninstall --yes` uninstalls all "
-                                   "the same"])
+            left = "nothing was written" if admission.done_before() is None else \
+                "the servers are out of the plugin's policy by now, Hermes' configuration is as it was"
+            raise Refused(found + [f"{left}; `hermes ctx-discord-policy uninstall --yes` uninstalls all the same"])
         snapshot = s.read()
         for guild_id, guild in sorted(((snapshot.data.get("bots") or {}).get(str(bot_id)) or {})
                                       .get("guilds", {}).items()):

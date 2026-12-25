@@ -556,6 +556,9 @@ def nudge(root: Optional[Path] = None, guild_id: Optional[str] = None) -> None:
     :data:`INTERVAL` (a burst of messages asks once), nothing where no timer runs. ``guild_id``: the server the
     message came from (one check covers every server). Never raises, never blocks."""
     try:
+        from . import running
+
+        running.connected(_base(root))
         key = str(_base(root))
         with _GUARD:
             timer = _TIMERS.get(key)
@@ -574,7 +577,10 @@ def start(root: Optional[Path] = None, *, interval: Optional[float] = None) -> N
     """Start the bot profile's timer: :func:`run` every ``interval`` seconds (default :data:`INTERVAL`), off the
     event loop, once per process and home (a second call keeps the running timer). The platform handler starts it
     when the bot connects."""
+    from . import running
+
     base = _base(root)
+    running.connected(base)
     with _GUARD:
         timer = _TIMERS.get(str(base))
         if timer is not None and timer.thread.is_alive():
