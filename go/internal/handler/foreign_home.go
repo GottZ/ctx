@@ -89,7 +89,8 @@ func inAnotherNamespace(ctx context.Context, pool *pgxpool.Pool, scope, tenantID
 	}
 	own, err := store.GetTenant(ctx, pool, tenantID)
 	if errors.Is(err, store.ErrTenantNotFound) {
-		return true, nil
+		// Deleted while the request ran, and its keys and scopes with it.
+		return false, store.ErrRequestKeyGone
 	}
 	if err != nil {
 		return false, err
