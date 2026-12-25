@@ -443,7 +443,10 @@ func TestCallerFloorReadsEveryRowThatBindsTheKey(t *testing.T) {
 	for scope, names := range rows {
 		lbInsertRow(t, f.tfrFixture, settings.ScopeFloorKey, scope, afStored(names, "personal"))
 	}
-	cs := lbStore(t, f.tfrFixture, true)
+	// The session scope's own generation does not build when the request asks
+	// for it, so the request runs on the base: its row counts all the same.
+	var builds afBuilds
+	cs := afCaller(t, f.tfrFixture, "caller_request_build_fails", lbUnowned, "", &builds)
 	var got config.ScopeFloor
 	runner := &chatQueryRunner{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ar := AuthResultFromContext(r.Context()); ar.TenantID != "" || ar.HomeScope != lbUnowned {
