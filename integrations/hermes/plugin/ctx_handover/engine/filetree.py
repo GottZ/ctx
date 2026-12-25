@@ -29,7 +29,7 @@ import json
 import os
 import shutil
 import stat
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -121,6 +121,11 @@ def _name_fields(rel: bytes) -> tuple[str, str | None]:
         return rel.decode("utf-8"), None
     except UnicodeDecodeError:
         return rel.decode("utf-8", errors="backslashreplace"), base64.b64encode(rel).decode("ascii")
+
+
+def _quoted(rel: bytes) -> str:
+    """A name for a message of one line."""
+    return repr(_name_fields(rel)[0][:200])
 
 
 def entry_rel_bytes(entry: dict | TreeEntry) -> bytes:
@@ -696,13 +701,14 @@ def prepare_fresh(
         backups=(),
         removed=(),
         skipped=tuple(skipped),
-        fingerprint={"v": FP_VERSION, "files": fp},
+        fingerprint={"v": FP_VERSION, "files": fp, "held": []},
         fallback=Path(fallback) if fallback is not None else None,
         warnings=tuple(refused_warnings(Path(dest) if dest is not None else partial, skipped)),
     )
 
 
-def _walk_files(root: Path) -> Iterator[tuple[bytes, os.stat_result]]:
+def _walk_files(root: Path, passed: Collection[bytes] = ()) -> Iterator[tuple[bytes, os.stat_result]]:
+    """``passed``: names that are neither listed nor entered."""
     base = os.fsencode(root)
     stack = [b""]
     while stack:
@@ -710,11 +716,16 @@ def _walk_files(root: Path) -> Iterator[tuple[bytes, os.stat_result]]:
         with os.scandir(os.path.join(base, rel_dir) if rel_dir else base) as it:
             for child in it:
                 rel = os.path.join(rel_dir, child.name) if rel_dir else child.name
+                if rel in passed:
+                    continue
                 st = child.stat(follow_symlinks=False)
                 if stat.S_ISDIR(st.st_mode):
                     stack.append(rel)
                 else:
                     yield rel, st
+
+
+_OR_HELD_BACK = ", or one that an older version of the plugin held back when it handed the folder over"
 
 
 def is_own_staged(rel: bytes, tag: str) -> bool:
@@ -725,14 +736,33 @@ def is_own_staged(rel: bytes, tag: str) -> bool:
     return name.startswith(b".") and name.endswith(suffix) and len(name) > len(suffix) + 1
 
 
+def held_keys(names: Mapping[bytes, str]) -> list[str]:
+    """``held`` of a fingerprint: what lay in the folder when it was packed and was not sent (``names`` as
+    ``gitops.LeftOut`` has them; the name of a folder stands for everything in it). What was gone by then is not in it,
+    nor is a folder of which nothing could be read."""
+    return sorted(fp_key(rel) for rel, why in names.items() if why != "missing" and rel != b".")
+
+
+def held_back(fingerprint: Mapping | None) -> frozenset[bytes] | None:
+    """The names ``held_keys`` recorded; None for a state that does not know them (0.1.10 and older)."""
+    held = (fingerprint or {}).get("held")
+    return frozenset(_key_bytes(key) for key in held) if isinstance(held, list) else None
+
+
 def matches_fingerprint(
-    root: Path, recorded: dict[str, list], *, own_tag: str | None = None, own: list[bytes] | None = None
+    root: Path,
+    recorded: dict[str, list],
+    *,
+    held: Collection[bytes] | None = None,
+    own_tag: str | None = None,
+    own: list[bytes] | None = None,
 ) -> tuple[bool, str]:
-    """Does the directory still hold exactly what the plugin wrote (hash only on stat mismatch)? With ``own_tag``,
-    an unrecorded regular file or symlink this job's tree update staged (``is_own_staged``) is no change: it is
-    listed in ``own``."""
+    """Does the directory still hold exactly what the plugin wrote (hash only on stat mismatch)? What was held back
+    when it was packed (``held_back``) is no change, whatever became of it: the other machine never had it, and nothing
+    that arrives takes its place (``_in_the_way``). With ``own_tag``, an unrecorded regular file or symlink this job's
+    tree update staged (``is_own_staged``) is no change: it is listed in ``own``."""
     seen: set[str] = set()
-    for rel, st in _walk_files(root):
+    for rel, st in _walk_files(root, held or ()):
         key = fp_key(rel)
         rec = recorded.get(key)
         own_kind = stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)
@@ -741,21 +771,21 @@ def matches_fingerprint(
                 own.append(rel)
             continue
         if rec is None:
-            return False, f"new file {key}"
+            return False, f"new file {key[:200]}" + ("" if held is not None else _OR_HELD_BACK)
         seen.add(key)
         if rec[0] == "symlink":
             if not stat.S_ISLNK(st.st_mode) or os.fsdecode(os.readlink(_join(root, rel))) != rec[3]:
-                return False, f"changed link {key}"
+                return False, f"changed link {key[:200]}"
             continue
         if not stat.S_ISREG(st.st_mode):
-            return False, f"changed type {key}"
+            return False, f"changed type {key[:200]}"
         if st.st_size == rec[1] and st.st_mtime_ns == rec[2]:
             continue
         if st.st_size != rec[1] or sha256_file(_join(root, rel)) != rec[3]:
-            return False, f"changed file {key}"
+            return False, f"changed file {key[:200]}"
     missing = set(recorded) - seen
     if missing:
-        return False, f"missing file {sorted(missing)[0]}"
+        return False, f"missing file {sorted(missing)[0][:200]}"
     return True, ""
 
 
@@ -767,20 +797,21 @@ def touched_ns(root: Path, key: str) -> int:
     return os.lstat(path).st_ctime_ns
 
 
-def _folders(root: Path) -> Iterator[str]:
-    """Every folder below ``root``, also an empty one (a fingerprint knows files and links only)."""
+def _folders(root: Path, passed: Collection[bytes] = ()) -> Iterator[str]:
+    """Every folder below ``root``, also an empty one (a fingerprint knows files and links only). ``passed``: folders
+    that are not entered."""
     base = os.fsencode(root)
     stack = [b""]
     while stack:
         rel_dir = stack.pop()
         with os.scandir(os.path.join(base, rel_dir) if rel_dir else base) as it:
             found = [os.path.join(rel_dir, c.name) for c in it if c.is_dir(follow_symlinks=False)]
-        stack.extend(found)
+        stack.extend(rel for rel in found if rel not in passed)
         yield from (os.fsdecode(rel) for rel in found)
 
 
 def _left_out_there(
-    dest: Path, recorded: Mapping[str, list], lost: Sequence[str], checked: Sequence[_Checked]
+    dest: Path, recorded: Mapping[str, list], lost: Sequence[str], checked: Sequence[_Checked], held: Collection[bytes]
 ) -> set[str]:
     """The names of the files and links of ``dest`` that did not come back (``lost``, keys of ``recorded``) and that the
     other machine may have left out when it got the folder: by the name (``gitops.may_not_have_arrived``), or a link
@@ -790,11 +821,78 @@ def _left_out_there(
     handed = {key: os.fsdecode(_key_bytes(key)) for key in recorded}
     names = {handed[key] for key in lost}
     came = {os.fsdecode(c.rel) for c in checked if c.entry["type"] != "dir"}
-    doubtful = may_not_have_arrived(names, handed.values(), _folders(dest), came)
+    doubtful = may_not_have_arrived(names, handed.values(), _folders(dest, held), came)
     links = {handed[key]: str(rec[3]) for key, rec in recorded.items() if rec[0] == "symlink"}
     rules = PlatformRules(windows=False, case_insensitive=True)
     chained = set(links_through_left_out(links, doubtful & links.keys(), key=lambda s: fold_key(s, rules)))
     return doubtful | {name for name in names if fold_key(name, rules) in chained}
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    """What the file system knows ``path`` by; None when it does not say."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _in_the_way(
+    dest: Path, checked: Sequence[_Checked], held: Collection[bytes], recorded: Mapping[str, list], rules: PlatformRules
+) -> tuple[bytes | None, list[bytes]]:
+    """The entry held back here (``held_back``) whose place something that arrives would take, or into which it would
+    go; and all of them that lie here. The other machine never saw such an entry, so nothing it sends replaces it or
+    adds to it.
+
+    Two names are one place when ``rules`` say so (upper and lower case, Unicode form) or the file system does: a disk
+    without upper and lower case is not always known as one. A folder that arrives where a folder lies takes no place
+    (one that could not be read here was sent as an empty one). A file or link that arrives in the place of a folder
+    with such an entry in it needs no look here: no folder is ever replaced."""
+    here: list[bytes] = []
+    by_name: dict[str, bytes] = {}
+    by_identity: dict[tuple[int, int] | None, bytes] = {}
+    for rel in sorted(held):
+        try:
+            st = os.lstat(_join(dest, rel))
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # gone here: the place is free
+        except OSError:
+            pass  # there, as far as anybody can tell
+        else:
+            by_identity[(st.st_dev, st.st_ino)] = rel
+        here.append(rel)
+        by_name[fold_key(os.fsdecode(rel), rules)] = rel
+    known: dict[bytes, bytes | None] = {}
+
+    def at(rel: bytes) -> bytes | None:
+        """The held-back entry that ``rel`` is or lies in."""
+        found, end = None, 0
+        while end >= 0:
+            end = rel.find(b"/", end + 1)
+            part = rel if end < 0 else rel[:end]
+            if part not in known:
+                if found is None and fp_key(part) not in recorded:  # a recorded name is the file the plugin knows
+                    found = by_name.get(fold_key(os.fsdecode(part), rules)) or by_identity.get(
+                        _identity(_join(dest, part))
+                    )
+                known[part] = found
+            found = known[part]
+        return found
+
+    for c in checked if here else ():
+        name = at(c.rel)
+        if name is None:
+            continue
+        final = _join(dest, c.rel)
+        if (
+            c.entry["type"] == "dir"
+            and at(c.rel.rpartition(b"/")[0]) is None
+            and final.is_dir()
+            and not final.is_symlink()
+        ):
+            continue
+        return name, here
+    return None, here
 
 
 def _staged_name(final: Path, tag: str) -> Path:
@@ -818,7 +916,9 @@ def prepare_update(
 ) -> TreeApplyState:
     """Update mode PREPARE (DESIGN §9.6): allowed only when ``dest`` still equals ``fingerprint`` (the plugin's
     last write there, or the out-state recorded at retire for the return trip); any foreign change ⇒
-    ``ConflictError(kind=foreign)``. Changed and new files are staged beside their destination
+    ``ConflictError(kind=foreign)``. What was held back when the folder was packed (``held_back``) is no change, and
+    something that arrives in its place, or in it, is a ``ConflictError`` too (``_in_the_way``): only a file of
+    ``fingerprint`` is ever replaced or removed. Changed and new files are staged beside their destination
     (``.<name>.ctxh-<tag>``); replaced and removed files get backup slots under ``staging``.
 
     A recorded file the tree does not hold is removed only when the sender deleted it: ``left`` (``gitops.read_left``)
@@ -833,14 +933,22 @@ def prepare_update(
     the job-wide check)."""
     dest = Path(dest)
     recorded = dict((fingerprint or {}).get("files") or {})
+    held = held_back(fingerprint)
     leftover: list[bytes] = []
-    same, why = matches_fingerprint(dest, recorded, own_tag=tag, own=leftover)
+    same, why = matches_fingerprint(dest, recorded, held=held, own_tag=tag, own=leftover)
     if not same:
         raise ConflictError(
-            "the folder at the destination changed since the plugin last wrote it", kind="foreign", detail=why
+            f"the folder at the destination changed since the plugin last wrote it ({why})", kind="foreign", detail=why
         )
     entries = load_manifest(store, manifest_id, max_files=max_files)
     checked, skipped = _check_entries(entries, rules)
+    taken, stay = _in_the_way(dest, checked, held or (), recorded, rules)
+    if taken is not None:
+        raise ConflictError(
+            f"{_quoted(taken)} was held back here when the folder was handed over, and the other machine sends "
+            "something that has its place or belongs into it",
+            kind="foreign",
+        )
     new_fp: dict[str, list] = {}
     todo: list[_Checked] = []
     for c in (c for c in checked if c.entry["type"] in ("file", "symlink")):  # read-only: what must be staged
@@ -849,7 +957,7 @@ def prepare_update(
             _parents_real(dest, c.rel)
         except PolicyDenied as exc:  # what lies here is what the plugin knows (checked above): no attack
             raise ConflictError(
-                "a file at the destination is where the handover needs a folder", kind="foreign"
+                f"a file at the destination is where the handover needs a folder ({_quoted(c.rel)})", kind="foreign"
             ) from exc
         rec = recorded.get(c.key)
         if c.entry["type"] == "file":
@@ -861,7 +969,9 @@ def prepare_update(
             new_fp[c.key] = rec
             continue
         if final.is_dir() and not final.is_symlink():
-            raise ConflictError("a folder at the destination is where the handover needs a file", kind="foreign")
+            raise ConflictError(
+                f"a folder at the destination is where the handover needs a file ({_quoted(c.rel)})", kind="foreign"
+            )
         todo.append(c)
     left = left or LeftOut({}, False)
     refused = {n.path for n in skipped}  # sent, but not accepted here: no deletion either
@@ -869,7 +979,7 @@ def prepare_update(
     gone: list[bytes] = []
     kept: list[tuple[str, str | None]] = []
     lost = sorted(set(recorded) - {c.key for c in checked if c.entry["type"] != "dir"})
-    doubtful = _left_out_there(dest, recorded, lost, checked)
+    doubtful = _left_out_there(dest, recorded, lost, checked, held or ())
     for key in lost:
         rel = _key_bytes(key)
         if fold_key(os.fsdecode(rel), rules) in arrives:
@@ -892,6 +1002,8 @@ def prepare_update(
     removed: list[Path] = []
     expect: list[tuple[Path, int, int, int]] = []
     created: list[Path] = []
+    own_staged = {_join(dest, rel) for rel in leftover}
+    ours: set[tuple[int, int] | None] | None = None  # the files the plugin knows: only one of them is ever replaced
     try:
         for c in sorted((c for c in checked if c.entry["type"] == "dir"), key=lambda c: c.rel.count(b"/")):
             path = _join(dest, c.rel)
@@ -900,7 +1012,9 @@ def prepare_update(
                 os.mkdir(path, 0o777)
                 created.append(path)
             elif not stat.S_ISDIR(os.lstat(path).st_mode):
-                raise ConflictError("a file at the destination is where the handover needs a folder", kind="foreign")
+                raise ConflictError(
+                    f"a file at the destination is where the handover needs a folder ({_quoted(c.rel)})", kind="foreign"
+                )
         n = 0
         for c in todo:
             final = _join(dest, c.rel)
@@ -909,7 +1023,9 @@ def prepare_update(
                 final.parent.mkdir(parents=True, exist_ok=True)
                 created.append(final.parent)
             temp = _staged_name(final, tag)
-            with contextlib.suppress(FileNotFoundError):
+            if os.path.lexists(temp):
+                if temp not in own_staged:
+                    raise _appeared(temp)
                 os.unlink(temp)
             if c.entry["type"] == "file":
                 size, digest = _write_file(store, c.entry, temp, cancelled)
@@ -922,6 +1038,11 @@ def prepare_update(
                 staged_meta.append((os.lstat(temp).st_ino, 0, 0, c.entry["target"]))
             staged.append((temp, final))
             if os.path.lexists(final):
+                if c.key not in recorded:  # a recorded file under its name in other letters, or somebody made one now
+                    if ours is None:
+                        ours = {_identity(_join(dest, _key_bytes(key))) for key in recorded}
+                    if _identity(final) not in ours:
+                        raise _appeared(final)
                 st = os.lstat(final)
                 n += 1
                 backups.append((final, staging / f"b{n:07d}"))
@@ -955,7 +1076,7 @@ def prepare_update(
         backups=tuple(backups),
         removed=tuple(removed),
         skipped=tuple(skipped),
-        fingerprint={"v": FP_VERSION, "files": new_fp},
+        fingerprint={"v": FP_VERSION, "files": new_fp, "held": [fp_key(rel) for rel in stay]},
         expect=tuple(expect),
         created_dirs=tuple(created),
         staged_meta=tuple(staged_meta),

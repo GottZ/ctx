@@ -174,7 +174,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     it, the next handover goes to a new folder. A file
     system that has neither a generation nor that time and gives a new folder the number of a deleted one hides the
     change; then what the new folder lacks counts as deleted. A handover file names its folder too, also from a machine
-    that is not paired, and one that was packed before what is here already goes to a new folder. A repository that lies
+    that is not paired, and one that was packed before what is here already goes to a new folder. Which of two files is
+    the earlier one says the clock of the machine that wrote them: when it was set back between the two and the later
+    file is imported first, the earlier one puts its older state in place. A repository that lies
     at the destination without any record of a handover, has the same history and no uncommitted changes is updated in
     place: what goes there is in its last commit. 0.1.8 and older say nothing of this: what comes from there is taken for the copy that went there.
     Before anything moves only the path is known, so a later copy with other content is always enough for a new folder.
@@ -194,6 +196,14 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     place of a folder or the reverse; the other machine sends
     a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
     replace changes here that were not handed over; the branch checked out there has other commits here.
+  - *Held back in a folder without git.* What stayed here when the folder was packed (a `.env`, `node_modules`, a file
+    over `max_file_mb`) is no change, whatever became of it since. It goes by the name, and the name of a folder stands
+    for everything in it. The project still goes to a new folder, and the final message names the entry, when
+    something lies here that was not there at the last handover, also of that kind (the first `.env`, `node_modules`
+    after the first install; in a copy that arrived here all of it is new until the copy is handed back once); when the
+    other machine sends something that has the place of such an entry or belongs into it, also with the same content (a
+    `.env` released with `--include-secret`); and when 0.1.10 or older handed the folder over from here and held
+    something back.
   - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
     and the other machine still has the one from before ("kept here as this machine has it"). In a folder without git,
     and when both changed the file, the project goes to a new folder.

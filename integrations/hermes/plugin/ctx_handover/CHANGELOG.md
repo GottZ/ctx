@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.11
+
+- **A folder without git comes back to its place when something in it had been held back.** One `.env`, `node_modules`,
+  `build` or file over the size limit was enough to send every return to a new folder, because the plugin took it for a
+  file made since (#888). The names of what is held back are recorded with the handover now, and what lies under them is
+  no change, whatever became of it. A project that 0.1.10 or older handed over, and that has such an entry, goes to a
+  new folder once more.
+- **Nothing that arrives takes the place of such an entry**, or goes into it: then the project goes to a new folder. That
+  holds for the same name in other letters where the disk makes no difference, for a folder in the place of a file and
+  the reverse, and for a file somebody makes while the copy is written.
+- **The final message says why a project went to a new folder** also when the plan had decided it already, and names the
+  file: "new file notes.txt", not only that the folder changed.
+- `docs/limits.md` says that the order of two handover files goes by the clock of the machine that wrote them.
+
 ## 0.1.10
 
 **After the update each project that was handed over before comes back into a new folder once.** The rows older versions

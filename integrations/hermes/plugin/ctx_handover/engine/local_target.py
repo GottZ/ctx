@@ -789,7 +789,7 @@ class LocalTarget:
         if prior_pack is not None and prior_pack != req.pack.pack_id:
             self._txn(job, restore=True).discard()  # a re-pack prepares the work trees again from scratch
             self._remember(job, ws_snapshot=None, prepared_pack=None)
-        hermes_files = []
+        hermes_files, planned = [], []
         if prior_pack != req.pack.pack_id:
             txn = self._txn(job, restore=False)
             for pack_item in pack_doc.get("items") or []:
@@ -808,9 +808,13 @@ class LocalTarget:
                     continue
                 out_row, in_row = self._map_rows(decision.dest, item, pack_item)
                 txn.prepare_item(item, decision, pack_item, out_row=out_row or in_row, in_row=in_row)
+                before = self._folder_before(item, decision.dest) if decision.conflict is not None else None
+                if before is not None:  # decided by the plan; what PREPARE itself finds, the transaction says
+                    why = " ".join(decision.conflict.detail.split())[:300]
+                    planned.append(f"{before}: {why}; the copy went to a new folder instead: {decision.dest}")
             dests = [list(d) for d in txn.dests()]
             # what the workspace fell back to (a conflict ⇒ fresh directory, no git-lfs …) is told at the end
-            ws_warnings = [str(w) for w in getattr(txn, "warnings", ()) or ()]
+            ws_warnings = [*planned, *(str(w) for w in getattr(txn, "warnings", ()) or ())]
             self._remember(job, ws_snapshot=txn.snapshot(), ws_warnings=ws_warnings)
         else:
             dests = ctx.get("dests") or []
@@ -1059,12 +1063,18 @@ class LocalTarget:
             fresh = decision.mode if decision.mode is DestMode.NO_CHECKOUT else DestMode.FRESH
             decision = dataclasses.replace(decision, dest=landed, mode=fresh, conflict=conflict)
         if decision.conflict is not None:
-            lookup = self._lookup()
-            before = lookup(item.source_path, "out") or lookup(item.source_path, "in")
-            if before is not None and before.local_path != landed and os.path.isdir(before.local_path):
-                stays = f"what was here before is untouched in {before.local_path}"
+            before = self._folder_before(item, landed)
+            if before is not None:
+                stays = f"what was here before is untouched in {before}"
                 decision = dataclasses.replace(decision, warnings=(*decision.warnings, stays))
         return decision
+
+    def _folder_before(self, item: PlanItem, landed: str) -> str | None:
+        """The folder here that ``item`` went out from or came to before, when it did not land in it."""
+        lookup = self._lookup()
+        before = lookup(item.source_path, "out") or lookup(item.source_path, "in")
+        there = before is not None and before.local_path != landed and os.path.isdir(before.local_path)
+        return before.local_path if there else None
 
     def start_apply_delta(self, job: JobContext, delta: DeltaInfo) -> OpStatus:
         def fn(report) -> dict:
