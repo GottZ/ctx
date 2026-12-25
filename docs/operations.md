@@ -1793,7 +1793,7 @@ SELECT k.id, k.label, k.home_scope, k.tenant_role, k.active
  WHERE k.tenant_id <> ts.tenant_id AND k.tenant_role <> 'member' AND NOT k.is_admin;
 ```
 
-A script that configures a scope with one of them needs an admin key of the tenant that owns the scope: mint it with `tenant_id`. Rows such a key wrote stay in effect. This lists its writes at its home scope, for that tenant's admin to keep or remove:
+A script that configures a scope with one of them needs an admin key of the tenant that owns the scope, homed there. That tenant's owner makes one: `api-key-create` with the `home_scope`, then `api-key-update` with `tenant_role: admin`. Rows such a key wrote stay in effect. This lists its writes at its home scope, for an admin of that tenant homed there to keep or remove:
 
 ```sql
 SELECT a.created_at, a.entity_type, a.entity_key, a.action, a.scope, k.label

@@ -18,7 +18,7 @@ import (
 // own query settings there are among them (the owner's decision on PR #812).
 //
 // administersHome is the one place that decides this. What writes at the
-// caller's home scope asks it before anything else about the write:
+// caller's home scope asks it before it reads or writes a row:
 //
 //   - PUT and DELETE /api/settings/{key} in SettingsHandler.level, which also
 //     takes ?scope= and with it a scope that is not the home;
@@ -31,8 +31,9 @@ import (
 // action, so a new one that does not ask turns red.
 
 // foreignHomeText is the 403 of a write at a home scope of another tenant. It
-// names no scope and no tenant.
-const foreignHomeText = "the home scope of this key belongs to another tenant: the key changes no settings, secrets, backends, aliases, types or other configuration there. An admin key of that tenant does, or a server admin"
+// names no scope and no tenant, and the one kind of key that reaches every row
+// there: a server-admin's writes go to _global where a request names no scope.
+const foreignHomeText = "the home scope of this key belongs to another tenant: the key changes no settings, secrets, backends, aliases, types or other configuration there. An admin key of that tenant with the same home scope does"
 
 // administersHome reports whether the caller may write configuration at its
 // home scope: a server-admin (it writes at _global, or names a scope), an

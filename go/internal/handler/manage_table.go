@@ -63,9 +63,10 @@ type manageActionFunc func(*ManageHandler, http.ResponseWriter, *http.Request, *
 // ownTenant marks an action of a tenant admin whose payload names what it
 // works on and whose handler holds that to the key's own tenant, wherever the
 // key is homed. Every other action of a tenant admin that is not marked reads
-// writes at the caller's home scope, so the dispatcher asks administersHome
-// first (configuresHome). A row that forgets the mark refuses a key homed in
-// a scope of another tenant too much, never too little.
+// writes at the caller's home scope (dream-backoff-restamp at its allowed
+// scopes as well), so the dispatcher asks administersHome first
+// (configuresHome). A row that forgets the mark refuses a key homed in a scope
+// of another tenant too much, never too little.
 type manageAction struct {
 	tier      adminTier
 	tierFn    func(manageRequest) adminTier

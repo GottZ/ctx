@@ -38,8 +38,7 @@ var routesPastTheHome = map[string]string{
 	"POST /token":                        "the sign-in",
 	"POST /webhooks/github/{project_id}": "a delivery, held to the project's secret",
 	"POST /api/session/select-key":       "the caller's own session",
-	// Blocks, blobs and chats: the key's scope lists decide, as for every key
-	// homed there.
+	// Blocks, blobs and chats, as for every key homed there.
 	"POST /api/store":                                   "blocks",
 	"POST /api/store/batch":                             "blocks",
 	"POST /api/ingest":                                  "blocks",
@@ -52,8 +51,8 @@ var routesPastTheHome = map[string]string{
 	"POST /api/project/{id}/sync":                       "blocks, for a key that writes the project's scope",
 	"POST /api/blob/store":                              "a blob",
 	"POST /api/blob/manage":                             "a blob",
-	"POST /api/chat/stream":                             "the caller's chat",
-	"DELETE /api/chat/sessions/{id}":                    "the caller's chat",
+	"POST /api/chat/stream":                             "a chat session at the home scope",
+	"DELETE /api/chat/sessions/{id}":                    "a chat session at the home scope",
 	// Reads.
 	"POST /api/query": "reads", "POST /api/search": "reads", "POST /api/recent": "reads",
 	"POST /api/blob/fetch": "reads", "POST /api/blob/search": "reads", "POST /api/img/sign": "signs an address",
@@ -66,6 +65,9 @@ var routesPastTheHome = map[string]string{
 	// One route, many writes.
 	"POST /api/manage": "per action: TestForeignHomeManageCensus",
 }
+
+// noSuchID is the id of no row.
+const noSuchID = "019a0000-0000-7000-8000-000000000812"
 
 // toolsPastTheHome are the tools of /mcp. None configures a scope: they read
 // and write blocks, blobs and issues, where the key's scope lists decide. A new
@@ -119,17 +121,22 @@ func TestForeignHomeCensus(t *testing.T) {
 			return nil
 		}
 		name := method + " " + route
-		if _, named := routesPastTheHome[name]; named {
-			seen[name] = true
-			return nil
-		}
-		path := strings.NewReplacer("{key}", "query.score_threshold", "{name}", "fh-probe", "{category}", "fh-probe").Replace(route)
+		reason, named := routesPastTheHome[name]
+		path := strings.NewReplacer("{key}", "query.score_threshold", "{name}", "fh-probe", "{category}", "fh-probe",
+			"{id}", noSuchID, "{block_id}", noSuchID, "{project_id}", noSuchID).Replace(route)
 		code, body := send(cross, method, path, map[string]any{"value": "0.5"})
 		if code == http.StatusMethodNotAllowed {
 			return nil // a handler for every method, /authorize
 		}
 		seen[name] = true
-		if code != http.StatusForbidden || !strings.Contains(body, foreignHomeRefusal) {
+		asked := code == http.StatusForbidden && strings.Contains(body, foreignHomeRefusal)
+		if named {
+			if asked {
+				t.Errorf("%s is refused for the home, and named as a write past it: %s", name, reason)
+			}
+			return nil
+		}
+		if !asked {
 			t.Errorf("%s answers a key homed in a scope of another tenant with %d %s: if it writes configuration at the caller's home scope, mount it behind handler's configuresHome; if not, name it here with the reason", name, code, body)
 			return nil
 		}
