@@ -17,8 +17,9 @@ import (
 // format: a reader takes every file they give.
 type WriterOptions struct {
 	// WindowBytes is the zstd window, a power of two up to MaxWindow; 0:
-	// MaxWindow. The packer's memory follows it (measured for #698: 295 MiB
-	// at 128 MiB, 55 MiB at 8 MiB).
+	// MaxWindow. The packer's memory follows it: packing a made-up day of
+	// 930 MB of text took a process of 616 MiB at 128 MiB and one of 139 MiB
+	// at 8 MiB, for a file of 31 and of 63 MB (at GOGC=100; 463 MiB at 50).
 	WindowBytes int
 	// FrameBytes is the text after which a new frame begins; 0:
 	// DefaultFrameBytes.

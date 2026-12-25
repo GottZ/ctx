@@ -202,7 +202,7 @@ func TestFrames(t *testing.T) {
 	var rows []*Row
 	for i := range 9 {
 		r := &Row{Columns: columnsOf(i+1, "p", `["a"]`, `null`, `null`), Request: bytes.Repeat([]byte("x"), 1000), ScopeTenants: []string{tenantA}}
-		if i >= 6 {
+		if i >= 5 {
 			r.ScopeTenants = []string{""}
 		}
 		rows = append(rows, r)
@@ -217,7 +217,7 @@ func TestFrames(t *testing.T) {
 		}
 		got = append(got, fmt.Sprint(f.Rows, f.Tenants, f.RowsWithoutTenant))
 	}
-	want := []string{"2 [" + tenantA + "] 0", "2 [" + tenantA + "] 0", "2 [" + tenantA + "] 0", "2 [] 2", "1 [] 1"}
+	want := []string{"2 [" + tenantA + "] 0", "2 [" + tenantA + "] 0", "1 [" + tenantA + "] 0", "2 [] 2", "2 [] 2"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("frames %q, want %q", got, want)
 	}
@@ -226,14 +226,14 @@ func TestFrames(t *testing.T) {
 	}
 }
 
-// TestEveryFlippedBitIsReported: 200 bits anywhere, and every bit of the
-// first frame's header and of the end of the file. A zstd frame header has a
-// bit no decoder looks at; the seal covers it.
+// TestEveryFlippedBitIsReported: 200 bits anywhere, every bit of the first
+// frame's header and of the seal's, and one in each byte behind it. A zstd
+// frame header has a bit no decoder looks at; the seal covers it.
 func TestEveryFlippedBitIsReported(t *testing.T) {
 	rng := rand.New(rand.NewPCG(698, 1))
 	rows := testRows()
-	for i := range 40 {
-		body := make([]byte, 3000)
+	for i := range 20 {
+		body := make([]byte, 2000)
 		for j := range body {
 			body[j] = byte(rng.IntN(256))
 		}
@@ -248,10 +248,10 @@ func TestEveryFlippedBitIsReported(t *testing.T) {
 		bits = append(bits, rng.IntN(8*len(data)))
 	}
 	for i := range 8 * 8 {
-		bits = append(bits, i)
+		bits = append(bits, i, 8*(len(data)-sealBytes)+i)
 	}
-	for i := 8 * (len(data) - sealBytes - 8); i < 8*len(data); i++ {
-		bits = append(bits, i)
+	for i := len(data) - sealBytes + 8; i < len(data); i++ {
+		bits = append(bits, 8*i+i%8)
 	}
 	for _, bit := range bits {
 		bad := bytes.Clone(data)

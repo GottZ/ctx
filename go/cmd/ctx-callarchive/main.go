@@ -230,7 +230,7 @@ func runExport(args []string, stderr io.Writer, say func(...any)) int {
 	filters := addFilters(fs, 0)
 	out := fs.String("out", "", "target .ctxarc file (required; 0600, directory 0700, not under /tmp, an existing file is never overwritten)")
 	intoGit := fs.Bool("into-git-tree", false, "allow a target inside a git working tree (refused by default)")
-	window := fs.Int("window-mib", arcfile.MaxWindow>>20, "zstd window in MiB, a power of two up to the default: a smaller one packs in less memory (295 MiB at 128, 55 at 8) and worse")
+	window := fs.Int("window-mib", arcfile.MaxWindow>>20, "zstd window in MiB, a power of two up to the default: a smaller one packs in less memory (some 620 MiB at 128, 140 at 8) and worse")
 	frame := fs.Int64("frame-mib", arcfile.DefaultFrameBytes>>20, "MiB of text after which a new frame begins: a damaged bit costs at most one frame, each new one a little compression")
 	memory := memoryFlag(fs)
 	if err := fs.Parse(args); err != nil {
