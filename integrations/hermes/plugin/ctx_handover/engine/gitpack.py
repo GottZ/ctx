@@ -221,6 +221,8 @@ def _unwatched_changes(
     folders: dict[bytes, bool] = {}
     here, changed = [], []
     for rec, (kind, oid, *_) in sorted(staged.items()):
+        if kind == b"160000":  # a submodule: git packs its commit
+            continue
         if no_folder_above(root, rec, folders):
             changed.append(rec)
             continue
@@ -243,7 +245,7 @@ def _unwatched_changes(
                 changed.append(rec)
         elif not stat.S_ISDIR(mode):
             changed.append(rec)
-        elif kind != b"160000":
+        else:
             below = ["ls-files", "-o", "--exclude-standard", "-z", "--", b":(top,literal)" + rec + b"/"]
             if all(p.rstrip(b"/") in left for p in git.iter_z(below, cwd=root, spec=spec, cancelled=cancelled)):
                 changed.append(rec)

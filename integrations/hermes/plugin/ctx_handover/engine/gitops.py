@@ -354,15 +354,17 @@ def pathspec_path(spec: str) -> bytes:
 def no_folder_above(root: Path, rel: bytes, known: dict[bytes, bool]) -> bool:
     """Has a link or a file the place of a folder above ``rel``? What lies behind such a link is not the path git
     tracks. ``known`` keeps the answer for each folder."""
-    above = rel.rpartition(b"/")[0]
-    if not above:
-        return False
-    if above not in known:
-        known[above] = no_folder_above(root, above, known)
-        if not known[above]:
+    end = rel.find(b"/")
+    while end != -1:
+        above = rel[:end]
+        if above not in known:
+            known[above] = False
             with contextlib.suppress(OSError):  # nothing there
                 known[above] = not stat.S_ISDIR(os.lstat(os.path.join(os.fsencode(root), above)).st_mode)
-    return known[above]
+        if known[above]:
+            return True
+        end = rel.find(b"/", end + 1)
+    return False
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1168,8 +1170,8 @@ def compute_state(
     the repository's objects are an alternate). Paths named by ``exclude_pathspecs`` are reset to HEAD in the index
     copy (a denied file staged in the index never leaves) and skipped by ``git add -A`` (they keep the index
     copy's content in the work-tree tree). One with a link or a file above it is only reset: git finds nothing to add
-    there and refuses to be told of a path behind a link. Unmerged entries are refused unless ``force`` (then their
-    work-tree content is taken).
+    there and refuses to be told of a path behind a link. Should the folder be back by the time git reads it, the path
+    is reset once more. Unmerged entries are refused unless ``force`` (then their work-tree content is taken).
 
     ``profile``/``filter_names`` (M22): the source uses the default (the user's own repository, the user's own
     drivers). A target recomputing a destination that may hold received files passes the filter names the
@@ -1226,15 +1228,12 @@ def compute_state(
         shutil.copy2(idx1, idx2)
     nested = nested_repositories(git, root, cancelled=cancelled, spec=spec)
     folders: dict[bytes, bool] = {}
+    untold = {path for path in excluded_paths if no_folder_above(root, path, folders)}
     ps_w = _write_pathspec_file(
         scratch / "add.ps",
         [
             b":(top)",
-            *(
-                decode_pathspec(s)
-                for s, path in zip(exclude_pathspecs, excluded_paths, strict=True)
-                if not no_folder_above(root, path, folders)
-            ),
+            *(decode_pathspec(s) for s in exclude_pathspecs if pathspec_path(s) not in untold),
             *(b":(exclude,literal)" + n for n in nested),
         ],
     )
@@ -1245,6 +1244,16 @@ def compute_state(
         env_extra={**extra, "GIT_INDEX_FILE": str(idx2)},
         cancelled=cancelled,
     )
+    if untold:
+        env = {**extra, "GIT_INDEX_FILE": str(idx2)}
+        packed = set()
+        for path in git.iter_z(["ls-files", "-z"], cwd=root, spec=spec, env_extra=env, cancelled=cancelled):
+            while path:
+                if path in untold:
+                    packed.add(path)
+                path = path.rpartition(b"/")[0]
+        if packed:  # not the others: the last commit's would take the place of the link or file above them
+            _to_head(git, root, head, sorted(packed), scratch, spec=spec, env=env, cancelled=cancelled)
     worktree_tree = git.out(
         ["write-tree"], cwd=root, spec=spec, env_extra={**extra, "GIT_INDEX_FILE": str(idx2)}, cancelled=cancelled
     )

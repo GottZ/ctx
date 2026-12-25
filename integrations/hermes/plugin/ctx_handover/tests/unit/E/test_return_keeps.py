@@ -852,6 +852,33 @@ def test_git_a_submodule_hidden_from_git_is_no_file(trip):
     assert t.doc["skipped"] == [] and (t.a / "sub/in.txt").read_text() == "one\n"
 
 
+def test_git_the_staged_commit_of_a_submodule_hidden_from_git_arrives(trip):
+    """Also when its folder is gone: git packs the commit in the index, whatever lies there."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write("w.txt", "x\n")
+    r.commit_all("one")
+    old = r.out("rev-parse", "HEAD").strip()
+    r.run("update-index", "--add", "--cacheinfo", f"160000,{old},sub")
+    r.commit("two")
+    new = r.out("rev-parse", "HEAD").strip()
+    t.go()
+    far = RepoBuilder(t.b)
+    far.run("update-index", "--cacheinfo", f"160000,{new},sub")
+    far.run("update-index", "--assume-unchanged", "sub")
+    shutil.rmtree(t.b / "sub", ignore_errors=True)
+    assert t.back() == t.a and t.doc["skipped"] == []
+    assert r.out("rev-parse", ":sub").strip() == new
+
+
+def test_no_folder_above_takes_a_path_of_any_depth(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "l").symlink_to("a")
+    deep = b"/a" * 1500
+    assert not gitops.no_folder_above(tmp_path, b"a" + deep, {})
+    assert gitops.no_folder_above(tmp_path, b"l" + deep, {})
+
+
 @pytest.mark.parametrize("mine", [False, True])
 @pytest.mark.parametrize("behind", ["nothing", "another file"])
 @pytest.mark.parametrize("name", ["conf/l.txt", "conf/deep/l.txt"])
@@ -901,6 +928,47 @@ def test_git_a_link_that_stays_there_does_not_undo_the_file_hidden_from_git_behi
         far.write("other/deep/l.txt", "there\n")
     assert t.back() == t.a
     assert r.path(folder + "/deep/l.txt").read_text() == MINE and t.named(folder + "/deep/l.txt")
+
+
+@pytest.mark.parametrize("tracked", ["in the last commit", "only staged", "a folder by then"])
+@pytest.mark.parametrize("by", ["link", "file"])
+def test_git_a_secret_whose_folder_is_back_before_git_reads_it_stays_there(trip, monkeypatch, by, tracked):
+    """When the paths to leave out are written a link or a file has its place, and git finds the folder."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write("o.txt", "o\n")
+    if tracked != "only staged":
+        r.write("conf/.env", "A=committed\n")
+    r.commit_all("one")
+    t.go()
+    far = RepoBuilder(t.b)
+    far.write("conf/.env", "A=staged there\n")
+    far.add("conf/.env")
+    far.write("conf/.env", "TOKEN=edited there\n")
+    oids = {far.out("rev-parse", ":conf/.env").strip(), far.out("hash-object", "conf/.env").strip()}
+    if tracked == "a folder by then":
+        far.path("conf/.env").unlink()
+        far.write("conf/.env/t.txt", "TOKEN=edited there\n")
+    far.path("conf").rename(t.b.parent / "aside")
+    if by == "link":
+        far.path("conf").symlink_to("nowhere")
+    else:
+        far.write("conf", "a file\n")
+    run = gitops.Git.run
+    back = []
+
+    def swapped(self, args, **kw):
+        if args[0] == "add" and kw["cwd"] == t.b and not back:
+            far.path("conf").unlink()
+            (t.b.parent / "aside").rename(t.b / "conf")
+            back.append(True)
+        return run(self, args, **kw)
+
+    monkeypatch.setattr(gitops.Git, "run", swapped)
+    landed = t.back()
+    assert back and "TOKEN" not in "".join(p.read_text() for p in (landed / "conf").rglob("*") if p.is_file())
+    there = RepoBuilder(landed).out("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
+    assert len(oids) == 2 and not oids & set(there)
 
 
 @pytest.mark.parametrize("link", ["travels", "is ignored"])
