@@ -11,6 +11,7 @@ runs. Nobody asks for a channel, so there is none to ask for wrongly."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
@@ -124,7 +125,7 @@ def _sweep(run: Path, of: _Folder) -> None:
             return
         with os.scandir(folder) as entries:
             for entry in entries:
-                with of.lock:
+                with of.lock, contextlib.suppress(FileNotFoundError):       # one a turn has taken away since
                     if entry.name not in of.now and not entry.is_dir(follow_symlinks=False):
                         os.unlink(entry.path) if os.name != "posix" else os.unlink(entry.name, dir_fd=folder)
     except OSError:

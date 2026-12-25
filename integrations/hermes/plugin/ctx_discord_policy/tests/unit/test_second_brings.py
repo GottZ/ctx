@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import sys
@@ -248,7 +249,13 @@ def test_however_much_lies_there_no_turn_waits_for_it(tmp_path, monkeypatch):
     for number in range(50):
         (folder / f"{number}.json").touch()
     (folder / "a folder").mkdir()
-    going, sweep = threading.Event(), history._sweep
+    going, sweep, scandir = threading.Event(), history._sweep, os.scandir
+
+    def seen_and_gone(where):
+        entries = list(scandir(where))
+        os.unlink(folder / next(entry.name for entry in entries if entry.name.endswith("7.json")))
+        return contextlib.nullcontext(entries)
+    monkeypatch.setattr(history, "os", SimpleNamespace(**{**vars(os), "scandir": seen_and_gone}))
     monkeypatch.setattr(history, "_sweep", lambda *args: (going.wait(30), sweep(*args)))
     turn = history.Snapshot(run, "s1", {"refusal": "one"}, time.time() + 900)
     turn.begin()
