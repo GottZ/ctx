@@ -1412,13 +1412,11 @@ def _undo_update(state: TreeApplyState, late: Collection[Path] = ()) -> None:
         linked = not os.path.lexists(temp) or _same_file(temp, final)
         if linked and os.path.lexists(final) and _ours(final, meta):
             written.add(final)
-    opened = _opened(state, written).keys() - set(late)  # what a program has written to that database lies beside it
+    back = {final: backup for final, backup in state.backups if os.path.lexists(backup)}
+    opened = _opened(state, written | back.keys()).keys() - set(late)  # a program has written to that database
     for final in written - dict(state.backups).keys() - opened:
         os.unlink(final)
-    back = {final: backup for final, backup in state.backups if os.path.lexists(backup)}
-    stays = {
-        f for f in back if os.path.lexists(f) and (f in opened or (f not in written and _stamp(f) != originals.get(f)))
-    }
+    stays = {f for f in back if os.path.lexists(f) and f not in written and _stamp(f) != originals.get(f)} | opened
     stays |= {final for some, partners in _beside(state, back) if not stays.isdisjoint(partners) for final in some}
     for final, backup in back.items():
         if final not in stays:

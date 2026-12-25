@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import filetree, gitops, materialize
+from ctx_handover.engine import filetree, gitapply, gitops, materialize
 from ctx_handover.engine.gitops import GitProbe
 from ctx_handover.engine.model import (
     DestMode,
@@ -483,7 +483,9 @@ def test_a_replaced_file_keeps_its_owner(kind, request):
         (t.a / rel).chmod(0o600)
     (t.b / "u.txt").write_text("edited there\n")
     (t.b / "gone.txt").unlink()
-    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    txn = t.prepare_back()
+    txn = _resumed(t, txn.snapshot(), txn.staging)  # the step runs in another process
+    ((_, forward, inverse),) = txn.commit_steps()
     for step, text in ((forward, "edited there\n"), (inverse, MINE)):
         step()
         st = (t.a / "u.txt").stat()
@@ -1432,6 +1434,25 @@ def test_git_return_that_died_anywhere_is_repeated_and_loses_nothing(repo, monke
     ((_, _forward, inverse),) = again.commit_steps()
     inverse()
     assert _view(repo.ra) == before
+
+
+def test_git_a_step_that_died_at_its_end_gives_the_permissions_back(repo, monkeypatch):
+    """Everything was done but the permissions; the next run finds the repository as the step leaves it."""
+    (repo.a / "u.txt").chmod(0o600)
+    (repo.b / "u.txt").write_text("edited there\n")
+    txn = repo.prepare_back()
+    snap = txn.snapshot()
+
+    def dies(*args, **kw):
+        raise _Dies
+
+    with monkeypatch.context() as m:
+        m.setattr(gitapply, "_set_modes", dies)
+        with pytest.raises(_Dies):
+            repo.commit(txn)
+    assert (repo.a / "u.txt").read_text() == "edited there\n"
+    repo.commit(_resumed(repo, snap, txn.staging))
+    assert (repo.a / "u.txt").stat().st_mode & 0o777 == 0o600
 
 
 def test_git_the_last_step_of_that_table_is_the_last_one(repo, monkeypatch):

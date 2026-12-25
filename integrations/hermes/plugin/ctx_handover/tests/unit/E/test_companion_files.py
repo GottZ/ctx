@@ -615,14 +615,18 @@ def test_undoing_a_return_with_the_log_untouched_puts_the_database_back(trip, tm
     assert _digest(t.a) == before
 
 
+@pytest.mark.parametrize("parts", ["both replaced", "only the log replaced"])
 @KINDS
-def test_a_log_does_not_come_back_beside_a_database_changed_since(trip, tmp_path, kind):  # noqa: F811
-    """Both parts were replaced and the program has closed the database again: its log is gone, and the one from before
+def test_a_log_does_not_come_back_beside_a_database_changed_since(trip, tmp_path, kind, parts):  # noqa: F811
+    """The step is over and the program has closed the database again: its log is gone, and the one from before
     belongs to the version from before."""
     t = _project(trip, kind, ignored="*-shm\n")
     _left_by_a_crash(t.a / "app.db")
     t.go()
-    _left_by_a_crash(t.b / "app.db", "there")
+    if parts == "both replaced":
+        _left_by_a_crash(t.b / "app.db", "there")
+    else:
+        (t.b / "app.db-wal").write_bytes((t.b / "app.db-wal").read_bytes() + b"\0" * 100)
     ((_, forward, inverse),) = t.prepare_back().commit_steps()
     forward()
     con = _connect(t.a / "app.db", "wal")
