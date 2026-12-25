@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -126,6 +127,28 @@ def test_switched_off_nothing_exists_and_nothing_starts(world, monkeypatch):
     assert not profiles.path(world.root).exists() and not world.home("members-front").exists()
     result, _ = dispatch(world, message(profile="members"))
     assert result is None                                       # the member's text goes on as they wrote it
+
+
+def test_switched_off_the_commands_need_nothing_of_the_broker_and_say_what_they_said(world, monkeypatch, capsys):
+    """``status``, ``check-profile`` and a dry run of ``apply``: with the setting empty as without it, and with a broker
+    nothing can be taken from."""
+    for file in (PLUGIN / "dsp" / "broker").glob("*.py"):
+        if file.stem != "__init__":
+            monkeypatch.setitem(sys.modules, f"dsp.broker.{file.stem}", None)       # importing it raises ImportError
+    world.served = ("default", "members", "other")
+    parser = argparse.ArgumentParser()
+    cli.setup(parser)
+    said = []
+    for written in (None, ""):
+        settle(world, written)
+        for command in (["status"], ["check-profile", "members"], ["apply", "--dry-run"]):
+            code = cli.handler(parser.parse_args(command))
+            out, err = capsys.readouterr()
+            assert (code, err) == (0, "") and out, (command, out, err)
+            assert "second Hermes" not in out and "-front" not in out, (command, out)
+            said.append(out)
+    assert said[:3] == said[3:]
+    assert not profiles.path(world.root).exists() and not world.home("members-front").exists()
 
 
 def test_the_name_of_a_front_fits_hermes():
