@@ -57,6 +57,7 @@ func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arc
 	if ro.Memory <= 0 {
 		ro.Memory = arcfile.DefaultMemory
 	}
+	opts.trimEdges()
 	sum.Filters = opts.filters("as in the file")
 	c := &sum.Counts
 	tenants, unowned := map[string]bool{}, map[string]bool{}
@@ -85,7 +86,7 @@ func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arc
 			return err
 		}
 		c.add(row)
-		if r.ScopeTenants == nil {
+		if len(r.ScopeTenants) == 0 {
 			c.RowsWithoutOwners++
 		}
 		for i, t := range r.ScopeTenants {
@@ -134,7 +135,7 @@ func (o *Options) window(r *arcfile.Row, m *fileMeta) (bool, error) {
 	if o.TenantID == "" {
 		return true, nil
 	}
-	if r.ScopeTenants == nil {
+	if len(r.ScopeTenants) == 0 {
 		return false, fmt.Errorf("row %s: %w", r.ID(), ErrNoOwners)
 	}
 	return !slices.ContainsFunc(r.ScopeTenants, func(t string) bool { return t != o.TenantID }), nil

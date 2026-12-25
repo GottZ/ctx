@@ -64,6 +64,29 @@ func TestShowFileHoldsBack(t *testing.T) {
 	}
 }
 
+// TestShowFileOfNoOwners: a row that names an empty list of owners names
+// none: it belongs to no tenant a filter asks for.
+func TestShowFileOfNoOwners(t *testing.T) {
+	var file bytes.Buffer
+	w, err := arcfile.NewWriter(&file, arcfile.Header{}, arcfile.WriterOptions{WindowBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "01900000-0000-7000-8000-000000000001"
+	if err := w.Write(&arcfile.Row{ScopeTenants: []string{}, Columns: []byte(`{"id":"` + id + `","created_at":"2026-12-01T10:00:00Z","scopes":[],"sensitivity":"internal"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Close(nil); err != nil {
+		t.Fatal(err)
+	}
+	if sum, err := ShowFile(bytes.NewReader(file.Bytes()), io.Discard, Options{TenantID: id}, ShowOptions{}, arcfile.ReaderOptions{}); !errors.Is(err, ErrNoOwners) || sum.Counts.Rows != 0 {
+		t.Errorf("with a tenant filter: %v, %+v; want ErrNoOwners", err, sum.Counts)
+	}
+	if sum, err := ShowFile(bytes.NewReader(file.Bytes()), io.Discard, Options{}, ShowOptions{}, arcfile.ReaderOptions{}); err != nil || sum.Counts.RowsWithoutOwners != 1 {
+		t.Errorf("%v, %+v; want one row without owners", err, sum.Counts)
+	}
+}
+
 // heapPeak notes the highest heap at every 64th write.
 type heapPeak struct {
 	n    int

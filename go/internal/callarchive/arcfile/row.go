@@ -180,10 +180,11 @@ func named(name string, err error) error {
 	return nil
 }
 
-// decodeOpts: a second name in an object is looked for by eachMember, where
+// nestedNames: a second name in an object is looked for by eachMember, where
 // it matters and within a meter; the decoder itself would keep every name of
-// every nested object of a foreign line.
-var decodeOpts = jsontext.AllowDuplicateNames(true)
+// every nested object of a foreign line. The encoder takes what the decoder
+// takes.
+var nestedNames = jsontext.AllowDuplicateNames(true)
 
 // eachMember hands every member of the one JSON object dec holds to fn; the
 // value is valid until fn returns. Anything but one object is an error, and
@@ -235,7 +236,7 @@ func eachElement(value jsontext.Value, fn func(jsontext.Value) error) error {
 	if value.Kind() != '[' {
 		return errors.New("neither an array nor null")
 	}
-	dec := jsontext.NewDecoder(bytes.NewBuffer(value), decodeOpts)
+	dec := jsontext.NewDecoder(bytes.NewBuffer(value), nestedNames)
 	if _, err := dec.ReadToken(); err != nil {
 		return noEOF(err)
 	}
@@ -284,18 +285,18 @@ func (w lineWriter) id(s string) error {
 // appendLine writes r as one line, with its newline, to buf, and reads the
 // row's own fields on the way.
 func (r *Row) appendLine(buf *bytes.Buffer, limit int64) error {
-	// The encoder refuses a name it wrote before and text that is not valid
-	// UTF-8. U+2028 and U+2029 are escaped: some readers of JSON lines end a
-	// line at them.
+	// The encoder refuses text that is not valid UTF-8; eachMember refuses a
+	// name twice. U+2028 and U+2029 are escaped: some readers of JSON lines
+	// end a line at them.
 	m := &meter{limit: limit}
-	w := lineWriter{jsontext.NewEncoder(buf, jsontext.EscapeForJS(true)), m}
+	w := lineWriter{jsontext.NewEncoder(buf, jsontext.EscapeForJS(true), nestedNames), m}
 	if err := w.WriteToken(jsontext.BeginObject); err != nil {
 		return err
 	}
 	r.hasID, r.createdAt, r.pipeline, r.sensitivity = false, time.Time{}, nil, nil
 	r.scopes, r.blockIDs, r.blockUnknown = nil, nil, false
 	// eachMember books the names of the columns.
-	if err := eachMember(jsontext.NewDecoder(bytes.NewReader(r.Columns), decodeOpts), m, func(name string, value jsontext.Value) error {
+	if err := eachMember(jsontext.NewDecoder(bytes.NewReader(r.Columns), nestedNames), m, func(name string, value jsontext.Value) error {
 		if reserved[name] {
 			return fmt.Errorf("the table has a column %q, a name the format uses itself", name)
 		}
@@ -383,7 +384,7 @@ func (p *rowParser) parse(line []byte) (*Row, error) {
 	var seen [len(contents)]bool
 	var digests [len(contents)]*string
 	m := &meter{limit: p.limit}
-	if err := eachMember(jsontext.NewDecoder(bytes.NewBuffer(line), decodeOpts), m, func(name string, value jsontext.Value) error {
+	if err := eachMember(jsontext.NewDecoder(bytes.NewBuffer(line), nestedNames), m, func(name string, value jsontext.Value) error {
 		for i, c := range contents {
 			switch {
 			case name == c || (name == c+"_b64" && p.version >= 2):
@@ -472,7 +473,7 @@ func (p *rowParser) log(value jsontext.Value, m *meter) error {
 	l := &Log{}
 	p.row.Log = l
 	said := 0
-	if err := eachMember(jsontext.NewDecoder(bytes.NewBuffer(value), decodeOpts), m, func(name string, v jsontext.Value) (err error) {
+	if err := eachMember(jsontext.NewDecoder(bytes.NewBuffer(value), nestedNames), m, func(name string, v jsontext.Value) (err error) {
 		switch name {
 		case "api_key_id":
 			said++

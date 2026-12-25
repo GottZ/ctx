@@ -68,7 +68,7 @@ The names of a row line are the columns of the table `context_call_archive`, ren
 
 The columns `request_z`, `response_z` and `inputs_z` are the same bodies compressed; they do not stand in the file. The columns `stored_bytes` and `codec`, which do, are about that form.
 
-`id` and `created_at` are in every row, and no other line has a name `id` at its top level. An `id` stands in a file once. Uuids are in lower case with hyphens. A name stands in an object once, and names differ by case. An entry of `scopes` or `block_ids` can be `null`: the table allows it.
+`id` and `created_at` are in every row, and no other line has a name `id` at its top level. An `id` stands in a file once. Uuids are in lower case with hyphens. A name stands at the top level of a line once, and names differ by case. An entry of `scopes` or `block_ids` can be `null`: the table allows it.
 
 ## The trailer
 
@@ -97,7 +97,7 @@ A file without a trailer is not whole.
 `ctx-callarchive verify FILE` ends with status 0 only if
 
 - the frames are as described above, each with a good checksum, and the seal has the SHA-256 of the bytes before it, with nothing behind it;
-- the header is one of a version it knows, no window and no line is larger than its limits, and every `created_at` lies in its range;
+- the header is one of a version it knows, no window and no line, its own included, is larger than its limits, and every `created_at` lies in its range;
 - every line is a JSON object without a name twice at its top level, and every row has an `id` no other has, its three bodies, and for each the SHA-256 it gives;
 - `scopes`, `block_ids`, `scope_tenants` and `log` have the form described here, so that the index says what the rows say;
 - the trailer has the number of the rows and the digest of their ids.

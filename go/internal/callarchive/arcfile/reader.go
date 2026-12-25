@@ -274,6 +274,9 @@ func (r *reader) header(line []byte) error {
 	if h.Limits != nil {
 		r.lineMax = min(r.lineMax, h.Limits.LineBytes)
 		r.src.maxWindow = min(r.src.maxWindow, uint64(max(h.Limits.WindowBytes, 0)))
+		if int64(len(line)) > r.lineMax || r.src.window > r.src.maxWindow {
+			return fmt.Errorf("a header of %d bytes in a window of %d, over the limits it gives", len(line), r.src.window)
+		}
 	}
 	return nil
 }

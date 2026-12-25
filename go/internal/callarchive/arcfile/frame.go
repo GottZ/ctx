@@ -43,8 +43,9 @@ type frameSource struct {
 	off int64
 
 	maxWindow uint64
-	left      int  // bytes of the current piece still to hand out
-	last      bool // the current piece is the frame's last
+	window    uint64 // of the current frame
+	left      int    // bytes of the current piece still to hand out
+	last      bool   // the current piece is the frame's last
 	inFrame   bool
 }
 
@@ -93,7 +94,7 @@ func (s *frameSource) next() (sealed bool, err error) {
 	case window > s.maxWindow:
 		return false, fmt.Errorf("a frame with a window of %d bytes, the format allows %d", window, s.maxWindow)
 	}
-	s.left, s.last, s.inFrame = h.HeaderSize, false, true
+	s.window, s.left, s.last, s.inFrame = window, h.HeaderSize, false, true
 	return false, nil
 }
 

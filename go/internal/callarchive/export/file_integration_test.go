@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -228,6 +229,67 @@ func TestExportOfEntriesThatNameNothing(t *testing.T) {
 	}
 }
 
+// TestExportOwnerOfTheEmptyScope: a NULL among the scopes is not the scope
+// with the empty name, which a tenant can own.
+func TestExportOwnerOfTheEmptyScope(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	_, a, _ := seedGroups(t, pool, 0)
+	if _, err := pool.Exec(ctx, `INSERT INTO context_tenant_scopes (scope, tenant_id) VALUES ('', $1::uuid)`, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes, sensitivity)
+	  VALUES (now() - interval '2 min', 'dream', ARRAY[NULL]::text[], 'internal'), (now() - interval '1 min', 'dream', ARRAY['', NULL], 'internal')`); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := export.Export(ctx, pool, &out, export.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var owners [][]string
+	if _, err := arcfile.Read(bytes.NewReader(out.Bytes()), arcfile.ReaderOptions{}, func(r *arcfile.Row) error {
+		owners = append(owners, r.ScopeTenants)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]string{{""}, {a, ""}}; !reflect.DeepEqual(owners, want) {
+		t.Errorf("owners %q, want %q", owners, want)
+	}
+}
+
+// TestExportWithoutTheRightToMigrations: a role that may read the archive and
+// not _migrations exports and shows; the header leaves the migration out.
+func TestExportWithoutTheRightToMigrations(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	seedGroups(t, pool, 4)
+	if _, err := pool.Exec(ctx, `DROP ROLE IF EXISTS arch_reader; CREATE ROLE arch_reader; GRANT USAGE ON SCHEMA public TO arch_reader;
+	  GRANT SELECT ON context_call_archive, context_tenant_scopes TO arch_reader`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pool.Config()
+	cfg.ConnConfig.RuntimeParams["role"] = "arch_reader"
+	reader, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		reader.Close()
+		_, _ = pool.Exec(ctx, `DROP OWNED BY arch_reader; DROP ROLE arch_reader`)
+	})
+	var out bytes.Buffer
+	if _, err := export.Export(ctx, reader, &out, export.Options{IncludeCredentials: true}); err != nil {
+		t.Fatal(err)
+	}
+	if ids, idx := readIDs(t, out.Bytes()); len(ids) != 4 || idx.Migration != 0 {
+		t.Errorf("%d rows, migration %d", len(ids), idx.Migration)
+	}
+	if _, err := export.Show(ctx, reader, &out, export.Options{}, export.ShowOptions{}); err != nil {
+		t.Error(err)
+	}
+}
+
 // TestShowFile: a file shows the rows the table shows, under every filter,
 // with the same rows held back and the same counts.
 func TestShowFile(t *testing.T) {
@@ -244,7 +306,12 @@ func TestShowFile(t *testing.T) {
 		sort.Strings(l)
 		return l
 	}
-	hour := time.Now().Truncate(time.Hour)
+	// The edges lie within a microsecond of a row: the table compares in
+	// microseconds, and so does the file.
+	var from, to time.Time
+	if err := pool.QueryRow(ctx, `SELECT min(created_at), max(created_at) FROM context_call_archive WHERE id = ANY($1::uuid[])`, []string{ids[2], ids[6]}).Scan(&from, &to); err != nil {
+		t.Fatal(err)
+	}
 	for name, opts := range map[string]export.Options{
 		"all":          {IncludeCredentials: true},
 		"held back":    {},
@@ -253,7 +320,7 @@ func TestShowFile(t *testing.T) {
 		"CALL":         {CallID: strings.ToUpper(callA)},
 		"scope":        {Scopes: []string{"grp-a1", "private"}, IncludeCredentials: true},
 		"tenant":       {TenantID: strings.ToUpper(a), IncludeCredentials: true},
-		"since, until": {Since: hour.Add(-6 * time.Minute), Until: hour.Add(-2 * time.Minute), Scopes: []string{"grp-a1", "grp-b1", "grp-gone"}, IncludeCredentials: true},
+		"since, until": {Since: from.Add(700), Until: to.Add(700), Scopes: []string{"grp-a1", "grp-b1", "grp-gone"}, IncludeCredentials: true},
 	} {
 		view := export.ShowOptions{Content: true, ContentMax: 9}
 		var want, got bytes.Buffer
@@ -267,6 +334,9 @@ func TestShowFile(t *testing.T) {
 		}
 		if wantSum.Counts.Rows == 0 || gotSum.Counts != wantSum.Counts {
 			t.Errorf("%s: counts of the file %+v, of the table %+v", name, gotSum.Counts, wantSum.Counts)
+		}
+		if name == "since, until" && gotSum.Counts.Rows != 4 {
+			t.Errorf("%s: %d rows, want 4", name, gotSum.Counts.Rows)
 		}
 		if g, w := lines(got.String()), lines(want.String()); !slices.Equal(g, w) {
 			t.Errorf("%s: the file shows\n%s\nthe table\n%s", name, got.String(), want.String())

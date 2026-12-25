@@ -88,9 +88,6 @@ func NewWriter(dst io.Writer, h Header, o WriterOptions) (*Writer, error) {
 	return w, nil
 }
 
-// Bytes is what reached the target so far.
-func (w *Writer) Bytes() int64 { return w.out.n }
-
 // Write appends r. It fails for a row a reader would refuse: one whose line
 // is longer than the limit, one whose id the file holds already.
 func (w *Writer) Write(r *Row) error {

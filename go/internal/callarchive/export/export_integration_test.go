@@ -379,11 +379,12 @@ type refusingWriter int
 var errRefused = errors.New("the target takes no byte more")
 
 func (w *refusingWriter) Write(p []byte) (int, error) {
-	if len(p) > int(*w) {
-		return 0, errRefused
+	n := min(len(p), int(*w))
+	*w -= refusingWriter(n)
+	if n < len(p) {
+		return n, errRefused
 	}
-	*w -= refusingWriter(len(p))
-	return len(p), nil
+	return n, nil
 }
 
 // TestExportCountsWhatItWrote is #698 point 15: a row whose write failed is in
@@ -411,8 +412,12 @@ func TestExportCountsWhatItWrote(t *testing.T) {
 	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "write row") {
 		t.Fatalf("export onto a target that takes nothing: %v, want the row's write to fail", err)
 	}
-	if sum.Counts != (export.Counts{}) {
-		t.Errorf("counts %+v after no row was written, want none", sum.Counts)
+	if sum.Counts != (export.Counts{}) || sum.Bytes != 64<<10 {
+		t.Errorf("counts %+v and %d bytes after no row was written, want none and the 64 KiB the target took", sum.Counts, sum.Bytes)
+	}
+	room = 100 // not even the header
+	if sum, err = export.Export(ctx, pool, &room, export.Options{IncludeCredentials: true}); !errors.Is(err, errRefused) || sum.Bytes != 100 {
+		t.Errorf("a target full within the header: %v, %d bytes, want the 100 it took", err, sum.Bytes)
 	}
 }
 

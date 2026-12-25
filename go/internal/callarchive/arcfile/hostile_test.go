@@ -160,6 +160,7 @@ func FuzzRead(f *testing.F) {
 // mutated file does not reach behind the checksum of its frame.
 func FuzzRow(f *testing.F) {
 	for _, l := range []string{line1, `{"trailer":true,"rows":0}` + "\n",
+		keyOf1 + `,"new":[{"a":1,"a":2}]` + noBody,
 		keyOf1 + `,"scopes":["a"],"scope_tenants":["` + tenantA + `"],"log":{"api_key_id":"` + key1 + `","consumer_id":null},"block_ids":["` + block1 + `"],"pipeline":"p","sensitivity":null` + noBody,
 		keyOf1 + `,"response":null,"response_sha256":null,"inputs":null,"inputs_sha256":null,"request_b64":"eA==","request_sha256":"` + xDigest + `"}` + "\n"} {
 		f.Add(l, tail(1))

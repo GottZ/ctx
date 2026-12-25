@@ -77,6 +77,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/zstd"
 
@@ -149,6 +150,12 @@ type Filters struct {
 	Limit              int        `json:"limit,omitempty"`
 	IncludeCredentials bool       `json:"include_credentials"`
 	Order              string     `json:"order"`
+}
+
+// trimEdges cuts the edges of the window to microseconds, as the database
+// does before it compares, so that the filters state what is compared.
+func (o *Options) trimEdges() {
+	o.Since, o.Until = o.Since.Truncate(time.Microsecond), o.Until.Truncate(time.Microsecond)
 }
 
 // filters states o with the reading order.
@@ -246,9 +253,7 @@ type walker struct {
 	args    []any
 	filters Filters
 	counts  Counts
-	// migration is the highest one the database has.
-	migration int
-	dec       *zstd.Decoder
+	dec     *zstd.Decoder
 	// scopes are the scopes of the rows handed on, for Counts.Tenants.
 	scopes map[string]bool
 }
@@ -270,12 +275,11 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, order string) (
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 100
 	}
-	// The database compares in microseconds; the file states the same edges.
-	opts.Since, opts.Until = opts.Since.Truncate(time.Microsecond), opts.Until.Truncate(time.Microsecond)
+	opts.trimEdges()
 	w := &walker{pool: pool, opts: opts}
 	var pin time.Time
 	if err := pgxdb.Read(ctx, pool, pgxdb.Stages{Begin: "call archive export: pin: begin"}, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT now(), (SELECT coalesce(max(version), 0)::int FROM _migrations)`).Scan(&pin, &w.migration)
+		return tx.QueryRow(ctx, `SELECT now()`).Scan(&pin)
 	}); err != nil {
 		return nil, fmt.Errorf("call archive export: pin until: %w", err)
 	}
@@ -320,7 +324,10 @@ func (w *walker) noteScopes(meta json.RawMessage) {
 		w.scopes = map[string]bool{}
 	}
 	for _, s := range scopes {
-		w.scopes[s] = true
+		if s == nil {
+			s = new(string)
+		}
+		w.scopes[*s] = true
 	}
 }
 
@@ -543,8 +550,8 @@ func admitted(sensitivity *string) bool {
 }
 
 // Export writes the window as a .ctxarc stream to w (see the package
-// comment) and returns its account. Bytes is set on every path behind the
-// header; on an error the stream has no trailer.
+// comment) and returns its account. Bytes is set on every path; on an error
+// the stream has no trailer.
 func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) (sum Summary, err error) {
 	wk, err := open(ctx, pool, opts, "by tenant group, oldest first")
 	if err != nil {
@@ -556,15 +563,16 @@ func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) 
 	if err != nil {
 		return sum, err
 	}
-	head, err := wk.header()
+	head, err := wk.header(ctx)
 	if err != nil {
 		return sum, err
 	}
-	aw, err := arcfile.NewWriter(w, head, opts.File)
+	cw := &countingWriter{w: w}
+	defer func() { sum.Counts, sum.Bytes = wk.counts, cw.n }()
+	aw, err := arcfile.NewWriter(cw, head, opts.File)
 	if err != nil {
 		return sum, fmt.Errorf("call archive export: %w", err)
 	}
-	defer func() { sum.Counts, sum.Bytes = wk.counts, aw.Bytes() }()
 	if err := wk.follow(ctx, order, func(r *Row) error {
 		row := arcfile.Row{Columns: r.Meta, Request: r.Request, Response: r.Response, Inputs: r.Inputs}
 		scopes, err := rowScopes(r.Meta)
@@ -578,10 +586,10 @@ func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) 
 	}
 	tenants := map[string]bool{}
 	for s := range wk.scopes {
-		if t := order.owner[s]; t == "" {
-			wk.counts.ScopesWithoutTenant++
-		} else {
+		if t, owned := order.owner[s]; owned {
 			tenants[t] = true
+		} else {
+			wk.counts.ScopesWithoutTenant++
 		}
 	}
 	wk.counts.Tenants = int64(len(tenants))
@@ -592,7 +600,11 @@ func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) 
 }
 
 // header is what the file says about itself.
-func (w *walker) header() (arcfile.Header, error) {
+func (w *walker) header(ctx context.Context) (arcfile.Header, error) {
+	migration, err := w.migration(ctx)
+	if err != nil {
+		return arcfile.Header{}, err
+	}
 	id, err := uuid.NewV7()
 	if err != nil {
 		return arcfile.Header{}, fmt.Errorf("call archive export: file id: %w", err)
@@ -603,14 +615,46 @@ func (w *walker) header() (arcfile.Header, error) {
 	}
 	now := time.Now()
 	return arcfile.Header{
-		CreatedAt: &now, CtxVersion: provenance.BuildVersion(), Migration: w.migration, Filters: filters,
+		CreatedAt: &now, CtxVersion: provenance.BuildVersion(), Migration: migration, Filters: filters,
 		Archive: &arcfile.Archive{ID: id.String(), RangeStart: w.filters.Since, RangeEnd: &w.filters.Until, Part: 1, Generation: 1},
 	}, nil
 }
 
-func rowScopes(meta json.RawMessage) ([]string, error) {
+// migration is the highest schema migration of the database; 0, which the
+// header leaves out, for a role that may read the archive and not
+// _migrations.
+func (w *walker) migration(ctx context.Context) (version int, err error) {
+	err = pgxdb.Read(ctx, w.pool, pgxdb.Stages{Begin: "call archive export: migration: begin"}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT coalesce(max(version), 0)::int FROM _migrations`).Scan(&version)
+	})
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == sqlstateInsufficientPrivilege {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("call archive export: migration: %w", err)
+	}
+	return version, nil
+}
+
+// sqlstateInsufficientPrivilege: the role has no right to the table.
+const sqlstateInsufficientPrivilege = "42501"
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// rowScopes are the scopes of a row; nil for an entry that is NULL.
+func rowScopes(meta json.RawMessage) ([]*string, error) {
 	var m struct {
-		Scopes []string `json:"scopes"`
+		Scopes []*string `json:"scopes"`
 	}
 	err := exact(meta, &m)
 	return m.Scopes, err

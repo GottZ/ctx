@@ -82,8 +82,8 @@ func pack(t testing.TB, rows []*Row, o WriterOptions) ([]byte, *Index) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.Bytes() != int64(out.Len()) {
-		t.Fatalf("Bytes() = %d, written %d", w.Bytes(), out.Len())
+	if idx.File.Bytes != int64(out.Len()) {
+		t.Fatalf("the index says %d bytes, written %d", idx.File.Bytes, out.Len())
 	}
 	return out.Bytes(), idx
 }
@@ -500,6 +500,8 @@ func TestRefusals(t *testing.T) {
 		{"a line past the header's limit", forge(true, `{"format":"ctxarc","version":2,"limits":{"window_bytes":1048576,"line_bytes":100}}`+"\n", line1, tail(1)), ErrDamaged, "the 100 bytes the header allows"},
 
 		{"a window past the header's limit", append(forge(false, `{"format":"ctxarc","version":2,"limits":{"window_bytes":1024,"line_bytes":100000}}`+"\n"), forge(false, strings.Replace(line1, "}", `,"x":"`+strings.Repeat("x", 2000)+`"}`, 1), tail(1))...), ErrDamaged, "a window of"},
+		{"a header past its own line limit", forge(true, `{"format":"ctxarc","version":2,"limits":{"window_bytes":1048576,"line_bytes":20}}`+"\n", tail(0)), ErrDamaged, "over the limits it gives"},
+		{"a header past its own window", forge(true, `{"format":"ctxarc","version":2,"limits":{"window_bytes":1024,"line_bytes":100000},"x":"`+strings.Repeat("x", 2000)+`"}`+"\n", tail(0)), ErrDamaged, "over the limits it gives"},
 		{"an archive without an id", forge(true, archive(`"id":"nope","part":1,"generation":1`), line1, tail(1)), ErrDamaged, "archive: id"},
 		{"part 0", forge(true, archive(`"id":"`+rowID(9)+`","part":0,"generation":1`), line1, tail(1)), ErrDamaged, "count from 1"},
 		{"a row before the range", forge(true, archive(`"id":"`+rowID(9)+`","part":1,"generation":1,"range_start":"2026-12-01T10:00:01Z"`), line1, tail(1)), ErrDamaged, "outside the range"},
@@ -583,6 +585,27 @@ func TestEntriesThatNameNothing(t *testing.T) {
 	}
 	if idx.RowsWithoutScope != 2 || idx.RowsWithoutBlockIDs != 2 || len(idx.BlockIDs) != 1 || len(idx.Scopes) != 2 {
 		t.Errorf("index %+v", idx)
+	}
+}
+
+// TestWritesWhatItRead: a row of a foreign file goes into another one as it
+// is, a nested name twice included.
+func TestWritesWhatItRead(t *testing.T) {
+	const nested = `"new":[{"a":1,"a":2}]`
+	data := forge(true, head2, keyOf1+`,`+nested+noBody, tail(1))
+	var out bytes.Buffer
+	w, err := NewWriter(&out, Header{}, smallWindow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(bytes.NewReader(data), ReaderOptions{}, w.Write); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Close(nil); err != nil {
+		t.Fatal(err)
+	}
+	if text := unpack(t, out.Bytes()); !strings.Contains(text, nested) || verify(out.Bytes()) != nil {
+		t.Errorf("%v: %s", verify(out.Bytes()), text)
 	}
 }
 
