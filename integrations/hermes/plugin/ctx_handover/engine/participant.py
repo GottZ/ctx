@@ -28,7 +28,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import fields, replace
 
-from .contracts import JobContext, SourceAPI, TargetAPI
+from .contracts import OWNER_DIED, JobContext, SourceAPI, TargetAPI
 from .errors import (
     BadRequest,
     Forbidden,
@@ -497,9 +497,11 @@ class ParticipantRegistry:
             src = self.ledger.source_state(row["job_id"])
             state = src["state"] if src else row["state"]
             if state in ("locking", "locked", "preparing", "releasing"):
-                st = api.start_release(job, "owner_died")
+                st = api.start_release(job, OWNER_DIED)
                 # the release runs as an operation: "released" only when it finished, else it is under way
-                return "released" if getattr(st, "state", None) is OpState.DONE else "release_started"
+                if getattr(st, "state", None) is not OpState.DONE:
+                    return "release_started"
+                return "kept" if (st.result or {}).get("state") == state else "released"
             if state == "retiring" and src and src.get("ack"):
                 from .model import CommitAck
 

@@ -40,6 +40,10 @@ from .model import (
     SessionRef,
 )
 
+OWNER_DIED = "owner_died"
+"""``start_release``: the janitor's reason, for a source whose conductor is gone. A hold that has an owner again by the
+time the operation runs stays as it is."""
+
 
 @runtime_checkable
 class Reporter(Protocol):

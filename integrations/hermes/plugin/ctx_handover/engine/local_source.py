@@ -44,7 +44,7 @@ from types import SimpleNamespace
 
 from . import CAPABILITIES_V1, PROTOCOL, WIRE_MAJOR, WIRE_MINOR
 from . import settings as settings_mod
-from .contracts import JobContext
+from .contracts import OWNER_DIED, JobContext
 from .errors import (
     Cancelled,
     HandoverError,
@@ -556,6 +556,14 @@ class LocalSource:
                 state=row["state"],
             )
         self._epoch(job)
+        # a release under way (the janitor's of a hold whose owner died) runs in its own thread: this lock would be taken
+        # for the hold it frees, and undone under the running handover. The conductor waits and asks again (V38)
+        if any(o["op"] == "release" and self._running(job, o["op_id"]) for o in self.ledger.ops_for_job(job.job_id)):
+            raise InvalidState(
+                "the lock of an earlier attempt of this handover is still being undone on this machine",
+                reason="busy_elsewhere",
+                retryable=True,
+            )
         db = self.db_factory()
         info = self._describe(db, job, session_ref)
         busy = p.lock.probe_busy(db, self.state_db, info, Path(self.hermes.home), self.session_key)
@@ -582,6 +590,9 @@ class LocalSource:
         self._remember(job, info=info, holder=holder, busy_warnings=list(busy.warnings))
         self._sync_state(job)
         return info
+
+    def _running(self, job: JobContext, op_id: str) -> bool:
+        return self.ops.status(job.job_id, op_id).state is OpState.RUNNING
 
     def heartbeat(self, job: JobContext) -> None:
         ctx = self._ctx(job.job_id)
@@ -934,6 +945,8 @@ class LocalSource:
                     return {"state": "released"}
                 self._sync_state(job)
                 return {"state": src["state"]}
+            if reason == OWNER_DIED and self._driven_here(job):
+                return {"state": src["state"]}  # resumed since the janitor looked: the hold has an owner again
             if src["state"] in ("retired", "exported"):
                 raise InvalidState(
                     f"the session is active again where it was handed over from ({src['state']})",
@@ -968,6 +981,12 @@ class LocalSource:
             again = _digest("release", "active", src["state"], src["updated_at"])
             st = self._start(job, "release", again, fn, restart_failed=True, exclusive=True)
         return st
+
+    def _driven_here(self, job: JobContext) -> bool:
+        """The conductor of this job is alive on this host (push, export): it decides about its source (review H6)."""
+        row = self.ledger.job(job.job_id, Role.SOURCE) or {}
+        local = (row.get("params") or {}).get("local") is True
+        return local and self.ledger.owner_alive(job.job_id, Role.CONDUCTOR, STALE_OWNER_S)
 
     def _release_hold(self, job_id: str) -> object:
         """The hold a release belongs to: ``"none"`` while the job never locked the session (no ``source_handovers``

@@ -9,20 +9,22 @@ an object only when it is registered with the job, and the blocks of such object
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from ctx_handover.engine import local_source as local_source_module
+from ctx_handover.engine import lock
 from ctx_handover.engine.blocks import BlockStore
-from ctx_handover.engine.conductor import VerifiedBlocks, move_object
-from ctx_handover.engine.contracts import JobContext
-from ctx_handover.engine.errors import NotFound, PolicyDenied, SessionBusy
+from ctx_handover.engine.conductor import VerifiedBlocks, is_busy_elsewhere, move_object
+from ctx_handover.engine.contracts import OWNER_DIED, JobContext
+from ctx_handover.engine.errors import InvalidState, NotFound, PolicyDenied, SessionBusy
 from ctx_handover.engine.gitops import Git
 from ctx_handover.engine.ids import ulid
 from ctx_handover.engine.jsonutil import from_wire, loads_bounded
-from ctx_handover.engine.ledger import Ledger, folder_number
+from ctx_handover.engine.ledger import Ledger, folder_number, process_owner
 from ctx_handover.engine.local_source import LocalSource
 from ctx_handover.engine.model import (
     CommitAck,
@@ -296,6 +298,42 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
             scope.manifests([foreign.object_id])
     finally:
         dst_ledger.close()
+
+
+def test_l2_source_a_resumed_handover_is_not_released_under_its_feet(mk, monkeypatch):
+    """The janitor releases the source of a dead conductor in a thread of its own. ``/handover resume`` right after it
+    took the hold that was about to go for its own, and the handover ended in ``source_preparing`` ("not locked …
+    (released)"). The lock says busy until the release has ended; a release that starts after the resume keeps the hold.
+    """
+    env = mk(remote_driven=False)
+    job = env.job()
+    plan = env.plan(job)
+    env.source.lock(job, env.ref, plan.revision)
+    under_way, go = threading.Event(), threading.Event()
+    real = lock.release
+
+    def slow(*args, **kw):
+        under_way.set()
+        assert go.wait(60)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(lock, "release", slow)
+    env.source.ops = OpRunner(env.ledger, None)
+    janitor = env.source.start_release(job, OWNER_DIED)
+    assert under_way.wait(60)
+    env.ledger.claim_owner(job.job_id, Role.CONDUCTOR, process_owner(), 60.0)  # the resume
+    with pytest.raises(InvalidState) as busy:
+        env.source.lock(job, env.ref, plan.revision)
+    assert is_busy_elsewhere(busy.value) and busy.value.retryable
+    go.set()
+    assert env.source.ops.wait(job.job_id, janitor.op_id, 60).result == {"state": "released"}
+
+    env.source.lock(job, env.ref, plan.revision)
+    late = env.source.start_release(job, OWNER_DIED)
+    assert env.source.ops.wait(job.job_id, late.op_id, 60).result == {"state": "locked"}
+    assert env.ledger.source_state(job.job_id)["state"] == "locked"
+    gives_up = env.source.start_release(job, "aborted")
+    assert env.source.ops.wait(job.job_id, gives_up.op_id, 60).result == {"state": "released"}
 
 
 @pytest.mark.parametrize("mode", [DestMode.FRESH, DestMode.NO_CHECKOUT])
