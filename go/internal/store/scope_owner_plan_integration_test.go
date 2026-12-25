@@ -3,8 +3,11 @@
 package store_test
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 
@@ -13,8 +16,9 @@ import (
 )
 
 // scopeOwnerConfigsJoinSQL is ScopeOwnerConfigs' statement before issue #750:
-// the rows of an owner read by a join of its scope list with context_settings,
-// one index probe per scope of the owner.
+// the rows of an owner read by a join of its scope list with context_settings.
+// What the join reads of that table is the planner's choice: a probe per scope
+// of the owner, or for each owner the rows of every tenant on the key.
 const scopeOwnerConfigsJoinSQL = `SELECT t.scopes,
 		        CASE WHEN t.tenant_id = $2::uuid THEN $3
 		             ELSE (SELECT min(o.scope) FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id)
@@ -33,14 +37,20 @@ const scopeOwnerConfigsJoinSQL = `SELECT t.scopes,
 // #747): the background asks ScopeOwnerConfigs for the scopes of every
 // tenant it iterates, and the query path for the read scopes of a key, which
 // a grant can spread over many tenants. The statement reads each owner's rows
-// with one array search on the unique index (key, scope) over the owner's
-// scope list, where the join probed that index once per scope of the owner.
-// Same answer, fewer buffers: 400 tenants of 50 scopes each, five floor rows
-// beside the configuration per tenant and five rows of another key, under
-// statistics, in the generic plan a pooled connection runs.
+// with one array search on an index over the owner's scope list: one search
+// per owner and not one per scope, and no row of another tenant or key. Same
+// answer as the join: 400 tenants of 50 scopes each, five floor rows beside
+// the configuration per tenant and five rows of another key, under statistics,
+// in the generic plan a pooled connection runs.
 //
-// RED before the change: the statement is the join, and the reader of 300
-// scopes of 300 tenants reads as many buffers as the join (not fewer).
+// The searches and rows are counted in the plan of the statement itself. The
+// buffers of the join are no measure for it: autovacuum of context_settings
+// between the seed and the EXPLAIN gave the join another plan, its buffers
+// fell from 22617 to 5338, and the test turned red.
+//
+// RED with the join as the statement, in each plan it can get: a probe per
+// scope is 50 searches per owner, a hash or a merge join visits the rows of
+// other tenants.
 func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
@@ -63,7 +73,8 @@ func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 			   SELECT 'rerank.enabled', t.slug || ':' || lpad(j::text, 2, '0'), to_jsonb('true'::text)
 			     FROM context_tenants t, generate_series(6, 10) j WHERE `+in)
 	}
-	seeds = append(seeds, `ANALYZE context_tenants`, `ANALYZE context_tenant_scopes`, `ANALYZE context_settings`)
+	// The state autovacuum would leave, so that it changes no plan later on.
+	seeds = append(seeds, `VACUUM (ANALYZE) context_tenants`, `VACUUM (ANALYZE) context_tenant_scopes`, `VACUUM (ANALYZE) context_settings`)
 	for _, st := range seeds {
 		if _, err := pool.Exec(ctx, st); err != nil {
 			t.Fatalf("seed: %v\n%s", err, st)
@@ -89,12 +100,12 @@ func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		scopes []string
-		fewer  bool // the array search must read fewer buffers than the join
+		owners int64
 	}{
-		{"one_scope", []string{"sp0042:07"}, false},
-		{"50_scopes_of_1_tenant", dense(1), false}, // the background's read for one tenant
-		{"300_scopes_of_6_tenants", dense(6), false},
-		{"300_scopes_of_300_tenants", spread(300), true},
+		{"one_scope", []string{"sp0042:07"}, 1},
+		{"50_scopes_of_1_tenant", dense(1), 1}, // the background's read for one tenant
+		{"300_scopes_of_6_tenants", dense(6), 6},
+		{"300_scopes_of_300_tenants", spread(300), 300},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			args := []any{c.scopes, store.DefaultTenantID, store.GlobalScope, key}
@@ -139,15 +150,52 @@ func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 					t.Fatalf("%s: %+v, the join %+v (five row scopes each)", s, g, w)
 				}
 			}
-			now := testdb.ExplainGeneric(t, pool, store.ScopeOwnerConfigsSQLForTest, args...)
-			join := testdb.ExplainGeneric(t, pool, scopeOwnerConfigsJoinSQL, args...)
-			t.Logf("%s: array search %s, join %s", c.name, now, join)
-			if now.Buffers > join.Buffers || c.fewer && now.Buffers*2 > join.Buffers {
-				t.Errorf("%s: the statement reads %d buffers, the join %d; want at most the join's, and under half of it for a reader of many tenants",
-					c.name, now.Buffers, join.Buffers)
+			cost := testdb.ExplainGeneric(t, pool, store.ScopeOwnerConfigsSQLForTest, args...)
+			searches, visited := settingsReads(t, cost.Plan)
+			t.Logf("%s: %d searches, %d rows, %s", c.name, searches, visited, cost)
+			// A second search of an owner only where its rows cross a page of
+			// the index.
+			if searches < c.owners || searches > 2*c.owners || visited != 5*c.owners {
+				t.Errorf("%s: the statement searches the indexes of context_settings %d times and visits %d of its rows for %d owners; want one search per owner, two at most, and the five rows each owner has:\n%s",
+					c.name, searches, visited, c.owners, cost.Plan)
 			}
 		})
 	}
+}
+
+// settingsReads is what the execution behind a plan read of context_settings:
+// the searches of its indexes, and the rows its scans visited, kept or not.
+func settingsReads(t *testing.T, plan string) (searches, visited int64) {
+	t.Helper()
+	type node struct {
+		Relation  string  `json:"Relation Name"`
+		Rows      float64 `json:"Actual Rows"`
+		Filtered  float64 `json:"Rows Removed by Filter"`
+		Rechecked float64 `json:"Rows Removed by Index Recheck"`
+		Loops     float64 `json:"Actual Loops"`
+		Searches  int64   `json:"Index Searches"` // of all loops
+		Plans     []node
+	}
+	var doc []struct{ Plan node }
+	if err := json.Unmarshal([]byte(plan), &doc); err != nil || len(doc) != 1 {
+		t.Fatalf("plan: %v (%d documents)", err, len(doc))
+	}
+	// The index scans of a bitmap scan name no table: theirs is the one above.
+	var walk func(n node, above string)
+	walk = func(n node, above string) {
+		if n.Relation == "context_settings" {
+			visited += int64(math.Round((n.Rows + n.Filtered + n.Rechecked) * n.Loops))
+		}
+		table := cmp.Or(n.Relation, above)
+		if table == "context_settings" {
+			searches += n.Searches
+		}
+		for _, k := range n.Plans {
+			walk(k, table)
+		}
+	}
+	walk(doc[0].Plan, "")
+	return searches, visited
 }
 
 // TestTenantSettingRowsReadsItsOwnRows: every write reads its key's budget
