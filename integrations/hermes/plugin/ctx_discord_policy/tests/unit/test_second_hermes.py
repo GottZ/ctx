@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import errno
 import importlib
 import json
 import os
@@ -24,6 +25,7 @@ from fakes.managed_world import World, member_profile_config
 from fakes.members_turns import FakeBroker, post
 
 from dsp import cli, config, hermes_api, manage
+from dsp.broker.confine import landlock_abi
 from dsp.instance import Instance
 from dsp.managed import withdraw
 from dsp.policy import hooks
@@ -168,6 +170,16 @@ def test_the_port_and_the_keys_are_made_once(world):
 
 
 # ── an apply ─────────────────────────────────────────────────────────────────────────────────────────
+
+def test_without_its_record_an_apply_makes_another_one_and_the_front_fits_it(world):
+    """The README's way to another port."""
+    applied(world)
+    before = profiles.load(world.root)
+    profiles.path(world.root).unlink()
+    applied(world)
+    after = profiles.load(world.root)
+    assert after.port and after.keys["members"] != before.keys["members"] and front.problems("members", world.root) == []
+
 
 def applied(world):
     manage.reconcile(BOT, root=world.root)
@@ -334,6 +346,18 @@ def test_the_front_marks_a_message_with_its_sender_and_sends_none_where_the_rela
     assert result["action"] == "skip" and told == [hooks.TURN_REFUSED]
 
 
+@pytest.mark.parametrize("named, first, user, id", [
+    ("", ANN, "", ""), ("", BEN, "", ""),                       # Hermes joined what two people sent, whoever was first
+    ("", OP, "", ""), (BEN, None, BEN, "m1"), (None, ANN, ANN, "m1")])
+def test_a_message_is_whose_hermes_says_it_is(world, monkeypatch, named, first, user, id):
+    applied(world)
+    event = message("mine\nmine too", user=first)
+    event.user_id = named
+    result, _ = dispatch(world, event, monkeypatch=monkeypatch)
+    text, (its,) = mark.take(result["text"], profiles.load(world.root).keys["members"])
+    assert (text, its.user, its.message, its.guild, its.channel) == ("mine\nmine too", user, id, GUILD, CHAN)
+
+
 def test_the_front_asks_what_the_member_profile_asks(world, monkeypatch):
     applied(world)
     result, told = dispatch(world, message("look at @url:http://x"), monkeypatch=monkeypatch)
@@ -350,10 +374,11 @@ def test_attachments_come_off_the_message_and_the_model_is_told(world, monkeypat
     applied(world)
     event = message("look")
     event.media_urls, event.media_types, event.media_filenames = ["/c/a.png", "/c/b.ogg"], ["image/png", "audio/ogg"], ["a"]
+    event.media_text_inlined, event.media_of_a_later_hermes = [False, False], [1, 2]
     result, _ = dispatch(world, event, monkeypatch=monkeypatch)
     text, marks = mark.take(result["text"], profiles.load(world.root).keys["members"])
     assert text == "look\n\n" + hooks.ATTACHED.format(2) and len(marks) == 1
-    assert (event.media_urls, event.media_types, event.media_filenames) == ([], [], [])
+    assert [there for name, there in vars(event).items() if name.startswith("media_")] == [[]] * 5
     settle(world, None)
     event = message("look", profile="members")
     event.media_urls = ["/c/a.png"]
@@ -392,6 +417,30 @@ def test_no_turn_runs_in_the_gateway(world, profile, platform, ended, actor):
         assert tool["message"] == hooks.BLOCK_ELSEWHERE and said == hooks.TURN_REFUSED
     else:
         assert (tool or {}).get("message") != hooks.BLOCK_ELSEWHERE
+
+
+@pytest.mark.parametrize("profile, platform, ended", [
+    ("members-front", "discord", True), ("members-front", "cron", True), ("members", "discord", True),
+    ("members", "cli", False), ("other", "discord", False), ("default", "discord", False)])
+def test_no_turn_of_a_members_runs_in_the_gateway_where_nobody_can_read_whose_it_is(world, profile, platform, ended):
+    """The default profile's ``config.yaml`` and the plugin's record of fronts, both broken. Hermes goes on with a turn whose
+    ``pre_llm_call`` raises."""
+    applied(world)
+    where = Instance("ctx_discord_policy", profile, world.home(profile), world.root)
+    (world.root / "config.yaml").write_text("a: [1\n b: {", encoding="utf-8")
+    profiles.path(world.root).write_text("{broken", encoding="utf-8")
+    world.env_session.update({"HERMES_SESSION_PLATFORM": platform, "HERMES_SESSION_SCOPE_ID": GUILD,
+                              "HERMES_SESSION_CHAT_ID": CHAN, "HERMES_SESSION_ACTOR_ID": ANN})
+    with pytest.raises(profiles.RecordError):
+        profiles.chosen(world.root)
+    begun = hooks.make_pre_llm_call(where)(platform=platform, user_message="hi", turn_id="t")
+    if ended:
+        assert begun == {"action": "block", "message": hooks.TURN_REFUSED}
+        assert hooks.make_pre_tool_call(where)(tool_name="terminal", args={}, turn_id="t")["message"] == hooks.BLOCK_ELSEWHERE
+    elif profile == "other":                            # on a server it ends all the same: nobody can say who is an operator
+        world.env_session.pop("HERMES_SESSION_SCOPE_ID")
+        assert hooks.make_pre_llm_call(where)(platform=platform, user_message="hi", turn_id="t") is None
+    assert hooks.elsewhere(where, SimpleNamespace(is_discord=platform == "discord")) is ended
 
 
 def test_a_front_that_was_switched_off_still_runs_nothing(world):
@@ -520,6 +569,22 @@ def test_messages_hermes_joined_name_nobody(running):
     assert "Speak like a pirate." in system and "[for" not in system and "<@" not in answer.replace("<@\u200b", "")
 
 
+def test_one_input_of_several_people_names_nobody(running):
+    running.world.facts.update({"": {"quotes_member": "[for nobody]"}})
+    running.broker.answer = f"<@{ANN}> <@{BEN}>"
+    answer = said(running, "[Ann] " + marked("mine\nmine too", user="", id="", key=running.key))
+    system = running.broker.asked[-1]["system"]
+    assert "Speak like a pirate." in system and "[for" not in system and "<@" not in answer.replace("<@\u200b", "")
+
+
+def test_a_message_that_passed_the_front_twice_is_one(running):
+    """Hermes asks the front again about a message it put back into its queue."""
+    running.world.facts.update(m1={"quotes_member": "[for Ann]"})
+    running.broker.answer = f"<@{ANN}>"
+    assert f"<@{ANN}>" in said(running, marked(marked("hello", key=running.key), key=running.key))
+    assert "[for Ann]" in running.broker.asked[-1]["system"] and "dsp." not in json.dumps(running.broker.asked)
+
+
 @pytest.mark.parametrize("how", ["no mark", "a mark twice", "another profile's", "no session", "two channels"])
 def test_a_turn_that_passed_no_front_gets_no_answer(running, how):
     text, session = "hello", "s1"
@@ -594,6 +659,116 @@ def test_the_port_is_given_back_and_opened_once(running):
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", running.relay.port))
+
+
+# ── loaded before a message comes ────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def loads(world, monkeypatch):
+    """Which homes' plugins were loaded, and whether the files were there and the relay listened by then."""
+    done = []
+
+    def load(folder):
+        listening = any(here.thread.is_alive() for here in relay._RELAYS.values())
+        done.append((folder.name, (folder / "config.yaml").exists() and (folder / ".env").exists(), listening))
+        return True
+
+    monkeypatch.setattr(hermes_api, "load_plugins", load)
+    monkeypatch.setattr(relay.Hold, "keep", lambda self, asked=None: {})
+    return done
+
+
+def test_when_the_gateway_starts_the_fronts_plugins_are_loaded_before_the_relay(world, loads):
+    applied(world)
+    relay.start(world.root)
+    assert loads == [("members-front", True, False)]
+
+
+def test_a_front_that_is_gone_as_a_whole_is_not_loaded(world, loads):
+    applied(world)
+    shutil.rmtree(world.home("members-front"))
+    front.load(world.root)
+    assert loads == []
+
+
+@pytest.mark.parametrize("why", ["cannot be written", "its marker is gone too"])
+def test_a_front_that_is_open_is_told_to_the_operators_once(world, loads, monkeypatch, why):
+    """No files, no plugin, and nothing the gateway can do: Hermes would run its members' turns by itself."""
+    applied(world)
+    told: list[str] = []
+    withdraw.set_messenger(world.root, told.append)
+    there = {"loaded": False}
+    monkeypatch.setattr(hermes_api, "load_plugins", lambda folder: there["loaded"])
+    folder = world.home("members-front")
+    (folder / ".env").unlink()
+    write = front.write
+
+    def refused(profile, root):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(front, "write", refused)
+    front.mend(world.root)
+    assert told == []                                   # one of the two still leads to the relay
+    (folder / "config.yaml").unlink()
+    if why != "cannot be written":
+        (folder / front.MARKER).unlink()
+        monkeypatch.setattr(front, "write", write)
+    front.mend(world.root)
+    front.mend(world.root)
+    assert len(told) == 1 and "Stop the gateway" in told[0] and str(folder) in told[0] and "tools" in told[0]
+    there["loaded"] = True
+    front.mend(world.root)
+    there["loaded"] = False
+    front.mend(world.root)
+    assert len(told) == 2                               # it was closed in between
+    withdraw.set_messenger(world.root, None)
+
+
+def test_when_the_bot_connects_the_front_is_whole_and_its_plugins_are_loaded_first(world, loads):
+    applied(world)
+    for name in ("config.yaml", ".env"):
+        (world.home("members-front") / name).unlink()
+    here = relay.start(world.root)
+    assert set(loads) == {("members-front", True, False)}               # whole, and before the relay
+    del loads[:]
+    for name in ("config.yaml", ".env"):
+        (world.home("members-front") / name).unlink()
+    assert relay.start(world.root) is here and set(loads) == {("members-front", True, True)}       # it connects again
+
+
+def test_a_front_that_was_written_again_is_loaded_again(world, loads):
+    """Hermes may have looked for its plugins while the files were gone, and found none."""
+    applied(world)
+    front.mend(world.root)
+    assert loads == []
+    (world.home("members-front") / "config.yaml").unlink()
+    front.mend(world.root)
+    assert loads == [("members-front", True, False)]
+
+
+def test_a_front_that_does_not_load_is_said_and_keeps_no_other_waiting(world, loads, monkeypatch, caplog):
+    applied(world)
+    world.make_profile("other", member_profile_config())
+    settle(world, "members, other")
+    front.write("other", world.root)
+    load = hermes_api.load_plugins
+
+    def broken(folder):
+        load(folder)
+        if folder.name == "members-front":
+            raise RuntimeError("another plugin")
+        return False
+
+    monkeypatch.setattr(hermes_api, "load_plugins", broken)
+    front.load(world.root)
+    assert [name for name, *_ in loads] == ["members-front", "other-front"]
+    assert "loading the plugins of" in caplog.text and "members of profile 'other' get no answers" in caplog.text
+
+
+def test_switched_off_nobodys_plugins_are_loaded(world, loads):
+    applied(world)
+    settle(world, None)
+    assert relay.start(world.root) is None and loads == []
 
 
 # ── what the broker is told to serve ─────────────────────────────────────────────────────────────────
@@ -709,14 +884,53 @@ def test_the_broker_itself_takes_what_the_relay_gives_it(world, monkeypatch):
     assert hold.keep() == {} and not hold.running()             # no process, so no key is given out
     orders = started[0]._orders
     assert orders["settings"] == {"member_disk_free_mb": 200, "member_new_folders": 2}
+    assert orders["shut"] == [profiles.load(world.root).port]   # the relay's own
     assert [(m["name"], m["folder"], m["keep_out"]) for m in orders["members"]] == [
         ("members", str(profiles.member_folder(world.root, "members")), (str(world.root),))]
     settle(world, "members", member_disk_free_mb=300)
     hold.keep("members")
     assert started == [hold.broker] * 2 and hold.broker._orders["settings"] == {"member_disk_free_mb": 300}
+    assert hold.broker._orders["shut"] == orders["shut"]
+    record = json.loads(profiles.path(world.root).read_text(encoding="utf-8"))
+    profiles.path(world.root).write_text(json.dumps(dict(record, port=record["port"] + 1)), encoding="utf-8")
+    hold.keep("members")
+    assert hold.broker._orders["shut"] == [record["port"] + 1]          # an apply made the record anew
     assert hold.broker.status() == {}
     hold.close()
     assert hold.broker is None
+
+
+@pytest.mark.skipif(landlock_abi() < 4, reason="Landlock says nothing about ports before that, and the state says so")
+@pytest.mark.parametrize("shut", [False, True])
+def test_no_second_hermes_reaches_a_port_the_gateway_names(tmp_path, shut):
+    """Asked from inside: a process the broker confined tries both. The relay counts no connections, and each takes the
+    gateway a file: a second Hermes may have 2000 open."""
+    from dsp.broker.launch import Broker
+    from dsp.broker.second_hermes import Member
+
+    tests = PLUGIN / "tests"
+    with socket.create_server(("127.0.0.1", 0)) as here, socket.create_server(("127.0.0.1", 0)) as model:
+        ports = [here.getsockname()[1], model.getsockname()[1]]
+        broker = Broker(port=0, folder=tmp_path, settings={"member_start_seconds": 20, "member_end_seconds": 1}, members=[
+            Member(name="a", folder=tmp_path / "a", key=KEY, path=str(tests / "fakes" / "second_hermes.py"),
+                   code=(str(tests),))], shut=ports[:1] if shut else ())
+        broker.start()
+        try:
+            post(f"http://127.0.0.1:{broker.port}", KEY, "s", f"DO {KNOCKS.replace('PORTS', json.dumps(ports))}")
+            assert json.loads((tmp_path / "a" / "run" / "hermes" / "did").read_text()) == [errno.EACCES if shut else 0, 0]
+        finally:
+            broker.close(10)
+
+
+KNOCKS = """
+import json, socket
+
+def knock(port):
+    with socket.socket() as sock:
+        return sock.connect_ex(("127.0.0.1", port))
+
+print(json.dumps([knock(port) for port in PORTS]), flush=True)
+"""
 
 
 def test_the_manifest_lists_the_brokers_settings_as_it_reads_them():
@@ -761,6 +975,29 @@ def test_status_names_what_is_held_and_too_little_room(world, monkeypatch):
     assert "no effect: 'Members'" in lines and "no effect: 'nobody'" in lines
     settle(world, None)
     assert needs.lines(world.root, world.pid) == []
+
+
+def test_what_helps_is_told_whole(world):
+    """It is the last sentence of a reason."""
+    reason = ("its folder has grown too large: 5120 MB, and it may have 4096. No other one is begun beside it: that is not "
+              "allowed. What helps: " + "make room in it, or raise member_folder_mb. " * 9 + "Then it goes on by itself.")
+    applied(world)
+    folder = profiles.broker_folder(world.root)
+    folder.mkdir(parents=True)
+    held = {"state": "held", "why": reason, "since": "2026-12-25", "folder": "/f/run"}
+    (folder / "broker.json").write_text(json.dumps({"pid": os.getpid(), "gateway_pid": world.pid,
+                                                    "members": {"members": held}}), encoding="utf-8")
+    assert len(reason) > 500 and reason in "\n".join(needs.lines(world.root, world.pid))
+    assert reason in needs.held_notice("members", held)
+
+
+@pytest.mark.parametrize("why, kept", [("One is so. " * 400, "One is so. ... (there is more: see status)). It goes on"),
+                                       ("x" * 4000, "(... (there is more: see status)). It goes on"),
+                                       ("@everyone; " * 400, "@\u200beveryone; ... (there is more: see status)). It goes on")])
+def test_a_reason_too_long_for_discord_ends_with_a_sentence(why, kept):
+    notice = needs.held_notice("members", {"why": why, "since": "2026-12-25", "folder": "/f/run"})
+    assert kept in notice and notice.endswith('"No conversation is removed".') and "/f/run" in notice
+    assert len(notice) <= withdraw.NOTICE_LIMIT and (why[0] == "x" or len(notice) > withdraw.NOTICE_LIMIT - 60)
 
 
 def test_the_note_about_the_disk_names_what_the_broker_reckons_with(world, monkeypatch):

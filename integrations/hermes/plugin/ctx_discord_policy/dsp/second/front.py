@@ -10,6 +10,10 @@ goes to the relay, and there it gets no answer.
 is parsed. A front that differs lets nobody through until it is written again (:func:`write`): by an apply, and by the
 gateway itself when the bot connects and every half minute after that (:func:`mend`), as ``hermes update`` rewrites the
 configuration of every profile.
+
+The files are not enough while nothing is loaded: Hermes reads them for every turn, so with both gone a turn would run in the
+gateway as in any profile without a configuration. The plugin's copy in the front ends such a turn, and once loaded it stays,
+whatever becomes of the files. So it is loaded before a message can come (:func:`load`), not with the first one.
 """
 
 from __future__ import annotations
@@ -19,15 +23,23 @@ import logging
 import os
 import shutil
 import stat
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from .. import hermes_api
-from ..managed import allowed, workspace
+from ..managed import allowed, withdraw, workspace
 from ..managed.desired import PLUGIN
 from . import profiles
 
 logger = logging.getLogger("ctx_discord_policy")
+
+OPEN = ("The profile that members of {profile} are led to has lost its config.yaml and its .env, they cannot be written again, "
+        "and the plugin is not loaded there. Until that is mended, Hermes answers those members in this gateway, with a login of "
+        "the default profile and with tools that run commands and read files on this machine. Stop the gateway, then see to it "
+        "that its user can write in {folder}.")
+_OPEN: set[str] = set()                             # fronts the operators were told about, until one is closed again
+_MENDING = threading.Lock()
 
 HEAD = "# Written by the plugin ctx_discord_policy, for nobody else to edit: "
 MARKER = Path(workspace.DIRNAME) / "front"           # a file that says whose the folder is, whatever became of the others
@@ -160,17 +172,46 @@ def write(profile: str, root: Any) -> list[str]:
 def mend(root: Any) -> None:
     """What an apply set up and something else has changed since is written again. Nothing is set up here that no apply did,
     and a folder that is no front of the plugin's is left alone."""
-    for profile in profiles.chosen(root):
-        if profile not in profiles.load(root).keys or not unlike(profile, root):
-            continue
+    with _MENDING:                                      # the gateway's loop when the bot connects, and the relay's thread
+        for profile in profiles.chosen(root):
+            if profile not in profiles.load(root).keys or not unlike(profile, root):
+                continue
+            folder = home(profile, root)
+            try:
+                changed = write(profile, root)
+                logger.warning("ctx_discord_policy: %s was not what the plugin had written there (%s) and has been written "
+                               "again", folder, ", ".join(changed))
+            except (OSError, ValueError, profiles.RecordError) as exc:
+                logger.warning("ctx_discord_policy: %s is not what the plugin had written there, and it cannot be written "
+                               "again: %s", folder, exc)
+            load(root, profile)                         # Hermes may have looked for its plugins meanwhile, and found none
+
+
+def load(root: Any, only: Optional[str] = None) -> None:
+    """The plugins of every front, or of that of ``only``, are loaded in this process, the plugin's own copy among them:
+    Hermes would do it itself, later. Costs nothing where they are. Where the plugin does not load, a front whose files are
+    there still leads every message to the relay, which answers none; one without them is :data:`OPEN`, and the operators are
+    told."""
+    for profile in profiles.chosen(root) if only is None else (only,):
         folder = home(profile, root)
+        if not folder.is_dir():                         # Hermes serves no such profile
+            continue
         try:
-            changed = write(profile, root)
-            logger.warning("ctx_discord_policy: %s was not what the plugin had written there (%s) and has been written again",
-                           folder, ", ".join(changed))
-        except (OSError, ValueError, profiles.RecordError) as exc:
-            logger.warning("ctx_discord_policy: %s is not what the plugin had written there, and it cannot be written again: "
-                           "%s", folder, exc)
+            loaded = hermes_api.load_plugins(folder)
+        except Exception:  # health: allow BLE001 -- another plugin's code runs here too; the other fronts' turn comes
+            logger.exception("ctx_discord_policy: loading the plugins of %s failed", folder)
+            loaded = False
+        if loaded:
+            _OPEN.discard(str(folder))
+        elif {"config.yaml", ".env"} <= set(unlike(profile, root)):
+            said = OPEN.format(profile=profile, folder=folder)
+            logger.error("ctx_discord_policy: %s", said)
+            if str(folder) not in _OPEN:
+                _OPEN.add(str(folder))
+                withdraw.tell_operators(Path(root), said, f"{folder}, which is open")
+        else:
+            logger.warning("ctx_discord_policy: the plugin does not load in %s; members of profile %r get no answers", folder,
+                           profile)
 
 
 def _listed(folder: Path) -> list[str]:
