@@ -229,6 +229,74 @@ func TestRotationLogoutAndSweepAtOnce(t *testing.T) {
 	}
 }
 
+// The sweep deletes the rows of a family in another order than the ones that end
+// the family revoke them in, and PostgreSQL ends one of the two when each waits
+// for the other. What it ended runs once more, so the tokens do not stay live.
+func TestTheEndOfATokenFamilyRunsAgainAfterADeadlock(t *testing.T) {
+	f := newFamilyFixture(t)
+	ctx := testdb.HangGuard(t)
+	// The first change of a token meets a deadlock. A sequence counts through
+	// the rollback.
+	for _, sql := range []string{
+		`CREATE SEQUENCE test_changes`,
+		`CREATE FUNCTION test_deadlock() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+			IF nextval('test_changes') = 1 THEN RAISE EXCEPTION 'once' USING ERRCODE = '40P01'; END IF;
+			RETURN NEW; END $$`,
+	} {
+		if _, err := f.pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(first, last, session string) error
+		live int
+	}{
+		{"logout", func(_, _, session string) error { return store.DestroyWebSession(ctx, f.pool, session) }, 0},
+		{"replay", func(first, _, session string) error {
+			_, outcome, err := f.rotate(ctx, f.pool, first, session)
+			if err == nil && outcome != store.RotateReuse {
+				t.Errorf("the replay: outcome %v, want the theft signal", outcome)
+			}
+			return err
+		}, 0},
+		// The access tokens of the sign-in and of two rotations, one refresh token.
+		{"rotation", func(_, last, session string) error {
+			pair, outcome, err := f.rotate(ctx, f.pool, last, session)
+			if err == nil && (outcome != store.Rotated || pair == nil) {
+				t.Errorf("the rotation: outcome %v, %v", outcome, pair)
+			}
+			return err
+		}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, session := f.login(ctx, t)
+			pair, _, err := f.rotate(ctx, f.pool, first, session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, sql := range []string{
+				`ALTER SEQUENCE test_changes RESTART`,
+				`CREATE TRIGGER test_deadlock BEFORE UPDATE ON context_access_tokens FOR EACH ROW EXECUTE FUNCTION test_deadlock()`,
+			} {
+				if _, err := f.pool.Exec(ctx, sql); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = tc.run(first, pair.RefreshToken, session)
+			if _, derr := f.pool.Exec(ctx, `DROP TRIGGER test_deadlock ON context_access_tokens`); derr != nil {
+				t.Fatal(derr)
+			}
+			if err != nil {
+				t.Error(err)
+			}
+			if n := f.live(t, first); n != tc.live {
+				t.Errorf("%d tokens of the family are live, want %d", n, tc.live)
+			}
+		})
+	}
+}
+
 // passDays lets days go by for every token and session.
 func (f *familyFixture) passDays(ctx context.Context, t *testing.T, days int) {
 	t.Helper()
@@ -382,5 +450,180 @@ func TestAForeignClientTakesNoFamilyLock(t *testing.T) {
 			}
 			<-foreign
 		})
+	}
+}
+
+// began puts the sign-in of refresh that long ago.
+func (f *familyFixture) began(ctx context.Context, t *testing.T, refresh string, ago time.Duration) {
+	t.Helper()
+	if _, err := f.pool.Exec(ctx, `UPDATE context_access_tokens SET created_at = now() - $2::interval
+		WHERE refresh_family = (SELECT refresh_family FROM context_access_tokens WHERE token_hash = $1)`, store.TokenHash(refresh), ago); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// chooseKey mints the pair with which the sign-in of session goes on.
+func (f *familyFixture) chooseKey(ctx context.Context, session string) (*store.TokenPair, bool, error) {
+	return store.MintSessionTokenPair(ctx, f.pool, session, store.OAuthToken{APIKeyID: f.key, PrincipalID: f.principal, Audiences: []string{"a"}, IssuedVia: "login"},
+		time.Hour, 24*time.Hour, 90*24*time.Hour)
+}
+
+// A sign-in lasts its 90 days: an hour before their end it still gets new
+// tokens, for a refresh as for the choice of a key, and they end with it. At
+// the end it gets none.
+func TestASignInEndsAtItsCapAndNotBefore(t *testing.T) {
+	f := newFamilyFixture(t)
+	ctx := testdb.HangGuard(t)
+	const signIn = 90 * 24 * time.Hour
+	for name, next := range map[string]func(refresh, session string) (*store.TokenPair, bool, error){
+		"refresh": func(refresh, session string) (*store.TokenPair, bool, error) {
+			pair, outcome, err := f.rotate(ctx, f.pool, refresh, session)
+			return pair, outcome == store.Rotated, err
+		},
+		"choice of a key": func(_, session string) (*store.TokenPair, bool, error) { return f.chooseKey(ctx, session) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			refresh, session := f.login(ctx, t)
+			f.began(ctx, t, refresh, signIn-time.Hour)
+			pair, ok, err := next(refresh, session)
+			if err != nil || !ok {
+				t.Fatalf("an hour before the end: %v, %v", ok, err)
+			}
+			if left := time.Until(pair.RefreshExpires); left > time.Hour || left < 55*time.Minute {
+				t.Errorf("an hour before the end the refresh token lives for %v", left)
+			}
+			refresh, session = f.login(ctx, t)
+			f.began(ctx, t, refresh, signIn)
+			before := countRows(t, f.pool, `SELECT count(*)::int FROM context_access_tokens`)
+			if pair, ok, err := next(refresh, session); err != nil || ok || pair != nil {
+				t.Errorf("at the end: %v, %v, %v", pair, ok, err)
+			}
+			if n := countRows(t, f.pool, `SELECT count(*)::int FROM context_access_tokens`) - before; n != 0 {
+				t.Errorf("at the end it wrote %d tokens", n)
+			}
+		})
+	}
+}
+
+// What a sign-in of 40 days ago goes on with, by a refresh as by the choice of a
+// key: with its start, whichever row of the family still has it.
+func TestASignInKeepsItsStart(t *testing.T) {
+	f := newFamilyFixture(t)
+	ctx := testdb.HangGuard(t)
+	const ago = 40 * 24 * time.Hour
+	for _, tc := range []struct {
+		name  string
+		older bool // an older release has refreshed it since, and wrote the time of that
+		swept bool // then the sweep took the first refresh token and left the access token, set to live longer
+	}{
+		{"as it was minted", false, false},
+		{"refreshed by an older release", true, false},
+		{"refreshed by an older release and swept", true, true},
+	} {
+		for _, choice := range []bool{false, true} {
+			t.Run(tc.name+map[bool]string{false: ", refresh", true: ", choice of a key"}[choice], func(t *testing.T) {
+				refresh, session := f.login(ctx, t)
+				f.began(ctx, t, refresh, ago)
+				if tc.older {
+					pair, outcome, err := f.rotate(ctx, f.pool, refresh, session)
+					if err != nil || outcome != store.Rotated {
+						t.Fatal(outcome, err)
+					}
+					if _, err := f.pool.Exec(ctx, `UPDATE context_access_tokens SET created_at = now() WHERE token_hash IN ($1, $2)`,
+						store.TokenHash(pair.AccessToken), store.TokenHash(pair.RefreshToken)); err != nil {
+						t.Fatal(err)
+					}
+					if tc.swept {
+						if _, err := f.pool.Exec(ctx, `DELETE FROM context_access_tokens WHERE token_hash = $1`, store.TokenHash(refresh)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					refresh = pair.RefreshToken
+				}
+				var pair *store.TokenPair
+				var ok bool
+				var err error
+				if choice {
+					pair, ok, err = f.chooseKey(ctx, session)
+				} else {
+					var outcome store.RotateOutcome
+					pair, outcome, err = f.rotate(ctx, f.pool, refresh, session)
+					ok = outcome == store.Rotated
+				}
+				if err != nil || !ok {
+					t.Fatalf("%v, %v", ok, err)
+				}
+				for typ, token := range map[string]string{"access": pair.AccessToken, "refresh": pair.RefreshToken} {
+					var start time.Time
+					if err := f.pool.QueryRow(ctx, `SELECT created_at FROM context_access_tokens WHERE token_hash = $1`, store.TokenHash(token)).Scan(&start); err != nil {
+						t.Fatal(err)
+					}
+					if d := time.Since(start) - ago; d.Abs() > time.Minute {
+						t.Errorf("the %s token carries a start %v ago, want %v", typ, time.Since(start), ago)
+					}
+				}
+			})
+		}
+	}
+	t.Run("ended, choice of a key", func(t *testing.T) {
+		_, session := f.login(ctx, t)
+		if err := store.DestroyWebSession(ctx, f.pool, session); err != nil {
+			t.Fatal(err)
+		}
+		if pair, ok, err := f.chooseKey(ctx, session); err != nil || ok || pair != nil {
+			t.Errorf("%v, %v, %v", pair, ok, err)
+		}
+	})
+}
+
+// The start of a sign-in is read from the tokens of its own key, however many
+// there are of others.
+func TestTheStartOfASignInReadsTheTokensOfItsKey(t *testing.T) {
+	f := newFamilyFixture(t)
+	ctx := testdb.HangGuard(t)
+	refresh, session := f.login(ctx, t)
+	const rotations = 10
+	for range rotations {
+		pair, outcome, err := f.rotate(ctx, f.pool, refresh, session)
+		if err != nil || outcome != store.Rotated {
+			t.Fatal(outcome, err)
+		}
+		refresh = pair.RefreshToken
+	}
+	for _, sql := range []string{
+		`INSERT INTO context_api_keys (key_hash, label, home_scope, tenant_id, principal_id)
+			SELECT md5(g::text) || md5('h' || g), 'other-' || g, home_scope, tenant_id, principal_id
+			  FROM context_api_keys, generate_series(1, 400) g WHERE id = $1::uuid`,
+		`INSERT INTO context_access_tokens (token_hash, token_type, api_key_id, principal_id, audiences, refresh_family, issued_via, expires_at)
+			SELECT 'other' || g || typ || id, typ, id, principal_id, '{a}', md5(g::text || id)::uuid, 'login', now() + interval '1 day'
+			  FROM generate_series(1, 25) g, unnest('{access,refresh}'::text[]) typ, context_api_keys WHERE id <> $1::uuid AND label LIKE 'other-%'`,
+	} {
+		if _, err := f.pool.Exec(ctx, sql, f.key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.pool.Exec(ctx, `VACUUM ANALYZE context_access_tokens`); err != nil {
+		t.Fatal(err)
+	}
+	var family string
+	if err := f.pool.QueryRow(ctx, `SELECT refresh_family::text FROM context_web_sessions WHERE id = $1`, session).Scan(&family); err != nil {
+		t.Fatal(err)
+	}
+	// A page for each token of the key and the levels of the indexes.
+	const most = 2*(1+rotations) + 12
+	for name, stmt := range map[string]struct {
+		sql  string
+		args []any
+	}{
+		"of a rotation":        {store.FamilyStartSQL, []any{family, f.key}},
+		"of a choice of a key": {store.SessionStartSQL, []any{session}},
+	} {
+		for plan, explain := range map[string]func(*testing.T, *pgxpool.Pool, string, ...any) testdb.PlanCost{"generic": testdb.ExplainGeneric, "custom": testdb.ExplainCustom} {
+			cost := explain(t, f.pool, stmt.sql, stmt.args...)
+			t.Logf("the read %s, %s plan: %v", name, plan, cost)
+			if cost.Buffers > most {
+				t.Errorf("the read %s, %s plan: %d buffers for a key with %d tokens, want at most %d", name, plan, cost.Buffers, 2*(1+rotations), most)
+			}
+		}
 	}
 }
