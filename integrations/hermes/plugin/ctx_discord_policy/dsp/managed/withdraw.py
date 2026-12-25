@@ -191,10 +191,11 @@ def _lost(base: Path, led: dict, report: WithdrawReport) -> list[tuple[str, str,
         own = members_route_name(guild_id)
         names = {own}
         mine = {"routes": {own: records[own]} if own in records else {}, "retired": retired.get(own, [])}
-        if not routed_profiles(mine, start, routes=names, follows_config=follows):
+        if start.unnamed or not routed_profiles(mine, start, routes=names, follows_config=follows):
             # The running gateway has no members' route of the server's own: none written, or one written since it
             # started (a server on the general member profile gets its members' route when it is let in, without a
-            # restart): the catch-all route takes its members until then.
+            # restart): the catch-all route takes its members until then. Nor may it have, where it is not known when it
+            # started.
             names.add(route_name("catch-all"))
         part = {"routes": {n: records[n] for n in names if n in records},
                 "retired": [r for n in [*sorted(names), None] for r in retired.get(n, ())]}

@@ -64,6 +64,7 @@ import functools
 import itertools
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -796,12 +797,6 @@ def profile_files(home: os.PathLike | str) -> dict[str, str]:
     return {str(k): str(v) for k, v in build_profile_secret_scope(Path(home)).items()}
 
 
-def in_gateway(pid: Optional[int]) -> bool:
-    """Whether this process is the gateway: ``pid`` (the one Hermes' record names) is its own, or there is none and Hermes'
-    mark of a gateway is in this process' environment (``gateway.run`` sets it as it is imported)."""
-    return pid == os.getpid() or pid is None and os.environ.get("_HERMES_GATEWAY") == "1"
-
-
 def started_with(pid: int) -> dict[str, str]:
     """The environment process ``pid`` was started with. Raises ``HermesUnavailable`` where it cannot be read."""
     try:
@@ -903,13 +898,13 @@ LEGACY_CONFIG = "gateway.json"     # what the gateway read before config.yaml ha
 
 def dotenv_looks(home: os.PathLike | str) -> dict[str, Optional[list[int]]]:
     """What tells one state of each ``.env`` a gateway of ``home`` reads from another (the home's, the administrator's, the one
-    of Hermes' own folder), without reading it: the file's number, the time it was written at and its size; None for one that
-    is not there."""
+    of Hermes' own folder), without reading it: the file's number, its size and its times (:func:`_file_times`); None for one
+    that is not there."""
     out: dict[str, Optional[list[int]]] = {}
     for path in _dotenvs(home):
         try:
             info = path.stat()
-            out[str(path)] = [info.st_ino, info.st_mtime_ns, info.st_size]
+            out[str(path)] = [info.st_ino, info.st_size, *_file_times(path)]
         except OSError:
             out[str(path)] = None
     return out
@@ -920,21 +915,50 @@ def _dotenvs(home: os.PathLike | str) -> list[Path]:
     return [Path(home) / ".env", *([folder / ".env"] if folder else []), *([own / ".env"] if own else [])]
 
 
+def looks_older(look: Optional[list[int]], started: Optional[float]) -> bool:
+    """Whether a ``.env`` that looks so (:func:`dotenv_looks`) came to be so before ``started``, or there is none."""
+    return started is not None and (look is None or max(look[2:]) / 1e9 + MARGIN < started)
+
+
 def environment_written_since(home: os.PathLike | str, started: Optional[float]) -> bool:
-    """Whether a file a gateway of ``home`` takes its environment from when it starts was written since one did at
-    ``started`` (its ``.env``, config.yaml, whose top-level values Hermes exports then, the administrator's ``.env`` and the
-    one of Hermes' own folder), or either cannot be told. For one that is not there its folder answers: taking a file away
-    is a change of the folder. A link's own time counts beside its file's."""
+    """Whether a file a gateway of ``home`` takes its environment from when it starts was written or replaced since one did at
+    ``started`` (its ``.env``, config.yaml, whose top-level values Hermes exports then, both of the administrator's and the
+    ``.env`` of Hermes' own folder), or either cannot be told (:func:`_file_times`)."""
     if started is None:
         return True
-    for path in (config_path(home), *_dotenvs(home)):
+    folder = _managed_folder()
+    for path in (config_path(home), *([folder / "config.yaml"] if folder else []), *_dotenvs(home)):
         try:
-            looks = (path.stat(), path.lstat()) if path.exists() else (path.parent.stat(),)
-            if max(look.st_mtime for look in looks) + MARGIN >= started:
+            if max(_file_times(path)) / 1e9 + MARGIN >= started:
                 return True
         except OSError:
             return True
     return False
+
+
+def _file_times(path: Path) -> list[int]:
+    """When the file at ``path`` came to be what is found there, in nanoseconds: when it was written, when it was put there or
+    changed in any other way (``st_ctime``, which nobody sets: a copy can keep the time its original was written at), and both
+    of every link on the way to it. For one that is not there the folder answers it would be in: taking a file away is a change
+    of its folder."""
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        folder = Path(os.path.realpath(path)).parent
+        while not folder.exists():
+            folder = folder.parent
+        info = folder.stat()
+    return [at for found in (info, *(link.lstat() for link in _links(path))) for at in (found.st_mtime_ns, found.st_ctime_ns)]
+
+
+def _links(path: Path) -> Iterator[Path]:
+    """Every link on the way to ``path``, which ends somewhere."""
+    path = Path(os.path.abspath(path))
+    for step in (*reversed(path.parents), path):
+        if step.is_symlink():
+            yield step
+            yield from _links(step.parent / os.readlink(step) / path.relative_to(step))
+            return
 
 
 MARGIN = 1.0                       # seconds; clock granularity between a file's time or our time.time() and a process' start
@@ -2669,7 +2693,8 @@ def effective_gateway_config(home: os.PathLike | str) -> Any:
 # ── the running gateway ──────────────────────────────────────────────────────────────────────────────
 
 def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
-    """PID of the gateway that serves ``home`` (Hermes' verified liveness reader), or None."""
+    """PID of the gateway that serves ``home`` (Hermes' verified liveness reader). None is no proof that none runs: Hermes
+    names none in another container either, or where a read fails (:func:`dsp.managed.running.unnamed`)."""
     try:
         from gateway.status import live_gateway_pid_for_home
     except ImportError as exc:
@@ -2679,6 +2704,70 @@ def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
     except Exception:
         return None
     return int(pid) if pid else None
+
+
+def gateway_lock(home: os.PathLike | str) -> tuple[Optional[bool], Optional[int]]:
+    """``home``'s ``gateway.lock``, which a gateway holds as long as it runs: whether a process does (``gateway.status``; a lock
+    answers across containers, where a process id says nothing), None where that cannot be told; and the number of the file."""
+    path = Path(home) / "gateway.lock"
+    try:
+        number = path.stat().st_ino
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return None, None
+    try:
+        from gateway.status import is_gateway_runtime_lock_active
+
+        return bool(is_gateway_runtime_lock_active(path)), number
+    except Exception:
+        return None, number
+
+
+def own_gateway_lock(home: os.PathLike | str) -> Optional[int]:
+    """In a gateway: the number of ``home``'s ``gateway.lock``, the file it holds. None where the one that is there is another
+    by now (someone put a copy in its place), or where the system does not say which files a process has open."""
+    try:
+        there = (Path(home) / "gateway.lock").stat()
+        numbers = os.listdir("/proc/self/fd")
+    except OSError:
+        return None
+    for number in numbers:
+        with contextlib.suppress(OSError):                      # closed meanwhile
+            if os.path.samestat(os.stat(f"/proc/self/fd/{number}"), there):
+                return there.st_ino
+    return None
+
+
+def process_space() -> list[Optional[str]]:
+    """Where a process id of this process' world counts: the system as it was started last, and in it the PID namespace (a
+    container has one of its own). None for what cannot be told."""
+    if not sys.platform.startswith("linux"):
+        return [platform.node() or None, ""]
+    out: list[Optional[str]] = [None, None]
+    with contextlib.suppress(OSError):
+        out[0] = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip() or None
+    with contextlib.suppress(OSError):
+        out[1] = str(os.stat("/proc/self/ns/pid").st_ino)
+    return out
+
+
+def process_runs(pid: int, started_at: Optional[float]) -> Optional[bool]:
+    """Whether the process ``pid`` of this PID namespace that started at ``started_at`` runs; None where that cannot be told,
+    also where one of that number runs that started at another time (a clock set anew moves it)."""
+    try:
+        import psutil  # type: ignore
+    except ImportError:
+        return None
+    try:
+        process = psutil.Process(int(pid))
+        if process.status() == psutil.STATUS_ZOMBIE:
+            return False
+        return True if started_at is not None and abs(process.create_time() - started_at) < MARGIN else None
+    except psutil.NoSuchProcess:
+        return False
+    except Exception:
+        return None
 
 
 def gateway_record(root: os.PathLike | str) -> Optional[dict[str, Any]]:

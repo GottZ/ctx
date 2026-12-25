@@ -6,6 +6,8 @@ the plugin can (:func:`dsp.hermes_api.held`): the timer of :mod:`.withdraw` leav
 connects, and again when it changed (:func:`record`). The gates are written out: ids, names and yes or no, as in config.yaml.
 Of a variable config.yaml names there as ``${NAME}`` only a salted digest is: enough to tell whether it is what the files and
 the start of the gateway say (:func:`known`), and where it is not, there is no answer.
+
+The record also says that a gateway runs where Hermes names none, as from another container (:func:`unnamed`).
 """
 
 from __future__ import annotations
@@ -40,6 +42,12 @@ def connected(root: Path) -> None:
     _BOUND[str(root)] = hermes_api.bound_scope()
 
 
+def _inside(root: Path, start: GatewayStart) -> bool:
+    """Whether this process is the gateway: the one Hermes names, or where it names none, the one the bot is connected in.
+    Hermes' mark in the environment (``_HERMES_GATEWAY``) does not say: what a gateway starts has it, too."""
+    return start.pid == os.getpid() or start.pid is None and str(root) in _BOUND
+
+
 def _held(root: Path) -> list[hermes_api.Held]:
     return hermes_api.held(root, _BOUND.get(str(root)))
 
@@ -56,12 +64,13 @@ def record(root: Path) -> None:
         before = _of(root, GatewayStart(pid, started))
         salt = before.get("salt") or secrets.token_hex(16)
         # as the first look found each .env, unless one was written before it and after the start
-        first = before["first"] if before else looks if started is not None and all(
-            look is None or look[1] / 1e9 + hermes_api.MARGIN < started for look in looks.values()) else None
+        first = before["first"] if before else looks if all(
+            hermes_api.looks_older(look, started) for look in looks.values()) else None
         config = hermes_api.config_path(root)
         files = [content or b"" for name, content in hermes_api.files_beside_config(root) if not name.endswith(".env")]
         names = hermes_api.named_by_gates([*files, hermes_api.read_small(config, limit=sys.maxsize) if config.is_file() else b""])
-        told = {"pid": pid, "started_at": started, "salt": salt, "first": first, "last": looks, "held": [
+        told = {"pid": pid, "started_at": started, "space": hermes_api.process_space(),
+                "lock": hermes_api.own_gateway_lock(root), "salt": salt, "first": first, "last": looks, "held": [
             {"how": has.how, "dotenv": has.dotenv, "gates": has.gates,
              "named": {name: _digest(salt, name, has.environment.get(name)) for name in sorted(names)}} for has in _held(root)]}
         if told != before:
@@ -81,12 +90,56 @@ class Known:
     settled: bool = False
 
 
+def unnamed(root: Path) -> Optional[str]:
+    """Why a gateway may run although Hermes names none (:func:`dsp.hermes_api.live_gateway_pid`), and what to do; None where
+    none does: no process holds its lock, and the one that left its record is over."""
+    try:
+        path = hermes_api.plugin_data_dir(root) / FILENAME
+    except Exception as exc:  # noqa: BLE001 -- what cannot be looked at is no sign of anything
+        return f"{_MAYBE}, as the plugin's data folder cannot be reached ({type(exc).__name__}): {_THERE}"
+    locked, lock = hermes_api.gateway_lock(root)
+    if locked is None:
+        return f"{_MAYBE}, as {Path(root) / 'gateway.lock'} cannot be looked at: {_THERE}"
+    if locked:
+        return f"a process holds {Path(root) / 'gateway.lock'}, and Hermes does not say here which gateway runs: {_THERE}"
+    try:
+        told = json.loads(path.read_text(encoding="utf-8"))
+        over = _over(told, lock)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        over = False
+    return None if over else (f"{_MAYBE}: one left its record, and nothing here says that it has ended: {_THERE}. Where none "
+                              f"runs any more, start it, or delete {path}")
+
+
+_MAYBE = "it is not known whether a gateway runs"
+_THERE = "do this where the gateway runs (in its container, as its user), or in /policy"
+
+
+def _over(told: Any, lock: Optional[int]) -> bool:
+    """Whether the gateway that left the record ``told`` has ended, while no process holds ``gateway.lock`` (``lock``: that
+    file's number). False where that cannot be told: after the system was started anew or on another one, and in another
+    container where the lock is not the file that gateway held."""
+    system, pids = hermes_api.process_space()
+    theirs, its_pids = told["space"]
+    if system is None or theirs != system:
+        return False
+    if pids is not None and its_pids == pids:
+        runs = hermes_api.process_runs(told["pid"], told["started_at"])
+        if runs is not None:
+            return not runs
+    return lock is not None and told["lock"] == lock
+
+
 def known(root: Path, start: GatewayStart, names: Iterable[str]) -> Optional[Known]:
     """What the gateway that runs goes by: in it, what it has; outside, what it wrote down. Nothing held without one; None where
     it left no record (an older version of the plugin runs there, or its bot has not connected). ``names``: the variables
-    config.yaml lets people in by. Raises ``HermesUnavailable`` where something of it cannot be told."""
-    inside = hermes_api.in_gateway(start.pid)
+    config.yaml lets people in by. Raises ``HermesUnavailable`` where something of it cannot be told, or whether one runs."""
+    inside = _inside(root, start)
     if start.pid is None and not inside:
+        if start.unnamed:
+            raise hermes_api.HermesUnavailable(start.unnamed)
         return Known()
     told = _of(root, start if start.pid is not None else GatewayStart(os.getpid(), hermes_api.process_started_at(os.getpid())))
     looks = hermes_api.dotenv_looks(root)
@@ -125,7 +178,7 @@ def _digest(salt: str, name: str, value: Optional[str]) -> Optional[str]:
 
 def _of(root: Path, start: GatewayStart) -> dict[str, Any]:
     """The record of the gateway ``start``, ``{}`` without one."""
-    kinds = {"pid": int, "started_at": float, "salt": str, "first": (dict, type(None)), "last": dict, "held": list}
+    kinds = {"pid": int, "started_at": float, "space": list, "salt": str, "first": (dict, type(None)), "last": dict, "held": list}
     try:
         told = json.loads((hermes_api.plugin_data_dir(root) / FILENAME).read_text(encoding="utf-8"))
         theirs = all(isinstance(told[key], kind) for key, kind in kinds.items()) and told["pid"] == start.pid \

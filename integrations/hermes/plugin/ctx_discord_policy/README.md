@@ -360,9 +360,15 @@ of `config.yaml` into its environment as it starts and keeps them, so a user you
 next one only. Restart the gateway after such a change. The gateway knows what it has; for the command line and the settings
 page it writes that down (`running-gateway.json`, when the bot connects and every 30 seconds where it changed). Without that (an
 older version of the plugin runs in the gateway, and in `/policy` with it) a role goes there only where `.env` and
-`config.yaml` are older than the gateway: else restart the gateway first. Where Hermes gives no answer, the role stays, and the run says
+`config.yaml`, yours and the administrator's, were neither written nor replaced since the gateway started: else restart the gateway
+first. Hermes names the running gateway to a command line that can see its process. Where it names none, one may run all the same:
+while a process holds `gateway.lock`, or a gateway has left `running-gateway.json` and it is not known that it has ended, no role is
+taken out, `status` says `gateway: NOT KNOWN`, and the run says what to do: run the command where the gateway runs (with
+`docker exec` in its container, not in a second one on the same folder), or use `/policy`. After the machine went down without
+stopping the gateway, start it, or delete that file. Where Hermes gives no answer, the role stays, and the run says
 why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is taken again for the write, and what
-changed meanwhile is asked anew.
+changed meanwhile is asked anew. Not covered: a file changed in the moment between that and the write, or after it, and two
+gateways that run on one folder at once.
 
 **When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable (one beyond a
 bound of the check's look counts as unreadable: larger than 1 MiB, nested more than 100 deep, more than 100 000 values
@@ -1535,7 +1541,8 @@ Tested on Linux only.
   (`platforms/pairing/discord-approved.json`, or `pairing/discord-approved.json` of older Hermes; counted, never
   shown); in the gateway process its own
   `DISCORD_REQUIRE_MENTION` and `DISCORD_FREE_RESPONSE_CHANNELS` (whether a message can become a turn); the
-  gateway's own record `gateway_state.json` (`gateway.status`); the `config.yaml` of member and operators' profiles;
+  gateway's own record `gateway_state.json` and whether a process holds its `gateway.lock` (`gateway.status`); the `config.yaml` of
+  member and operators' profiles;
   the names a member profile's `.env` and `.op.env` set (Hermes' `agent.secret_scope.load_env_file` and, for the process
   environment, `hermes_cli.env_loader._parse_dotenv_file`, the only readers that open the file: the plugin itself looks
   at its type, size and access only; the values stay in memory, only names are shown), the same of the administrator's
@@ -1636,7 +1643,8 @@ Tested on Linux only.
   that on, and the version and process of the gateway whose timer runs the check) and its lock file, `withdraw-checked`
   (empty; its time is that of the timer's last check), `running-gateway.json` (readable by you alone: the variables of the
   running gateway that let people in, as `DISCORD_ALLOWED_USERS`, and of others that `config.yaml` names in such a setting a
-  salted hash; for the command line and the settings page),
+  salted hash; which process it is, by its number, its start and the ids Linux gives this start of the machine and the container;
+  for the command line and the settings page),
   `checker-bytecode/` (Hermes' modules as Python compiled them, about 26 MB; only where the gateway runs with
   `PYTHONDONTWRITEBYTECODE`, as Hermes' container images do, where every process would compile Hermes anew; it can be removed
   at any time), `bot.json` (the bot's application id), `facts/` (one file per message that can become a turn in a server that is

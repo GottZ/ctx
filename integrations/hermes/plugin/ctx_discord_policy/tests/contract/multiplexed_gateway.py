@@ -96,6 +96,13 @@ def since_the_start() -> None:
     top-level values only the next gateway takes into its environment."""
     if "WRITTEN_SINCE_THE_START" in os.environ:
         (ROOT / ".env").write_text(os.environ["WRITTEN_SINCE_THE_START"], encoding="utf-8")
+    if "PUT_BACK_SINCE_THE_START" in os.environ:                    # a copy of another day, with its time
+        copy = ROOT / "copy-of-another-day"
+        copy.write_text(os.environ["PUT_BACK_SINCE_THE_START"], encoding="utf-8")
+        os.utime(copy, (time.time() - 86400,) * 2)
+        os.replace(copy, ROOT / ".env")
+    if "ADMINISTRATOR_SINCE_THE_START" in os.environ:
+        (Path(os.environ["HERMES_MANAGED_DIR"]) / "config.yaml").write_text(os.environ["ADMINISTRATOR_SINCE_THE_START"], "utf-8")
     if "CONFIG_SINCE_THE_START" in os.environ:
         edit_config(ROOT, lambda doc: [doc["discord"].update(value) if key == "discord" else doc.update({key: value})
                                        for key, value in json.loads(os.environ["CONFIG_SINCE_THE_START"]).items()] and None)
@@ -155,17 +162,17 @@ def paused(_world) -> dict:
     return {"said": said, "roles": roles()}
 
 
-# The command line beside the gateway: Hermes' record of a running gateway is this one's.
+# The command line beside the gateway: Hermes' record of a running gateway is this one's, or it names none (pid 0).
 PAUSE = """
 import sys
 sys.path[:0] = %r
 from pathlib import Path
 from dsp import hermes_api, manage
-from dsp.managed import liveness
-start = liveness.GatewayStart(%d, hermes_api.process_started_at(%d), ("default", "members"))
-liveness.gateway_start = manage.gateway_start = lambda root: start
-from dsp.managed import apply
-apply.gateway_start = liveness.gateway_start
+from dsp.managed import apply, liveness
+pid = %d
+if pid:
+    start = liveness.GatewayStart(pid, hermes_api.process_started_at(pid), ("default", "members"))
+    liveness.gateway_start = manage.gateway_start = apply.gateway_start = lambda root: start
 try:
     print("paused", manage.pause(%r, %r, by="cli", root=Path(%r)).written)
 except apply.Refused as exc:
@@ -173,9 +180,22 @@ except apply.Refused as exc:
 """
 
 
+def on_the_command_line(pid: int) -> str:
+    import psutil
+
+    done = subprocess.run([sys.executable, "-c", PAUSE % (sys.path[:3], pid, BOT, GUILD, str(ROOT))], capture_output=True,
+                          text=True, timeout=150, env=psutil.Process(os.getpid()).environ())
+    return done.stdout.strip() or done.stderr[-2000:]
+
+
 def paused_outside(world) -> dict:
-    """The operator pauses the only server on the command line, once the timer has run in the gateway."""
+    """The operator pauses the only server on the command line, once the timer has run in the gateway. ``NOT_NAMED``: this
+    process holds the gateway's lock, and Hermes, which finds no gateway by its command line, names none."""
     before = who_comes_in(world, 340)
+    if "NOT_NAMED" in os.environ:
+        from gateway.status import acquire_gateway_runtime_lock
+
+        assert acquire_gateway_runtime_lock() and hermes_api.live_gateway_pid(ROOT) is None
     CONNECTION.run(withdraw.start, ROOT, interval=0.1)
     record = hermes_api.plugin_data_dir(ROOT) / running.FILENAME
     until = time.monotonic() + 20
@@ -185,13 +205,13 @@ def paused_outside(world) -> dict:
     if "NO_RECORD" in os.environ:
         record.unlink()
     since_the_start()
-    pid = os.getpid()
-    import psutil
+    said = on_the_command_line(0 if "NOT_NAMED" in os.environ else os.getpid())
+    return {"said": said, "before": before, "after": who_comes_in(world, 350), "roles": roles()}
 
-    done = subprocess.run([sys.executable, "-c", PAUSE % (sys.path[:3], pid, pid, BOT, GUILD, str(ROOT))], capture_output=True,
-                          text=True, timeout=150, env=psutil.Process(pid).environ())
-    after = who_comes_in(world, 350)
-    return {"said": done.stdout.strip() or done.stderr[-2000:], "before": before, "after": after, "roles": roles()}
+
+def once_it_is_over(_world) -> dict:
+    """The command line beside what the gateway of ``paused_outside`` left; this process is none, and holds no lock."""
+    return {"said": on_the_command_line(0), "roles": roles()}
 
 
 def main() -> None:
@@ -201,7 +221,7 @@ def main() -> None:
     world = CONNECTION.run(_hermes_objects, ROOT, config)
     out = {"multiplexes": bool(config.multiplex_profiles) and is_multiplex_active(),
            **{"lost": lost, "reads": reads, "started_with": started_with, "applies": applies,
-              "paused": paused, "paused_outside": paused_outside}[sys.argv[2]](world)}
+              "paused": paused, "paused_outside": paused_outside, "once_it_is_over": once_it_is_over}[sys.argv[2]](world)}
     print("\n" + json.dumps(out), flush=True)
     os._exit(0)
 

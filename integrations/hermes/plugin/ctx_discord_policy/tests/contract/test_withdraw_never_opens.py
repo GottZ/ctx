@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 import pytest
 from fakes.hermes_homes import edit_config
@@ -159,6 +160,47 @@ def test_the_command_line_takes_the_last_role_out_where_a_user_is_left(root, rec
     out = gateway(root, "paused_outside", CONFIG_SINCE_THE_START='{"timezone": "UTC"}', **({} if record else {"NO_RECORD": "1"}))
     assert (out["roles"] == []) is record and out["after"]["stranger"] is False and out["after"]["operator"] is True, out
     assert out["said"].startswith("paused") if record else "restart the gateway" in out["said"], out
+
+
+@pytest.mark.parametrize("since", ["a user at the top of config.yaml", "a user in .env"])
+def test_a_gateway_hermes_does_not_name_counts_as_one_that_runs(root, since):  # noqa: F811
+    """As from another container on the same folder, where the number of its process says nothing."""
+    keys, environment, written = HAS[since]
+    _discord(root, **keys)
+    out = gateway(root, "paused_outside", NOT_NAMED="1", **environment, **_since(written))
+    assert out["before"]["stranger"] is False and out["after"]["stranger"] is False, out
+    assert GUILD in out["roles"] and out["said"].startswith("refused:") and "gateway.lock" in out["said"], out
+    assert "where the gateway runs" in out["said"], out
+
+
+def test_once_the_gateway_is_over_the_command_line_goes_on(root):  # noqa: F811
+    """It leaves its record and the file of its lock."""
+    _discord(root, allow_all_users=True)
+    assert GUILD in gateway(root, "paused_outside", NOT_NAMED="1")["roles"]
+    _discord(root, allow_from=[OP], allow_all_users=True)
+    from dsp import hermes_api
+    from dsp.managed import running
+
+    assert (hermes_api.plugin_data_dir(root) / running.FILENAME).exists() and (root / "gateway.lock").exists()
+    out = gateway(root, "once_it_is_over")
+    assert out["said"].startswith("paused") and out["roles"] == [], out
+
+
+@pytest.mark.parametrize("since", ["nothing", "an older .env put back", "a user at the top of the administrator's config.yaml"])
+def test_without_its_record_a_gateway_is_asked_by_files_that_are_older(root, tmp_path, since):  # noqa: F811
+    from dsp import hermes_api
+
+    _discord(root, allow_from=[OP] if since == "nothing" else None, allow_all_users=True)
+    (root / ".env").write_text("", encoding="utf-8")
+    managed = _administrator(tmp_path / "managed", "{}\n")
+    time.sleep(2 * hermes_api.MARGIN)                        # they were there when it started
+    written = {"an older .env put back": {"PUT_BACK_SINCE_THE_START": f"DISCORD_ALLOWED_USERS={OP}\n"},
+               "a user at the top of the administrator's config.yaml": {
+                   "ADMINISTRATOR_SINCE_THE_START": f"DISCORD_ALLOWED_USERS: '{OP}'\n"}}.get(since, {})
+    out = gateway(root, "paused_outside", NO_RECORD="1", **managed, **written)
+    assert out["before"]["stranger"] is False and out["after"]["stranger"] is False, out
+    assert out["roles"] == ([] if since == "nothing" else [GUILD]), out
+    assert out["said"].startswith("paused") if since == "nothing" else "restart the gateway" in out["said"], out
 
 
 def test_a_user_named_0_is_one_on_the_list(root):  # noqa: F811

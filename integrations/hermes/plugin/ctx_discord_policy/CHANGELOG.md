@@ -19,9 +19,9 @@ profile, fix what it finds and run it again until the profile passes, restart th
   `discord.allowed_roles` still names a role, and name a user by id. Now the plugin has Hermes load the configuration as it would
   be, in a process of its own, and asks Hermes' Discord adapter whether someone without a role gets in: for the gateway that runs,
   by the environment that one has, and for the one that starts next. Where the two differ, the role goes only if nobody gets in anew
-  by either; where Hermes gives no answer, or what the running gateway has is not known, it stays. The apply, the message to the
-  operators and `status` say why. The withdrawal, an apply, a pause, the removals of a refused run and `uninstall` all ask this way;
-  `uninstall --yes` goes ahead all the same and names what follows.
+  by either; where Hermes gives no answer, or it is not known whether a gateway runs or what it has, it stays. The apply, the message
+  to the operators and `status` say why. The withdrawal, an apply, a pause, the removals of a refused run and `uninstall` all ask this
+  way; `uninstall --yes` goes ahead all the same and names what follows.
   The contract suite takes the members out in a running gateway in the configurations found, on every Hermes version it tests.
 - **Members are called taken out only when they are.** Where everyone gets in anyway, or an allowed channel lets them in, the
   gateway says that instead.
@@ -41,9 +41,19 @@ profile, fix what it finds and run it again until the profile passes, restart th
 - The gateway writes down which of its variables let people in (`running-gateway.json` in the plugin's data folder, readable by you
   alone), because nothing outside it can read them. On the command line and the settings page a run that takes a role out goes by
   that. While an older version of the plugin runs in the gateway (and in `/policy` with it), such a run is refused there if `.env`
-  or `config.yaml` was changed since the gateway started: restart the gateway first.
+  or `config.yaml`, yours or the administrator's, was written or replaced since the gateway started: restart the gateway first.
+- That Hermes names no running gateway no longer counts as proof that none runs. While a process holds `gateway.lock`, or a gateway
+  has left its record and it is not known that it has ended, a run that takes a role out is refused, `release` waits, and `status` says
+  `gateway: NOT KNOWN` with the reason. Run the command line where the gateway runs (in its container), or use `/policy`. Once the
+  gateway has stopped, the command line goes on as before.
 - User names alone in `discord.allow_from` do not count as a list, because Hermes drops a name Discord does not know. Where
   `allow_all_users` or allowed channels are set beside them, the last role stays.
+
+### Not covered
+
+- A file changed in the moment between Hermes' answer and the write, or after it: a user taken off the list later, or a gateway
+  started with another environment than the one that ran.
+- Two gateways that run on one folder at once.
 
 ## 4.2.14
 

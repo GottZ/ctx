@@ -125,7 +125,9 @@ def _status(args: argparse.Namespace) -> int:
     caps = capabilities.probe()
     print("Hermes capabilities: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in caps.as_dict().items()))
     start = gateway_start(root)
-    if start.pid is None:
+    if start.unnamed:
+        print(f"gateway: NOT KNOWN: {start.unnamed}")
+    elif start.pid is None:
         print("gateway: not running")
     else:
         when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(start.started_at)) if start.started_at else "?"
@@ -183,6 +185,8 @@ def _withdrawal_lines(root: Path) -> list[str]:
         state = f"off ({withdraw.SETTING})"
     elif unreadable:
         state = f"NOT WORKING: the plugin's record {ledger.FILENAME} {unreadable}; {keep}"
+    elif start.unnamed:
+        state = f"NOT KNOWN: {start.unnamed}"
     elif "failed" in trouble:
         state = (f"NOT WORKING: the gateway's last check failed ({trouble['failed']}); {keep}. It checks every "
                  f"{withdraw.INTERVAL:.0f} s, and its log has the details")

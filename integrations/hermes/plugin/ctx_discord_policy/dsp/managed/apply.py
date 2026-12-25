@@ -456,6 +456,8 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
                                     "the plugin no longer manages it")
 
         start = start if start is not None else gateway_start(root)
+        if start.unnamed:
+            report.notes.append(f"what this run needs of the running gateway it does not know: {start.unnamed}")
         default_doc = hermes_api.read_config_raw(root)
         env = environment(root, start)
         outside = _outside_roles(default_doc, led, env)
@@ -1198,7 +1200,7 @@ def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStar
         start = start if start is not None else gateway_start(root)
         if removed is not None or "routes_removed_at" in work:
             ok, reason = in_force(removed, start, now=now)
-            if not ok and start.pid is not None:
+            if not ok and (start.unnamed or start.pid is not None):
                 raise Refused([f"routes of the plugin may still be in force in the running gateway: {reason}"])
         for profile in sorted(p for p in work.get("files", {}) if p != "default"):
             home = hermes_api.profile_home(profile, root)

@@ -4,8 +4,11 @@ with the answer, and without one. That Hermes answers right is the contract suit
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from unit.test_manage import BOT, GUILD, OP, ROLE, activate, guild, roles, world  # noqa: F401  (fixture)
@@ -14,7 +17,7 @@ from dsp import cli, hermes_api, manage
 from dsp.managed import admission, checker, ledger, running, withdraw
 from dsp.managed.admission import Answer
 from dsp.managed.apply import Refused, configuration_lock
-from dsp.managed.liveness import GatewayStart
+from dsp.managed.liveness import GatewayStart, gateway_start, in_force
 
 NO_ANSWER = Answer(unknown="its process ended with status 1")
 
@@ -141,7 +144,21 @@ def test_from_outside_what_the_running_gateway_started_with_is_not_guessed(world
     assert admission.ask(world.root, {"b": 1}).unknown is None and asked.has == ("what it wrote down",)
 
 
-def test_a_link_that_leads_elsewhere_now_counts_as_changed(world):  # noqa: F811
+@pytest.fixture
+def changed_at(monkeypatch):
+    """When the system says a file came to be what it is, which no test can set: the time by its name, else long ago."""
+    times: dict[str, float] = {}
+    stat, lstat = Path.stat, Path.lstat
+
+    def told(path, info):
+        names = ("st_mtime", "st_mtime_ns", "st_ino", "st_size", "st_mode")
+        return SimpleNamespace(**{n: getattr(info, n) for n in names}, st_ctime_ns=int(times.get(path.name, 0.0) * 1e9))
+    monkeypatch.setattr(Path, "stat", lambda self, **kw: told(self, stat(self, **kw)))
+    monkeypatch.setattr(Path, "lstat", lambda self: told(self, lstat(self)))
+    return times
+
+
+def test_a_link_that_leads_elsewhere_now_counts_as_changed(world, changed_at):  # noqa: F811
     """``.env`` kept outside the home: the file it leads to can be an old one."""
     now = time.time()
     for name in ("old", "config.yaml"):
@@ -151,6 +168,46 @@ def test_a_link_that_leads_elsewhere_now_counts_as_changed(world):  # noqa: F811
     assert hermes_api.environment_written_since(world.root, now)
     os.utime(world.root / ".env", (now - 60, now - 60), follow_symlinks=False)
     assert not hermes_api.environment_written_since(world.root, now)
+
+
+@pytest.mark.parametrize("name", [".env", "config.yaml"])
+def test_a_file_put_in_place_with_an_old_time_counts_as_changed(world, changed_at, name):  # noqa: F811
+    """A backup put back, or a copy that keeps its time."""
+    now = time.time()
+    for file in (".env", "config.yaml"):
+        (world.root / file).touch()
+        os.utime(world.root / file, (now - 60, now - 60))
+    assert not hermes_api.environment_written_since(world.root, now)
+    before = hermes_api.dotenv_looks(world.root)
+    changed_at[name] = now
+    assert hermes_api.environment_written_since(world.root, now)
+    assert (hermes_api.dotenv_looks(world.root) != before) is (name == ".env")
+
+
+def test_a_link_on_the_way_to_a_file_counts_as_the_file_does(world, changed_at, tmp_path):  # noqa: F811
+    """A folder of settings that is switched by a link, as a deployment does; the file it leads to now can be an old one, or
+    gone."""
+    now = time.time()
+    store = tmp_path / "store"
+    for folder in ("one", "two"):
+        (store / folder).mkdir(parents=True)
+        (store / folder / ".env").touch()
+    (store / "current").symlink_to("one")
+    (world.root / ".env").symlink_to(store / "current" / ".env")
+    old = [world.root / "config.yaml", *store.rglob("*"), store, world.root / ".env"]
+    old[0].touch()
+
+    def all_old() -> bool:
+        for path in old:
+            os.utime(path, (now - 60, now - 60), follow_symlinks=False)
+        return not hermes_api.environment_written_since(world.root, now)
+    assert all_old()
+    (store / "current").unlink()
+    (store / "current").symlink_to("two")
+    assert hermes_api.environment_written_since(world.root, now) and all_old()
+    (store / "two" / ".env").unlink()
+    old.remove(store / "two" / ".env")
+    assert hermes_api.environment_written_since(world.root, now) and all_old()
 
 
 def test_from_outside_a_dotenv_taken_away_since_the_gateway_started_is_not_guessed(world, asked):  # noqa: F811
@@ -284,7 +341,7 @@ def gateway(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(hermes_api, "started_with", lambda pid: dict(world.started))
     monkeypatch.setattr(hermes_api, "profile_files", lambda home: dict(world.files))
     monkeypatch.setattr(hermes_api, "process_started_at", lambda pid: 100.0)
-    monkeypatch.setattr(hermes_api, "in_gateway", lambda pid: pid in (None, os.getpid()) and not world.outside)
+    monkeypatch.setattr(running, "_inside", lambda root, start: start.pid in (None, os.getpid()) and not world.outside)
     (world.root / "config.yaml").write_text("discord: {allow_from: '${OPS}', token: '${T0KEN}'}\n", encoding="utf-8")
     running.record(world.root)
     world.start = GatewayStart(os.getpid(), 100.0, ())
@@ -349,6 +406,173 @@ def test_a_dotenv_written_between_the_start_and_the_first_look_settles_nothing(g
     monkeypatch.setattr(hermes_api, "process_started_at", lambda pid: 200.0)    # another gateway, long before the file
     running.record(gateway.root)
     assert not _known(gateway, start=GatewayStart(os.getpid(), 200.0, ())).settled
+
+
+def test_a_dotenv_put_back_between_the_start_and_the_first_look_settles_nothing(gateway, changed_at, monkeypatch):
+    (gateway.root / ".env").touch()
+    os.utime(gateway.root / ".env", (60.0, 60.0))
+    for at, settled in ((90.0, True), (150.0, False)):
+        changed_at[".env"] = at
+        (hermes_api.plugin_data_dir(gateway.root) / running.FILENAME).unlink()
+        running.record(gateway.root)
+        assert _known(gateway).settled is settled
+
+
+# ── where Hermes names no gateway ────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def unnamed(gateway, monkeypatch):
+    """The command line, to which Hermes names none, beside the record of one that held its lock (``world.lock``) in this
+    container (``world.space``)."""
+    world = gateway
+    world.pid, world.lock, world.space, world.runs = None, (False, 7), ["this start", "1"], None
+    monkeypatch.setattr(hermes_api, "gateway_lock", lambda home: world.lock)
+    monkeypatch.setattr(hermes_api, "own_gateway_lock", lambda home: 7)
+    monkeypatch.setattr(hermes_api, "process_space", lambda: list(world.space))
+    monkeypatch.setattr(hermes_api, "process_runs", lambda pid, started: world.runs)
+    running.record(world.root)
+    world.record = hermes_api.plugin_data_dir(world.root) / running.FILENAME
+    return world
+
+
+# what is there: the lock (does a process hold it, which file), where this process runs, whether the process is there, the record
+MAY_RUN = {
+    "its lock is held": dict(lock=(True, 7), record=None),
+    "its lock cannot be looked at": dict(lock=(None, None), record=None),
+    "its record, and its lock is held": dict(lock=(True, 7), runs=False),
+    "its record, and its process": dict(runs=True),
+    "its record, in another container, and another file for the lock": dict(space=["this start", "2"], lock=(False, 8)),
+    "its record, in another container, and no lock": dict(space=["this start", "2"], lock=(False, None)),
+    "its record, and the system was started anew": dict(space=["another start", "1"], runs=False),
+    "its record, and nothing says where this is": dict(space=[None, None], runs=False),
+    "its record, which cannot be read": dict(record="{"),
+    "a record without what it needs": dict(record='{"pid": 1}'),
+    "a record that is none": dict(record="[]"),
+}
+IS_OVER = {
+    "nothing": dict(record=None),
+    "its record, and no process": dict(runs=False, lock=(False, 8)),
+    "its record, and the lock it held is free": dict(space=["this start", "2"]),
+    "its record, another process of its number, and the lock it held is free": dict(),
+}
+
+
+def _there_is(world, lock=(False, 7), record="", **more) -> GatewayStart:
+    world.lock = lock
+    for name, value in more.items():
+        setattr(world, name, value)
+    if record is None:
+        world.record.unlink()
+    elif record:
+        world.record.write_text(record, encoding="utf-8")
+    return gateway_start(world.root)
+
+
+@pytest.mark.parametrize("sign", list(MAY_RUN))
+def test_no_name_from_hermes_does_not_mean_that_no_gateway_runs(unnamed, sign):
+    start = _there_is(unnamed, **MAY_RUN[sign])
+    assert start.pid is None and "where the gateway runs" in start.unnamed
+    with pytest.raises(hermes_api.HermesUnavailable, match="where the gateway runs"):
+        _known(unnamed, start=start)
+    assert in_force(1.0, start) == (False, start.unnamed)
+
+
+@pytest.mark.parametrize("sign", list(IS_OVER))
+def test_no_gateway_runs_where_nothing_holds_its_lock_and_the_last_one_is_over(unnamed, sign):
+    start = _there_is(unnamed, **IS_OVER[sign])
+    assert start == GatewayStart(None, None) and _known(unnamed, start=start) == running.Known()
+
+
+def test_a_data_folder_that_cannot_be_reached_is_no_sign_of_no_gateway(unnamed, monkeypatch):
+    def gone(home=None):
+        raise NotADirectoryError("plugin-data")
+    monkeypatch.setattr(hermes_api, "plugin_data_dir", gone)
+    assert "NotADirectoryError" in running.unnamed(unnamed.root)
+
+
+def test_what_a_gateway_starts_is_not_the_gateway(world, monkeypatch):  # noqa: F811
+    """A command line in its terminal has Hermes' mark, too. The bot's connection is in the gateway alone."""
+    monkeypatch.setenv("_HERMES_GATEWAY", "1")
+    monkeypatch.setattr(running, "_BOUND", {})
+    none = GatewayStart(None, None)
+    assert not running._inside(world.root, none) and running._inside(world.root, GatewayStart(os.getpid(), 1.0))
+    running.connected(world.root)
+    assert running._inside(world.root, none) and not running._inside(world.root, GatewayStart(os.getpid() + 1, 1.0))
+
+
+@pytest.mark.parametrize("said", [True, False, OSError("no locks here")])
+def test_the_lock_of_a_gateway_is_asked_of_hermes(world, monkeypatch, said):  # noqa: F811
+    asked: list = []
+
+    def active(path):
+        asked.append(path)
+        if isinstance(said, Exception):
+            raise said
+        return said
+    monkeypatch.setitem(sys.modules, "gateway", ModuleType("gateway"))
+    monkeypatch.setitem(sys.modules, "gateway.status", ModuleType("gateway.status"))
+    sys.modules["gateway.status"].is_gateway_runtime_lock_active = active
+    assert hermes_api.gateway_lock(world.root) == (False, None) and not asked
+    lock = world.root / "gateway.lock"
+    lock.touch()
+    assert hermes_api.gateway_lock(world.root) == (None if isinstance(said, Exception) else said, lock.stat().st_ino)
+    assert asked == [lock]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="no list of open files elsewhere")
+def test_the_lock_of_a_gateway_is_the_file_it_has_open(world):  # noqa: F811
+    """Someone puts a copy in its place: that one is free, and says nothing of the gateway."""
+    lock = world.root / "gateway.lock"
+    assert hermes_api.own_gateway_lock(world.root) is None
+    with lock.open("w", encoding="utf-8"):
+        assert hermes_api.own_gateway_lock(world.root) == lock.stat().st_ino
+        (world.root / "a copy").touch()
+        os.replace(world.root / "a copy", lock)
+        assert hermes_api.own_gateway_lock(world.root) is None
+    assert hermes_api.own_gateway_lock(world.root) is None
+
+
+def test_whether_a_process_runs_is_told_only_where_it_is_known(monkeypatch):
+    class NoSuchProcess(Exception):
+        pass
+
+    class Process:
+        def __init__(self, pid) -> None:
+            if pid == 1:
+                raise NoSuchProcess
+            if pid == 2:
+                raise PermissionError
+            self.pid = pid
+
+        def status(self) -> str:
+            return "zombie" if self.pid == 3 else "running"
+
+        def create_time(self) -> float:
+            return 100.4
+    psutil = ModuleType("psutil")
+    psutil.NoSuchProcess, psutil.STATUS_ZOMBIE, psutil.Process = NoSuchProcess, "zombie", Process
+    monkeypatch.setitem(sys.modules, "psutil", psutil)
+    assert [hermes_api.process_runs(pid, 100.0) for pid in (1, 2, 3, 4)] == [False, None, False, True]
+    assert hermes_api.process_runs(4, 200.0) is None and hermes_api.process_runs(4, None) is None
+
+
+def test_the_role_stays_while_a_gateway_may_run_that_hermes_does_not_name(let_in, monkeypatch):
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(admission, "_answers", lambda root, question: pytest.fail("asked"))
+    monkeypatch.setattr(hermes_api, "gateway_lock", lambda home: (True, 7))
+    let_in.pid = None
+    with pytest.raises(Refused, match="gateway.lock.*where the gateway runs"):
+        manage.pause(BOT, GUILD, by=OP, root=let_in.root)
+    assert ROLE in roles(let_in)
+    assert any("NOT KNOWN" in line and "gateway.lock" in line for line in cli._withdrawal_lines(let_in.root))
+
+
+def test_members_may_still_be_routed_while_a_gateway_may_run(let_in, monkeypatch):
+    """What the plugin wrote into a member profile stays, and the profile stays a member's."""
+    let_in.pid = None
+    assert not manage.routed_member_profiles(let_in.root)
+    monkeypatch.setattr(hermes_api, "gateway_lock", lambda home: (True, 7))
+    assert "members" in manage.routed_member_profiles(let_in.root)
 
 
 def test_the_record_of_another_gateway_says_nothing(gateway):
