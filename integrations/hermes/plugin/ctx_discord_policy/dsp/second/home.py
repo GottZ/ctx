@@ -1,10 +1,10 @@
 """What the second Hermes of a member profile runs with: its ``config.yaml`` and ``SOUL.md``, and the environment that
 carries the keys. Made from the member profile ``P`` by the checker (:mod:`dsp.managed.examine`), in its process and within
-its limits, so the gateway never reads ``P`` for it.
+its limits, so the gateway never reads ``P`` for it. That process has this file of the package and no other.
 
 Of ``P``'s ``config.yaml`` only what says which model answers and how is taken over (:data:`TAKEN`), as Hermes lays the
 administrator's managed settings over it: the second Hermes does not see ``/etc/hermes``. Everything else is the plugin's
-own: no tools, no plugins, no memory, and none of the jobs Hermes does beside the turns.
+own: one tool, brought by a plugin of one file (:mod:`.history`), no memory, and none of the jobs Hermes does beside the turns.
 
 No key goes into a file. ``P``'s ``.env`` becomes environment, and a key written into ``config.yaml`` itself is taken out
 and referred to by a name.
@@ -23,12 +23,14 @@ from .. import hermes_api
 TAKEN = ("model", "providers", "custom_providers", "fallback", "fallback_model", "fallback_providers", "model_overrides",
          "credential_pool_strategies", "auxiliary", "agent", "compression", "context", "prompt_caching", "openrouter",
          "bedrock", "vertex", "nous", "network", "timezone")
+HISTORY_PLUGIN = "ctx_discord_policy_history"            # the one plugin there; the relay adds its files (.history)
 # What the plugin sets, over whatever was taken.
 SET: dict[tuple[str, ...], Any] = {
-    ("platform_toolsets", "api_server"): ["no_mcp"],    # no toolset, no MCP server
+    ("platform_toolsets", "api_server"): ["ctx_discord_policy", "no_mcp"],       # that plugin's toolset, no MCP server
+    ("tools", "tool_search", "enabled"): "off",         # else the model has to look for that one tool before it can use it
     ("memory", "memory_enabled"): False,
     ("memory", "user_profile_enabled"): False,
-    ("plugins", "enabled"): [],
+    ("plugins", "enabled"): [HISTORY_PLUGIN],
     ("plugins", "auto_apply"): False,
     ("display", "credits_notices"): False,
     # Hermes' own work beside the turns: a title for each conversation (a model call), looking after skills nobody has,
