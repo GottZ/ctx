@@ -135,8 +135,8 @@ const (
 // (authorization_code grant at /token, or Achse 05 login): two rows, one
 // fresh refresh_family, refresh parent_id NULL (the family anchor). Both
 // rows share the INV-A single-key selector and all issuance attributes.
-// The family absolute cap (E-TTL 90d) is measured from this anchor row's
-// created_at — RotateRefreshToken enforces it on every rotation.
+// The family absolute cap (E-TTL 90d) is measured from the created_at of these
+// rows — RotateRefreshToken hands it on and enforces it on every rotation.
 func MintTokenPair(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, accessTTL, refreshTTL time.Duration) (*TokenPair, error) {
 	var pair *TokenPair
 	if err := pgxdb.Write(ctx, pool,
@@ -246,9 +246,13 @@ func mintAccessToken(ctx context.Context, tx pgx.Tx, t OAuthToken, accessTTL tim
 // the victim re-used it after the thief did; indistinguishable, so the
 // family dies either way and the human re-authorizes).
 //
-// The family absolute cap (E-TTL, capAge from the family anchor row's
-// created_at) bounds how long rolling rotation can keep a family alive: a
-// capped-out family is revoked (hygiene) and the attempt is a miss.
+// The family absolute cap (E-TTL, capAge from the start of the family) bounds
+// how long rolling rotation can keep a family alive: a capped-out family is
+// revoked (hygiene) and the attempt is a miss. Every rotated row carries the
+// start of its family in created_at (when it was written is in its id, a
+// uuidv7), so the token that is presented knows it: no other row of the family
+// has to outlive the sweep (EvictExpiredOAuthTokens), which deletes the first
+// ones long before the cap.
 //
 // Both revokes stand once they are decided, whether or not the client waits
 // for the answer (refusalContext), and they leave no token of a rotation
@@ -375,7 +379,9 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 				return fmt.Errorf("oauth tokens: take refresh: %w", err)
 			}
 
-			// Family absolute cap (E-TTL 90d): anchored at the family's first row.
+			// Family absolute cap (E-TTL 90d). The oldest created_at and not the
+			// presented row's: a release that did not hand the start on may have
+			// written that one, with older rows still there.
 			var familyStart time.Time
 			if err := tx.QueryRow(ctx,
 				`SELECT min(created_at) FROM context_access_tokens WHERE refresh_family = $1::uuid`,
@@ -435,9 +441,9 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 			} {
 				if _, err := tx.Exec(ctx,
 					`INSERT INTO context_access_tokens
-					     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, refresh_family, parent_id, issued_via, expires_at)
-					 VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8::uuid, $9::uuid, $10, $11)`,
-					row.hash, row.typ, apiKeyID, principalID, clientVal, audiences, scopeVal, family, oldID, issuedVia, row.expires,
+					     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, refresh_family, parent_id, issued_via, expires_at, created_at)
+					 VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8::uuid, $9::uuid, $10, $11, $12)`,
+					row.hash, row.typ, apiKeyID, principalID, clientVal, audiences, scopeVal, family, oldID, issuedVia, row.expires, familyStart,
 				); err != nil {
 					return fmt.Errorf("oauth tokens: mint rotated (%s): %w", row.typ, err)
 				}
@@ -455,7 +461,8 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 
 // EvictExpiredOAuthTokens deletes token rows 7 days past expiry (scheduler
 // janitor tick, design 03 §4 GC). Correctness never depends on this sweep —
-// LookupAccessToken's expires_at predicate rejects stale tokens regardless.
+// LookupAccessToken's expires_at predicate rejects stale tokens regardless,
+// and the family cap does not count from a row that is gone (RotateRefreshToken).
 // The long grace deliberately keeps expired/revoked REFRESH rows around:
 // S4's reuse-detection (replayed rotated refresh → family revoke) needs the
 // rotated row to still exist as evidence; S4 revisits the retention split.
