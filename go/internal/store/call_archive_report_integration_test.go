@@ -148,7 +148,8 @@ func TestArchiveReportNamesWhatIsOpen(t *testing.T) {
 	if r := f.report(t, q); r.Erasure != 0 || len(r.Unfinished) != 0 {
 		t.Fatalf("before any deletion: %+v", r)
 	}
-	// A clear that stops at its first delete, then a purge of the scope.
+	// A clear that stops at its first delete, then a purge of the scope and a
+	// clear of another one: neither does what the first clear left.
 	f.row(t, time.Now(), []string{f.scope})
 	eraseLockProbe(t, f.pool, 1)
 	clearing := store.ArchiveClear{TenantID: f.tenant, Scopes: []string{f.scope, f.other}, Stamp: f.stamp}
@@ -156,6 +157,9 @@ func TestArchiveReportNamesWhatIsOpen(t *testing.T) {
 		t.Fatal("premise: the clear went through")
 	}
 	if _, err := f.purge(ctx, store.PurgeQuery{Scope: f.scope}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{"er-c"}}); err != nil { // of other scopes
 		t.Fatal(err)
 	}
 	r := f.report(t, q)

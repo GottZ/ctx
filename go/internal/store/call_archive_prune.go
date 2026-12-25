@@ -229,7 +229,23 @@ func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, d archiveDeletion
 	return archivePass(ctx, pool, nil, order, purgeCallArchiveSQL, scope, asOf, unfiltered)
 }
 
-// ClearCallArchive deletes every call archive row that names one of scopes
+// ArchiveClear is one clear of the call archive.
+type ArchiveClear struct {
+	// TenantID is the tenant whose scopes Scopes are. Empty: the clear names a
+	// scope and not whose it is, which a server admin alone may.
+	TenantID string
+	Scopes   []string
+	Stamp    AuditStamp
+}
+
+// ArchiveCleared is what a clear deleted, and the files that hold more of it
+// (nil: they could not be counted).
+type ArchiveCleared struct {
+	Rows         int64
+	ColdArchives *ColdArchives
+}
+
+// ClearCallArchive deletes every call archive row that names one of c.Scopes
 // and returns how many — the explicit way to empty a tenant's or a scope's
 // recorded calls (ctx-callarchive clear). An opt-out (archive.opt_out) only
 // stops new rows; this removes the old ones. It does not stop recording: a
@@ -264,22 +280,6 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, c ArchiveClear) (
 	res.Rows, err = archivePass(ctx, pool, nil, order, clearCallArchiveSQL, c.Scopes, c.TenantID)
 	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, order.archiveDeletion.id)
 	return res, err
-}
-
-// ArchiveClear is one clear of the call archive.
-type ArchiveClear struct {
-	// TenantID is the tenant whose scopes Scopes are. Empty: the clear names a
-	// scope and not whose it is, which a server admin alone may.
-	TenantID string
-	Scopes   []string
-	Stamp    AuditStamp
-}
-
-// ArchiveCleared is what a clear deleted, and the files that hold more of it
-// (nil: they could not be counted).
-type ArchiveCleared struct {
-	Rows         int64
-	ColdArchives *ColdArchives
 }
 
 // The archive gate of a tenant (#751 point 2): an advisory lock per tenant

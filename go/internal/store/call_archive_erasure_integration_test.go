@@ -265,14 +265,13 @@ func TestErasureOrdersWithoutAnyFile(t *testing.T) {
 func TestErasureOrderDryRun(t *testing.T) {
 	ctx := context.Background()
 	f := newErasureFixture(t)
-	child := ""
-	{ // a comment below the block goes with it and is in the closure
-		if err := f.c547Link(f.pool, f.scope, "er child", f.block); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.pool.QueryRow(ctx, `SELECT id::text FROM context_blocks WHERE title = 'er child'`).Scan(&child); err != nil {
-			t.Fatal(err)
-		}
+	// A child of the block goes with it, although no filter of the test names it.
+	if err := f.c547Link(f.pool, f.scope, "er child", f.block); err != nil {
+		t.Fatal(err)
+	}
+	var child string
+	if err := f.pool.QueryRow(ctx, `UPDATE context_blocks SET category = 'reference' WHERE title = 'er child' RETURNING id::text`).Scan(&child); err != nil {
+		t.Fatal(err)
 	}
 	testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay, Blocks: []string{child}})
 	testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay.AddDate(0, 0, 1), State: "cold", Scopes: owned(f.scope, f.tenant, 1), WithoutBlocks: 1})
@@ -764,20 +763,27 @@ func TestErasureOfASecondDeleteSparesTheNextOwner(t *testing.T) {
 	}
 }
 
-// TestErasureClearOfALostScope: a clear for a tenant, late, finds the scope in
-// the hands of the next one: it deletes none of its rows and names no file.
+// TestErasureClearOfALostScope: a clear for a tenant, late, finds one of the
+// scopes, or the only one, in the hands of the next tenant: it deletes none of
+// that one's rows and names none of its files.
 func TestErasureClearOfALostScope(t *testing.T) {
 	ctx := context.Background()
 	f := newErasureFixture(t)
 	f.row(t, erasureDay, []string{"er-next"})
 	next := f.p547Fixture.tenant(t, "er-n", "er-next", "")
 	file := testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay, Scopes: owned("er-next", next, 1), WithoutBlocks: 1})
-	res, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{TenantID: f.tenant, Scopes: []string{"er-next"}})
-	if err != nil || res.Rows != 0 || archiveRows(t, f.pool, `true`) != 1 {
-		t.Errorf("the clear took %d rows of the next owner (%v)", res.Rows, err)
+	f.row(t, erasureDay, []string{f.scope})
+	for want, scopes := range map[int64][]string{0: {"er-next"}, 1: {f.scope, "er-next"}} {
+		res, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{TenantID: f.tenant, Scopes: scopes})
+		if err != nil || res.Rows != want || archiveRows(t, f.pool, `scopes = '{er-next}'`) != 1 {
+			t.Errorf("the clear of %v took %d rows (%v), %d of the next owner's one left", scopes, res.Rows, err, archiveRows(t, f.pool, `scopes = '{er-next}'`))
+		}
 	}
 	if os := f.orders(t, file); len(os) != 0 {
 		t.Errorf("the clear names the next owner's file: %+v", os)
+	}
+	if os := f.orders(t, ""); len(os) != 1 || !slices.Equal(os[0].Scopes, []string{f.scope}) {
+		t.Errorf("orders %+v, want one over the scope that is still the tenant's", os)
 	}
 }
 
