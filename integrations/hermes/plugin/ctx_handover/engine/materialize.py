@@ -400,7 +400,7 @@ def assess(
         return conflict("not_ours", "the destination holds content the plugin did not write")
     if doubt:
         return conflict("foreign", doubt)
-    same, why = filetree.matches_fingerprint(d, dict(fp.get("files") or {}))
+    same, why = filetree.matches_fingerprint(d, dict(fp.get("files") or {}), held=filetree.held_back(fp))
     if not same:
         return conflict("foreign", f"the destination changed since the plugin wrote it ({why})")
     return Assessment(mode, None, (), need, tuple(warnings))
@@ -997,6 +997,7 @@ class WorkspaceTxn:
         if decision.mode in (DestMode.UPDATE, DestMode.RETURN) and decision.conflict is None:
             dest = Path(decision.dest)
             fp = tree_fingerprint_of(out_row.state) if out_row is not None else None
+            again = False
             try:
                 if fp is None:
                     raise ConflictError(
@@ -1006,6 +1007,7 @@ class WorkspaceTxn:
                 if _doubt(out_row):
                     raise ConflictError(str(_doubt(out_row)), kind="foreign")
                 staged = "staged:" + enc_path(str(dest))
+                again = self._steps.get(staged) is not None
                 self._steps.put(staged, {"dest": enc_path(str(dest)), "tag": self.job6, "item": item.item_id})
                 state = filetree.prepare_update(
                     self.store,
@@ -1024,7 +1026,10 @@ class WorkspaceTxn:
                 self.skipped.extend(state.skipped)
                 return _Prepared(item.item_id, "tree", decision.mode, dest, pack_item, state)
             except ConflictError as exc:
-                self._steps.drop("staged:" + enc_path(str(dest)))  # prepare_update removed what it staged
+                if again:  # prepare_update removed what it staged, not what a run that died before it had staged
+                    with contextlib.suppress(OSError):
+                        filetree.drop_staged(dest, self.job6)
+                self._steps.drop("staged:" + enc_path(str(dest)))
                 fb = self._fallback(dest)
                 self.warnings.append(f"{dest}: {exc.message}; the copy went to a new folder instead: {fb}")
                 self.journal("info", f"prepare:{item.item_id}", {"fallback": str(fb), "why": exc.details.get("kind")})
@@ -1597,7 +1602,10 @@ def pack_plan_item(
             "ntfs_invalid": invalid,
             **copies,
         }
-        state = map_state_of({"v": filetree.FP_VERSION, "files": packed, "packed": True})
+        fingerprint = {"v": filetree.FP_VERSION, "files": packed, "packed": True}
+        if doc["left"] is not None:  # else too many names for a list: a state without one, as before 0.1.11
+            fingerprint["held"] = filetree.held_keys(names)
+        state = map_state_of(fingerprint)
         return PackedItem(doc, state, excluded, skipped, tuple(warnings))
     if item.kind is ItemKind.EXTRA_FILE:
         path, cache = Path(item.source_path), cache or SourceCheckCache()
