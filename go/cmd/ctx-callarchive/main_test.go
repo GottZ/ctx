@@ -64,6 +64,7 @@ func TestRunExitWithoutDB(t *testing.T) {
 		{"index with a file name of an archive", []string{"index", "a", "-out", filepath.Join(d, "x.ctxarc"), "-into-git-tree"}, "must end in .ctxidx", filepath.Join(d, "x.ctxarc")},
 		{"index in a git tree", []string{"index", "a", "-out", filepath.Join(d, "x.ctxidx")}, "git working tree", filepath.Join(d, "x.ctxidx")},
 		{"show of a file that is not there", []string{"show", "-file", filepath.Join(d, "none.ctxarc")}, "no such file", ""},
+		{"show with an empty -file", []string{"show", "-file", ""}, "-file: names no file", ""},
 		{"show with an unknown flag", []string{"show", "-bogus"}, "bogus", ""},
 		{"show with a negative limit", []string{"show", "-limit", "-1"}, "-limit", ""},
 		{"show with -content-max 0", []string{"show", "-content", "-content-max", "0"}, "-content-max", ""},
@@ -147,10 +148,11 @@ func testFile(t *testing.T, path string) *arcfile.Index {
 func TestFileCommands(t *testing.T) {
 	d := testtree.Scratch(t)
 	good, bad := filepath.Join(d, "good.ctxarc"), filepath.Join(d, "bad.ctxarc")
-	want, err := json.Marshal(testFile(t, good))
-	if err != nil {
+	var buf bytes.Buffer
+	if err := testFile(t, good).WriteJSON(&buf); err != nil {
 		t.Fatal(err)
 	}
+	want := buf.Bytes()
 	data, err := os.ReadFile(good)
 	if err != nil {
 		t.Fatal(err)

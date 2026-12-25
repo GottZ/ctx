@@ -74,12 +74,27 @@ func TestMemoryIsBounded(t *testing.T) {
 			}
 			_, _ = io.WriteString(w, "]"+noBody)
 		})},
+		{"tenants in every frame", nil},
 		{"a trailer without end", func(w io.Writer) {
 			_, _ = io.WriteString(w, `{"trailer":true,"counts":{"a":[""`+strings.Repeat(`,""`, 1_000_000)+"]}}\n")
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			data := bomb(t, c.fill)
+			var data []byte
+			if c.fill != nil {
+				data = bomb(t, c.fill)
+			} else {
+				// The index keeps the tenants of every frame.
+				owners := strings.Repeat(`,"a"`, 999) + `],"scope_tenants":["` + tenantA + `"`
+				for i := range 999 {
+					owners += `,"` + rowID(i) + `"`
+				}
+				frames := []string{head2}
+				for i := range 40 {
+					frames = append(frames, strings.Replace(line1, rowID(1)+`"`, rowID(i+1)+`","scopes":["a"`+owners+`]`, 1))
+				}
+				data = forge(false, frames...)
+			}
 			var before, after runtime.MemStats
 			runtime.GC()
 			runtime.ReadMemStats(&before)

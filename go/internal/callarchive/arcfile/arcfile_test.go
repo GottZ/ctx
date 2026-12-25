@@ -141,7 +141,7 @@ func TestRoundTrip(t *testing.T) {
 	if strings.ContainsAny(text, "\u2028\u2029\x00") {
 		t.Error("a line holds a raw U+2028, U+2029 or NUL")
 	}
-	for _, part := range []string{`"response_b64":"AAEC`, `"inputs":""`, `"response":null,"response_sha256":null`, `</script> 🙂`} {
+	for _, part := range []string{`"limits":{"window_bytes":134217728,"line_bytes":1073741824}`, `"response_b64":"AAEC`, `"inputs":""`, `"response":null,"response_sha256":null`, `</script> 🙂`} {
 		if !strings.Contains(text, part) {
 			t.Errorf("the text misses %s", part)
 		}
@@ -159,12 +159,12 @@ func TestIndex(t *testing.T) {
 	if !reflect.DeepEqual(read, written) {
 		t.Fatalf("index of the file\n%+v\nindex of the rows\n%+v", read, written)
 	}
-	b, err := json.Marshal(read)
-	if err != nil {
+	var text bytes.Buffer
+	if err := read.WriteJSON(&text); err != nil {
 		t.Fatal(err)
 	}
 	var got map[string]json.RawMessage
-	if err := json.Unmarshal(b, &got); err != nil {
+	if err := json.Unmarshal(text.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{
@@ -191,8 +191,30 @@ func TestIndex(t *testing.T) {
 	if err := read.WriteFile(&file); err != nil {
 		t.Fatal(err)
 	}
-	if text := unpack(t, file.Bytes()); text != string(b)+"\n" {
-		t.Errorf("the index file holds %s", text)
+	if got := unpack(t, file.Bytes()); got != text.String() || strings.Count(got, "\n") != 1 {
+		t.Errorf("the index file holds %s", got)
+	}
+}
+
+// TestIndexOfRowsInAnyOrder: first_row and last_row are the lowest and the
+// highest created_at wherever they stand, and a scope whose owner changes has
+// an entry per owner.
+func TestIndexOfRowsInAnyOrder(t *testing.T) {
+	var rows []*Row
+	for i, owner := range []string{tenantA, tenantB, tenantA, tenantB} {
+		rows = append(rows, &Row{Columns: columnsOf([]int{5, 2, 9, 7}[i], "p", `["s","s"]`, `null`, `null`), ScopeTenants: []string{owner, owner}})
+	}
+	data, _ := pack(t, rows, smallWindow)
+	idx, err := Read(bytes.NewReader(data), ReaderOptions{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.FirstRow.Second() != 2 || idx.LastRow.Second() != 9 {
+		t.Errorf("from %s to %s", idx.FirstRow, idx.LastRow)
+	}
+	a, b := tenantA, tenantB
+	if want := []ScopeRows{{"s", &a, 2}, {"s", &b, 2}}; !reflect.DeepEqual(idx.Scopes, want) {
+		t.Errorf("scopes %+v", idx.Scopes)
 	}
 }
 
@@ -411,6 +433,10 @@ func TestRefusals(t *testing.T) {
 	body := func(members string) []byte {
 		return forge(true, head2, keyOf1+members+strings.Replace(noBody, `,"request":null,"request_sha256":null`, "", 1), tail(1))
 	}
+	archive := func(members string) string { return `{"format":"ctxarc","version":2,"archive":{` + members + "}}\n" }
+	if err := verify(forge(true, archive(`"id":"`+rowID(9)+`","part":1,"generation":1,"range_start":"2026-12-01T10:00:00Z","range_end":"2026-12-01T10:00:00.000001Z"`), line1, tail(1))); err != nil {
+		t.Errorf("a row at the start of the range: %v", err)
+	}
 	unsealed := good[:len(good)-sealBytes]
 	skip := append(append([]byte{0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0}, 'x'), unsealed...)
 	// A frame of zero bytes with its checksum, which no encoder here writes.
@@ -452,6 +478,8 @@ func TestRefusals(t *testing.T) {
 		{"a row less than the trailer counts", forge(true, head2, line1, tail(2)), ErrDamaged, "counts 2 rows, the file holds 1"},
 		{"counts that say another number", forge(true, head2, line1, strings.Replace(tail(1), "}", `,"counts":{"rows":2}}`, 1)), ErrDamaged, "counts 2 rows"},
 		{"a trailer without rows", forge(true, head2, line1, `{"trailer":true}`+"\n"), ErrDamaged, "without the number of rows"},
+		{"a trailer that looks like a row", forge(true, head2, line1, strings.Replace(tail(1), "}", `,"id":"`+rowID(2)+`"}`, 1)), ErrDamaged, "the id of a row"},
+		{"a header that looks like a row", forge(true, strings.Replace(head2, "}", `,"id":"`+rowID(2)+`"}`, 1), line1, tail(1)), ErrDamaged, "the id of a row"},
 		{"other ids than the trailer's", forge(true, head2, strings.Replace(line1, "000001", "000002", 1), tail(1)), ErrDamaged, "ids of the rows"},
 		{"one id twice", forge(true, head2, line1+line1, tail(1)), ErrDamaged, "stands in the file twice"},
 		{"one id twice in two frames", forge(true, head2, line1, line1, tail(1)), ErrDamaged, "stands in the file twice"},
@@ -471,6 +499,12 @@ func TestRefusals(t *testing.T) {
 		{"a window past the format's", resealed(append(wide.Bytes(), forge(false, line1, tail(1))...)), ErrFormat, "a window of"},
 		{"a line past the header's limit", forge(true, `{"format":"ctxarc","version":2,"limits":{"window_bytes":1048576,"line_bytes":100}}`+"\n", line1, tail(1)), ErrDamaged, "the 100 bytes the header allows"},
 
+		{"a window past the header's limit", append(forge(false, `{"format":"ctxarc","version":2,"limits":{"window_bytes":1024,"line_bytes":100000}}`+"\n"), forge(false, strings.Replace(line1, "}", `,"x":"`+strings.Repeat("x", 2000)+`"}`, 1), tail(1))...), ErrDamaged, "a window of"},
+		{"an archive without an id", forge(true, archive(`"id":"nope","part":1,"generation":1`), line1, tail(1)), ErrDamaged, "archive: id"},
+		{"part 0", forge(true, archive(`"id":"`+rowID(9)+`","part":0,"generation":1`), line1, tail(1)), ErrDamaged, "count from 1"},
+		{"a row before the range", forge(true, archive(`"id":"`+rowID(9)+`","part":1,"generation":1,"range_start":"2026-12-01T10:00:01Z"`), line1, tail(1)), ErrDamaged, "outside the range"},
+		{"a row at the end of the range", forge(true, archive(`"id":"`+rowID(9)+`","part":1,"generation":1,"range_end":"2026-12-01T10:00:00Z"`), line1, tail(1)), ErrDamaged, "outside the range"},
+
 		{"a column twice", row(`,"model":1,"model":1`), ErrDamaged, `"model" stands there twice`},
 		{"a column twice, once escaped", row(`,"block_ids":null,"block\u005fids":["` + block1 + `"]`), ErrDamaged, "stands there twice"},
 		{"no id", forge(true, head2, `{"created_at":"2026-12-01T10:00:00Z"`+noBody, tail(1)), ErrDamaged, "without an id"},
@@ -478,13 +512,13 @@ func TestRefusals(t *testing.T) {
 		{"an id in upper case", forge(true, head2, strings.Replace(line1, "01900000-0000-7000-8000-000000000001", "0190000A-0000-7000-8000-000000000001", 1), tail(1)), ErrDamaged, "no uuid"},
 		{"block_ids that is no array", row(`,"block_ids":"` + block1 + `"`), ErrDamaged, "block_ids: neither an array nor null"},
 		{"a block id that is none", row(`,"block_ids":["x"]`), ErrDamaged, "block_ids: "},
-		{"a null among the block ids", row(`,"block_ids":[null]`), ErrDamaged, "block_ids: "},
-		{"a scope without a name", row(`,"scopes":[""]`), ErrDamaged, "names no scope"},
-		{"a scope that is no text", row(`,"scopes":[7]`), ErrDamaged, "names no scope"},
+		{"a scope that is no text", row(`,"scopes":[7]`), ErrDamaged, "scopes: neither text nor null"},
 		{"a pipeline that is no text", row(`,"pipeline":{}`), ErrDamaged, "pipeline: "},
 		{"more owners than scopes", row(`,"scopes":["a"],"scope_tenants":[null,null]`), ErrDamaged, "2 entries for 1 scopes"},
 		{"an owner that is no uuid", row(`,"scopes":["a"],"scope_tenants":["x"]`), ErrDamaged, "scope_tenants: "},
 		{"a key that is no uuid", row(`,"log":{"api_key_id":"x"}`), ErrDamaged, "api_key_id: "},
+		{"a caller that is half said", row(`,"log":{"consumer_id":null,"note":1}`), ErrDamaged, "does not say both"},
+		{"a caller that is not said", row(`,"log":{}`), ErrDamaged, "does not say both"},
 		{"a key twice", row(`,"log":{"api_key_id":null,"api_key_id":"` + key1 + `"}`), ErrDamaged, "stands there twice"},
 		{"a row that calls itself a trailer", row(`,"trailer":true`), ErrDamaged, "trailer"},
 		{"text behind a row", forge(true, head2, line1[:len(line1)-1]+"{}\n", tail(1)), ErrDamaged, "behind the JSON object"},
@@ -512,7 +546,7 @@ func TestRefusals(t *testing.T) {
 // name in another spelling is another name.
 func TestPassesOverWhatItDoesNotKnow(t *testing.T) {
 	data := forge(true, `{"format":"ctxarc","new":{"a":[1]},"version":2}`+"\n",
-		keyOf1+`,"Block_IDs":["`+block1+`"],"log":{"new":1,"api_key_id":"`+key1+`"},"new":[{"a":1,"a":2}]`+noBody, strings.Replace(tail(1), "}", `,"new":1}`, 1))
+		keyOf1+`,"Block_IDs":["`+block1+`"],"log":{"new":1,"api_key_id":"`+key1+`","consumer_id":null},"new":[{"a":1,"a":2}]`+noBody, strings.Replace(tail(1), "}", `,"new":1}`, 1))
 	var cols string
 	idx, err := Read(bytes.NewReader(data), ReaderOptions{}, func(r *Row) error {
 		cols = string(r.Columns)
@@ -525,6 +559,29 @@ func TestPassesOverWhatItDoesNotKnow(t *testing.T) {
 		t.Errorf("columns %s, want %s", cols, want)
 	}
 	if len(idx.BlockIDs) != 0 || idx.RowsWithoutBlockIDs != 1 || idx.APIKeys[key1] != 1 {
+		t.Errorf("index %+v", idx)
+	}
+}
+
+// TestEntriesThatNameNothing: the table allows a scope without a name and a
+// NULL in both lists. Such a row is kept whole, and the index counts it.
+func TestEntriesThatNameNothing(t *testing.T) {
+	data, _ := pack(t, []*Row{
+		{Columns: columnsOf(1, "p", `["a",null]`, `["`+block1+`",null]`, `null`), ScopeTenants: []string{tenantA, ""}},
+		{Columns: columnsOf(2, "p", `[""]`, `null`, `null`), ScopeTenants: []string{""}},
+	}, smallWindow)
+	var cols []string
+	idx, err := Read(bytes.NewReader(data), ReaderOptions{}, func(r *Row) error {
+		cols = append(cols, string(r.Columns))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cols[0], `"scopes":["a",null]`) || !strings.Contains(cols[0], `"block_ids":["`+block1+`",null]`) || !strings.Contains(cols[1], `"scopes":[""]`) {
+		t.Errorf("columns %q", cols)
+	}
+	if idx.RowsWithoutScope != 2 || idx.RowsWithoutBlockIDs != 2 || len(idx.BlockIDs) != 1 || len(idx.Scopes) != 2 {
 		t.Errorf("index %+v", idx)
 	}
 }
@@ -551,7 +608,9 @@ func TestWriterRefuses(t *testing.T) {
 		{"a column with a name of the format", smallWindow, []*Row{{Columns: json.RawMessage(`{"request_b64":1}`)}}, nil, "request_b64"},
 		{"columns that are no object", smallWindow, []*Row{{Columns: json.RawMessage(`[]`)}}, nil, "not a JSON object"},
 		{"a row without a key", smallWindow, []*Row{{Columns: json.RawMessage(`{}`)}}, nil, "without an id"},
-		{"a line past the limit", WriterOptions{WindowBytes: 1 << 20, Memory: 4096}, []*Row{{Columns: ok.Columns, Request: make([]byte, 700)}}, ErrMemory, "a line of"},
+		{"a line past the limit", WriterOptions{WindowBytes: 1 << 20, Memory: 64 << 10}, []*Row{{Columns: ok.Columns, Request: make([]byte, 11<<10)}}, ErrMemory, "a line of"},
+		{"an owner that is no uuid", smallWindow, []*Row{{Columns: ok.Columns, ScopeTenants: []string{"A"}}}, nil, "scope_tenants: "},
+		{"a key in upper case", smallWindow, []*Row{{Columns: ok.Columns, Log: &Log{APIKeyID: strings.ToUpper(key1)}}}, nil, "log: "},
 	} {
 		w, err := NewWriter(io.Discard, Header{}, c.opts)
 		if err != nil {
@@ -575,8 +634,49 @@ func TestWriterRefuses(t *testing.T) {
 	if _, err := NewWriter(io.Discard, Header{}, WriterOptions{WindowBytes: 3 << 20}); err == nil {
 		t.Error("a window that is no power of two was taken")
 	}
+	if _, err := NewWriter(io.Discard, Header{Filters: json.RawMessage(`{"a":1,"a":2}`)}, smallWindow); err == nil {
+		t.Error("filters with a name twice were taken")
+	}
+	w, err := NewWriter(io.Discard, Header{}, smallWindow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Close(map[string]int{"rows": 1}); err == nil || !strings.Contains(err.Error(), "counts 1 rows, the file holds 0") {
+		t.Errorf("counts of another number of rows: %v", err)
+	}
 	if _, err := NewWriter(refusing{}, Header{}, smallWindow); !errors.Is(err, errFull) {
 		t.Errorf("a target that takes nothing: %v", err)
+	}
+}
+
+// TestWriterTakesWhatTheReaderTakes: a row is booked the same on both ways,
+// so at any limit the reader takes a file the writer finished.
+func TestWriterTakesWhatTheReaderTakes(t *testing.T) {
+	const scopes = 700
+	r := &Row{Columns: columnsOf(1, "p", `["s"`+strings.Repeat(`,"s"`, scopes-1)+`]`, `null`, `null`), Log: &Log{}}
+	for range scopes {
+		r.ScopeTenants = append(r.ScopeTenants, tenantA)
+	}
+	taken := 0
+	for limit := int64(100 << 10); limit < 180<<10; limit += 512 {
+		var out bytes.Buffer
+		w, err := NewWriter(&out, Header{}, WriterOptions{WindowBytes: 1 << 10, Memory: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Write(r); err != nil {
+			continue
+		}
+		taken++
+		if _, err := w.Close(nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Read(bytes.NewReader(out.Bytes()), ReaderOptions{Memory: limit}, nil); err != nil {
+			t.Fatalf("at a limit of %d the writer took a row the reader refuses: %v", limit, err)
+		}
+	}
+	if taken == 0 || taken == 160 {
+		t.Errorf("%d of 160 limits took the row: the test does not reach the border", taken)
 	}
 }
 

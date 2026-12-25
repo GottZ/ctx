@@ -205,6 +205,13 @@ func runShow(args []string, stdout, stderr io.Writer, say func(...any)) int {
 		say(name + ": show: -content-max: must be positive")
 		return 1
 	}
+	fileGiven := false
+	fs.Visit(func(f *flag.Flag) { fileGiven = fileGiven || f.Name == "file" })
+	if fileGiven && *file == "" {
+		// An empty variable of a script must not turn into the database.
+		say(name + ": show: -file: names no file")
+		return 1
+	}
 	view := export.ShowOptions{Content: *content, ContentMax: *contentMax}
 	if *file != "" {
 		return withFile("show", *file, *memory, say, func(f *os.File, ro arcfile.ReaderOptions) error {
@@ -407,12 +414,7 @@ func runIndex(args []string, stdout, stderr io.Writer, say func(...any)) int {
 			return err
 		}
 		if *out == "" {
-			b, err := json.Marshal(idx)
-			if err != nil {
-				return err
-			}
-			_, err = stdout.Write(append(export.EscapeJSON(b), '\n'))
-			return err
+			return idx.WriteJSON(&export.JSONEscaper{W: stdout})
 		}
 		target, err := export.CreateFile(*out, export.IndexSuffix, *intoGit)
 		if err != nil {

@@ -1,7 +1,7 @@
 // Package export is the operator's reader of the call archive
-// (context_call_archive, migration 204, issue #677): the two commands of
-// cmd/ctx-callarchive, show and export, over one keyset walk. It reads and
-// never writes. Every statement runs in a pgxdb.Read transaction (READ ONLY),
+// (context_call_archive, migration 204, issue #677): the commands show and
+// export of cmd/ctx-callarchive, and show over a file (ShowFile). It reads
+// the table and never writes it. Every statement runs in a pgxdb.Read transaction (READ ONLY),
 // and the fence of the DB-direct tools (cmd/dbaccess_test.go) judges this
 // package like every other tool package: no server binary reaches it.
 //
@@ -121,7 +121,7 @@ type Options struct {
 	// (credentialHeadersSQL). Without it they stay in the database and are
 	// counted.
 	IncludeCredentials bool
-	BatchSize          int // keyset page; <= 0: 100
+	BatchSize          int // rows per page; <= 0: 100
 	// File is how Export packs the file.
 	File arcfile.WriterOptions
 }
@@ -190,6 +190,10 @@ type Counts struct {
 	// ScopesWithoutTenant counts their scopes no tenant owns (any more).
 	Tenants             int64 `json:"tenants"`
 	ScopesWithoutTenant int64 `json:"scopes_without_tenant"`
+	// RowsWithoutOwners counts the rows among Rows of a file that does not
+	// name the owners of their scopes (version 1): Tenants does not know
+	// them. Only ShowFile sets it.
+	RowsWithoutOwners int64 `json:"rows_without_owners,omitempty"`
 }
 
 // Summary is the account of one command (the CLI's stderr line).
@@ -233,7 +237,8 @@ type rawRow struct {
 	reqZ, respZ, inZ []byte
 }
 
-// walker is one keyset walk over the window.
+// walker is one walk over the window: run's keyset walk, newest first, or
+// follow's over a plan.
 type walker struct {
 	pool    *pgxpool.Pool
 	opts    Options
@@ -265,6 +270,8 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, order string) (
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 100
 	}
+	// The database compares in microseconds; the file states the same edges.
+	opts.Since, opts.Until = opts.Since.Truncate(time.Microsecond), opts.Until.Truncate(time.Microsecond)
 	w := &walker{pool: pool, opts: opts}
 	var pin time.Time
 	if err := pgxdb.Read(ctx, pool, pgxdb.Stages{Begin: "call archive export: pin: begin"}, func(tx pgx.Tx) error {

@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"hash"
 	"io"
@@ -55,6 +57,8 @@ type Index struct {
 	// BlockIDs are the ids of all blocks the rows name, sorted, each once.
 	BlockIDs []uuid.UUID `json:"block_ids"`
 
+	// RowsWithoutScope, RowsWithoutBlockIDs: the row names none, or has an
+	// entry that names none.
 	RowsWithoutScope int64 `json:"rows_without_scope"`
 	// RowsWithoutTenant: a scope of the row has no owner in the file.
 	RowsWithoutTenant      int64 `json:"rows_without_tenant"`
@@ -140,6 +144,9 @@ func (ix *indexer) row(r *Row, n int, f *Frame) error {
 		return fmt.Errorf("the id %s stands in the file twice", r.id)
 	}
 	ix.ids[r.id] = struct{}{}
+	if a := ix.x.Archive; a != nil && (a.RangeStart != nil && r.createdAt.Before(*a.RangeStart) || a.RangeEnd != nil && !r.createdAt.Before(*a.RangeEnd)) {
+		return fmt.Errorf("created_at %s lies outside the range of the file", r.createdAt.Format(time.RFC3339Nano))
+	}
 	if err := ix.mem.take(entryBytes); err != nil {
 		return err
 	}
@@ -157,7 +164,7 @@ func (ix *indexer) row(r *Row, n int, f *Frame) error {
 		x.LastRow = &at
 	}
 
-	if len(r.blockIDs) == 0 {
+	if len(r.blockIDs) == 0 || r.blockUnknown {
 		x.RowsWithoutBlockIDs++
 	}
 	for _, id := range r.blockIDs {
@@ -200,7 +207,7 @@ func (ix *indexer) row(r *Row, n int, f *Frame) error {
 // owners books the row's scopes and who owns them.
 func (ix *indexer) owners(r *Row, f *Frame) error {
 	x := &ix.x
-	if len(r.scopes) == 0 {
+	if len(r.scopes) == 0 || slices.Contains(r.scopes, "") {
 		x.RowsWithoutScope++
 	}
 	pairs := map[[2]string]bool{}
@@ -276,9 +283,10 @@ func add[K comparable](ix *indexer, in map[K]struct{}, key K, n int) error {
 	return ix.mem.take(entryBytes + n)
 }
 
-// frame books a finished frame.
+// frame books a finished frame; its tenants are booked as its rows name them.
 func (ix *indexer) frame(f Frame) error {
-	f.Tenants = slices.Sorted(maps.Keys(ix.known))
+	f.Tenants = slices.AppendSeq([]string{}, maps.Keys(ix.known))
+	slices.Sort(f.Tenants)
 	ix.x.Frames = append(ix.x.Frames, f)
 	return ix.mem.take(entryBytes)
 }
@@ -309,9 +317,14 @@ func (x *Index) WriteFile(w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := json.NewEncoder(enc).Encode(x); err != nil {
+	if err := x.WriteJSON(enc); err != nil {
 		_ = enc.Close()
 		return err
 	}
 	return enc.Close()
+}
+
+// WriteJSON writes the index as one line of JSON, piece by piece.
+func (x *Index) WriteJSON(w io.Writer) error {
+	return jsonv2.MarshalEncode(jsontext.NewEncoder(w), x, jsonv2.Deterministic(true))
 }

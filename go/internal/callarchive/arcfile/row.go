@@ -34,10 +34,12 @@ type Row struct {
 
 	// What the index is made of, read out of Columns on both ways.
 	id                    uuid.UUID
+	hasID                 bool
 	createdAt             time.Time
 	pipeline, sensitivity *string
-	scopes                []string
+	scopes                []string // "" for an entry without a name
 	blockIDs              []uuid.UUID
+	blockUnknown          bool // an entry of block_ids is null
 }
 
 // Log is who made a call, from its row in context_llm_log ("": not this
@@ -87,6 +89,7 @@ func (r *Row) column(name string, value jsontext.Value, m *meter) (err error) {
 	switch name {
 	case "id":
 		r.id, err = readID(value)
+		r.hasID = err == nil
 	case "created_at":
 		var s *string
 		if s, err = readText(value); err == nil && s != nil {
@@ -99,14 +102,21 @@ func (r *Row) column(name string, value jsontext.Value, m *meter) (err error) {
 	case "scopes":
 		err = eachElement(value, func(v jsontext.Value) error {
 			s, err := readText(v)
-			if err != nil || s == nil || *s == "" {
-				return errors.Join(errors.New("an entry that names no scope"), err)
+			if err != nil {
+				return err
+			}
+			if s == nil {
+				s = new(string)
 			}
 			r.scopes = append(r.scopes, *s)
 			return m.take(entryBytes + len(*s))
 		})
 	case "block_ids":
 		err = eachElement(value, func(v jsontext.Value) error {
+			if v.Kind() == 'n' {
+				r.blockUnknown = true
+				return nil
+			}
 			id, err := readID(v)
 			r.blockIDs = append(r.blockIDs, id)
 			return err
@@ -119,7 +129,7 @@ func (r *Row) column(name string, value jsontext.Value, m *meter) (err error) {
 // per scope where owners are named.
 func (r *Row) whole() error {
 	switch {
-	case r.id == uuid.UUID{}:
+	case !r.hasID:
 		return errors.New("a row without an id")
 	case r.createdAt.IsZero():
 		return errors.New("a row without created_at")
@@ -249,18 +259,42 @@ func noEOF(err error) error {
 	return err
 }
 
+// lineWriter writes one row line and books it as the reader will: a row it
+// takes is one the reader takes.
+type lineWriter struct {
+	*jsontext.Encoder
+	m *meter
+}
+
+func (w lineWriter) name(n string) error {
+	return errors.Join(w.m.take(entryBytes+len(n)), w.WriteToken(jsontext.String(n)))
+}
+
+// id writes a uuid, null for "".
+func (w lineWriter) id(s string) error {
+	if s == "" {
+		return w.WriteToken(jsontext.Null)
+	}
+	if _, err := parseID(s); err != nil {
+		return err
+	}
+	return w.WriteToken(jsontext.String(s))
+}
+
 // appendLine writes r as one line, with its newline, to buf, and reads the
 // row's own fields on the way.
 func (r *Row) appendLine(buf *bytes.Buffer, limit int64) error {
 	// The encoder refuses a name it wrote before and text that is not valid
-	// UTF-8, so what it takes is what the reader takes. U+2028 and U+2029
-	// are escaped: some readers of JSON lines end a line at them.
-	enc := jsontext.NewEncoder(buf, jsontext.EscapeForJS(true))
-	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+	// UTF-8. U+2028 and U+2029 are escaped: some readers of JSON lines end a
+	// line at them.
+	m := &meter{limit: limit}
+	w := lineWriter{jsontext.NewEncoder(buf, jsontext.EscapeForJS(true)), m}
+	if err := w.WriteToken(jsontext.BeginObject); err != nil {
 		return err
 	}
-	m := &meter{limit: limit}
-	r.scopes, r.blockIDs = nil, nil
+	r.hasID, r.createdAt, r.pipeline, r.sensitivity = false, time.Time{}, nil, nil
+	r.scopes, r.blockIDs, r.blockUnknown = nil, nil, false
+	// eachMember books the names of the columns.
 	if err := eachMember(jsontext.NewDecoder(bytes.NewReader(r.Columns), decodeOpts), m, func(name string, value jsontext.Value) error {
 		if reserved[name] {
 			return fmt.Errorf("the table has a column %q, a name the format uses itself", name)
@@ -268,10 +302,10 @@ func (r *Row) appendLine(buf *bytes.Buffer, limit int64) error {
 		if err := r.column(name, value, m); err != nil {
 			return err
 		}
-		if err := enc.WriteToken(jsontext.String(name)); err != nil {
+		if err := w.WriteToken(jsontext.String(name)); err != nil {
 			return err
 		}
-		return enc.WriteValue(value)
+		return w.WriteValue(value)
 	}); err != nil {
 		return fmt.Errorf("columns: %w", err)
 	}
@@ -279,46 +313,42 @@ func (r *Row) appendLine(buf *bytes.Buffer, limit int64) error {
 		return err
 	}
 	if r.ScopeTenants != nil {
-		if err := errors.Join(enc.WriteToken(jsontext.String("scope_tenants")), enc.WriteToken(jsontext.BeginArray)); err != nil {
+		if err := errors.Join(w.name("scope_tenants"), w.WriteToken(jsontext.BeginArray)); err != nil {
 			return err
 		}
 		for _, o := range r.ScopeTenants {
-			if err := enc.WriteToken(textOrNull(o)); err != nil {
-				return err
+			if err := errors.Join(m.take(entryBytes), w.id(o)); err != nil {
+				return fmt.Errorf("scope_tenants: %w", err)
 			}
 		}
-		if err := enc.WriteToken(jsontext.EndArray); err != nil {
+		if err := w.WriteToken(jsontext.EndArray); err != nil {
 			return err
 		}
 	}
-	log := []jsontext.Token{jsontext.String("log"), jsontext.Null}
-	if r.Log != nil {
-		log = []jsontext.Token{log[0], jsontext.BeginObject,
-			jsontext.String("api_key_id"), textOrNull(r.Log.APIKeyID),
-			jsontext.String("consumer_id"), textOrNull(r.Log.ConsumerID), jsontext.EndObject}
-	}
-	for _, tok := range log {
-		if err := enc.WriteToken(tok); err != nil {
-			return err
-		}
+	if err := w.log(r.Log); err != nil {
+		return fmt.Errorf("log: %w", err)
 	}
 	for i, name := range contents {
-		if err := writeContent(enc, name, *r.content(i)); err != nil {
+		if err := w.content(name, *r.content(i)); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
-	return enc.WriteToken(jsontext.EndObject)
+	return w.WriteToken(jsontext.EndObject)
 }
 
-func textOrNull(s string) jsontext.Token {
-	if s == "" {
-		return jsontext.Null
+func (w lineWriter) log(l *Log) error {
+	if err := w.name("log"); err != nil {
+		return err
 	}
-	return jsontext.String(s)
+	if l == nil {
+		return w.WriteToken(jsontext.Null)
+	}
+	return errors.Join(w.WriteToken(jsontext.BeginObject), w.name("api_key_id"), w.id(l.APIKeyID),
+		w.name("consumer_id"), w.id(l.ConsumerID), w.WriteToken(jsontext.EndObject))
 }
 
-// writeContent writes one body and its digest.
-func writeContent(enc *jsontext.Encoder, name string, b []byte) error {
+// content writes one body and its digest.
+func (w lineWriter) content(name string, b []byte) error {
 	key, body, digest := name, jsontext.Null, jsontext.Null
 	if b != nil {
 		digest = jsontext.String(sha256Hex(b))
@@ -328,8 +358,7 @@ func writeContent(enc *jsontext.Encoder, name string, b []byte) error {
 			key, body = name+"_b64", jsontext.String(base64.StdEncoding.EncodeToString(b))
 		}
 	}
-	return errors.Join(enc.WriteToken(jsontext.String(key)), enc.WriteToken(body),
-		enc.WriteToken(jsontext.String(name+"_sha256")), enc.WriteToken(digest))
+	return errors.Join(w.name(key), w.WriteToken(body), w.name(name+"_sha256"), w.WriteToken(digest))
 }
 
 func sha256Hex(b []byte) string {
@@ -442,15 +471,25 @@ func (p *rowParser) log(value jsontext.Value, m *meter) error {
 	}
 	l := &Log{}
 	p.row.Log = l
-	return eachMember(jsontext.NewDecoder(bytes.NewBuffer(value), decodeOpts), m, func(name string, v jsontext.Value) (err error) {
+	said := 0
+	if err := eachMember(jsontext.NewDecoder(bytes.NewBuffer(value), decodeOpts), m, func(name string, v jsontext.Value) (err error) {
 		switch name {
 		case "api_key_id":
+			said++
 			l.APIKeyID, err = readOptionalID(v)
 		case "consumer_id":
+			said++
 			l.ConsumerID, err = readOptionalID(v)
 		}
 		return named(name, err)
-	})
+	}); err != nil {
+		return err
+	}
+	if said != 2 {
+		// Taken for a null it would say: neither made the call.
+		return errors.New("does not say both api_key_id and consumer_id")
+	}
+	return nil
 }
 
 // readOptionalID is a uuid as text, "" for null.

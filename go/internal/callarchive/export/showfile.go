@@ -16,6 +16,12 @@ import (
 // owned its scopes.
 var ErrNoOwners = errors.New("the file does not name the owners of the scopes: filter by scope")
 
+// columnsFactor is what the columns of a row, without its bodies, may take
+// as Go values per byte of their JSON: a request without headers in
+// request_headers is three bytes of text ("{},") and 72 of a sentShow, and a
+// growing slice holds up to 2.25 times its elements (TestShowFileMemory).
+const columnsFactor = 64
+
 // errLimit ends a read at Options.Limit.
 var errLimit = errors.New("limit reached")
 
@@ -23,6 +29,9 @@ var errLimit = errors.New("limit reached")
 // database: the same lines and filters, and the same rows held back without
 // IncludeCredentials. The rows come in the order of the file. The tenant
 // filter takes the owners the file names; a file of version 1 names none.
+//
+// The credentials rule goes by what the columns say, as it does in the
+// database; a file somebody else made can call its rows what it likes.
 //
 // The read ends at the limit, so the counts are those of the rows up to it,
 // and only a read without a limit has checked the file to its end
@@ -45,11 +54,17 @@ func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arc
 		}
 		opts.CallID = id.String()
 	}
+	if ro.Memory <= 0 {
+		ro.Memory = arcfile.DefaultMemory
+	}
 	sum.Filters = opts.filters("as in the file")
 	c := &sum.Counts
 	tenants, unowned := map[string]bool{}, map[string]bool{}
 	bw := bufio.NewWriter(w)
 	_, err = arcfile.Read(src, ro, func(r *arcfile.Row) error {
+		if n := int64(len(r.Columns)); n > ro.Memory/columnsFactor {
+			return fmt.Errorf("call archive show: row %s: %d bytes of columns, %d times that is %w of %d bytes", r.ID(), n, columnsFactor, arcfile.ErrMemory, ro.Memory)
+		}
 		var m fileMeta
 		if err := exact(r.Columns, &m); err != nil {
 			return fmt.Errorf("call archive show: row %s: columns: %w", r.ID(), err)
@@ -70,6 +85,9 @@ func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arc
 			return err
 		}
 		c.add(row)
+		if r.ScopeTenants == nil {
+			c.RowsWithoutOwners++
+		}
 		for i, t := range r.ScopeTenants {
 			if t == "" {
 				unowned[m.Scopes[i]] = true

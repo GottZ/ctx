@@ -5,10 +5,10 @@ A `.ctxarc` file holds rows of the [call archive](operations.md#the-call-archive
 The files are made to be read years later. So a file needs no database and no key, the common tools open it, it says in its own header what its fields mean, and it can be checked whole. **It holds prompts and answers of real calls in clear text, credentials included where the archive recorded them. ctx encrypts nothing: whoever moves a file off the host has to.**
 
 ```bash
-zstd -dc day.ctxarc | head -1 | jq .                                             # the header
-zstd -dc day.ctxarc | jq -c 'select(.id) | {id, pipeline, model, scopes}'        # one line per row
-zstd -dc day.ctxarc | jq -r 'select(.pipeline == "dream-eval") | .request'       # bodies as they went out
-zstd -dc day.ctxarc | jq -r 'select(.request_b64) | .request_b64' | base64 -d    # one that was no text
+zstd -dc day.ctxarc | head -1 | jq .                                                  # the header
+zstd -dc day.ctxarc | jq -c 'select(.id) | {id, pipeline, model, scopes}'             # one line per row
+zstd -dc day.ctxarc | jq -r 'select(.pipeline == "dream-eval") | .request // empty'   # bodies as they went out
+zstd -dc day.ctxarc | jq -r 'select(.request_b64) | .request_b64' | base64 -d         # one that was no text
 ```
 
 ## The outer form
@@ -40,13 +40,15 @@ The checksums of zstd do not cover every bit of a frame (its header has bits no 
 
 ## The header
 
+`format` and `version` are always there, the others where they apply. ctx writes all but `filters`, which only an export has.
+
 | Name | Meaning |
 |---|---|
 | `format` | `"ctxarc"` |
 | `version` | `2`. A reader refuses a version it does not know |
 | `private` | a warning in words |
 | `created_at` | when the file was begun |
-| `archive` | `id` (uuid) of the file; `range_start` (inclusive, null: no lower edge) and `range_end` (exclusive), between which `created_at` of the rows lies; `part`, from 1: a later part holds rows of the same range that came after the first; `generation`, from 1: a higher one replaces a lower one of the same part |
+| `archive` | `id` (uuid) of the file; `range_start` (inclusive, null: no lower edge) and `range_end` (exclusive), between which `created_at` of every row lies; `part`, from 1: a later part holds rows of the same range that came after the first; `generation`, from 1: a higher one replaces a lower one of the same part |
 | `ctx_version`, `migration` | the ctx that wrote the file, and the highest schema migration of its database: which columns the rows have |
 | `limits` | what a reader has to be ready for: `window_bytes`, no frame has a larger window, and `line_bytes`, no line is longer |
 | `fields` | the meaning of the names in a row line, in words |
@@ -62,11 +64,11 @@ The names of a row line are the columns of the table `context_call_archive`, ren
 | `request_b64`, `response_b64`, `inputs_b64` | in place of the plain name, where the bytes are not valid UTF-8: base64 (RFC 4648, with padding). Exactly one of the two names stands in the line |
 | `request_sha256`, `response_sha256`, `inputs_sha256` | SHA-256 of the bytes (not of their JSON form), lower-case hex; `null` where the body is |
 | `scope_tenants` | the tenant (uuid) that owned each entry of `scopes` when the file was written, in the same order; `null` for a scope nobody owned. May be missing: nobody asked |
-| `log` | who made the call, from its row in the LLM log: `api_key_id` and `consumer_id`, each a uuid or `null`; both `null`: neither, a call ctx made for itself. `log` is `null` or missing when no such row is known |
+| `log` | who made the call, from its row in the LLM log: `api_key_id` and `consumer_id`, each a uuid or `null`, both always there; both `null`: neither, a call ctx made for itself. `log` is `null` or missing when no such row is known |
 
 The columns `request_z`, `response_z` and `inputs_z` are the same bodies compressed; they do not stand in the file. The columns `stored_bytes` and `codec`, which do, are about that form.
 
-`id` and `created_at` are in every row. An `id` stands in a file once. Uuids are in lower case with hyphens. A name stands in an object once, and names differ by case.
+`id` and `created_at` are in every row, and no other line has a name `id` at its top level. An `id` stands in a file once. Uuids are in lower case with hyphens. A name stands in an object once, and names differ by case. An entry of `scopes` or `block_ids` can be `null`: the table allows it.
 
 ## The trailer
 
@@ -92,7 +94,15 @@ A file without a trailer is not whole.
 - Not trust the file: it is foreign input, and a few kilobytes can decompress to gigabytes. Check the window in the frame header before decompressing, and give the length of a line and the number of ids a bound. The bound of ctx is 1 GiB for the longest line, and it writes no longer one unless told to: its recorder holds at most 128 MiB of a row, and JSON writes a byte as at most six characters.
 - Escape what it prints: the contents may carry control characters.
 
-`ctx-callarchive verify FILE` checks all of the above and everything the file says about itself, and ends with a status other than 0 for a file that is cut, damaged, longer than it says, or counts wrong.
+`ctx-callarchive verify FILE` ends with status 0 only if
+
+- the frames are as described above, each with a good checksum, and the seal has the SHA-256 of the bytes before it, with nothing behind it;
+- the header is one of a version it knows, no window and no line is larger than its limits, and every `created_at` lies in its range;
+- every line is a JSON object without a name twice at its top level, and every row has an `id` no other has, its three bodies, and for each the SHA-256 it gives;
+- `scopes`, `block_ids`, `scope_tenants` and `log` have the form described here, so that the index says what the rows say;
+- the trailer has the number of the rows and the digest of their ids.
+
+It does not judge the other columns: what stands in them is what the table held.
 
 ## The index: .ctxidx
 
@@ -109,7 +119,7 @@ An index is one JSON object on one line in one zstd frame.
 | `scopes` | one entry per scope and owner: `scope`, `tenant_id` (null: none named), `rows` |
 | `tenants`, `pipelines`, `sensitivities`, `api_keys`, `consumers` | the number of rows that name each |
 | `block_ids` | the id of every block a row names, sorted, each once |
-| `rows_without_scope`, `rows_without_tenant`, `rows_without_pipeline`, `rows_without_sensitivity`, `rows_without_block_ids`, `rows_without_log` | rows that do not say it. While one of these is not 0, a question about that field cannot rule the file out |
+| `rows_without_scope`, `rows_without_tenant`, `rows_without_pipeline`, `rows_without_sensitivity`, `rows_without_block_ids`, `rows_without_log` | rows that do not say it, or have an entry that says nothing. While one of these is not 0, a question about that field cannot rule the file out |
 | `rows_without_caller` | rows of which it is known that neither an API key nor a consumer made the call |
 | `frames` | the frames with rows: `offset` and `bytes` in the file, `plain_bytes` and `rows` of the row lines, the `tenants` that own their scopes, `rows_without_tenant` |
 

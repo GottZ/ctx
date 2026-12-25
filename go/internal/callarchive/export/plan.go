@@ -35,7 +35,7 @@ type rowKey struct {
 
 // plan lists the rows of the window, at most opts.Limit of them, the oldest.
 func (w *walker) plan(ctx context.Context) (*plan, error) {
-	q := `SELECT t.created_at, t.id, t.scopes FROM context_call_archive t WHERE ` + w.where + ` ORDER BY t.created_at, t.id`
+	q := `SELECT t.created_at, t.id, array_replace(t.scopes, NULL, '') FROM context_call_archive t WHERE ` + w.where + ` ORDER BY t.created_at, t.id`
 	args := w.args
 	if w.opts.Limit > 0 {
 		args = append(slices.Clone(args), w.opts.Limit)

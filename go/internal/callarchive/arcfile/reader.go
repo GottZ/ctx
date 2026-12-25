@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -244,31 +245,32 @@ func (r *reader) line(line []byte, f *Frame) (isRow bool, err error) {
 // decode reads the header or the trailer. Unlike a row they are read into Go
 // values whole; those take up to some sixteen bytes per byte of text (an
 // array of empty strings), so the line may take that part of the limit.
-func (r *reader) decode(line []byte, into any) error {
-	r.idx.line(len(line))
-	if int64(len(line)) > r.limit/16 {
-		return fmt.Errorf("a header or trailer of %d bytes, sixteen times that is %w of %d bytes", len(line), ErrMemory, r.limit)
+func decode(line []byte, limit int64, into any) error {
+	if int64(len(line)) > limit/16 {
+		return fmt.Errorf("a header or trailer of %d bytes, sixteen times that is %w of %d bytes", len(line), ErrMemory, limit)
+	}
+	// Whoever takes every line with an id for a row, as jq 'select(.id)'
+	// does, must find the same rows.
+	var row struct {
+		ID jsontext.Value `json:"id"`
+	}
+	if err := jsonv2.Unmarshal(line, &row); err != nil {
+		return err
+	}
+	if row.ID != nil {
+		return errors.New("a header or trailer with the id of a row")
 	}
 	return jsonv2.Unmarshal(line, into)
 }
 
 func (r *reader) header(line []byte) error {
-	var kind struct {
-		Format  string `json:"format"`
-		Version int    `json:"version"`
-	}
-	if err := jsonv2.Unmarshal(line[:min(int64(len(line)), r.limit/16)], &kind); err != nil || kind.Format != Format {
-		return fmt.Errorf("%w: the first line is no header of the format %q", ErrFormat, Format)
-	}
-	if kind.Version < 1 || kind.Version > Version {
-		return fmt.Errorf("%w: version %d, this program reads 1 to %d", ErrFormat, kind.Version, Version)
-	}
-	var h Header
-	if err := r.decode(line, &h); err != nil {
-		return fmt.Errorf("header: %w", err)
+	r.idx.line(len(line))
+	h, err := readHeader(line, r.limit)
+	if err != nil {
+		return err
 	}
 	r.version, r.rows.version, r.rows.limit = h.Version, h.Version, r.limit
-	r.idx.header(&h)
+	r.idx.header(h)
 	if h.Limits != nil {
 		r.lineMax = min(r.lineMax, h.Limits.LineBytes)
 		r.src.maxWindow = min(r.src.maxWindow, uint64(max(h.Limits.WindowBytes, 0)))
@@ -276,11 +278,42 @@ func (r *reader) header(line []byte) error {
 	return nil
 }
 
-// trailer holds what the trailer says against the rows read.
+func readHeader(line []byte, limit int64) (*Header, error) {
+	var kind struct {
+		Format  string `json:"format"`
+		Version int    `json:"version"`
+	}
+	if err := jsonv2.Unmarshal(line[:min(int64(len(line)), limit/16)], &kind); err != nil || kind.Format != Format {
+		return nil, fmt.Errorf("%w: the first line is no header of the format %q", ErrFormat, Format)
+	}
+	if kind.Version < 1 || kind.Version > Version {
+		return nil, fmt.Errorf("%w: version %d, this program reads 1 to %d", ErrFormat, kind.Version, Version)
+	}
+	var h Header
+	if err := decode(line, limit, &h); err != nil {
+		return nil, fmt.Errorf("header: %w", err)
+	}
+	if a := h.Archive; a != nil {
+		if _, err := parseID(a.ID); err != nil {
+			return nil, fmt.Errorf("header: archive: id: %w", err)
+		}
+		if a.Part < 1 || a.Generation < 1 {
+			return nil, fmt.Errorf("header: archive: part %d, generation %d: both count from 1", a.Part, a.Generation)
+		}
+	}
+	return &h, nil
+}
+
 func (r *reader) trailer(line []byte) error {
 	r.ended = true
+	r.idx.line(len(line))
+	return checkTrailer(line, r.limit, r.version, r.idx)
+}
+
+// checkTrailer holds what the trailer says against the rows of idx.
+func checkTrailer(line []byte, limit int64, version int, idx *indexer) error {
 	var t trailer
-	if err := r.decode(line, &t); err != nil {
+	if err := decode(line, limit, &t); err != nil {
 		return fmt.Errorf("trailer: %w", err)
 	}
 	var counts struct {
@@ -291,8 +324,8 @@ func (r *reader) trailer(line []byte) error {
 			return fmt.Errorf("trailer: counts: %w", err)
 		}
 	}
-	rows := r.idx.x.Rows
-	if r.version == 1 {
+	rows := idx.x.Rows
+	if version == 1 {
 		t.Rows = counts.Rows
 	}
 	if t.Rows == nil {
@@ -303,7 +336,7 @@ func (r *reader) trailer(line []byte) error {
 			return fmt.Errorf("the trailer counts %d rows, the file holds %d", *n, rows)
 		}
 	}
-	if r.version >= 2 && t.RowIDs != hex.EncodeToString(r.idx.rowIDs.Sum(nil)) {
+	if version >= 2 && t.RowIDs != hex.EncodeToString(idx.rowIDs.Sum(nil)) {
 		return errors.New("the ids of the rows do not have the SHA-256 the trailer gives")
 	}
 	return nil

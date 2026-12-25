@@ -82,7 +82,7 @@ func NewWriter(dst io.Writer, h Header, o WriterOptions) (*Writer, error) {
 	h.Limits = &Limits{WindowBytes: int64(o.WindowBytes), LineBytes: o.Memory}
 	w := &Writer{out: &sink{w: dst, sum: sha256.New()}, enc: enc, opts: o, idx: newIndexer(o.Memory)}
 	w.idx.header(&h)
-	if err := w.alone(h); err != nil {
+	if err := w.alone(h, func(line []byte) error { _, err := readHeader(line, o.Memory); return err }); err != nil {
 		return nil, fmt.Errorf("arcfile: header: %w", err)
 	}
 	return w, nil
@@ -149,7 +149,7 @@ func (w *Writer) Close(counts any) (*Index, error) {
 		}
 		t.Counts = b
 	}
-	if err := w.alone(t); err != nil {
+	if err := w.alone(t, func(line []byte) error { return checkTrailer(line, w.opts.Memory, Version, w.idx) }); err != nil {
 		return nil, fmt.Errorf("arcfile: trailer: %w", err)
 	}
 	if _, err := w.out.Write(seal(w.out.sum.Sum(nil))); err != nil {
@@ -158,12 +158,16 @@ func (w *Writer) Close(counts any) (*Index, error) {
 	return w.idx.finish(w.out.n, w.out.sum.Sum(nil)), nil
 }
 
-// alone writes v as the one line of a frame of its own.
-func (w *Writer) alone(v any) error {
+// alone writes v as the one line of a frame of its own, once check, the
+// reader's, has taken it.
+func (w *Writer) alone(v any, check func(line []byte) error) error {
 	w.line.Reset()
 	enc := json.NewEncoder(&w.line)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	if err := check(w.line.Bytes()); err != nil {
 		return err
 	}
 	w.idx.line(w.line.Len())

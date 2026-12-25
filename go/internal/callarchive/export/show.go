@@ -118,73 +118,76 @@ func (h *headerText) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-func showRow(w io.Writer, r *Row, view ShowOptions) error {
+// showRow prints one row to b and flushes it. It prints as it goes: what a
+// row prints can be many times what it holds.
+func showRow(b *bufio.Writer, r *Row, view ShowOptions) error {
 	var m showMeta
 	if err := exact(r.Meta, &m); err != nil {
 		return fmt.Errorf("call archive show: row %s: columns: %w", r.ID, err)
 	}
-	scopes := esc(strings.Join(m.Scopes, ","))
-	var b strings.Builder
-	b.WriteString(r.CreatedAt.UTC().Format(time.RFC3339Nano))
-	field(&b, "id", esc(r.ID))
-	field(&b, "kind", esc(m.Kind))
-	field(&b, "pipeline", esc(m.Pipeline))
-	field(&b, "wire", optStr(m.Wire))
-	field(&b, "status", optInt(m.Status))
-	field(&b, "error", optStr(m.ErrorClass))
-	field(&b, "call", optStr(m.CallID))
-	field(&b, "group", optStr(m.GroupID))
-	field(&b, "attempt", optInt(m.Attempt))
-	field(&b, "retry", strconv.FormatBool(m.Retry))
-	field(&b, "scopes", scopes)
-	field(&b, "sensitivity", optStr(r.Sensitivity))
-	field(&b, "backend", optStr(m.BackendName))
-	field(&b, "model", optStr(m.Model))
-	field(&b, "duration_ms", optInt(m.DurationMS))
-	field(&b, "decode", compactJSON(m.Decode))
-	field(&b, "header_level", optStr(m.HeaderLevel))
-	field(&b, "sent", sentSummary(m.RequestHeaders))
-	field(&b, "response_headers", responseSummary(m.ResponseHeaders))
-	field(&b, "credential_headers", nameList(m.CredentialHeaders))
-	field(&b, "headers_withheld", nameList(m.HeadersWithheld))
+	names := strings.Join(m.Scopes, ",")
+	_, _ = b.WriteString(r.CreatedAt.UTC().Format(time.RFC3339Nano)) // b keeps its first error for Flush
+	field(b, "id", esc(r.ID))
+	field(b, "kind", esc(m.Kind))
+	field(b, "pipeline", esc(m.Pipeline))
+	field(b, "wire", optStr(m.Wire))
+	field(b, "status", optInt(m.Status))
+	field(b, "error", optStr(m.ErrorClass))
+	field(b, "call", optStr(m.CallID))
+	field(b, "group", optStr(m.GroupID))
+	field(b, "attempt", optInt(m.Attempt))
+	field(b, "retry", strconv.FormatBool(m.Retry))
+	field(b, "scopes", esc(names))
+	field(b, "sensitivity", optStr(r.Sensitivity))
+	field(b, "backend", optStr(m.BackendName))
+	field(b, "model", optStr(m.Model))
+	field(b, "duration_ms", optInt(m.DurationMS))
+	field(b, "decode", compactJSON(m.Decode))
+	field(b, "header_level", optStr(m.HeaderLevel))
+	field(b, "sent", sentSummary(m.RequestHeaders))
+	field(b, "response_headers", responseSummary(m.ResponseHeaders))
+	field(b, "credential_headers", nameList(m.CredentialHeaders))
+	field(b, "headers_withheld", nameList(m.HeadersWithheld))
 	for _, c := range []struct {
 		name string
 		data []byte
 	}{{"request", r.Request}, {"response", r.Response}, {"inputs", r.Inputs}} {
-		field(&b, c.name, digest(c.data))
+		field(b, c.name, digest(c.data))
 	}
-	b.WriteByte('\n')
+	_ = b.WriteByte('\n')
 	if view.Content {
+		// The scopes stand before every content and header, so they are cut
+		// like one.
+		scopes := capped([]byte(names), view.ContentMax)
 		for _, c := range []struct {
 			name string
 			data []byte
 		}{{"request", r.Request}, {"response", r.Response}, {"inputs", r.Inputs}} {
-			fmt.Fprintf(&b, "  scope=%s %s: %s\n", scopes, c.name, capped(c.data, view.ContentMax))
+			_, _ = fmt.Fprintf(b, "  scope=%s %s: %s\n", scopes, c.name, capped(c.data, view.ContentMax))
 		}
 		for i, rq := range m.RequestHeaders {
 			for _, h := range rq.Headers {
-				fmt.Fprintf(&b, "  scope=%s sent[%d] %s: %s\n", scopes, i+1, headerName(h[0]), headerValue(h[1], view.ContentMax))
+				_, _ = fmt.Fprintf(b, "  scope=%s sent[%d] %s: %s\n", scopes, i+1, headerName(h[0]), headerValue(h[1], view.ContentMax))
 			}
 			if rq.Answer != nil {
-				showHeaders(&b, fmt.Sprintf("  scope=%s sent[%d] answer_header", scopes, i+1), rq.Answer.Headers, view.ContentMax)
+				showHeaders(b, fmt.Sprintf("  scope=%s sent[%d] answer_header", scopes, i+1), rq.Answer.Headers, view.ContentMax)
 			}
 		}
-		showHeaders(&b, fmt.Sprintf("  scope=%s response_header", scopes), m.ResponseHeaders, view.ContentMax)
+		showHeaders(b, fmt.Sprintf("  scope=%s response_header", scopes), m.ResponseHeaders, view.ContentMax)
 	}
-	_, err := io.WriteString(w, b.String())
-	return err
+	return b.Flush()
 }
 
 // showHeaders prints one line per value of m, by name, each after prefix.
-func showHeaders(b *strings.Builder, prefix string, m headersShow, maxBytes int) {
+func showHeaders(b *bufio.Writer, prefix string, m headersShow, maxBytes int) {
 	for _, name := range sortedKeys(m) {
 		vs := m[name]
 		if vs == nil {
-			fmt.Fprintf(b, "%s %s: %s\n", prefix, esc(name), headerValue(nil, maxBytes))
+			_, _ = fmt.Fprintf(b, "%s %s: %s\n", prefix, esc(name), headerValue(nil, maxBytes))
 			continue
 		}
 		for _, v := range *vs {
-			fmt.Fprintf(b, "%s %s: %s\n", prefix, esc(name), headerValue(&v, maxBytes))
+			_, _ = fmt.Fprintf(b, "%s %s: %s\n", prefix, esc(name), headerValue(&v, maxBytes))
 		}
 	}
 }
@@ -275,11 +278,9 @@ func nameList(names []string) string {
 	return esc(strings.Join(names, ","))
 }
 
-func field(b *strings.Builder, k, v string) {
-	b.WriteByte(' ')
-	b.WriteString(k)
-	b.WriteByte('=')
-	b.WriteString(v)
+func field(b *bufio.Writer, k, v string) {
+	_, _ = b.WriteString(" " + k + "=")
+	_, _ = b.WriteString(v)
 }
 
 func esc(s string) string { return EscapeTerminal([]byte(s)) }
@@ -366,20 +367,30 @@ func EscapeTerminal(b []byte) string {
 	return sb.String()
 }
 
-// EscapeJSON writes the characters of b, valid JSON, that EscapeTerminal
-// escapes as \uNNNN: the same JSON, and nothing in it acts on a terminal.
-func EscapeJSON(b []byte) []byte {
+// JSONEscaper writes JSON on to W with the characters EscapeTerminal escapes
+// as \uNNNN: the same JSON, and nothing in it acts on a terminal.
+type JSONEscaper struct {
+	W    io.Writer
+	part []byte // the start of a character whose end is still to come
+}
+
+func (e *JSONEscaper) Write(p []byte) (int, error) {
+	b := append(e.part, p...)
 	out := make([]byte, 0, len(b))
-	for i := 0; i < len(b); {
-		r, size := utf8.DecodeRune(b[i:])
+	for len(b) > 0 && utf8.FullRune(b) {
+		r, size := utf8.DecodeRune(b)
 		if r > ' ' && unsafeRune(r) {
 			out = fmt.Appendf(out, `\u%04x`, r)
 		} else {
-			out = append(out, b[i:i+size]...)
+			out = append(out, b[:size]...)
 		}
-		i += size
+		b = b[size:]
 	}
-	return out
+	e.part = append([]byte(nil), b...)
+	if _, err := e.W.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func unsafeRune(r rune) bool {

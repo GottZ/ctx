@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/zstd"
 
@@ -127,6 +128,53 @@ func TestExportByTenantGroup(t *testing.T) {
 	}
 }
 
+// TestExportOfEqualTimes: rows of one created_at come whole and in the order
+// of their ids, whatever the page cuts.
+func TestExportOfEqualTimes(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (id, created_at, pipeline, scopes, sensitivity)
+	  SELECT gen_random_uuid(), date_trunc('hour', now()) - make_interval(mins => (i / 10)::int), 'dream', ARRAY[CASE WHEN i % 3 = 0 THEN 'private' ELSE 'shared' END], 'internal' FROM generate_series(1, 40) i`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := pool.Query(ctx, `SELECT id::text FROM context_call_archive ORDER BY created_at, id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range []int{1, 3, 7, 40} {
+		var out bytes.Buffer
+		if _, err := export.Export(ctx, pool, &out, export.Options{IncludeCredentials: true, BatchSize: batch}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := readIDs(t, out.Bytes()); !slices.Equal(got, want) {
+			t.Errorf("page %d: %d rows in the order\n%q\nwant\n%q", batch, len(got), got, want)
+		}
+	}
+}
+
+// TestExportEdgeBelowAMicrosecond: the database reads an edge in
+// microseconds, and so does the range the file states.
+func TestExportEdgeBelowAMicrosecond(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	ids, _, _ := seedGroups(t, pool, 4)
+	var at time.Time
+	if err := pool.QueryRow(ctx, `SELECT created_at FROM context_call_archive WHERE id = $1::uuid`, ids[1]).Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := export.Export(ctx, pool, &out, export.Options{IncludeCredentials: true, Since: at.Add(700), Until: at.Add(time.Microsecond + 700)}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := readIDs(t, out.Bytes()); !slices.Equal(got, ids[1:2]) {
+		t.Errorf("rows %q, want %q", got, ids[1:2])
+	}
+}
+
 // writeHook runs fn with the first byte written.
 type writeHook struct {
 	bytes.Buffer
@@ -159,6 +207,24 @@ func TestExportOfRowsThatGo(t *testing.T) {
 	got, idx := readIDs(t, out.Bytes())
 	if want := []string{ids[0], ids[5], ids[2], ids[6], ids[3], ids[7]}; !slices.Equal(got, want) || sum.Counts.Rows != 6 || idx.Rows != 6 {
 		t.Errorf("rows %q, want %q; counts %+v", got, want, sum.Counts)
+	}
+}
+
+// TestExportOfEntriesThatNameNothing: a row the table allows is a row the
+// export writes, with a NULL or an empty text among its scopes as well.
+func TestExportOfEntriesThatNameNothing(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (pipeline, scopes, sensitivity, block_ids)
+	  VALUES ('dream', ARRAY['private', NULL], 'internal', ARRAY[NULL]::uuid[]), ('dream', ARRAY[''], 'internal', '{}'), ('', ARRAY[NULL]::text[], '', NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := export.Export(ctx, pool, &out, export.Options{IncludeCredentials: true}); err != nil {
+		t.Fatal(err)
+	}
+	if ids, idx := readIDs(t, out.Bytes()); len(ids) != 3 || idx.RowsWithoutScope != 3 || idx.RowsWithoutBlockIDs != 3 {
+		t.Errorf("%d rows, index %+v", len(ids), idx)
 	}
 }
 
