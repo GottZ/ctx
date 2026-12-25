@@ -16,6 +16,9 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``hermes_cli.tools_config._get_plugin_toolset_keys`` (:func:`toolset_names`: the toolsets Hermes knows),
 ``hermes_cli.config_effective._effective`` (:func:`effective_config`: the configuration as Hermes loads it),
 ``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env),
+``tui_gateway.launch_profile_policy.owner_secret_scope`` (:func:`env_values`: a profile's own environment) and
+``gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX`` with ``gateway.bridged_env.bridged_env_digest``
+(:func:`exported_from_config`: which of it Hermes wrote there from config.yaml),
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
 process's environment reads it),
 ``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
@@ -59,7 +62,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, Mapping, Optional
 
 from .plain import plain_key
 
@@ -605,15 +608,48 @@ def plugin_settings(home: os.PathLike | str) -> Optional[dict[str, Any]]:
     return settings
 
 
-def env_value(home: os.PathLike | str, key: str) -> Optional[str]:
-    """``key`` as Hermes sees it for ``home`` (scoped environment, then that home's ``.env``)."""
+def env_values(home: os.PathLike | str, keys: Iterable[str]) -> dict[str, str]:
+    """The ``keys`` the operator set for the profile at ``home``: in its ``.env`` (with the secret sources and the
+    administrator's managed ``.env`` Hermes lays over it) and, for the profile this process runs as, in the environment the
+    process was started with. That is the mapping Hermes binds around the profile's own work
+    (``tui_gateway.launch_profile_policy.owner_secret_scope``, not on the published plugin API, read-only; without it the
+    files alone, ``agent.secret_scope.build_profile_secret_scope``, which is), less what Hermes put there itself
+    (:func:`exported_from_config`).
+
+    Asked for by ``home`` and never by the scope of the caller: a gateway that serves several profiles refuses to read such
+    a name outside a profile's scope (``agent.secret_scope.UnscopedSecretError``). The plugin's own threads have none, and
+    a hook runs in the scope of the profile the message was routed to."""
     try:
-        from hermes_cli.config import get_env_value
+        from agent.secret_scope import build_profile_secret_scope
     except ImportError as exc:
-        raise HermesUnavailable(f"hermes_cli.config.get_env_value: {exc}") from exc
-    with home_override(home):
-        value = get_env_value(key)
-    return None if value is None else str(value)
+        raise HermesUnavailable(f"agent.secret_scope.build_profile_secret_scope: {exc}") from exc
+    files = build_profile_secret_scope(Path(home))
+    try:
+        from tui_gateway.launch_profile_policy import owner_secret_scope
+
+        found = owner_secret_scope(Path(home))
+    except Exception:
+        found = files
+    return {key: str(found[key]) for key in keys
+            if found.get(key) is not None and (key in files or not exported_from_config(key, found))}
+
+
+def env_value(home: os.PathLike | str, key: str) -> Optional[str]:
+    """One of :func:`env_values`."""
+    return env_values(home, (key,)).get(key)
+
+
+def exported_from_config(name: str, env: Mapping[str, str]) -> bool:
+    """Whether Hermes wrote ``name`` into ``env`` itself, from the bot profile's config.yaml: its loader exports
+    ``discord.allowed_roles`` as ``DISCORD_ALLOWED_ROLES`` (and the other gates likewise) and puts a marker beside each
+    (``gateway.bridged_env``, not on the published plugin API, read-only). Such a value is no setting of its own: it follows
+    config.yaml as Hermes loads it (:func:`as_loaded` says what that is now), and stays for a while when the key is gone."""
+    try:
+        from gateway.bridged_env import BRIDGED_ENV_MARKER_PREFIX, bridged_env_digest
+    except ImportError:
+        return False
+    marker = env.get(BRIDGED_ENV_MARKER_PREFIX + name)
+    return marker is not None and bridged_env_digest(env.get(name)) == marker
 
 
 def default_discord_keys() -> frozenset[str]:
@@ -2277,7 +2313,8 @@ def gateway_record(root: os.PathLike | str) -> Optional[dict[str, Any]]:
 
 
 def process_environ(pid: int, keys: Iterable[str]) -> Optional[dict[str, str]]:
-    """``keys`` from the environment of process ``pid`` (psutil), or None when it cannot be read."""
+    """``keys`` from the environment process ``pid`` was started with (psutil), or None when it cannot be read. Without what
+    a gateway before it had exported from config.yaml and handed on (:func:`exported_from_config`)."""
     try:
         import psutil  # type: ignore
     except ImportError:
@@ -2286,7 +2323,7 @@ def process_environ(pid: int, keys: Iterable[str]) -> Optional[dict[str, str]]:
         env = psutil.Process(int(pid)).environ()
     except Exception:
         return None
-    return {k: str(env[k]) for k in keys if k in env}
+    return {k: str(env[k]) for k in keys if k in env and not exported_from_config(k, env)}
 
 
 def process_started_at(pid: int) -> Optional[float]:
@@ -2443,23 +2480,31 @@ def toolset_names() -> Optional[frozenset[str]]:
         return None
 
 
-def effective_config(config: dict[str, Any]) -> Optional[dict[str, Any]]:
+def effective_config(config: dict[str, Any], *, distinct: bool = True) -> Optional[dict[str, Any]]:
     """``config`` (a profile's ``config.yaml`` as plain data, as written) the way Hermes loads it for a routed turn:
     ``${VAR}`` references expanded, the administrator's managed overlay applied over every leaf, root model keys
     moved under ``model`` (``hermes_cli.config_effective._effective``, the pipeline of ``load_user_config_effective``
     that the gateway reads a routed profile with, ``gateway/run.py:_load_gateway_config``, applied to data in memory:
     without reading the file again, its last-good recovery or the backup it writes). Not on the published plugin
     API, and there is no public way to ask what Hermes makes of a profile's file; read-only. None without Hermes or
-    when it fails. Values stay in memory: callers show paths only."""
+    when it fails (``distinct`` as for :func:`to_plain`). Values stay in memory: callers show paths only."""
     try:
         from hermes_cli.config_effective import _effective
     except ImportError:
         return None
     try:
         out = _effective(dict(config))
-        return to_plain(out) if isinstance(out, dict) else None
+        return to_plain(out, distinct=distinct) if isinstance(out, dict) else None
     except Exception:
         return None
+
+
+def as_loaded(document: Any) -> Any:
+    """The bot profile's ``document`` as Hermes loads it (:func:`effective_config`): a user, a role or an allow-all that only
+    a ``${VAR}`` or the administrator's managed overlay sets is not in the file as written, and Hermes lets people in by it.
+    ``document`` itself where Hermes cannot say."""
+    loaded = effective_config(to_plain(document or {}, distinct=False), distinct=False)
+    return document if loaded is None else loaded
 
 
 def managed_env_values() -> Optional[dict[str, str]]:

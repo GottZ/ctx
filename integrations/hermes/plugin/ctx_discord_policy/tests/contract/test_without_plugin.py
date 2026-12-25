@@ -192,13 +192,13 @@ def build_world(hermes, tmp_path, monkeypatch, *, member_role: str = GUILD, extr
     return _hermes_objects(root)
 
 
-def _hermes_objects(root: Path) -> World:
+def _hermes_objects(root: Path, config=None) -> World:
     from gateway.config import Platform, load_gateway_config
     from gateway.platforms.helpers import MessageDeduplicator
     from gateway.run import GatewayRunner
     from plugins.platforms.discord.adapter import DiscordAdapter
 
-    config = load_gateway_config()
+    config = config if config is not None else load_gateway_config()
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = config
     adapter = DiscordAdapter(config.platforms[Platform.DISCORD])

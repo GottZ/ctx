@@ -214,7 +214,7 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in (
                 "hermes_constants", "hermes_cli", "hermes_yaml", "gateway", "agent", "tools", "plugins", "toolsets",
-                "model_tools", "speech", "providers"):
+                "model_tools", "speech", "providers", "tui_gateway"):
             for alias in node.names:
                 if not {f"{node.module}:{alias.name}", node.module, f"{node.module}.{alias.name}"} & published:
                     unpublished.add(f"{node.module}.{alias.name}")
@@ -224,6 +224,8 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
                            "hermes_cli.tools_config._get_platform_tools", "gateway.profile_routing",
                            "hermes_cli.config_effective._effective", "hermes_cli.managed_scope.load_managed_env",
                            "hermes_cli.env_loader._parse_dotenv_file",
+                           "tui_gateway.launch_profile_policy.owner_secret_scope",
+                           "gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX", "gateway.bridged_env.bridged_env_digest",
                            "hermes_cli.plugins._resolve_hook_callback_timeout",
                            "hermes_cli.plugins.discover_plugins", "hermes_cli.plugins.get_plugin_manager",
                            "hermes_cli.fallback_config.get_fallback_chain",

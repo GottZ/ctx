@@ -52,7 +52,8 @@ ARMED_AFTER = "armed_after"
 # at once; the bot's platform handler, which starts the timer, is wired anew from the new version only where the
 # update reaches the running gateway on Hermes 1.0.4 or newer, else once per connection: until the gateway restarts,
 # the timer that acts can be the version the gateway started with. ``status`` compares this with the running gateway
-# (:func:`running_check`).
+# (:func:`running_check`). Beside them ``failed`` or ``left``, where something kept the timer's last check from taking
+# members out (:func:`check_trouble`).
 RUNNING_CHECK = "running_check"
 # ``admission``: ``{guild: {"roles": [...], "channels": [...]}}``, the member roles and conversation channels an
 # apply wrote into Hermes' Discord allowlist for each server it let in (``apply``: the record of the run, widened by
@@ -177,6 +178,16 @@ def running_check(ledger: dict[str, Any], version: str, pid: Optional[int], star
         return stamped_start is None and started_at is None
     return isinstance(stamped_start, (int, float)) and not isinstance(stamped_start, bool) \
         and abs(float(stamped_start) - float(started_at)) < START_TOLERANCE
+
+
+def check_trouble(ledger: dict[str, Any]) -> dict[str, Any]:
+    """What kept the last check of the timer :data:`RUNNING_CHECK` names from taking members out: ``failed``, why it did not
+    get through, or ``left``, ``{guild id: why}`` of the servers it could not take out. ``{}``: nothing."""
+    value = ledger.get(RUNNING_CHECK)
+    value = value if isinstance(value, dict) else {}
+    failed, left = value.get("failed"), value.get("left")
+    return {**({"failed": str(failed)} if failed else {}),
+            **({"left": {str(g): str(why) for g, why in left.items()}} if left and isinstance(left, dict) else {})}
 
 
 def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:

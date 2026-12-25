@@ -2,6 +2,40 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.14
+
+What the plugin reads from the environment while the gateway runs is right again in a gateway that serves several profiles, which
+is every gateway with a member profile. No setting changed, and what passed under 4.2.13 passes. As after every update: update the
+plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
+restart the gateway, then apply.
+
+### Security
+
+- **Members are taken out when their member profile loses its `config.yaml` or the plugin.** The check that does it
+  (`withdraw_on_lost_second_line`, on by default) failed each time in a gateway that serves several profiles: it asked Hermes for
+  the environment's allowlists outside of any profile, which Hermes refuses there. The members of such a server kept their access,
+  in a profile without the plugin's checks or with Hermes' default tools. Affected is a bot whose member profile lost one of the
+  two while the gateway ran; the gateway's log then names `UnscopedSecretError` every 30 seconds. The plugin now asks for the
+  environment of a profile by its name, wherever it decides who is let in. The contract suite runs this in a gateway process that
+  Hermes itself set up for several profiles, on every Hermes version it tests.
+- **An apply from `/policy` no longer takes the last role out where that lets everybody in.** Where `allow_all_users` or allowed
+  channels are set and no user allowlist is, Hermes lets everyone in once the last role is off its list. The plugin refuses to write
+  that; in the running gateway it did not notice, because Hermes keeps a copy of the list in its own environment (below). If you
+  have such a setting and applied, paused or removed a server from Discord, look whether `discord.allowed_roles` still names a role,
+  and set `discord.allow_from`. The same guard now also sees such a setting, or a role, that comes from a `${VAR}` in `config.yaml`
+  or from the administrator's managed configuration.
+- **A check that fails is no longer silent.** `status` says "NOT WORKING" and why, until a check gets through, and it names each
+  server whose members could not be taken out, with the reason. The operators get a direct message when it begins. Before, only the
+  gateway's log said so, and `status` said "on".
+
+### Fixed
+
+- **An apply from `/policy` keeps the members it had let in.** Hermes writes `discord.allowed_roles` from `config.yaml` into its own
+  environment as `DISCORD_ALLOWED_ROLES`. The plugin, asked in the running gateway, took that for a variable the operator had set,
+  said that it "wins over config.yaml", and took the members of every server out; an apply on the command line let them in again.
+  What Hermes wrote there from `config.yaml` no longer counts as set in the environment. A variable you set in `.env`, or in the
+  environment of the service or container, counts as before.
+
 ## 4.2.13
 
 Two settings Hermes main added since 4.2.12 are taken in, and three kinds of value are refused that passed before. No setting of
