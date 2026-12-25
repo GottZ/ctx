@@ -245,6 +245,68 @@ func TestForeignHomeSetsNoSetting(t *testing.T) {
 	}
 }
 
+// TestHomeInAnotherNamespaceConfiguresNothing: an admin's key homed in a scope
+// that does not exist yet, under the slug of another tenant (a server-admin
+// mints one by naming it), writes no configuration there either. It would hold
+// for that tenant from its own scope-create on: a backend planted there with
+// the role dream would be sent its blocks (finding L2 of the check of PR #812).
+func TestHomeInAnotherNamespaceConfiguresNothing(t *testing.T) {
+	a, base := newFHAPI(t)
+	tn := a.tenant("ssa")
+	const home = "ssa:later"
+	adminAt := func(scope string) string {
+		made := a.manage(ssOperatorKey, "api-key-create", map[string]any{"label": "fh-" + scope, "home_scope": scope})
+		a.manage(ssOperatorKey, "api-key-update", map[string]any{"id": made["id"], "tenant_role": "admin"})
+		return made["api_key"].(string)
+	}
+	key := adminAt(home)
+	manage := func(action string, data map[string]any) map[string]any {
+		return map[string]any{"action": action, "data": data}
+	}
+	writes := []struct {
+		what, method, path string
+		body               any
+	}{
+		{"PUT setting", http.MethodPut, "/api/settings/rerank.blend_weight", map[string]any{"value": 0.6}},
+		{"PUT floor", http.MethodPut, "/api/settings/" + settings.ScopeFloorKey, map[string]any{"value": "{}"}},
+		{"DELETE setting", http.MethodDelete, "/api/settings/rerank.blend_weight", nil},
+		{"PUT secret", http.MethodPut, "/api/secrets/fh-secret", map[string]any{"value": "v"}},
+		{"PUT type", http.MethodPut, "/api/types/fh-type", map[string]any{"display_name": "FH"}},
+		{"PUT category hue", http.MethodPut, "/api/graph/category-hues/fh", map[string]any{"hue": 7}},
+		{"backend-create", http.MethodPost, "/api/manage", manage("backend-create", map[string]any{"name": "fh", "base_url": "https://fh.example", "protocol": "openai",
+			"trust": "full-trust", "confirm_trust_elevation": true, "roles": []string{"dream"}, "model_map": map[string]any{"default": "m"}})},
+		{"model-alias-create", http.MethodPost, "/api/manage", manage("model-alias-create", chatSpec("fh-alias", nil))},
+	}
+	refused := func(when, text string) {
+		t.Helper()
+		before := configurationAt(t, base, home)
+		for _, w := range writes {
+			if code, answer := a.do(key, w.method, w.path, w.body); code != http.StatusForbidden || !strings.Contains(answer, text) {
+				t.Errorf("%s, %s: %d %s, want the 403 %q", when, w.what, code, answer, text)
+			}
+		}
+		if now := configurationAt(t, base, home); now != before {
+			t.Errorf("%s: the scope is configured with\n%s\nwas\n%s", when, now, before)
+		}
+	}
+	refused("before the scope exists", reservedHomeText)
+	if code, answer := a.do(key, http.MethodGet, "/api/settings", nil); code != http.StatusOK {
+		t.Errorf("GET settings: %d %s, want 200", code, answer)
+	}
+	a.manage(tn.owner, "scope-create", map[string]any{"name": "later"})
+	refused("once the tenant created it", foreignHomeText)
+	// Its own admin there, and an admin homed in a scope nobody owns that no
+	// scope-create gives another tenant: under its own slug, or without one.
+	for who, key := range map[string]string{"the tenant's admin": a.crossKey(base, tn, home, "admin"),
+		"an admin at a scope of its own namespace": adminAt("default:later"), "an admin at a bare scope": adminAt("later")} {
+		for _, w := range writes {
+			if code, answer := a.do(key, w.method, w.path, w.body); code != http.StatusOK {
+				t.Errorf("%s by %s: %d %s, want 200", w.what, who, code, answer)
+			}
+		}
+	}
+}
+
 // TestForeignHomeUnknownIsNoYes: while the owner of the home scope cannot be
 // read, nothing is written.
 func TestForeignHomeUnknownIsNoYes(t *testing.T) {

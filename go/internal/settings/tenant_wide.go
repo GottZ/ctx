@@ -57,7 +57,7 @@ type TenantRow struct {
 type TenantView struct {
 	// Config is the scope's generation with the value in effect in place of
 	// its own; its source is config.SourceTenant where a row of the tenant
-	// changed it.
+	// changed it, or names a scope the tenant does not own on the scope floor.
 	Config *config.Config
 	// Rows are the rows beside the _global one that were counted, in scope
 	// order.
@@ -138,10 +138,23 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 		return v, err
 	}
 	floor, err = OwnerFloor(ctx, pool, gens, floor, scopes)
-	if err == nil && !maps.Equal(floor, c.Pool.ScopeSensitivityFloor) {
+	if err != nil {
+		return v, err
+	}
+	// A level a row sets for a scope of others is in effect whether or not the
+	// operator holds a higher one there, and the source must not tell which.
+	others := slices.ContainsFunc(v.Rows, func(row TenantRow) bool {
+		for s := range row.Value.(config.ScopeFloor) {
+			if !slices.Contains(scopes, s) {
+				return true
+			}
+		}
+		return false
+	})
+	if others || !maps.Equal(floor, c.Pool.ScopeSensitivityFloor) {
 		v.Config = c.WithValue(key, floor, config.SourceTenant)
 	}
-	return v, err
+	return v, nil
 }
 
 // rowValue is the value of a row on one of the two floors; ok is false when it
