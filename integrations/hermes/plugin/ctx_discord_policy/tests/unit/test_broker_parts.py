@@ -301,6 +301,28 @@ def test_the_port_it_gets_instead_was_kept_for_it_all_along(monkeypatch):
     assert port.all() == []
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="no port can be kept there")
+async def test_each_is_kept_from_the_gateway_the_broker_and_both_ports_of_every_other_one(tmp_path):
+    """They come from three places, and one that is left out is open without a word: the gateway names the relay's, the
+    broker has its own, and each second Hermes the one it uses and the next."""
+    relays, names = 7, "abc"
+    orders = launch.Broker(port=0, folder=tmp_path, settings={}, shut=(relays,), members=[
+        second_hermes.Member(name=name, folder=tmp_path / name, key=f"k-{name}") for name in names])._orders
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        _, *handed, wrong = main.parse(json.dumps(dict(orders, listener=listener.fileno(), gateway_pid=os.getpid())))
+        broker = main.Broker(listener, *handed)
+        try:
+            theirs = {name: (second.port.take(), second.port.spare) for name, second in broker.helpers.items()}
+            assert wrong == [] and list(theirs) == list(names) and len({*theirs["a"], *theirs["b"], *theirs["c"]}) == 6
+            for name, second in broker.helpers.items():
+                shut = set(second.shut())
+                assert relays in shut and listener.getsockname()[1] in shut
+                assert all(set(theirs[other]) <= shut for other in names if other != name)
+        finally:
+            for second in broker.helpers.values():
+                second.port.let_go()
+
+
 async def test_its_port_is_given_back_at_the_end(tmp_path):
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
     second.port.take()
