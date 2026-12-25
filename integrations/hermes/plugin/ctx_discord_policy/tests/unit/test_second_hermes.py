@@ -29,7 +29,7 @@ from dsp.broker.confine import landlock_abi
 from dsp.instance import Instance
 from dsp.managed import withdraw
 from dsp.policy import hooks
-from dsp.second import front, home, mark, needs, profiles, relay
+from dsp.second import front, history, home, mark, needs, profiles, relay
 from dsp.store import ops
 
 PLUGIN = Path(__file__).resolve().parents[2]
@@ -369,7 +369,7 @@ def test_the_front_asks_what_the_member_profile_asks(world, monkeypatch):
     assert dispatch(world, message("hello"), monkeypatch=monkeypatch)[0]["action"] == "skip"
 
 
-def test_attachments_come_off_the_message_and_the_model_is_told(world, monkeypatch):
+def test_attachments_come_off_the_message_and_the_mark_says_what_they_were(world, monkeypatch):
     """Hermes would have a model describe them in the gateway."""
     applied(world)
     event = message("look")
@@ -377,7 +377,7 @@ def test_attachments_come_off_the_message_and_the_model_is_told(world, monkeypat
     event.media_text_inlined, event.media_of_a_later_hermes = [False, False], [1, 2]
     result, _ = dispatch(world, event, monkeypatch=monkeypatch)
     text, marks = mark.take(result["text"], profiles.load(world.root).keys["members"])
-    assert text == "look\n\n" + hooks.ATTACHED.format(2) and len(marks) == 1
+    assert text == "look" and [(f.name, f.kind, f.place) for f in marks[0].files] == [("a", "image/png", ""), ("", "audio/ogg", "")]
     assert [there for name, there in vars(event).items() if name.startswith("media_")] == [[]] * 5
     settle(world, None)
     event = message("look", profile="members")
@@ -474,8 +474,9 @@ def test_the_second_hermes_gets_the_model_and_no_key_in_a_file(world):
     assert {made["env"][name] for name in named} == {"sk-file", "sk-header"} and made["env"]["OPENROUTER_API_KEY"] == "sk-env"
     assert ours["model"]["max_tokens"] == 5 and ours["custom_providers"][0]["key_env"] == "NAME"
     assert ours["custom_providers"][0]["api_key"] == "${OPENROUTER_API_KEY}"
-    assert "discord" not in ours and "mcp_servers" not in ours and ours["plugins"] == {"enabled": [], "auto_apply": False}
-    assert ours["platform_toolsets"] == {"api_server": ["no_mcp"]} and made["files"]["SOUL.md"] == "You are kind.\n"
+    assert "discord" not in ours and "mcp_servers" not in ours and ours["plugins"] == {
+        "enabled": ["ctx_discord_policy_history"], "auto_apply": False}
+    assert ours["platform_toolsets"] == {"api_server": ["ctx_discord_policy", "no_mcp"]} and made["files"]["SOUL.md"] == "You are kind.\n"
     assert ours["auxiliary"]["title_generation"]["enabled"] is False and ours["curator"]["enabled"] is False
     assert ours["kanban"]["dispatch_in_gateway"] is False and ours["memory"]["memory_enabled"] is False
 
@@ -537,7 +538,7 @@ def test_a_turn_goes_through_with_the_guidance_and_without_the_mark(running):
     assert asked["session"] == "s1" and asked["key"] == "member-key"
     assert "Speak like a pirate." in asked["system"] and "[Quoted: the plan]" in asked["system"]
     assert "what Hermes says about the chat" not in asked["system"]
-    assert "Tools available: none." in asked["system"] and "policy_channel_history" not in asked["system"]
+    assert "Tools available: policy_channel_history: up to 100 recent messages of this channel" in asked["system"]
 
 
 def test_two_quick_messages_of_one_session_are_each_their_own(running):
@@ -887,6 +888,7 @@ def test_the_broker_itself_takes_what_the_relay_gives_it(world, monkeypatch):
     assert orders["shut"] == [profiles.load(world.root).port]   # the relay's own
     assert [(m["name"], m["folder"], m["keep_out"]) for m in orders["members"]] == [
         ("members", str(profiles.member_folder(world.root, "members")), (str(world.root),))]
+    assert set(orders["members"][0]["files"]) == {"config.yaml", *history.plugin_files()}
     settle(world, "members", member_disk_free_mb=300)
     hold.keep("members")
     assert started == [hold.broker] * 2 and hold.broker._orders["settings"] == {"member_disk_free_mb": 300}

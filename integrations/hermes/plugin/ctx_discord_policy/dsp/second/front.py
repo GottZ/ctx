@@ -13,7 +13,8 @@ configuration of every profile.
 
 The files are not enough while nothing is loaded: Hermes reads them for every turn, so with both gone a turn would run in the
 gateway as in any profile without a configuration. The plugin's copy in the front ends such a turn, and once loaded it stays,
-whatever becomes of the files. So it is loaded before a message can come (:func:`load`), not with the first one.
+whatever becomes of the files. So it is loaded before a message can come (:func:`load`), not with the first one; and where
+Hermes loads the front's plugins anew, the copy that goes writes the files first (:func:`last_look`), so another one comes.
 """
 
 from __future__ import annotations
@@ -58,6 +59,12 @@ NOT_HERE = ("auth.json", ".op.env", "gateway.json")
 
 def home(profile: str, root: Any) -> Path:
     return hermes_api.profile_home(profiles.front_name(profile), Path(root))
+
+
+def homes_of_pictures(profile: str, root: Any) -> dict[str, Path]:
+    """The profiles in whose cache a picture may be that was sent to the front of ``profile``: Hermes' Discord adapter is the
+    bot's and puts it there before the message has a profile; after that it moves what a turn needs to that turn's."""
+    return {"bot": Path(root), "front": home(profile, root)}
 
 
 def wanted(profile: str, root: Any, record: profiles.Record) -> dict[str, bytes]:
@@ -172,19 +179,35 @@ def write(profile: str, root: Any) -> list[str]:
 def mend(root: Any) -> None:
     """What an apply set up and something else has changed since is written again. Nothing is set up here that no apply did,
     and a folder that is no front of the plugin's is left alone."""
-    with _MENDING:                                      # the gateway's loop when the bot connects, and the relay's thread
-        for profile in profiles.chosen(root):
-            if profile not in profiles.load(root).keys or not unlike(profile, root):
-                continue
-            folder = home(profile, root)
-            try:
-                changed = write(profile, root)
-                logger.warning("ctx_discord_policy: %s was not what the plugin had written there (%s) and has been written "
-                               "again", folder, ", ".join(changed))
-            except (OSError, ValueError, profiles.RecordError) as exc:
-                logger.warning("ctx_discord_policy: %s is not what the plugin had written there, and it cannot be written "
-                               "again: %s", folder, exc)
+    for profile in profiles.chosen(root):
+        if _again(root, profile):
             load(root, profile)                         # Hermes may have looked for its plugins meanwhile, and found none
+
+
+def _again(root: Any, profile: str) -> bool:
+    """:func:`mend` for one profile, as far as its files go; whether there was something to write. Hermes calls this with its
+    plugins locked (:func:`last_look`), so nothing here loads any, and nobody waits for that lock who holds this one."""
+    with _MENDING:                                      # the gateway's loop when the bot connects, and the relay's thread
+        if profile not in profiles.load(root).keys or not unlike(profile, root):
+            return False
+        folder = home(profile, root)
+        try:
+            changed = write(profile, root)
+            logger.warning("ctx_discord_policy: %s was not what the plugin had written there (%s) and has been written again",
+                           folder, ", ".join(changed))
+        except (OSError, ValueError, profiles.RecordError) as exc:
+            logger.warning("ctx_discord_policy: %s is not what the plugin had written there, and it cannot be written again: %s",
+                           folder, exc)
+        return True
+
+
+def last_look(front: str, root: Any) -> None:
+    """Called by the copy of the plugin in ``front`` when Hermes unloads it: before Hermes loads a profile's plugins anew it
+    unloads those that are there, and only then reads which ones the profile has. So the files are there when it reads them,
+    whatever became of them, and the copy that ends a turn in the gateway comes back in the same step."""
+    profile = profiles.behind(front, root)
+    if profile is not None:
+        _again(root, profile)
 
 
 def load(root: Any, only: Optional[str] = None) -> None:
