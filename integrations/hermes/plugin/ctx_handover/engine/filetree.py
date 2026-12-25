@@ -57,6 +57,7 @@ from .paths import PlatformRules, check_rel, fold_key
 from .policy import (
     PolicyConfig,
     SourceCheckCache,
+    _entry_stat,
     check_source_file,
     check_tree_entry,
     is_denied_name,
@@ -69,6 +70,7 @@ FILE_MEDIA = "application/octet-stream"
 FP_VERSION = 1
 DEFAULT_MAX_BYTES = 10 * 1024**3  # ``Options.max_total_bytes``; callers pass the target's own cap
 _DISK_MARGIN = 1.1
+_NO_CASE = PlatformRules(windows=False, case_insensitive=True)  # to be careful: not every such disk is known as one
 
 
 def _never() -> bool:
@@ -708,7 +710,8 @@ def prepare_fresh(
 
 
 def _walk_files(root: Path, passed: Collection[bytes] = ()) -> Iterator[tuple[bytes, os.stat_result]]:
-    """``passed``: names that are neither listed nor entered."""
+    """Every file and link below ``root`` with its stat, on every platform with the file's identity (``_entry_stat``).
+    ``passed``: names that are neither listed nor entered."""
     base = os.fsencode(root)
     stack = [b""]
     while stack:
@@ -718,7 +721,7 @@ def _walk_files(root: Path, passed: Collection[bytes] = ()) -> Iterator[tuple[by
                 rel = os.path.join(rel_dir, child.name) if rel_dir else child.name
                 if rel in passed:
                     continue
-                st = child.stat(follow_symlinks=False)
+                st = _entry_stat(child, follow=False)
                 if stat.S_ISDIR(st.st_mode):
                     stack.append(rel)
                 else:
@@ -827,9 +830,8 @@ def _left_out_there(
     came = {os.fsdecode(c.rel) for c in checked if c.entry["type"] != "dir"}
     doubtful = may_not_have_arrived(names, handed.values(), _folders(dest, held), came)
     links = {handed[key]: str(rec[3]) for key, rec in recorded.items() if rec[0] == "symlink"}
-    rules = PlatformRules(windows=False, case_insensitive=True)
-    chained = set(links_through_left_out(links, doubtful & links.keys(), key=lambda s: fold_key(s, rules)))
-    return doubtful | {name for name in names if fold_key(name, rules) in chained}
+    chained = set(links_through_left_out(links, doubtful & links.keys(), key=lambda s: fold_key(s, _NO_CASE)))
+    return doubtful | {name for name in names if fold_key(name, _NO_CASE) in chained}
 
 
 def _identity(path: Path) -> tuple[int, int] | None:
@@ -890,13 +892,13 @@ def _in_the_way(
     return None, here
 
 
-def _belongs_to(rel: bytes) -> Iterator[bytes]:
-    """The names of the files that make one SQLite database with ``rel``: the database beside its log or journal, or
-    the reverse. One of them alone, put beside another version of the other, destroys it."""
-    for end in (b"-wal", b"-journal"):
-        yield rel + end
-        if rel.endswith(end):
-            yield rel[: -len(end)]
+def _belongs_to(name: str) -> Iterator[str]:
+    """The names of the files that make one database with ``name``: the database beside its log or journal (SQLite, and
+    ``.wal`` of DuckDB), or the reverse. One of them alone, put beside another version of the other, destroys it."""
+    for end in ("-wal", "-journal", ".wal"):
+        yield name + end
+        if name.endswith(end):
+            yield name[: -len(end)]
 
 
 def _make_folder(path: Path, created: list[Path]) -> None:
@@ -1011,9 +1013,9 @@ def prepare_update(
         else:
             new_fp[key] = recorded[key]
             kept.append((shown, why))
-    here = set(stay)
+    here = {fold_key(os.fsdecode(rel), _NO_CASE): rel for rel in stay}
     for rel in (*(c.rel for c in todo), *gone):
-        partner = next((name for name in _belongs_to(rel) if name in here), None)
+        partner = next((here[n] for n in _belongs_to(fold_key(os.fsdecode(rel), _NO_CASE)) if n in here), None)
         if partner is not None:
             raise ConflictError(
                 f"{_quoted(partner)} was held back here when the folder was handed over, and the other machine changed "
