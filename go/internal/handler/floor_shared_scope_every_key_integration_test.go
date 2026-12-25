@@ -464,6 +464,69 @@ func TestSettingsShowTheFloorOfASharedScope(t *testing.T) {
 	}
 }
 
+// TestSettingsShowTheFloorOfAKeyHomedElsewhere: an admin of tfo homed in a
+// scope nobody owns, or in one of tfr, is held to tfo's row all the same, and
+// GET says so (finding 1 of the independent check of this change: it showed an
+// empty floor).
+func TestSettingsShowTheFloorOfAKeyHomedElsewhere(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := fssSetup(t)
+	f.share(t, fssHome)
+	f.setFloor(t, f.ownerAdmin, map[string]string{tfrFloored: "credentials"}, tfrOther)
+	path := "/api/settings/" + settings.ScopeFloorKey
+	for _, home := range []string{"later", "tfo:later", tfrHome} {
+		admin := f.key(t, "fss-admin-"+home, home, nil, f.other, auth.RoleAdmin)
+		if got := f.level(t, admin); got != backends.SensCredentials {
+			t.Fatalf("premise: the key homed at %s sends a block of %s at %s", home, tfrFloored, got)
+		}
+		var got struct {
+			Setting twView `json:"setting"`
+		}
+		rec := f.api.as(admin).do(t, http.MethodGet, path, "")
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%d %s: %v", rec.Code, rec.Body.String(), err)
+		}
+		if string(got.Setting.Value) != `{"tfr:x":"credentials"}` || got.Setting.Source != "tenant" || !strings.Contains(string(got.Setting.TenantRows), `"scope":"tfo:o"`) {
+			t.Errorf("GET at %s shows %s from %s, rows %s; want credentials at %s from the row at %s",
+				home, got.Setting.Value, got.Setting.Source, got.Setting.TenantRows, tfrFloored, tfrOther)
+		}
+	}
+	// Where the key may write, a lower level says what holds it.
+	rec := f.api.as(f.key(t, "fss-admin-put", "later", nil, f.other, auth.RoleAdmin)).do(t, http.MethodPut, path, `{"value":"{\"tfr:x\":\"internal\"}"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "tfr:x stays credentials (the row at tfo:o)") {
+		t.Errorf("PUT of internal: %d %s; want the row at %s named", rec.Code, rec.Body.String(), tfrOther)
+	}
+}
+
+// TestCallerFloorCountsARowBeforeItsNotification: a row is committed, and the
+// generation of its scope is still the one from before it, as on every instance
+// until the notification of the write is through. The row counts.
+func TestCallerFloorCountsARowBeforeItsNotification(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := fssSetup(t)
+	ctx := context.WithValue(context.Background(), authResultKey, f.share(t, fssHome))
+	cs := lbStore(t, f.tfrFixture, true)
+	if g := cs.SnapshotForTenant(ctx, tfrOther); len(g.Pool.ScopeSensitivityFloor) != 0 {
+		t.Fatalf("premise: %s has the floor %v", tfrOther, g.Pool.ScopeSensitivityFloor)
+	}
+	floor := func() (config.ScopeFloor, error) {
+		cfg := cs.SnapshotForRequest(ctx)
+		return callerFloor(ctx, cs, f.pool, cfg, cfg.Pool.ScopeSensitivityFloor)
+	}
+	lbInsertRow(t, f.tfrFixture, settings.ScopeFloorKey, tfrOther, afStored(tfrFloored, "credentials"))
+	if got, err := floor(); err != nil || got[tfrFloored] != backends.SensCredentials {
+		t.Errorf("the floor beside a row not yet in its configuration is %v, %v; want %s at credentials", got, err, tfrFloored)
+	}
+	lbBreakRow(t, f.tfrFixture, settings.ScopeFloorKey, tfrOther, afStored(tfrFloored, "bogus"))
+	if got, err := floor(); !errors.Is(err, settings.ErrOwnerConfigFallback) {
+		t.Errorf("the floor beside an unreadable row not yet in its configuration is %v, %v; want an error", got, err)
+	}
+}
+
 // TestCallerFloorReadsEveryRowThatBindsTheKey: the web chat's ctx_query runs at
 // the home scope of the session's owner under an AuthResult without a tenant,
 // for the key that asks. The rows of the key's tenant, the one at the key's

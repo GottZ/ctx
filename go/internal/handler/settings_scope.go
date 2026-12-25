@@ -205,8 +205,10 @@ func (h *SettingsHandler) generation(r *http.Request, lv settingsLevel) *config.
 // (settings.ReadWriteBudget). The other three hold for the scopes of a
 // tenant, so it is the tenant that owns the scope shown: the named one, or the
 // caller's home scope (a server-admin's too). A key homed in a scope of a
-// tenant it does not administer sees its own level alone, no row and no value
-// of that tenant's other scopes.
+// tenant it does not administer, or in one no tenant owns, sees its own level
+// alone, no row and no value of the owner's other scopes. On the scope floor it
+// sees the rows of its own tenant beside it: they bind the key wherever it is
+// homed (callerFloor).
 func (h *SettingsHandler) inEffect(r *http.Request, c *config.Config, key string, lv settingsLevel) (settings.TenantView, error) {
 	ar := AuthResultFromContext(r.Context())
 	if !settings.TenantWide(key) || ar == nil {
@@ -231,6 +233,9 @@ func (h *SettingsHandler) inEffect(r *http.Request, c *config.Config, key string
 		}
 		if tenant = owner; !ar.IsTenantAdminOf(owner) {
 			tenant = ""
+			if key == settings.ScopeFloorKey {
+				tenant = ar.TenantID
+			}
 		}
 	}
 	return settings.ReadTenantView(r.Context(), h.pool, h.cfg, c, key, tenant, scope)

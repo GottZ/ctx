@@ -115,7 +115,9 @@ type Generations interface {
 // request whose generation did not build with the base and does not say so. Each
 // row is read as the owners' are, from the generation of its scope, with the
 // same errors: one that did not build, one ctx did not wait for, and one on
-// which the row did not take effect (RefusedRow) leave no floor to apply.
+// which the row did not take effect (RefusedRow) leave no floor to apply. The
+// row's own value counts beside it, so a row that is committed holds from the
+// next request on and not from its notification.
 //
 // One statement (store.TenantSettingRows: the tenant's scopes and an array
 // search on the unique index of the rows), whatever number of scopes the key
@@ -139,8 +141,16 @@ func KeyFloor(ctx context.Context, db pgxdb.Querier, gens Generations, from conf
 		if err != nil {
 			return nil, err
 		}
-		for s, level := range f {
-			r.fold(s, level)
+		// The row as it was read too: until the notification of its write is
+		// through, the cached generation can be the one from before it.
+		now, ok := rowValue(ScopeFloorKey, row)
+		if !ok {
+			return nil, fmt.Errorf("%w (%s): a settings row on %s cannot be read", ErrOwnerConfigFallback, row.Scope, ScopeFloorKey)
+		}
+		for _, floor := range []config.ScopeFloor{f, now.(config.ScopeFloor)} {
+			for s, level := range floor {
+				r.fold(s, level)
+			}
 		}
 	}
 	return r.out, nil

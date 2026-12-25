@@ -1826,11 +1826,15 @@ SELECT t.slug AS tenant, r.scope AS row_at, f.key AS names, f.value AS level, o.
   FROM context_settings r
   JOIN context_tenant_scopes ts ON ts.scope = r.scope
   JOIN context_tenants t ON t.id = ts.tenant_id
- CROSS JOIN LATERAL jsonb_each_text(CASE jsonb_typeof(r.value) WHEN 'string' THEN (r.value #>> '{}')::jsonb ELSE r.value END) f
+ CROSS JOIN LATERAL (SELECT CASE WHEN jsonb_typeof(r.value) = 'string' AND pg_input_is_valid(r.value #>> '{}', 'jsonb')
+                                 THEN (r.value #>> '{}')::jsonb ELSE r.value END AS floor) v
+ CROSS JOIN LATERAL jsonb_each_text(CASE jsonb_typeof(v.floor) WHEN 'object' THEN v.floor ELSE '{}' END) f
   LEFT JOIN context_tenant_scopes o ON o.scope = f.key
  WHERE r.key = 'pool.scope_sensitivity_floor' AND o.tenant_id IS DISTINCT FROM ts.tenant_id
  ORDER BY 1, 2, 3;
 ```
+
+A row whose value is no map is not in the list; `GET /api/settings` names its scope under `refused`.
 
 ### Upgrading to 5.33.1: the image's `GOMEMLIMIT` is 768MiB
 
