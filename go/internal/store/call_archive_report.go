@@ -170,11 +170,13 @@ const reportErasuresSQL = `SELECT g.archive_id::text, e.deletion_id::text, e.rea
  GROUP BY g.archive_id, e.deletion_id, e.reason, e.tenant_id, e.request_id ORDER BY g.archive_id, min(e.created_at), e.deletion_id`
 
 // reportUnfinishedSQL: an order that is not complete, unless a later deletion
-// of at least the same scopes went through: it took what the first one left.
+// of at least the same scopes went through, for the same tenant or by the names
+// alone: it took what the first one left.
 const reportUnfinishedSQL = `SELECT e.id::text, e.deletion_id::text, e.reason, e.covers, e.scopes, e.tenant_id::text, e.request_id, e.as_of, e.created_at
   FROM context_call_archive_erasures e
  WHERE e.completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM context_call_archive_erasures l
-         WHERE l.completed_at IS NOT NULL AND l.covers IN (e.covers, 'scopes') AND l.scopes @> e.scopes AND l.as_of >= e.as_of)
+         WHERE l.completed_at IS NOT NULL AND l.covers IN (e.covers, 'scopes') AND l.scopes @> e.scopes AND l.as_of >= e.as_of
+           AND (l.tenant_id IS NULL OR l.tenant_id = e.tenant_id))
  ORDER BY e.created_at, e.id`
 
 // The table's side. $1 to $5 are the question as in reportFilesSQL, $6 and $7

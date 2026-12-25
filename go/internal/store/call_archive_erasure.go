@@ -223,8 +223,8 @@ func TenantColdArchives(ctx context.Context, pool *pgxpool.Pool, tenantID string
 // purgeFilesSQL counts, for a dry run, the files a purge would name: behind
 // purgeGoneSQL, those with one of its blocks, and with $%[1]d those with rows of
 // the scope that show no block and were the owner's ($%[2]d) or nobody's. Pending:
-// those that wait for an order of an earlier deletion of the same owner; the
-// caller may be its admin, whom the deletions of others are none of the business.
+// those that wait for an order of an earlier deletion of the same owner: its
+// admin may be asking, who must not learn when other tenants delete.
 const purgeFilesSQL = `, f AS (
   SELECT c.id FROM ctx_call_archive_files_of(ARRAY(SELECT id FROM gone)) AS b(id) JOIN context_call_archive_cold c ON c.id = b.id WHERE ` + publishedFile + `
   UNION

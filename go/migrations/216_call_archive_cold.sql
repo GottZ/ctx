@@ -140,7 +140,7 @@ CREATE INDEX IF NOT EXISTS idx_call_archive_cold_block_ids
 -- for a few bytes of its row and scans the catalog, or walks its primary key,
 -- which reads every list whole. Beside a year of files at 100 000 ids each that is
 -- 2.4 s for 2 000 blocks, and 0.2 s for each block that no file has; the GIN index
--- takes 26 ms and 19 ms for 2 000. So nothing but a bitmap is allowed to this one
+-- takes 26 ms and up to 61 ms for 2 000. So nothing but a bitmap is allowed to this one
 -- statement. The index compares every two of the ids it is asked for at once
 -- (10 000: 0.39 s, 50 000: 8.3 s), so a list goes in parts of 2 000, a deletion's
 -- batch (0.14 s, 0.66 s). TestErasureOrderCost.

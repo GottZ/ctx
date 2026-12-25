@@ -148,8 +148,9 @@ func TestArchiveReportNamesWhatIsOpen(t *testing.T) {
 	if r := f.report(t, q); r.Erasure != 0 || len(r.Unfinished) != 0 {
 		t.Fatalf("before any deletion: %+v", r)
 	}
-	// A clear that stops at its first delete, then a purge of the scope and a
-	// clear of another one: neither does what the first clear left.
+	// A clear that stops at its first delete. Neither a purge of the scope, nor a
+	// clear of another one, nor one of the same names for their next owner does
+	// what it left.
 	f.row(t, time.Now(), []string{f.scope})
 	eraseLockProbe(t, f.pool, 1)
 	clearing := store.ArchiveClear{TenantID: f.tenant, Scopes: []string{f.scope, f.other}, Stamp: f.stamp}
@@ -160,6 +161,10 @@ func TestArchiveReportNamesWhatIsOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{"er-c"}}); err != nil { // of other scopes
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of, completed_at, tenant_id)
+	    VALUES (uuidv7(), 'clear', 'scopes', $1::text[], now(), now(), $2::uuid)`, []string{f.scope, f.other}, f.next); err != nil { // of the names, for another tenant
 		t.Fatal(err)
 	}
 	r := f.report(t, q)
