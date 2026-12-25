@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import shutil
 import sys
 import threading
 import time
@@ -236,7 +237,7 @@ def test_gc_purges_job_artifacts(fake_host):
         jobs._reset_for_tests()
 
 
-def test_gc_keeps_the_only_copy_of_a_file(fake_host):
+def test_gc_keeps_the_only_copy_of_a_file(fake_host, monkeypatch):
     """A handover that could not be undone here leaves the only copy of a file in its staging folder. ``gc --all``
     passes over it and names it, ``gc --job`` refuses until the file is back or ``--force`` gives it up, and the
     leftovers of a handover that went through (the versions it replaced) are no such copy."""
@@ -287,6 +288,12 @@ def test_gc_keeps_the_only_copy_of_a_file(fake_host):
         assert call.exit_code == 0 and rt.ledger.job(put_back, Role.TARGET) is None
 
         assert run("gc --force")[0].exit_code == 2 and run("gc --all --force")[0].exit_code == 2 and other.exists()
+        rmtree = shutil.rmtree
+        monkeypatch.setattr(jobs.shutil, "rmtree", lambda *a, **kw: None)  # a folder nobody may write to
+        call, text = run(f"gc --job {given_up} --force")
+        assert call.exit_code == 3 and "still there" in text and str(other) in text and "deleted with it" not in text
+        assert other.exists() and rt.ledger.job(given_up, Role.TARGET) is not None
+        monkeypatch.setattr(jobs.shutil, "rmtree", rmtree)
         call, text = run(f"gc --job {given_up} --force")
         assert call.exit_code == 0 and not other.exists() and f"(was {project / 'gone.txt'})" in text
     finally:

@@ -44,9 +44,10 @@ from types import SimpleNamespace
 
 from . import CAPABILITIES_V1, PROTOCOL, WIRE_MAJOR, WIRE_MINOR
 from . import settings as settings_mod
-from .contracts import JobContext
+from .contracts import OWNER_DIED, JobContext
 from .errors import (
     Cancelled,
+    ConflictError,
     HandoverError,
     InvalidState,
     LeaseLost,
@@ -556,6 +557,14 @@ class LocalSource:
                 state=row["state"],
             )
         self._epoch(job)
+        # a release under way (the janitor's, of a hold whose owner died) runs in its own thread: it would undo this
+        # lock under the running handover. The conductor waits and asks again (V38)
+        if any(o["op"] == "release" and self._running(job, o["op_id"]) for o in self.ledger.ops_for_job(job.job_id)):
+            raise InvalidState(
+                "the lock of an earlier attempt of this handover is still being undone on this machine",
+                reason="busy_elsewhere",
+                retryable=True,
+            )
         db = self.db_factory()
         info = self._describe(db, job, session_ref)
         busy = p.lock.probe_busy(db, self.state_db, info, Path(self.hermes.home), self.session_key)
@@ -582,6 +591,9 @@ class LocalSource:
         self._remember(job, info=info, holder=holder, busy_warnings=list(busy.warnings))
         self._sync_state(job)
         return info
+
+    def _running(self, job: JobContext, op_id: str) -> bool:
+        return self.ops.status(job.job_id, op_id).state is OpState.RUNNING
 
     def heartbeat(self, job: JobContext) -> None:
         ctx = self._ctx(job.job_id)
@@ -726,13 +738,15 @@ class LocalSource:
             if item.include is Include.YES
             and not (item.item_id in decisions and decisions[item.item_id].mode is DestMode.SKIP)
         ]
-        items, states = [], {}
+        items, states, folders = [], {}, {}
         cache = SourceCheckCache()
         for item in todo:
             if job.cancelled():
                 raise Cancelled("cancelled")
             decision = decisions.get(item.item_id)
             arrived = self.ledger.map_in(item.source_path, job.peer.peer_id) if job.peer is not None else None
+            is_folder = item.kind in (ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR)
+            folder = folders[item.item_id] = folder_number(item.source_path) if is_folder else None
             packed = p.materialize.pack_plan_item(
                 item,
                 git=self.git,
@@ -748,8 +762,16 @@ class LocalSource:
                 cache=cache,
                 since=arrived.at if arrived is not None else None,
                 checked_out=self._checked_out(item.source_path) if item.kind is ItemKind.GIT_REPO else None,
-                copy_of=self._copy_of(item.source_path, job.peer.peer_id if job.peer is not None else None),
+                copy_of=self._copy_of(item.source_path, folder, job.peer.peer_id if job.peer is not None else None),
+                folder=self._folder_id(folder),
+                packed_at=self._clock(),
             )
+            if is_folder and folder_number(item.source_path) != folder:  # the pack is of one, its number of another
+                raise ConflictError(
+                    f"another folder took the place of {item.source_path} while it was packed; hand over again",
+                    kind="in_progress",
+                    path=item.source_path,
+                )
             items.append(dict(packed.doc))
             if packed.state is not None:
                 states[item.item_id] = packed.state
@@ -762,6 +784,7 @@ class LocalSource:
             job,
             pack=pack,
             pack_states=states,
+            pack_folders=folders,
             final_plan=final,
             pack_time=self._clock(),
             git_states=self._git_states(final),
@@ -833,13 +856,16 @@ class LocalSource:
     def _checked_out(self, source_path: str) -> bool | None:
         """Were the files of this repository ever put in place here, and where it came from? None when nobody knows."""
         rows = [r for r in self.ledger.map_by_local(source_path) if r.direction == "in"]
-        if not rows:  # made here, or moved here after it came
-            came = [(r, n) for r, n in self.ledger.map_folders() if r.direction == "in"]
-            here = folder_number(source_path)
-            paths = [r.local_path for r, n in came if n is not None and n == here]
-            if not paths:  # an older row does not know its folder: one that is gone from its place may be this one
-                return None if any(n is None and not os.path.lexists(r.local_path) for r, n in came) else True
-            rows = [r for r in self.ledger.map_by_local(paths[-1]) if r.direction == "in"]
+        if not rows:  # made here, or moved here after it came, or the ledger lost the row
+            here, known = folder_number(source_path), self.ledger.map_folders()
+            mine = [r for r, n in known if n is not None and n == here]
+            came = [r.local_path for r in mine if r.direction == "in"]
+            if not came:
+                # made here only if the ledger goes back to an earlier handover of this folder and has nothing of it
+                # coming in; an older row does not know its folder: one that is gone from its place may be this one
+                moved = any(r.direction == "in" and n is None and not os.path.lexists(r.local_path) for r, n in known)
+                return True if mine and not moved else None
+            rows = [r for r in self.ledger.map_by_local(came[-1]) if r.direction == "in"]
         state = rows[-1].state or {}
         if "checked_out" in state:
             said = state["checked_out"]
@@ -853,21 +879,24 @@ class LocalSource:
             return True  # somebody checked it out since
         return said
 
-    def _copy_of(self, source_path: str, peer_id: str | None) -> list[str] | None:
-        """The handovers with this peer (None: with anybody) that this folder took part in, going by the folder itself
-        (its inode, kept in the rows): somebody may have put another copy, or a new clone, in the place of the one a row
-        is about. A row of an older plugin does not know its folder and may be about it. None when no row can tell."""
-        here, rows = folder_number(source_path), self.ledger.map_folders()
-        if here is None or not any(n for r, n in rows if r.local_path == source_path):
-            return None
-        same = [r for r, n in rows if n == here or (n is None and r.local_path == source_path)]
+    def _copy_of(self, source_path: str, here: str | None, peer_id: str | None) -> list[str]:
+        """The handovers with this peer (None: with anybody) that the folder ``here`` (``folder_number``, kept in the
+        rows) is known to have taken part in at this path: somebody may have put another copy, or a new clone, in the
+        place of the one a row is about. Also one that came in the same handover under another path: the receiver knows
+        its folders by the path here. A row that does not know its folder proves nothing, and neither does a missing
+        one: what is not named here goes to a new folder there."""
+        same = [r for r, n in self.ledger.map_folders() if r.local_path == source_path and n is not None and n == here]
         return sorted({r.last_job_id for r in same if peer_id in (None, r.peer_id)})
+
+    def _folder_id(self, here: str | None) -> str | None:
+        """The folder in a word for a machine that keeps it and compares it with the next one (``pack_plan_item``)."""
+        return None if here is None else sha256_hex(f"{self.ledger.instance_id()} {here}".encode())
 
     def _out_rows(self, job: JobContext, ack: CommitAck) -> list[MapRow]:
         """r3: workspace-map ``out`` rows incl. the outgoing git state / tree fingerprint per item (R4, §9.8)."""
         ctx = self._ctx(job.job_id)
         final = from_wire(FinalPlan, ctx["final_plan"]) if ctx.get("final_plan") else None
-        states = ctx.get("pack_states") or {}
+        states, folders = ctx.get("pack_states") or {}, ctx.get("pack_folders") or {}
         peer_id = job.peer.peer_id if job.peer is not None else (ack.root_id and "bundle") or "local"
         dests = {item_id: dest for item_id, dest, _mode in ack.dests}
         modes = {item_id: mode for item_id, _dest, mode in ack.dests}
@@ -876,7 +905,7 @@ class LocalSource:
             if item.item_id in dests and item.kind in (ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR):
                 state = states.get(item.item_id)
                 if state is not None:
-                    state = {**state, "inode": folder_number(item.source_path)}
+                    state = {**state, "inode": folders.get(item.item_id)}
                 if item.kind is ItemKind.GIT_REPO and state is not None:
                     # without its files there, nothing that comes back says what became of them (``materialize.assess``)
                     state = {**state, "checked_out": modes[item.item_id] is not DestMode.NO_CHECKOUT}
@@ -918,6 +947,8 @@ class LocalSource:
         return self._fresh(job, "retire", st)
 
     def start_release(self, job: JobContext, reason: str) -> OpStatus:
+        seen = self.ledger.source_state(job.job_id) or {"updated_at": None}
+
         def fn(report) -> dict:
             src = self.ledger.source_state(job.job_id)
             if src is None:
@@ -934,6 +965,10 @@ class LocalSource:
                     return {"state": "released"}
                 self._sync_state(job)
                 return {"state": src["state"]}
+            if reason == OWNER_DIED and (self._driven_here(job) or src["updated_at"] != seen["updated_at"]):
+                raise InvalidState(  # resumed since the janitor looked; no result, or a later release would get it
+                    "the handover was resumed, so its session stays locked", reason="resumed", state=src["state"]
+                )
             if src["state"] in ("retired", "exported"):
                 raise InvalidState(
                     f"the session is active again where it was handed over from ({src['state']})",
@@ -968,6 +1003,12 @@ class LocalSource:
             again = _digest("release", "active", src["state"], src["updated_at"])
             st = self._start(job, "release", again, fn, restart_failed=True, exclusive=True)
         return st
+
+    def _driven_here(self, job: JobContext) -> bool:
+        """The conductor of this job is alive on this host (push, export): it decides about its source (review H6)."""
+        row = self.ledger.job(job.job_id, Role.SOURCE) or {}
+        local = (row.get("params") or {}).get("local") is True
+        return local and self.ledger.owner_alive(job.job_id, Role.CONDUCTOR, STALE_OWNER_S)
 
     def _release_hold(self, job_id: str) -> object:
         """The hold a release belongs to: ``"none"`` while the job never locked the session (no ``source_handovers``

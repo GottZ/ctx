@@ -12,11 +12,12 @@ import dataclasses
 import errno
 import os
 import shutil
+import time
 from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import gitops, materialize
+from ctx_handover.engine import filetree, gitops, materialize
 from ctx_handover.engine.gitops import GitProbe
 from ctx_handover.engine.model import (
     DestMode,
@@ -397,6 +398,33 @@ def test_a_base_nobody_is_sure_of_is_named_before_anything_moves(kind, request):
         assert _assess(t, None, {**t.row.state, "unsure": "why"}).conflict.detail == "why"
 
 
+@pytest.mark.parametrize("sure", [True, False])
+def test_git_an_update_replaces_only_the_copy_it_belongs_to(trip, sure):
+    """A repository that came from the other machine and is clean here takes the next handover in place, but not that of
+    another clone that has the place of the first one there by now: what that one lacks was not deleted in this one."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for name in ("w.txt", "gone.txt"):
+        t.ra.write(name, "committed\n")
+    t.ra.commit_all("one")
+    t.go()
+    (t.b / "gone.txt").unlink()
+    (t.b / "w.txt").write_text("edited there\n")
+    os.utime(t.a / "w.txt", (1, 1))  # touched here, not changed: that ended the handover ("not uptodate")
+    came = {**t.row.state} if sure else {**t.row.state, "unsure": "why"}
+    planned = _assess(t, None, came)
+    assert planned.mode is (DestMode.UPDATE if sure else DestMode.FRESH)
+    assert sure or planned.conflict.detail == "why"
+    out, txn = t.pack(t.b, basis=t.basis(t.a)), t.txn()
+    row = MapRow(str(t.a), "peer", str(t.b), "in", state=came)
+    decision = TargetDecision("w0", str(t.a), DestMode.UPDATE, "map")
+    txn.prepare_item(_item(t.kind, t.b), decision, out.doc, out_row=row, in_row=row)
+    t.commit(txn)
+    assert (txn.dests()[0][1] == str(t.a)) is sure and (t.a / "gone.txt").exists() is not sure
+    assert (t.a / "w.txt").read_text() == ("edited there\n" if sure else "committed\n")
+    assert sure or any("why; the copy went to a new folder" in w for w in txn.warnings)
+
+
 def test_git_a_repository_never_checked_out_there_is_not_updated_in_place(trip):
     """Also when somebody checked it out by hand there since: it has the last commit then, not what was uncommitted
     here. This machine knows from the answer of the handover, whatever version the other one runs."""
@@ -574,6 +602,66 @@ def test_folder_an_older_version_did_not_see_what_was_saved_while_it_packed(fold
     before = tree_digest(folder.a)
     folder.row = dataclasses.replace(folder.row, state={**folder.row.state, **older(saved - 60)})
     assert folder.back() != folder.a and tree_digest(folder.a) == before
+
+
+def test_folder_a_name_that_reads_like_an_encoded_one_is_a_name(folder):
+    """``b64:`` stands for a name that is no UTF-8 text in a fingerprint. A file can be called so: that ended the
+    handover, or named another file (``b64:bi50eHQ=`` is ``n.txt``)."""
+    raw = os.fsdecode(b"caf\xe9.txt")
+    names = ["b64:notes", "b64:bi50eHQ=", "b64:gIA=", raw]
+    keys = [filetree.fp_key(os.fsencode(n)) for n in names]
+    assert keys[:3] == names[:3] and keys[3].startswith("b64:")
+    assert [filetree._key_bytes(k) for k in (*keys[:2], keys[3])] == [os.fsencode(n) for n in (*names[:2], raw)]
+    for name in (*names, "n.txt"):
+        (folder.a / name).write_text(MINE)
+        assert filetree.touched_ns(folder.a, filetree.fp_key(os.fsencode(name))) == (folder.a / name).stat().st_ctime_ns
+    row = dataclasses.replace(folder.row, state={"tree": {"v": 1, "files": {k: ["file", 1, 0, "x"] for k in keys}}})
+    row = dataclasses.replace(row, local_path=str(folder.a))
+    now = time.time()
+    assert materialize.older_out_state(row, None, now + 60) == {}
+    assert materialize.older_out_state(row, None, now - 60) == {"unsure": materialize._SAVED_WHILE_PACKED}
+
+
+def test_folder_a_missing_name_that_reads_like_an_encoded_one_is_kept_and_named(trip):
+    """Windows takes no colon: such a file may never have arrived. The way back failed on it."""
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir()
+    names = ["b64:bi50eHQ=", "b64:notes", "n.txt", "w.txt"]
+    for name in names:
+        (t.a / name).write_text(MINE)
+    t.go()
+    for name in names[:2]:
+        (t.b / name).unlink()
+    assert t.back() == t.a
+    assert sorted(p.name for p in t.a.iterdir()) == names and t.named(names[0]) and t.named(names[1])
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["it was checked out", "nobody knows"])
+@pytest.mark.parametrize("files", ["deleted", "kept"])
+def test_git_everything_taken_out_of_the_index_there_is_somebodys_work(trip, files, known):
+    """An empty index beside a commit with files is what a repository looks like that was never checked out, unless the
+    other machine said that it was."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for name in ("w.txt", "x.txt"):
+        t.ra.write(name, MINE)
+    t.ra.commit_all("one")
+    t.go()
+    rb = RepoBuilder(t.b)
+    rb.run("rm", "-q", "-r", "--cached", ".")
+    if files == "deleted":
+        for name in ("w.txt", "x.txt"):
+            (t.b / name).unlink()
+    assert "checked_out" not in t.row.state
+    if not known:
+        assert t.back() != t.a and {p.name for p in t.a.iterdir()} == {".git", "w.txt", "x.txt"}
+        return
+    t.row = dataclasses.replace(t.row, state={**t.row.state, "checked_out": True})
+    assert t.back() == t.a
+    assert sorted(p.name for p in t.a.iterdir() if p.name != ".git") == (
+        [] if files == "deleted" else ["w.txt", "x.txt"]
+    )
+    assert RepoBuilder(t.a).run("ls-files").stdout == b""
 
 
 @pytest.mark.parametrize("by", ["file", "link", "files", "gone"])

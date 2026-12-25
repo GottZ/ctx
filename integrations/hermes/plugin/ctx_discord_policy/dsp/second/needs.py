@@ -34,7 +34,6 @@ def stops(root: Any, code: Optional[Iterable[str]] = None) -> list[str]:
 
 def notes(root: Any) -> list[str]:
     """What will not stop a start and may stop what comes after it."""
-    from ..broker.keeper import NEEDS
     from ..broker.second_hermes import processes_left
     from ..broker.settings import read
     from .relay import broker_settings
@@ -56,10 +55,10 @@ def notes(root: Any) -> list[str]:
             folder = folder.parent
         free = shutil.disk_usage(folder).free >> 20
         new = [name for name in names if not (profiles.member_folder(root, name) / "run").exists()]
-        start = NEEDS[0] >> 20                          # measured: what the folder holds after the first answer
+        start = settings.disk_free()[0] >> 20           # what the broker reckons with, for a new folder and for the rest
         if new and free < 3 * start:
             out.append(f"{free} MB are free at {folder}: a first start needs {2 * start}, and {start} are kept for the "
-                       "gateway")
+                       "gateway (member_disk_free_mb)")
     except OSError:
         pass
     return out

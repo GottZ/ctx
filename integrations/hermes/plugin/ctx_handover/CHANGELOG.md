@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.10
+## 0.1.11
 
 **Update the machine that hands a project back.** It is the one that has to name the file:
 
@@ -12,6 +12,42 @@
   there a missing one is no change.
 - **A handover from a repository with such a file** failed ("beyond a symbolic link") when a link had the place of a
   folder above it and another file lay behind that link.
+
+## 0.1.10
+
+**After the update each project that was handed over before comes back into a new folder once.** The rows older versions
+wrote do not say which folder they are about, or not on which file system it lies. The message says so.
+
+- **A folder nobody can vouch for goes to a new folder.** 0.1.9 put a project beside the one here when another copy, or a
+  new clone, had taken the place of its folder on the other machine. It still updated the folder here, and deleted what
+  the new one lacked, when the row there was from 0.1.8 or older or was lost (a ledger from a backup). Now the other
+  machine names only the handovers its folder is known to have taken part in, and everything else goes to a new folder.
+  A sender with 0.1.8 or older does not say anything about its folder and is still taken at its word: update it before it
+  hands a project back.
+- **An update of a repository** that came here earlier has the same guard. It took a tracked file out of the folder here
+  when another clone without it had the place of the first one there.
+- **Handover files name their folder.** The second file of a machine that is not paired updated the folder here even when
+  another folder had taken the place of the first there, and took the missing files for deleted. A file that was made
+  before one that is here already goes to a new folder; it put the older state back.
+- **Two folders that went over together** (a project and an older copy of it, sent along with `--include`) no longer stand
+  in for each other when one takes the place of the other there. And when another clone took the place of the folder here
+  before the other machine's answer arrived, it is not taken for the one that was handed over.
+- **A folder is known by its file system too.** The top folders of two disks can have the same number (on ext4 they
+  always do), and a tmpfs starts to count anew: another disk mounted in the place of the folder was taken for it. A
+  restart does not change what a file
+  system calls itself. Where the file system has no generations (a container without a volume), the time the folder was
+  made tells it from a later one with its number.
+- **A repository that was never checked out** counts as checked out only when this machine handed it over before and has
+  nothing about it coming in. Without any row it was taken for one that was made here, and its missing files for deleted.
+- **`/handover resume` right after a crash** could end the handover with "the session is not locked for this step
+  (released)": the clean-up after the dead process took the lock away again. Nothing was lost. The resume waits for it now.
+- **The plan and the first message name a machine with a version before 0.1.9**: a project that goes back to its folder
+  can lose files there. The first message says all that the question says now, also when nothing was asked (`--yes`).
+- An update of a repository no longer fails with "not uptodate" when a file here was touched without a change.
+- Everything taken out of the index there (`git rm -r --cached .`) comes back in place when the files had been there.
+- A file whose name begins with `b64:` no longer ends the way back of a folder that 0.1.8 or older handed over.
+- `/handover gc --job <id> --force` says which of the files it holds the only copy of it could not delete, and keeps the
+  handover. It called them deleted.
 
 ## 0.1.9
 

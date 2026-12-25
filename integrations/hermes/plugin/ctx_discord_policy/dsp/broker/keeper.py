@@ -36,6 +36,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import shutil
 import signal
 import stat
@@ -52,21 +53,15 @@ except ImportError:                                                 # Windows: n
 
 _SUBREAPER = 36                                                     # prctl
 _ENDING = 0x4                                                       # PF_EXITING, one of the flags in "stat"
-TOO_DEEP = errno.ENAMETOOLONG, errno.ELOOP, errno.EMFILE
+TOO_DEEP = errno.ENAMETOOLONG, errno.ELOOP                          # what :func:`weigh` says of a folder made so
 # What the kernel answers about a process that is gone, or that is not for this user to see. Any other error (no file may
 # be opened any more, say) is this process' own trouble, and what it counts then would be wrong.
 _NOT_SHOWN = FileNotFoundError, ProcessLookupError, PermissionError
 POSIX = os.name == "posix"
 LOOK = 0.5                                                          # seconds between two looks at the processes and
 WEIGH = 5.0                                                         # the free space, and at least at the whole folder
-OTHERS_FIRST = 4                                                    # looks: see Room
-SOCKETS = 1 << 20, 1000                                             # bytes and files in the folder for sockets: Hermes
-                                                                    # had one there, in a folder of its own
-# The room on the disk a start needs, in bytes and in files: the most a new folder was seen to have after the first answer
-# (80 to 118 MiB, 4 700 to 5 400 files). "The disk is nearly full" means that less than this is left, and nothing else:
-# a second Hermes is not started then, and one that runs is ended. How much a folder may hold says nothing about it: a
-# limit of 100 GB does not make a disk with 90 GB left a full one.
-NEEDS = 118 << 20, 5_400
+OTHERS_FIRST = 8                                                    # looks: see Room
+BLOCK = 4096                                                        # the least a file with something in it takes
 
 
 def say(**event) -> None:
@@ -147,7 +142,7 @@ class Keeper:
             extra = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
         env[self.orders["inside_env"]] = json.dumps(inside)
         self.disk = Room((int(self.orders["folder_bytes"]), int(self.orders["folder_entries"])),     # before it can take any
-                         _free(self.orders["places"][0]), self.orders["folder_has"])
+                         _free(self.orders["places"][0]), self.orders["folder_has"], self.orders["disk_free"])
         with self.guard:
             self.child = subprocess.Popen(self.orders["argv"], env=env, cwd=self.orders["cwd"], bufsize=0,
                                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -206,14 +201,17 @@ class Keeper:
         """End it when its folder has more in it than it may: the disk is shared with the gateway as well. Weighed as a
         whole every few seconds, or as rarely as that costs a fiftieth of the time; and at once when the disk lost half
         of what was left to it. With the folder go the files it has open that are in none any more. Those take no
-        conversation with them, so the folder stays then."""
-        places = self.orders["places"]
+        conversation with them, so the folder stays then.
+
+        In the folder for sockets (:func:`short_folder`) one that is of use is an open file of some process: more than it
+        may have of those cannot be, and as much room as if each of them were a file with something in it."""
+        places, sockets = self.orders["places"], int(self.orders["open_files"])
         most, most_entries = self.disk.may
         due, left, free = 0.0, most, None
         while not self.gone.wait(LOOK):
             if self.sockets:
                 regain(self.sockets)
-                if _holds_more(self.sockets, *SOCKETS):
+                if _holds_more(self.sockets, sockets * BLOCK, sockets):
                     return self._too_much("its folder for sockets holds other things")
             now = _free(places[0])
             if time.monotonic() < due and not (free and now[0] is not None and free - now[0] > left / 2):
@@ -225,7 +223,8 @@ class Keeper:
             except OSError as exc:                                  # it made it so that nobody can look: no better
                 # A new folder helps only against one that was made too deep: not against a disk with an error, or where
                 # somebody closes it again and again, which may be another profile.
-                return self._too_much(f"its folder cannot be looked through: {exc}", folder=exc.errno in TOO_DEEP)
+                deep = exc.errno in TOO_DEEP                        # its path is too long to be read by anybody
+                return self._too_much(f"its folder cannot be looked through: {exc.strerror if deep else exc}", folder=deep)
             if used > most or entries > most_entries:
                 what = f"{most >> 20} MiB it may (member_folder_mb)" if used > most \
                     else f"{most_entries} files it may (member_folder_files)"
@@ -241,16 +240,23 @@ class Keeper:
 
     def watch_disk(self) -> None:
         """End it when the disk runs full: where it may be the reason (:class:`Room`), and in any case where less is left
-        than a start needs (``NEEDS``). Weighs nothing itself, as that can be made to take long. Nobody knows here who
-        filled it, another program or another member profile."""
-        looks = 0
-        while not self.gone.wait(LOOK):
+        than has to be (``member_disk_free_mb``). Weighs nothing itself, as that can be made to take long. Nobody knows here who
+        filled it, another program or another member profile.
+
+        Not at regular times: somebody who waits for the end of a look would fill the disk between two of them and make
+        room again, over and over, and be seen by nobody but those who find it full. One that wrote most of it when the disk
+        was seen to be short, and once before, however long ago, is that one."""
+        looks = seen = 0
+        while not self.gone.wait(random.uniform(0, LOOK)):
             free = _free(self.orders["places"][0])
             size, files = self.disk.short(free)
-            full = nearly_full(free)
-            looks = looks + 1 if size or files or full else 0
+            full = nearly_full(free, self.disk.least)
+            if not (size or files or full):
+                looks = 0
+                continue
+            looks, seen = looks + 1, seen + 1
             # Not at the first look: if it is its folder that grew, that is said, and what is done about it is another.
-            if looks > OTHERS_FIRST or looks > 1 and self.disk.wrote_most(free):
+            if looks > OTHERS_FIRST or seen > 1 and self.disk.wrote_most(free):
                 if full:
                     return self._too_much(f"the disk is nearly full: {full}")
                 what = f"{size >> 20} MiB" if size else f"{files} files"
@@ -349,8 +355,10 @@ class Room:
     before the one that had: one that wrote the most of what went last is ended at once, and the others only if that did
     not give the room back after a while (``OTHERS_FIRST``)."""
 
-    def __init__(self, may: tuple, free: tuple, found: tuple) -> None:
-        """Before it starts. ``may``: the bytes and files it may have; ``found``: what its folder has."""
+    def __init__(self, may: tuple, free: tuple, found: tuple, least: tuple) -> None:
+        """Before it starts. ``may``: the bytes and files it may have; ``found``: what its folder has; ``least``: what has
+        to be left of the disk."""
+        self.least = least
         self.may, self.had, self.most, self.before = may, tuple(found), [-math.inf, -math.inf], (free[0], 0)
         self.has(free, found)
 
@@ -358,7 +366,7 @@ class Room:
         """Said whenever its folder was weighed."""
         there = free[0], None if free[2] is None else -free[2]      # used files, not free ones: see _free
         self.most = [most if left is None else max(most, left + has) for most, left, has in zip(self.most, there, found)]
-        if not any(self.short(free)) and not nearly_full(free):
+        if not any(self.short(free)) and not nearly_full(free, self.least):
             self.before = free[0], written()
 
     def short(self, free: tuple) -> tuple:
@@ -431,11 +439,15 @@ class Log:
 
     def begin(self) -> None:
         regain(os.path.realpath(os.path.dirname(self.path)))
-        if os.path.exists(self.path):
-            os.replace(self.path, self.path + ".1")
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.dup2(fd, 2)                                              # an error of this process belongs there as well
-        os.close(fd)
+        fresh = self.path + ".new"                                  # first: where there is none to be had, nothing changes
+        fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+        try:
+            if os.path.exists(self.path):
+                os.replace(self.path, self.path + ".1")
+            os.replace(fresh, self.path)
+            os.dup2(fd, 2)                                          # an error of this process belongs there as well
+        finally:                                                    # else each try, one for all that is read, costs one
+            os.close(fd)
         self.size = 0
 
     def take(self, pipe) -> None:
@@ -448,11 +460,14 @@ class Log:
                 pass
 
 
-def weigh(places, most: float = math.inf, most_entries: float = math.inf) -> "tuple[int, int]":
+def weigh(places, most: float = math.inf, most_entries: float = math.inf, beside: int = 1) -> "tuple[int, int]":
     """The bytes on disk of everything below ``places``, and how many files and folders those are; counted no further
     than ``most`` of either. A file with two names counts twice. A folder closed to its owner is opened. Raises
-    ``OSError`` where one cannot be read all the same, or lies too deep. Remembers nothing but the way down to where it is, however much there is."""
-    total, count, way = 0, 0, []
+    ``OSError`` where one cannot be read all the same, or lies too deep (``TOO_DEEP``). Remembers nothing but the way down
+    to where it is, however much there is. Each folder on that way is an open file, and half of those this process may
+    have are for that, shared by the ``beside`` that weigh at a time: one folder that goes on and on down is too deep then,
+    and takes none from the others."""
+    total, count, way, down = 0, 0, [], _open_files() / (2 * beside)
     try:
         for place in places:
             way.append(_entries(place, place))
@@ -461,18 +476,39 @@ def weigh(places, most: float = math.inf, most_entries: float = math.inf) -> "tu
                 if entry is None:
                     way.pop().close()
                     continue
-                try:
-                    info = entry.stat(follow_symlinks=False)
-                except FileNotFoundError:                           # gone in the meantime
+                if (info := _looked_at(entry, place)) is None:
                     continue
                 total += info.st_blocks * 512 if POSIX else info.st_size
                 count += 1
                 if stat.S_ISDIR(info.st_mode):
+                    if len(way) >= down:
+                        raise OSError(errno.ENAMETOOLONG, "too many folders, one in the other", place)
                     way.append(_entries(entry.path, place))
     finally:
         for left in way:
             left.close()
     return total, count
+
+
+def _looked_at(entry: os.DirEntry, place: str) -> "os.stat_result | None":
+    """None: gone in the meantime. A folder that lets itself be listed and no more is opened."""
+    with contextlib.suppress(FileNotFoundError):
+        try:
+            return entry.stat(follow_symlinks=False)
+        except PermissionError:
+            regain(os.path.dirname(entry.path), below=place)
+            return entry.stat(follow_symlinks=False)
+    return None
+
+
+def _open_files() -> float:
+    """How many files this process may have open."""
+    with contextlib.suppress(ImportError, OSError, ValueError):
+        import resource
+
+        most = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        return math.inf if most == resource.RLIM_INFINITY else most
+    return math.inf
 
 
 def _holds_more(place: str, most: int, most_entries: int) -> bool:
@@ -557,12 +593,12 @@ def _free(place: str) -> "tuple[int | None, int | None, int | None]":
         return None, None, None
 
 
-def nearly_full(free: tuple) -> str:
-    """Whether less is left than a start needs, in words. ``free``: as :func:`_free` says."""
-    if free[0] is not None and free[0] < NEEDS[0]:
-        return f"it has {free[0] >> 20} MiB left, and a start needs {NEEDS[0] >> 20}"
-    if free[1] is not None and free[1] < NEEDS[1]:
-        return f"it has room for {free[1]} more files, and a start needs {NEEDS[1]}"
+def nearly_full(free: tuple, least: tuple) -> str:
+    """Whether less is left than has to be (``member_disk_free_mb``), in words. ``free``: as :func:`_free` says."""
+    if free[0] is not None and free[0] < least[0]:
+        return f"it has {free[0] >> 20} MiB left, and a start needs {least[0] >> 20}"
+    if free[1] is not None and free[1] < least[1]:
+        return f"it has room for {free[1]} more files, and a start needs {least[1]}"
     return ""
 
 

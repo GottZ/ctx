@@ -761,7 +761,10 @@ def matches_fingerprint(
 
 def touched_ns(root: Path, key: str) -> int:
     """When the file or link ``key`` (of a fingerprint) below ``root`` last changed in any way (ctime)."""
-    return os.lstat(_join(root, _key_bytes(key))).st_ctime_ns
+    path = _join(root, _key_bytes(key))
+    if key.startswith("b64:") and not os.path.lexists(path):  # a name of its own that reads like an encoded one
+        path = _join(root, key.encode("utf-8"))
+    return os.lstat(path).st_ctime_ns
 
 
 def _folders(root: Path) -> Iterator[str]:
@@ -969,8 +972,13 @@ def _perm_of(path: Path) -> int:
 
 
 def _key_bytes(key: str) -> bytes:
+    """Inverse of ``fp_key``. A name that itself begins with ``b64:`` is its own key: only what ``fp_key`` would have
+    written for the bytes behind it was encoded."""
     if key.startswith("b64:"):
-        return base64.b64decode(key[4:])
+        with contextlib.suppress(ValueError):
+            rel = base64.b64decode(key[4:], validate=True)
+            if fp_key(rel) == key:
+                return rel
     return key.encode("utf-8")
 
 

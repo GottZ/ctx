@@ -163,16 +163,25 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     other too.
   - *One folder handed over more than once.* When its copy there has changes, the next one lands beside it. Each copy is
     compared with what went into it. The one that does not fit what lies here now goes to a new folder. The other machine
-    also says whether the folder is still the one that got the project: when somebody put another copy or a new clone in
-    its place, the project goes to a new folder (also after the folder was restored from a backup, or on a file system
-    that gives a folder a new number now and then). It goes by the number of the folder (its inode, with its generation or
-    the time it was made). A file system that gives a new folder the number of a deleted one and has neither hides the
-    change; then what the new folder lacks counts as deleted. A handover file does not say it to a machine that is not paired: when the exporter replaced
-    the folder between two files, the second import takes the missing files away. 0.1.8 and older do not say it either.
+    also says whether its folder is the one that got the project, or that it came from. When somebody put another copy or
+    a new clone in its place, the project goes to a new folder, and the final message says why. The same when it cannot
+    say: after its ledger came back from a backup or its folder was made anew from one, after a handover of the same
+    folder by another way (a handover file between two online ones), and once for each project that 0.1.9 or older handed
+    over there before the update. A folder whose files were put back in place, from a backup or with git, is still the
+    same one: what is missing in it then counts as deleted. It goes by the number of the folder: its file system, its inode, and the generation of
+    that inode or the time the folder was made. A file system that does not tell an id of its own (some network and
+    FUSE file systems, xfs before Linux 6.9, macOS) counts by its device number: when a new mount or a restart changes
+    it, the next handover goes to a new folder. A file
+    system that has neither a generation nor that time and gives a new folder the number of a deleted one hides the
+    change; then what the new folder lacks counts as deleted. A handover file names its folder too, also from a machine
+    that is not paired, and one that was packed before what is here already goes to a new folder. A repository that lies
+    at the destination without any record of a handover, has the same history and no uncommitted changes is updated in
+    place: what goes there is in its last commit. 0.1.8 and older say nothing of this: what comes from there is taken for the copy that went there.
     Before anything moves only the path is known, so a later copy with other content is always enough for a new folder.
   - *Names count, not contents.* A file renamed there is deleted here under its old name. When the new name does not
     travel (`.env`, an ignored folder), nothing arrives for it.
-  - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has. From a folder without git its
+  - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has; the plan names a machine with
+    such a version ("has ctx_handover 0.1.8: …"). From a folder without git its
     lists of files not sent stand in, unless one is full (1000 names). In a repository only git's own record counts: an
     untracked file that was really deleted there stays here and is named ("… and did not say that it deleted it");
     delete it yourself. A file a commit there took out of the repository goes when it has no changes here, also when
@@ -198,7 +207,7 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   nothing is changed, when you committed, checked out another branch or started a merge in the meantime. The staging
   folder of such a handover stays. `/handover gc --all` passes over it and names the files (the first 20; `--json` has all
   of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover gc --job <id> --force` deletes
-  them.
+  them, or says which it could not delete.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor
   that such a file was deleted or is something else now; the final message names the file. The marks themselves do not
   survive a return on the machine that gets the project back. In a sparse checkout git sets `--skip-worktree` itself and
