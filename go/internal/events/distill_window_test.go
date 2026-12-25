@@ -415,9 +415,9 @@ func TestDistillBooksNothingNoModelWasAsked(t *testing.T) {
 func TestDistillBooksWhatOneOfItsRowsRead(t *testing.T) {
 	d := dispatch.New(nil, dispatch.DefaultSettings())
 	t.Cleanup(d.Close)
-	gone := httptest.NewServer(http.NotFoundHandler())
-	gone.Close()
-	host := map[string]string{"refused": gone.URL}
+	// Its port stays taken: the port of a server closed here would go to one of
+	// the servers below, and that one answers what should be refused.
+	host := map[string]string{"refused": testrefused.URL(t)}
 	// A server the prompt takes down: it hangs up, and answers the next request
 	// that it is loading.
 	var asked atomic.Int64
