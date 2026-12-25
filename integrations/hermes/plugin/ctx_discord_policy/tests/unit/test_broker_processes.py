@@ -826,8 +826,9 @@ def test_a_folder_that_grew_right_before_its_end_is_laid_aside(make, which):
     if which == "broker":                               # nobody is left who heard of it but its keeper
         broker.wait()
         world.broker.start()
-    world.until("up", 20, starts=1 if which == "broker" else 2)
-    assert "new folder" in world.log() and world.ask("next")["text"] == "heard 1"
+    # Not from the log: where its keeper was faster, the broker that was killed has said it, in its own.
+    aside, = world.until("up", 20, starts=1 if which == "broker" else 2)["set_aside"]
+    assert "grown too large" in aside["why"] and world.ask("next")["text"] == "heard 1"
 
 
 def test_a_folder_that_is_too_large_without_having_grown_keeps_its_conversations(make):
