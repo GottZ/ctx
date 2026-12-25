@@ -633,10 +633,11 @@ def test_folder_a_missing_name_that_reads_like_an_encoded_one_is_kept_and_named(
     assert sorted(p.name for p in t.a.iterdir()) == names and t.named(names[0]) and t.named(names[1])
 
 
+@pytest.mark.parametrize("known", [True, False], ids=["it was checked out", "nobody knows"])
 @pytest.mark.parametrize("files", ["deleted", "kept"])
-def test_git_everything_taken_out_of_the_index_there_is_somebodys_work(trip, files):
-    """An empty index beside a commit with files is what a repository looks like that was never checked out. The other
-    machine said that it was."""
+def test_git_everything_taken_out_of_the_index_there_is_somebodys_work(trip, files, known):
+    """An empty index beside a commit with files is what a repository looks like that was never checked out, unless the
+    other machine said that it was."""
     t = trip(ItemKind.GIT_REPO)
     t.ra = RepoBuilder.init(t.a)
     for name in ("w.txt", "x.txt"):
@@ -648,8 +649,11 @@ def test_git_everything_taken_out_of_the_index_there_is_somebodys_work(trip, fil
     if files == "deleted":
         for name in ("w.txt", "x.txt"):
             (t.b / name).unlink()
-    row = t.row
-    t.row = dataclasses.replace(row, state={**row.state, "checked_out": True})
+    assert "checked_out" not in t.row.state
+    if not known:
+        assert t.back() != t.a and {p.name for p in t.a.iterdir()} == {".git", "w.txt", "x.txt"}
+        return
+    t.row = dataclasses.replace(t.row, state={**t.row.state, "checked_out": True})
     assert t.back() == t.a
     assert sorted(p.name for p in t.a.iterdir() if p.name != ".git") == (
         [] if files == "deleted" else ["w.txt", "x.txt"]

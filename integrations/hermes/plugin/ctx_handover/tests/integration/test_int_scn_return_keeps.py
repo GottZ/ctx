@@ -254,8 +254,12 @@ def test_int_another_folder_in_the_place_of_the_copy_there_deletes_nothing(onlin
     assert {n: (origin / n).read_text() for n in ("w.txt", ".env")} == {"w.txt": MINE, ".env": MINE}
     (aside,) = laptop.home.rglob("proj-handover-*")
     assert (aside / "s.txt").read_text() == "made there\n"
-    said = "\n".join(back.row["result"]["ack"]["warnings"])
-    assert "cannot say that its folder is the copy that belongs to this one" in said, "and somebody is told why"
+    result = back.row["result"]  # the plan knows it already when a later copy went there, else the pack says it
+    said = [
+        *result["ack"]["warnings"],
+        *(d["conflict"]["detail"] for d in result["plan"]["decisions"] if d["conflict"]),
+    ]
+    assert "cannot say that its folder is the copy that belongs to this one" in "\n".join(said), "somebody is told why"
 
 
 @pytest.mark.parametrize("anew", [True, False], ids=["another clone", "the same folder"])
