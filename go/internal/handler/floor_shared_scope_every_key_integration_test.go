@@ -428,3 +428,39 @@ func TestFloorForASharedScopeOnlyRaises(t *testing.T) {
 		})
 	}
 }
+
+// TestCallerFloorReadsEveryRowThatBindsTheKey: the web chat's ctx_query runs at
+// the home scope of the session's owner under an AuthResult without a tenant,
+// for the key that asks. The rows of the key's tenant, the one at the key's
+// home and the one at the session's scope bind it, and no other.
+func TestCallerFloorReadsEveryRowThatBindsTheKey(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := fssSetup(t)
+	key := f.key(t, "fss-away", tfrHome, nil, f.other, auth.RoleMember)
+	rows := map[string]string{tfrOther: "of:its-tenant", tfrHome: "of:its-home", lbUnowned: "of:the-session", tfrFirst: "of:nobody-it-is"}
+	for scope, names := range rows {
+		lbInsertRow(t, f.tfrFixture, settings.ScopeFloorKey, scope, afStored(names, "personal"))
+	}
+	cs := lbStore(t, f.tfrFixture, true)
+	var got config.ScopeFloor
+	runner := &chatQueryRunner{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ar := AuthResultFromContext(r.Context()); ar.TenantID != "" || ar.HomeScope != lbUnowned {
+			t.Errorf("the tool's query runs for tenant %q at %s", ar.TenantID, ar.HomeScope)
+		}
+		cfg := cs.SnapshotForRequest(r.Context())
+		var err error
+		if got, err = callerFloor(r.Context(), cs, f.pool, cfg, cfg.Pool.ScopeSensitivityFloor); err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})}
+	if _, err := runner.RunQuery(context.WithValue(context.Background(), authResultKey, key), lbUnowned, nil, "q", 1); err != nil {
+		t.Fatal(err)
+	}
+	want := config.ScopeFloor{"of:its-tenant": backends.SensPersonal, "of:its-home": backends.SensPersonal, "of:the-session": backends.SensPersonal}
+	if !maps.Equal(got, want) {
+		t.Errorf("the floor of the tool's query is %v, want %v", got, want)
+	}
+}
