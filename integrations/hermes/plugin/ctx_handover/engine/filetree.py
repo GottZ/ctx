@@ -756,11 +756,13 @@ def matches_fingerprint(
     held: Collection[bytes] | None = None,
     own_tag: str | None = None,
     own: list[bytes] | None = None,
+    stamps: dict[tuple[int, int], tuple[int, int, int]] | None = None,
 ) -> tuple[bool, str]:
     """Does the directory still hold exactly what the plugin wrote (hash only on stat mismatch)? What was held back
     when it was packed (``held_back``) is no change, whatever became of it: the other machine never had it, and nothing
     that arrives takes its place (``_in_the_way``). With ``own_tag``, an unrecorded regular file or symlink this job's
-    tree update staged (``is_own_staged``) is no change: it is listed in ``own``."""
+    tree update staged (``is_own_staged``) is no change: it is listed in ``own``. ``stamps`` takes what was looked at,
+    by identity (``_stamp``)."""
     seen: set[str] = set()
     for rel, st in _walk_files(root, held or ()):
         key = fp_key(rel)
@@ -773,6 +775,8 @@ def matches_fingerprint(
         if rec is None:
             return False, f"new file {key[:200]}" + ("" if held is not None else _OR_HELD_BACK)
         seen.add(key)
+        if stamps is not None:
+            stamps[(st.st_dev, st.st_ino)] = (st.st_size, st.st_mtime_ns, st.st_ino)
         if rec[0] == "symlink":
             if not stat.S_ISLNK(st.st_mode) or os.fsdecode(os.readlink(_join(root, rel))) != rec[3]:
                 return False, f"changed link {key[:200]}"
@@ -886,6 +890,15 @@ def _in_the_way(
     return None, here
 
 
+def _belongs_to(rel: bytes) -> Iterator[bytes]:
+    """The names of the files that make one SQLite database with ``rel``: the database beside its log or journal, or
+    the reverse. One of them alone, put beside another version of the other, destroys it."""
+    for end in (b"-wal", b"-journal"):
+        yield rel + end
+        if rel.endswith(end):
+            yield rel[: -len(end)]
+
+
 def _make_folder(path: Path, created: list[Path]) -> None:
     """Make ``path`` and the folders above it that are missing (a manifest may leave them out, or one of two names that
     are one folder here was refused); all of them go into ``created``."""
@@ -937,7 +950,8 @@ def prepare_update(
     recorded = dict((fingerprint or {}).get("files") or {})
     held = held_back(fingerprint)
     leftover: list[bytes] = []
-    same, why = matches_fingerprint(dest, recorded, held=held, own_tag=tag, own=leftover)
+    stamps: dict[tuple[int, int], tuple[int, int, int]] = {}
+    same, why = matches_fingerprint(dest, recorded, held=held, own_tag=tag, own=leftover, stamps=stamps)
     if not same:
         raise ConflictError(
             f"the folder at the destination changed since the plugin last wrote it ({why})", kind="foreign", detail=why
@@ -997,6 +1011,15 @@ def prepare_update(
         else:
             new_fp[key] = recorded[key]
             kept.append((shown, why))
+    here = set(stay)
+    for rel in (*(c.rel for c in todo), *gone):
+        partner = next((name for name in _belongs_to(rel) if name in here), None)
+        if partner is not None:
+            raise ConflictError(
+                f"{_quoted(partner)} was held back here when the folder was handed over, and the other machine changed "
+                f"or deleted {_quoted(rel)}, which makes one database with it",
+                kind="foreign",
+            )
     check_room(_file_bytes(checked), dest, max_bytes=max_bytes, write_bytes=_file_bytes(todo), what="folder", room=room)
     staging = Path(staging)
     staging.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1007,7 +1030,18 @@ def prepare_update(
     expect: list[tuple[Path, int, int, int]] = []
     created: list[Path] = []
     own_staged = {_join(dest, rel) for rel in leftover}
-    ours: set[tuple[int, int] | None] | None = None  # the files the plugin knows: only one of them is ever replaced
+
+    def goes(final: Path) -> None:
+        """``final`` is replaced or removed at commit: only as it was when it was compared with ``fingerprint``."""
+        st = os.lstat(final)
+        stamp = stamps.get((st.st_dev, st.st_ino))
+        if stamp is None:
+            raise _appeared(final)
+        if stamp != (st.st_size, st.st_mtime_ns, st.st_ino):
+            raise _changed(final)
+        backups.append((final, staging / f"b{len(backups) + 1:07d}"))
+        expect.append((final, *stamp))
+
     try:
         for c in sorted((c for c in checked if c.entry["type"] == "dir"), key=lambda c: c.rel.count(b"/")):
             path = _join(dest, c.rel)
@@ -1018,7 +1052,6 @@ def prepare_update(
                 raise ConflictError(
                     f"a file at the destination is where the handover needs a folder ({_quoted(c.rel)})", kind="foreign"
                 )
-        n = 0
         for c in todo:
             final = _join(dest, c.rel)
             _parents_real(dest, c.rel)
@@ -1040,22 +1073,11 @@ def prepare_update(
                 staged_meta.append((os.lstat(temp).st_ino, 0, 0, c.entry["target"]))
             staged.append((temp, final))
             if os.path.lexists(final):
-                if c.key not in recorded:  # a recorded file under its name in other letters, or somebody made one now
-                    if ours is None:
-                        ours = {_identity(_join(dest, _key_bytes(key))) for key in recorded}
-                    if _identity(final) not in ours:
-                        raise _appeared(final)
-                st = os.lstat(final)
-                n += 1
-                backups.append((final, staging / f"b{n:07d}"))
-                expect.append((final, st.st_size, st.st_mtime_ns, st.st_ino))
+                goes(final)
         for rel in gone:
             final = _join(dest, rel)
             if os.path.lexists(final):
-                st = os.lstat(final)
-                n += 1
-                backups.append((final, staging / f"b{n:07d}"))
-                expect.append((final, st.st_size, st.st_mtime_ns, st.st_ino))
+                goes(final)
                 removed.append(final)
     except BaseException:
         for temp, _ in staged:
@@ -1246,7 +1268,7 @@ def commit(state: TreeApplyState) -> dict:
         raise prepared_by_older(state.dest)
     expected = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
     pending = [(final, backup) for final, backup in state.backups if not os.path.lexists(backup)]
-    backed = dict(state.backups)
+    backed, waiting = dict(state.backups), {final for final, _ in pending}
     try:  # from here on every refusal undoes what an earlier run of this step did: only the backups hold those files
         for final, _ in pending:
             try:
@@ -1262,6 +1284,8 @@ def commit(state: TreeApplyState) -> dict:
         for temp, final in state.staged:  # free at PREPARE: still free (or the staged file itself), before any change
             if final not in backed and os.path.lexists(temp) and os.path.lexists(final) and not _same_file(temp, final):
                 raise _appeared(final)
+            if not os.path.lexists(temp) and (final in waiting or not os.path.lexists(final)):  # not swapped in either
+                raise _changed(temp)
         for final, backup in pending:
             _move(final, backup, expected[final])
         for final, backup in state.backups:  # a cross-device move that stopped after the copy left the original
@@ -1304,7 +1328,8 @@ def _undo_update(state: TreeApplyState) -> None:
     written: set[Path] = set()  # what is there now is this step's file
     for (temp, final), meta in zip(state.staged, metas, strict=True):
         # a staged name still there next to it: linked in and not yet removed (X11)
-        if os.path.lexists(final) and (_same_file(temp, final) if os.path.lexists(temp) else _ours(final, meta)):
+        linked = not os.path.lexists(temp) or _same_file(temp, final)
+        if linked and os.path.lexists(final) and _ours(final, meta):
             written.add(final)
     for final in written - dict(state.backups).keys():
         os.unlink(final)

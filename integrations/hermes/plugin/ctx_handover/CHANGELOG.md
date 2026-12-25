@@ -9,7 +9,14 @@
   new folder once more.
 - **Nothing that arrives takes the place of such an entry**, or goes into it: then the project goes to a new folder. That
   holds for the same name in other letters where the disk makes no difference, for a folder in the place of a file and
-  the reverse, and for a file somebody makes while the copy is written.
+  the reverse. The same when one part of a SQLite database was held back (`app.db-wal`) and the other machine changed
+  the other part.
+- **A file saved here while the copy is written is not replaced.** The plugin compared the folder first and then took
+  whatever lay there when a file's turn came for the version it had compared. In a large folder that was enough time to
+  lose an edit.
+- **Two folders of one handover, one in the other** (`~/data` and `~/data/raw`), no longer both go back to their place.
+  The second one took the staged files of the first for its own leftovers and removed them: the old version and the new
+  one were gone. A staged file that is missing at the last step stops the handover now.
 - **The final message says why a project went to a new folder** also when the plan had decided it already, and names the
   file: "new file notes.txt", not only that the folder changed.
 - `docs/limits.md` says that the order of two handover files goes by the clock of the machine that wrote them.

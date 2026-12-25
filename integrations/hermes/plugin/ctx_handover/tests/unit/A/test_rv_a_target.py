@@ -15,7 +15,8 @@ import pytest
 from ctx_handover.engine import jobs, materialize
 from ctx_handover.engine.errors import ConflictError, InvalidState
 from ctx_handover.engine.ids import ulid
-from ctx_handover.engine.model import MapRow, OpState, Role
+from ctx_handover.engine.local_target import LocalTarget
+from ctx_handover.engine.model import DestMode, ItemKind, MapRow, OpState, Role, TargetDecision
 from ctx_handover.tests.fakes.apis_fake import SimulatedCrash
 from ctx_handover.tests.unit.A import standins
 from ctx_handover.tests.unit.A.test_local_target import WorkspaceTxn, env  # noqa: F401  (fixture)
@@ -335,3 +336,33 @@ def test_rv_a_m5_a_renegotiated_smaller_plan_lowers_the_quota(env):  # noqa: F81
     small, used = env.ledger.quota_get(env.job.job_id, Role.TARGET)
     assert big > 4 * 1024**3
     assert small == max(used, int(small_final.need_bytes * 1.1)) < 1024**3
+
+
+@pytest.mark.parametrize(
+    ("kinds", "dests", "elsewhere"),
+    [
+        ("TT", ("/h/ext", "/h/ext/sub"), {1}),
+        ("TT", ("/h/ext/sub", "/h/ext"), {1}),
+        ("TG", ("/h/ext", "/h/ext/repo"), {0}),
+        ("TG", ("/h/repo/docs", "/h/repo"), {0}),
+        ("TTG", ("/h/ext", "/h/ext/sub", "/h/ext/sub/repo"), {0, 1}),
+        ("TTT", ("/h/ext", "/h/ext/sub", "/h/ext2"), {1}),
+        ("GG", ("/h/repo", "/h/repo/inner"), set()),
+    ],
+)
+def test_two_items_never_update_folders_in_each_other_in_place(kinds, dests, elsewhere):
+    """0.1.11: the second one took the staged files of the first for its own leftovers and removed them; both the old
+    and the new version were gone."""
+    kind = {"T": ItemKind.EXTRA_DIR, "G": ItemKind.GIT_REPO}
+    items = [SimpleNamespace(kind=kind[k]) for k in kinds]
+    decisions = [TargetDecision(f"x{n}", d, DestMode.RETURN, "return-mapping") for n, d in enumerate(dests)]
+    target = SimpleNamespace(policy=SimpleNamespace(case_insensitive=False))
+    LocalTarget._keep_apart(target, items, decisions, lambda _item, dest: dest + "-new")
+    for n, (d, dest) in enumerate(zip(decisions, dests, strict=True)):
+        if n in elsewhere:
+            assert (d.mode, d.dest, d.conflict.kind) == (DestMode.FRESH, dest + "-new", "overlap")
+        else:
+            assert (d.mode, d.dest, d.conflict) == (DestMode.RETURN, dest, None)
+    fresh = [dataclasses.replace(d, mode=DestMode.FRESH) for d in decisions]
+    LocalTarget._keep_apart(target, items, fresh, lambda _item, dest: dest + "-again")
+    assert not any(d.dest.endswith("-again") for d in fresh), "a fresh copy is in nobody's way"

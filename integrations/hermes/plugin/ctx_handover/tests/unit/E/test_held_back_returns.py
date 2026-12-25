@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from ctx_handover.engine import filetree, materialize
+from ctx_handover.engine.errors import ConflictError
 from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
 from ctx_handover.engine.paths import PlatformRules
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
@@ -405,6 +406,100 @@ def test_a_file_made_in_the_free_place_while_the_copy_is_written_stays(trip, mon
     assert t.back(doc=_everything(t)) != t.a
     assert (t.a / "z/id_rsa").read_text() == "made in that moment\n" and (t.a / "w.txt").read_text() == MINE
     assert not [p for p in t.a.rglob("*") if ".ctxh-" in p.name]
+
+
+def _edit(path: Path) -> None:
+    path.write_text("typed in that moment\n")
+
+
+def _save(path: Path) -> None:
+    other = path.with_name("other")
+    other.write_text("typed in that moment\n")
+    os.replace(other, path)
+
+
+def _folder(path: Path) -> None:
+    path.unlink()
+    _put(path, "x", "typed in that moment\n")
+
+
+@pytest.mark.parametrize("there", ["edited", "deleted"])
+@pytest.mark.parametrize("now", [_edit, _save, _folder])
+def test_a_file_changed_while_the_copy_is_written_stays(trip, monkeypatch, there, now):  # noqa: F811
+    """It was compared with the recorded state before; what is there when its turn comes is another version."""
+    t = _start(trip, ".env", "a.txt")
+    _put(t.b, "a.txt", "edited there\n")
+    if there == "edited":
+        _put(t.b, "w.txt", "edited there\n")
+    else:
+        (t.b / "w.txt").unlink()
+    real, done = filetree._write_file, []
+
+    def write(*args):
+        if not done and t.a in args[2].parents:
+            done.append(1)
+            now(t.a / "w.txt")
+        return real(*args)
+
+    monkeypatch.setattr(filetree, "_write_file", write)
+    assert t.back() != t.a
+    mine = t.a / "w.txt/x" if now is _folder else t.a / "w.txt"
+    assert mine.read_text() == "typed in that moment\n" and (t.a / "a.txt").read_text() == MINE
+
+
+@pytest.mark.parametrize("gone", ["w.txt", "new.txt"])
+def test_a_staged_file_somebody_removed_is_not_taken_for_one_in_its_place(trip, gone):  # noqa: F811
+    """A tidy-up tool between PREPARE and the last step: the file here would be gone, and the new one too."""
+    t = _start(trip, ".env")
+    _put(t.b, "w.txt", "edited there\n")
+    _put(t.b, "new.txt")
+    before = _digest(t.a)
+    txn = t.prepare_back()
+    (staged,) = [p for p in t.a.rglob(f".{gone}.ctxh-*")]
+    staged.unlink()
+    with pytest.raises(ConflictError, match="changed while"):
+        t.commit(txn)
+    txn.discard()
+    assert _digest(t.a) == before
+
+
+def test_what_was_typed_into_a_new_file_survives_the_way_back_from_a_crash(trip, monkeypatch):  # noqa: F811
+    """The step died between putting the file in place and removing its staged name: both are one file."""
+    t = _start(trip, ".env")
+    _put(t.b, "new.txt", "there\n")
+    txn = t.prepare_back()
+    snap = txn.snapshot()
+    (staged,) = [p for p in t.a.rglob(".new.txt.ctxh-*")]
+    os.link(staged, t.a / "new.txt")
+    _edit(t.a / "new.txt")
+    again = materialize.WorkspaceTxn.restore(snap, txn.staging, t.git, t.store, lambda *e: None, cfg=t.cfg)
+    ((_, _forward, inverse),) = again.commit_steps()
+    inverse()
+    again.discard()
+    assert (t.a / "new.txt").read_text() == "typed in that moment\n"
+
+
+@pytest.mark.parametrize(
+    ("held", "sent", "act"),
+    [
+        ("app.db-wal", "app.db", "edited"),
+        ("app.db-journal", "app.db", "deleted"),
+        ("app.db", "app.db-wal", "deleted"),
+        ("app.db-wal", "app.db", None),
+    ],
+)
+def test_half_a_database_is_not_replaced(trip, held, sent, act):  # noqa: F811
+    """What was written last may be in the part that was held back; beside another version of the other it is lost."""
+    t = _start(trip, sent, held, prepare=lambda a: _put(a, ".handoverignore", f"/{held}\n"))
+    _put(t.b, "w.txt", "edited there\n")
+    if act == "edited":
+        _put(t.b, sent, "edited there\n")
+    elif act == "deleted":
+        (t.b / sent).unlink()
+    if act is None:
+        assert t.back() == t.a, t.warnings
+    else:
+        _stays(t, held)
 
 
 def test_a_return_that_died_while_it_wrote_leaves_nothing_behind(trip, monkeypatch):  # noqa: F811

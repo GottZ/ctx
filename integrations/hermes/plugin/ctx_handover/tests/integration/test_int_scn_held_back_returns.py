@@ -5,6 +5,7 @@ new folder, the final message names the entry and says why."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -108,3 +109,42 @@ def test_int_a_new_folder_is_explained(online, change, says):
     assert (origin / "w.txt").read_text() == (origin / ".env").read_text() == MINE
     assert (origin / "big.bin").stat().st_size == 2_000_000
     assert says in warnings and str(origin) in warnings and str(aside) in warnings, warnings
+
+
+def _searched(*folders):
+    def extra(b, sid):
+        for n, folder in enumerate(folders):
+            call = b.tool_call("search_files", {"pattern": "x", "path": str(folder)}, call_id=f"s{n}-{sid[:4]}")
+            b.assistant(sid, "", tool_calls=[call])
+            b.tool(sid, f"s{n}-{sid[:4]}", json.dumps({"matches": []}), name="search_files")
+        b.assistant(sid, "searched")
+
+    return extra
+
+
+def test_int_two_folders_in_each_other_do_not_take_each_others_files(online):
+    """The conversation searched ``ext`` and ``ext/sub``: both travel, and both would go back to their place."""
+    server, laptop, _listener, peer = online
+    origin = _project(laptop)
+    ext = laptop.home / "ext"
+    (ext / "sub").mkdir(parents=True)
+    (ext / ".env").write_text(MINE)
+    (ext / "top.txt").write_text(MINE)
+    (ext / "sub" / "g.txt").write_text(MINE)
+    sid = session_in(laptop, origin, "Nested", extra=_searched(ext, ext / "sub"))
+    there = _push(laptop, peer, sid)
+    with laptop.ledger()._w() as c:
+        rows = dict(c.execute("SELECT local_path, remote_path FROM workspace_map").fetchall())
+    copies = [Path(rows[str(ext)]), Path(rows[str(ext / "sub")])]
+    (copies[0] / "sub" / "g.txt").write_text("edited in the copy of ext\n")
+    (copies[1] / "g.txt").write_text("edited in the copy of ext/sub\n")
+    tip = arrival(server, there.job_id)["session_id"]
+    sb = builder(server)
+    sb.user(tip, "work on")
+    _searched(*copies)(sb, tip)
+    back, warnings = _pull(laptop, peer, tip)
+    dests = [d for _i, d, _m in back.row["result"]["ack"]["dests"]]
+    assert str(ext) in dests and str(ext / "sub") not in dests, dests
+    assert f"{ext / 'sub'}: another folder of this handover" in warnings, warnings
+    assert (ext / "sub" / "g.txt").read_text() == "edited in the copy of ext\n" and (ext / ".env").read_text() == MINE
+    assert "edited in the copy of ext/sub\n" in {p.read_text() for p in laptop.home.rglob("g.txt")}

@@ -36,7 +36,7 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,7 +94,7 @@ from .model import (
     TargetDecision,
 )
 from .ops import OpRunner, error_dict
-from .paths import expand_handover_root
+from .paths import expand_handover_root, under_any
 from .policy import HERMES_FILE_KINDS, PolicyConfig, check_target_dest
 
 HOOK_KIND = "hook_outputs"
@@ -551,6 +551,7 @@ class LocalTarget:
                     warnings=tuple(a.warnings),
                 )
             )
+        self._keep_apart(items, decisions, lambda i, d: self._fallback_for(job, i, sf, tf, now)(d))
         self._check_total(job, plan, decisions)
         need, free, short = self._disk_check(decisions, plan)
         if short is not None:
@@ -580,6 +581,26 @@ class LocalTarget:
         if row["state"] in ("open", "negotiated"):
             self._go(job, ("open", "negotiated"), "negotiated")
         return final
+
+    def _keep_apart(
+        self, items: Sequence[PlanItem], decisions: list[TargetDecision], fallback: Callable[[PlanItem, str], str]
+    ) -> None:
+        """Two items never update in place where one folder lies in the other (two folders the conversation searched, or
+        one with a repository in it): each would take what the other puts there for a change, or for its own. The
+        repository keeps its place, of two folders the first; ``decisions`` is changed."""
+        kept: list[Path] = []
+        ci = self.policy.case_insensitive
+        for n in sorted(range(len(items)), key=lambda n: items[n].kind is not ItemKind.GIT_REPO):
+            d, dest = decisions[n], Path(decisions[n].dest)
+            if d.mode not in (DestMode.UPDATE, DestMode.RETURN):
+                continue
+            around = [k for k in kept if under_any(k, [dest], case_insensitive=ci)]
+            if items[n].kind is ItemKind.GIT_REPO or not (around or under_any(dest, kept, case_insensitive=ci)):
+                kept.append(dest)
+                continue
+            why = "another folder of this handover, in it or around it, goes back to its place"
+            alt = fallback(items[n], d.dest)
+            decisions[n] = dataclasses.replace(d, dest=alt, mode=DestMode.FRESH, conflict=Conflict("overlap", why, alt))
 
     def _check_total(self, job: JobContext, plan: ResourcePlan, decisions) -> None:
         """``max_total_gb`` per handover, checked at negotiation (DESIGN §9.4, §10.2; review R6-B), together with

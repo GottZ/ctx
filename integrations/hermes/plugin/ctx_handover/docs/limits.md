@@ -202,8 +202,15 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     something lies here that was not there at the last handover, also of that kind (the first `.env`, `node_modules`
     after the first install; in a copy that arrived here all of it is new until the copy is handed back once); when the
     other machine sends something that has the place of such an entry or belongs into it, also with the same content (a
-    `.env` released with `--include-secret`); and when 0.1.10 or older handed the folder over from here and held
-    something back.
+    `.env` released with `--include-secret`); when one part of a SQLite database was held back (`app.db-wal`) and the
+    other machine changed or deleted the other part; and when 0.1.10 or older handed the folder over from here and held
+    something back. In a repository a database and its log are not looked at together: close the program that uses
+    the database before you hand over.
+  - *Two folders of one handover, one in the other* (the conversation used `~/data` and `~/data/raw`): only one of them
+    goes back to its place, the other one into a new folder. A repository goes first, then the folder the plan names
+    first.
+  - *What counts as a change.* Without git a file counts as unchanged when its size and its modification time are. A
+    program that keeps both while it changes the content (some tag editors) goes unnoticed, and the file is replaced.
   - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
     and the other machine still has the one from before ("kept here as this machine has it"). In a folder without git,
     and when both changed the file, the project goes to a new folder.
