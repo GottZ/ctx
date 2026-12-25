@@ -77,7 +77,7 @@ config_schema:
     type: bool
     default: false
     label: Give members no answers where a second Hermes cannot be confined
-    description: "false = where the system cannot confine it to its own folder, or not altogether (macOS, Windows, older Linux kernels), it runs all the same, and `hermes ctx-discord-policy status` says so. true = it does not run then; that asks for everything the README lists, so for Linux 7.1 or newer."
+    description: "false = where the system cannot confine it to its own folder, or not altogether (macOS, Windows, older Linux kernels), it runs all the same, and `hermes ctx-discord-policy status` says so. true = it does not run then; that asks for everything the README lists, so for Linux 7.2 or newer."
   member_memory_mb:
     type: int
     default: 0

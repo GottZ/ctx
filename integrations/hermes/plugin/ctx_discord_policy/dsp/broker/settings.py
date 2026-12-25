@@ -41,8 +41,8 @@ class Settings:
     member_processes: int = 300
     # And how many open files, connections among them: each takes one of the 28 000 ports a machine has for them. Twice as
     # many it could have on their way from one of its processes to another. Not counted: a connection that a program waits
-    # on or has mapped into its memory stays when it is closed, without an open file. Measured: 33 at rest, 54 with ten
-    # answers at once.
+    # on or has mapped into its memory stays when it is closed, without an open file; but its port is one of its share
+    # (``second_hermes.share_of_ports``). Measured: 33 at rest, 54 with ten answers at once.
     member_open_files: int = 2000
     # The most its folder may hold, in MiB: the members' conversations and Hermes' own files. 0 = a quarter of the space
     # there is for it, shared between the member profiles. Measured: 80 to 118 after the first answer, nearly all of it
@@ -65,7 +65,7 @@ class Settings:
     # and 41 %, and then a second Hermes gets next to nothing on a busy machine.
     member_nice: int = 5
     # What happens where the system cannot confine the second Hermes to its own folder, or not altogether: run and say
-    # what it could do (False), or do not run (True). True asks for all that ``confine.SINCE`` names, so for Linux 7.1.
+    # what it could do (False), or do not run (True). True asks for all that ``confine.SINCE`` names, so for Linux 7.2.
     member_confinement_required: bool = False
     # The longest pause between two starts that failed.
     member_restart_pause_seconds: float = 300.0
@@ -112,7 +112,11 @@ def read(raw: Mapping[str, Any]) -> tuple[Settings, list[str]]:
             else:
                 wrong.append(f"{field.name}: {value!r} is neither true nor false; {field.default} counts")
             continue
-        number = None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
+        try:
+            number = None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
+        except OverflowError:
+            wrong.append(f"{field.name}: a whole number of more than 308 digits is of no use; {field.default:g} counts")
+            continue
         if number is None or not math.isfinite(number) or number < LEAST[field.name] and (number or field.name
                                                                                           not in OR_ZERO):
             wrong.append(f"{field.name}: {value!r} is no number of at least {LEAST[field.name]:g}; "

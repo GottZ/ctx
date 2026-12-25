@@ -61,7 +61,7 @@ class Broker:
         self._written: dict[str, Any] = {}
         self.reserve = Reserve(log.parent, settings.disk_free())
         self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members), log.parent,
-                                             self.reserve, self._ports) for m in members}
+                                             self.reserve, self._ports, which) for which, m in enumerate(members)}
         self.turns = Turns(self.helpers)
         self.server = Server({m.name: m for m in members}, self.turns)
 
@@ -71,8 +71,9 @@ class Broker:
         return settle
 
     def _ports(self) -> list[int]:
-        """Where no second Hermes has anything to look for, but at its own. All are kept from the start on."""
-        return [self.port, *(second.port.number for second in self.helpers.values())]
+        """Where no second Hermes has anything to look for, but at its own. All are kept from the start on, and so is the one
+        each of them has next, if another program takes its own."""
+        return [self.port, *(number for second in self.helpers.values() for number in second.port.all())]
 
     def open_to_us(self) -> None:
         """Before anything here is opened, and now and then: a second Hermes that could close these files to this user
