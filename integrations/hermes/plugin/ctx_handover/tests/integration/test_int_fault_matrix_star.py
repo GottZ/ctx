@@ -8,19 +8,35 @@ from __future__ import annotations
 import pytest
 
 from ctx_handover.engine.model import Mode
-from ctx_handover.tests.integration.harness import assert_case
+from ctx_handover.tests.integration.harness import STALE_S, assert_case
 
 
 @pytest.mark.parametrize("mode", [Mode.PUSH, Mode.PULL])
 def test_int_fault_kill_conductor_after_source_prepared(fault_world, mode):
     """★ The conductor process is SIGKILLed right after the source reported ``prepared`` (primary lock applied,
-    ``intent: commit`` not yet journaled). A later janitor adopts the job after the stale window and aborts it
+    ``intent: commit`` not yet journaled). A later janitor adopts the job of the dead process and aborts it
     (DESIGN §3.6, conductor SOURCE_PREPARING ⇒ ABORTING): ABORTED, the release undid the primary lock, the target
     never activated. Mutant M1: ``Conductor._aborting`` leaves out ``source.release``."""
     res = fault_world.run_case(mode, "source", "complete:prepare", "crash_after")
     assert res.fault_fired, res.describe()
     assert_case(res)
     assert res.final == "aborted", res.describe()
+
+
+@pytest.mark.parametrize(
+    ("side", "method", "kind"),
+    [("target", "start_commit", "crash"), ("target", "start_commit", "interrupt")],
+)
+def test_int_fault_the_stale_window_in_real_time(fault_world, side, method, kind):
+    """★ Nobody can tell that the process is dead: the owner of the job and of its operations carries no stamp of this
+    host (another container, as in Hermes' ``docker-compose.yml``). The job is taken over, and the operation started
+    again, only after the 60 s have passed; then it ends as in the other cases, where the dead process is recognised at
+    once. Mutants: ``Ledger.stale_jobs`` or ``OpRunner._orphaned`` without the window."""
+    res = fault_world.run_case(Mode.PUSH, side, method, kind, real_time=True)
+    assert res.fault_fired, res.describe()
+    assert_case(res)
+    assert res.final == "done", res.describe()
+    assert res.seconds > STALE_S, res.describe()
 
 
 @pytest.mark.parametrize("mode", [Mode.PUSH, Mode.PULL])

@@ -125,6 +125,87 @@ func TestDiff_UnvalidatedNotNull(t *testing.T) {
 	}
 }
 
+// TestDiff_AnotherIndexUnderADeclaredName: the finding says how the index that
+// stands there differs and how the declared one takes its place; a parameter of
+// the declared one that was tuned is no other index. (That the statements do so
+// is TestAdvice_AnotherIndexUnderADeclaredName.)
+func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
+	const name = "idx_embedding_pending_sens"
+	spec := Embedded().Indexes[name]
+	m := Manifest{Indexes: map[string]IndexSpec{name: spec}}
+	live := LiveSnapshot{Indexes: map[string]IndexSpec{name: {DefHash: "b"}},
+		IndexDefs: map[string]string{name: "CREATE INDEX " + name + ` ON public."Else" USING btree (sensitivity)`}}
+	drifts := Diff(m, live)
+	if len(drifts) != 1 || drifts[0].Class != ClassDefinitionDrift || drifts[0].Severity != SeverityParam {
+		t.Fatalf("drifts %+v, want one definition_drift/param", drifts)
+	}
+	for _, want := range []string{"Declared: " + spec.Def, "Live: " + live.IndexDefs[name],
+		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "SET LOCAL lock_timeout = '200ms'", "200ms are an example", "The swap drops the other index", "ACCESS EXCLUSIVE", `ALTER TABLE public."Else" DROP CONSTRAINT ` + name + "; END $$; Then run the swap again",
+		"DROP INDEX IF EXISTS public." + name + "; ALTER INDEX public." + name + "_declared RENAME TO " + name + "; END $$",
+		"The migration that builds it: "} {
+		if !strings.Contains(drifts[0].Detail, want) {
+			t.Errorf("detail %q lacks %q", drifts[0].Detail, want)
+		}
+	}
+	if strings.Contains(drifts[0].Detail, "23505") {
+		t.Errorf("the detail of an index that is not unique speaks of 23505: %s", drifts[0].Detail)
+	}
+	const unique = "uq_blocks_identity"
+	if detail := otherIndexAdvice(unique, Embedded().Indexes[unique], LiveSnapshot{}); !strings.Contains(detail, "23505") || !strings.Contains(detail, "42P10") ||
+		strings.Index(detail, "23505") > strings.Index(detail, "swap the two: ") {
+		t.Errorf("the detail of a unique index does not say before its statements what they cost: %s", detail)
+	}
+	tuned := map[string]string{"ef_construction": "64"}
+	live.Indexes[name] = IndexSpec{DefHash: "b", Def: strings.Replace(spec.Def, ") WHERE", ") WITH (ef_construction='64') WHERE", 1), RelOptions: tuned}
+	if drifts := Diff(m, live); len(drifts) != 1 || strings.Contains(drifts[0].Detail, "RENAME") {
+		t.Errorf("drifts %+v, want the parameter alone", drifts)
+	}
+
+	// What a primary key brings is not put right by an index.
+	const key = "context_blocks_pkey"
+	m = Manifest{Indexes: map[string]IndexSpec{key: Embedded().Indexes[key]}}
+	live = LiveSnapshot{Indexes: map[string]IndexSpec{key: {DefHash: "b"}}, IndexDefs: map[string]string{key: "CREATE UNIQUE INDEX " + key + " ON context_blocks (title)"}}
+	if drifts := Diff(m, live); len(drifts) != 1 || strings.Contains(drifts[0].Detail, "DROP") || !strings.Contains(drifts[0].Detail, "primary key") {
+		t.Errorf("drifts %+v, want one that gives no statement", drifts)
+	}
+}
+
+// TestManifestDefinitionsAreTheOnesHashed: the text of an index, which a finding
+// gives as the statement to run, is the definition the contract compares; and the
+// name it is built under beside another one is no longer than PostgreSQL takes.
+func TestManifestDefinitionsAreTheOnesHashed(t *testing.T) {
+	for name, spec := range Embedded().Indexes {
+		if sha256Hex(withoutOperatorParams(name, spec.Def)) != spec.DefHash {
+			t.Errorf("%s: def and def_hash are not of one definition: %s", name, spec.Def)
+		}
+		if len(name+besideSuffix) > 63 && migrationBuilding(name) != "" {
+			t.Errorf("%s%s is cut to 63 bytes", name, besideSuffix)
+		}
+	}
+}
+
+// TestDiff_AnIndexCtxdReplacesItself: the definition an earlier release gave the
+// name, which the daemon is about to replace, is nobody's to rename (issue #536).
+func TestDiff_AnIndexCtxdReplacesItself(t *testing.T) {
+	const (
+		name     = "idx_embedding_pending_sens"
+		before   = "CREATE INDEX " + name + " ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))"
+		declared = "CREATE INDEX " + name + " ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded) AND (NOT embed_parked))"
+	)
+	m := Manifest{Indexes: map[string]IndexSpec{name: {DefHash: sha256Hex(declared)}}}
+	live := LiveSnapshot{Indexes: map[string]IndexSpec{name: {DefHash: sha256Hex(before)}}, IndexDefs: map[string]string{name: before}}
+	drifts := Diff(m, live)
+	if len(drifts) != 1 || drifts[0].Class != ClassDefinitionDrift || drifts[0].Severity != SeverityParam {
+		t.Fatalf("drifts %+v, want one definition_drift/param", drifts)
+	}
+	if d := drifts[0].Detail; strings.Contains(d, "RENAME") || !strings.Contains(d, "Nothing to rename") {
+		t.Errorf("detail %q, want no advice to rename", d)
+	}
+	if got := Embedded().Indexes[name]; !got.definedAs(sha256Hex(declared)) {
+		t.Errorf("the manifest declares %s otherwise than this test", name)
+	}
+}
+
 // TestMigrationBuilding: the runbook pointer of an invalid index is the
 // migration of the highest version that builds it by name.
 func TestMigrationBuilding(t *testing.T) {
@@ -132,8 +213,10 @@ func TestMigrationBuilding(t *testing.T) {
 		"idx_blocks_scope_updated":          "195_blocks_scope_updated_index.sql",
 		"idx_blocks_scope_category_updated": "195_blocks_scope_updated_index.sql",
 		"idx_embedding_hnsw":                "115_hnsw_ef_construction_canonical.sql", // built in the baseline, rebuilt by 115
-		"idx_blocks_scope":                  "",                                       // a prefix of names, built by none
-		"context_blocks_pkey":               "",                                       // a primary key
+		"idx_embedding_pending_sens":        "212_embed_parked.sql",
+		"idx_blocks_embed_parked":           "212_embed_parked.sql",
+		"idx_blocks_scope":                  "", // a prefix of names, built by none
+		"context_blocks_pkey":               "", // a primary key
 	} {
 		if got := migrationBuilding(name); got != want {
 			t.Errorf("migrationBuilding(%q) = %q, want %q", name, got, want)

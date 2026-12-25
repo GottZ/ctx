@@ -311,28 +311,39 @@ done
 ( CTX_GATES_ROOM_WAIT=0; source "$GATES" ) >/dev/null 2>&1; same "CTX_GATES_ROOM_WAIT=0: accepted" "$?" 0
 ( CTX_GATES_SLOT_CPU=0; source "$GATES" ) >/dev/null 2>&1; same "CTX_GATES_SLOT_CPU=0: usage error 64" "$?" 64
 
-echo "== a package's time under -race against the unit job's per-binary limit in ci.yml"
-cat > "$T/ci.yml" <<'EOF'
-jobs:
-  unit-tests:
-    steps:
-      - run: |
-          PKG_TIMEOUT=12m
-          if [ nightly ]; then
-            PKG_TIMEOUT=18m
-          fi
-  integration-tests:
-    steps:
-      - run: PKG_TIMEOUT=99m
-EOF
-printf 'jobs:\n  unit-tests:\n    steps: []\n' > "$T/ci-none.yml"
-printf 'ok  \tgithub.com/GottZ/ctx/internal/oai\t361.204s\nok  \tgithub.com/GottZ/ctx/internal/handler\t721.5s\n' > "$T/race.log"
-same "the unit job's limits, pushes and pull requests first" "$(race_ci_limits "$T/ci.yml")" "12 18"
-same "ci.yml of this tree sets both" "$(race_ci_limits | wc -w)" 2
-out=$(race_warnings "$T/race.log" "$T/ci.yml")
-reject "361 s is inside a 12m limit" "$out" "internal/oai"
-expect "over the limit: the limits as ci.yml sets them" "$out" "internal/handler took 721.5s under -race here; CI allows 12m per binary on pushes and pull requests, 18m nightly (ci.yml unit job)"
-expect "no limit in ci.yml: said, not guessed" "$(race_warnings "$T/race.log" "$T/ci-none.yml")" "not checked against CI"
+echo "== a package's time under -race against the unit job's per-binary limits in ci.yml"
+ci() { # ci <file> <line…>: a ci.yml whose unit job has these lines, and another job that sets the same names
+  { printf 'jobs:\n  unit-tests:\n    steps:\n      - env:\n'; [ $# -lt 2 ] || printf '          %s\n' "${@:2}"
+    printf '  integration-tests:\n    env:\n      PKG_TIMEOUT_PUSH: 99m\n      PKG_TIMEOUT_NIGHTLY: 99m\n'; } > "$T/$1"
+}
+ci ci.yml "PKG_TIMEOUT_PUSH: 12m # quicker" "PKG_TIMEOUT_NIGHTLY: 18m"
+ci swapped.yml "PKG_TIMEOUT_NIGHTLY: 18m" "PKG_TIMEOUT_OTHER: 1m" "PKG_TIMEOUT_PUSH: 12m"
+ci seconds.yml "PKG_TIMEOUT_PUSH: 0h11m30s" "PKG_TIMEOUT_NIGHTLY: 1h"
+ci none.yml
+ci twice.yml "PKG_TIMEOUT_PUSH: 12m" "PKG_TIMEOUT_PUSH: 13m" "PKG_TIMEOUT_NIGHTLY: 18m"
+ci unread.yml "PKG_TIMEOUT_PUSH: \${{ matrix.t }}" "PKG_TIMEOUT_NIGHTLY: 18m"
+ci day-only.yml "PKG_TIMEOUT_PUSH: 12m" "PKG_TIMEOUT_NIGHTLY: 18"
+printf 'ok  \tgithub.com/GottZ/ctx/internal/oai\t361.204s\nok  \tgithub.com/GottZ/ctx/internal/handler\t721.5s\nok  \tgithub.com/GottZ/ctx/internal/store\t700s\n' > "$T/race.log"
+for v in "12m 720" "90s 90" "1h30m 5400" "08m 480"; do same "a Go duration: ${v% *}" "$(go_seconds "${v% *}")" "${v#* }"; done
+for v in "" 12 12.5m 12min "\$PKG_TIMEOUT"; do same "no whole Go duration: '$v'" "$(go_seconds "$v")" ""; done
+over="internal/handler took 721.5s under -race here; CI allows 12m per binary on pushes and pull requests, 18m nightly (ci.yml unit job)"
+for f in ci swapped; do
+  out=$(race_warnings "$T/race.log" "$T/$f.yml")
+  expect "$f.yml: over the limit, the limits as ci.yml names them" "$out" "$over"
+  reject "$f.yml: 361 s and 700 s are inside a 12m limit" "$out" "internal/oai"; reject "$f.yml: inside" "$out" "internal/store"
+done
+out=$(race_warnings "$T/race.log" "$T/seconds.yml")
+expect "a limit in hours, minutes and seconds" "$out" "internal/store took 700s under -race here; CI allows 0h11m30s per binary on pushes and pull requests, 1h nightly"
+for f in none twice unread; do
+  out=$(race_warnings "$T/race.log" "$T/$f.yml")
+  expect "$f.yml: no limit to read, said and not guessed" "$out" "sets no readable PKG_TIMEOUT_PUSH"; reject "$f.yml: no package is judged" "$out" "took"
+done
+out=$(race_warnings "$T/race.log" "$T/day-only.yml")
+expect "no nightly limit: said" "$out" "sets no readable PKG_TIMEOUT_NIGHTLY (18)"; expect "no nightly limit: the other one still holds" "$out" "CI allows 12m per binary on pushes and pull requests (ci.yml unit job)"
+push=$(go_seconds "$(race_ci_limit PKG_TIMEOUT_PUSH)"); night=$(go_seconds "$(race_ci_limit PKG_TIMEOUT_NIGHTLY)")
+same "ci.yml of this tree sets both, the nightly limit no shorter" "$([ -n "$push" ] && [ -n "$night" ] && [ "$night" -ge "$push" ] && echo yes)" yes
+# shellcheck disable=SC2016 # the text of ci.yml, not an expansion
+same "ci.yml of this tree passes them to go test" "$(grep -c -e 'PKG_TIMEOUT="$PKG_TIMEOUT_PUSH"$' -e 'PKG_TIMEOUT="$PKG_TIMEOUT_NIGHTLY"$' "$REPO/.github/workflows/ci.yml")" 2
 
 echo
 echo "gates_test: $PASS passed, $FAIL failed"

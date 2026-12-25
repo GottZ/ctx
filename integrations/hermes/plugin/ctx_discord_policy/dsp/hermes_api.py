@@ -18,6 +18,9 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env),
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
 process's environment reads it),
+``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
+``hermes_cli.plugins.discover_plugins`` and ``hermes_cli.plugins.get_plugin_manager`` (:func:`load_plugins`: loads a
+profile's plugins, which Hermes' gateway does with the same call),
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
 ``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
@@ -42,9 +45,12 @@ listed above (of ``_pending`` only the names its code refers to, :func:`_left_co
 
 from __future__ import annotations
 
+import bisect
+import codecs
 import contextlib
 import copy
 import errno
+import functools
 import json
 import os
 import re
@@ -68,7 +74,40 @@ class HermesUnavailable(RuntimeError):
 
 
 class ConfigNotWritable(RuntimeError):
-    """The Hermes configuration may not or could not be written; nothing was changed."""
+    """The Hermes configuration may not or could not be read or written. Hermes' writer can raise once it has replaced the
+    file: whether anything was changed the file itself says (``apply._as_it_was``)."""
+
+
+# ── one check, one look ──────────────────────────────────────────────────────────────────────────────
+
+_LOOKS: Optional[dict[tuple[str, ...], Any]] = None
+
+
+@contextlib.contextmanager
+def looking_once() -> Iterator[None]:
+    """Within the block what :func:`once` marks is asked for once: the look at a home (:func:`home_unreadable`), the list of
+    its skills (:func:`skill_names`), what Hermes ships. One check asks for each up to five times, and with thousands of skills
+    nothing else takes as long. For the checker's process (``dsp.managed.examine``), where a change meanwhile is seen by the
+    next check."""
+    global _LOOKS
+    _LOOKS = {}
+    try:
+        yield
+    finally:
+        _LOOKS = None
+
+
+def once(look: Any) -> Any:
+    @functools.wraps(look)
+    def taken(*args: Any, **options: Any) -> Any:
+        if _LOOKS is None or options:
+            return look(*args, **options)
+        key = (look.__name__, *map(str, args))
+        if key not in _LOOKS:
+            _LOOKS[key] = look(*args)
+        return _LOOKS[key]
+
+    return taken
 
 
 # ── homes and profiles ───────────────────────────────────────────────────────────────────────────────
@@ -166,6 +205,26 @@ def plugin_data_dir(home: Optional[Path] = None) -> Path:
     return path
 
 
+def load_plugins(home: os.PathLike | str) -> bool:
+    """The plugins of the profile at ``home`` are loaded in this process, as Hermes loads them for the first message there
+    (``hermes_cli.plugins.discover_plugins``: does nothing where they are); whether this plugin's copy is among them. Where
+    Hermes looked for them before and did not find it, as the profile had no configuration then, it looks once more."""
+    try:
+        from hermes_cli.plugins import discover_plugins, get_plugin_manager
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_cli.plugins.discover_plugins: {exc}") from exc
+
+    def there() -> bool:
+        return any(p.get("name") == PLUGIN and p.get("enabled") and not p.get("error")
+                   for p in get_plugin_manager().list_plugins())
+
+    with home_override(home):
+        discover_plugins()
+        if not there():
+            discover_plugins(force=True)
+        return there()
+
+
 # ── configuration ────────────────────────────────────────────────────────────────────────────────────
 
 def config_path(home: os.PathLike | str) -> Path:
@@ -173,11 +232,14 @@ def config_path(home: os.PathLike | str) -> Path:
 
 
 def managed_system() -> Optional[str]:
-    """Name of the package manager that owns this Hermes, or None (configuration writable)."""
+    """Name of the package manager that owns this Hermes, or None (configuration writable). Hermes reads the marker of this
+    process's home for it (:data:`MANAGED_MARKER`), which is looked at first (:func:`_refuse_what_waits`)."""
     try:
         from hermes_cli import config as hc
     except ImportError as exc:
         raise HermesUnavailable(f"hermes_cli.config: {exc}") from exc
+    home = current_home()
+    _refuse_what_waits(home, [home / MANAGED_MARKER])
     if not hc.is_managed():
         return None
     with contextlib.suppress(Exception):
@@ -188,7 +250,9 @@ def managed_system() -> Optional[str]:
 
 def read_config_raw(home: os.PathLike | str) -> dict[str, Any]:
     """``config.yaml`` of ``home`` exactly as written (comment-preserving document, no defaults); ``{}`` when
-    the file does not exist. Raises ``ConfigNotWritable`` when it exists but cannot be read or parsed."""
+    the file does not exist. Raises ``ConfigNotWritable`` when it exists but cannot be read or parsed, and before Hermes is
+    asked where its read would wait (:func:`_refuse_what_waits`)."""
+    _refuse_what_waits(home)
     try:
         from hermes_cli.config import require_readable_config_before_write
     except ImportError as exc:
@@ -217,6 +281,7 @@ def write_config_raw(home: os.PathLike | str, document: dict[str, Any]) -> None:
     except ImportError as exc:
         raise HermesUnavailable(f"hermes_cli.config.atomic_config_replace: {exc}") from exc
     path = config_path(home)
+    _refuse_what_waits(home)
     try:
         with home_override(home):
             atomic_config_replace(path, document)
@@ -224,6 +289,44 @@ def write_config_raw(home: os.PathLike | str, document: dict[str, Any]) -> None:
         raise ConfigNotWritable(f"{path}: {exc}") from exc
     with contextlib.suppress(OSError):
         path.chmod(0o600)
+
+
+# What Hermes opens of a home when it reads or writes the home's configuration for the plugin: the file; the marker of a
+# package manager (``hermes_constants.get_managed_system``: ``exists()``, then read whole; on the first load of a home's
+# configuration and at every write; 0.23.2, 1.0.6 to 1.0.8 and main); and the newest copy of the file of each reason
+# (:func:`_copies_read`).
+MANAGED_MARKER = ".managed"
+
+
+def _refuse_what_waits(home: os.PathLike | str, paths: Optional[list[Path]] = None) -> None:
+    """Raise ``ConfigNotWritable`` where a file Hermes is about to open for :func:`read_config_raw` or
+    :func:`write_config_raw` (or one of ``paths`` of ``home``) is a FIFO or a device, leads into :data:`_VIRTUAL_ROOTS` from a home outside (``/dev/shm`` holds
+    files as any other folder does; a folder or a socket in its place fails Hermes' open at once), or is
+    larger than all Hermes may read whole of a member profile's home (:data:`HOME_READ_BYTES`): Hermes opens it as it is
+    and reads it whole, and that would wait, not end or not fit, with the plugin's configuration lock held. The
+    member-profile check looks at its home before that, more closely (:func:`home_unreadable`); an operators' profile, the
+    profiles a ``release`` gives back, the withdrawal's timer and the default profile's file have no other look."""
+    home = Path(home)
+    inside = _virtual(home)
+    if paths is None:
+        # any number of entries: this is no look at the home, and the default profile's has what it has
+        paths = [config_path(home), home / MANAGED_MARKER, *_copies_read(home, _Budget(sys.maxsize))]
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue                      # not there, or nothing that opens: Hermes' own error says so
+        what = _kind(info.st_mode)
+        if what in ("a folder", "a socket"):
+            continue
+        if what is None and not inside and _virtual(path) and not os.path.realpath(path).startswith("/dev/shm/"):
+            what = VIRTUAL
+        if what:
+            raise ConfigNotWritable(f"{shown(path)} is {what}, not a regular file: Hermes would wait on it when it reads "
+                                    "the profile's configuration; make it a regular file or remove it")
+        if info.st_size > HOME_READ_BYTES:
+            raise ConfigNotWritable(f"{shown(path)} is larger than {HOME_READ_BYTES} bytes: Hermes would read it whole when "
+                                    "it reads the profile's configuration; make it smaller or remove it")
 
 
 def keep_good_copy(home: os.PathLike | str) -> Optional[str]:
@@ -265,7 +368,7 @@ def keep_good_copy(home: os.PathLike | str) -> Optional[str]:
                 newest = list_config_backups(path, "good")[:1]
                 if not newest:
                     return f"Hermes keeps no good copy of {path}"
-                copied = newest[0].read_bytes()
+                copied = read_small(newest[0])
                 saved_meanwhile = (f"Hermes' newest good copy of {path} is a version of the file saved while the "
                                    "plugin applied, not the one this run checked; the next check reads it")
                 if copied == data:
@@ -299,9 +402,8 @@ def yaml_mapping(data: bytes, *, nested: bool = True) -> Optional[dict[str, Any]
     """``data`` as the text Hermes' readers parse (:func:`_hermes_text`: UTF-8, a byte order mark dropped, universal
     newlines) parsed by Hermes' safe loader (``hermes_yaml.safe_load``, published plugin API; PyYAML's where Hermes is
     not importable, the plugin's unit tests) when it is a mapping, else None (also when it does not parse, is no UTF-8,
-    Hermes' readers read it two ways, or, with ``nested``, it is nested deeper
-    than Hermes' loader, written in C, takes without ending the process on Python 3.11 to 3.13: :func:`_yaml_shape`;
-    Hermes' own catalog is read without that look, as Hermes reads it)."""
+    Hermes' readers read it two ways, or, with ``nested``, it is beyond what the check has Hermes' loader parse:
+    :func:`_yaml_shape`; Hermes' own catalog is read without that look, as Hermes reads it)."""
     try:
         try:
             from hermes_yaml import safe_load
@@ -310,7 +412,7 @@ def yaml_mapping(data: bytes, *, nested: bool = True) -> Optional[dict[str, Any]
 
             safe_load = yaml.safe_load
         text = _hermes_text(data)
-        if text is None or (nested and _yaml_shape(text) == TOO_NESTED):
+        if text is None or (nested and _yaml_shape(text) is not None):
             return None
         loaded = safe_load(text)
     except Exception:
@@ -341,19 +443,48 @@ def _made_just_now(name: str) -> bool:
 def read_config_plain(home: os.PathLike | str, *, distinct: bool = True) -> Optional[dict[str, Any]]:
     """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping, or holds more
     values than :func:`to_plain` copies, or (with ``distinct``, the member-profile check's reading) two keys of one
-    mapping that read as one (used by checks that must treat every such case as 'not configured'). A reader of the
-    default profile's own file passes ``distinct=False``: it takes such a file as before."""
+    mapping that read as one (used by checks that must treat every such case as 'not configured';
+    :func:`config_read_problem` says which case it is). A reader of the default profile's own file passes
+    ``distinct=False``: it takes such a file as before. So do two readers of a member profile's own file, where that is
+    the closed side: ``hooks.holds_stream``, which would let the profile's answers stream past the filter if it read
+    nothing, and ``tools._named_for_discord``; the check refuses the profile whatever they answer."""
+    return _read_plain(home, distinct)[0]
+
+
+def config_is_empty(home: os.PathLike | str) -> bool:
+    """Whether ``config.yaml`` of ``home`` is not there, or holds nothing but comments: it reads as no mapping
+    (:func:`read_yaml_cached` answers None), and nothing about it is unknown."""
+    try:
+        text = read_small(config_path(home), limit=_WHOLE_FILE).decode("utf-8-sig")
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+    return all(not line.strip() or line.lstrip().startswith("#") for line in text.splitlines())
+
+
+MISSING_CONFIG = "missing"
+
+
+def config_read_problem(home: os.PathLike | str) -> Optional[str]:
+    """Why :func:`read_config_plain` answers None for a member profile's ``config.yaml``: :data:`MISSING_CONFIG`, or the
+    reader's own words (Hermes' reader refuses the file, or the plain copy the check compares cannot hold it: two keys
+    that read as one, more values than it copies); None where it reads."""
+    return _read_plain(home, True)[1]
+
+
+def _read_plain(home: os.PathLike | str, distinct: bool) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     path = config_path(home)
     try:
         if not path.is_file():
-            return None
-    except OSError:                       # it cannot be looked at: unreadable
-        return None
+            return None, MISSING_CONFIG
+    except OSError as exc:                # it cannot be looked at: unreadable
+        return None, shown(exc)
     try:
         data = read_config_raw(home)
-        return to_plain(data, distinct=distinct) if isinstance(data, dict) else None
-    except (ConfigNotWritable, HermesUnavailable, ValueError):
-        return None
+        return (to_plain(data, distinct=distinct), None) if isinstance(data, dict) else (None, "it holds no mapping")
+    except (ConfigNotWritable, HermesUnavailable, ValueError) as exc:
+        return None, shown(exc)
 
 
 # The most values :func:`to_plain` copies. A YAML alias repeats a part of the document wherever it stands, and Hermes'
@@ -423,7 +554,9 @@ def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None, *,
     (:func:`_hermes_text`), cached by the file's signature (mtime, ctime, size, inode); None when missing, unreadable,
     no regular file, larger than ``limit`` bytes (when given), read two ways by Hermes' readers, no mapping, or more
     values than :func:`to_plain` copies (or, with ``distinct``, two of its keys read as one: a member profile's file;
-    the default profile's own readers pass ``distinct=False``). Read without blocking (:func:`read_small`), so a FIFO put
+    the default profile's own readers pass ``distinct=False``). With ``limit`` also None where the document is beyond what
+    the check has Hermes' loader parse (:func:`_yaml_shape`); without (the default profile's file, which the bot runs by)
+    only where it is nested too deep. Read without blocking (:func:`read_small`), so a FIFO put
     in its place after the signature was taken cannot stall the caller. For hot paths (hooks)."""
     path = Path(path)
     try:
@@ -433,7 +566,8 @@ def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None, *,
     if limit is not None and st.st_size > limit:
         return None
     signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-    cached = _YAML_CACHE.get(f"{path}\0{distinct}")
+    kept = f"{path}\0{distinct}\0{limit is None}"        # a document beyond the look's bounds is one only without a limit
+    cached = _YAML_CACHE.get(kept)
     if cached is not None and cached[0] == signature:
         return cached[1]
     try:
@@ -446,11 +580,12 @@ def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None, *,
         # the text Hermes' readers parse (a byte order mark dropped; a file they read two ways is none)
         text = _hermes_text(read_small(path, limit=_WHOLE_FILE if limit is None else limit))
         # Hermes' loader is written in C and ends the process on a document nested too deep (Python 3.11 to 3.13)
-        data = None if text is None or _yaml_shape(text) == TOO_NESTED else safe_load(text)
+        beyond = _yaml_shape(text) if text is not None else TWO_WAYS
+        data = safe_load(text) if beyond is None or (limit is None and beyond not in (TOO_NESTED, TWO_WAYS)) else None
         value = to_plain(data, distinct=distinct) if isinstance(data, dict) else None
     except Exception:
         value = None
-    _YAML_CACHE[f"{path}\0{distinct}"] = (signature, value)
+    _YAML_CACHE[kept] = (signature, value)
     return value
 
 
@@ -530,6 +665,7 @@ def hermes_available() -> bool:
     return True
 
 
+@once
 def platform_names() -> frozenset[str]:
     """Every name the running Hermes takes as a platform (as ``Platform(key)`` compares keys: stripped, lower case),
     read anew on each call: ``gateway.config.Platform``'s members, the bundled platform plugins its ``_missing_``
@@ -632,6 +768,7 @@ def _left_core_platform_names() -> set[str]:
     return names
 
 
+@once
 def platform_env_names() -> frozenset[str]:
     """The ``.env`` names Hermes takes as a platform adapter's setting or credential, whatever category its own list
     files them under (``hermes_cli.config.OPTIONAL_ENV_VARS`` files ``RAFT_PROFILE`` under ``setting``, and the names of
@@ -819,12 +956,53 @@ HOME_YAML_BYTES = 4 << 20      # YAML the look parses, together: config.yaml and
                                # plugins/, frontmatter, the YAML Hermes reads in a turn
 HOME_YAML_DEPTH = 100          # nesting of the collections of one YAML document
 HOME_VALUES = 100_000      # values of one YAML document with its aliases expanded (:func:`to_plain` counts the same way)
+# What was found to cost the readers of a document more than time that grows with its length (#738, point 2): Hermes' loader
+# (ruamel's C parser, the pure one where C stops), its comment-preserving reader and writer, its view of a profile's file
+# for a turn, and the check's own steps, over about 5 900 forms of scalars, keys and documents, each at two lengths, and
+# what an independent reader found beside them. Each bound is far from a real profile (a time has 8 characters, a tag or a
+# merge key is rare), and a few of each cost nothing.
+HOME_NUMBER = 64           # characters of one number: a base-60 number (YAML 1.1's ``1:20:30``) and the text of a long
+                           # number cost the square of their length (524 313 bytes: 8.5 s a load)
+HOME_NUMBER_KEYS = 1_000   # keys of one document that are numbers, aliases expanded: Python's hash of a number is the number (modulo
+                           # 2**61 - 1), so numbers can be chosen to meet in one place of a mapping, which then costs the
+                           # square of their count; the hash of a text cannot (it is salted)
+HOME_TAGGED = 64           # values of one document written with a tag (``!`` alone too), or ``.nan``, aliases expanded: Hermes'
+                           # writer takes a text tagged ``!!str`` and a number that is none for changed, and goes through
+                           # its whole list
+HOME_COPIED = HOME_VALUES  # what Hermes' writer copies for the anchored blocks (``&name``) of one document: the values and
+                           # comment lines each holds, so one once for each anchored block around it, and of a list in one
+                           # its entries and comment lines once for each entry (12 KB of one anchored list: 26 s a write,
+                           # with the configuration lock held)
+HOME_MERGES = 64           # merge keys (``<<``) of one document, and the blocks a list under one names: the comment-preserving
+                           # reader looks for each among all the others that merge the same block
+HOME_REFS = 64             # ``${`` of one document's texts, aliases written out: Hermes' reference pattern (``\${([^}]+)}``)
+                           # tries one that nothing closes to the end of the text, warns in the log about each it cannot fill
+                           # in, each time it reads the file, and writes a value of the ``.env`` out for the others; a member
+                           # profile may carry one only as a provider's key, address or header
+HOME_FOLDED = 1_000        # lines of one document's folded texts (``>``): Hermes' writer marks each line's end in the text, and
+                           # copies the whole text for each
+HOME_COMMENTS = 5_000      # comment lines in a row (Hermes' example configuration, all of it commented out, has 2 400): the
+                           # comment-preserving reader joins them one by one, and copies what it has for each
+# What no event of a parser says, or only once it is paid for, and what a reader says about a value: the parsers read every
+# directive before their first event, a tag stands in the events with the prefix its directive gives it written out, and the
+# loader warns about single values, each time with several lines and a piece of the file, in the log and kept in memory.
+HOME_DIRECTIVES = 64       # lines of one text that start with ``%`` (YAML's directives): the C parser compares each ``%TAG``
+                           # with all before it (1 MB of them: 37 s a load); no file Hermes writes has one
+HOME_WARNED = 64           # values of a home's documents together the loader warns about: an anchor name used again (``&a``), and a number with
+                           # an exponent and no dot (``1e5``); 256 KB of either wrote 25 to 34 MB a load
+HOME_TEXT = HOME_YAML_BYTES    # characters of one document's texts and tags with its aliases and the prefixes of its ``%TAG``
+                               # lines written out: each place one stands is expanded, searched and written as a text of its
+                               # own (256 KB of one long prefix and the lists tagged with it took the loader 3.5 GB). This
+                               # and HOME_VALUES hold for the documents of a home together: a turn reads many of them
+HOME_ENV_NAMES = 1_000     # names a home's ``.env`` and ``.op.env`` set, together: Hermes copies the names so far for each
+                           # (2 000 names: 3.8 s a check); its own example file has 140
+HOME_ENV_LINES = 5_000     # lines of the two together: Hermes reads each about thirty times a check
 # The files Hermes reads under skills/ while the check runs (its skill finder; DESCRIPTION.md when it builds a prompt):
 # the others there (references, scripts, assets) it does not open, so their size is no bound.
 SKILL_INDEX_FILES = ("SKILL.md", "DESCRIPTION.md")
 
 # What :func:`home_unreadable` says beside the kind of a file that is no regular file.
-UNLISTED = "a folder the check cannot list"     # a folder of LEFT_CORE_FOLDERS
+UNLISTED = "a folder the check cannot list"     # one Hermes opens files in by their names
 TOO_MANY = "too many entries"                   # more than HOME_ENTRIES
 TOO_DEEP = "too deep"                           # a folder more than HOME_DEPTH below skills/
 LOOP = "a loop of links"                        # a link under skills/ to a folder it is in
@@ -834,6 +1012,51 @@ TOO_NESTED = "nested too deep"                  # a YAML document nested deeper 
 TOO_MANY_VALUES = "too many values"             # a YAML document, more than HOME_VALUES values with its aliases expanded
 VIRTUAL = "a link into /proc, /sys or /dev"     # a file Hermes reads whole that a link takes there
 TWO_WAYS = "read two ways"                      # a YAML file that starts with more than one byte order mark
+LONG_NUMBER = "a number too long"
+NUMBER_KEYS = "too many keys that are numbers"
+LIST_AS_KEY = "a list as a key"
+TAGGED = "too many tagged values"
+TAGGED_BLOCK = "a block tagged as one value"
+MERGES = "too many merge keys"
+COPIED = "anchored blocks that hold too much"
+REFS = "too many references"
+FOLDED = "folded texts of too many lines"
+COMMENTS = "too many comment lines in a row"
+DIRECTIVES = "too many lines that start with %"
+WARNED = "too many values its loader warns about"
+TOO_MUCH_TEXT = "too much text"
+ENV_NAMES = "too many names"
+ENV_TEXT = "references that grow too far"
+ENV_SPACES = "too many spaces in a row"
+# What a YAML document costs its readers more than its length by (:func:`_yaml_shape`): what it holds, and the remedy.
+COSTLY = {
+    LONG_NUMBER: (f"a number of more than {HOME_NUMBER} characters (YAML also reads 1:20:30 as one)",
+                  "put it in quotes if it is text, else write it shorter"),
+    NUMBER_KEYS: (f"more than {HOME_NUMBER_KEYS} keys that are numbers, not text",
+                  "put them in quotes if they are ids, else take them out"),
+    LIST_AS_KEY: ("a mapping with a list as a key", "write each key as one text"),
+    TAGGED: (f"more than {HOME_TAGGED} values with a tag (!!str) or numbers .nan",
+             "put the texts in quotes in place of the tag, and take the numbers out"),
+    TAGGED_BLOCK: ("a block with the tag of one value (!!int, !!str)", "write the value itself"),
+    MERGES: (f"more than {HOME_MERGES} merge keys (<<) or blocks merged by them", "write the settings out where they belong"),
+    COPIED: (f"blocks with an anchor (&name) that come to more than {HOME_COPIED} values and comment lines, a list in one "
+             "counted once for each of its entries (about 300 entries at most)",
+             "write such lists and blocks without an anchor"),
+    REFS: (f"more than {HOME_REFS} '${{' (references), its YAML aliases written out", "write the texts without them"),
+    FOLDED: (f"folded texts ('>') of more than {HOME_FOLDED} lines", "write them as blocks of lines ('|')"),
+    COMMENTS: (f"more than {HOME_COMMENTS} comment lines in a row", "take some of them out"),
+    DIRECTIVES: (f"more than {HOME_DIRECTIVES} lines that start with '%' (YAML directives)", "take them out"),
+    WARNED: (f"more than {HOME_WARNED} anchors named like another (&name) or numbers with an exponent and no dot (1e5), with "
+             "the YAML files of the home before it",
+             "give each anchor a name of its own, and write such numbers with a dot (1.0e5)"),
+    TOO_MUCH_TEXT: (f"more than {HOME_TEXT} characters of text once its YAML aliases and %TAG lines are written out, with "
+                    "the YAML files of the home before it", "write it without such aliases and lines"),
+    ENV_NAMES: (f"more than {HOME_ENV_NAMES} names or {HOME_ENV_LINES} lines, .env and .op.env together",
+                "take out what the profile does not need"),
+    ENV_SPACES: ("long rows of spaces that Hermes' parser of the .env takes too long over", "take the spaces out"),
+    ENV_TEXT: (f"${{...}} references that come to more than {HOME_TEXT} characters once Hermes fills them in from the .env",
+               "write the values out where they are needed"),
+}
 
 
 def bound_text(what: str) -> str:
@@ -841,7 +1064,8 @@ def bound_text(what: str) -> str:
     return {TOO_LARGE: f"larger than {SMALL_FILE_LIMIT} bytes",
             TOO_NESTED: f"nested more than {HOME_YAML_DEPTH} deep",
             TOO_MANY_VALUES: f"more than {HOME_VALUES} values with its YAML aliases expanded",
-            TWO_WAYS: "more than one byte order mark at its start, so Hermes' readers read it two ways"}.get(what, what)
+            TWO_WAYS: "more than one byte order mark at its start, so Hermes' readers read it two ways",
+            **{what: text for what, (text, _remedy) in COSTLY.items()}}.get(what, what)
 
 
 class HomeTooLarge(RuntimeError):
@@ -856,10 +1080,15 @@ class HomeTooLarge(RuntimeError):
 
 
 class _Budget:
-    """The entries a look at one home may still list (:data:`HOME_ENTRIES`)."""
+    """The entries a look at one home may still list (:data:`HOME_ENTRIES`), and the folders it could not list
+    (``unlisted``)."""
 
-    def __init__(self) -> None:
-        self.left = HOME_ENTRIES
+    def __init__(self, entries: Optional[int] = None) -> None:
+        self.left = HOME_ENTRIES if entries is None else entries
+        self.unlisted: list[Path] = []
+
+    def named(self) -> list[tuple[Path, str]]:
+        return [(folder, UNLISTED) for folder in self.unlisted]
 
     def take(self, top: Path) -> None:
         self.left -= 1
@@ -870,8 +1099,8 @@ class _Budget:
 def _listing(folder: Path, budget: _Budget, top: Path) -> list[tuple[str, bool]]:
     """``(name, whether it is a folder, links followed)`` of each entry of ``folder``, each one taken from ``budget``
     (``top``: the folder the finding names); what was listed until a listing fails, [] where it cannot be listed (not
-    there, no folder, not allowed), as Hermes' own walk passes such a folder over. An entry that cannot be looked at
-    counts as no folder (a file whose look fails later)."""
+    there, no folder, not allowed). One that is there and cannot be listed is noted in ``budget.unlisted``. An entry that
+    cannot be looked at counts as no folder (a file whose look fails later)."""
     found: list[tuple[str, bool]] = []
     try:
         with os.scandir(folder) as entries:
@@ -883,37 +1112,24 @@ def _listing(folder: Path, budget: _Budget, top: Path) -> list[tuple[str, bool]]
                     is_dir = False
                 found.append((entry.name, is_dir))
     except OSError:
-        pass
+        if os.path.isdir(folder):
+            budget.unlisted.append(folder)
     return found
 
 
 def left_core_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
     """The files of ``home`` Hermes' left-core reading may open (:data:`LEFT_CORE_FILES`, and each ``*.json`` of
     :data:`LEFT_CORE_FOLDERS` whose name Hermes takes as an account: not starting with a dot), whether they exist or
-    not. A folder of :data:`LEFT_CORE_FOLDERS` that is there and cannot be listed is given itself
-    (:func:`left_core_unreadable` names it): Hermes opens an account's file in it by its name, which a process that may
-    search the folder but not list it can do, so what is there cannot be looked at. Each entry listed is taken from
-    ``budget`` (a new one of :data:`HOME_ENTRIES` without): raises :class:`HomeTooLarge` beyond it."""
+    not. Each entry listed is taken from ``budget`` (a new one of :data:`HOME_ENTRIES` without): raises
+    :class:`HomeTooLarge` beyond it."""
     home = Path(home)
     budget = budget if budget is not None else _Budget()
     paths = [home / name for name in LEFT_CORE_FILES]
-    paths += [home / name for name in LEFT_CORE_FOLDERS if _unlisted(home / name)]
     for name in LEFT_CORE_FOLDERS:
         folder = home / name
         paths += sorted(folder / entry for entry, _is_dir in _listing(folder, budget, folder)
                         if entry.endswith(".json") and not entry.startswith("."))
     return paths
-
-
-def _unlisted(folder: Path) -> bool:
-    """Whether ``folder`` is there, a folder, and cannot be listed by this process."""
-    try:
-        if not stat.S_ISDIR(os.stat(folder).st_mode):
-            return False
-        with os.scandir(folder):
-            return False
-    except OSError:
-        return os.path.isdir(folder)
 
 
 # Files of a member profile's home the rest of the member-profile check has Hermes open, beside those of
@@ -922,7 +1138,7 @@ def _unlisted(folder: Path) -> bool:
 # :func:`home_paths` the manifests under ``plugins/`` and every file under ``skills/`` (Hermes' skill finder walks that
 # tree, links followed, and reads each ``SKILL.md``). A contract test records every file the whole check opens with a
 # blocking open and fails on one not named here.
-HOME_FILES = ("auth.lock",)
+HOME_FILES = ("auth.lock", "config.yaml.lock")      # the second beside config.yaml where Hermes writes it (1.0.6 and newer)
 # Files of a member profile's home Hermes reads whole outside the check's own questions, before or in a member's turn:
 # ``SOUL.md`` (``hermes_cli/config.py:_ensure_default_soul_md`` on the first load of the home's configuration in a
 # process, the member-profile check's own included, without a time limit; ``agent/prompt_builder.py:load_soul_md`` in
@@ -932,7 +1148,24 @@ HOME_FILES = ("auth.lock",)
 # Hermes reads beside ``.env`` (``hermes_cli/env_loader.py``: it fills what ``.env`` leaves unset, in a process that
 # runs in the profile and in the profile's secret-source hydration), found by the contract test that records what
 # Hermes reads to prepare a member's turn; its names are checked like those of ``.env``.
-HOME_READ_FILES = ("SOUL.md", ".op.env")
+# ``.managed`` (:data:`MANAGED_MARKER`): Hermes reads it on the first load of a home's configuration in a process, the
+# member-profile check's own included, and whenever it writes the file (#738: a FIFO there held the check, and an apply
+# with the configuration lock).
+# Hermes main (a223631c1d15, ``tools/skill_revocation.py``) asks for each skill whether it was revoked since: from the saved
+# list of the profile and from the record of what the skills hub installed (``.hub/lock.json``) of every folder at or above
+# the skill, read whole while the check runs. Hermes writes both itself and they grow (the list it ships has 128 KB), so
+# only what it may read of the home altogether bounds them (:data:`HOME_READ_BYTES`), not the bound of one file.
+HUB_LOCK, REVOKED = (".hub", "lock.json"), ("cache", "revoked-skills.json")      # the last two parts of such a path
+HOME_READ_FILES = ("SOUL.md", ".op.env", MANAGED_MARKER, "/".join(REVOKED), "/".join(HUB_LOCK),
+                   "/".join(("skills", *HUB_LOCK)))
+
+# Where Hermes keeps state of its own in a profile's home, which it opens by names that change with the release while it
+# prepares and runs a member's turn, and which the check never has it read (#738, point 1: ``models_dev_cache.json`` at the
+# top, prompt-cache routes, endpoint probes and token costs in ``cache/``, the desktop bot's lease; the session registry in
+# ``runtime/`` and the index of sent messages in ``state/`` while a message is dispatched). What of it hangs Hermes is
+# Hermes' to fix; what the check can say at no risk for a healthy profile is that an entry directly there is no file one
+# can read: by kind, whatever its name, never opened (:func:`_state_unreadable`).
+STATE_FOLDERS = ("", "cache", "bot-desktop", "runtime", "state")
 
 # YAML Hermes reads from a profile's home in a member's routed turn beside config.yaml, the manifests and the skills'
 # frontmatter (the fremd review of 4.2.5, executed on main, 1.0.6 and 0.23.2: 1 153 bytes of aliases in
@@ -948,10 +1181,14 @@ HOME_READ_FILES = ("SOUL.md", ".op.env")
 # ``display`` section names (``path``, ``paths``) are locked keys of the allowlist instead.
 YAML_SUFFIXES = (".yaml", ".yml")
 HOME_YAML_FOLDERS = ("status_phrases", "status_phrases.yaml", "locales", "skins", "proxy")
-# Hermes' copies of config.yaml (``hermes_cli/config_backups.py``: ``backups/config/config.yaml.<reason>.<time>``, and
-# older copies beside the file), the newest good one parsed with Hermes' loader when the file breaks
-# (``load_newest_good_backup``) and read while a turn's configuration loads: YAML too, whatever their suffix.
-CONFIG_COPIES = ("backups/config",)
+# Hermes' copies of config.yaml (``hermes_cli/config_backups.py``: ``backups/config/config.yaml.<reason>.<time>``). Of each
+# reason it reads the newest one whole, to compare the file with it before it makes the next (``backup_config``: ``good``
+# after a file that parses, ``corrupt`` after one that does not, others before a change of its own); it parses one, the
+# newest ``good`` one, when the file breaks (``load_newest_good_backup``: older ones are not tried). The same on 0.23.2,
+# 1.0.6 to 1.0.8 and main. The rest it moves and removes by name only.
+CONFIG_COPIES = "backups/config"
+GOOD_COPY = "config.yaml.good."
+_LEGACY_CORRUPT = re.compile(r"config\.yaml\.corrupt\..*\.bak", re.DOTALL)     # beside the file: moved there before it is read
 
 
 def _yaml_name(name: str) -> bool:
@@ -960,17 +1197,18 @@ def _yaml_name(name: str) -> bool:
     return name.lower().endswith(YAML_SUFFIXES)
 
 
-def home_paths(home: Path) -> list[Path]:
+def home_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
     """Every file of ``home`` the member-profile check has Hermes open, or opens itself with a blocking read:
     :func:`left_core_paths`, :data:`HOME_FILES`, :data:`HOME_READ_FILES`, ``plugin.yaml`` and ``plugin.yml`` of each
     folder under ``plugins/``,
-    the YAML files Hermes reads in a member's turn (:func:`_home_yaml`), and every file under ``skills/``, walked as
+    the YAML files Hermes reads in a member's turn (:func:`_home_yaml`), the copies of ``config.yaml`` it opens
+    (:func:`_copies_read`), and every file under ``skills/``, walked as
     Hermes walks it, links followed, every path a link makes counted (each
-    path Hermes' walk can take is one of these; a folder that cannot be listed is passed over, as Hermes' walk passes it
-    over). Without recursion. Raises :class:`HomeTooLarge` where the entries listed exceed :data:`HOME_ENTRIES`, a
-    folder is more than :data:`HOME_DEPTH` below ``skills/``, or a link under ``skills/`` leads to a folder it is in."""
+    path Hermes' walk can take is one of these). A folder that cannot be listed is noted in ``budget`` (a new one of
+    :data:`HOME_ENTRIES` without). Without recursion. Raises :class:`HomeTooLarge` where the entries listed exceed
+    :data:`HOME_ENTRIES`, a folder is more than :data:`HOME_DEPTH` below ``skills/``, or a link under ``skills/`` leads to a folder it is in."""
     home = Path(home)
-    budget = _Budget()
+    budget = budget if budget is not None else _Budget()
     paths = left_core_paths(home, budget) + [home / name for name in HOME_FILES + HOME_READ_FILES]
     plugins = home / "plugins"
     folders = sorted(name for name, is_dir in _listing(plugins, budget, plugins) if is_dir)
@@ -981,8 +1219,8 @@ def home_paths(home: Path) -> list[Path]:
         platforms = plugins / "platforms"
         found = sorted(name for name, is_dir in _listing(platforms, budget, platforms) if is_dir)
         paths += [platforms / name / manifest for name in found for manifest in MANIFESTS]
-    paths += _home_yaml(home, budget)
-    return paths + _skill_files(home / "skills", budget)
+    paths += _home_yaml(home, budget) + _copies_read(home, budget)
+    return list(dict.fromkeys(paths + _skill_files(home / "skills", budget)))
 
 
 def _home_yaml(home: Path, budget: _Budget) -> list[Path]:
@@ -990,21 +1228,32 @@ def _home_yaml(home: Path, budget: _Budget) -> list[Path]:
     what is no regular file :func:`_unreadable` names), each entry listed taken from ``budget``; ``config.yaml`` and
     the files :func:`left_core_paths` gives are left to them."""
     known = {home / name for name in LEFT_CORE_FILES}
-    found = [home / name for name, is_dir in _listing(home, budget, home) if not is_dir and _yaml_name(name)
-             or not is_dir and name.startswith("config.yaml.")]
+    found = [home / name for name, is_dir in _listing(home, budget, home) if not is_dir and _yaml_name(name)]
     for folder in HOME_YAML_FOLDERS:
         found += [home / folder / name for name, is_dir in _listing(home / folder, budget, home / folder)
                   if not is_dir and _yaml_name(name)]
-    for folder in CONFIG_COPIES:
-        found += [home / folder / name for name, is_dir in _listing(home / folder, budget, home / folder)
-                  if not is_dir and name.startswith("config.yaml.")]
     return sorted(path for path in found if path not in known)
+
+
+def _copies_read(home: Path, budget: _Budget) -> list[Path]:
+    """The copies of ``config.yaml`` of ``home`` Hermes opens (:data:`CONFIG_COPIES`), as it picks them
+    (``list_config_backups``: the regular files of a reason, links followed, the last by name), and those beside the file it
+    moves there first. A reason is what stands before the next dot; Hermes has none that holds one."""
+    copies = home / CONFIG_COPIES
+    newest: dict[str, str] = {}
+    for name, is_dir in _listing(copies, budget, copies):
+        if not is_dir and name.startswith("config.yaml."):
+            reason = name.split(".", 3)[2]
+            if name > newest.get(reason, "") and os.path.isfile(copies / name):
+                newest[reason] = name
+    top = _listing(home, _Budget(sys.maxsize), home)       # a look has counted its entries already (:func:`_home_yaml`)
+    beside = [home / name for name, is_dir in top if not is_dir and _LEGACY_CORRUPT.fullmatch(name)]
+    return sorted([copies / name for name in newest.values()] + beside)
 
 
 def _home_yaml_file(home: Path, path: Path) -> bool:
     """Whether ``path`` is one of :func:`_home_yaml`'s files of ``home`` (parsed whole by the look)."""
-    if path.name.startswith("config.yaml.") and (path.parent == home
-                                                 or any(path.parent == home / folder for folder in CONFIG_COPIES)):
+    if path.name.startswith(GOOD_COPY) and path.parent == home / CONFIG_COPIES:
         return True
     return _yaml_name(path.name) and (path.parent == home or (path.parent.parent == home
                                                               and path.parent.name in HOME_YAML_FOLDERS))
@@ -1047,19 +1296,18 @@ _KINDS = ((stat.S_ISFIFO, "a FIFO"), (stat.S_ISCHR, "a character device"), (stat
           (stat.S_ISSOCK, "a socket"), (stat.S_ISDIR, "a folder"))
 
 
-def config_as_written(home: os.PathLike | str, document: dict[str, Any]) -> bytes:
-    """``config.yaml`` of ``home`` as :func:`write_config_raw` would leave it with ``document``, without touching it:
-    Hermes' own writer (``atomic_config_replace``: it merges ``document`` into the file, comments kept, and lays it out
-    anew) run on a copy of the file in a folder of the plugin's own (``plugin-data``, 0700), removed before this
-    returns. A process killed in between leaves the folder: the next call removes one older than ten minutes."""
+def _kind(mode: int) -> Optional[str]:
+    """What an entry of ``mode`` (``os.stat``) is where it is no regular file, else None."""
+    return None if stat.S_ISREG(mode) else next((what for test, what in _KINDS if test(mode)), "no regular file")
+
+
+@contextlib.contextmanager
+def _as_written_folder() -> Iterator[Path]:
+    """An empty folder of the plugin's own (``plugin-data``, 0700) to ask Hermes about a file that is not written yet,
+    removed afterwards. A process killed in between leaves it: the next call removes one older than ten minutes."""
     import shutil
     import tempfile
 
-    try:
-        from hermes_cli.config import atomic_config_replace
-    except ImportError as exc:
-        raise HermesUnavailable(f"hermes_cli.config.atomic_config_replace: {exc}") from exc
-    source = config_path(home)
     base = plugin_data_dir()
     for left in base.glob("as-written-*"):
         with contextlib.suppress(OSError):
@@ -1067,6 +1315,23 @@ def config_as_written(home: os.PathLike | str, document: dict[str, Any]) -> byte
                 shutil.rmtree(left, ignore_errors=True)
     folder = Path(tempfile.mkdtemp(prefix="as-written-", dir=base))
     try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def config_as_written(home: os.PathLike | str, document: dict[str, Any]) -> bytes:
+    """``config.yaml`` of ``home`` as :func:`write_config_raw` would leave it with ``document``, without touching it:
+    Hermes' own writer (``atomic_config_replace``: it merges ``document`` into the file, comments kept, and lays it out
+    anew) run on a copy of the file (:func:`_as_written_folder`)."""
+    import shutil
+
+    try:
+        from hermes_cli.config import atomic_config_replace
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_cli.config.atomic_config_replace: {exc}") from exc
+    source = config_path(home)
+    with _as_written_folder() as folder:
         path = config_path(folder)
         if source.is_file():
             shutil.copyfile(source, path)
@@ -1077,8 +1342,18 @@ def config_as_written(home: os.PathLike | str, document: dict[str, Any]) -> byte
             return path.read_bytes()
         except Exception as exc:
             raise ConfigNotWritable(f"{source}: {exc}") from exc
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _in_one_line(document: dict[str, Any]) -> bytes:
+    """``document`` as YAML of one line, which Hermes' loader reads as the same values: every text stands in double
+    quotes, so none of them reads as anything but text (``on``, ``1:20``), and a character YAML takes for a line end or for
+    not printable is escaped (JSON escapes only those below a space; the escape it has for one beyond U+FFFF is none of
+    YAML's, so the others stay as they are)."""
+    line = json.dumps(to_plain(document), ensure_ascii=False, default=str)
+    return _NOT_AS_IT_IS.sub(lambda m: f"\\u{ord(m[0]):04x}", line).encode("utf-8", "replace") + b"\n"
+
+
+_NOT_AS_IT_IS = re.compile("[\x7f-\x9f\u2028\u2029\ufffe\uffff]")
 
 
 def prepared_unreadable(home: Path, document: dict[str, Any]) -> list[tuple[Path, str]]:
@@ -1093,7 +1368,7 @@ def prepared_unreadable(home: Path, document: dict[str, Any]) -> list[tuple[Path
         size = os.stat(config_path(home)).st_size
     except OSError:
         size = 0
-    line = json.dumps(to_plain(document), ensure_ascii=False, default=str).encode("utf-8", "replace") + b"\n# "
+    line = _in_one_line(document) + b"# "
     stand_in = line + b"x" * (_WRITER_GROWTH * (size + len(line)) - len(line))
     if not home_unreadable(home, config=stand_in):
         return []
@@ -1107,18 +1382,23 @@ def prepared_unreadable(home: Path, document: dict[str, Any]) -> list[tuple[Path
 _WRITER_GROWTH = 4
 
 
+@once
 def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple[Path, str]]:
     """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
     anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
-    :data:`TOO_DEEP`, :data:`LOOP`), else of each file of :func:`home_paths` that is no regular file
+    :data:`TOO_DEEP`, :data:`LOOP`), else of each folder it cannot list (:data:`UNLISTED`: Hermes opens files in it by their
+    names, which a process that may search a folder but not list it can do, so what is there cannot be looked at), and of each
+    file of :func:`home_paths` that is no regular file
     (:func:`left_core_unreadable`; a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset resolver, one in
     place of a ``SKILL.md`` its skill finder, executed on 1.0.5) or a file Hermes reads whole that is larger than
-    :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else :func:`_beyond` (the files Hermes reads whole together, and the
+    :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else of each entry of Hermes' own state it could not read to an end
+    (:func:`_state_unreadable`), else :func:`_beyond` (the files Hermes reads whole together, and the
     YAML of ``config.yaml``, of the manifests under ``plugins/`` and of each skill's frontmatter). ``config``: the content
     ``config.yaml`` is about to have, looked at in the place of the file's (:func:`prepared_unreadable`)."""
     home = Path(home)
+    budget = _Budget()
     try:
-        paths = home_paths(home)
+        paths = home_paths(home, budget)
     except HomeTooLarge as exc:
         return [(exc.path, exc.what)]
 
@@ -1127,8 +1407,45 @@ def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple
     ours = config_path(home)
     if config is not None and len(config) > SMALL_FILE_LIMIT:
         return [(ours, TOO_LARGE)]
-    return _unreadable([p for p in paths if config is None or p != ours], whole) \
-        or _beyond(paths, whole, ours, home / "plugins", home, config)
+    return budget.named() + _unreadable([p for p in paths if config is None or p != ours], whole) \
+        or _state_unreadable(home) or _beyond(paths, whole, ours, home / "plugins", home, config)
+
+
+def _state_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """``(path, what it is)`` of each entry directly in :data:`STATE_FOLDERS` of ``home`` that Hermes could not read to an
+    end if it opened it: a FIFO or a device (a link followed), a link into :data:`_VIRTUAL_ROOTS`, and a ``*.json``
+    larger than all Hermes may read whole of a home (:data:`HOME_READ_BYTES`; Hermes reads its JSON whole). A folder is
+    none, nor is a socket (an open of one fails at once; Hermes keeps some at the top). Each entry's kind comes from the
+    listing; only links and ``*.json`` are looked at one by one. Every entry is looked at: these folders grow with use, so
+    many entries are no finding (100 000 take about 0.2 s). One of these folders that is there and cannot be listed is
+    :data:`UNLISTED`: Hermes opens what it keeps there by its name."""
+    out: list[tuple[Path, str]] = []
+    for name in STATE_FOLDERS:
+        folder = home / name
+        try:
+            with os.scandir(folder) as entries:
+                out += [(folder / entry.name, what) for entry in entries if (what := _state_kind(entry)) is not None]
+        except OSError:
+            if os.path.isdir(folder):
+                out.append((folder, UNLISTED))
+    return sorted(out)
+
+
+def _state_kind(entry: os.DirEntry) -> Optional[str]:
+    try:
+        link = entry.is_symlink()
+        json_file = entry.name.endswith(".json")
+        if not link and not json_file and (entry.is_file(follow_symlinks=False) or entry.is_dir(follow_symlinks=False)):
+            return None
+        info = entry.stat()
+    except OSError:
+        return None                       # a link to nothing: Hermes' open fails too
+    what = _kind(info.st_mode)
+    if what in ("a folder", "a socket") or link and os.path.realpath(entry.path) == os.devnull:
+        return None                       # an open of a socket fails, /dev/null reads as empty: nothing waits
+    if what is None and link and _virtual(Path(entry.path)):
+        return VIRTUAL
+    return TOO_MUCH if what is None and json_file and info.st_size > HOME_READ_BYTES else what
 
 
 def skill_roots_unreadable(home: Path) -> list[tuple[Path, str]]:
@@ -1152,7 +1469,7 @@ def skill_roots_unreadable(home: Path) -> list[tuple[Path, str]]:
 
     def whole(path: Path) -> bool:
         return path.name in SKILL_INDEX_FILES
-    return _unreadable(files, whole) or _beyond(files, whole, None, None)
+    return budget.named() + _unreadable(files, whole) or _beyond(files, whole, None, None)
 
 
 def _skill_roots(home: Path) -> Optional[list[Path]]:
@@ -1171,47 +1488,45 @@ def _skill_roots(home: Path) -> Optional[list[Path]]:
 
 def read_whole(home: Path, path: Path) -> bool:
     """Whether Hermes reads ``path``, a file of :func:`home_paths` of ``home``, whole while the check runs: every one
-    but ``auth.lock`` (a lock it opens, never reads) and, under ``skills/``, all but :data:`SKILL_INDEX_FILES`. A
-    contract test records the files Hermes opens and fails on one this does not name."""
+    but the locks of :data:`HOME_FILES` (which it opens and never reads) and, under ``skills/``, all but
+    :data:`SKILL_INDEX_FILES` and :data:`HUB_LOCK`. A contract test records the files Hermes opens and fails on one this does not name."""
     home, path = Path(home), Path(path)
-    if path == home / "auth.lock":
+    if path.parent == home and path.name in HOME_FILES:
         return False
-    return path.name in SKILL_INDEX_FILES or home / "skills" not in path.parents
+    return path.name in SKILL_INDEX_FILES or path.parts[-2:] == HUB_LOCK or home / "skills" not in path.parents
 
 
 def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
     """``(path, what it is)`` of each file of ``home`` Hermes' left-core reading opens (:func:`left_core_paths`) that
     is there but no regular file (a link is followed, as Hermes follows it), is larger than :data:`SMALL_FILE_LIMIT`
-    (Hermes reads each whole), or cannot be looked at; or the folder of saved logins when it holds more than
-    :data:`HOME_ENTRIES`. Hermes opens these files without such a check: a FIFO without a writer stalls its reading,
+    (Hermes reads each whole); or the folder of saved logins when it holds more than :data:`HOME_ENTRIES` or cannot be
+    listed (:data:`UNLISTED`). Hermes opens these files without such a check: a FIFO without a writer stalls its reading,
     and :func:`left_core_installs` with it (executed on 1.0.5 for .env, auth.json, config.yaml, gateway.json and
     cron/jobs.json), a device is read without end. Asked before :func:`left_core_installs`, so that a check never waits
     on the home."""
+    budget = _Budget()
     try:
-        paths = left_core_paths(home)
+        paths = left_core_paths(home, budget)
     except HomeTooLarge as exc:
         return [(exc.path, exc.what)]
-    return _unreadable(paths, lambda _path: True)
+    return budget.named() + _unreadable(paths, lambda _path: True)
 
 
 def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
     """``(path, what it is)`` of each of ``paths`` that is there and no regular file (a link followed), or for which
-    ``whole(path)`` (Hermes reads it whole) and that is larger than :data:`SMALL_FILE_LIMIT`. One that cannot be looked
+    ``whole(path)`` (Hermes reads it whole) and that is larger than :data:`SMALL_FILE_LIMIT` (but a :data:`HUB_LOCK` or the
+    :data:`REVOKED` list, which :func:`_beyond` counts with the rest). One that cannot be looked
     at (a folder above it this process may not search, a loop of links) is passed over: Hermes' open fails there too,
-    and nothing waits. A folder of :data:`LEFT_CORE_FOLDERS` among ``paths`` is :data:`UNLISTED`."""
+    and nothing waits."""
     out: list[tuple[Path, str]] = []
     for path in paths:
         try:
             info = os.stat(path)
         except OSError:
             continue
-        mode = info.st_mode
-        if stat.S_ISDIR(mode) and any(path.parts[-len(Path(f).parts):] == Path(f).parts for f in LEFT_CORE_FOLDERS) \
-                and _unlisted(path):
-            out.append((path, UNLISTED))
-        elif not stat.S_ISREG(mode):
-            out.append((path, next((what for test, what in _KINDS if test(mode)), "no regular file")))
-        elif info.st_size > SMALL_FILE_LIMIT and whole(path):
+        if not stat.S_ISREG(info.st_mode):
+            out.append((path, _kind(info.st_mode)))
+        elif info.st_size > SMALL_FILE_LIMIT and whole(path) and path.parts[-2:] not in (HUB_LOCK, REVOKED):
             out.append((path, TOO_LARGE))
         elif whole(path) and _virtual(path):
             out.append((path, VIRTUAL))
@@ -1241,9 +1556,12 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
     frontmatter of each of :data:`SKILL_INDEX_FILES`, read as Hermes reads it
     (``agent/skill_utils.py:parse_frontmatter``); the YAML parsed together is bounded by :data:`HOME_YAML_BYTES`. Each
     document is read without blocking, made into the text Hermes' readers make of it (a file they read two ways is
-    :data:`TWO_WAYS`), and parsed by both parsers Hermes' loader loads with, events only (:func:`_yaml_shape`): nothing is built, so neither deep nesting nor an alias costs more than the text, and what
-    one parser reads where the other stops is counted as Hermes would load it. ``content``: read in the place of
-    ``config``'s. ``[]`` when none is."""
+    :data:`TWO_WAYS`), and parsed by both parsers Hermes' loader loads with, events only (:func:`_yaml_shape`): nothing is
+    built, so neither deep nesting nor an alias costs more than the text, and what
+    one parser reads where the other stops is counted as Hermes would load it. What they come to is counted together
+    (:class:`_Spent`): many files each within a bound cost a turn as one beyond it does. With ``home`` also what its ``.env``
+    and ``.op.env`` cost (:func:`_env_shape`), and the references of ``config`` with the longest value they can stand for.
+    ``content``: read in the place of ``config``'s. ``[]`` when none is."""
     total = 0
     for path in paths:
         if content is not None and path == config:
@@ -1259,7 +1577,11 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
                 total += info.st_size
                 if total > HOME_READ_BYTES:
                     return [(path, TOO_MUCH)]
-    parsed = 0
+    parsed, spent, longest = 0, _Spent(), 0
+    if home is not None:
+        path, what, longest = _env_shape(home)
+        if what is not None:
+            return [(path, what)]
     for path in paths:
         if path == config or (plugins is not None and path.name in MANIFESTS and plugins in path.parents) \
                 or (home is not None and _home_yaml_file(home, path)):
@@ -1285,10 +1607,83 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
         parsed += len(text)
         if parsed > HOME_YAML_BYTES:
             return [(path, TOO_MUCH)]
-        what = _yaml_shape(text)
+        what = _yaml_shape(text, spent)
+        if what is None and path == config and spent.refs * longest > HOME_TEXT:
+            what = ENV_TEXT
         if what is not None:
             return [(path, what)]
     return []
+
+
+def _env_shape(home: Path) -> tuple[Path, Optional[str], int]:
+    """``(file, finding, the longest value)`` of what ``home``'s ``.env`` and ``.op.env`` set (read in that order, the second
+    for what the first leaves unset): :data:`ENV_NAMES`, :data:`ENV_SPACES`, or :data:`ENV_TEXT` where the values come to
+    more than :data:`HOME_TEXT` characters together, each ``${...}`` filled in from the lines before it or from the
+    environment, as Hermes fills it in (``hermes_cli/dotenv_parser.py:resolve_dotenv_assignments``; each line may name the
+    one before it twice: 30 short lines are gigabytes). Counted, never written out, over the values Hermes' own parser gives
+    as they are written (:func:`_env_assignments`): what a quote, an escape or an odd line end makes of a file is Hermes' to
+    say. That parser is asked once the file has no form it takes too long over."""
+    sizes: dict[str, int] = {}
+    names = lines = total = 0
+    path = home / ".env"
+    for path in (home / ".env", home / ".op.env"):
+        try:
+            text = _env_text(read_small(path))
+        except (OSError, ValueError):
+            continue                      # not there, or another finding's (``restricted.env_check``)
+        lines += len(text.splitlines())
+        if lines > HOME_ENV_LINES:
+            return path, ENV_NAMES, 0
+        if sum(len(run) ** 2 for run in _ENV_SPACES.findall(text)) > HOME_TEXT:
+            return path, ENV_SPACES, 0
+        for name, value in _env_assignments(path, text):
+            names += 1
+            if names > HOME_ENV_NAMES:
+                return path, ENV_NAMES, 0
+            if value is None:
+                continue
+            if value.count("${") * len(value) > HOME_TEXT:          # its pattern tries each to the end of the value
+                return path, ENV_TEXT, 0
+            size = len(value) + sum(max(sizes.get(other, 0), len(os.environ.get(other, "")))
+                                    for other in _ENV_NAMED.findall(value))
+            total += size
+            sizes[name] = max(size, sizes.get(name, 0))
+            if total > HOME_TEXT:
+                return path, ENV_TEXT, 0
+    return path, None, max(sizes.values(), default=0)
+
+
+def _env_text(data: bytes) -> str:
+    """``data`` of a ``.env`` as Hermes decodes it (``hermes_cli/dotenv_parser.py:decode_dotenv_bytes``; 0.23.2 knows no
+    UTF-16 and keeps a NUL, which only makes its text have fewer runs of spaces)."""
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        with contextlib.suppress(UnicodeDecodeError):
+            return data.decode("utf-16").replace("\0", "")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.removeprefix(codecs.BOM_UTF8).decode("latin-1")
+    return text.replace("\0", "")
+
+
+def _env_assignments(path: Path, text: str) -> list[tuple[str, Optional[str]]]:
+    """``(name, value as written)`` of each line of the ``.env`` at ``path`` that sets one, by Hermes' own parser
+    (:func:`dotenv_loaded_values` names it). Without Hermes (the plugin's unit tests) by one that reads a file as people
+    write it, from ``text``. Nothing where that parser fails: Hermes reads nothing of the file either, and
+    ``restricted.env_check`` names it."""
+    try:
+        from hermes_cli.env_loader import _parse_dotenv_file
+    except ImportError:
+        return [(found[1], next(value for value in found.groups()[1:] if value is not None)) for found in _ENV_LINE.finditer(text)]
+    try:
+        return list(_parse_dotenv_file(path))
+    except Exception:
+        return []
+
+
+_ENV_LINE = re.compile(r"""^[ \t]*(?:export[ \t]+)?([^\s=#]+)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)'|([^\r\n]*))""", re.MULTILINE)
+_ENV_NAMED = re.compile(r"\$\{([^}:]*)(?::-[^}]*)?\}")          # as python-dotenv has it
+_ENV_SPACES = re.compile(r"[^\S\r\n]{2,}")
 
 
 def _yaml_parsers() -> list[tuple[str, Any]]:
@@ -1322,28 +1717,55 @@ def _yaml_parsers() -> list[tuple[str, Any]]:
         + [("pure", lambda text: parse(text, True))]
 
 
-def _yaml_shape(text: str) -> Optional[str]:
+class _Spent:
+    """What the YAML documents of one home come to together (:func:`_beyond`): ``values`` and characters of ``text`` with the
+    aliases written out, what the loader has ``warned`` about, and the most ``refs`` of one document."""
+    __slots__ = ("values", "text", "warned", "refs")
+
+    def __init__(self) -> None:
+        self.values = self.text = self.warned = self.refs = 0
+
+    def most_of(self, others: Iterable["_Spent"]) -> "_Spent":
+        """This, holding the most of each that any of ``others`` came to."""
+        for name in self.__slots__:
+            setattr(self, name, max(getattr(other, name) for other in others))
+        return self
+
+
+def _yaml_shape(text: str, spent: Optional[_Spent] = None) -> Optional[str]:
     """:data:`TOO_NESTED` when a collection of the YAML ``text`` is nested deeper than :data:`HOME_YAML_DEPTH`,
     :data:`TOO_MANY_VALUES` when a document holds more than :data:`HOME_VALUES` values once what its aliases repeat is
     counted each time it stands (each mapping, list, key and item counts), or holds itself (an alias inside its own
-    anchor), as either parser Hermes' loader loads with reads it (:func:`_yaml_parsers`); else None, also for text
+    anchor), and one of :data:`COSTLY` when it holds what
+    costs its readers more than time in proportion to its length (:data:`HOME_NUMBER` and those after it); as either
+    parser Hermes' loader
+    loads with reads it (:func:`_yaml_parsers`); else None, also for text
     neither parser reads (Hermes' load fails on it too, and other findings name that). Counted from each parser's events,
     in one pass: the size of an anchored node is known when it ends. A parser that stops at an error has its events up
-    to there counted: Hermes' C loader builds the nesting it reads before the error ends its load."""
-    read = False
+    to there counted: Hermes' C loader builds the nesting it reads before the error ends its load. Comments are in no
+    event, and directives are read before the first: the lines of both are counted in ``text``, before a parser gets it
+    (:func:`_comment_lines`, :func:`_directive_lines`). ``spent``: what the documents before it came to, which is added to."""
+    spent = spent if spent is not None else _Spent()
+    if text.count("#") > HOME_COMMENTS and _comment_lines(text) > HOME_COMMENTS:
+        return COMMENTS
+    if text.count("%") > HOME_DIRECTIVES and _directive_lines(text) > HOME_DIRECTIVES:
+        return DIRECTIVES
+    read: list[_Spent] = []
     for name, parse in _yaml_parsers():
         # The pure reader refuses a whole text with one character YAML calls not printable before its first event (the
         # second review of 4.2.4): such characters are read as spaces for it, which changes no collection; the C parser
         # reads the text as Hermes hands it over.
         source = text if name == "C" else _NOT_PRINTABLE.sub(" ", text)
+        mine = _Spent().most_of([spent])
         try:
-            what = _shape_of(parse(source))
+            what = _shape_of(parse(source), mine, text)
         except Exception:
             continue
-        read = True
+        read.append(mine)
         if what is not None:
             return what
     if read:
+        spent.most_of(read)
         return None
     # No parser read the whole text: closed by the count of what can open a collection, which bounds the nesting (a
     # text neither parser reads holds no real profile's settings).
@@ -1351,43 +1773,178 @@ def _yaml_shape(text: str) -> Optional[str]:
     return TOO_NESTED if opening > 10 * HOME_YAML_DEPTH else None
 
 
-def _shape_of(events: Iterable[Any]) -> Optional[str]:
-    """:func:`_yaml_shape` of one parser's ``events``; raises where the parser does (what it counted until then was
-    within the bounds)."""
-    anchors: dict[Any, int] = {}
-    stack: list[list[Any]] = []      # [values so far, anchor] of each open collection
-    total = 0
-    for event in events:
+def _comment_lines(text: str) -> int:
+    """The most lines of ``text`` with nothing but a comment that follow each other, empty ones between them or not (a line
+    ``# ...`` of a block of text counts as one: which it is only a parse tells)."""
+    most = run = 0
+    for line in text.splitlines():                  # every line end YAML knows is one of these
+        line = line.lstrip(" \t")
+        if line.startswith("#"):
+            run += 1
+            most = max(most, run)
+        elif line:
+            run = 0
+    return most
+
+
+def _directive_lines(text: str) -> int:
+    """The lines of ``text`` a parser can take for a directive: those that start with ``%`` (a line within a text in quotes
+    counts as one: which it is only a parse tells)."""
+    return sum(line.startswith("%") for line in text.splitlines())
+
+
+def _with_places(events: Iterable[Any]) -> Iterator[tuple[Any, int, int]]:
+    """``(event, where the one before it ends, where the next one starts)``, as places in the text; raises where ``events``
+    does, once the event before that is given."""
+    def place(event: Any, mark: str) -> int:
+        return getattr(getattr(event, mark, None), "index", None) or 0
+    events = iter(events)
+    event, before = next(events, None), 0
+    while event is not None:
+        try:
+            after = next(events, None)
+        except Exception:
+            yield event, before, place(event, "end_mark")
+            raise
+        yield event, before, place(event, "end_mark") if after is None else place(after, "start_mark")
+        event, before = after, place(event, "end_mark")
+
+
+_COMMENT = re.compile("#[^\n\r\x85\u2028\u2029]*")          # to the end of its line
+
+
+def _shape_of(events: Iterable[Any], spent: Optional[_Spent] = None, text: str = "") -> Optional[str]:
+    """:func:`_yaml_shape` of one parser's ``events``, added to ``spent``; raises where the parser does (what it counted until
+    then was within the bounds). ``text``: the document, for the comments, which are in no event: one with a ``#`` in a text
+    counts as one."""
+    spent = spent if spent is not None else _Spent()
+    anchors: dict[Any, _Node] = {}
+    stack: list[_Node] = []
+    document = _Node(None, "document")              # what holds the document's own node
+    folded = 0                                      # lines of the document's folded texts; an alias is written as one
+    names: set[Any] = set()                         # the document's anchor names
+    comments: Optional[list[int]] = None            # where each comment starts, looked for once a block has an anchor
+    for event, before, after in _with_places(events):
         kind = type(event).__name__
+        above = stack[-1] if stack else document
+        tag, anchor = _tag(event), getattr(event, "anchor", None)
+        if anchor is not None and kind != "AliasEvent":
+            spent.warned += anchor in names         # once where it stands, not for an alias of it
+            if spent.warned > HOME_WARNED:
+                return WARNED
+            names.add(anchor)
         if kind in ("MappingStartEvent", "SequenceStartEvent"):
             if len(stack) >= HOME_YAML_DEPTH:
                 return TOO_NESTED
-            stack.append([1, getattr(event, "anchor", None)])
+            if tag in _VALUE_TAGS:
+                return TAGGED_BLOCK           # a loader takes the value of its key ``=`` (YAML 1.1) for the block
+            if kind == "SequenceStartEvent" and above.key_next():
+                return LIST_AS_KEY            # a tuple to Python, whose hash is made of its items'
+            stack.append(_Node(anchor, "mapping" if kind == "MappingStartEvent" else "list", text=len(tag or ""),
+                               start=before, copies=above.copies or anchor is not None))
             continue
         if kind in ("MappingEndEvent", "SequenceEndEvent"):
-            size, anchor = stack.pop()
+            node = stack.pop()
+            node.values += 1
+            if node.copies:                   # it is in an anchored block, or is one
+                if comments is None:
+                    comments = [found.start() for found in _COMMENT.finditer(text)]
+                held = bisect.bisect_left(comments, after) - bisect.bisect_left(comments, node.start)
+                node.squares += node.nodes * (node.nodes + held) if node.kind == "list" else 0
+                node.copied += node.values + node.squares + held if node.anchor is not None else 0
+            above = stack[-1] if stack else document
         elif kind == "ScalarEvent":
-            size, anchor = 1, getattr(event, "anchor", None)
+            value = event.value
+            plain = tag is None and bool(event.implicit[0])           # what it is, its form says
+            if len(value) > HOME_NUMBER and (tag in _NUMBER_TAGS or plain and _NUMBER.fullmatch(value)):
+                return LONG_NUMBER
+            if event.style == ">":
+                folded += event.end_mark.line - event.start_mark.line
+                if folded > HOME_FOLDED:
+                    return FOLDED
+            if plain and _NO_DOT.fullmatch(value):
+                spent.warned += 1
+                if spent.warned > HOME_WARNED:
+                    return WARNED
+            what = "merge" if value == "<<" or tag == _MERGE_TAG else \
+                "number" if plain and _NUMBER.fullmatch(value) else "value"         # one with a tag counts among those
+            node = _Node(anchor, what, values=1, text=len(value) + len(tag or ""), refs=value.count("${"),
+                         tagged=getattr(event, "tag", None) is not None or plain and value in _NOT_A_NUMBER)
         elif kind == "AliasEvent":
-            name = getattr(event, "anchor", None)
-            if any(frame[1] is not None and frame[1] == name for frame in stack):
+            if any(open_.anchor is not None and open_.anchor == anchor for open_ in stack):
                 return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
-            size, anchor = anchors.get(name, 1), None
+            node = anchors.get(anchor) or _Node(None, "value", values=1)
+            if node.kind == "list" and above.key_next():
+                return LIST_AS_KEY
         else:
             if kind == "DocumentEndEvent":
-                total = 0
+                if document.copied > HOME_COPIED:       # asked last: blocks that expand too far are named as that
+                    return COPIED
+                spent.values += document.values
+                spent.text += document.text
+                spent.refs = max(spent.refs, document.refs)
+                document, folded, names = _Node(None, "document"), 0, set()
             continue
-        if anchor is not None:
-            anchors[anchor] = size
-        if stack:
-            stack[-1][0] += size
-            if stack[-1][0] > HOME_VALUES:
-                return TOO_MANY_VALUES
-        else:
-            total += size
-            if total > HOME_VALUES:
-                return TOO_MANY_VALUES
+        if kind != "AliasEvent" and node.anchor is not None:
+            anchors[node.anchor] = node
+        key, merged = above.key_next(), above.merging
+        above.merging = key and node.kind == "merge"
+        above.nodes += 1
+        above.values += node.values
+        above.text += node.text
+        above.refs += node.refs
+        above.tagged += node.tagged
+        above.odd_keys += node.odd_keys + (key and node.kind == "number")
+        above.merges += node.merges + above.merging + (node.nodes if merged and node.kind == "list" else 0)
+        above.squares += node.squares
+        above.copied += node.copied if kind != "AliasEvent" else 0          # the writer copies the block, not each alias
+        for count, bound, what in ((spent.values + above.values, HOME_VALUES, TOO_MANY_VALUES),
+                                   (spent.text + above.text, HOME_TEXT, TOO_MUCH_TEXT), (above.refs, HOME_REFS, REFS),
+                                   (above.tagged, HOME_TAGGED, TAGGED), (above.odd_keys, HOME_NUMBER_KEYS, NUMBER_KEYS),
+                                   (above.merges, HOME_MERGES, MERGES)):
+            if count > bound:
+                return what
     return None
+
+
+class _Node:
+    """A node of a YAML document while its events are counted (:func:`_shape_of`): what it is (``kind``: a ``mapping``, a
+    ``list``, a plain ``number``, a ``merge`` key's ``<<``, any other ``value``), what it holds, aliases expanded
+    (``values``, characters of ``text``, its tags' among them, ``refs``, ``tagged`` values, keys that are numbers,
+    ``odd_keys``, and ``merges``), and how many ``nodes`` stand directly in it so far, the last a merge key (``merging``).
+    Of a block that Hermes' writer ``copies``, since it or one around it has an anchor: where it starts, what its lists cost
+    (``squares``) and what is ``copied`` for the anchored blocks in it (:data:`HOME_COPIED`)."""
+    __slots__ = ("anchor", "kind", "values", "text", "refs", "tagged", "nodes", "odd_keys", "merges", "merging", "start",
+                 "copies", "squares", "copied")
+
+    def __init__(self, anchor: Any, kind: str, *, values: int = 0, text: int = 0, refs: int = 0, tagged: int = 0,
+                 start: int = 0, copies: bool = False) -> None:
+        self.anchor, self.kind, self.start, self.copies = anchor, kind, start, copies
+        self.values, self.text, self.refs, self.tagged = values, text, refs, int(tagged)
+        self.nodes = self.odd_keys = self.merges = self.squares = self.copied = 0
+        self.merging = False
+
+    def key_next(self) -> bool:
+        """Whether the next node in it is a key (keys and values take turns)."""
+        return self.kind == "mapping" and self.nodes % 2 == 0
+
+
+def _tag(event: Any) -> Optional[str]:
+    """The tag ``event``'s node is written with, None without one; ``!`` leaves a plain scalar to its form, as no tag."""
+    tag = getattr(event, "tag", None)
+    return None if tag is None or str(tag) == "!" else str(tag)
+
+
+_YAML_TAG = "tag:yaml.org,2002:"
+_MERGE_TAG = _YAML_TAG + "merge"
+_NUMBER_TAGS = frozenset({_YAML_TAG + "int", _YAML_TAG + "float"})
+_VALUE_TAGS = _NUMBER_TAGS | {_YAML_TAG + name for name in ("str", "bool", "null", "binary", "timestamp", "merge", "value")}
+# The form of every number of YAML 1.1 and 1.2 in ruamel and PyYAML: whole numbers in each base, base 60 among them, and
+# floats, each starting like one (what only this takes is text to them).
+_NUMBER = re.compile(r"(?=[-+.0-9])[-+]?(?:0b[01_]+|0x[0-9a-fA-F_]+|0o[0-7_]+|[0-9_]+(?::[0-9_]+)*(?:\.[0-9_]*)?"
+                     r"(?:[eE][-+]?[0-9]+)?|\.[0-9_]+(?:[eE][-+]?[0-9]+)?)")
+_NOT_A_NUMBER = frozenset({".nan", ".NaN", ".NAN"})
+_NO_DOT = re.compile(r"[-+]?[0-9][0-9_]*[eE][-+]?[0-9]+")          # a float whose loader warns that YAML 1.1 wants a dot in it
 
 
 # Hermes' readers of a home's YAML files do not drop the same byte order marks at the start of a file: one decodes it as
@@ -1485,6 +2042,29 @@ def left_core_installs(home: Path) -> list[tuple[str, str]]:
         if used and not ruled_out(row):
             found.add((plugin, label))
     return sorted(found)
+
+
+_WRITTEN_WHILE_READ = frozenset({"backups", "cache", "logs"})
+
+
+def left_core_installs_as_written(home: Path, document: dict[str, Any]) -> list[tuple[str, str]]:
+    """:func:`left_core_installs` of ``home`` as it will be once its ``config.yaml`` holds ``document``, nothing written
+    there. Hermes says yes or no to a feature, never why, and a home can use one for two reasons (Spotify: the toolset in
+    the Discord row an apply replaces, and a login in ``auth.json``), so what stays is asked of Hermes, not guessed: about
+    a folder of the same name whose ``config.yaml`` is ``document`` and whose other entries are links to those of
+    ``home`` (:func:`_as_written_folder`), but for the folders Hermes writes while it reads a home
+    (:data:`_WRITTEN_WHILE_READ`: its copy of the file it parsed is not to land among the profile's own). Hermes reads
+    nothing but the files of the folder it is asked about (``feature_in_use`` with ``process_env=False``; 0.23.2, 1.0.6 to
+    1.0.8 and main). Raises as :func:`left_core_installs`, and ``OSError`` where that folder cannot be made."""
+    home = Path(os.path.abspath(home))
+    with _as_written_folder() as folder:
+        stand_in = folder / home.name
+        stand_in.mkdir()
+        for name in os.listdir(home):
+            if name != "config.yaml" and name not in _WRITTEN_WHILE_READ:
+                os.symlink(home / name, stand_in / name)
+        config_path(stand_in).write_bytes(_in_one_line(document))
+        return left_core_installs(stand_in)
 
 
 @dataclass(frozen=True)
@@ -1725,6 +2305,19 @@ def now() -> float:
     return time.time()
 
 
+def hook_wait() -> Optional[float]:
+    """The seconds a hook of this turn may wait: half of what Hermes gives it (``hermes_cli.plugins.
+    _resolve_hook_callback_timeout``: ``plugins.hook_callback_timeout`` of the profile, not on the published API); None where
+    Hermes sets no limit, 0 where it cannot be asked."""
+    try:
+        from hermes_cli.plugins import _resolve_hook_callback_timeout
+
+        limit = float(_resolve_hook_callback_timeout())
+    except Exception:
+        return None if not hermes_available() else 0.0
+    return limit / 2 if limit > 0 else None
+
+
 # ── the running turn ─────────────────────────────────────────────────────────────────────────────────
 
 def session_env(name: str) -> str:
@@ -1805,6 +2398,27 @@ def _with_stand_ins(loaded: dict[str, Any], stand_ins: dict[str, str]) -> dict[s
     return out
 
 
+_REGISTERED: Optional[frozenset[str]] = None
+
+
+def registered_toolsets(names: Optional[Iterable[str]]) -> None:
+    """Take ``names`` for the plugin toolsets :func:`toolset_names` counts, instead of asking this process: the checker's
+    process answers for the one that asks it (the gateway, whose plugins a member's turn could get a toolset from), and
+    loading every plugin of the default profile to learn the same would take longer than the check."""
+    global _REGISTERED
+    _REGISTERED = None if names is None else frozenset(str(name) for name in names)
+
+
+def plugin_toolset_names() -> Optional[frozenset[str]]:
+    """The toolsets of the plugins loaded in this process (:func:`toolset_names`); None where they cannot be asked for."""
+    try:
+        from hermes_cli.tools_config import _get_plugin_toolset_keys
+
+        return frozenset(str(key) for key in _get_plugin_toolset_keys())
+    except Exception:
+        return None
+
+
 def toolset_names() -> Optional[frozenset[str]]:
     """The toolsets Hermes knows that its resolver can turn on for a platform: every entry of its toolset table
     (``toolsets.TOOLSETS``) that is a toolset of its own (no ``includes``, no ``hermes-<platform>`` bundle, no
@@ -1824,7 +2438,7 @@ def toolset_names() -> Optional[frozenset[str]]:
         own = {str(name) for name, spec in TOOLSETS.items()
                if isinstance(spec, dict) and not spec.get("includes") and not spec.get("posture")
                and not str(name).startswith("hermes-")}
-        return frozenset(own | {str(key) for key in _get_plugin_toolset_keys()})
+        return frozenset(own | (_REGISTERED if _REGISTERED is not None else {str(k) for k in _get_plugin_toolset_keys()}))
     except Exception:
         return None
 
@@ -1863,6 +2477,7 @@ def managed_env_values() -> Optional[dict[str, str]]:
         return None
 
 
+@once
 def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     """The names of every skill Hermes finds for the profile whose home is ``home``, disabled ones included: what a
     member could load by typing ``/<skill>`` unless the profile disables it for Discord. The names Hermes' catalog
@@ -1902,11 +2517,12 @@ def bundle_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     """The names a member could type as ``/<bundle>`` in the profile whose home is ``home``: every ``*.yaml`` and
     ``*.yml`` in :func:`bundles_dir`, under its ``name:`` and its file stem (Hermes slugifies the name, falling back
     to the stem). Read with ``hermes_yaml.safe_load`` (published plugin API). ``frozenset()`` without the folder;
-    None when a file cannot be read or parsed (the caller fails closed)."""
+    None when the folder cannot be listed or a file cannot be read or parsed (the caller fails closed)."""
     folder = bundles_dir(home)
     try:
         if not stat.S_ISDIR(os.stat(folder).st_mode):
             return frozenset()
+        os.listdir(folder)                 # a glob over a folder that cannot be listed finds nothing and says nothing
     except (FileNotFoundError, NotADirectoryError):
         return frozenset()
     except OSError:
@@ -1922,9 +2538,9 @@ def bundle_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
         for path in sorted(list(folder.glob("*.yaml")) + list(folder.glob("*.yml"))):
             names.add(path.stem)
             # the text Hermes' reader parses (``agent/skill_bundles.py``: UTF-8, a byte order mark dropped); one it
-            # reads two ways, or nested deeper than its loader takes, cannot be listed
+            # reads two ways, or beyond what the check has its loader parse, cannot be listed
             text = _hermes_text(read_small(path))
-            if text is None or _yaml_shape(text) == TOO_NESTED:
+            if text is None or _yaml_shape(text) is not None:
                 return None
             data = safe_load(text)
             if isinstance(data, dict) and str(data.get("name") or "").strip():
@@ -2168,3 +2784,28 @@ def dashboard_public_url() -> str:
     section = config.get("dashboard") if isinstance(config.get("dashboard"), dict) else {}
     url = section.get("public_url")
     return url.strip() if isinstance(url, str) else ""
+
+
+@functools.lru_cache(maxsize=1)
+def config_version() -> Optional[int]:
+    """The version of ``config.yaml`` this Hermes writes (``hermes update`` rewrites the file of every profile that has an
+    older one or none); None without Hermes."""
+    found = (default_config() or {}).get("_config_version")
+    return found if isinstance(found, int) else None
+
+
+@functools.lru_cache(maxsize=1)                        # Hermes' code does not change under a running process
+def proxy_mode() -> Optional[bool]:
+    """Whether this Hermes can hand the turns of one profile to another server and read its address per profile
+    (``gateway.proxy_url``, ``gateway/run_turn.py:_get_proxy_url``; documented under "Proxy Mode"). There is no way to ask
+    but its source; None where that cannot be read."""
+    import importlib.util
+
+    spec = importlib.util.find_spec("gateway")
+    for folder in (spec.submodule_search_locations or []) if spec else []:
+        try:
+            text = (Path(folder) / "run_turn.py").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        return 'get_secret("GATEWAY_PROXY_URL")' in text and "_run_agent_via_proxy(" in text
+    return None if spec is None else False

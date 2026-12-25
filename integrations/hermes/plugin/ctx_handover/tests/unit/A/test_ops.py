@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import contextvars
+import os
+import subprocess
+import sys
 import threading
 
 import pytest
 
 from ctx_handover.engine.errors import NotFound, VerifyFailed
-from ctx_handover.engine.ledger import Ledger
+from ctx_handover.engine.ledger import Ledger, process_owner
 from ctx_handover.engine.model import OpState, Progress
 from ctx_handover.engine.ops import OpRunner
+
+JOB = "01JZJ000000000000000000000"
 
 
 @pytest.fixture
@@ -113,6 +118,55 @@ def test_ops_orphaned_running_op_is_interrupted_then_restarted(led, clock):
     again = fresh.start("01JZJ000000000000000000000", "commit", "d", lambda r: {"done": True})
     assert again.op_id == op.op_id
     assert fresh.wait("01JZJ000000000000000000000", op.op_id).result == {"done": True}
+
+
+def _dead_process(led) -> str:
+    """The owner string of a process of this host that is gone (a child that ran and was waited for)."""
+    code = "from ctx_handover.engine.ledger import process_owner; print(process_owner())"
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p), PYTHONDONTWRITEBYTECODE="1")
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)  # noqa: S603
+    return out.stdout.strip()
+
+
+def _own(led, op_id: str, owner: str | None) -> None:
+    with led.tx() as conn:
+        conn.execute("UPDATE ops SET owner=? WHERE op_id=?", (owner, op_id))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="owner strings carry a host stamp on Linux only")
+def test_ops_of_a_dead_process_are_interrupted_at_once(led):
+    """★ An operation names the process that runs it. When that process is known dead (same host and PID namespace, no
+    such process) the next status check reports ``interrupted`` right away; when nobody can tell, the window applies.
+
+    Before: every resume after a crash waited out the 60 s although the job itself was taken over at once. Mutant:
+    ``OpRunner._orphaned`` looks at the heartbeat only."""
+    gone = _dead_process(led)
+    assert led.op_insert(JOB, "pack", "d", "op-1")
+    assert led.op_by_id("op-1")["owner"] == process_owner()
+    fresh = OpRunner(led, None, stale_s=60)
+    for unknown in (process_owner(), gone.partition("@")[0], gone.replace("@", "@0", 1), None):
+        _own(led, "op-1", unknown)
+        assert fresh.status(JOB, "op-1").state is OpState.RUNNING, unknown
+    _own(led, "op-1", gone)
+    st = fresh.status(JOB, "op-1")
+    assert st.state is OpState.FAILED and st.error["details"]["reason"] == "interrupted"
+    assert fresh.start(JOB, "pack", "d", lambda r: {"done": True}).op_id == "op-1"
+    assert fresh.wait(JOB, "op-1").result == {"done": True}
+    assert led.op_by_id("op-1")["owner"] == process_owner()
+
+
+def test_ops_a_late_verdict_does_not_stop_the_restarted_operation(led):
+    """★ Two processes find the same orphan. One marks it interrupted and starts it again before the other one writes:
+    the row now names a living process, and the late verdict must not touch it. Mutant: ``op_cas`` without
+    ``owner IS ?``."""
+    assert led.op_insert(JOB, "pack", "d", "op-1")
+    _own(led, "op-1", "4711:dead@old.1")
+    seen = led.op_by_id("op-1")
+    first, second = OpRunner(led, None), OpRunner(led, None)
+    assert first._interrupt(seen)
+    assert led.op_cas("op-1", OpState.FAILED, OpState.RUNNING)
+    assert not second._interrupt(seen)
+    assert led.op_by_id("op-1")["state"] == "running"
 
 
 def test_ops_progress_recorded_and_status_scoped_to_job(led):

@@ -34,6 +34,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/derived"
@@ -198,8 +199,10 @@ type CommentFields struct {
 	Content  string
 	Metadata map[string]any
 	// ForgeCommentID is the forge's id of a comment the pull brings, noted in
-	// the metadata; 0 for a local one.
+	// the metadata with Truncated, whether Content is the start of a longer
+	// body; 0 for a local one.
 	ForgeCommentID int64
+	Truncated      bool
 }
 
 // scopeIn reports whether scope is in the allowed set.
@@ -257,7 +260,7 @@ func nextLocalSeq(ctx context.Context, tx pgx.Tx, n numbering) (seq int, title s
 			title := n.title(seq)
 			var taken bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_blocks
-				WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived)`, n.category, title, n.scope).Scan(&taken); err != nil {
+				WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`)`, n.category, title, n.scope).Scan(&taken); err != nil {
 				return 0, "", fmt.Errorf("issue seq: title: %w", err)
 			}
 			if !taken {
@@ -341,7 +344,7 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	}
 	// The request's key, the first lock of the caller's transaction (issue
 	// #555, holdRequestKey; issueTx and the forge's apply open it for this).
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, f.Scope); err != nil {
 		return nil, err
 	}
 	seq, title, err := nextLocalSeq(ctx, tx, numbering{
@@ -368,12 +371,13 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if f.Status != "" {
 		status = f.Status
 	}
+	times := temporalExtraction(f.Content)
 	row := tx.QueryRow(ctx, `
 		INSERT INTO context_blocks
-		  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status)
-		VALUES ($1, $2, $3, $4, $5, $6, '`+IssueTypeName+`', 'manual', $7)
+		  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status, content_times)
+		VALUES ($1, $2, $3, $4, $5, $6, '`+IssueTypeName+`', 'manual', $7, $8::timestamptz[])
 		RETURNING `+issueScanCols+`, `+milestoneChangedCol,
-		IssueTypeName, tags, title, f.Content, meta, f.Scope, status)
+		IssueTypeName, tags, title, f.Content, meta, f.Scope, status, times)
 	var milestone bool
 	b, err := scanIssue(row, &milestone)
 	if err != nil {
@@ -382,6 +386,7 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if milestone {
 		return nil, ErrIssueMilestone
 	}
+	b.handDates(f.Content, times)
 	return b, nil
 }
 
@@ -444,7 +449,7 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	}
 	meta[localSeqKey] = seq
 	if f.ForgeCommentID != 0 {
-		meta[forgeCommentIDKey] = f.ForgeCommentID
+		meta[forgeCommentIDKey], meta[ForgeTruncated] = f.ForgeCommentID, f.Truncated
 	}
 	if _, ok := meta["author"]; !ok {
 		meta["author"] = author
@@ -455,12 +460,13 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 
 	// Insert the comment in the PARENT's scope (never the request scope), then
 	// set parent_id via PutBlockParent (re-validates the invariant, §5.2).
+	times := temporalExtraction(f.Content)
 	row := tx.QueryRow(ctx, `
 		INSERT INTO context_blocks
-		  (category, tags, title, content, metadata, scope, type_name, type_source)
-		VALUES ($1, '{}', $2, $3, $4, $5, '`+CommentTypeName+`', 'manual')
+		  (category, tags, title, content, metadata, scope, type_name, type_source, content_times)
+		VALUES ($1, '{}', $2, $3, $4, $5, '`+CommentTypeName+`', 'manual', $6::timestamptz[])
 		RETURNING `+issueScanCols,
-		CommentTypeName, title, f.Content, meta, parentScope)
+		CommentTypeName, title, f.Content, meta, parentScope, times)
 	b, err := scanIssue(row)
 	if err != nil {
 		return nil, fmt.Errorf("store: insert comment: %w", blockIdentityTaken(err))
@@ -468,6 +474,7 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	if err := PutBlockParent(ctx, tx, b.ID, parentID, writableScopes); err != nil {
 		return nil, err // ErrLinkScopeViolation on any scope/existence breach
 	}
+	b.handDates(f.Content, times)
 	return b, nil
 }
 
@@ -579,6 +586,11 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 	if err := rejectReservedMetadata(u.Metadata); err != nil {
 		return nil, err
 	}
+	// Before the lookup locks the row, as UpdateBlock's writers do.
+	var times []time.Time
+	if u.Content != nil {
+		times = temporalExtraction(*u.Content)
+	}
 	var typeName, curStatus, curTitle, scope string
 	// The type restriction is part of the lookup, exactly as in GetIssue
 	// (:278-285): this is an issue-domain surface, not a general block writer.
@@ -614,7 +626,7 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		return nil, err
 	}
 
-	set2, err := issueUpdateSet(u, set, typeName, curStatus, curTitle)
+	set2, err := issueUpdateSet(u, set, typeName, curStatus, curTitle, times)
 	if err != nil {
 		return nil, err
 	}
@@ -664,12 +676,16 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		}
 		dropInvalidatedMarks(b)
 	}
+	if u.Content != nil {
+		b.handDates(*u.Content, times)
+	}
 	return b, nil
 }
 
 // issueUpdateSet is the SET list of UpdateIssueBlock: u's fields over an issue
-// or comment of typeName that stands at curStatus and carries curTitle.
-func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curTitle string) (setClauseBuilder, error) {
+// or comment of typeName that stands at curStatus and carries curTitle; times
+// are the dates of the content it sends.
+func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curTitle string, times []time.Time) (setClauseBuilder, error) {
 	set2 := setClauseBuilder{}
 	if u.Status != nil && *u.Status != curStatus {
 		if set == nil {
@@ -680,22 +696,26 @@ func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curT
 		}
 		set2.bind("workflow_status = %s", *u.Status)
 	}
+	var textChanged []string
 	if u.Title != nil {
 		prefix := ""
 		if m := issueTitlePrefixRe.FindStringSubmatch(curTitle); m != nil {
 			prefix = m[1] + " "
 		}
 		set2.bind("title = %s", prefix+*u.Title)
+		textChanged = append(textChanged, fmt.Sprintf("title IS DISTINCT FROM $%d", len(set2.args)))
 	}
 	if u.Content != nil {
 		set2.bind("content = %s", *u.Content)
+		textChanged = append(textChanged, fmt.Sprintf("content IS DISTINCT FROM $%d", len(set2.args)))
+		set2.bind("content_times = %s::timestamptz[]", times)
 	}
 	set2.bounded, set2.args = u.bounded(set2.args)
 	if u.Tags != nil {
 		set2.addLiteral("tags = " + set2.bounded.tags)
 	}
 	if u.Metadata != nil {
-		set2.addLiteral("metadata = " + set2.bounded.metadata)
+		set2.addLiteral("metadata = " + endedTextMarksSQL(set2.bounded.metadata, textChanged))
 	}
 	if len(set2.clauses) == 0 {
 		return set2, fmt.Errorf("store: update issue: no fields to update")

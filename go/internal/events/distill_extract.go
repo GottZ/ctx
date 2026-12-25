@@ -49,6 +49,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,6 +63,7 @@ import (
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/distillsource"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/GottZ/ctx/internal/redact"
@@ -73,6 +75,44 @@ import (
 // verbatim from dr_skip_reason_known (135_distill_run.sql:147-150). It is the
 // last of that vocabulary's entries this arm had not reached yet.
 const distillSkipBreaker = "breaker"
+
+// errDistillNotAsked: the call ended before a model had its prompt
+// (distillTurnedAway), as one with no row to go to does.
+var errDistillNotAsked = errors.New("distill: no model was asked")
+
+// distillTurnedAwayClasses are the attempt classes of a call a server, or the
+// dispatcher, turned away for a reason that is not in its prompt: a key, a
+// limit, a budget, a circle, interactive work, a shutdown.
+var distillTurnedAwayClasses = map[string]bool{
+	backends.ClassAuth.String():           true,
+	backends.ClassKeyUnresolved.String():  true,
+	backends.ClassRateLimit.String():      true,
+	backends.ClassBilling.String():        true,
+	backends.ClassQuotaExhausted.String(): true,
+	backends.ClassNoProviders.String():    true,
+	backends.ClassBusy.String():           true,
+	backends.ClassLoop.String():           true,
+	backends.ClassCanceled.String():       true,
+	llmlog.AbortPreempted:                 true,
+	"no_model":                            true,
+}
+
+// distillTurnedAway reports whether no row a failed call went to can have shown
+// its prompt to a model, so that asking again can end otherwise. Each attempt is
+// judged by itself, whatever ended the others: its request was never written, or
+// the answer turned it away. A 404 (no such model), a 503 (the engine is loading
+// or full) and a redirect (a call follows none) are such answers too. Any other
+// end can come from the prompt itself: a timeout, a server fault, a request
+// refused for what it holds, a connection that broke (whatever the attempt's
+// second request got, the 503 of an engine that starts again for one), or a
+// proxy that gave up while the model ran. Such a call would end the same on
+// every retry and is booked, or its range would be asked for ever.
+func distillTurnedAway(attempts []llm.ChainAttempt) bool {
+	return !slices.ContainsFunc(attempts, func(a llm.ChainAttempt) bool {
+		return a.Dropped || a.Sent && !distillTurnedAwayClasses[a.Class] &&
+			a.Status != http.StatusNotFound && a.Status != http.StatusServiceUnavailable && a.Status/100 != 3
+	})
+}
 
 // distillWrapKind is the `kind` attribute of every guarded block of this
 // pipeline. It is an ATTRIBUTE VALUE, not an element name: the element is
@@ -176,12 +216,14 @@ type distillChunkKey struct {
 // chunk key, the prompt-local number → uuid map, and the deduped block ids of
 // the call (the egress trace). belowFloor counts the chunks it did not see
 // because their whole rendered text is shorter than one quote, which the
-// budget pass never measures (#733 B).
+// budget pass never measures (#733 B). whole is how many of the leading chunks
+// the prompt shows whole, those below the floor counted in (distillBooks).
 type distillShown struct {
 	text       map[distillChunkKey]string
 	uuid       map[string]string
 	blockIDs   []string
 	belowFloor int
+	whole      int
 }
 
 // distillKept is ONE insight that survived G1-G7, resolved back onto the corpus.
@@ -260,11 +302,14 @@ type distillExtractResult struct {
 	// condition that ended the TICK early: budget (the in-run GPU ceiling or the
 	// per-source call clamp) or breaker.
 	stop string
-	// processed is how many items of the batch REACHED a call — the prefix
-	// length distillBatch is allowed to mark seen. Everything above it stays
-	// unseen and below the watermark, so the next tick reads it again
-	// (round-2 blocker #1).
+	// processed is how many items of the batch stood whole in a prompt that was
+	// sent — the prefix length distillBatch is allowed to mark seen. Everything
+	// above it stays unseen and below the watermark, so the next tick reads it
+	// again (round-2 blocker #1).
 	processed int
+	// books is what the last call adds to it (distillBooks of the rendering it
+	// sent; of a failed call, the least of every rendering it could have sent).
+	books int
 
 	// insights are the survivors, resolved onto the corpus (A02-9). Until this
 	// wave the gate's output was counted and dropped on the floor — the file
@@ -589,7 +634,10 @@ var distillVariants = map[string]string{
 // and nonce the call's: distillOneCall renders the body and each of its
 // variants with ONE nonce, so two renderings whose budget pass came out the
 // same share their user prompt and their shown map byte for byte.
-func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (system, user string, shown distillShown, rep promptguard.Report, err error) {
+//
+// budget is the call's (distillPromptBudget): promptguard.BudgetDistill, or
+// what the largest window of the rows that serve it holds below that.
+func distillBuildPromptWith(items []distillsource.Item, body, nonce string, budget int) (system, user string, shown distillShown, rep promptguard.Report, err error) {
 	shown = distillShown{text: map[distillChunkKey]string{}, uuid: map[string]string{}}
 
 	// Prompt-local part numbers, in first-seen order so the prompt reads in the
@@ -654,7 +702,7 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 		})
 	}
 
-	_, rep = promptguard.Assemble(parts, promptguard.BudgetDistill)
+	_, rep = promptguard.Assemble(parts, budget)
 	if rep.Err != nil {
 		return "", "", shown, rep, fmt.Errorf("distill: assembling the prompt: %w", rep.Err)
 	}
@@ -677,6 +725,7 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 	var out strings.Builder
 	var droppedRefs []string
 	truncated := 0
+	shown.whole = len(items)
 	for i, it := range items {
 		if below[i] {
 			continue
@@ -684,7 +733,7 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 		ref := strconv.Itoa(i)
 		r, ok := room[ref]
 		if !ok {
-			droppedRefs = append(droppedRefs, ref)
+			droppedRefs, shown.whole = append(droppedRefs, ref), min(shown.whole, i)
 			continue
 		}
 		// The room is counted in rendered runes, the form the model reads and
@@ -697,7 +746,7 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 			// source, it is a citation target with no evidence in it. Only a
 			// chunk the budget shortened gets here (a whole one this short is
 			// no part, above), so it is the budget's drop.
-			droppedRefs = append(droppedRefs, ref)
+			droppedRefs, shown.whole = append(droppedRefs, ref), min(shown.whole, i)
 			continue
 		}
 		payload, wrapped := it.Text, rendered[i]
@@ -705,10 +754,11 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 			// The same holds for a chunk that is cut: it needs one quote's text
 			// BESIDE the marker (#722), not one quote's room in all.
 			if payload, wrapped, ok = distillCutToRoom(it.Text, r, markup[i], func(p string) string { return render(it, p) }); !ok {
-				droppedRefs = append(droppedRefs, ref)
+				droppedRefs, shown.whole = append(droppedRefs, ref), min(shown.whole, i)
 				continue
 			}
 			truncated++
+			shown.whole = min(shown.whole, i)
 		}
 		out.WriteString(wrapped)
 		out.WriteString("\n\n")
@@ -1424,8 +1474,11 @@ func distillCoverage(claim, chunk string) float64 {
 //
 // arch is what the call archive keeps of the call beyond its wire (#680):
 // the items, the nonce and the arm's one scope.
+//
+// An error after which no model had the prompt is errDistillNotAsked.
 func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, user string, variants *llm.PromptVariants, blockIDs []string, arch *llm.Archive) (answer, backend, model, variant string, err error) {
 	var served, servedModel string
+	var walked []llm.ChainAttempt
 	resp, err := llm.ChainCall{
 		Pool:     s.backendPool,
 		Role:     backends.RoleDigest,
@@ -1448,9 +1501,14 @@ func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, 
 		// the written block names what produced its insights, and llmlog stamps
 		// the same value on its own row (chain.go:700-701), so the block and
 		// the log row can be read against each other.
-		OnServed: func(name, m string) { served, servedModel = name, m },
-		Archive:  arch,
+		OnServed:       func(name, m string) { served, servedModel = name, m },
+		OnWalk:         func(attempts []llm.ChainAttempt) { walked = attempts },
+		Archive:        arch,
+		WindowFallback: d.windowFallback,
 	}.Do(ctx, s.pool, s.backgroundAdmission())
+	if err != nil && distillTurnedAway(walked) {
+		err = fmt.Errorf("%w: %w", errDistillNotAsked, err)
+	}
 	if err != nil {
 		return "", served, servedModel, "", err
 	}
@@ -1474,14 +1532,14 @@ func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, 
 // ids, the egress trace of a credentials row, name the blocks the prompts
 // that reached a row carried, not the body's when the variant was sent
 // (llm walkBlockIDs).
-func distillVariantPrompts(items []distillsource.Item, nonce, user string, blockIDs []string) (*llm.PromptVariants, map[string]distillVariantBuild) {
+func distillVariantPrompts(items []distillsource.Item, nonce, user string, blockIDs []string, budget int) (*llm.PromptVariants, map[string]distillVariantBuild) {
 	if len(distillVariants) == 0 {
 		return nil, nil
 	}
 	v := &llm.PromptVariants{ID: promptDistill.ID, Systems: map[string]string{}, Users: map[string]string{}, BlockIDs: map[string][]string{}}
 	builds := map[string]distillVariantBuild{}
 	for name, body := range distillVariants {
-		sys, usr, shown, rep, err := distillBuildPromptWith(items, body, nonce)
+		sys, usr, shown, rep, err := distillBuildPromptWith(items, body, nonce, budget)
 		if err != nil {
 			// The body fitted, the variant does not: its rows get the body
 			// (PromptVariants.pick).
@@ -1511,6 +1569,9 @@ type distillVariantBuild struct {
 // distillCallOpts are the snapshot values one tick's calls run under, resolved
 // once with everything else so a hot config change cannot move them mid-tick.
 type distillCallOpts struct {
+	// windowFallback is pool.external_num_ctx_fallback: the window a row that
+	// declares none counts with in the prompt budget (distillPromptBudget).
+	windowFallback  int
 	numPredict      int
 	timeout         time.Duration
 	rowsPerCall     int
@@ -1631,18 +1692,141 @@ func (s *Scheduler) distillExtract(ctx context.Context, t distillTick, items []d
 			res.groupsShrunk++
 			size = room
 		}
-		end := min(start+size, len(items))
-		if stop := s.distillOneCall(ctx, t, items[start:end], &res, runes); stop != "" {
+		// AND TO WHAT THE PROMPT HOLDS WHOLE (#745): the group is cut to the
+		// budget before the call and the rest waits for the next one.
+		rows := distillRows(s.backendPool, t.opts.windowFallback)
+		budget := distillPromptBudget(rows)
+		end := start + distillGroupSize(items[start:min(start+size, len(items))], rows, budget)
+		if distillLacksWindow(items[start:end], rows, budget) {
+			// The windows of the rows and not the group are the reason. A call
+			// would be paid for and book nothing, so the tick ends and the range
+			// waits, like one whose block has no room left, until a row holds it.
+			slog.Error("scheduler: no row of the distiller holds a chunk whole beside the system prompt, the range waits — "+
+				"declare a larger num_ctx on a digest row or lower distill.max_row_runes",
+				"budget", budget)
+			res.stop = distillSkipBudget
+			return res
+		}
+		if stop := s.distillOneCall(ctx, t, items[start:end], budget, &res, runes); stop != "" {
 			res.stop = stop
 			return res
 		}
-		// PROCESSED means "reached a call", and it is the whole batch prefix up to
-		// here — that is what blocker #1's write order rests on: only this prefix
-		// may enter distill_seen and only a complete batch may move the watermark.
-		start = end
-		res.processed = end
+		// PROCESSED means "stood whole in a prompt that was sent", and it is the
+		// whole batch prefix up to here — that is what blocker #1's write order
+		// rests on: only this prefix may enter distill_seen and only a complete
+		// batch may move the watermark. It is read off the rendering the call
+		// sent (distillBooks), not off the sizes above: a chunk that rendering
+		// left out or cut goes into the next call (#745).
+		if res.books == 0 {
+			// The rows changed between the size and the call.
+			slog.Error("scheduler: the distiller's prompt showed its first chunk in part, the range waits", "budget", budget)
+			res.stop = distillSkipBudget
+			return res
+		}
+		start += res.books
+		res.processed = start
 	}
 	return res
+}
+
+// distillRows are the rows a distill call can walk (distillCall resolves with
+// the same fields).
+func distillRows(pool *backends.Pool, windowFallback int) llm.PromptRows {
+	return llm.PromptRows{Pool: pool, Role: backends.RoleDigest, Required: backends.SensCredentials,
+		LocalOnly: true, WindowFallback: windowFallback}
+}
+
+// distillPromptBudget is the rune budget of one distill call's prompt: the
+// ceiling promptguard.BudgetDistill, lowered to what the largest window of
+// the rows the call can walk holds (llm.PromptRows, #745). Read per call, like
+// the chain itself: a tick can outlive a reload of the pool.
+func distillPromptBudget(rows llm.PromptRows) int {
+	return rows.Budget(promptguard.BudgetDistill)
+}
+
+// distillSizingNonce stands in for a nonce where a prompt is measured and
+// never sent: every nonce has its width (promptguard.CanonicalRule's idea).
+const distillSizingNonce = "0000000000000000"
+
+// distillCuts reports that the prompt of items over body does not show every
+// chunk whole within budget.
+func distillCuts(items []distillsource.Item, body string, budget int) bool {
+	_, _, shown, _, _ := distillBuildPromptWith(items, body, distillSizingNonce, budget)
+	return shown.whole < len(items)
+}
+
+// distillBooks is how many leading chunks of items a prompt over body that
+// showed them as shown books as processed: the ones it showed whole. A first
+// chunk that the ceiling cuts beside body as well is whole in no prompt, on a
+// window of any size: it counts with the part this prompt showed, as it did
+// before the windows were read (#745).
+func distillBooks(items []distillsource.Item, body string, shown distillShown) int {
+	if shown.whole == 0 && len(items) > 0 && distillCuts(items[:1], body, promptguard.BudgetDistill) {
+		return 1
+	}
+	return shown.whole
+}
+
+// distillCallBooks is the least a call over items can book: distillBooks of
+// every rendering one of rows would be sent, the body's or the variant's the
+// row picks, of the rows whose window holds it (llm.HoldingRows leaves the
+// others out). A rendering no row gets does not count, and one that is shorter
+// because a chunk fell out of it counts for the smaller row it fits as well.
+func distillCallBooks(items []distillsource.Item, rows llm.PromptRows, system, user string, shown distillShown,
+	variants *llm.PromptVariants, builds map[string]distillVariantBuild,
+) int {
+	books := -1
+	for _, name := range rows.Sent(system, user, variants) {
+		body, s := distillSystemPrompt, shown
+		if b, ok := builds[name]; ok {
+			body, s = distillVariants[name], b.shown
+		}
+		if n := distillBooks(items, body, s); books < 0 || n < books {
+			books = n
+		}
+	}
+	if books < 0 {
+		return distillBooks(items, distillSystemPrompt, shown) // no row: the call says so itself (errDistillNotAsked)
+	}
+	return books
+}
+
+// distillWouldBook is distillCallBooks of a call over items that is not made
+// yet. A budget below the ceiling that holds no prompt at all is the windows'
+// fault: no call can be made, so none is booked, a chunk the ceiling would cut
+// not either.
+func distillWouldBook(items []distillsource.Item, rows llm.PromptRows, budget int) int {
+	system, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, distillSizingNonce, budget)
+	if err != nil && budget < promptguard.BudgetDistill {
+		return 0
+	}
+	if err != nil {
+		return distillBooks(items, distillSystemPrompt, shown)
+	}
+	variants, builds := distillVariantPrompts(items, distillSizingNonce, user, shown.blockIDs, budget)
+	return distillCallBooks(items, rows, system, user, shown, variants, builds)
+}
+
+// distillGroupSize is how many of the items one call takes: the longest
+// prefix whose prompt shows every chunk whole to every row it can be sent to,
+// and never less than one. A single chunk that does not fit is cut by the
+// prompt's own pass at the ceiling, as before, and waits where only the rows'
+// windows are too small for it (distillLacksWindow). The settings check (V24)
+// keeps a group of prose inside the ceiling, so the group shrinks only where
+// every window is smaller or its chunks are dense in marker tokens.
+func distillGroupSize(items []distillsource.Item, rows llm.PromptRows, budget int) int {
+	n := len(items)
+	for n > 1 && distillWouldBook(items[:n], rows, budget) < n {
+		n--
+	}
+	return n
+}
+
+// distillLacksWindow reports that a call over the group would book nothing: it
+// cuts or leaves out the first chunk, and for the rows' windows alone, since
+// the ceiling holds it whole (#745).
+func distillLacksWindow(group []distillsource.Item, rows llm.PromptRows, budget int) bool {
+	return len(group) > 0 && distillWouldBook(group, rows, budget) == 0
 }
 
 // distillCallMeter is the per-source, per-tick call clamp (§4.6.2). A budget of
@@ -1680,16 +1864,22 @@ func (m *distillCallMeter) add() {
 // material it never saw. The measured lower bound on how often that happens is
 // C5-A-M's zero_share of 5,85 % PER CLAIM; a whole call of them is far rarer,
 // and the cooldown is 15 minutes, not a lockout.
-func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []distillsource.Item,
+//
+// budget is the call's prompt budget, the one the group was sized with
+// (distillPromptBudget).
+func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []distillsource.Item, budget int,
 	res *distillExtractResult, runes *distillRuneMeter,
 ) string {
 	nonce := promptguard.NewNonce()
-	system, user, shown, rep, err := distillBuildPromptWith(group, distillSystemPrompt, nonce)
+	system, user, shown, rep, err := distillBuildPromptWith(group, distillSystemPrompt, nonce, budget)
 	if err != nil {
+		res.books = len(group) // no prompt at any size: nothing to come back for
 		slog.Error("scheduler: distiller could not build its prompt", "error", err)
 		return ""
 	}
-	variants, variantBuilds := distillVariantPrompts(group, nonce, user, shown.blockIDs)
+	variants, variantBuilds := distillVariantPrompts(group, nonce, user, shown.blockIDs, budget)
+	// Of a call that fails nobody says which rendering it sent.
+	res.books = distillCallBooks(group, distillRows(s.backendPool, t.opts.windowFallback), system, user, shown, variants, variantBuilds)
 	// REPORT.CUT() GOES TO THE LOG, NOT TO THE JOURNAL, and that is a DECLARED
 	// deviation from §4.3 rather than an omission (round-2 minor #14). distill_run
 	// has no column for it, and this wave may not write a migration; inventing a
@@ -1720,8 +1910,15 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	// out of every rendering, so the archive row names every block of the
 	// group (#716), a superset of every rendering's; the llmlog row names
 	// the shown ones.
-	arch := distillArchive(group, t.scope, nonce)
+	arch := distillArchive(group, t.scope, nonce, budget)
 	answer, backend, model, variant, err := s.distillCall(ctx, t.opts, system, user, variants, shown.blockIDs, arch)
+	if errors.Is(err, llm.ErrPromptOverWindow) {
+		// The rows changed between the budget and the call and none holds the
+		// prompt now: no call was made, so nothing is booked and no backend is
+		// at fault. The next tick sizes the group for the rows it finds.
+		slog.Warn("scheduler: distiller prompt fits no row any more, the range waits", "budget", budget, "error", err)
+		return distillSkipBudget
+	}
 	t.gpu.add(time.Since(started))
 	t.calls.add()
 	res.calls++
@@ -1730,7 +1927,14 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 		// Never the driver's text into anything durable (§5 BA12) — the class
 		// goes to the log, the journal keeps counters only in this wave.
 		slog.Error("scheduler: distiller call failed", "backend", backend, "error", err)
-		return s.distillFault(backend, t.opts)
+		stop := s.distillFault(backend, t.opts)
+		if errors.Is(err, errDistillNotAsked) {
+			// Nothing was shown, so nothing is booked, and the next call would
+			// find the same: the tick ends as under an open breaker and the
+			// range waits (#745).
+			res.books, stop = 0, distillSkipBreaker
+		}
+		return stop
 	}
 
 	// THE ANSWER PASSES THE SHARED FENCE TRIM OF T04-13 FIRST (T04-14, E04-2 = A).
@@ -1774,8 +1978,9 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	// The gate screens against what the answering row was SHOWN: the body's
 	// rendering, or its variant's — whose own cut, if its pass cut, is the one
 	// this call's material lost (the body's was logged above).
+	res.books = distillBooks(group, distillSystemPrompt, shown)
 	if v, ok := variantBuilds[variant]; ok {
-		shown = v.shown
+		shown, res.books = v.shown, distillBooks(group, distillVariants[variant], v.shown)
 		if v.rep.Cut() {
 			slog.Warn("scheduler: distiller prompt variant was cut to budget", "variant", variant,
 				"dropped", v.rep.Dropped, "truncated", v.rep.Truncated, "budget", v.rep.Budget)

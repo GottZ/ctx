@@ -122,6 +122,10 @@ func emcEmbedEndpoint(t *testing.T, routes bool) *httptest.Server {
 	return srv
 }
 
+// emcReferenceSQL is the vector emcEmbedEndpoint answers to_model's name with: the
+// space reference of a migration this row was created for.
+const emcReferenceSQL = `(SELECT array_agg(((i * 2 * 7919) % 13 - 6)::real ORDER BY i) FROM generate_series(0, 1023) i)::vector`
+
 func emcSeedBackendAt(t *testing.T, pool *pgxpool.Pool, host string) {
 	t.Helper()
 	ctx := context.Background()
@@ -157,8 +161,8 @@ func emcSeedBackendAt(t *testing.T, pool *pgxpool.Pool, host string) {
 // to it: the events package exports none of it. The confirm compares every
 // _next index with the definition of that DDL (issue #312) and refuses a
 // difference, so a copy that falls behind a DDL change turns the confirm
-// tests of this file red; the two pick sisters carry migration 175's
-// AND NOT embed_excluded.
+// tests of this file red; the two pick sisters carry the conditions of
+// migrations 175 and 212.
 func emcNextIndexes(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	for _, ddl := range []string{
@@ -169,10 +173,10 @@ func emcNextIndexes(t *testing.T, pool *pgxpool.Pool) {
 		   ON context_blocks (created_at) WHERE embedding_next IS NULL AND NOT is_archived`,
 		`CREATE INDEX IF NOT EXISTS idx_embedding_pending_scope_sens_next
 		   ON context_blocks (scope, sensitivity, created_at, id)
-		   WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded`,
+		   WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked`,
 		`CREATE INDEX IF NOT EXISTS idx_embedding_pending_sens_next
 		   ON context_blocks (sensitivity, created_at, id)
-		   WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded`,
+		   WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked`,
 		`CREATE INDEX IF NOT EXISTS idx_dream_pending_next
 		   ON context_blocks (dream_checked_at ASC NULLS FIRST, quality_score ASC)
 		   WHERE NOT is_archived AND embedding_next IS NOT NULL`,
@@ -396,8 +400,8 @@ func TestEmbedMigrationControl_ConfirmRollback(t *testing.T) {
 	var id string
 	if err := pool.QueryRow(ctx,
 		`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status,
-		        total_blocks, verify_started_at, verify_report)
-		 VALUES ($1, $2, $3, 'verifying', 0, now(), $4::jsonb) RETURNING id::text`,
+		        total_blocks, verify_started_at, verify_report, reference_text, reference_vector)
+		 VALUES ($1, $2, $3, 'verifying', 0, now(), $4::jsonb, 'text', `+emcReferenceSQL+`) RETURNING id::text`,
 		emcFromModel, emcToModel, emcBackendName,
 		`{"result":"green","to_model":"`+emcToModel+`","completeness":{"result":"green","visibility_loss":0}}`,
 	).Scan(&id); err != nil {

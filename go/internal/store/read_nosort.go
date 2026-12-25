@@ -13,7 +13,8 @@ import (
 // readNoSort turns sorts off for the statements of a read that walks an
 // index in key order and stops after its page (issue #536), in the read-only
 // transaction of readNoSortTx: the pages of the workflow lists
-// (WorkflowStatusListSQL, IssueCreatedListSQL). Every other path to their
+// (WorkflowStatusListSQL, IssueCreatedListSQL) and, for the way in alone, the
+// search by exact title (searchTitleSQL). Every other path to their
 // order — a bitmap scan of the same index and a sort of every row it admits,
 // a walk of idx_context_created through the corpus with an incremental sort —
 // needs a sort, and with sorts off the planner takes a path without a

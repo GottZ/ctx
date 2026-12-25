@@ -211,7 +211,7 @@ def _gate(world):
     from dsp.instance import Instance
     from dsp.policy import hooks
 
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     gate = hooks.make_pre_gateway_dispatch(Instance(plugin_id="ctx_discord_policy", profile="default",
                                                     home=world.root, root=world.root))
     return lambda **kwargs: asyncio.run(gate(**kwargs))       # awaited, as the gateway does
@@ -543,6 +543,30 @@ def test_the_hooks_count_the_configuration_as_managed_while_it_holds_the_plugins
     world.write("default", cfg)
     assert hooks.managing(world.root)                                          # the member role
     _role_by_hand(world, False)
+    assert not hooks.managing(world.root)
+
+
+def test_a_configuration_that_cannot_be_read_counts_as_managed_where_the_plugin_was_set_up(world):
+    """With the ledger lost and no server configured, only ``config.yaml`` says whether the plugin's routes stand: one that
+    does not parse said no. Red before. A Hermes the plugin was never set up in is left alone, its file broken or not."""
+    import shutil
+
+    from dsp.policy import hooks
+    from dsp.store import ops
+
+    admitted(world)
+    (hermes_api.plugin_data_dir(world.root) / "managed.json").unlink()
+    ops.set_state(manage.store(world.root), BOT, GUILD, "unbound", by=OP)
+    path = hermes_api.config_path(world.root)
+    path.write_text("a: [\n", encoding="utf-8")
+    assert hooks.managing(world.root)
+    for nothing in ("", "# only a comment\n\n"):                                # read, and it holds none
+        path.write_text(nothing, encoding="utf-8")
+        assert not hooks.managing(world.root)
+    path.write_text("a: [\n", encoding="utf-8")
+    shutil.rmtree(hermes_api.plugin_data_dir(world.root))
+    assert not hooks.managing(world.root)
+    path.unlink()
     assert not hooks.managing(world.root)
 
 

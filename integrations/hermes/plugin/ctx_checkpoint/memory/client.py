@@ -8,7 +8,10 @@ Wire shapes verified live against the production instance (2026-08-03):
   (``tags`` list live-verified 2026-10-20; an upsert WITHOUT tags resets them to [])
 - ``POST /api/search`` body: ``{"query", "category"?, "tags"?, "types"?, "types_exclude"?, "limit"?}``
   (compact, no LLM; ``tags`` = any-of overlap ``tags && $n``; ``types_exclude`` opt-in bind parameter,
-  server v5.x)
+  server v5.x); with ``title`` instead of ``query`` the blocks titled exactly so, echoed as
+  ``filters.title`` (server v5.103.85 on; an older one ignores the field and lists the other filters);
+  with ``root_session`` and ``types: ["checkpoint"]`` only the saved blocks of that conversation, echoed as
+  ``filters.root_session`` (server v5.103.89 on; an older one ignores the field and searches every conversation)
 - ``POST /api/query`` also takes ``types_exclude`` (GottZ/ctx ``handler/query.go`` ``queryRequest``)
 - Read rows/sources carry ``type`` and ``"untrusted": true`` for foreign-text types
   (``checkpoint``, ``tool-evidence``, ``tool-overview``, ``insight`` — docs/api.md "Untrusted framing", V-11)
@@ -362,6 +365,17 @@ def is_failure_envelope(data: Any) -> bool:
     return success is False or (success is not True and bool(data.get("error")))
 
 
+def has_title(rows: Any, title: str) -> bool:
+    """Whether one of a search answer's rows is titled exactly *title*."""
+    return isinstance(rows, list) and any(isinstance(row, Mapping) and row.get("title") == title for row in rows)
+
+
+def _echoes(data: Mapping[str, Any], field: str, value: str) -> bool:
+    """Whether a search answer says it kept to *value* of a filter *field* (``filters.title``)."""
+    filters = data.get("filters")
+    return isinstance(filters, Mapping) and filters.get(field) == value
+
+
 def refused_by_ctx(body: str) -> bool:
     """Whether an error answer's body is ctx's own: every refusal of ctx is a JSON object with
     ``success: false``; a proxy between the client and ctx answers in a form of its own."""
@@ -420,6 +434,37 @@ def _in_order(asked: Sequence[str], entries: Sequence[Any]) -> list[Mapping[str,
     return out
 
 
+SESSION_TYPES = ("checkpoint",)
+"""The types a search inside one conversation goes with: these and no other, or ctx refuses it."""
+UNKNOWN_ROOT = "unknown"
+"""The root session id a chain is saved under where Hermes names no session: it holds the turns of any conversation
+without an id, so no search is narrowed to it."""
+SESSION_NOTE = (
+    "Not narrowed to that conversation: the rows can come from any saved conversation (the ctx server, or its tool as "
+    "Hermes registered it, is older than root_session, or the conversation has no id of its own). A hit is from it "
+    "only when one of its manifests lists the hit's id: checkpoint head → metadata.latest_manifest_id → "
+    "metadata.source_block_ids, and the manifests before along metadata.parent_manifest_id. Without such a hit, read "
+    "the listed parts before concluding it is not saved."
+)
+"""What an answer says whose rows are not known to be of the conversation the search named (:func:`of_session`)."""
+
+
+def session_types(types: Sequence[str] | None) -> list[str]:
+    """The types a search with ``root_session`` is sent with; raises for any other the caller names, in ctx's words."""
+    if set(types or ()) - set(SESSION_TYPES):
+        raise CtxApiError(
+            'root_session searches the checkpoint blocks of one session: send it with types ["checkpoint"]',
+            code="invalid_body",
+        )
+    return list(SESSION_TYPES)
+
+
+def of_session(data: dict[str, Any], root_session: str) -> bool:
+    """Whether every row of a search answer is of the conversation *root_session*: ctx says so by echoing the field
+    (``filters.root_session``). A ctx before v5.103.89 ignores the field over REST and answers without the echo."""
+    return bool(root_session) and _echoes(data, "root_session", root_session)
+
+
 def store_block_id(resp: dict[str, Any]) -> str:
     if not isinstance(resp, dict):
         return ""
@@ -466,6 +511,8 @@ class CtxClient:
         self._before_send = before_send
         # The server registry's type names (``query_types``), read once per client.
         self._type_names: frozenset[str] | None = None
+        # The server ignored ``title`` of a search (before v5.103.85): see :meth:`search`.
+        self._no_title_field = False
 
     @property
     def base_url(self) -> str:
@@ -689,19 +736,64 @@ class CtxClient:
         types: list[str] | None = None,
         limit: int | None = None,
         timeout: float | None = None,
+        exact_title: bool = False,
+        root_session: str | None = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"query": text}
+        """``root_session``: only the saved blocks of the conversation with this root session id, as it stands in
+        ``metadata.root_session_id`` (GottZ/ctx#343), with the types ctx wants there (:func:`session_types`).
+        Only :func:`of_session` tells whether the answer kept to it: a ctx before v5.103.89 ignores the field and
+        answers from every conversation, and :data:`UNKNOWN_ROOT` is not sent.
+
+        ``exact_title``: *text* is a block's title, and only the blocks titled exactly so are wanted
+        (GottZ/ctx#343). It goes out as ``title``, and the answer counts only with ctx's echo of it
+        (``filters.title``). A ctx before v5.103.85 answers the listing of the other filters without that
+        echo: the title is then searched as text, within the same *timeout*, and rows of other titles can
+        come along. That a server lacks the field is kept until such a search finds no block of the title,
+        so a server updated meanwhile gets the field again."""
+        payload: dict[str, Any] = {}
         if category:
             payload["category"] = category
         if tags:
             payload["tags"] = list(tags)
+        if root_session:
+            types = session_types(types)
         if types:
             payload["types"] = list(types)
         if types_exclude:
             payload["types_exclude"] = list(types_exclude)
         if limit:
             payload["limit"] = int(limit)
-        return self._request("POST", "/api/search", payload, timeout=timeout)
+        if root_session:
+            if root_session != UNKNOWN_ROOT:
+                payload["root_session"] = root_session
+            return self._with_rows(self._request("POST", "/api/search", {"query": text, **payload}, timeout=timeout))
+        if not exact_title:
+            return self._request("POST", "/api/search", {"query": text, **payload}, timeout=timeout)
+        end = _monotonic() + (timeout if timeout is not None else self._timeout)
+        remembered = self._no_title_field
+        if not remembered:
+            data = self._with_rows(self._request("POST", "/api/search", {"title": text, **payload}, timeout=timeout))
+            if is_failure_envelope(data) or _echoes(data, "title", text):
+                return data
+            self._no_title_field = True
+            timeout = end - _monotonic()
+            if timeout <= 0:
+                raise CtxApiError("connection error: timed out")  # what the bound ends a call with
+        data = self._with_rows(self._request("POST", "/api/search", {"query": text, **payload}, timeout=timeout))
+        if remembered and not is_failure_envelope(data) and not has_title(data["results"], text):
+            self._no_title_field = False
+        return data
+
+    @staticmethod
+    def _with_rows(data: dict[str, Any]) -> dict[str, Any]:
+        """A search answer that lists rows, or a failure envelope. ctx names ``results`` in every answer (null without
+        a row). One without a list of rows there comes from something in front of ctx, and is no word on whether there
+        is a block of the title that was asked for."""
+        if not is_failure_envelope(data):
+            rows = data.get("results", "")
+            if not isinstance(rows, list | None) or not all(isinstance(row, dict) for row in rows or ()):
+                raise CtxApiError("search: the answer lists no results")
+        return data
 
     def store(
         self,

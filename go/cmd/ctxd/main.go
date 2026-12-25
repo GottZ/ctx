@@ -24,11 +24,13 @@ import (
 	"github.com/GottZ/ctx/internal/failover"
 	"github.com/GottZ/ctx/internal/fedhop"
 	"github.com/GottZ/ctx/internal/handler"
+	"github.com/GottZ/ctx/internal/instances"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/provenance"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/toolboot"
+	"github.com/GottZ/ctx/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -586,6 +588,10 @@ func main() {
 	// CONTEXT_DB_* group is restart-only — the effective snapshot can never
 	// carry a different DSN than the one we boot with. That overlay also wants
 	// the env issues, and the report callback is where they pass by.
+	//
+	// The sessions get their name first: another instance's confirm or naming
+	// reads from it what this process is (issue #651, points 5 and 7).
+	instances.NameSessions(migrations.Latest(), config.CosineEnvOverrides())
 	var issues []config.Issue
 	sess, ok := toolboot.Open(ctx, func(found []config.Issue, aborting bool) {
 		issues = found
@@ -886,13 +892,17 @@ func main() {
 // stop runs alongside the first settle (W02-05) — or Docker SIGKILLs the
 // daemon mid-teardown (compose default: 10 s); internal/config
 // TestComposeCtxStopGracePeriod pins it at no less than that sum (15 + 1 +
-// 5 + 5 + 5 = 31 s). scheduler.Wait between the two settles is unbounded and
-// lives in the margin above it (5 s at the shipped 36 s). A new shutdown step
+// 5 + 5 + 5 = 31 s). scheduler.Wait between the two settles is unbounded for
+// the running dream cycle and the migration arm, and that part lives in the
+// margin above it (5 s at the shipped 36 s); for the scheduler's other arms it
+// ends with shutdownHTTPTimeout, counted from the start of the shutdown like
+// the drain's, so it adds nothing to the sum. A new shutdown step
 // (K-06-29) adds its budget here, in that test and in the compose file — or
 // runs alongside an existing one and says so.
 const (
 	// shutdownHTTPTimeout bounds srv.Shutdown: in-flight requests finish, new
-	// ones are refused.
+	// ones are refused. The scheduler's arms, cancelled with the signal, have
+	// the same time to end (events.Scheduler.Wait).
 	shutdownHTTPTimeout = 15 * time.Second
 	// gatewayStopTimeout bounds the model gateway's stop (W02-05): the final
 	// last_used_at flush, itself bounded by the store's own window
@@ -925,7 +935,7 @@ const (
 // drainer is the scheduler step shutdownSequence orders — *events.Scheduler
 // in production, a stand-in in the W06-1 shutdown probes.
 type drainer interface {
-	Wait()
+	Wait(ctx context.Context)
 }
 
 // shutdownSequence is the daemon's teardown after the serve loop ended and the
@@ -949,12 +959,14 @@ type drainer interface {
 //
 // The llmlog queue is settled TWICE. First right after srv.Shutdown: no request
 // can Record any more, so the rows of the HTTP side land before the teardown
-// enters scheduler.Wait. That wait is unbounded — a running dream cycle does not
+// enters scheduler.Wait. That wait has no bound here — a running dream cycle does not
 // stop on SIGTERM, it runs on its own context up to dream.cycle_timeout (700 s
 // by default) — and when it outlasts the stop grace period, Docker's SIGKILL
 // takes whatever is still queued; settling only after Wait would hand the HTTP
 // rows to that same fate. Second after Wait returns: the dream workers and the
-// other scheduler arms have written their last rows by then.
+// other scheduler arms have written their last rows by then. Wait joins the
+// arms until shutdownCtx ends, the time the HTTP drain had as well: one that is
+// still running then is named in the log and left behind (issue #369).
 func shutdownSequence(srv *http.Server, sched drainer, pool *pgxpool.Pool, forceSettle, flushRejections, stopGateway func()) {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownHTTPTimeout)
 	defer shutdownCancel()
@@ -982,9 +994,10 @@ func shutdownSequence(srv *http.Server, sched drainer, pool *pgxpool.Pool, force
 	<-gatewayStopped
 	<-readsSettled
 
-	// Wait for scheduler to finish (drains active dream cycle before pool closes).
+	// Wait for scheduler to finish (drains active dream cycle before pool
+	// closes, and its arms within what is left of shutdownCtx).
 	slog.Info("waiting for scheduler shutdown")
-	sched.Wait()
+	sched.Wait(shutdownCtx)
 
 	// The call archive's queue (#677) is written by model calls of both
 	// sides; it settles once, alongside the second llmlog settle and bounded

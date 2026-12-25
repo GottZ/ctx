@@ -13,9 +13,9 @@ import (
 	"github.com/GottZ/ctx/internal/store"
 )
 
-// TestGuardStatsVerdictPass (issue #673): guard-stats says when this
-// process's verdict pass last started and how many passes in a row it has
-// skipped since (a pass in the dispatcher's fallback that found no gap in
+// TestGuardStatsVerdictPass (issue #673): guard-stats says when a verdict
+// pass last started and how many passes in a row this process has
+// skipped since its own (a pass in the dispatcher's fallback that found no gap in
 // the interactive demand within its interval). The scheduler books both
 // through guard.NoteVerdictPass and guard.NoteVerdictPassSkipped; the
 // answer reads them as the scheduler left them.
@@ -39,6 +39,17 @@ func TestGuardStatsVerdictPass(t *testing.T) {
 	}
 	if v, _ := m["verdict_last_pass_at"].(string); v != at.Add(3*time.Minute).Format(time.RFC3339) {
 		t.Errorf("verdict_last_pass_at = %v after the next pass, want %s", m["verdict_last_pass_at"], at.Add(3*time.Minute).Format(time.RFC3339))
+	}
+	// Another ctxd of the store announces a pass (issue #691, point 4): the
+	// last pass is that one, what this process skipped stays its own.
+	guard.NoteVerdictPassSkipped(at.Add(4 * time.Minute))
+	guard.NoteVerdictPassHeard(at.Add(5 * time.Minute))
+	m = f.guardStatsAnswer(t)
+	if v, _ := m["verdict_last_pass_at"].(string); v != at.Add(5*time.Minute).Format(time.RFC3339) {
+		t.Errorf("verdict_last_pass_at = %v after another instance's pass, want %s", m["verdict_last_pass_at"], at.Add(5*time.Minute).Format(time.RFC3339))
+	}
+	if v, _ := m["verdict_skipped_passes"].(float64); v != 1 {
+		t.Errorf("verdict_skipped_passes = %v after another instance's pass, want this process's 1", m["verdict_skipped_passes"])
 	}
 }
 

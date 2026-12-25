@@ -154,10 +154,12 @@ func TestSanitizeErrPassesOperatorErrors(t *testing.T) {
 // rule let that hop through, and the GET of the moved issue answered 200:
 // UpdateIssue reported success for a write that never happened, and the
 // push leg advanced its base. A hop that changes the method is refused;
-// 307 and 308 keep method and body and stay followed.
+// 307 and 308 keep method and body and stay followed, within the repository
+// (TestForgeWriteStaysInItsRepository).
 func TestForgeWriteRedirectThatTurnsIntoAGetRefused(t *testing.T) {
 	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
+			keeps := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
 			var mu sync.Mutex
 			var seen []string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -165,8 +167,12 @@ func TestForgeWriteRedirectThatTurnsIntoAGetRefused(t *testing.T) {
 				mu.Lock()
 				seen = append(seen, r.Method+" "+r.URL.Path+" body="+string(b))
 				mu.Unlock()
+				if keeps && r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, `{"id":71,"created_at":"2020-01-02T03:04:05Z"}`)
+					return
+				}
 				if strings.HasPrefix(r.URL.Path, "/repos/") {
-					w.Header().Set("Location", "/moved"+strings.TrimPrefix(r.URL.Path, "/repos/o/r"))
+					w.Header().Set("Location", "/repositories/71"+strings.TrimPrefix(r.URL.Path, "/repos/o/r"))
 					w.WriteHeader(code)
 					return
 				}
@@ -175,6 +181,11 @@ func TestForgeWriteRedirectThatTurnsIntoAGetRefused(t *testing.T) {
 			t.Cleanup(srv.Close)
 			c := &githubClient{http: srv.Client(), token: "pat-474"}
 			repo := RepoRef{Owner: "o", Repo: "r", APIBase: srv.URL}
+			if keeps {
+				if _, err := c.RepositoryID(context.Background(), repo); err != nil {
+					t.Fatal(err)
+				}
+			}
 			body := "ISSUE-TEXT-474"
 			errs := map[string]error{}
 			_, errs["update"] = c.UpdateIssue(context.Background(), repo, 7, IssuePatch{Body: &body})
@@ -184,8 +195,8 @@ func TestForgeWriteRedirectThatTurnsIntoAGetRefused(t *testing.T) {
 			log := strings.Join(seen, " | ")
 			mu.Unlock()
 			for call, err := range errs {
-				switch code {
-				case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+				switch {
+				case keeps:
 					if err != nil {
 						t.Errorf("%s: a %d keeps method and body and must be followed: %v", call, code, err)
 					}
@@ -198,7 +209,7 @@ func TestForgeWriteRedirectThatTurnsIntoAGetRefused(t *testing.T) {
 					}
 				}
 			}
-			if code != http.StatusTemporaryRedirect && code != http.StatusPermanentRedirect && strings.Contains(log, "GET /moved") {
+			if !keeps && strings.Contains(log, "GET /repositories/71/") { // GET /repositories/71 is the question about the repository (writeEntity)
 				t.Fatalf("the %d write was repeated as a GET: %s", code, log)
 			}
 		})

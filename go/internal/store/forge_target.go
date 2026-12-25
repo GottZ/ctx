@@ -86,9 +86,9 @@ func SameForgeTarget(a, b json.RawMessage) bool {
 	return okA && okB && ta == tb
 }
 
-// LockForgeTarget takes the request's gate (holdRequestKey), the project
-// tenant's gate (holdProjectTenant: a tenant whose delete has begun is
-// ErrTenantOffboarding) and the project row, and answers
+// LockForgeTarget takes the request's gate and the project tenant's gate
+// (holdProjectWriter: a tenant whose delete has begun is
+// ErrTenantOffboarding) and then the project row, and answers
 // ErrForgeTargetChanged when the row's forge config names
 // another target than seen, the value the caller read before it opened tx,
 // or when the project is gone. The token's writer (forge.SyncManager.SetToken)
@@ -100,10 +100,7 @@ func SameForgeTarget(a, b json.RawMessage) bool {
 // token set for the target the caller read, and a project deleted in
 // between a secret no project names.
 func LockForgeTarget(ctx context.Context, tx pgx.Tx, projectID string, seen json.RawMessage) error {
-	if err := holdRequestKey(ctx, tx); err != nil {
-		return err
-	}
-	if err := holdProjectTenant(ctx, tx, projectID); err != nil {
+	if err := holdProjectWriter(ctx, tx, projectID); err != nil {
 		return err
 	}
 	var stored json.RawMessage

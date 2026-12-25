@@ -12,6 +12,7 @@ tab; ``tests/contract/test_reader_parity.py`` repeats each case against Hermes' 
 
 from __future__ import annotations
 
+import os
 import sys
 import types
 
@@ -335,15 +336,14 @@ def test_a_feature_selected_beside_the_row_keeps_the_server_out_after_the_write(
 def test_a_member_profile_written_that_does_not_read_back_keeps_its_claim(world, monkeypatch):
     """A file replaced that does not read back as written fails its profile, and the ledger keeps what the write
     added (the independent review of 4.2.5: dropping it made the plugin's entries foreign ones it never takes out)."""
-    from dsp.managed import apply as apply_mod
-    from dsp.managed import ledger
+    from dsp.managed import examine, ledger
 
     manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
     world.restart()
     manage.finish(BOT, GUILD, by=OP, root=world.root)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"fresh-skill"}))
-    real = apply_mod.verify
-    monkeypatch.setattr(apply_mod, "verify", lambda doc, wish: (["changed meanwhile"] if wish.profile == "members"
+    real = examine.verify
+    monkeypatch.setattr(examine, "verify", lambda doc, wish: (["changed meanwhile"] if wish.profile == "members"
                                                                  else real(doc, wish)))
     report = manage.reconcile(BOT, root=world.root)
     assert not report.checks["members"].ok and ROLE not in roles(world)
@@ -419,17 +419,19 @@ def test_status_phrase_files_a_display_section_names_are_locked(key):
     assert key in {f.path for f in allowed.findings(config, unlocked=(key,)) if f.kind == allowed.LOCKED}
 
 
-def test_the_runtime_check_sees_a_status_phrase_file_rewritten_in_place(world):
-    """The runtime hook reuses a check while its inputs' signature stands: a phrase file rewritten in place changes it
+def test_the_runtime_check_sees_a_status_phrase_file_rewritten_in_place(world, monkeypatch):
+    """A check is reused while what it looked at stands: a phrase file rewritten in place is looked at anew
     (4.2.4 did not sign it; the check was reused until its time ran out)."""
-    from dsp.policy import hooks
+    from dsp.managed import checker, seen
 
     home = world.home("members")
     (home / "status_phrases").mkdir()
     (home / "status_phrases" / "x.yaml").write_text("thinking: [a]\n", encoding="utf-8")
-    before = hooks.check_inputs("members", world.root)
+    monkeypatch.setattr(seen, "TICK", 0.0)
+    answer = checker.ask([checker.question("members", world.root)])[0]
+    assert answer.holds()
     (home / "status_phrases" / "x.yaml").write_text("thinking: [a, b, c]\n", encoding="utf-8")
-    assert hooks.check_inputs("members", world.root) != before
+    assert not answer.holds()
 
 
 @pytest.mark.parametrize("value, refused", [("default", False), ("mono", False), (None, False), ("", False),
@@ -489,13 +491,54 @@ def test_names_the_op_env_layer_sets_are_checked_like_those_of_env(world):
     assert not restricted.check("members", world.root).ok
 
 
-@pytest.mark.parametrize("where", ["backups/config/config.yaml.good.20261219-101742", "config.yaml.bak"])
-def test_copies_of_config_yaml_hermes_may_load_are_bounded(world, where):
-    """Hermes keeps copies of config.yaml under ``backups/config/`` (older ones beside the file) and loads the newest
-    good one with its YAML loader when the file breaks (``config_backups.load_newest_good_backup``): YAML whatever the
-    suffix, bounded like config.yaml. Red on 4.2.4: no finding."""
+def test_the_copy_of_config_yaml_hermes_can_load_is_bounded_and_no_other_fails_the_profile(world):
+    """Hermes keeps copies of config.yaml under ``backups/config/`` and loads one of them, the newest good one, with its
+    YAML loader when the file breaks (``config_backups.load_newest_good_backup``): bounded like config.yaml, whatever its
+    suffix (red on 4.2.4: no finding). An older good copy, one made for another reason or beside the file it never loads,
+    so what they hold fails no profile, and older ones count toward nothing (#738, point 4; red on 4.2.8: each was a
+    finding, with a remedy for a file somebody edits)."""
     home = world.home("members")
-    path = home / where
+    copies = home / "backups" / "config"
+    copies.mkdir(parents=True)
+    days = (*range(1, 10), 20, *range(10, 20))                                  # the newest neither first nor last in the folder
+    for path in (*(copies / f"config.yaml.good.202612{day:02}-101742" for day in days), copies / "config.yaml.corrupt.20261231-000000",
+                 copies / "config.yaml.pre-setup.20270101-000000", home / "config.yaml.bak",
+                 home / "config.yaml.good.20270101-000000"):
+        path.write_text(_BOMB, encoding="utf-8")
+    os.mkfifo(copies / "config.yaml.good.20270102-000000")                    # Hermes takes regular files only
+    newest = copies / "config.yaml.good.20261220-101742"
+    newest.write_text("model: {default: m}\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [] and restricted.check("members", world.root).ok
+    newest.write_text(_BOMB, encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(newest, hermes_api.TOO_MANY_VALUES)]
+    text, = restricted.check("members", world.root).problems
+    assert text.endswith("remove it (a copy Hermes keeps of config.yaml)"), text
+
+
+@pytest.mark.parametrize("how", ["large", "a link into /proc"])
+@pytest.mark.parametrize("name", ["backups/config/config.yaml.good.20270101-000000",
+                                  "backups/config/config.yaml.corrupt.20270101-000000",
+                                  "backups/config/config.yaml.pre-setup.20270101-000000", "config.yaml.corrupt.2.bak"])
+def test_a_copy_of_config_yaml_hermes_reads_to_compare_is_bounded_too(world, name, how):
+    """Before Hermes makes a copy it reads the newest one of the same reason whole (``backup_config``: ``corrupt`` when the
+    file does not parse, the check's own reading of it included), and it moves an old copy beside the file there first. The
+    independent check of this version: with the good one alone in the look, a 3 GB ``corrupt`` one was read into the
+    gateway's process. Each is in the look by kind and size; a member profile's reader and every other one refuse one Hermes
+    could not hold."""
+    home = world.home("members")
+    path = home / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_BOMB, encoding="utf-8")
-    assert hermes_api.home_unreadable(home) == [(path, hermes_api.TOO_MANY_VALUES)]
+    older = path.with_name("config.yaml.corrupt.20250101-000000")
+    older.symlink_to("/proc/self/status")                                      # not the newest: Hermes opens it never
+    if how == "large":
+        with open(path, "wb") as out:                                          # sparse: no disk
+            out.truncate(hermes_api.HOME_READ_BYTES + 1)
+    elif path.parent == home:
+        return                                                                 # Hermes moves no link
+    else:
+        path.symlink_to("/proc/self/status")
+    if "corrupt" not in name or path.parent == home:
+        older.unlink()
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.TOO_LARGE if how == "large" else hermes_api.VIRTUAL)]
+    with pytest.raises(hermes_api.ConfigNotWritable, match=path.name):
+        hermes_api._refuse_what_waits(home)

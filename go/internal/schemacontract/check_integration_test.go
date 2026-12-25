@@ -33,6 +33,9 @@ func TestCheck_FreshDB_NoDrift(t *testing.T) {
 	if len(report.Drifts) != 0 {
 		t.Errorf("want 0 drifts against a fresh DB, got %d: %+v", len(report.Drifts), report.Drifts)
 	}
+	if len(report.Notes) != 0 {
+		t.Errorf("want 0 notes against a fresh DB, whichever image it runs on, got %+v", report.Notes)
+	}
 	if report.ExcludedSnapshotTables != 0 {
 		t.Errorf("ExcludedSnapshotTables = %d, want 0 on a fresh DB with no hand-added tables", report.ExcludedSnapshotTables)
 	}
@@ -259,6 +262,47 @@ func TestCheck_HandAddedObjects_ClassificationAndSnapshotExceptionScope(t *testi
 	}
 	if snapFunc.Class != ClassUnknownActiveObject || snapFunc.Severity != SeverityBreaking {
 		t.Errorf("snapshot-named function: got class=%s severity=%s, want unknown_active_object/breaking", snapFunc.Class, snapFunc.Severity)
+	}
+}
+
+// TestCheck_RoutinesOfEveryKind: whatever kind of routine somebody creates in
+// public, the check runs and names it, breaking. An aggregate has no
+// pg_get_functiondef (42809), and the read that asked for it ended the check as
+// unchecked, with nothing named.
+func TestCheck_RoutinesOfEveryKind(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	want := map[string]bool{}
+	for _, r := range [][2]string{
+		{"aggregate:zz_sum(integer)", `CREATE AGGREGATE zz_sum(int) (SFUNC = int4pl, STYPE = int)`},
+		{"aggregate:zz_all()", `CREATE AGGREGATE zz_all(*) (SFUNC = int8inc, STYPE = bigint, INITCOND = '0')`},
+		{"aggregate:zz_disc(double precision ORDER BY anyelement)", `CREATE AGGREGATE zz_disc(float8 ORDER BY anyelement)
+			(SFUNC = ordered_set_transition, STYPE = internal, FINALFUNC = percentile_disc_final, FINALFUNC_EXTRA)`},
+		{"function:zz_row_number()", `CREATE FUNCTION zz_row_number() RETURNS bigint LANGUAGE internal WINDOW AS 'window_row_number'`},
+		{"function:zz_atomic()", `CREATE FUNCTION zz_atomic() RETURNS int BEGIN ATOMIC SELECT 1; END`},
+		{"function:zz_proc(IN a integer, OUT b integer)", `CREATE PROCEDURE zz_proc(a int, OUT b int) LANGUAGE sql AS 'SELECT a'`},
+	} {
+		want[r[0]] = true
+		if _, err := pool.Exec(ctx, r[1]); err != nil {
+			t.Fatalf("%s: %v", r[1], err)
+		}
+	}
+
+	report, err := Check(ctx, pool)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if report.Status != StatusDrift {
+		t.Errorf("Status = %s, want drift", report.Status)
+	}
+	for _, d := range report.Drifts {
+		if !want[d.Object] || d.Class != ClassUnknownActiveObject || d.Severity != SeverityBreaking {
+			t.Errorf("finding %+v, want only unknown_active_object/breaking of the created routines", d)
+		}
+		delete(want, d.Object)
+	}
+	if len(want) != 0 {
+		t.Errorf("not named: %v", want)
 	}
 }
 

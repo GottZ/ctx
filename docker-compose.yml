@@ -121,6 +121,7 @@ services:
       # didn't hurt (graph+ce-bw0.5 R@20 0.811, best overall).
       CTX_RERANK_BLEND_WEIGHT: ${CTX_RERANK_BLEND_WEIGHT:-0.5}
       CTX_RERANK_CONFIDENT_THRESHOLD: ${CTX_RERANK_CONFIDENT_THRESHOLD:-}
+      CTX_RERANK_CONFIDENT_MODEL: ${CTX_RERANK_CONFIDENT_MODEL:-}
 
       # ── graph.* (16) ──
       # Dream-graph expansion (Wave 1). Post-RRF stage that 1-hop-expands the top
@@ -413,6 +414,7 @@ services:
       # ── contract.* (2) ──
       CTX_CONTRACT_MODE: ${CTX_CONTRACT_MODE:-}
       CTX_CONTRACT_RECHECK_INTERVAL: ${CTX_CONTRACT_RECHECK_INTERVAL:-}
+      CTX_CONTRACT_BUILD_INDEXES: ${CTX_CONTRACT_BUILD_INDEXES:-}
 
       # ── status.* (6) ──
       CTX_STATUS_CHANNEL_PROBE_INTERVAL: ${CTX_STATUS_CHANNEL_PROBE_INTERVAL:-}
@@ -564,8 +566,9 @@ services:
       # ── mcp.* (1) ──
       CTX_MCP_READ_LOG_TYPES: ${CTX_MCP_READ_LOG_TYPES:-}
 
-      # ── search.* (1) ──
+      # ── search.* (2) ──
       CTX_SEARCH_LEAVE_OUT_NEVER_RANKED: ${CTX_SEARCH_LEAVE_OUT_NEVER_RANKED:-}
+      CTX_SEARCH_WORK_MEM_MAX: ${CTX_SEARCH_WORK_MEM_MAX:-}
 
       # ── guard.* (5) ──
       CTX_GUARD_EF_SEARCH: ${CTX_GUARD_EF_SEARCH:-}

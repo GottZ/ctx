@@ -22,17 +22,21 @@
 // its OWN transaction (block + mapping + references atomic), so a mid-page failure
 // leaves the earlier issues committed and the fetch cursor UN-advanced (the sync
 // shell commits it only after the whole page applies), and the resume re-applies
-// the committed ones as idempotent no-ops.
+// the committed ones as idempotent no-ops. An error that is about the one issue
+// is no failure of the page (entityRefused): the issue is named in the result,
+// and the next one applies.
 package forge
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +44,7 @@ import (
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -187,7 +192,8 @@ func (p issueTypePolicy) ctxIssueBase(b *store.Block, baseFields json.RawMessage
 
 // ApplyIssues is the IssueApplyFunc: one fetched page → the 3-way apply. The
 // mapping lookup is ONE batch query for the whole page (no N+1, §6). Every issue
-// applies in its own Tx; the first error aborts the page (cursor stays put).
+// applies in its own Tx; an error that is not about the issue itself aborts the
+// page (cursor stays put).
 func (a *Applier) ApplyIssues(ctx context.Context, project store.ProjectRow, issues []IssueRemote) (ApplyResult, error) {
 	if len(issues) == 0 {
 		return ApplyResult{}, nil
@@ -214,20 +220,96 @@ func (a *Applier) ApplyIssues(ctx context.Context, project store.ProjectRow, iss
 		}
 		m, exists := maps[iss.Number]
 		r, err := a.applyIssue(ctx, project, pol, writable, capIssue(iss, most), m, exists)
-		if err != nil {
+		if err := res.add(r, refusedEntity{kind: entityKindIssue, id: iss.Number, at: iss.UpdatedAt, err: err}); err != nil {
 			return res, err // mid-page failure ⇒ page aborts, cursor un-advanced
 		}
-		res.Applied += r.Applied
-		res.Conflicts += r.Conflicts
-		res.Skipped += r.Skipped
-		res.Relist = relistAt(res.Relist, r.Relist)
 	}
 	return res, nil
 }
 
+// refusedEntity is one fetched issue or comment the pull could not take in.
+type refusedEntity struct {
+	kind string
+	id   int64     // its forge number or id
+	at   time.Time // its forge updated_at
+	err  error
+
+	draft  string   // the block of one the push creates, which has no number yet
+	marks  []string // the marks of one the client could not read (marksIn)
+	issue  int64    // the number of the issue such a comment is on, 0 where it cannot be read
+	author int64    // whose such an entity is, 0 as well
+}
+
+func (r refusedEntity) String() string {
+	if r.draft != "" {
+		return fmt.Sprintf("the new %s of block %s", r.kind, r.draft)
+	}
+	if r.kind == entityKindIssue {
+		return fmt.Sprintf("issue #%d", r.id)
+	}
+	return fmt.Sprintf("%s %d", r.kind, r.id)
+}
+
+// add adds what the apply of one entity did, r, to the page's result: with one.err
+// nil that, with an error about the entity (entityRefused) the entity as refused,
+// and any other error comes back and ends the page.
+func (res *ApplyResult) add(r ApplyResult, one refusedEntity) error {
+	res.Applied += r.Applied
+	res.Conflicts += r.Conflicts
+	res.Skipped += r.Skipped
+	res.Relist = relistAt(res.Relist, r.Relist)
+	if one.err == nil {
+		return nil
+	}
+	if !entityRefused(one.err) {
+		return one.err
+	}
+	res.refused = append(res.refused, one)
+	return nil
+}
+
+// entityRefused says whether err is the database's answer to the write of the one
+// entity — a value it does not take, a constraint, a limit, a row another
+// transaction holds — so the next entity can still be written. Before, any of
+// these ended the run, and every later run at the same entity. What is not
+// known to leave the next one alone (the connection, the server, the run's
+// deadline, a row the write refers to that is gone, as the project's when it is
+// deleted meanwhile) ends the page.
+func entityRefused(err error) bool {
+	var taken *store.BlockIdentityTakenError
+	if errors.As(err, &taken) {
+		return true
+	}
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || len(pg.Code) != 5 {
+		return false
+	}
+	switch pg.Code[:2] {
+	case "22", // data exception
+		"23",       // integrity constraint violation
+		"40", "55", // a deadlock, a lock not to be had
+		"54", // program limit exceeded, such as an index row too long
+		"P0": // a trigger's own refusal
+		return pg.Code != "23503" // foreign key violation
+	}
+	return false
+}
+
+// withoutNUL is s without U+0000, which JSON carries and PostgreSQL's text and
+// jsonb do not take. It runs before the projection, like the caps.
+func withoutNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
+
 // capIssue cuts what iss puts into its block beside the body (which
-// ForgeIssueBase caps) and notes the fields it cut (store.CapForgeMeta).
+// ForgeIssueBase caps) and notes the fields it cut (store.CapForgeMeta). The mark
+// of the create is no part of the text (withoutMark).
 func capIssue(iss IssueRemote, most int) IssueRemote {
+	iss.Title, iss.Body, iss.State, iss.Milestone = withoutNUL(iss.Title), withoutMark(withoutNUL(iss.Body)), withoutNUL(iss.State), withoutNUL(iss.Milestone)
+	for _, names := range []*[]string{&iss.Labels, &iss.Assignees} {
+		*names = slices.Clone(*names)
+		for i, name := range *names {
+			(*names)[i] = withoutNUL(name)
+		}
+	}
 	c := store.ForgeIssueContent{Number: iss.Number, Title: iss.Title, ForgeState: iss.State,
 		Labels: iss.Labels, Assignees: iss.Assignees, Milestone: iss.Milestone}
 	store.CapForgeMeta(&c, most)
@@ -248,7 +330,15 @@ func (a *Applier) applyIssue(ctx context.Context, project store.ProjectRow, pol 
 	}
 
 	if !exists {
-		return a.pullCreateIssue(ctx, project, pol, writable, iss, content, forgeH, forgeFields, &fUpdated)
+		known, ok, err := a.pullCreateIssue(ctx, project, pol, writable, iss, content, store.SyncMap{
+			ProjectID: project.ID, EntityKind: entityKindIssue, ForgeID: iss.Number, BaseHash: forgeH, BaseFields: forgeFields, ForgeUpdatedAt: &fUpdated})
+		if err != nil {
+			return ApplyResult{}, err
+		}
+		if !ok {
+			return ApplyResult{Applied: 1}, nil
+		}
+		m = known
 	}
 
 	block, err := store.GetIssue(ctx, a.pool, m.BlockID, writable, nil)
@@ -262,16 +352,16 @@ func (a *Applier) applyIssue(ctx context.Context, project store.ProjectRow, pol 
 		_, h := pol.ctxIssueBase(b, baseFields)
 		return h
 	}
-	return a.applyLocked(ctx, writable, m, decide(m.BaseHash, projectBlock(block, m.BaseFields), forgeH), pulled{
-		forgeH: forgeH, forgeFields: forgeFields, fUpdated: &fUpdated, project: projectBlock,
+	return a.applyLocked(ctx, writable, m, block, pulled{
+		forgeH: forgeH, forgeFields: forgeFields, body: cappedBody, cut: truncated, fUpdated: &fUpdated, project: projectBlock,
 		targets: func(ctx context.Context) ([]string, error) {
 			return a.referenceTargets(ctx, project, pol, iss.Number, iss.Body)
 		},
 		// The workflow status is written only where the forge state changed
 		// or the block has none of the resolved workflow (keepsStatus, issue
 		// #486), decided on the block the transaction locked.
-		write: func(tx pgx.Tx, cur *store.Block, targets []string) (*store.Block, error) {
-			content.KeepWorkflowStatus = pol.keepsStatus(cur, iss.State)
+		write: func(tx pgx.Tx, cur *store.Block, targets []string, cut bool) (*store.Block, error) {
+			content.KeepWorkflowStatus, content.Truncated = pol.keepsStatus(cur, iss.State), cut
 			b, err := store.PullUpdateIssueBlock(ctx, tx, m.BlockID, content)
 			if err != nil {
 				return nil, err
@@ -438,22 +528,112 @@ func decide(base, ctxH, forgeH string) decision {
 }
 
 // pulled is one fetched entity the locked apply decides about: the forge
-// side's projection, the block's projection against a base snapshot
-// (issueTypePolicy.ctxIssueBase or CtxCommentBase), the blocks the
+// side's projection, its body as ctx holds it and whether that is cut, the
+// block's projection against a base snapshot
+// (issueTypePolicy.ctxIssueBase or ctxCommentBase), the blocks the
 // pull-UPDATE links the block to (targets, nil for none — resolved before
 // the transaction, which locks those below the block's id before the block,
 // issue #503) and the pull-UPDATE's block write.
 type pulled struct {
 	forgeH      string
 	forgeFields json.RawMessage
+	body        string
+	cut         bool
 	fUpdated    *time.Time
 	project     func(b *store.Block, baseFields json.RawMessage) string
 	targets     func(ctx context.Context) ([]string, error)
-	write       func(tx pgx.Tx, cur *store.Block, targets []string) (*store.Block, error)
+	write       func(tx pgx.Tx, cur *store.Block, targets []string, cut bool) (*store.Block, error)
 }
 
-// applyLocked carries out the matrix decision the read path made on a page
-// read without locks (read), in one transaction. A decision that writes
+// noteBody is m with its base saying of its body what the fetch shows, that it
+// is cut or that it is whole (bodyCut), and whether that is new to the base or
+// to its block b. It asks only a base that holds the very text the fetch does:
+// the hash does not carry the note, so nothing else tells the two apart. The
+// base is one an earlier release wrote, which notes nothing, or of a body that
+// filled the cap before it grew on the forge, or shrank to it. The block's note
+// is behind the base's where a push sent a text while a pull found the version
+// before it to be cut.
+func (p pulled) noteBody(m store.SyncMap, b *store.Block) (store.SyncMap, bool) {
+	base, ok := parseIssueProjection(m.BaseFields)
+	if !ok || base.Body != p.body {
+		return m, false
+	}
+	note := bodyCut(p.body, p.cut)
+	if note == nil || base.BodyCut != nil && *base.BodyCut == *note {
+		return m, metaBool(b.Metadata, store.ForgeTruncated) != p.cut
+	}
+	m.BaseFields = notedFields(m.EntityKind, base, note)
+	return m, true
+}
+
+// notedFields is the snapshot of an entity of kind with note for its BodyCut.
+func notedFields(kind string, fields issueProjection, note *bool) (raw json.RawMessage) {
+	fields.BodyCut = note
+	if kind == entityKindComment {
+		raw, _ = commentProjectionJSON(commentProjection{Body: fields.Body, BodyCut: note})
+	} else {
+		raw, _ = issueProjectionJSON(fields)
+	}
+	return raw
+}
+
+// heldCut is p with its body as cut, where the fetch shows it whole but m, with
+// the same text and stamp, knows it cut: of two versions of one second, which no
+// stamp orders, the cut one counts. A pull has to have seen that one. It is on
+// the block b then as well, which a push that takes a body for cut (bodyIsCut)
+// does not write.
+func (p pulled) heldCut(m store.SyncMap, b *store.Block) pulled {
+	base, ok := parseIssueProjection(m.BaseFields)
+	if !ok || base.Body != p.body || !bodyIsCut(base) || !metaBool(b.Metadata, store.ForgeTruncated) || orderFetch(m, p.fUpdated) != fetchSameStamp {
+		return p
+	}
+	fetched, _ := parseIssueProjection(p.forgeFields)
+	p.cut = true
+	p.forgeFields = notedFields(m.EntityKind, fetched, bodyCut(p.body, true))
+	return p
+}
+
+// writeBodyNote records what noteBody gave for the locked rows of m where it is
+// new: in the base of the mapping, and in the block, whose note the push reads
+// as well. It is the same version, so a local change since stays ahead of it.
+func (p pulled) writeBodyNote(ctx context.Context, tx pgx.Tx, m store.SyncMap, noted bool) error {
+	if !noted {
+		return nil
+	}
+	if err := store.NoteSyncMapBody(ctx, tx, m.BlockID, m.BaseFields); err != nil {
+		return err
+	}
+	return store.StampForgeTruncated(ctx, tx, m.BlockID, p.cut)
+}
+
+// holdRefused hands err on, the error that ended the apply of p. Where that is
+// about the entity (entityRefused) and the forge is not at the base the mapping
+// holds now, it goes behind the push gate first (store.GateSyncMap): the block stands
+// behind the forge, and a local change made before a later pull writes the
+// version would be pushed over it unseen. That pull decides, and opens the gate.
+// An entity whose mapping could not be gated either ends the page.
+func (a *Applier) holdRefused(ctx context.Context, m store.SyncMap, p pulled, err error) error {
+	if !entityRefused(err) {
+		return err
+	}
+	if gerr := store.GateSyncMap(ctx, a.pool, m.BlockID, p.forgeH, p.fUpdated); gerr != nil {
+		return fmt.Errorf("forge: hold the push of a version the pull could not write (%s): %s", err.Error(), gerr.Error())
+	}
+	return err
+}
+
+// lockPulled is store.LockPulledBlock behind the gate of the project's tenant,
+// whose delete takes the block, its mapping and the blocks it names in an
+// order of its own.
+func lockPulled(ctx context.Context, tx pgx.Tx, m store.SyncMap, writable, targets []string) (*store.Block, error) {
+	if err := store.HoldProjectTenant(ctx, tx, m.ProjectID); err != nil {
+		return nil, err
+	}
+	return store.LockPulledBlock(ctx, tx, m.BlockID, writable, targets)
+}
+
+// applyLocked carries out the matrix decision on block, the page read's, made
+// without locks (read), in one transaction. A decision that writes
 // nothing ends on the read (endsOnRead): noop on an unflagged mapping,
 // ctx-ahead (the push's), and a conflict the mapping already carries
 // (idempotent, 0 new conflicts). Every other one is
@@ -507,9 +687,18 @@ type pulled struct {
 //
 // A block that is gone, archived or out of scope, or that lost its mapping,
 // is skipped, as the read does.
-func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.SyncMap, read decision, p pulled) (ApplyResult, error) {
-	if res, done := endsOnRead(ctx, read, m, p); done {
-		return res, nil
+//
+// Both rows are read as noteBody gives them, and what is new in it is written
+// also where the decision writes nothing, unless the fetch is not to be written
+// at all (olderOrUnordered). A version the database refuses holds the push back
+// (holdRefused), and the error comes back.
+func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.SyncMap, block *store.Block, p pulled) (ApplyResult, error) {
+	m, noted := p.heldCut(m, block).noteBody(m, block)
+	read := decide(m.BaseHash, p.project(block, m.BaseFields), p.forgeH)
+	if !noted {
+		if res, done := endsOnRead(ctx, read, m, p); done {
+			return res, nil
+		}
 	}
 	var targets []string
 	if p.targets != nil {
@@ -519,9 +708,10 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 		}
 	}
 	var res ApplyResult
+	var wrote *store.Block // the block a pull wrote, nil for every other decision
 	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
-		res = ApplyResult{}
-		cur, err := store.LockPulledBlock(ctx, tx, m.BlockID, writable, targets)
+		res, wrote = ApplyResult{}, nil
+		cur, err := lockPulled(ctx, tx, m, writable, targets)
 		if errors.Is(err, store.ErrIssueNotFound) {
 			return nil // archived/vanished since the read — skip, as the read does
 		}
@@ -532,6 +722,8 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 		if err != nil || !ok {
 			return err
 		}
+		p := p.heldCut(locked, cur)
+		locked, noted := p.noteBody(locked, cur)
 		if handled, conflict, stale := olderOrUnordered(locked, m, p.forgeH, p.fUpdated); handled {
 			if stale {
 				reportStale(ctx, &res, m.BlockID, p.fUpdated, locked.ForgeUpdatedAt)
@@ -544,6 +736,9 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 			res.Conflicts = 1
 			return store.FlagSyncMapConflict(ctx, tx, m.BlockID, a.clock(), p.seen())
 		}
+		if err := p.writeBodyNote(ctx, tx, locked, noted); err != nil {
+			return err
+		}
 		ctxH := p.project(cur, locked.BaseFields)
 		d := decide(locked.BaseHash, ctxH, p.forgeH)
 		if read == decConverge && locked.BaseHash == m.BaseHash && locked.Conflict == m.Conflict {
@@ -551,41 +746,57 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 		}
 		switch d {
 		case decPull:
-			b, err := p.write(tx, cur, targets)
+			b, err := p.write(tx, cur, targets, p.cut)
 			if err != nil {
 				return err
 			}
-			res.Applied = 1
+			res.Applied, wrote = 1, b
 			return store.UpdateSyncMapBase(ctx, tx, m.BlockID, p.forgeH, p.forgeFields, p.fUpdated, &b.UpdatedAt)
 		case decNoop, decConverge:
-			if d == decNoop && !locked.Conflict && !locked.PullGate {
-				return nil // in sync and unflagged: nothing to record
+			if d == decNoop && !noted && !waitsForPull(locked) {
+				return nil // in sync: nothing to record
 			}
+			// A new note comes with the fetch's stamp: a fetch from before the
+			// body grew is older then and does not take it back.
 			var heldAt *time.Time
 			if ctxH == p.forgeH {
 				heldAt = &cur.UpdatedAt
 			}
-			if err := store.UpdateSyncMapBase(ctx, tx, m.BlockID, p.forgeH, p.forgeFields, p.fUpdated, heldAt); err != nil {
-				return err
-			}
-			// The forge state the pull read, as a pull-update writes it
-			// (issue #491); a comment's snapshot carries none.
-			return store.StampForgeState(ctx, tx, m.BlockID, p.forgeFields)
+			return recordAgreed(ctx, tx, m.BlockID, p, heldAt)
 		}
 		return a.flagOrObserve(ctx, tx, m.BlockID, locked, d, p, &res)
 	}); err != nil {
-		return ApplyResult{}, err
+		return ApplyResult{}, a.holdRefused(ctx, m, p, err)
 	}
+	store.FinishBlockTemporal(ctx, a.pool, wrote)
 	return res, nil
+}
+
+// waitsForPull says that m has something the next pull ends even where both sides
+// agree: a flag, or the push gate.
+func waitsForPull(m store.SyncMap) bool { return m.Conflict || m.PullGate }
+
+// recordAgreed records the version block and forge agree on without writing the
+// block's text: the base (heldAt as store.UpdateSyncMapBase takes it), whether
+// its body is cut, and the forge state the pull read, as a pull-update writes
+// both (issue #491; a comment's snapshot carries no state).
+func recordAgreed(ctx context.Context, tx pgx.Tx, blockID string, p pulled, heldAt *time.Time) error {
+	if err := store.UpdateSyncMapBase(ctx, tx, blockID, p.forgeH, p.forgeFields, p.fUpdated, heldAt); err != nil {
+		return err
+	}
+	if err := store.StampForgeTruncated(ctx, tx, blockID, p.cut); err != nil {
+		return err
+	}
+	return store.StampForgeState(ctx, tx, blockID, p.forgeFields)
 }
 
 // flagOrObserve carries out the two cells of the locked decision that write
 // no block: a conflict and ctx-ahead (applyLocked). A conflict on an
 // unflagged row flags it anew with the fetched version and reports the
 // fetch's stamp (Relist). A conflict on a flagged row whose fetch is newer
-// than the row's observation records it (issue #509), so an older fetch
-// another instance decides on later is skipped instead of clearing the flag
-// over this one. ctx-ahead with such a fetch (a remote revert to the base,
+// than the row's observation, or of its stamp and cut (cutOfSameStamp), records
+// it (issue #509), so an older fetch another instance decides on later is
+// skipped instead of clearing the flag over this one. ctx-ahead with such a fetch (a remote revert to the base,
 // or a change outside the projection) records its stamp and reports it
 // (issue #509): a push whose PATCH is on the wire records the sent version
 // as the base after this, and a revert to the old base that landed after
@@ -598,6 +809,8 @@ func (a *Applier) flagOrObserve(ctx context.Context, tx pgx.Tx, blockID string, 
 		res.Relist = stampOf(p.fUpdated) // flagged anew: listed again next run (issue #509)
 		return store.FlagSyncMapConflict(ctx, tx, blockID, a.clock(), p.seen())
 	case d == decConflict && newer:
+		return store.RecordForgeObservation(ctx, tx, blockID, p.fUpdated, p.seen())
+	case p.cutOfSameStamp(locked):
 		return store.RecordForgeObservation(ctx, tx, blockID, p.fUpdated, p.seen())
 	case d == decCtxAhead && (newer || locked.PullGate):
 		if locked.PullGate {
@@ -621,6 +834,14 @@ func (a *Applier) flagOrObserve(ctx context.Context, tx pgx.Tx, blockID string, 
 	return nil
 }
 
+// cutOfSameStamp says that the flag of m can stand for another version of the
+// fetch's second than the fetched one, whose body is cut. Which came last the
+// stamp does not tell. The flag keeps the cut one: over the other, a local
+// resolution would let the push send a text over one ctx holds only in part.
+func (p pulled) cutOfSameStamp(m store.SyncMap) bool {
+	return m.Conflict && p.cut && orderFetch(m, p.fUpdated) == fetchSameStamp
+}
+
 // seen is the fetched version as a flag keeps it (store.ForgeSeen, issue
 // #509): the forge side the resolve surface lists and a resolution that
 // keeps the local version diffs against.
@@ -642,7 +863,8 @@ func stampOf(fetched *time.Time) time.Time {
 // (idempotent, 0 new conflicts). A noop on a flagged mapping goes on to the
 // locked rows, which clear the flag (issue #509). So do a ctx-ahead and a
 // conflict on a flagged mapping whose fetch is newer than the row's
-// observation (issue #509): the locked rows record it — the flagged row
+// observation, or of its stamp and cut (cutOfSameStamp), issue #509: the locked
+// rows record it — the flagged row
 // its stamp and the forge version, so a convergence another instance read
 // before that version can no longer clear the flag over it; the ctx-ahead
 // row its stamp, and the leg lists the entity again (a remote revert to
@@ -659,6 +881,9 @@ func endsOnRead(ctx context.Context, read decision, m store.SyncMap, p pulled) (
 		// A remote resolution keeps the push away until a pull decides
 		// over the entity (issue #509): this fetch does, on the locked
 		// rows — a noop or ctx-ahead there ends the gate.
+		return res, false
+	}
+	if p.cutOfSameStamp(m) {
 		return res, false
 	}
 	switch {
@@ -678,32 +903,52 @@ func endsOnRead(ctx context.Context, read decision, m store.SyncMap, p pulled) (
 	return res, false
 }
 
+// pullCreateIssue makes the block of an issue the page read found no mapping
+// for (pullCreate).
 func (a *Applier) pullCreateIssue(ctx context.Context, project store.ProjectRow, pol issueTypePolicy,
-	writable []string, iss IssueRemote, content store.ForgeIssueContent, forgeH string, forgeFields json.RawMessage, fUpdated *time.Time) (ApplyResult, error) {
+	writable []string, iss IssueRemote, content store.ForgeIssueContent, m store.SyncMap) (store.SyncMap, bool, error) {
 
 	targets, err := a.referenceTargets(ctx, project, pol, iss.Number, iss.Body)
 	if err != nil {
-		return ApplyResult{}, err
+		return m, false, err
 	}
-	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+	return a.pullCreate(ctx, m, func(tx pgx.Tx) (*store.Block, error) {
 		// The new block is no other transaction's to lock or to wait for
 		// (its id is unknown until the commit), so the reference write may
 		// take the targets after it (issue #503).
 		b, err := store.PullCreateIssueBlock(ctx, tx, project.Scope, content)
 		if err != nil {
+			return nil, err
+		}
+		return b, applyReferences(ctx, tx, writable, b.ID, targets)
+	})
+}
+
+// pullCreate makes the block of m's entity with insert and maps it — or, known,
+// answers the mapping the entity has all the same, which the caller decides on
+// like any other: another instance created it since the page was read.
+func (a *Applier) pullCreate(ctx context.Context, m store.SyncMap, insert func(tx pgx.Tx) (*store.Block, error)) (now store.SyncMap, known bool, err error) {
+	var wrote *store.Block
+	err = pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if err := store.HoldProjectTenant(ctx, tx, m.ProjectID); err != nil {
 			return err
 		}
-		if err := store.InsertSyncMap(ctx, tx, store.SyncMap{
-			ProjectID: project.ID, EntityKind: entityKindIssue, ForgeID: iss.Number,
-			BlockID: b.ID, BaseHash: forgeH, BaseFields: forgeFields, ForgeUpdatedAt: fUpdated,
-		}); err != nil {
+		now, known, err = store.LockForgeEntity(ctx, tx, m.ProjectID, m.EntityKind, m.ForgeID)
+		if err != nil || known {
 			return err
 		}
-		return applyReferences(ctx, tx, writable, b.ID, targets)
-	}); err != nil {
-		return ApplyResult{}, err
+		b, err := insert(tx)
+		if err != nil {
+			return err
+		}
+		now, wrote = m, b
+		now.BlockID = b.ID
+		return store.InsertSyncMap(ctx, tx, now)
+	})
+	if err == nil {
+		store.FinishBlockTemporal(ctx, a.pool, wrote)
 	}
-	return ApplyResult{Applied: 1}, nil
+	return now, known, err
 }
 
 // ApplyComments is the CommentApplyFunc: one fetched page of comments → the
@@ -711,7 +956,8 @@ func (a *Applier) pullCreateIssue(ctx context.Context, project store.ProjectRow,
 // issue via the issue mapping (project, 'issue', issue_number); a comment whose
 // parent is NOT yet pulled is SKIPPED (the next run, after the issue exists, adds
 // it). Two batch lookups per page (comment mappings + parent issue mappings) — no
-// N+1. Each comment applies in its own Tx.
+// N+1. Each comment applies in its own Tx, and one that cannot be taken in does
+// not stop the next, as with the issues.
 func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, comments []CommentRemote) (ApplyResult, error) {
 	if len(comments) == 0 {
 		return ApplyResult{}, nil
@@ -750,13 +996,9 @@ func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, c
 		}
 		m, exists := cmaps[c.ID]
 		r, err := a.applyComment(ctx, project, writable, c, parent.BlockID, m, exists)
-		if err != nil {
+		if err := res.add(r, refusedEntity{kind: entityKindComment, id: c.ID, at: c.UpdatedAt, err: err}); err != nil {
 			return res, err
 		}
-		res.Applied += r.Applied
-		res.Conflicts += r.Conflicts
-		res.Skipped += r.Skipped
-		res.Relist = relistAt(res.Relist, r.Relist)
 	}
 	return res, nil
 }
@@ -764,11 +1006,23 @@ func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, c
 func (a *Applier) applyComment(ctx context.Context, project store.ProjectRow, writable []string,
 	c CommentRemote, parentBlockID string, m store.SyncMap, exists bool) (ApplyResult, error) {
 
-	forgeFields, forgeH, cappedBody, _ := ForgeCommentBase(c.Body)
+	forgeFields, forgeH, cappedBody, truncated := ForgeCommentBase(withoutMark(withoutNUL(c.Body)))
 	fUpdated := c.UpdatedAt
 
 	if !exists {
-		return a.pullCreateComment(ctx, project, c, parentBlockID, cappedBody, forgeH, forgeFields, &fUpdated, writable)
+		known, ok, err := a.pullCreateComment(ctx, parentBlockID, writable,
+			store.CommentFields{Content: cappedBody, ForgeCommentID: c.ID, Truncated: truncated}, store.SyncMap{
+				ProjectID: project.ID, EntityKind: entityKindComment, ForgeID: c.ID, BaseHash: forgeH, BaseFields: forgeFields, ForgeUpdatedAt: &fUpdated})
+		if errors.Is(err, store.ErrLinkScopeViolation) {
+			return ApplyResult{}, nil // the issue's block is archived or moved out: skip, as an edit of the issue
+		}
+		if err != nil {
+			return ApplyResult{}, err
+		}
+		if !ok {
+			return ApplyResult{Applied: 1}, nil
+		}
+		m = known
 	}
 	block, err := store.GetIssue(ctx, a.pool, m.BlockID, writable, nil)
 	if errors.Is(err, store.ErrIssueNotFound) {
@@ -777,20 +1031,22 @@ func (a *Applier) applyComment(ctx context.Context, project store.ProjectRow, wr
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	projectBlock := func(b *store.Block, _ json.RawMessage) string {
-		_, h := CtxCommentBase(b)
+	projectBlock := func(b *store.Block, baseFields json.RawMessage) string {
+		_, h := ctxCommentBase(b, baseFields)
 		return h
 	}
-	return a.applyLocked(ctx, writable, m, decide(m.BaseHash, projectBlock(block, m.BaseFields), forgeH), pulled{
-		forgeH: forgeH, forgeFields: forgeFields, fUpdated: &fUpdated, project: projectBlock,
-		write: func(tx pgx.Tx, _ *store.Block, _ []string) (*store.Block, error) {
-			return store.PullUpdateCommentBlock(ctx, tx, m.BlockID, cappedBody)
+	return a.applyLocked(ctx, writable, m, block, pulled{
+		forgeH: forgeH, forgeFields: forgeFields, body: cappedBody, cut: truncated, fUpdated: &fUpdated, project: projectBlock,
+		write: func(tx pgx.Tx, _ *store.Block, _ []string, cut bool) (*store.Block, error) {
+			return store.PullUpdateCommentBlock(ctx, tx, m.BlockID, cappedBody, cut)
 		},
 	})
 }
 
-func (a *Applier) pullCreateComment(ctx context.Context, project store.ProjectRow, c CommentRemote,
-	parentBlockID, cappedBody, forgeH string, forgeFields json.RawMessage, fUpdated *time.Time, writable []string) (ApplyResult, error) {
+// pullCreateComment makes the block of a comment the page read found no mapping
+// for (pullCreate).
+func (a *Applier) pullCreateComment(ctx context.Context, parentBlockID string, writable []string,
+	f store.CommentFields, m store.SyncMap) (store.SyncMap, bool, error) {
 
 	// This is the FOURTH store.InsertCommentBlock site (T02-11 Übergabe 4) and
 	// the only one outside the handler claim gates — deliberately, and it needs
@@ -806,22 +1062,9 @@ func (a *Applier) pullCreateComment(ctx context.Context, project store.ProjectRo
 	// The floor under all four sites is the primitive itself: an empty parent is
 	// ErrCommentParentRequired before any write. Pinned by
 	// TestApply_CommentParentByConstruction (apply_comment_parent_integration_test.go).
-	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
-		b, err := store.InsertCommentBlock(ctx, tx, parentBlockID, store.CommentFields{
-			Content:        cappedBody,
-			ForgeCommentID: c.ID,
-		}, writable)
-		if err != nil {
-			return err
-		}
-		return store.InsertSyncMap(ctx, tx, store.SyncMap{
-			ProjectID: project.ID, EntityKind: entityKindComment, ForgeID: c.ID,
-			BlockID: b.ID, BaseHash: forgeH, BaseFields: forgeFields, ForgeUpdatedAt: fUpdated,
-		})
-	}); err != nil {
-		return ApplyResult{}, err
-	}
-	return ApplyResult{Applied: 1}, nil
+	return a.pullCreate(ctx, m, func(tx pgx.Tx) (*store.Block, error) {
+		return store.InsertCommentBlock(ctx, tx, parentBlockID, f, writable)
+	})
 }
 
 // issueRefRe extracts a "#<nr>" reference token with a boundary before the '#'

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -129,6 +130,8 @@ func Validate(c *Config) []Issue {
 	issues = append(issues, validateQueryTranslate(c)...)
 	// V80 (#694): query.ef_search is 0 or a depth pgvector takes.
 	issues = append(issues, validateQueryEfSearch(c)...)
+	// V81 (#342): search.work_mem_max is auto, off or a size with its unit.
+	issues = append(issues, validateSearchWorkMemMax(c)...)
 	// V66 (#381): guard.ef_search in [guard.EfSearchMin, guard.EfSearchMax].
 	issues = append(issues, validateGuardEfSearch(c)...)
 	// V77 (F-W10): federation.busy_failover is ctx, local or any.
@@ -1125,6 +1128,48 @@ func validateQueryEfSearch(c *Config) []Issue {
 			ef, guard.EfSearchMax)}}
 }
 
+// validateSearchWorkMemMax is V81 (#342), the form of search.work_mem_max.
+func validateSearchWorkMemMax(c *Config) []Issue {
+	if _, ok := parseWorkMemMax(c.Search.WorkMemMax); ok {
+		return nil
+	}
+	return []Issue{{Field: "search.work_mem_max", Severity: SeverityError,
+		Msg: fmt.Sprintf("search.work_mem_max %q must be auto (as far as a search needs), off (never over the server's work_mem) or a size with its unit, kB, MB or GB (64MB)",
+			c.Search.WorkMemMax)}}
+}
+
+var workMemSize = regexp.MustCompile(`^([0-9]{1,9}) ?(kb|mb|gb)$`)
+
+// parseWorkMemMax reads a value of search.work_mem_max: nil without a bound
+// (auto, empty), else the bound in kB, 0 for off. ok is false for any other
+// text.
+func parseWorkMemMax(s string) (kB *int64, ok bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	switch s {
+	case "", "auto":
+		return nil, true
+	case "off", "0":
+		return new(int64), true
+	}
+	m := workMemSize.FindStringSubmatch(s)
+	if m == nil {
+		return nil, false
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	n <<= map[string]int{"kb": 0, "mb": 10, "gb": 20}[m[2]]
+	return &n, true
+}
+
+// WorkMemMaxKB is search.work_mem_max for store.SearchWorkMemMax: nil sets no
+// bound, 0 is off.
+func (c SearchConfig) WorkMemMaxKB() *int64 {
+	kB, _ := parseWorkMemMax(c.WorkMemMax)
+	return kB
+}
+
 func validateRerankGraph(c *Config) []Issue {
 	var issues []Issue
 
@@ -1283,9 +1328,8 @@ func validateDream(c *Config) []Issue {
 	// pipeline) or claim impossible certainty. Same fatal class as the other
 	// out-of-range knobs (e.g. _BLEND_WEIGHT outside [0,1]).
 	// NaN-safe like V74: NaN fails both comparisons of "f < 0 || f > 1" and
-	// passed, and a NaN floor loses to every write gate in applyLinkFloor, so
-	// a type-only link would be written at its type's gate instead of being
-	// dropped as the NaN confidence it had before the gates were settings.
+	// passed, and a NaN floor meets no write gate, so every type-only link
+	// would be dropped under a floor that reads as configured.
 	if f := c.Dream.LinkFloorConfidence; !(f >= 0 && f <= 1) {
 		issues = append(issues, Issue{Field: "dream.link_floor_confidence", Severity: SeverityError,
 			Msg: fmt.Sprintf("link floor confidence %g must be within [0,1]", f)})

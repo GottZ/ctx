@@ -89,6 +89,7 @@ class _Ctx:
                 {key: block[key] for key in ("id", "title", "category", "tags", "type")}
                 for block in self.blocks.values()
                 if block["category"] == args.get("category", block["category"])
+                and args.get("title", block["title"]) == block["title"]
                 and str(args.get("query") or "") in block["title"]
                 and set(args.get("tags") or []) <= set(block["tags"])
                 and (not args.get("types") or block["type"] in args["types"])

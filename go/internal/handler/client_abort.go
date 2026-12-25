@@ -132,7 +132,9 @@ func errorArg(args []any) error {
 	return nil
 }
 
-// logFailure writes the line: ERROR, or — the client gave up (gone, which
+// logFailure writes the line: ERROR, with answer_deadline=true when the
+// answer's write deadline ended the read (endedByDeadline), or — the client
+// gave up (gone, which
 // every caller decides on a non-nil rw) — the
 // same record at INFO with client_gone=true and the request's duration so far
 // (issue #453), at WARN with waited_for when the request waited for a
@@ -141,6 +143,9 @@ func errorArg(args []any) error {
 // marks the request for its 499 line as well.
 func logFailure(gone bool, rw *responseWriter, err error, msg string, args []any) {
 	if !gone {
+		if rw.endedByDeadline(err) {
+			args = append(append(make([]any, 0, len(args)+2), args...), "answer_deadline", true)
+		}
 		slog.Error(msg, args...)
 		return
 	}

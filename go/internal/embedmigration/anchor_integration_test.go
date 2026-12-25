@@ -1,9 +1,9 @@
 //go:build integration
 
-// Review round 1 of #644: the lookups of anchor.go (FindAnchor,
-// FindSharedBlock) — the blocks the space checks send to a row.
+// Review round 1 of #644: the lookup of anchor.go (FindAnchor) — the block
+// the space checks send to a row.
 //
-// Run: `go test -tags=integration ./internal/embedmigration/ -run 'TestFindAnchor|TestFindSharedBlock' -count=1 -v`.
+// Run: `go test -tags=integration ./internal/embedmigration/ -run 'TestFindAnchor|TestTheAnchorRead' -count=1 -v`.
 package embedmigration_test
 
 import (
@@ -51,16 +51,11 @@ func insertStoredBlock(t *testing.T, pool *pgxpool.Pool, title, sensitivity, sco
 type raceQuerier struct {
 	*pgxpool.Pool
 	before func(ctx context.Context, args []any)
-	match  string
 	fired  bool
 }
 
 func (q *raceQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	match := q.match
-	if match == "" {
-		match = "title, content, embedding_next FROM context_blocks"
-	}
-	if !q.fired && strings.Contains(sql, match) {
+	if !q.fired && strings.Contains(sql, "title, content, embedding_next FROM context_blocks") {
 		q.fired = true
 		q.before(ctx, args)
 	}
@@ -86,7 +81,7 @@ func TestFindAnchorJudgesTheTextItReads(t *testing.T) {
 			t.Errorf("raise the sensitivity: %v", err)
 		}
 	}}
-	a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, true, row, nil, nil)
+	a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, row, nil)
 	if err != nil {
 		t.Fatalf("FindAnchor: %v", err)
 	}
@@ -118,8 +113,7 @@ func floorTest(s backends.Sensitivity, scope string) backends.Sensitivity {
 // T2: the lookups read the 32 oldest candidates the trust admits before
 // the scope floor and stopped there. When those are in a scope whose floor
 // the row's trust does not admit, a block it may see behind them was never
-// reached — in the window and in the whole table, which read the same 32
-// again — and the row's check paused after 20 cycles though one exists.
+// reached, and the row's check paused after 20 cycles though one exists.
 func TestFindAnchorGoesOnPastTheBlocksAFloorRejects(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -132,106 +126,53 @@ func TestFindAnchorGoesOnPastTheBlocksAFloorRejects(t *testing.T) {
 	}
 	admitted := insertStoredBlock(t, pool, "admitted", "public", "shared", time.Minute)
 	pub := &backends.Backend{Name: "embed-public", Trust: backends.TrustPublic}
-	other := &backends.Backend{Name: "embed-public-2", Trust: backends.TrustPublic}
-	for _, whole := range []bool{false, true} {
-		a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, whole, pub, floorTest, nil)
-		if err != nil {
-			t.Fatalf("FindAnchor(whole=%t): %v", whole, err)
-		}
-		if a == nil || a.BlockID != admitted {
-			t.Errorf("FindAnchor(whole=%t) = %v, want %s behind %d blocks the floor rejects", whole, a, admitted, behind)
-		}
-	}
-	blk, err := embedmigration.FindSharedBlock(ctx, pool, pub, other, floorTest)
+	a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, pub, floorTest)
 	if err != nil {
-		t.Fatalf("FindSharedBlock: %v", err)
+		t.Fatalf("FindAnchor: %v", err)
 	}
-	if blk == nil || blk.BlockID != admitted {
-		t.Errorf("FindSharedBlock = %v, want %s behind %d blocks the floor rejects", blk, admitted, behind)
+	if a == nil || a.BlockID != admitted {
+		t.Errorf("FindAnchor = %v, want %s behind %d blocks the floor rejects", a, admitted, behind)
 	}
 }
 
-// Issue #650 point 7: the reads of the text took a block that grew between
-// the lookup and the read — the lookup holds a block to 8 192 bytes of title
-// and content, the read did not. An edit keeps the serving vector (stale)
-// while indexes stand, so the shared block's read returned the larger text,
-// and a row whose context the stored block fits failed the check on it.
-// Both reads apply the limit again and pass such a block over.
-func TestTheAnchorReadsHoldTheSizeTheLookupHeld(t *testing.T) {
+
+// Issue #650 point 7: the read of the text took a block that grew between the
+// lookup and the read — the lookup holds a block to 8 192 bytes of title and
+// content, the read did not. It applies the limit again and passes such a block
+// over.
+func TestTheAnchorReadHoldsTheSizeTheLookupHeld(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 	full := &backends.Backend{Name: "embed-full", Trust: backends.TrustFull}
-	other := &backends.Backend{Name: "embed-full-2", Trust: backends.TrustFull}
-	grow := func(id string) func(context.Context, []any) {
-		return func(ctx context.Context, _ []any) {
-			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET content = repeat('x', 9000) WHERE id = $1::uuid`, id); err != nil {
-				t.Errorf("grow the block: %v", err)
-			}
+	grown := insertStoredBlock(t, pool, "anchor-grown", "internal", "shared", 2*time.Hour)
+	next := insertStoredBlock(t, pool, "anchor-next-small", "internal", "shared", time.Hour)
+	q := &raceQuerier{Pool: pool, before: func(ctx context.Context, _ []any) {
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET content = repeat('x', 9000) WHERE id = $1::uuid`, grown); err != nil {
+			t.Errorf("grow the block: %v", err)
 		}
+	}}
+	a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, full, nil)
+	if err != nil {
+		t.Fatalf("FindAnchor: %v", err)
 	}
-
-	t.Run("shared_block", func(t *testing.T) {
-		grown := insertStoredBlock(t, pool, "shared-grown", "internal", "shared", 4*time.Hour)
-		next := insertStoredBlock(t, pool, "shared-next", "internal", "shared", 3*time.Hour)
-		q := &raceQuerier{Pool: pool, match: "title, content FROM context_blocks WHERE id", before: grow(grown)}
-		blk, err := embedmigration.FindSharedBlock(ctx, q, full, other, nil)
-		if err != nil {
-			t.Fatalf("FindSharedBlock: %v", err)
+	if !q.fired {
+		t.Fatal("precondition: the block did not grow before its text was read")
+	}
+	if a == nil || a.BlockID != next {
+		got := "nil"
+		if a != nil {
+			got = fmt.Sprintf("%s (%d bytes of text)", a.BlockID, len(a.Text))
 		}
-		if !q.fired {
-			t.Fatal("precondition: the block did not grow before its text was read")
-		}
-		if blk == nil || blk.BlockID != next {
-			got := "nil"
-			if blk != nil {
-				got = fmt.Sprintf("%s (%d bytes of text)", blk.BlockID, len(blk.Text))
-			}
-			t.Fatalf("shared block = %s, want %s (the next block within the limit)", got, next)
-		}
-	})
-
-	t.Run("anchor", func(t *testing.T) {
-		grown := insertStoredBlock(t, pool, "anchor-grown", "internal", "shared", 2*time.Hour)
-		next := insertStoredBlock(t, pool, "anchor-next-small", "internal", "shared", time.Hour)
-		// The lookup must see these two first: the blocks of the subtest
-		// before are older, so it leaves them out.
-		exclude := []string{}
-		rows, err := pool.Query(ctx, `SELECT id::text FROM context_blocks WHERE id <> ALL($1::uuid[])`, []string{grown, next})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				t.Fatal(err)
-			}
-			exclude = append(exclude, id)
-		}
-		rows.Close()
-		q := &raceQuerier{Pool: pool, before: grow(grown)}
-		a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, true, full, nil, exclude)
-		if err != nil {
-			t.Fatalf("FindAnchor: %v", err)
-		}
-		if !q.fired {
-			t.Fatal("precondition: the block did not grow before its text was read")
-		}
-		if a == nil || a.BlockID != next {
-			got := "nil"
-			if a != nil {
-				got = fmt.Sprintf("%s (%d bytes of text)", a.BlockID, len(a.Text))
-			}
-			t.Fatalf("anchor = %s, want %s (the next block within the limit)", got, next)
-		}
-	})
+		t.Fatalf("anchor = %s, want %s (the next block within the limit)", got, next)
+	}
 }
 
 // #680 layer 3: the block a space check sends carries its scope, read with
 // its text, so the call archive's row of the check names the block's scope.
-func TestTheAnchorReadsNameTheBlocksScope(t *testing.T) {
+func TestTheAnchorReadNamesTheBlocksScope(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
@@ -239,13 +180,8 @@ func TestTheAnchorReadsNameTheBlocksScope(t *testing.T) {
 	ctx := context.Background()
 	id := insertStoredBlock(t, pool, "anchor-scoped", "internal", "anchor-scope-x", time.Hour)
 	full := &backends.Backend{Name: "embed-full", Trust: backends.TrustFull}
-	other := &backends.Backend{Name: "embed-full-2", Trust: backends.TrustFull}
-	a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, true, full, nil, nil)
+	a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, full, nil)
 	if err != nil || a == nil || a.BlockID != id || a.Scope != "anchor-scope-x" {
 		t.Errorf("FindAnchor = %+v, %v; want block %s in scope anchor-scope-x", a, err, id)
-	}
-	blk, err := embedmigration.FindSharedBlock(ctx, pool, full, other, nil)
-	if err != nil || blk == nil || blk.BlockID != id || blk.Scope != "anchor-scope-x" {
-		t.Errorf("FindSharedBlock = %+v, %v; want block %s in scope anchor-scope-x", blk, err, id)
 	}
 }

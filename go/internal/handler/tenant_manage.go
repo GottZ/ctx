@@ -574,6 +574,10 @@ func (h *ManageHandler) handleTenantUpdate(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "tenant not found"})
 		return
 	}
+	if errors.Is(err, store.ErrTenantDeleteRunning) {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": tenantDeleteRunningMsg})
+		return
+	}
 	if err != nil {
 		writeAdminFailure(w, r, "manage: tenant-update failed", err, statementOutcome(err), "update tenant failed")
 		return
@@ -605,13 +609,21 @@ const tenantDeleteIncompleteMsg = "delete tenant failed: the tenant is offboardi
 // tenantOffboardingMsg answers a write that was to add something to a tenant
 // whose delete has begun (store.ErrTenantOffboarding, issues #555, #593): a
 // scope, a project or the re-init of one, a project-provision re-run, a key, a
-// model consumer or its reactivation — and a write to one of its projects'
-// forge token: a forge PATCH, a project delete, forge-token-set (issue #619).
+// model consumer or its reactivation — and a write to the sealed secrets of
+// one of its projects: a forge PATCH, a project delete, forge-token-set, the
+// webhook secret's rotation or deactivation (issue #619).
 const tenantOffboardingMsg = "the tenant is being deleted; it takes nothing new"
 
+// tenantDeleteRunningMsg answers a tenant-update that names a status other
+// than offboarding while a delete of the tenant runs
+// (store.ErrTenantDeleteRunning, issue #593).
+const tenantDeleteRunningMsg = "a delete of the tenant is running: its status stays offboarding until that delete has ended; nothing was changed"
+
 // tenantDeleteStatusSetBackMsg answers a tenant-delete that stopped because
-// the tenant's status was set back while it ran (store.ErrTenantStatusSetBack):
-// the tenant is not offboarding then, which tenantDeleteIncompleteMsg says.
+// the tenant's status was set back while it ran (store.ErrTenantStatusSetBack)
+// by something other than tenant-update, which refuses that
+// (tenantDeleteRunningMsg): an instance of an older version, or SQL. The
+// tenant is not offboarding then, which tenantDeleteIncompleteMsg says.
 const tenantDeleteStatusSetBackMsg = "delete tenant failed: the tenant's status was changed while the delete ran, so the tenant is not offboarding — " +
 	"what is left of its keys, sessions and OAuth tokens authenticates again — and part of its data is deleted; run tenant-delete again to finish it"
 

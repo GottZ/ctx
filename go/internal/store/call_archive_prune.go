@@ -55,8 +55,9 @@ const (
 
 // archivePass runs the pass sql (archiveDrainHead, a condition over args,
 // archiveDrainTail) to its end and returns how many rows it deleted; 0 on a
-// schema before migration 204, which has no archive.
-func archivePass(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) (total int64, err error) {
+// schema before migration 204, which has no archive. first, nil for nothing, is
+// the first step of every batch's transaction.
+func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Context, pgx.Tx) error, sql string, args ...any) (total int64, err error) {
 	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
 	if err != nil {
 		return 0, err
@@ -104,11 +105,20 @@ func archivePass(ctx context.Context, pool *pgxpool.Pool, sql string, args ...an
 		// Planned for each batch: the bounds keep the plan on the chunks of
 		// the batch's span, and a plan kept for every value (PostgreSQL's
 		// after five runs of a prepared statement) reads all of them.
-		tag, err := conn.Exec(ctx, archiveBatchSQL, pgx.QueryExecModeCacheDescribe, ids, ats, ats[0], ats[len(ats)-1])
-		if err != nil {
+		var n int64
+		if err := pgxdb.Write(ctx, conn, pgxdb.Stages{}, func(tx pgx.Tx) error {
+			if first != nil {
+				if err := first(ctx, tx); err != nil {
+					return err
+				}
+			}
+			tag, err := tx.Exec(ctx, archiveBatchSQL, pgx.QueryExecModeCacheDescribe, ids, ats, ats[0], ats[len(ats)-1])
+			n = tag.RowsAffected()
+			return err
+		}); err != nil {
 			return total, err
 		}
-		total += tag.RowsAffected()
+		total += n
 	}
 }
 
@@ -122,11 +132,12 @@ const pruneCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]
 // tenant's scopes, in batches (the prune's pass, after the scope-carried
 // tables). A row of several tenants goes with the first of them deleted. The
 // recorder writes a row only under the run gate of every tenant it names
-// (callarchive/record), which the prune's first step took exclusively, so
-// nothing arrives after this pass; the closing rounds sweep it once more
+// (callarchive/record), and the prune has marked the tenant and waited for
+// its holders by then (awaitRunTenantWrites), so nothing arrives after this
+// pass; the closing rounds sweep it once more
 // anyway (pruneScopeSweeps).
 func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
-	if _, err := archivePass(ctx, pool, pruneCallArchiveSQL, scopes, tenantID); err != nil {
+	if _, err := archivePass(ctx, pool, takePruneTurn, pruneCallArchiveSQL, scopes, tenantID); err != nil {
 		return fmt.Errorf("store: prune context_call_archive: %w", err)
 	}
 	return nil
@@ -173,7 +184,7 @@ const purgeCallArchiveSQL = archiveDrainHead + `a.scopes @> ARRAY[$1::text]
 // (HoldArchiveScopes), which the purge took exclusively before this pass
 // (waitArchiveScope).
 func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time, unfiltered bool) (int64, error) {
-	return archivePass(ctx, pool, purgeCallArchiveSQL, scope, asOf, unfiltered)
+	return archivePass(ctx, pool, nil, purgeCallArchiveSQL, scope, asOf, unfiltered)
 }
 
 // ClearCallArchive deletes every call archive row that names one of scopes
@@ -206,7 +217,7 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) 
 	if err := waitArchiveTenants(ctx, pool, scopes); err != nil {
 		return 0, err
 	}
-	return archivePass(ctx, pool, clearCallArchiveSQL, scopes)
+	return archivePass(ctx, pool, nil, clearCallArchiveSQL, scopes)
 }
 
 // The archive gate of a tenant (#751 point 2): an advisory lock per tenant
@@ -239,59 +250,23 @@ func QueueArchiveTenantGates(b *pgx.Batch, tenants []string) {
 	}
 }
 
-// archiveTenantHoldersSQL is the transactions (pg_locks.virtualtransaction,
-// unique among the running ones) that hold the archive gate of one of the
-// tenants owning a scope of $1 — a two-key advisory lock shows its keys as
-// classid and objid, objsubid 2. With $2 (not NULL) only those of them.
-// pg_locks shows the advisory locks of every database of the cluster, and
-// only this database's are its archive's gates (#751 point 4): a holder of
-// the same keys in another database made a clear wait for it.
+// archiveTenantHoldersSQL is the transactions that hold the archive gate of
+// one of the tenants owning a scope of $1. With $2 (not NULL) only those of
+// them.
 const archiveTenantHoldersSQL = `SELECT DISTINCT l.virtualtransaction FROM pg_locks l
- WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
-   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+ WHERE ` + advisoryHeldSQL + `
    AND l.classid = hashtext('ctx:archive-tenant')::oid
    AND l.objid IN (SELECT hashtext(ts.tenant_id::text)::oid FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[]))
    AND ($2::text[] IS NULL OR l.virtualtransaction = ANY($2::text[]))`
 
-// archiveTenantPoll is the interval at which a clear looks whether the
-// inserts it waits for have ended; each ends within its insert timeout.
-const archiveTenantPoll = 20 * time.Millisecond
-
 // waitArchiveTenants waits until every transaction that holds the archive
 // gate of a tenant owning one of scopes when it looks has ended: every
 // insert of a row of those tenants that had taken its gate has committed
-// (or rolled back) when it returns. It takes no lock and holds no later
-// insert back. A scope of no tenant has no gate: the writer writes no row
-// for it.
+// (or rolled back) when it returns; each ends within its insert timeout. It
+// takes no lock and holds no later insert back (waitLockHolders). A scope of
+// no tenant has no gate: the writer writes no row for it.
 func waitArchiveTenants(ctx context.Context, pool *pgxpool.Pool, scopes []string) error {
-	holders := func(of []string) ([]string, error) {
-		rows, err := pool.Query(ctx, archiveTenantHoldersSQL, scopes, of)
-		if err != nil {
-			return nil, fmt.Errorf("store: clear archive gate: %w", err)
-		}
-		out, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			return nil, fmt.Errorf("store: clear archive gate: %w", err)
-		}
-		return out, nil
-	}
-	waiting, err := holders(nil)
-	if err != nil {
-		return err
-	}
-	tick := time.NewTicker(archiveTenantPoll)
-	defer tick.Stop()
-	for len(waiting) > 0 {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("store: clear archive gate: %d insert(s) in flight: %w", len(waiting), ctx.Err())
-		case <-tick.C:
-		}
-		if waiting, err = holders(waiting); err != nil {
-			return err
-		}
-	}
-	return nil
+	return waitLockHolders(ctx, pool, "store: clear archive gate: inserts", archiveTenantHoldersSQL, scopes)
 }
 
 // clearCallArchiveSQL deletes the rows that name one of the scopes $1.

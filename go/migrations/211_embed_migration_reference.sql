@@ -1,0 +1,74 @@
+-- =============================================================================
+-- 211_embed_migration_reference.sql — a re-embed migration carries the vector
+-- every row is held to before it stores one (issue #650, point 1)
+-- Part of ctx by GottZ (https://github.com/GottZ/ctx)
+-- =============================================================================
+-- Three columns on context_embed_migrations:
+--
+--   reference_text, reference_vector
+--       a fixed document and to_backend's vector of it, written by the create
+--       and never changed (go/internal/embedmigration/reference.go). NULL for a
+--       migration a release before this one created.
+--   referenced_count
+--       the vectors stored by an arm that held their rows to the reference. The
+--       arm writes it beside migrated_count, in the same statement. A release
+--       before this one writes migrated_count alone, so a migrated_count above
+--       it says that one stored vectors nothing held to the reference.
+--
+-- WHY. A row stores a migration's vectors once it was checked against vectors
+-- the migration stored. The first ones had nothing to be checked against:
+-- whoever carried to_backend's name stored them, and each process remembered on
+-- its own that it had. Two instances that both found nothing stored, one of
+-- them with an older copy of the row, could each store first vectors in a space
+-- of their own. When both ended before their next cycle nothing knew of it, and
+-- the confirm put a column of two spaces into service
+-- (TestEmbedMigrateTwoInstancesStartInOneSpace, red on the release before).
+-- With the reference in the row there are no unchecked vectors: every instance
+-- holds every row, to_backend included, to the same vector first.
+--
+-- A MIGRATION THAT IS NOT CONFIRMED YET keeps its vectors and counters here,
+-- and has no reference: nothing says whether its first vectors were compared.
+-- This release does not go on with it: the arm pauses it with the reason (one in
+-- `verifying` too, it verifies again later), the confirm refuses. Confirm it
+-- before the upgrade, or after the way back below on the release that created
+-- it; or abort it, purge and create it again. A migration that has ended is not
+-- touched by any of this.
+--
+-- LOCKS AND DURATION. ACCESS EXCLUSIVE on context_embed_migrations until the
+-- file commits, under 10 ms; one row per migration ever created, and no row is
+-- rewritten (the default is a constant). No other table is locked. Behind a
+-- transaction that has read the table and lasts longer than 3 s (a round of the
+-- migration arm of another instance over its wire call, a pg_dump) the file
+-- fails with 55P03, nothing is changed, and the next start tries again; readers
+-- of the table wait behind it for those 3 s at most.
+--
+-- OLDER BINARY. It names its columns and reads none of these. Its create leaves
+-- the reference NULL, and its arm holds no row to one that is there. The create
+-- and the confirm of this release refuse while one is connected; what one
+-- started later stores and counts shows in the counters. Its own confirm asks
+-- for neither.
+--
+-- WAY BACK (docs/operations.md, "Migration 211"), with every instance that
+-- embeds this file stopped:
+--     BEGIN;
+--     SET LOCAL lock_timeout = '3s';
+--     ALTER TABLE context_embed_migrations
+--         DROP COLUMN IF EXISTS reference_text,
+--         DROP COLUMN IF EXISTS reference_vector,
+--         DROP COLUMN IF EXISTS referenced_count;
+--     DELETE FROM _migrations WHERE version = 211;
+--     COMMIT;
+-- Vectors and counters of a migration stay, and the older release goes on with
+-- it.
+--
+-- Three columns; no index, no function. The schema-contract manifest gains them
+-- and migration_max 210 -> 211. Idempotent, forward-only. Registration by the
+-- runner (store.RunMigrations).
+-- =============================================================================
+
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE context_embed_migrations
+    ADD COLUMN IF NOT EXISTS reference_text   TEXT,
+    ADD COLUMN IF NOT EXISTS reference_vector vector(1024),
+    ADD COLUMN IF NOT EXISTS referenced_count BIGINT NOT NULL DEFAULT 0;

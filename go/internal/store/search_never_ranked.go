@@ -43,13 +43,27 @@ import (
 // row written around the API), the conjunct is not declared, the type stays in,
 // and the search reads every vector of the remaining rows, as before.
 func SearchTypesExclude(set *blocktype.Set, leaveOutNeverRanked bool, query string, types, typesExclude []string) []string {
-	if !leaveOutNeverRanked || query == "" || len(types) > 0 || set == nil {
+	leftOut := SearchTypesLeftOut(set, leaveOutNeverRanked, query, types, typesExclude)
+	if len(leftOut) == 0 {
 		return typesExclude
 	}
+	return append(slices.Clone(typesExclude), leftOut...)
+}
+
+// SearchTypesLeftOut are the types SearchTypesExclude adds on its own, without
+// the ones the caller named in typesExclude: nil when it adds none. It is what
+// a surface tells the caller of a search that found nothing (issue #342): these
+// types were not searched, and naming one in `types` searches it. The names are
+// those of set, the caller's registry snapshot, so no answer names a type of
+// another tenant.
+func SearchTypesLeftOut(set *blocktype.Set, leaveOutNeverRanked bool, query string, types, typesExclude []string) []string {
+	if !leaveOutNeverRanked || query == "" || len(types) > 0 || set == nil {
+		return nil
+	}
 	visible := set.VisibleTypes()
-	out := slices.Clone(typesExclude)
+	var out []string
 	for _, name := range set.Names() {
-		if _, ranked := slices.BinarySearch(visible, name); ranked || slices.Contains(out, name) {
+		if _, ranked := slices.BinarySearch(visible, name); ranked || slices.Contains(typesExclude, name) {
 			continue
 		}
 		out = append(out, name)

@@ -50,7 +50,7 @@ def test_rv_e_l16_tree_fresh_fallback_exists_too(user_home, cfg, store, handover
     dest, fb = handover_root / "t", handover_root / "t-fb"
     partial = handover_root / ".ctxh-t"
     state = filetree.prepare_fresh(
-        store, filetree.pack_tree(entries, root, store), partial, LINUX, dest=dest, fallback=fb
+        store, filetree.pack_tree(entries, root, store, cfg=cfg), partial, LINUX, dest=dest, fallback=fb
     )
     for d in (dest, fb):
         d.mkdir()

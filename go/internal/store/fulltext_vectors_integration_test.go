@@ -445,11 +445,14 @@ func TestFullTextVectorsIgnoreTheSessionSearchPath(t *testing.T) {
 // page whose hint bits are set. Autovacuum analyzing context_blocks after the
 // test's 80 writes reads the wide blocks' TOAST pages and sets their hint bits
 // in the window of a pass: 1.6 MB of FPI_FOR_HINT records in one, a ratio of
-// 9.2 (issue #369; CI failures at 5.4, 10.0 and 9.3). Autovacuum of another
-// database of the shared test cluster added its own. So autovacuum stays off
+// 9.2 (issue #369; CI failures at 5.4, 10.0 and 9.3). So autovacuum stays off
 // context_blocks and its TOAST table in this database, and a pass counts only
-// the WAL records of this database (pg_walinspect), plus the ones that name
-// no relation (commits).
+// the WAL records (pg_walinspect) that touch the relations an update of a
+// block writes: the table, its TOAST table and the indexes of both. The
+// records of the whole database were not enough of a filter: autovacuum of a
+// system catalog in the window of the wide pass, forced here with a VACUUM
+// (FREEZE) of pg_attribute, pg_proc and pg_depend, made the ratio 15.7
+// (0.97 without; issue #619).
 func TestFullTextVectorsUpdateCost(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -496,10 +499,16 @@ func TestFullTextVectorsUpdateCost(t *testing.T) {
 			}
 		}
 		var wal int64
-		if err := pool.QueryRow(ctx, `SELECT coalesce(sum(record_length), 0)::bigint
-			   FROM pg_get_wal_records_info($1::pg_lsn, pg_current_wal_insert_lsn())
-			  WHERE block_ref IS NULL
-			     OR block_ref ~ ('rel [0-9]+/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/')`,
+		if err := pool.QueryRow(ctx, `WITH tables AS (
+			    SELECT oid FROM pg_class WHERE oid = 'context_blocks'::regclass
+			    UNION ALL SELECT reltoastrelid FROM pg_class WHERE oid = 'context_blocks'::regclass
+			), rels AS (
+			    SELECT string_agg(pg_relation_filenode(oid)::text, '|') AS nodes
+			      FROM (SELECT oid FROM tables UNION ALL SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM tables)) r
+			)
+			SELECT coalesce(sum(record_length), 0)::bigint
+			  FROM rels, pg_get_wal_records_info($1::pg_lsn, pg_current_wal_insert_lsn())
+			 WHERE block_ref ~ ('rel [0-9]+/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/(' || nodes || ') ')`,
 			lsn).Scan(&wal); err != nil {
 			t.Fatal(err)
 		}
@@ -510,6 +519,9 @@ func TestFullTextVectorsUpdateCost(t *testing.T) {
 	narrowWAL := archiveWAL(narrow)
 	wideWAL := archiveWAL(wide)
 	t.Logf("WAL of %d archives: narrow %d bytes, wide %d bytes (%.2fx)", k, narrowWAL, wideWAL, float64(wideWAL)/float64(narrowWAL))
+	if narrowWAL == 0 {
+		t.Fatalf("no WAL record of the narrow archives names a relation of context_blocks: the filter matches nothing")
+	}
 	if wideWAL > 2*narrowWAL {
 		t.Errorf("archiving %d wide blocks wrote %d bytes of WAL, more than twice the %d of %d narrow ones: the update costs with the text width",
 			k, wideWAL, narrowWAL, k)

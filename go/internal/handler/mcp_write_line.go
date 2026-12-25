@@ -24,11 +24,9 @@ import (
 // line, and client_gone=true when the client had left by then. Arguments,
 // titles and content never go into it.
 //
-// "Client gone" is read from the request, not from the tool's context:
-// go-sdk v1.8.0 hides the request's cancellation from every tool handler
-// (mcp_cancel.go) and only the query tool binds itself to it again, so a
-// write tool runs to its end whether or not its client is still there. The
-// line asks the request logger's record (responseWriter.clientGone), which
+// "Client gone" is read from the request, not from the tool's context, whose
+// end (mcp_cancel.go) does not say why it came. The line asks the request
+// logger's record (responseWriter.clientGone), which
 // travels in the context's values; the SDK's handler waits for the tool, so
 // the record is still open when the line is written. A client that leaves
 // after the tool returned and before the SDK wrote the answer is seen only
@@ -82,18 +80,15 @@ func noteToolStatement(ctx context.Context, err error) {
 
 // noteToolStaged records that the call's write is a staged card (a
 // confirm_writes key): the block itself is untouched. err is the card's
-// write; labeled says whether it ran in a labeled bracket.
-func noteToolStaged(ctx context.Context, err error, labeled bool) {
+// write, which runs in a labeled bracket (store.StagePendingWrite,
+// stageWithIntent).
+func noteToolStaged(ctx context.Context, err error) {
 	tw := toolWriteOf(ctx)
 	if tw == nil {
 		return
 	}
 	tw.staged = true
-	if labeled {
-		noteToolWrite(ctx, err)
-		return
-	}
-	noteToolStatement(ctx, err)
+	noteToolWrite(ctx, err)
 }
 
 func noteToolOutcome(ctx context.Context, err error, failed func(error) string) {
@@ -158,26 +153,42 @@ func (tw *toolWrite) log(ctx context.Context) {
 }
 
 // addMCPTool registers a tool: mcp.AddTool, and for a tool without
-// ReadOnlyHint the handler writes the call's server line. Every tool of the
-// server is registered through it, so a new write tool gets its line from
-// its annotations, and every tool refuses a NUL in its arguments
-// (withNULRefusal).
+// ReadOnlyHint the call ends with its client and writes its server line
+// (withToolWriteLine), while the call of a tool with it ends with its client
+// and with its answer (withClientBound). Every tool of the
+// server is registered through it, so a new write tool gets its line and a
+// new read tool its end from its annotations, and every tool refuses a NUL in
+// its arguments (withNULRefusal).
 func addMCPTool[In any](server *mcp.Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, any]) {
 	h = withNULRefusal(t.Name, h)
-	if t.Annotations == nil || !t.Annotations.ReadOnlyHint {
+	if t.Annotations != nil && t.Annotations.ReadOnlyHint {
+		h = withClientBound(h)
+	} else {
 		h = withToolWriteLine(t.Name, h)
 	}
 	mcp.AddTool(server, t, h)
 }
 
-// withToolWriteLine wraps a write tool's handler with its line. The line is
-// written when the handler returns — also when it panics (the deferred line
-// runs while the panic unwinds to mcpRecover), with what the tool noted up to
-// then.
+// withToolWriteLine wraps a write tool's handler with its line, on a context
+// that ends with the call's client and with nothing else, as the request
+// context of the same write over REST does: a write that waits behind a lock,
+// or for a database that has stopped answering, is given up with its client
+// and gives its connection back. What a tool does once its write is committed
+// must not be on that context: it runs on followUpContext, as REST runs it.
+// The line is written when the handler returns — also when it panics (the
+// deferred line runs while the panic unwinds to mcpRecover), with what the
+// tool noted up to then.
+//
+// The cancellation of the SDK stays outside. It reaches a running call on two
+// occasions, on /mcp both within one JSON-RPC batch only, since every POST is
+// a connection of its own: a notifications/cancelled that names the call, which
+// no REST route knows, and the first answer that cannot be written, which comes
+// after the client has left.
 func withToolWriteLine[In any](name string, h mcp.ToolHandlerFor[In, any]) mcp.ToolHandlerFor[In, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		tw := &toolWrite{tool: name, start: time.Now()}
-		ctx = context.WithValue(ctx, toolWriteKey{}, tw)
+		ctx, release := mcpRequestBoundContext(context.WithValue(context.WithoutCancel(ctx), toolWriteKey{}, tw))
+		defer release()
 		defer tw.log(ctx)
 		return h(ctx, req, in)
 	}

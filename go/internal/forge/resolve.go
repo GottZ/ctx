@@ -56,14 +56,14 @@ var (
 	ErrFlagChanged = errors.New("forge: the flag changed since it was listed")
 	// ErrResolveDirection: the direction is neither local nor remote — 400.
 	ErrResolveDirection = errors.New("forge: direction must be local or remote")
-	// ErrLocalTruncated: the local version of an issue whose body was
-	// truncated at the cap differs in its body from the version the push
+	// ErrLocalTruncated: the local version of an issue or a comment whose body
+	// was truncated at the cap differs in its body from the version the push
 	// would diff it against (or there is none to diff against) — 409; so does
 	// one that differs in a title or a list the pull cut (cutFieldDiverged).
 	// The push never sends a truncated body: it would flag the mapping again
 	// (the data-loss guard), or, against an unknown base, send every field
 	// but the body and leave the forge's body different without a flag.
-	ErrLocalTruncated = errors.New("forge: a field of the issue is truncated at its cap and differs from the forge's; the push never sends a truncated field — take the remote version")
+	ErrLocalTruncated = errors.New("forge: a field of the issue or comment is truncated at its cap and differs from the forge's; the push never sends a truncated field — take the remote version")
 )
 
 // Resolver serves the resolve surface. It holds the pool and the registry
@@ -177,18 +177,23 @@ func legOf(kind string) string {
 // with the row's base snapshot.
 func projectSide(pol issueTypePolicy, kind string, b *store.Block, baseFields json.RawMessage) ([]byte, string) {
 	if kind == entityKindComment {
-		return CtxCommentBase(b)
+		return ctxCommentBase(b, baseFields)
 	}
 	return pol.ctxIssueBase(b, baseFields)
 }
 
 // localTruncated answers ErrLocalTruncated's question for the block with the
 // metadata meta and the projection ctx: does it differ from basis (no snapshot
-// counts as different) in its truncated body or in another field held cut.
-func localTruncated(meta map[string]any, basis, ctx json.RawMessage) bool {
+// counts as different) in its truncated body or in another field held cut. The
+// body is cut where the one of basis is, or where the block still holds the text
+// its base has cut. The note in meta can be of a version the forge has replaced
+// since: where basis is the version it holds, as far as the database knows
+// (seen), it does not count.
+func localTruncated(meta map[string]any, basis, ctx json.RawMessage, seen bool) bool {
 	b, ok := parseIssueProjection(basis)
 	c, _ := parseIssueProjection(ctx)
-	return metaBool(meta, "truncated") && (!ok || b.Body != c.Body) || cutFieldDiverged(b, ok, c)
+	cut := bodyIsCut(b) || bodyIsCut(c) || !seen && metaBool(meta, store.ForgeTruncated)
+	return cut && (!ok || b.Body != c.Body) || cutFieldDiverged(b, ok, c)
 }
 
 // cellName names the matrix cell of block, base and forge.
@@ -292,7 +297,7 @@ func (r *Resolver) list(ctx context.Context, project store.ProjectRow, after str
 //     flags it again — now with a snapshot, which a second local resolution
 //     diffs against; where it came before, it recorded a newer forge
 //     version as the flag's forge side already, and the base is unknown
-//     here only when the forge's version carries the row's stamp. Refused for an issue whose truncated body differs from the
+//     here only when the forge's version carries the row's stamp. Refused where a truncated body differs from the
 //     basis (ErrLocalTruncated).
 //   - remote: the base becomes the block's own projection, the fetch leg
 //     of the entity is held at the row's forge stamp (store.HoldFetchCursor;
@@ -320,9 +325,8 @@ func (r *Resolver) list(ctx context.Context, project store.ProjectRow, after str
 // and the audit row of every resolution. Before, an entity the forge no
 // longer lists — deleted, or transferred to another repository — kept its
 // gate for good: no pull decides over it, and a resolution answered
-// changed:false; archiving its block is the way out. Opened, its push gets
-// the forge's answer for any mapping of a gone entity (404, or a refused
-// 301) and fails the push leg on every run. The resolution runs under the
+// changed:false; archiving its block is the way out. Opened, the next push
+// finds it gone and gates it again (Pusher.notTaken). The resolution runs under the
 // locks of the sync, in their order: the entity's push lock (tried — a push
 // on the wire is not waited for, ErrPushInFlight), then the project row (the
 // cursor: remote holds the leg, local sets a hold a push advance left
@@ -400,7 +404,7 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 	switch direction {
 	case ResolveLocal:
 		w, res.Basis = localBasis(m)
-		if m.EntityKind == entityKindIssue && localTruncated(cur.Metadata, w.BaseFields, ctxFields) {
+		if localTruncated(cur.Metadata, w.BaseFields, ctxFields, m.SeenValid()) {
 			return ErrLocalTruncated
 		}
 		// A hold a push advance marked as pending (its hold write failed,
@@ -430,6 +434,15 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 		return err
 	}
 	res.Changed = true
+	if m.SeenValid() {
+		// The flag goes, and with it the version it recorded. Whether that one's
+		// body is cut stays on the block: the push asks for it, and so does a
+		// local resolution behind the gate of a remote one (openGate).
+		seen, _ := parseIssueProjection(m.Seen.Fields)
+		if err := store.StampForgeTruncated(ctx, tx, blockID, bodyIsCut(seen)); err != nil {
+			return err
+		}
+	}
 	return store.WriteForgeSyncAudit(ctx, tx, stamp, project.TenantID, project.Scope, blockID, "resolve-"+direction,
 		map[string]any{"project_id": project.ID, "entity_kind": m.EntityKind, "forge_id": m.ForgeID,
 			"base_hash": m.BaseHash, "conflict_at": m.ConflictAt, "forge_updated_at": m.ForgeUpdatedAt, "block_hash": ctxH},
@@ -451,7 +464,7 @@ func localBasis(m store.FlaggedSyncMap) (store.SyncMapResolution, string) {
 // openGate is the local resolution of a gated row (ResolveConflict).
 func (r *Resolver) openGate(ctx context.Context, tx pgx.Tx, project store.ProjectRow, cur *store.Block, m store.FlaggedSyncMap,
 	ctxFields json.RawMessage, ctxH string, stamp store.AuditStamp, res *ResolveResult) error {
-	if m.EntityKind == entityKindIssue && localTruncated(cur.Metadata, m.BaseFields, ctxFields) {
+	if localTruncated(cur.Metadata, m.BaseFields, ctxFields, false) {
 		return ErrLocalTruncated
 	}
 	opened, err := store.OpenPullGate(ctx, tx, m.BlockID)
@@ -472,47 +485,103 @@ func (r *Resolver) openGate(ctx context.Context, tx pgx.Tx, project store.Projec
 // of each reset kind is held to a full listing (store.HoldFetchCursor at
 // the zero time), so the next run lists the entity although its stamp lies
 // behind the saved since; a run already under way cannot save a cursor past
-// it. The project row is locked first, then the mapping rows. Both steps
-// commit together, with the audit row. Only mappings with a stamp or a
-// snapshot to drop are written and counted (Reset); the legs of the covered
-// mappings are held either way — the leg, not the NULL stamp, lists an
-// entity whose forge stamp went back behind since, so a reset of a mapping
-// without a stamp is no no-op. A block that is archived or out of the
+// it. The project row is locked first, then the mapping rows. Only mappings
+// with a stamp or a snapshot to drop are written and counted (Reset); the legs
+// of the covered mappings are held either way — the leg, not the NULL stamp,
+// lists an entity whose forge stamp went back behind since, so a reset of a
+// mapping without a stamp is no no-op. A block that is archived or out of the
 // project's scope is ErrConflictNotFound.
+//
+// All mappings of a project are reset page by page, a transaction each, so that
+// a write of one of its blocks waits for a page and not for the project
+// (store.ResetForgeStamps, issue #839). The hold comes with the last page: a run
+// that listed an entity before its page came would save its cursor past it. A
+// reset that ends before that says so, and one asked for again goes on with what is
+// left; the caller sees to it that ctx is not its client's. The last page writes the audit row, and where more than one page is reset
+// the first one says that the reset began (more).
 func (r *Resolver) ResetStamps(ctx context.Context, project store.ProjectRow, blockID string, stamp store.AuditStamp) (ResetResult, error) {
-	var res ResetResult
-	err := pgxdb.Write(ctx, r.pool, pgxdb.Stages{Begin: "forge: stamp reset begin", Commit: "forge: stamp reset commit"}, func(tx pgx.Tx) error {
-		res = ResetResult{Legs: []string{}}
-		ok, err := store.LockProjectForCursor(ctx, tx, project.ID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return ErrConflictNotFound
-		}
-		found, n, kinds, err := store.ResetForgeStamps(ctx, tx, project.ID, project.Scope, blockID)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return ErrConflictNotFound
-		}
-		res.Reset = n
-		for _, k := range kinds {
-			leg := legOf(k)
-			if err := store.HoldFetchCursor(ctx, tx, project.ID, leg, time.Time{}); err != nil {
+	res := ResetResult{Legs: []string{}}
+	write := func(fn func(tx pgx.Tx) error) error {
+		return pgxdb.Write(ctx, r.pool, pgxdb.Stages{Begin: "forge: stamp reset begin", Commit: "forge: stamp reset commit"}, func(tx pgx.Tx) error {
+			ok, err := store.LockProjectForCursor(ctx, tx, project.ID)
+			if err != nil {
 				return err
 			}
-			res.Legs = append(res.Legs, leg)
-		}
-		slices.Sort(res.Legs)
-		key := blockID
-		if key == "" {
-			key = project.ID
-		}
+			if !ok {
+				return ErrConflictNotFound
+			}
+			return fn(tx)
+		})
+	}
+	audit := func(tx pgx.Tx, key string, after map[string]any) error {
 		return store.WriteForgeSyncAudit(ctx, tx, stamp, project.TenantID, project.Scope, key, "stamp-reset",
-			map[string]any{"project_id": project.ID, "block_id": blockID},
-			map[string]any{"reset": res.Reset, "legs": res.Legs})
-	})
-	return res, err
+			map[string]any{"project_id": project.ID, "block_id": blockID}, after)
+	}
+	// done is the end of the reset: the legs of kinds held, and what it did.
+	done := func(tx pgx.Tx, key string, reset int, kinds []string) error {
+		legs := make([]string, len(kinds))
+		for i, k := range kinds {
+			legs[i] = legOf(k)
+			if err := store.HoldFetchCursor(ctx, tx, project.ID, legs[i], time.Time{}); err != nil {
+				return err
+			}
+		}
+		slices.Sort(legs)
+		res.Legs = legs
+		return audit(tx, key, map[string]any{"reset": reset, "legs": legs})
+	}
+	if blockID != "" {
+		err := write(func(tx pgx.Tx) error {
+			found, reset, kind, err := store.ResetForgeStamp(ctx, tx, project.ID, project.Scope, blockID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return ErrConflictNotFound
+			}
+			if reset {
+				res.Reset = 1
+			}
+			return done(tx, blockID, res.Reset, []string{kind})
+		})
+		return res, err
+	}
+	for at := (store.StampedMapping{}); ; {
+		n := res.Reset
+		page, last, err := store.NextStamped(ctx, r.pool, project.ID, at)
+		if err == nil {
+			err = write(func(tx pgx.Tx) error {
+				changed, err := store.ResetForgeStamps(ctx, tx, project.ID, page)
+				if err != nil {
+					return err
+				}
+				n += changed
+				switch {
+				case last:
+					kinds, err := store.MappedKinds(ctx, tx, project.ID)
+					if err != nil {
+						return err
+					}
+					if err := done(tx, project.ID, n, kinds); err != nil {
+						return err
+					}
+				case at == store.StampedMapping{}:
+					if err := audit(tx, project.ID, map[string]any{"reset": n, "more": true}); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+		if err == nil {
+			res.Reset = n
+		}
+		switch {
+		case err != nil && res.Reset > 0:
+			return res, fmt.Errorf("forge: the stamp reset ended after %d mappings, another one goes on with the rest: %w", res.Reset, err)
+		case err != nil || last:
+			return res, err
+		}
+		at = page[len(page)-1]
+	}
 }

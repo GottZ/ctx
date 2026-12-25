@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import shutil
 import sys
 import threading
 import time
@@ -20,7 +21,7 @@ import pytest
 
 from ctx_handover.engine import commands
 from ctx_handover.engine import wire as real_wire
-from ctx_handover.engine.commands import EngineBackend, HookSet, Plugin, SideQuestionTokens
+from ctx_handover.engine.commands import Call, EngineBackend, HookSet, Plugin, SideQuestionTokens
 from ctx_handover.engine.model import GateAuth, GateMode, Mode, Options, Right, SessionRef
 from ctx_handover.tests.fakes.hostcompat_fake import FakeCtx
 from ctx_handover.tests.fakes.surfaces_fake import FakeCtxServer, FakeOutboxLedger, make_peer, sample_final_plan
@@ -230,6 +231,71 @@ def test_gc_purges_job_artifacts(fake_host):
         gone("b")
         kept("open")
         assert result["jobs"] == 1 and result["skipped"] == 1
+    finally:
+        if prof is not None and getattr(prof, "veto", None) is not None:
+            prof.veto.stop()
+        jobs._reset_for_tests()
+
+
+def test_gc_keeps_the_only_copy_of_a_file(fake_host, monkeypatch):
+    """A handover that could not be undone here leaves the only copy of a file in its staging folder. ``gc --all``
+    passes over it and names it, ``gc --job`` refuses until the file is back or ``--force`` gives it up, and the
+    leftovers of a handover that went through (the versions it replaced) are no such copy."""
+    from ctx_handover.engine import jobs
+    from ctx_handover.engine.ids import short, ulid
+    from ctx_handover.engine.model import Role
+
+    jobs._reset_for_tests()
+    prof = None
+    try:
+        plugin = Plugin(FakeCtx(host=fake_host))
+        prof = rt = plugin.backend._started()
+        project = fake_host.hermes_home / "proj"
+        project.mkdir()
+
+        def ended(state: str, name: str) -> tuple[str, Path]:
+            jid = ulid()
+            slot = fake_host.plugin_data / "staging" / jid / "tree-backup" / "w0" / "b0000001"
+            slot.parent.mkdir(parents=True)
+            slot.write_text(name)
+            tree = {"kind": "tree", "state": {"backups": [[str(project / name), str(slot)]]}}
+            rt.ledger.create_job(jid, Role.TARGET, Mode.PULL, None, {"local": True})
+            epoch = rt.ledger.claim_owner(jid, Role.TARGET, "test-owner", 60.0)
+            rt.ledger.event(jid, Role.TARGET, "ctx", {"ctx": {"ws_snapshot": {"items": [tree]}}}, epoch=epoch)
+            rt.ledger.transition(jid, Role.TARGET, "*", state, {}, epoch=epoch)
+            rt.ledger.release_owner(jid, Role.TARGET, "test-owner", epoch)
+            return jid, slot
+
+        def run(line: str) -> tuple[Call, str]:
+            call = Call(platform="cli", session_id=None, session_key=None, asker=None, cli=True)
+            plugin.run(line, call)
+            return call, "\n".join(call.out)
+
+        put_back, slot = ended("aborted", "back.txt")
+        given_up, other = ended("aborted", "gone.txt")
+        done, replaced = ended("committed", "replaced.txt")
+        call, text = run("gc --all")
+        assert slot.read_text() == "back.txt" and other.read_text() == "gone.txt" and not replaced.exists()
+        assert rt.ledger.job(done, Role.TARGET) is None and rt.ledger.job(put_back, Role.TARGET) is not None
+        assert call.exit_code == 0 and call.data["gc"]["jobs"] == 1 and call.data["gc"]["skipped"] == 0
+        for jid, name in ((put_back, "back.txt"), (given_up, "gone.txt")):
+            assert f"(was {project / name})" in text and f"--job {short(jid)} --force" in text
+
+        call, text = run(f"gc --job {put_back}")
+        assert call.exit_code == 3 and str(slot) in text and slot.exists()
+        os.rename(slot, project / "back.txt")
+        call, text = run(f"gc --job {put_back}")
+        assert call.exit_code == 0 and rt.ledger.job(put_back, Role.TARGET) is None
+
+        assert run("gc --force")[0].exit_code == 2 and run("gc --all --force")[0].exit_code == 2 and other.exists()
+        rmtree = shutil.rmtree
+        monkeypatch.setattr(jobs.shutil, "rmtree", lambda *a, **kw: None)  # a folder nobody may write to
+        call, text = run(f"gc --job {given_up} --force")
+        assert call.exit_code == 3 and "still there" in text and str(other) in text and "deleted with it" not in text
+        assert other.exists() and rt.ledger.job(given_up, Role.TARGET) is not None
+        monkeypatch.setattr(jobs.shutil, "rmtree", rmtree)
+        call, text = run(f"gc --job {given_up} --force")
+        assert call.exit_code == 0 and not other.exists() and f"(was {project / 'gone.txt'})" in text
     finally:
         if prof is not None and getattr(prof, "veto", None) is not None:
             prof.veto.stop()

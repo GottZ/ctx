@@ -2,21 +2,21 @@
 #
 # The plugin under integrations/hermes/plugin/ctx_discord_policy is Python plus a settings page for Hermes
 # Desktop; none of the Go/web jobs of ci.yml touch it. This workflow runs only when a file of the plugin
-# changes: its directory, this file, the daily upstream workflow (a test of the plugin guards it) or its banners
-# in integrations/hermes/assets; and for a pull request also when its title or body is edited:
+# changes: its directory, this file, its two other workflows (tests of the plugin guard them) or its banners
+# in integrations/hermes/assets:
 #   - unit, replay and docs tests on Python 3.11 and 3.14 (a missing discord.py fails the job instead of
 #     skipping the replay tests); the test dependencies are pinned here, the plugin declares none to Hermes;
-#   - the private-value scan: the plugin directory and its files elsewhere (--also), every earlier version of
-#     each and the messages of the commits that touch them (not the rest of the repository), plus the pull
-#     request's title and body. It needs the repository secret DSP_PRIVATE_SCAN_KEY; without it (forks) the
-#     job fails closed;
 #   - contract tests against real Hermes source: the oldest supported release (requires_hermes in plugin.yaml),
 #     a newer one pinned below and upstream main (main is reported, it does not block). They run Hermes' own
 #     admission, routing, authorization, toolsets, media, command and approval rules on the configuration the
-#     plugin writes, with the plugin not loaded, and the plugin's hooks with it loaded;
+#     plugin writes, with the plugin not loaded, and the plugin's hooks with it loaded. A job runs one part of the
+#     suite (tests/contract/parts.json lists the test files of each; every file is in exactly one);
+#   - a second Hermes for members' turns (dsp/broker, dsp/second; off by default) as real processes, a job of its own: it
+#     starts Hermes about ten times;
 #   - the settings page: the committed desktop/plugin.js is what tools/assemble_ui.py builds from ui/, and
 #     the component tests (jsdom, React) pass. Node is a test dependency only; users install no Node.
-# The daily run against upstream is hermes-ctx-discord-policy-upstream.yml.
+# The daily run against upstream is hermes-ctx-discord-policy-upstream.yml. The private-value scan is
+# hermes-ctx-discord-policy-scan.yml: it also reads the pull request's title and body, and runs again when they change.
 #
 # Not a required check (the ruleset is unchanged); a red run here is information for the PR.
 
@@ -28,17 +28,20 @@ on:
     paths:
       - "integrations/hermes/plugin/ctx_discord_policy/**"
       - ".github/workflows/hermes-ctx-discord-policy.yml"
+      - ".github/workflows/hermes-ctx-discord-policy-scan.yml"
       - ".github/workflows/hermes-ctx-discord-policy-upstream.yml"
       - "integrations/hermes/assets/ctx_discord_policy.webp"
       - "integrations/hermes/assets/ctx_discord_policy_card.webp"
   pull_request:
     branches: [root]
-    # edited: a title or body changed after the last run is scanned again (all jobs run, so no earlier result
-    # is replaced by a skipped one).
-    types: [opened, synchronize, reopened, edited]
+    # Not edited: nothing here reads the title or the body, and the results of the last push stay on the commit. An
+    # edit is also how GitHub reports a new base branch: a pull request moved to root gets these jobs, like the
+    # required checks of ci.yml, with its next push (or when it is closed and reopened).
+    types: [opened, synchronize, reopened]
     paths:
       - "integrations/hermes/plugin/ctx_discord_policy/**"
       - ".github/workflows/hermes-ctx-discord-policy.yml"
+      - ".github/workflows/hermes-ctx-discord-policy-scan.yml"
       - ".github/workflows/hermes-ctx-discord-policy-upstream.yml"
       - "integrations/hermes/assets/ctx_discord_policy.webp"
       - "integrations/hermes/assets/ctx_discord_policy_card.webp"
@@ -63,7 +66,7 @@ env:
 
 jobs:
   unit:
-    name: ctx_discord_policy · unit py${{ matrix.python }}
+    name: ctx_discord_policy · unit py${{ matrix.python }} · ${{ matrix.part.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -72,6 +75,11 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.11", "3.14"]
+        # The broker's tests with real processes wait for real time limits to pass: they take as long as all the others
+        # together. One part is that file, the other is everything without it, so no test file has to be listed.
+        part:
+          - {name: broker processes, tests: tests/unit/test_broker_processes.py}
+          - {name: other tests, tests: --ignore=tests/unit/test_broker_processes.py}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -89,38 +97,10 @@ jobs:
       - name: Unit, replay and docs tests
         env:
           DSP_REQUIRE_DISCORD: "1"
-        run: python -m pytest -q -rfEs --basetemp="$RUNNER_TEMP/pytest-unit"
-
-  scan:
-    name: ctx_discord_policy · private-value scan
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.14"
-
-      # Keyed digests: without the secret the scanner exits 2 (never a silent pass).
-      - name: Private-value scan (keyed patterns)
-        env:
-          DSP_PRIVATE_SCAN_KEY: ${{ secrets.DSP_PRIVATE_SCAN_KEY }}
-          PR_TEXT: "${{ github.event.pull_request.title }}\n${{ github.event.pull_request.body }}"
-        run: >-
-          python ci/private_scan.py --text-env PR_TEXT
-          --also .github/workflows/hermes-ctx-discord-policy.yml
-          --also .github/workflows/hermes-ctx-discord-policy-upstream.yml
-          --also integrations/hermes/assets/ctx_discord_policy.webp
-          --also integrations/hermes/assets/ctx_discord_policy_card.webp
+        run: python -m pytest -q -rfEs --durations=20 --basetemp="$RUNNER_TEMP/pytest-unit" ${{ matrix.part.tests }}
 
   contract:
-    name: ctx_discord_policy · contract hermes@${{ matrix.ref }}
+    name: ctx_discord_policy · contract hermes@${{ matrix.ref }} · ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -131,6 +111,7 @@ jobs:
       fail-fast: false
       matrix:
         ref: [v0.23.2, v1.0.6, main]
+        part: [profile, check, plugin]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -159,6 +140,7 @@ jobs:
         env:
           HERMES_SRC: ${{ github.workspace }}/hermes-agent
           HERMES_REF: ${{ matrix.ref }}
+          CONTRACT_PART: ${{ matrix.part }}
           CONTRACT_OUT: ${{ github.workspace }}/contract-out
           DSP_CONTRACT_REQUIRED: "1"
         run: |
@@ -184,10 +166,53 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: ctx_discord_policy-contract-${{ matrix.ref }}
+          name: ctx_discord_policy-contract-${{ matrix.ref }}-${{ matrix.part }}
           path: contract-out/
           retention-days: 14
           if-no-files-found: warn
+
+  second-hermes:
+    name: ctx_discord_policy · second hermes@${{ matrix.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # As in the contract job: upstream main is reported and does not block.
+    continue-on-error: ${{ matrix.ref == 'main' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [v0.23.2, v1.0.8, v1.1.0, main]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out Hermes at ${{ matrix.ref }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.ref }}
+          path: hermes-agent
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.5"
+
+      - name: Hermes environment (locked dependencies + discord extra)
+        working-directory: hermes-agent
+        run: |
+          uv sync --frozen --no-install-project --extra discord
+          uv pip install --python .venv/bin/python pytest==9.1.1 pytest-asyncio==1.4.0
+
+      - name: The broker with a real second Hermes
+        env:
+          HERMES_SRC: ${{ github.workspace }}/hermes-agent
+          DSP_CONTRACT_REQUIRED: "1"
+        run: >-
+          "$HERMES_SRC/.venv/bin/python" -m pytest -q -rfEs --durations=20 tests/second_hermes
+          --basetemp="$RUNNER_TEMP/pytest-second"
 
   browser:
     # A failing comparison in these tests must never format a rendered DOM node (tests/browser/harness.mjs

@@ -312,7 +312,7 @@ func saveCmd(getClient func() (*Client, error)) *cobra.Command {
 func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	var lines bool
 	cmd := &cobra.Command{
-		Use:     "search [category] [query:text] [tags:a,b] [tags_all:a,b] [types:a,b] [cluster:handle] [limit:N] [compact:false]",
+		Use:     "search [category] [query:text] [title:text] [tags:a,b] [tags_all:a,b] [types:a,b] [root_session:id] [cluster:handle] [limit:N] [compact:false]",
 		Aliases: []string{"browse", "b"},
 		Short:   "Compact search (no LLM)",
 		Long: "Search the context store with compact results. Key-value args for filtering.\n\n" +
@@ -321,16 +321,23 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			"the ego annotation), never an internal id. The facet is server-gated\n" +
 			"(cluster.facet_enabled); while it is off the argument is ignored, so the\n" +
 			"answer is an ordinary unfiltered search.\n\n" +
+			"title:<text> answers only the blocks with exactly this title, of whatever\n" +
+			"type; several when more than one category or scope holds it, newest first.\n\n" +
 			"tags:<a,b> keeps the blocks that carry at least one of these tags,\n" +
 			"tags_all:<a,b> the blocks that carry all of them; both given, both apply.\n\n" +
 			"types:<a,b> restricts the result to these block types. With the server's\n" +
 			"search.leave_out_never_ranked on, a search with query: and without types:\n" +
 			"leaves out the types query never ranks (checkpoint, system-meta, the\n" +
-			"derived layers); name them here to search them by text.",
+			"derived layers); name them here to search them by text.\n\n" +
+			"root_session:<id> with types:checkpoint keeps the checkpoint blocks of one\n" +
+			"saved conversation: with query: the passages that match, without it all of\n" +
+			"them, newest first. The id is root_session_id in the metadata of its head.",
 		Example: `  ctx search learnings query:prompt
   ctx search decisions query:guard tags:security limit:5
   ctx search tags_all:acme,invoice
-  ctx search index query:topic-map types:system-meta
+  ctx search decisions "title:Guard thresholds are per type"
+  ctx search "query:compaction checkpoint head" types:checkpoint
+  ctx search "query:rate limit" types:checkpoint root_session:20261201_101500_ab12cd
   ctx search cluster:019c9629-0000-7000-9000-00000000a001
   ctx search learnings query:prompt --lines | cut -f1`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -348,6 +355,23 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 				switch {
 				case strings.HasPrefix(arg, "query:"):
 					body["query"] = strings.TrimPrefix(arg, "query:")
+				case strings.HasPrefix(arg, "title:"):
+					// #343: the exact title, POST /api/search's title.
+					// An empty one is no filter to the server, and a script
+					// whose variable was empty would get the newest block.
+					title := strings.TrimPrefix(arg, "title:")
+					if title == "" {
+						return errors.New("title: needs the exact title of a block")
+					}
+					body["title"] = title
+				case strings.HasPrefix(arg, "root_session:"):
+					// #343: POST /api/search's root_session; an empty one is no
+					// filter to the server, as an empty title.
+					root := strings.TrimPrefix(arg, "root_session:")
+					if root == "" {
+						return errors.New("root_session: needs the root session id of a saved conversation")
+					}
+					body["root_session"] = root
 				case strings.HasPrefix(arg, "tags:"):
 					body["tags"] = strings.Split(strings.TrimPrefix(arg, "tags:"), ",")
 				case strings.HasPrefix(arg, "tags_all:"):
@@ -377,6 +401,9 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := checkFiltersApplied(body, resp); err != nil {
+				return err
+			}
 			if lines {
 				return printSearchLines(resp)
 			}
@@ -388,11 +415,38 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	return cmd
 }
 
+// checkFiltersApplied refuses the answer of a server that does not know the
+// `title` or the `root_session` filter (#343). Such a server drops the key and
+// answers what the other filters keep: a script would take the first block of
+// that for the one it named, and a passage of another conversation for one of
+// its own. A server that applied the filter echoes it in filters.
+func checkFiltersApplied(body map[string]any, resp []byte) error {
+	var answer struct {
+		Success bool           `json:"success"`
+		Filters map[string]any `json:"filters"`
+	}
+	_ = json.Unmarshal(resp, &answer) // a body that is no answer stays success false
+	if !answer.Success {
+		return nil // a failure the caller reports as it always did
+	}
+	for _, name := range []string{"title", "root_session"} {
+		if _, sent := body[name]; !sent {
+			continue
+		}
+		if applied, _ := answer.Filters[name].(string); applied == "" {
+			return fmt.Errorf("the server did not apply %s: (it is older than this ctx); its answer is not filtered by it", name)
+		}
+	}
+	return nil
+}
+
 // printSearchLines is the --lines answer of `ctx search` (#408): one hit per
 // line, id, category and title tab-separated, after the precedent of `ctx guard
 // list --ids-only`. A failed search prints nothing on stdout, so `| cut -f1`
 // never reads an error body as ids; no hit, no line. A hit's V-11 framing
-// goes to stderr, one line per note, led by the hit's id (framingNotes).
+// goes to stderr, one line per note, led by the hit's id (framingNotes). So do
+// the types a search without a hit did not look at (filters.types_left_out,
+// #342).
 func printSearchLines(resp []byte) error {
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
 		return err
@@ -405,9 +459,15 @@ func printSearchLines(resp []byte) error {
 			Untrusted       bool   `json:"untrusted"`
 			UntrustedOrigin string `json:"untrusted_origin"`
 		} `json:"results"`
+		Filters struct {
+			TypesLeftOut []string `json:"types_left_out"`
+		} `json:"filters"`
 	}
 	if err := json.Unmarshal(resp, &answer); err != nil {
 		return fmt.Errorf("unexpected answer: %s", truncateForError(resp))
+	}
+	if len(answer.Results) == 0 && len(answer.Filters.TypesLeftOut) > 0 {
+		Errorf("no hit; not searched: the types %s (name one with types:<a,b>)", strings.Join(answer.Filters.TypesLeftOut, ", "))
 	}
 	tty := StdoutIsTTY()
 	for _, r := range answer.Results {
@@ -939,10 +999,11 @@ func manageCmd(getClient func() (*Client, error)) *cobra.Command {
 			// The same call `ctx api POST /api/manage` makes — Post(endpoint) and
 			// Do(method, "/api/"+endpoint) build the identical URL, headers and
 			// body, so the two spellings are one request on the wire (E03-10 B).
-			// Only the client budget of a purge and of an embed-migration-abort,
-			// which may clear vectors for minutes, differs (purgeCallBudget).
+			// Only the client budget of a purge, of an embed-migration-abort,
+			// which may clear vectors for minutes, and of a forge-stamp-reset,
+			// which writes every mapping of a project, differs (purgeCallBudget).
 			get := getClient
-			if args[0] == "purge" || args[0] == "embed-migration-abort" {
+			if args[0] == "purge" || args[0] == "embed-migration-abort" || args[0] == "forge-stamp-reset" {
 				get = func() (*Client, error) {
 					c, err := getClient()
 					if err != nil {

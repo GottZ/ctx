@@ -559,7 +559,7 @@ func TestRecordingKeepsABodyNobodyRead(t *testing.T) {
 	// still finds room, and what is cut says so.
 	t.Run("does_not_wait_for_other_consumers", func(t *testing.T) {
 		const room = 1 << 20
-		defer oai.FillUnreadAccount(2*unreadTurns(maxBody) - room)()
+		defer oai.FillUnreadAccount(oai.UnreadAccountLimit(oai.Settings{MaxRequestBytes: maxBody}) - room)()
 		held := oai.RecordingHeld()
 		for _, tc := range []struct {
 			name           string
@@ -596,7 +596,7 @@ func knownConsumer(t *testing.T, maxBody int64) *auth.ConsumerAuth {
 // unreadTurns is how much one consumer's bodies read for their row alone may
 // be together at maxBody.
 func unreadTurns(maxBody int64) int64 {
-	return oai.UnreadAccountLimit(oai.Settings{MaxRequestBytes: maxBody}) / 2
+	return oai.UnreadTurnsLimit(oai.Settings{MaxRequestBytes: maxBody})
 }
 
 // TestRecordingUnreadBodiesWaitForEachOther: bodies of one consumer that
@@ -664,7 +664,7 @@ func TestRecordingStalledBodyHoldsUpNoOtherRequest(t *testing.T) {
 			_, _ = fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", maxBody+1, part)
 		}()
 	}
-	// Two fill the consumer's half of the account, three wait for their turn.
+	// Two are all the consumer may hold, three wait for their turn.
 	full := func() bool {
 		return oai.RecordingStats().WaitingStatements == 3 && oai.RecordingHeld()-held == 2*maxBody
 	}
@@ -916,27 +916,34 @@ func TestRecordingCutReadEndsNoOtherRequest(t *testing.T) {
 	}
 }
 
-// revokedBody revokes the running requests at its first read, which fails.
-type revokedBody struct{ rv *revoker }
+// revokedBody revokes the running requests at its first read, which fails
+// with err.
+type revokedBody struct {
+	rv  *revoker
+	err error
+}
 
 func (b revokedBody) Read([]byte) (int, error) {
 	b.rv.revoke()
-	return 0, io.ErrUnexpectedEOF
+	return 0, b.err
 }
 
 // TestBodyReadThatFailsAfterARevocation: a key revoked while its client still
-// sends the body gets its 401 when that read fails, recorded or not — not an
-// answer nobody wrote, which net/http sends as an empty 200.
+// sends the body gets its 401 when that read fails — the client gone, the
+// time for reading the request over —, recorded or not: not an answer nobody
+// wrote, which net/http sends as an empty 200, and not the 408 of a key that
+// still serves.
 func TestBodyReadThatFailsAfterARevocation(t *testing.T) {
 	for _, rt := range recRoutes {
-		for _, on := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/recorded_%v", rt.name, on), func(t *testing.T) {
+		for i, fails := range []error{io.ErrUnexpectedEOF, io.ErrUnexpectedEOF, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded} {
+			on := i%2 == 1
+			t.Run(fmt.Sprintf("%s/recorded_%v/late_%v", rt.name, on, i > 1), func(t *testing.T) {
 				store := newRecStore(nil)
 				rig := rt.rig(t, store)
 				rig.ca.Store(recordingConsumer(on))
 				rv := newRevoker()
 				w := httptest.NewRecorder()
-				rv.wrap(rig.router).ServeHTTP(w, httptest.NewRequest(http.MethodPost, rt.path, revokedBody{rv}))
+				rv.wrap(rig.router).ServeHTTP(w, httptest.NewRequest(http.MethodPost, rt.path, revokedBody{rv, fails}))
 				if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), oai.CodeInvalidAPIKey) {
 					t.Errorf("client %d %q — want 401 %s", w.Code, w.Body, oai.CodeInvalidAPIKey)
 				}
@@ -947,6 +954,39 @@ func TestBodyReadThatFailsAfterARevocation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// lateBody is a request's body whose read runs past the time for reading the
+// request as the daemon stops: net/http has ended the request's context for it
+// before the stop is seen.
+type lateBody struct{ timeout, stop func() }
+
+func (b lateBody) Read([]byte) (int, error) {
+	b.timeout()
+	b.stop()
+	return 0, os.ErrDeadlineExceeded
+}
+
+// TestBodyReadThatIsLateAsTheDaemonStops: a body read that ends at its
+// deadline in the moment the daemon stops gets the shutdown's 503, whichever
+// of the two the run heard of first: the client is there.
+func TestBodyReadThatIsLateAsTheDaemonStops(t *testing.T) {
+	for _, rt := range recRoutes {
+		t.Run(rt.name, func(t *testing.T) {
+			store := newRecStore(nil)
+			life, stop := context.WithCancel(context.Background())
+			defer stop()
+			rig := rt.rig(t, store, func(r *chatRig) { r.deps.Lifecycle = life })
+			rig.ca.Store(recordingConsumer(true))
+			ctx, timeout := context.WithCancel(context.Background())
+			defer timeout()
+			w := httptest.NewRecorder()
+			rig.router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, rt.path, lateBody{timeout, stop}).WithContext(ctx))
+			if r := store.only(t); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "shutting down") || r.out.Status != w.Code {
+				t.Errorf("client %d %q, row status %d — want the shutdown's 503 in both", w.Code, w.Body, r.out.Status)
+			}
+		})
 	}
 }
 

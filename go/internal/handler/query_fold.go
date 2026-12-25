@@ -90,29 +90,17 @@ const (
 
 // aggregateOverFetchLimit returns a widened internal limit when the caller's read
 // scopes actually contain at least one aggregating-type block, else the base
-// unchanged. The presence probe is ONE EXISTS query (design's "billige Prüfung")
+// unchanged. The presence probe is ONE EXISTS query over the block counters
+// (store.HasLiveBlockOfTypes, issue #536), a cheap check whatever the instance
+// holds (design's "billige Prüfung")
 // — a corpus without aggregating blocks (e.g. the eval baseline) never widens, so
 // the RRF candidate set and every downstream stage stay byte-identical. Fail-safe:
 // a probe error logs and returns the base (degrade to no over-fetch, never crash).
-//
-// The probe is planned with its types and scopes on every execution
-// (store.CustomPlanMode, issue #536): the generic plan pgx's statement cache
-// ran from its sixth execution on a connection knows neither, expects the
-// first row to match and scanned the whole table where nothing does. Where
-// aggregating blocks are common in the instance and absent from a large part
-// of it the caller reads, the custom plan expects an early match too and
-// still scans.
 func (h *QueryHandler) aggregateOverFetchLimit(ctx context.Context, base int, aggTypes, readScopes []string) int {
 	if len(aggTypes) == 0 || len(readScopes) == 0 {
 		return base
 	}
-	var exists bool
-	err := h.pool.QueryRow(ctx,
-		`SELECT EXISTS (
-			SELECT 1 FROM context_blocks
-			WHERE type_name = ANY($1::text[]) AND scope = ANY($2::text[]) AND NOT is_archived
-			LIMIT 1)`,
-		store.CustomPlanMode(h.pool), aggTypes, readScopes).Scan(&exists)
+	exists, err := store.HasLiveBlockOfTypes(ctx, h.pool, readScopes, aggTypes)
 	if err != nil {
 		slog.Warn("aggregate over-fetch: presence probe failed; using base limit", "error", err)
 		return base

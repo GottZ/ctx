@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -521,5 +522,111 @@ func TestStricterWriteLimit(t *testing.T) {
 	}
 	if c.Query.RateLimitWrite != before || c.Source("query.rate_limit_write") != source {
 		t.Error("WithValue changed the generation it copied")
+	}
+}
+
+// waitSignal is a context that closes waiting when it is first waited on: by
+// then its caller has joined the build.
+type waitSignal struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitSignal) Done() <-chan struct{} { close(c.waiting); return c.Context.Done() }
+
+// TestStoreKeepsNoGenerationOfAnEndedBuild: the overlay takes some of its
+// reads as optional (settings.TenantOverlay: the shared secrets) and answers
+// without them. A build whose last caller left during such a read is not
+// cached for the callers after it.
+func TestStoreKeepsNoGenerationOfAnEndedBuild(t *testing.T) {
+	synctest.Test(t, keepsNoGenerationOfAnEndedBuild) // its clock runs past sharedbuild.Linger
+}
+
+func keepsNoGenerationOfAnEndedBuild(t *testing.T) {
+	s := NewStore(generation(t, "base"))
+	partial, whole := generation(t, "partial"), generation(t, "whole")
+	reading := make(chan struct{})
+	var builds atomic.Int32
+	returned := make(chan struct{})
+	s.overlay = func(ctx context.Context, _ *Config, _ string) (*Config, error) {
+		if builds.Add(1) > 1 {
+			return whole, nil
+		}
+		defer close(returned)
+		close(reading)
+		<-ctx.Done() // the optional read fails, the overlay goes on without it
+		return partial, nil
+	}
+	ctx, leave := context.WithCancel(context.Background())
+	left := make(chan struct{})
+	go func() { defer close(left); s.SnapshotForTenant(ctx, "acme") }()
+	<-reading
+	m := s.tenants.Load()
+	v, _ := m.Load("acme")
+	leave()
+	<-left
+	<-returned
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) { // the ended build takes its slot out
+		if _, kept := m.Load("acme"); !kept {
+			break
+		}
+		if v.(*tenantSlot).entry.Load() != nil || time.Now().After(deadline) {
+			t.Fatal("the generation of the ended build is cached")
+		}
+	}
+	if got := s.SnapshotForTenant(context.Background(), "acme"); got != whole {
+		t.Errorf("the next read got %s, want a build of its own", brandOf(got)[0])
+	}
+}
+
+// TestStoreBuildOutlivesTheCallerThatStartedIt: the caller that started a
+// tenant's build ends while a second one waits for it. The second gets the
+// tenant's generation, not the base, and it is cached: the caller that left
+// took neither the build nor its slot with it. Nor does the only caller of a
+// build: the next one gets its generation.
+func TestStoreBuildOutlivesTheCallerThatStartedIt(t *testing.T) {
+	base, tcfg := generation(t, "base"), generation(t, "tenant")
+	s := NewStore(base)
+	var builds atomic.Int32
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	s.overlay = func(ctx context.Context, _ *Config, _ string) (*Config, error) {
+		builds.Add(1)
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return tcfg, nil
+		}
+	}
+	first, leave := context.WithCancel(context.Background())
+	left, joined := make(chan *Config, 1), make(chan *Config, 1)
+	go func() { left <- s.SnapshotForTenant(first, "acme") }()
+	<-started
+	waiting := make(chan struct{})
+	go func() { joined <- s.SnapshotForTenant(waitSignal{context.Background(), waiting}, "acme") }()
+	<-waiting
+	leave()
+	if got := <-left; got != base {
+		t.Errorf("the caller that ended got %s, want the base", brandOf(got)[0])
+	}
+	close(release)
+	if got := <-joined; got != tcfg {
+		t.Errorf("the caller that waited got %s, want the tenant's generation", brandOf(got)[0])
+	}
+	if got := s.SnapshotForTenant(context.Background(), "acme"); got != tcfg || builds.Load() != 1 {
+		t.Errorf("the next read got %s after %d builds, want the tenant's generation from the one build", brandOf(got)[0], builds.Load())
+	}
+
+	builds.Store(0)
+	release = make(chan struct{})
+	alone, leaveAlone := context.WithCancel(context.Background())
+	go func() { left <- s.SnapshotForTenant(alone, "solo") }()
+	<-started
+	leaveAlone()
+	<-left
+	close(release)
+	if got := s.SnapshotForTenant(context.Background(), "solo"); got != tcfg || builds.Load() != 1 {
+		t.Errorf("after the only caller left, the next one got %s after %d builds, want the tenant's generation from the one build", brandOf(got)[0], builds.Load())
 	}
 }

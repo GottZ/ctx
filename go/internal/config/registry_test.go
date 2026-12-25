@@ -80,6 +80,18 @@ func TestRegistryStrictSet(t *testing.T) {
 		// the search at the depth the operator was raising.
 		"query.ef_search": true,
 
+		// #625: a mistyped gate, or the confidence it is held against, ran at
+		// the default and wrote links the operator meant to keep out.
+		"dream.link_floor_confidence":            true,
+		"dream.min_confidence_topical":           true,
+		"dream.min_confidence_factual":           true,
+		"dream.min_confidence_causal":            true,
+		"dream.min_confidence_supersedes":        true,
+		"dream.min_confidence_recurrent":         true,
+		"dream.decide_min_confidence_link":       true,
+		"dream.decide_min_confidence_supersedes": true,
+		"dream.decide_min_confidence_recurrent":  true,
+
 		"scheduler.llmlog_retention_days": true,
 		// F4-W6 (G33) read cap: a malformed limit is an operator typo worth
 		// surfacing loudly, same as its telemetry sibling above.
@@ -488,7 +500,7 @@ func TestRegistryTenancySet(t *testing.T) {
 		"rerank.timeout": true,
 		// the label threshold of the tenant's OWN reranked answers (like the
 		// query.* thresholds: it decides only how its answers are labelled and cut)
-		"rerank.confident_threshold": true,
+		"rerank.confident_threshold": true, "rerank.confident_model": true,
 		// graph query-time expansion tuning (all knobs)
 		"graph.enabled": true, "graph.directed": true, "graph.hop_depth": true,
 		"graph.seed_count": true, "graph.seed_score_floor": true, "graph.per_seed_cap": true,
@@ -598,8 +610,8 @@ func TestRegistryTenancySet(t *testing.T) {
 			t.Errorf("%s: non-overridable key must be %q, got %q", e.Key, TenancyGlobalOnly, e.Tenancy)
 		}
 	}
-	if got := len(overridable); got != 75 {
-		t.Errorf("tenant-overridable allowlist has %d keys, expected 75 (change it with intent)", got)
+	if got := len(overridable); got != 76 {
+		t.Errorf("tenant-overridable allowlist has %d keys, expected 76 (change it with intent)", got)
 	}
 	// The NAMED global-only keys (design 03 §3.3) — the R-SCALE6 invariant: a
 	// tenant override here would flush the process-wide embed cache / flip the

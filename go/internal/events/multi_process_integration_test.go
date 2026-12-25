@@ -54,6 +54,7 @@ func TestMultiProcessHelperProcess(t *testing.T) {
 		s := newIndexTestScheduler(pool)
 		s.embedVerifySync = true
 		router := miRouter(t)
+		trustMigrationRowForTest(t, pool, s, router.Pool.Snapshot()[0])
 		deadline := time.Now().Add(90 * time.Second)
 		for time.Now().Before(deadline) {
 			if err := s.runEmbedMigrationCycle(ctx, router, verifyTestCfg()); err != nil {

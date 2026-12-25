@@ -30,6 +30,7 @@ func seedMigration(t *testing.T, pool *pgxpool.Pool, toModel, toBackend string) 
 	t.Helper()
 	id, err := embedmigration.Create(context.Background(), pool, embedmigration.CreateParams{
 		FromModel: "qwen3-embedding-8b", ToModel: toModel, ToBackend: toBackend,
+		Reference: testReference(1),
 	}, abundantDisk)
 	if err != nil {
 		t.Fatalf("seedMigration Create: %v", err)

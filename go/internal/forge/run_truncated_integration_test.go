@@ -21,6 +21,7 @@ package forge
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -209,7 +210,38 @@ func TestADeadlineThatEndsTheTokenReadIsRecorded(t *testing.T) {
 // deadline cut nothing, so the run is a success (no error, no backoff).
 // Green before the rule too: it pins that the rule leaves such a run alone.
 func TestARunWhoseWorkWasDoneIsASuccess(t *testing.T) {
-	const deadline = 1500 * time.Millisecond
+	meetsDeadline(t, 1500*time.Millisecond, runWhoseWorkWasDone)
+}
+
+// What the forge refused earlier waits for its turn then and is named, which is no
+// deadline that cut something (issue #839).
+func TestARunWhoseWorkWasDoneLeavesTheRefusedToTheNext(t *testing.T) {
+	meetsDeadline(t, 1500*time.Millisecond, func(t *testing.T, deadline time.Duration) bool {
+		e, m := notTakenEnv(t, "rtw6")
+		e.gh.refuse("issues/5", http.StatusUnprocessableEntity)
+		if st, err := e.i509RunOn(m); err == nil || st.Pushed != 3 || st.PushRefused != 1 {
+			t.Fatalf("the first run: %+v %v", st, err)
+		}
+		_, _, id, _ := readMapping(t, e.pool, e.proj.ID, entityKindComment, 78)
+		local := "edited again"
+		if _, _, err := store.UpdateBlock(context.Background(), e.pool, id, store.UpdateBlockData{Content: &local}, []string{e.proj.Scope}); err != nil {
+			t.Fatal(err)
+		}
+		m.SetRunTimeout(deadline)
+		start := time.Now()
+		e.gh.commentSeam(func() { time.Sleep(time.Until(start.Add(deadline + 300*time.Millisecond))) })
+		st, _ := e.i509RunOn(m)
+		if e.gh.comment(t, 78).Body != local {
+			return false
+		}
+		if st.Aborted || st.Pushed != 1 || st.PushFailed != 0 || st.PushRefused != 1 || strings.Contains(st.LastError, "deadline") {
+			t.Errorf("the run: %+v, want the edit sent and the refused one named", st)
+		}
+		return true
+	})
+}
+
+func runWhoseWorkWasDone(t *testing.T, deadline time.Duration) (reached bool) {
 	e := i491Setup(t, "rtw5", "", fakeIssue{Title: "Crane", Body: "forge body"})
 	e.gh.addComment(900, 5, "c900")
 	m := e.i509Mgr(e.pool)
@@ -229,6 +261,9 @@ func TestARunWhoseWorkWasDoneIsASuccess(t *testing.T) {
 	start := time.Now()
 	e.gh.commentSeam(func() { time.Sleep(time.Until(start.Add(deadline + 300*time.Millisecond))) })
 	st, err := e.i509RunOn(m)
+	if err != nil && strings.Contains(err.Error(), "deadline") && e.gh.comment(t, 900).Body == "c900" {
+		return false
+	}
 	if st.Pushed != 1 || e.gh.comment(t, 900).Body != "c900, edited here" {
 		t.Fatalf("the run: %+v %v — want the comment PATCH landed", st, err)
 	}
@@ -236,4 +271,5 @@ func TestARunWhoseWorkWasDoneIsASuccess(t *testing.T) {
 	if err != nil || lastErr != "" || n != 0 || until != nil {
 		t.Errorf("a run whose last write answered after the deadline: err %v, last_error %q, backoff_n %d, until %v — want a success", err, lastErr, n, until)
 	}
+	return true
 }

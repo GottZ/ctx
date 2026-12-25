@@ -1472,7 +1472,7 @@ func distillTypeGuard(ctx context.Context, pool *pgxpool.Pool, category, title, 
 	var have string
 	err := pool.QueryRow(ctx,
 		`SELECT type_name FROM context_blocks
-		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`,
+		  WHERE `+store.LiveIdentitySQL("$1", "$2", "$3"),
 		category, title, scope).Scan(&have)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -1988,7 +1988,7 @@ func (s *Scheduler) distillReadShardRow(ctx context.Context, opts distillWriteOp
 	g := distillShardGroup{running: 1, lower: map[string]struct{}{}}
 	err := s.pool.QueryRow(ctx,
 		`SELECT type_name, content FROM context_blocks
-		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`,
+		  WHERE `+store.LiveIdentitySQL("$1", "$2", "$3"),
 		opts.category, title, opts.scope).Scan(&g.haveType, &g.content)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -2269,10 +2269,13 @@ func (s *Scheduler) distillWriteBlock(ctx context.Context, opts distillWriteOpts
 	sens := distillBlockSensitivity(st, opts.sensitivity)
 	md := distillBlockMetadata(st, opts, st.carry.count()+len(st.insights)-over)
 
-	if _, err := store.UpsertBlock(ctx, s.pool, opts.category, title, content,
-		nil, md, opts.scope, true, sens, opts.typeName); err != nil {
+	block, err := store.UpsertBlock(ctx, s.pool, opts.category, title, content,
+		nil, md, opts.scope, true, sens, opts.typeName)
+	if err != nil {
 		return fmt.Errorf("%w: %w", errDistillBlockWrite, err)
 	}
+	// Every run of a root writes its block again, with other dates in it.
+	store.FinishBlockTemporal(ctx, s.pool, block)
 	st.written++
 	return nil
 }

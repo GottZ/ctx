@@ -185,6 +185,10 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrReuseModelMismatch),
 		errors.Is(err, embedmigration.ErrReuseAfterRollback),
 		errors.Is(err, embedmigration.ErrReuseRequiresAborted),
+		errors.Is(err, embedmigration.ErrReuseUnreferenced),
+		errors.Is(err, embedmigration.ErrReuseOtherSpace),
+		errors.Is(err, embedmigration.ErrMigrationSinceChecks),
+		errors.Is(err, embedmigration.ErrOlderArm),
 		errors.Is(err, embedmigration.ErrDiskCheckFailed),
 		errors.Is(err, embedmigration.ErrDiskInsufficient),
 		errors.Is(err, embedmigration.ErrTransitionNotAllowed),
@@ -195,6 +199,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrConfirmVerifyReportMissing),
 		errors.Is(err, events.ErrConfirmVerifyNotGreen),
 		errors.Is(err, events.ErrConfirmWatermarkMissing),
+		errors.Is(err, events.ErrConfirmUnreferenced),
 		errors.Is(err, events.ErrConfirmNoFlipTarget),
 		errors.Is(err, events.ErrConfirmEmbedKeyNotFlippable),
 		errors.Is(err, events.ErrConfirmEmbedNextForeign),
@@ -207,10 +212,12 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrEndpointServesOneModel),
 		errors.Is(err, embedmigration.ErrEndpointNotSameWeights),
 		errors.Is(err, embedmigration.ErrEndpointNotStoredSpace),
+		errors.Is(err, embedmigration.ErrEndpointOffReference),
 		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
 		errors.Is(err, embedmigration.ErrProbedRowsChanged),
 		errors.Is(err, events.ErrConfirmGatewayConsumers),
 		errors.Is(err, events.ErrConfirmTenantEmbedRows),
+		errors.Is(err, events.ErrConfirmOlderInstance),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
 		errors.Is(err, events.ErrConfirmIncomplete),
 		errors.Is(err, events.ErrConfirmRuntimeIndexBusy),
@@ -262,7 +269,7 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		// row is written.
 		Probe: func(ctx context.Context) error {
 			var perr error
-			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel, storedWindow)
+			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel, storedAny, nil)
 			if err := probeRefusal(probes, perr, d.SameWeights); err != nil {
 				return err
 			}
@@ -270,6 +277,11 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 				createBeforeLockHook()
 			}
 			return nil
+		},
+		// The space reference every row is held to before it stores (issue
+		// #650), from the row the probe tested.
+		Reference: func(ctx context.Context, text string) ([]float32, error) {
+			return h.referenceEmbed(ctx, d.ToBackend, d.FromModel, firstProbe(probes), text)
 		},
 		// Under the insert's lock on context_backends (PR #638 review): the
 		// enabled _global embed rows embed with from_model, or prove their
@@ -475,11 +487,21 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 		if !probe {
 			break
 		}
-		look := storedWindow
+		look := storedAny
 		if v.MigratedCount > 0 {
-			look = storedWhole
+			look = storedOrText
 		}
-		if ps, perr := h.endpointProbes(ctx, v.ToBackend, v.FromModel, v.ToModel, look); perr != nil {
+		// A migration the confirm refuses for its reference (none, or vectors
+		// beside it) is probed without one.
+		ref, perr := embedmigration.ReadReference(ctx, h.pool, id)
+		if errors.Is(perr, embedmigration.ErrNoReference) || errors.Is(perr, embedmigration.ErrVectorsBesideReference) {
+			perr = nil
+		}
+		var ps []*embedmigration.EndpointProbe
+		if perr == nil {
+			ps, perr = h.endpointProbes(ctx, v.ToBackend, v.FromModel, v.ToModel, look, ref)
+		}
+		if perr != nil {
 			msg := perr.Error()
 			v.EndpointProbeError = &msg
 		} else {
@@ -731,7 +753,11 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		).Scan(&toBackend, &fromModel, &toModel); err != nil {
 			return nil, err
 		}
-		return h.endpointProbes(ctx, toBackend, fromModel, toModel, storedWhole)
+		ref, err := embedmigration.ReadReference(ctx, h.pool, id)
+		if err != nil {
+			return nil, err
+		}
+		return h.endpointProbes(ctx, toBackend, fromModel, toModel, storedOrText, ref)
 	})
 	opts := []events.ConfirmOption{probe}
 	d := parseEmbedMigrationData(req)

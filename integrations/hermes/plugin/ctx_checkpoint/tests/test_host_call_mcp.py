@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import re
 import sys
 import threading
 import time
@@ -40,14 +41,48 @@ CtxCheckpointMemoryProvider = _MODULE.CtxCheckpointMemoryProvider
 CtxCheckpointError = _MODULE.CtxCheckpointError
 mcp_tool_name = sys.modules[f"{_SPEC.name}.memory.mcp_client"].mcp_tool_name
 
-_STORE_ANSWERS = json.loads(
+_ANSWERS = json.loads(
     (Path(__file__).resolve().parents[1] / "memory" / "tests" / "mcp_answers.json").read_text(encoding="utf-8")
-)["store"]
+)
+_STORE_ANSWERS = _ANSWERS["store"]
 ENTRY_TOOL_TIMEOUT_S = 30.0  # the entry's own tool timeout (Hermes' default is 300 s)
 TOOLS = ("search", "get", "store", "query")
+# The arguments the tools declared in ctx releases, read from their tags; the last one is the newest.
+RELEASES = json.loads(
+    (Path(__file__).resolve().parents[1] / "memory" / "tests" / "mcp_arguments.json").read_text(encoding="utf-8")
+)["releases"]
+NEWEST = list(RELEASES)[-1]
+BEFORE_FIELDS = "v5.70.0"
+_ARGUMENT_TYPES = {
+    "limit": {"type": "integer"},
+    "metadata": {"type": "object"},
+    "synthesize": {"type": "boolean"},
+    "include_content": {"type": "boolean"},
+    **{n: {"type": "array", "items": {"type": "string"}} for n in ("tags", "types", "types_exclude", "fields")},
+}
 
 
 SCOPE = "private"
+
+
+def _hermes_refuses_undeclared() -> bool:
+    """Whether the running Hermes checks a closed schema itself (since v0.23.2)."""
+    return importlib.util.find_spec("tools.arg_validation") is not None
+
+
+def _hermes_tool_schema(release: str, tool: str) -> dict:
+    """A ctx tool as Hermes registers it, through Hermes' own conversion: ctx closes its schemas
+    (``additionalProperties: false``), and since v0.23.2 Hermes refuses an argument they do not declare itself,
+    before the call reaches ctx (``tools/arg_validation.py``). A fixture with an open schema does not show that."""
+    try:
+        from tools.mcp.schema import _convert_mcp_schema
+    except ImportError:
+        from tools.mcp_tool_schema import _convert_mcp_schema
+    declared = {name: dict(_ARGUMENT_TYPES.get(name, {"type": "string"})) for name in RELEASES[release][tool]}
+    schema = {"type": "object", "properties": declared, "additionalProperties": False}
+    return _convert_mcp_schema(
+        "ctx", types.SimpleNamespace(name=tool, description=f"ctx {tool}", inputSchema=schema, input_schema=schema)
+    )
 
 
 class TinyCtx:
@@ -56,12 +91,17 @@ class TinyCtx:
 
     def __init__(self) -> None:
         self.blocks: dict[tuple[str, str], dict] = {}
-        self.takes_fields = True  # False: a ctx before 5.71.0, whose get has no ``fields``
+        self.release = NEWEST
+        self.leaves_out_checkpoints = False  # search.leave_out_never_ranked: of a text search without types
         self.counter = 0
         self.calls: list[tuple[str, dict]] = []
 
     def answer(self, tool: str, args: dict) -> tuple[bool, str]:
         self.calls.append((tool, dict(args)))
+        unknown = [name for name in args if name not in RELEASES[self.release][tool]]
+        if unknown:  # the go-sdk's schema validation
+            names = " ".join(f'"{name}"' for name in unknown)
+            return True, f'validating "arguments": validating root: unexpected additional properties [{names}]'
         if tool == "store":
             key = (args["category"], args["title"])
             stored = self.blocks.get(key)
@@ -74,16 +114,29 @@ class TinyCtx:
             stored.update(incoming, title=args["title"], category=args["category"])
             return False, _STORE_ANSWERS["stored"].format(title=args["title"], id=stored["id"], category=key[0])
         if tool == "search":
-            tags = set(args.get("tags") or [])
+            if self.release in ("v5.35.0", "v5.52.0") and "checkpoint" in (args.get("types") or []):
+                return True, _ANSWERS["search"]["types_refused"]
+            if self.leaves_out_checkpoints and args.get("query") and not args.get("types"):
+                return False, "null"
+            tags, words = set(args.get("tags") or []), args.get("query", "")
+            root = args.get("root_session")
+            if root and args.get("types") != ["checkpoint"]:
+                return (
+                    True,
+                    'root_session searches the checkpoint blocks of one session: send it with types ["checkpoint"]',
+                )
+            own = [b for b in self.blocks.values() if (b.get("metadata") or {}).get("root_session_id") == root]
+            of_root = {b["id"] for b in own} | {i for b in own for i in b["metadata"].get("source_block_ids") or ()}
             rows = [
                 {"id": b["id"], "title": b["title"], "category": b["category"], "type": "checkpoint", "scope": SCOPE}
                 for b in self.blocks.values()
-                if args["query"] in b["title"] and tags <= set(b.get("tags") or [])
+                if args.get("title", b["title"]) == b["title"]
+                and (words in b["title"] or words in b["content"])
+                and (not root or b["id"] in of_root)
+                and tags <= set(b.get("tags") or [])
             ]
             return False, json.dumps(rows[: int(args.get("limit") or 10)])
         if tool == "get":
-            if "fields" in args and not self.takes_fields:  # the go-sdk's schema validation
-                return True, 'validating "arguments": validating root: unexpected additional properties ["fields"]'
             for b in self.blocks.values():
                 if b["id"] == args["id"]:
                     keys = ("id", "title", "category", "content", "metadata", "scope")
@@ -94,6 +147,8 @@ class TinyCtx:
                         text = text.replace(char, f"\\u{ord(char):04x}")
                     return False, text
             return True, "block not found"
+        if tool == "query" and args.get("synthesize") is False:
+            return False, json.dumps({"confidence": "", "sources": []})
         return True, f"unknown tool {tool}"
 
     def heads(self) -> list[dict]:
@@ -167,7 +222,9 @@ def _hermes_mcp_runtime() -> types.SimpleNamespace:
 @pytest.fixture
 def hermes_mcp(monkeypatch):
     """Hermes' MCP loop with one connected server entry ``ctx`` (the stand-in session), fresh breaker
-    state, and the entry's tools in Hermes' tool registry with the handlers Hermes registers."""
+    state, and the entry's tools in Hermes' tool registry with the handlers and the closed schemas Hermes
+    registers. ``serve(release)``: the entry is a ctx of that release from then on. ``ctx.release`` alone is a ctx
+    updated under a running Hermes, which keeps the schemas."""
     runtime = _hermes_mcp_runtime()
     for owner, name in runtime.breaker:
         monkeypatch.setattr(owner, name, {})
@@ -179,35 +236,42 @@ def hermes_mcp(monkeypatch):
     monkeypatch.setitem(runtime.servers, "ctx", server)
     from tools.registry import registry
 
-    names = []
-    for tool in TOOLS:  # as Hermes registers an entry's tools
-        name = mcp_tool_name("ctx", tool)
-        handler = runtime.make_handler("ctx", tool, ENTRY_TOOL_TIMEOUT_S, native_images=True)
-        schema = {"name": name, "description": f"ctx {tool}", "parameters": {"type": "object", "properties": {}}}
-        registry.register(name=name, toolset="mcp-ctx", schema=schema, handler=handler)
-        names.append(name)
+    names = [mcp_tool_name("ctx", tool) for tool in TOOLS]
+
+    def serve(release: str) -> None:
+        ctx.release = release
+        for name, tool in zip(names, TOOLS, strict=True):  # as Hermes registers an entry's tools
+            handler = runtime.make_handler("ctx", tool, ENTRY_TOOL_TIMEOUT_S, native_images=True)
+            schema = _hermes_tool_schema(release, tool)
+            assert schema["name"] == name
+            registry.deregister(name)
+            registry.register(name=name, toolset="mcp-ctx", schema=schema, handler=handler)
+
+    serve(NEWEST)
     # The first call of a process loads what Hermes' client needs (Hermes 1.0: 1.6 to 2.3 s on a busy host,
     # measured), more than the checkpoint's calls have here: spend that before the test.
     registry.dispatch(mcp_tool_name("ctx", "search"), {"query": "warm-up"})
     ctx.calls.clear()
-    yield types.SimpleNamespace(server=server, session=session, ctx=ctx, runtime=runtime)
+    yield types.SimpleNamespace(server=server, session=session, ctx=ctx, runtime=runtime, serve=serve)
     for name in names:
         registry.deregister(name)
     if not loop_was_running:
         runtime.stop_loop()  # cancels a call still hanging
 
 
-def _write_config(home: Path, *, granted: bool) -> None:
+def _write_config(home: Path, *, granted: bool, memory: bool = False) -> None:
     config = {
         "mcp_servers": {"ctx": {"url": "https://ctx.example.test/mcp"}},
         "memory": {"provider": "ctx_checkpoint", "ctx_checkpoint": {"mcp_server": "ctx", "api_timeout": 1}},
     }
+    if memory:
+        config["memory"]["ctx_checkpoint"]["memory"] = True
     if granted:
         config["plugins"] = {"entries": {"ctx_checkpoint": {"mcp_allowlist": ["ctx"]}}}
     (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
 
 
-def _loaded_provider(hermes_mcp, home: Path):
+def _loaded_provider(hermes_mcp, home: Path, session: str = "session-lock"):
     """The provider as Hermes' memory plugin loader collects it (plugins/memory: register(ctx) with
     the provider collector), dispatching through Hermes' tool registry as in production."""
     from plugins.memory import _ProviderCollector
@@ -216,7 +280,7 @@ def _loaded_provider(hermes_mcp, home: Path):
     collector.collect(_MODULE.register)
     provider = collector.provider
     assert isinstance(provider, CtxCheckpointMemoryProvider)
-    provider.initialize("session-lock", platform="cli", hermes_home=str(home))
+    provider.initialize(session, platform="cli", hermes_home=str(home))
     return provider
 
 
@@ -435,6 +499,14 @@ def _envelope(raw: str) -> dict:
     return PluginContext._mcp_envelope(raw)
 
 
+def _cut_by_call_mcp(text: str) -> bool:
+    """Whether the running Hermes cuts this answer of a tool on its way through ``call_mcp``: before 1.1.0
+    every one over 64 KB, since then only a text that is no JSON. An uncut one arrives as it was sent."""
+    envelope = _envelope(json.dumps({"result": text}, ensure_ascii=False))
+    assert envelope.get("truncated") or envelope == {"ok": True, "result": text}
+    return bool(envelope.get("truncated"))
+
+
 def test_with_the_grant_the_checkpoint_calls_go_through_call_mcp_with_their_own_timeout(
     _isolated_hermes_home, registered
 ):
@@ -464,16 +536,55 @@ def test_with_the_grant_the_checkpoint_calls_go_through_call_mcp_with_their_own_
     assert all(t == 1.0 for _server, _tool, t in through_host), through_host
 
 
-def test_with_the_grant_an_answer_hermes_cut_fails_the_call(_isolated_hermes_home, registered):
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        # hermes_cli/plugins_context.py _mcp_envelope before 1.1.0: the raw answer, cut before it is parsed
+        lambda text: {"ok": True, "result": json.dumps({"result": text})[:65_536] + "… [truncated]", "truncated": True},
+        # since 1.1.0: a text that is no JSON, cut at Hermes' tool-result limit
+        lambda text: {"ok": True, "result": text[:99_900] + "…[+2,000 chars]", "truncated": True},
+        # the running Hermes
+        lambda text: _envelope(json.dumps({"result": text})),
+    ],
+    ids=["hermes before 1.1.0", "hermes since 1.1.0", "this hermes"],
+)
+def test_with_the_grant_an_answer_hermes_cut_fails_the_call(_isolated_hermes_home, registered, envelope):
     _write_config(_isolated_hermes_home, granted=True)
-
-    def call_mcp(server, tool, arguments=None, timeout=30):
-        return _envelope(json.dumps({"result": "x" * 70_000}))
-
-    provider = CtxCheckpointMemoryProvider(dispatch=DispatchDouble().dispatch, call_mcp=call_mcp)
+    provider = CtxCheckpointMemoryProvider(
+        dispatch=DispatchDouble().dispatch, call_mcp=lambda *_args, **_kwargs: envelope("x" * 200_000)
+    )
     provider.initialize("session-cut", platform="cli", hermes_home=str(_isolated_hermes_home))
-    with pytest.raises(CtxCheckpointError, match="64 KB"):
+    with pytest.raises(CtxCheckpointError, match="head search failed: mcp search: Hermes cut the answer"):
         provider.on_pre_compress(_turns("first"), require_checkpoint=True)
+
+
+@pytest.mark.parametrize("tool", ["search", "get"])
+@pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
+def test_an_answer_hermes_mcp_client_cut_in_the_middle_is_not_read_as_a_whole_one(
+    hermes_mcp, _isolated_hermes_home, granted, tool
+):
+    """Hermes' MCP client cuts a text over its own bound (2,000,000 characters) in the middle and names that in
+    the text alone. A cut search answer was read as one without a match, so the next process started a new chain
+    and wrote its head over the old; a cut head fails the checkpoint as before."""
+    _write_config(_isolated_hermes_home, granted=granted)
+    _loaded_provider(hermes_mcp, _isolated_hermes_home).on_pre_compress(_turns("first"), require_checkpoint=True)
+    before = hermes_mcp.ctx.heads()[0]["metadata"]["latest_manifest_id"]
+    answer, padded = hermes_mcp.ctx.answer, []
+
+    def pad(name, args):
+        is_error, text = answer(name, args)
+        if name != tool or is_error or "fields" in args or text == "[]":
+            return is_error, text
+        data = json.loads(text)
+        (data[0] if name == "search" else data)["pad"] = ["p" * 100] * 25_000
+        padded.append(name)
+        return False, json.dumps(data, indent=2)
+
+    hermes_mcp.ctx.answer = pad
+    second = _loaded_provider(hermes_mcp, _isolated_hermes_home)  # the next process: no chain in memory
+    with pytest.raises(CtxCheckpointError, match=f"head {'search' if tool == 'search' else 'read'} (failed|rejected)"):
+        second.on_pre_compress(_turns("second"), require_checkpoint=True)
+    assert padded and [h["metadata"]["latest_manifest_id"] for h in hermes_mcp.ctx.heads()] == [before]
 
 
 def test_with_the_grant_a_tool_the_entry_filters_out_still_goes_through_the_dispatch(_isolated_hermes_home, registered):
@@ -502,15 +613,226 @@ def test_with_the_grant_a_tool_the_entry_filters_out_still_goes_through_the_disp
     assert dispatched and set(dispatched) == {"store"}
 
 
-@pytest.mark.parametrize("takes_fields", [True, False], ids=["ctx", "a ctx before 5.71.0"])
+@pytest.mark.parametrize("release", list(RELEASES))
 @pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
-def test_a_part_longer_than_hermes_hands_a_plugin_costs_no_later_checkpoint(
-    hermes_mcp, _isolated_hermes_home, granted, takes_fields
+@pytest.mark.parametrize("readable", [True, False], ids=["schema read", "refusal read"])
+def test_every_ctx_release_continues_the_chain(
+    hermes_mcp, _isolated_hermes_home, monkeypatch, granted, release, readable
 ):
+    """The checkpoints of a root on every kind of ctx, through Hermes' own argument check (the dispatch) and through
+    ``call_mcp``, which has none: one head, each manifest names the one before it, also from the next process, and a
+    recall gets an answer. An older ctx takes no ``title`` (5.103.85), no ``fields`` (5.71.0), no ``synthesize``
+    (5.36.0) and no ``types`` (5.8.0); before 0.21.4 the plugin knew only ctx's own refusal, so without the grant the
+    second checkpoint failed on ctx before 5.71.0 and the first one before 5.8.0. The plugin leaves out a ``title`` the
+    registered schema does not declare; where it cannot read that (``refusal read``), it reads the refusal."""
+    if not readable:
+        monkeypatch.setattr(_MODULE, "_declared_arguments", lambda name: None)
+    hermes_mcp.serve(release)
+    _write_config(_isolated_hermes_home, granted=granted)
+    provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
+    receipts, messages = [], []
+    for turn in ("first", "second", "third"):
+        messages = [*messages, *_turns(turn)]
+        if turn == "third":  # another process: nothing of the chain in memory
+            provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
+        provider.on_pre_compress(messages, require_checkpoint=True)
+        receipts.append(provider._last_chain_receipt)
+    assert [r.parent_manifest_id for r in receipts] == [None, receipts[0].manifest_id, receipts[1].manifest_id]
+    assert len(hermes_mcp.ctx.heads()) == 1 and len({r.head_id for r in receipts}) == 1
+    if "types_exclude" in RELEASES[release]["search"]:
+        recalled = provider._client.query("plans", synthesize=False, types_exclude=["checkpoint"])
+        assert recalled["success"] is True and recalled["sources"] is not None
+    if release == NEWEST:
+        searches = [args for tool, args in hermes_mcp.ctx.calls if tool == "search"]
+        assert searches and all("title" in args and "query" not in args for args in searches)
+
+
+@pytest.mark.parametrize("release", list(RELEASES))
+@pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
+def test_an_older_ctx_costs_no_strike_of_hermes_breaker(hermes_mcp, _isolated_hermes_home, granted, release):
+    """Hermes pauses an entry for a minute after three error answers in a row, whoever got them. The agent got two;
+    the first checkpoint still passes: a ``title`` the registered schema does not declare is not sent. The ``types``
+    ctx refuses before 5.53.0 are one error answer, as before this version: there the agent got one."""
+    from tools.registry import registry
+
+    hermes_mcp.serve(release)
+    _write_config(_isolated_hermes_home, granted=granted)
+    provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
+    for _ in range(1 if release in ("v5.7.0", "v5.35.0", "v5.52.0") else 2):
+        answer = registry.dispatch(mcp_tool_name("ctx", "get"), {"id": "019f7000-0000-7000-8000-00000000dead"})
+        assert "block not found" in answer
+    provider.on_pre_compress(_turns("first"), require_checkpoint=True)
+    assert len(hermes_mcp.ctx.heads()) == 1
+    takes_title = "title" in RELEASES[release]["search"]
+    assert all(("title" in args) == takes_title for tool, args in hermes_mcp.ctx.calls if tool == "search")
+
+
+@pytest.mark.parametrize("release", list(RELEASES)[:-1])
+def test_a_schema_hermes_kept_from_before_an_update_costs_no_chain(hermes_mcp, _isolated_hermes_home, release):
+    """ctx is updated under a running Hermes, which keeps the schemas of its first connection. Through ``call_mcp`` the
+    calls reach ctx: the head is found, also by a server that leaves checkpoints out of a text search without types,
+    and ``fields`` is asked for, so a part over 64 KB costs no checkpoint on a Hermes before 1.1.0 either."""
+    hermes_mcp.serve(release)
+    hermes_mcp.ctx.release, hermes_mcp.ctx.leaves_out_checkpoints = NEWEST, True
+    _write_config(_isolated_hermes_home, granted=True)
+    page = "".join(f'<li class="row"><a href="/p/{i}">Item {i}</a></li>\n' for i in range(3000))
+    messages, receipts = [{"role": "user", "content": page}, {"role": "assistant", "content": "ok"}], []
+    for turn in ("first", "second", "third"):
+        provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)  # nothing of the chain in memory
+        messages = [*messages, *_turns(turn)]
+        provider.on_pre_compress(messages, require_checkpoint=True)
+        receipts.append(provider._last_chain_receipt)
+    assert [r.parent_manifest_id for r in receipts] == [None, receipts[0].manifest_id, receipts[1].manifest_id]
+
+
+PASSAGE = "periwinkle"
+OWN_SESSION, OTHER_SESSION = "api/own:session-1", "20261224_150000_other"
+
+
+def _search_named_by(text: str, *, tool: str) -> dict:
+    """The arguments of the passage search as the text for the agent spells them."""
+    call = text.split(f"Find a passage: `{tool}` ", 1)[1]
+    args = {}
+    while (match := re.match(r" ?([a-z_]+)=", call)) is not None:
+        value, end = json.JSONDecoder().raw_decode(call[match.end() :])
+        args[match.group(1)], call = value, call[match.end() + end :]
+    return {**args, "query": PASSAGE}
+
+
+def _saved_twice(hermes_mcp, home: Path, *, memory: bool = False):
+    """The same word in the saved turns of two conversations; the provider of OWN_SESSION and the ids of its blocks."""
+    _write_config(home, granted=True, memory=memory)
+    providers = [_loaded_provider(hermes_mcp, home, session) for session in (OTHER_SESSION, OWN_SESSION)]
+    for provider, tag in zip(providers, ("theirs", "mine"), strict=True):
+        provider.on_pre_compress(_turns(f"{tag} {PASSAGE}"), require_checkpoint=True)
+    receipt = providers[-1]._last_chain_receipt
+    hermes_mcp.ctx.calls.clear()
+    return providers[-1], {receipt.head_id, receipt.manifest_id, *receipt.part_ids}
+
+
+def _error_answers(hermes_mcp, monkeypatch) -> list[str]:
+    """What ctx answers with an error from now on: what Hermes counts (three in a row pause the entry)."""
+    errors, answer = [], hermes_mcp.ctx.answer
+
+    def counted(tool, args):
+        is_error, text = answer(tool, args)
+        if is_error:
+            errors.append(text)
+        return is_error, text
+
+    monkeypatch.setattr(hermes_mcp.ctx, "answer", counted)
+    return errors
+
+
+# The refusals of ``types`` themselves (GottZ/ctx#342), as before 0.21.5.
+REFUSE_THE_TYPE = ("v5.7.0", "v5.35.0", "v5.52.0")
+
+
+@pytest.mark.parametrize("release", list(RELEASES))
+def test_the_text_names_the_conversation_only_to_a_tool_that_takes_it(
+    hermes_mcp, _isolated_hermes_home, monkeypatch, release
+):
+    """Memory features off: the agent calls ctx's own tool as the prompt spells it. On ctx from 5.103.89 on every hit
+    is from its conversation (the rows name their scope, for the text's condition). An older ctx is not sent the
+    argument and answers both conversations' turns, and the text says that a hit counts when a manifest lists it."""
+    from tools.registry import registry
+
+    hermes_mcp.serve(release)
+    provider, own = _saved_twice(hermes_mcp, _isolated_hermes_home)
+    block, errors = provider.system_prompt_block(), _error_answers(hermes_mcp, monkeypatch)
+    tool = mcp_tool_name("ctx", "search")
+    args = _search_named_by(block, tool=tool)
+    takes_it = "root_session" in RELEASES[release]["search"]
+    assert args.get("root_session") == (OWN_SESSION if takes_it else None)
+    assert ("every hit in the head's scope is from this conversation" in block) == takes_it
+    assert ("a hit is from this conversation when one of these manifests lists its id" in block) == (not takes_it)
+    answer = json.loads(registry.dispatch(tool, args))
+    if release in REFUSE_THE_TYPE:
+        assert "(if it refuses the type: the same without types)" in block and "error" in answer
+        del args["types"]
+        answer = json.loads(registry.dispatch(tool, args))
+    found = {row["id"] for row in json.loads(answer["result"])}
+    assert found & own and (found <= own) == takes_it
+    assert {row["scope"] for row in json.loads(answer["result"])} == {SCOPE}
+    refused_by_ctx = release in REFUSE_THE_TYPE and not (release == "v5.7.0" and _hermes_refuses_undeclared())
+    assert len(errors) == (1 if refused_by_ctx else 0)
+
+
+@pytest.mark.parametrize("release", list(RELEASES))
+def test_the_plugin_tool_searches_the_conversation_or_says_that_it_did_not(
+    hermes_mcp, _isolated_hermes_home, monkeypatch, release
+):
+    """Memory features on: ``ctx_search`` as the prompt spells it. No older ctx is sent the field, so none answers one
+    refusal more than for the types."""
+    hermes_mcp.serve(release)
+    provider, own = _saved_twice(hermes_mcp, _isolated_hermes_home, memory=True)
+    args, errors = _search_named_by(provider.system_prompt_block(), tool="ctx_search"), []
+    assert args["root_session"] == OWN_SESSION
+    errors = _error_answers(hermes_mcp, monkeypatch)
+    out = json.loads(provider.handle_tool_call("ctx_search", args))
+    found = {row["id"] for row in out["results"]}
+    takes_it = "root_session" in RELEASES[release]["search"]
+    assert found & own and (found <= own) == takes_it and ("session_note" in out) == (not takes_it)
+    sent = [args for tool, args in hermes_mcp.ctx.calls if tool == "search"]
+    assert all(("root_session" in args) == takes_it for args in sent)
+    assert not any("root_session" in error for error in errors) and len(errors) <= (release in REFUSE_THE_TYPE)
+
+
+@pytest.mark.parametrize("memory", [False, True], ids=["ctx's tool", "the plugin's tool"])
+def test_a_ctx_set_back_under_a_running_hermes_never_passes_for_one_that_kept_to_it(
+    hermes_mcp, _isolated_hermes_home, memory
+):
+    """Hermes keeps the newer schema, so the argument goes out and ctx refuses it. The text says what a hit is worth
+    then; the plugin's tool says it with the answer."""
+    from tools.registry import registry
+
+    provider, own = _saved_twice(hermes_mcp, _isolated_hermes_home, memory=memory)
+    hermes_mcp.ctx.release = "v5.103.85"
+    block = provider.system_prompt_block()
+    if memory:
+        out = json.loads(provider.handle_tool_call("ctx_search", _search_named_by(block, tool="ctx_search")))
+        assert "session_note" in out and not {row["id"] for row in out["results"]} <= own
+        return
+    tool = mcp_tool_name("ctx", "search")
+    assert "root_session" in json.loads(registry.dispatch(tool, _search_named_by(block, tool=tool)))["error"]
+    assert "if it refuses root_session or the type: without it, only a hit whose id one of these manifests" in block
+
+
+def test_a_schema_hermes_kept_from_before_the_update_is_not_named_the_argument(hermes_mcp, _isolated_hermes_home):
+    """Hermes would refuse it (since v0.23.2): the text stays the older one until Hermes registers the tools again."""
+    hermes_mcp.serve("v5.103.85")
+    hermes_mcp.ctx.release = NEWEST
+    provider, _own = _saved_twice(hermes_mcp, _isolated_hermes_home)
+    assert "root_session" not in provider.system_prompt_block()
+    hermes_mcp.serve(NEWEST)
+    assert "root_session" in provider.system_prompt_block()
+
+
+def test_only_a_closed_schema_says_what_a_tool_does_not_take(hermes_mcp):
+    """An open schema, or one whose root sends the reader elsewhere, promises nothing: the call goes out."""
+    from tools.registry import registry
+
+    name = mcp_tool_name("ctx", "search")
+    parameters = registry.get_entry(name).schema["parameters"]
+    assert _MODULE._declared_arguments(name) == set(RELEASES[NEWEST]["search"])
+    assert _MODULE._declared_arguments(mcp_tool_name("ctx", "no_such_tool")) is None
+    for change in ({"additionalProperties": True}, {"additionalProperties": None}, {"anyOf": [{}]}):
+        kept = dict(parameters)
+        parameters.update(change)
+        assert _MODULE._declared_arguments(name) is None, change
+        parameters.clear()
+        parameters.update(kept)
+
+
+@pytest.mark.parametrize("release", [NEWEST, BEFORE_FIELDS], ids=["ctx", "a ctx before 5.71.0"])
+@pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
+def test_a_part_longer_than_64_kb_costs_no_later_checkpoint(hermes_mcp, _isolated_hermes_home, granted, release):
     """From the second checkpoint of a root on the first part is asked for its scope. Pasted HTML is escaped
-    by Go and once more by Hermes' envelope: the whole block passes the 64 KB cap of call_mcp, its scope does not.
-    An older ctx answers whole blocks only: through call_mcp the checkpoint fails there (README)."""
-    hermes_mcp.ctx.takes_fields = takes_fields
+    by Go and once more by Hermes' envelope: the whole block is longer than what call_mcp hands over before Hermes
+    1.1.0, its scope is not. An older ctx answers whole blocks only: the checkpoint fails where Hermes cuts the
+    part, and passes where the part arrives whole (README)."""
+    hermes_mcp.serve(release)
+    takes_fields = release == NEWEST
     _write_config(_isolated_hermes_home, granted=granted)
     provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
     page = "".join(f'<li class="row"><a href="/p/{i}">Item {i}</a></li>\n' for i in range(3000))
@@ -518,8 +840,11 @@ def test_a_part_longer_than_hermes_hands_a_plugin_costs_no_later_checkpoint(
     provider.on_pre_compress(messages, require_checkpoint=True)
     first = provider._last_chain_receipt
     messages = [*messages, {"role": "user", "content": "and now?"}, {"role": "assistant", "content": "done"}]
-    if granted and not takes_fields:
-        with pytest.raises(CtxCheckpointError, match="64 KB"):
+    part = max(hermes_mcp.ctx.blocks.values(), key=lambda b: len(b["content"]))
+    _, whole = hermes_mcp.ctx.answer("get", {"id": part["id"]})
+    assert len(json.dumps({"result": whole}, ensure_ascii=False)) > 65_536
+    if granted and not takes_fields and _cut_by_call_mcp(whole):
+        with pytest.raises(CtxCheckpointError, match="Hermes cut the answer"):
             provider.on_pre_compress(messages, require_checkpoint=True)
         return
     provider.on_pre_compress(messages, require_checkpoint=True)
@@ -528,15 +853,14 @@ def test_a_part_longer_than_hermes_hands_a_plugin_costs_no_later_checkpoint(
     third = provider._last_chain_receipt
     assert (second.parent_manifest_id, third.parent_manifest_id) == (first.manifest_id, second.manifest_id)
     asked = [args for tool, args in hermes_mcp.ctx.calls if tool == "get" and "fields" in args]
-    assert len(asked) == (2 if takes_fields else 1), "an older ctx refuses the argument once per connection"
+    refused = 0 if _hermes_refuses_undeclared() and not granted else 1  # by Hermes the call does not reach ctx
+    assert len(asked) == (2 if takes_fields else refused), "an older ctx refuses the argument once per connection"
 
 
-def test_the_largest_head_and_manifest_reads_stay_under_hermes_plugin_cap():
-    """A chain reads its head and the head's manifest whole; through call_mcp an answer over Hermes'
-    64 KB cap would fail every checkpoint of the root. The largest the writer makes: the part
+def test_the_largest_head_and_manifest_reads_pass_call_mcp_whole():
+    """A chain reads its head and the head's manifest whole; one that Hermes cuts on its way through
+    call_mcp would fail every checkpoint of the root. The largest the writer makes: the part
     ceiling and the full fact-hash list, as ctx's get tool renders a block (indented JSON)."""
-    from hermes_cli.plugins import PluginContext
-
     cp = _MODULE._cp
     ids = [f"019f7000-0000-7000-8000-{i:012d}" for i in range(cp.MAX_PARTS_CEILING)]
     hashes = ["f" * 64] * cp.FACT_HASHES_META_MAX
@@ -552,8 +876,10 @@ def test_the_largest_head_and_manifest_reads_stay_under_hermes_plugin_cap():
     }
     content = "# Compaction checkpoint manifest\n\n" + "x" * 600 + "\n".join(f"- `{i}`" for i in ids)
     block = {"id": ids[0], "title": "Compaction source " + "t" * 120, "content": content, "metadata": metadata}
-    raw = json.dumps({"result": json.dumps(block, indent=2)})
-    assert len(raw) < PluginContext._MCP_RESULT_CHAR_CAP, len(raw)
+    text = json.dumps(block, indent=2)
+    assert not _cut_by_call_mcp(text)
+    # What call_mcp hands over on every Hermes before 1.1.0, whichever one runs here (requires_hermes: >=0.23.1).
+    assert len(json.dumps({"result": text})) <= 65_536
 
 
 # -- A6 (#289): an entry that needs an approval for its writes -----------------------------------

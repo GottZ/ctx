@@ -426,19 +426,24 @@ room_noroom() { # room_noroom <step> <rc> <run dir>: the packages the integratio
 }
 gates_exit() { if [ "$1" != 0 ]; then echo "$1"; elif [ -n "$2" ]; then echo "$ROOM_EXIT"; else echo 0; fi; } # gates_exit <red tier> <not started>
 
-# ── -race durations against CI: ci.yml's unit job runs go test -race with -timeout="$PKG_TIMEOUT" per test
-# binary, one value for pushes and pull requests and a longer one for the nightly form; the limit is read
-# there, so the warning follows ci.yml instead of a copy of it
-race_ci_limits() { # race_ci_limits [ci.yml]: the unit job's PKG_TIMEOUT values in minutes, pushes and pull requests first ("12 18")
-  awk '/^  unit-tests:/ { u = 1; next } u && /^  [^ #]/ { exit }
-       u && match($0, /PKG_TIMEOUT=[0-9]+m/) { printf "%s%s", (n++ ? " " : ""), substr($0, RSTART + 12, RLENGTH - 13) }
-       END { if (n) print "" }' "${1:-$REPO/.github/workflows/ci.yml}" 2>/dev/null
+# ── -race durations against CI: ci.yml's unit job runs go test -race with one -timeout per test binary for
+# pushes and pull requests and a longer one for the nightly form. Both are read there, by their names
+# (PKG_TIMEOUT_PUSH, PKG_TIMEOUT_NIGHTLY in the step's env), so the warning follows ci.yml instead of a copy of it
+race_ci_limit() { # race_ci_limit <name> [ci.yml]: the value the unit job sets for <name>, "" unless it sets it exactly once
+  awk -v name="$1" '/^  unit-tests:/ { u = 1; next } u && /^  [^ #]/ { exit }
+       u && $1 == name ":" { v = $2; n++ } END { if (n == 1) print v }' "${2:-$REPO/.github/workflows/ci.yml}" 2>/dev/null
+}
+go_seconds() { # go_seconds <duration>: whole seconds of a Go duration in h, m and s (12m, 1h30m, 90s), "" for anything else
+  [[ "$1" =~ ^([0-9]+h)?([0-9]+m)?([0-9]+s)?$ ]] && [ -n "$1" ] || return 0
+  local h="${BASH_REMATCH[1]%h}" m="${BASH_REMATCH[2]%m}" s="${BASH_REMATCH[3]%s}"
+  echo $((10#${h:-0} * 3600 + 10#${m:-0} * 60 + 10#${s:-0}))
 }
 race_warnings() { # race_warnings <race step log> [ci.yml]: every package that took longer here than CI allows per binary
-  local pr night
-  read -r pr night <<<"$(race_ci_limits "${2:-}")"
-  if [ -z "$pr" ]; then echo "gates: warning: no PKG_TIMEOUT=<n>m in the unit job of ci.yml — the -race durations are not checked against CI"; return 0; fi
-  awk -F'\t' -v lim="$((pr * 60))" -v msg="CI allows ${pr}m per binary on pushes and pull requests${night:+, ${night}m nightly} (ci.yml unit job)" \
+  local push night lim
+  push=$(race_ci_limit PKG_TIMEOUT_PUSH "${2:-}"); night=$(race_ci_limit PKG_TIMEOUT_NIGHTLY "${2:-}"); lim=$(go_seconds "$push")
+  if [ -z "$lim" ]; then echo "gates: warning: the unit job of ci.yml sets no readable PKG_TIMEOUT_PUSH (${push:-none}) — the -race durations are not checked against CI"; return 0; fi
+  if [ -z "$(go_seconds "$night")" ]; then echo "gates: warning: the unit job of ci.yml sets no readable PKG_TIMEOUT_NIGHTLY (${night:-none})"; night=""; fi
+  awk -F'\t' -v lim="$lim" -v msg="CI allows $push per binary on pushes and pull requests${night:+, $night nightly} (ci.yml unit job)" \
     '/^ok/ { t = $3; sub(/s$/, "", t); if (t + 0 > lim) printf "gates: warning: %s took %ss under -race here; %s\n", $2, t, msg }' "$1"
 }
 
@@ -593,7 +598,7 @@ for f in "${CHANGED[@]}"; do
     go/go.mod|go/go.sum) MODALL=1; GO_CHANGED=1; LINT_ALL=1 ;;
     go/.golangci.yml|.golangci.yml) LINT_ALL=1 ;;
     deadcode.sh|go/deadcode-allow.txt|go/deadcode-testonly-allow.txt) DEADCODE_HIT=1 ;;
-    go/gates.sh|go/gates_test.sh) SELF_HIT=1 ;;
+    go/gates.sh|go/gates_test.sh|.github/workflows/ci.yml) SELF_HIT=1 ;; # ci.yml: the self-test reads its unit job (race_ci_limit)
   esac
   if [[ "$f" == go/*.go ]]; then
     GO_CHANGED=1
@@ -777,7 +782,7 @@ step_doccheck() { # whitespace errors and conflict markers; tracked files via gi
 step_web() { command -v bun >/dev/null 2>&1 || { echo "bun not on PATH"; return 1; }; (cd "$GO_DIR/web" && bun run check && bun run test); }
 step_self() { # syntax, shellcheck, and the room self-test (go/gates_test.sh)
   bash -n "$GO_DIR/gates.sh" && bash -n "$GO_DIR/gates_test.sh" || return 1
-  if command -v shellcheck >/dev/null 2>&1; then shellcheck "$GO_DIR/gates.sh" "$GO_DIR/gates_test.sh" || return 1; else echo "shellcheck not installed — bash -n only"; fi
+  if command -v shellcheck >/dev/null 2>&1; then (cd "$GO_DIR" && shellcheck -x gates.sh gates_test.sh) || return 1; else echo "shellcheck not installed — bash -n only"; fi
   bash "$GO_DIR/gates_test.sh"
 }
 step_lint_precommit() { local c="$REPO/.gotmp/glci-precommit"; mkdir -p "$c"; GOLANGCI_LINT_CACHE="$c" golangci-lint run --timeout=2m; }
@@ -794,7 +799,7 @@ plan() {
   elif [ -n "$TOUCHED" ]; then step 1 lint "touched packages" golangci-lint run --timeout=5m $(relset "$TOUCHED")
   else skip lint "no Go package touched"; fi
   if [ ${#NONGO_TEXT[@]} -gt 0 ]; then step 1 doccheck "non-Go text changed: whitespace and conflict markers" step_doccheck "${NONGO_TEXT[@]}"; fi
-  [ "$SELF_HIT" = 1 ] && step 1 selfcheck "go/gates.sh or go/gates_test.sh changed" step_self
+  [ "$SELF_HIT" = 1 ] && step 1 selfcheck "go/gates.sh, go/gates_test.sh or ci.yml changed" step_self
   if [ "$DEADCODE_HIT" = 1 ] && [ "$st" != full ]; then step 1 deadcode "deadcode files changed" bash "$REPO/deadcode.sh"; step 1 deadcode-testonly "deadcode files changed" bash "$REPO/deadcode.sh" testonly; fi
   if [ "$st" = full ]; then short="$ALL_PKGS"; else short="$SHORT_SET"; fi
   # wave: a package that also runs in this wave's integration step (-tags=integration

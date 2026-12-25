@@ -18,6 +18,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -138,7 +139,10 @@ func (h *pruneHold) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Trac
 	if h.match(d.SQL) {
 		h.once.Do(func() {
 			close(h.held)
-			<-h.release
+			select {
+			case <-h.release:
+			case <-ctx.Done(): // the test has ended or stands still (testdb.HangGuard)
+			}
 		})
 	}
 	return ctx
@@ -178,7 +182,7 @@ func waitPruneHeld(t *testing.T, h *pruneHold, done <-chan error) {
 // write into one of its scopes.
 func TestTenantPruneRefusesTheTenantsKeysFromItsStart(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, key := pruneWritersTenant(t, f, "pw-door", 2)
 	f.block(t, scopes[0], "pw door block")
 	if ar, err := auth.Authenticate(ctx, f.pool, key); err != nil || !ar.IsValid {
@@ -211,9 +215,9 @@ func TestTenantPruneRefusesTheTenantsKeysFromItsStart(t *testing.T) {
 // scope lock).
 func TestTenantPruneClosingPassTakesAnInFlightWrite(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
 	for _, kind := range []string{"single", "batch"} {
 		t.Run(kind, func(t *testing.T) {
+			ctx := testdb.HangGuard(t)
 			tenantID, scopes, key := pruneWritersTenant(t, f, "pw-late-"+kind, 3)
 			for i, s := range scopes {
 				f.block(t, s, fmt.Sprintf("pw late %s %d", kind, i))
@@ -308,18 +312,41 @@ type pruneWriterStats struct {
 	during, accepted, refused atomic.Int64
 }
 
+// pruneHeldAgainstSQL is the lock the backend $1 waits for while one of the
+// backends $2 holds it, or waits for it exclusively in front of it (a scope
+// lock is an advisory one, and a shared request queues behind an exclusive
+// one), read from one view of the lock table (no row: none), and whether that
+// is the lock of the NOTIFY queue. Every transaction that
+// sent a notification — the block triggers send one per block — takes that
+// one when it commits, for the whole cluster (PreCommit_Notify: an object lock
+// on pg_database, object 0), so two writers that commit at once queue for the
+// length of one commit, whatever they wrote. The first form of the sample
+// (pg_blocking_pids, which names a backend ahead in the queue as well) counted
+// that as a block by the prune: 4 of 84 runs on a loaded host failed on it, 41
+// of the 42 waits they counted were this one, and the other ended before its
+// lock was read (issue #619).
+const pruneHeldAgainstSQL = `WITH l AS MATERIALIZED (SELECT * FROM pg_locks)
+SELECT concat_ws(' ', w.locktype, w.mode, w.relation::regclass::text, w.classid::text, w.objid::text, w.objsubid::text),
+       w.locktype = 'object' AND w.classid = 'pg_database'::regclass AND w.objid = 0
+  FROM l w JOIN l h ON h.pid = ANY($2::int[])
+   AND (h.granted OR h.locktype = 'advisory' AND h.mode = 'ExclusiveLock' AND h.waitstart < w.waitstart)
+   AND ROW(h.locktype, h.database, h.relation, h.page, h.tuple, h.virtualxid, h.transactionid, h.classid, h.objid, h.objsubid)
+       IS NOT DISTINCT FROM
+       ROW(w.locktype, w.database, w.relation, w.page, w.tuple, w.virtualxid, w.transactionid, w.classid, w.objid, w.objsubid)
+ WHERE w.pid = $1::int AND NOT w.granted LIMIT 1`
+
 // The prune under continuous load of the tenant's own requests (each one
 // authenticates, then writes: four single stores, one block batch over two
 // scopes) beside a block batch of ANOTHER tenant: nothing of the tenant's
 // scopes is left after it reports success, and the other tenant's writer
-// is never blocked by a prune backend (sampled every millisecond through
-// pg_blocking_pids).
+// never waits for a lock the prune holds while it works (sampled every
+// millisecond, pruneHeldAgainstSQL).
 func TestTenantPruneBesideAuthenticatedWriters(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
 	tenantID, scopes, key := pruneWritersTenant(t, f, "pw-load", 8)
 	f.tenant(t, "pw-other", "pw-other-s", "")
 	pruneWritersSeed(t, f, scopes, pruneLoadBlocks())
+	ctx := testdb.HangGuard(t) // the seed's size is the caller's (CTX_P547_LOAD_BLOCKS), its time too
 
 	var stats pruneWriterStats
 	var pruning atomic.Bool
@@ -399,21 +426,29 @@ func TestTenantPruneBesideAuthenticatedWriters(t *testing.T) {
 
 	pruneTr := &pidTracer{pids: map[uint32]struct{}{}}
 	prunePool := pidPool(t, f.dsn, pruneTr, 2)
-	var samples, blockedByPrune atomic.Int64
+	var samples, blockedByPrune, atCommit atomic.Int64
+	var held atomic.Value // the first lock of the prune the other writer waited for
 	sampled := make(chan struct{})
 	sample := func() {
 		defer close(sampled)
 		for pruning.Load() {
 			others, prunes := otherTr.list(), pruneTr.list()
 			if len(others) > 0 && len(prunes) > 0 {
-				var hit bool
-				if err := f.pool.QueryRow(ctx, `SELECT pg_blocking_pids($1::int) && $2::int[]`, others[0], prunes).Scan(&hit); err != nil {
+				var lock string
+				var commit bool
+				err := f.pool.QueryRow(ctx, pruneHeldAgainstSQL, others[0], prunes).Scan(&lock, &commit)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 					t.Errorf("sample: %v", err)
 					return
 				}
 				samples.Add(1)
-				if hit {
+				switch {
+				case err != nil: // waits for no lock of the prune
+				case commit:
+					atCommit.Add(1)
+				default:
 					blockedByPrune.Add(1)
+					held.CompareAndSwap(nil, lock)
 				}
 			}
 			time.Sleep(time.Millisecond)
@@ -434,9 +469,9 @@ func TestTenantPruneBesideAuthenticatedWriters(t *testing.T) {
 		t.Fatalf("prune: %v", perr)
 	}
 	blocks, links, other, tenant := pruneLeftovers(t, f.pool, tenantID, scopes)
-	t.Logf("prune of %d seeded blocks over %d scopes took %s; tenant's writer calls during it: %d (accepted %d, refused %d); other tenant's writer calls %d, blocked by a prune backend in %d of %d samples",
+	t.Logf("prune of %d seeded blocks over %d scopes took %s; tenant's writer calls during it: %d (accepted %d, refused %d); other tenant's writer calls %d, waited for a lock of the prune in %d of %d samples, behind its commit in %d",
 		pruneLoadBlocks(), len(scopes), took.Round(time.Millisecond), stats.during.Load(), stats.accepted.Load(), stats.refused.Load(),
-		otherCalls.Load(), blockedByPrune.Load(), samples.Load())
+		otherCalls.Load(), blockedByPrune.Load(), samples.Load(), atCommit.Load())
 	t.Logf("left in the tenant's scopes: %d blocks, %d links, %d other rows; tenant row %d", blocks, links, other, tenant)
 	if blocks+links+other+tenant != 0 {
 		var per []string
@@ -448,6 +483,6 @@ func TestTenantPruneBesideAuthenticatedWriters(t *testing.T) {
 		t.Fatalf("rows outlived a successful prune (blocks per scope %v)", per)
 	}
 	if blockedByPrune.Load() != 0 {
-		t.Fatalf("another tenant's writer was blocked by a prune backend in %d samples", blockedByPrune.Load())
+		t.Fatalf("another tenant's writer waited for a lock of the prune in %d samples (first: %v)", blockedByPrune.Load(), held.Load())
 	}
 }

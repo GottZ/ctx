@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/util"
 )
 
@@ -166,7 +167,8 @@ func cappedCategoryHeader(name string, n, listed int) string {
 
 func truncationNote(listed, blocks, budget int) string {
 	return fmt.Sprintf("Truncated: %d of %d blocks listed, this map is capped at %d bytes. "+
-		"A category lists its first titles in title order; `ctx search <category> query:<words>` finds the others.\n",
+		"A category lists its first titles in title order; `ctx search <category> query:<words>` finds the others, "+
+		"those of type system-meta with types:system-meta.\n",
 		listed, blocks, budget)
 }
 
@@ -276,6 +278,23 @@ func (b *mapBuilder) prune() {
 	if b.cur != nil {
 		cats = append(cats, b.cur)
 	}
+	if b.evicted > 0 {
+		b.keep = 0
+	} else {
+		b.keep = b.linesPerCategory(cats, b.keep)
+	}
+	b.kept = 0
+	for _, c := range cats {
+		for c.lines.Len() > b.keep {
+			heap.Pop(&c.lines)
+		}
+		b.kept += c.lines.Len()
+	}
+}
+
+// linesPerCategory is the most lines per category any map over the counts of
+// cats can list, plus one, and at most most; 0 when not even every header fits.
+func (b *mapBuilder) linesPerCategory(cats []*mapCategory, most int) int {
 	avail := b.budget - b.headerMin
 	fits := func(q int) bool {
 		total := 0
@@ -287,27 +306,87 @@ func (b *mapBuilder) prune() {
 		}
 		return true
 	}
-	if b.evicted > 0 || !fits(0) {
-		b.keep = 0
-	} else {
-		// fits(keep-1) need not hold; search [0, keep-1] for the largest q.
-		lo, hi := 0, b.keep-1
-		for lo < hi {
-			mid := (lo + hi + 1) / 2
-			if fits(mid) {
-				lo = mid
-			} else {
-				hi = mid - 1
-			}
-		}
-		b.keep = lo + 1
+	if most <= 0 || !fits(0) {
+		return 0
 	}
-	b.kept = 0
-	for _, c := range cats {
-		for c.lines.Len() > b.keep {
-			heap.Pop(&c.lines)
+	// fits(most-1) need not hold; search [0, most-1] for the largest q.
+	lo, hi := 0, most-1
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if fits(mid) {
+			lo = mid
+		} else {
+			hi = mid - 1
 		}
-		b.kept += c.lines.Len()
+	}
+	return lo + 1
+}
+
+// unlisted adds k blocks of category that the source did not read, since no map
+// over its counts lists them (mapSource). A map that leaves a line out is
+// capped.
+func (b *mapBuilder) unlisted(category string, k int) {
+	if b.full {
+		b.capped()
+	}
+	for b.cur != nil && b.cur.name != category {
+		b.finish()
+	}
+	if b.cur == nil {
+		b.cur = &mapCategory{name: category}
+		b.cats++
+	}
+	b.cur.n += k
+	b.blocks += k
+}
+
+// mapSource feeds a builder from the source's two parts: how many blocks each
+// category holds in each scope, and of each such pair the first lines titles.
+// What a pair holds beyond them reaches the builder as a number.
+type mapSource struct {
+	b     *mapBuilder
+	lines int // titles read per pair of scope and category
+
+	pairs []store.ScopeCategoryCount // still to come, in the order of the rows' categories
+	read  map[string]int             // rows of the current category, per scope
+}
+
+// newMapSource starts the source of b over counts, ordered by category.
+func newMapSource(b *mapBuilder, counts []store.ScopeCategoryCount) *mapSource {
+	var cats []*mapCategory
+	for _, c := range counts {
+		if len(cats) == 0 || cats[len(cats)-1].name != c.Category {
+			cats = append(cats, &mapCategory{name: c.Category})
+		}
+		cats[len(cats)-1].n += c.N
+	}
+	return &mapSource{b: b, lines: b.linesPerCategory(cats, b.budget/minLineBytes+1), pairs: counts, read: map[string]int{}}
+}
+
+// add takes the next row; the rows come grouped by category, in byte order.
+func (s *mapSource) add(r mapRow) {
+	s.closeBefore(func(category string) bool { return category < r.category })
+	s.b.add(r)
+	s.read[r.scope]++
+}
+
+// finish takes what the pairs hold beyond their rows, after the last row.
+func (s *mapSource) finish() {
+	s.closeBefore(func(string) bool { return true })
+}
+
+// closeBefore ends the pairs whose category is done. A pair that gave fewer
+// rows than asked for was read to its end, so its count is not needed.
+func (s *mapSource) closeBefore(done func(category string) bool) {
+	for len(s.pairs) > 0 && done(s.pairs[0].Category) {
+		p := s.pairs[0]
+		if rest := p.N - s.lines; rest > 0 && s.read[p.Scope] == s.lines {
+			s.b.unlisted(p.Category, rest)
+		}
+		s.pairs = s.pairs[1:]
+		if len(s.pairs) == 0 || s.pairs[0].Category != p.Category {
+			clear(s.read)
+		}
 	}
 }
 

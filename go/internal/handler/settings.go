@@ -103,8 +103,8 @@ const ingressMissingText = "the model API cannot be enabled before its federatio
 func MountSettings(r chi.Router, h *SettingsHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireAdminOrTenantAdmin)
-		r.Get("/api/settings", h.HandleList)
-		r.Get("/api/settings/{key}", h.HandleGet)
+		r.With(EndsWithAnswer).Get("/api/settings", h.HandleList)
+		r.With(EndsWithAnswer).Get("/api/settings/{key}", h.HandleGet)
 		r.Put("/api/settings/{key}", h.HandlePut)
 		r.Delete("/api/settings/{key}", h.HandleDelete)
 	})

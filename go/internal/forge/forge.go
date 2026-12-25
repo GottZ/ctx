@@ -65,6 +65,7 @@ type IssueRemote struct {
 	Labels    []string
 	Assignees []string
 	Milestone string
+	Author    int64 // the forge's id of the account that opened it, 0 for none
 	// Cut names the fields ctx shortened before it took the issue in
 	// (capIssue, store.CapForgeMeta); the forge does not send it.
 	Cut       []string
@@ -84,6 +85,11 @@ type IssuePage struct {
 	// pull requests dropped from Issues included: the since cursor follows
 	// the listing, not only what is applied (#474).
 	Listed time.Time
+	// Oldest is the earliest created_at of every entry the page listed, the
+	// pull requests included; zero where one of them has none that can be read.
+	Oldest time.Time
+	// Unread are the entries the client could not read; the others are here.
+	Unread []refusedEntity
 }
 
 // CommentRemote is the forge projection of one issue comment (pre-apply).
@@ -92,6 +98,7 @@ type CommentRemote struct {
 	IssueNumber int64
 	Body        string
 	UpdatedAt   time.Time
+	Author      int64 // as IssueRemote.Author
 }
 
 // CommentPage is one fetched page of comments.
@@ -99,6 +106,7 @@ type CommentPage struct {
 	Comments []CommentRemote
 	ETag     string
 	NextURL  string
+	Unread   []refusedEntity // as IssuePage.Unread
 }
 
 // IssueCreate is the payload of a push-create (§4.5.2 creation case). Title is
@@ -148,6 +156,20 @@ type Forge interface {
 	ListIssuesPage(ctx context.Context, pageURL string) (IssuePage, error)
 	ListCommentsSince(ctx context.Context, repo RepoRef, since time.Time, etag string) (CommentPage, error)
 	ListCommentsPage(ctx context.Context, pageURL string) (CommentPage, error)
+	// ListIssuesNewest lists every issue, the one created last first, and
+	// ListIssueComments every comment of one issue, the first one first:
+	// where a create without an answer is looked for (settleCreates, issue
+	// #839). ListIssuesPage and ListCommentsPage read their further pages. An
+	// edit somebody makes meanwhile moves nothing in either.
+	ListIssuesNewest(ctx context.Context, repo RepoRef) (IssuePage, error)
+	ListIssueComments(ctx context.Context, repo RepoRef, issueNumber int64) (CommentPage, error)
+	// RepositoryID is the repository's identity at the forge, the same after a
+	// rename or a transfer (issue #619); one the forge does not give is an error.
+	RepositoryID(ctx context.Context, repo RepoRef) (string, error)
+	// Author is the forge's id of the account its writes are of, 0 where the
+	// forge does not say (GitHub: the token of an app). A forge that fails to
+	// answer is an error.
+	Author(ctx context.Context, repo RepoRef) (int64, error)
 
 	// CreateIssue POSTs a new issue and returns its forge number (§4.5.2 create).
 	CreateIssue(ctx context.Context, repo RepoRef, c IssueCreate) (number int64, updatedAt *time.Time, err error)

@@ -1,6 +1,6 @@
 // Evokoa-Clean-Room design/03 §4.6, wave W03-4: GET /api/contract serves the
 // full schema-contract Report (mode/mode_source/excluded_snapshot_tables/
-// drifts/rollback_anchor — object names and hashes included) behind
+// drifts/notes/rollback_anchor — object names and hashes included) behind
 // RequireAdmin (N11).
 // Drift details are topology information and never public (design/03 §5);
 // the public projection is /health's name-free schema_contract field
@@ -38,7 +38,7 @@ func NewContractHandler(pool *pgxpool.Pool) *ContractHandler {
 func MountContract(r chi.Router, h *ContractHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireAdmin)
-		r.Get("/api/contract", h.HandleContract)
+		r.With(EndsWithAnswer).Get("/api/contract", h.HandleContract)
 	})
 }
 
@@ -78,10 +78,10 @@ type contractResponse struct {
 //     replaces the stored report with Status=unchecked + logs ERROR
 //     (design/03 §4.5 Fehler-Semantik, proven at the schemacontract-package
 //     level by TestRunCheckSingleFlight_ErrorSemantics_NeverServesStaleOK;
-//     W03-4 Gate 4 re-proves it end-to-end through this handler). The one
-//     exception lives there too: a refresh whose check failed because its
-//     client went away (the request context cancelled) leaves the stored
-//     report as it was.
+//     W03-4 Gate 4 re-proves it end-to-end through this handler).
+//   - A refresh waits no longer than its client and its answer (EndsWithAnswer).
+//     Its check is not its own: it goes on for the others that wait for it, and
+//     stores its report whole or not at all (schemacontract.RunCheckSingleFlight).
 func (h *ContractHandler) HandleContract(w http.ResponseWriter, r *http.Request) {
 	refresh, _ := strconv.ParseBool(r.URL.Query().Get("refresh"))
 	report, hasReport := schemacontract.LatestReport()

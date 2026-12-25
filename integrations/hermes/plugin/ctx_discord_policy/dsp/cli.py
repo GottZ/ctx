@@ -20,6 +20,9 @@ from . import __version__, capabilities, config, hermes_api, manage
 from .managed import apply as apply_mod
 from .managed import effective, ledger
 from .managed.liveness import gateway_start
+from .second import front as second_front
+from .second import needs as second_needs
+from .second import profiles as second_profiles
 from .store import migrate, ops
 from .store.file import StoreError
 from .store.schema import SchemaError, snowflake
@@ -131,6 +134,8 @@ def _status(args: argparse.Namespace) -> int:
               + (f"; standalone: {start.standalone_reason}" if start.standalone_reason else ""))
     for line in _withdrawal_lines(root):
         print(line)
+    for line in second_needs.lines(root, start.pid):
+        print(line)
     try:
         bot_id = _bot(args)
     except ValueError as exc:
@@ -194,11 +199,25 @@ def _withdrawal_lines(root: Path) -> list[str]:
 
 
 def _profile_check(args: argparse.Namespace) -> int:
-    result = manage.check_member_profile(args.name, _root())
-    print(f"{args.name}: " + ("passes" if result.ok else "fails"))
+    root = _root()
+    behind = second_profiles.behind(args.name, root)
+    name = behind or args.name                     # a front is checked with the profile behind it
+    result = manage.check_member_profile(name, root)
+    print(f"{name}: " + ("passes" if result.ok else "fails"))
     for problem in result.problems:
         print(f"  {problem}")
-    return 0 if result.ok else 1
+    if not second_profiles.switched_on(name, root):
+        return 0 if result.ok else 1
+    found = second_needs.stops(root) + second_front.problems(name, root)
+    if result.ok:
+        made = manage.second_homes([name], root)[0]
+        found += [made["why"]] if "why" in made else []
+    print(f"{name} in a second Hermes ({second_profiles.SETTING}): " + ("ready" if not found else "not ready"))
+    for problem in found:
+        print(f"  {problem}")
+    for note in second_needs.notes(root):
+        print(f"  note: {note}")
+    return 0 if result.ok and not found else 1
 
 
 # ── migration from 3.x ───────────────────────────────────────────────────────────────────────────────
@@ -328,7 +347,13 @@ def _uninstall(args: argparse.Namespace) -> int:
 
 
 def _release(args: argparse.Namespace) -> int:
-    return _run(lambda: manage.release(root=_root(), dry_run=args.dry_run), "")
+    left: list[str] = []
+
+    def release() -> apply_mod.Report:
+        report = manage.release(root=_root(), dry_run=args.dry_run)
+        left.extend(report.problems)
+        return report
+    return _run(release, "") or (1 if left else 0)       # a profile that was not given back is no success for a script
 
 
 def _export(args: argparse.Namespace) -> int:

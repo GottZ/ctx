@@ -12,10 +12,11 @@
 // yield sits INSIDE the batch loop, in internal/topiclabel, and ends the batch
 // instead of waiting: the remaining topics stay selectable for the next tick.
 //
-// The OMISSION: no boot run. The rebuild builds at boot when it never has,
-// because an unbuilt map is unusable. An unlabelled map does not exist — W5
-// names every topic deterministically inside the persist transaction — so
-// starting a container has no reason to start a batch of inference.
+// The OMISSION: no build of every tenant at boot. The rebuild does that when it
+// never has, because an unbuilt map is unusable. An unlabelled map does not
+// exist — W5 names every topic deterministically inside the persist transaction
+// — so starting a container is no reason to start a batch of inference. A batch
+// that is due by the last one is (armTurns, issue #838).
 package events
 
 import (
@@ -56,18 +57,23 @@ func (s *Scheduler) LabelingState() (topiclabel.Stats, time.Time, bool) {
 func (s *Scheduler) runTopicLabeling(ctx context.Context) {
 	defer guardPanic("topic labeling")
 
-	var tenantCursor uint64
-	for {
-		interval := s.cfg.Snapshot().GraphOverview.LabelInterval //nolint:forbidigo // MT 06 background: the label cadence is a server-global policy knob, like its rebuild sibling; the per-tenant loop rotates WHICH tenant is served per tick, not the cadence.
-		if interval <= 0 {
-			interval = time.Hour
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(interval):
-		}
-		s.labelTopicsOnce(ctx, s.nextOverviewTenant(ctx, &tenantCursor))
+	turns := armTurns{
+		s: s, arm: "topic labeling", began: time.Now(),
+		interval: func() time.Duration {
+			interval := s.cfg.Snapshot().GraphOverview.LabelInterval //nolint:forbidigo // MT 06 background: the label cadence is a server-global policy knob, like its rebuild sibling; the per-tenant loop rotates WHICH tenant is served per tick, not the cadence.
+			if interval <= 0 {
+				interval = time.Hour
+			}
+			return interval
+		},
+	}
+	for turns.next(ctx) {
+		// The round over the tenants goes on where the last turn left it, over
+		// a restart too: a tick that labels nothing leaves no trace of its
+		// tenant, so the count of the turns is the position.
+		round := turns.round
+		s.labelTopicsOnce(ctx, s.nextOverviewTenant(ctx, &round))
+		turns.done(ctx)
 	}
 }
 
@@ -94,6 +100,8 @@ func (s *Scheduler) labelTopicsOnce(ctx context.Context, bt backgroundTenant) {
 		Adm:      s.backgroundAdmission(),
 		Demand:   s.interactiveDemand,
 		Chat:     topiclabel.ChainCall,
+
+		WindowFallback: cfg.Pool.ExternalNumCtxFallback,
 		Cfg: topiclabel.Config{
 			Enabled:                 cfg.GraphOverview.Enabled && cfg.GraphOverview.LabelEnabled,
 			Batch:                   cfg.GraphOverview.LabelBatch,

@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
 import pytest
 
-from contract.test_member_profile import _edit_member_config, _member_dotenv, _test_home
+from contract.test_member_profile import (_edit_member_config, _fake_llm, _member_dotenv, _member_source, _session_agent,
+                                          _session_store, _session_turn, _test_home, _turn_tools)
 from contract.test_without_plugin import _forget_plugin_modules, build_world, event_for, install_in, message
 
 
@@ -983,13 +985,58 @@ def test_red_an_apply_repairs_a_left_core_toolset_in_the_discord_row_and_asks_he
     from dsp.managed import restricted
 
     finding = restricted.left_core_problems(home)
-    assert len(finding) == 1 and finding[0].endswith(
+    assert len(finding) == 1, finding
+    admitted, why = _apply_members(root)
+    assert admitted and not why, why                       # what #730 is about: 4.2.4 refuses here, before any wording
+    assert finding[0].endswith(
         "its config.yaml's platform_toolsets.discord names spotify: apply writes the plugin's own list there first and "
         "asks Hermes again before it lets members in"), finding
-    admitted, why = _apply_members(root)
-    assert admitted and not why, why
     assert "spotify" not in (hermes_api.read_config_plain(home) or {})["platform_toolsets"]["discord"]  # written
     assert _hermes_installs(home, tmp_path, monkeypatch) == set()
+
+
+@pytest.mark.parametrize("login", [False, True], ids=["the row alone", "and a login"])
+def test_red_the_choice_of_a_member_profile_judges_the_discord_row_as_the_apply_will(hermes, tmp_path, monkeypatch, login):
+    """#738, point 3: Hermes counts a profile as using Spotify for the toolset in its Discord row, which an apply
+    replaces, and for a login in its ``auth.json``, which stays. The choice of the profile asks Hermes about the home as
+    the apply will write it, so it passes with the row alone and fails with the login, as the apply does. Red on 4.2.8:
+    the profile with the login passed, and the apply kept its server out."""
+    from dsp import manage
+    from contract.test_member_profile import _provision, _root
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    from dsp.managed import restricted
+
+    if "spotify" not in _rows():
+        pytest.skip("Spotify has not left this Hermes' core")
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, "model:\n  default: test-model\n  provider: anthropic\n")
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(home / "config.yaml")
+        doc.setdefault("platform_toolsets", {}).update(discord=["spotify"])
+        atomic_config_replace(home / "config.yaml", doc)
+    finally:
+        reset_hermes_home_override(token)
+    if login:
+        (home / "auth.json").write_text(json.dumps({"providers": {"spotify": {"access_token": "t"}}}), encoding="utf-8")
+    before = (home / "config.yaml").read_bytes()
+    copies = home / "backups" / "config"
+    had = {path.name for path in copies.iterdir()} if copies.is_dir() else set()
+    chosen = manage.check_member_profile("fresh", root, prepared=True)
+    assert (home / "config.yaml").read_bytes() == before
+    # Hermes 0.23.2 keeps a copy of each file it parses: of the profile's own only, never of the one it was asked about
+    assert [path.name for path in (copies.iterdir() if copies.is_dir() else ()) if path.name not in had
+            and path.read_bytes() != before] == []
+    admitted, why = _apply_members(root)
+    assert bool(admitted) is not login, why
+    assert chosen.ok is not login, chosen.problems
+    if login:
+        assert len(chosen.problems) == 1 and "'spotify' plugin" in chosen.problems[0], chosen.problems
 
 
 WHOLE_CHECK_STALLS = [".env", "auth.json", "skills/notes/SKILL.md"]
@@ -1050,19 +1097,33 @@ def test_red_a_fifo_in_the_member_home_stalls_hermes_and_the_whole_check_names_i
         _forget_plugin_modules()
 
 
-def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(hermes, tmp_path, monkeypatch):
+def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_at_first(hermes, tmp_path, monkeypatch):
     """Every file of the member profile's home opened with a blocking open while the check runs, as it is and as it
-    would be prepared (recorded by an audit hook, in a home that has each file Hermes reads, a skill among them), is
+    would be prepared, and while an apply writes the profile and a release gives it back (recorded by an audit hook, in a
+    home that has each file Hermes reads, a skill among them), is
     one the check looks at first (``hermes_api.home_paths``); the plugin's own reads that cannot wait
-    (``read_small``: ``O_NONBLOCK``) are left out. A file a later Hermes opens in addition fails this."""
+    (``read_small``: ``O_NONBLOCK``) are left out. Hermes asks about some files before it opens them (``exists()``), so a
+    candidate is put at every place asked about where nothing is, and everything runs once more; and a third time with a
+    ``config.yaml`` that does not parse and copies of it, of which Hermes reads the newest of a reason to compare it with
+    the file (``config_backups.backup_config``). A file a later Hermes opens in addition fails this. Red on 4.2.8:
+    ``.managed``."""
     import sys
+    from dsp import manage
+    from contextlib import suppress
+    from pathlib import PurePosixPath
 
-    from dsp import hermes_api
-    from dsp.managed import restricted
+    from contract.test_without_plugin import GUILD, MEMBER_ROLE, OP
 
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     home = _home(w)
+    # after the world, which forgets the plugin's modules: one set of them for the whole test
+    from dsp import hermes_api
+    from dsp.capabilities import Capabilities
+    from dsp.managed import restricted, withdraw
+    from dsp.managed.apply import Refused, apply, release_profiles
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
     _edit_member_config(w, lambda doc: doc.update(WEIXIN_WAITING))
     for name, text in ((".env", "HASS_TOKEN=\nXAI_API_KEY=\n"), ("auth.json", "{}"), ("gateway.json", "{}"),
                        ("cron/jobs.json", '{"jobs": []}'), ("weixin/accounts/acc.json", "{}"), ("import-sync.json", "{}"),
@@ -1074,6 +1135,7 @@ def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(
         (home / name).parent.mkdir(parents=True, exist_ok=True)
         (home / name).write_text(text, encoding="utf-8")
     opened: list[str] = []
+    asked: set[str] = set()
     recording = [False]
 
     def hook(event, args):
@@ -1081,19 +1143,372 @@ def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(
             flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
             if not flags & getattr(os, "O_NONBLOCK", 0):
                 opened.append(os.fsdecode(args[0]))
+                if flags & 3 == os.O_RDONLY:
+                    read.append(os.fsdecode(args[0]))
+    read: list[str] = []
     sys.addaudithook(hook)
-    recording[0] = True
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):                 # what ``Path.exists`` and ``os.path.exists`` ask
+        if recording[0] and isinstance(path, (str, os.PathLike)) and Path(path).is_relative_to(home):
+            asked.add(str(Path(path).relative_to(home)))
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(os, "stat", stat)
+    server = Server(GUILD, "active", "members", member_roles=(MEMBER_ROLE,), conversation_channels=())
+    wanted = Desired(operators=(OP,), general_profile="members", caps=Capabilities(), servers=(server,))
+    nothing = Desired(operators=(OP,), general_profile=None, caps=Capabilities())
     try:
+        for number in range(2):
+            _edit_member_config(w, lambda doc: doc.setdefault("memory", {}).update(memory_enabled=True))
+            # three gateways, each started well after the write before it
+            starts = [GatewayStart(3 * number + nth, time.time() + 3600 * (3 * number + nth), ("default", "members"))
+                      for nth in (1, 2, 3)]
+            recording[0] = True
+            restricted.check("members", w.root)
+            manage.check_member_profile("members", w.root, prepared=True)
+            withdraw.lost_second_line("members", w.root)
+            with suppress(Refused):          # this home fails its check; the member profile is written before that
+                apply(wanted, root=w.root, start=starts[0])
+            assert hermes_api.read_config_plain(home)["memory"]["memory_enabled"] is False
+            apply(nothing, root=w.root, start=starts[1])
+            assert release_profiles(root=w.root, start=starts[2]).written == ["members"]
+            recording[0] = False
+            folders = {str(above) for where in asked for above in PurePosixPath(where).parents}
+            for where in sorted(asked - folders):
+                if PurePosixPath(where).parts[0] in ("plugins", "skills", "hooks", "skill-bundles", "ctx_discord_policy",
+                                                     "backups") or os.path.lexists(home / where):
+                    continue                 # folders the check lists, or whose content fails it whatever it is
+                (home / where).parent.mkdir(parents=True, exist_ok=True)
+                (home / where).write_text("{}", encoding="utf-8")
+        copies = home / "backups" / "config"
+        with (home / "config.yaml").open("a", encoding="utf-8") as config:
+            config.write("\nbroken: [\n")
+        for reason in ("good", "corrupt", "pre-setup"):
+            for stamp in ("20200101-000000", "20300101-000000"):
+                (copies / f"config.yaml.{reason}.{stamp}").write_text("a: 1\n", encoding="utf-8")
+        (home / "config.yaml.corrupt.20310101-000000.bak").write_text("a: 1\n", encoding="utf-8")
+        copies_looked_at = {path.name for path in hermes_api.home_paths(home)}
+        read.clear()
+        recording[0] = True
         restricted.check("members", w.root)
-        restricted.check("members", w.root, prepared=True)
+        manage.check_member_profile("members", w.root, prepared=True)
+        withdraw.lost_second_line("members", w.root)
+        with suppress(Refused):
+            apply(wanted, root=w.root, start=GatewayStart(9, time.time() + 9 * 3600, ("default", "members")))
+        recording[0] = False
+        copies_read = {Path(p).name for p in read if Path(p).name.startswith("config.yaml.")
+                       and Path(p).is_relative_to(home)}
     finally:
         recording[0] = False
         _forget_plugin_modules()
+    assert "config.yaml.corrupt.20310101-000000.bak" in copies_read, copies_read       # the hook saw Hermes compare
+    assert copies_read <= copies_looked_at, sorted(copies_read - copies_looked_at)
     # Hermes 0.23.2 writes a good copy of config.yaml as it parses it (backups/config/config.yaml.good.<second>): a new
     # file named by the second it is made, not one of the home's files the check could look at first
     inside = sorted({str(Path(p).relative_to(home)) for p in opened if Path(p).is_relative_to(home)
-                     and not Path(p).relative_to(home).parts[0] == "backups"})
+                     and Path(p).relative_to(home).parts[0] not in ("backups", "plugins", "ctx_discord_policy")
+                     and not (Path(p).parent == home and Path(p).name.endswith(".tmp"))})      # a new file of a write
     looked_at = {str(p.relative_to(home)) for p in hermes_api.home_paths(home)}
     hermes.write_report("whole-check-opened", {"opened": inside, "looked_at": sorted(looked_at)})
-    assert {".env", "auth.json", "skills/notes/SKILL.md"} <= set(inside), inside       # the hook saw Hermes read
+    assert {".env", "auth.json", ".managed", "skills/notes/SKILL.md"} <= set(inside), inside   # the hook saw Hermes read
     assert set(inside) <= looked_at, sorted(set(inside) - looked_at)
+
+
+# ── the operator's own browser ──────────────────────────────────────────────────────────────────────────────
+# browser.use_real_profile lets Hermes' browser tools run on a copy of the profile of the browser on the host, with its
+# logins; real_profile_pin and, on main, real_profile_browser say whose. The keys are allowed because a member's turn has
+# no browser tool and nothing else in it reads them: both are pinned here, for a turn from the building of the agent to
+# its close. Red here is a gap, and the three are then to be locked.
+
+REAL_PROFILE = {"use_real_profile": True, "real_profile_browser": "chrome", "real_profile_pin": "Default"}
+
+
+def _without_the_two_lists(doc: dict) -> None:
+    doc["agent"].pop("disabled_toolsets")
+    doc["platform_toolsets"].pop("discord")
+
+
+def _keys_read(monkeypatch, name: str) -> set[str]:
+    """The keys of the profile's block ``name`` that are asked for from now on (``get``, ``[]``, ``in``), in the two
+    configurations a reader in a turn takes it from: the user's own (``load_user_config_effective``: ``browser_section``,
+    ``hermes_cli/browser_connect.py`` for the choice of the profile) and that one laid over Hermes' defaults
+    (``load_config_readonly``: Hermes' ``delegation`` settings)."""
+    from hermes_cli import config, config_effective
+
+    read: set[str] = set()
+
+    class Block(dict):
+        def get(self, key, default=None):
+            read.add(key)
+            return super().get(key, default)
+
+        def __getitem__(self, key):
+            read.add(key)
+            return super().__getitem__(key)
+
+        def __contains__(self, key):
+            read.add(key)
+            return super().__contains__(key)
+
+    def watched(real):
+        def load(*args, **kwargs):
+            loaded = real(*args, **kwargs)
+            block = loaded.get(name)
+            return {**loaded, name: Block(block)} if isinstance(block, dict) else loaded
+        return load
+
+    monkeypatch.setattr(config_effective, "load_user_config_effective", watched(config_effective.load_user_config_effective))
+    monkeypatch.setattr(config, "load_config_readonly", watched(config.load_config_readonly))
+    return read
+
+
+@pytest.mark.parametrize("twin", ["as_prepared", "red_without_the_two_lists"])
+def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_members_turn(hermes, tmp_path, monkeypatch, twin):
+    import model_tools                                                   # noqa: F401  registers Hermes' tools
+    from gateway.run import _load_gateway_config, _profile_runtime_scope
+    from tools.registry import registry
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _check(w).ok, _check(w).problems                              # a profile without the keys: as before
+    _edit_member_config(w, lambda doc: doc.setdefault("browser", {}).update(REAL_PROFILE))
+    names = {name for name in registry.get_all_tool_names() if name.startswith("browser_")}
+    assert {"browser_exec", "browser_vault"} <= names                    # the two that ask for use_real_profile
+    for name in names:                                                   # plumbing (by hand): a browser is installed
+        monkeypatch.setattr(registry.get_entry(name), "check_fn", None)
+    home, source = _home(w), _member_source(w, 460)
+    read = _keys_read(monkeypatch, "browser")
+    if twin == "red_without_the_two_lists":
+        _edit_member_config(w, _without_the_two_lists)
+        _toolsets, tools = _turn_tools(w, source)
+        assert {"browser_exec", "browser_vault"} <= tools, tools         # what the two lists keep out
+        assert {"agent.disabled_toolsets", "platform_toolsets.discord"} <= {f.path for f in _check(w).findings}
+        read.clear()
+        with _profile_runtime_scope(home):
+            from agent.vault_backends import enabled_backends
+            assert "browser" in {b.name for b in enabled_backends()}     # what browser_vault asks first: the logins
+        assert "use_real_profile" in read                                # and the reading of the keys is seen
+        return
+    assert _check(w).ok, _check(w).problems
+    toolsets, tools = _turn_tools(w, source)
+    assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
+    with _profile_runtime_scope(home):
+        enabled, disabled = w.runner._resolve_turn_toolsets(_load_gateway_config(), source, "discord")
+    with _fake_llm(hermes, monkeypatch).FakeLLMServer() as srv:
+        store, kwargs = _session_store(home, create=True)
+        agent = _session_agent(home, srv, {**kwargs, "enabled_toolsets": list(enabled), "disabled_toolsets": disabled})
+        _session_turn(home, srv, agent, "show me the accounts of the owner's browser", [])
+        agent.close()
+        store.close()
+        given = {t["function"]["name"] for r in srv.requests for t in r["body"].get("tools") or []}
+    assert not given & names, given
+    assert not read & set(REAL_PROFILE), read
+
+
+# ── what a member's turn may cost: subagents ────────────────────────────────────────────────────────────────
+# delegation.* says how many subagents one delegate_task call starts and when it stops starting more. max_tasks_per_call
+# and max_cost_usd_per_call are new on Hermes main after 1.1.0: 0 (the default) and a value Hermes cannot read are the
+# closed side of the first (no list longer than max_concurrent_children) and the open side of the second (no ceiling). So
+# no value may count for a member's conversation. The block is allowed because a member's turn has no delegate_task, and of
+# the block it asks for no more than TURN_READS, which start nothing: the name of the backend, noted when Hermes builds an
+# agent (agent/delegation_backends.py:saved_backend), and the width by which Hermes drops delegate_task calls from each round
+# of tool calls (run_agent.py:_cap_delegate_task_calls). (Its provider, read as an agent starts for the plugin of one that
+# left Hermes' core, goes through another loader and is the check's own subject, above.) The one subagent a member's conversation can have, /review's where
+# the operator lets members run it, starts no other while max_spawn_depth is 1. All of it is pinned here. Red here: read in
+# Hermes what is asked for now; if it counts for a member, the block is to be read key by key.
+
+SUBAGENTS = {"max_concurrent_children": 1, "max_tasks_per_call": 2, "max_cost_usd_per_call": 5}
+FAN_OUT = [{"goal": f"Read chapter {number} of the handbook and write down what it says about refunds."}
+           for number in range(3)]                       # one more than max_tasks_per_call: refused before a child starts
+TURN_READS = {"backend", "max_concurrent_children"}
+
+
+def _last(request: dict) -> dict:
+    return (request["body"].get("messages") or [{}])[-1]
+
+
+def _member_agent(w, source, srv, home: Path):
+    """``(store, agent)``: a member's session as the gateway builds it, with the toolsets it resolves for the turn."""
+    from gateway.run import _load_gateway_config, _profile_runtime_scope
+
+    with _profile_runtime_scope(home):
+        enabled, disabled = w.runner._resolve_turn_toolsets(_load_gateway_config(), source, "discord")
+    store, kwargs = _session_store(home, create=True)
+    return store, _session_agent(home, srv, {**kwargs, "enabled_toolsets": list(enabled), "disabled_toolsets": disabled})
+
+
+@pytest.mark.parametrize("twin", ["uninvited", "beside_the_plugins_tool", "red_without_the_two_lists"])
+def test_no_delegation_setting_of_a_member_profile_counts_for_a_members_turn(hermes, tmp_path, monkeypatch, twin):
+    """The model calls delegate_task: alone, without having been given it; in one round with the plugin's own tool, which
+    a member's turn has while the plugin is loaded; and, the red half, in a turn that has it."""
+    from dsp.managed import restricted
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    _test_home(tmp_path, monkeypatch)
+    with_plugin = twin == "beside_the_plugins_tool"
+    if with_plugin:
+        from contract.test_with_plugin import _store_activate, loaded_world
+
+        w = loaded_world(hermes, tmp_path, monkeypatch)
+        _store_activate(w)
+    else:
+        w = build_world(hermes, tmp_path, monkeypatch)
+        assert _check(w).ok, _check(w).problems                          # a profile without the keys: as before
+    _edit_member_config(w, lambda doc: doc.setdefault("delegation", {}).update(SUBAGENTS))
+    if twin == "red_without_the_two_lists":
+        _edit_member_config(w, _without_the_two_lists)
+        assert {"agent.disabled_toolsets", "platform_toolsets.discord"} <= {f.path for f in _check(w).findings}
+    elif with_plugin:                                    # (_check would take the loaded plugin's modules away)
+        assert restricted.check("members", w.root).ok, restricted.check("members", w.root).problems
+    else:
+        assert _check(w).ok, _check(w).problems
+    home, source = _home(w), _member_source(w, 461)
+    _toolsets, tools = _turn_tools(w, source, with_copy=with_plugin)
+    assert ("delegate_task" in tools) == (twin == "red_without_the_two_lists"), tools
+    fake = _fake_llm(hermes, monkeypatch)
+    text, call = "have every chapter of the handbook read", ("delegate_task", {"tasks": FAN_OUT})
+
+    def answer(request: dict):
+        if _last(request).get("role") != "user" or text not in str(_last(request).get("content")):
+            return fake.Text("done")
+        return fake.ToolCall("policy_channel_history", {"limit": 5}, parallel=[call]) if with_plugin else fake.ToolCall(*call)
+    read = _keys_read(monkeypatch, "delegation")
+    with fake.FakeLLMServer(answer, aux=answer) as srv:  # a request without tools is answered by ``aux``
+        store, agent = _member_agent(w, source, srv, home)
+        history, _system = _session_turn(home, srv, agent, text, [])
+        agent.close()
+        store.close()
+        given = {t["function"]["name"] for r in srv.requests for t in r["body"].get("tools") or []}
+    results = [str(m.get("content")) for m in history if m.get("role") == "tool"]
+    known = set(SUBAGENTS) & set(DEFAULT_CONFIG["delegation"])           # 1.1.0 and older have only the first
+    hermes.write_report(f"delegation-in-a-turn-{twin}", {"read": sorted(read), "given": sorted(given), "results": results})
+    if twin == "red_without_the_two_lists":
+        assert "delegate_task" in given and any("Too many tasks" in r for r in results), (given, results)
+        assert known <= read, read                       # the call is judged by the settings, and the reading is seen
+        return
+    assert "delegate_task" not in given and bool(given) == with_plugin, given        # (Hermes' tool_search bridge as well)
+    assert len(results) == 1 + with_plugin, results      # each call has its answer, delegate_task's names no such tool
+    assert sum("delegate_task' does not exist" in r for r in results) == 1, results
+    assert read <= TURN_READS and ("max_concurrent_children" in read) == with_plugin, read
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_red_the_subagent_of_a_review_starts_others_only_past_the_depth_the_check_lets_through(
+        hermes, tmp_path, monkeypatch, depth):
+    """``/review`` starts a subagent without delegate_task (``agent/review_engine.py:start_review``), for a member only
+    where the operator's ``user_allowed_commands`` names it. With ``delegation.max_spawn_depth`` over 1 Hermes gives that one
+    the tool, whatever toolsets the profile turns off (``agent/subagents/toolsets.py``), and the block's other limits count. Red on
+    4.2.12: the check passed both."""
+    from agent.review_engine import start_review
+    from gateway.run import _profile_runtime_scope
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, lambda doc: doc.setdefault("delegation", {}).update({**SUBAGENTS, "max_spawn_depth": depth}))
+    assert [f.path for f in _check(w).findings] == (["delegation.max_spawn_depth"] if depth > 1 else [])
+    home, source = _home(w), _member_source(w, 462)
+    _turn_tools(w, source)                               # Hermes loads the profile's plugins, as before a turn
+    fake = _fake_llm(hermes, monkeypatch)
+    reviews: list[set] = []
+
+    def answer(request: dict):
+        if "spawned by the /review command" in json.dumps(request["body"].get("messages")):
+            reviews.append({t["function"]["name"] for t in request["body"].get("tools") or []})
+        return fake.Text("done")
+    with fake.FakeLLMServer(answer, aux=answer) as srv:
+        store, agent = _member_agent(w, source, srv, home)
+        history, _system = _session_turn(home, srv, agent, "hello there", [])
+        with _profile_runtime_scope(home):
+            started = start_review(agent, history, "look at it again")
+        deadline = time.monotonic() + 60
+        while not reviews and time.monotonic() < deadline:
+            time.sleep(0.05)
+        agent.close()
+        store.close()
+    assert reviews, started                              # the subagent asked the model
+    assert ("delegate_task" in reviews[0]) == (depth > 1), reviews
+
+
+# ── the folder of the browser on the profile's Bot Desktop ──────────────────────────────────────────────────
+
+def _below(where, *homes) -> str:
+    """``where`` relative to the first of ``homes`` it is in."""
+    where = Path(os.path.normpath(where))
+    home = next((h for h in map(Path, homes) if where.is_relative_to(h)), None)
+    assert home is not None, where                       # a folder outside every Hermes home: read how it can be named
+    return where.relative_to(home).as_posix()
+
+
+def test_every_folder_whose_files_hermes_hands_out_is_one_the_browsers_folder_is_refused_in(hermes, tmp_path, monkeypatch):
+    """The folders Hermes attaches files from under ``gateway.strict``, and those a member's ``@file:`` may name by an
+    absolute path: Hermes' own lists, asked for the member profile. Each by its whole path, since each can be a link."""
+    from dsp.managed import restricted
+    from gateway.platforms import base as media
+    from gateway.run import _profile_runtime_scope
+    try:
+        from terminal_backends import credential_files
+    except ImportError:                                  # 0.23.2
+        from tools import credential_files
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    monkeypatch.setattr(media, "_HERMES_ROOT", w.root)
+    (w.root / "kanban" / "boards" / "b1").mkdir(parents=True)
+    (w.root / "kanban" / "boards" / "b1" / "kanban.db").write_bytes(b"")
+    with _profile_runtime_scope(_home(w)):
+        roots = media._media_delivery_allowed_roots()
+    seen = {_below(root, *(w.root / "profiles").iterdir(), w.root, media._HERMES_HOME) for root in roots}
+    seen |= {name for pair in credential_files._CACHE_DIRS for name in pair}
+    hermes.write_report("folders-members-can-read", {"folders": sorted(seen)})
+    board = "kanban/boards/b1/attachments"
+    assert {"cache/documents", "downloads/connectors", board, "image_cache", "attachments"} <= seen, seen  # they were read
+    assert seen - {board} <= set(restricted.HANDED_OUT), sorted(seen - {board} - set(restricted.HANDED_OUT))
+    for name in seen:                                    # each a link of its own to another disk
+        disk = tmp_path / "disk" / name.replace("/", "-")
+        disk.mkdir(parents=True)
+        (w.root / name).parent.mkdir(parents=True, exist_ok=True)
+        if not (w.root / name).exists():
+            (w.root / name).symlink_to(disk)
+            assert restricted.browser_folder_problem(_home(w), str(disk / "browser")), name
+
+
+@pytest.mark.parametrize("folder, reaches", [("cache/documents/browser", True), ("{root}/cache/documents/browser", True),
+                                             ("{disk}/documents/browser", True), ("{linked}", True), ("browser", False),
+                                             ("bot-desktop/browser-profile", False), ("{disk}-of-mine/browser", False)])
+def test_red_the_logins_of_a_member_profiles_browser_in_a_media_cache_are_a_file_hermes_attaches(
+        hermes, tmp_path, monkeypatch, folder, reaches):
+    """``browser.user_data_dir`` names the folder of the browser a person opens on the profile's Bot Desktop
+    (``profile_dir``). In a media cache Hermes attaches its files to an answer that names them; the check refuses the
+    folder there, and passes one Hermes keeps to itself. Red on 4.2.12: the check passed both."""
+    from gateway.platforms import base as media
+    from gateway.run import _profile_runtime_scope
+    try:
+        from browser.desktop_profile import profile_dir
+    except ImportError:                                  # 0.23.2
+        from tools.bot_desktop.browser import profile_dir
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    monkeypatch.setattr(media, "_HERMES_ROOT", w.root)
+    monkeypatch.setattr(media, "MEDIA_DELIVERY_SAFE_ROOTS", tuple(
+        w.root / Path(r).relative_to(media._HERMES_HOME) for r in media.MEDIA_DELIVERY_SAFE_ROOTS))   # set at its import
+    disk = tmp_path / "disk"                             # the profile's cache is kept on another disk
+    if (_home(w) / "cache").exists():
+        (_home(w) / "cache").rename(disk)
+    else:
+        disk.mkdir()
+    (_home(w) / "cache").symlink_to(disk)
+    linked = tmp_path / "private" / "browser"            # and an older cache of the root leads into the browser's folder
+    if folder == "{linked}":
+        shutil.rmtree(w.root / "image_cache", ignore_errors=True)
+        (w.root / "image_cache").symlink_to(linked / "Default")
+    folder = folder.format(root=w.root, disk=disk, linked=linked)
+    _edit_member_config(w, lambda doc: doc.setdefault("browser", {}).update(user_data_dir=folder))
+    with _profile_runtime_scope(_home(w)):
+        cookies = Path(profile_dir()) / "Default" / "Cookies"
+        cookies.parent.mkdir(parents=True)
+        cookies.write_text("a login", encoding="utf-8")
+        attached = media.validate_media_delivery_path(str(cookies))
+    assert (attached is not None) == reaches, attached
+    result = _check(w)
+    assert [f.path for f in result.findings] == (["browser.user_data_dir"] if reaches else []), result.problems

@@ -24,11 +24,40 @@ type confirmInput struct {
 	PayloadHash string `json:"payload_hash" jsonschema:"the payload_hash returned by a staged store, update or archive call — confirming executes that exact server-held write"`
 }
 
+// confirmNoStage opens every answer to a hash without an open stage.
+const confirmNoStage = "no confirmable staged write for this payload_hash: "
+
 // confirmNotFoundMsg is the ONE generic miss answer (D1-M4): unknown hash,
-// expired stage, already-consumed stage and a stage owned by another key are
+// already-consumed stage and a stage owned by another key are
 // indistinguishable on purpose — the confirm surface must not be an oracle
 // over other principals' staged writes.
-const confirmNotFoundMsg = "no confirmable staged write for this payload_hash (unknown, expired, already confirmed, or staged under a different key)"
+//
+// A client that lost the answer of its confirm asks again and lands here when
+// the write was executed. It knows that it staged the hash, and for a hash of
+// its own the answer is certain: a stage is consumed by the transaction of its
+// write only (store.SpendPendingWrite), one that did not write stays open, and
+// one that expired or was refused has an answer of its own (missMsg).
+const confirmNotFoundMsg = confirmNoStage + "if this key staged it, it was confirmed and its write was executed, so do not stage it again " +
+	"(a hash that is unknown, was staged under a different key, or is older than the retention of staged writes answers the same)"
+
+// missMsg is the answer to a hash without an open stage: the generic one, or
+// for a stage that expired or was refused (confirmLapsed) that its write was
+// not executed.
+func (o confirmOutcome) missMsg() string {
+	switch {
+	case o.Lapsed == nil:
+		return confirmNotFoundMsg
+	case o.Lapsed.Refused:
+		return confirmNoStage + "its confirm was refused and nothing of it is written — stage the corrected write"
+	}
+	return confirmNoStage + fmt.Sprintf("it expired at %s and nothing of it is written — stage the write again",
+		o.Lapsed.ExpiresAt.UTC().Format(time.RFC3339))
+}
+
+// confirmAgain ends the answer to a confirm that failed without a refusal, on
+// both surfaces: the stage is spent only with its write, so the next confirm
+// of the hash decides it.
+const confirmAgain = "confirm the same payload_hash again: that executes it, or answers that it was executed"
 
 // mcpStageStore is the D-W5 branch for flagged keys: run EVERY direct-path
 // write gate first (D1-M2 — the staged card is a promise that the confirmed
@@ -115,12 +144,12 @@ func mcpStageStore(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inpu
 	}
 
 	pw, err := store.StagePendingWrite(ctx, cfg.Pool, ar.ApiKeyID, res.WriteScope, "store", "mcp", canonical, hash, ttl)
-	noteToolStaged(ctx, err, false)
+	noteToolStaged(ctx, err)
 	if rej := requestKeyGoneReject(err); rej != nil {
 		return errResultReject(rej), nil, nil // the key was deleted while the request ran (issue #555)
 	}
 	if err != nil {
-		logRequestError(ctx, "mcp: stage pending write failed", "error", err, "write_outcome", statementOutcome(err), "request_id", reqID)
+		logRequestError(ctx, "mcp: stage pending write failed", "error", err, "write_outcome", writeOutcome(err), "request_id", reqID)
 		return classInternal.errResult("stage failed: could not persist the staged write"), nil, nil
 	}
 
@@ -138,8 +167,11 @@ func mcpStageStore(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inpu
 	// nothing; a re-armed duplicate stage IS a fresh call and is charged like
 	// one. Logged, never fatal: losing an audit row must not turn a persisted
 	// stage into an error result.
-	if err := store.LogAccess(ctx, cfg.Pool, ar.ApiKeyID, "", "write"); err != nil {
-		logRequestError(ctx, "mcp: staged write log error", "error", err, "request_id", reqID)
+	// The card is committed: its booking does not end with the client.
+	bctx, booked := followUpContext(ctx)
+	defer booked()
+	if err := store.LogAccess(bctx, cfg.Pool, ar.ApiKeyID, "", "write"); err != nil {
+		logRequestError(bctx, "mcp: staged write log error", "error", err, "request_id", reqID)
 	}
 
 	expiry := "never (writes.confirm_ttl = 0)"
@@ -219,15 +251,15 @@ func mcpConfirmHandler(cfg MCPConfig) mcp.ToolHandlerFor[confirmInput, any] {
 				Content: []mcp.Content{textContent(fmt.Sprintf("Confirmed and %s: %s (id: %s, category: %s%s)", verb, out.Block.Title, out.Block.ID, out.Block.Category,
 					supersedesSuffix(out.Supersedes)))},
 			}, nil, nil
-		case confirmMiss:
-			return errResult(confirmNotFoundMsg), nil, nil
+		case confirmMiss, confirmLapsed:
+			return errResult(out.missMsg()), nil, nil
 		case confirmScopeRejected:
 			return errResult(out.scopeRejectMsg()), nil, nil
 		case confirmClaimRejected, confirmExecRejected:
 			// Same code the stage gates (claim) or the direct update (#227
 			// identity collision) carry on this surface
 			// (structuredContent.code), same prose. A claim rejection keeps
-			// the card; an execute rejection consumed it, and says so.
+			// the card; an execute rejection ended it, and says so.
 			return errResultReject(out.Reject), nil, nil
 		case confirmTOCTOUGone:
 			return errResult(out.Item+confirmTOCTOUGoneMsg(out.Op)), nil, nil
@@ -240,11 +272,11 @@ func mcpConfirmHandler(cfg MCPConfig) mcp.ToolHandlerFor[confirmInput, any] {
 		case confirmExecErr:
 			// A server fault, logged by executeConfirm with its cause: the
 			// answer stays opaque, as on REST /api/confirm (issue #275).
+			noun := "write"
 			if out.Op == "update" || out.Op == store.OpArchive {
-				noun := confirmBlockOpNoun(out.Op)
-				return errResult(fmt.Sprintf("confirmed %s failed to execute: internal error — the stage token is consumed; re-stage the %s", noun, noun)), nil, nil
+				noun = confirmBlockOpNoun(out.Op)
 			}
-			return errResult("confirmed write failed to execute: internal error — the stage token is consumed; re-stage the write"), nil, nil
+			return errResult(fmt.Sprintf("confirmed %s failed to execute: internal error — %s", noun, confirmAgain)), nil, nil
 		case confirmExecGone:
 			if out.Op == store.OpBlobLink {
 				return errResult("confirmed blob_link failed to execute: blob no longer accessible — the stage token is consumed; re-stage the link"), nil, nil

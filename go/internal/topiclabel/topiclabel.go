@@ -47,6 +47,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/clustersql"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/visibility"
@@ -137,6 +138,9 @@ type Deps struct {
 	// = no floor configured. The scheduler sets the floor of the tick's tenant,
 	// its rows at every one of its scopes folded in (issue #750).
 	Floor func(backends.Sensitivity, string) backends.Sensitivity
+	// WindowFallback is pool.external_num_ctx_fallback: the window a row
+	// that declares none counts with in the prompt's budget (llm.PromptRows).
+	WindowFallback int
 	// Chat is the dispatch seam. Production is chainCall; tests substitute a
 	// fake backend with a call counter, which is the only way the gates can
 	// assert "exactly N calls" instead of "a label appeared".
@@ -300,6 +304,12 @@ var coreTitlesSQL = fmt.Sprintf(coreTitlesTemplate, visibility.TypeVisible("b", 
 // re-selection next tick, for the current core — also when the rebuild in
 // flight rewrote the same core (its new node row is not in this statement's
 // snapshot). Same order as the rebuild: node rows before the topic row.
+//
+// $6 and $7 are the blocks whose titles the prompt was made of and those titles:
+// W5 compares their hash with that of the titles as they are, by the same
+// expression, and flips label_stale on when one changed (issue #452). A title that changed
+// while the model ran is found the same way, since the hash is that of the
+// titles read.
 const writeSQL = `
 WITH core AS (
   SELECT 1 FROM graph_cluster_node
@@ -307,7 +317,9 @@ WITH core AS (
      FOR SHARE)
 UPDATE graph_cluster_topic
    SET label = $2, label_source = 'llm', label_built_at = now(),
-       label_core_hash = $3, label_model = $4, label_attempts = 0, label_stale = false
+       label_core_hash = $3, label_model = $4, label_attempts = 0, label_stale = false,
+       label_title_blocks = $6::uuid[],
+       label_title_hash = (SELECT md5(string_agg(md5(u.title), '' ORDER BY u.id)) FROM unnest($6::uuid[], $7::text[]) AS u(id, title))
  WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
    AND EXISTS (SELECT 1 FROM core)`
 
@@ -315,7 +327,8 @@ UPDATE graph_cluster_topic
 // = the core_hash the selection read, $3 = the topic's scope): the attempt is
 // one at the core the prompt was made of. A rebuild that persisted another
 // core has reset label_attempts for it (W5), and counted unbound a failure
-// over the old core would take one of the new core's three tries.
+// over the old core would take one of the new core's three tries. An attempt
+// that ended with an answer is refuseSQL's.
 const failSQL = `
 WITH core AS (
   SELECT 1 FROM graph_cluster_node
@@ -323,6 +336,31 @@ WITH core AS (
      FOR SHARE)
 UPDATE graph_cluster_topic
    SET label_attempts = label_attempts + 1
+ WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
+   AND EXISTS (SELECT 1 FROM core)`
+
+// refuseSQL records an attempt whose answer was refused (failSQL's guards and
+// parameters) with the input it was made of, the core and the titles ($4 and $5,
+// the blocks and their titles), and how often that input was refused
+// (clustersql.RefusedLabelMark). The same input gives the same kind of answer
+// again, and the rebuild took each stale topic for one with a new input: it gave a
+// refused name three attempts more every time (issue #536). It gives the attempts
+// back but for the refusals now. What failSQL counts is given back: a backend that
+// is down says nothing of the input.
+const refuseSQL = `
+WITH core AS (
+  SELECT 1 FROM graph_cluster_node
+   WHERE scope = $3 AND topic_id = $1::uuid AND core_hash = $2
+     FOR SHARE), shown AS (
+  SELECT ':' || $2 || ':' || md5(string_agg(md5(u.title), '' ORDER BY u.id)) AS input
+    FROM unnest($4::uuid[], $5::text[]) AS u(id, title))
+UPDATE graph_cluster_topic t
+   SET label_attempts = label_attempts + 1,
+       label_title_blocks = $4::uuid[],
+       label_title_hash = '` + clustersql.RefusedLabelMark + `' || (1 +
+         CASE WHEN t.label_title_hash = '` + clustersql.RefusedLabelMark + `' || split_part(t.label_title_hash, ':', 2) || shown.input
+              THEN split_part(t.label_title_hash, ':', 2)::int ELSE 0 END) || shown.input
+  FROM shown
  WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
    AND EXISTS (SELECT 1 FROM core)`
 
@@ -356,14 +394,16 @@ UPDATE graph_cluster_topic
 // documented in docs/operations.md next to the knob.
 //
 // It acknowledges the anchor the selection read, so it is bound to it the way
-// writeSQL is ($2 = that core_hash, $3 = the topic's scope).
+// writeSQL is ($2 = that core_hash, $3 = the topic's scope). The titles of an
+// earlier name go with it: a change of one would bring the topic back every
+// rebuild for another quiesce.
 const quiesceSQL = `
 WITH core AS (
   SELECT 1 FROM graph_cluster_node
    WHERE scope = $3 AND topic_id = $1::uuid AND core_hash = $2
      FOR SHARE)
 UPDATE graph_cluster_topic
-   SET label_core_hash = $2, label_stale = false
+   SET label_core_hash = $2, label_stale = false, label_title_blocks = NULL, label_title_hash = NULL
  WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
    AND EXISTS (SELECT 1 FROM core)`
 
@@ -521,21 +561,32 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	}
 
 	nonce := promptguard.NewNonce() // fresh PER PROMPT — not per run, not per process
-	system, user, prompted, budget := labelPrompt(d.Cfg.Language, nonce, core)
+	budget := llm.PromptRows{Pool: d.Backends, Role: backends.RoleDigest, Required: required,
+		WindowFallback: d.WindowFallback}.Budget(promptguard.BudgetClusterLabel)
+	system, user, prompted, rep := labelPrompt(d.Cfg.Language, nonce, core, budget)
 	if user == "" {
-		// Not one title fits the budget beside the rest of the prompt (#733):
+		slog.Warn("topiclabel: label prompt over its budget, no call",
+			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "dropped", rep.Dropped,
+			"budget", budget, "error", rep.Err)
+		if _, atCeiling, _, _ := labelPrompt(d.Cfg.Language, nonce, core, promptguard.BudgetClusterLabel); atCeiling != "" {
+			// The core has a prompt at the pipeline's ceiling: the windows of the
+			// rows are the reason, not the core (#745). A failed attempt, as the
+			// call a row refused was: it takes the topic out after maxAttempts
+			// until its core drifts, not at once.
+			st.Failed++
+			d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+			return 0
+		}
+		// Not one title fits the ceiling beside the rest of the prompt (#733):
 		// the same core builds the same prompt, so the topic is quiesced like
 		// an empty core instead of being re-selected every interval.
-		slog.Warn("topiclabel: label prompt over its budget, no call",
-			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "dropped", budget.Dropped,
-			"budget", promptguard.BudgetClusterLabel, "error", budget.Err)
 		d.quiesce(ctx, c, st)
 		return 0
 	}
-	if budget.Cut() {
+	if rep.Cut() {
 		slog.Warn("topiclabel: label prompt cut to its budget",
 			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "shown", len(prompted.Titles),
-			"truncated", budget.Truncated, "dropped", budget.Dropped, "budget", promptguard.BudgetClusterLabel)
+			"truncated", rep.Truncated, "dropped", rep.Dropped, "budget", budget)
 	}
 	// The echo gate indexes every sensitive title read, the ones the budget
 	// left out of the prompt included (review of #743): the prompt's top
@@ -563,7 +614,7 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 
 	callCtx, cancel := context.WithTimeout(ctx, callTimeoutOf(d.Cfg))
 	wire := time.Now()
-	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch, budget)
+	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch, rep)
 	took := time.Since(wire)
 	cancel()
 	if err != nil {
@@ -606,21 +657,21 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	}
 	switch rej {
 	case rejectNone:
-		if d.exec(ctx, c, "label", writeSQL, c.topicID, label, c.coreHash, model, c.scope) {
+		if d.exec(ctx, c, "label", writeSQL, c.topicID, label, c.coreHash, model, c.scope, shown, core.Titles) {
 			st.Labeled++
 		}
 	case rejectScan:
 		st.RejectedScan++
 		st.Failed++
-		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+		d.exec(ctx, c, "refused attempt", refuseSQL, c.topicID, c.coreHash, c.scope, shown, core.Titles)
 	case rejectEcho:
 		st.RejectedEcho++
 		st.Failed++
-		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+		d.exec(ctx, c, "refused attempt", refuseSQL, c.topicID, c.coreHash, c.scope, shown, core.Titles)
 	default:
 		st.RejectedShape++
 		st.Failed++
-		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+		d.exec(ctx, c, "refused attempt", refuseSQL, c.topicID, c.coreHash, c.scope, shown, core.Titles)
 	}
 	return took
 }
@@ -773,9 +824,10 @@ func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, syste
 		BlockIDs:   blockIDs,
 		// Provenance: label_model has to name the model that ANSWERED, not the
 		// one the pool would have picked.
-		OnServed: func(_, model string) { served = model },
-		Archive:  arch,
-		Budget:   budget,
+		OnServed:       func(_, model string) { served = model },
+		Archive:        arch,
+		Budget:         budget,
+		WindowFallback: d.WindowFallback,
 	}.Do(ctx, d.Pool, d.Adm)
 	if err != nil {
 		return "", "", err

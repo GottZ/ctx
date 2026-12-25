@@ -227,12 +227,16 @@ type responseWriter struct {
 	// it fails. nil for a writer built outside Logger.
 	reqCtx context.Context
 	// serverDeadline: a write, a flush or a read of the request body failed
-	// on a deadline of the connection while reqCtx was still alive. net/http
+	// on a deadline of the connection while reqCtx was still alive, or the
+	// answer's write deadline ended the request's reads (answer_deadline.go). net/http
 	// then cancels reqCtx exactly as for a client that left, but it was the
 	// server's own deadline (http.Server.WriteTimeout or ReadTimeout, a
 	// stream's SetWriteDeadline window) that ended the request. Atomic: a
 	// stream's heartbeat writes from a goroutine of its own.
 	serverDeadline atomic.Bool
+	// deadline follows the connection's write deadline for the reads that end
+	// with their answer (answer_deadline.go).
+	deadline answerDeadline
 	// verdict is clientGone's answer, fixed by Logger when the handler
 	// returned (issue #453): net/http then cancels reqCtx with the same plain
 	// cancellation a client that leaves causes (server.go: w.cancelCtx after
@@ -437,7 +441,8 @@ func (rw *responseWriter) Unwrap() http.ResponseWriter {
 // (responseWriter.clientGone, issue #417) is logged with status 499
 // (StatusClientClosedRequest) and the status the handler wrote into the dead
 // connection as handler_status — 0 when it wrote nothing (issue #453);
-// nothing reached the client. Every other
+// nothing reached the client. A request whose read the answer's write deadline
+// ended (answer_deadline.go) carries answer_deadline=true. Every other
 // request keeps its line byte for byte. The writer travels in the request
 // context, so a handler's error line can ask the same question
 // (logRequestError).
@@ -445,11 +450,13 @@ func Logger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK, reqCtx: r.Context(), start: start}
-		inner := r.WithContext(pgxdb.WithAcquireWaitNoter(context.WithValue(r.Context(), requestLogKey{}, rw), rw))
+		rw.deadline.at = serverWriteDeadline(r, start)
+		inner := r.WithContext(pgxdb.WithAwaitedCommit(pgxdb.WithAcquireWaitNoter(context.WithValue(r.Context(), requestLogKey{}, rw), rw)))
 		if r.Body != nil && r.Body != http.NoBody {
 			inner.Body = &requestBody{ReadCloser: r.Body, rw: rw}
 		}
 
+		defer rw.leaveDeadline()
 		next.ServeHTTP(rw, inner)
 		left := rw.settle()
 
@@ -463,6 +470,9 @@ func Logger(next http.Handler) http.Handler {
 			if w := rw.waitedFor(); w != "" {
 				log, gone = slog.Warn, append(gone, "waited_for", w)
 			}
+		}
+		if rw.deadline.readEnded() {
+			gone = append(gone, "answer_deadline", true)
 		}
 		log("http request", append([]any{
 			"method", r.Method,

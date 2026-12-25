@@ -18,6 +18,10 @@
 // is the same search on the store without the never-ranked rows, scaled by the
 // ratio of the two heaps (the matching ranked rows lie on more heap pages
 // there), plus a quarter.
+//
+// The statement is explained as it stands, without the planner settings a
+// search runs it under; TestSearchRankedFullTextFrequentWord explains it with
+// them.
 package store_test
 
 import (

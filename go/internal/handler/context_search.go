@@ -42,9 +42,18 @@ func (h *SearchHandler) typeSnapshot(ctx context.Context) *blocktype.Set {
 }
 
 type searchRequest struct {
-	Query    string   `json:"query"`
-	Category string   `json:"category"`
-	Tags     []string `json:"tags"`
+	Query    string `json:"query"`
+	Category string `json:"category"`
+	// Title (#343): only the blocks with exactly this title, compared by its
+	// bytes. "" and absent = no filter, and the answer echoes the key only when
+	// it was given, so a caller can tell a server that applied it from one that
+	// does not know the field.
+	Title string `json:"title"`
+	// RootSession (#343): only the checkpoint blocks of this root session, the
+	// metadata.root_session_id of its checkpoint head; refused unless types is
+	// ["checkpoint"]. "" and absent = no filter, echoed as title is.
+	RootSession string   `json:"root_session"`
+	Tags        []string `json:"tags"`
 	// TagsAll (#219): only blocks that carry every one of these tags; `tags`
 	// keeps its overlap meaning, and both given means both apply. Absent =
 	// no filter, and the answer echoes the key only when it was given.
@@ -102,6 +111,8 @@ func (req searchRequest) coreArgs(limit int, compact bool, after *store.SearchCu
 	return searchArgs{
 		Query:             req.Query,
 		Category:          req.Category,
+		Title:             req.Title,
+		RootSession:       req.RootSession,
 		Cluster:           req.Cluster,
 		Tags:              req.Tags,
 		TagsAll:           req.TagsAll,
@@ -214,6 +225,7 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// offers it today (the MCP tool keeps its argument set), so it is set here
 	// rather than as a nil-able parameter every transport has to pass.
 	a.Sensitivity = sensitivity
+	a.WorkMemMaxKB = cfgSnap.Search.WorkMemMaxKB()
 	page, err := executeSearch(ctx, h.pool, h.typeSnapshot(ctx), authResult, a)
 	if err != nil {
 		var rejected *searchRejected
@@ -290,6 +302,20 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// the core ran; a request that got here passed its form check.
 	if clusterFacet := clusterFacetOf(a.FacetEnabled, a.Cluster); clusterFacet != nil {
 		filters["cluster"] = *clusterFacet
+	}
+	// types_left_out (#342) names the part of types_exclude this request did not
+	// ask for, so a client can tell "nothing matches" from "nothing matches in
+	// the types that were searched". Absent while the setting leaves none out.
+	if len(page.TypesLeftOut) > 0 {
+		filters["types_left_out"] = page.TypesLeftOut
+	}
+	// title (#343) the same way: a request without it answers the filters
+	// object it answered before.
+	if req.Title != "" {
+		filters["title"] = req.Title
+	}
+	if req.RootSession != "" { // and root_session (#343)
+		filters["root_session"] = req.RootSession
 	}
 	// tags_all (#219) the same way: echoed when it ran, absent otherwise, so a
 	// request without it answers the filters object it answered before.

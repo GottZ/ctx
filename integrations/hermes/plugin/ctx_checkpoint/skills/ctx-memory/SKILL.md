@@ -1,7 +1,7 @@
 ---
 name: ctx-memory
 description: "Use the ctx knowledge store as long-term memory and evidence layer: query as a question, search to browse, get by id, verify before acting, persist one durable fact per block."
-version: 0.21.2
+version: 0.21.5
 author: ctx (GottZ/ctx)
 license: MPL-2.0
 metadata:
@@ -106,20 +106,24 @@ explicit stores so provenance tags stay consistent (`source:hermes`, `profile:<n
   session; where the prompt lacks it, the compaction receipt has it. To read it, `get` the head →
   `metadata.latest_manifest_id` → `get` that manifest → `metadata.source_block_ids` are
   the parts (`metadata.parent_manifest_id` leads to the checkpoint before). To find a
-  passage, search category `compaction-checkpoints` with its words (`<words>`) and the type
-  filter `checkpoint` (ctx may leave checkpoint blocks out of a search that names no type); a part is
-  stored once per identical write and other conversations' manifests may list it too, so a
-  hit is from this conversation when one of its manifests lists the hit's id. The search
-  answers its top matches only and other conversations' parts can fill them: without a
-  verified hit, `get` the parts the manifest lists (and those of the manifests along
-  `parent_manifest_id`) before concluding the passage is not saved. With memory
+  passage, search category `compaction-checkpoints` with its words (`<words>`), the type
+  filter `checkpoint` and `root_session`, the conversation's root session id (`root_session_id`
+  in the head's metadata, exactly as it stands there; not the token of the title, and never
+  `unknown`, which holds every conversation without an id): every hit in the head's `scope` is from
+  that conversation. An older ctx searches the saved turns of every conversation instead: then a hit
+  is from this one only when one of its manifests lists the hit's id, and other conversations'
+  parts can fill the top matches. Without a hit (there: without a verified one), `get` the parts
+  the manifest lists (and those of the manifests along `parent_manifest_id`) before concluding
+  the passage is not saved. With memory
   features off, the tools are the ctx MCP server's `mcp__<server>__get` (`id`) and
-  `mcp__<server>__search` (`category`, `query`, `types: ["checkpoint"]`; a ctx server
-  older than this filter refuses it — then search without `types`, its answer holds the
+  `mcp__<server>__search` (`category`, `query`, `types: ["checkpoint"]`, `root_session` where the
+  tool has that parameter; an even older ctx refuses the type too — then search without
+  `types`, its answer holds the
   checkpoint blocks); server `ctx` gives `mcp__ctx__get`, server `ctx-prod` gives
   `mcp__ctx_prod__get` (Hermes turns `-` into `_`). With memory features on, use
   `ctx_get` and `ctx_search` with `types: ["checkpoint"]` (named types replace the
-  default exclusion, which leaves checkpoint blocks out). Parts are long (up to ~36k characters each): search
+  default exclusion, which leaves checkpoint blocks out) and `root_session`; an answer that was not
+  narrowed to the conversation starts with a `session_note`. Parts are long (up to ~36k characters each): search
   first, then read the hits. A root session id outside `[A-Za-z0-9_.-]` or longer than 48
   characters (Hermes' `local-<sha256>` ids among them) appears in the title sanitized
   (`_` for other characters), cut and with an 8-character hash suffix; the full id is in

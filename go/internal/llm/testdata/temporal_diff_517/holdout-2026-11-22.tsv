@@ -7,11 +7,11 @@ Wer hat am Donnerstag die Migration eingespielt?	["Donnerstag|2026-11-19..|past"
 Was ging am Freitag schief?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Woran haben wir am Samstag gearbeitet?	["Samstag|2026-11-21..|past"] linear=0.60,weekday=0.40
 Welche Bugs wurden am Wochenende gefixt?	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
-Was ist im Oktober passiert?	nil
-Welche Releases gab es im September?	nil
-Was hatten wir im Dezember entschieden?	nil
-Was wurde im Dezember beschlossen?	nil
-Welche Server sind im Juli ausgefallen?	nil
+Was ist im Oktober passiert?	nil	fixed	["im oktober|2026-10-01..2026-10-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Welche Releases gab es im September?	nil	fixed	["im september|2026-09-01..2026-09-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was hatten wir im Dezember entschieden?	nil	fixed	["im dezember|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was wurde im Dezember beschlossen?	nil	fixed	["im dezember|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Welche Server sind im Juli ausgefallen?	nil	fixed	["im juli|2026-07-01..2026-07-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Wann hatte Damien am Dienstag den Hotfix eingespielt	["Dienstag|2026-11-17..|past"] linear=0.60,weekday=0.40
 Am Montag hat jemand die Config kaputt gemacht, wer war das?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Montag deployment kaputt gegangen?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
@@ -24,39 +24,39 @@ Was hat sich am Wochenende am Index verändert?	["am Wochenende|2026-11-21..2026
 Zeig mir, was am Freitag gepusht wurde	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Ich will wissen, welche Commits am Montag gepusht wurden.	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Kannst du nachsehen, ob am Dienstag jemand den Cache geleert hat?	["Dienstag|2026-11-17..|past"] linear=0.60,weekday=0.40
-Weißt du noch, was wir im August besprochen hatten?	nil
+Weißt du noch, was wir im August besprochen hatten?	nil	fixed	["im august|2026-08-01..2026-08-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Mich interessiert, warum der Deploy am Mittwoch fehlschlug.	["Mittwoch|2026-11-18..|past"] linear=0.60,weekday=0.40
 Was hat Jan am Donnerstag reviewed?	["Donnerstag|2026-11-19..|past"] linear=0.60,weekday=0.40
 Welche Configs wurden am Samstag überschrieben?	["Samstag|2026-11-21..|past"] linear=0.60,weekday=0.40
-Wer verstand im Oktober noch die Retry-Logik?	nil
-Wir schrieben im Juni einen Migrationsplan, wo liegt der?	nil
-Welche Entscheidung fiel im März zum Schema?	nil
+Wer verstand im Oktober noch die Retry-Logik?	nil	fixed	["im oktober|2026-10-01..2026-10-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Wir schrieben im Juni einen Migrationsplan, wo liegt der?	nil	fixed	["im juni|2026-06-01..2026-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Welche Entscheidung fiel im März zum Schema?	nil	fixed	["im märz|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Wer nahm am Montag den alten Server vom Netz?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was lief am Wochenende im Cron?	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
 Was war am Dienstag mit dem Ollama los?	["Dienstag|2026-11-17..|past"] linear=0.60,weekday=0.40
 Wie oft ist der Guard am Freitag angesprungen?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Warum sind am Mittwoch so viele Requests abgelehnt worden?	["Mittwoch|2026-11-18..|past"] linear=0.60,weekday=0.40
-Welche Migrationen hatten wir im Februar zurückgerollt?	nil
+Welche Migrationen hatten wir im Februar zurückgerollt?	nil	fixed	["im februar|2026-02-01..2026-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 am freitag was kaputt gemacht?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 wer hat am montag den master force-gepusht	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Hat jemand am Donnerstag die Backups geprüft?	["Donnerstag|2026-11-19..|past"] linear=0.60,weekday=0.40
 Sind am Wochenende Alerts gekommen?	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
-Wurde im Mai das Embedding-Modell gewechselt?	nil
-Wurden im April die Keys rotiert?	nil
+Wurde im Mai das Embedding-Modell gewechselt?	nil	fixed	["im mai|2026-05-01..2026-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Wurden im April die Keys rotiert?	nil	fixed	["im april|2026-04-01..2026-04-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Gab es am Dienstag einen Ausfall?	["Dienstag|2026-11-17..|past"] linear=0.60,weekday=0.40
 War der Spark am Samstag erreichbar?	["Samstag|2026-11-21..|past"] linear=0.60,weekday=0.40
 Wer hatte am Mittwoch Rufbereitschaft gehabt?	["Mittwoch|2026-11-18..|past"] linear=0.60,weekday=0.40
 Welche Fehler traten am Donnerstag in den Logs auf?	["Donnerstag|2026-11-19..|past"] linear=0.60,weekday=0.40
 Wann genau startete der Container am Freitag neu?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
-Was haben wir im Januar migriert?	nil
-Was ist im Dezember schiefgelaufen?	nil
-Was ging im Dezember live?	nil
-Welche Features sind im Dezember released worden?	nil
+Was haben wir im Januar migriert?	nil	fixed	["im januar|2026-01-01..2026-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was ist im Dezember schiefgelaufen?	nil	fixed	["im dezember|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was ging im Dezember live?	nil	fixed	["im dezember|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Welche Features sind im Dezember released worden?	nil	fixed	["im dezember|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was wurde von Montag bis Freitag deployed?	["von montag bis freitag deployed?|2026-11-16..2026-11-20|range"] linear=0.60,weekday=0.40
 Welche Issues haben wir von Dienstag bis Samstag abgearbeitet?	["von dienstag bis samstag abgearbeitet?|2026-11-17..2026-11-21|range"] linear=0.60,weekday=0.40
 Wer committete am Montag die kaputten Tests?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was hat Damien am Wochenende gemerged	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
-Was gab's im Oktober Neues?	nil
+Was gab's im Oktober Neues?	nil	fixed	["im oktober|2026-10-01..2026-10-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was hab ich am Dienstag eigentlich gemacht	["Dienstag|2026-11-17..|past"] linear=0.60,weekday=0.40
 Was ham wir am mitwoch gefixt	nil
 Letzten Freitag – was wurde da abgekündigt?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
@@ -73,28 +73,28 @@ Wer hat am Donnerstag Rufbereitschaft?	["Donnerstag|2026-11-26..|future"] linear
 Wer übernimmt am Freitag das Release?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
 Was machen wir am Wochenende mit dem Wartungsfenster?	["am Wochenende|2026-11-28..2026-11-29|future"] weekday=1.00
 Was wird am Montag deployed?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
-Was wird im Dezember released?	nil
-Welche Migrationen werden im Januar eingespielt?	nil
-Was haben wir im Dezember vor?	nil
+Was wird im Dezember released?	nil	fixed	["im dezember|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Welche Migrationen werden im Januar eingespielt?	nil	fixed	["im januar|2027-01-01..2027-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was haben wir im Dezember vor?	nil	fixed	["im dezember|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was haben wir für März geplant?	nil
-Was ist für März geplant?	nil
-Ist das Upgrade für Februar geplant?	nil
+Was ist für März geplant?	nil	fixed	["für märz|2027-03-01..2027-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Ist das Upgrade für Februar geplant?	nil	fixed	["für februar|2027-02-01..2027-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Steht am Mittwoch noch ein Review an?	["Mittwoch|2026-11-25..|future"] linear=0.60,weekday=0.40
 Wann soll am Dienstag der Freeze beginnen?	["Dienstag|2026-11-24..|future"] linear=0.60,weekday=0.40
 Müssen wir am Freitag die Zertifikate erneuern?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
 Können wir am Samstag den Server neu starten?	["Samstag|2026-11-28..|future"] linear=0.60,weekday=0.40
-Sollen wir im April auf PG 19 gehen?	nil
-Werden wir im Mai die Lizenz verlängern?	nil
+Sollen wir im April auf PG 19 gehen?	nil	fixed	["im april|2027-04-01..2027-04-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Werden wir im Mai die Lizenz verlängern?	nil	fixed	["im mai|2027-05-01..2027-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Wird der Spark am Donnerstag gewartet?	["Donnerstag|2026-11-26..|future"] linear=0.60,weekday=0.40
 Was läuft von Montag bis Mittwoch im Wartungsfenster?	["von montag bis mittwoch im wartungsfenster?|2026-11-23..2026-11-25|range"] linear=0.60,weekday=0.40
 Wer ist von Dienstag bis Freitag im Urlaub?	["von dienstag bis freitag im urlaub?|2026-11-24..2026-11-27|range"] linear=0.60,weekday=0.40
 Ist der Cluster am Montag schon migriert?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Ist das Backup für Mittwoch eingeplant?	["Mittwoch|2026-11-25..|future"] linear=0.60,weekday=0.40
 Welche Tickets sind für Freitag eingeplant?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
-Wir wollen im Juni refactoren, was muss vorher passieren?	nil
+Wir wollen im Juni refactoren, was muss vorher passieren?	nil	fixed	["im juni|2027-06-01..2027-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Ich plane am Donnerstag ein Rollback, was muss ich beachten?	["Donnerstag|2026-11-26..|future"] linear=0.60,weekday=0.40
 Wann beginnt am Montag der Deploy?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
-Was kommt im Dezember auf uns zu?	nil
+Was kommt im Dezember auf uns zu?	nil	fixed	["im dezember|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Geht der neue Release am Dienstag raus?	["Dienstag|2026-11-24..|future"] linear=0.60,weekday=0.40
 Fällt das Meeting am Mittwoch aus?	["Mittwoch|2026-11-25..|future"] linear=0.60,weekday=0.40
 Wer spielt am Freitag das Update ein?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
@@ -103,10 +103,10 @@ Was ist bis Mittwoch fertig zu machen?	["bis mittwoch fertig zu|2026-11-22..2026
 Wird bis Donnerstag gemerged?	["bis donnerstag gemerged?|2026-11-22..2026-11-26|range"] linear=0.80,month=0.20
 Bis Montag muss der Fix gepusht sein – wer macht das?	["bis montag muss der|2026-11-22..2026-11-23|range"] linear=0.80,month=0.20
 Bis Dienstag sollte alles refactored sein, schaffen wir das?	["bis dienstag sollte alles|2026-11-22..2026-11-24|range"] linear=0.80,month=0.20
-Was ist im Januar fällig?	nil
-Welche Zertifikate laufen im Februar ab?	nil
-Welche Lizenzen laufen im Dezember aus?	nil
-Was steht im Oktober an?	nil
+Was ist im Januar fällig?	nil	fixed	["im januar|2027-01-01..2027-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Welche Zertifikate laufen im Februar ab?	nil	fixed	["im februar|2027-02-01..2027-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Welche Lizenzen laufen im Dezember aus?	nil	fixed	["im dezember|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was steht im Oktober an?	nil	fixed	["im oktober|2027-10-01..2027-10-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 was steht am samstag so an	["Samstag|2026-11-28..|future"] linear=0.60,weekday=0.40
 samstag wartung geplant?	["Samstag|2026-11-28..|future"] linear=0.60,weekday=0.40
 montag release?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
@@ -115,14 +115,14 @@ Hast du am Mittwoch Zeit für ein Review?	["Mittwoch|2026-11-25..|future"] linea
 Habt ihr am Freitag Deploy-Freeze?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
 Sind am Donnerstag Deploys erlaubt?	["Donnerstag|2026-11-26..|future"] linear=0.60,weekday=0.40
 Ist am Wochenende jemand erreichbar?	["am Wochenende|2026-11-28..2026-11-29|future"] weekday=1.00
-Was erwartet uns im März?	nil
-Was werden wir im April angehen?	nil
-Wann wird im Mai das Audit durchgeführt?	nil
+Was erwartet uns im März?	nil	fixed	["im märz|2027-03-01..2027-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was werden wir im April angehen?	nil	fixed	["im april|2027-04-01..2027-04-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Wann wird im Mai das Audit durchgeführt?	nil	fixed	["im mai|2027-05-01..2027-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was haben wir am Montag auf dem Plan?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Was hat am Dienstag Priorität?	["Dienstag|2026-11-24..|future"] linear=0.60,weekday=0.40
-Wer hat im Dezember Bereitschaft?	nil
+Wer hat im Dezember Bereitschaft?	nil	fixed	["im dezember|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was gibt es am Freitag zu tun?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
-Welche Deadlines liegen im Januar?	nil
+Welche Deadlines liegen im Januar?	nil	fixed	["im januar|2027-01-01..2027-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was wollen wir von Mittwoch bis Freitag schaffen?	["von mittwoch bis freitag schaffen?|2026-11-25..2026-11-27|range"] linear=0.60,weekday=0.40
 Ab Montag gilt der neue Freeze, was heißt das?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 What did we deploy on Monday?	["Monday|2026-11-16..|past"] linear=0.60,weekday=0.40
@@ -131,11 +131,11 @@ Which PRs were merged on Wednesday?	["Wednesday|2026-11-18..|past"] linear=0.60,
 Who broke the build on Thursday?	["Thursday|2026-11-19..|past"] linear=0.60,weekday=0.40
 What went wrong on Friday?	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
 What did we work on over the weekend?	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
-What happened in October?	nil
-Which releases shipped in September?	nil
-What had we decided in December?	nil
-What was decided in December?	nil
-Which servers went down in July?	nil
+What happened in October?	nil	fixed	["in october|2026-10-01..2026-10-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Which releases shipped in September?	nil	fixed	["in september|2026-09-01..2026-09-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+What had we decided in December?	nil	fixed	["in december|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+What was decided in December?	nil	fixed	["in december|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Which servers went down in July?	nil	fixed	["in july|2026-07-01..2026-07-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Have we rotated the keys since Monday?	["since monday?|2026-11-16..2026-11-22|range"] linear=0.80,month=0.20
 What has changed since Tuesday?	["since tuesday?|2026-11-17..2026-11-22|range"] linear=0.80,month=0.20
 What has been deployed since Wednesday?	["since wednesday?|2026-11-18..2026-11-22|range"] linear=0.80,month=0.20
@@ -150,29 +150,29 @@ Was the cache cleared on Wednesday?	["Wednesday|2026-11-18..|past"] linear=0.60,
 Was ollama slow on friday?	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
 Was it slow on Friday?	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
 Were the alerts noisy on the weekend?	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
-Was latency high in August?	nil
-Was retrieval broken in June?	nil
+Was latency high in August?	nil	fixed	["in august|2026-08-01..2026-08-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was retrieval broken in June?	nil	fixed	["in june|2026-06-01..2026-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was CI red on Thursday?	["Thursday|2026-11-19..|past"] linear=0.60,weekday=0.40
 Was deploy successful on monday	["Monday|2026-11-16..|past"] linear=0.60,weekday=0.40
-Was rollback needed in March?	nil
+Was rollback needed in March?	nil	fixed	["in march|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was Jan around on Tuesday?	["Tuesday|2026-11-17..|past"] linear=0.60,weekday=0.40
 Why did the container restart on Wednesday?	["Wednesday|2026-11-18..|past"] linear=0.60,weekday=0.40
 When did the guard fire on Saturday?	["Saturday|2026-11-21..|past"] linear=0.60,weekday=0.40
 Who had pushed the hotfix on Thursday?	["Thursday|2026-11-19..|past"] linear=0.60,weekday=0.40
 What had broken by Friday?	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
-Tell me what we shipped in May.	nil
+Tell me what we shipped in May.	nil	fixed	["in may|2026-05-01..2026-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 I need to know which commits landed on Monday	["Monday|2026-11-16..|past"] linear=0.60,weekday=0.40
 Can you check whether someone wiped the cache on Tuesday?	["Tuesday|2026-11-17..|past"] linear=0.60,weekday=0.40
-Do you remember what we discussed in April?	nil
-Did we upgrade Postgres in February?	nil
+Do you remember what we discussed in April?	nil	fixed	["in april|2026-04-01..2026-04-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Did we upgrade Postgres in February?	nil	fixed	["in february|2026-02-01..2026-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Did anything fail on Friday?	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
 did the nightly run on saturday	["Saturday|2026-11-21..|past"] linear=0.60,weekday=0.40
 What did Damien review on Thursday?	["Thursday|2026-11-19..|past"] linear=0.60,weekday=0.40
 Which configs got overwritten on Wednesday?	["Wednesday|2026-11-18..|past"] linear=0.60,weekday=0.40
-What changed in January?	nil
-What broke in December?	nil
-What went live in December?	nil
-Which features were released in December?	nil
+What changed in January?	nil	fixed	["in january|2026-01-01..2026-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+What broke in December?	nil	fixed	["in december|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+What went live in December?	nil	fixed	["in december|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Which features were released in December?	nil	fixed	["in december|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 What was deployed from Monday to Friday?	["from monday to friday?|2026-11-16..2026-11-20|range"] linear=0.60,weekday=0.40
 Which issues did we close between Tuesday and Saturday?	["Tuesday|2026-11-17..|past","Saturday|2026-11-21..|past"] linear=0.60,weekday=0.40
 Who committed the broken tests on Monday?	["Monday|2026-11-16..|past"] linear=0.60,weekday=0.40
@@ -181,8 +181,8 @@ monday outage - what caused it?	["Monday|2026-11-16..|past"] linear=0.60,weekday
 friday deploy failed, why	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
 Last Tuesday the index was rebuilt - how long did it take?	["Tuesday|2026-11-17..|past"] linear=0.60,weekday=0.40
 How many requests got rejected on Wednesday?	["Wednesday|2026-11-18..|past"] linear=0.60,weekday=0.40
-Were there any incidents in October?	nil
-Was there a release in September?	nil
+Were there any incidents in October?	nil	fixed	["in october|2026-10-01..2026-10-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was there a release in September?	nil	fixed	["in september|2026-09-01..2026-09-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Wich bugs were fixd on thursday	["Thursday|2026-11-19..|past"] linear=0.60,weekday=0.40
 What was the root cause of the outage on Friday?	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
 What's planned for Monday?	["Monday|2026-11-23..|future"] linear=0.60,weekday=0.40
@@ -191,17 +191,17 @@ What will be deployed on Wednesday?	["Wednesday|2026-11-25..|future"] linear=0.6
 Who is on call on Thursday?	["Thursday|2026-11-26..|future"] linear=0.60,weekday=0.40
 Who takes over the release on Friday?	["Friday|2026-11-27..|future"] linear=0.60,weekday=0.40
 What's scheduled for Saturday?	["Saturday|2026-11-28..|future"] linear=0.60,weekday=0.40
-What are we doing in December?	nil
-What will we migrate in January?	nil
-Which certificates expire in February?	nil
-What is planned for March?	nil
-Is the upgrade scheduled for April?	nil
+What are we doing in December?	nil	fixed	["in december|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+What will we migrate in January?	nil	fixed	["in january|2027-01-01..2027-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Which certificates expire in February?	nil	fixed	["in february|2027-02-01..2027-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+What is planned for March?	nil	fixed	["for march|2027-03-01..2027-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Is the upgrade scheduled for April?	nil	fixed	["for april|2027-04-01..2027-04-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Do we have a maintenance window on Monday?	["Monday|2026-11-23..|future"] linear=0.60,weekday=0.40
 Does anyone have time on Tuesday for a review?	["Tuesday|2026-11-24..|future"] linear=0.60,weekday=0.40
 Has Damien got time on Wednesday?	["Wednesday|2026-11-18..|past"] linear=0.60,weekday=0.40
 Should we restart the server on Friday?	["Friday|2026-11-27..|future"] linear=0.60,weekday=0.40
 Can we roll out the patch on Thursday?	["Thursday|2026-11-26..|future"] linear=0.60,weekday=0.40
-Are we going to upgrade in May?	nil
+Are we going to upgrade in May?	nil	fixed	["in may|2027-05-01..2027-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Is Spark going to be maintained on Thursday?	["Thursday|2026-11-26..|future"] linear=0.60,weekday=0.40
 What needs to be done by Friday?	["Friday|2026-11-27..|future"] linear=0.60,weekday=0.40
 What must be finished by Wednesday?	["Wednesday|2026-11-25..|future"] linear=0.60,weekday=0.40
@@ -211,24 +211,24 @@ Is the cluster migrated by Monday?	["Monday|2026-11-23..|future"] linear=0.60,we
 Are deploys allowed on Thursday?	["Thursday|2026-11-26..|future"] linear=0.60,weekday=0.40
 Is the backup scheduled for Wednesday?	["Wednesday|2026-11-25..|future"] linear=0.60,weekday=0.40
 Which tickets are planned for Friday?	["Friday|2026-11-27..|future"] linear=0.60,weekday=0.40
-We want to refactor in June, what needs to happen first?	nil
+We want to refactor in June, what needs to happen first?	nil	fixed	["in june|2027-06-01..2027-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 I'm planning a rollback on Thursday, anything to watch out for?	["Thursday|2026-11-26..|future"] linear=0.60,weekday=0.40
 When does the deploy start on Monday?	["Monday|2026-11-23..|future"] linear=0.60,weekday=0.40
-What's coming up in December?	nil
+What's coming up in December?	nil	fixed	["in december|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Is the new release going out on Tuesday?	["Tuesday|2026-11-24..|future"] linear=0.60,weekday=0.40
 Is the meeting on Wednesday cancelled?	["Wednesday|2026-11-25..|future"] linear=0.60,weekday=0.40
 Who rolls out the update on Friday?	["Friday|2026-11-27..|future"] linear=0.60,weekday=0.40
-What's due in January?	nil
+What's due in January?	nil	fixed	["in january|2027-01-01..2027-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Which licenses run out in December?	nil
-What's on the agenda for October?	nil
+What's on the agenda for October?	nil	fixed	["for october|2027-10-01..2027-10-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 whats up on saturday	["Saturday|2026-11-28..|future"] linear=0.60,weekday=0.40
 saturday maintenance planned?	["Saturday|2026-11-28..|future"] linear=0.60,weekday=0.40
 monday release?	["Monday|2026-11-23..|future"] linear=0.60,weekday=0.40
 Do you have time on Wednesday?	["Wednesday|2026-11-25..|future"] linear=0.60,weekday=0.40
 Is anyone around over the weekend?	["am Wochenende|2026-11-28..2026-11-29|future"] weekday=1.00
-What awaits us in March?	nil
-What will we tackle in April?	nil
-When is the audit in May?	nil
+What awaits us in March?	nil	fixed	["in march|2027-03-01..2027-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+What will we tackle in April?	nil	fixed	["in april|2027-04-01..2027-04-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+When is the audit in May?	nil	fixed	["in may|2027-05-01..2027-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 What's on the plan for Monday?	["Monday|2026-11-23..|future"] linear=0.60,weekday=0.40
 What has priority on Tuesday?	["Tuesday|2026-11-24..|future"] linear=0.60,weekday=0.40
 Who has on-call duty in December?	nil
@@ -238,7 +238,7 @@ What do we want to get done from Wednesday to Friday?	["from wednesday to friday
 Starting Monday the new freeze applies, what does that mean?	["Monday|2026-11-23..|future"] linear=0.60,weekday=0.40
 Who is going to be on vacation from Tuesday to Friday?	["from tuesday to friday?|2026-11-24..2026-11-27|range"] linear=0.60,weekday=0.40
 Will the index be rebuilt on Thursday?	["Thursday|2026-11-26..|future"] linear=0.60,weekday=0.40
-Are we shipping in February?	nil
+Are we shipping in February?	nil	fixed	["in february|2027-02-01..2027-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Does the cron run on Saturday?	["Saturday|2026-11-28..|future"] linear=0.60,weekday=0.40
 Is the release blocked until Wednesday?	["until wednesday?|2026-11-22..2026-11-25|range"] linear=0.80,month=0.20
 Until Friday, who owns the pager?	["until friday, who owns|2026-11-22..2026-11-27|range"] linear=0.80,month=0.20
@@ -248,9 +248,9 @@ Was wurde last Tuesday gemerged?	["Tuesday|2026-11-17..|past"] linear=0.60,weekd
 Welche PRs sind am Mittwoch gemerged worden, any blockers?	["Mittwoch|2026-11-18..|past"] linear=0.60,weekday=0.40
 Hat jemand am Thursday den Cache gewiped?	["Thursday|2026-11-19..|past"] linear=0.60,weekday=0.40
 Was ist übers Weekend passiert?	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
-welche commits wurden im october gepusht	nil
-Was haben wir im December released?	nil
-Was hatten wir im August gerollbackt?	nil
+welche commits wurden im october gepusht	nil	fixed	["im october|2026-10-01..2026-10-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was haben wir im December released?	nil	fixed	["im december|2025-12-01..2025-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was hatten wir im August gerollbackt?	nil	fixed	["im august|2026-08-01..2026-08-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Wer hat am Montag den Branch rebased?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was wurde am Freitag gehotfixt?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Am Dienstag wurde der Index reindexed, warum?	["Dienstag|2026-11-17..|past"] linear=0.60,weekday=0.40
@@ -258,46 +258,46 @@ Warum ist der Build am Mittwoch gefailed?	["Mittwoch|2026-11-18..|past"] linear=
 Warum hat die Pipeline am Donnerstag gefailt?	["Donnerstag|2026-11-19..|past"] linear=0.60,weekday=0.40
 Welche Tests sind am Samstag geflaked?	["Samstag|2026-11-21..|past"] linear=0.60,weekday=0.40
 Was haben wir von Monday bis Wednesday geshipped?	["von monday bis wednesday geshipped?|2026-11-16..2026-11-18|range"] linear=0.60,weekday=0.40
-Wer hat im September das Schema gedroppt?	nil
+Wer hat im September das Schema gedroppt?	nil	fixed	["im september|2026-09-01..2026-09-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was war am Friday mit dem Deployment los?	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
-Haben wir im Juli die API gebreakt?	nil
-Was wurde im Mai gedeprecated?	nil
+Haben wir im Juli die API gebreakt?	nil	fixed	["im juli|2026-07-01..2026-07-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was wurde im Mai gedeprecated?	nil	fixed	["im mai|2026-05-01..2026-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Welche Services hatten am Dienstag Downtime?	["Dienstag|2026-11-17..|past"] linear=0.60,weekday=0.40
 Wer hat am Freitag den Prod-Cluster gescaled?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Was ham wir am Montag gemerged, gibt's da Regressions?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Wurde der Release am Donnerstag getaggt?	["Donnerstag|2026-11-19..|past"] linear=0.60,weekday=0.40
 Was wurde am Wochenende upgedated?	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
-welche features sind im juni gelauncht worden	nil
+welche features sind im juni gelauncht worden	nil	fixed	["im juni|2026-06-01..2026-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Wer reviewte am Mittwoch den PR?	["Mittwoch|2026-11-18..|past"] linear=0.60,weekday=0.40
 Wer pushte am Freitag direkt auf root?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Was hat der Guard am Montag geflaggt?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was wurde von Dienstag bis Freitag gebenchmarkt?	["von dienstag bis freitag gebenchmarkt?|2026-11-17..2026-11-20|range"] linear=0.60,weekday=0.40
-Welche Embeddings wurden im März recomputed?	nil
-Wann haben wir im Februar released?	nil
+Welche Embeddings wurden im März recomputed?	nil	fixed	["im märz|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Wann haben wir im Februar released?	nil	fixed	["im februar|2026-02-01..2026-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was hat Damien am weekend gecommittet?	["am Wochenende|2026-11-21..2026-11-22|past"] weekday=1.00
 Was deployen wir on Monday?	["Monday|2026-11-23..|future"] linear=0.60,weekday=0.40
 Wer übernimmt am Friday das Release?	["Friday|2026-11-27..|future"] linear=0.60,weekday=0.40
 Was ist für next Tuesday geplant?	["Tuesday|2026-11-24..|future"] linear=0.60,weekday=0.40
 Wird am Mittwoch gemerged?	["Mittwoch|2026-11-25..|future"] linear=0.60,weekday=0.40
 Sollen wir am Donnerstag rebasen?	["Donnerstag|2026-11-26..|future"] linear=0.60,weekday=0.40
-Was steht im December an?	nil
-Wann wird im January migriert?	nil
+Was steht im December an?	nil	fixed	["im december|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Wann wird im January migriert?	nil	fixed	["im january|2027-01-01..2027-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Müssen wir bis Friday alles refactoren?	["bis friday alles refactoren?|2026-11-22..2026-11-27|range"] linear=0.80,month=0.20
 Was ist am Montag das Go-Live?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Wer hat am Dienstag on-call?	["Dienstag|2026-11-24..|future"] linear=0.60,weekday=0.40
 Ist der Rollout für Mittwoch gescheduled?	["Mittwoch|2026-11-25..|future"] linear=0.60,weekday=0.40
 Sind die Deploys am Freitag geblockt?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
 Wird der Spark am Samstag gepatcht?	["Samstag|2026-11-28..|future"] linear=0.60,weekday=0.40
-Was shippen wir im März?	nil
+Was shippen wir im März?	nil	fixed	["im märz|2027-03-01..2027-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Können wir am Montag den Branch force-pushen?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
-Wir wollen im April das Embedding upgraden, was blockt?	nil
+Wir wollen im April das Embedding upgraden, was blockt?	nil	fixed	["im april|2027-04-01..2027-04-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Ist das Feature bis Donnerstag gemerged?	["bis donnerstag gemerged?|2026-11-22..2026-11-26|range"] linear=0.80,month=0.20
 Bis Montag muss das gedeployed sein, schaffen wir das?	["bis montag muss das|2026-11-22..2026-11-23|range"] linear=0.80,month=0.20
 Was ist am Freitag der Plan für den Rollout?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
-Werden wir im Mai auf Go 1.27 bumpen?	nil
+Werden wir im Mai auf Go 1.27 bumpen?	nil	fixed	["im mai|2027-05-01..2027-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Haben wir am Mittwoch ein Standup?	["Mittwoch|2026-11-25..|future"] linear=0.60,weekday=0.40
 Wann ist am Donnerstag das Deployment?	["Donnerstag|2026-11-26..|future"] linear=0.60,weekday=0.40
-Wann releasen wir im Februar?	nil
+Wann releasen wir im Februar?	nil	fixed	["im februar|2027-02-01..2027-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Welche Dateien sind bis 2048 Zeilen lang?	nil
 zeig mir chunks ab 2000 tokens	nil
 Warum bricht der Upload nach 2048 Bytes ab?	nil

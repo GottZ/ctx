@@ -185,8 +185,9 @@ var ErrTenantSlugExists = errors.New("store: tenant slug already exists")
 // a project or the re-init of one (CreateProject, ProvisionProject), a key
 // (MintKeyWithQuota, ProvisionKeyset), a model consumer or its reactivation
 // (lockTenantRow) — or one of its projects was to be written by a writer of
-// the project's forge token (holdProjectTenant: a forge PATCH, a project
-// delete, a token set). Nothing was written.
+// the project's secrets (holdProjectWriter: a forge PATCH, a project delete,
+// a token set, a rotation or deactivation of the webhook secret). Nothing was
+// written.
 var ErrTenantOffboarding = errors.New("store: the tenant is being deleted; it takes nothing new")
 
 // tenantStatusOffboarding is the status the tenant-delete's first step sets
@@ -200,8 +201,10 @@ const tenantStatusOffboarding = "offboarding"
 var ErrTenantPruneIncomplete = errors.New("store: the tenant-delete stopped part-way; the tenant stays offboarding")
 
 // ErrTenantStatusSetBack: the tenant's status was no longer offboarding when
-// its delete came to delete the tenant row — an operator set it back while
-// the delete ran (issue #555). The delete stopped (it also carries
+// its delete came to delete the tenant row — set back while the delete ran by
+// something that does not ask UpdateTenant's question (ErrTenantDeleteRunning):
+// an instance of an older version, an UPDATE in SQL (issue #555). The delete
+// stopped (it also carries
 // ErrTenantPruneIncomplete), but the tenant is NOT offboarding: what is left
 // of its keys, sessions and OAuth tokens authenticates again.
 var ErrTenantStatusSetBack = errors.New("store: the tenant's status was set back while its delete ran")
@@ -588,14 +591,62 @@ func drainBatched(ctx context.Context, pool *pgxpool.Pool, sql string, args ...a
 // still writes after it is the closing rounds' (pruneTenantClose).
 func pruneDrain(ctx context.Context, pool *pgxpool.Pool, sql string, scopes []string, tenantID string) error {
 	for {
-		tag, err := pool.Exec(ctx, sql, scopes, pruneBatchSize, tenantID)
+		n, err := pruneStep(ctx, pool, sql, scopes, pruneBatchSize, tenantID)
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() < pruneBatchSize {
+		if n < pruneBatchSize {
 			return nil
 		}
 	}
+}
+
+// pruneStep runs one statement of the prune in its turn (pruneTurnSQL), a
+// transaction of its own, and returns the rows it took.
+func pruneStep(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) (n int64, err error) {
+	err = pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if err := takePruneTurn(ctx, tx); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, sql, args...)
+		n = tag.RowsAffected()
+		return err
+	})
+	return n, err
+}
+
+// pruneProjects deletes the tenant's projects, each in a transaction of its own
+// (lockSyncMaps): a block of theirs that was moved to another tenant's scope is
+// written there meanwhile. The statement at the end takes one made since they were
+// listed.
+func pruneProjects(ctx context.Context, pool *pgxpool.Pool, tenantID string) error {
+	rows, err := pool.Query(ctx, `SELECT id::text FROM context_projects WHERE tenant_id = $1::uuid ORDER BY id`, tenantID)
+	if err != nil {
+		return err
+	}
+	projects, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, id := range projects {
+		if err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+			if err := takePruneTurn(ctx, tx); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR UPDATE`, id); err != nil {
+				return err
+			}
+			if err := lockSyncMaps(ctx, tx, id); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `DELETE FROM context_projects WHERE id = $1::uuid AND tenant_id = $2::uuid`, id, tenantID)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	_, err = pruneStep(ctx, pool, `DELETE FROM context_projects WHERE tenant_id = $1::uuid`, tenantID)
+	return err
 }
 
 // pruneScopeDeletes lists the scope-carried data tables drained after the
@@ -715,20 +766,23 @@ var pruneScopeDeletes = []struct{ table, sql string }{
 // takes none of them and does not wait for the prune
 // (TestTenantPruneBesideAuthenticatedWriters samples it).
 //
-// WRITERS (issues #547, #555): nothing that names the tenant or one of its
+// WRITERS (issues #547, #555, #593): nothing that names the tenant or one of its
 // scopes outlives a prune that reports success. Its first step sets the
 // tenant's status to 'offboarding' (markTenantOffboarding): ctx_auth refuses
 // every key of a tenant that is not active, so a request that starts after it
-// never reaches a write, and it takes the run tenant's gate exclusively, so a
-// server run's write for the tenant (the digest, the daily synthesis, the
-// root map, the overview's persist: store.WithRunTenant) commits before it
-// or writes nothing (holdRunTenant). Its key step comes next, before any data
+// never reaches a write, and a server run's write for the tenant (the
+// digest, the daily synthesis, the root map, the overview's persist:
+// store.WithRunTenant) that asks after it writes nothing (holdRunTenant). It
+// then waits for the run writes in flight, which hold the run tenant's gate
+// (awaitRunTenantWrites), so they commit before the passes. The mark comes
+// before that wait, not after it: the tenant's door closes at once, however
+// long a run writes. Its key step comes next, before any data
 // pass: it takes the gate of every key it deletes or takes a scope from —
 // the tenant's keys, and every other key that names one of its scopes — and
 // a request write holds its key's gate as its transaction's first lock
 // (holdRequestKey), so the key step waits for the request writes in flight
-// and every one after it finds its key gone or its scope taken and writes
-// nothing (ErrRequestKeyGone). The passes over the tenant's scopes then run
+// and every one after it that names one of the tenant's scopes finds its key
+// gone or the scope taken and writes nothing (ErrRequestKeyGone). The passes over the tenant's scopes then run
 // beside no writer of the tenant; the closing rounds after them
 // (pruneTenantClose) take what a writer that holds no gate still wrote (an
 // older instance during a rolling deploy) and delete the tenant row in the
@@ -741,6 +795,12 @@ var pruneScopeDeletes = []struct{ table, sql string }{
 // rows of a tenantless scope). The scope itself cannot tell a scope just
 // deleted from one never assigned once the tenant row is gone; the writer's
 // key, or its run's tenant, is the mark.
+//
+// TWO DELETES (issue #619): the transactions of all running deletes take turns
+// (pruneTurnSQL), of two tenants or of one: each takes its turn before any
+// gate or row, so two deletes never each hold what the other waits for. A
+// step of one waits for a step of the other, the longest of them the key step
+// of a tenant with a large access log.
 //
 // SECOND DELETE (issue #555): two deletes of one tenant can run side by side
 // (an operator repeats one whose client gave up, or two instances get the
@@ -756,9 +816,11 @@ var pruneScopeDeletes = []struct{ table, sql string }{
 // snapshot cannot see a row of the next owner without seeing the scope as
 // that owner's — the next owner gets the scope only after the tenant row,
 // and with it its scope mappings, is gone. Both deletes may run to their end;
-// what they delete is the tenant's either way. No lock spans the delete, so
-// nothing is left held when its instance dies part-way (the tenant stays
-// offboarding and the next delete finishes it).
+// what they delete is the tenant's either way. No lock another delete waits
+// for spans the delete, so none is left held when its instance dies part-way
+// (the tenant stays offboarding and the next delete finishes it); the mark of
+// a running delete (holdTenantDelete) spans it, and only keeps UpdateTenant
+// from setting the tenant's status back.
 //
 // STAGED WRITES (issue #277): step 7 deletes the staged writes of the keys
 // it deletes (context_pending_writes, which hold block content), right after
@@ -786,6 +848,13 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	// that compares the tenant as text (the queued reconciles' group,
 	// pruneQueueSQL) would miss its rows under another spelling.
 	tenantID = tn.ID
+	// The mark of a running delete, to its end (issue #593): the tenant's
+	// status cannot be set back meanwhile (UpdateTenant).
+	release, err := holdTenantDelete(ctx, pool, tenantID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// 0: the door closes first (see "WRITERS" above).
 	if err := markTenantOffboarding(ctx, pool, tenantID); err != nil {
 		return err
@@ -797,6 +866,9 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 			err = fmt.Errorf("%w: %w", ErrTenantPruneIncomplete, err)
 		}
 	}()
+	if err := awaitRunTenantWrites(ctx, pool, tenantID); err != nil {
+		return err
+	}
 	scopes, err := TenantScopes(ctx, pool, tenantID)
 	if err != nil {
 		return fmt.Errorf("store: prune tenant scopes: %w", err)
@@ -814,11 +886,16 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	if err := pruneTenantKeys(ctx, pool, tenantID, scopes, stamp); err != nil {
 		return fmt.Errorf("store: prune tenant keys: %w", err)
 	}
+	// Before the blocks, the mappings of other tenants' projects onto them
+	// (pruneForeignMaps).
 	// 1-2: the dream links and the blocks, per scope and batch under the
 	// scope's supersedes lock (pruneScopeBlocks); 3-5: the other scope-carried
 	// tables in FK order (skip if the tenant owns no scope — nothing
 	// scope-discriminated can belong to it then).
 	if len(scopes) > 0 {
+		if err := pruneForeignMaps(ctx, pool, tenantID, scopes); err != nil {
+			return err
+		}
 		if err := pruneScopeBlocks(ctx, pool, tenantID, scopes); err != nil {
 			return err
 		}
@@ -846,6 +923,9 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	stamp.Via = ViaOffboarding
 	if len(scopes) > 0 {
 		if err := pgxdb.Write(ctx, pool, pgxdb.At("store: prune sweeps"), func(tx pgx.Tx) error {
+			if err := takePruneTurn(ctx, tx); err != nil {
+				return err
+			}
 			if err := stampAudit(ctx, tx, stamp); err != nil {
 				return err
 			}
@@ -860,7 +940,7 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	// (FK scope -> context_tenant_scopes is NO ACTION), so it MUST go before BOTH the
 	// tenant row delete (step 8) and the scope teardown. context_project_sync_runs
 	// (079) AND context_project_sync_map (080, I-F) both CASCADE off context_projects.
-	if _, err := pool.Exec(ctx, `DELETE FROM context_projects WHERE tenant_id = $1::uuid`, tenantID); err != nil {
+	if err := pruneProjects(ctx, pool, tenantID); err != nil {
 		return fmt.Errorf("store: prune tenant projects: %w", err)
 	}
 	// 8: the closing rounds over the scopes, then the tenant row in the round
@@ -904,23 +984,42 @@ func pruneTenantModelConsumers(ctx context.Context, tx pgx.Tx, tenantID string) 
 	return nil
 }
 
+// updateTenantSQL is UpdateTenant's statement.
+const updateTenantSQL = `UPDATE context_tenants
+    SET status       = COALESCE(NULLIF($2,''), status),
+        display_name = COALESCE(NULLIF($3,''), display_name),
+        updated_at   = now()
+  WHERE id = $1::uuid
+ RETURNING ` + tenantCols
+
 // UpdateTenant patches status and/or display_name (empty string = leave
 // unchanged, COALESCE(NULLIF(...))) and returns the updated row, or
 // ErrTenantNotFound. The 059 CHECK is the backstop for an invalid status (the
 // handler validates the status domain first → 400). Status='suspended' takes
 // effect at the next auth via the 060 ctx_auth status gate; the per-turn cut for
 // already-running sessions is E6 (T05c), not this function.
+//
+// A status other than 'offboarding' is refused while a delete of the tenant
+// runs (ErrTenantDeleteRunning, issue #593): before, a tenant set back to
+// active in the middle of its delete was open for writes until the delete
+// was repeated — the running one deleted its data and then stopped short of
+// the tenant row (ErrTenantStatusSetBack). Once the delete has ended
+// part-way, or for a tenant set to 'offboarding' by hand, the status can be
+// set back as before.
 func UpdateTenant(ctx context.Context, pool *pgxpool.Pool, id, status, displayName string) (*Tenant, error) {
 	if id == "" {
 		return nil, ErrTenantNotFound
 	}
-	t, err := scanTenant(pool.QueryRow(ctx,
-		`UPDATE context_tenants
-		    SET status       = COALESCE(NULLIF($2,''), status),
-		        display_name = COALESCE(NULLIF($3,''), display_name),
-		        updated_at   = now()
-		  WHERE id = $1::uuid
-		 RETURNING `+tenantCols, id, status, displayName))
+	var t *Tenant
+	var err error
+	if status == "" || status == tenantStatusOffboarding {
+		t, err = scanTenant(pool.QueryRow(ctx, updateTenantSQL, id, status, displayName))
+	} else {
+		t, err = updateTenantStatus(ctx, pool, id, status, displayName)
+	}
+	if errors.Is(err, ErrTenantDeleteRunning) {
+		return nil, err
+	}
 	if err != nil {
 		if pgxdb.AbsentOrMalformed(err) {
 			return nil, ErrTenantNotFound

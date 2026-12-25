@@ -26,6 +26,7 @@ import (
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/events"
 	"github.com/GottZ/ctx/internal/schemacontract"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -659,6 +660,34 @@ func TestContractRollbackAnchorOfAnOlderConfirm(t *testing.T) {
 	execAll(t, pool, `ALTER TABLE context_blocks ADD COLUMN embedding_old vector(1024)`, `ALTER TABLE context_blocks ALTER COLUMN embedding_old SET STORAGE EXTERNAL`)
 	if a := getContract(t, pool, true); !slices.Equal(a.driftObjects(), []string{"unknown_object table:context_blocks.embedding_old"}) || a.RollbackAnchor != nil {
 		t.Errorf("embedding_old after the cleanup: %q, anchor %+v; want exactly it as unknown and no anchor", a.driftObjects(), a.RollbackAnchor)
+	}
+}
+
+// TestContractRollbackAnchorOfAConfirmBefore212: a confirm before migration 212
+// left the two indexes of the backfill's pick without the condition on
+// embed_parked, and one before issue #693 left no record of them. The daemon
+// has given the serving ones the condition since. The anchor is whole all the
+// same, the rollback puts them back, and the next start replaces them.
+func TestContractRollbackAnchorOfAConfirmBefore212(t *testing.T) {
+	pool, h, id := anchorRig(t)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+	execAll(t, pool, `UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`,
+		`DROP INDEX idx_embedding_pending_scope_sens_old, idx_embedding_pending_sens_old`,
+		`CREATE INDEX idx_embedding_pending_scope_sens_old ON context_blocks (scope, sensitivity, created_at, id)
+			WHERE embedding_old IS NULL AND NOT is_archived AND NOT embed_excluded`,
+		`CREATE INDEX idx_embedding_pending_sens_old ON context_blocks (sensitivity, created_at, id)
+			WHERE embedding_old IS NULL AND NOT is_archived AND NOT embed_excluded`)
+	wantAnchor(t, "no record, the indexes of before 212", getContract(t, pool, true), id)
+
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-rollback", "data": map[string]any{"reason": "m212"}}))
+	if n, err := store.SettleIndexes(context.Background(), pool, true, 0); n != 2 || err != nil {
+		t.Fatalf("the next start replaced %d indexes, %v; want the two", n, err)
+	}
+	// What the rolled back migration built stays, as after every rollback.
+	for _, d := range getContract(t, pool, true).driftObjects() {
+		if !strings.HasPrefix(d, "unknown_object ") {
+			t.Errorf("after the rollback and the next start the contract finds %s", d)
+		}
 	}
 }
 

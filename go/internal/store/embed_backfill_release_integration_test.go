@@ -149,7 +149,7 @@ func relNoWait(t *testing.T, reader func(*testing.T, context.Context, *pgxpool.P
 
 // TestBackfillReleaseHoldWithoutACapStaysInRange: with
 // embed_backfill.backoff_cap = 0 (no cap) the hold of a tenant reader's
-// repeat is the doubling alone. A memo of many attempts under a long
+// repeat is the doubling alone. A memo of many releases under a long
 // release_hold must count as held, not fail the statement: Hold * 2^30
 // seconds is past what make_interval takes (22008).
 func TestBackfillReleaseHoldWithoutACapStaysInRange(t *testing.T) {
@@ -181,8 +181,8 @@ func TestBackfillReleaseHoldWithoutACapStaysInRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A block that failed on the wire many times before it was parked keeps
-	// its attempts on the memo row.
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_failures SET attempts = 40 WHERE block_id = $1::uuid`, id); err != nil {
+	// its releases on the memo row.
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_failures SET releases = 40 WHERE block_id = $1::uuid`, id); err != nil {
 		t.Fatal(err)
 	}
 	for _, rel := range []store.BackfillRelease{
@@ -196,6 +196,82 @@ func TestBackfillReleaseHoldWithoutACapStaysInRange(t *testing.T) {
 		}
 		if res.Counted != 0 || res.Held != 1 || res.HeldUntil == nil {
 			t.Errorf("dry run without a cap (%+v): %+v, want counted 0, held 1 with an end", rel, res)
+		}
+	}
+}
+
+// TestBackfillReleaseCountsWhatCameBeforeTheCounter (issue #536): a release
+// before migration 210 left no count, and its memos start at releases = 0. Their
+// attempts are the bound the hold was read off then: such a memo keeps its hold,
+// and its next release counts on from there. A memo written since has a count to
+// read, whatever its attempts.
+func TestBackfillReleaseCountsWhatCameBeforeTheCounter(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	tn, err := store.CreateTenant(ctx, pool, "rel-210", "rel-210")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const scope = "rel-210:data"
+	if _, err := store.AssignTenantScope(ctx, pool, tn.ID, scope, nil); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := i236Tx(t, pool, func(tx pgx.Tx) error {
+		b, err := store.InsertIssueBlock(ctx, tx, store.IssueFields{Scope: scope, Title: "rel 210", Content: "body"}, []string{scope})
+		if err == nil {
+			id = b.ID
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordEmbedFailure(ctx, pool, id, store.EmbedFailureOversize,
+		store.NormalizeEmbedError(store.EmbedFailureOversize, store.OversizeEstimateMessage(9, 1)), time.Minute, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE _migrations SET applied_at = now() - interval '1 hour' WHERE version = 210`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		what     string
+		attempts int
+		since    time.Duration // of first_seen
+		held     bool
+		releases int // after the release
+	}{
+		{"parked before 210, never released", 1, 2 * time.Hour, false, 1},
+		{"released before 210, within its hold of four hours", 4, 2 * time.Hour, true, 0},
+		{"released before 210, its hold over", 4, 5 * time.Hour, false, 4},
+		{"parked since 210 after failures on the wire", 4, time.Minute, false, 1},
+	} {
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_failures SET attempts = $2, releases = 0, next_attempt_at = 'infinity', first_seen = now() - make_interval(secs => $3)
+			WHERE block_id = $1::uuid`, id, c.attempts, c.since.Seconds()); err != nil {
+			t.Fatal(err)
+		}
+		for _, rel := range []store.BackfillRelease{
+			{Class: store.EmbedFailureOversize, TenantID: tn.ID, Hold: time.Hour, HoldCap: 24 * time.Hour},
+			{BlockID: id, TenantID: tn.ID, Hold: time.Hour, HoldCap: 24 * time.Hour},
+		} {
+			dry, err := store.ReleaseBackfillMemos(ctx, pool, rel)
+			if err != nil || (dry.Held == 1) != c.held || (dry.Counted == 1) == c.held {
+				t.Fatalf("%s (%s%s): %+v %v, want held: %v", c.what, rel.BlockID, rel.Class, dry, err, c.held)
+			}
+			if c.held || rel.BlockID != "" {
+				continue
+			}
+			rel.Confirm, rel.AsOf = &dry.Counted, &dry.AsOf
+			if _, err := store.ReleaseBackfillMemos(ctx, pool, rel); err != nil {
+				t.Fatal(err)
+			}
+			var releases int
+			if err := pool.QueryRow(ctx, `SELECT releases FROM context_embed_failures WHERE block_id = $1::uuid`, id).Scan(&releases); err != nil || releases != c.releases {
+				t.Errorf("%s: releases = %d after its release (%v), want %d", c.what, releases, err, c.releases)
+			}
+			break
 		}
 	}
 }

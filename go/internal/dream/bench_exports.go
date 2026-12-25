@@ -5,12 +5,15 @@
 // Prompts, Builder und Parser dieses Pakets, damit der Benchmark-Harness
 // (internal/goldbench, cmd/ctx-goldbench) die echten ctx-Prompts byte-identisch
 // abspielen und die echten Parser nutzen kann. Kein Verhaltens-Diff, keine
-// Signaturänderung an Bestehendem.
+// Signaturänderung an Bestehendem. Gebaut wird an der Decke der Pipeline: das
+// Prompt einer Zeile, deren Fenster sie fasst (Router.promptBudget, #745).
 //
 // Source: https://github.com/GottZ/ctx
 package dream
 
 import (
+	"slices"
+
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -69,13 +72,48 @@ func BenchBuildEvalPrompt(source BlockInfo, candidates []BlockInfo) (system, use
 // (ErrEvalNoRoom), und eine Antwort zu einem nicht gezeigten Kandidaten
 // verwirft ihr Antwortfilter (buildEvalRequest, candidateIDs).
 func BenchEvalShown(source BlockInfo, candidates []BlockInfo) int {
-	_, _, shown, _ := evalPrompt(promptguard.NewNonce(), source, candidates)
+	_, _, shown, _ := evalPrompt(promptguard.NewNonce(), source, candidates, promptguard.BudgetDreamEval)
 	return shown
 }
 
 // BenchParseLinks parst eine dream-eval-Antwort mit allen produktiven
 // Drift-Formen (parse.go:40). Rückgabe wie parseLinks: (links, format, err).
 func BenchParseLinks(raw string) ([]Link, string, error) { return parseLinks(raw) }
+
+// BenchGeneratedLinks bildet die geparsten Links einer dream-eval-Antwort auf
+// die Links ab, die eine Zeile mit den Schreib-Gates gates schriebe, jeder mit
+// dem geschriebenen Typ: die Post-Parse-Schritte der Evaluation
+// (finishGeneratedLinks, Registry-Boden LinkFloorDefault für Typ-only-
+// Antworten), danach die Prüfungen aus WriteLinks, die ein Blockpaar allein
+// entscheidet (V10 factual einer Kategorie → topical, V8 supersedes, V9
+// causal). titleSim rechnet die Titel-Ähnlichkeit, die V8 in PG liest. Scope,
+// Archiv, Typ-Policy, Zyklen und Text-Bindung hängen an der Datenbank und
+// fehlen. shown sind die Kandidaten, die der Prompt zeigt (BenchEvalShown).
+// links bleibt, wie es ist.
+func BenchGeneratedLinks(source BlockInfo, shown []BlockInfo, links []Link, gates WriteGates, titleSim func(a, b string) float64) []Link {
+	kept, _ := finishGeneratedLinks(source, shown, slices.Clone(links), LinkFloorDefault, gates)
+	target := make(map[string]BlockInfo, len(shown))
+	for _, c := range shown {
+		target[c.ID] = c
+	}
+	for i := range kept {
+		kept[i].Relationship = coerceCategoryFactual(kept[i].Relationship, source.Category, target[kept[i].TargetID].Category)
+	}
+	return slices.DeleteFunc(kept, func(l Link) bool {
+		t := target[l.TargetID]
+		ok := true
+		switch l.Relationship {
+		case "supersedes":
+			// UpdatedAt, das enforceSupersedesDirection liest: Gold-Blöcke
+			// nennen einen Tag, und zwei desselben Tages haben keine Ordnung
+			// (goldbench dateForDirection).
+			ok, _ = acceptSupersedes(source.Category, t.Category, source.CreatedAt, t.UpdatedAt, titleSim(source.Title, t.Title))
+		case "causal":
+			ok, _ = acceptCausal(source.CreatedAt, t.CreatedAt)
+		}
+		return !ok
+	})
+}
 
 // BenchBuildRecurrencePrompt baut System- und User-Prompt der
 // dream-recurrence-Pipeline (recurrence.go:235). Der interne Typ
@@ -99,6 +137,12 @@ func BenchParseRecurrenceResponse(raw string) (verdict, pattern string, confiden
 	return v.Verdict, v.Pattern, v.Confidence, err
 }
 
+// BenchRecurrenceGated meldet, ob der DetectRecurrence-Loop einen generierten
+// Verdict (recurrent, supersedes) bei den Schreib-Gates gates schreibt.
+func BenchRecurrenceGated(verdict string, confidence float64, gates WriteGates) bool {
+	return meetsGate(confidence, gates.recurrence(false, verdict))
+}
+
 // Decide-Modus (2026-09-20): Shims für die goldbench-Achsen links-decide und
 // recurrence-decide, damit die Achse exakt die Produktions-Abbildung misst.
 
@@ -111,7 +155,7 @@ func BenchParseRecurrenceResponse(raw string) (verdict, pattern string, confiden
 // der Decide-Serie: alle Kandidaten eines Quellblocks teilen sie, wie in
 // evaluateRelationshipsDecide.
 func BenchBuildDecideEvalPromptVariant(source, cand BlockInfo, variant, nonce string) (system, user string, ok bool) {
-	system, user, v := buildDecideEvalPrompt(source, cand, nonce)
+	system, user, v, _ := buildDecideEvalPrompt(source, cand, nonce, promptguard.BudgetDreamEval)
 	if variant == "" {
 		return system, user, true
 	}
@@ -139,10 +183,11 @@ func BenchDecideLinks(source BlockInfo, candidates []BlockInfo, decisions []*llm
 			continue
 		}
 		if l, ok := decisionToLink(c.ID, *decisions[i]); ok {
+			l.gate = gates.decided
 			links = append(links, l)
 		}
 	}
-	return finishDecideLinks(source, candidates, links, tieOdds, gates.decided)
+	return finishDecideLinks(source, candidates, links, tieOdds)
 }
 
 // BenchDecideLinkArgmax liefert den Relationship-Typ der Entscheidung ohne
@@ -159,9 +204,10 @@ func BenchDecideLinkArgmax(d llm.Decision) string {
 //
 // nonce ist die Nonce der Decide-Serie des Quellblocks (confirmRecurrences).
 func BenchBuildDecideRecurrencePrompt(source BlockInfo, targetID, targetTitle, targetText string, titleSim float64, nonce string) (system, user string) {
-	return buildDecideRecurrencePrompt(source, recurrenceCandidate{
+	system, user, _ = buildDecideRecurrencePrompt(source, recurrenceCandidate{
 		TargetID: targetID, TargetTitle: targetTitle, TargetText: targetText, TitleSim: titleSim,
-	}, nonce)
+	}, nonce, promptguard.BudgetDreamEval)
+	return system, user
 }
 
 // BenchDecideRecurrenceLabels liefert das Antwort-Vokabular (A..C).
@@ -179,7 +225,7 @@ func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict str
 	v := decisionToRecurrenceVerdict(d)
 	switch v.Verdict {
 	case "recurrent", "supersedes":
-		return v.Verdict, v.Confidence, v.Confidence >= gates.recurrence(true, v.Verdict)
+		return v.Verdict, v.Confidence, meetsGate(v.Confidence, gates.recurrence(true, v.Verdict))
 	default:
 		return v.Verdict, v.Confidence, false
 	}
@@ -189,9 +235,10 @@ func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict str
 // guard-verdict-Aufrufs (askVerdict, guardVerdictPrompt samt Budget-Pass,
 // #733) aus dem Paar in der Reihenfolge nFirst (N vor C) mit der Nonce des
 // Aufrufs — die Form, in der das Aufrufarchiv (#677) die Eingaben des
-// Urteils festhält. Der User-Prompt ist "", wenn das Paar nicht ins Budget
+// Urteils festhält, in der gemessenen Form (jeder Inhalt bis
+// guardVerdictContentCap, #674). Der User-Prompt ist "", wenn das Paar nicht ins Budget
 // passt (askVerdict fragt dann nicht).
 func BenchBuildGuardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (system, user string) {
-	system, user, _, _ = guardVerdictPrompt(n, c, nFirst, nonce)
+	system, user, _, _ = guardVerdictPrompt(n, c, nFirst, nonce, false, promptguard.BudgetGuardVerdict)
 	return system, user
 }

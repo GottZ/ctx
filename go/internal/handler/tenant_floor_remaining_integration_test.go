@@ -90,7 +90,7 @@ func (f *tfrFixture) idOf(t *testing.T, title string) string {
 
 // daily runs POST /api/synthesize/daily as ar on cs, against a digest
 // backend on rec that takes internal and nothing above.
-func (f *tfrFixture) daily(t *testing.T, cs *config.Store, rec *tfrWire, ar *auth.AuthResult) *httptest.ResponseRecorder {
+func (f *tfrFixture) daily(t *testing.T, cs ConfigStore, rec *tfrWire, ar *auth.AuthResult) *httptest.ResponseRecorder {
 	t.Helper()
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{{ID: "d", Name: "tfr-digest", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
@@ -199,7 +199,7 @@ func (f *tfrFixture) probeRow(t *testing.T, host string) {
 // grantedQuery runs POST /api/query with synthesis as ar, against a public
 // embed backend and a synthesis backend that takes personal and nothing
 // above, both on rec. It returns the answer's body.
-func (f *tfrFixture) grantedQuery(t *testing.T, cs *config.Store, rec *tfrWire, ar *auth.AuthResult, q string) string {
+func (f *tfrFixture) grantedQuery(t *testing.T, cs ConfigStore, rec *tfrWire, ar *auth.AuthResult, q string) string {
 	t.Helper()
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{
@@ -397,7 +397,7 @@ func TestTenantFloorHoldsOnTheRemainingRequestPaths(t *testing.T) {
 			}
 			h := NewManageHandler(f.pool, cs, nil, backends.NewPool(f.pool, nil), nil, nil, nil, nil)
 			h.SetAdmitter(snapshotTestAdmitter(t))
-			probes, err := h.endpointProbes(ctx, emcBackendName, emcFromModel, emcToModel, storedWhole)
+			probes, err := h.endpointProbes(ctx, emcBackendName, emcFromModel, emcToModel, storedOrText, nil)
 			t.Logf("probes %d, error %v", len(probes), err)
 			if p.got(tfrTitle) {
 				t.Errorf("the probe embedded %q on a row that takes public only, whose tenant floored its scope to internal", tfrTitle)

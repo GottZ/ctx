@@ -297,7 +297,13 @@ func TestSingleUpdateBooksWrite(t *testing.T) {
 				`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'`).Scan(&waiting); err != nil {
 				t.Fatal(err)
 			}
-			if waiting >= inDB || time.Now().After(deadline) {
+			if waiting >= inDB {
+				break
+			}
+			if time.Now().After(deadline) {
+				// The statuses below would hold for writes that came one after
+				// the other as well.
+				t.Errorf("%d writes wait for the budget lock, want %d: the race did not happen", waiting, inDB)
 				break
 			}
 		}

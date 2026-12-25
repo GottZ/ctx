@@ -170,6 +170,9 @@ func (h *ManageHandler) handleForgeConflictResolve(w http.ResponseWriter, r *htt
 // refusal of the resolver leaves the mapping as it was; only the 500 logs,
 // and its cause stays in the log.
 func writeForgeResolveError(w http.ResponseWriter, r *http.Request, projectID string, res forge.ResolveResult, err error) {
+	if refuseTenantOffboarding(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, forge.ErrConflictNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": forgeNoMappingError})
@@ -185,7 +188,7 @@ func writeForgeResolveError(w http.ResponseWriter, r *http.Request, projectID st
 			"flag":  res.Flag})
 	case errors.Is(err, forge.ErrLocalTruncated):
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false,
-			"error": "local cannot be kept here: the issue's body, or its title, labels or assignees, are truncated in ctx and differ from the version the push would diff them against, and the push never sends a truncated field — resolve with direction remote"})
+			"error": "local cannot be kept here: the body of the issue or comment, or the issue's title, labels or assignees, are truncated in ctx and differ from the version the push would diff them against, and the push never sends a truncated field — resolve with direction remote"})
 	default:
 		logRequestError(r.Context(), "forge: conflict resolve failed", "project", projectID, "error", err, "request_id", RequestIDFromContext(r.Context()))
 		writeInternal(w)
@@ -228,7 +231,20 @@ func (h *ManageHandler) handleForgeStampReset(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	res, err := h.forgeResolver.ResetStamps(r.Context(), *row, d.BlockID, auditStamp(r, ar))
+	ctx := r.Context()
+	if d.All {
+		// A reset of all mappings runs page by page, for minutes at a million of
+		// them. Once begun it goes to its end whatever the client does, for only the
+		// last page holds the legs, and its answer goes out past the server's
+		// WriteTimeout, as with a scope purge (handlePurge).
+		ka := armQueryKeepalive(ctx, w, false)
+		defer ka.close()
+		w, ctx = ka, context.WithoutCancel(ctx)
+	}
+	res, err := h.forgeResolver.ResetStamps(ctx, *row, d.BlockID, auditStamp(r, ar))
+	if refuseTenantOffboarding(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, forge.ErrConflictNotFound) && d.BlockID == "":
 		projectNotFound(w) // the project row went between the load and the lock

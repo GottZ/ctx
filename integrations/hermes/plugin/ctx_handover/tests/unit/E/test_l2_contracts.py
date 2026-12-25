@@ -4,6 +4,7 @@ copy behind every state computation."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,6 @@ import pytest
 
 from ctx_handover.engine import filetree, gitops, gitpack, jsonutil, materialize
 from ctx_handover.engine.errors import BadRequest, BlockCorrupt, CapabilityMissing
-from ctx_handover.engine.ignore import IgnoreMatcher
 from ctx_handover.engine.model import (
     DestMode,
     GitState,
@@ -259,7 +259,8 @@ def test_x09_return_trip_through_map_state(git, user_home, hermes_home, tmp_path
     for _, forward, _ in lap_txn.commit_steps():
         forward()
     in_state = lap_txn.map_states()["w0"]
-    assert in_state == materialize.map_state_of(out.state) and in_state["branch"] == "refs/heads/main"
+    assert in_state == {**materialize.map_state_of(out.state), "checked_out": None}, "the pack does not say it here"
+    assert in_state["branch"] == "refs/heads/main"
     laptop = RepoBuilder(user_home / "laptop")
     laptop.write("lib/util.py", "x = 2\n")
     laptop.commit_all("laptop c2")
@@ -310,9 +311,9 @@ def test_tree_rows_accept_both_forms(git, user_home, tmp_path, cfg, store, hando
     root.mkdir()
     (root / "a.txt").write_text("a\n")
     packed = _pack(git, _item(ItemKind.FILE_TREE, root, "x1"), store, cfg, tmp_path)
-    assert packed.state == {
-        "tree": filetree.fingerprint(root, filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)[0])
-    }
+    mtime = (root / "a.txt").stat().st_mtime_ns
+    entry = ["file", 2, mtime, hashlib.sha256(b"a\n").hexdigest()]
+    assert packed.state == {"tree": {"v": filetree.FP_VERSION, "files": {"a.txt": entry}, "packed": True}}
     txn = materialize.WorkspaceTxn(
         "01JOBX09000000000000000003", tmp_path / "t", git, store, RecordingJournal(), cfg=cfg
     )

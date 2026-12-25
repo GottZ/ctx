@@ -380,6 +380,9 @@ export interface BackendWindowReport {
   limit?: number
   fallback: number
   served_models?: string[]
+  /** an openrouter row without num_ctx: its best provider's window per
+   *  request, 0 = none (reason off | no_provider_window) */
+  auto?: { tokens: number; reason?: string }
 }
 
 // Source: go/internal/handler/status.go (dreamStatus). mode is on|throttled|
@@ -1486,6 +1489,11 @@ export interface SyncRunStatus {
   pushed: number
   push_skipped: number
   pull_skipped: number
+  pull_failed: number
+  push_failed: number
+  push_left: number
+  push_refused: number
+  push_waiting: number
   conflicts: number
   aborted: boolean
   backoff_set: boolean

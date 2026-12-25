@@ -121,8 +121,9 @@ func (f *bgFixture) migration(t *testing.T, toBackend string) {
 		Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.995, ThresholdReview: 0.935}, Source: "test fixture"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.pool.Exec(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status, started_at)
-		VALUES ($1, $2, $3, 'running', now())`, bgFromModel, bgToModel, toBackend); err != nil {
+	if _, err := f.pool.Exec(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status, started_at, reference_text, reference_vector)
+		VALUES ($1, $2, $3, 'running', now(), $4, (SELECT array_agg((i % 2) * 2 ORDER BY i)::vector FROM generate_series(0, 1023) i))`,
+		bgFromModel, bgToModel, toBackend, embedmigration.ReferenceText); err != nil { // the one vector the wire answers with
 		t.Fatal(err)
 	}
 }

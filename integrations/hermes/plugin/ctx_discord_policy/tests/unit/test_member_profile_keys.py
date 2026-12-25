@@ -38,7 +38,7 @@ def _settings(world, keys=None):
         settings["member_profile_keys"] = keys
     document.setdefault("plugins", {}).setdefault("entries", {})["ctx_discord_policy"] = {"settings": settings}
     world.write("default", document)
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
 
 
 @pytest.fixture
@@ -141,7 +141,7 @@ def test_the_door_takes_the_setting(world):
 
 def test_the_runtime_hook_takes_the_setting(world):
     def ok_now():
-        hooks._CHECKS.clear()
+        hooks.checker.forget()
         return hooks.member_profile_ok("members", world.root)
 
     _passes_only_with_the_setting(world, ok_now)
@@ -212,7 +212,8 @@ def _member_turn_passes(world, monkeypatch) -> bool:
 
     env = {"HERMES_SESSION_PLATFORM": "discord", "HERMES_SESSION_ACTOR_ID": "100000000000000002"}
     monkeypatch.setattr(hermes_api, "session_env", lambda name: env.get(name, ""))
-    hooks._CHECKS.clear()
+    monkeypatch.setattr(hermes_api, "hook_wait", lambda: None)        # no Hermes here to ask
+    hooks.checker.forget()
     member = Instance(plugin_id="ctx_discord_policy", profile="members", home=world.home("members"), root=world.root)
     result = hooks.make_pre_llm_call(member)(platform="discord", user_message="hello")
     if result is not None and result.get("action") == "block":
@@ -243,7 +244,7 @@ def _hermes_loads(monkeypatch, overlay) -> None:
 
 READERS = {
     "door": lambda w, mp: manage.check_member_profile("members", w.root).ok,
-    "runtime hook": lambda w, mp: (hooks._CHECKS.clear(), hooks.member_profile_ok("members", w.root))[1],
+    "runtime hook": lambda w, mp: (hooks.checker.forget(), hooks.member_profile_ok("members", w.root))[1],
     "member turn": _member_turn_passes,
     "configuration manager": lambda w, mp: manage.reconcile(BOT, root=w.root, dry_run=True).checks["members"].ok,
     "policy": lambda w, mp: "members" in managed_view.eligible(w.root).eligible,
@@ -347,10 +348,9 @@ def test_every_check_outside_the_allowlist_names_the_operators_entries():
     """A new reader of the member-profile check that forgets the operator's ``member_profile_keys`` fails here.
     Outside ``restricted.py`` and ``allowed.py`` every call names ``unlocked``, the view of the configuration as
     Hermes loads it (``effective_findings``) included; ``restricted.check`` itself is called by the door
-    (``manage.check_member_profile``) and the configuration manager (``Desired.unlocked``) only, and the check of a
-    configuration in memory (``check_with_config``) by the configuration manager only; an empty ``unlocked=()``
-    only where the settings page asks what a profile carries beyond the list; a part of the check that takes no
-    entries (``env_ref_findings``) nowhere outside the two modules."""
+    (``manage.check_member_profile``) and the configuration manager (``Desired.unlocked``) through the one function of
+    ``managed/examine.py`` only, and the check of a configuration in memory (``check_with_config``) there only; a part of
+    the check that takes no entries (``env_ref_findings``) nowhere outside the two modules."""
     offenders, doors = [], []
     for path in sorted((PLUGIN_DIR / "dsp").rglob("*.py")):
         rel = path.relative_to(PLUGIN_DIR / "dsp").as_posix()
@@ -366,15 +366,19 @@ def test_every_check_outside_the_allowlist_names_the_operators_entries():
                 offenders.append(where + " without unlocked=")
                 continue
             value = keywords["unlocked"]
-            if isinstance(value, ast.Tuple) and not value.elts and (rel, fn) != ("web/member_profiles.py", "_carried"):
+            if isinstance(value, ast.Tuple) and not value.elts:
                 offenders.append(where + " with unlocked=()")
             if name in ("restricted.check", "check_profile", "restricted.check_with_config", "check_with_config"):
                 doors.append((rel, fn, name.split(".")[-1]))
     assert not offenders, offenders
-    assert sorted(set(doors)) == [("manage.py", "check_member_profile", "check"),
-                                  ("managed/apply.py", "apply", "check_profile"),
-                                  ("managed/apply.py", "apply", "check_with_config"),
-                                  ("managed/apply.py", "check_of", "check_profile")], doors
+    assert sorted(set(doors)) == [("managed/examine.py", "_examine", "check"),
+                                  ("managed/examine.py", "prepared", "check_with_config")], doors
+    # whoever asks that function names the entries as well
+    for path in sorted((PLUGIN_DIR / "dsp").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "question" \
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "checker":
+                assert len(node.args) == 3 and "unlocked" in ast.unparse(node.args[2]), ast.unparse(node)
 
 
 def test_inside_the_two_modules_every_part_of_the_check_passes_the_entries_on():
@@ -472,7 +476,7 @@ def test_what_the_page_accepts_is_read_back_as_exactly_the_entries_it_checked(wo
 
 
 def test_the_page_saves_the_entries_as_text_and_the_check_follows(world):
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     assert not hooks.member_profile_ok("members", world.root)
     got = _page(world, "GET", "/settings").body
     response = _page(world, "PUT", "/settings", {"expected_digest": got["digest"],
@@ -482,7 +486,7 @@ def test_the_page_saves_the_entries_as_text_and_the_check_follows(world):
     stored = world.read("default")["plugins"]["entries"]["ctx_discord_policy"]["settings"]
     assert stored["member_profile_keys"] == "curator, env:MY_PROVIDER_REGION"
     assert response.body["values"]["member_profile_keys"] == ["curator", "env:MY_PROVIDER_REGION"]
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     assert hooks.member_profile_ok("members", world.root)
 
 
@@ -516,7 +520,7 @@ def test_what_the_page_says_a_member_profile_carries_is_exactly_what_entries_ope
                                                         encoding="utf-8")
     (world.home("members") / "hooks").mkdir()
     (world.home("members") / "hooks" / "handler.py").write_text("x = 1\n", encoding="utf-8")
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     suggestions = member_profiles.key_suggestions(world.root)["suggestions"]
     carried = {s["key"] for s in suggestions if s["carried_by"]}
     assert carried == {"newblock.mode", "security.website_blocklist.rules_next", "env:MY_PROVIDER_REGION"}, carried

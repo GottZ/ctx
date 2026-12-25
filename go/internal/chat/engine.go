@@ -27,6 +27,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -81,6 +82,10 @@ type Config struct {
 	LLMTimeout         time.Duration
 	BusyTTL            time.Duration
 	Timezone           string
+	// WindowFallback is pool.external_num_ctx_fallback: the window a row that
+	// declares none counts with (windowBudget). 0 = such a row bounds no
+	// prompt.
+	WindowFallback int
 }
 
 func (c Config) withDefaults() Config {
@@ -468,7 +473,7 @@ func (e *Engine) stepLease(ctx context.Context, adm llm.Admission, chain []backe
 	l, rc, admErr := e.acquireQueuedAt(ctx, adm, chain, i, iter, sink)
 	if admErr != nil {
 		b := chain[i]
-		return &stepHold{}, &streamOutcome{backend: b, model: b.ModelFor("chat").Model, err: admErr, canceled: ctx.Err() != nil, spent: spent}
+		return &stepHold{}, &streamOutcome{backend: b, model: chatModel(&b), err: admErr, canceled: ctx.Err() != nil, spent: spent}
 	}
 	return &stepHold{lease: l, runCtx: rc}, nil
 }
@@ -508,6 +513,10 @@ func withSessionAffinity(ctx context.Context, sessID string) context.Context {
 
 // hasChatModel is the walk's rule for a row it attempts at all.
 func hasChatModel(b *backends.Backend) bool { return b.ModelFor("chat").Model != "" }
+
+// chatModel is the model a turn's request to b carries, what its frames, the
+// stored message and the llmlog row name (backends.SentStreamModel).
+func chatModel(b *backends.Backend) string { return b.SentStreamModel(b.ModelFor("chat")) }
 
 // queued runs a blocking acquire with the "queued" keepalive of
 // acquireQueued.
@@ -569,6 +578,7 @@ func (e *Engine) runStream(ctx context.Context, chain []backends.Backend, msgs [
 	// the runs, it reads before the first lease.
 	arch := turnArchiveFrom(ctx).forStream(msgs, required)
 	arch.ready(ctx)
+	own := ownMessage(ctx, msgs)
 chainLoop:
 	for i := 0; i < len(chain); i++ {
 		if !hasChatModel(&chain[i]) {
@@ -584,7 +594,7 @@ chainLoop:
 		// the queue only to give the lease back unused): asked on chain[i],
 		// whose model every row of its group shares.
 		if _, left := e.budgetFor(chain[i], budgetLeft, spent); !left {
-			return streamOutcome{backend: chain[i], model: chain[i].ModelFor("chat").Model, err: errEmptyAnswer, spent: spent}
+			return streamOutcome{backend: chain[i], model: chatModel(&chain[i]), err: errEmptyAnswer, spent: spent}
 		}
 		pre, failed := e.stepLease(ctx, adm, chain, i, iter, sink, spent)
 		if failed != nil {
@@ -592,7 +602,7 @@ chainLoop:
 		}
 		b := chain[i]
 		lastBackend = b
-		model := b.ModelFor("chat").Model
+		model := chatModel(&b)
 		tools, toolsActive, choiceNone := e.toolsFor(&b, toolsEnabled, closing)
 		ev := map[string]any{
 			"backend": b.Name, "model": model, "trust": string(b.Trust),
@@ -614,6 +624,10 @@ chainLoop:
 		opts := e.chatOptions(b, limit)
 		opts.OutputCeiling = e.outputCeiling(budgetLeft, spent)
 		opts.ToolChoiceNone = choiceNone
+		// The messages as this row's window holds them, whole while a healthy
+		// row behind it holds them all (window.go).
+		held := e.heldBehind(chain[i+1:], msgs, toolsEnabled, closing, budgetLeft, spent)
+		fitted, rep := e.fitRow(&b, held, msgs, own, opts, tools, sessID, iter)
 
 		// At most two runs on this row: the step, and — when it thought by the
 		// row's stage and gave no answer (noAnswer: cut in the thinking, or cut
@@ -660,7 +674,7 @@ chainLoop:
 			// The run's call context while the archive records (a fresh call
 			// id per run, its attempt on this row), and its id for the llmlog
 			// row's metadata.call_id.
-			callCtx, callID := archiveCall(runCtx, &arch, b, i, model, opts)
+			callCtx, callID := archiveCall(runCtx, &arch, b, i, model, opts, rep)
 
 			st := e.now()
 			res, err := func() (*llm.StreamResult, error) {
@@ -668,7 +682,7 @@ chainLoop:
 				// fires after ChatStream drained the stream, so the lease spans
 				// first byte to stream end.
 				defer lease.Release()
-				res, err := llm.ChatStreamBackend(callCtx, b, model, msgs, tools, opts, e.cfg.LLMTimeout,
+				res, err := llm.ChatStreamBackend(callCtx, b, model, fitted, tools, opts, e.cfg.LLMTimeout,
 					func(ev llm.StreamEvent) error {
 						started = true
 						if ev.ContentDelta != "" {
@@ -689,7 +703,7 @@ chainLoop:
 			}()
 			elapsed := e.now().Sub(st)
 			dur := elapsed.Milliseconds()
-			e.recordLLM(sessID, apiKeyID, callID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun, historyFloorFrom(ctx))
+			e.recordLLM(sessID, apiKeyID, callID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun, historyFloorFrom(ctx), rep)
 			if err == nil && noAnswer(res) && opts.ThinkingOn() && !rerun {
 				slog.Warn("chat: a step that thought gave no answer — rerunning it without thinking",
 					"backend", b.Name, "iteration", iter, "finish_reason", res.FinishReason,
@@ -948,7 +962,10 @@ var recordEntry = llmlog.Record
 // hf is the turn's FloorCheck when it was not ok (withHistoryFloor): the
 // row carries it as metadata.history_floor when row b does not take that
 // floor, or when the floor could not be read.
-func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool, hf *FloorCheck) {
+//
+// rep is what the row's window took out of the messages (fitRow), counted as
+// metadata.promptguard_dropped like every other pass's.
+func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool, hf *FloorCheck, rep promptguard.Report) {
 	entry := llmlog.Entry{
 		Pipeline:            "web-chat",
 		Model:               model,
@@ -968,6 +985,7 @@ func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Se
 	if rerun {
 		entry.Metadata["thinking_rerun"] = true
 	}
+	llm.StampBudget(&entry, rep)
 	// The bridge from the run's call archive row (#680 layer 2).
 	if callID != "" {
 		entry.Metadata["call_id"] = callID

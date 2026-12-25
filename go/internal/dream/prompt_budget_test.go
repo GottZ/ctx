@@ -97,7 +97,7 @@ func budgetCandidates(unit string, titleRunes int) []BlockInfo {
 func TestDreamEvalPromptStaysInItsBudget(t *testing.T) {
 	for kind, unit := range budgetKinds {
 		for _, titleRunes := range budgetTitleRunes {
-			system, user := buildEvalPromptWith(budgetNonce, budgetBlock(0, unit, titleRunes), budgetCandidates(unit, titleRunes))
+			system, user := buildEvalPromptWith(budgetNonce, budgetBlock(0, unit, titleRunes), budgetCandidates(unit, titleRunes), promptguard.BudgetDreamEval)
 			if n := budgetRunes(system, user); n > promptguard.BudgetDreamEval {
 				t.Errorf("%s, titles of %d runes: the eval prompt renders %d runes against a budget of %d",
 					kind, titleRunes, n, promptguard.BudgetDreamEval)
@@ -216,14 +216,14 @@ func TestDreamRolePromptsStayUnderTheRoleCeiling(t *testing.T) {
 			src, cand := budgetBlock(0, unit, titleRunes), budgetBlock(1, unit, titleRunes)
 			rcand := recurrenceCandidate{TargetID: cand.ID, TargetTitle: cand.Title, TargetText: cand.Content, TitleSim: 0.99}
 			sizes := map[string]int{}
-			system, user, variants := buildDecideEvalPrompt(src, cand, budgetNonce)
+			system, user, variants, _ := buildDecideEvalPrompt(src, cand, budgetNonce, promptguard.BudgetDreamEval)
 			sizes["decide_eval"] = budgetRunes(system, user)
 			for name, sys := range variants.Systems {
 				sizes["decide_eval/"+name] = budgetRunes(sys, user)
 			}
-			system, user = buildRecurrencePromptWith(budgetNonce, src, rcand)
+			system, user, _ = buildRecurrencePromptWith(budgetNonce, src, rcand, promptguard.BudgetDreamEval)
 			sizes["recurrence"] = budgetRunes(system, user)
-			system, user = buildDecideRecurrencePrompt(src, rcand, budgetNonce)
+			system, user, _ = buildDecideRecurrencePrompt(src, rcand, budgetNonce, promptguard.BudgetDreamEval)
 			sizes["decide_recurrence"] = budgetRunes(system, user)
 			sizes["keywords"] = budgetRunes(keywordSystemPrompt, buildKeywordPrompt(src.Title, src.Content))
 			for _, name := range slices.Sorted(maps.Keys(sizes)) {
@@ -295,7 +295,7 @@ func TestGuardVerdictBudgetSizesProse(t *testing.T) {
 	n.Content = budgetText(budgetKinds["prose"], guardVerdictContentCap)
 	c.Content = budgetText(budgetKinds["prose"], guardVerdictContentCap)
 	for _, nFirst := range []bool{true, false} {
-		_, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce)
+		_, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
 		if user == "" || !nWhole || rep.Cut() {
 			t.Errorf("n first %v: N whole %v, report %+v; want both contents whole within %d runes",
 				nFirst, nWhole, rep, promptguard.BudgetGuardVerdict)
@@ -323,8 +323,8 @@ func budgetVerdictBlock(id, unit string, titleRunes int) *guard.VerdictBlock {
 }
 
 // TestGuardVerdictWithoutRoomMakesNoCall: a pair whose prompt the budget
-// cannot hold (reference lines with a tag, which no cap holds, of 20 000
-// ChatML openers) is not asked, and it is the pair that is given up, not the
+// cannot hold (22 titles at the cap in its reference lines, on a dream row of
+// 8 192 tokens) is not asked, and it is the pair that is given up, not the
 // block: judgePair records it as not asked (unsure, no action) and the block
 // goes on with its other candidates; no model was asked, so no attempt is
 // counted. Base: the call went out.
@@ -335,13 +335,13 @@ func TestGuardVerdictWithoutRoomMakesNoCall(t *testing.T) {
 		return &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: "F"}}, nil
 	})
 	n, c := budgetVerdictBlock("n", budgetKinds["openers"], budgetTitleCap), budgetVerdictBlock("c", budgetKinds["openers"], budgetTitleCap)
-	c.Tags = []string{budgetText(budgetKinds["openers"], 20000)}
 	c.Content = budgetText(budgetKinds["prose"], 9000) // not N's: no shortcut
+	r := windowRouter(8192)
 	var asked verdictAsked
-	if _, err := askVerdict(context.Background(), nil, newTestRouter(), n, c, true, &asked); !errors.Is(err, errVerdictNoRoom) {
+	if _, err := askVerdict(context.Background(), nil, r, n, c, true, false, &asked); !errors.Is(err, errVerdictNoRoom) {
 		t.Errorf("err %v, want errVerdictNoRoom", err)
 	}
-	p, err := judgePair(context.Background(), nil, newTestRouter(), n, c, false, &asked)
+	p, err := judgePair(context.Background(), nil, r, n, c, false, "", &asked)
 	if err != nil {
 		t.Fatalf("judgePair: %v; want the pair recorded, the block going on", err)
 	}
@@ -410,7 +410,7 @@ func TestDailyReportPromptStaysInItsBudget(t *testing.T) {
 		for i := range blocks {
 			blocks[i] = dailyNewBlock{ID: budgetID(i), Title: budgetText(unit, 4*budgetTitleCap), Category: budgetText(unit, budgetCategoryCap)}
 		}
-		n := system + utf8.RuneCountInString(buildDailyPrompt("2026-12-19", decisions, dreamLinks, structLinks, blocks, guardQueue))
+		n := system + utf8.RuneCountInString(dailyPromptAtCeiling("2026-12-19", decisions, dreamLinks, structLinks, blocks, guardQueue))
 		if n > worst {
 			worst, worstKind = n, kind
 		}

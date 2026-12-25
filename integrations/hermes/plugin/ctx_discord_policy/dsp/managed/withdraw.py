@@ -107,7 +107,7 @@ def lost_second_line(profile: str, root: Optional[Path] = None) -> Optional[str]
         return f"its config.yaml cannot be read ({exc})"
     try:
         problems = restricted.second_line_problems(home, hermes_api.to_plain(doc))
-    except Exception as exc:  # noqa: BLE001 -- a check that cannot be completed counts as failed (like _failed_check)
+    except Exception as exc:  # noqa: BLE001 -- a check that cannot be completed counts as failed (as examine.failed_check)
         return f"the check of the plugin's copy there could not be completed ({type(exc).__name__}: {exc})"
     return "; ".join(problems) if problems else None
 
@@ -125,6 +125,7 @@ def _servers(base: Path) -> dict[str, _Server]:
     conversation channels. Empty when the store cannot be read faithfully."""
     from .. import manage
     from ..store.file import MISSING, OK
+    from ..second.profiles import chosen, front_name
     from ..store.schema import GENERAL_PROFILE_KEY
 
     snapshot = manage.store(base).read()
@@ -132,6 +133,7 @@ def _servers(base: Path) -> dict[str, _Server]:
         return {}
     bots = snapshot.data.get("bots") or {}
     seen = manage.known_bot(base)
+    switched = chosen(base)
     out: dict[str, _Server] = {}
     for bot_id, bot in bots.items():
         if seen and seen in bots and bot_id != seen:
@@ -141,10 +143,11 @@ def _servers(base: Path) -> dict[str, _Server]:
             if guild.get("state") not in manage.CONFIGURED:
                 continue
             profile = (guild.get("profiles") or {}).get("members") or general
+            named = {str(profile), *([front_name(profile)] if profile in switched else [])} if profile else set()
             role = (guild.get("admission") or {}).get("member_role")
             channels = (guild.get("conversation") or {}).get("ambient_channels") or ()
             have = out.get(str(guild_id), _Server(frozenset(), frozenset(), frozenset()))
-            out[str(guild_id)] = _Server(have.profiles | ({str(profile)} if profile else set()),
+            out[str(guild_id)] = _Server(have.profiles | named,
                                          have.roles | ({str(role)} if role else set()),
                                          have.channels | {str(c) for c in channels})
     return out
@@ -436,8 +439,12 @@ def _check(base: Path) -> None:
     for guild_id, why in sorted(fresh.items()):
         logger.warning("ctx_discord_policy: server %s is not taken out of Hermes' Discord allowlist: %s", guild_id, why)
     text = notice(WithdrawReport(withdrawn=report.withdrawn, skipped=fresh))
-    if not text:
-        return
+    if text:
+        tell_operators(base, text, "the withdrawal")
+
+
+def tell_operators(base: Path, text: str, what: str) -> None:
+    """A direct message to the operators, where they want them (``notify_operators``). ``what`` it is about, for the log."""
     from .. import config
 
     if not config.setting(base, "notify_operators"):
@@ -445,12 +452,12 @@ def _check(base: Path) -> None:
     with _GUARD:
         send = _MESSENGERS.get(str(base))
     if send is None:
-        logger.warning("ctx_discord_policy: the operators were not told about the withdrawal (no Discord client)")
+        logger.warning("ctx_discord_policy: the operators were not told about %s (no Discord client)", what)
         return
     try:
         send(text)
     except Exception:
-        logger.warning("ctx_discord_policy: telling the operators about the withdrawal failed", exc_info=True)
+        logger.warning("ctx_discord_policy: telling the operators about %s failed", what, exc_info=True)
 
 
 def _tell_idle(base: Path, report: WithdrawReport) -> None:

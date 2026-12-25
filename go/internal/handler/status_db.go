@@ -34,6 +34,10 @@ type dbStatus struct {
 	ServerGUCs        []gucRow `json:"server_gucs"` // informativ, nie Drift (design/03 §4.3)
 	Relations         []relRow `json:"relations"`
 	HNSW              hnswRow  `json:"hnsw"`
+	// ContractNotes are the contract report's findings that are no drift, null
+	// when there are none. Contract can be ok with them, and Extensions lists
+	// every extension without saying which of them ctx does not declare.
+	ContractNotes []schemacontract.Note `json:"contract_notes"`
 	// EmbedBacklog is a pointer: null when the Introspektions-Guard (§4.7)
 	// finds no partial index covering the backfill predicate — NEVER a
 	// scanned/scan-avoided 0, that would be a Schein-Wert (Gate G3).
@@ -195,6 +199,7 @@ func buildDBStatus(ctx context.Context, pool *pgxpool.Pool) *dbStatus {
 	db.Contract = dbStatusContractValue(report, hasReport)
 	if hasReport {
 		db.ContractDrifts = len(report.Drifts)
+		db.ContractNotes = report.Notes
 	}
 
 	return db
@@ -507,7 +512,7 @@ func efSearchProbeSteps(ctx context.Context, tx pgx.Tx, fallback string) string 
 // guard is what keeps the worst case (an empty backlog) index-only instead of
 // a full seq scan.
 func queryEmbedBacklog(ctx context.Context, pool *pgxpool.Pool) *int {
-	guarded, staleReady, markedReady, err := embedBacklogIndexExists(ctx, pool)
+	guarded, staleReady, markedReady, holdsParked, err := embedBacklogIndexExists(ctx, pool)
 	if err != nil {
 		slog.Warn("status: db-section embed-backlog guard query failed", "error", err)
 		return nil
@@ -518,7 +523,7 @@ func queryEmbedBacklog(ctx context.Context, pool *pgxpool.Pool) *int {
 		return nil
 	}
 	var n int
-	err = pool.QueryRow(ctx, embedBacklogSQL(staleReady, markedReady), embedBacklogCap+1).Scan(&n)
+	err = pool.QueryRow(ctx, embedBacklogSQL(staleReady, markedReady, holdsParked), embedBacklogCap+1).Scan(&n)
 	if err != nil {
 		slog.Warn("status: db-section embed-backlog count query failed", "error", err)
 		return nil
@@ -532,9 +537,12 @@ func queryEmbedBacklog(ctx context.Context, pool *pgxpool.Pool) *int {
 // embedBacklogSQL is the backlog count of queryEmbedBacklog, $1 the cap plus
 // one. markedReady (store.UnembeddedSensIndexMarkedReady): the unembedded set
 // leaves out the blocks of a type that is never embedded (issue #291) and is
-// read in the order of idx_embedding_pending_sens, which holds none of them;
+// read in the order of idx_embedding_pending_sens, which holds none of them,
+// and the parked ones, which are backlog as before, on idx_blocks_embed_parked.
+// holdsParked (store.UnembeddedSensIndexHoldsParked): that one does not stand yet,
+// and the first still holds both;
 // without it the count is the one before migration 175, which counts them.
-func embedBacklogSQL(staleReady, markedReady bool) string {
+func embedBacklogSQL(staleReady, markedReady, holdsParked bool) string {
 	unembedded := `
 			(SELECT 1 FROM context_blocks
 			  WHERE embedding IS NULL AND NOT is_archived
@@ -543,6 +551,16 @@ func embedBacklogSQL(staleReady, markedReady bool) string {
 		unembedded = `
 			(SELECT 1 FROM context_blocks
 			  WHERE ` + store.UnembeddedPendingPredicate + ` AND NOT is_archived
+			  ORDER BY sensitivity, created_at, id
+			  LIMIT $1)
+			UNION ALL
+			(SELECT 1 FROM context_blocks
+			  WHERE ` + store.ParkedUnembeddedPredicate + ` AND NOT is_archived
+			  LIMIT $1)`
+	} else if holdsParked {
+		unembedded = `
+			(SELECT 1 FROM context_blocks
+			  WHERE embedding IS NULL AND NOT embed_excluded AND NOT is_archived
 			  ORDER BY sensitivity, created_at, id
 			  LIMIT $1)`
 	}
@@ -576,7 +594,7 @@ func embedBacklogSQL(staleReady, markedReady bool) string {
 // dependency on that index's NAME, only its shape. staleReady is
 // store.StaleIndexesReady, the condition the backfill pick and the content
 // writers read for the stale set (migration 173).
-func embedBacklogIndexExists(ctx context.Context, pool *pgxpool.Pool) (exists, staleReady, markedReady bool, err error) {
+func embedBacklogIndexExists(ctx context.Context, pool *pgxpool.Pool) (exists, staleReady, markedReady, holdsParked bool, err error) {
 	err = pool.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1
@@ -587,9 +605,9 @@ func embedBacklogIndexExists(ctx context.Context, pool *pgxpool.Pool) (exists, s
 			   AND i.indpred IS NOT NULL
 			   AND pg_get_expr(i.indpred, i.indrelid) ILIKE '%embedding%is null%'
 			   AND pg_get_expr(i.indpred, i.indrelid) ILIKE '%not%is_archived%'
-		), `+store.StaleIndexesReady+`, `+store.UnembeddedSensIndexMarkedReady,
-	).Scan(&exists, &staleReady, &markedReady)
-	return exists, staleReady, markedReady, err
+		), `+store.StaleIndexesReady+`, `+store.UnembeddedSensIndexMarkedReady+`, `+store.UnembeddedSensIndexHoldsParked,
+	).Scan(&exists, &staleReady, &markedReady, &holdsParked)
+	return exists, staleReady, markedReady, holdsParked, err
 }
 
 // channelProbeSemanticSQL/channelProbeFtsDeSQL/channelProbeFtsEnSQL/

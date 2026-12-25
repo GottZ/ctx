@@ -12,6 +12,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -264,14 +265,32 @@ func AuditProgress(ctx context.Context, pool *pgxpool.Pool, homeScope string) (p
 // block to credentials, stamping sensitivity_source='pattern' (the veto marker
 // the G41 audit's source='default' pick set can never re-touch).
 
+// pickClassifySQL is the statement of PickClassifyCandidates.
+const pickClassifySQL = `SELECT id, title, content, created_at FROM context_blocks
+		 WHERE scope >= $1 AND scope <= $1 AND NOT is_archived
+		   AND sensitivity <> 'credentials' AND sensitivity_source <> 'manual'
+		   AND created_at >= $2 AND (created_at, id) > ($2, $3::uuid)
+		 ORDER BY scope DESC, created_at, id LIMIT $4`
+
 // ClassifyBlock is one candidate the pattern detector may still raise.
 type ClassifyBlock struct {
 	ID      string
 	Title   string
 	Content string
+	// CreatedAt is the block's place in the pick's order; a timestamp a direct
+	// SQL write set may be infinite.
+	CreatedAt pgtype.Timestamptz
 }
 
-// PickClassifyCandidates keyset-paginates (by id) the home-scope blocks the
+// ClassifyCursor is a position in the order of PickClassifyCandidates: the last
+// block of the page before. The zero value is the start.
+type ClassifyCursor struct {
+	CreatedAt pgtype.Timestamptz
+	ID        string
+}
+
+// PickClassifyCandidates keyset-paginates (oldest first, by created_at and id)
+// the home-scope blocks the
 // detector may still raise: sensitivity <> 'credentials' AND source <> 'manual'
 // (manual is untantastbar, already-credentials needs no raise). The source
 // predicate EXCLUDES rather than includes, so every source class that is not
@@ -280,20 +299,24 @@ type ClassifyBlock struct {
 // EXISTING rows; the write-time detector (ApplyWriteDetector) only ever sees
 // writes. Pinned in both directions by TestDerivedSweepCoverage_Integration.
 //
-// afterID "" = start at the beginning. Keyset over OFFSET is drain-safe under concurrent
-// upgrades: a row that turns credentials drops out of the predicate, but its id
-// is already behind the cursor so it is never re-picked or skipped.
-func PickClassifyCandidates(ctx context.Context, pool *pgxpool.Pool, homeScope, afterID string, limit int) ([]ClassifyBlock, error) {
-	if afterID == "" {
-		afterID = "00000000-0000-0000-0000-000000000000"
+// Keyset over OFFSET is drain-safe under concurrent
+// upgrades: a row that turns credentials drops out of the predicate, but its
+// position is already behind the cursor so it is never re-picked or skipped. A
+// block stored while a drain runs is newer than its cursor and comes last.
+//
+// The order is the scope's own range of idx_context_scope_active (issue #536).
+// Ordered by id alone the pick had no index under the scope: the generic plan
+// walked the primary key through every block between two of the scope's, and
+// the last page through all behind it (65 026 buffers at 1 000 000 blocks of
+// another scope). The scope is stated as a range for the reason statsSQL gives.
+func PickClassifyCandidates(ctx context.Context, pool *pgxpool.Pool, homeScope string, after ClassifyCursor, limit int) ([]ClassifyBlock, error) {
+	if after.ID == "" {
+		after = ClassifyCursor{
+			CreatedAt: pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true},
+			ID:        "00000000-0000-0000-0000-000000000000",
+		}
 	}
-	rows, err := pool.Query(ctx,
-		`SELECT id, title, content FROM context_blocks
-		 WHERE scope = $1 AND NOT is_archived
-		   AND sensitivity <> 'credentials' AND sensitivity_source <> 'manual'
-		   AND id > $2::uuid
-		 ORDER BY id LIMIT $3`,
-		homeScope, afterID, limit)
+	rows, err := pool.Query(ctx, pickClassifySQL, homeScope, after.CreatedAt, after.ID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: pick classify candidates: %w", err)
 	}
@@ -302,7 +325,7 @@ func PickClassifyCandidates(ctx context.Context, pool *pgxpool.Pool, homeScope, 
 	var out []ClassifyBlock
 	for rows.Next() {
 		var b ClassifyBlock
-		if err := rows.Scan(&b.ID, &b.Title, &b.Content); err != nil {
+		if err := rows.Scan(&b.ID, &b.Title, &b.Content, &b.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: pick classify candidates scan: %w", err)
 		}
 		out = append(out, b)

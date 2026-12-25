@@ -492,6 +492,7 @@ func TestEmbedRuntimeIndexLock_Integration(t *testing.T) {
 		d := dispatch.New(nil, dispatch.DefaultSettings())
 		t.Cleanup(d.Close)
 		router := backfillRouter(bpool, d)
+		trustMigrationRowForTest(t, pool, sB, bpool.Snapshot()[0])
 		cycleDone := make(chan error, 1)
 		doneB := make(chan struct{})
 		go func() {

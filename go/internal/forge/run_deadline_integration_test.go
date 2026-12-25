@@ -17,6 +17,7 @@ package forge
 
 import (
 	"context"
+	"net/http"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -64,8 +65,25 @@ func (e *i491Env) i474Token(t *testing.T, m *SyncManager) {
 	m.throttle = NewThrottle()
 }
 
+// meetsDeadline runs try with a run deadline of d. How long a run takes to
+// the point where its test lets the deadline pass is up to the host, so a try
+// whose run met the deadline before it (it returns false) is made again, on a
+// project of its own, with twice the time.
+func meetsDeadline(t *testing.T, d time.Duration, try func(t *testing.T, deadline time.Duration) (reached bool)) {
+	t.Helper()
+	for ; !try(t, d); d *= 2 {
+		if d > 30*time.Second {
+			t.Fatalf("no run reached the point of the test within a deadline of %s", d)
+		}
+		t.Logf("the run met its deadline of %s before the point of the test", d)
+	}
+}
+
 func TestASyncRunEndsAtItsDeadlineAndTheNextRunGoesOn(t *testing.T) {
-	const deadline = 1500 * time.Millisecond
+	meetsDeadline(t, 1500*time.Millisecond, syncRunEndsAtItsDeadline)
+}
+
+func syncRunEndsAtItsDeadline(t *testing.T, deadline time.Duration) (reached bool) {
 	ctx := context.Background()
 	e := i491Env{i486Env: i486Setup(t, "rdl", "")}
 	t0 := time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC)
@@ -100,6 +118,9 @@ func TestASyncRunEndsAtItsDeadlineAndTheNextRunGoesOn(t *testing.T) {
 	for until := time.Now().Add(i452Wait); e.gh.pagesServed.Load() < 3; time.Sleep(5 * time.Millisecond) {
 		select {
 		case r := <-done:
+			if r.err != nil && strings.Contains(r.err.Error(), "deadline") {
+				return false
+			}
 			t.Fatalf("the run ended before the forge held page 3: %+v %v", r.st, r.err)
 		default:
 		}
@@ -120,7 +141,7 @@ func TestASyncRunEndsAtItsDeadlineAndTheNextRunGoesOn(t *testing.T) {
 		t.Fatalf("the run held the forge's unanswered page 3, and with it the process's only sync slot, for %s — %s past its deadline of %s; another project's start then: %v",
 			i452Wait, i452Wait-deadline, deadline, otherErr)
 	}
-	if !strings.Contains(st.LastError, "deadline of 1.5s") || !st.Aborted {
+	if !strings.Contains(st.LastError, "deadline of "+deadline.String()) || !st.Aborted {
 		t.Errorf("the run that met its deadline: last_error %q, aborted %v — want the deadline named", st.LastError, st.Aborted)
 	}
 	if n := len(m.sem); n != 0 {
@@ -164,13 +185,17 @@ func TestASyncRunEndsAtItsDeadlineAndTheNextRunGoesOn(t *testing.T) {
 	if err != nil || st.Fetched != 5 || st.Applied != 4 {
 		t.Errorf("the run after the deadline: %+v %v — want #5..#9 listed (5), #6..#9 applied (4)", st, err)
 	}
+	return true
 }
 
 // TestTheCursorOfAPageAppliedAtTheDeadlineIsSaved: the apply of page 2 (#5)
 // commits and returns only after the run's deadline passed. Its cursor is
 // the run's bookkeeping and is saved; the run ends there.
 func TestTheCursorOfAPageAppliedAtTheDeadlineIsSaved(t *testing.T) {
-	const deadline = time.Second
+	meetsDeadline(t, time.Second, cursorOfAPageAppliedAtTheDeadline)
+}
+
+func cursorOfAPageAppliedAtTheDeadline(t *testing.T, deadline time.Duration) (reached bool) {
 	e := i491Env{i486Env: i486Setup(t, "rdc", "")}
 	t0 := time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC)
 	e.gh = newFakeGitHub(t, 1, quotedNext,
@@ -181,7 +206,8 @@ func TestTheCursorOfAPageAppliedAtTheDeadlineIsSaved(t *testing.T) {
 	start := time.Now()
 	m := mgr(e.pool, okTenant, okPolicy, e.gh.syncClient(), func(ctx context.Context, p store.ProjectRow, issues []IssueRemote) (ApplyResult, error) {
 		res, err := ap.ApplyIssues(ctx, p, issues)
-		if len(issues) == 1 && issues[0].Number == 5 {
+		if err == nil && len(issues) == 1 && issues[0].Number == 5 {
+			reached = true
 			time.Sleep(time.Until(start.Add(deadline + 300*time.Millisecond)))
 		}
 		return res, err
@@ -191,13 +217,20 @@ func TestTheCursorOfAPageAppliedAtTheDeadlineIsSaved(t *testing.T) {
 	if err == nil || !strings.Contains(st.LastError, "deadline") {
 		t.Fatalf("the run: %+v %v — want it ended at its deadline", st, err)
 	}
+	if !reached {
+		return false
+	}
 	if _, since := e.i509Cursor(t, "issues"); !since.Equal(t0.Add(time.Second)) {
 		t.Errorf("the saved since: %v, want #5's stamp %v — the page applied at the deadline lost its cursor", since, t0.Add(time.Second))
 	}
+	return true
 }
 
 func TestAPushWriteOnTheWireAtTheDeadlineIsRecorded(t *testing.T) {
-	const deadline = 2 * time.Second
+	meetsDeadline(t, 2*time.Second, pushWriteOnTheWireAtTheDeadline)
+}
+
+func pushWriteOnTheWireAtTheDeadline(t *testing.T, deadline time.Duration) (reached bool) {
 	e := i491Setup(t, "rdp", "", fakeIssue{Title: "Crane", Body: "forge body"})
 	e.edit(t, store.IssueUpdate{Content: str("local edit, pushed")})
 	m := e.i509Mgr(e.pool)
@@ -209,7 +242,10 @@ func TestAPushWriteOnTheWireAtTheDeadlineIsRecorded(t *testing.T) {
 	e.gh.seam(nil, func() { time.Sleep(time.Until(start.Add(deadline + 300*time.Millisecond))) })
 	st, err := e.i509RunOn(m)
 	t.Logf("the run: %+v %v", st, err)
-	if got := len(e.gh.landed()); got != 1 {
+	switch got := len(e.gh.landed()); {
+	case got == 0 && err != nil && strings.Contains(err.Error(), "deadline"):
+		return false
+	case got != 1:
 		t.Fatalf("PATCHes landed: %d, want 1", got)
 	}
 	if st.Pushed != 1 {
@@ -225,6 +261,37 @@ func TestAPushWriteOnTheWireAtTheDeadlineIsRecorded(t *testing.T) {
 	if got := len(e.gh.landed()); got != 1 {
 		t.Errorf("PATCHes landed after the next run: %d — the advance of the first was lost and the edit went out again", got)
 	}
+	return true
+}
+
+// A rate limit the forge answers the last write of a push with after the
+// deadline is the forge's word all the same: the run backs off for as long as it
+// says (issue #509). Before, the run ended as one its deadline cut, and one that
+// had moved on cleared the backoff.
+func TestARateLimitAfterTheDeadlineBacksOff(t *testing.T) {
+	meetsDeadline(t, 2*time.Second, rateLimitAfterTheDeadline)
+}
+
+func rateLimitAfterTheDeadline(t *testing.T, deadline time.Duration) (reached bool) {
+	e := i491Setup(t, "rdl", "", fakeIssue{Title: "Crane", Body: "forge body"})
+	e.edit(t, store.IssueUpdate{Content: str("local edit")})
+	m := e.i509Mgr(e.pool)
+	e.i474Token(t, m)
+	m.SetPush(NewPusher(e.pool, e.reg.SnapshotForTenant).PushProject)
+	m.SetRunTimeout(deadline)
+	e.gh.refuse("issues/5", http.StatusTooManyRequests)
+	// The run's time started before this request: a whole deadline from here
+	// ends after it.
+	e.gh.seam(func() { reached = true; time.Sleep(deadline + 100*time.Millisecond) }, nil)
+	st, err := e.i509RunOn(m)
+	if !reached {
+		return false
+	}
+	n, until, lastErr := e.i474Backoff(t)
+	if err == nil || !st.BackoffSet || n != 1 || until == nil || time.Until(*until) < 25*time.Minute || lastErr != "rate limited" {
+		t.Errorf("the run: %+v %v; backoff_n %d until %v, last_error %q, want the half hour the forge named", st, err, n, until, lastErr)
+	}
+	return true
 }
 
 // TestADeadlineThatEndsTheTokenReadIsNamed: a deadline that passes before

@@ -56,6 +56,14 @@ const (
 // nothing judged it (PairVerdict.NotAsked).
 const VerdictDetailNotAsked = "not_asked"
 
+// VerdictNotArchivedSupersedes is the not_archived of a pair whose verdict would
+// archive a block that replaces another by a supersedes link.
+const VerdictNotArchivedSupersedes = "supersedes"
+
+// VerdictNotArchivedKept is the not_archived of a pair whose verdict would
+// archive a block a person kept (issue #481).
+const VerdictNotArchivedKept = "kept"
+
 // VerdictBlock is one side of a verdict pair: the block and the references the
 // verdict reads (GUARD-LLM.md §1: type, category, tags, time, origin, links,
 // neighbours — what a person would need to look up to tell the pair apart).
@@ -79,6 +87,16 @@ type VerdictBlock struct {
 	Neighbours []VerdictNeighbour
 	// Similarity is the cosine to the checked block (candidates only).
 	Similarity float64
+	// Kept says that a person kept the block (guard_resolution "keep"): it
+	// waits because its text was written since, and no verdict archives it
+	// (ApplyVerdict reads it again under its lock). The prompt does not show
+	// it, so it is not among the builder's inputs the call archive keeps.
+	Kept bool `json:"-"`
+	// Tries is how often a verdict on the block has been put off, counted
+	// attempts and uncounted waits together (DeferVerdict), but for the waits
+	// for a window (AwaitVerdictWindow), which the pick orders by as well. Not
+	// shown and not archived, like Kept.
+	Tries int `json:"-"`
 }
 
 // VerdictOrigin is the provenance part of a block's metadata.
@@ -236,6 +254,7 @@ var verdictBlocksSQL = `SELECT b.id::text, b.scope, b.type_name, b.category, b.t
 	       COALESCE(b.metadata->>'source', ''), COALESCE(b.metadata->>'source_kind', ''), COALESCE(b.metadata->>'platform', ''),
 	       COALESCE(b.metadata->>'evidence_date', ''), COALESCE(b.metadata->>'root_session_id', ''),
 	       COALESCE(b.metadata->>'part', ''), COALESCE(b.metadata->>'parts', ''),
+	       b.metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep', ` + store.GuardVerdictAttemptsSQL("b.metadata") + ` + greatest(` + store.GuardVerdictWaitsSQL("b.metadata") + ` - ` + store.GuardVerdictWindowWaitsSQL("b.metadata") + `, 0),
 	       COALESCE((SELECT json_agg(l ORDER BY l.at DESC) FROM (
 	           SELECT dl.source_block_id = b.id AS out, dl.relationship AS rel,
 	                  CASE WHEN dl.source_block_id = b.id THEN dl.target_block_id ELSE dl.source_block_id END::text AS other,
@@ -275,7 +294,7 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 		if err := rows.Scan(&b.ID, &b.Scope, &b.TypeName, &b.Category, &b.Title, &b.Content, &b.ContentHash,
 			&b.Sensitivity, &b.Tags, &b.CreatedAt, &b.UpdatedAt, &b.SupersededBy,
 			&b.Origin.Source, &b.Origin.Kind, &b.Origin.Platform, &b.Origin.EvidenceDate, &b.Origin.Session,
-			&b.Origin.Part, &b.Origin.Parts, &links); err != nil {
+			&b.Origin.Part, &b.Origin.Parts, &b.Kept, &b.Tries, &links); err != nil {
 			return nil, fmt.Errorf("guard: verdict blocks scan: %w", err)
 		}
 		var raw []struct {
@@ -344,7 +363,12 @@ func verdictNeighboursQuery(cond string) string {
 // rounded to four decimals, the value the block's metadata and the audit row
 // record (issue #764, point 7: rounded before the comparison, a cosine of
 // 0.93497 passed a threshold of 0.935, and one of 0.93453 missed a threshold
-// of 0.93452).
+// of 0.93452). The threshold is the one the batch compares with, a real read
+// as its decimal, six significant digits (migration 207): a finer one stood
+// between the two, and a cosine there was "clean" in the batch and a candidate
+// here. A vector without length has no cosine: NaN, which sorts above every
+// number and passes every threshold, is no candidate, as in the batch
+// (guardCheckSourceExact).
 // The eligibility is part of the nearest-neighbour statement, before its
 // LIMIT (review of #641: filtered after the limit of the neighbour query, a
 // circle of replaced or foreign-scope neighbours left N "clean" without a
@@ -406,7 +430,7 @@ func verdictCandidatesQuery(from, order, cond string) string {
 	   AND NOT ` + store.SupersededSQL("c") + `
 	 ORDER BY ` + order + `
 	 LIMIT $6) x
-	WHERE x.sim >= $7
+	WHERE x.sim >= $7::float8::real::numeric::float8 AND x.sim <> 'NaN'::float8
 	ORDER BY x.sim DESC`
 }
 
@@ -595,6 +619,10 @@ type VerdictPlan struct {
 	Pairs []PairVerdict
 	// Archive is the index into Pairs of the pair that archives N, -1 for none.
 	Archive int
+	// Unasked says that N has candidates no pair stands for: the archive
+	// settles N without them. A plan whose archive the write finds barred is
+	// no verdict on N then, and N is read again.
+	Unasked bool
 	// Model is the serving model the pass was bound to when it read the
 	// candidates (blocktype.Set.GuardServingModel; "" = none named).
 	Model string
@@ -794,18 +822,27 @@ func writeVerdict(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan Verdi
 	// the only current statement of it. The pass judges no such
 	// candidate; this covers a C replaced while the model was asked.
 	if plan.Archive >= 0 && superseded[plan.Archive] {
+		if plan.Unasked || kept && slices.ContainsFunc(plan.Pairs, PairVerdict.NotAsked) {
+			// The archive, or the review, this C stood for left another
+			// candidate unasked (dream.judgeCandidates). Without it N would
+			// be clean beside that one: read N again.
+			return false, ErrVerdictStale
+		}
 		plan = keepInstead(plan, "candidate_superseded")
 	}
 	review := -1 // the pair whose archive a person's keep bars
 	if plan.Archive >= 0 && kept {
-		review, plan = plan.Archive, keepInstead(plan, "kept")
+		review, plan = plan.Archive, keepInstead(plan, VerdictNotArchivedKept)
 	}
 	if plan.Archive >= 0 {
 		if archived, err = applyVerdictArchive(ctx, tx, set, plan, typeName); err != nil {
 			return false, err
 		}
+		if !archived && plan.Unasked {
+			return false, ErrVerdictStale // the link came while the model was asked: the next pass judges the others too
+		}
 		if !archived {
-			plan = keepInstead(plan, "supersedes")
+			plan = keepInstead(plan, VerdictNotArchivedSupersedes)
 		}
 	}
 	switch {
@@ -875,6 +912,19 @@ func keepInstead(plan VerdictPlan, why string) VerdictPlan {
 // verdictSupersedesSourceSQL: the block is the source of a supersedes link.
 const verdictSupersedesSourceSQL = `SELECT EXISTS (SELECT 1 FROM context_dream_links
 	WHERE source_block_id = $1::uuid AND relationship = 'supersedes')`
+
+// VerdictArchiveBarred reports whether a supersedes link from n bars its archive
+// (applyVerdictArchive): n replaces another block. A block of a flag-mode type
+// is flagged and not archived, so nothing bars it.
+func VerdictArchiveBarred(ctx context.Context, q pgxdb.Rower, set *blocktype.Set, n *VerdictBlock) (barred bool, err error) {
+	if set.GuardMode(n.TypeName) == blocktype.GuardModeFlag {
+		return false, nil
+	}
+	if err := q.QueryRow(ctx, verdictSupersedesSourceSQL, n.ID).Scan(&barred); err != nil {
+		return false, fmt.Errorf("guard: verdict: supersedes source: %w", err)
+	}
+	return barred, nil
+}
 
 // applyVerdictArchive archives N against the archiving pair's candidate.
 // archived is false, with nothing written, when N is the source of a
@@ -1237,6 +1287,19 @@ const (
 // longer waiting is left alone. reason is stored as it is: one of the
 // VerdictDeferReason codes, anything else is refused.
 func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, reason VerdictDeferReason, counted bool) error {
+	return deferVerdict(ctx, q, blockID, base, reason, counted, false)
+}
+
+// AwaitVerdictWindow is DeferVerdict for a block one of whose pairs no row's
+// window holds (issue #745): an uncounted wait with the reason no_backend,
+// which guard_verdict_window_waits counts as well. That wait has no end, and
+// the tries after which a long pair is no longer held for the row that shows
+// it whole (VerdictBlock.Tries, #674) are not used up by it.
+func AwaitVerdictWindow(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration) error {
+	return deferVerdict(ctx, q, blockID, base, VerdictDeferNoBackend, false, true)
+}
+
+func deferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, reason VerdictDeferReason, counted, window bool) error {
 	if !slices.Contains(store.GuardVerdictDeferCodes, string(reason)) {
 		return fmt.Errorf("guard: defer verdict: %q is no reason code", reason)
 	}
@@ -1256,11 +1319,13 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 			'guard_verdict_retry_at', to_char((now() + least($2::interval * power(2, least(greatest(a.n + a.w - 1, 0), $5::int)), $3::interval)) AT TIME ZONE 'UTC',
 				'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
 			'guard_verdict_deferred', $4::text)
-		FROM (SELECT least(greatest(`+store.GuardVerdictAttemptsSQL("metadata")+`, 0), $6::int) + CASE WHEN $7::boolean THEN 1 ELSE 0 END AS n,
+			|| CASE WHEN $9::boolean THEN jsonb_build_object('guard_verdict_window_waits', a.ww + 1) ELSE '{}'::jsonb END
+		FROM (SELECT least(greatest(`+store.GuardVerdictWindowWaitsSQL("metadata")+`, 0), $8::int) AS ww,
+		             least(greatest(`+store.GuardVerdictAttemptsSQL("metadata")+`, 0), $6::int) + CASE WHEN $7::boolean THEN 1 ELSE 0 END AS n,
 		             least(greatest(`+store.GuardVerdictWaitsSQL("metadata")+`, 0), $8::int) + CASE WHEN $7::boolean THEN 0 ELSE 1 END AS w
 		        FROM context_blocks WHERE id = $1::uuid) a
 		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
-		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted, verdictWaitsMax); err != nil {
+		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted, verdictWaitsMax, window); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
 	}
 	return nil

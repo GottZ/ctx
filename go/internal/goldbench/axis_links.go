@@ -66,7 +66,8 @@ type linksGold struct {
 	} `json:"links"`
 }
 
-func axisLinks() axisDef {
+// axisLinks bildet die …_gated-Werte bei den Schreib-Gates g (axisRegistryFor).
+func axisLinks(g dream.WriteGates) axisDef {
 	return axisDef{
 		name: "links",
 		build: func(c *Case) ([]ChatRequest, error) {
@@ -95,7 +96,7 @@ func axisLinks() axisDef {
 				Opts: SamplingOpts{Temperature: 0.7, TopP: 0.8, MaxTokens: 400},
 			}}, nil
 		},
-		score: scoreLinks,
+		score: func(runs []caseRun) (AxisResult, []CaseScore) { return scoreLinks(runs, g) },
 	}
 }
 
@@ -113,8 +114,18 @@ func axisLinks() axisDef {
 // zählt also nicht. Ohne gezeigten Kandidaten ruft die Produktion nichts auf
 // (ErrEvalNoRoom) und schreibt keinen Link; der Fall zählt so, ohne geparste
 // Antwort.
-func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
-	var scores []float64
+//
+// Die Primärmetrik liest kein Schreib-Gate. Daneben steht, was die Produktion
+// bei den Gates g aus derselben Antwort schriebe (gatedLinks):
+// link_score_gated, und auf Paar-Ebene link_precision_gated und
+// link_recall_gated neben den Werten ohne Gate, weil link_score überzählige
+// Links neben einem Gold-Link nicht bestraft (scoreLinksDecide). Eine nicht
+// parsebare Antwort zählt wie in der Primärmetrik 0, auch bei leerem Gold,
+// und auf Paar-Ebene als leer.
+func scoreLinks(runs []caseRun, g dream.WriteGates) (AxisResult, []CaseScore) {
+	var scores, gatedScores []float64
+	var hits, gatedHits linkHits
+	noBump := func(string, string) {}
 	parsed := 0
 	confusion := map[string]map[string]int{}
 	bump := func(gold, pred string) {
@@ -135,6 +146,9 @@ func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
 			// Produktion schreibt keinen Link.
 			cs.Score = scoreLinksCase(gold, nil, bump)
 			scores = append(scores, cs.Score)
+			gatedScores = append(gatedScores, cs.Score)
+			hits.add(gold, nil)
+			gatedHits.add(gold, nil)
 			perCase = append(perCase, cs)
 			continue
 		}
@@ -145,12 +159,20 @@ func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
 		links, _, err := dream.BenchParseLinks(out)
 		if err != nil || out == "" {
 			scores = append(scores, 0)
+			gatedScores = append(gatedScores, 0)
+			hits.add(gold, nil)
+			gatedHits.add(gold, nil)
 			perCase = append(perCase, cs)
 			continue
 		}
 		parsed++
 		cs.Parsed = true
-		cs.Score = scoreLinksCase(gold, shownLinks(r, links), bump)
+		gated := gatedLinks(r, links, g)
+		gatedScores = append(gatedScores, scoreLinksCase(gold, gated, noBump))
+		gatedHits.add(gold, gated)
+		links = shownLinks(r, links)
+		cs.Score = scoreLinksCase(gold, links, bump)
+		hits.add(gold, links)
 		scores = append(scores, cs.Score)
 		perCase = append(perCase, cs)
 	}
@@ -159,8 +181,34 @@ func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
 		ParseRate:     ratioOrZero(parsed, len(runs)),
 		PrimaryMetric: "link_score",
 		PrimaryScore:  meanOrZero(scores),
-		Confusion:     confusion,
+		Secondary: map[string]float64{
+			"link_score_gated":     meanOrZero(gatedScores),
+			"link_precision":       hits.precision(),
+			"link_precision_gated": gatedHits.precision(),
+			"link_recall":          hits.recall(),
+			"link_recall_gated":    gatedHits.recall(),
+		},
+		Confusion: confusion,
 	}, perCase
+}
+
+// gatedLinks sind die Links, die die Produktion bei den Gates g aus der
+// Antwort schriebe, mit dem geschriebenen Typ (dream.BenchGeneratedLinks:
+// Boden der Typ-only-Antwort, supersedes-Richtung, Antwortfilter, Gate des
+// geschriebenen Typs, Hard-Cap, die Paar-Prüfungen des Schreibens).
+// Die Richtung liest die Tage der Gold-Blöcke wie die Decide-Achse
+// (dateForDirection). Ein Fall ohne lesbare Eingabe (Antwort eines Tests von
+// Hand) hat keine Kandidaten und schriebe nichts.
+func gatedLinks(r caseRun, links []dream.Link, g dream.WriteGates) []dream.Link {
+	var in linksInput
+	_ = json.Unmarshal(r.c.Input, &in)
+	source, candidates, err := in.blocks()
+	if err != nil {
+		return nil
+	}
+	shown := candidates[:dream.BenchEvalShown(source, candidates)]
+	dateForDirection(&source, shown)
+	return dream.BenchGeneratedLinks(source, shown, links, g, trgmSimilarity)
 }
 
 // shownLinks sind die Links einer Antwort, deren Ziel der Prompt des Falls
@@ -242,7 +290,9 @@ type recurrenceGold struct {
 	Verdict string `json:"verdict"`
 }
 
-func axisRecurrence() axisDef {
+// axisRecurrence bildet accuracy_gated bei den Schreib-Gates g
+// (axisRegistryFor).
+func axisRecurrence(g dream.WriteGates) axisDef {
 	return axisDef{
 		name: "recurrence",
 		build: func(c *Case) ([]ChatRequest, error) {
@@ -268,7 +318,7 @@ func axisRecurrence() axisDef {
 				Opts: SamplingOpts{Temperature: 0.7, TopP: 0.8, MaxTokens: 400},
 			}}, nil
 		},
-		score: scoreRecurrence,
+		score: func(runs []caseRun) (AxisResult, []CaseScore) { return scoreRecurrence(runs, g) },
 	}
 }
 
@@ -276,8 +326,11 @@ func axisRecurrence() axisDef {
 // FP-Rate auf none-Fällen (gold none, Prädiktion recurrent/supersedes).
 // Ein Verdict außerhalb der drei Klassen zählt als parsebar, aber falsch —
 // exakt wie DetectRecurrence unbekannte Verdicts verwirft (recurrence.go:118).
-func scoreRecurrence(runs []caseRun) (AxisResult, []CaseScore) {
-	parsed, correct := 0, 0
+// accuracy_gated wertet den Verdict, den der Loop bei den Schreib-Gates g
+// schriebe: ein recurrent oder supersedes unter seinem Gate zählt als none,
+// wie in scoreRecurrenceDecide.
+func scoreRecurrence(runs []caseRun, g dream.WriteGates) (AxisResult, []CaseScore) {
+	parsed, correct, correctGated := 0, 0, 0
 	noneTotal, noneFP := 0, 0
 	perCase := make([]CaseScore, 0, len(runs))
 	for _, r := range runs {
@@ -288,7 +341,7 @@ func scoreRecurrence(runs []caseRun) (AxisResult, []CaseScore) {
 		}
 
 		cs := CaseScore{ID: r.c.ID}
-		verdict, _, _, err := dream.BenchParseRecurrenceResponse(firstOutput(r))
+		verdict, _, confidence, err := dream.BenchParseRecurrenceResponse(firstOutput(r))
 		if err != nil {
 			perCase = append(perCase, cs)
 			continue
@@ -298,6 +351,13 @@ func scoreRecurrence(runs []caseRun) (AxisResult, []CaseScore) {
 		if verdict == gold.Verdict {
 			correct++
 			cs.Score = 1
+		}
+		written := verdict
+		if (verdict == "recurrent" || verdict == "supersedes") && !dream.BenchRecurrenceGated(verdict, confidence, g) {
+			written = "none"
+		}
+		if written == gold.Verdict {
+			correctGated++
 		}
 		if gold.Verdict == "none" && (verdict == "recurrent" || verdict == "supersedes") {
 			noneFP++
@@ -310,7 +370,8 @@ func scoreRecurrence(runs []caseRun) (AxisResult, []CaseScore) {
 		PrimaryMetric: "accuracy_3class",
 		PrimaryScore:  ratioOrZero(correct, len(runs)),
 		Secondary: map[string]float64{
-			"none_fp_rate": ratioOrZero(noneFP, noneTotal),
+			"none_fp_rate":   ratioOrZero(noneFP, noneTotal),
+			"accuracy_gated": ratioOrZero(correctGated, len(runs)),
 		},
 	}, perCase
 }

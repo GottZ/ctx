@@ -40,7 +40,7 @@ def world(tmp_path, monkeypatch):
     w.install(monkeypatch, hermes_api)
     monkeypatch.setattr(config, "_reader", None)
     monkeypatch.setattr(effective, "problems", lambda desired, admitted, root: [])
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     manage.record_bot(BOT, w.root)
     return w
 
@@ -54,7 +54,7 @@ def admitted(world, profile="members"):
 
 
 def member_ok(world, name):
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     return hooks.member_profile_ok(name, world.root)
 
 
@@ -133,6 +133,54 @@ def test_a_setter_takes_a_profile_that_passes_once_prepared_and_the_plugin_prepa
     assert manage.check_member_profile("fresh", world.root).ok
 
 
+def test_the_choice_of_a_profile_and_the_apply_prepare_the_same_file(world, monkeypatch):
+    """The choice prepared a profile's ``config.yaml`` against an empty record of what the plugin wrote there, the apply
+    against the saved one (the review of #793): a profile that served the operators gets its own approvers back when it
+    becomes a member profile, and with them the file was beyond a bound of the check's look only for the apply. The
+    choice took it, the apply refused it, and the stored choice stayed. Now the choice refuses it, and the store is as it
+    was. Red on 4.2.8: the choice passes."""
+    from dsp.managed import ledger
+
+    world.write("fresh", {**world.read("fresh"), "approvals": {"approvers": []}})
+    data = hermes_api.plugin_data_dir(world.root)
+    led = ledger.load(data)
+    ledger.file_entry(led, "fresh")["scalars"]["approvals.approvers"] = {
+        "path": ["approvals", "approvers"], "written": [], "created": [],
+        "previous": {"present": True, "value": [str(n) for n in range(2000)]}}
+    ledger.save(data, led)
+    monkeypatch.setattr(hermes_api, "HOME_VALUES", 1000)         # beyond it only with the 2 000 approvers back
+    result = manage.check_member_profile("fresh", world.root, prepared=True)
+    assert not result.ok and "with the plugin's entries written into it" in result.problems[0], result.problems
+    before = manage.store(world.root).read().data
+    with pytest.raises(Refused, match="cannot be a member profile"):
+        manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="fresh", root=world.root)
+    assert manage.store(world.root).read().data == before
+
+
+def test_preparing_a_profile_changes_neither_its_file_nor_the_record_it_is_given(world):
+    """In memory only: an apply that cannot prepare a profile keeps what it recorded there before."""
+    from dsp.managed import prepare
+
+    before = world.text("fresh")
+    record = {"lists": {}, "scalars": {}}
+    ready = prepare.member("fresh", world.home("fresh"), record)
+    assert ready.changes and ready.entry["scalars"] and record == {"lists": {}, "scalars": {}}
+    assert world.text("fresh") == before
+
+
+def test_a_profile_cannot_be_chosen_while_the_plugins_record_cannot_be_read(world):
+    """Every apply refuses then (nothing is changed until the record is restored), so a choice refuses too, and says
+    why; the check of a profile as it is does not need the record."""
+    from dsp.managed import ledger
+
+    path = hermes_api.plugin_data_dir(world.root) / ledger.FILENAME
+    path.write_text("{", encoding="utf-8")
+    result = manage.check_member_profile("fresh", world.root, prepared=True)
+    assert len(result.problems) == 1 and "record of what it wrote (managed.json) cannot be read" in result.problems[0], \
+        result.problems
+    assert manage.check_member_profile("members", world.root).ok
+
+
 def test_the_general_profile_is_written_only_over_the_value_the_page_read(world):
     admitted(world)
     with pytest.raises(ConflictError):
@@ -187,7 +235,7 @@ def _dispatch(world, text):
     event = SimpleNamespace(internal=False, text=text, source=SimpleNamespace(
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     return asyncio.run(gate(event=event))
 
 
@@ -196,7 +244,7 @@ def _member_turn(world, monkeypatch, text):
     env = {"HERMES_SESSION_PLATFORM": "discord", "HERMES_SESSION_ACTOR_ID": "100000000000000009",
            "HERMES_SESSION_SCOPE_ID": GUILD}
     monkeypatch.setattr(hermes_api, "session_env", lambda name: env.get(name, ""))
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord", user_message=text)
     return result if result is not None and result.get("action") == "block" else None
 
@@ -252,7 +300,7 @@ def test_a_paused_server_is_not_let_back_in_through_its_former_profile(world):
     event = SimpleNamespace(internal=False, text="hello", source=SimpleNamespace(
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     assert asyncio.run(gate(event=event))["action"] == "skip"
 
 

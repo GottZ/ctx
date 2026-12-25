@@ -229,6 +229,56 @@ func TestCreateComment_PostsAndReturnsID(t *testing.T) {
 	}
 }
 
+// TestRepositoryID: the identity is the repository's id with its creation
+// time, whatever it is called now — GitHub answers a renamed one with a
+// redirect on its own origin, which the client follows — and an answer
+// without one of the two is none, never one that would match (issue #619).
+// none: the forge does not serve the repository, as against one that failed.
+func TestRepositoryID(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, want string
+		status             int
+		fails, none, cut   bool
+	}{
+		{name: "id and created_at", answer: `{"id":71,"created_at":"2020-01-02T03:04:05Z","full_name":"o/r"}`, want: "71 2020-01-02T03:04:05Z"},
+		{name: "no created_at", answer: `{"id":71}`, fails: true, none: true},
+		{name: "no id", answer: `{"created_at":"2020-01-02T03:04:05Z"}`, fails: true, none: true},
+		{name: "not served", status: http.StatusNotFound, fails: true, none: true},
+		{name: "no JSON", answer: `<html>`, fails: true, none: true},
+		{name: "no body", fails: true, none: true},
+		{name: "a created_at that is no time", answer: `{"id":71,"created_at":""}`, fails: true, none: true},
+		{name: "a connection that breaks", answer: `{"id":71,`, cut: true, fails: true},
+		{name: "a timeout of the forge", status: http.StatusRequestTimeout, fails: true},
+		{name: "a server error", status: http.StatusBadGateway, fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/o/old":
+					http.Redirect(w, r, "/repositories/71", http.StatusMovedPermanently)
+				case "/repositories/71", "/repos/o/r":
+					if tc.cut {
+						w.Header().Set("Content-Length", "100")
+					}
+					if tc.status != 0 {
+						w.WriteHeader(tc.status)
+					}
+					_, _ = w.Write([]byte(tc.answer))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			for _, repo := range []string{"r", "old"} {
+				id, err := newTestClient(srv, "").RepositoryID(context.Background(), RepoRef{Owner: "o", Repo: repo, APIBase: srv.URL})
+				if id != tc.want || (err != nil) != tc.fails || err != nil && servesNoIdentity(err) != tc.none {
+					t.Errorf("RepositoryID of o/%s = %q, %v; want %q, an error: %v, of a forge that serves none: %v", repo, id, err, tc.want, tc.fails, tc.none)
+				}
+			}
+		})
+	}
+}
+
 // TestPushWritesReadTheForgeStampOfTheAnswer (issue #509): every push write
 // returns the updated_at of GitHub's answer — the entity the write left —
 // and nil when the answer carries none, a null or one that does not parse;
@@ -306,5 +356,44 @@ func TestListComments_IssueNumber(t *testing.T) {
 	}
 	if page.Comments[0].IssueNumber != 77 || page.Comments[0].ID != 555 {
 		t.Fatalf("comment mapping wrong: %+v", page.Comments[0])
+	}
+}
+
+// Issue #509: a secondary limit GitHub answers with 403 and neither header is a
+// rate limit by its body, on a read and on a write; any other 403 is the
+// refusal of the token. The bodies are those GitHub's clients test for.
+func TestASecondaryLimitWithoutHeadersIsARateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		limited    bool
+	}{
+		{"message", `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`, true},
+		{"url", `{"message":"Slow down.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api?apiVersion=2022-11-28#about-secondary-rate-limits"}`, true},
+		{"abuse limit", `{"message":"You have triggered an abuse detection mechanism.","documentation_url":"https://developer.github.com/v3/#abuse-rate-limits"}`, true},
+		{"token", `{"message":"Resource not accessible by personal access token","documentation_url":"https://docs.github.com/rest/issues/issues#update-an-issue"}`, false},
+		{"no json", `<html>secondary rate limit</html>`, false},
+		{"empty", ``, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-RateLimit-Remaining", "4000")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			repo := RepoRef{Owner: "o", Repo: "r", APIBase: srv.URL}
+			c := newTestClient(srv, "pat")
+			_, read := c.ListIssuesSince(context.Background(), repo, time.Time{}, "")
+			_, _, write := c.CreateComment(context.Background(), repo, 5, "text")
+			for what, err := range map[string]error{"read": read, "write": write} {
+				var limited *RateLimitError
+				if errors.As(err, &limited) != tc.limited || err == nil {
+					t.Errorf("%s: %v (rate limit: %v), want a rate limit: %v", what, err, !tc.limited, tc.limited)
+				}
+			}
+			if writeRefused(write) == tc.limited {
+				t.Errorf("the write counts as refused: %v", !tc.limited)
+			}
+		})
 	}
 }

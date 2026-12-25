@@ -41,6 +41,11 @@ type Router struct {
 	// so that a block a tenant's row lifts does not hold the head of the
 	// pick. nil = the scopes of the configuration's own floor only.
 	FloorScopes []string
+	// WindowFallback is pool.external_num_ctx_fallback of the configuration
+	// the router is built from: the window a row that declares none counts
+	// with in a prompt's budget (promptBudget). 0 = such a row says nothing
+	// about the budget.
+	WindowFallback int
 	// Report feeds attempt outcomes into pool health (llm.PoolReporter).
 	Report llm.ReportFunc
 	// Admit is the dispatch binding of every chat this router walks (MW3,
@@ -106,12 +111,10 @@ type Router struct {
 	// without a strength signal (drift forms with absent confidence — PR
 	// #12), read from config Dream.LinkFloorConfidence by the caller that
 	// builds the router (scheduler: per-iteration, so the hot key is hot).
-	// Applied in EvaluateRelationships via applyLinkFloor; the generating
-	// write gate of the link's type (Gates) stays the lower bound. The zero
-	// value leaves floored links at that gate (the conservative PR-#12
-	// semantics) — routers built without config wiring (tests) change
-	// nothing.
-	LinkFloor float64
+	// Applied in EvaluateRelationships via applyLinkFloor; the link then meets
+	// the write gate of its type (Gates) like one with a confidence of its
+	// own. nil = LinkFloorDefault — routers built without config wiring.
+	LinkFloor *float64
 	// Gates are the write gates of both paths — config dream.min_confidence_*
 	// and dream.decide_min_confidence_*, read by the caller that builds the
 	// router (scheduler: per iteration, so the keys are hot). The link
@@ -184,6 +187,15 @@ func (r *Router) writeGates() WriteGates {
 	return *r.Gates
 }
 
+// linkFloor resolves the confidence of a type-only link: LinkFloor when the
+// caller wired it, the registry default otherwise.
+func (r *Router) linkFloor() float64 {
+	if r.LinkFloor == nil {
+		return LinkFloorDefault
+	}
+	return *r.LinkFloor
+}
+
 // FloorSens applies the scope floor; identity when none is configured.
 // Exported for the scheduler's embed-backfill (the one background consumer
 // outside this package).
@@ -214,6 +226,18 @@ func (r *Router) available(role string) bool {
 	// view, so a single-tenant run is byte-identical to the pre-T38
 	// hardcoded "".
 	return r.Pool.TrustCeilings(role).For(r.Tenant) >= backends.SensPublic.Rank()
+}
+
+// promptBudget is the rune budget of a prompt of role at required: the
+// pipeline's ceiling, lowered to what the largest window of the rows the call
+// can walk holds (llm.PromptRows, #745). Every builder of this package holds
+// its prompt to it by a pass over the rendered parts, and the call leaves out
+// the rows whose window does not hold what was built (chain). A row in
+// cooldown counts (AwaitCooled): a link, a verdict or a review stands for
+// weeks, and is not made on less because the large row was out for a minute.
+func (r *Router) promptBudget(role string, required backends.Sensitivity, ceiling int) int {
+	return llm.PromptRows{Pool: r.Pool, Role: role, Required: required, Tenant: r.Tenant,
+		WindowFallback: r.WindowFallback, AwaitCooled: true}.Budget(ceiling)
 }
 
 // asCaller is opts naming the dream stage's llmlog pipeline as its caller:
@@ -247,22 +271,30 @@ func (r *Router) chatPlain(ctx context.Context, role string, required backends.S
 	return r.chatMode(ctx, role, required, systemPrompt, userPrompt, baseOpts, defTimeout, false)
 }
 
-// chatSealed is chatPlain with every failed attempt's error sealed
-// (llm.SealedChatFunc): the walk's log line, the returned error and the
-// llmlog row carry the failover class and HTTP status, never the backend's
-// answer, which can quote the prompt. For a stage whose error lands where the
-// prompt's blocks must not (the guard verdict: block metadata and the server
-// log, review B2 of #635, round 2).
-func (r *Router) chatSealed(ctx context.Context, role string, required backends.Sensitivity,
+// chatSealed is chatPlain over a chain the caller resolved, with every failed
+// attempt's error sealed (llm.SealedChatFunc): the walk's log line, the
+// returned error and the llmlog row carry the failover class and HTTP status,
+// never the backend's answer, which can quote the prompt. For a stage whose
+// error lands where the prompt's blocks must not (the guard verdict: block
+// metadata and the server log, review B2 of #635, round 2), and which reads
+// the chain's windows before it builds its prompt (verdictWholeRows).
+func (r *Router) chatSealed(ctx context.Context, chain []backends.Backend, role string,
 	systemPrompt, userPrompt string, baseOpts llm.Options, defTimeout time.Duration,
 ) (*llm.ChatResponse, *backends.Backend, []llm.ChainAttempt, error) {
-	chain, err := r.Pool.Chain(role, required, r.Tenant) // iterated tenant, see available()
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	return llm.ChatChainVia(ctx, llm.SealedChatFunc(func(ctx context.Context, b backends.Backend, sys, usr string, opts llm.Options, timeout time.Duration) (*llm.ChatResponse, error) {
 		return dreamChat(ctx, b, sys, usr, opts, timeout, false)
 	}), chain, role, systemPrompt, userPrompt, baseOpts, defTimeout, r.Report, r.Admit)
+}
+
+// chain resolves the rows a prompt of role at required is walked over: the
+// chain in the iterated tenant's view (see available()), without the rows
+// whose window does not hold the prompt (llm.HoldingRows, #745).
+func (r *Router) chain(role string, required backends.Sensitivity, systemPrompt, userPrompt string, variants *llm.PromptVariants) ([]backends.Backend, error) {
+	chain, err := r.Pool.Chain(role, required, r.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	return llm.HoldingRows(chain, role, r.WindowFallback, systemPrompt, userPrompt, variants)
 }
 
 // chatMode resolves the chain for role at required and walks it through the
@@ -279,7 +311,7 @@ func (r *Router) chatSealed(ctx context.Context, role string, required backends.
 func (r *Router) chatMode(ctx context.Context, role string, required backends.Sensitivity,
 	systemPrompt, userPrompt string, baseOpts llm.Options, defTimeout time.Duration, jsonMode bool,
 ) (*llm.ChatResponse, *backends.Backend, []llm.ChainAttempt, error) {
-	chain, err := r.Pool.Chain(role, required, r.Tenant) // iterated tenant, see available()
+	chain, err := r.chain(role, required, systemPrompt, userPrompt, baseOpts.Variants)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -394,7 +426,7 @@ func (r *Router) applyChainTelemetry(entry *llmlog.Entry, role string, required 
 		}
 		entry.Metadata["chain"] = attempts
 	}
-	llm.StampServed(entry, role, served)
+	llm.StampServedChat(entry, role, served)
 	// AFTER the pool's stamp, BEFORE the fold — the exact order ChainCall.Do
 	// walks. The provider's models-fallback pick must overwrite the model this
 	// pool resolved, not the other way round.

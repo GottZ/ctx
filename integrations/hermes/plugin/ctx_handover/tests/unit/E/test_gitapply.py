@@ -393,9 +393,8 @@ def test_apply_return_mode_with_handed_away_wip(git, user_home, staging, cfg, st
     laptop.remove("untracked.txt")
     basis = gitops.GitProbe(git).ref_tips(str(server.root))
     _, item = pack(git, laptop.root, staging, cfg, store, basis=basis, item_id="back")
-    state = gitapply.prepare_return(
-        git, store, item, server.root, out_state, tmp=tmp_path / "rt", cfg=cfg, qdir=staging / "q"
-    )
+    kw = {"tmp": tmp_path / "rt", "cfg": cfg, "qdir": staging / "q", "checked_out": True}
+    state = gitapply.prepare_return(git, store, item, server.root, out_state, **kw)
     assert state.mode is DestMode.RETURN
     gitapply.commit(git, state, item)
     assert_same_state(laptop, server, excluded=EXCLUDED, ignored=[*IGNORED, b"build"])

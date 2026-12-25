@@ -30,6 +30,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/sensitivity"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -156,24 +157,66 @@ func blobTextPayload(text string) ([]byte, *writeReject) {
 // in.Scope — the MCP blob_store tool has an optional `scope` field of its own
 // — so this ordering guarantee now protects the MCP surface too.
 //
-// The returned logID is the booked intent's audit row — the caller attributes
-// the stored blob to it (direct path) or leaves it unattributed (staged path,
-// where no blob exists yet).
-func blobWriteGate(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.AuthResult, in blobWriteInput, reqID string) (writeScope, logID string, rej *writeReject) {
+// The returned intent is the booked audit row: the caller defers its settle, and
+// attributes the stored blob to it (direct path) or leaves it unattributed
+// (staged path, where no blob exists yet).
+func blobWriteGate(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.AuthResult, in blobWriteInput, reqID string) (writeScope string, intent *blobIntent, rej *writeReject) {
 	writeScope, _, rej = resolveWriteScope(ar, in.Scope)
 	if rej != nil {
-		return "", "", rej
+		return "", nil, rej
 	}
 
-	logID, rej = meterBlobWrite(ctx, pool, cfg, ar, reqID)
+	intent, rej = meterBlobWrite(ctx, pool, cfg, ar, reqID)
 	if rej != nil {
-		return "", "", rej
+		return "", nil, rej
 	}
-	return writeScope, logID, nil
+	return writeScope, intent, nil
+}
+
+// blobIntent is the booked row that pays for one blob write (meterBlobWrite).
+type blobIntent struct {
+	logID string
+	// stands: the write or its card is stored, or may be.
+	stands bool
+	// fault: a step after the booking failed for a cause that is not the
+	// request's.
+	fault bool
+}
+
+// ended takes in what the write, or the stage of its card, answered; err comes
+// from a labeled bracket (writeOutcome). A constraint violation is the
+// request's (blobConstraintError).
+func (b *blobIntent) ended(err error) {
+	b.stands = err == nil || writeOutcome(err) != writeRolledBack
+	var pgErr *pgconn.PgError
+	b.fault = pgxdb.Fault(err) && (!errors.As(err, &pgErr) || !strings.HasPrefix(pgErr.Code, "23"))
+}
+
+// gated takes in the verdict of a gate that ran after the booking.
+func (b *blobIntent) gated(rej *writeReject) *writeReject {
+	b.fault = rej != nil && rej.Status >= http.StatusInternalServerError
+	return rej
+}
+
+// settle takes the intent back when nothing was stored and the request is not
+// to blame: its client left, or the server failed. The booking comes before the
+// write, and either had paid for a blob there is none of; a block write books
+// nothing then. While the write runs the intent counts, for every write beside
+// it. A refused request keeps it: probing and payloads that break a constraint
+// cost budget (meterBlobWrite). Deferred by the handler that booked.
+func (b *blobIntent) settle(ctx context.Context, pool *pgxpool.Pool, reqID string) {
+	if b.stands || !b.fault && ctx.Err() == nil {
+		return
+	}
+	ctx, cancel := followUpContext(ctx)
+	defer cancel()
+	if err := store.TakeBackAccess(ctx, pool, b.logID); err != nil {
+		logRequestError(ctx, "blob-store: the intent of a write that stored nothing stays booked", "error", err, "request_id", reqID)
+	}
 }
 
 // meterBlobWrite applies the blob write budget and books the row that pays
-// into it, returning that row's id for the later blob attribution.
+// into it, returning that row for the later blob attribution and the settle.
 //
 // Gate and booking live in ONE function because they are one mechanism: the
 // gate counts exactly the rows the booking writes (store.ActionBlobWrite), and
@@ -187,7 +230,9 @@ func blobWriteGate(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar 
 // The booking is SYNCHRONOUS and precedes the upsert, on purpose. A write that
 // dies in a constraint violation has already cost the decode, the checksum and
 // an INSERT attempt of up to 50 MB, so it must cost budget too — otherwise the
-// surface is free to hammer with payloads that never commit. The same reading
+// surface is free to hammer with payloads the database refuses. (A write that
+// ends with its client or for a fault of the server is not paid for,
+// blobIntent.settle: it is counted while it runs.) The same reading
 // puts the block-ref gate (W02-10 A1) AFTER this booking: a reference to a
 // block the caller cannot see is an invalid request of exactly that class, and
 // probing block ids must cost the prober its budget. And the row IS the
@@ -198,35 +243,35 @@ func blobWriteGate(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar 
 // A nil cfg is a test wiring without a config snapshot and reads as "no
 // limit" — it never skips the BOOKING, because a surface that books nothing
 // is a surface the gate can never see.
-func meterBlobWrite(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.AuthResult, reqID string) (string, *writeReject) {
+func meterBlobWrite(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.AuthResult, reqID string) (*blobIntent, *writeReject) {
 	limit, err := requestBlobWriteLimit(ctx, pool, cfg, ar)
 	if err != nil {
-		return "", writeLimitReject(ctx, err, reqID)
+		return nil, writeLimitReject(ctx, err, reqID)
 	}
 	if limit > 0 {
 		writeCount, err := store.CheckRateLimitByAction(ctx, pool, ar.ApiKeyID, store.ActionBlobWrite)
 		if err != nil {
 			logRequestError(ctx, "blob-store: rate limit check error", "error", err, "request_id", reqID)
-			return "", classInternal.reject("Internal server error")
+			return nil, classInternal.reject("Internal server error")
 		}
 		if writeCount >= limit {
 			// Same CLASS as the block-write budget, deliberately its own
 			// wording (Gap-C6-c): the code is what a client branches on, the
 			// sentence is what a human reads.
-			return "", classRateLimit.reject(
+			return nil, classRateLimit.reject(
 				fmt.Sprintf("Rate limit exceeded: max %d blob writes per 60 seconds", limit))
 		}
 	}
 
 	logID, err := store.LogAccessRef(ctx, pool, ar.ApiKeyID, "", store.ActionBlobWrite)
 	if rej := requestKeyGoneReject(err); rej != nil {
-		return "", rej // the key was deleted while the request ran (issue #555)
+		return nil, rej // the key was deleted while the request ran (issue #555)
 	}
 	if err != nil {
 		logRequestError(ctx, "blob-store: write metering error", "error", err, "request_id", reqID)
-		return "", classInternal.reject("Internal server error")
+		return nil, classInternal.reject("Internal server error")
 	}
-	return logID, nil
+	return &blobIntent{logID: logID}, nil
 }
 
 // Blob sensitivity metadata keys. context_blobs has no sensitivity COLUMN and
@@ -358,23 +403,25 @@ func blobBlockRefGate(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResu
 // which is where the payload's encoding lives; everything from the scope gate
 // on is identical for every surface and lives here.
 func executeBlobWrite(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.AuthResult, in blobWriteInput, reqID string) (*store.BlobMeta, *blobReject) {
-	writeScope, logID, rej := blobWriteGate(ctx, pool, cfg, ar, in, reqID)
+	writeScope, intent, rej := blobWriteGate(ctx, pool, cfg, ar, in, reqID)
 	if rej != nil {
 		return nil, blobRejection(rej)
 	}
+	defer intent.settle(ctx, pool, reqID)
 
 	// The scan sits AFTER the gate, unlike its block twin (stage_gates.go runs
 	// applyWriteDetector before the scope check). The reason is size, not
 	// taste: a block is capped at 50 KB and its scan is free, a blob is capped
 	// at 50 MB and its scan is regex work over every byte — a request that the
 	// scope gate is about to refuse must not pay for it first.
-	if rej := blobBlockRefGate(ctx, pool, ar, in.ContextBlockID, reqID); rej != nil {
+	if rej := intent.gated(blobBlockRefGate(ctx, pool, ar, in.ContextBlockID, reqID)); rej != nil {
 		return nil, blobRejection(rej)
 	}
 
 	metadata := scanBlobPayload(ctx, cfg, in, reqID)
 
 	blob, err := store.UpsertBlob(ctx, pool, in.Category, in.Title, in.Filename, in.MimeType, writeScope, in.Data, in.Tags, metadata, in.ContextBlockID)
+	intent.ended(err)
 	if rej := requestKeyGoneReject(err); rej != nil {
 		return nil, blobRejection(rej) // the key was deleted while the request ran (issue #555)
 	}
@@ -411,7 +458,7 @@ func executeBlobWrite(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, 
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if logErr := store.AttributeAccessBlob(bgCtx, pool, logID, blob.ID); logErr != nil {
+		if logErr := store.AttributeAccessBlob(bgCtx, pool, intent.logID, blob.ID); logErr != nil {
 			slog.Error("blob-store: write attribution error", "error", logErr, "request_id", reqID)
 		}
 	}()

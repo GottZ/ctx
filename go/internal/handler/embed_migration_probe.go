@@ -41,15 +41,19 @@ const endpointProbeTimeout = 60 * time.Second
 // with the way out — create checked the row by name, and the confirm probes
 // it by that name (to_backend).
 //
-// stored says where to look for vectors the migration stored already
-// (embedmigration.FindAnchors: whole for a confirm and a status of a
-// migration that counted one, the window of the oldest blocks otherwise):
-// with one, every row also embeds the oldest stored block its trust admits,
+// stored says whether to look for vectors the migration stored already
+// (embedmigration.FindAnchor), and whether a row without a stored block it may
+// see is held to to_backend on the reference text instead (the confirm, and the
+// status of a migration that counted one):
+// with a block, every row also embeds the oldest stored one its trust admits,
 // as the arm does, and its vector must lie in the stored vector's space
 // (EndpointProbe.StoredCosine, harrier wave 1c) — the arm stored what
 // earlier configurations answered, and a row that fails this would mix a
 // second space in.
-func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel, toModel string, stored storedLook) ([]*embedmigration.EndpointProbe, error) {
+//
+// ref is the migration's space reference, nil before there is one: every row
+// also embeds its text (probeReference, issue #536).
+func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel, toModel string, stored storedLook, ref *embedmigration.Reference) ([]*embedmigration.EndpointProbe, error) {
 	if h.backendPool == nil {
 		return nil, errors.New("embed-migration: endpoint probe: no backend pool")
 	}
@@ -87,12 +91,17 @@ func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel
 		if err != nil {
 			return nil, err
 		}
+		if ref != nil {
+			if err := h.probeReference(ctx, p, rows[i], ref); err != nil {
+				return nil, err
+			}
+		}
 		if stored != storedNone {
 			var target *backends.Backend
 			if i > 0 {
 				target = &rows[0]
 			}
-			if err := h.probeStoredSpace(ctx, p, rows[i], target, toModel, stored == storedWhole, floor); err != nil {
+			if err := h.probeStoredSpace(ctx, p, rows[i], target, toModel, stored == storedOrText, floor); err != nil {
 				return nil, err
 			}
 		}
@@ -128,9 +137,9 @@ func (h *ManageHandler) migrationFloor(ctx context.Context) (func(backends.Sensi
 type storedLook int
 
 const (
-	storedNone   storedLook = iota // no look (no migration row yet and no reuse)
-	storedWindow                   // the oldest blocks only (embedmigration.AnchorWindow)
-	storedWhole                    // the whole table when the window has none
+	storedNone  storedLook = iota // no look (no migration row yet and no reuse)
+	storedAny                     // a stored block where there is one the row may see
+	storedOrText                  // without one, the reference text beside to_backend
 )
 
 // probeStoredSpace embeds the oldest stored block row may see on row, as the
@@ -139,24 +148,24 @@ const (
 // the same block, when to_backend may see it — the stored block may be one
 // the row stored itself (harrier wave 1c review). No stored block, or none
 // the row's trust admits under the floor the arm sends by (floor), records
-// nothing for to_backend and in create's look (the window);
-// a row other than to_backend then embeds spaceCheckText beside to_backend
-// when whole (the confirm, and the status of a migration that stored):
+// nothing for to_backend and in create's look;
+// a row other than to_backend then embeds the reference text beside to_backend
+// when orText (the confirm, and the status of a migration that stored):
 // unchecked, the confirm would flip it, and after the swap it embeds the
 // blocks its trust admits into the serving column (review of #644). The same
 // when to_backend may not see the row's stored block (issue #650): that
 // vector can be the row's own, and nothing else held the row to to_backend.
 // floor is the arm's (migrationFloor): every tenant's rows folded in.
-func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, target *backends.Backend, toModel string, whole bool,
+func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, target *backends.Backend, toModel string, orText bool,
 	floor func(backends.Sensitivity, string) backends.Sensitivity) error {
-	a, err := embedmigration.FindAnchor(ctx, h.pool, toModel, whole, &row, floor, nil)
+	a, err := embedmigration.FindAnchor(ctx, h.pool, toModel, &row, floor)
 	if err != nil {
 		return fmt.Errorf("embed-migration: endpoint probe: %w", err)
 	}
 	b := row
 	b.Model = row.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
 	if a == nil {
-		if target == nil || !whole {
+		if target == nil || !orText {
 			return nil
 		}
 		return h.probeSpaceCheckText(ctx, p, b, *target)
@@ -174,30 +183,67 @@ func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.
 		return nil
 	case target.Trust.Allows(a.Required):
 		return h.probeTargetCosine(ctx, p, *target, a.Text, vec, "the stored block "+a.BlockID)
-	case !whole:
+	case !orText:
 		return nil
 	}
 	return h.probeSpaceCheckText(ctx, p, b, *target)
 }
 
-// probeSpaceCheckText embeds spaceCheckText on b (the row, its embed_next
-// model set) and on to_backend (target) and records the cosine of the two
-// (EndpointProbe.TargetCosine, TargetOnText).
+// probeReference embeds the text of the migration's space reference on row, as
+// the arm embeds a block, and records the cosine against the vector stored with
+// it (EndpointProbe.ReferenceCosine). The text is no block's content, so every
+// trust admits it.
+func (h *ManageHandler) probeReference(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, ref *embedmigration.Reference) error {
+	b := row
+	b.Model = row.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
+	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
+	defer cancel()
+	vec, err := h.admittedDocumentEmbed(pctx, b, ref.Text)
+	if err != nil {
+		return fmt.Errorf("embedmigration: endpoint probe: %s does not embed the migration's space reference: %w", row.Name, err)
+	}
+	c := ref.Cosine(vec)
+	p.ReferenceCosine = &c
+	return nil
+}
+
+// probeSpaceCheckText embeds the text of a migration's space reference
+// (embedmigration.ReferenceText: no block's content, so every trust admits it)
+// on b (the row, its embed_next model set) and on to_backend (target) and
+// records the cosine of the two (EndpointProbe.TargetCosine, TargetOnText).
 func (h *ManageHandler) probeSpaceCheckText(ctx context.Context, p *embedmigration.EndpointProbe, b, target backends.Backend) error {
 	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 	defer cancel()
-	vec, err := h.admittedDocumentEmbed(pctx, b, spaceCheckText)
+	vec, err := h.admittedDocumentEmbed(pctx, b, embedmigration.ReferenceText)
 	if err != nil {
 		return fmt.Errorf("embedmigration: endpoint probe: %s does not embed the space check text: %w", b.Name, err)
 	}
 	p.TargetOnText = true
-	return h.probeTargetCosine(ctx, p, target, spaceCheckText, vec, "the space check text")
+	return h.probeTargetCosine(ctx, p, target, embedmigration.ReferenceText, vec, "the space check text")
 }
 
-// spaceCheckText is what a row that may see no stored block and to_backend
-// embed at the confirm to compare their spaces: a fixed document that
-// carries no block's content, so every trust admits it.
-const spaceCheckText = "ctx re-embed migration space check: one fixed document, embedded on two rows that supply the migration's vectors, must give one vector."
+// referenceEmbed embeds the text of a new migration's space reference on
+// to_backend (embedmigration.CreateParams.Reference), on the row probed
+// tested: probed is what the insert's lock holds against the database, so a
+// row the pool reloaded since does not supply the reference.
+func (h *ManageHandler) referenceEmbed(ctx context.Context, toBackend, fromModel string, probed *embedmigration.EndpointProbe, text string) ([]float32, error) {
+	row := globalRowNamed(h.backendPool.Snapshot(), toBackend)
+	if row == nil {
+		return nil, fmt.Errorf("%w (%s is gone)", embedmigration.ErrProbedRowsChanged, toBackend)
+	}
+	if why := probed.ProbedRowChanged(row, fromModel); why != "" {
+		return nil, fmt.Errorf("%w (%s: %s)", embedmigration.ErrProbedRowsChanged, toBackend, why)
+	}
+	b := *row
+	b.Model = row.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
+	rctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
+	defer cancel()
+	vec, err := h.admittedDocumentEmbed(rctx, b, text)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", embedmigration.ErrEndpointProbeFailed, err)
+	}
+	return vec, nil
+}
 
 // probeTargetCosine embeds text on to_backend (target), as the arm embeds a
 // block, and records the cosine of its vector against vec, the row's vector

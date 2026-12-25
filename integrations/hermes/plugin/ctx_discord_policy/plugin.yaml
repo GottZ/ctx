@@ -1,6 +1,6 @@
 manifest_version: 2
 name: ctx_discord_policy
-version: 4.2.8
+version: 4.2.13
 description: "Let the members of your Discord servers talk to your Hermes bot in a restricted Hermes profile, while your own messages keep running in yours. The plugin sets this up in Hermes' own configuration, in the routing pattern Hermes documents: a route for your user id into your profile, a catch-all route into a restricted profile with no tools but the plugin's own, a member role per server in Discord's allowlist, your ids as the only admins of commands, and approval and question cards that only the person who started the turn and the admins may answer (approvals.approvers: [], which holds for every platform of your profiles). It writes that configuration when you act, in /policy or with hermes ctx-discord-policy, and narrows it by itself when a member profile loses its config.yaml or the plugin (withdraw_on_lost_second_line). Where members' messages run, their tools, commands, skills and cards hold through that configuration without the plugin; members' @ references to the attachments in the member profile's cache or (on Hermes 1.0.0 and older) to the Desktop pastes of the Hermes root, a member's answer that names a document of a profile's cache (Hermes attaches it), and @url: only the loaded plugin holds back. While loaded (in your profiles and in the member profile: Hermes asks the plugins of the profile a message is routed to), the plugin adds each server's guidance, name and language and quoted linked messages to the turns, gives members a tool for the channel's recent messages, drops messages Hermes would route anywhere but a checked member profile and members' messages with an @ reference or a skill command, and keeps paths and pings out of members' answers. Needs Hermes with multi-profile routing; works without ctx."
 author: Jan-Stefan Janetzky
 license: MPL-2.0
@@ -49,6 +49,90 @@ config_schema:
     default: true
     label: Take members out when their member profile loses the plugin
     description: "true = when a member profile loses its config.yaml (missing or unreadable) or the plugin's copy (not installed, or not in its plugins.enabled), the gateway takes that server's member role and conversation channels out of Hermes' Discord allowlist by itself within about 30 seconds (sooner after a member's message) and sends the operators one direct message (with notify_operators on); an apply lets the members in again once the profile passes its check. Nothing happens before an apply of the installed plugin version has run once and the gateway restarted with it, in a package-managed Hermes, or under plugins.isolation: host. false = nothing is taken out by itself: such a profile's members stay let in until an operator acts."
+  member_check_seconds:
+    type: int
+    default: 120
+    label: Longest check of a member profile (seconds)
+    description: "The plugin checks a member profile in a process of its own. A check that takes longer is ended, and the profile does not pass: its members' messages are dropped. Raise it where the host is slow; `hermes ctx-discord-policy check-profile <profile>` says when a check took too long."
+  member_check_megabytes:
+    type: int
+    default: 512
+    label: Most memory for the check of a member profile (MiB)
+    description: "The memory that process may take for data. A check that needs more is ended, and the profile does not pass. An ordinary profile fits into 144."
+  member_second_hermes:
+    default: ""
+    label: Member profiles whose turns run in a second Hermes
+    description: "Names of member profiles, separated by commas. Empty (the default) = members' turns run inside the gateway, as they always did. For a profile named here, members' turns run in a second Hermes with a folder of its own, a time limit on every answer and no access to the Hermes root; what goes wrong there does not hold the gateway up. The plugin creates a profile <name>-front for it, which members' routes then lead to. It takes effect with an operator's apply (/policy → Apply configuration, or hermes ctx-discord-policy apply) and a restart of the gateway; from the moment a profile is named here until then its members are told to try again later. It needs about 0.5 GB of memory for each profile and 354 MB of free disk (three times member_disk_free_mb) for the first start. Not there yet: the channel-history tool, and attachments (images, documents) members send. README: Members' turns in a second Hermes."
+  member_turn_seconds:
+    type: int
+    default: 300
+    label: Longest answer of a second Hermes (seconds)
+    description: "Only for the profiles in member_second_hermes, like every setting below that starts with member_ and is not about the check. A turn that takes longer is stopped, and the member is asked to try again. At least 5."
+  member_idle_minutes:
+    type: int
+    default: 30
+    label: End a second Hermes nobody writes to after (minutes)
+    description: "It gives its memory back; the next message waits for a start (3 to 20 seconds, longer on a busy machine). 0 = never."
+  member_confinement_required:
+    type: bool
+    default: false
+    label: Give members no answers where a second Hermes cannot be confined
+    description: "false = where the system cannot confine it to its own folder, or not altogether (macOS, Windows, older Linux kernels), it runs all the same, and `hermes ctx-discord-policy status` says so. true = it does not run then; that asks for everything the README lists, so for Linux 7.1 or newer."
+  member_memory_mb:
+    type: int
+    default: 0
+    label: Most memory of one process of a second Hermes (MiB)
+    description: "0 = a quarter of the machine's or the container's memory, not less than 2048 and not more than 6144."
+  member_folder_mb:
+    type: int
+    default: 0
+    label: Most a second Hermes may keep on disk (MiB)
+    description: "The members' conversations and Hermes' own files. 0 = a quarter of the space there is for it, shared between the profiles. Otherwise at least 256."
+  member_folder_files:
+    type: int
+    default: 0
+    label: Most files a second Hermes may keep
+    description: "0 = a quarter of those the disk has room for, shared between the profiles. Otherwise at least 10000."
+  member_disk_free_mb:
+    type: int
+    default: 118
+    label: Disk space that has to stay free beside a second Hermes (MiB)
+    description: "With less left every second Hermes is ended and none is started, until there is room again. As much is held in reserve for the gateway while one runs, and the first start of a profile needs twice as much besides. 118 is the most a new folder was measured to have after its first answer. At least 1."
+  member_disk_free_files:
+    type: int
+    default: 5400
+    label: Files the disk has to have room for beside a second Hermes
+    description: "With room for fewer every second Hermes is ended and none is started, until there is room again. 5400 is the most a new folder was measured to have. At least 1."
+  member_new_folders:
+    type: int
+    default: 0
+    label: Folders of a second Hermes the plugin may lay aside by itself
+    description: "How many folders of each profile the plugin may lay aside for a new one, in which the members' conversations begin again: one that grew too large, or one in which nobody was answered over and over. Counted are those that lie there; one you remove makes room for the next. 0 = none: conversations begin again only where you say so, a profile whose folder grew too large is held, and a start that fails is tried again."
+  member_lives_before_new_folder:
+    type: int
+    default: 3
+    label: Failed second Hermes in a row before a new folder is tried
+    description: "Has an effect only with member_new_folders above 0: after so many in a row that answered nobody, for no reason seen outside of the folder, a new folder is tried once. With 0 no folder is laid aside, whatever stands here; it then only decides from when on the state (broker.json) names what you can do. At least 1."
+  member_log_mb:
+    type: int
+    default: 16
+    label: Most log kept of a second Hermes (MiB)
+    description: "And as much of the plugin's own process beside it."
+  member_processes:
+    type: int
+    default: 300
+    label: Most processes and threads of a second Hermes
+    description: "With more it is ended. 30 to 40 are usual, 71 were measured with ten answers at once. This number times the profiles in member_second_hermes, and the gateway's own, should fit under the limit of the container (pids_limit); status says when it does not. At least 100."
+  member_open_files:
+    type: int
+    default: 2000
+    label: Most open files and connections of a second Hermes
+    description: "With more it is ended. 33 are usual, 54 were measured with ten answers at once. At least 256."
+  member_nice:
+    type: int
+    default: 5
+    label: How far a second Hermes stands back for the processor
+    description: "0 (not at all) to 19. At 5 the gateway gets three quarters of a processor both want; at 19 it gets nearly all of it, and members wait on a busy machine."
   member_search:
     type: str
     default: auto

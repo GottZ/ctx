@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http/httptrace"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -332,7 +334,7 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 
 		resolved := *b // copy: never mutate the pool snapshot
 		opts, think := applyModelParams(baseOpts, spec.Params, &resolved)
-		resolved.Model = spec.Model
+		resolved.Model = b.SentChatModel(spec)
 		resolved.Think = thinkModeOf(think)
 		// The caller's thinking stage on THIS row (its thinking.callers):
 		// rows of one chain write a stage differently, or not at all.
@@ -370,6 +372,8 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 			}
 			callCtx = callarchive.WithAttempt(runCtx, att)
 		}
+		var asked askTrace
+		callCtx = httptrace.WithClientTrace(callCtx, asked.trace())
 
 		start := time.Now()
 		resp, err := func() (*ChatResponse, error) {
@@ -384,9 +388,14 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 			return resp, err
 		}()
 		elapsed := time.Since(start)
+		attempt := ChainAttempt{
+			Backend: b.Name, Class: "ok", Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant,
+			Status: statusOf(err),
+		}
+		attempt.Sent, attempt.Dropped = asked.read()
 
 		if err == nil {
-			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: "ok", Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
+			attempts = append(attempts, attempt)
 			if resp != nil {
 				resp.PromptVariant = variant
 				resp.OutputCap = outputCap(opts, &resolved)
@@ -413,14 +422,16 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		// context.Canceled match would only cover an UNwrapped cause — this
 		// rule is errors.Is over context.Cause and therefore wrap-safe.
 		if abort := llmlog.AbortClass(runCtx); abort != "" {
-			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: abort, Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
+			attempt.Class = abort
+			attempts = append(attempts, attempt)
 			slog.Warn("llm: chain attempt aborted by dispatcher", "role", role,
 				"backend", b.Name, "attempt", i+1, "abort", abort, "error", err)
 			return nil, nil, attempts, err
 		}
 
 		class := b.Classify(err)
-		attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
+		attempt.Class = class.String()
+		attempts = append(attempts, attempt)
 		lastErr = err
 		if report != nil && class.Reports() {
 			report(b.ID, class, retryAfterOf(err))
@@ -584,6 +595,18 @@ func StampServed(entry *llmlog.Entry, role string, served *backends.Backend) {
 	entry.BackendName = served.Name
 	entry.BackendTrust = string(served.Trust)
 	entry.BackendLocality = served.Locality
+}
+
+// StampServedChat is StampServed for a chat of ctx's own: the model is the one
+// the request carried (backends.SentChatModel), which the row's extra_body or
+// the entry's params can set. Its cost and its quality belong to that name; the model_map's was one
+// its server never saw (#708). A /v1 request the gateway forwards keeps the
+// model_map's on the wire, and StampServed.
+func StampServedChat(entry *llmlog.Entry, role string, served *backends.Backend) {
+	StampServed(entry, role, served)
+	if served != nil {
+		entry.Model = served.SentChatModel(served.ModelFor(role))
+	}
 }
 
 // newChainEntry builds the slim llmlog row the three chained call sites share:
@@ -769,6 +792,45 @@ func embedWireEntry(pipeline, role string, required backends.Sensitivity,
 	return entry
 }
 
+// askTrace follows the requests of one attempt: httpx.DoRetryOnce makes a
+// second one where the first ended without an answer.
+type askTrace struct {
+	mu                         sync.Mutex // the write loop of a connection reports from its own goroutine
+	written, answered, dropped bool
+}
+
+func (a *askTrace) trace() *httptrace.ClientTrace {
+	with := func(f func()) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		f()
+	}
+	return &httptrace.ClientTrace{
+		// The next request begins.
+		GetConn: func(string) {
+			with(func() { a.written, a.answered, a.dropped = false, false, a.dropped || a.written && !a.answered })
+		},
+		WroteRequest:         func(w httptrace.WroteRequestInfo) { with(func() { a.written = a.written || w.Err == nil }) },
+		GotFirstResponseByte: func() { with(func() { a.answered = true }) },
+	}
+}
+
+// read is what the attempt's record says of them (llmlog.WireAttempt).
+func (a *askTrace) read() (sent, dropped bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.written, a.dropped
+}
+
+// statusOf is the HTTP status err stands for, 0 for an error that is none.
+func statusOf(err error) int {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		return se.Code
+	}
+	return 0
+}
+
 // retryAfterOf extracts the parsed Retry-After of a 429 (zero otherwise).
 func retryAfterOf(err error) time.Duration {
 	var se *httpx.StatusError
@@ -886,6 +948,11 @@ type ChainCall struct {
 	// this" has to be the model that actually answered, not the one the pool
 	// would have picked.
 	OnServed func(backend, model string)
+	// OnWalk, when set, gets the attempts of the walk once it ended, whatever
+	// its outcome. A call that ends before the walk (no
+	// eligible backend, no window, the quota) does not reach it, and an
+	// admission that refused the call has none.
+	OnWalk func(attempts []ChainAttempt)
 	// Quota, when set, gates the resolved chain by the tenant quota of
 	// QuotaScope exactly like the synthesis path (T36; GHSA 2026-10-31 §4):
 	// *ErrQuotaExceeded or a degrade-emptied chain return before any wire
@@ -906,6 +973,11 @@ type ChainCall struct {
 	// metadata.promptguard_dropped when it cut or left out anything; the
 	// zero value stamps nothing.
 	Budget promptguard.Report
+	// WindowFallback is pool.external_num_ctx_fallback of the caller's
+	// configuration, the window a row counts with that declares none: Do
+	// leaves the rows out of the walk whose window does not hold the prompt
+	// (HoldingRows, #745).
+	WindowFallback int
 }
 
 // GateQuota applies the tenant quota of scope to a resolved chain (T36; GHSA
@@ -934,7 +1006,9 @@ func GateQuota(quota *backends.QuotaAccountant, scope string, chain []backends.B
 // Do resolves the chain (the trust gate: an excluded backend does not exist
 // for this call), walks it via ChatChain and records the slim llmlog row.
 // An empty chain returns *backends.ErrNoEligibleBackend — the call site
-// decides its role's fail-open/fail-hard semantics (design 03 §2.4).
+// decides its role's fail-open/fail-hard semantics (design 03 §2.4). A row
+// whose window does not hold the prompt is left out, and with none left there
+// is no call: a WindowError over ErrPromptOverWindow (HoldingRows, #745).
 // adm is the caller-bound dispatch admission (MW3): a walk that ends by
 // acquire failure WITHOUT any wire contact writes no regular llmlog row
 // (doctrine §4.3) — only the K9 rejection line where it applies (MW10).
@@ -966,6 +1040,9 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 			return nil, err
 		}
 	}
+	if chain, err = HoldingRows(chain, c.Role, c.WindowFallback, c.System, c.User, c.Opts.Variants); err != nil {
+		return nil, err
+	}
 
 	opts := c.Opts
 	opts.Caller = c.Pipeline // the identity a row's thinking.callers keys on
@@ -979,6 +1056,9 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 	}
 	resp, served, attempts, err := ChatChainVia(ctx, c.chatFunc(), chain, c.Role,
 		c.System, c.User, opts, c.DefTimeout, PoolReporter(c.Pool), adm)
+	if c.OnWalk != nil {
+		c.OnWalk(attempts)
+	}
 
 	if err != nil && len(attempts) == 0 && IsAdmissionError(err) {
 		// Never admitted, no wire contact: no regular llmlog row
@@ -1000,7 +1080,7 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 	entry.StampPrompt(c.Prompt)
 	// The variant the row-defining attempt sent, if its row picked one.
 	StampSentVariant(&entry, c.Opts.Variants, attempts)
-	StampServed(&entry, c.Role, served)
+	StampServedChat(&entry, c.Role, served)
 	applyBudgetTelemetry(&entry, c.Budget)
 	// Caller policy, not provenance: fires once, after the walk, only when a
 	// backend answered — and reads the model back off the stamped row.

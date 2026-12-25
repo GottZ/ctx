@@ -34,6 +34,9 @@ DEFAULTS: dict[str, Any] = {
     "notify_operators": True,
     "member_search": "auto",
     "withdraw_on_lost_second_line": True,      # dsp.managed.withdraw.SETTING
+    "member_check_seconds": 120,               # dsp.managed.checker: measured, README "Limits of the check"
+    "member_check_megabytes": 512,
+    "member_second_hermes": "",                # dsp.second.profiles.SETTING: a list, as text
 }
 
 _reader: Optional[Reader] = None
@@ -57,6 +60,11 @@ def set_reader(reader: Optional[Reader]) -> None:
 
 def _raw(home: os.PathLike, key: str) -> Any:
     return (_reader or _default_reader)(home, key, DEFAULTS[key])
+
+
+def raw_setting(home: os.PathLike, key: str) -> Any:
+    """A setting as it is written; raises where the configuration cannot be read."""
+    return _raw(home, key)
 
 
 def _warn_once(home: os.PathLike, message: str) -> None:
@@ -251,6 +259,9 @@ def setting(home: os.PathLike, key: str) -> Any:
         ok = isinstance(value, type(default))
     if not ok:
         _warn_once(home, f"settings.{key} has the wrong type; using {default!r}")
+        return default
+    if key in ("member_check_seconds", "member_check_megabytes") and value < 1:
+        _warn_once(home, f"settings.{key} is a number from 1 on (there is no check without a limit); using {default!r}")
         return default
     if key == "guild_prompt_max_chars":
         return max(0, min(value, HARD_PROMPT_LIMIT))

@@ -676,6 +676,26 @@ def _registered_tool(name: str) -> bool:
         return False
 
 
+# With one of these at its root a schema does not list its arguments (Hermes' ``tools/arg_validation.py``).
+_OPEN_SCHEMA_KEYWORDS = ("anyOf", "oneOf", "allOf", "$ref", "patternProperties")
+
+
+def _declared_arguments(name: str) -> frozenset[str] | None:
+    """The arguments the MCP tool ``name`` declares in the schema Hermes registered it with, when that schema is
+    closed (``additionalProperties: false``, as ctx's are); None otherwise. The reading of Hermes' own check, which
+    its tool dispatch makes since v0.23.2 and ``call_mcp`` does not. Hermes keeps the schema of its first connection
+    when the server is updated, until it registers the tools again (a restart, a reload of its MCP servers)."""
+    try:
+        from tools.registry import registry
+
+        parameters = registry.get_entry(name).schema["parameters"]
+        if parameters.get("additionalProperties") is not False or any(k in parameters for k in _OPEN_SCHEMA_KEYWORDS):
+            return None
+        return frozenset(parameters.get("properties", {}))
+    except Exception:
+        return None
+
+
 def _hermes_connection_identity() -> Any:
     """Hermes' ``_connection_identity``, from the module the running Hermes keeps it in
     (GottZ/ctx#579): ``tools/mcp/handlers.py`` since Hermes 1.0.0, ``tools/mcp/registration.py`` in
@@ -900,6 +920,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             synthesis_timeout=float(self._config.get("synthesis_timeout") or 90.0),
             secrets=self._bound_secrets,
             host_call=self._granted_call_mcp,
+            declared=lambda tool: _declared_arguments(mcp_tool_name(name, tool)),
         )
         self._api_key = ""
         self._base_url = ""
@@ -1250,12 +1271,15 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         if self.transport == "rest":
             return _cp.CLI_READ_TOOLS
         server = self._server_name()
-        return _cp.mcp_read_tools(mcp_tool_name(server, "get"), mcp_tool_name(server, "search"))
+        search = mcp_tool_name(server, "search")
+        by_session = "root_session" in (_declared_arguments(search) or ())
+        return _cp.mcp_read_tools(mcp_tool_name(server, "get"), search, by_session=by_session)
 
     def _receipt_read_path(self, head_id: str, root: str, lease: Any = None) -> str:
         if not self._chain_readable(lease):
             return ""
-        return _cp.read_path(self._read_tools(), head_id=head_id, category=self._category_of(lease))
+        category = self._category_of(lease)
+        return _cp.read_path(self._read_tools(), head_id=head_id, category=category, root_session_id=root)
 
     def _pointer_head(self) -> str:
         """The checkpoint head the pointer block names for the session root, ``""`` while none is

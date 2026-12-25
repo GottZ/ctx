@@ -175,7 +175,7 @@ func PutSecret(ctx context.Context, tx pgx.Tx, name, scope string, nonce, cipher
 	// takes the key share of rotated_by at the end of its statement, and the
 	// tenant-delete's key step, deleting the creator's key, sets created_by
 	// NULL on that row — a cycle if the step held the rotating key already.
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, scope); err != nil {
 		return false, err
 	}
 

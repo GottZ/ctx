@@ -103,7 +103,7 @@ func m206Listing(t *testing.T, pool *pgxpool.Pool) []string {
 
 func m206ListingOf(t *testing.T, pool *pgxpool.Pool, category string) []string {
 	t.Helper()
-	rows, _, err := store.SearchBlocksPage(context.Background(), pool, nil, "", []string{"m206-a", "m206-b"}, category, nil, nil, 50, true, nil, nil, nil, nil, nil,
+	rows, _, err := store.SearchBlocksPage(context.Background(), pool, nil, "", []string{"m206-a", "m206-b"}, category, "", "", nil, nil, 50, true, nil, nil, nil, nil, nil,
 		&store.SearchSensitivityCeiling{Max: backends.SensPersonal})
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +377,7 @@ func TestCeilingIndexReadinessIsTheMigrationsDefinition(t *testing.T) {
 	tp := listTracedPool(t, pool, tr)
 	statement := func(category string, max backends.Sensitivity) (sql string, custom bool) {
 		t.Helper()
-		if _, _, err := store.SearchBlocksPage(ctx, tp, nil, "", []string{"m206-a"}, category, nil, nil, 10, true, nil, nil, nil, nil, nil,
+		if _, _, err := store.SearchBlocksPage(ctx, tp, nil, "", []string{"m206-a"}, category, "", "", nil, nil, 10, true, nil, nil, nil, nil, nil,
 			&store.SearchSensitivityCeiling{Max: max}); err != nil {
 			t.Fatal(err)
 		}

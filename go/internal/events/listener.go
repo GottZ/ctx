@@ -54,14 +54,19 @@ type WriteHandler struct {
 	scheduler *Scheduler
 }
 
-// blockNotifyPayload mirrors notify_block_write() (113_baseline.sql:684-690).
-// The trigger publishes IDENTITY ONLY — no type, no category, no scope — which
+// blockNotifyPayload mirrors notify_block_write() (migration 210).
+// The trigger publishes no type, no category and no scope, which
 // is why the distiller's wake filter is a query on the arm's goroutine rather
-// than a branch here (C6-B; widening the payload would be a migration, and the
-// id is enough).
+// than a branch here (C6-B; the id is enough).
 type blockNotifyPayload struct {
 	ID string `json:"id"`
 	Op string `json:"op"`
+	// Map: the write can change a line of a topic map: an insert, an update
+	// that gave the title, the category, the scope, the type or the archived
+	// flag another value, or a delete, which comes once per statement and
+	// without an id. nil from a database before migration 210, whose
+	// every write may.
+	Map *bool `json:"map"`
 }
 
 // HandleNotification is called by pgxlisten for each NOTIFY on ctx_block_write.
@@ -87,7 +92,11 @@ func (h *WriteHandler) HandleNotification(ctx context.Context, notification *pgc
 		slog.Warn("listener: unparsable ctx_block_write payload — distiller not armed", "error", err)
 		return nil
 	}
-	h.scheduler.NotifyBlockWrite(p.ID)
+	if p.Map != nil && !*p.Map {
+		h.scheduler.NotifyBlockTouched(p.ID)
+	} else {
+		h.scheduler.NotifyBlockWrite(p.ID)
+	}
 	if p.Op == "INSERT" {
 		h.scheduler.NotifyBlockInsert(p.ID)
 	}
@@ -146,6 +155,10 @@ type SettingsWriteHandler struct {
 	// (MW2 carrying the W1 construction leftover, design/01 §3.1 + N9). nil
 	// (tests, pre-wire) leaves both refreshes inert.
 	dispatcher *dispatch.Dispatcher
+	// typesChanged, when set, runs after a write of a block type: the digest
+	// reads from the type whether a map lists its blocks, and no block is
+	// written for it (issue #525).
+	typesChanged func()
 	// coupledPrev is the embed-cache-coupled set of the pool as of the last
 	// SUCCESSFUL flush — or, until the first one, of the snapshot this handler
 	// was constructed on (A04-W3, design/04 §4.2). It is only ever read and
@@ -352,6 +365,9 @@ func (h *SettingsWriteHandler) HandleNotification(ctx context.Context, notificat
 
 	var p settingsNotifyPayload
 	_ = json.Unmarshal([]byte(notification.Payload), &p)
+	if p.Entity == "context_block_types" && h.typesChanged != nil {
+		defer h.typesChanged()
+	}
 	if p.Entity == "context_backends" {
 		if h.backendPool == nil {
 			return nil
@@ -726,6 +742,7 @@ func NewPgxlistenListener(dsn string, reconnectDelay time.Duration, scheduler *S
 	// and flush the embed cache on the first backend write after every boot.
 	settingsHandler := NewSettingsWriteHandler(pool, cfg, backendPool, blocktypes)
 	settingsHandler.dispatcher = scheduler.dispatcher
+	settingsHandler.typesChanged = scheduler.NotifyWrite
 	// The model-alias registry comes from the owning scheduler as well
 	// (SetModelAliasRegistry, boot happens-before Run; nil = inert).
 	settingsHandler.modelAliases = scheduler.modelAliases
@@ -736,6 +753,8 @@ func NewPgxlistenListener(dsn string, reconnectDelay time.Duration, scheduler *S
 	// backlog of every reconnect sweeps it. Always LISTENed: the sink is
 	// installed after Run (SetModelAccessSink) and read per notification.
 	listener.Handle(channelModelAccessWrite, &ModelAccessHandler{scheduler: scheduler})
+	// Issue #691: the verdict passes of every ctxd of the store.
+	listener.Handle(channelVerdictStart, VerdictPassHandler{})
 	// W9: forward ctx_project_write (081) to the SSE domain-event hub. Registered
 	// ONLY when the hub is wired — a nil hub leaves the channel un-LISTENed, so
 	// the 081 notifies are Postgres no-ops (the listener-discard invariant also

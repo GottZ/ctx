@@ -63,7 +63,7 @@ func lockOrderProject(t *testing.T, pool *pgxpool.Pool, slug string) store.Proje
 	t.Helper()
 	ctx := context.Background()
 	p := seedIFProject(t, pool, slug)
-	if _, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderA)); err != nil {
+	if _, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderA), ""); err != nil {
 		t.Fatal(err)
 	}
 	row, err := store.GetProjectByID(ctx, pool, p.ID)
@@ -71,77 +71,6 @@ func lockOrderProject(t *testing.T, pool *pgxpool.Pool, slug string) store.Proje
 		t.Fatalf("project row: %v", err)
 	}
 	return *row
-}
-
-// dedicatedConn is a connection outside the pool the code under test uses:
-// the pool holds max(4, NumCPU) connections, and the writers of a test take
-// up to three of them — a holder or an observer from the same pool would wait
-// for a fifth on a runner with four CPUs and never reach its deadline.
-func dedicatedConn(t *testing.T, pool *pgxpool.Pool) *pgx.Conn {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	c, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close(context.Background()) })
-	return c
-}
-
-// holdProject locks the project row in a transaction on a connection of the
-// test's own; the returned func lets it go.
-func holdProject(t *testing.T, pool *pgxpool.Pool, id string) func() {
-	t.Helper()
-	ctx := context.Background()
-	tx, err := dedicatedConn(t, pool).Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR UPDATE`, id); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatal(err)
-	}
-	released := false
-	t.Cleanup(func() {
-		if !released {
-			_ = tx.Rollback(ctx)
-		}
-	})
-	return func() {
-		released = true
-		if err := tx.Commit(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-// lockWatcher counts the sessions of the test's database that wait for a
-// lock, on a connection of its own.
-type lockWatcher struct{ conn *pgx.Conn }
-
-func newLockWatcher(t *testing.T, pool *pgxpool.Pool) lockWatcher {
-	t.Helper()
-	return lockWatcher{dedicatedConn(t, pool)}
-}
-
-// wait waits until n sessions wait for a lock; every probe has a deadline.
-func (w lockWatcher) wait(t *testing.T, n int) {
-	t.Helper()
-	got := 0
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := w.conn.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&got)
-		cancel()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got >= n {
-			return
-		}
-	}
-	t.Fatalf("%d session(s) wait for a lock, want %d", got, n)
 }
 
 // within receives from c, or fails the test after 30 s.
@@ -183,7 +112,7 @@ type patchResult struct {
 func patchToB(pool *pgxpool.Pool, id string) <-chan patchResult {
 	done := make(chan patchResult, 1)
 	go func() {
-		_, dropped, err := store.UpdateProject(context.Background(), pool, id, nil, lockOrderForge(lockOrderB))
+		_, dropped, err := store.UpdateProject(context.Background(), pool, id, nil, lockOrderForge(lockOrderB), "")
 		done <- patchResult{dropped, err}
 	}()
 	return done
@@ -195,29 +124,37 @@ func setToken(m *SyncManager, p store.ProjectRow, token string) <-chan error {
 	return done
 }
 
-// A PATCH to another target between two token sets of a project's first
-// token: the first token set commits, the PATCH drops its token, the second
-// token set finds the target changed. No deadlock, nothing left behind.
+// A PATCH to another target beside two token sets of a project's first token:
+// no deadlock, and no token of the old target is left behind.
+//
+// The first token set commits, then the PATCH and the second token set follow
+// in either order. They queue behind the first one in the order they came,
+// but it writes the project row, and both then lock the row's new version:
+// PostgreSQL keeps no order between two sessions that move on to it, so under
+// load the second token set came first in 4 of 600 rounds. The PATCH first:
+// the second token set finds the target changed. The second token set first:
+// the PATCH drops its token too. The refusal alone, with the order fixed, is
+// TestATokenRotationAndAPatchEndWithoutADeadlock's.
 func TestTwoTokenSetsAndAPatchOfOneProjectEndWithoutADeadlock(t *testing.T) {
 	pool, m := lockOrderEnv(t)
-	w := newLockWatcher(t, pool)
+	w := testdb.NewLockWatcher(t, pool)
 	for i := 0; i < 5; i++ {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			p := lockOrderProject(t, pool, fmt.Sprintf("lotwo%d", i))
-			release := holdProject(t, pool, p.ID)
+			release := testdb.NewProjectHold(t, pool).Hold(t, p.ID)
 			first := setToken(m, p, "first-token-for-a")
-			w.wait(t, 1)
+			w.Wait(t, 1)
 			patch := patchToB(pool, p.ID)
-			w.wait(t, 2)
+			w.Wait(t, 2)
 			second := setToken(m, p, "second-token-for-a")
-			w.wait(t, 3)
+			w.Wait(t, 3)
 			release()
 			errFirst, pr, errSecond := within(t, "first token set", first), within(t, "PATCH", patch), within(t, "second token set", second)
 			if isDeadlock(errFirst) || isDeadlock(pr.err) || isDeadlock(errSecond) {
 				t.Fatalf("deadlock: first token set %v, PATCH %v, second token set %v", errFirst, pr.err, errSecond)
 			}
-			if errFirst != nil || pr.err != nil || !pr.dropped || !errors.Is(errSecond, store.ErrForgeTargetChanged) {
-				t.Errorf("first token set %v, PATCH dropped %v (%v), second token set %v — want nil, a dropped token, ErrForgeTargetChanged",
+			if errFirst != nil || pr.err != nil || !pr.dropped || (errSecond != nil && !errors.Is(errSecond, store.ErrForgeTargetChanged)) {
+				t.Errorf("first token set %v, PATCH dropped %v (%v), second token set %v — want nil, a dropped token, nil (before the PATCH) or ErrForgeTargetChanged (after it)",
 					errFirst, pr.dropped, pr.err, errSecond)
 			}
 			if ref, n := tokenState(t, pool, p); ref != nil || n != 0 {
@@ -234,18 +171,18 @@ func TestTwoTokenSetsAndAPatchOfOneProjectEndWithoutADeadlock(t *testing.T) {
 // the PATCH had locked the secret row first.
 func TestATokenRotationAndAPatchEndWithoutADeadlock(t *testing.T) {
 	pool, m := lockOrderEnv(t)
-	w := newLockWatcher(t, pool)
+	w := testdb.NewLockWatcher(t, pool)
 	for i := 0; i < 5; i++ {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			p := lockOrderProject(t, pool, fmt.Sprintf("lorot%d", i))
 			if err := m.SetToken(context.Background(), p, "old-token-for-a"); err != nil {
 				t.Fatal(err)
 			}
-			release := holdProject(t, pool, p.ID)
+			release := testdb.NewProjectHold(t, pool).Hold(t, p.ID)
 			patch := patchToB(pool, p.ID)
-			w.wait(t, 1)
+			w.Wait(t, 1)
 			rotation := setToken(m, p, "rotated-token-for-a")
-			w.wait(t, 2)
+			w.Wait(t, 2)
 			release()
 			pr, errRotation := within(t, "PATCH", patch), within(t, "rotation", rotation)
 			if isDeadlock(pr.err) || isDeadlock(errRotation) {
@@ -265,17 +202,17 @@ func TestATokenRotationAndAPatchEndWithoutADeadlock(t *testing.T) {
 // token drains that token's sealed secret with the project.
 func TestADeleteBehindATokenSetLeavesNoSecret(t *testing.T) {
 	pool, m := lockOrderEnv(t)
-	w := newLockWatcher(t, pool)
+	w := testdb.NewLockWatcher(t, pool)
 	p := lockOrderProject(t, pool, "lodel")
-	release := holdProject(t, pool, p.ID)
+	release := testdb.NewProjectHold(t, pool).Hold(t, p.ID)
 	set := setToken(m, p, "token-for-a")
-	w.wait(t, 1)
+	w.Wait(t, 1)
 	deleted := make(chan error, 1)
 	go func() {
 		_, err := store.DeleteProject(context.Background(), pool, p.ID)
 		deleted <- err
 	}()
-	w.wait(t, 2)
+	w.Wait(t, 2)
 	release()
 	errSet, errDelete := within(t, "token set", set), within(t, "delete", (<-chan error)(deleted))
 	if errSet != nil || errDelete != nil {
@@ -301,14 +238,14 @@ func TestADeleteBehindATokenSetLeavesNoSecret(t *testing.T) {
 // database's order).
 func TestATenantDeleteWaitsForATenantAdminWriterOfItsProject(t *testing.T) {
 	pool, m := lockOrderEnv(t)
-	w := newLockWatcher(t, pool)
+	w := testdb.NewLockWatcher(t, pool)
 	ctx := context.Background()
 	writers := map[string]func(ctx context.Context, p store.ProjectRow) error{
 		"token rotation": func(ctx context.Context, p store.ProjectRow) error {
 			return m.SetToken(ctx, p, "rotated-token-for-a")
 		},
 		"PATCH that drops the token": func(ctx context.Context, p store.ProjectRow) error {
-			_, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderB))
+			_, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderB), "")
 			return err
 		},
 		"project delete": func(ctx context.Context, p store.ProjectRow) error {
@@ -323,32 +260,14 @@ func TestATenantDeleteWaitsForATenantAdminWriterOfItsProject(t *testing.T) {
 			p := lockOrderProject(t, pool, fmt.Sprintf("lokey%d", n))
 			// The project's creator is a key of its tenant, the key the
 			// tenant-admin writer authenticated with; its token is set.
-			key, _, err := store.CreateApiKey(ctx, pool, fmt.Sprintf("lokey%d-admin", n), p.Scope, nil, p.TenantID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := pool.Exec(ctx, `UPDATE context_projects SET created_by = $2::uuid WHERE id = $1::uuid`, p.ID, key.ID); err != nil {
-				t.Fatal(err)
-			}
-			row, err := store.GetProjectByID(ctx, pool, p.ID)
-			if err != nil || row == nil {
-				t.Fatalf("project row: %v", err)
-			}
-			if err := m.SetToken(ctx, *row, "token-for-a"); err != nil {
-				t.Fatal(err)
-			}
-			if row, err = store.GetProjectByID(ctx, pool, p.ID); err != nil || row == nil {
-				t.Fatalf("project row: %v", err)
-			}
-			wctx := store.WithRequestKey(ctx, store.RequestKey{ID: key.ID, HomeScope: p.Scope})
+			wctx, row := createdBy(t, pool, m, p, fmt.Sprintf("lokey%d-admin", n), p.Scope, p.TenantID)
 
-			release := holdProject(t, pool, p.ID)
+			release := testdb.NewProjectHold(t, pool).Hold(t, p.ID)
 			written := make(chan error, 1)
-			go func() { written <- write(wctx, *row) }()
-			w.wait(t, 1)
+			go func() { written <- write(wctx, row) }()
+			w.Wait(t, 1)
 			pruned := make(chan error, 1)
-			go func() { pruned <- store.PruneTenant(ctx, pool, p.TenantID, store.APIStamp("", "lock-order")) }()
-			w.wait(t, 2)
+			w.StartDelete(t, func() { pruned <- store.PruneTenant(ctx, pool, p.TenantID, store.APIStamp("", "lock-order")) })
 			release()
 			errWrite, errPrune := within(t, "writer", (<-chan error)(written)), within(t, "tenant delete", (<-chan error)(pruned))
 			if isDeadlock(errWrite) || isDeadlock(errPrune) {

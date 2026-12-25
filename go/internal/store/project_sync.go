@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -91,8 +92,7 @@ type SyncStatePatch struct {
 	SyncEnabled  *bool
 	LastError    *string
 	ClearError   bool
-	BackoffUntil *time.Time
-	ClearBackoff bool
+	ClearBackoff bool // a backoff is set by FailProjectSync
 	SetLastSync  bool // stamp last_sync_at = now()
 }
 
@@ -109,12 +109,6 @@ func SetProjectSyncState(ctx context.Context, pool *pgxpool.Pool, id string, p S
 	} else if p.LastError != nil {
 		errArg = *p.LastError
 	}
-	var backoffArg any
-	if p.ClearBackoff {
-		backoffArg = nil
-	} else if p.BackoffUntil != nil {
-		backoffArg = *p.BackoffUntil
-	}
 	// COALESCE keeps unset scalar fields; error/backoff are set explicitly when
 	// their Clear/value flags fire, else left as-is via the $flag guards.
 	_, err := pool.Exec(ctx,
@@ -122,17 +116,63 @@ func SetProjectSyncState(ctx context.Context, pool *pgxpool.Pool, id string, p S
 		    sync_status   = COALESCE($2, sync_status),
 		    sync_enabled  = COALESCE($3, sync_enabled),
 		    last_error    = CASE WHEN $4 THEN $5 ELSE last_error END,
-		    backoff_until = CASE WHEN $6 THEN $7 ELSE backoff_until END,
-		    last_sync_at  = CASE WHEN $8 THEN now() ELSE last_sync_at END
+		    backoff_until = CASE WHEN $6 THEN NULL ELSE backoff_until END,
+		    last_sync_at  = CASE WHEN $7 THEN now() ELSE last_sync_at END
 		  WHERE id = $1::uuid`,
 		id, p.SyncStatus, p.SyncEnabled,
 		p.ClearError || p.LastError != nil, errArg,
-		p.ClearBackoff || p.BackoffUntil != nil, backoffArg,
+		p.ClearBackoff,
 		p.SetLastSync)
 	if err != nil {
 		return fmt.Errorf("store: set sync state: %w", err)
 	}
 	return nil
+}
+
+// SyncRunWith is what a sync run went to its forge with: the config it was started
+// with and, once it has read it (TokenRead), the seal of its token
+// (SealedSecret.Nonce), nil for a project without one.
+type SyncRunWith struct {
+	Forge     json.RawMessage
+	TokenRead bool
+	Token     []byte
+}
+
+// FailProjectSync records a sync run that failed at the forge with ran:
+// sync_status error and lastError, and with the backoff until its
+// count, backoffN. The backoff is about that forge and that token, so it is
+// written only while the project still names both (of a run that ended before it
+// read a token, that forge). A PATCH that set forge, or a
+// token set while the run was under way, ended the backoff, and the run put the
+// wait of the old one on the new one (issues #509 and #839). backedOff says that it
+// was written.
+//
+// The project row is locked in a statement of its own: the token's writer has it
+// from before the secret's write to its commit (LockForgeTarget), so the
+// statement after it sees the token that stays. In one statement the row that was
+// waited for is read anew, the secret beside it is not.
+func FailProjectSync(ctx context.Context, pool *pgxpool.Pool, id string, ran SyncRunWith, lastError string, until time.Time, backoffN int) (backedOff bool, err error) {
+	err = pgxdb.Write(ctx, pool, pgxdb.At("store: fail project sync"), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR NO KEY UPDATE`, id); err != nil {
+			return fmt.Errorf("store: fail project sync: %w", err)
+		}
+		err := tx.QueryRow(ctx, `
+			WITH now AS (
+			  SELECT p.id, p.forge = $3::jsonb AND (NOT $7 OR s.nonce IS NOT DISTINCT FROM $6::bytea) AS same
+			    FROM context_projects p LEFT JOIN context_secrets s ON s.scope = p.scope AND s.name = p.token_secret
+			   WHERE p.id = $1::uuid)
+			UPDATE context_projects p
+			   SET sync_status = 'error', last_error = $2,
+			       backoff_until = CASE WHEN now.same THEN $4::timestamptz ELSE p.backoff_until END,
+			       sync_cursor = CASE WHEN now.same THEN p.sync_cursor || jsonb_build_object('backoff_n', $5::int) ELSE p.sync_cursor END
+			  FROM now WHERE p.id = now.id
+			RETURNING now.same`, id, lastError, string(ran.Forge), until, backoffN, ran.Token, ran.TokenRead).Scan(&backedOff)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("store: fail project sync: %w", err)
+		}
+		return nil
+	})
+	return backedOff && err == nil, err
 }
 
 // SetProjectSyncCursor persists the forge-side progress cursor (ETag/since;
@@ -172,7 +212,7 @@ func MergeProjectSyncCursor(ctx context.Context, pool *pgxpool.Pool, id string, 
 // TX-bound so the seal (PutSecret) and the ref update commit atomically.
 func SetProjectToken(ctx context.Context, tx pgx.Tx, id, secretName string) error {
 	_, err := tx.Exec(ctx,
-		`UPDATE context_projects SET token_secret = $2 WHERE id = $1::uuid`, id, secretName)
+		`UPDATE context_projects SET token_secret = $2, backoff_until = NULL WHERE id = $1::uuid`, id, secretName)
 	if err != nil {
 		return fmt.Errorf("store: set project token ref: %w", err)
 	}
@@ -235,12 +275,12 @@ type SyncMap struct {
 // (§6, 10k+ issues/repo). forge_id 0 (local-only, I-H push) is never a fetch id,
 // so ctx-only mappings are naturally untouched by a pull. A forge id with no
 // mapping is simply absent from the result (⇒ the pull-create case, §4.5.2).
-func GetSyncMapsByForge(ctx context.Context, pool *pgxpool.Pool, projectID, kind string, forgeIDs []int64) (map[int64]SyncMap, error) {
+func GetSyncMapsByForge(ctx context.Context, q pgxdb.Querier, projectID, kind string, forgeIDs []int64) (map[int64]SyncMap, error) {
 	out := make(map[int64]SyncMap, len(forgeIDs))
 	if len(forgeIDs) == 0 {
 		return out, nil
 	}
-	rows, err := pool.Query(ctx,
+	rows, err := q.Query(ctx,
 		`SELECT entity_kind, forge_id, block_id::text, base_hash, conflict, forge_updated_at,
 		        metadata->'base_fields', synced_at = 'infinity'::timestamptz
 		   FROM context_project_sync_map
@@ -258,6 +298,68 @@ func GetSyncMapsByForge(ctx context.Context, pool *pgxpool.Pool, projectID, kind
 		out[m.ForgeID] = m
 	}
 	return out, rows.Err()
+}
+
+// LockForgeEntity keeps every other pull from creating the block of one forge
+// entity until the caller's transaction ends, and answers the entity's mapping
+// if it has one by now: two ctxd instances list a new one at once, and each
+// made a block of a comment. A transaction creates one entity, so it holds one of
+// these locks, taken first.
+func LockForgeEntity(ctx context.Context, tx pgx.Tx, projectID, kind string, forgeID int64) (m SyncMap, mapped bool, err error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:forge-entity'), hashtext($1))`,
+		fmt.Sprintf("%s:%s:%d", projectID, kind, forgeID)); err != nil {
+		return SyncMap{}, false, fmt.Errorf("store: lock forge entity: %w", err)
+	}
+	maps, err := GetSyncMapsByForge(ctx, tx, projectID, kind, []int64{forgeID})
+	m, mapped = maps[forgeID]
+	return m, mapped, err
+}
+
+// GateSyncMap puts the mapping of blockID behind the push gate
+// (SyncMapResolution.PullGate) over a forge version of hash forgeH ("" for one
+// nobody could read) and stamp at that a pull saw and could not take in: the push
+// leaves it alone until a pull decided over its entity, which opens the gate
+// whatever it decides. The stamp is recorded, so a fetch from before that version
+// is an older one and decides nothing. A flagged mapping takes the stamp alone:
+// the push leaves it be already, and the version its flag recorded is not the
+// forge's any more. One whose base is that version is left as it is.
+func GateSyncMap(ctx context.Context, db pgxdb.Execer, blockID, forgeH string, at *time.Time) error {
+	for _, set := range []string{
+		`synced_at = 'infinity'::timestamptz, forge_updated_at = GREATEST(forge_updated_at, $3::timestamptz) WHERE NOT conflict`,
+		`forge_updated_at = GREATEST(forge_updated_at, $3::timestamptz) WHERE conflict`,
+	} {
+		if _, err := db.Exec(ctx, `UPDATE context_project_sync_map SET `+set+` AND block_id = $1::uuid AND base_hash <> $2`, blockID, forgeH, at); err != nil {
+			return fmt.Errorf("store: gate sync map: %w", err)
+		}
+	}
+	return nil
+}
+
+// GateMissingEntity puts the mapping of blockID behind the push gate over an
+// entity the push found missing on the forge. A row another writer moved since
+// the push listed it, off base or off stamp, is left alone: a pull that took the
+// entity in once more decides over it, and gated after that nothing would open
+// it. gated says whether it is behind the gate now; a flagged one is not either.
+func GateMissingEntity(ctx context.Context, db pgxdb.Execer, blockID, base string, stamp *time.Time) (gated bool, err error) {
+	tag, err := db.Exec(ctx, `
+		UPDATE context_project_sync_map SET synced_at = 'infinity'::timestamptz
+		 WHERE block_id = $1::uuid AND NOT conflict AND base_hash = $2 AND forge_updated_at IS NOT DISTINCT FROM $3::timestamptz`,
+		blockID, base, stamp)
+	if err != nil {
+		return false, fmt.Errorf("store: gate missing entity: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// NoteSyncMapBody writes the snapshot of the base of blockID's mapping anew
+// where it differs in the note of a cut body alone: base_hash, synced_at, the
+// flag and the forge stamp stay.
+func NoteSyncMapBody(ctx context.Context, tx pgx.Tx, blockID string, baseFields json.RawMessage) error {
+	if _, err := tx.Exec(ctx, `UPDATE context_project_sync_map SET metadata = metadata || $2::jsonb WHERE block_id = $1::uuid`,
+		blockID, baseFieldsMeta(baseFields)); err != nil {
+		return fmt.Errorf("store: note sync map body: %w", err)
+	}
+	return nil
 }
 
 // InsertSyncMap writes the mapping row of a pull-create (§4.5.2 creation case):
@@ -301,9 +403,13 @@ func baseFieldsMeta(fields json.RawMessage) string {
 // decides again on the row this returns (issue #491). Lock order: the block
 // row first (LockPulledBlock, after the targets of its references below its
 // id, issue #503), then this one — the order of every writer of
-// both (AdvancePushBase, FinalizePushCreateIssue's rename aside, which runs
-// on a forge_id 0 row no pull reads). ok=false: the block has no mapping row.
+// both (AdvancePushBase, FinalizePushCreateIssue). Between the two the lock of the project's
+// mappings (shareSyncMaps): the pull may write the block after this. ok=false: the
+// block has no mapping row.
 func LockSyncMap(ctx context.Context, tx pgx.Tx, blockID string) (SyncMap, bool, error) {
+	if err := shareSyncMaps(ctx, tx, blockID); err != nil {
+		return SyncMap{}, false, err
+	}
 	var m SyncMap
 	err := tx.QueryRow(ctx,
 		`SELECT project_id::text, entity_kind, forge_id, block_id::text, base_hash, conflict, forge_updated_at,
@@ -331,18 +437,9 @@ func LockSyncMap(ctx context.Context, tx pgx.Tx, blockID string) (SyncMap, bool,
 // syncedAt is the time of the block version the base records, while the
 // caller holds the block locked and it still is that version: the pull's own
 // write (its updated_at), or the version a convergence found. The candidate
-// filter (b.updated_at > m.synced_at) then lists every later local write
-// whose transaction began after the writer of that version began — for a
-// convergence that includes a write whose transaction began before the
-// convergence's and writes after it, which now() would hide (issue #491).
-// It does not list a write whose transaction began even before that writer
-// began and that takes the row only after this base write committed: its
-// updated_at, its transaction start, lies below syncedAt. That is a known
-// limit, the same for the pull-update (its version is its own write) and for
-// AdvancePushBase, pinned by
-// TestPullConvergenceKnownLimitWriteBegunBeforeTheRecordedVersion: no
-// timestamp tells such a write apart, closing it needs a write counter that
-// advances in the order writers take the row.
+// filter (aheadOfBaseSQL) then lists every later local write, whenever its
+// transaction began: the row it leaves has another updated_at than syncedAt
+// (issues #491, #452).
 //
 // nil means the block moved past the version since (a convergence the pull
 // read, and a local write committed before the lock): synced_at :=
@@ -461,21 +558,46 @@ func ListSyncRuns(ctx context.Context, pool *pgxpool.Pool, projectID string, lim
 // 'error' + last_error='interrupted', and close every open run row (status=
 // 'running') as 'interrupted'. Idempotent (a clean boot matches 0 rows). Called
 // once after migrations, before the router serves. Returns (projects, runs)
-// normalised for the boot log.
+// normalised for the boot log. Each row in a statement of its own: another
+// ctxd on the database may be deleting a tenant, whose projects take their run
+// rows along in another order (issue #619).
 func NormalizeInterruptedSyncs(ctx context.Context, pool *pgxpool.Pool) (projects int, runs int, err error) {
-	pt, err := pool.Exec(ctx,
+	projects, err = eachRow(ctx, pool,
+		`SELECT id::text FROM context_projects WHERE sync_status = 'running'`,
 		`UPDATE context_projects
 		    SET sync_status = 'error', last_error = 'interrupted'
-		  WHERE sync_status = 'running'`)
+		  WHERE id = $1::uuid AND sync_status = 'running'`)
 	if err != nil {
-		return 0, 0, fmt.Errorf("store: normalize interrupted projects: %w", err)
+		return projects, 0, fmt.Errorf("store: normalize interrupted projects: %w", err)
 	}
-	rt, err := pool.Exec(ctx,
+	runs, err = eachRow(ctx, pool,
+		`SELECT id::text FROM context_project_sync_runs WHERE status = 'running'`,
 		`UPDATE context_project_sync_runs
 		    SET status = 'interrupted', finished_at = now(), error = COALESCE(error, 'interrupted')
-		  WHERE status = 'running'`)
+		  WHERE id = $1::uuid AND status = 'running'`)
 	if err != nil {
-		return int(pt.RowsAffected()), 0, fmt.Errorf("store: normalize interrupted runs: %w", err)
+		return projects, runs, fmt.Errorf("store: normalize interrupted runs: %w", err)
 	}
-	return int(pt.RowsAffected()), int(rt.RowsAffected()), nil
+	return projects, runs, nil
+}
+
+// eachRow runs write for each id read answers, one statement a row, and counts
+// the rows written.
+func eachRow(ctx context.Context, pool *pgxpool.Pool, read, write string) (n int, err error) {
+	rows, err := pool.Query(ctx, read)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		tag, err := pool.Exec(ctx, write, id)
+		if err != nil {
+			return n, err
+		}
+		n += int(tag.RowsAffected())
+	}
+	return n, nil
 }

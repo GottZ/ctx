@@ -7,7 +7,7 @@
 // E06-2 established that the three DB-direct binaries hold no privilege the
 // API lacks — all of them dial with CONTEXT_DB_USER, the very role ctxd uses.
 // What actually separates them from the product is a WRITE CONTRACT:
-// internal/distillreset/reset.go:278 runs a bare UPDATE ... RETURNING because
+// internal/distillreset/reset.go:286 runs a bare UPDATE ... RETURNING because
 // store.UpdateBlock would stamp type_source='manual' and updated_at=now(), and
 // reset.go:37-39 says why that stamp would turn the exact reversal of a
 // documented retype into a new corpus movement. Entscheid E4-5 ("Retype bleibt
@@ -86,6 +86,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 const (
@@ -141,9 +142,9 @@ const (
 // pgxdb.Read. A site without a reason has been silenced, not excepted; a site
 // that no longer exists is a stale permission and fails too.
 var directDBAccess = map[string]string{
-	"internal/distillreset/reset.go:229": distillresetReadReason,
-	"internal/distillreset/reset.go:250": distillresetReadReason,
-	"internal/distillreset/reset.go:278": distillresetWriteReason,
+	"internal/distillreset/reset.go:237": distillresetReadReason,
+	"internal/distillreset/reset.go:258": distillresetReadReason,
+	"internal/distillreset/reset.go:286": distillresetWriteReason,
 
 	"internal/goldset/db.go:58":      goldsetReadOnlyConnReason,
 	"internal/goldset/db.go:72":      goldsetReadOnlyConnReason,
@@ -164,7 +165,7 @@ var directDBAccess = map[string]string{
 // docs/operations.md names ctx-distillreset as the single writing exception;
 // TestTheOnlyWritingDirectSiteIsDistillreset is what makes that sentence true
 // rather than merely written.
-const theWritingSite = "internal/distillreset/reset.go:278"
+const theWritingSite = "internal/distillreset/reset.go:286"
 
 // dbFinding is one DB call the fence saw: the site, what was called on what,
 // and — when the statement starts with a string literal — whether the SQL
@@ -356,7 +357,7 @@ func importGraph(t *testing.T, root string) map[string][]string {
 	t.Helper()
 	fset := token.NewFileSet()
 	graph := map[string][]string{}
-	err := filepath.WalkDir(root, func(abs string, entry fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(abs string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

@@ -485,7 +485,7 @@ func confirmBatchReject(ctx context.Context, pool *pgxpool.Pool, blocktypes *blo
 	return nil
 }
 
-// executeConfirmedStoreBatch runs op 'store_batch' AFTER the consume: the
+// executeConfirmedStoreBatch runs op 'store_batch': the
 // card's items through store.UpsertBlocks, the transaction of the direct path
 // — an item whose row then already holds what it asks for is left as it is,
 // decided on the locked row; an update item pinned to the updated_at its card
@@ -496,7 +496,7 @@ func confirmBatchReject(ctx context.Context, pool *pgxpool.Pool, blocktypes *blo
 // of a comment or an issue, a supersedes target that changed, an update's
 // identity collision) writes nothing and answers behind the prefix that says
 // the token is spent, as a confirmed single write does.
-func executeConfirmedStoreBatch(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, cw store.CanonicalWrite, pendingID string) confirmOutcome {
+func executeConfirmedStoreBatch(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, cw store.CanonicalWrite, card stagedCard) confirmOutcome {
 	var set *blocktype.Set
 	if blocktypes != nil {
 		set = blocktypes.SnapshotForRequest(ctx)
@@ -504,13 +504,13 @@ func executeConfirmedStoreBatch(ctx context.Context, pool *pgxpool.Pool, blockty
 	batch, entries, err := confirmedBatchItems(cw, writableBlockScopes(ar))
 	if err != nil {
 		noteToolWrite(ctx, err)
-		slog.Error("confirm: staged update base unreadable", "error", err, "pending_id", pendingID)
-		return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
+		slog.Error("confirm: staged update base unreadable", "error", err, "pending_id", card.ID)
+		return confirmOutcome{Kind: confirmUnreadable, Op: cw.Op}
 	}
 	noteToolCount(ctx, len(batch))
-	results, err := store.UpsertBlocks(ctx, pool, batch, ar.ApiKeyID, set, nil)
+	results, err := store.UpsertBlocks(card.spend(ctx), pool, batch, ar.ApiKeyID, set, nil)
 	if err != nil {
-		return confirmedBatchFailure(ctx, cw, err, pendingID)
+		return confirmedBatchFailure(ctx, cw, err, card.ID)
 	}
 	out := storeBatchOutcome(results, entries)
 	if batchWrote(out) {
@@ -568,12 +568,15 @@ func confirmedBatchItems(cw store.CanonicalWrite, writable []string) ([]store.Ba
 	return batch, entries, nil
 }
 
-// confirmedBatchFailure renders a confirmed batch the store refused or failed
-// after the consume: a block of an update item that moved since the drift
+// confirmedBatchFailure renders a confirmed batch the store refused or
+// failed: a card another confirm took (confirmNotOpen), a block of an update item that moved since the drift
 // check (confirmExecDrift) or left the writable scopes (confirmExecGone),
 // named by its item; any other refusal behind the token-spent prefix; a fault
 // as the opaque execute error.
 func confirmedBatchFailure(ctx context.Context, cw store.CanonicalWrite, err error, pendingID string) confirmOutcome {
+	if out := confirmNotOpen(err, cw.Op); out != nil {
+		return *out
+	}
 	var itemErr *store.BatchItemError
 	if errors.As(err, &itemErr) {
 		item, id := batchItemPrefix(itemErr.Index), cw.Items[itemErr.Index].ID

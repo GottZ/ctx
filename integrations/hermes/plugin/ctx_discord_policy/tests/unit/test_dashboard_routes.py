@@ -155,7 +155,7 @@ def test_the_page_reads_no_private_hermes_module():
 
 def test_meta_names_version_api_and_the_rpc_methods(web):
     body = web.call("GET", "/meta").body
-    assert body["plugin_version"] == "4.2.8" and body["api"] == 2 and body["mode"] == "snapshot"
+    assert body["plugin_version"] == "4.2.13" and body["api"] == 2 and body["mode"] == "snapshot"
     assert body["features"]["rpc_methods"] == ["directory.guilds", "directory.guild", "members.search",
                                                "users.resolve"]
     assert body["act"] == {"discord": "/policy", "cli": "hermes ctx-discord-policy"}
@@ -671,7 +671,7 @@ def test_settings_round_trip_with_digest_and_the_apply_hint(web):
     assert got["values"]["operators"] == [OP] and got["readable"] is True
     assert set(got["values"]) == {"operators", "frame_prompt", "operator_label", "guild_prompt_max_chars",
                                   "notify_operators", "member_search", "member_profile_keys",
-                                  "withdraw_on_lost_second_line"}
+                                  "withdraw_on_lost_second_line", "member_check_seconds", "member_check_megabytes"}
     assert {k["key"] for k in got["keys"]} == set(got["values"])
     response = web.call("PUT", "/settings", {"expected_digest": got["digest"],
                                              "values": {"operators": [OP, "900000000000000012"],
@@ -784,3 +784,17 @@ def test_every_page_field_has_a_catalogue_entry_and_exists_in_the_schema(web):
         for path in section.fields:
             assert path in leaves, path
             assert path in web.catalog.FIELDS or path in web.catalog.HIDDEN, path
+
+
+def test_the_limits_of_the_check_are_saved_and_read_as_the_check_reads_them(web):
+    """The review bot: a limit above the longest guidance text came back as that, and one below 1 as 0."""
+    got = web.call("GET", "/settings").body
+    assert got["values"]["member_check_seconds"] == 120 and got["values"]["member_check_megabytes"] == 512
+    saved = web.call("PUT", "/settings", {"expected_digest": got["digest"], "values": {"member_check_megabytes": 32768}})
+    assert saved.status == 200 and saved.body["values"]["member_check_megabytes"] == 32768, saved.body
+    assert web.backend.writes[-1] == {"member_check_megabytes": 32768}
+    for refused in (0, -5, True, "300", 1.5):
+        assert web.call("PUT", "/settings", {"expected_digest": saved.body["digest"],
+                                             "values": {"member_check_seconds": refused}}).status == 422, refused
+    web.backend.settings["member_check_seconds"] = 0
+    assert web.call("GET", "/settings").body["values"]["member_check_seconds"] == 120

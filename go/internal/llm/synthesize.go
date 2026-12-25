@@ -113,6 +113,13 @@ type SynthesisSettings struct {
 	// the blended score did not do before the key existed (#764).
 	RerankConfidentThreshold float64
 
+	// RerankUncalibrated: the cross-encoder that ranked the answer is not the
+	// one RerankConfidentThreshold was measured for (settings key
+	// rerank.confident_model, issue #764). ClassifySources then reads no
+	// relevance and labels as after the LLM judge. The caller sets it per
+	// answer, from the row that served the call.
+	RerankUncalibrated bool
+
 	// LowConfidenceMaxSources is how many of the filtered sources a
 	// low_confidence answer's prompt carries — settings key
 	// query.low_confidence_max_sources (#226). A value at or above the source
@@ -479,8 +486,9 @@ type SynthesisResult struct {
 //     relevance never says no_relevant_blocks_found on its own: a question
 //     about a date ranks by the dates the cross-encoder does not see, and the
 //     model's refusal still lowers the label (ApplyConfidenceOverride).
-//   - the LLM judge (a source carries RerankScore but no relevance): its
-//     integer verdicts are on no calibrated scale, so the label reads the
+//   - the LLM judge (a source carries RerankScore but no relevance), or a
+//     cross-encoder the threshold was not measured for (s.RerankUncalibrated):
+//     the verdicts are on no calibrated scale, so the label reads the
 //     highest score the sources had before the judge rewrote it
 //     (RRFScoreOriginal) — ClassifyConfidence on the fusion's scale, as
 //     without a reranker.
@@ -500,7 +508,7 @@ type SynthesisResult struct {
 // the weakest question it expects to be confident sits at 0.071.
 func ClassifySources(sources []Source, s SynthesisSettings) string {
 	filtered, maxScore := FilterByScore(sources, s)
-	if rel, ok := maxRelevance(filtered); ok {
+	if rel, ok := maxRelevance(filtered); ok && !s.RerankUncalibrated {
 		if orig, ok := maxRerankedOriginal(filtered); ok && orig < s.ScoreThreshold {
 			return ConfidenceNoRelevant
 		}
@@ -947,13 +955,77 @@ func chainWindows(chain []backends.Backend) []int {
 	return out
 }
 
-// ErrQuestionOverBudget is a synthesis refused because of its question: the
-// prompt does not fit its budget with the question and fits without it, so
-// the question alone outgrows the room the rest of the prompt leaves (#745).
-// It wraps promptguard.ErrRuleOverBudget. A prompt that does not fit even
-// without its question (a window smaller than the system prompt) is that
-// error alone.
+// ErrQuestionOverBudget is a synthesis refused because of its question: no
+// row of the chain has a window that holds the prompt with the question, and
+// the largest of them holds it without, so the question alone outgrows the
+// room the rest of the prompt leaves (#745). It comes as the Err of a
+// WindowError that names that window (OverWindow), next to
+// promptguard.ErrRuleOverBudget. A prompt that does not fit even without its
+// question (a window smaller than the system prompt) is that error alone.
 var ErrQuestionOverBudget = errors.New("the question does not fit the synthesis prompt budget")
+
+// overWindowError is the refusal of a synthesis whose prompt fits no row
+// before a single source is in it: window is the largest window of the rows,
+// bare the runes the prompt has without its question.
+func overWindowError(window, bare int) error {
+	if bare > promptguard.RuneBudget(window) {
+		return promptguard.ErrRuleOverBudget
+	}
+	return &WindowError{Window: window, Err: fmt.Errorf("%w: %w", ErrQuestionOverBudget, promptguard.ErrRuleOverBudget)}
+}
+
+// synthesisCeiling is the pipeline's ceiling for one question.
+// BudgetSynthesis holds the sources at their caps beside a question of prose;
+// it is there so that a large window does not grow the prompt, not to refuse
+// a question the window holds. What the guard adds to the question (six
+// runes for a quote) is therefore charged to the window alone: a question of
+// 10 240 quotes, the most the query handler takes, renders 61 440 runes, and
+// under the bare constant it left its sources no room on a window of a
+// million tokens.
+func synthesisCeiling(question string) int {
+	return promptguard.BudgetSynthesis + utf8.RuneCountInString(promptguard.GuardText(question)) - utf8.RuneCountInString(question)
+}
+
+// CheckSynthesisQuestion answers before a query does any work whether its
+// question can be synthesized at all. It returns the refusal Synthesize would
+// end with (ErrQuestionOverBudget, a WindowError) when the prompt with the
+// question and without a source fits the window of no row that can serve the
+// synthesis at querySens, and nil otherwise.
+//
+// It refuses only what every synthesis of the query would refuse: a source
+// can raise the required sensitivity and a quota can drop rows, but both only
+// take rows away from these, and an untrusted source or a date line only makes
+// the prompt longer. A row that declares no window counts with the operator's
+// fallback, as there; without one, or where its providers' windows are
+// discovered per request (planAutoWindows), it proves nothing, and the answer
+// is left to Synthesize.
+func CheckSynthesisQuestion(bpool *backends.Pool, settings SynthesisSettings, querySens backends.Sensitivity, question, scope string) error {
+	largest := 0
+	for _, b := range bpool.ChainRows(backends.RoleSynthesis, querySens, scope) {
+		w := b.NumCtx
+		if w <= 0 && b.ProviderClass != backends.ProviderOpenRouter {
+			w = settings.ExternalNumCtxFallback
+		}
+		if w <= 0 {
+			return nil
+		}
+		largest = max(largest, w)
+	}
+	if largest == 0 {
+		return nil // no row at all: the query's own answer
+	}
+	body, _ := selectSystemPrompt(settings)
+	fixed := func(q string) int {
+		return synthesisFixedRunes(synthesisVariant{body: body}, recordingZeroNonce, time.Time{}, q, nil, nil)
+	}
+	if fixed(question) <= promptguard.RuneBudget(largest) {
+		return nil
+	}
+	if err := overWindowError(largest, fixed("")); errors.Is(err, ErrQuestionOverBudget) {
+		return err
+	}
+	return nil // a window smaller than the system prompt: not the question's fault
+}
 
 // fitSourcesToBudget shortens the source set until the prompt fits the budget
 // and returns the kept sources unchanged and, by index, the runes of content
@@ -985,9 +1057,10 @@ var ErrQuestionOverBudget = errors.New("the question does not fit the synthesis 
 //
 // The question is not shortened. Before #733 Assemble could shorten it on a
 // budget the system prompt and the question alone outgrew, while the builder
-// rendered it whole: a prompt over its budget. Now that case is
-// ErrRuleOverBudget, as for the system prompt; Synthesize tells the question
-// as its cause apart (ErrQuestionOverBudget).
+// rendered it whole: a prompt over its budget. That case is ErrRuleOverBudget
+// here, as for the system prompt; Synthesize leaves the rows out whose window
+// it would hit before it computes the budget, and with no row left tells the
+// question as the cause apart (ErrQuestionOverBudget).
 //
 // sourceCut is the per-source cut the builder applies (SourceRuneCap), so a
 // source the pass leaves alone is charged at exactly what it renders, and a
@@ -1045,6 +1118,14 @@ func synthesisItems(nonce string, sources []Source, sourceCut int) []promptguard
 		}
 	}
 	return items
+}
+
+// shortestSourceRunes is the length of the shortest rendering the budget pass
+// gives the first source of a prompt: cut to the floor of its item
+// (synthesisItems), or whole where it is shorter.
+func shortestSourceRunes(nonce string, src Source) int {
+	it := synthesisItems(nonce, []Source{src}, 0)[0]
+	return utf8.RuneCountInString(it.Render(sourceContent(src.Content, 0, it.Floor)))
 }
 
 // sourceContent is the one cut a source's content gets, and the form the
@@ -1144,8 +1225,8 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	// (ClassifySources — the function the retrieval-only path labels with).
 	// A label of no_relevant_blocks_found skips the model like an empty
 	// filter: without a reranker it means exactly that, after a reranker it
-	// means every source scored below query.score_threshold before the
-	// reranker rewrote its score.
+	// means every source the filter keeps scored below query.score_threshold
+	// before the reranker rewrote its score.
 	filtered, _ := FilterByScore(sources, settings)
 	confidence := ClassifySources(filtered, settings)
 	if len(filtered) == 0 || confidence == ConfidenceNoRelevant {
@@ -1242,10 +1323,9 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	baseOpts := SynthesisOptions(0)
 	plan := planAutoWindows(ctx, chain, backends.RoleSynthesis, baseOpts,
 		time.Duration(settings.OpenRouterWindowTTL)*time.Second)
-	budget, budgetErr := promptguard.ChainRuneBudget(
-		plan.windows, settings.ExternalNumCtxFallback, promptguard.BudgetSynthesis)
-	if budgetErr != nil {
-		return nil, fmt.Errorf("llm: synthesize: %w", budgetErr)
+	ceiling := synthesisCeiling(originalQuery)
+	if _, err := promptguard.ChainRuneBudget(plan.windows, settings.ExternalNumCtxFallback, ceiling); err != nil {
+		return nil, fmt.Errorf("llm: synthesize: %w", err)
 	}
 	// The budget pass charges the system prompt, the question and every
 	// source as the builder renders them (fitSourcesToBudget, #733): the same
@@ -1258,6 +1338,21 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	// One clock reading for every rendering, and the one the call archive
 	// keeps as an input (buildPromptWith reads it for the date line).
 	now := time.Now()
+	fixedWith := func(question string) int {
+		return synthesisFixedRunes(synthesisVariant{body: body}, nonce, now, question, llmSources, temporalDates)
+	}
+	source := 0
+	if len(llmSources) > 0 {
+		source = shortestSourceRunes(nonce, llmSources[0])
+	}
+	chain, plan, err := plan.forQuestion(chain, settings.ExternalNumCtxFallback, fixedWith(originalQuery), fixedWith(""), source)
+	if err != nil {
+		return nil, fmt.Errorf("llm: synthesize: %w", err)
+	}
+	budget, budgetErr := promptguard.ChainRuneBudget(plan.windows, settings.ExternalNumCtxFallback, ceiling)
+	if budgetErr != nil {
+		return nil, fmt.Errorf("llm: synthesize: %w", budgetErr)
+	}
 	fit := func(v synthesisVariant) (synthesisBuild, error) {
 		// #208: the per-source cut, taken over the set that ENTERS the budget
 		// pass (after the low-confidence cap), lowered to what this chain's
@@ -1275,10 +1370,6 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	}
 	def, budgetErr := fit(synthesisVariant{body: body})
 	if budgetErr != nil {
-		if errors.Is(budgetErr, promptguard.ErrRuleOverBudget) &&
-			synthesisFixedRunes(synthesisVariant{body: body}, nonce, now, "", llmSources, temporalDates) <= budget {
-			budgetErr = fmt.Errorf("%w: %w", ErrQuestionOverBudget, budgetErr)
-		}
 		return nil, fmt.Errorf("llm: synthesize: %w", budgetErr)
 	}
 	// Step 8c: the variants a row of THIS chain picks (synthesisRenderings).
@@ -1351,7 +1442,7 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	entry.StampPrompt(promptID)
 	StampSentVariant(&entry, variants, attempts)
 	applyBudgetTelemetry(&entry, sent.report)
-	StampServed(&entry, backends.RoleSynthesis, served)
+	StampServedChat(&entry, backends.RoleSynthesis, served)
 	// Read back BEFORE ApplyProviderTelemetry may overwrite the column with the
 	// provider's models-fallback pick: the result reports the model this pool
 	// resolved, "" when no backend answered.

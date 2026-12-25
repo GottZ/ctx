@@ -200,6 +200,9 @@ type Executor struct {
 	// Unset (nil, false), ctx_search binds no exclusion, as before the key.
 	searchTypes         *blocktype.Set
 	leaveOutNeverRanked bool
+	// workMemMaxKB is search.work_mem_max (store.SearchWorkMemMax); nil, the
+	// unset executor, bounds nothing.
+	workMemMaxKB *int64
 	// floor is the sensitivity floor of the scopes of a result's blocks
 	// (WithFloor, issue #750); nil applies none (an unwired executor).
 	floor FloorFunc
@@ -233,6 +236,13 @@ func (ex *Executor) WithStage(stage StageRunner) *Executor {
 func (ex *Executor) WithSearchTypes(set *blocktype.Set, leaveOutNeverRanked bool) *Executor {
 	ex.searchTypes = set
 	ex.leaveOutNeverRanked = leaveOutNeverRanked
+	return ex
+}
+
+// WithSearchWorkMemMax hands ctx_search the bound of search.work_mem_max, as
+// REST /api/search and the MCP search tool take it.
+func (ex *Executor) WithSearchWorkMemMax(kB *int64) *Executor {
+	ex.workMemMaxKB = kB
 	return ex
 }
 
@@ -347,14 +357,18 @@ func (ex *Executor) runQuery(ctx context.Context, scope string, readScopes []str
 
 func (ex *Executor) runSearch(ctx context.Context, readScopes []string, raw json.RawMessage) ToolOutcome {
 	var a struct {
-		Query    string   `json:"query"`
-		Category string   `json:"category"`
-		Tags     []string `json:"tags"`
-		Types    []string `json:"types"`
-		Limit    int      `json:"limit"`
+		Query       string   `json:"query"`
+		Category    string   `json:"category"`
+		RootSession string   `json:"root_session"`
+		Tags        []string `json:"tags"`
+		Types       []string `json:"types"`
+		Limit       int      `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return errOutcome("invalid arguments: " + err.Error())
+	}
+	if err := store.CheckRootSession(a.RootSession, a.Types); err != nil {
+		return errOutcome(err.Error())
 	}
 	limit := clamp(a.Limit, 10, 1, 20)
 	// grantedBlockIDs nil (T40a): the chat-tool read path is NOT live-wired for
@@ -369,7 +383,13 @@ func (ex *Executor) runSearch(ctx context.Context, readScopes []string, raw json
 	// types binds like REST's (any name; an unknown one matches nothing), and
 	// the exclusion is the rule every search surface shares (#342).
 	exclude := store.SearchTypesExclude(ex.searchTypes, ex.leaveOutNeverRanked, a.Query, a.Types, nil)
-	previews, err := store.SearchBlocks(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, a.Tags, limit, true, nil, nil, a.Types, exclude, nil)
+	var previews []store.BlockPreview
+	var err error
+	if a.RootSession != "" { // #343: a model reads the id in the text of a checkpoint head or manifest
+		previews, _, err = store.SearchBlocksPage(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, "", a.RootSession, a.Tags, nil, limit, true, nil, nil, a.Types, exclude, nil, nil)
+	} else {
+		previews, err = store.SearchBlocks(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, a.Tags, limit, true, nil, nil, a.Types, exclude, nil, store.SearchWorkMemMax(ex.workMemMaxKB))
+	}
 	if err != nil {
 		return errOutcome("search failed")
 	}
@@ -391,9 +411,14 @@ func (ex *Executor) runSearch(ctx context.Context, readScopes []string, raw json
 		ids[i] = p.ID
 		events[i] = EventBlock{ID: p.ID, Title: p.Title, Category: p.Category}
 	}
-	content := mustJSON(map[string]any{"count": len(blocks), "blocks": blocks})
+	answer := map[string]any{"count": len(blocks), "blocks": blocks}
+	// Nothing found, and types were left out: the model learns which, so it can
+	// name one in types (#342). With rows the answer is the one before.
+	if leftOut := store.SearchTypesLeftOut(ex.searchTypes, ex.leaveOutNeverRanked, a.Query, a.Types, nil); len(blocks) == 0 && len(leftOut) > 0 {
+		answer["types_left_out"] = leftOut
+	}
 	return ToolOutcome{
-		Content:     content,
+		Content:     mustJSON(answer),
 		Sensitivity: ex.annotate(ctx, ids),
 		OK:          true,
 		Summary:     fmt.Sprintf("%d blocks", len(blocks)),
@@ -626,7 +651,8 @@ var toolDefs = []llm.ToolDef{
 			`"query":{"type":"string"},` +
 			`"category":{"type":"string"},` +
 			`"tags":{"type":"array","items":{"type":"string"}},` +
-			`"types":{"type":"array","items":{"type":"string"},"description":"restrict to these block types; name checkpoint or system-meta to search them by keywords"},` +
+			`"types":{"type":"array","items":{"type":"string"},"description":"restrict to these block types; name checkpoint or system-meta to search them by keywords. An empty answer lists the types it did not search in types_left_out"},` +
+			`"root_session":{"type":"string","description":"only the checkpoint blocks of one saved conversation, by the root session id its checkpoint head and manifests state; needs types [\"checkpoint\"]"},` +
 			`"limit":{"type":"integer","minimum":1,"maximum":20,"default":10}}}`),
 	}},
 	{Type: "function", Function: llm.ToolDefFunction{

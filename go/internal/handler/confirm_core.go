@@ -2,7 +2,8 @@
 // D-W5 built it for MCP (mcp_confirm.go), D-W6b copied it for HTTP
 // (confirm.go) with an explicit consolidation note — this file redeems that
 // note: lookup → payload validation → D1-M1 scope re-check → D1-M3 TOCTOU
-// pin re-check (updates, archives) → atomic consume → execute, in exactly one place.
+// pin re-check (updates, archives) → execute, whose transaction consumes the
+// stage (store.SpendPendingWrite), in exactly one place.
 // The surfaces keep their own MESSAGE formatting (a server fault stays opaque
 // on both since issue #275) — the core returns a typed outcome
 // and never a user-facing string for the cases whose wording differs.
@@ -32,9 +33,13 @@ type confirmKind int
 const (
 	// confirmOK — the staged write executed; Outcome.Block/Op are set.
 	confirmOK confirmKind = iota
-	// confirmMiss — the four indistinguishable miss cases (unknown hash,
-	// expired, consumed, foreign key) plus a tampered row (op/scope mismatch).
+	// confirmMiss — the indistinguishable miss cases (unknown hash, consumed,
+	// evicted, foreign key).
 	confirmMiss
+	// confirmLapsed — a stage of this key that expired or was refused: its
+	// write was not executed and never will be. Outcome.Lapsed says which. No
+	// oracle over other keys: the row is found by the confirming key.
+	confirmLapsed
 	// confirmScopeRejected — D1-M1: the staged scope is no longer writable.
 	// Rejects on the UN-consumed row; Outcome.Scope carries the scope.
 	confirmScopeRejected
@@ -54,33 +59,43 @@ const (
 	// derived type, a reserved category or the provenance key. Rejects on the
 	// UN-consumed row like its D1-M1/D1-M3 neighbours; Outcome.Reject carries
 	// the class, so the surfaces answer the same status and the same code they
-	// would have answered at stage time.
+	// would have answered at stage time. Also the refusal of the execute for a
+	// key a tenant-delete took while the confirm ran (issues #555, #593).
 	confirmClaimRejected
-	// confirmUnreadable — the server-held payload failed to unmarshal.
+	// confirmUnreadable — the server-held payload failed to unmarshal, or names
+	// an op this binary does not know or a scope its row does not (a tampered
+	// row, or one of another version). Nothing is written and the stage stays;
+	// a miss would say that it was executed.
 	confirmUnreadable
-	// confirmInfraErr — lookup/TOCTOU-read/consume infrastructure error
-	// BEFORE the token was consumed; Outcome.Err is set.
+	// confirmInfraErr — lookup/TOCTOU-read infrastructure error before the
+	// execute; Outcome.Err is set.
 	confirmInfraErr
-	// confirmExecErr — the token IS consumed and the execute failed
-	// (rejected finding D1-m2: the client re-stages); Outcome.Err set,
-	// Outcome.Op says which wording ('store'/'update'/'archive') applies.
+	// confirmExecErr — the execute failed for a fault or for a client that
+	// left; Outcome.Err set. The stage's consume is part of the write's
+	// transaction, so the token is spent exactly if the write is committed:
+	// the client confirms again, and that confirm executes the write or, where
+	// the outcome of the COMMIT was unknown, answers that it was executed.
 	confirmExecErr
-	// confirmExecGone — token consumed, update or archive target vanished
-	// between the TOCTOU read and the execute (same D1-m2 behaviour sentence).
+	// The outcomes below refuse the card for good: the write rolled back, and
+	// the token is ended with it (store.RefusePendingWrite, refuseCard), so
+	// the client re-stages (rejected finding D1-m2).
+
+	// confirmExecGone — the update or archive target vanished between the
+	// TOCTOU read and the execute.
 	confirmExecGone
-	// confirmExecRejected — the token IS consumed and the execute was refused
+	// confirmExecRejected — the execute was refused
 	// for a cause in the payload, not for a server fault: a staged update that
 	// would give the block the identity of another active block (issue #227);
 	// since #275 also a staged store onto a derivative's identity and a staged
 	// blob_store that violates an integrity constraint.
 	// Outcome.Reject carries the class — the 409 the direct update answers —
 	// with a prefix that says the token is spent. The unique index decides the
-	// collision atomically, and only the statement after the consume consults
-	// it; a probe before the consume would keep the token for most
-	// collisions but not for one that lands between probe and statement, and
-	// the remedy (another category or title) is a new payload either way.
+	// collision atomically, and only the statement consults it; a probe before
+	// it would keep the token for most collisions but not for one that lands
+	// between probe and statement, and the remedy (another category or title)
+	// is a new payload either way.
 	confirmExecRejected
-	// confirmExecDrift — the token IS consumed and the execute found the
+	// confirmExecDrift — the execute found the
 	// block at another updated_at than the card bound (issue #406): a writer
 	// whose transaction was still open when the drift check read the block
 	// committed before the statement could write. The statement carries the
@@ -110,6 +125,8 @@ type confirmOutcome struct {
 	// confirmScopeRejected refuses, or whose block a drift or gone outcome
 	// names (batchItemPrefix), "" for every other card.
 	Item string
+	// Lapsed says why a confirmLapsed stage was not executed.
+	Lapsed *store.PendingWriteLapsedError
 }
 
 // confirmIdentityTakenPrefix opens the confirmExecRejected wording of a staged
@@ -117,8 +134,8 @@ type confirmOutcome struct {
 // verbatim from updateFailureReject — an identity collision (#227), a
 // derivative (I7/S3) or a re-type of a comment or an issue (#280), each decided
 // by the statement on the row as it is then, or a tag over the cap the card
-// predates (#569), refused by the store before it. All come after the consume,
-// so the token is consumed.
+// predates (#569), refused by the store before it. Each ends the token
+// (refuseCard).
 const confirmIdentityTakenPrefix = "confirmed update not executed, the stage token is consumed: "
 
 // confirmSupersedesPrefix opens the confirmExecRejected wording of a staged
@@ -128,7 +145,7 @@ const confirmIdentityTakenPrefix = "confirmed update not executed, the stage tok
 // of a comment or an issue, #280; or the S3 provenance refusal: the identity
 // belongs to a derivative, which the stage gates do not probe; or the size cap
 // of a card staged before the tag cap, #569). Like #227, the gate
-// runs on the statement after the consume — a probe before it would keep the
+// runs on the statement — a probe before it would keep the
 // token for most changes but not for one that lands in between.
 const confirmSupersedesPrefix = "confirmed store not executed, the stage token is consumed: "
 
@@ -151,7 +168,7 @@ const confirmBlobStorePrefix = "confirmed blob_store not executed, the stage tok
 // (confirmBatchReject), as a single card's scope is before its claims.
 //
 // Split out of executeConfirm to keep that function under the cyclop budget;
-// the placement (before the consume) lives at the call site.
+// the placement (before the execute) lives at the call site.
 func confirmScopeReject(ar *auth.AuthResult, cw store.CanonicalWrite, rowScope string) *confirmOutcome {
 	writable := writableBlockScopes(ar)
 	if cw.Op == store.OpStoreBatch {
@@ -171,7 +188,7 @@ func confirmScopeReject(ar *auth.AuthResult, cw store.CanonicalWrite, rowScope s
 // admissible, and nil for the blob ops, which carry no block claim.
 //
 // Split out of executeConfirm only to keep that function under the cyclop
-// budget; the placement (before the consume) and the reasoning live at the
+// budget; the placement (before the execute) and the reasoning live at the
 // call site.
 //
 // The empty parent argument is not an omission: a staged card is built from the
@@ -195,7 +212,7 @@ func confirmClaimReject(ctx context.Context, blocktypes *blocktype.Registry, cw 
 // the updated_at the card bound. Any other op has no target block and passes.
 //
 // Split out of executeConfirm only to keep that function under the cyclop
-// budget, like confirmClaimReject; the placement (before the consume) and the
+// budget, like confirmClaimReject; the placement (before the execute) and the
 // reasoning live at the call site.
 func confirmDriftReject(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, cw store.CanonicalWrite) *confirmOutcome {
 	if cw.Op != "update" && cw.Op != store.OpArchive {
@@ -216,16 +233,84 @@ func confirmDriftReject(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthRe
 	return nil
 }
 
+// stagedCard is the open stage a confirm executes.
+type stagedCard struct {
+	*store.PendingWrite
+	scopes []string // every scope the card writes into
+}
+
+// spend is the context for the store write that executes the card: its
+// transaction consumes the card, so the card is spent exactly when the write
+// is committed. For that one call: what follows the commit runs on ctx.
+func (c stagedCard) spend(ctx context.Context) context.Context {
+	return store.SpendPendingWrite(ctx, c.PendingWrite, c.scopes...)
+}
+
+// confirmNotOpen is the outcome of a write that did not get its card (spend):
+// another confirm executed it first, it lapsed, or the request's key is gone
+// (issues #555, #593). Nothing was written, and nil for every other end of a
+// write.
+func confirmNotOpen(err error, op string) *confirmOutcome {
+	if rej := requestKeyGoneReject(err); rej != nil {
+		return &confirmOutcome{Kind: confirmClaimRejected, Op: op, Reject: rej}
+	}
+	if errors.Is(err, store.ErrPendingWriteNotFound) {
+		return confirmMissed(err, op)
+	}
+	return nil
+}
+
+// confirmMissed is the outcome of a hash without an open stage.
+func confirmMissed(err error, op string) *confirmOutcome {
+	var lapsed *store.PendingWriteLapsedError
+	if errors.As(err, &lapsed) {
+		return &confirmOutcome{Kind: confirmLapsed, Op: op, Lapsed: lapsed}
+	}
+	return &confirmOutcome{Kind: confirmMiss, Op: op}
+}
+
+// confirmDrifted is out, the refusal of a card whose block changed or is gone,
+// unless the change is the card's own write: another confirm of the hash
+// executed it since this one looked it up. The block's change and the card's
+// consume are one commit, so a look at the card after the one at the block
+// tells them apart.
+func confirmDrifted(ctx context.Context, pool *pgxpool.Pool, pw *store.PendingWrite, out confirmOutcome) confirmOutcome {
+	if out.Kind != confirmTOCTOUDrift && out.Kind != confirmTOCTOUGone {
+		return out
+	}
+	err := store.PendingWriteMissed(ctx, pool, pw)
+	switch {
+	case err == nil:
+		return out
+	case errors.Is(err, store.ErrPendingWriteNotFound):
+		return *confirmMissed(err, out.Op)
+	}
+	return confirmOutcome{Kind: confirmInfraErr, Op: out.Op, Err: err}
+}
+
+// refuseCard ends a card whose execute was refused, also for a client that has
+// left: the refusal rolled the write back and with it the card's consume. A
+// card it cannot end stays open and is logged; a confirm of it is refused
+// again, or executes the write should its cause be gone.
+func refuseCard(ctx context.Context, pool *pgxpool.Pool, card stagedCard) {
+	ctx, cancel := followUpContext(ctx)
+	defer cancel()
+	if err := store.RefusePendingWrite(ctx, pool, card.PendingWrite, card.scopes...); err != nil && !errors.Is(err, store.ErrRequestKeyGone) {
+		logRequestError(ctx, "confirm: a refused stage stays open", "error", err, "pending_id", card.ID)
+	}
+}
+
 // executeConfirm runs the complete confirm sequence for one payload hash,
 // strictly per-key (D1-M4: lookup and consume are bound to ar.ApiKeyID).
-// Every reject before the consume leaves the stage token intact (D1-M1/D1-M3
-// pattern); the consume is the atomic replay guard; the execute mirrors the
-// direct paths byte-for-byte (store: upsert + classify + temporal; update:
-// UpdateBlock + finishBlockUpdate; archive: DeleteBlock).
+// Every reject before the execute leaves the stage token intact (D1-M1/D1-M3
+// pattern); the execute mirrors the direct paths byte-for-byte (store: upsert +
+// classify + temporal; update: UpdateBlock + finishBlockUpdate; archive:
+// DeleteBlock), and its transaction consumes the token: the atomic replay
+// guard, and the reason a client that leaves never spends a card for nothing.
 func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, payloadHash string) confirmOutcome {
 	pw, err := store.LookupPendingWrite(ctx, pool, ar.ApiKeyID, payloadHash)
 	if errors.Is(err, store.ErrPendingWriteNotFound) {
-		return confirmOutcome{Kind: confirmMiss}
+		return *confirmMissed(err, "")
 	}
 	if err != nil {
 		return confirmOutcome{Kind: confirmInfraErr, Err: err}
@@ -237,9 +322,8 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 		return confirmOutcome{Kind: confirmUnreadable}
 	}
 	if !confirmOpKnown(cw.Op) || cw.Scope != pw.Scope {
-		// A row/payload scope or op mismatch would mean the stage row was
-		// tampered with — indistinguishable from a miss on purpose.
-		return confirmOutcome{Kind: confirmMiss}
+		slog.Error("confirm: staged payload names an unknown op or another scope", "op", cw.Op, "pending_id", pw.ID)
+		return confirmOutcome{Kind: confirmUnreadable}
 	}
 
 	// D1-M1: re-validate against the CURRENT key rights, on the un-consumed
@@ -273,7 +357,7 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 	// the reservation list itself moves (D-02's distill.category
 	// reconciliation): old cards must not execute under the old list.
 	//
-	// Placed with D1-M1/D1-M3, i.e. BEFORE the consume: a claim rejection is
+	// Placed with D1-M1/D1-M3, i.e. BEFORE the execute: a claim rejection is
 	// the server refusing, not the client spending — the token survives, and a
 	// client that fixes the payload re-stages instead of losing the write.
 	//
@@ -289,80 +373,87 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 	// Also on the un-consumed row — drift rejects, the client re-reads and
 	// re-stages.
 	if out := confirmDriftReject(ctx, pool, ar, cw); out != nil {
-		return *out
+		return confirmDrifted(ctx, pool, pw, *out)
 	}
 	// A staged batch (#211): the claim re-check above, for each of its items
 	// (their scopes: confirmScopeReject) — on the un-consumed row, like theirs.
 	if out := confirmBatchReject(ctx, pool, blocktypes, ar, cw); out != nil {
-		return *out
+		return confirmDrifted(ctx, pool, pw, *out)
 	}
 
-	// Atomic consume (exactly once) — a racing double-confirm loses here and
-	// gets the generic miss.
-	if _, err := store.ConsumePendingWrite(ctx, pool, ar.ApiKeyID, payloadHash); err != nil {
-		if errors.Is(err, store.ErrPendingWriteNotFound) {
-			return confirmOutcome{Kind: confirmMiss}
-		}
-		return confirmOutcome{Kind: confirmInfraErr, Op: cw.Op, Err: err}
+	card := stagedCard{PendingWrite: pw, scopes: []string{pw.Scope}}
+	for _, it := range cw.Items {
+		card.scopes = append(card.scopes, it.Scope)
 	}
-
-	if cw.Op == store.OpBlobStore || cw.Op == store.OpBlobLink {
-		return executeConfirmedBlobOp(ctx, pool, ar, cw, pw.ID)
+	out := executeStaged(ctx, pool, blocktypes, ar, cw, card)
+	switch out.Kind {
+	case confirmExecGone, confirmExecRejected, confirmExecDrift:
+		refuseCard(ctx, pool, card)
 	}
-	if cw.Op == store.OpArchive {
-		return executeConfirmedArchive(ctx, pool, ar, cw, pw.ID)
-	}
-	if cw.Op == store.OpStoreBatch {
-		return executeConfirmedStoreBatch(ctx, pool, blocktypes, ar, cw, pw.ID)
-	}
-
-	if cw.Op == "update" {
-		data := updateDataFromCanonical(cw)
-		// The drift check above read without a lock; the pin makes the
-		// statement itself refuse a row that moved since (issue #406), so a
-		// staged content — an edit list resolved at stage time included — never
-		// overwrites a change it did not see.
-		noteToolBlock(ctx, cw.ID)
-		base, err := time.Parse(time.RFC3339Nano, cw.BaseUpdatedAt)
-		if err != nil {
-			noteToolWrite(ctx, err)
-			slog.Error("confirm: staged update base unreadable", "error", err, "pending_id", pw.ID)
-			return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
-		}
-		data.ExpectUpdatedAt = &base
-		block, _, err := store.UpdateBlock(ctx, pool, cw.ID, data, writableBlockScopes(ar))
-		if errors.Is(err, store.ErrBlockChanged) {
-			return confirmOutcome{Kind: confirmExecDrift, Op: cw.Op, BlockID: cw.ID}
-		}
-		if rej := updateFailureReject(err); rej != nil {
-			// The caller's input, not a fault: no ERROR line (#227, #280).
-			return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmIdentityTakenPrefix)}
-		}
-		if err != nil {
-			noteToolWrite(ctx, err)
-			logRequestError(ctx, "confirm: confirmed update execute failed", "error", err, "write_outcome", writeOutcome(err), "pending_id", pw.ID)
-			return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
-		}
-		if block == nil {
-			// Vanished between the TOCTOU read and the execute — token is
-			// consumed (rejected finding D1-m2 behaviour sentence).
-			return confirmOutcome{Kind: confirmExecGone, Op: cw.Op, BlockID: cw.ID}
-		}
-		// Committed: noted before the afterwork, so a fault there leaves the
-		// MCP line saying what was written (issue #483).
-		noteToolWrite(ctx, nil)
-		finishBlockUpdate(ctx, pool, blocktypes, data, block, RequestIDFromContext(ctx))
-		return confirmOutcome{Kind: confirmOK, Op: cw.Op, Block: block}
-	}
-
-	return executeConfirmedStore(ctx, pool, blocktypes, ar, cw, pw.ID)
+	return out
 }
 
-// executeConfirmedStore runs op 'store' AFTER the consume. Split out of
-// executeConfirm to keep that function under the cyclop budget once the
-// supersedes refusal (issue #197) and the type-trust re-check (#203) sat in
-// it side by side; the order of the refusals is unchanged.
-func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, cw store.CanonicalWrite, pendingID string) confirmOutcome {
+// executeStaged runs the card's op. Each arm hands card.spend(ctx) to the one
+// store write it makes and answers a write that did not get the card with
+// confirmNotOpen, before it reads any other cause.
+func executeStaged(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, cw store.CanonicalWrite, card stagedCard) confirmOutcome {
+	switch cw.Op {
+	case store.OpBlobStore, store.OpBlobLink:
+		return executeConfirmedBlobOp(ctx, pool, ar, cw, card)
+	case store.OpArchive:
+		return executeConfirmedArchive(ctx, pool, ar, cw, card)
+	case store.OpStoreBatch:
+		return executeConfirmedStoreBatch(ctx, pool, blocktypes, ar, cw, card)
+	case "update":
+		return executeConfirmedUpdate(ctx, pool, blocktypes, ar, cw, card)
+	}
+	return executeConfirmedStore(ctx, pool, blocktypes, ar, cw, card)
+}
+
+// executeConfirmedUpdate runs op 'update'.
+func executeConfirmedUpdate(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, cw store.CanonicalWrite, card stagedCard) confirmOutcome {
+	data := updateDataFromCanonical(cw)
+	// The drift check read without a lock; the pin makes the
+	// statement itself refuse a row that moved since (issue #406), so a
+	// staged content — an edit list resolved at stage time included — never
+	// overwrites a change it did not see.
+	noteToolBlock(ctx, cw.ID)
+	base, err := time.Parse(time.RFC3339Nano, cw.BaseUpdatedAt)
+	if err != nil {
+		noteToolWrite(ctx, err)
+		slog.Error("confirm: staged update base unreadable", "error", err, "pending_id", card.ID)
+		return confirmOutcome{Kind: confirmUnreadable, Op: cw.Op}
+	}
+	data.ExpectUpdatedAt = &base
+	block, _, err := store.UpdateBlock(card.spend(ctx), pool, cw.ID, data, writableBlockScopes(ar))
+	if out := confirmNotOpen(err, cw.Op); out != nil {
+		return *out
+	}
+	if errors.Is(err, store.ErrBlockChanged) {
+		return confirmOutcome{Kind: confirmExecDrift, Op: cw.Op, BlockID: cw.ID}
+	}
+	if rej := updateFailureReject(err); rej != nil {
+		// The caller's input, not a fault: no ERROR line (#227, #280).
+		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmIdentityTakenPrefix)}
+	}
+	if err != nil {
+		noteToolWrite(ctx, err)
+		logRequestError(ctx, "confirm: confirmed update execute failed", "error", err, "write_outcome", writeOutcome(err), "pending_id", card.ID)
+		return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
+	}
+	if block == nil {
+		// Vanished between the TOCTOU read and the execute.
+		return confirmOutcome{Kind: confirmExecGone, Op: cw.Op, BlockID: cw.ID}
+	}
+	// Committed: noted before the afterwork, so a fault there leaves the
+	// MCP line saying what was written (issue #483).
+	noteToolWrite(ctx, nil)
+	finishBlockUpdate(ctx, pool, blocktypes, data, block, RequestIDFromContext(ctx))
+	return confirmOutcome{Kind: confirmOK, Op: cw.Op, Block: block}
+}
+
+// executeConfirmedStore runs op 'store'.
+func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, cw store.CanonicalWrite, card stagedCard) confirmOutcome {
 	// op 'store': execute over the SAME path as the direct store tools
 	// (upsert + classify + temporal). cw.Scope is the scope the stage gates
 	// RESOLVED — the key's home scope, or, since E-M4, the explicit scope the
@@ -383,8 +474,11 @@ func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *
 	if blocktypes != nil {
 		classifySet = blocktypes.SnapshotForRequest(ctx)
 	}
-	block, err := upsertStoreBlock(ctx, pool, classifySet, ar.ApiKeyID, cw.Category, cw.Title, cw.Content, cw.Tags, cw.Metadata,
+	block, err := upsertStoreBlock(card.spend(ctx), pool, classifySet, ar.ApiKeyID, cw.Category, cw.Title, cw.Content, cw.Tags, cw.Metadata,
 		cw.Scope, false, sens, cw.Type, cw.Supersedes)
+	if out := confirmNotOpen(err, cw.Op); out != nil {
+		return *out
+	}
 	if rej := supersedesReject(err); rej != nil {
 		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmSupersedesPrefix)}
 	}
@@ -405,7 +499,7 @@ func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *
 	}
 	if err != nil {
 		noteToolWrite(ctx, err)
-		logRequestError(ctx, "confirm: confirmed write execute failed", "error", err, "write_outcome", writeOutcome(err), "pending_id", pendingID)
+		logRequestError(ctx, "confirm: confirmed write execute failed", "error", err, "write_outcome", writeOutcome(err), "pending_id", card.ID)
 		return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
 	}
 	noteToolWrite(ctx, nil)
@@ -424,9 +518,9 @@ func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *
 }
 
 // confirmOpKnown is the op whitelist of the staged-write surface. An op the
-// execute cannot run must never reach the consume: a row carrying one is either
+// execute cannot run must never reach it: a row carrying one is either
 // tampered with or written by a version this binary is not, and both collapse
-// into the generic miss (no oracle).
+// into confirmUnreadable.
 func confirmOpKnown(op string) bool {
 	switch op {
 	case "store", "update", store.OpBlobStore, store.OpBlobLink, store.OpArchive, store.OpStoreBatch:
@@ -436,7 +530,7 @@ func confirmOpKnown(op string) bool {
 	}
 }
 
-// executeConfirmedBlobOp runs the two blob ops AFTER the consume.
+// executeConfirmedBlobOp runs the two blob ops.
 //
 // No booking on either arm — the budget was charged at stage time
 // (mcpStageBlobStore / mcpStageBlobLink), exactly as it is for a staged block
@@ -447,16 +541,19 @@ func confirmOpKnown(op string) bool {
 //
 // op 'blob_link' (W02-10) re-runs the DIRECT path's statement, scope filter
 // included: cw.ID is the blob, cw.ContextBlockID the block whose visibility was
-// re-checked before the consume. A blob that left the writable scopes in the
+// re-checked before the execute. A blob that left the writable scopes in the
 // meantime answers nil and lands in confirmExecGone — the token is spent, the
 // client re-stages (rejected finding D1-m2).
-func executeConfirmedBlobOp(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, cw store.CanonicalWrite, pendingID string) confirmOutcome {
+func executeConfirmedBlobOp(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, cw store.CanonicalWrite, card stagedCard) confirmOutcome {
 	if cw.Op == store.OpBlobLink {
 		noteToolBlob(ctx, cw.ID)
-		blob, err := store.UpdateBlobBlockRef(ctx, pool, cw.ID, cw.ContextBlockID, writableBlockScopes(ar))
+		blob, err := store.UpdateBlobBlockRef(card.spend(ctx), pool, cw.ID, cw.ContextBlockID, writableBlockScopes(ar))
+		if out := confirmNotOpen(err, cw.Op); out != nil {
+			return *out
+		}
 		if err != nil {
 			noteToolStatement(ctx, err)
-			logRequestError(ctx, "confirm: confirmed blob link execute failed", "error", err, "write_outcome", statementOutcome(err), "pending_id", pendingID)
+			logRequestError(ctx, "confirm: confirmed blob link execute failed", "error", err, "write_outcome", statementOutcome(err), "pending_id", card.ID)
 			return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
 		}
 		if blob == nil {
@@ -467,10 +564,9 @@ func executeConfirmedBlobOp(ctx context.Context, pool *pgxpool.Pool, ar *auth.Au
 		return confirmOutcome{Kind: confirmOK, Op: cw.Op, Blob: blob}
 	}
 
-	blob, err := store.UpsertBlob(ctx, pool, cw.Category, cw.Title, cw.Filename, cw.MimeType, cw.Scope, cw.Data, cw.Tags, cw.Metadata, cw.ContextBlockID)
-	if rej := requestKeyGoneReject(err); rej != nil {
-		// The key was deleted after the consume (issue #555): nothing written.
-		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmBlobStorePrefix)}
+	blob, err := store.UpsertBlob(card.spend(ctx), pool, cw.Category, cw.Title, cw.Filename, cw.MimeType, cw.Scope, cw.Data, cw.Tags, cw.Metadata, cw.ContextBlockID)
+	if out := confirmNotOpen(err, cw.Op); out != nil {
+		return *out
 	}
 	if rej := sizeCapReject(err); rej != nil {
 		// A card staged before the tag cap (issue #569): nothing written.
@@ -487,7 +583,7 @@ func executeConfirmedBlobOp(ctx context.Context, pool *pgxpool.Pool, ar *auth.Au
 	}
 	if err != nil {
 		noteToolStatement(ctx, err)
-		logRequestError(ctx, "confirm: confirmed blob write execute failed", "error", err, "write_outcome", statementOutcome(err), "pending_id", pendingID)
+		logRequestError(ctx, "confirm: confirmed blob write execute failed", "error", err, "write_outcome", statementOutcome(err), "pending_id", card.ID)
 		return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
 	}
 	noteToolWrite(ctx, nil)
@@ -495,16 +591,19 @@ func executeConfirmedBlobOp(ctx context.Context, pool *pgxpool.Pool, ar *auth.Au
 	return confirmOutcome{Kind: confirmOK, Op: cw.Op, Blob: blob}
 }
 
-// executeConfirmedArchive runs op 'archive' (#201) AFTER the consume, over the
+// executeConfirmedArchive runs op 'archive' (#201), over the
 // statement the direct archive tool and REST manage delete run: DeleteBlock
 // within the key's CURRENT write scopes, the provenance exclusion in its WHERE.
-// The drift pin was re-checked before the consume; a block that left the
+// The drift pin was re-checked before the execute; a block that left the
 // writable scopes in between answers nil and lands in confirmExecGone — the
 // token is spent, the client re-stages (rejected finding D1-m2). No booking:
 // the budget was charged at stage time, as for every staged op.
-func executeConfirmedArchive(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, cw store.CanonicalWrite, pendingID string) confirmOutcome {
+func executeConfirmedArchive(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, cw store.CanonicalWrite, card stagedCard) confirmOutcome {
 	noteToolBlock(ctx, cw.ID)
-	block, err := store.DeleteBlock(ctx, pool, cw.ID, writableBlockScopes(ar))
+	block, err := store.DeleteBlock(card.spend(ctx), pool, cw.ID, writableBlockScopes(ar))
+	if out := confirmNotOpen(err, cw.Op); out != nil {
+		return *out
+	}
 	if rej := writeConflictReject(err); rej != nil {
 		// Concurrent writes, nothing archived (issue #547): the caller's
 		// remedy is a new stage, as the prefix says.
@@ -512,7 +611,7 @@ func executeConfirmedArchive(ctx context.Context, pool *pgxpool.Pool, ar *auth.A
 	}
 	if err != nil {
 		noteToolWrite(ctx, err)
-		logRequestError(ctx, "confirm: confirmed archive execute failed", "error", err, "write_outcome", writeOutcome(err), "pending_id", pendingID)
+		logRequestError(ctx, "confirm: confirmed archive execute failed", "error", err, "write_outcome", writeOutcome(err), "pending_id", card.ID)
 		return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
 	}
 	if block == nil {
@@ -558,8 +657,8 @@ func confirmTOCTOUGoneMsg(op string) string {
 		confirmBlockOpNoun(op))
 }
 
-// driftMsg is the wording of a drift refusal: before the consume
-// (confirmTOCTOUDrift) the stage stays, after it (confirmExecDrift, issue
+// driftMsg is the wording of a drift refusal: before the execute
+// (confirmTOCTOUDrift) the stage stays, in it (confirmExecDrift, issue
 // #406) the message says the token is spent. Both surfaces answer it with the
 // status the drift has always had (409 on REST).
 func (o confirmOutcome) driftMsg() string {

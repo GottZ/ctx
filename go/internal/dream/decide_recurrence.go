@@ -3,7 +3,6 @@ package dream
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -70,19 +69,11 @@ var (
 // contract: identical header lines, wraps and caps; nonce is the decide
 // series' of the source block's recurrence run (confirmRecurrences — the
 // reasoning at evaluateRelationshipsDecide).
-func buildDecideRecurrencePrompt(source BlockInfo, c recurrenceCandidate, nonce string) (system, user string) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "block_a: id=%s title=\"%s\" updated=\"%s\"\n",
-		source.ID, promptguard.GuardLine(promptTitle(source.Title)), source.UpdatedAt.Format("2006-01-02"))
-	b.WriteString(promptguard.Wrap(nonce, "block_a",
-		promptguard.GuardText(truncate(source.Content, MaxContentLen))))
-	b.WriteString("\n\n")
-	fmt.Fprintf(&b, "block_b: id=%s title=\"%s\" title_sim=\"%.2f\"\n",
-		c.TargetID, promptguard.GuardLine(promptTitle(c.TargetTitle)), c.TitleSim)
-	b.WriteString(promptguard.Wrap(nonce, "block_b",
-		promptguard.GuardText(truncate(c.TargetText, MaxContentLen))))
-
-	return decideRecurrenceSystemPrompt + "\n\n" + promptguard.Rule(nonce), b.String()
+// budget is the call's (promptBudget); recurrencePair holds the pair to it.
+func buildDecideRecurrencePrompt(source BlockInfo, c recurrenceCandidate, nonce string, budget int) (system, user string, rep promptguard.Report) {
+	system = decideRecurrenceSystemPrompt + "\n\n" + promptguard.Rule(nonce)
+	user, rep = recurrencePair(nonce, system, source, c, budget)
+	return system, user, rep
 }
 
 // decisionToRecurrenceVerdict maps the decision to the verdict shape the
@@ -116,10 +107,16 @@ func decisionToRecurrenceVerdict(d llm.Decision) recurrenceVerdict {
 // from the store; pool is for the llmlog row only
 // (TestDecideSeriesReadsNoBlockTextAfterItsFirstCall).
 func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router, source BlockInfo, c recurrenceCandidate, nonce string) (recurrenceVerdict, error) {
-	system, user := buildDecideRecurrencePrompt(source, c, nonce)
 	required := backends.MaxSensitivity(source.Sensitivity, c.TargetSens)
+	system, user, rep := buildDecideRecurrencePrompt(source, c, nonce,
+		r.promptBudget(backends.RoleDream, required, promptguard.BudgetDreamEval))
+	if user == "" {
+		return recurrenceVerdict{}, fmt.Errorf("%w (%d runes)", errPairNoRoom, rep.Budget)
+	}
+	warnPairCut("dream-recurrence", source.ID, c.TargetID, rep)
 
 	entry := newDreamEntry("dream-recurrence", system, user, []string{source.ID, c.TargetID}, promptDecideRecurrence)
+	llm.StampBudget(entry, rep)
 	if entry.Metadata == nil {
 		entry.Metadata = map[string]any{}
 	}
@@ -127,7 +124,7 @@ func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router,
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	// The candidates of phase 1 lie in the source's scope
 	// (pickRecurrenceCandidates).
-	ctx = archiveCall(ctx, "dream-recurrence", promptDecideRecurrence, recurrenceInputs(source, c),
+	ctx = archiveCall(ctx, "dream-recurrence", promptDecideRecurrence, recurrenceInputs(source, c, rep.Budget),
 		nonce, archiveScopes(source.Scope), []string{source.ID, c.TargetID}, required, entry)
 
 	start := time.Now()
@@ -160,5 +157,7 @@ func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router,
 	}
 	stampDecision(entry, d, decideRecurrenceNames)
 	entry.Metadata["parse_format"] = "decide"
-	return decisionToRecurrenceVerdict(d), nil
+	verdict := decisionToRecurrenceVerdict(d)
+	verdict.served = served
+	return verdict, nil
 }

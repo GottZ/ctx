@@ -272,10 +272,19 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     texts = {
         "README Install": _readme_section("Install"),
+        "README Upgrading from 4.2.12": _readme_section("Upgrading from 4.2.12"),
+        "README Upgrading from 4.2.10": _readme_section("Upgrading from 4.2.10"),
+        "README Upgrading from 4.2.9": _readme_section("Upgrading from 4.2.9"),
+        "README Upgrading from 4.2.8": _readme_section("Upgrading from 4.2.8"),
         "README Upgrading from 4.2.6": _readme_section("Upgrading from 4.2.6"),
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.13": changelog[changelog.index("## 4.2.13"):changelog.index("\n## ", changelog.index("## 4.2.13"))],
+        "CHANGELOG 4.2.12": changelog[changelog.index("## 4.2.12"):changelog.index("\n## ", changelog.index("## 4.2.12"))],
+        "CHANGELOG 4.2.11": changelog[changelog.index("## 4.2.11"):changelog.index("\n## ", changelog.index("## 4.2.11"))],
+        "CHANGELOG 4.2.10": changelog[changelog.index("## 4.2.10"):changelog.index("\n## ", changelog.index("## 4.2.10"))],
+        "CHANGELOG 4.2.9": changelog[changelog.index("## 4.2.9"):changelog.index("\n## ", changelog.index("## 4.2.9"))],
         "CHANGELOG 4.2.8": changelog[changelog.index("## 4.2.8"):changelog.index("\n## ", changelog.index("## 4.2.8"))],
         "CHANGELOG 4.2.7": changelog[changelog.index("## 4.2.7"):changelog.index("\n## ", changelog.index("## 4.2.7"))],
         "CHANGELOG 4.2.6": changelog[changelog.index("## 4.2.6"):changelog.index("\n## ", changelog.index("## 4.2.6"))],
@@ -358,6 +367,29 @@ def test_scanner_finds_disguised_values(tmp_path):
         assert scan.scan_text("t", text, KEY, pats, generic=False), text
     for text in ("zebra quokka", "zqx", "98765432109876543", "/opt/zz-public", "1999-12-30", "1.2.3"):
         assert not scan.scan_text("t", text, KEY, pats, generic=False), text
+
+
+def test_a_text_read_before_costs_nothing_again_and_is_reported_again(tmp_path, monkeypatch):
+    """The history holds every version of every file, and a version repeats nearly all of the one before it. A keyed
+    digest for each substring of each version took the scan to 216 s of its job's 300 at 1083 versions, more with every
+    commit. What a chunk was found to be is kept, for the key it was read with."""
+    scan = _scanner()
+    pats = _patterns(scan, tmp_path, ("word", "zebraquokka"), ("word", "zq"))
+    hmac, asked = scan.hmac, []
+
+    class Counted:
+        def __getattr__(self, name):
+            asked.append(name)
+            return getattr(hmac, name)
+
+    monkeypatch.setattr(scan, "hmac", Counted())
+    text = "".join(f"line{n} of a file: my-ZebraQuokka{n}\nand zq\n" for n in range(50))
+    first = scan.scan_text("a", text, KEY, pats, generic=False)
+    cost = len(asked)
+    second = scan.scan_text("b", "a line more\n" + text, KEY, pats, generic=False)
+    assert len(first) == len(second) == 100 and all(f.startswith("b:") for f in second)
+    assert cost > 100 and len(asked) - cost < cost / 10, (cost, len(asked) - cost)
+    assert not scan.scan_text("c", text, b"another-key-that-is-long-enough-000", pats, generic=False)
 
 
 def test_hermes_defaults_skip_only_the_generic_id_rules(tmp_path):

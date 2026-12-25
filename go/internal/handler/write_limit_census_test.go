@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/settings"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // eachSourceFile parses every Go file of the module that is no test and calls
@@ -20,7 +21,7 @@ import (
 func eachSourceFile(t *testing.T, visit func(path string, file *ast.File)) {
 	t.Helper()
 	for _, root := range []string{"..", "../../cmd"} {
-		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		err := testtree.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err
 			}

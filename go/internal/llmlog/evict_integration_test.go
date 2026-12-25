@@ -6,7 +6,12 @@ package llmlog_test
 
 import (
 	"context"
+	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/testdb"
@@ -95,5 +100,54 @@ func TestEvictBodies(t *testing.T) {
 	}
 	if n3 != 0 {
 		t.Errorf("retention=0 must be a no-op, got %d rows", n3)
+	}
+}
+
+// updateCount counts the UPDATEs of a pool.
+type updateCount struct{ n atomic.Int64 }
+
+func (c *updateCount) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.HasPrefix(q.SQL, "UPDATE ") {
+		c.n.Add(1)
+	}
+	return ctx
+}
+
+func (c *updateCount) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestEvictBodiesStartsAtTheOldestBody: the retention keeps every row, so the
+// history only grows. A sweep sends a statement per day from the oldest row that
+// still has a body, and none where no row before the horizon has one.
+func TestEvictBodiesStartsAtTheOldestBody(t *testing.T) {
+	ctx := context.Background()
+	seeded := testdb.SetupTestDB(t)
+	var count updateCount
+	cfg := seeded.Config().Copy()
+	cfg.ConnConfig.Tracer = &count
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	// 300 days of both tables, the bodies cleared up to day 93.
+	for _, stmt := range []string{
+		`INSERT INTO context_llm_log (created_at, pipeline, model, host, response_content)
+		 SELECT now() - make_interval(days => d), 'p', 'm', 'h', CASE WHEN d <= 93 THEN 'answer' END FROM generate_series(1, 300) d`,
+		`INSERT INTO context_llm_recordings (id, process_id, consumer_id, path, created_at, finished_at, state, request_body)
+		 SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '/v1/x', now() - make_interval(days => d), now(), 'done', CASE WHEN d <= 93 THEN 'body'::bytea END FROM generate_series(1, 300) d`,
+	} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []struct{ cleared, most int64 }{{8, 8}, {0, 0}} {
+		count.n.Store(0)
+		n, err := llmlog.EvictBodies(ctx, pool, 90)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := count.n.Load(); n != want.cleared || got > want.most {
+			t.Errorf("%d rows cleared by %d statements, want %d by at most %d", n, got, want.cleared, want.most)
+		}
 	}
 }

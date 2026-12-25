@@ -66,8 +66,12 @@ func FillUnreadAccount(n int64) (release func()) {
 	return func() { unreadAccount.release(n) }
 }
 
-// UnreadAccountLimit is unreadAccountLimit.
-var UnreadAccountLimit = unreadAccountLimit
+// UnreadAccountLimit and UnreadTurnsLimit are unreadAccountLimit and
+// unreadTurnsLimit.
+var (
+	UnreadAccountLimit = unreadAccountLimit
+	UnreadTurnsLimit   = unreadTurnsLimit
+)
 
 // FillUnreadTurns takes n bytes of what consumer's bodies read for their row
 // alone may be together, as other ones of it would; the consumer has sent a
@@ -78,6 +82,14 @@ func FillUnreadTurns(consumer string, n int64) (release func()) {
 	recStats.mu.Unlock()
 	turns.take(n)
 	return func() { turns.release(n) }
+}
+
+// UnreadTurns is what consumer's bodies read for their row alone have booked
+// against each other.
+func UnreadTurns(consumer string) int64 {
+	recStats.mu.Lock()
+	defer recStats.mu.Unlock()
+	return recStats.by[consumer].unread.turns.now()
 }
 
 // SetRecordStatementLimit shortens the bound of one recording statement for a

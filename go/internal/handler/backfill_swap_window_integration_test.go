@@ -157,8 +157,8 @@ func TestBackfillPending_SwapWindow(t *testing.T) {
 		emcNextIndexes(t, pool)
 		if err := pool.QueryRow(ctx,
 			`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status,
-			        total_blocks, verify_started_at, verify_report)
-			 VALUES ($1, $2, $3, 'verifying', 0, now(), $4::jsonb) RETURNING id::text`,
+			        total_blocks, verify_started_at, verify_report, reference_text, reference_vector)
+			 VALUES ($1, $2, $3, 'verifying', 0, now(), $4::jsonb, 'text', array_fill(1::real, ARRAY[1024])::vector) RETURNING id::text`,
 			emcFromModel, emcToModel, emcBackendName,
 			`{"result":"green","to_model":"`+emcToModel+`","completeness":{"result":"green","visibility_loss":0}}`,
 		).Scan(&migID); err != nil {

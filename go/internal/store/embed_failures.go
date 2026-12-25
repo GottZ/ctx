@@ -628,12 +628,14 @@ type BackfillReleaseResult struct {
 //
 // A server-admin's release deletes the memo: the block is as a content change
 // leaves it, at its first attempt. A tenant-admin's release keeps it and
-// makes it due (next_attempt_at = now()), its attempts and all, and records
-// the release in first_seen, so a block the backend still cannot take is
-// parked again on the same row, one attempt more. That row is what bounds a
-// tenant reader's repeat: an oversize memo of more than one attempt is
-// released again only once its hold has passed, Hold * 2^(attempts-2) after
-// first_seen (the release before, or the first park), at most HoldCap.
+// makes it due (next_attempt_at = now()), its attempts and all, counts the
+// release (releases, migration 210) and records its time in first_seen, so a
+// block the backend still cannot take is parked again on the same row. That row
+// is what bounds a tenant reader's repeat: an oversize memo that such a release
+// took before is released again only once its hold has passed,
+// Hold * 2^(releases-1) after first_seen, at most HoldCap. The attempts of a memo
+// written since migration 210 (memoReleasesSQL) say nothing about it: a block that failed on the wire before it was parked has
+// several of them and was never released (issue #536).
 // Without the bound a tenant-admin that released its blocks in a loop while
 // they kept not fitting held one turn of the background arm in every round
 // of its tenants for good — a pick each, and a wire call each for a block the
@@ -656,20 +658,29 @@ type BackfillReleaseResult struct {
 // page as well.
 //
 // The count and the page of a tenant reader's class release start at the
-// tenant's own scopes and read their pending blocks on the index ranges the
-// backfill pick reads (unembedded, stale), a memo probe per block: their cost
-// grows with the tenant's pending blocks, not with the other tenants' memos.
-// A block that is not pending holds no memo that keeps it out of the pick.
+// tenant's own scopes. A release of the oversize class reads their parked
+// blocks (idx_blocks_embed_parked, migration 212), which every memo of that
+// class it can take belongs to; one of the wire class reads their pending
+// blocks as well, on the index ranges the backfill pick reads (unembedded,
+// stale), a memo probe per block. The cost grows with the tenant's parked or
+// pending blocks, not with the other tenants' memos. A block that is not
+// pending holds no memo that keeps it out of the pick.
 //
-// Locks: memo rows only, and none it would have to wait for — the page is
-// taken FOR UPDATE SKIP LOCKED, so a memo another transaction holds (the
-// backfill writing its verdict on a block it holds, a content writer
-// releasing the memo of a block it changes) is skipped and stays in
-// Remaining. The release never waits on a row lock, so it cannot be part of
-// a wait cycle: not with the backfill and the content writers, which take a
-// block's row before its memo row, nor with a batch writer that holds the
-// memo of one block while it waits for the next block. It reads the block
-// rows of the reader rule without a lock.
+// Locks: the memo rows and their blocks, and none it would have to wait for —
+// the page is taken SKIP LOCKED, so a memo another transaction holds, or whose
+// block one holds (the backfill writing its verdict, a content writer
+// releasing the memo of a block it changes), is skipped and stays in
+// Remaining. The block's row is taken because the release of a parked memo
+// writes it (embed_parked, by the trigger of migration 212), and that write
+// must not wait with the memo in hand. So the release waits for no row it finds
+// held: not for one of the backfill and the content writers, which take a
+// block's row before its memo row, nor for one of a batch writer that holds the
+// memo of one block while it waits for the next block. One wait is left that
+// SKIP LOCKED does not cover: PostgreSQL follows a row that was updated since
+// the statement's snapshot to its newest version and waits for who holds that
+// one. Twelve sessions on twelve blocks brought a 40P01 out of it once in more
+// than 200 000 releases; nothing is released then, and the same confirm can be
+// sent again.
 func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRelease) (BackfillReleaseResult, error) {
 	sel, err := r.selection()
 	if err != nil {
@@ -708,7 +719,7 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 		page += `DELETE FROM context_embed_failures d USING page
 		 WHERE d.block_id = page.block_id AND d.migration_id IS NULL`
 	} else {
-		page += `UPDATE context_embed_failures u SET next_attempt_at = now(), first_seen = now()
+		page += `UPDATE context_embed_failures u SET next_attempt_at = now(), first_seen = now(), releases = ` + memoReleasesSQL("u") + ` + 1
 		  FROM page WHERE u.block_id = page.block_id AND u.migration_id IS NULL`
 	}
 	// The count and the page decide eligibility at ONE instant (issue #536):
@@ -739,6 +750,18 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 	return res, nil
 }
 
+// memoReleasesSQL is how often a tenant has released the memo m (an alias of
+// context_embed_failures). The column counts since migration 210; a memo from
+// before it starts at 0, though its hold may run. For such a one its attempts
+// answer as they did then: every release led to one attempt more, so there were
+// no more releases than attempts - 1. A memo that failed on the wire before it
+// was parked is taken for a released one with that, as it was before 210: held at
+// most backoff_cap from first_seen, and its next release writes the count down
+// (issue #536). A database without the row of 210 has no such memo to tell.
+func memoReleasesSQL(m string) string {
+	return `(CASE WHEN ` + m + `.releases = 0 AND ` + m + `.first_seen < (SELECT applied_at FROM _migrations WHERE version = 210) THEN ` + m + `.attempts - 1 ELSE ` + m + `.releases END)`
+}
+
 // releaseSelection is the SQL of r's memos: memo, the condition on the memo
 // row f; the scope and the tenant of a tenant reader's class release, which
 // reads the memos from its own scopes; the condition under which the reader
@@ -747,6 +770,7 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 type releaseSelection struct {
 	memo, eligible, holdEnd string
 	tenant                  string // placeholder of the tenant id, "" = read the memo table
+	parked                  bool   // every memo the class can give is a park
 	args                    []any
 }
 
@@ -757,38 +781,47 @@ func (s *releaseSelection) add(v any) string {
 }
 
 // source is the FROM and WHERE of a statement over the memos that meet cond,
-// f being the memo row; locked, the memo rows are taken FOR UPDATE SKIP
+// f being the memo row; locked, the memo rows and their blocks are taken SKIP
 // LOCKED. A tenant reader's class release starts at the tenant's scopes and
-// reads their pending blocks on the backfill pick's index ranges (the
-// unembedded ones on idx_embedding_pending_scope_sens, the stale ones on
-// idx_embedding_stale_scope_sens), and each block's regular memo by its
-// block id; the memo is read in a subquery of one row per block (a block has
+// reads their parked blocks (idx_blocks_embed_parked) and, unless every memo
+// of the class is a park, their pending blocks on the backfill pick's index
+// ranges (the unembedded ones on idx_embedding_pending_scope_sens, the stale
+// ones on idx_embedding_stale_scope_sens), and each block's regular memo by its
+// block id. The OFFSET 0 keeps the blocks a range per scope: flattened into a
+// join, the parked ones of every tenant were hashed against the scopes with a
+// scan of the table. The memo is read in a subquery of one row per block (a block has
 // at most one regular memo, idx_embed_failures_backfill), which keeps the
 // probe a probe — joined, the planner hashed the whole memo table.
 func (s *releaseSelection) source(cond string, locked bool) string {
-	lock := ""
+	block, lock := "", ""
 	if locked {
+		block = ` JOIN context_blocks h ON h.id = f.block_id`
 		lock = `
-		 FOR UPDATE OF f SKIP LOCKED`
+		 FOR UPDATE OF f SKIP LOCKED FOR NO KEY UPDATE OF h SKIP LOCKED`
 	}
 	if s.tenant == "" {
-		return `context_embed_failures f WHERE ` + cond + lock
+		return `context_embed_failures f` + block + ` WHERE ` + cond + lock
 	}
-	lateralLock := ""
-	if locked {
-		lateralLock = ` FOR UPDATE SKIP LOCKED`
-	}
-	return `context_tenant_scopes ts
-		CROSS JOIN LATERAL (
+	blocks := `
 		  SELECT b.id FROM context_blocks b
-		   WHERE b.scope = ts.scope AND b.embedding IS NULL AND NOT b.is_archived AND NOT b.embed_excluded
+		   WHERE b.scope = ts.scope AND b.embed_parked AND NOT b.is_archived
+		     AND (b.embedding IS NULL AND NOT b.embed_excluded OR b.embedding IS NOT NULL AND b.embedding_stale)`
+	if !s.parked {
+		blocks += `
 		  UNION ALL
 		  SELECT b.id FROM context_blocks b
-		   WHERE b.scope = ts.scope AND b.embedding_stale AND b.embedding IS NOT NULL AND NOT b.is_archived) p
+		   WHERE b.scope = ts.scope AND b.embedding IS NULL AND NOT b.is_archived AND NOT b.embed_excluded AND NOT b.embed_parked
+		  UNION ALL
+		  SELECT b.id FROM context_blocks b
+		   WHERE b.scope = ts.scope AND b.embedding_stale AND b.embedding IS NOT NULL AND NOT b.is_archived AND NOT b.embed_parked`
+	}
+	return `context_tenant_scopes ts
+		CROSS JOIN LATERAL (` + blocks + `
+		  OFFSET 0) p
 		CROSS JOIN LATERAL (
-		  SELECT f.block_id, f.last_class, f.attempts, f.first_seen FROM context_embed_failures f
+		  SELECT f.block_id, f.last_class, f.attempts, f.releases, f.first_seen FROM context_embed_failures f` + block + `
 		   WHERE f.block_id = p.id AND ` + cond + `
-		   LIMIT 1` + lateralLock + `) f
+		   LIMIT 1` + lock + `) f
 		WHERE ts.tenant_id = ` + s.tenant + `::uuid`
 }
 
@@ -820,6 +853,7 @@ func (r BackfillRelease) selection() (releaseSelection, error) {
 		sel.memo = `f.last_class = ` + sel.add(string(r.Class))
 	default:
 		sel.tenant = sel.add(r.TenantID)
+		sel.parked = isInfinityClass(r.Class)
 		sel.memo = `f.last_class = ` + sel.add(string(r.Class))
 	}
 	sel.memo = `f.migration_id IS NULL AND f.next_attempt_at > now() AND ` + sel.memo
@@ -830,9 +864,10 @@ func (r BackfillRelease) selection() (releaseSelection, error) {
 			// up to a ceiling make_interval and first_seen + hold can carry.
 			capSecs = backfillReleaseHoldCeiling.Seconds()
 		}
-		hold := `make_interval(secs => least(` + sel.add(r.Hold.Seconds()) + `::float8 * power(2, least(f.attempts, 32) - 2), ` + sel.add(capSecs) + `::float8))`
+		releases := memoReleasesSQL("f")
+		hold := `make_interval(secs => least(` + sel.add(r.Hold.Seconds()) + `::float8 * power(2, least(` + releases + `, 31) - 1), ` + sel.add(capSecs) + `::float8))`
 		sel.holdEnd = `f.first_seen + ` + hold
-		sel.eligible = `(f.last_class <> '` + string(EmbedFailureOversize) + `' OR f.attempts <= 1 OR ` + sel.holdEnd + ` <= now())`
+		sel.eligible = `(f.last_class <> '` + string(EmbedFailureOversize) + `' OR ` + releases + ` = 0 OR ` + sel.holdEnd + ` <= now())`
 	}
 	return sel, nil
 }

@@ -29,11 +29,28 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   `hermes handover …` in a terminal.
 - Workspaces of remote terminal backends (docker, ssh, modal …) are not sources; the plugin moves files of the
   machine the gateway runs on.
+- **Long tool results named by another home's path.** With a remote terminal backend Hermes names a session's side
+  files by their path inside the sandbox, and a session that came from one machine and moves on to a third still names
+  the first one's paths. The plugin finds such a file by its name where the name is unique. A long tool result
+  (`cache/spillover`) is named after the provider's call id, which some providers count from 0 in every conversation;
+  it stays behind then and is listed under "Not transferred". When both homes have the same path, the plugin cannot
+  tell and takes the file that lies there.
+- Screenshots' element lists (`cache/computer_use`), live logs of subagents and documents a chat platform delivered
+  (`cache/documents`, except images Hermes keeps for replay) stay behind.
+- What the agent did on another computer (the `device` of a tool call, Hermes v1.0.0 and later: your own computer
+  through Desktop, or an SSH machine) stays there; the note does not list those files.
+- The stored full text of long web pages (`cache/web`) stays behind: Hermes answers later requests for the same address
+  from that folder, so another machine may not write there. The part of the page the agent saw is in the conversation.
+- A session you put into a project of the Hermes sidebar by hand (v1.0.0 and later) is sorted by its folder on the
+  other machine: the project's id means nothing there.
+- Files the agent wrote through other tools than `write_file`, `patch` and `terminal` (inside `execute_code`, or
+  `apply_patch` of the Codex runtime) are found only where the project folder travels or a later call names them.
 - Images attached before the handover replay only when their absolute path is identical on the other machine.
 - `git` 2.38 or newer is needed on both sides for repositories (`/handover doctor` checks it).
 - Hermes 0.22.6 or newer. Tested on Linux; the macOS and Windows code paths exist but have no end-to-end runs yet.
 - On Hermes v0.23.3 and later the plugin reaches sessions through Hermes' storage interface (before that, through the
-  `SessionDB` class); suites run in CI against one Hermes commit of each kind. Two things differ there, because the
+  `SessionDB` class); suites run in CI against one Hermes version of each kind, and every day against Hermes' latest
+  release and its main branch. Two things differ there, because the
   interface offers no public way to do them as before:
   - A `/handover reclaim` removes the blocked attempts from the session history by Hermes' own turn rule. When the
     first blocked attempt came right after a message of yours that never got an answer, Hermes counts both as one
@@ -108,18 +125,94 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - **Pulling from a machine that goes quiet.** When a pull stops talking to the source for
   `participant_idle_timeout_min` (15 minutes by default), the source releases its locks and the session there is
   usable again; `/handover resume` locks it again and continues.
-- **`/handover resume` right after Hermes starts.** When a Hermes process starts, the plugin's background clean-up
-  looks at unfinished handovers. A `/handover resume` typed in that moment can lose against it: the handover then
-  ends, the session here stays unlocked and usable, and you start the handover again.
+- **After a crash.** The plugin looks at unfinished handovers at its first use in a Hermes process and before each new
+  handover. One whose process is known to be gone is taken over then. Where the plugin cannot tell (the new process runs
+  in another container or PID namespace, as after `docker restart`, or on Windows or macOS) it must have been silent for
+  60 seconds: when Hermes is back sooner, the handover waits for the next start, the next handover or your
+  `/handover resume`. A
+  handover that was still planning, or was just being prepared on the two machines, ends: the session here is unlocked
+  and usable, and you start the handover again. One that was transferring is suspended; `/handover resume` continues
+  it. One the other machine was already taking over is finished.
 - **A git command that died mid-way.** A git process killed in the middle of a command in a destination
   repository (power loss, killed process) can leave `.git/index.lock` behind. The plugin never removes it (it may
   belong to another git process): the step that resumes the handover refuses that repository and the handover
   ends marked `needs_attention`. Remove the lock once no git process runs there, then hand over again.
-- **A stash made while a handover writes.** When the first writing step into an existing destination repository
-  fails, the plugin rolls that repository back and drops every stash entry beyond the number it found when it
-  prepared the step. A `git stash` you make there in that window is dropped with them; it stays recoverable until
-  git's garbage collection (`git gc`) prunes it — `git fsck --unreachable` lists it, as git's stash manual
-  describes.
+- **What a handover takes away in a folder that is already there.** A project that returns to its folder, or a later
+  handover into the same folder, deletes a file there only when the other machine deleted it. Everything the other
+  machine still has and did not send stays here as it was: too large, held back as a possible secret, ignored there, no
+  regular file, unreadable, inside a repository of its own, hidden from git, in a stash entry that was held back,
+  changed while it was read. The final
+  message and `/handover status` name it ("kept here, the other machine did not send it"); the newer content is only on
+  the other machine. In detail:
+  - *Repositories.* Uncommitted and staged changes of a tracked file stay when the other machine held back its changes
+    to that file. A file it took out of the repository and kept (`git rm --cached`) stays as an untracked one; the
+    repository then counts as changed here until you ignore, commit or delete that file, and a later handover into it
+    goes to a new folder. Branches, tags and stash entries are never deleted.
+  - *What never arrived there.* A repository with one name that is not valid on the other machine (a control character;
+    on Windows `<>:"|?*`, `aux.txt` and others) arrives without any of its files: only the history, and the note to the
+    agent says so. When it comes back it goes to a new folder, also when somebody checked it out or committed there
+    meanwhile. This machine knows it from the answer the other one gave when it received the project, whichever versions
+    ran then. Where that answer is missing (the project reaches this machine by way of a third one that does not know it
+    either), such a name in the repository here is enough for a new folder as soon as a file is missing. Without git only that
+    file is missing there; it stays here and is named ("its name may not have been accepted there"), also when it was
+    really deleted there. So does a link that leads through such a link, and a file whose name comes back in another
+    Unicode form (then both are here).
+  - *Upper and lower case.* Of two names that differ only in case, or a file `build` and a folder `Build`, the other
+    machine may have had only one: a repository in which one of them changed or is missing goes to a new folder; without
+    git both stay. Without git, two such folders become one there; their files come back in that one and stay here in the
+    other too.
+  - *One folder handed over more than once.* When its copy there has changes, the next one lands beside it. Each copy is
+    compared with what went into it. The one that does not fit what lies here now goes to a new folder. The other machine
+    also says whether its folder is the one that got the project, or that it came from. When somebody put another copy or
+    a new clone in its place, the project goes to a new folder, and the final message says why. The same when it cannot
+    say: after its ledger came back from a backup or its folder was made anew from one, after a handover of the same
+    folder by another way (a handover file between two online ones), and once for each project that 0.1.9 or older handed
+    over there before the update. A folder whose files were put back in place, from a backup or with git, is still the
+    same one: what is missing in it then counts as deleted. It goes by the number of the folder: its file system, its inode, and the generation of
+    that inode or the time the folder was made. A file system that does not tell an id of its own (some network and
+    FUSE file systems, xfs before Linux 6.9, macOS) counts by its device number: when a new mount or a restart changes
+    it, the next handover goes to a new folder. A file
+    system that has neither a generation nor that time and gives a new folder the number of a deleted one hides the
+    change; then what the new folder lacks counts as deleted. A handover file names its folder too, also from a machine
+    that is not paired, and one that was packed before what is here already goes to a new folder. A repository that lies
+    at the destination without any record of a handover, has the same history and no uncommitted changes is updated in
+    place: what goes there is in its last commit. 0.1.8 and older say nothing of this: what comes from there is taken for the copy that went there.
+    Before anything moves only the path is known, so a later copy with other content is always enough for a new folder.
+  - *Names count, not contents.* A file renamed there is deleted here under its old name. When the new name does not
+    travel (`.env`, an ignored folder), nothing arrives for it.
+  - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has; the plan names a machine with
+    such a version ("has ctx_handover 0.1.8: …"). From a folder without git its
+    lists of files not sent stand in, unless one is full (1000 names). In a repository only git's own record counts: an
+    untracked file that was really deleted there stays here and is named ("… and did not say that it deleted it");
+    delete it yourself. A file a commit there took out of the repository goes when it has no changes here, also when
+    that machine still has it as an ignored file; the history keeps it. When that machine held back a stash entry, the
+    message names the files with uncommitted changes that were replaced here. The same holds when the list cannot be
+    read. A folder without git that 0.1.8 or older handed over goes to a new folder when a file in it was saved, moved or
+    given other rights after the handover had begun: that version did not notice when an older one had travelled.
+  - *A new folder* takes the project where the plugin cannot decide: a link or a repository of its own has the place of a
+    folder with uncommitted files, or anything the place of a submodule that has files here; without git, a file has the
+    place of a folder or the reverse; the other machine sends
+    a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
+    replace changes here that were not handed over; the branch checked out there has other commits here.
+  - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
+    and the other machine still has the one from before ("kept here as this machine has it"). In a folder without git,
+    and when both changed the file, the project goes to a new folder.
+  - Without git, folders that are empty afterwards stay.
+  - **A receiving machine with 0.1.8 or older deletes** what the sender does not send, whatever version the sender has.
+    Update the machine that gets a project back first. Until then, hand back with `--no-workspace` and copy the files
+    yourself when something in the project is on the secrets list, over `max_file_mb` or ignored only on this machine.
+- **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never was
+  part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
+  committed, the handover ends marked `needs_attention` and the message says where that version lies. The same mark, and
+  nothing is changed, when you committed, checked out another branch or started a merge in the meantime. The staging
+  folder of such a handover stays. `/handover gc --all` passes over it and names the files (the first 20; `--json` has all
+  of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover gc --job <id> --force` deletes
+  them, or says which it could not delete.
+- **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel; the
+  final message names the file. The marks themselves do not survive a return on the machine that gets the project back.
+- **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)
+  counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to
+  the folder of the same name in another profile, is followed.
 - **Your own git filters run without your environment.** git runs with a small fixed set of environment variables
   (see **Commands** under [Disclosure](security.md#disclosure)). A clean filter from your own git configuration that takes its keys from
   environment variables (for example an encryption filter for sops) runs without them while the plugin packs a

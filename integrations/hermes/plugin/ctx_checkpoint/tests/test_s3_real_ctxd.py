@@ -803,6 +803,53 @@ def test_every_route_the_plugin_uses_carries_the_echo(world, host):
     assert status == 200 and head.get(nar.HEADER_NARROWED) == f"{scopes['kA']};", (status, body)
 
 
+def test_a_search_by_exact_title_is_answered_with_its_echo(world):
+    """GottZ/ctx#343: the head of a chain is searched by ``title``; the client takes only an answer that echoes it."""
+    scopes = world["scopes"]
+    client = CtxClient(
+        URL,
+        world["keys"]["members"],
+        timeout=30,
+        narrowing=nar.Narrowing(read=(scopes["membersA"],), write=scopes["membersA"]),
+    )
+    title = "Compaction checkpoint head s3-exact-title"
+    stored = client.store(category="learnings", title=title, content=f"a head {PROBE}", tags=["checkpoint-head"])
+    client.store(category="learnings", title=f"{title}-2", content=f"another head {PROBE}", tags=["checkpoint-head"])
+    asked = {"category": "learnings", "tags": ["checkpoint-head"], "limit": 10, "exact_title": True}
+    found = client.search(title, **asked)
+    assert [row["id"] for row in found["results"]] == [stored["block"]["id"]] and found["filters"]["title"] == title
+    none = client.search(f"{title}-none", **asked)
+    assert not none["results"] and none["filters"]["title"] == f"{title}-none"
+    assert not client._no_title_field
+
+
+def test_a_passage_is_searched_inside_its_conversation(world):
+    """GottZ/ctx#343: ``root_session`` with the raw id of the chain's metadata. ctx counts the parts the manifests list,
+    and echoes the field; the id of another conversation finds nothing of this one."""
+    scopes = world["scopes"]
+    client = CtxClient(
+        URL,
+        world["keys"]["members"],
+        timeout=30,
+        narrowing=nar.Narrowing(read=(scopes["membersA"],), write=scopes["membersA"]),
+    )
+    roots, receipts = ("s3/passage 1 — raw", "s3/passage 2 — raw"), []
+    for root in roots:
+        turns = [{"role": "user", "content": f"{PROBE} harbour {root[-7]}"}, {"role": "assistant", "content": "noted"}]
+        receipts.append(
+            cp.ChainWriter(client=client).write(turns, root_session_id=root, session_id=root, budget_s=60.0)
+        )
+    for root, receipt in zip(roots, receipts, strict=True):
+        found = client.search(f"{PROBE} harbour", category="compaction-checkpoints", root_session=root)
+        assert [row["id"] for row in found["results"]] == receipt.part_ids and client_mod.of_session(found, root), found
+        assert {row["scope"] for row in found["results"]} == {scopes["membersA"]}
+    everywhere = client.search(f"{PROBE} harbour", types=["checkpoint"])
+    assert {row["id"] for row in everywhere["results"]} >= {part for r in receipts for part in r.part_ids}
+    assert not client_mod.of_session(everywhere, roots[0])
+    none = client.search(f"{PROBE} harbour", root_session="s3/passage")
+    assert not none["results"] and client_mod.of_session(none, "s3/passage")
+
+
 def test_routes_and_actions_outside_the_list_are_refused_narrowed(world, host):
     scopes, key = world["scopes"], world["keys"]["members"]
     seen = {}

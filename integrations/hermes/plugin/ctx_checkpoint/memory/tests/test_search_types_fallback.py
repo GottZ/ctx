@@ -24,7 +24,7 @@ from ctx_plugin.mcp_client import McpClient
 FIXTURE = json.loads((Path(__file__).resolve().parent / "mcp_answers.json").read_text(encoding="utf-8"))
 REFUSED = FIXTURE["search"]["types_refused"]
 # The go-sdk's refusal of an argument a tool does not declare (a ctx server before v5.8.0), in the
-# form the plugin already reads for the query tool (mcp_client.py, ``_UNKNOWN_ARGS_MARKER``).
+# form the plugin already reads for the query tool (mcp_client.py, ``_undeclared``).
 UNKNOWN_ARG = 'validating "arguments": validating root: unexpected additional properties ["types"]'
 HEAD_TITLE = "Compaction checkpoint head r1"
 HEAD = {"id": "019f6000-0000-7000-8000-000000000001", "title": HEAD_TITLE, "category": "compaction-checkpoints"}

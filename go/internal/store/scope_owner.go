@@ -65,11 +65,10 @@ const scopeOwnerConfigsSQL = `SELECT t.scopes,
 // tenant's scopes capped by its max_scopes). An empty scopes list reads
 // nothing.
 //
-// The rows of an owner are read with one array search on the unique index
-// of context_settings (key, scope) over the owner's scope list, not with a
-// probe of that index per scope of the owner (issue #750: a third of the
-// buffers for a reader of scopes of many tenants, at the same answer;
-// TestScopeOwnerConfigsReadsTheRowsByOneArraySearch).
+// The rows of an owner are read with one array search on an index of
+// context_settings over the owner's scope list, not with a probe per scope of
+// the owner nor with a pass over the rows of every tenant on the key (issue
+// #750; TestScopeOwnerConfigsReadsTheRowsByOneArraySearch).
 func ScopeOwnerConfigs(ctx context.Context, db pgxdb.Querier, key string, scopes []string) (map[string]ScopeOwnerConfig, error) {
 	out := make(map[string]ScopeOwnerConfig, len(scopes))
 	if len(scopes) == 0 {
@@ -213,18 +212,18 @@ func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID, sco
 // HoldScopeTenant is the first step of a request's write into a scope the
 // caller may write because tenantID owns it: the request's key
 // (holdRequestKey), then the tenant's gate (runTenantLockSQL, shared), in the
-// order holdProjectTenant's callers take the two, and then that the tenant
+// order holdProjectWriter takes the two, and then that the tenant
 // still owns scope. The key's gate alone does not hold a server-admin's write
 // against the tenant's delete, whose key step does not wait for that key: the
-// delete's first step and each of its closing rounds take the tenant's gate
-// exclusively, so they wait for this write, and one after them writes
-// nothing (issue #555). The scope's ownership row is share-locked, so a move of
+// delete, once it has marked the tenant offboarding, and each of its closing
+// rounds wait for the holders of the tenant's gate, this write among them,
+// and one after the mark writes nothing (issue #555). The scope's ownership row is share-locked, so a move of
 // the scope to another tenant (an UPDATE in SQL) waits for this write, and a
 // write after it writes nothing. ErrTenantOffboarding when the tenant's delete
 // has begun or is through, ErrScopeLeftTenant when the tenant stays and does
 // not own scope any more.
 func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) error {
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, scope); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, runTenantLockSQL, tenantID); err != nil {

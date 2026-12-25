@@ -221,14 +221,18 @@ func (r Recordings) Insert(ctx context.Context, q RecordedRequest, o RecordedOut
 	return nil
 }
 
-// evictRecordingBodies is EvictBodies' statement over the recordings: the two
-// bodies of every row past the retention that the retention has not cleared
-// yet — request_body is NULL only after it (requestBody), so a row with an
+// evictRecordingBodies is EvictBodies' statement over the recordings of
+// [$1, $2) (evictByDay): the two bodies of every row that the retention has not
+// cleared yet — request_body is NULL only after it (requestBody), so a row with an
 // answer and no request read is among them; idx_llm_recordings_bodies holds
 // exactly those rows. The predicate names request_body alone on purpose: the
 // outcome's update (Finish) changes response_body, and an index predicate
 // over it would make every such update a non-HOT one. The sizes stay.
 const evictRecordingBodies = `UPDATE context_llm_recordings
 	SET request_body = NULL, response_body = NULL
-	WHERE created_at < now() - make_interval(days => $1)
-	  AND request_body IS NOT NULL`
+	WHERE created_at >= $1 AND created_at < $2
+	  AND ` + recordingBodyHeld
+
+// recordingBodyHeld is the condition of a recording the retention has not
+// cleared (evictRecordingBodies).
+const recordingBodyHeld = `request_body IS NOT NULL`

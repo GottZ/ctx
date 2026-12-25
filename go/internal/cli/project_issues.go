@@ -327,7 +327,7 @@ func printSyncStatus(resp []byte) {
 	}
 	fmt.Printf("conflicts: %d\n", payload.Conflicts)
 	if payload.Gated > 0 {
-		fmt.Printf("gated:     %d (behind a remote resolution's push gate; ctx project issues conflicts --gated)\n", payload.Gated)
+		fmt.Printf("gated:     %d (behind the push gate; ctx project issues conflicts --gated)\n", payload.Gated)
 	}
 	if payload.LastError != nil && *payload.LastError != "" {
 		fmt.Printf("last error: %s\n", sanitizeTerminal(*payload.LastError))
@@ -352,11 +352,11 @@ func issuesConflictsCmd(getClient func() (*Client, error), project *string) *cob
 			"the database records, and the flag token for `resolve --expect`. The list sends\n" +
 			"no request to the forge, so whether the forge changed after the last pull saw it\n" +
 			"is not known. Piped, the JSON carries both sides' fields. Needs a tenant-admin key.\n\n" +
-			"--gated lists, in the same columns, the mappings behind the push gate of a remote\n" +
-			"resolution instead: not flagged, but left alone by the push until a sync decided\n" +
-			"over the entity. An issue deleted on the forge or moved to another repository is\n" +
-			"never listed again and keeps its gate: archive its block, and the push and the\n" +
-			"count leave it out. For an issue the forge still has, `resolve --keep local` opens\n" +
+			"--gated lists, in the same columns, the mappings behind the push gate instead, of a\n" +
+			"remote resolution or of an entity the push found gone from the forge: not flagged,\n" +
+			"but left alone by the push until a sync decided over the entity. An issue deleted\n" +
+			"on the forge or moved to another repository is never listed again and keeps its\n" +
+			"gate: archive its block, and the push and the count leave it out. For an issue the forge still has, `resolve --keep local` opens\n" +
 			"the gate: the next push sends the edits made since over the forge's version of the\n" +
 			"fields they touch, without a flag — also over a forge change no pull has seen yet\n" +
 			"(a gated row's forge side is forge_unknown). `ctx project issues sync --status`\n" +
@@ -371,7 +371,7 @@ func issuesConflictsCmd(getClient func() (*Client, error), project *string) *cob
 	}
 	cmd.Flags().StringVar(&after, "after", "", "cursor from a previous page (a block id; fetch the next page)")
 	cmd.Flags().IntVar(&limit, "limit", 0, "page size (server default when 0)")
-	cmd.Flags().BoolVar(&gated, "gated", false, "list the mappings behind a remote resolution's push gate instead")
+	cmd.Flags().BoolVar(&gated, "gated", false, "list the mappings behind the push gate instead")
 	return cmd
 }
 
@@ -497,6 +497,14 @@ func runIssuesStampReset(getClient func() (*Client, error), project, blockID str
 		data["block_id"] = blockID
 	} else {
 		data["all"] = true
+		capped := getClient // the reset of a large project runs for minutes, to its end whatever the client does
+		getClient = func() (*Client, error) {
+			c, err := capped()
+			if err != nil {
+				return nil, err
+			}
+			return c.withTimeout(purgeCallBudget), nil
+		}
 	}
 	resp, err := issuesManage(getClient, project, "forge-stamp-reset", data)
 	if err != nil {

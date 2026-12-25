@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/GottZ/ctx/internal/llmusage"
 	"github.com/GottZ/ctx/internal/recall"
 	"github.com/GottZ/ctx/internal/schemacontract"
+	"github.com/GottZ/ctx/internal/sharedbuild"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/topiclabel"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -731,7 +731,7 @@ type StatusCollector struct {
 	queueDepth  queueDepthFn
 	dispatch    DispatchSource // MW12: in-memory admission-registry cheap source; nil ⇒ no dispatch section
 
-	mu      sync.Mutex // serializes the cold-start build only
+	cold    sharedbuild.Group[*cheapSnapshot] // the cold-start build only
 	rebuild atomic.Bool
 	cache   atomic.Pointer[cheapSnapshot]
 	cacheAt atomic.Int64 // unix nano of last cheap refresh
@@ -992,17 +992,33 @@ func (c *StatusCollector) refreshForBroadcast(ctx context.Context) statusRespons
 	return c.assemble(snap, c.qs.Load(), atQueryDepth(c.dbStats.Load(), cfg.Query.EfSearch))
 }
 
-// coldStart builds the first cheap snapshot under a mutex so concurrent
-// first-callers produce exactly one build.
+// cheapRefreshTimeout bounds a build of the cheap snapshot: a section whose
+// read has not answered by then is missing from it, and the snapshot degraded.
+const cheapRefreshTimeout = 10 * time.Second
+
+// coldStart builds the first cheap snapshot, once for every caller that asks
+// meanwhile. A section whose read fails is missing from a snapshot, so one
+// that was cut off because its callers have left is not kept: it would tell
+// every caller after them, until the next refresh, that the database does not
+// answer.
 func (c *StatusCollector) coldStart(ctx context.Context, cfg *config.Config) *cheapSnapshot {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cur := c.cache.Load(); cur != nil {
-		return cur // another goroutine built it while we waited
+	snap, err := c.cold.Do(ctx, "", func(ctx context.Context) (*cheapSnapshot, error) {
+		if cur := c.cache.Load(); cur != nil {
+			return cur, nil // it landed since the caller looked
+		}
+		buildCtx, cancel := context.WithTimeout(ctx, cheapRefreshTimeout)
+		defer cancel()
+		snap := c.buildCheap(buildCtx, cfg)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.cache.Store(snap)
+		c.cacheAt.Store(time.Now().UnixNano())
+		return snap, nil
+	})
+	if err != nil {
+		return &cheapSnapshot{} // ctx ended: nobody reads this caller's answer
 	}
-	snap := c.buildCheap(ctx, cfg)
-	c.cache.Store(snap)
-	c.cacheAt.Store(time.Now().UnixNano())
 	return snap
 }
 
@@ -1014,7 +1030,7 @@ func (c *StatusCollector) refreshCheapAsync() {
 	}
 	go func() {
 		defer c.rebuild.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cheapRefreshTimeout)
 		defer cancel()
 		snap := c.buildCheap(ctx, c.cfg.Snapshot()) //nolint:forbidigo // MT 06 BLIND: cold-start status rebuild reads server-global process telemetry, not tenant-scoped config.
 		c.cache.Store(snap)
@@ -1188,6 +1204,8 @@ func (c *StatusCollector) buildCheap(ctx context.Context, cfg *config.Config) *c
 	health.Status = foldSchemaContractStatus(health.Status, health.SchemaContract)
 	health.SensitivityFloor = sensitivityFloorHealthValue(cfg)
 	health.Status = foldSensitivityFloorStatus(health.Status, health.SensitivityFloor)
+	health.ChatWindow = chatWindowHealthValue(cfg, c.backendPool)
+	health.Status = foldChatWindowStatus(health.Status, health.ChatWindow)
 
 	mode, throttle := c.dreams.GetDreamMode()
 	llm24h, complete := c.queryLLM24h(ctx)

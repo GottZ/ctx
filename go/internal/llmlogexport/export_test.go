@@ -5,31 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-)
 
-// privateBase liefert ein 0700-Verzeichnis AUSSERHALB von /tmp (t.TempDir
-// läge unter os.TempDir und würde vom Perimeter zu Recht abgewiesen).
-func privateBase(t *testing.T) string {
-	t.Helper()
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp(cwd, ".export-perimeter-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return dir
-}
+	"github.com/GottZ/ctx/internal/testtree"
+)
 
 // TestCheckExportDir pinnt den Containment-Perimeter (design/02 §3.7):
 // Shared-Temp-Pfade und group/other-Bits werden abgewiesen, 0700 nicht.
 func TestCheckExportDir(t *testing.T) {
-	base := privateBase(t)
+	base := testtree.Scratch(t)
 
 	t.Run("0700 passes", func(t *testing.T) {
 		if err := CheckExportDir(base); err != nil {
@@ -85,7 +68,7 @@ func TestCheckExportDir(t *testing.T) {
 
 // TestCreateExportFile: 0600 unabhängig von der umask, kein Überschreiben.
 func TestCreateExportFile(t *testing.T) {
-	base := privateBase(t)
+	base := testtree.Scratch(t)
 	old := setUmask(0o000)
 	t.Cleanup(func() { setUmask(old) })
 
@@ -112,7 +95,7 @@ func TestCreateExportFile(t *testing.T) {
 // stands. The directory checked is the one the open resolves to, the file is
 // created at that path, and its Name says so.
 func TestCreateExportFileChecksWhereTheFileLands(t *testing.T) {
-	base, err := filepath.EvalSymlinks(privateBase(t))
+	base, err := filepath.EvalSymlinks(testtree.Scratch(t))
 	if err != nil {
 		t.Fatal(err)
 	}

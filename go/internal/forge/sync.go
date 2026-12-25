@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,6 +72,10 @@ type ApplyResult struct {
 	// (ApplyComments skips them); the comment leg holds its cursor for those
 	// a later run may still find a parent for (issue #509, holdOrphans).
 	orphans []orphanComment
+	// refused are the fetched entities this apply could not take in
+	// (entityRefused) or the client not read (IssuePage.Unread); the others of
+	// the page were applied.
+	refused []refusedEntity
 }
 
 // orphanComment is a fetched comment whose parent issue is not mapped.
@@ -120,8 +126,13 @@ type SyncStatus struct {
 	Pages       int       `json:"pages"`
 	Applied     int       `json:"applied"`      // I-G writes; 0 in I-F (no-op apply)
 	Pushed      int       `json:"pushed"`       // I-H: entities written back to the forge
-	PushSkipped int       `json:"push_skipped"` // I-H: entities the push left to the next run (another instance's push held them, wrote them since the listing, or a pull flagged them since)
+	PushSkipped int       `json:"push_skipped"` // I-H: entities the push left to the next run (another instance's push held them, wrote them since the listing, or a pull flagged them since; or a new one whose last create has no known outcome yet, issue #839)
 	PullSkipped int       `json:"pull_skipped"` // I-G: fetched entities not written — older than the forge observation their mapping records, with content other than the recorded base (a WARN names each)
+	PullFailed  int       `json:"pull_failed"`  // I-G: fetched entities the pull could not take in — unreadable, or refused by the database (a WARN names them, last_error the first); tried again by every run until they are
+	PushFailed  int       `json:"push_failed"`  // I-H: entities the forge did not take — gone from the repository, or refused as sent (a WARN names each, last_error the first); the push went on behind them
+	PushLeft    int       `json:"push_left"`    // I-H: entities still to be sent when the push ended early: the rate of its token was used up, there were more than one push lists, or an error ended it
+	PushRefused int       `json:"push_refused"` // I-H: entities the forge refuses as they are, those of earlier runs among them; asked for again in turn, behind everything else
+	PushWaiting int       `json:"push_waiting"` // I-H: new comments not sent because their issue is not at the forge or stands behind the push gate
 	Conflicts   int       `json:"conflicts"`    // I-G pull + I-H push (truncated data-loss guard)
 	Aborted     bool      `json:"aborted"`
 	BackoffSet  bool      `json:"backoff_set"`
@@ -131,6 +142,19 @@ type SyncStatus struct {
 	// started from (noteAdvanced); with Applied and Pushed it is what
 	// truncated asks of a run a bound cut.
 	advanced bool
+	// firstRefused names the first of PullFailed, and refusedIssues are the
+	// issues among them: a comment on one has no parent yet, and is no comment
+	// on a pull request. nameless: one of them carried no number or id the
+	// client could read (canPush).
+	firstRefused  string
+	firstUnsent   string   // the first of PushFailed
+	unsent        []string // what the push says of PushLeft, PushRefused and PushWaiting
+	refusedIssues map[int64]bool
+	nameless      bool
+	// release gives the mark of the running sync back (store.HoldProjectSync).
+	release func()
+	// ran is what the run goes to the forge with (failRun).
+	ran store.SyncRunWith
 }
 
 // TenantStatusFn resolves the owning tenant's status for a scope; found=false ⇒
@@ -235,9 +259,13 @@ func (m *SyncManager) SetPush(fn PushFunc) { m.push = fn }
 // The token is for the forge target of project, the row the caller read: when
 // a PATCH changed the target since (store.UpdateProject drops a token then),
 // nothing is written and the answer is store.ErrForgeTargetChanged. The
-// transaction takes the request's gate and the project row
-// (store.LockForgeTarget) before the secret row, the order of every writer
-// of the token (store.dropsForgeToken, store.DeleteProject).
+// transaction takes its gates and the project row (store.LockForgeTarget)
+// before the secret row, the order of every writer of the token
+// (store.dropsForgeToken, store.DeleteProject). The secret and its audit row
+// name the key that set the token (store.RequestActor). Before issue #619
+// they named the key that had created the project: a set by another admin was
+// recorded as the creator's, and once a tenant-delete had removed the
+// creator's key the caller was refused as if its own were gone.
 func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, plaintext string) error {
 	if plaintext == "" {
 		return fmt.Errorf("token is required")
@@ -255,18 +283,11 @@ func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, pl
 		if err := store.LockForgeTarget(ctx, tx, project.ID, project.Forge); err != nil {
 			return err
 		}
-		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, nzp(project.CreatedBy)); err != nil {
+		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, store.RequestActor(ctx)); err != nil {
 			return fmt.Errorf("persist token: %w", err)
 		}
 		return store.SetProjectToken(ctx, tx, project.ID, name)
 	})
-}
-
-func nzp(s *string) *string {
-	if s == nil || *s == "" {
-		return nil
-	}
-	return s
 }
 
 // Status returns the in-memory run status for a project (copy). Missing = zero.
@@ -339,6 +360,14 @@ func (m *SyncManager) StartSync(ctx context.Context, project store.ProjectRow, d
 	m.runs[project.ID] = st
 	m.mu.Unlock()
 
+	release, err := store.HoldProjectSync(ctx, m.pool, project.ID)
+	if err != nil {
+		m.finish(project.ID, "", "start run: "+err.Error(), true, false)
+		return SyncStatus{}, err
+	}
+	m.mu.Lock()
+	st.release = release
+	m.mu.Unlock()
 	run, err := store.StartSyncRun(ctx, m.pool, project.ID)
 	if err != nil {
 		m.finish(project.ID, "", "start run: "+err.Error(), true, false)
@@ -346,7 +375,7 @@ func (m *SyncManager) StartSync(ctx context.Context, project store.ProjectRow, d
 	}
 	m.setRunID(project.ID, run.ID)
 
-	go m.runSync(withStaleSeen(store.WithoutBlockBounds(context.WithoutCancel(ctx))), project, dryRun, run.ID)
+	go m.runSync(withStaleSeen(store.WithoutBlockBounds(store.WithoutRequestKey(context.WithoutCancel(ctx)))), project, dryRun, run.ID)
 	return m.Status(project.ID), nil
 }
 
@@ -380,19 +409,22 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	if c, ok := m.setPendingHolds(ctx, project.ID); ok {
 		project.SyncCursor = c
 	}
-	etag, since, backoffN := readCursor(project.SyncCursor)
+	_, _, backoffN := readCursor(project.SyncCursor)
 	// failed ends the run on err; a run its deadline cut is no failure at
-	// the forge and ends as truncated.
+	// the forge and ends as truncated. A rate limit is one, also where the last
+	// write of the push was answered with it after the deadline: the time it
+	// names is kept (issue #509).
 	failed := func(err error) {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		var limited *RateLimitError
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.As(err, &limited) {
 			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				// What failed besides the deadline is named nowhere else.
 				slog.Warn("forge: a step of the sync run failed after its deadline passed", "project", project.ID, "error", err)
 			}
-			m.truncated(base, project.ID, runID, backoffN, errRunDeadline(m.runDeadline()))
+			m.truncated(base, project, runID, backoffN, errRunDeadline(m.runDeadline()))
 			return
 		}
-		m.handleWireError(base, project.ID, runID, backoffN, err)
+		m.handleWireError(base, project, runID, backoffN, err)
 	}
 
 	token, err := m.resolveToken(ctx, project)
@@ -406,10 +438,15 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	}
 	repo, err := repoRefFromForge(project.Forge)
 	if err != nil {
-		m.configRefused(base, project.ID, runID, backoffN, err)
+		m.configRefused(base, project, runID, backoffN, err)
 		return
 	}
 	client := m.newForge(token)
+	if project.SyncCursor, err = m.checkRepository(ctx, project, client, repo, dryRun); err != nil {
+		failed(err)
+		return
+	}
+	etag, since, _ := readCursor(project.SyncCursor)
 
 	// Issue leg: fetch + 3-way apply per page, committing the etag/since cursor
 	// AFTER each successful page apply (I-G — I-F left the durable advance to us).
@@ -447,44 +484,62 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		}
 	}
 	if bounded != nil {
-		m.truncated(base, project.ID, runID, backoffN, bounded)
+		m.truncated(base, project, runID, backoffN, bounded)
 		return
 	}
 
-	// Push leg (I-H): drain ctx-ahead entities back onto the forge (§4.5.3). Gated
-	// by push_enabled (§5.6, fail-closed) AND a resolved token (a write needs auth
-	// — no token ⇒ 0 wire writes). The throttle is keyed on the CREDENTIAL (forge
-	// kind + PAT hash), so repos sharing one PAT share the content-POST bucket
-	// (§6.1). A push wire error backs off like a pull; a dry bucket just stops the
-	// pass (batch-wise, the rest drain next run).
-	if m.push != nil && !dryRun && project.PushEnabled && token != "" {
-		key := pushThrottleKey(project.Forge, token)
-		pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
-		// The counts of a failed pass go into the run's status too: its
-		// writes happened (issue #509).
-		m.mu.Lock()
-		if st := m.runs[project.ID]; st != nil {
-			st.Pushed += pres.Pushed
-			st.PushSkipped += pres.Skipped
-			st.Conflicts += pres.Conflicts
-		}
-		m.mu.Unlock()
-		if err != nil {
+	if !dryRun && token != "" && m.canPush(project) {
+		if err := m.pushLeg(ctx, project, client, repo, token); err != nil {
 			failed(err)
 			return
 		}
 	}
 
-	// SUCCESS — also where the deadline passed while the push's last write
-	// was on the wire: the write is let finish (Pusher.section) and the pass
-	// had nothing left, so the deadline cut nothing (issue #474). Backoff/error are cleared and last_sync_at stamped; backoff_n reset.
-	// The etag/since fetch cursors were advanced per page inside the legs above (I-F
-	// with applyIssues==nil advances nothing — no apply happened).
-	_ = store.SetProjectSyncState(base, m.pool, project.ID, store.SyncStatePatch{
-		SyncStatus: strptr("idle"), ClearError: true, ClearBackoff: true, SetLastSync: true,
-	})
-	_ = store.MergeProjectSyncCursor(base, m.pool, project.ID, json.RawMessage(`{"backoff_n":0}`))
-	m.finish(project.ID, runID, "", false, false)
+	m.succeed(base, project, runID)
+}
+
+// pushLeg (I-H) drains ctx-ahead entities back onto the forge (§4.5.3). Gated
+// by push_enabled (§5.6, fail-closed) AND a resolved token (a write needs auth
+// — no token ⇒ 0 wire writes). The throttle is keyed on the CREDENTIAL (forge
+// kind + PAT hash), so repos sharing one PAT share the content-POST bucket
+// (§6.1). A push wire error backs off like a pull; a dry bucket just stops the
+// pass (batch-wise, the rest drain next run). The counts of a failed pass go
+// into the run's status too: its writes happened (issue #509).
+func (m *SyncManager) pushLeg(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, token string) error {
+	key := pushThrottleKey(project.Forge, token)
+	pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st := m.runs[project.ID]; st != nil {
+		st.Pushed += pres.Pushed
+		st.PushSkipped += pres.Skipped
+		st.PushFailed, st.firstUnsent = pres.Failed, pres.firstFailed
+		st.PushLeft, st.PushRefused, st.PushWaiting, st.unsent = pres.Left, pres.Refused, pres.Waiting, pres.said
+		st.Conflicts += pres.Conflicts
+	}
+	return err
+}
+
+// succeed ends a run whose legs are done — also where the deadline passed while
+// the push's last write was on the wire: the write is let finish
+// (Pusher.section) and the pass had nothing left, so the deadline cut nothing
+// (issue #474). Backoff/error are cleared and last_sync_at stamped; backoff_n
+// reset. The etag/since fetch cursors were advanced per page inside the legs (I-F
+// with applyIssues==nil advances nothing — no apply happened).
+//
+// Entities the pull could not take in or the push left unsent stand in
+// last_error, with sync_status error: everything else is in sync, so there is
+// nothing to back off from. The next run that leaves none ends without one.
+func (m *SyncManager) succeed(ctx context.Context, project store.ProjectRow, runID string) {
+	state := store.SyncStatePatch{SyncStatus: strptr("idle"), ClearError: true, ClearBackoff: true, SetLastSync: true}
+	cur := decodeCursor(project.SyncCursor)
+	refused := m.refusedText(project.ID, !cur.UnwrittenIssues.IsZero() || !cur.UnwrittenComments.IsZero())
+	if refused != "" {
+		state.SyncStatus, state.ClearError, state.LastError = strptr("error"), false, &refused
+	}
+	_ = store.SetProjectSyncState(ctx, m.pool, project.ID, state)
+	_ = store.MergeProjectSyncCursor(ctx, m.pool, project.ID, json.RawMessage(`{"backoff_n":0}`))
+	m.finish(project.ID, runID, refused, false, false)
 }
 
 // setPendingHolds sets the holds push advances marked as pending and no
@@ -551,10 +606,17 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 	}
 	firstETag := page.ETag
 	hold := readHold(project.SyncCursor, "issues")
+	cur := decodeCursor(project.SyncCursor)
+	un := unwritten{leg: "issues", at: cur.UnwrittenIssues, unnamed: cur.UnnamedIssues}
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
-		res, err := m.applyPage(ctx, project, dryRun, page)
+		if m.applyIssues != nil && !dryRun {
+			if page, err = m.settleIssues(ctx, project, client, repo, page); err != nil {
+				return err
+			}
+		}
+		res, err := m.applyPage(ctx, project, dryRun, page, later(since, maxSeen))
 		if err != nil {
 			return err // cursor NOT advanced for this page (commit is below the apply)
 		}
@@ -570,9 +632,10 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 				maxSeen = page.Listed
 			}
 			relist = relistAt(relist, res.Relist)
-			if !maxSeen.IsZero() {
-				etag, at := legCursor(firstETag, n, page.NextURL, maxSeen, relist)
-				m.commitFetchCursor(ctx, project.ID, "issues", etag, at, hold, page.NextURL == "", nil)
+			un.note(res.refused)
+			if at := un.listed(maxSeen, since); !at.IsZero() {
+				etag, at := legCursor(firstETag, n, page.NextURL, at, un.hold(relist, page.NextURL))
+				m.commitFetchCursor(ctx, project.ID, "issues", etag, at, hold, page.NextURL == "", un.cursor(nil, page.NextURL))
 				m.noteAdvanced(project.ID, since, at)
 			}
 		}
@@ -601,11 +664,17 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 	}
 	firstETag := page.ETag
 	hold := readHold(project.SyncCursor, "comments")
-	orphans := orphanHolds{until: decodeCursor(project.SyncCursor).OrphansUntil, maxIssue: -1, issuesDone: issuesDone}
+	cur := decodeCursor(project.SyncCursor)
+	orphans := orphanHolds{until: cur.OrphansUntil, maxIssue: -1, issuesDone: issuesDone}
+	un := unwritten{leg: "comments", at: cur.UnwrittenComments, unnamed: cur.UnnamedComments}
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
+		if page, err = m.settleComments(ctx, project, client, repo, page); err != nil {
+			return err
+		}
 		res, err := m.applyComments(ctx, project, page.Comments)
+		err = m.addUnread(ctx, project.ID, entityKindComment, page.Unread, later(since, maxSeen), &res, err)
 		m.addApplied(project.ID, res) // a failed page's committed writes count too (issue #509)
 		if err != nil {
 			return err
@@ -613,14 +682,19 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 		if mu := maxCommentUpdated(page); mu.After(maxSeen) {
 			maxSeen = mu
 		}
-		at, err := m.holdOrphans(ctx, project.ID, &orphans, res.orphans)
+		un.note(res.refused)
+		at, err := m.holdOrphans(ctx, project.ID, &orphans, m.withoutRefusedParent(project.ID, &un, !cur.UnwrittenIssues.IsZero(), res.orphans))
 		if err != nil {
 			return err
 		}
 		relist = relistAt(relistAt(relist, res.Relist), at)
-		if !maxSeen.IsZero() {
-			etag, at := legCursor(firstETag, n, page.NextURL, maxSeen, relist)
-			m.commitFetchCursor(ctx, project.ID, "comments", etag, at, hold, page.NextURL == "", orphansUntil(maxSeen, page.NextURL != ""))
+		if at := un.listed(maxSeen, since); !at.IsZero() {
+			var top map[string]time.Time
+			if !maxSeen.IsZero() {
+				top = orphansUntil(maxSeen, page.NextURL != "")
+			}
+			etag, at := legCursor(firstETag, n, page.NextURL, at, un.hold(relist, page.NextURL))
+			m.commitFetchCursor(ctx, project.ID, "comments", etag, at, hold, page.NextURL == "", un.cursor(top, page.NextURL))
 			m.noteAdvanced(project.ID, since, at)
 		}
 		if page.NextURL == "" {
@@ -716,7 +790,9 @@ func legETag(first string, n int, next string) string {
 // run after the flagging one lists the entities from relist on once — the
 // cost of the rule — and saves the cursor as before. The listing is
 // ascending by updated_at, so relist is never below the since the run asked
-// with, and the cursor of an earlier page is never above it.
+// with, and the cursor of an earlier page is never above it — unless an earlier
+// run passed an entity it could not take in (unwritten), which the last page
+// turns back to.
 func legCursor(first string, n int, next string, maxSeen, relist time.Time) (string, time.Time) {
 	if relist.IsZero() {
 		return legETag(first, n, next), maxSeen
@@ -768,13 +844,100 @@ type orphanHolds struct {
 // comment page and carried in every later cursor commit — in a bounded
 // catch-up of 1000 pages of 100 orphans 0.9 MB of JSON, about 240 MB of WAL
 // and 20–28 s of database time per run.
-func orphansUntil(maxSeen time.Time, more bool) json.RawMessage {
+func orphansUntil(maxSeen time.Time, more bool) map[string]time.Time {
 	until := maxSeen.UTC()
 	if more {
 		until = until.Add(-time.Nanosecond)
 	}
-	b, _ := json.Marshal(map[string]time.Time{"orphans_until": until})
+	return map[string]time.Time{"orphans_until": until}
+}
+
+// unwritten is a leg's account of the entities the pull could not take in: at,
+// the earliest forge stamp among them, zero for none. The next listing of the
+// leg starts there, so they are tried again until they are written — once this
+// one is read to its end. Before that at stands in the cursor beside the legs,
+// and since goes on: held at the entity from its page on, a listing longer than
+// one run reads (maxPagesPerLeg, the run's deadline) would start there in every
+// run and never end. unnamed is at of those without a number or id alone: the
+// runs that read the rest of the listing do not push either (canPush).
+type unwritten struct {
+	leg         string
+	at, unnamed time.Time
+}
+
+func (u *unwritten) note(refused []refusedEntity) {
+	for _, r := range refused {
+		if u.at = relistAt(u.at, r.at); r.id <= 0 {
+			u.unnamed = relistAt(u.unnamed, r.at)
+		}
+	}
+}
+
+// listed is how far the leg has read: maxSeen, the newest stamp it saw, or since,
+// where it began, when it saw none and has at to turn back to. The forge can have
+// lost everything behind since, and with no cursor saved the leg would begin
+// there for good.
+func (u *unwritten) listed(maxSeen, since time.Time) time.Time {
+	if maxSeen.IsZero() && !u.at.IsZero() {
+		return since
+	}
+	return maxSeen
+}
+
+// later is the later of two stamps.
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// hold is the stamp the cursor saved after a page goes no further than: relist,
+// and on the last page at.
+func (u *unwritten) hold(relist time.Time, next string) time.Time {
+	if next == "" {
+		return relistAt(relist, u.at)
+	}
+	return relist
+}
+
+// cursor is top with at and unnamed while the listing goes on, and with neither
+// after its last page: since holds at then.
+func (u *unwritten) cursor(top map[string]time.Time, next string) json.RawMessage {
+	for key, at := range map[string]time.Time{"unwritten_" + u.leg: u.at, "unnamed_" + u.leg: u.unnamed} {
+		if at.IsZero() {
+			continue
+		}
+		if top == nil {
+			top = map[string]time.Time{}
+		}
+		if top[key] = at.UTC(); next == "" {
+			top[key] = time.Time{}
+		}
+	}
+	if top == nil {
+		return nil
+	}
+	b, _ := json.Marshal(top)
 	return b
+}
+
+// withoutRefusedParent takes the comments on an issue this run could not take in
+// out of orphans and into un: they come with the issue. Which issues these are is
+// not known where an earlier run passed them and its listing still goes on
+// (earlier), nor of an entry without a number it could read: then each comment
+// may be on one.
+func (m *SyncManager) withoutRefusedParent(projectID string, un *unwritten, earlier bool, orphans []orphanComment) []orphanComment {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.runs[projectID]
+	return slices.DeleteFunc(orphans, func(c orphanComment) bool {
+		of := earlier || st != nil && (st.refusedIssues[c.parent] || st.refusedIssues[0])
+		if of {
+			un.at = relistAt(un.at, c.at)
+		}
+		return of
+	})
 }
 
 // holdOrphans answers the earliest stamp of the orphan comments the leg
@@ -853,28 +1016,130 @@ func maxCommentUpdated(page CommentPage) time.Time {
 
 // applyPage streams one page to the Pull-APPLY hook (I-G). On I-F (nil hook) it is
 // a no-op — the page is fetched and counted, nothing is written. dryRun also skips
-// apply (fetch-only preview).
-func (m *SyncManager) applyPage(ctx context.Context, project store.ProjectRow, dryRun bool, page IssuePage) (ApplyResult, error) {
+// apply (fetch-only preview). before is where the listing stood before the page
+// (addUnread).
+func (m *SyncManager) applyPage(ctx context.Context, project store.ProjectRow, dryRun bool, page IssuePage, before time.Time) (ApplyResult, error) {
 	if m.applyIssues == nil || dryRun {
 		return ApplyResult{}, nil
 	}
 	res, err := m.applyIssues(ctx, project, page.Issues)
+	err = m.addUnread(ctx, project.ID, entityKindIssue, page.Unread, before, &res, err)
 	m.addApplied(project.ID, res) // a failed page's committed writes count too (issue #509)
 	return res, err
+}
+
+// addUnread adds the entries of a page the client could not read to what its
+// apply did, err of the apply first. One that is mapped goes behind the push
+// gate, as an entity whose new version the database refuses does
+// (Applier.holdRefused): a local change would be pushed over a version nobody
+// has seen. An entry without a number can be any of them: the run does not push
+// (canPush). An entry without a stamp stands where the listing was before its
+// page, at the start of all when it had none.
+func (m *SyncManager) addUnread(ctx context.Context, projectID, kind string, unread []refusedEntity, before time.Time, res *ApplyResult, err error) error {
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for i, r := range unread {
+		if r.at.IsZero() {
+			unread[i].at = before
+			if before.IsZero() {
+				unread[i].at = time.Unix(0, 0)
+			}
+		}
+		if r.id > 0 { // 0 is a local draft's
+			ids = append(ids, r.id)
+		}
+	}
+	maps, err := store.GetSyncMapsByForge(ctx, m.pool, projectID, kind, ids)
+	if err != nil {
+		return err
+	}
+	for _, r := range unread {
+		if sm, mapped := maps[r.id]; mapped {
+			if err := store.GateSyncMap(ctx, m.pool, sm.BlockID, "", &r.at); err != nil {
+				return err
+			}
+		}
+	}
+	res.refused = append(res.refused, unread...)
+	return nil
 }
 
 // addApplied adds what an apply of a page did to the run's status — also
 // for a page that failed midway: the issues before the failure committed
 // (each applies in its own transaction), and a failed run's status names
-// them, its skips included (issue #509).
+// them, its skips included (issue #509). The entities it could not take in are
+// named in one line a page.
 func (m *SyncManager) addApplied(projectID string, res ApplyResult) {
+	names := make([]string, len(res.refused))
+	for i, r := range res.refused {
+		names[i] = r.String()
+	}
 	m.mu.Lock()
 	if st := m.runs[projectID]; st != nil {
 		st.Applied += res.Applied
 		st.Conflicts += res.Conflicts
 		st.PullSkipped += res.Skipped
+		st.PullFailed += len(names)
+		if st.firstRefused == "" && len(names) > 0 {
+			st.firstRefused = names[0]
+		}
+		for _, r := range res.refused {
+			st.nameless = st.nameless || r.id <= 0
+			if r.kind == entityKindIssue {
+				if st.refusedIssues == nil {
+					st.refusedIssues = map[int64]bool{}
+				}
+				st.refusedIssues[r.id] = true
+			}
+		}
 	}
 	m.mu.Unlock()
+	if len(names) > 0 {
+		slog.Warn("forge: the pull could not take in some of a page's entities; the others were pulled, and every sync tries these again",
+			"project", projectID, "entities", names, "first_error", res.refused[0].err)
+	}
+}
+
+// canPush says whether a run of project pushes: where that is wired and
+// switched on, and every entity the pull could not take in is known, in this run
+// and in the earlier ones of a listing it goes on with (unwritten.unnamed), so
+// that the push leaves it alone (addUnread).
+func (m *SyncManager) canPush(project store.ProjectRow) bool {
+	cur := decodeCursor(project.SyncCursor)
+	if m.push == nil || !project.PushEnabled || !cur.UnnamedIssues.IsZero() || !cur.UnnamedComments.IsZero() {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.runs[project.ID]
+	return st == nil || !st.nameless
+}
+
+// refusedText is the run's last_error for the entities the pull could not take
+// in, those the forge did not take from the push and those it left unsent
+// (Pusher.countLeft), "" for none. earlier says
+// that the run went on with a listing an earlier one left at such an entity
+// (unwritten), which it did not see itself.
+func (m *SyncManager) refusedText(projectID string, earlier bool) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.runs[projectID]
+	var said []string
+	switch {
+	case st != nil && st.PullFailed > 0:
+		said = append(said, fmt.Sprintf("forge: the pull could not take in %d of the forge's issues and comments, the first: %s; the others were pulled, and every sync tries these again (the log names them with the reason)", st.PullFailed, st.firstRefused))
+	case earlier:
+		said = append(said, "forge: an earlier sync could not take in some of the forge's issues and comments; the others were pulled, and the next sync tries these again")
+	}
+	if st != nil && st.PushFailed > 0 {
+		said = append(said, fmt.Sprintf("forge: the forge did not take %d of the pushed issues and comments, the first: %s; the push went on behind them (one the repository no longer holds is listed as gated and not sent again, and a new comment waits with its issue: archive its block, or keep the local version once it is back; the log names each with the reason)", st.PushFailed, st.firstUnsent))
+	}
+	if st != nil {
+		said = append(said, st.unsent...)
+	}
+	return strings.Join(said, "; ")
 }
 
 // noteAdvanced records that a leg saved a fetch cursor at past since, the
@@ -903,16 +1168,21 @@ func (m *SyncManager) noteAdvanced(projectID string, since, at time.Time) {
 // every such run went through handleWireError: a first sync that needs
 // several runs stood at backoff_n 6 and a backoff of 32 min when it was
 // done, although every run moved on.
-func (m *SyncManager) truncated(ctx context.Context, projectID, runID string, backoffN int, err error) {
+func (m *SyncManager) truncated(ctx context.Context, project store.ProjectRow, runID string, backoffN int, err error) {
 	m.mu.Lock()
-	st := m.runs[projectID]
+	st := m.runs[project.ID]
 	advanced := st != nil && (st.advanced || st.Applied > 0 || st.Pushed > 0)
 	m.mu.Unlock()
 	if !advanced {
-		m.handleWireError(ctx, projectID, runID, backoffN, err)
+		m.handleWireError(ctx, project, runID, backoffN, err)
 		return
 	}
-	msg := sanitizeErr(err)
+	m.endAnswered(ctx, project.ID, runID, sanitizeErr(err))
+}
+
+// endAnswered ends a run that did not finish, but whose forge answered: its
+// text stands on the project, and there is nothing to back off from.
+func (m *SyncManager) endAnswered(ctx context.Context, projectID, runID, msg string) {
 	_ = store.SetProjectSyncState(ctx, m.pool, projectID, store.SyncStatePatch{
 		SyncStatus: strptr("error"), LastError: &msg, ClearBackoff: true,
 	})
@@ -922,8 +1192,16 @@ func (m *SyncManager) truncated(ctx context.Context, projectID, runID string, ba
 
 // handleWireError stamps backoff_until (Retry-After if the forge gave one, else
 // exponential cap 1h) + last_error, bumps backoff_n, and finishes the run as a
-// clean abort (NEVER a conflict, §4.5.3).
-func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID string, backoffN int, err error) {
+// clean abort (NEVER a conflict, §4.5.3). A write the forge refuses for the
+// token or the repository (a 4xx, a redirect) is an answer: the pull ran before
+// it, and a backoff would hold back the pulls of the webhook inbox for a push
+// that only somebody's change of the token or the repository can mend (issue
+// #509).
+func (m *SyncManager) handleWireError(ctx context.Context, project store.ProjectRow, runID string, backoffN int, err error) {
+	if writeRefused(err) {
+		m.endAnswered(ctx, project.ID, runID, sanitizeErr(err))
+		return
+	}
 	var rl *RateLimitError
 	var until time.Time
 	switch {
@@ -932,7 +1210,7 @@ func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID stri
 	default:
 		until = m.clock().Add(expBackoff(backoffN))
 	}
-	m.failRun(ctx, projectID, runID, backoffN, sanitizeErr(err), until)
+	m.failRun(ctx, project, runID, backoffN, sanitizeErr(err), until)
 }
 
 // configRefused ends a run whose stored forge config the run refuses
@@ -949,20 +1227,29 @@ func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID stri
 // error" for the refusals that are no configError (no owner or repo, an
 // unreadable config). A PATCH that sets forge right lets the next run clear
 // the state, as a run that syncs does.
-func (m *SyncManager) configRefused(ctx context.Context, projectID, runID string, backoffN int, err error) {
-	m.failRun(ctx, projectID, runID, backoffN, err.Error(), m.clock().Add(expBackoff(backoffN)))
+func (m *SyncManager) configRefused(ctx context.Context, project store.ProjectRow, runID string, backoffN int, err error) {
+	m.failRun(ctx, project, runID, backoffN, err.Error(), m.clock().Add(expBackoff(backoffN)))
 }
 
 // failRun stamps a run that failed on the project — sync_status error, msg in
 // last_error, backoff_until, backoff_n one more — and finishes it as a clean
-// abort with the backoff set.
-func (m *SyncManager) failRun(ctx context.Context, projectID, runID string, backoffN int, msg string, until time.Time) {
-	_ = store.SetProjectSyncState(ctx, m.pool, projectID, store.SyncStatePatch{
-		SyncStatus: strptr("error"), LastError: &msg, BackoffUntil: &until,
-	})
-	_ = store.MergeProjectSyncCursor(ctx, m.pool, projectID,
-		json.RawMessage(fmt.Sprintf(`{"backoff_n":%d}`, backoffN+1)))
-	m.finish(projectID, runID, msg, true, true)
+// abort with the backoff set. The backoff is that of the forge the run went to
+// and of the token it had: a PATCH of forge or another token meanwhile ended it,
+// and this run sets none on what the project has now (store.FailProjectSync,
+// issues #509 and #839).
+func (m *SyncManager) failRun(ctx context.Context, project store.ProjectRow, runID string, backoffN int, msg string, until time.Time) {
+	var ran store.SyncRunWith
+	m.mu.Lock()
+	if st := m.runs[project.ID]; st != nil {
+		ran = st.ran
+	}
+	m.mu.Unlock()
+	ran.Forge = project.Forge
+	held, err := store.FailProjectSync(ctx, m.pool, project.ID, ran, msg, until, backoffN+1)
+	if err != nil {
+		slog.Warn("forge: the failed sync run is not recorded on its project", "project", project.ID, "error", err)
+	}
+	m.finish(project.ID, runID, msg, true, held)
 }
 
 // expBackoff = min(base * 2^n, cap). n is the count of prior consecutive failures.
@@ -997,11 +1284,40 @@ func (m *SyncManager) addPageStats(projectID string, page IssuePage) {
 	m.mu.Unlock()
 }
 
-// finish records the terminal run state in memory AND the DB run row.
+// finish ends a run: its row, then its mark (store.HoldProjectSync), then its
+// concurrency slot, and only then the state its callers read as done
+// (Status, a second StartSync). A caller that sees the run done finds nothing
+// of it left: a PATCH with forge_history is not refused over it, and the next
+// run gets its slot. Before, the run read as done first, and for the round
+// trips of the row and the mark such a PATCH answered 409 (issue #619).
 func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSet bool) {
-	// Release the global concurrency slot acquired in StartSync (1:1 with a started
-	// run; the gate-refusal paths never reach finish). Non-blocking so a defensive
-	// stray finish can never deadlock.
+	m.mu.Lock()
+	var ended SyncStatus
+	st := m.runs[projectID]
+	if st != nil {
+		ended = *st
+		st.release = nil
+	}
+	m.mu.Unlock()
+
+	if runID != "" {
+		dbStatus := "done"
+		if aborted || errMsg != "" {
+			dbStatus = "error"
+		}
+		stats, _ := json.Marshal(map[string]int{
+			"fetched": ended.Fetched, "prs_skipped": ended.PRsSkipped,
+			"pages": ended.Pages, "applied": ended.Applied,
+			"pushed": ended.Pushed, "push_skipped": ended.PushSkipped, "pull_skipped": ended.PullSkipped, "pull_failed": ended.PullFailed, "push_failed": ended.PushFailed,
+			"push_left": ended.PushLeft, "push_refused": ended.PushRefused, "push_waiting": ended.PushWaiting, "conflicts": ended.Conflicts,
+		})
+		_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
+	}
+	if ended.release != nil {
+		ended.release()
+	}
+	// The slot StartSync took, 1:1 with a started run (a gate's refusal never
+	// reaches finish). Non-blocking, so a stray finish cannot hang.
 	if m.sem != nil {
 		select {
 		case <-m.sem:
@@ -1009,7 +1325,6 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		}
 	}
 	m.mu.Lock()
-	st := m.runs[projectID]
 	if st != nil {
 		st.Running = false
 		st.FinishedAt = m.clock()
@@ -1017,25 +1332,7 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		st.BackoffSet = backoffSet
 		st.LastError = errMsg
 	}
-	statsSnapshot := SyncStatus{}
-	if st != nil {
-		statsSnapshot = *st
-	}
 	m.mu.Unlock()
-
-	if runID == "" {
-		return
-	}
-	dbStatus := "done"
-	if aborted {
-		dbStatus = "error"
-	}
-	stats, _ := json.Marshal(map[string]int{
-		"fetched": statsSnapshot.Fetched, "prs_skipped": statsSnapshot.PRsSkipped,
-		"pages": statsSnapshot.Pages, "applied": statsSnapshot.Applied,
-		"pushed": statsSnapshot.Pushed, "push_skipped": statsSnapshot.PushSkipped, "pull_skipped": statsSnapshot.PullSkipped, "conflicts": statsSnapshot.Conflicts,
-	})
-	_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
 }
 
 // errRunTargetChanged is the run's last_error when the project's forge
@@ -1059,8 +1356,19 @@ func resolveFailure(err error) string {
 // run read is store.ErrForgeTargetChanged, and the run does not send it.
 func (m *SyncManager) resolveToken(ctx context.Context, project store.ProjectRow) (string, error) {
 	sealed, err := store.ProjectToken(ctx, m.pool, project.ID, project.Forge)
-	if err != nil || sealed == nil {
+	if err != nil {
 		return "", err
+	}
+	m.mu.Lock()
+	if st := m.runs[project.ID]; st != nil {
+		st.ran.TokenRead = true
+		if sealed != nil {
+			st.ran.Token = sealed.Nonce
+		}
+	}
+	m.mu.Unlock()
+	if sealed == nil {
+		return "", nil
 	}
 	box, err := m.openBox()
 	if err != nil {
@@ -1211,6 +1519,16 @@ type cursor struct {
 	// commit replaces a leg's object, theirs survives it.
 	Holds        map[string]*holdJSON `json:"holds,omitempty"`
 	OrphansUntil time.Time            `json:"orphans_until,omitzero"`
+	// UnwrittenIssues and UnwrittenComments are what each leg could not take in
+	// of a listing that still goes on, and the Unnamed ones what of it had no
+	// number (unwritten).
+	UnwrittenIssues   time.Time `json:"unwritten_issues,omitzero"`
+	UnwrittenComments time.Time `json:"unwritten_comments,omitzero"`
+	UnnamedIssues     time.Time `json:"unnamed_issues,omitzero"`
+	UnnamedComments   time.Time `json:"unnamed_comments,omitzero"`
+	// Repository is what the legs and the mappings were built against
+	// (checkRepository, issue #619).
+	Repository *store.ForgeRepository `json:"repository,omitempty"`
 }
 
 // legCursorJSON is one leg's cursor: the ETag and since the next run asks

@@ -23,8 +23,21 @@ PIECES = ("a", "1", " ", "\n", ".", ":", "/", "\\", "~", "@", "-", ",", "\"", "`
 FRAMES = (("", ""), ("@file:", ""), ("@a:@file:", ""), ("@file:\"", "x"), ("media:", ".a"), ("/", "/"))
 
 
+def numbered(piece: str, *, inside: bool = False) -> Callable[[int], str]:
+    """Texts in which every ``piece`` is another one: its number follows it, or stands before its last character (so
+    ``@a:`` is ``@a0:``, ``@a1:``, ...). What a reader keeps of each piece it finds then grows with the text, and a list it
+    looks each up in costs the square of it."""
+    def shape(length: int) -> str:
+        parts = (f"{piece[:-1]}{n}{piece[-1:]}" if inside else f"{piece}{n}" for n in range(length // len(piece) + 1))
+        return "".join(parts)[:length]
+    return shape
+
+
 def shapes(piece: str) -> Iterator[Callable[[int], str]]:
-    """Texts of a wanted length: ``piece`` repeated, by itself and between what a pattern starts or ends at."""
+    """Texts of a wanted length: ``piece`` repeated, by itself and between what a pattern starts or ends at, and numbered
+    (:func:`numbered`)."""
+    yield numbered(piece)
+    yield numbered(piece, inside=True)
     for before, after in FRAMES:
         def shape(length: int, before=before, after=after) -> str:
             return before + (piece * (length // len(piece) + 1))[:length] + after
@@ -51,6 +64,12 @@ def growth(work: Callable[[str], Any], shape: Callable[[int], str], length: int 
         if least <= LINE or spent > 1.0:
             break
     return least
+
+
+def keeps_growing(work: Callable[[str], Any], shape: Callable[[int], str], length: int = SHORT) -> bool:
+    """Whether ``work`` grows beyond :data:`LINE` in each of three measurements: one of several hundred readers that does so once
+    is a busy host (four suites beside each other showed it), one that costs the square of its text does so each time."""
+    return all(growth(work, shape, length=length) > LINE for _ in range(3))
 
 
 def linear(work: Callable[[str], Any], piece: str) -> bool:

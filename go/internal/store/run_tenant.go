@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,23 +43,24 @@ func runTenant(ctx context.Context) string {
 }
 
 // runTenantLockSQL is a run's tenant gate: a SHARED transaction-level
-// advisory lock in the two-key space of tenants. The tenant-delete's first
-// step (markTenantOffboarding) takes it EXCLUSIVELY before it marks the
-// tenant offboarding, so a run's write that holds it commits before that
-// step — and the delete's passes, which all come after it, delete its rows —
-// and a run's write after it finds the tenant no longer active and writes
-// nothing (runTenantActiveSQL). The same queue as the request keys' gate
-// (requestKeyLockSQL): a waiting delete is not passed by new shared holders;
-// a hash collision of two tenants costs waiting, not a wrong answer. The
-// writers of a project's forge token take it for the project's tenant too
-// (holdProjectTenant).
+// advisory lock in the two-key space of tenants. The tenant-delete first
+// marks the tenant offboarding (markTenantOffboarding) and then waits until
+// every transaction that holds the gate has ended (awaitRunTenantWrites), so
+// a run's write that found the tenant active commits before the delete goes
+// on — and the delete's passes, which all come after that, delete its rows —
+// and a run's write after the mark finds the tenant no longer active and
+// writes nothing (runTenantActiveSQL). Each closing round of the delete takes
+// the gate EXCLUSIVELY (pruneTenantClose). A hash collision of two tenants
+// costs waiting, not a wrong answer. The writers of a project's secrets
+// take it for the project's tenant too (holdProjectWriter).
 const runTenantLockSQL = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:run-tenant'), hashtext($1::uuid::text))`
 
 // runTenantActiveSQL is the run's decision after its gate, in a statement of
 // its own (a snapshot taken after the gate was granted).
 const runTenantActiveSQL = `SELECT 1 FROM context_tenants WHERE id = $1::uuid AND status = 'active'`
 
-// runTenantExclusiveSQL is the delete's side of the gate (markTenantOffboarding).
+// runTenantExclusiveSQL is the delete's side of the gate in its closing
+// rounds (pruneTenantClose).
 const runTenantExclusiveSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:run-tenant'), hashtext($1::uuid::text))`
 
 // holdRunTenant is holdRequestKey for a context without a request key: it
@@ -98,8 +100,8 @@ func HoldRunTenant(ctx context.Context, tx pgx.Tx, tenant string) error {
 }
 
 // ErrRunTenantHeld: the gate TryRunTenant asked for is held, or waited for,
-// exclusively: the tenant's delete has begun its first step or a closing
-// round. Nothing was written.
+// exclusively: the tenant's delete is in a closing round. Nothing was
+// written.
 var ErrRunTenantHeld = errors.New("store: the run tenant's gate is held by the tenant's delete")
 
 // runTenantTrySQL is runTenantLockSQL without the wait: false while the
@@ -109,8 +111,9 @@ const runTenantTrySQL = `SELECT pg_try_advisory_xact_lock_shared(hashtext('ctx:r
 
 // TryRunTenant is HoldRunTenant for a writer that serves every tenant and
 // must not wait for one (the call archive's): it takes the gate, or answers
-// ErrRunTenantHeld at once. The delete's exclusive request can wait for a
-// run's write of minutes, and every shared request behind it with it.
+// ErrRunTenantHeld at once. A closing round's exclusive request can wait for
+// a run's write of minutes (one that a status set back by an older instance
+// let in), and every shared request behind it with it.
 func TryRunTenant(ctx context.Context, tx pgx.Tx, tenant string) error {
 	b := &pgx.Batch{}
 	b.Queue(runTenantTrySQL, tenant)
@@ -135,78 +138,97 @@ func TryRunTenant(ctx context.Context, tx pgx.Tx, tenant string) error {
 	}
 }
 
-// holdProjectTenant takes, in tx, the gate of the project's tenant
-// (runTenantLockSQL, shared) and answers ErrTenantOffboarding when that
-// tenant's delete has begun; a suspended tenant passes. The writers of a
-// project's forge token take it after the request's gate and before the
-// project row (LockForgeTarget, dropsForgeToken, DeleteProject), for every
-// caller: a server-admin's key is not among the keys the tenant-delete's
-// key step waits for, so before, such a writer held the project row while
-// the key step's foreign-key SET NULL on the creator's key locked the
-// token's secret row and then waited for the project row — on an install
-// whose triggers fire for the secrets first a deadlock, and on every
-// install one for a token set, whose secret write waits for the creator's
-// key row the key step deletes (40P01; PostgreSQL rolled the tenant delete
-// back). The delete's first step (markTenantOffboarding) takes this gate
-// exclusively (as each closing round of the delete does, as its first
-// lock), so it waits for such a writer, and the key step of this tenant,
-// which comes after it, meets none; a writer after that step reads the
-// tenant offboarding here and writes nothing. Not covered: a project whose
-// creator's key the key step of ANOTHER tenant's delete removes (a key of
-// this tenant homed in a scope of that one) — the writer holds this
-// tenant's gate, not that one's. A project that is gone takes no gate:
-// the caller's row lock finds no row either. The project's tenant never
-// changes, so the read without a lock is stable.
-func holdProjectTenant(ctx context.Context, tx pgx.Tx, projectID string) error {
-	var tenant string
-	if err := tx.QueryRow(ctx,
-		`SELECT tenant_id::text FROM context_projects WHERE id = $1::uuid`, projectID).Scan(&tenant); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	b := &pgx.Batch{}
-	b.Queue(runTenantLockSQL, tenant)
-	b.Queue(`SELECT status FROM context_tenants WHERE id = $1::uuid`, tenant)
-	br := tx.SendBatch(ctx, b)
-	_, lockErr := br.Exec()
-	var status string
-	statusErr := br.QueryRow().Scan(&status)
-	closeErr := br.Close()
-	switch {
-	case lockErr != nil:
-		return fmt.Errorf("store: project tenant gate: %w", lockErr)
-	case errors.Is(statusErr, pgx.ErrNoRows):
-		return closeErr // the tenant is gone, and its projects with it
-	case statusErr != nil:
-		return fmt.Errorf("store: project tenant gate: %w", statusErr)
-	case status == tenantStatusOffboarding:
-		return ErrTenantOffboarding
-	}
-	return closeErr
-}
-
 // markTenantOffboarding is the prune's first step (issue #547): the tenant's
 // status becomes 'offboarding', which ctx_auth refuses for every key, session
 // and OAuth token of the tenant from the next request on (the status gate of
-// migration 060), and which takes the tenant's scopes out of the background
-// runs at their next cycle (Scheduler.backgroundTenants). It takes the run
-// tenant's gate exclusively first (issue #555): it waits for every run write
-// of the tenant that holds the gate, and a run write after it writes nothing
-// (holdRunTenant). A request that authenticated before it is held by its key
-// (holdRequestKey) until the key step.
+// migration 060), which every run write and project writer that asks after it
+// reads as the end of the tenant (runTenantActiveSQL, holdProjectWriter), and
+// which takes the tenant's scopes out of the background runs at their next
+// cycle (Scheduler.backgroundTenants). It waits for nothing but the tenant
+// row; what already holds a gate is waited for after it: run writes by
+// awaitRunTenantWrites, a request that authenticated before it by the key
+// step (holdRequestKey).
+//
+// For the row it waits whatever its status is: a tenant that is offboarding
+// already (an earlier delete stopped, an operator set it) may be on its way
+// back to active in a transaction that has not committed (UpdateTenant), and
+// an UPDATE that leaves the row out by its old status waits for nobody.
 func markTenantOffboarding(ctx context.Context, pool *pgxpool.Pool, tenantID string) error {
-	if err := pgxdb.Write(ctx, pool, pgxdb.At("store: prune tenant: mark offboarding"), func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, runTenantExclusiveSQL, tenantID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx,
-			`UPDATE context_tenants SET status = 'offboarding', updated_at = now() WHERE id = $1::uuid AND status <> 'offboarding'`,
-			tenantID)
-		return err
-	}); err != nil {
+	if _, err := pool.Exec(ctx,
+		`UPDATE context_tenants SET status = 'offboarding', updated_at = now() WHERE id = $1::uuid`,
+		tenantID); err != nil {
 		return fmt.Errorf("store: prune tenant: mark offboarding: %w", err)
 	}
 	return nil
+}
+
+// runTenantHoldersSQL is the transactions that hold the gate of the tenant
+// $1; with $2 (not NULL) only those of them.
+const runTenantHoldersSQL = `SELECT DISTINCT l.virtualtransaction FROM pg_locks l
+ WHERE ` + advisoryHeldSQL + `
+   AND l.classid = hashtext('ctx:run-tenant')::oid AND l.objid = hashtext($1::uuid::text)::oid
+   AND ($2::text[] IS NULL OR l.virtualtransaction = ANY($2::text[]))`
+
+// awaitRunTenantWrites is the prune's second step (issues #555, #593): it
+// waits until every transaction that holds the tenant's gate when it looks
+// has ended. The mark is committed by then, so a holder it does not see took
+// the gate after the mark and finds the tenant offboarding (READ COMMITTED,
+// the status read is a statement after the gate); one it sees may have found
+// it active, and its rows are committed when this returns, before the key
+// step and the passes.
+//
+// It queues no lock. The first form took the gate exclusively and marked the
+// tenant after that, in one transaction: a run write of minutes — the
+// overview's persist, up to rebuild_timeout — left the tenant's keys and
+// sessions open for as long as the delete waited, and held every other run
+// of the tenant behind the waiting request, each with a pool connection.
+func awaitRunTenantWrites(ctx context.Context, pool *pgxpool.Pool, tenantID string) error {
+	return waitLockHolders(ctx, pool, "store: prune tenant: run writes in flight", runTenantHoldersSQL, tenantID)
+}
+
+// advisoryHeldSQL selects, in pg_locks l, the granted two-key advisory locks
+// of this database: classid and objid are the keys, objsubid 2. pg_locks
+// shows the advisory locks of every database of the cluster (#751 point 4).
+const advisoryHeldSQL = `l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
+   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+
+// lockHolderPoll and lockHolderPollMax bound the interval at which
+// waitLockHolders looks again: a tenth of the time it has waited, so a wait
+// of milliseconds ends in milliseconds and one of minutes does not read
+// pg_locks fifty times a second.
+const (
+	lockHolderPoll    = 20 * time.Millisecond
+	lockHolderPollMax = time.Second
+)
+
+// waitLockHolders waits until every transaction holdersSQL names has ended
+// (or rolled back). holdersSQL selects pg_locks.virtualtransaction, unique
+// among the running transactions, of the holders of a lock that arg names
+// ($1), and with $2 (not NULL) only those of them; what names the wait in its
+// error. It takes no lock itself, so nothing queues behind it, and a holder
+// that comes after its first look is not waited for: the caller has made sure
+// that such a one does no harm.
+func waitLockHolders(ctx context.Context, pool *pgxpool.Pool, what, holdersSQL string, arg any) error {
+	holders := func(of []string) ([]string, error) {
+		rows, err := pool.Query(ctx, holdersSQL, arg, of)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", what, err)
+		}
+		out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", what, err)
+		}
+		return out, nil
+	}
+	start := time.Now()
+	waiting, err := holders(nil)
+	for err == nil && len(waiting) > 0 {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s: %d in flight: %w", what, len(waiting), ctx.Err())
+		case <-time.After(min(max(time.Since(start)/10, lockHolderPoll), lockHolderPollMax)):
+		}
+		waiting, err = holders(waiting)
+	}
+	return err
 }

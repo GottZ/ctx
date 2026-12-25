@@ -6,6 +6,89 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.5] — 2026-12-24
+
+- **A passage is searched inside its conversation** (`root_session` of `search` in both clients; `checkpoint.py`,
+  `ReadTools.session_search`, `read_path`; GottZ/ctx#343). ctx takes the root session id (5.103.89 on) and answers
+  only from the head, the manifests and the parts they list, without the full-text vectors of every saved turn. The
+  text in the system prompt and in the receipt names it for the agent, the plugin's `ctx_search` has the parameter
+  `root_session`, and `hermes ctx_checkpoint search` has `--root-session`. It is the id as the chain's metadata has it,
+  not the token of the head's title, and it always goes with `types: ["checkpoint"]`. A hit counts in the scope of the
+  head: a key that reads several scopes can meet another conversation there that has the same id. Before, the agent
+  searched the saved turns of every conversation and compared each hit with the manifests' lists.
+- **An older ctx never passes for one that kept to the conversation.** Over REST it ignores the field and answers from
+  every conversation, so the rows count as the conversation's only with the echo `filters.root_session`. Without it
+  `ctx_search` answers with a `session_note` in front of the rows and the command prints it: which hits count, and to
+  read the listed parts when none does. Over MCP the same holds unless the registered tool declares the argument and
+  took it.
+- **No refusal more on an older ctx over MCP.** The argument is sent, and named to the agent, only where the schema
+  Hermes registered the tool with has it. Elsewhere search and text are those of 0.21.4. After an update of ctx, Hermes
+  keeps the older schema until it is restarted or reloads its MCP servers; the search goes over every conversation until
+  then. A ctx set back to an older version under a running Hermes refuses the argument: once per connection to the
+  plugin's tool, at each search the agent sends itself; the text says which hits count then.
+- The root id `unknown` is never sent: every conversation without an id is saved under it. Neither is it named to the
+  agent, nor an id with a space or with characters that do not print: the client of Hermes' API server chooses the id.
+- **A failed question about the head is no "no head"** (`mcp_client.py`, `_search_text`). After a refusal of the type
+  `checkpoint` (ctx before 5.53.0) the MCP client searches without it and asks with it again when it found nothing. When
+  that ask failed (a rate limit, a timeout), the empty answer stood, and with ctx updated meanwhile and
+  `search.leave_out_never_ranked` on, a head that was there was reported as none and a new chain began over it. The
+  error is raised now, for a head and for a passage: the checkpoint fails, and a later one finds the head. That ask gets
+  all the time left of the call instead of half: at an `api_timeout` of 1 second it was never sent. With less than half a
+  second left it is not sent, as before. Other searches are unchanged.
+- **One refusal less on ctx before 5.8.0** (`_search_with`), where the schema cannot be read: its refusal of `title`
+  names `types` too, and the plugin asked with `types` once more to hear the same.
+
+## [ctx_checkpoint 0.21.4] — 2026-12-24
+
+- **The head of a chain is searched by its exact title** (`checkpoint.py`, `load_previous_head`; `exact_title` of
+  `search` in both clients; GottZ/ctx#343). The search sends ctx's field `title` (ctx 5.103.85 on) in place of the
+  title as text. ctx answers it from an index whether there is a head or not. As text, ctx looked for the title
+  first too, but where it found none, at the first checkpoint of every root, it ranked the title against
+  every checkpoint of the category.
+- **An older ctx is searched by text as before.** Over REST it ignores the field and lists other blocks: an answer
+  counts only with its echo `filters.title`, so none of the listed rows is ever taken for the head, and the list is
+  never read as "no head". Over MCP it refuses the argument; an answer with a row of another title (something between
+  Hermes and ctx dropped the argument) counts as a refusal too. The client keeps the refusal until a search by text
+  finds no head, then it asks by title again: on such a ctx a root's first checkpoint costs one or two more requests,
+  a later one none or one.
+- **Over MCP the field is not sent where the registered tool lacks it** (`__init__.py`, `_declared_arguments`;
+  `mcp_client.py`, `_search_title`). ctx's refusal is an error answer, and after three of them in a row, whoever got
+  them, Hermes pauses the entry for a minute. So the client reads the schema Hermes registered `search` with. Hermes
+  keeps that schema when ctx is updated under it, until it is restarted or reloads its MCP servers; until then the
+  search goes by text, which such a ctx answers with the block of that title.
+- **The fallbacks for an older ctx work through Hermes' tool dispatch again** (`mcp_client.py`, `_undeclared`). Since
+  0.23.2 Hermes checks a closed tool schema itself and answers `fields: not a parameter of mcp__ctx__get. The tool
+  was NOT invoked. …`; the plugin knew only ctx's own refusal. Without the `mcp_allowlist` grant the second
+  checkpoint of a session failed on ctx before 5.71.0 (`fields`) and the first one before 5.8.0 (`types`); with and
+  without the grant the recall and `ctx_query` failed before 5.36.0 (`synthesize`). One function reads both texts now, for
+  `title` as well, and only the refused names: Hermes lists the arguments the tool does take behind them.
+- **An answer that is no list of rows is no "no head"** (`_rows`, and the REST client's search by title). ctx does not
+  answer one, but something in front of it can; the chain then started anew and wrote its head over the old.
+- After an update of ctx from before 5.8.0, restart Hermes or reload its MCP servers: with the schema it kept, its
+  tool dispatch refuses `types`, and a ctx with `search.leave_out_never_ranked` on (default off) then finds no head.
+- Unchanged: on ctx before 5.8.0 a recall over MCP fails, because `types_exclude` has no fallback.
+- **Tests** register the tools with ctx's closed schemas, converted by Hermes itself, for six ctx releases
+  (`memory/tests/mcp_arguments.json`, read from the release tags).
+
+## [ctx_checkpoint 0.21.3] — 2026-12-24
+
+Hermes 1.1.0 changed how much of an MCP answer a plugin gets (NousResearch/hermes-agent `ec9175fb7fad`). Up to
+1.0.8 `call_mcp` cut every answer at 64 KB and marked it; now JSON arrives whole, and only a text that is no JSON is
+cut, at another length, and marked.
+
+- **An answer Hermes cut is recognised by what arrives, not by a length** (`mcp_client.py`, `_host_answer`). The
+  mark fails the call on every Hermes, as before; the error no longer names 64 KB, which holds only before 1.1.0. On
+  Hermes 1.1.0 a part longer than that reaches the plugin whole, so a checkpoint through `call_mcp` also passes with
+  a ctx before 5.71.0, whose `get` answers whole blocks only.
+- **A cut search answer no longer counts as "no such block"** (`_rows`). Hermes' own MCP client cuts any text over
+  2,000,000 characters in the middle, on every supported Hermes, and says so only in the text. Through the tool
+  dispatch such an answer to the head search was read as one without a row: a process that had not written the
+  root's chain itself started a new one and wrote its head over the old, so nothing named the earlier manifests
+  any more. An answer that is not JSON now fails the search, also for recall and the agent's `ctx_search`; ctx
+  answers every search as JSON. `get` and the retrieval-only `query` failed on such an answer before.
+- **Tests** ask the running Hermes what it cuts instead of reading its constant, which 1.1.0 removed; the plugin's
+  workflow runs them on a Hermes of each kind (its release pin is 1.1.0 now).
+
 ## [ctx_checkpoint 0.21.2] — 2026-12-22
 
 `access provision` uses what `keyset-provision` of ctx 5.103.57 offers, and the points an independent review

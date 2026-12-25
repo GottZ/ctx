@@ -18,11 +18,14 @@ Connections are per thread (``threading.local``); ``tx()`` is re-entrant within 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import os
 import re
 import secrets
 import sqlite3
+import struct
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -89,7 +92,7 @@ _SCHEMA = (
     " data TEXT NOT NULL, PRIMARY KEY(job_id, role, seq))",
     "CREATE TABLE IF NOT EXISTS ops(job_id TEXT NOT NULL, op TEXT NOT NULL, digest TEXT NOT NULL,"
     " op_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, result TEXT, error TEXT, progress TEXT,"
-    " updated_at REAL NOT NULL, PRIMARY KEY(job_id, op, digest))",
+    " updated_at REAL NOT NULL, owner TEXT, PRIMARY KEY(job_id, op, digest))",
     "CREATE TABLE IF NOT EXISTS source_handovers(job_id TEXT PRIMARY KEY, root_id TEXT NOT NULL,"
     " tip_id TEXT NOT NULL, lineage_ids TEXT NOT NULL, state TEXT NOT NULL, holder TEXT, peer TEXT, title TEXT,"
     " prepared_at REAL, ack TEXT, bundle_path TEXT, at REAL NOT NULL, updated_at REAL NOT NULL)",
@@ -173,6 +176,18 @@ def owner_dead(owner: str | None) -> bool:
     return False
 
 
+JOB_LOCK_FD: contextvars.ContextVar[int | None] = contextvars.ContextVar("ctxh_job_lock_fd", default=None)
+"""The descriptor of the job lock (``ops.JobLock``) the operation in this context runs under. The programs it starts
+keep it open (``held_lock``): when this process is killed and git goes on alone, the lock is free only once git has
+ended, so nobody starts the step again beside it."""
+
+
+def held_lock() -> tuple[int, ...]:
+    """``pass_fds`` for a child process of the running operation (``()`` outside of one, and on Windows)."""
+    fd = JOB_LOCK_FD.get()
+    return () if fd is None or os.name != "posix" else (fd,)
+
+
 def private_dir(path: Path) -> Path:
     """Create ``path`` and every missing parent with mode 0700 (chmod after mkdir: umask-proof, SEC 6.1)."""
     path = Path(path)
@@ -218,6 +233,68 @@ class Fenced(InvalidState):
 
 def _dumps(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def folder_number(path: str | os.PathLike) -> str | None:
+    """What tells a folder from another one that takes its place under the same name: its file system (two of them give
+    the same numbers, and the top folder of each has one that never changes), its inode there, and what tells that from
+    an earlier use of the same number (ext4 gives it to the next folder at once): the generation on Linux, else the time
+    it was made, where the file system has one. None: not there. Kept in the ``state`` of a map row."""
+    try:
+        st = os.stat(path)
+        again = getattr(st, "st_birthtime", st.st_ctime if os.name == "nt" else None)
+        if again is None:
+            again = _generation(path) or _made(path)
+        where = _file_system(path, st.st_dev)
+    except OSError:
+        return None
+    return f"{where}:{st.st_ino}" if again is None else f"{where}:{st.st_ino}.{again}"
+
+
+def _file_system(path: str | os.PathLike, dev: int) -> str:
+    """The id a file system gives itself: a restart or a new mount leaves it as it is, and a snapshot of btrfs has its
+    own. The device number does neither, so it only stands in: xfs answers with that number (then its UUID counts), some
+    network file systems with nothing."""
+    own = os.statvfs(path).f_fsid if hasattr(os, "statvfs") else 0
+    if own not in (0, dev):
+        return f"{own:x}"
+    uuid = _ioctl(path, 2 << 30 | 17 << 16 | 0x15 << 8, 17)  # FS_IOC_GETFSUUID: a length and up to 16 bytes
+    return uuid[1 : 1 + uuid[0]].hex() if uuid and any(uuid[1:]) else f"{dev:x}"
+
+
+def _generation(path: str | os.PathLike) -> int | None:
+    size = struct.calcsize("l")
+    said = _ioctl(path, 2 << 30 | size << 16 | ord("v") << 8 | 1, size)  # FS_IOC_GETVERSION
+    return None if said is None else struct.unpack_from("I", said)[0]
+
+
+def _ioctl(path: str | os.PathLike, request: int, size: int) -> bytes | None:
+    """What the file system of a folder on Linux answers; None when it does not know the question."""
+    if sys.platform != "linux":
+        return None
+    import fcntl
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return fcntl.ioctl(fd, request, bytes(size))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _made(path: str | os.PathLike) -> str | None:
+    """When a folder was made, on Linux (``os.stat`` does not say it there): overlay and tmpfs have no generation."""
+    try:
+        import ctypes
+
+        statx = ctypes.CDLL(None).statx
+    except (ImportError, AttributeError, OSError, TypeError):
+        return None
+    buf, birth = ctypes.create_string_buffer(256), 0x800  # AT_FDCWD, STATX_BTIME; the mask first, stx_btime at 80
+    if statx(-100, os.fsencode(path), 0, birth, buf) or not struct.unpack_from("I", buf)[0] & birth:
+        return None
+    return "{}.{}".format(*struct.unpack_from("qI", buf, 80))
 
 
 def _loads(text: str | None) -> object:
@@ -365,6 +442,10 @@ class Ledger:
             else:
                 for stmt in _SCHEMA:
                     c.execute(stmt)
+                # 0.1.8: who runs an operation. No new schema version: an older plugin ignores the column, and a
+                # higher version would make this ledger read-only for it.
+                if "owner" not in {r[1] for r in c.execute("PRAGMA table_info(ops)")}:
+                    c.execute("ALTER TABLE ops ADD COLUMN owner TEXT")
                 c.execute(
                     "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -916,16 +997,22 @@ class Ledger:
             c.execute("UPDATE jobs SET updated_at=? WHERE job_id=? AND role=?", (self.now(), job_id, str(role)))
 
     def stale_jobs(self, stale_after_s: float) -> list[dict]:
-        """Non-terminal jobs whose owner missed its heartbeat (or that have no owner and no recent activity)."""
+        """Non-terminal jobs whose owner missed its heartbeat (or that have no owner and no recent activity), and at
+        once a conductor job whose process is known dead (``owner_dead``, as ``claim_owner`` judges it): nothing drives
+        such a job any more, and the janitor of a process that starts right after a crash runs only once. A
+        participant's row waits for the window all the same: its conductor is another process, usually alive, and goes
+        on with the restarted participant — the janitor would release the source under it."""
         cutoff = self.now() - float(stale_after_s)
         out = []
         for r in self._q(
-            "SELECT * FROM jobs WHERE (owner IS NOT NULL AND owner_heartbeat_at<?) OR (owner IS NULL AND updated_at<?)"
-            " ORDER BY created_at",
-            (cutoff, cutoff),
+            "SELECT * FROM jobs WHERE (owner IS NOT NULL AND (owner_heartbeat_at<? OR role=?))"
+            " OR (owner IS NULL AND updated_at<?) ORDER BY created_at",
+            (cutoff, str(Role.CONDUCTOR), cutoff),
         ):
             d = self._job(r)
-            if d["state"] not in TERMINAL[Role(d["role"])]:
+            if d["state"] in TERMINAL[Role(d["role"])]:
+                continue
+            if d["owner"] is None or float(d["owner_heartbeat_at"] or 0.0) < cutoff or owner_dead(d["owner"]):
                 out.append(d)
         return out
 
@@ -992,14 +1079,18 @@ class Ledger:
 
     def compact_terminal(self, older_than_s: float, *, ops_older_than_s: float = OPS_KEEP_S) -> int:
         """Janitor: journals of terminal jobs older than ``older_than_s`` shrink to their last event; ``ops`` rows of
-        terminal jobs older than ``ops_older_than_s`` go (DESIGN §3.1, SK §5). Returns deleted events."""
+        terminal jobs older than ``ops_older_than_s`` go (DESIGN §3.1, SK §5). Returns deleted events. The journal of a
+        job marked ``needs_attention`` stays until ``gc`` takes the job: only it says where the files in its staging
+        folder belong (``materialize.backup_origins``)."""
         now = self.now()
         deleted = 0
         with self._w() as c:
-            for r in c.execute("SELECT job_id, role, state, updated_at FROM jobs").fetchall():
+            for r in c.execute("SELECT job_id, role, state, updated_at, last_error FROM jobs").fetchall():
                 if r["state"] not in TERMINAL[Role(r["role"])]:
                     continue
-                if r["updated_at"] < now - float(older_than_s):
+                error = _loads(r["last_error"])
+                marked = isinstance(error, dict) and error.get("needs_attention")
+                if r["updated_at"] < now - float(older_than_s) and not marked:
                     last = c.execute(
                         "SELECT MAX(seq) FROM job_events WHERE job_id=? AND role=?", (r["job_id"], r["role"])
                     ).fetchone()[0]
@@ -1056,12 +1147,13 @@ class Ledger:
 
     def op_insert(self, job_id: str, op: str, digest: str, op_id: str) -> bool:
         """Create the ``running`` row of a new operation; False (nothing written) when another process created the
-        row for ``(job_id, op, digest)`` first — the caller then works with that row (never two op ids)."""
+        row for ``(job_id, op, digest)`` first — the caller then works with that row (never two op ids). The row
+        names this process (``process_owner``)."""
         with self._w() as c:
             cur = c.execute(
-                "INSERT INTO ops(job_id, op, digest, op_id, state, result, error, progress, updated_at)"
-                " VALUES(?,?,?,?,?,NULL,NULL,NULL,?) ON CONFLICT(job_id, op, digest) DO NOTHING",
-                (job_id, op, digest, op_id, str(OpState.RUNNING), self.now()),
+                "INSERT INTO ops(job_id, op, digest, op_id, state, result, error, progress, updated_at, owner)"
+                " VALUES(?,?,?,?,?,NULL,NULL,NULL,?,?) ON CONFLICT(job_id, op, digest) DO NOTHING",
+                (job_id, op, digest, op_id, str(OpState.RUNNING), self.now(), process_owner()),
             )
             return cur.rowcount == 1
 
@@ -1073,17 +1165,30 @@ class Ledger:
         *,
         error: dict | None = None,
         keep_progress: bool = False,
+        orphan_of: str | None = None,
     ) -> bool:
         """Compare-and-set the state of an operation: only when it is still ``expect``. Used for a restart
-        (``failed`` → ``running``: exactly one restarter wins, a result written meanwhile is never overwritten) and
-        for marking an orphan interrupted (``running`` → ``failed``). Clears ``result``; ``progress`` is cleared
-        unless ``keep_progress``."""
+        (``failed`` → ``running``: exactly one restarter wins, a result written meanwhile is never overwritten, and
+        the row names the restarter) and for marking an orphan interrupted (``running`` → ``failed``; ``orphan_of`` is
+        the owner it was judged by: a row somebody restarted meanwhile names another one and is left alone). Clears
+        ``result``; ``progress`` is cleared unless ``keep_progress``."""
+        interrupting = state is OpState.FAILED
         with self._w() as c:
             progress = "progress" if keep_progress else "NULL"
             cur = c.execute(
-                f"UPDATE ops SET state=?, result=NULL, error=?, progress={progress}, updated_at=?"  # noqa: S608
-                " WHERE op_id=? AND state=?",
-                (str(state), None if error is None else _dumps(error), self.now(), op_id, str(expect)),
+                f"UPDATE ops SET state=?, result=NULL, error=?, progress={progress}, updated_at=?,"  # noqa: S608
+                " owner=CASE WHEN ? THEN owner ELSE ? END WHERE op_id=? AND state=? AND (NOT ? OR owner IS ?)",
+                (
+                    str(state),
+                    None if error is None else _dumps(error),
+                    self.now(),
+                    interrupting,
+                    process_owner(),
+                    op_id,
+                    str(expect),
+                    interrupting,
+                    orphan_of,
+                ),
             )
             return cur.rowcount == 1
 
@@ -1122,13 +1227,14 @@ class Ledger:
 
     def running_ops_of_peer(self, peer_id: str, role: Role, op: str, fresh_s: float) -> int:
         """How many ``op`` operations of ``peer_id``'s ``role`` jobs are running with a heartbeat younger than
-        ``fresh_s`` (a row of a process that died stops counting when it goes stale; review R6-B)."""
-        row = self._q1(
-            "SELECT COUNT(*) FROM ops o JOIN jobs j ON j.job_id = o.job_id AND j.role = ?"
+        ``fresh_s`` (a row of a process that died stops counting when that is known, ``owner_dead``, or when it goes
+        stale; review R6-B)."""
+        rows = self._q(
+            "SELECT o.owner FROM ops o JOIN jobs j ON j.job_id = o.job_id AND j.role = ?"
             " WHERE j.peer_id = ? AND o.op = ? AND o.state = ? AND o.updated_at > ?",
             (str(role), peer_id, op, str(OpState.RUNNING), self.now() - float(fresh_s)),
         )
-        return int(row[0]) if row is not None else 0
+        return sum(1 for row in rows if not owner_dead(row["owner"]))
 
     # -- source handovers, veto, backups ---------------------------------------------------------------------
     @staticmethod
@@ -1375,6 +1481,7 @@ class Ledger:
             repo_identity=row["repo_identity"],
             state=_loads(row["state"]),  # type: ignore[arg-type]
             last_job_id=row["last_job_id"],
+            at=row["at"],
         )
 
     def map_put(self, row: MapRow) -> None:
@@ -1408,20 +1515,24 @@ class Ledger:
         )
         return None if row is None else self._map(row)
 
-    def map_out(self, local_path: str, peer_id: str) -> MapRow | None:
+    def _map_at(self, local_path: str, peer_id: str, direction: str, remote_path: str | None) -> MapRow | None:
         row = self._q1(
-            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction='out' ORDER BY at DESC",
-            (local_path, peer_id),
+            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction=?"
+            " AND remote_path=COALESCE(?, remote_path) ORDER BY at DESC",
+            (local_path, peer_id, direction, remote_path),
         )
         return None if row is None else self._map(row)
 
-    def map_in(self, local_path: str, peer_id: str) -> MapRow | None:
-        """This host's ``in`` row for a destination it received into from ``peer_id`` (tree fingerprint, §9.6)."""
-        row = self._q1(
-            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction='in' ORDER BY at DESC",
-            (local_path, peer_id),
-        )
-        return None if row is None else self._map(row)
+    def map_out(self, local_path: str, peer_id: str, remote_path: str | None = None) -> MapRow | None:
+        """The last row that says ``local_path`` was handed to ``peer_id``; with ``remote_path`` only into that folder
+        there. One folder can have been handed over more than once, each time into another folder there: what comes
+        back from one says nothing about what went into another."""
+        return self._map_at(local_path, peer_id, "out", remote_path)
+
+    def map_in(self, local_path: str, peer_id: str, remote_path: str | None = None) -> MapRow | None:
+        """This host's ``in`` row for a destination it received into from ``peer_id`` (tree fingerprint, §9.6); with
+        ``remote_path`` only what came from that folder there."""
+        return self._map_at(local_path, peer_id, "in", remote_path)
 
     def map_find(self, peer_id: str, remote_path: str, direction: str) -> MapRow | None:
         """The row of ``direction`` that maps ``remote_path`` on ``peer_id`` to a local path (``pathmap`` lookup,
@@ -1435,6 +1546,18 @@ class Ledger:
     def map_by_local(self, local_path: str) -> list[MapRow]:
         return [
             self._map(r) for r in self._q("SELECT * FROM workspace_map WHERE local_path=? ORDER BY at", (local_path,))
+        ]
+
+    def map_folders(self) -> list[tuple[MapRow, str | None]]:
+        """Every row, oldest first, with the ``inode`` of its folder (``folder_number``); None for a row that does not
+        know its folder: 0.1.8 and older wrote none, 0.1.9 a number without its file system. Without ``state``: that of
+        one large folder takes a hundred megabytes."""
+        return [
+            (self._map({**dict(r), "state": None}), r["inode"] if ":" in str(r["inode"]) else None)
+            for r in self._q(
+                "SELECT local_path, peer_id, remote_path, direction, repo_identity, last_job_id, at,"
+                " json_extract(state, '$.inode') AS inode FROM workspace_map ORDER BY at"
+            )
         ]
 
     # -- objects / blocks ----------------------------------------------------------------------------------------

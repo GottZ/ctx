@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Naming the serving model of a store (issues #669 and #702).
@@ -26,7 +25,12 @@ import (
 // written by store.writeServingVectors; the guard compares by it since
 // migration 203), so the labels are what the column holds. A vector of
 // another model or without a label is a space of another or of unknown
-// origin, and stays refused: its pointer moves only with a swap.
+// origin, and stays refused: its pointer moves only with a swap. The one
+// exception is what a tenant's embed row wrote into its tenant's scopes with
+// the tenant's own model, as it may after the naming too: with the operator's
+// statement such vectors stay, and the guard, which compares only the serving
+// model's vectors, leaves their blocks waiting (issue #706; a confirm asks for
+// the same statement, events.ErrConfirmTenantEmbedRows).
 //
 // Naming the model moves no vector and binds nothing that was in effect
 // before it (events.bindFirstSwitch binds the values of before to the model
@@ -40,10 +44,13 @@ import (
 // its own model, as after a confirm: store.checkServingSpace).
 //
 // The caller holds, before it calls NameServing in its transaction, the
-// embed arms' rounds (events.HoldEmbedArmRounds: no round of the migration
-// arm, the backfill arm or the dream loop's backfill is in flight or starts
-// until the commit, and a swap of a confirm, a rollback or a cleanup waits,
-// or is waited for, there) and context_backends in SHARE ROW EXCLUSIVE mode
+// round lock (events.HoldEmbedArmRounds: no round of the migration arm, the
+// backfill arm or the dream loop's backfill and no guard batch is in flight
+// or starts until the commit, and a swap of a confirm, a rollback or a
+// cleanup waits, or is waited for, there), the stamp gate (HoldStamps: a type
+// or settings write that stamps its row with the serving model has committed,
+// and is in the caller's answer, or reads the pointer this names) and
+// context_backends in SHARE ROW EXCLUSIVE mode
 // (the lock of the swap, of a migration's create and of the register's
 // writes; it conflicts with every backend write, whose embed space check
 // then reads the pointer this names). NameServing takes the rest itself.
@@ -85,35 +92,24 @@ var (
 	// anchor of a confirmed one before its cleanup.
 	ErrNameServingMigrationColumns = errors.New("embedmigration: serving: the columns of a re-embed migration hold vectors — " +
 		"a model is named this way only while embedding_next and embedding_old hold none")
-	// ErrNameServingCentroidsAlone refuses centroids of the cluster arm while
-	// no vector is stored (as #669 did): they are means of vectors that are
-	// gone, and nothing records their model. Beside vectors that all carry
-	// the model's label they are kept: the centroid build averages the
-	// vectors of the serving column, which holds the model's alone, and the
-	// naming changes nothing about how the cluster arm uses them.
-	ErrNameServingCentroidsAlone = errors.New("embedmigration: serving: graph_cluster_centroid holds centroids while no vector is stored — " +
-		"means of vectors that are gone, whose model nothing records")
+	// ErrNameServingTenantVectors refuses vectors of another label that a
+	// tenant's own embed row wrote (tenantLabels), without the operator's
+	// statement that they may stay. They are the tenant's by right, before the naming and after it (store.checkServingSpace), but
+	// the guard stops checking their blocks once the model serves (issue
+	// #706). The statement is the one way: a row that moves to the model
+	// first leaves its old vectors to no row, and those refuse the naming with
+	// the statement too (ErrNameServingVectorsOfAnother, review of #819).
+	ErrNameServingTenantVectors = errors.New("embedmigration: serving: tenants' own embed rows wrote vectors of another model into their tenant's scopes — " +
+		"once the model serves the guard compares only its vectors, and the tenant's blocks wait unchecked (guard-stats, pending_other_model) until a vector of the model replaces theirs; " +
+		"name it with confirm_tenant_embed_rows if they may stay, and have the tenant's row moved to the model only after that — " +
+		"the statement covers a vector while an embed row of the tenant writes its label, so a row that has moved leaves vectors that refuse the naming with the statement too")
 	// ErrNameServingWritesHeld: a transaction that writes context_blocks or
 	// graph_cluster_centroid held its lock past the naming's lock_timeout
-	// (55P03); nothing was written. The wrap names what holds such a lock
-	// for longer than a statement (writesHeldBy). A 500, as before.
+	// (55P03); nothing was written. It wraps a LockWaitError, by which the
+	// caller names the holder once the transaction has ended
+	// (NameLockHolders). A 500, as before.
 	ErrNameServingWritesHeld = errors.New("embedmigration: serving: the writes were not free within the lock timeout, nothing was written")
 )
-
-// writesHeldBy names, per table the vector check holds, what most often keeps
-// its writes for longer than a statement: a guard batch holds those of
-// context_blocks from its first statement to its commit (issue #706;
-// docs/operations.md, "A new installation names its serving model", has the
-// time measured per batch), a centroid build those of the centroids. The
-// naming knows the SQLSTATE and the table, not the holder: the text names the
-// likely one and says so (review of #710).
-var writesHeldBy = map[string]string{
-	"context_blocks": "the holder is not read; most often a guard batch holds them from its first statement to its commit " +
-		"(seconds for a batch of 100 blocks; ctx guard stats shows in pending_count the blocks it still has to check), " +
-		"else another transaction that wrote a block and is still open, or VACUUM, ANALYZE or CREATE INDEX CONCURRENTLY on the table — " +
-		"run it again, or while pending_count is 0",
-	"graph_cluster_centroid": "the holder is not read; most often a centroid build of the cluster arm — run it again",
-}
 
 // NamedServing is what NameServing did, or what CheckNameServing found.
 type NamedServing struct {
@@ -127,19 +123,34 @@ type NamedServing struct {
 	// stored).
 	Calibration *Calibration
 	Unreadable  error
-	// Vectors is the number of vectors in the serving column, every one of
-	// Model, that the check found (0: a store without vectors). Read only
-	// when Changed.
-	Vectors int64
+	// Vectors is the number of Model's vectors in the serving column that the
+	// check found (0: a store without vectors of it), TenantVectors what
+	// tenants' own rows wrote there under another model. Read only when
+	// Changed.
+	Vectors       int64
+	TenantVectors []TenantVectors
+	// CentroidsCleared is the number of centroids of the cluster arm the
+	// naming deleted. 0 in what CheckNameServing found.
+	CentroidsCleared int64
+}
+
+// TenantVectors counts the vectors of Model, another than the serving one,
+// that a tenant's embed row wrote into Scope, a scope of its tenant.
+type TenantVectors struct {
+	Scope   string `json:"scope"`
+	Model   string `json:"model"`
+	Vectors int64  `json:"vectors"`
 }
 
 // CheckNameServing runs NameServing's checks on q without its locks and
 // without writing: the caller's early answer before its wire calls, and the
 // whole answer for a model that serves already (Changed false: nothing to
 // probe, to lock or to write). Its verdict holds until something writes;
-// NameServing checks again under its locks.
-func CheckNameServing(ctx context.Context, q Querier, model string) (*NamedServing, error) {
-	return nameServingChecks(ctx, q, model, false)
+// NameServing checks again under its locks. tenantRows is the operator's
+// statement that vectors of tenants' own rows may stay
+// (ErrNameServingTenantVectors).
+func CheckNameServing(ctx context.Context, q Querier, model string, tenantRows bool) (*NamedServing, error) {
+	return nameServingChecks(ctx, q, model, tenantRows, false)
 }
 
 // NameServing names model the serving one in tx while the serving column
@@ -152,19 +163,29 @@ func CheckNameServing(ctx context.Context, q Querier, model string) (*NamedServi
 // migration (ErrNameServingMigrationActive); a newest migration row that
 // names another model for the column (ErrNameServingMigrationNames); a
 // vector of another model or without a label in the serving column
-// (ErrNameServingVectorsOfAnother), a vector in embedding_next or
-// embedding_old (ErrNameServingMigrationColumns), and centroids while no
-// vector is stored (ErrNameServingCentroidsAlone), each naming what it found;
+// (ErrNameServingVectorsOfAnother), one a tenant's own row wrote, without
+// tenantRows (ErrNameServingTenantVectors), and a vector in embedding_next or
+// embedding_old (ErrNameServingMigrationColumns), each naming what it found;
 // a lock of the vector check not free within the caller's lock_timeout is
-// ErrNameServingWritesHeld, naming what holds it.
+// ErrNameServingWritesHeld.
 // underLock, when set, runs after these checks with every lock held and may
-// refuse (the caller's check of the embed rows). Then it writes the pointer
-// (SwitchServing); the register's NOTIFY reloads every instance's settings
-// on commit.
+// refuse (the caller's check of the embed rows). Then it empties
+// graph_cluster_centroid and writes the pointer (SwitchServing); the
+// register's NOTIFY reloads every instance's settings on commit.
 //
-// The vector check holds graph_cluster_centroid and context_blocks in SHARE
-// mode from before its read to the commit: every vector write takes ROW
-// EXCLUSIVE first (store.writeServingVectors before it reads the pointer, a
+// The centroids go because nothing records whose vectors one averages (issue
+// #706): of a store whose embed rows moved to the model without a migration,
+// a centroid built before is a mean of the other model's vectors until its
+// partition changes, and of a store whose vectors are gone, of vectors nobody
+// can name. A swap empties the table for the same reason
+// (events.dropSpaceCentroids); the overview rebuild builds every partition's
+// again from the vectors stored then. Their table is held in SHARE ROW
+// EXCLUSIVE mode from the start, which keeps out the plain CREATE INDEX of
+// the cluster arm as well: the delete then waits for nothing while the
+// naming holds the writes of context_blocks.
+//
+// The vector check holds context_blocks in SHARE mode from before its read to
+// the commit: every vector write takes ROW EXCLUSIVE first (store.writeServingVectors before it reads the pointer, a
 // tenant row's or an older binary's write with its UPDATE, the migration
 // arm's embedding_next write, a centroid build's write), so a write that
 // holds its lock is waited for and its vector seen, and a write that comes
@@ -176,24 +197,23 @@ func CheckNameServing(ctx context.Context, q Querier, model string) (*NamedServi
 // (docs/operations.md, "A new installation names its serving model", has
 // the time measured per million blocks).
 //
-// A guard batch binds itself to the pointer after it takes context_blocks in
-// ROW EXCLUSIVE mode, the lock its writes take (guard.guardBindLockSQL), and
-// a verdict's write reads the pointer after the same lock (guard.
-// ApplyVerdict): SHARE waits for a batch or a verdict write that holds it,
-// so what that decided with the values of before commits before the check
-// and is counted by the caller's answer, and one that starts until the
-// commit waits at that lock and then reads the pointer this writes (issue
-// #706). A guard batch of a release before #706 binds after ACCESS SHARE,
-// which SHARE does not wait for. No lock beyond SHARE is
-// taken for the write: beside instances with #706 an exclusive lock there
-// would gain nothing over it (it would wait for the ACCESS SHARE of an older
-// instance's batch), and it would meet every transaction that read context_blocks before the
-// SHARE lock and writes during it, each waiting for the other — a deadlock
-// (40P01) PostgreSQL ends at once, for the naming when the other's write
-// waits already (#669 took it on a store without vectors, #702 left it out
-// beside the model's vectors for that reason).
-func NameServing(ctx context.Context, tx pgx.Tx, model string, underLock func(pgx.Tx) error) (*NamedServing, error) {
-	res, err := nameServingChecks(ctx, tx, model, true)
+// A guard batch holds the round lock from its first statement to its commit
+// (RoundMayStart), which the caller has waited for: what a batch in flight
+// decided with the values of before is committed and counted by the caller's
+// answer, none starts until the commit, and the next one reads the pointer
+// this writes. A verdict's write (guard.ApplyVerdict) is one short
+// transaction and does not take that lock; it reads the pointer after it
+// takes context_blocks in ROW EXCLUSIVE mode, which SHARE waits for and which
+// waits for SHARE (issue #706). So does the batch of a release that has the
+// bind lock and not the round lock. No lock beyond SHARE is taken for the
+// write: an exclusive one would gain nothing over it, and it would meet every
+// transaction that read context_blocks before the SHARE lock and writes
+// during it, each waiting for the other — a deadlock (40P01) PostgreSQL ends
+// at once, for the naming when the other's write waits already (#669 took it
+// on a store without vectors, #702 left it out beside the model's vectors for
+// that reason).
+func NameServing(ctx context.Context, tx pgx.Tx, model string, tenantRows bool, underLock func(pgx.Tx) error) (*NamedServing, error) {
+	res, err := nameServingChecks(ctx, tx, model, tenantRows, true)
 	if err != nil || !res.Changed {
 		return res, err
 	}
@@ -202,6 +222,11 @@ func NameServing(ctx context.Context, tx pgx.Tx, model string, underLock func(pg
 			return nil, err
 		}
 	}
+	tag, err := tx.Exec(ctx, `DELETE FROM graph_cluster_centroid`)
+	if err != nil {
+		return nil, fmt.Errorf("embedmigration: serving: empty the centroids: %w", err)
+	}
+	res.CentroidsCleared = tag.RowsAffected()
 	if err := SwitchServing(ctx, tx, model); err != nil {
 		return nil, err
 	}
@@ -209,10 +234,10 @@ func NameServing(ctx context.Context, tx pgx.Tx, model string, underLock func(pg
 }
 
 // nameServingChecks is the refusals of NameServing, in its order; locked
-// takes its locks (the register row FOR UPDATE, the SHARE locks of the vector
-// check) and needs q to be a transaction. A model that serves already is
+// takes its locks (the register row FOR UPDATE, those of the vector check) and
+// needs q to be a transaction. A model that serves already is
 // Changed false; one that may be named is Changed true.
-func nameServingChecks(ctx context.Context, q Querier, model string, locked bool) (*NamedServing, error) {
+func nameServingChecks(ctx context.Context, q Querier, model string, tenantRows, locked bool) (*NamedServing, error) {
 	rowSQL := `SELECT calibration FROM context_embed_models WHERE model_key = $1`
 	if locked {
 		rowSQL += ` FOR UPDATE`
@@ -253,10 +278,10 @@ func nameServingChecks(ctx context.Context, q Querier, model string, locked bool
 	if err != nil {
 		return nil, err
 	}
-	if err := space.refusal(model); err != nil {
+	if err := space.refusal(model, tenantRows); err != nil {
 		return nil, err
 	}
-	return &NamedServing{Model: model, Changed: true, Calibration: cal, Vectors: space.own}, nil
+	return &NamedServing{Model: model, Changed: true, Calibration: cal, Vectors: space.own, TenantVectors: space.tenants}, nil
 }
 
 // noMigrationNamesAnother refuses an active migration, and a newest
@@ -284,44 +309,54 @@ func noMigrationNamesAnother(ctx context.Context, q Querier, model string) error
 	return nil
 }
 
-// storedSpace is what the vector columns of context_blocks and the cluster
-// arm's centroids hold, read by readStoredSpace.
+// storedSpace is what the vector columns of context_blocks hold, read by
+// readStoredSpace.
 type storedSpace struct {
 	// own counts the vectors in the serving column labelled with the model;
-	// other the vectors of each other label; unlabelled the vectors without
-	// one.
+	// tenants those of another label that an embed row of the block's own
+	// tenant writes there (tenantLabels), per scope and label in order; other the
+	// vectors of each other label; unlabelled the vectors without one.
 	own        int64
+	tenants    []TenantVectors
 	other      map[string]int64
 	unlabelled int64
 	// next and old count the vectors in embedding_next and in embedding_old
 	// (0 while that column does not exist).
 	next, old int64
-	centroids int64
+}
+
+// lockStoredSpace takes the locks of the vector check: the centroids, which
+// the naming empties, before the blocks, as the swap takes them.
+func lockStoredSpace(ctx context.Context, q Querier) error {
+	for _, l := range []struct{ table, sql, mode string }{
+		{"graph_cluster_centroid", "SHARE ROW EXCLUSIVE", ModeShareRowExclusive},
+		{"context_blocks", "SHARE", ModeShare},
+	} {
+		_, err := q.Exec(ctx, `LOCK TABLE `+l.table+` IN `+l.sql+` MODE`)
+		var wait *LockWaitError
+		switch err = LockWait(l.table, l.mode, err); {
+		case errors.As(err, &wait):
+			return fmt.Errorf("%w (%s): %w", ErrNameServingWritesHeld, l.table, err)
+		case err != nil:
+			return fmt.Errorf("embedmigration: serving: hold the writes of %s: %w", l.table, err)
+		}
+	}
+	return nil
 }
 
 // readStoredSpace reads, in one scan of context_blocks, the vectors of the
 // serving column per label and the vectors of embedding_next and
 // embedding_old (while that column exists, between a confirm and its
 // cleanup); every block counts, archived or not, of every scope and tenant.
-// locked takes the SHARE locks first, the centroids before the blocks as the
-// swap takes them. The scan reads every row that holds a vector: whether all
-// of them carry the model's label is told by no shorter read, since no index
-// carries embed_model.
+// locked takes the locks of the check first (lockStoredSpace). The scan reads
+// every row that holds a vector: whether all of them carry the model's label
+// is told by no shorter read, since no index carries embed_model.
 func readStoredSpace(ctx context.Context, q Querier, model string, locked bool) (storedSpace, error) {
 	s := storedSpace{other: map[string]int64{}}
 	if locked {
-		for _, table := range []string{"graph_cluster_centroid", "context_blocks"} {
-			if _, err := q.Exec(ctx, `LOCK TABLE `+table+` IN SHARE MODE`); err != nil {
-				var pgErr *pgconn.PgError
-				if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
-					return s, fmt.Errorf("%w (%s): %s: %w", ErrNameServingWritesHeld, table, writesHeldBy[table], err)
-				}
-				return s, fmt.Errorf("embedmigration: serving: hold the writes of %s: %w", table, err)
-			}
+		if err := lockStoredSpace(ctx, q); err != nil {
+			return s, err
 		}
-	}
-	if err := q.QueryRow(ctx, `SELECT count(*) FROM graph_cluster_centroid`).Scan(&s.centroids); err != nil {
-		return s, fmt.Errorf("embedmigration: serving: read the centroids: %w", err)
 	}
 	var hasOld bool
 	if err := q.QueryRow(ctx,
@@ -335,19 +370,17 @@ func readStoredSpace(ctx context.Context, q Querier, model string, locked bool) 
 		old = `count(*) FILTER (WHERE embedding_old IS NOT NULL)`
 		where += ` OR embedding_old IS NOT NULL`
 	}
-	rows, err := q.Query(ctx, `SELECT embed_model, count(*) FILTER (WHERE embedding IS NOT NULL),
+	rows, err := q.Query(ctx, `SELECT scope, embed_model, count(*) FILTER (WHERE embedding IS NOT NULL),
 		       count(*) FILTER (WHERE embedding_next IS NOT NULL), `+old+`
-		  FROM context_blocks WHERE `+where+` GROUP BY embed_model`)
+		  FROM context_blocks WHERE `+where+` GROUP BY scope, embed_model ORDER BY scope, embed_model`)
 	if err != nil {
 		return s, fmt.Errorf("embedmigration: serving: read the stored vectors: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var label *string
-		var n, next, oldN int64
-		if err := rows.Scan(&label, &n, &next, &oldN); err != nil {
-			return s, fmt.Errorf("embedmigration: serving: read the stored vectors: %w", err)
-		}
+	var others []TenantVectors
+	var scope string
+	var label *string
+	var n, next, oldN int64
+	if _, err := pgx.ForEachRow(rows, []any{&scope, &label, &n, &next, &oldN}, func() error {
 		s.next += next
 		s.old += oldN
 		switch {
@@ -359,22 +392,57 @@ func readStoredSpace(ctx context.Context, q Querier, model string, locked bool) 
 		case *label == model:
 			s.own += n
 		default:
-			s.other[*label] += n
+			others = append(others, TenantVectors{Scope: scope, Model: *label, Vectors: n})
 		}
-	}
-	if err := rows.Err(); err != nil {
+		return nil
+	}); err != nil {
 		return s, fmt.Errorf("embedmigration: serving: read the stored vectors: %w", err)
 	}
-	return s, nil
+	return s, s.takeOthers(ctx, q, model, others)
+}
+
+// takeOthers books the vectors of other labels than model's: a tenant's own
+// where an embed row of the block's tenant writes the label, else another's.
+// The rows are read only when there is such a vector.
+func (s *storedSpace) takeOthers(ctx context.Context, q Querier, model string, others []TenantVectors) error {
+	if len(others) == 0 {
+		return nil
+	}
+	rows, err := readEmbedRows(ctx, q)
+	if err != nil {
+		return err
+	}
+	proven, err := provenLabels(ctx, q, rows, model)
+	if err != nil {
+		return err
+	}
+	scopes, labels, err := spaceLabels{rows: rows, proven: proven}.tenantLabels(ctx, q)
+	if err != nil {
+		return err
+	}
+	own := map[[2]string]bool{}
+	for i := range scopes {
+		own[[2]string{scopes[i], labels[i]}] = true
+	}
+	for _, o := range others {
+		if own[[2]string{o.Scope, o.Model}] {
+			s.tenants = append(s.tenants, o)
+		} else {
+			s.other[o.Model] += o.Vectors
+		}
+	}
+	return nil
 }
 
 // refusal is the refusal s calls for when model is named, nil when it may be:
-// a vector of another label or without one first, then the columns of a
-// migration, then centroids while no vector is stored.
-func (s storedSpace) refusal(model string) error {
+// a vector of another label or without one first, then a tenant's own without
+// the operator's statement (tenantRows), then the columns of a migration.
+func (s storedSpace) refusal(model string, tenantRows bool) error {
 	switch {
 	case len(s.other) > 0 || s.unlabelled > 0:
 		return fmt.Errorf("%w (context_blocks.embedding holds %s) — %s", ErrNameServingVectorsOfAnother, s.labels(model), s.wayOfAnother(model))
+	case len(s.tenants) > 0 && !tenantRows:
+		return fmt.Errorf("%w (context_blocks.embedding holds %s)", ErrNameServingTenantVectors, s.labels(model))
 	case s.next > 0 || s.old > 0:
 		var held, ways []string
 		if s.next > 0 {
@@ -386,16 +454,13 @@ func (s storedSpace) refusal(model string) error {
 			ways = append(ways, "embedding_old is the rollback anchor of a confirmed migration: ctx admin embed-migration cleanup drops it")
 		}
 		return fmt.Errorf("%w (vectors in %s) — %s; then name the model", ErrNameServingMigrationColumns, strings.Join(held, ", "), strings.Join(ways, "; "))
-	case s.own == 0 && s.centroids > 0:
-		return fmt.Errorf("%w (%d centroid(s)) — the overview rebuild (ctx manage overview-rebuild-start) removes a centroid whose partition is gone "+
-			"and builds one again from the vectors of its partition once that holds vectors; beside vectors that all carry the model's label the naming "+
-			"keeps them", ErrNameServingCentroidsAlone, s.centroids)
 	}
 	return nil
 }
 
 // labels counts the vectors of the serving column per label: the other
-// labels in order, those without a label, the model's.
+// labels in order, those without a label, the tenants' own per scope, the
+// model's.
 func (s storedSpace) labels(model string) string {
 	keys := make([]string, 0, len(s.other))
 	for k := range s.other {
@@ -408,6 +473,9 @@ func (s storedSpace) labels(model string) string {
 	}
 	if s.unlabelled > 0 {
 		parts = append(parts, fmt.Sprintf("%d vector(s) without a model label", s.unlabelled))
+	}
+	for _, t := range s.tenants {
+		parts = append(parts, fmt.Sprintf("%d vector(s) of %q in %s, written by the tenant's own row", t.Vectors, t.Model, t.Scope))
 	}
 	if s.own > 0 {
 		parts = append(parts, fmt.Sprintf("%d vector(s) of %q", s.own, model))
@@ -424,13 +492,14 @@ func (s storedSpace) labels(model string) string {
 // migration does not take a column whose live blocks hold vectors of two
 // registered models either.
 func (s storedSpace) wayOfAnother(model string) string {
-	if s.own == 0 && s.unlabelled == 0 && len(s.other) == 1 {
+	if s.own == 0 && s.unlabelled == 0 && len(s.tenants) == 0 && len(s.other) == 1 {
 		for other := range s.other {
 			return fmt.Sprintf("every vector is %q's: name that model (once registered and calibrated), or move the column to %q by a re-embed migration from it "+
 				"(ctx admin embed-migration create --from %s --to %s --backend <row>), whose confirm names %q (docs/operations.md, migration 202)", other, model, other, model, model)
 		}
 	}
-	return "no command names a serving model over vectors of more than one label, or over a vector whose model is not recorded, and a re-embed migration " +
+	return "no command names a serving model over vectors of more than one label (but those a tenant's own embed row writes), " +
+		"or over a vector whose model is not recorded, and a re-embed migration " +
 		"refuses a column whose live blocks hold vectors of two registered models; a live block is embedded again by the embed rows when its title or " +
 		"content changes, an archived one keeps its vector until a purge removes the block (docs/operations.md, \"A new installation names its serving model\")"
 }

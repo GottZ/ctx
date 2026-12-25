@@ -759,13 +759,58 @@ def test_the_legacy_spelling_of_allow_private_urls_is_locked_like_the_key():
 @pytest.mark.parametrize("key", ["auto_local_for_private_urls", "camofox", "camofox.anything", "cdp_url",
                                  "chromium_args", "cloud_provider", "command_timeout", "dialog_policy",
                                  "dialog_timeout_s", "engine", "executable_path", "headed", "inactivity_timeout",
-                                 "real_profile_autoclose", "real_profile_pin", "use_gateway", "use_real_profile",
-                                 "user_data_dir"])
+                                 "real_profile_autoclose", "real_profile_browser", "real_profile_pin", "use_gateway",
+                                 "use_real_profile", "user_data_dir"])
 def test_the_browser_keys_hermes_reads_in_its_browser_tools_are_allowed_one_by_one(key):
     """``browser`` is read key by key, as ``voice`` is: besides the locked ``allow_private_urls`` Hermes reads its keys
     in the sessions of its browser tools, the CLI and the dashboard (every key of the block in Hermes 0.23.2, 1.0.4 to
     1.0.6 and main, with ``cloud_provider`` and ``use_gateway``, which Hermes reads without a default)."""
     assert classify(f"browser.{key}") == ALLOWED
+
+
+@pytest.mark.parametrize("value", ["", None, "brave", "no-browser", [], ["chrome"], {}, {"chrome": 1}, True],
+                         ids=["empty", "null", "brave", "unknown", "empty_list", "list", "empty_mapping", "mapping", "true"])
+def test_the_choice_of_a_browser_is_no_finding_and_opens_nothing_beside_it(value):
+    """``browser.real_profile_browser`` (Hermes main ccf7a54a5d31): Hermes takes a name it knows, refuses one it does not
+    and reads anything that is no text as the system's browser: in a session only while ``use_real_profile`` is on and a
+    browser tool runs, else for the operator's own command line, Desktop app and dashboard. Red on 4.2.11: every value
+    was a finding, Hermes' own default included."""
+    assert findings(base(browser={"real_profile_browser": value}), context=CTX) == []
+    found = findings(base(browser={"real_profile_browser": value, "allow_private_urls": True}), context=CTX)
+    assert paths(found) == [("browser.allow_private_urls", LOCKED)]
+
+
+@pytest.mark.parametrize("value", [0, None, "", 40, -1, "7", 0.5, "$5", True, [], [5], {}, {"a": 1}, "inf"], ids=repr)
+@pytest.mark.parametrize("key", ["max_tasks_per_call", "max_cost_usd_per_call"])
+def test_the_limits_of_a_delegation_call_are_no_finding_and_open_nothing_beside_them(key, value):
+    """``delegation.max_tasks_per_call`` and ``max_cost_usd_per_call`` (Hermes main ce69b19d5a11): a member's turn has no
+    delegate_task (tests/contract/test_member_profile_reach.py), so no value of them counts, and no value of them takes the
+    two lists away that keep the tool out."""
+    assert classify(f"delegation.{key}") == ALLOWED
+    assert findings(base(delegation={key: value}), context=CTX) == []
+    without = base(delegation={key: value})
+    del without["platform_toolsets"]
+    assert paths(findings(without, context=CTX)) == [("platform_toolsets.discord", REQUIRED)]
+
+
+@pytest.mark.parametrize("key", ["max_concurrent_children", "max_tasks_per_call", "max_cost_usd_per_call", "max_spawn_depth"])
+def test_an_infinite_number_in_the_delegation_block_is_refused(key):
+    """Hermes' ``int()`` fails on it with an ``OverflowError`` nothing catches: with ``max_concurrent_children: .inf`` in
+    each round of a member's tool calls. Red on 4.2.12: each passed."""
+    for value in (float("inf"), float("-inf")):
+        found = findings(base(delegation={key: value}), context=CTX, unlocked=["delegation"])
+        assert paths(found) == [(f"delegation.{key}", LOCKED)] and "infinite" in found[0].text
+        assert "remove the key" in found[0].text
+
+
+@pytest.mark.parametrize("value, refused", [(2, True), ("2", True), (3.5, True), (99, True), (1, False), (0, False), (-1, False),
+                                            (1.9, False), (True, False), ("many", False), (None, False), ("", False),
+                                            ([2], False), ({"a": 2}, False)], ids=repr)
+def test_more_than_one_level_of_subagents_is_refused(value, refused):
+    """``delegation.max_spawn_depth`` as Hermes reads it (``int()``, 1 for what is no number). Red on 4.2.12: each passed."""
+    found = findings(base(delegation={"max_spawn_depth": value}), context=CTX, unlocked=["delegation.max_spawn_depth"])
+    assert paths(found) == ([("delegation.max_spawn_depth", LOCKED)] if refused else [])
+    assert all("remove the key, or set it to 1" in f.text for f in found)
 
 
 def test_a_browser_key_hermes_adds_is_not_classified():
@@ -1275,6 +1320,28 @@ def test_a_key_that_holds_a_dot_has_a_path_of_its_own_and_is_not_offered_as_the_
     assert findings(base(approvals={"a.b": 1}), context=CTX, unlocked=["approvals.a.b", 'approvals."a.b"']) == literal
     both = findings(base(approvals={"a.b": 1, "a": {"b": 1}}), context=CTX)
     assert len({f.path for f in both}) == 2, both
+
+
+def test_a_reference_hides_no_finding_of_another_key_whose_path_reads_alike():
+    """A key that holds a quotation mark can get the text of one that holds a dot (the review of #793): ``'"a'`` with
+    ``'b"'`` in it and ``a.b`` are both ``approvals."a.b"``. The rule that a ``${...}`` reference's locked finding stands
+    for the unclassified one of the same key compared that text, and the other key's finding was not shown until the
+    reference was gone. Red on 4.2.8: one finding."""
+    config = base(approvals={"a.b": 1, '"a': {'b"': "${X}"}})
+    found = [f for f in findings(config, context=CTX) if f.path == 'approvals."a.b"']
+    assert sorted((f.kind, f.keys) for f in found) == [(LOCKED, ("approvals", '"a', 'b"')),
+                                                       (UNCLASSIFIED, ("approvals", "a.b"))], found
+
+
+def test_every_finding_of_a_configuration_carries_its_keys():
+    """What compares findings compares their keys: each finding has them, also one for a value the plugin writes that is
+    missing or another, and their text is the finding's path."""
+    config = base(terminal={"cwd": "/elsewhere"}, cron={"x": 1}, hooks={"a": "b"}, approvals={"a.b": "${X}"},
+                  agent={"disabled_toolsets": "text"}, stt="", gateway={"x": {"y": 1}})
+    config["memory"].pop("memory_enabled")
+    found = findings(config, context=Context(workspace=WS, toolsets_off=frozenset({"terminal"})))
+    assert {f.kind for f in found} == {LOCKED, REQUIRED, UNCLASSIFIED} and len(found) >= 8, found
+    assert [f for f in found if not f.keys or allowed.dotted(f.keys) != f.path] == []
 
 
 @pytest.mark.parametrize("key", ["", "*", " x", "x "], ids=repr)

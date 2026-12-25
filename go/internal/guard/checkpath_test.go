@@ -50,7 +50,7 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 	// blockD is missing from the answer: index.
 
 	exactStmt := `\+ 0\s+LIMIT 1`
-	for _, step := range []struct {
+	for i, step := range []struct {
 		id    string
 		match string
 	}{
@@ -59,6 +59,9 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 		{blockC, exactStmt},
 		{blockD, `FROM ctx_guard_check\(`},
 	} {
+		if i > 0 {
+			expectNoSwapWaits(mock)
+		}
 		expectSavepoint(mock, step.id)
 		index := step.match != exactStmt
 		if index {

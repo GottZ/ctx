@@ -233,11 +233,12 @@ const pickClaimGrace = 1 * time.Minute
 // CooldownTransientMinutes itself stays what it is for the explicit error
 // paths (keyword generation exhausted, eval failure, temporal failure): those
 // are post-cycle retry delays, not claims.
-func PickClaimTTL(r *Router) time.Duration {
-	if claim := CycleTimeoutFor(r) + pickClaimGrace; claim > CooldownTransientMinutes*time.Minute {
-		return claim
-	}
-	return CooldownTransientMinutes * time.Minute
+func PickClaimTTL(r *Router) time.Duration { return ClaimTTL(CycleTimeoutFor(r)) }
+
+// ClaimTTL is PickClaimTTL for a caller that holds the configured
+// dream.cycle_timeout (0: the package default) and no router.
+func ClaimTTL(cycle time.Duration) time.Duration {
+	return max(CycleTimeoutOf(cycle)+pickClaimGrace, CooldownTransientMinutes*time.Minute)
 }
 
 // CycleTimeoutFor is CycleTimeoutOf for callers that hold the cycle's router:
@@ -480,8 +481,9 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 			// abandoned: it re-dreams later on the curve, and after the cap,
 			// the factor or the budget is raised the next cycle links it
 			// normally.
-			logInertEval(err, block.ID, opts, r)
-			_ = SetDreamCooldown(ctx, pool, block, true /* inert: cap hit twice, or no room */, backoff)
+			// One exception: a prompt only the windows of the rows have no room
+			// for is no statement about the block (ErrEvalNoWindow).
+			bookEvalWithoutAnswer(ctx, pool, block, err, opts, r, backoff)
 			return 0, err
 		} else {
 			slog.Warn("dream: evaluation failed", "block_id", block.ID, "error", err)
@@ -616,9 +618,28 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 // five minutes could change: its answer was cut at the output cap twice
 // (ErrOutputCapHit), or its prompt has no room for a candidate and no call
 // was made (ErrEvalNoRoom, #745). RunDreamCycle books both as a
-// completed-but-inert eval instead of the transient cooldown.
+// completed-but-inert eval instead of the transient cooldown, except where the
+// room is missing in the rows' windows alone (bookEvalWithoutAnswer).
 func evalEndsInert(err error) bool {
 	return errors.Is(err, ErrOutputCapHit) || errors.Is(err, ErrEvalNoRoom)
+}
+
+// bookEvalWithoutAnswer books an evaluation evalEndsInert reports: as a
+// completed-but-inert one, or, where no window of the rows holds its prompt
+// (ErrEvalNoWindow, #745), as none. That block waits the first step of the
+// back-off curve, without a count and without its inert mark, and is
+// evaluated once a row holds it: a missing row must not push a block up the
+// curve, and five minutes would ask about the same prompt all day.
+func bookEvalWithoutAnswer(ctx context.Context, pool *pgxpool.Pool, block *BlockInfo, err error, opts llm.Options, r *Router, bc BackoffConfig) {
+	if !errors.Is(err, ErrEvalNoWindow) {
+		logInertEval(err, block.ID, opts, r)
+		_ = SetDreamCooldown(ctx, pool, block, true /* inert: cap hit twice, or no room */, bc)
+		return
+	}
+	wait := bc.effectiveCooldownHours(0, false)
+	slog.Warn("dream: no dream row's window holds the eval prompt, the block waits and no evaluation is counted",
+		"block_id", block.ID, "wait_hours", wait)
+	_ = SetDreamCooldownMinutes(ctx, pool, block, int(math.Ceil(wait*60)))
 }
 
 // logInertEval is the WARN line of an evaluation evalEndsInert books.
@@ -634,7 +655,9 @@ func logInertEval(err error, blockID string, opts llm.Options, r *Router) {
 }
 
 // PromoteToCanonical upgrades a block to 'canonical' if it meets all criteria:
-// quality_score >= 0.8, no inbound supersedes, lifecycle_state = 'knowledge'.
+// quality_score >= 0.8, no inbound supersedes, lifecycle_state = 'knowledge',
+// and an outbound supersedes that stands: the cycle's verdict alone is none,
+// since its link is not written over a target rewritten meanwhile (issue #452).
 //
 // Welle 46 Convention-Switch (2026-05-22): under the English convention
 // "A supersedes B" → A=source=newer, B=target=outdated. A block is OUTDATED
@@ -652,6 +675,10 @@ func PromoteToCanonical(ctx context.Context, pool *pgxpool.Pool, blockID string)
 		  AND NOT EXISTS (
 			SELECT 1 FROM context_dream_links
 			WHERE target_block_id = $1 AND relationship = 'supersedes'
+		  )
+		  AND EXISTS (
+			SELECT 1 FROM context_dream_links
+			WHERE source_block_id = $1 AND relationship = 'supersedes'
 		  )`,
 		blockID,
 	)
@@ -947,10 +974,16 @@ func ComputeBackoffStats(ctx context.Context, pool *pgxpool.Pool, scopes, linkab
 // govern the corpus for up to the old cap. Called by the manage action
 // dream-backoff-restamp right after a dream.backoff_* save.
 //
-// Transient claim stamps (an in-flight worker claim or a transient-error
-// retry, both minutes-scale) are recognized by their sub-hour span — the
-// curve's floor is 1h, SetDreamCooldownMinutes writes 5m — and left alone:
-// restamping a live claim would let a sibling worker pick the same block.
+// Two kinds of stamps are no booking under a policy and are left alone. The
+// retry after a transient error lies minutes after the check it was written with:
+// a span below an hour, the curve's floor. A worker's claim (PickBlock) ends at
+// most claim (PickClaimTTL) from now, whatever dream_checked_at says: the pick
+// leaves that at the block's last cycle, days ago for a block that was dreamed
+// before, so its span says nothing (issue #536). Restamping a live claim would
+// let a sibling worker pick the same block. A booking that falls due within claim
+// is left alone with them: the block is due in minutes either way. A claim
+// written before dream.cycle_timeout was lowered can end later than claim.
+//
 // A new stamp landing in the past simply makes the block eligible now; the
 // scheduler pulls it on its normal cadence. A stamp that changed since the
 // statement read it is left alone: a title or content write cleared it (issue
@@ -958,14 +991,15 @@ func ComputeBackoffStats(ctx context.Context, pool *pgxpool.Pool, scopes, linkab
 // non-nil empty scopes
 // (windowClosed) restamps nothing and runs no statement; nil keeps the
 // unchanged statement.
-func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []string, bc BackoffConfig) (restamped, skippedTransient int64, err error) {
+func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []string, bc BackoffConfig, claim time.Duration) (restamped, skippedTransient int64, err error) {
 	if windowClosed(scopes) {
 		return 0, 0, nil
 	}
 	off := bc.InertOffset
 	row := pool.QueryRow(ctx,
 		`WITH eligible AS (
-			SELECT id, dream_cooldown_until, (dream_cooldown_until - dream_checked_at) < interval '1 hour' AS transient
+			SELECT id, dream_cooldown_until, (dream_cooldown_until - dream_checked_at) < interval '1 hour'
+			       OR dream_cooldown_until BETWEEN now() AND now() + ($11 * interval '1 second') AS transient
 			FROM context_blocks
 			WHERE dream_checked_at IS NOT NULL
 			  AND dream_cooldown_until IS NOT NULL
@@ -987,7 +1021,7 @@ func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []
 		)
 		SELECT (SELECT count(*) FROM upd), (SELECT count(*) FROM eligible WHERE transient)`,
 		scopes, linkable, bc.MinHours, bc.Factor, bc.Grace, bc.CapHours, bc.Mode,
-		off, float64(CooldownInertDays), float64(CooldownActiveDays),
+		off, float64(CooldownInertDays), float64(CooldownActiveDays), int(math.Ceil(claim.Seconds())),
 	)
 	if err := row.Scan(&restamped, &skippedTransient); err != nil {
 		return 0, 0, fmt.Errorf("dream: backoff restamp: %w", err)
@@ -1009,10 +1043,8 @@ func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []
 // (block's title and content) and are written only while the block holds it
 // (issue #452). A write that replaced it meanwhile has cleared the cooldown
 // (store.InvalidateEmbeddingTx), so the new text is due at once, or another
-// worker has claimed it already, and its claim stays. dream_checked_at is
-// written either way: it is no statement about the text but the block's place
-// in the pick's order, and a block rewritten during each of its cycles would
-// otherwise stay the first one picked.
+// worker has claimed it already, and its claim stays, dream_checked_at included
+// (checkedAtSQL).
 func SetDreamCooldown(ctx context.Context, pool *pgxpool.Pool, block *BlockInfo, inert bool, bc BackoffConfig) error {
 	off := 0
 	if inert {
@@ -1021,7 +1053,7 @@ func SetDreamCooldown(ctx context.Context, pool *pgxpool.Pool, block *BlockInfo,
 	read := block.textVersion()
 	return bookCooldown(ctx, pool, block.ID,
 		`UPDATE context_blocks SET
-			dream_checked_at = now(),
+			dream_checked_at = `+checkedAtSQL("content_hash = $11 AND title = $12")+`,
 			dream_eval_count = CASE WHEN content_hash = $11 AND title = $12 THEN dream_eval_count + 1 ELSE dream_eval_count END,
 			dream_last_inert = CASE WHEN content_hash = $11 AND title = $12 THEN $8::bool ELSE dream_last_inert END,
 			dream_cooldown_until = CASE WHEN content_hash = $11 AND title = $12 THEN now() + GREATEST(1.0, LEAST($5::float8,
@@ -1048,12 +1080,24 @@ func SetDreamCooldownMinutes(ctx context.Context, pool *pgxpool.Pool, block *Blo
 	read := block.textVersion()
 	return bookCooldown(ctx, pool, block.ID,
 		`UPDATE context_blocks SET
-			dream_checked_at = now(),
+			dream_checked_at = `+checkedAtSQL("content_hash = $3 AND title = $4")+`,
 			dream_cooldown_until = CASE WHEN content_hash = $3 AND title = $4 THEN now() + interval '1 minute' * $2 ELSE dream_cooldown_until END
 		WHERE id = $1
 		RETURNING content_hash = $3 AND title = $4`,
 		block.ID, minutes, read.ContentHash, read.Title,
 	)
+}
+
+// checkedAtSQL is the dream_checked_at a booking writes; same is its condition
+// that the block still holds the text the cycle picked. The stamp is no statement
+// about the text but the block's place in the pick's order, so it moves for a
+// replaced text as well: a block rewritten during each of its cycles would
+// otherwise stay the first one picked. Only where another worker has booked the
+// new text by now (its cooldown stands) that worker's stamp stays: the restamp
+// tells a regular booking from a transient one by the time between the two
+// (issue #452).
+func checkedAtSQL(same string) string {
+	return `CASE WHEN ` + same + ` OR dream_cooldown_until IS NULL THEN now() ELSE dream_checked_at END`
 }
 
 // bookCooldown runs one of the two statements above, which answers whether

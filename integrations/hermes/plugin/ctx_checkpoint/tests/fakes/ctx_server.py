@@ -18,7 +18,7 @@ switches on the server object: echo missing or wrong, latency per route, 429 per
 without C-1 (headers ignored, ``whoami`` without the new fields) and without C-4 (``ids`` ignored).
 
 Answer forms: ``/api/query`` ``{"success", "answer", "sources"}``, ``/api/search`` ``{"success",
-"results"}``, ``/api/store`` ``{"success", "block"}``, ``/api/manage`` ``get`` ``{"action": "get",
+"results", "filters"}``, ``/api/store`` ``{"success", "block"}``, ``/api/manage`` ``get`` ``{"action": "get",
 "success": true, "block": {...}, "graph_visible": ...}`` (a miss: 200 ``{"success": false, "error":
 "Block not found"}``) and with ``ids`` ``{"action": "get", "success": true, "blocks": [block | {"id",
 "code", "error"[, "matches"]}]}``. Refusals of ctx's write surfaces and of the narrowing carry a ``code``;
@@ -378,7 +378,10 @@ class FakeCtx:
             return 200, {"success": True, "answer": "", "sources": hits}, echo
         if (method, path) == ("POST", "/api/search"):
             hits = self._visible(read_set, body.get("types_exclude"))
-            return 200, {"success": True, "results": hits}, echo
+            filters: dict[str, Any] = {}
+            if body.get("title"):  # go:context_search.go:308: an exact filter, echoed when it was given
+                hits, filters = [h for h in hits if h["title"] == body["title"]], {"title": body["title"]}
+            return 200, {"success": True, "results": hits, "filters": filters}, echo
         if (method, path) == ("POST", "/api/store"):
             return self._store(key, body, narrowed, echo)
         if (method, path) == ("POST", "/api/manage"):

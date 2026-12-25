@@ -210,12 +210,19 @@ internal/store/resolve_sources.go	SourceSet.readFound	# wartet: E01-2 C (C2-12) 
 internal/store/resolve_sources.go	classifyRest	# wartet: E01-2 C (C2-12) — DB-Hälfte des Gen-1-Vertrags (resolve_sources.go:202), Aufrufer fehlt
 internal/store/temporal_testhook.go	SetTemporalExtractionForTest	# Test-Naht auf temporalExtraction (Issue #466 P8, #434 Zähler je Schreiben); nur mit -tags=integration gebaut, damit die handler-Integrationstests sie erreichen, 0 Prod by design
 internal/store/tenant.go	CreateTenant	# E02-3 A: Pool-Wrapper um CreateTenantTx (Prod-Bootstrap); 16 Aufrufe in 9 Integrationstests
+internal/testalloc/testalloc.go	Alloc.minus	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
 internal/testalloc/testalloc.go	EveryAllocation	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
 internal/testalloc/testalloc.go	Frame	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
 internal/testalloc/testalloc.go	In	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
+internal/testalloc/testalloc.go	Own	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
+internal/testalloc/testalloc.go	functions	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
+internal/testalloc/testalloc.go	own	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
 internal/testalloc/testalloc.go	profiled	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
+internal/testdb/clienttool.go	Paste	# testdb: integration-getaggtes Einfügen der Anweisungen eines Vertragsfunds in psql (PR #874), 0 Prod
 internal/testdb/clienttool.go	RestoreIntoFreshDB	# testdb: integration-getaggter Umzug einer Test-DB durch pg_dump/pg_restore (issues #666, #693), 0 Prod
 internal/testdb/clienttool.go	RunClientTool	# testdb: integration-getaggter Aufruf von pg_dump/pg_restore im Testcontainer (issue #351), 0 Prod
+internal/testdb/clienttool.go	inContainer	# testdb: gemeinsamer Aufruf hinter RunClientTool und Paste (PR #874), 0 Prod
+internal/testdb/collation.go	SetupTestDBLinguistic	# testdb: integration-getaggte Test-DB mit sprachlicher Kollation wie das Produktions-Cluster (issue #525), 0 Prod
 internal/testdb/commithold.go	CommitHold.Release	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
 internal/testdb/commithold.go	CommitHold.TraceBatchEnd	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
 internal/testdb/commithold.go	CommitHold.TraceBatchQuery	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
@@ -226,13 +233,25 @@ internal/testdb/commithold.go	CommitHold.Wait	# testdb: integration-getaggter Ha
 internal/testdb/commithold.go	CommitHold.arm	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
 internal/testdb/commithold.go	HoldCommitPool	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
 internal/testdb/commithold.go	WaitBlockedBy	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
+internal/testdb/keydelete.go	KeyDeleteFiresFirst	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	LockWatcher.StartDelete	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	LockWatcher.Wait	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	NewLockWatcher	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	NewProjectHold	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	OwnConn	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	ProjectHold.Hold	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	keyDeleteTriggerOrder	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	recreateForeignKeys	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/dates.go	WantBlockDates	# testdb: integration-getaggte Prüfung der Datumsspeicher eines Blocks (issue #451), 0 Prod
 internal/testdb/explain.go	ExplainCustom	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	ExplainGeneric	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	PlanCost.String	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	parsePlanCost	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	sqlLiteral	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
+internal/testdb/hangguard.go	HangGuard	# testdb: integration-getaggter Kontext für Aufrufe, die aufeinander warten, endet mit dem Test oder nach zwei Minuten Stillstand (issue #369), 0 Prod
 internal/testdb/planner.go	WithRandomPageCost	# testdb: integration-getaggter Pool mit random_page_cost 1.1/4 für die Kosten-Pins (issues #512, #513), 0 Prod
 internal/testdb/planner.go	WithSessionSettings	# testdb: integration-getaggter Pool mit Sitzungs-Settings für die Kosten-Pins (issues #512, #513), 0 Prod
+internal/testdb/session.go	ownSession	# testdb: integration-getaggtes Container-/Template-DB-Setup, eigene Testcontainers-Sitzung je Test-Binary, 0 Prod
 internal/testdb/setup.go	SetupSeededTestDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	SetupTestDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	SetupTestDBUpTo	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
@@ -242,11 +261,10 @@ internal/testdb/setup.go	buildSeeded	# testdb: integration-getaggtes Container-/
 internal/testdb/setup.go	buildShared	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	dsnForDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	ensureShared	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
-internal/testdb/setup.go	isReaperReuseTimeout	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	newDatabase	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	prepareDatabase	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	runPostgres	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
-internal/testdb/setup.go	startContainer	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
+internal/testdb/setup.go	wantSyncMapMarks	# testdb: Prüfung jeder Test-DB am Testende auf eine Zuordnung, die ahead ist und es nicht sagt (Migration 213, issue #509), 0 Prod
 internal/testdb/settingwatch.go	SettingWatch.BeforeNext	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
 internal/testdb/settingwatch.go	SettingWatch.PIDs	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
 internal/testdb/settingwatch.go	SettingWatch.Take	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
@@ -254,6 +272,7 @@ internal/testdb/settingwatch.go	SettingWatch.TraceQueryEnd	# testdb: integration
 internal/testdb/settingwatch.go	SettingWatch.TraceQueryStart	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
 internal/testdb/settingwatch.go	WatchSetting	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
 internal/testdb/sidebyside.go	ExecSideBySide	# testdb: integration-getaggter Seed-Helfer, führt die INSERTs einer großen Fixture gleichzeitig aus (CI-Laufzeit, #808), 0 Prod
+internal/testgoroutine/testgoroutine.go	Baseline.Left	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testgoroutine/testgoroutine.go	Baseline.Len	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testgoroutine/testgoroutine.go	Baseline.New	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testgoroutine/testgoroutine.go	Baseline.Own	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
@@ -266,8 +285,19 @@ internal/testgoroutine/testgoroutine.go	Own	# testgoroutine: Testhelfer der Goro
 internal/testgoroutine/testgoroutine.go	Take	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testgoroutine/testgoroutine.go	TakeSettled	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testrefused/hold_unix.go	hold	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
+internal/testrefused/hold_unix.go	bindLoopback	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve.go	Port.Addr	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve.go	Port.Listen	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve.go	Reserve	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve_linux.go	listenReserved	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve_linux.go	reserve	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve_linux.go	setReusePort	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
 internal/testrefused/testrefused.go	Addr	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
 internal/testrefused/testrefused.go	URL	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
+internal/testtree/testtree.go	Scratch	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
+internal/testtree/testtree.go	WalkDir	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
+internal/testtree/testtree.go	moduleRoot	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
+internal/testtree/testtree.go	scratchIn	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
 migrations/fold.go	IsFolded	# Prod iteriert Folded() (store/migrations.go:268, check.go:164); IsFolded nur in fold_test.go:84/87
 migrations/fold.go	Section	# Nur Tests lesen Migrations-SQL über Section (fold_test.go:34 + 33 Integrationstests); Runner nutzt FS
 internal/gatewaylimits/gatewaylimits.go	FieldError.Error	# W06-15: FieldError erfüllt error für Tests und %v-Logs; die Handler schreiben Field/Code/Msg einzeln (400 + param)

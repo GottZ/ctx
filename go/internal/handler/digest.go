@@ -20,7 +20,15 @@ type DigestHandler struct {
 	pool       *pgxpool.Pool
 	blocktypes *blocktype.Registry
 	cfg        ConfigStore
+	// mapWritten hears of the topic map a request wrote and the read window it
+	// was written over (OnMapWritten); nil tells nobody.
+	mapWritten func(mapID string, window []string)
 }
+
+// OnMapWritten sets who hears of a topic map a request wrote: the scheduler,
+// whose background digest writes the same row over the tenant's own window
+// (events.Scheduler.DigestMapWritten). Set at boot, before the first request.
+func (h *DigestHandler) OnMapWritten(f func(mapID string, window []string)) { h.mapWritten = f }
 
 // NewDigestHandler creates a new DigestHandler. blocktypes feeds the T4
 // topic-map classify hook (registry snapshot, never the compiled-in set); cfg
@@ -95,6 +103,10 @@ func (h *DigestHandler) HandleDigest(w http.ResponseWriter, r *http.Request) {
 			"success": false, "error": "Digest generation failed",
 		})
 		return
+	}
+
+	if res.MapID != "" && h.mapWritten != nil {
+		h.mapWritten(res.MapID, window)
 	}
 
 	// Root map (W-D). A failure here does not fail the request: the topic map

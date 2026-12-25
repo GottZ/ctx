@@ -393,10 +393,11 @@ type DisplacedSetting struct {
 // UpsertSettingStampedDisplacing is UpsertSetting for a cosine-scale key
 // (migration 202, config.IsCosineScale): in the same statement the row is
 // stamped with the serving embedding model read in tx (metadata.embed_model)
-// — the value counts only for the model it was written under. While no model
-// serves the stamp is left as it is: a write that read "none" and commits
-// after a first confirm stamped the row keeps that stamp (the value was
-// written for the model the column held). One statement, so the write leaves
+// — the value counts only for the model it was written under, the one that
+// serves at the commit: tx holds the stamp gate from here on
+// (embedmigration.ServingModelForStamp, issue #651, point 10). While no model
+// serves the stamp is left as it is; a first confirm that waited for this
+// write then stamps the row. One statement, so the write leaves
 // one audit row. It returns the value it replaced when that was written under
 // another model than the one it stamps now: a row holds one value per (key,
 // scope), so that model's value is gone from it — after a rollback to the
@@ -408,7 +409,13 @@ type DisplacedSetting struct {
 // old.*): the row the upsert met, also one another write inserted after this
 // one read the serving model (issue #660, point 4).
 func UpsertSettingStampedDisplacing(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) (*DisplacedSetting, error) {
-	model, err := embedmigration.ReadServingModel(ctx, tx)
+	// The request's key before the stamp gate, as in every write that names a
+	// scope (holdRequestKey): a write that waits for a key step then keeps no
+	// confirm waiting. upsertSetting's own call finds it held.
+	if err := holdRequestKey(ctx, tx, scope); err != nil {
+		return nil, err
+	}
+	model, err := embedmigration.ServingModelForStamp(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
 	}
@@ -451,7 +458,7 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 		return nil, fmt.Errorf("settings: value must be valid JSON")
 	}
 	// The request's key first (issue #555, holdRequestKey): the row names a scope.
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, scope); err != nil {
 		return nil, err
 	}
 

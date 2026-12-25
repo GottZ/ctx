@@ -129,13 +129,22 @@ func decideInput(b BlockInfo) decideBlockInput {
 		Scope: b.Scope, Sensitivity: string(b.Sensitivity), UpdatedAt: b.UpdatedAt, CreatedAt: b.CreatedAt}
 }
 
-// decideEvalInputs are the inputs of BenchBuildDecideEvalPromptVariant.
+// The inputs of every dream builder carry its budget: the runes the rows of
+// the call gave its pass (Router.promptBudget, #745), without which the same
+// inputs would render another prompt. A row from before it, without the key,
+// was rendered at the pipeline's ceiling.
+
+// decideEvalInputs are the inputs of buildDecideEvalPrompt
+// (BenchBuildDecideEvalPromptVariant at the ceiling).
 type decideEvalInputs struct {
 	Source    decideBlockInput `json:"source"`
 	Candidate decideBlockInput `json:"candidate"`
+	Budget    int              `json:"budget"`
 }
 
-// decideRecurrenceInputs are the inputs of BenchBuildDecideRecurrencePrompt.
+// decideRecurrenceInputs are the inputs of buildRecurrencePromptWith and
+// buildDecideRecurrencePrompt (BenchBuildDecideRecurrencePrompt at the
+// ceiling).
 // TargetText is the text the builder takes, cut where phase 1 reads it;
 // TargetContent is the target whole where that cut took something (#698 point
 // 17), so that every shown block is in the inputs whole.
@@ -146,22 +155,24 @@ type decideRecurrenceInputs struct {
 	TargetText    string           `json:"target_text"`
 	TargetContent string           `json:"target_content,omitempty"`
 	TitleSim      float64          `json:"title_sim"`
+	Budget        int              `json:"budget"`
 }
 
 // recurrenceInputs are the inputs of a recurrence confirm of source and c.
-func recurrenceInputs(source BlockInfo, c recurrenceCandidate) decideRecurrenceInputs {
+func recurrenceInputs(source BlockInfo, c recurrenceCandidate, budget int) decideRecurrenceInputs {
 	return decideRecurrenceInputs{Source: decideInput(source), TargetID: c.TargetID, TargetTitle: c.TargetTitle,
-		TargetText: c.TargetText, TargetContent: c.TargetWhole, TitleSim: c.TitleSim}
+		TargetText: c.TargetText, TargetContent: c.TargetWhole, TitleSim: c.TitleSim, Budget: budget}
 }
 
 // evalInputs are the inputs of buildEvalPromptWith (BenchBuildEvalPrompt).
 type evalInputs struct {
 	Source     decideBlockInput   `json:"source"`
 	Candidates []decideBlockInput `json:"candidates"`
+	Budget     int                `json:"budget"`
 }
 
-func evalInputsOf(source BlockInfo, candidates []BlockInfo) evalInputs {
-	in := evalInputs{Source: decideInput(source), Candidates: make([]decideBlockInput, len(candidates))}
+func evalInputsOf(source BlockInfo, candidates []BlockInfo, budget int) evalInputs {
+	in := evalInputs{Source: decideInput(source), Candidates: make([]decideBlockInput, len(candidates)), Budget: budget}
 	for i, c := range candidates {
 		in.Candidates[i] = decideInput(c)
 	}
@@ -177,18 +188,21 @@ func evalScopes(source BlockInfo, candidates []BlockInfo) []string {
 	return s
 }
 
-// keywordInputs are the inputs of buildKeywordPrompt (BenchBuildKeywordPrompt).
+// keywordInputs are the inputs of keywordPrompt (BenchBuildKeywordPrompt at
+// the ceiling).
 type keywordInputs struct {
 	Title   string `json:"title"`
 	Content string `json:"content"`
+	Budget  int    `json:"budget"`
 }
 
-// temporalReviewInputs are the fields of the block buildTemporalReviewPrompt
-// reads (BenchBuildTemporalReviewPrompt).
+// temporalReviewInputs are the fields of the block temporalReviewPrompt reads
+// (BenchBuildTemporalReviewPrompt at the ceiling).
 type temporalReviewInputs struct {
 	Title     string    `json:"title"`
 	Content   string    `json:"content"`
 	CreatedAt time.Time `json:"created_at"`
+	Budget    int       `json:"budget"`
 }
 
 // dailyInputs are the inputs of buildDailyPrompt and of the system prompt:
@@ -203,6 +217,7 @@ type dailyInputs struct {
 	StructLinks []dailyStructuralLinkStat `json:"structural_links,omitempty"`
 	NewBlocks   []dailyNewBlock           `json:"new_blocks,omitempty"`
 	GuardQueue  *dailyGuardStat           `json:"guard_queue,omitempty"`
+	Budget      int                       `json:"budget"`
 }
 
 // dailyReportOwner names the report's scope and the tenant it belongs to,
@@ -264,9 +279,14 @@ func dailyArchiveSensitivity(r *Router, scope string, blocks []dailyNewBlock) ba
 	return backends.MaxSensitivity(parts...)
 }
 
-// guardVerdictInputs are the inputs of BenchBuildGuardVerdictUser.
+// guardVerdictInputs are the inputs of guardVerdictPrompt
+// (BenchBuildGuardVerdictPrompt in the measured form). Whole says that the
+// call showed both contents whole (#674); a row from before it, without the
+// key, showed each up to guardVerdictContentCap, as a false one does.
 type guardVerdictInputs struct {
 	N      *guard.VerdictBlock `json:"n"`
 	C      *guard.VerdictBlock `json:"c"`
 	NFirst bool                `json:"n_first"`
+	Whole  bool                `json:"whole"`
+	Budget int                 `json:"budget"`
 }

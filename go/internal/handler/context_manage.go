@@ -603,9 +603,7 @@ func (h *ManageHandler) handleListMeta(w http.ResponseWriter, r *http.Request, a
 	var after *store.ListMetaCursor
 	if len(req.After) > 0 && string(req.After) != "null" {
 		after = &store.ListMetaCursor{}
-		dec := json.NewDecoder(strings.NewReader(string(req.After)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(after); err != nil {
+		if err := decodeExact(req.After, after); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"success": false, "error": "after must be the next_after of a previous list-meta answer",
 			})
@@ -1079,12 +1077,13 @@ func (h *ManageHandler) handleGuardStats(w http.ResponseWriter, r *http.Request,
 			"last_run":    deferredLastRun,
 		},
 	}
-	// verdict_last_pass_at, verdict_skipped_passes: when this process's
-	// verdict pass last started (null before the first), and how many passes
-	// in a row it has skipped since for interactive demand (issue #673,
-	// guard.VerdictPasses) — per process, like deferred_verdicts. Only a
+	// verdict_last_pass_at, verdict_skipped_passes: when a verdict pass last
+	// started on this store, in this process or announced by another ctxd
+	// (null before the first since this one started), and how many passes in
+	// a row this process has skipped since its own last one for interactive
+	// demand (issues #673 and #691, guard.VerdictPasses). Only a
 	// server-admin's answer carries them (issue #691): they speak of the
-	// instance, not of the caller's read scopes, and a growing count of
+	// instances, not of the caller's read scopes, and a growing count of
 	// skipped passes tells whoever reads it that somebody's requests keep
 	// the instance busy.
 	if ar.IsAdmin {

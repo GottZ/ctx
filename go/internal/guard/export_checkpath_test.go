@@ -36,6 +36,9 @@ func pickPending(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int)
 	return pickPendingOf(ctx, tx, checkTypes, nil, limit)
 }
 
+// IndexPlanOnForTest is the plan pin of the check through the HNSW index.
+const IndexPlanOnForTest = guardIndexPlanOn
+
 // SearchDefaultForTest is the guard.ef_search and guard.exact_max_candidates
 // defaults, for the tests of this package (internal/config may not be
 // imported here: depguard config-layering; config pins the defaults in

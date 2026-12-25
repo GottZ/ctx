@@ -21,7 +21,9 @@ package schemacontract
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -105,9 +107,17 @@ func TestGenerateManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generator: introspect: %v", err)
 	}
+	// Introspect reads the definitions on the tables the manifest of before
+	// declares; the chain may have made more.
+	if err := underFixedSettings(ctx, pool, func(q Querier) (err error) {
+		live, err = introspect(ctx, q, slices.Collect(maps.Keys(live.Tables)))
+		return err
+	}); err != nil {
+		t.Fatalf("generator: introspect what the chain made: %v", err)
+	}
 	// The definitions a restore makes where they differ (issue #666, point
 	// 6): a store restored from a dump declares the same objects.
-	restoredIdx, restoredTrg, err := restoreForms(ctx, pool)
+	restoredIdx, restoredTrg, restoredCon, err := restoreForms(ctx, pool)
 	if err != nil {
 		t.Fatalf("generator: restore forms: %v", err)
 	}
@@ -121,7 +131,13 @@ func TestGenerateManifest(t *testing.T) {
 		spec.RestoreHash = h
 		live.Triggers[key] = spec
 	}
-	t.Logf("generator: %d index(es) and %d trigger(s) read differently after a restore", len(restoredIdx), len(restoredTrg))
+	for key, h := range restoredCon {
+		spec := live.Constraints[key]
+		spec.RestoreHash = h
+		live.Constraints[key] = spec
+	}
+	t.Logf("generator: %d index(es), %d trigger(s) and %d constraint(s) read differently after a restore",
+		len(restoredIdx), len(restoredTrg), len(restoredCon))
 
 	embedded, err := embeddedMigrationFiles()
 	if err != nil {
@@ -169,6 +185,7 @@ func TestGenerateManifest(t *testing.T) {
 		Extensions:  extensions,
 		Tables:      live.Tables,
 		Indexes:     live.Indexes,
+		Constraints: live.Constraints,
 		Functions:   live.Functions,
 		Triggers:    live.Triggers,
 		Rules:       live.Rules,
@@ -185,13 +202,13 @@ func TestGenerateManifest(t *testing.T) {
 	}
 
 	t.Logf("generator: wrote manifest.json — migration_max=%d migration_count=%d pg_major=%d image=%s "+
-		"tables=%d indexes=%d functions=%d triggers=%d rules=%d hypertables=%d extensions=%d guc_probes=%d",
+		"tables=%d indexes=%d constraints=%d functions=%d triggers=%d rules=%d hypertables=%d extensions=%d guc_probes=%d",
 		m.GeneratedAgainst.MigrationMax, m.GeneratedAgainst.MigrationCount, m.GeneratedAgainst.PGMajor, m.GeneratedAgainst.Image,
-		len(m.Tables), len(m.Indexes), len(m.Functions), len(m.Triggers), len(m.Rules), len(m.Hypertables), len(m.Extensions), len(m.GucProbes))
+		len(m.Tables), len(m.Indexes), len(m.Constraints), len(m.Functions), len(m.Triggers), len(m.Rules), len(m.Hypertables), len(m.Extensions), len(m.GucProbes))
 
-	if len(m.Tables) == 0 || len(m.Indexes) == 0 || len(m.Functions) == 0 {
-		t.Fatalf("generator: suspiciously empty manifest (tables=%d indexes=%d functions=%d) — introspection likely broken",
-			len(m.Tables), len(m.Indexes), len(m.Functions))
+	if len(m.Tables) == 0 || len(m.Indexes) == 0 || len(m.Constraints) == 0 || len(m.Functions) == 0 {
+		t.Fatalf("generator: suspiciously empty manifest (tables=%d indexes=%d constraints=%d functions=%d) — introspection likely broken",
+			len(m.Tables), len(m.Indexes), len(m.Constraints), len(m.Functions))
 	}
 
 	// Self-check: the manifest we just wrote must diff clean against the DB
@@ -204,6 +221,9 @@ func TestGenerateManifest(t *testing.T) {
 	}
 	if drifts := Diff(reloaded, live); len(drifts) != 0 {
 		t.Fatalf("generator: freshly generated manifest does not diff clean against its own source DB: %+v", drifts)
+	}
+	if notes := notesOf(reloaded, live); len(notes) != 0 {
+		t.Fatalf("generator: the chain leaves what the contract declares nowhere: %+v", notes)
 	}
 }
 

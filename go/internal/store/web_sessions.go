@@ -86,17 +86,17 @@ func CreateWebSession(ctx context.Context, pool *pgxpool.Pool, accessToken, prin
 	return sessionID, nil
 }
 
-// RepointWebSession moves a session's access_token_id onto the rotated
+// repointWebSession moves a session's access_token_id onto the rotated
 // access token (R3 refresh, 05 §4.3) — bound INSIDE the predicate to the
 // session's OWN refresh_family: a refresh token of family A can never
 // repoint a session of family B (cross-session hijack shape), it is a
 // side-effect-free miss instead. csrf_secret deliberately survives the
 // rotation (it hangs on the session, not the access token).
-func RepointWebSession(ctx context.Context, pool *pgxpool.Pool, sessionID, newAccessToken string) (bool, error) {
+func repointWebSession(ctx context.Context, tx pgx.Tx, sessionID, newAccessToken string) (bool, error) {
 	if uuid.Validate(sessionID) != nil {
 		return false, nil //nolint:nilerr // deliberate: malformed id folds into the same silent miss (no oracle)
 	}
-	tag, err := pool.Exec(ctx,
+	tag, err := tx.Exec(ctx,
 		`UPDATE context_web_sessions ws
 		    SET access_token_id = t.id, last_used_at = now()
 		   FROM context_access_tokens t
@@ -115,12 +115,25 @@ func RepointWebSession(ctx context.Context, pool *pgxpool.Pool, sessionID, newAc
 // DestroyWebSession implements logout (R3, 05 §4.3): revoke the session's
 // WHOLE token family (access + refresh, the same kill 03's reuse detection
 // uses) and delete the overlay row — one transaction, no half-dead session.
+// A refresh beside it comes before or after it (lockFamilySQL): the logout
+// revokes the pair of the one before, and the one after finds its token revoked.
 // A miss (unknown/malformed id) is silently fine: logout is idempotent.
 func DestroyWebSession(ctx context.Context, pool *pgxpool.Pool, sessionID string) error {
 	if uuid.Validate(sessionID) != nil {
 		return nil //nolint:nilerr // deliberate: logout of a malformed id is a no-op, not an oracle
 	}
+	err := destroyWebSessionOnce(ctx, pool, sessionID)
+	if pgxdb.SerializationConflict(err) { // beside the sweep, see lockFamilySQL
+		return destroyWebSessionOnce(ctx, pool, sessionID)
+	}
+	return err
+}
+
+func destroyWebSessionOnce(ctx context.Context, pool *pgxpool.Pool, sessionID string) error {
 	return pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "web sessions: begin destroy"}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, lockFamilySQL+`context_web_sessions WHERE id = $1`, sessionID); err != nil {
+			return fmt.Errorf("web sessions: lock family: %w", err)
+		}
 		if _, err := tx.Exec(ctx,
 			`UPDATE context_access_tokens
 			    SET revoked_at = now()

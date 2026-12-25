@@ -59,6 +59,10 @@ func TestBrowseIndexWriteMeasure(t *testing.T) {
 	// fresh set per round and variant.
 	pick := idsOf(`SELECT id::text FROM context_blocks WHERE scope = 'i237-big' AND NOT is_archived AND type_name = 'knowledge'
 		ORDER BY id LIMIT 12000`)
+	const n, rounds, bloat = 1000, 3, 2000
+	if need := 2*rounds*n + bloat; len(pick) < need {
+		t.Fatalf("CTX_I237_ROWS=%d gives %d blocks to update, the measurement takes %d: about 60 000 rows are the least", rows, len(pick), need)
+	}
 	vec := make([]float32, 1024)
 	for i := range vec {
 		vec[i] = float32(i%7) / 7
@@ -94,9 +98,8 @@ func TestBrowseIndexWriteMeasure(t *testing.T) {
 		}
 		m182Exec(t, pool, `CHECKPOINT`)
 	}
-	const n = 1000
 	next := 0
-	for round := 1; round <= 3; round++ {
+	for round := 1; round <= rounds; round++ {
 		for _, with := range []bool{true, false} {
 			set(with)
 			ids := pick[next : next+n]
@@ -157,7 +160,7 @@ func TestBrowseIndexWriteMeasure(t *testing.T) {
 		}
 		return strings.Join(parts, "|")
 	}
-	same := pick[next : next+2000]
+	same := pick[next : next+bloat]
 	t.Logf("MEASURE-BLOAT|rows=%d|before|%s", rows, size())
 	t0 := time.Now()
 	for r := 0; r < 100; r++ {

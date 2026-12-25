@@ -422,7 +422,9 @@ func TestClientAbortStoreWrite(t *testing.T) {
 		}
 	})
 
-	t.Run("abort during the commit leaves the outcome unknown", func(t *testing.T) {
+	// The COMMIT is waited for (pgxdb.WithAwaitedCommit), and this one does not
+	// answer within the wait.
+	t.Run("abort during a commit that does not answer leaves the outcome unknown", func(t *testing.T) {
 		const title = "i417-abort-in-commit"
 		const lockKey = 417417
 		for _, ddl := range []string{

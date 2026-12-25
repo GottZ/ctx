@@ -309,12 +309,12 @@ type DreamConfig struct {
 	// default 0.75), so a type-only answer still yields retrieval-live
 	// edges. Set 0.7 for the conservative PR-#12 semantics — links persist
 	// and show in the ego graph but stay out of RRF expansion until a later
-	// dream cycle re-classifies them — or any other [0,1] float. Values
-	// below a type's write gate (dream.min_confidence_<type>, WriteGates
-	// below) are lifted to that gate per type (a floored link that cannot
-	// clear the write gate would be a silent no-op). Out-of-range values are
-	// fatal at boot (V15).
-	LinkFloorConfidence float64 `key:"dream.link_floor_confidence" env:"CTX_DREAM_LINK_FLOOR_CONFIDENCE" default:"0.9" mut:"hot" tenancy:"global-only"`
+	// dream cycle re-classifies them — or any other [0,1] float. The link
+	// meets the write gate of its type (dream.min_confidence_<type>,
+	// WriteGates below, or the row's own) with this value: a gate above the
+	// floor drops type-only answers of that type (issue #625). Out-of-range
+	// values are fatal at boot (V15), as is a value that is no number.
+	LinkFloorConfidence float64 `key:"dream.link_floor_confidence" env:"CTX_DREAM_LINK_FLOOR_CONFIDENCE" default:"0.9" parse:"strict" mut:"hot" tenancy:"global-only"`
 	// WriteGates are the strength gates below which the dream does not write
 	// a link or a recurrence verdict (dream.WriteGates, handed to the router
 	// per cycle — so the keys are hot).
@@ -425,11 +425,10 @@ type DreamConfig struct {
 // config test), measured on qwen3.6; they are a property of the model that
 // serves role dream, not of the code — a model that reports its confidence
 // lower (or reads its logprobs differently) needs other values, measured
-// against the goldbench gold sets of the axes links and recurrence: on the
-// generating path from the confidences a -dump-outputs run records (those
-// two axes score the parsed answer, ungated), on the decide path by the
-// axes links-decide and recurrence-decide, which score at the gates
-// (ctx-goldbench -write-gates names other values for them).
+// against the goldbench gold sets of the axes links and recurrence at chosen
+// gates (ctx-goldbench -write-gates): on the generating path by the …_gated
+// values of those two axes, on the decide path by links-decide and
+// recurrence-decide.
 //
 // Two paths, two sets of keys, because they gate different numbers: the
 // generating prompts' SELF-REPORTED confidence (dream.min_confidence_<type>,
@@ -457,25 +456,29 @@ type DreamConfig struct {
 // Global-only like their neighbours (dream.link_floor_confidence,
 // dream.decide_tie_odds): they belong to whoever operates the serving model.
 // Each must lie in [0,1]; anything else, NaN included, is fatal at boot /
-// 422 on the settings write (V74).
+// 422 on the settings write (V74). A value that is no number stops the boot
+// too (parse strict): it ran at the default before, with a log line.
+//
+// They are the installation's: a row of role dream that serves another model
+// sets its own for it (backends.WriteGateOverrides in its model_map entry).
 type DreamWriteGatesConfig struct {
 	// Generating path: the model's self-reported confidence of a link from
 	// the link evaluation, or of a verdict from the recurrence confirm
 	// (recurrent, supersedes).
-	Topical    float64 `key:"dream.min_confidence_topical" env:"CTX_DREAM_MIN_CONFIDENCE_TOPICAL" default:"0.7" mut:"hot" tenancy:"global-only"`
-	Factual    float64 `key:"dream.min_confidence_factual" env:"CTX_DREAM_MIN_CONFIDENCE_FACTUAL" default:"0.7" mut:"hot" tenancy:"global-only"`
-	Causal     float64 `key:"dream.min_confidence_causal" env:"CTX_DREAM_MIN_CONFIDENCE_CAUSAL" default:"0.7" mut:"hot" tenancy:"global-only"`
-	Supersedes float64 `key:"dream.min_confidence_supersedes" env:"CTX_DREAM_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" mut:"hot" tenancy:"global-only"`
-	Recurrent  float64 `key:"dream.min_confidence_recurrent" env:"CTX_DREAM_MIN_CONFIDENCE_RECURRENT" default:"0.8" mut:"hot" tenancy:"global-only"`
+	Topical    float64 `key:"dream.min_confidence_topical" env:"CTX_DREAM_MIN_CONFIDENCE_TOPICAL" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	Factual    float64 `key:"dream.min_confidence_factual" env:"CTX_DREAM_MIN_CONFIDENCE_FACTUAL" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	Causal     float64 `key:"dream.min_confidence_causal" env:"CTX_DREAM_MIN_CONFIDENCE_CAUSAL" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	Supersedes float64 `key:"dream.min_confidence_supersedes" env:"CTX_DREAM_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	Recurrent  float64 `key:"dream.min_confidence_recurrent" env:"CTX_DREAM_MIN_CONFIDENCE_RECURRENT" default:"0.8" parse:"strict" mut:"hot" tenancy:"global-only"`
 	// Decide path (dream.decide_mode eval|all). A decided link exists only
 	// while none is not the argmax, so its 1 − P(none) is above 0.5, and a
 	// decided recurrent verdict likewise: below 0.5 DecideLink and
 	// DecideRecurrent cannot bind. The built-in DecideRecurrent 0.5 replaced
 	// the generating 0.8 on this path (goldbench recurrence, 96 cases: gated
 	// accuracy 0.823 at 0.8 vs 0.885 at 0.5, none-FP 0.0 at every threshold).
-	DecideLink       float64 `key:"dream.decide_min_confidence_link" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_LINK" default:"0.7" mut:"hot" tenancy:"global-only"`
-	DecideSupersedes float64 `key:"dream.decide_min_confidence_supersedes" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" mut:"hot" tenancy:"global-only"`
-	DecideRecurrent  float64 `key:"dream.decide_min_confidence_recurrent" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_RECURRENT" default:"0.5" mut:"hot" tenancy:"global-only"`
+	DecideLink       float64 `key:"dream.decide_min_confidence_link" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_LINK" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	DecideSupersedes float64 `key:"dream.decide_min_confidence_supersedes" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	DecideRecurrent  float64 `key:"dream.decide_min_confidence_recurrent" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_RECURRENT" default:"0.5" parse:"strict" mut:"hot" tenancy:"global-only"`
 }
 
 // BackoffConfig is the re-dream back-off policy (curve by eval count).
@@ -542,7 +545,9 @@ type RerankConfig struct {
 	// question it expects to be confident 0.071, and 0.06 lies between them
 	// in the logit; at 0.06 six of 341 questions with a carrying source
 	// among the first five fall to low_confidence. The value belongs to the
-	// model: another cross-encoder needs its own measurement. 0 lets no
+	// model: another cross-encoder needs its own measurement, and until
+	// ConfidentModel names it the threshold is not read for its answers. 0
+	// lets no
 	// relevance lower the label; that settles the relevance comparison, not
 	// the final label. Before the comparison an answer whose kept sources all
 	// scored below query.score_threshold before the reranker is
@@ -556,6 +561,28 @@ type RerankConfig struct {
 	// tenant-overridable with the rest of the group: it changes only how the
 	// tenant's OWN answers are labelled and cut.
 	ConfidentThreshold float64 `key:"rerank.confident_threshold" env:"CTX_RERANK_CONFIDENT_THRESHOLD" default:"0.06" mut:"hot" tenancy:"tenant-overridable"`
+	// ConfidentModel names the cross-encoder ConfidentThreshold was measured
+	// for (#764): the threshold is read only for an answer whose rerank row
+	// sends a model name that contains it, case aside (CalibratedFor), so
+	// "bge-reranker-v2-m3" covers the row of a GGUF file and of
+	// "BAAI/bge-reranker-v2-m3" alike. An answer another model ranked is
+	// labelled on the fusion's scale by the query.* thresholds, as after the
+	// LLM judge (llm.ClassifySources): a relevance is a probability by its
+	// form only, and what 0.06 of it means is a property of the model. "*" is
+	// every model, the behaviour before the key; empty is the same.
+	//
+	// tenant-overridable with the threshold it belongs to: a tenant that
+	// brings its own rerank row, or overrides the threshold, sets the pair.
+	// Each key resolves by itself; changed threshold first and model second,
+	// no answer reads a mixed pair.
+	ConfidentModel string `key:"rerank.confident_model" env:"CTX_RERANK_CONFIDENT_MODEL" default:"bge-reranker-v2-m3" mut:"hot" tenancy:"tenant-overridable"`
+}
+
+// CalibratedFor reports whether ConfidentThreshold was measured for the
+// cross-encoder model, the name the rerank row sends (ConfidentModel).
+func (r RerankConfig) CalibratedFor(model string) bool {
+	want := strings.TrimSpace(r.ConfidentModel)
+	return want == "" || want == "*" || strings.Contains(strings.ToLower(model), strings.ToLower(want))
 }
 
 // GraphConfig is the dream-graph expansion stage (post-RRF 1-hop traversal).
@@ -1132,10 +1159,9 @@ type QueryConfig struct {
 //	       an operational step after the root map has proven itself live, never
 //	       a side effect of a deploy.
 //	stub — the linear map stops growing and becomes a ~300 B pointer to the root
-//	       map. Consumers that search for it (`ctx search index query:topic-map`,
-//	       which is what the ctx-digest skill recommends) still find something
-//	       that tells them WHERE to look — the reason this is a stub and not an
-//	       archival (E2-02/E9-02: the stub carries the transition).
+//	       map. Consumers that look it up (by its title or its tags) still find
+//	       something that tells them WHERE to look — the reason this is a stub
+//	       and not an archival (E2-02/E9-02: the stub carries the transition).
 //	off  — no digest write at all. The existing block stays exactly as it is.
 //
 // global-only: the digest is an offline background job over a shared pipeline
@@ -1611,9 +1637,12 @@ type PoolConfig struct {
 	BlobScanMaxBytes int `key:"pool.blob_scan_max_bytes" env:"-" default:"16777216" mut:"hot" parse:"strict" tenancy:"tenant-overridable"`
 	// ExternalNumCtxFallback is the operator-declared context window, in
 	// TOKENS, for chain members whose row declares none (context_backends
-	// .num_ctx IS NULL — H12 / decision E10). It is the ONLY way a prompt
-	// carrying foreign text may be built for such a chain; without it the
-	// budget pass refuses (promptguard.ErrUndeclaredWindow).
+	// .num_ctx IS NULL — H12 / decision E10). It is the ONLY way a synthesis
+	// prompt may be built for such a chain; without it the budget pass
+	// refuses (promptguard.ErrUndeclaredWindow). For every other pipeline it
+	// is the window such a row counts with (promptguard.WindowBudget, #745);
+	// without it nothing says what the row cannot hold, and the pipeline's
+	// ceiling stands.
 	//
 	// Default 0 = UNSET = no fallback = refuse. Conservative on purpose: the
 	// alternative — a compiled-in rate value — is not a conservative guess but
@@ -1940,6 +1969,12 @@ type ContractConfig struct {
 	// instead of aborting boot — a re-check cadence is not a security
 	// ceiling (unlike the dispatch.*/events.max_connections int caps).
 	RecheckInterval time.Duration `key:"contract.recheck_interval" env:"CTX_CONTRACT_RECHECK_INTERVAL" default:"60" mut:"hot" tenancy:"global-only"`
+	// BuildIndexes: a start builds the indexes that a migration left out at
+	// its row threshold, or that somebody dropped, CONCURRENTLY and in the
+	// background (store.SettleIndexes); under contract.mode enforce
+	// before the start is refused for one. Off keeps an index away
+	// that an operator dropped on purpose. Read once per start.
+	BuildIndexes bool `key:"contract.build_indexes" env:"CTX_CONTRACT_BUILD_INDEXES" default:"true" mut:"restart" tenancy:"global-only"`
 }
 
 // StatusConfig is the /api/status observability surface OUTSIDE the
@@ -3200,6 +3235,22 @@ type SearchConfig struct {
 	// tenant-overridable: it changes only what that tenant's own keys find,
 	// and the clients that depend on the old answer are per installation.
 	LeaveOutNeverRanked bool `key:"search.leave_out_never_ranked" env:"CTX_SEARCH_LEAVE_OUT_NEVER_RANKED" default:"false" mut:"hot" tenancy:"tenant-overridable"`
+	// WorkMemMax bounds how far a full-text search over the ranked types raises
+	// work_mem over the server's value. It raises it to what an exact bitmap of
+	// context_blocks takes, 64 bytes for each page of the table
+	// (store.searchRankedPlan), so the memory of a search grows with the store.
+	//
+	//	auto — as far as the search needs. The shipped default.
+	//	off  — never: the server's value holds. "0" reads as off.
+	//	size — at most to this, with its unit (64MB); a server value above it
+	//	       stays.
+	//
+	// Too small a value costs reads and never an answer: PostgreSQL then keeps
+	// whole pages and tests every row on them. V81 refuses anything else: read
+	// as auto, a typo would keep the memory the operator was taking away.
+	//
+	// global-only: it is the memory of the shared database.
+	WorkMemMax string `key:"search.work_mem_max" env:"CTX_SEARCH_WORK_MEM_MAX" default:"auto" mut:"hot" tenancy:"global-only"`
 }
 
 // GuardConfig is the duplicate guard's batch (guard.RunGuardBatch, issue

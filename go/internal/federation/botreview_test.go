@@ -7,12 +7,12 @@ package federation
 
 import (
 	"bytes"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/sensitivity"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // TestScanRaiseProbeFullToken (Copilot, PR #126): the scanner's assignment
@@ -54,7 +54,7 @@ func TestScanRaiseProbeFullToken(t *testing.T) {
 //     RAW scan says (it misses the escape) — an unbounded walk would decode it
 //     and differ;
 //   - memory: 8 MiB of "[" allocate at most scanDepthAllocBound in total
-//     (runtime.MemStats.TotalAlloc before/after), measured and logged.
+//     (testalloc.Own), measured and logged.
 func TestScanRaiseDepthCap(t *testing.T) {
 	const depth = 20000
 	escaped := strings.Repeat("[", depth) + `"\u0041` + awsKey()[1:] + `"` + strings.Repeat("]", depth)
@@ -72,13 +72,9 @@ func TestScanRaiseDepthCap(t *testing.T) {
 
 	const scanDepthAllocBound = 64 << 20
 	brackets := []byte(strings.Repeat("[", 8<<20))
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	got := ScanRaise(backends.SensPersonal, brackets)
-	runtime.ReadMemStats(&after)
-	alloc := after.TotalAlloc - before.TotalAlloc
-	t.Logf("8 MiB of \"[\": ScanRaise = %s, TotalAlloc +%d bytes (%.1f MiB), bound %d MiB", got, alloc, float64(alloc)/(1<<20), scanDepthAllocBound>>20)
+	var got backends.Sensitivity
+	alloc := testalloc.Own(func() { got = ScanRaise(backends.SensPersonal, brackets) }).Bytes
+	t.Logf("8 MiB of \"[\": ScanRaise = %s, allocated %d bytes (%.1f MiB), bound %d MiB", got, alloc, float64(alloc)/(1<<20), scanDepthAllocBound>>20)
 	if alloc > scanDepthAllocBound {
 		t.Errorf("8 MiB of \"[\" allocated %.1f MiB, want ≤ %d MiB — the walk is not bounded in depth", float64(alloc)/(1<<20), scanDepthAllocBound>>20)
 	}

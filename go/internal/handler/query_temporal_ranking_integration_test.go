@@ -166,6 +166,12 @@ func TestQueryTemporalRanking(t *testing.T) {
 		{name: "L2 von … bis, 15 months", query: "Was lief von März 2024 bis Mai 2025?", kind: "window", from: day(2024, 3, 1), to: day(2025, 5, 31), keepsOrder: true},
 		{name: "L3 bis month, open", query: "Was galt bis März 2026?", kind: "window", to: day(2026, 3, 31), keepsOrder: true},
 		{name: "L4 seit ISO, 32 months", query: "Was hat sich seit 2024-03-15 geändert?", kind: "window", from: day(2024, 3, 15), to: day(2026, 11, 21), keepsOrder: true},
+		// A bare month is that month, by the tense of its clause (issue #487).
+		{name: "B1 im month, past", query: "Was war im März?", kind: "window", from: day(2026, 3, 1), to: day(2026, 3, 31)},
+		{name: "B2 in month, past", query: "What did we ship in October?", kind: "window", from: day(2026, 10, 1), to: day(2026, 10, 31)},
+		{name: "B3 im month, ahead", query: "Was steht im Dezember an?", kind: "window", from: day(2026, 12, 1), to: day(2026, 12, 31)},
+		{name: "B4 im month, no verb", query: "reviews im April", kind: "window", from: day(2026, 4, 1), to: day(2026, 4, 30)},
+		{name: "B5 the running month", query: "Was war im November?", kind: "window", from: day(2026, 11, 1), to: day(2026, 11, 30)},
 	}
 
 	var report strings.Builder

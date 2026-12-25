@@ -15,7 +15,7 @@ import pytest
 from fakes.hermes_homes import install_plugin
 from fakes.managed_world import World, member_profile_config
 
-from dsp import hermes_api
+from dsp import hermes_api, manage
 from dsp.managed import ledger as ledger_mod
 from dsp.managed import restricted, workspace
 from dsp.managed.apply import Refused, apply, release_profiles
@@ -37,7 +37,10 @@ def world(tmp_path, monkeypatch):
     return w
 
 
-def check(world, name="members", **kw):
+def check(world, name="members", *, prepared=False, **kw):
+    """The rules for the profile as it is, or as the plugin would prepare it (the door every chooser asks)."""
+    if prepared:
+        return manage.check_member_profile(name, world.root, prepared=True, unlocked=tuple(kw.get("unlocked") or ()))
     return restricted.check(name, world.root, **kw)
 
 
@@ -2100,8 +2103,7 @@ def test_the_files_of_hermes_left_core_reading_are_only_looked_at_where_hermes_h
 
 
 def test_the_saved_weixin_logins_are_looked_at_as_hermes_names_them(tmp_path):
-    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot); a folder that cannot be listed
-    is given itself."""
+    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot)."""
     home = tmp_path / "members"
     (home / "weixin" / "accounts").mkdir(parents=True)
     for name in ("a.json", ".hidden.json", "b.txt"):
@@ -2120,23 +2122,62 @@ def test_a_left_core_finding_from_the_discord_row_on_disk_says_apply_writes_the_
     """The review bot's point 5 on PR #714 at 118a66f9: ``platform_toolsets.discord: [spotify]`` on disk is Spotify to
     Hermes, which installs the plugin at its next start (executed on 1.0.5). From 4.2.5 on an apply writes the plugin's
     list there before it decides anything and asks Hermes again (#730): the finding names the list and says so; for
-    the choice of a member profile (``row_replaced``) it is no finding."""
+    the choice of a member profile (``as_written``: the file an apply writes) it is none where that row was the only
+    reason."""
     home = world.home("members")
     config = world.read("members")
     config["platform_toolsets"] = {"discord": row}
     world.write("members", config)
     module = _left_core_module(monkeypatch)
-    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify"
+    # as Hermes, by the files of the home it is asked about: a toolset in the row, or a login
+    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify" and (
+        "spot" in (home_ / "config.yaml").read_text(encoding="utf-8") or (home_ / "auth.json").is_file())
+    if not named:
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+    written = {**config, "platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp"]}}
     problems = restricted.left_core_problems(home)
     assert len(problems) == 1 and "'spotify' plugin" in problems[0], problems
     if named:
         assert problems[0].endswith(f"; its config.yaml's platform_toolsets.discord names {named}: apply writes the "
                                     "plugin's own list there first and asks Hermes again before it lets members in"), \
             problems
-        assert restricted.left_core_problems(home, row_replaced=True) == []
+        assert restricted.left_core_problems(home, as_written=written) == []
+        # and a login beside it (#738, point 3): a finding still, as the apply's check of the written file will say; it was
+        # none here through 4.2.8, so the choice, ``plan`` and ``/policy`` passed what the apply then kept out
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+        still = restricted.left_core_problems(home, as_written=written)
+        assert len(still) == 1 and still[0].endswith("and Hermes counts the profile as using it even then"), still
+        assert not list(hermes_api.plugin_data_dir(world.root).glob("as-written-*"))          # nothing is left behind
+        monkeypatch.setattr(hermes_api, "left_core_installs_as_written", lambda *_a: (_ for _ in ()).throw(OSError("no")))
+        assert restricted.left_core_problems(home, as_written=written) == problems            # not asked: it stays
     else:
         assert "apply writes" not in problems[0], problems
-        assert restricted.left_core_problems(home, row_replaced=True) == problems
+        assert restricted.left_core_problems(home, as_written=written) == problems
+
+
+def test_the_choice_and_the_dry_run_judge_the_discord_row_as_the_apply_will(world, monkeypatch):
+    """#738, point 3: a profile whose Discord row names ``spotify`` and that has a Spotify login too. The apply writes its
+    own row, asks Hermes about the written home and keeps the server out; the choice of the profile and the dry run
+    (``plan``, the preview of ``/policy``) passed it. All three name it now, and none does without the login. Red on
+    4.2.8: the choice and the dry run find nothing."""
+    module = _left_core_module(monkeypatch)
+    module.feature_in_use = lambda feature, home, process_env=False: feature.plugin == "spotify" and (
+        "spotify" in (home / "config.yaml").read_text(encoding="utf-8") or (home / "auth.json").is_file())
+
+    def verdicts():
+        config = world.read("members")
+        config["platform_toolsets"] = {"discord": ["spotify"]}
+        world.write("members", config)
+        found = [manage.check_member_profile("members", world.root, prepared=True).problems]
+        for dry_run in (True, False):
+            try:
+                found.append(apply(desired(), root=world.root, now=world.now, dry_run=dry_run).checks["members"].problems)
+            except Refused as refused:
+                found.append(tuple(refused.problems))
+        return ["'spotify' plugin" in "; ".join(problems) for problems in found]
+    assert verdicts() == [False, False, False]
+    (world.home("members") / "auth.json").write_text("{}", encoding="utf-8")
+    assert verdicts() == [True, True, True]
 
 
 # The same question for the whole check: beside the left-core reading, Hermes' toolset resolver (credentials in .env
@@ -2308,3 +2349,121 @@ def test_a_channels_own_provider_from_such_a_plugin_is_a_problem_beside_a_main_o
                                    "333": {"provider": "anthropic"}})
     assert len(problems) == 1 and "111, 222" in problems[0] and "333" not in problems[0], problems
     assert "members in those channels would get no answer" in problems[0]
+
+
+# ── the folder of the profile's browser ──────────────────────────────────────────────────────────────
+
+def _with_browser_folder(world, monkeypatch, value) -> Path:
+    """The member profile with ``value`` as ``browser.user_data_dir``, its Hermes root reached through a link too (as
+    ``~/.hermes`` often is) and a link in the user's home into a cache folder."""
+    home = world.home("members")
+    monkeypatch.setenv("HOME", str(world.root.parent))
+    (world.root.parent / "hermes").symlink_to(world.root)
+    (world.root.parent / "pictures").symlink_to(home / "cache")
+    if isinstance(value, str):
+        value = value.format(home=home, root=world.root)
+    world.write("members", {**world.read("members"), "browser": {"user_data_dir": value}})
+    return home
+
+
+@pytest.mark.parametrize("folder", [
+    "cache/documents/browser", "cache/documents", "./cache/../cache/images", "attachments/b", "images", "composer-pastes",
+    "cache/a-folder-hermes-adds", "{home}/document_cache/b", "~/hermes/profiles/members/cache/audio",
+    "{home}/downloads/connectors/b", "../../cache/documents/b", "../other/cache/videos", "{root}/kanban/attachments/b",
+    "{root}/kanban/boards/b1/attachments", "ctx_discord_policy/workspace/browser", "~/pictures", "  cache/documents ",
+    # around one: the profile's home, the root, a folder with both, the profiles' folder and a new one in it, which Hermes
+    # takes for a profile's home
+    "{home}", ".", "{root}", "{root}/..", "{root}/profiles", "{root}/profiles/browser"])
+def test_the_browsers_folder_is_refused_where_its_files_could_reach_members(world, monkeypatch, folder):
+    """``browser.user_data_dir`` holds the logins of the browser on the profile's Bot Desktop, and Hermes attaches a file
+    from its media caches to a member's answer that names it, whatever ``gateway.strict`` says. Red on 4.2.12: each passed.
+    No entry of the operator opens it."""
+    _with_browser_folder(world, monkeypatch, folder)
+    for unlocked in ((), ("browser.user_data_dir", "browser")):
+        result = check(world, unlocked=unlocked)
+        assert [(f.path, f.kind) for f in result.findings] == [("browser.user_data_dir", "locked")], result.problems
+        assert "remove the key" in result.problems[0] and not result.findings[0].unlockable
+
+
+@pytest.mark.parametrize("folder", [
+    "", None, "browser", "bot-desktop/browser-profile", "~/browser", "~/cache/documents", "/srv/browser", "{home}/cache-of-mine",
+    "{root}/browser", "../other/browser", "ctx_discord_policy-browser", [], False])
+def test_the_browsers_folder_elsewhere_passes(world, monkeypatch, folder):
+    _with_browser_folder(world, monkeypatch, folder)
+    assert check(world).ok, check(world).problems
+
+
+def test_a_browsers_folder_that_is_no_path_is_refused(world, monkeypatch):
+    _with_browser_folder(world, monkeypatch, "a" + chr(0) + "b")
+    assert len(check(world).problems) == 1 and "is no path of a folder" in check(world).problems[0]
+
+
+@pytest.mark.parametrize("link, folder", [
+    ("{home}/cache", "cache/documents/b"), ("{home}/cache", "{disk}/documents/b"), ("{home}/cache/images", "{disk}/b"),
+    ("{home}/downloads/connectors", "{disk}"), ("{root}/cache", "{disk}/videos/b"), ("{root}/profiles/third", "../third/cache/audio/b"),
+    ("{root}/profiles/third", "{disk}/cache/audio/b"), ("{root}/kanban/boards/b1/attachments", "{disk}/b")])
+def test_a_folder_hermes_hands_out_that_is_a_link_is_followed(world, monkeypatch, tmp_path, link, folder):
+    """A cache or a profile kept on another disk (the fresh review of 4.2.13): Hermes follows both sides
+    (gateway/platforms/base.py:validate_media_delivery_path)."""
+    home, disk = world.home("members"), tmp_path / "disk"
+    disk.mkdir()
+    where = Path(link.format(home=home, root=world.root))
+    shutil.rmtree(where, ignore_errors=True)
+    where.parent.mkdir(parents=True, exist_ok=True)
+    where.symlink_to(disk)
+    folder = folder.format(disk=disk)
+    assert restricted.browser_folder_problem(home, folder) is not None
+    assert restricted.browser_folder_problem(home, str(tmp_path / "elsewhere")) is None
+
+
+@pytest.mark.parametrize("link", [
+    "{root}/image_cache", "{home}/cache", "{home}/cache/images", "{home}/images", "{home}/downloads/connectors",
+    "{root}/profiles/third/cache/documents", "{root}/kanban/attachments", "{root}/kanban/boards",
+    "{root}/kanban/boards/b1/attachments", "{home}/ctx_discord_policy"])
+@pytest.mark.parametrize("inside", ["", "/Default", "/Default/deep/er"])
+def test_a_folder_hermes_hands_out_that_leads_into_the_browsers_folder_is_refused(world, tmp_path, link, inside):
+    """The review bot on PR #871: with ``image_cache`` a link to ``<browser's folder>/Default``, Hermes attaches
+    ``Default/Cookies`` though the browser's folder is in none of its own."""
+    home, browser = world.home("members"), tmp_path / "private" / "browser"
+    (tmp_path / "private" / ("browser" + inside)).mkdir(parents=True)
+    where = Path(link.format(home=home, root=world.root))
+    shutil.rmtree(where, ignore_errors=True)
+    where.parent.mkdir(parents=True, exist_ok=True)
+    where.symlink_to(f"{browser}{inside}")
+    problem = restricted.browser_folder_problem(home, str(browser))
+    assert problem is not None and "remove the key" in problem
+    assert restricted.browser_folder_problem(home, str(tmp_path / "private" / "browser-2")) is None
+
+
+def test_a_boards_folder_not_there_yet_behind_a_link_is_refused(world, tmp_path):
+    """The browser makes its folder: ``kanban/boards`` kept on another disk, a board without attachments so far."""
+    disk = tmp_path / "disk"
+    (disk / "b1").mkdir(parents=True)
+    (world.root / "kanban").mkdir()
+    (world.root / "kanban" / "boards").symlink_to(disk)
+    assert restricted.browser_folder_problem(world.home("members"), str(disk / "b1" / "attachments" / "browser")) is not None
+
+
+@pytest.mark.parametrize("target, refused", [("{home}/cache/documents", True), ("{root}/image_cache/b", True),
+                                             ("{tmp}/elsewhere", False), ("{home}/bot-desktop", False)])
+def test_a_link_in_the_browsers_folder_into_one_hermes_hands_out_is_refused(world, tmp_path, target, refused):
+    """The other way round: the browser's ``Default`` is the link. Chromium's own ``SingletonLock``, a link to no file, is
+    none."""
+    home, browser = world.home("members"), tmp_path / "private" / "browser"
+    browser.mkdir(parents=True)
+    (browser / "SingletonLock").symlink_to("a-host-4711")
+    (browser / "Default").symlink_to(target.format(home=home, root=world.root, tmp=tmp_path))
+    assert (restricted.browser_folder_problem(home, str(browser)) is not None) == refused
+
+
+@pytest.mark.parametrize("platform, refused", [("linux", False), ("darwin", True), ("win32", True)])
+def test_a_folder_written_in_another_case_is_the_same_where_the_system_finds_it_by_any(world, monkeypatch, platform, refused):
+    """The review bot on PR #871: on Linux ``Cache/Documents`` is another folder than ``cache/documents``."""
+    monkeypatch.setattr(sys, "platform", platform)
+    assert (restricted.browser_folder_problem(world.home("members"), "Cache/Documents/b") is not None) == refused
+
+
+def test_the_browsers_folder_of_a_root_that_is_a_profile_of_none_is_looked_at_in_that_home(world):
+    """A home outside ``profiles/`` (a custom HERMES_HOME) is a root of its own."""
+    assert restricted.browser_folder_problem(world.root, "cache/documents") is not None
+    assert restricted.browser_folder_problem(world.root, "browser") is None

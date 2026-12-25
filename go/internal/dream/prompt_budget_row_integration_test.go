@@ -10,6 +10,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -24,7 +25,7 @@ func TestDreamEvalRowCountsWhatTheBudgetLeftOut(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	mockChatJSON(t, constResp("[]"))
 	src, cands := budgetBlock(0, budgetKinds["quote"], 1), budgetCandidates(budgetKinds["quote"], 1)
-	req, err := buildEvalRequest(src, cands, 0)
+	req, err := buildEvalRequest(src, cands, 0, promptguard.BudgetDreamEval)
 	if err != nil {
 		t.Fatal(err)
 	}

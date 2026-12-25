@@ -49,6 +49,19 @@ func TestSearchLinesPrintsOneHitPerLine(t *testing.T) {
 	if stdout != "" {
 		t.Fatalf("stdout = %q, want nothing for no hits", stdout)
 	}
+
+	// No hit in a search that left types out (#342): stdout stays empty for the
+	// script, stderr names the types; with a hit nothing is said.
+	leftOut := `"filters":{"types_left_out":["checkpoint","system-meta"]}`
+	answer = `{"success":true,"count":0,"compact":true,` + leftOut + `,"results":[],"next_after":null}`
+	stdout, stderr, err = runCLI(t, nil, "search", "query:nothing", "--lines")
+	if err != nil || stdout != "" || stderr != "no hit; not searched: the types checkpoint, system-meta (name one with types:<a,b>)\n" {
+		t.Fatalf("stdout %q, stderr %q, %v; want the types left out on stderr", stdout, stderr, err)
+	}
+	answer = `{"success":true,"count":1,"compact":true,` + leftOut + `,"results":[{"id":"0197aaaa-0000-7000-8000-000000000001","category":"c","title":"T"}],"next_after":null}`
+	if stdout, stderr, err = runCLI(t, nil, "search", "query:prompt", "--lines"); err != nil || stdout == "" || stderr != "" {
+		t.Fatalf("stdout %q, stderr %q, %v; want the hit and nothing on stderr", stdout, stderr, err)
+	}
 }
 
 // A hit whose type marks foreign text keeps that framing: stdout keeps its

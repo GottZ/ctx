@@ -1,0 +1,115 @@
+# ctx_handover (hermes-agent plugin) — daily run of its suites against what Hermes ships next: upstream main and the
+# latest published release. hermes-ctx-handover.yml runs the same suites on every change of the plugin, against two
+# pinned commits; a change of Hermes shows only here.
+#
+# Red means that Hermes changed something the plugin stands on. The tests that ask the running Hermes say what: a
+# session file written to another folder or named by another sentence (tests/unit/B/test_hermes_files.py, with the
+# core's own writers), a new column of the sessions table, a credential store missing in the plugin's copy, a module
+# or method that is gone (tests/unit/K0/test_hostcompat.py). First ask whether a handover leaves something out or takes
+# something secret along, then follow Hermes in the plugin, and move the release pin of hermes-ctx-handover.yml with it.
+#
+# Scheduled runs use the workflow file on root. Not a required check; it writes nothing (no issue, no comment).
+
+name: ctx_handover upstream compatibility
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  pull_request:
+    branches: [root]
+    paths:
+      - ".github/workflows/hermes-ctx-handover-upstream.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PLUGIN_DIR: integrations/hermes/plugin/ctx_handover
+  HERMES_AGENT_REPO: NousResearch/hermes-agent
+  PYTHON_VERSION: "3.14"
+  UV_PIN: "uv==0.13.5"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  suites:
+    name: ctx_handover · ${{ matrix.run.suite }}${{ matrix.run.part && format(' {0}', matrix.run.part) || '' }} · hermes ${{ matrix.hermes }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes: [main, latest release]
+        run: # the parts: see hermes-ctx-handover.yml
+          - { suite: validate }
+          - { suite: unit, part: 1/2 }
+          - { suite: unit, part: 2/2 }
+          - { suite: integration, part: 1/4 }
+          - { suite: integration, part: 2/4 }
+          - { suite: integration, part: 3/4 }
+          - { suite: integration, part: 4/4 }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The release GitHub calls the latest: published, no pre-release (Hermes also publishes canaries).
+      - name: Pick the Hermes ref
+        id: hermes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ matrix.hermes }}
+        run: |
+          ref=main
+          if [ "$WANTED" != main ]; then
+            ref=$(gh api "repos/$HERMES_AGENT_REPO/releases/latest" --jq .tag_name)
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Checkout hermes-agent (${{ steps.hermes.outputs.ref }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.HERMES_AGENT_REPO }}
+          ref: ${{ steps.hermes.outputs.ref }}
+          path: hermes-agent
+          persist-credentials: false
+      - name: Name the Hermes this run tests
+        env:
+          REF: ${{ steps.hermes.outputs.ref }}
+        run: echo "Hermes \`$REF\` at \`$(git -C hermes-agent rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install hermes-agent from its lock file (dev group = pytest, pytest-asyncio)
+        working-directory: hermes-agent
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv
+        run: |
+          python -m pip install --disable-pip-version-check ${{ env.UV_PIN }}
+          uv sync --locked --python "$(command -v python)" --group dev
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: hermes plugins validate
+        if: matrix.run.suite == 'validate'
+        env:
+          HERMES_HOME: ${{ runner.temp }}/hermes-home
+        run: |
+          mkdir -p "$HERMES_HOME"
+          hermes plugins validate "$GITHUB_WORKSPACE/$PLUGIN_DIR"
+      - name: pytest tests/${{ matrix.run.suite }} ${{ matrix.run.part }}
+        if: matrix.run.suite != 'validate'
+        working-directory: ${{ env.PLUGIN_DIR }}
+        env:
+          # As in hermes-ctx-handover.yml; the skips are listed too: a test that skips because Hermes lacks something
+          # is a change of Hermes as well.
+          PYTHONPATH: ${{ github.workspace }}/hermes-agent:${{ github.workspace }}/integrations/hermes/plugin
+          TMPDIR: ${{ runner.temp }}/tmp
+          CTXH_SHARD: ${{ matrix.run.part }}
+          SUITE: ${{ matrix.run.suite }}
+        run: |
+          mkdir -p "$TMPDIR"
+          python -m pytest "tests/$SUITE" -p no:cacheprovider -q -rfEs --durations=15 --basetemp="$RUNNER_TEMP/pytest-$SUITE"

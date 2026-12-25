@@ -92,11 +92,9 @@ type afBuilds struct{ failed, built atomic.Int64 }
 // level past the API; caller_fails keeps it readable and makes every build of
 // home fail; caller_request_build_fails makes the builds the request starts
 // itself fail and the one SnapshotForTenantResolved starts succeed. The two
-// are told apart by the build's context: SnapshotForTenantResolved builds on
-// a context of its own with a deadline (config.resolvedBuildTimeout), the
-// request's builds run on the test's context, which has none. A failed build
-// is not cached, so each later read builds again.
-func afCaller(t *testing.T, f *tfrFixture, mode, home, scope string, n *afBuilds) *config.Store {
+// are told apart by a value of the context the build was started with
+// (afStore). A failed build is not cached, so each later read builds again.
+func afCaller(t *testing.T, f *tfrFixture, mode, home, scope string, n *afBuilds) ConfigStore {
 	t.Helper()
 	if mode == "caller_row_unknown_level" {
 		lbBreakRow(t, f, settings.ScopeFloorKey, home, afStored(scope, "bogus"))
@@ -106,7 +104,7 @@ func afCaller(t *testing.T, f *tfrFixture, mode, home, scope string, n *afBuilds
 	ov := settings.TenantOverlay(f.pool)
 	cs.SetOverlay(func(ctx context.Context, base *config.Config, s string) (*config.Config, error) {
 		if s == home {
-			if _, resolvedRead := ctx.Deadline(); mode == "caller_fails" || !resolvedRead {
+			if resolvedRead := ctx.Value(afResolvedRead{}) != nil; mode == "caller_fails" || !resolvedRead {
 				n.failed.Add(1)
 				return nil, errors.New("af: injected build failure")
 			}
@@ -114,7 +112,17 @@ func afCaller(t *testing.T, f *tfrFixture, mode, home, scope string, n *afBuilds
 		}
 		return ov(ctx, base, s)
 	})
-	return cs
+	return afStore{cs}
+}
+
+// afStore is a config.Store that marks the builds its
+// SnapshotForTenantResolved starts with afResolvedRead.
+type afStore struct{ *config.Store }
+
+type afResolvedRead struct{}
+
+func (s afStore) SnapshotForTenantResolved(ctx context.Context, tenantScope string) (*config.Config, bool) {
+	return s.Store.SnapshotForTenantResolved(context.WithValue(ctx, afResolvedRead{}, true), tenantScope)
 }
 
 // afCallerModes are the ways the caller's own row can fail to hold.
@@ -171,7 +179,7 @@ func afChatLLM(t *testing.T, tool, args string) *chatLLM {
 
 // afChatTurn is chatTurn with the stage runner the handler wires
 // (NewChatHandler), so that ctx_update stages its card.
-func (f *tfrFixture) afChatTurn(t *testing.T, cs *config.Store, llm *chatLLM, ar *auth.AuthResult) string {
+func (f *tfrFixture) afChatTurn(t *testing.T, cs ConfigStore, llm *chatLLM, ar *auth.AuthResult) string {
 	t.Helper()
 	ctx := context.WithValue(context.Background(), authResultKey, ar)
 	bpool := backends.NewPool(nil, nil)
@@ -239,7 +247,7 @@ func (f *tfrFixture) afProbe(t *testing.T, p *probeWire, cs *config.Store) error
 	t.Helper()
 	h := NewManageHandler(f.pool, cs, nil, backends.NewPool(f.pool, nil), nil, nil, nil, nil)
 	h.SetAdmitter(snapshotTestAdmitter(t))
-	probes, err := h.endpointProbes(context.Background(), emcBackendName, emcFromModel, emcToModel, storedWhole)
+	probes, err := h.endpointProbes(context.Background(), emcBackendName, emcFromModel, emcToModel, storedOrText, nil)
 	t.Logf("probes %d, error %v", len(probes), err)
 	return err
 }

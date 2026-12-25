@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from ..capabilities import Capabilities
 
@@ -63,16 +63,20 @@ class Desired:
     # Servers ``apply._hold`` keeps routed (as paused) while Hermes' allowlist may hold their member role by an entry
     # the plugin cannot take out: their members' routes stay (``routes``).
     held: frozenset[str] = frozenset()
+    # The fronts among the profiles named above, and the member profile behind each (``dsp.second``): the front is what
+    # routes lead to, the member profile what is prepared and checked.
+    behind: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def configured(self) -> bool:
         return bool(self.servers) or self.base_held
 
     def member_profiles(self) -> list[str]:
+        """What the plugin prepares and checks: the profiles members are routed to, or those behind their fronts."""
         names = {s.member_profile for s in self.servers}
         if self.general_profile:
             names.add(self.general_profile)
-        return sorted(names)
+        return sorted({self.behind.get(name, name) for name in names})
 
     def owner_profiles(self) -> list[str]:
         if not self.configured:

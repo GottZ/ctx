@@ -8,6 +8,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,7 +22,7 @@ from ctx_handover.engine.errors import (
     JobConflict,
     NotFound,
 )
-from ctx_handover.engine.ledger import Fenced, Ledger
+from ctx_handover.engine.ledger import Fenced, Ledger, folder_number
 from ctx_handover.engine.model import (
     GateAuth,
     GateMode,
@@ -220,6 +223,43 @@ def test_ledger_claim_owner_live_stale_and_heartbeat(led, clock):
     assert led.claim_owner("01JZJ000000000000000000000", Role.CONDUCTOR, "C", 60) == 3
 
 
+def test_ledger_a_dead_conductor_is_stale_at_once_a_participant_is_not(led, clock, monkeypatch):
+    """★ The janitor of a process that starts right after a crash runs once: it must see the job of the dead process
+    then, not 60 s later. The row of a participant waits all the same — its conductor is usually alive elsewhere and
+    goes on with the restarted process, and the janitor would release the source under it.
+
+    Mutants: ``owner_dead`` left out; ``role=?`` left out (participants too)."""
+    monkeypatch.setattr(ledger_mod, "owner_dead", lambda owner: owner == "gone")
+    for n, (role, owner) in enumerate(
+        [(Role.CONDUCTOR, "gone"), (Role.CONDUCTOR, "alive"), (Role.SOURCE, "gone"), (Role.TARGET, "gone")]
+    ):
+        job = f"01JZJ00000000000000000000{n}"
+        led.create_job(job, role, Mode.PULL, "P", {})
+        assert led.claim_owner(job, role, owner, 60) == 1
+    assert [j["job_id"][-1] for j in led.stale_jobs(60)] == ["0"]
+    led.create_job("01JZJ000000000000000000009", Role.CONDUCTOR, Mode.PULL, "P", {})  # free: judged by its activity
+    assert [j["job_id"][-1] for j in led.stale_jobs(60)] == ["0"]
+    clock.advance(61)
+    assert [j["job_id"][-1] for j in led.stale_jobs(60)] == ["0", "1", "2", "3", "9"]
+
+
+def test_ledger_of_an_older_plugin_gains_the_owner_column(tmp_path, clock):
+    """0.1.8 adds ``ops.owner`` in place and keeps the schema version: after a rollback 0.1.7 goes on with the file."""
+    path = tmp_path / "ledger.sqlite3"
+    Ledger(path, clock=clock).close()
+    raw = sqlite3.connect(path)
+    raw.execute("ALTER TABLE ops DROP COLUMN owner")
+    old = ("01JZJ000000000000000000000", "pack", "d", "op-1", "running", None, None, None, 1.0)
+    raw.execute("INSERT INTO ops VALUES(?,?,?,?,?,?,?,?,?)", old)
+    raw.commit()
+    raw.close()
+    for _ in range(2):
+        lg = Ledger(path, clock=clock)
+        assert lg.op_by_id("op-1")["owner"] is None and not lg.readonly
+        assert lg.schema_version == 2
+        lg.close()
+
+
 def test_participant_epoch_monotonic(led):
     led.create_job("01JZJ000000000000000000000", Role.SOURCE, Mode.PULL, "P", {})
     assert led.peer_epoch("01JZJ000000000000000000000", Role.SOURCE, 3) == 3
@@ -272,6 +312,19 @@ def test_ledger_compact_terminal_and_purge_job(led, clock):
     evs = led.events("01JZJ000000000000000000000", Role.CONDUCTOR)
     assert len(evs) == 1 and evs[0]["state"] == "done"
     assert led.op_by_id("op1") is None  # ops of terminal jobs go after 7 days
+
+    # a job that waits for a person keeps its journal: it says where the files in the staging folder belong
+    led.create_job("01JZM000000000000000000000", Role.TARGET, Mode.PULL, None, {})
+    e = led.claim_owner("01JZM000000000000000000000", Role.TARGET, "A", 60)
+    led.event("01JZM000000000000000000000", Role.TARGET, "ctx", {"ctx": {"ws_snapshot": {}}}, epoch=e)
+    error = {"code": "conflict", "message": "m", "needs_attention": [{"step": "c1:w0"}]}
+    led.job_update("01JZM000000000000000000000", Role.TARGET, last_error=error)
+    led.transition("01JZM000000000000000000000", Role.TARGET, "*", "aborted", {}, epoch=e)
+    clock.advance(31 * 86400)
+    kept = len(led.events("01JZM000000000000000000000", Role.TARGET))
+    led.compact_terminal(30 * 86400)
+    assert kept > 1 and len(led.events("01JZM000000000000000000000", Role.TARGET)) == kept
+    led.purge_job("01JZM000000000000000000000")
 
     led.create_job("01JZK000000000000000000000", Role.CONDUCTOR, Mode.PUSH, None, {})
     with pytest.raises(InvalidState):
@@ -501,6 +554,66 @@ def test_ledger_suggestions_outbox_pull_log(led, clock):
     assert led.pull_log(5)[0]["items"] == ["w0", "x1"]
 
 
+def test_ledger_a_folder_made_anew_has_a_number_of_its_own(tmp_path):
+    """Also where the file system gives it the inode of the one that was deleted a moment ago (ext4)."""
+    folder, seen = tmp_path / "proj", set()
+    for _ in range(20):
+        folder.mkdir()
+        number = folder_number(folder)
+        if "." not in number:
+            pytest.skip("this file system says neither the generation nor when a folder was made")
+        assert number == folder_number(str(folder)) and number not in seen
+        seen.add(number)
+        moved = folder.rename(tmp_path / "moved")
+        assert folder_number(moved) == number and folder_number(folder) is None
+        moved.rmdir()
+
+
+linux = pytest.mark.skipif(sys.platform != "linux", reason="the other systems say it in os.stat")
+
+
+@linux
+def test_two_file_systems_do_not_have_one_folder(tmp_path, monkeypatch):
+    """The top folder of every xfs has one inode and no generation, a tmpfs starts to count anew: another mount in the
+    place of the folder has its number. What the file system calls itself counts, the device number only where it does
+    not say it, or says no more than that (xfs, whose UUID then stands in): a restart may give that anew."""
+    st = tmp_path.stat()
+    assert folder_number(tmp_path).partition(":")[2].startswith(str(st.st_ino))
+    monkeypatch.setattr(ledger_mod, "_made", lambda path: "7.5")
+    uuid = bytes([4, 1, 2, 3, 4]) + bytes(12)
+    for fsid, said, want in (
+        (0xABC, None, "abc"),
+        (0xABC, uuid, "abc"),
+        (st.st_dev, uuid, "01020304"),
+        (st.st_dev, bytes(17), f"{st.st_dev:x}"),
+        (st.st_dev, None, f"{st.st_dev:x}"),
+        (0, None, f"{st.st_dev:x}"),
+    ):
+        monkeypatch.setattr(ledger_mod.os, "statvfs", lambda path, n=fsid: SimpleNamespace(f_fsid=n))
+        monkeypatch.setattr(ledger_mod, "_ioctl", lambda path, request, size, u=said: u if size == 17 else None)
+        assert folder_number(tmp_path) == f"{want}:{st.st_ino}.7.5"
+
+
+@linux
+def test_a_file_system_without_generations_says_when_a_folder_was_made(tmp_path, monkeypatch):
+    """overlay (a container without a volume) and tmpfs have none, and the top folder of a file system has 0."""
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    if ledger_mod._made(folder) is None:
+        pytest.skip("this file system or C library does not say it")
+    for generation in (None, 0):
+        monkeypatch.setattr(ledger_mod, "_generation", lambda path, n=generation: n)
+        before = folder_number(folder)
+        assert before == folder_number(folder) and before.endswith(ledger_mod._made(folder))
+        folder.rmdir()
+        time.sleep(0.05)
+        folder.mkdir()
+        assert folder_number(folder).rpartition(".")[2] != before.rpartition(".")[2]
+    monkeypatch.setattr(ledger_mod, "_generation", lambda path: None)
+    monkeypatch.setattr(ledger_mod, "_made", lambda path: None)
+    assert folder_number(folder).endswith(f":{folder.stat().st_ino}")
+
+
 def test_ledger_workspace_map(led):
     led.map_put(MapRow("/home/u/app", "I1", "/srv/app", "in", "rid", None, "01JZJ100000000000000000000"))
     led.map_put(MapRow("/srv/app", "I1", "/home/u/app", "out", "rid", {"head": "h"}, "01JZJ200000000000000000000"))
@@ -508,6 +621,13 @@ def test_ledger_workspace_map(led):
     assert led.map_out("/srv/app", "I1").state == {"head": "h"}
     assert led.map_out("/home/u/app", "I1") is None
     assert {r.direction for r in led.map_by_local("/srv/app")} == {"out"}
+    # handed over once more, into another folder there: each row speaks for its own folder
+    led.map_put(MapRow("/srv/app", "I1", "/home/u/app-2", "out", "rid", {"head": "i"}, "01JZJ300000000000000000000"))
+    assert led.map_out("/srv/app", "I1", "/home/u/app").state == {"head": "h"}
+    assert led.map_out("/srv/app", "I1", "/home/u/app-2").state == {"head": "i"}
+    assert led.map_out("/srv/app", "I1", "/home/u/other") is None
+    assert led.map_in("/home/u/app", "I1", "/srv/app") is not None
+    assert led.map_in("/home/u/app", "I1", "/srv/other") is None
 
 
 def test_ledger_objects_blocks_gc(led, clock):

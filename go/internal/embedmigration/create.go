@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/pgvector/pgvector-go"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/pgxdb"
@@ -35,6 +36,10 @@ type CreateParams struct {
 	// write: the endpoint probe of the operator surface (ProbeEndpoint,
 	// review finding H1b). An error refuses the create.
 	Probe func(ctx context.Context) error
+	// Reference embeds text on to_backend as the arm embeds a block, on the row
+	// the Probe tested: the migration's space reference (reference.go), without
+	// which none is created. It runs after the checks of the leftover data.
+	Reference func(ctx context.Context, text string) ([]float32, error)
 	// UnderLock, when set, runs in the insert's transaction after LOCK
 	// TABLE context_backends IN SHARE ROW EXCLUSIVE MODE and before the
 	// INSERT: the operator surface's checks of the backend rows that must
@@ -64,17 +69,27 @@ var (
 	ErrBackendNotGlobalScoped  = errors.New("embedmigration: create: to_backend is tenant-scoped, not global — invisible to the scheduler router (VisibleTo)")
 	ErrBackendMissingEmbedNext = errors.New("embedmigration: create: to_backend's model_map has no \"embed_next\" entry resolving to to_model")
 	// ErrBackendDisabled refuses a to_backend with enabled = false (issue
-	// #650): the first vectors come from it alone, and the arm's rows leave a
-	// disabled row out — every other row would wait for it until the
-	// migration paused.
-	ErrBackendDisabled = errors.New("embedmigration: create: to_backend is disabled — the migration's first vectors come from it; enable it, or create the migration for an enabled row")
-	ErrRestEmbeddingNextData   = errors.New("embedmigration: create: context_blocks has leftover embedding_next data from a prior migration — pass ReuseExisting or purge it first")
-	ErrReuseModelMismatch      = errors.New("embedmigration: create: ReuseExisting set but leftover embedding_next data's embed_model_next does not match to_model")
-	ErrReuseAfterRollback      = errors.New("embedmigration: create: ReuseExisting set but the last migration ended rolled_back — rollback data is never silently reused (§4.10)")
-	ErrReuseRequiresAborted    = errors.New("embedmigration: create: ReuseExisting set but the last migration did not end aborted — only abort leftovers are unsuspicious partial work (§4.10); anything else is of unknown provenance and must be purged instead")
-	ErrActiveMigrationExists   = errors.New("embedmigration: create: another migration is already active (idx_embed_migration_single_active)")
-	ErrDiskCheckFailed         = errors.New("embedmigration: create: disk pre-flight check itself failed — fail-closed, refusing to start blind")
-	ErrDiskInsufficient        = errors.New("embedmigration: create: disk pre-flight estimate exceeds free space")
+	// #650): the row the operator names as the migration's target supplies the
+	// space reference, and the arm's rows leave a disabled row out.
+	ErrBackendDisabled       = errors.New("embedmigration: create: to_backend is disabled — the migration's space reference comes from it; enable it, or create the migration for an enabled row")
+	ErrRestEmbeddingNextData = errors.New("embedmigration: create: context_blocks has leftover embedding_next data from a prior migration — pass ReuseExisting or purge it first")
+	ErrReuseModelMismatch    = errors.New("embedmigration: create: ReuseExisting set but leftover embedding_next data's embed_model_next does not match to_model")
+	ErrReuseAfterRollback    = errors.New("embedmigration: create: ReuseExisting set but the last migration ended rolled_back — rollback data is never silently reused (§4.10)")
+	ErrReuseRequiresAborted  = errors.New("embedmigration: create: ReuseExisting set but the last migration did not end aborted — only abort leftovers are unsuspicious partial work (§4.10); anything else is of unknown provenance and must be purged instead")
+	// ErrReuseUnreferenced and ErrReuseOtherSpace refuse to take over leftover
+	// vectors that are not known to be in one space with what this migration
+	// would store (issue #650, reference.go).
+	ErrReuseUnreferenced = errors.New("embedmigration: create: ReuseExisting set but nothing shows that the vectors the aborted migration left are in one space — purge them first")
+	ErrReuseOtherSpace   = errors.New("embedmigration: create: ReuseExisting set but to_backend answers in another space than the vectors the aborted migration left — purge them first, or create the migration for the row that stored them")
+	// ErrReferenceNotWired: the caller supplied no way to embed the reference.
+	ErrReferenceNotWired = errors.New("embedmigration: create: no way to embed the migration's space reference (CreateParams.Reference)")
+	// ErrMigrationSinceChecks: another migration ended, or an older release
+	// counted vectors of the last one, after this one's checks read the
+	// leftover vectors: those are not what is there now.
+	ErrMigrationSinceChecks  = errors.New("embedmigration: create: another migration ended while this one was checked — create again")
+	ErrActiveMigrationExists = errors.New("embedmigration: create: another migration is already active (idx_embed_migration_single_active)")
+	ErrDiskCheckFailed       = errors.New("embedmigration: create: disk pre-flight check itself failed — fail-closed, refusing to start blind")
+	ErrDiskInsufficient      = errors.New("embedmigration: create: disk pre-flight estimate exceeds free space")
 	// ErrFromModelNotStored refuses a from_model the stored vectors do not
 	// name as the column's model (PR #638 review): ServingModel takes the
 	// migration's from_model for the model the vector column holds — from
@@ -167,6 +182,10 @@ func StatfsChecker(path string) DiskChecker {
 //  5. no leftover embedding_next data unless ReuseExisting — and if reused,
 //     the leftover data's embed_model_next matches to_model AND the prior
 //     migration did not end rolled_back (§4.10).
+//     The leftover vectors come with the space reference of the migration
+//     that left them; it becomes this one's.
+//     5a. the space reference (createReference): to_backend embeds the
+//     reference's text.
 //  6. the stored vectors name from_model as the column's model
 //     (ErrFromModelNotStored) — read in the same scan that counts the
 //     eligible blocks for total_blocks.
@@ -177,7 +196,9 @@ func StatfsChecker(path string) DiskChecker {
 //     MODE (the swap's lock: no backend write lands until the commit, and
 //     a backend write that holds its lock is waited for and seen), to_backend
 //     again, CreateParams.UnderLock (the embed rows against from_model, the
-//     probed rows), then the INSERT — a backend write's embed space check
+//     probed rows), no arm of an older release (ErrOlderArm), the newest
+//     migration row again (ErrMigrationSinceChecks),
+//     then the INSERT — a backend write's embed space check
 //     reads ServingModel after its own lock, so it sees either no migration
 //     or this one with a from_model checked against the rows it ran beside.
 //     A concurrent second active migration surfaces as
@@ -216,7 +237,8 @@ func Create(ctx context.Context, db CreateDB, p CreateParams, disk DiskChecker) 
 		}
 	}
 
-	if err := validateNoLeftoverNextData(ctx, q, p); err != nil {
+	newest, ref, err := leftoversAndReference(ctx, q, p)
+	if err != nil {
 		return "", err
 	}
 
@@ -253,10 +275,13 @@ func Create(ctx context.Context, db CreateDB, p CreateParams, disk DiskChecker) 
 				return err
 			}
 		}
+		if err := newestUnchanged(ctx, tx, newest); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(ctx,
-			`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, total_blocks)
-			 VALUES ($1, $2, $3, $4) RETURNING id::text`,
-			p.FromModel, p.ToModel, p.ToBackend, totalBlocks,
+			`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, total_blocks, reference_text, reference_vector)
+			 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`,
+			p.FromModel, p.ToModel, p.ToBackend, totalBlocks, ref.Text, pgvector.NewVector(ref.Vec),
 		).Scan(&id); err != nil {
 			if pgxdb.UniqueViolation(err) {
 				return ErrActiveMigrationExists
@@ -290,7 +315,7 @@ func storedDims(ctx context.Context, q Querier, modelKey string) (int, error) {
 }
 
 // validateToBackend enforces §4.2's create-time anchor: existence, enabled
-// (the first vectors come from it alone; create checks it again under the
+// (the space reference comes from it; create checks it again under the
 // insert's lock, so a disable after the probe refuses too — issue #650), a
 // locality other than external, global scope (VisibleTo — tenant-private
 // backends are invisible to the scheduler router), and a
@@ -340,19 +365,79 @@ func validateToBackend(ctx context.Context, q Querier, backendName, toModel stri
 	return nil
 }
 
-// validateNoLeftoverNextData enforces §4.10's create-vs-rest-data rule.
-func validateNoLeftoverNextData(ctx context.Context, q Querier, p CreateParams) error {
+// migrationRow is a migration's id, its status and the vectors counted beside
+// its space reference; the zero value for none.
+type migrationRow struct {
+	id, status string
+	beside     int64
+}
+
+func (m migrationRow) ended() bool {
+	return m.status == string(StatusDone) || m.status == string(StatusAborted) || m.status == string(StatusRolledBack)
+}
+
+// newestMigrationSQL reads the migration created last.
+const newestMigrationSQL = `SELECT id::text, status, migrated_count - referenced_count FROM context_embed_migrations ORDER BY created_at DESC LIMIT 1`
+
+// newestMigration reads the migration created last by sql: newestMigrationSQL,
+// with FOR SHARE behind it in the insert's transaction (newestUnchanged).
+func newestMigration(ctx context.Context, q Querier, sql string) (m migrationRow, err error) {
+	err = q.QueryRow(ctx, sql).Scan(&m.id, &m.status, &m.beside)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return m, fmt.Errorf("embedmigration: create: read the last migration: %w", err)
+	}
+	return m, nil
+}
+
+// newestUnchanged holds what the checks read of the leftover vectors until the
+// insert: no arm of an older release is connected (ErrOlderArm), and the
+// newest migration is still the one they read, in the status they read and
+// with no vector counted beside its reference since — otherwise it may have
+// left some (ErrMigrationSinceChecks). An active one is the unique index's to
+// refuse. The row is read FOR SHARE: a plain read answers "active" beside an
+// abort that is written and not committed, and once that committed the unique
+// index let the insert through (issue #536). An abort in flight is waited for,
+// and a later one waits for the insert, which the index then refuses.
+func newestUnchanged(ctx context.Context, tx pgx.Tx, read migrationRow) error {
+	if err := refuseOlderArms(ctx, tx); err != nil {
+		return err
+	}
+	now, err := newestMigration(ctx, tx, newestMigrationSQL+` FOR SHARE`)
+	if err == nil && now != read && now.ended() {
+		return ErrMigrationSinceChecks
+	}
+	return err
+}
+
+// leftoversAndReference are the steps 5 and 5a of Create, with the newest
+// migration they were judged by.
+func leftoversAndReference(ctx context.Context, q Querier, p CreateParams) (newest migrationRow, ref *Reference, err error) {
+	if newest, err = newestMigration(ctx, q, newestMigrationSQL); err != nil {
+		return newest, nil, err
+	}
+	left, err := validateNoLeftoverNextData(ctx, q, p, newest)
+	if err != nil {
+		return newest, nil, err
+	}
+	ref, err = createReference(ctx, p, left)
+	return newest, ref, err
+}
+
+// validateNoLeftoverNextData enforces §4.10's create-vs-rest-data rule; last is
+// the newest migration. It returns the space reference of the vectors the new
+// migration takes over, nil when there are none.
+func validateNoLeftoverNextData(ctx context.Context, q Querier, p CreateParams, last migrationRow) (*Reference, error) {
 	var hasLeftover bool
 	if err := q.QueryRow(ctx,
 		`SELECT EXISTS(SELECT 1 FROM context_blocks WHERE embedding_next IS NOT NULL)`,
 	).Scan(&hasLeftover); err != nil {
-		return fmt.Errorf("embedmigration: create: leftover embedding_next probe: %w", err)
+		return nil, fmt.Errorf("embedmigration: create: leftover embedding_next probe: %w", err)
 	}
 	if !hasLeftover {
-		return nil
+		return nil, nil
 	}
 	if !p.ReuseExisting {
-		return ErrRestEmbeddingNextData
+		return nil, ErrRestEmbeddingNextData
 	}
 
 	var mismatch bool
@@ -360,21 +445,14 @@ func validateNoLeftoverNextData(ctx context.Context, q Querier, p CreateParams) 
 		`SELECT EXISTS(SELECT 1 FROM context_blocks WHERE embedding_next IS NOT NULL AND embed_model_next IS DISTINCT FROM $1)`,
 		p.ToModel,
 	).Scan(&mismatch); err != nil {
-		return fmt.Errorf("embedmigration: create: leftover model-match probe: %w", err)
+		return nil, fmt.Errorf("embedmigration: create: leftover model-match probe: %w", err)
 	}
 	if mismatch {
-		return ErrReuseModelMismatch
+		return nil, ErrReuseModelMismatch
 	}
 
-	var lastStatus string
-	err := q.QueryRow(ctx,
-		`SELECT status FROM context_embed_migrations ORDER BY created_at DESC LIMIT 1`,
-	).Scan(&lastStatus)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("embedmigration: create: last-migration-status probe: %w", err)
-	}
-	if lastStatus == string(StatusRolledBack) {
-		return ErrReuseAfterRollback
+	if last.status == string(StatusRolledBack) {
+		return nil, ErrReuseAfterRollback
 	}
 	// W04-6 tightening (design §4.10 point 1): reuse is only legitimate on
 	// top of ABORT leftovers — an abort is unsuspicious partial work of a
@@ -383,10 +461,14 @@ func validateNoLeftoverNextData(ctx context.Context, q Querier, p CreateParams) 
 	// unknown; refusing here forces the operator through purge instead of
 	// silently adopting vectors nobody can attribute. The rolled_back case
 	// keeps its own, more specific error above (Rot-4 gate wording).
-	if lastStatus != string(StatusAborted) {
-		return ErrReuseRequiresAborted
+	if last.status != string(StatusAborted) {
+		return nil, ErrReuseRequiresAborted
 	}
-	return nil
+	left, err := ReadReference(ctx, q, last.id)
+	if errors.Is(err, ErrNoReference) || errors.Is(err, ErrVectorsBesideReference) {
+		return nil, fmt.Errorf("%w (%w)", ErrReuseUnreferenced, err)
+	}
+	return left, err
 }
 
 // eligibleBlockLabels mirrors the migration-backfill pending universe's base

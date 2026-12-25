@@ -208,7 +208,9 @@ class EntryDouble:
         rows = [
             {"id": b["id"], "title": b["title"], "category": b["category"], "type": "checkpoint", "untrusted": True}
             for b in self.blocks.values()
-            if args["query"] in b["title"] and tags <= set(b["tags"])
+            if args.get("title", b["title"]) == b["title"]
+            and args.get("query", "") in b["title"]
+            and tags <= set(b["tags"])
         ]
         return {"result": json.dumps(rows[: int(args.get("limit") or 10)])}
 
@@ -540,14 +542,66 @@ def test_the_state_is_one_per_entry_whoever_asks_for_it():
     assert len({next(iter(ids)) for ids in seen.values()}) == len(keys)
 
 
-def test_many_threads_on_one_entry_never_show_it_more_errors_in_a_row_than_allowed():
-    """Stress: 16 threads send reads and writes through one entry state; every write the server
-    answers is refused at random, reads always succeed, and the answers reach their threads in
-    another order than the server gave them. The answers, in the server's order, never hold more
-    than MAX_RATE_REFUSALS errors in a row (a success released after an error it preceded must not
-    end that error), and the writes admitted at one time never exceed the window's share."""
+def _longest_run_of_errors(answers: list[str]) -> int:
+    run = best = 0
+    for answer in answers:
+        run = run + 1 if answer == "error" else 0
+        best = max(best, run)
+    return best
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_no_order_of_the_answers_shows_an_entry_more_errors_in_a_row_than_allowed(seed):
+    """Six callers send reads and writes through one entry state, every write the server answers
+    is refused at random, reads always succeed. The test picks what happens next, one step at a time:
+    a caller asks to send, the server answers a call on its way, or a caller releases the answer it
+    got, so answers come back in another order than the server gave them. The answers, in the
+    server's order, never hold more than MAX_RATE_REFUSALS errors in a row (a success released after
+    an error it preceded must not end that error), and the writes admitted at one time never exceed
+    the window's share. No thread and no real clock takes part: a seed is the same run everywhere."""
     import random
-    import time
+
+    rng = random.Random(seed)  # noqa: S311 - a reproducible order, not a secret
+    state = _cp.EntryState()
+    window_writes = 5
+    now = 0.0
+    calls: list[dict | None] = [None] * 6  # what each caller has out, None: nothing
+    answers: list[str] = []
+    over_share: list[int] = []
+    overtaken = 0
+    for _ in range(40_000):
+        caller = int(rng.random() * len(calls))
+        call = calls[caller]
+        if call is None:
+            write = rng.random() < 0.7
+            admission = state.admit(write=write, window_writes=window_writes, now=now)
+            if admission.ticket is not None:  # else stop, pace or wait: the caller would not send now
+                # A probe is the read before a write at the limit (#289: its ticket comes with it).
+                calls[caller] = {"ticket": admission.ticket, "write": write and not admission.probe}
+        elif "answer" not in call:
+            now += 2.0  # thirty answers per window: the window turns over
+            if call["write"] and state.writes_in_window(now) > window_writes:
+                over_share.append(state.writes_in_window(now))
+            answers.append("error" if call["write"] and rng.random() < 0.5 else "ok")
+            call["answer"] = len(answers) - 1
+        else:
+            overtaken += any(c is not None and c.get("answer", len(answers)) < call["answer"] for c in calls)
+            refused = answers[call["answer"]] == "error"
+            state.release(call["ticket"], error=refused, booked=call["write"] and not refused, now=now)
+            calls[caller] = None
+            if rng.random() < 0.02:
+                now += WINDOW_S + 2  # the window ages out now and then
+    assert _longest_run_of_errors(answers) <= _cp.MAX_RATE_REFUSALS
+    assert not over_share, over_share[:5]
+    # What the run was for did happen (the same numbers in every run of a seed).
+    assert answers.count("error") >= 500 and overtaken >= 500, (answers.count("error"), overtaken)
+
+
+def test_many_threads_on_one_entry_never_show_it_more_errors_in_a_row_than_allowed():
+    """The same with sixteen real threads on one entry state, each call on its way for up to a
+    millisecond and its answer as long on the way back. The threads go on until the server has
+    refused forty writes: how long that takes is the machine's, how much was tried is not."""
+    import random
 
     state = _cp.EntryState()
     server_lock = threading.Lock()
@@ -557,6 +611,7 @@ def test_many_threads_on_one_entry_never_show_it_more_errors_in_a_row_than_allow
     errors: list[BaseException] = []
     clock_lock = threading.Lock()
     now = [0.0]
+    enough = threading.Event()
 
     def monotonic() -> float:
         with clock_lock:
@@ -565,7 +620,7 @@ def test_many_threads_on_one_entry_never_show_it_more_errors_in_a_row_than_allow
     def worker(seed: int) -> None:
         rng = random.Random(seed)  # noqa: S311 - a reproducible stress schedule, not a secret
         try:
-            for _ in range(500):
+            while not enough.is_set():
                 write = rng.random() < 0.7
                 admission = state.admit(write=write, window_writes=window_writes, now=monotonic())
                 if admission.ticket is None:
@@ -581,6 +636,8 @@ def test_many_threads_on_one_entry_never_show_it_more_errors_in_a_row_than_allow
                         over_share.append(state.writes_in_window(now[0]))
                     refused = write and rng.random() < 0.5
                     answers.append("error" if refused else "ok")
+                    if answers.count("error") >= 40:
+                        enough.set()
                 time.sleep(rng.random() * 0.001)  # the answer's way back: releases come in another order
                 state.release(admission.ticket, error=refused, booked=write and not refused, now=monotonic())
                 if rng.random() < 0.02:
@@ -588,19 +645,18 @@ def test_many_threads_on_one_entry_never_show_it_more_errors_in_a_row_than_allow
                         now[0] += WINDOW_S + 2  # the window ages out now and then
         except BaseException as exc:
             errors.append(exc)
+            enough.set()
 
     threads = [threading.Thread(target=worker, args=(seed,)) for seed in range(16)]
     for thread in threads:
         thread.start()
+    stuck = not enough.wait(60)  # only an entry that admits nothing any more takes that long
+    enough.set()
     for thread in threads:
         thread.join(60)
     assert not errors, errors
-    assert answers.count("error") >= 20, answers.count("error")  # the stress did refuse
-    run = best = 0
-    for answer in answers:
-        run = run + 1 if answer == "error" else 0
-        best = max(best, run)
-    assert best <= _cp.MAX_RATE_REFUSALS, best
+    assert not stuck, f"the entry admits nothing any more after {len(answers)} answers"
+    assert _longest_run_of_errors(answers) <= _cp.MAX_RATE_REFUSALS
     assert not over_share, over_share[:5]
 
 
@@ -751,12 +807,14 @@ def test_without_a_host_wait_the_deadline_holds_the_windows_of_the_chains_before
     """No wait of the host bounds them: three chains of ten writes at five per window need six
     windows together, and the last one's deadline holds them (its own budget is one window)."""
     entry = EntryDouble(clock)
+    origin = clock.now
     outcomes, _started, ended, providers = _side_by_side(clock, entry, 3, 8, max_parts=3)
 
     assert _completed(outcomes) == [0, 1, 2], [str(o)[:120] for o in outcomes]
     assert entry.max_booked_in_window() <= 5
     assert ended[2] > 5 * WINDOW_S  # the sixth window
-    assert providers[2]._last_chain_receipt.deadline >= providers[2]._last_chain_receipt.duration_s
+    # Both on the clock of the test, which starts at 1000: a deadline there is later than any duration.
+    assert providers[2]._last_chain_receipt.deadline - origin >= ended[2]
 
 
 def test_the_chains_are_served_in_the_order_they_started(clock):

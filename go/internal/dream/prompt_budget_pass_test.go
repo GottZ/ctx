@@ -26,14 +26,14 @@ import (
 func TestDreamEvalBudgetMeasuresTheRenderedPrompt(t *testing.T) {
 	for kind, unit := range budgetKinds {
 		for _, titleRunes := range budgetTitleRunes {
-			system, user, shown, rep := evalPrompt(budgetNonce, budgetBlock(0, unit, titleRunes), budgetCandidates(unit, titleRunes))
+			system, user, shown, rep := evalPrompt(budgetNonce, budgetBlock(0, unit, titleRunes), budgetCandidates(unit, titleRunes), promptguard.BudgetDreamEval)
 			if rep.Err != nil || shown == 0 {
 				t.Fatalf("%s, titles of %d: no candidate shown (%+v)", kind, titleRunes, rep)
 			}
 			if got := budgetRunes(system, user); got != rep.Runes {
 				t.Errorf("%s, titles of %d: the pass counted %d runes, the prompt carries %d", kind, titleRunes, rep.Runes, got)
 			}
-			if sys, usr := buildEvalPromptWith(budgetNonce, budgetBlock(0, unit, titleRunes), budgetCandidates(unit, titleRunes)); sys != system || usr != user {
+			if sys, usr := buildEvalPromptWith(budgetNonce, budgetBlock(0, unit, titleRunes), budgetCandidates(unit, titleRunes), promptguard.BudgetDreamEval); sys != system || usr != user {
 				t.Errorf("%s, titles of %d: buildEvalPromptWith renders another prompt than its pass", kind, titleRunes)
 			}
 		}
@@ -58,7 +58,7 @@ var budgetProseUnits = []string{budgetKinds["prose"], "abcdefghij", strings.Repe
 func TestDreamEvalBudgetSizesProse(t *testing.T) {
 	for _, unit := range budgetProseUnits {
 		cands := budgetCandidates(unit, budgetTitleCap)
-		system, user, shown, rep := evalPrompt(budgetNonce, budgetBlock(0, unit, budgetTitleCap), cands)
+		system, user, shown, rep := evalPrompt(budgetNonce, budgetBlock(0, unit, budgetTitleCap), cands, promptguard.BudgetDreamEval)
 		if rep.Err != nil || rep.Cut() || shown != len(cands) {
 			t.Errorf("prose %q at the caps: %d of %d candidates shown, report %+v; want all, nothing cut within %d",
 				unit[:4], shown, len(cands), rep, promptguard.BudgetDreamEval)
@@ -78,7 +78,7 @@ func TestTemporalReviewCutsNoBlockOfTheStore(t *testing.T) {
 	for kind, unit := range budgetKinds {
 		for _, titleRunes := range []int{1, budgetTitleCap} {
 			b := budgetBlock(0, unit, titleRunes)
-			user, rep := temporalReviewPrompt(&b)
+			user, rep := temporalReviewPrompt(&b, promptguard.BudgetDreamEval)
 			if user == "" || rep.Cut() {
 				t.Errorf("%s, title of %d runes: report %+v (%d runes); want the content whole at its cap",
 					kind, titleRunes, rep, budgetRunes(temporalValidationPrompt, user))
@@ -93,7 +93,7 @@ func TestTemporalReviewCutsNoBlockOfTheStore(t *testing.T) {
 // names all of them, since its inputs hold their text.
 func TestDreamEvalRequestLeavesOutWhatTheBudgetDrops(t *testing.T) {
 	src, cands := budgetBlock(0, budgetKinds["quote"], 1), budgetCandidates(budgetKinds["quote"], 1)
-	req, err := buildEvalRequest(src, cands, 0)
+	req, err := buildEvalRequest(src, cands, 0, promptguard.BudgetDreamEval)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestDreamEvalRequestLeavesOutWhatTheBudgetDrops(t *testing.T) {
 		}
 	}
 	if got := slices.Sorted(func(yield func(string) bool) {
-		for id := range req.candidateIDs {
+		for id := range blockIDSet(req.prompted) {
 			if !yield(id) {
 				return
 			}
@@ -153,23 +153,23 @@ func TestDreamEvalNoRoomIsErrEvalNoRoom(t *testing.T) {
 	cands := budgetCandidates(budgetKinds["prose"], 1)
 	over := budgetBlock(0, budgetKinds["quote"], 1)
 	over.Category = budgetText(budgetKinds["quote"], promptguard.BudgetDreamEval/6+1)
-	if _, err := buildEvalRequest(over, cands, 0); !errors.Is(err, ErrEvalNoRoom) || !errors.Is(err, promptguard.ErrRuleOverBudget) {
+	if _, err := buildEvalRequest(over, cands, 0, promptguard.BudgetDreamEval); !errors.Is(err, ErrEvalNoRoom) || !errors.Is(err, promptguard.ErrRuleOverBudget) {
 		t.Errorf("source over the budget: %v, want ErrEvalNoRoom over promptguard.ErrRuleOverBudget", err)
 	}
 	// A category that leaves less room than one candidate at its floor needs.
 	tight := budgetBlock(0, budgetKinds["quote"], 1)
 	for n := 1; ; n++ {
 		tight.Category = budgetText(budgetKinds["quote"], n)
-		system, user, _, _ := evalPrompt(budgetNonce, tight, nil)
+		system, user, _, _ := evalPrompt(budgetNonce, tight, nil, promptguard.BudgetDreamEval)
 		if budgetRunes(system, user) > promptguard.BudgetDreamEval-100 {
 			break
 		}
 	}
-	_, _, shown, rep := evalPrompt(budgetNonce, tight, cands)
+	_, _, shown, rep := evalPrompt(budgetNonce, tight, cands, promptguard.BudgetDreamEval)
 	if rep.Err != nil || shown != 0 {
 		t.Fatalf("premise: the source fits and leaves no candidate (err %v, shown %d)", rep.Err, shown)
 	}
-	if _, err := buildEvalRequest(tight, cands, 0); !errors.Is(err, ErrEvalNoRoom) {
+	if _, err := buildEvalRequest(tight, cands, 0, promptguard.BudgetDreamEval); !errors.Is(err, ErrEvalNoRoom) {
 		t.Errorf("no candidate fits: %v, want ErrEvalNoRoom", err)
 	}
 }
@@ -212,7 +212,7 @@ func TestTemporalReviewBudgetMeasuresTheRenderedPrompt(t *testing.T) {
 	for kind, unit := range budgetKinds {
 		for _, titleRunes := range budgetTitleRunes {
 			b := budgetBlock(0, unit, titleRunes)
-			user, rep := temporalReviewPrompt(&b)
+			user, rep := temporalReviewPrompt(&b, promptguard.BudgetDreamEval)
 			if user == "" {
 				t.Fatalf("%s, title of %d: no prompt (%+v)", kind, titleRunes, rep)
 			}
@@ -223,7 +223,7 @@ func TestTemporalReviewBudgetMeasuresTheRenderedPrompt(t *testing.T) {
 	}
 	b := budgetBlock(0, budgetKinds["quote"], 1)
 	b.Title = budgetText(budgetKinds["quote"], 20000)
-	user, rep := temporalReviewPrompt(&b)
+	user, rep := temporalReviewPrompt(&b, promptguard.BudgetDreamEval)
 	if user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
 		t.Errorf("a title of 20 000 quotes: prompt of %d runes, report %+v; want none, the title alone over the budget",
 			budgetRunes(user), rep)
@@ -239,7 +239,7 @@ func TestGuardVerdictBudgetCutsCFirst(t *testing.T) {
 	n.Content = budgetText(budgetKinds["quote"], 1500) // 9 000 runes rendered
 	c := budgetVerdictBlock("c", budgetKinds["quote"], 1)
 	for _, nFirst := range []bool{true, false} {
-		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce)
+		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
 		if user == "" || !nWhole {
 			t.Fatalf("n first %v: prompt %d runes, N whole %v; want a prompt with N whole", nFirst, budgetRunes(user), nWhole)
 		}
@@ -250,8 +250,8 @@ func TestGuardVerdictBudgetCutsCFirst(t *testing.T) {
 			!strings.Contains(user, "[… gekürzt, Gesamtlänge 9000 Zeichen]") {
 			t.Errorf("n first %v: want N whole and C cut with its head and marker", nFirst)
 		}
-		if rep.Truncated != 1 || rep.Dropped != 0 {
-			t.Errorf("n first %v: report %+v, want C truncated", nFirst, rep)
+		if rep.Truncated != 1 || !slices.Equal(rep.DroppedRefs, []string{"kandidat-tags"}) {
+			t.Errorf("n first %v: report %+v, want C's tags left out and its content truncated", nFirst, rep)
 		}
 	}
 }
@@ -264,7 +264,7 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 	n.Content = budgetText(budgetKinds["quote"], 5000)
 	var users []string
 	for _, nFirst := range []bool{true, false} {
-		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce)
+		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
 		if user == "" || nWhole {
 			t.Fatalf("n first %v: prompt %d runes, N whole %v; want a prompt with N cut", nFirst, budgetRunes(user), nWhole)
 		}
@@ -276,7 +276,7 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 		}
 		users = append(users, user)
 		a := verdictAnswer{d: llm.Decision{Best: "A", Probs: map[string]float64{"A": 1}}, thought: true, logprobs: true, nWhole: nWhole}
-		if eligible(a, n) {
+		if eligible(a) {
 			t.Errorf("n first %v: an answer on a budget-cut N is eligible to archive", nFirst)
 		}
 	}
@@ -285,14 +285,52 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 	}
 }
 
-// TestGuardVerdictNoRoomHasNoPrompt: reference lines over the ceiling (tags,
-// which no cap holds, of 20 000 ChatML openers) leave the pair without a
-// prompt.
+// TestGuardVerdictNoRoomHasNoPrompt: reference lines over the budget (22
+// titles at the cap, on a row of 8 192 tokens: 14 745 runes) leave the pair
+// without a prompt.
 func TestGuardVerdictNoRoomHasNoPrompt(t *testing.T) {
 	n, c := budgetVerdictBlock("n", budgetKinds["openers"], budgetTitleCap), budgetVerdictBlock("c", budgetKinds["openers"], budgetTitleCap)
-	c.Tags = []string{budgetText(budgetKinds["openers"], 20000)}
-	if _, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce); user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
-		t.Errorf("reference lines over the ceiling: prompt of %d runes, err %v; want none", budgetRunes(user), rep.Err)
+	if _, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce, false, promptguard.RuneBudget(8192)); user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
+		t.Errorf("reference lines over the budget: prompt of %d runes, err %v; want none", budgetRunes(user), rep.Err)
+	}
+}
+
+// TestGuardVerdictAsksAPairWithTagsOverTheCeiling (#745): a block whose tags
+// alone outgrow the ceiling (20 000 ChatML openers; the write path allows
+// writes.block_tags_max_bytes in all, 32 768 bytes by default) is judged. The
+// tags are cut before a content is: C's before anything of N, and N's where C
+// has no room beside N whole; an answer on an N without all its tags cannot
+// archive it. Base: such a pair had no prompt, on every pass, and its block
+// stayed for a person.
+func TestGuardVerdictAsksAPairWithTagsOverTheCeiling(t *testing.T) {
+	giant := []string{budgetText(budgetKinds["openers"], 20000)}
+	for _, tc := range []struct {
+		name         string
+		nTags, cTags []string
+		nWhole       bool
+	}{
+		{"C's tags", []string{"infra"}, giant, true},
+		{"N's tags", giant, []string{"infra"}, false},
+		{"both", giant, giant, false},
+	} {
+		n, c := budgetVerdictBlock("n", budgetKinds["prose"], 1), budgetVerdictBlock("c", budgetKinds["prose"], 1)
+		n.Content, c.Content = budgetText(budgetKinds["prose"], 1200), budgetText(budgetKinds["prose"], 1300)
+		n.Tags, c.Tags = tc.nTags, tc.cTags
+		for _, nFirst := range []bool{true, false} {
+			system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
+			if user == "" || nWhole != tc.nWhole {
+				t.Fatalf("%s, n first %v: prompt of %d runes, N whole %v, report %+v; want a prompt, N whole %v", tc.name, nFirst, budgetRunes(user), nWhole, rep, tc.nWhole)
+			}
+			if got := budgetRunes(system, user); got != rep.Runes || got > promptguard.BudgetGuardVerdict {
+				t.Errorf("%s, n first %v: the pass counted %d runes, the prompt carries %d (budget %d)", tc.name, nFirst, rep.Runes, got, promptguard.BudgetGuardVerdict)
+			}
+			if !strings.Contains(user, "Inhalt (1200 Zeichen):") || !strings.Contains(user, "Inhalt (1300 Zeichen):") {
+				t.Errorf("%s, n first %v: a content is cut although only tags are too long", tc.name, nFirst)
+			}
+			if !strings.Contains(user, "[… gekürzt]") {
+				t.Errorf("%s, n first %v: the cut tags carry no marker", tc.name, nFirst)
+			}
+		}
 	}
 }
 
@@ -329,40 +367,34 @@ func TestGuardVerdictCapCutKeepsOneMarker(t *testing.T) {
 // 195) at a room of 515 got 258 runes, was left out, and the pair was
 // recorded as not asked. Rooms below that need are left out as before.
 //
-// The room is set through a tag of N (no cap holds the reference lines);
-// what the fixed part takes is read off a prompt of two one-rune contents,
-// not from the builder's own arithmetic.
+// The room is set through the budget; what the fixed part takes is read off a
+// prompt of two one-rune contents, not from the builder's own arithmetic.
 func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
 	dense, plain := budgetText(budgetKinds["quote"], 5000), budgetText("c", 5000)
-	pair := func(nText, cText string, tagRunes int) (*guard.VerdictBlock, *guard.VerdictBlock) {
+	pair := func(nText, cText string) (*guard.VerdictBlock, *guard.VerdictBlock) {
 		n, c := budgetVerdictBlock("n", "x", 1), budgetVerdictBlock("c", "x", 1)
 		n.Content, c.Content = nText, cText
-		n.Tags = []string{budgetText("t", tagRunes)}
+		n.Tags, c.Tags = nil, nil // tags are cut before a content is
 		return n, c
 	}
-	fixedOf := func(tagRunes int) int {
-		n, c := pair("a", "b", tagRunes)
-		system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce)
+	fixed := func() int {
+		n, c := pair("a", "b")
+		system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce, false, promptguard.BudgetGuardVerdict)
 		return budgetRunes(system, user) - budgetRunes(verdictItem("neu", n, budgetNonce).Render("a")) -
 			budgetRunes(verdictItem("kandidat", c, budgetNonce).Render("b"))
-	}
+	}()
 	shortest := func(it promptguard.Item) int {
 		return budgetRunes(it.Render(string([]rune(it.Source)[:it.Floor]) + it.Marker))
 	}
 	for _, tc := range []struct{ name, n, c string }{{"N dense", dense, plain}, {"C dense", plain, dense}} {
-		n, c := pair(tc.n, tc.c, 1)
+		n, c := pair(tc.n, tc.c)
 		need := shortest(verdictItem("neu", n, budgetNonce)) + shortest(verdictItem("kandidat", c, budgetNonce))
-		base := fixedOf(1) - 1
 		checked, failed, halves := 0, 0, 0
 		// Every room around the need, then a coarser step up to where the half
 		// split holds both shortest cuts by itself.
 		for room := need - 5; room <= need+700; room += max(1, (room-need)/16) {
-			tagRunes := promptguard.BudgetGuardVerdict - base - room
-			if fixedOf(tagRunes) != promptguard.BudgetGuardVerdict-room {
-				t.Fatalf("%s: a tag of %d runes leaves a room of %d, want %d", tc.name, tagRunes, promptguard.BudgetGuardVerdict-fixedOf(tagRunes), room)
-			}
-			n, c := pair(tc.n, tc.c, tagRunes)
-			system, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce)
+			budget := fixed + room
+			system, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce, false, budget)
 			if room < need {
 				if user != "" {
 					t.Errorf("%s, room %d below the shortest cuts' %d: a prompt of %d runes", tc.name, room, need, budgetRunes(system, user))
@@ -370,7 +402,7 @@ func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
 				continue
 			}
 			checked++
-			if user == "" || budgetRunes(system, user) > promptguard.BudgetGuardVerdict {
+			if user == "" || budgetRunes(system, user) > budget {
 				failed++
 				if failed <= 3 {
 					t.Errorf("%s, room %d (the shortest cuts need %d): prompt of %d runes, report %+v; want both contents cut within the budget",

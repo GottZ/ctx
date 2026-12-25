@@ -15,15 +15,14 @@
 // contract allows: no test receives a container handle, no migration or test
 // creates cluster-wide objects (roles/tablespaces — verified 2026-08-20),
 // and no integration test uses t.Parallel. The container is NOT terminated
-// via t.Cleanup — the testcontainers reaper (Ryuk) removes it when the test
-// process exits (CI runs with TESTCONTAINERS_RYUK_DISABLED=false).
+// via t.Cleanup — the testcontainers reaper (Ryuk) of this test binary
+// (session.go) removes it when the test process exits (CI runs with
+// TESTCONTAINERS_RYUK_DISABLED=false).
 package testdb
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"os"
 	"strings"
@@ -32,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -62,6 +62,7 @@ const templateDB = "ctxtemplate"
 var shared struct {
 	once     sync.Once
 	err      error
+	told     atomic.Bool   // a test has failed with err
 	adminDSN string        // DSN of the container's default DB (admin surface)
 	admin    *pgxpool.Pool // CREATE/DROP DATABASE connection
 
@@ -216,13 +217,19 @@ func buildSeeded(seed func(ctx context.Context, pool *pgxpool.Pool) error) (stri
 }
 
 // ensureShared boots the shared container + template exactly once per
-// process. A boot failure fails every caller fast (same behavior the
-// per-test container had on an unreachable docker daemon).
+// process. A boot failure is one failure: the first test that needs the
+// database fails with the reason, which turns the binary red, and every later
+// one is skipped with a reference to it. Before, each of them failed (116 in
+// one CI job on 2026-12-24).
 func ensureShared(t *testing.T) {
 	t.Helper()
 	shared.once.Do(buildShared)
-	if shared.err != nil {
-		t.Fatalf("testdb: shared container setup: %v", shared.err)
+	switch {
+	case shared.err == nil:
+	case shared.told.CompareAndSwap(false, true):
+		t.Fatalf("testdb: the database of this test binary did not come up, every other test that needs it is skipped: %v", shared.err)
+	default:
+		t.Skip("testdb: no database, see the first test that failed")
 	}
 }
 
@@ -243,9 +250,7 @@ func buildShared() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	container, err := startContainer(ctx, func(ctx context.Context) (*tcpostgres.PostgresContainer, error) {
-		return runPostgres(ctx, image)
-	})
+	container, err := runPostgres(ctx, image)
 	if err != nil {
 		shared.err = fmt.Errorf("start postgres container: %w", err)
 		return
@@ -286,54 +291,6 @@ func buildShared() {
 		return
 	}
 	tmplPool.Close()
-}
-
-// containerStartAttempts bounds startContainer: the first start plus one
-// retry after a reaper reuse timeout. Fixed on purpose — a second timeout in
-// a row is no longer the shutdown race below and must fail the package.
-const containerStartAttempts = 2
-
-// startContainer runs start and repeats it once when the first attempt fails
-// with the reaper reuse timeout; every other outcome returns unchanged.
-//
-// The race (CI runs 41953516545, 43774745584, 43781877304, Integration Tests
-// (rest)): all test binaries of one `go test` invocation share one
-// testcontainers session and therefore one reaper (Ryuk) container. When the
-// last binary connected to it exits, Ryuk waits its reconnection timeout
-// (10 s by default), removes the session's containers and exits; the
-// container is auto-removed. A package whose first container start lands in
-// that shutdown window finds the dying reaper, and testcontainers-go v0.44.0
-// waits for it to report ready with its fixed 60 s default — the container
-// is gone, so the wait can only run out. The repeated start finds no reaper
-// and creates a fresh one.
-func startContainer(ctx context.Context, start func(context.Context) (*tcpostgres.PostgresContainer, error)) (*tcpostgres.PostgresContainer, error) {
-	container, err := start(ctx)
-	if err == nil || !isReaperReuseTimeout(ctx, err) {
-		return container, err
-	}
-	first := err
-	// The postgres container is created before the reaper is consulted, so a
-	// failed attempt leaves one behind in state "created"; remove it before
-	// the next attempt creates its own.
-	if termErr := testcontainers.TerminateContainer(container); termErr != nil {
-		log.Printf("testdb: remove the container of attempt 1 of %d: %v", containerStartAttempts, termErr)
-	}
-	log.Printf("testdb: container start attempt 1 of %d hit the reaper reuse timeout, starting again: %v", containerStartAttempts, first)
-	container, err = start(ctx)
-	if err != nil {
-		return container, fmt.Errorf("attempt 1 of %d: %w; attempt 2 of %d: %w", containerStartAttempts, first, containerStartAttempts, err)
-	}
-	return container, nil
-}
-
-// isReaperReuseTimeout reports whether err is testcontainers-go's wait for a
-// reused reaper running out ("from container …: wait for reaper …: context
-// deadline exceeded", reaper.go fromContainer) while ctx still has budget —
-// an exhausted ctx is the caller's own deadline, not the race.
-func isReaperReuseTimeout(ctx context.Context, err error) bool {
-	return ctx.Err() == nil &&
-		errors.Is(err, context.DeadlineExceeded) &&
-		strings.Contains(err.Error(), "wait for reaper ")
 }
 
 // runPostgres starts the shared Postgres container from image.
@@ -440,6 +397,7 @@ func newDatabase(t *testing.T, template, strategy string, maxVersion int) (*pgxp
 		t.Fatalf("testdb: connect pool for %s: %v", name, err)
 	}
 	t.Cleanup(func() {
+		wantSyncMapMarks(t, dsn)
 		pool.Close()
 		dropCtx, dropCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer dropCancel()
@@ -457,6 +415,27 @@ func newDatabase(t *testing.T, template, strategy string, maxVersion int) (*pgxp
 		}
 	}
 	return pool, dsn
+}
+
+// wantSyncMapMarks fails a test that leaves a forge mapping whose block was
+// written since its base and that does not say so (context_project_sync_map.ahead,
+// migration 213): no push would ever send that write. Asked of every test's
+// database, so whatever a test has write a block or a mapping is held to it. A
+// database without the column, or one that no longer answers, has nothing to say.
+func wantSyncMapMarks(t *testing.T, dsn string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	var lost int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM context_project_sync_map m JOIN context_blocks b ON b.id = m.block_id
+		WHERE NOT m.ahead AND NOT b.is_archived AND (m.forge_id = 0 OR b.updated_at <> m.synced_at AND m.synced_at <> 'infinity')`).Scan(&lost); err == nil && lost > 0 {
+		t.Errorf("testdb: %d forge mappings are ahead of their base and do not say so (context_project_sync_map.ahead)", lost)
+	}
 }
 
 // dsnForDB rewrites the container's admin DSN to point at the given database.

@@ -30,7 +30,7 @@ import pytest
 from ctx_handover.engine import jobs
 from ctx_handover.engine.contracts import JobContext
 from ctx_handover.engine.jsonutil import from_wire
-from ctx_handover.engine.ledger import Ledger
+from ctx_handover.engine.ledger import Ledger, folder_number
 from ctx_handover.engine.model import Mode, OpState, Options, Role, SessionRef
 from ctx_handover.engine.ops import OpRunner
 from ctx_handover.tests.conftest import require_upstream
@@ -178,7 +178,9 @@ def _end_state(home: Home, job_id: str) -> dict:
     repo = RepoBuilder(dest)
     hook_dir = home.hermes_home / "hook_outputs" / tip
     hook_files = {p.name: p.read_bytes() for p in sorted(hook_dir.iterdir())} if hook_dir.is_dir() else {}
-    rows = [(r.direction, r.remote_path, r.state, r.repo_identity) for r in ledger.map_by_local(str(dest))]
+    kept = ledger.map_by_local(str(dest))
+    assert [r.state["inode"] for r in kept] == [folder_number(dest)] * len(kept), "each home has a folder of its own"
+    rows = [(r.direction, r.remote_path, {**r.state, "inode": None}, r.repo_identity) for r in kept]
     marks = session_marks(home.db(), tip)
     return {
         "target_state": ledger.job(job_id, Role.TARGET)["state"],

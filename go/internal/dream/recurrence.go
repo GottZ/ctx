@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -70,6 +71,9 @@ type recurrenceVerdict struct {
 	Verdict    string  `json:"verdict"`
 	Pattern    string  `json:"pattern"`
 	Confidence float64 `json:"confidence"`
+	// served is the row that answered: the verdict meets the gates of its
+	// model (WriteGates.forRow).
+	served *backends.Backend
 }
 
 // recurrenceCandidate is one Phase-1 pair: source paired with a target
@@ -168,11 +172,11 @@ func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts
 		default:
 			continue
 		}
-		if floor := gates.recurrence(decided, verdict.Verdict); verdict.Confidence < floor {
-			slog.Debug("dream: recurrence below threshold",
+		if gate := gates.forRow(verdict.served).recurrence(decided, verdict.Verdict); !meetsGate(verdict.Confidence, gate) {
+			slog.Debug("dream: recurrence verdict does not meet its write gate",
 				"source", source.ID, "target", c.TargetID,
 				"verdict", verdict.Verdict, "confidence", verdict.Confidence,
-				"floor", floor, "decided", decided)
+				"gate", gate, "decided", decided)
 			continue
 		}
 		links = append(links, Link{
@@ -232,16 +236,22 @@ func confirmRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts 
 	// The nonce lives inside the pair: system prompt and user prompt are built
 	// together so the rule can never name a different id than the markers do.
 	nonce := promptguard.NewNonce()
-	systemPrompt, userPrompt := buildRecurrencePromptWith(nonce, source, c)
 	required := backends.MaxSensitivity(source.Sensitivity, c.TargetSens)
+	systemPrompt, userPrompt, rep := buildRecurrencePromptWith(nonce, source, c,
+		r.promptBudget(backends.RoleDream, required, promptguard.BudgetDreamEval))
+	if userPrompt == "" {
+		return recurrenceVerdict{}, fmt.Errorf("%w (%d runes)", errPairNoRoom, rep.Budget)
+	}
+	warnPairCut("dream-recurrence", source.ID, c.TargetID, rep)
 
 	entry := newDreamEntry("dream-recurrence", systemPrompt, userPrompt, []string{source.ID, c.TargetID},
 		promptRecurrence)
+	llm.StampBudget(entry, rep)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	// The call archive (#680): the candidates of phase 1 lie in the source's
 	// scope (pickRecurrenceCandidates).
 	if callarchive.Enabled() { // the inputs only while the archive records
-		ctx = archiveCall(ctx, "dream-recurrence", promptRecurrence, recurrenceInputs(source, c),
+		ctx = archiveCall(ctx, "dream-recurrence", promptRecurrence, recurrenceInputs(source, c, rep.Budget),
 			nonce, archiveScopes(source.Scope), []string{source.ID, c.TargetID}, required, entry)
 	}
 
@@ -265,6 +275,7 @@ func confirmRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts 
 		entry.Err = fmt.Errorf("parse: %w", parseErr)
 		return recurrenceVerdict{}, parseErr
 	}
+	verdict.served = served
 	return verdict, nil
 }
 
@@ -284,26 +295,43 @@ func confirmRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts 
 // stops "<block_b" but not a bare newline, and this line needs no "<" to be
 // forged. The payloads are pre-neutralised, so the Neutralize inside Wrap is
 // a no-op by construction.
+//
+// It renders at the pipeline's ceiling: the prompt of a call whose rows hold
+// it (buildRecurrencePromptWith takes the budget).
 func buildRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (system, user string) {
-	return buildRecurrencePromptWith(promptguard.NewNonce(), source, c)
+	system, user, _ = buildRecurrencePromptWith(promptguard.NewNonce(), source, c, promptguard.BudgetDreamEval)
+	return system, user
 }
 
-// buildRecurrencePromptWith is buildRecurrencePrompt with the nonce handed
-// in: a pure function of its arguments, which the call archive keeps as the
-// call's inputs (#680).
-func buildRecurrencePromptWith(nonce string, source BlockInfo, c recurrenceCandidate) (system, user string) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "block_a: id=%s title=\"%s\" updated=\"%s\"\n",
-		source.ID, promptguard.GuardLine(promptTitle(source.Title)), source.UpdatedAt.Format("2006-01-02"))
-	b.WriteString(promptguard.Wrap(nonce, "block_a",
-		promptguard.GuardText(truncate(source.Content, MaxContentLen))))
-	b.WriteString("\n\n")
-	fmt.Fprintf(&b, "block_b: id=%s title=\"%s\" title_sim=\"%.2f\"\n",
-		c.TargetID, promptguard.GuardLine(promptTitle(c.TargetTitle)), c.TitleSim)
-	b.WriteString(promptguard.Wrap(nonce, "block_b",
-		promptguard.GuardText(truncate(c.TargetText, MaxContentLen))))
+// buildRecurrencePromptWith is buildRecurrencePrompt with the nonce and the
+// budget handed in, and with the verdict of its budget pass: a pure function
+// of its arguments, which the call archive keeps as the call's inputs (#680).
+func buildRecurrencePromptWith(nonce string, source BlockInfo, c recurrenceCandidate, budget int) (system, user string, rep promptguard.Report) {
+	system = recurrenceSystemPrompt + "\n\n" + promptguard.Rule(nonce)
+	user, rep = recurrencePair(nonce, system, source, c, budget)
+	return system, user, rep
+}
 
-	return recurrenceSystemPrompt + "\n\n" + promptguard.Rule(nonce), b.String()
+// recurrencePair is the user prompt of both recurrence prompts, this one and
+// the decide mode's (buildDecideRecurrencePrompt): the header line and the
+// content of each block. At its input caps a pair renders below the ceiling
+// promptguard.BudgetDreamEval, so its pass cuts only where the budget of the
+// call's rows is smaller (promptBudget, #745): the target's content first,
+// then the source's. "" when one of the two has no room.
+func recurrencePair(nonce, system string, source BlockInfo, c recurrenceCandidate, budget int) (string, promptguard.Report) {
+	headA := fmt.Sprintf("block_a: id=%s title=\"%s\" updated=\"%s\"\n",
+		source.ID, promptguard.GuardLine(promptTitle(source.Title)), source.UpdatedAt.Format("2006-01-02"))
+	headB := fmt.Sprintf("\n\nblock_b: id=%s title=\"%s\" title_sim=\"%.2f\"\n",
+		c.TargetID, promptguard.GuardLine(promptTitle(c.TargetTitle)), c.TitleSim)
+	items := []promptguard.Item{
+		blockItem("block_a", nonce, truncate(source.Content, MaxContentLen)),
+		blockItem("block_b", nonce, truncate(c.TargetText, MaxContentLen)),
+	}
+	fitted, rep := promptguard.Fit(utf8.RuneCountInString(system)+utf8.RuneCountInString(headA)+utf8.RuneCountInString(headB), items, budget)
+	if rep.Err != nil || fitted[0].Dropped || fitted[1].Dropped {
+		return "", rep
+	}
+	return headA + items[0].Render(fitted[0].Text) + headB + items[1].Render(fitted[1].Text), rep
 }
 
 // parseRecurrenceResponse tolerates code-fence wrapping and whitespace through

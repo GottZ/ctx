@@ -17,15 +17,17 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from . import capabilities, config, hermes_api
-from .managed import docpath, restricted
+from .managed import checker, docpath, restricted
 from .managed.apply import Refused, Report, apply, configuration_lock, environment, release_profiles
 from .managed.desired import Desired, Server, route_name
 from .managed.liveness import gateway_start
 from .managed.reconcile import own_routes
 from .managed.restricted import ProfileCheck
+from .second import front
+from .second import profiles as second_profiles
 from .store import ops
 from .store.file import OK, PolicyStore, Snapshot, StoreError, _write_atomic
 from .store.schema import GENERAL_PROFILE_KEY, PURGED_KEY, guild_defaults, validate_document
@@ -103,10 +105,14 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
     operators = tuple(sorted(config.operators(root or hermes_api.default_root())))
     unlocked = config.member_profile_keys(root or hermes_api.default_root())
     servers, skipped, dormant = [], {}, []
+    # Members of a profile that is switched on are routed to its front, and their turns run behind it (dsp.second).
+    fronts = {name: second_profiles.front_name(name) for name in second_profiles.chosen(root or hermes_api.default_root())}
+    general = fronts.get(general, general)
     for guild_id, guild in sorted((bot.get("guilds") or {}).items()):
         state = guild.get("state")
         profiles = guild.get("profiles") or {}
         members = profiles.get("members") or general
+        members = fronts.get(members, members)
         role = (guild.get("admission") or {}).get("member_role")
         if state not in CONFIGURED or not members:
             if state in CONFIGURED:
@@ -130,27 +136,75 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
                                         "ctx-discord-policy general-profile <profile>)")
         dormant += [server for server in servers if server.member_roles]
         servers = []
+    routed = {general, *(server.member_profile for server in servers)}
     return Plan(Desired(operators=operators, general_profile=general, servers=tuple(servers),
-                        caps=caps or capabilities.probe(), dormant=tuple(dormant), unlocked=unlocked), skipped)
+                        caps=caps or capabilities.probe(), dormant=tuple(dormant), unlocked=unlocked,
+                        behind={name: profile for profile, name in fronts.items() if name in routed}), skipped)
 
 
 # ── the member-profile check ─────────────────────────────────────────────────────────────────────────
 
-def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bool = False) -> ProfileCheck:
-    """The one door to the member-profile check (:func:`dsp.managed.restricted.check`) for every reader outside
-    the configuration manager: the runtime hook, the CLI, ``/policy`` and the settings page. It takes the
-    operator's ``member_profile_keys`` from the default profile's settings, as :func:`plan_for` does for a run of
-    the configuration manager, so no caller can check a profile without them. ``prepared``: as the profile would
+def _question(name: str, base: Path, *, prepared: bool = False, unlocked: Optional[tuple[str, ...]] = None,
+              second: bool = False) -> Any:
+    """What :mod:`dsp.managed.checker` is asked about profile ``name``, or the check itself where nothing of it need be
+    read: it is no profile a member could be routed to, or the plugin's record of it cannot be read."""
+    out = restricted.ruled_out(name, base)
+    if out is not None:
+        return out
+    record = None
+    if prepared:
+        from .managed import ledger
+
+        try:
+            record = ledger.file_entry(ledger.load(hermes_api.plugin_data_dir(base)), name)
+        except ledger.LedgerError as exc:
+            return ProfileCheck(name, (f"the plugin's record of what it wrote ({ledger.FILENAME}) {exc.reason}: no profile "
+                                       "can be prepared until it is restored",))
+    return checker.question(name, base, config.member_profile_keys(base) if unlocked is None else unlocked, record=record,
+                            second=second)
+
+
+def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bool = False,
+                         unlocked: Optional[tuple[str, ...]] = None) -> ProfileCheck:
+    """The one door to the member-profile check (:mod:`dsp.managed.checker`: a process of its own, within the operator's
+    limits) for every reader outside the configuration manager: the CLI, ``/policy`` and the settings page; the runtime
+    hook asks the same by :func:`look_at_member_profile`. It takes the
+    operator's ``member_profile_keys`` from the default profile's settings (``unlocked``: other entries), as
+    :func:`plan_for` does for a run of the configuration manager, so no caller can check a profile without them.
+    ``prepared``: as the profile would
     be once the plugin has prepared it (whether it can be chosen as a member profile at all). A check that ends in an
-    error fails for that profile (its first finding names the error), so a reader that checks several profiles (the
+    error, or at a limit, fails for that profile (its first finding says why), so a reader that checks several profiles (the
     profiles that can be chosen, the settings page) goes on with the others."""
-    base = root or hermes_api.default_root()
-    unlocked = config.member_profile_keys(base)
-    try:
-        return restricted.check(name, base, unlocked=unlocked, prepared=prepared)
-    except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for every reader of it
-        return ProfileCheck(str(name), (f"the check could not be completed ({type(exc).__name__}: "
-                                        f"{hermes_api.shown(exc)})",))
+    base = Path(root) if root is not None else hermes_api.default_root()
+    asked = _question(name, base, prepared=prepared, unlocked=unlocked)
+    if isinstance(asked, ProfileCheck):
+        return asked
+    answer = checker.ask([asked])[0]
+    return answer.prepared.check if prepared and answer.prepared is not None else answer.check
+
+
+def look_at_member_profile(name: str, root: Optional[Path], since: float, landed: Any = None) -> Any:
+    """:func:`check_member_profile` for a member's message, without waiting: a :class:`dsp.managed.checker.Answer`, or the
+    flight whose end the caller waits for the way it can (``checker.look``)."""
+    base = Path(root) if root is not None else hermes_api.default_root()
+    asked = _question(name, base)
+    if isinstance(asked, ProfileCheck):
+        return checker.Answer(None, asked)
+    return checker.look(asked, since, landed)
+
+
+def second_homes(names: Iterable[str], root: Optional[Path] = None) -> list[dict[str, Any]]:
+    """What the second Hermes of each member profile runs with (``dsp.second.home``: ``files`` and ``env``, keys among
+    them), or ``why`` it gets none: the profile fails its check, for one. Waits for the checks."""
+    base = Path(root) if root is not None else hermes_api.default_root()
+    asked = [_question(name, base, second=True) for name in names]
+    answers = iter(checker.ask([q for q in asked if not isinstance(q, ProfileCheck)]))
+    out = []
+    for question in asked:
+        answer = checker.Answer(None, question) if isinstance(question, ProfileCheck) else next(answers)
+        out.append(answer.second if answer.check.ok and answer.second else {
+            "why": answer.check.problems[0] if not answer.check.ok else "the check did not say what it would run with"})
+    return out
 
 
 @dataclass(frozen=True)
@@ -165,17 +219,20 @@ class Eligibility:
 def eligible_profiles(root: Optional[Path] = None) -> Eligibility:
     """Every profile but ``default`` (never a member profile), in Hermes' order, as a member profile: the one rule
     every chooser offers by and every setter refuses by (:func:`require_member_profile`)."""
-    base = root or hermes_api.default_root()
+    base = Path(root) if root is not None else hermes_api.default_root()
     eligible, others, ready = [], [], set()
-    for name in hermes_api.list_profiles(base):
-        if name == "default":
-            continue
-        result = check_member_profile(name, base, prepared=True)
+    names = [name for name in hermes_api.list_profiles(base) if name != "default"
+             and not front.is_one(hermes_api.profile_home(name, base))]
+    asked = [_question(name, base, prepared=True) for name in names]
+    answers = iter(checker.ask([q for q in asked if not isinstance(q, ProfileCheck)]))
+    for name, asked_of in zip(names, asked):
+        answer = None if isinstance(asked_of, ProfileCheck) else next(answers)
+        result = asked_of if answer is None else answer.prepared.check
         if not result.ok:
             others.append((name, result.problems[0], len(result.problems)))
             continue
         eligible.append(name)
-        if check_member_profile(name, base).ok:
+        if answer.check.ok:
             ready.add(name)
     return Eligibility(tuple(eligible), tuple(others), frozenset(ready))
 
@@ -201,15 +258,12 @@ def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
     write time against the gateway's start), and the former targets of such routes a run replaced or took out
     since the gateway started (``retired``). Hermes reads routes when the gateway starts, so a member profile
     changed in the store, in ``/policy`` or on the settings page keeps its members until the restart either way.
-    Empty when the ledger cannot be read."""
+    Raises ``LedgerError`` when the ledger cannot be read."""
     from .managed import ledger as ledger_mod
     from .managed.liveness import gateway_start, routed_profiles
 
     base = root or hermes_api.default_root()
-    try:
-        led = ledger_mod.load(hermes_api.plugin_data_dir(base))
-    except ledger_mod.LedgerError:
-        return frozenset()
+    led = ledger_mod.load(hermes_api.plugin_data_dir(base))
     if not led.get("routes") and not led.get("retired"):
         return frozenset()
     names = routed_profiles(led, gateway_start(base), follows_config=capabilities.probe().routes_follow_config)
@@ -218,10 +272,18 @@ def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
 
 
 def serves_members(name: str, root: Optional[Path] = None) -> bool:
-    """Whether profile ``name`` is a member profile now: named by the policy store, or still routed to by the
+    """Whether profile ``name`` is a member profile now: named by the policy store, the front of one that is (its turns run
+    in a second Hermes, ``dsp.second``), or still routed to by the
     running gateway (:func:`routed_member_profiles`). The runtime hook and the profile's own copy of the plugin
-    ask this, so a choice made in the store reaches running members the same way from every place."""
-    return name in member_profiles(root) or name in routed_member_profiles(root)
+    ask this, so a choice made in the store reaches running members the same way from every place. Raises where neither
+    names it and one of them cannot be read (a store that is damaged reads as an empty one: ``PolicyStore.read``)."""
+    named = member_profiles(root)
+    if name in named or second_profiles.behind(name, root) in named or name in routed_member_profiles(root):
+        return True
+    snapshot = store(root).read()
+    if snapshot.state not in (OK, "missing"):
+        raise StoreError(f"the policy store is {snapshot.state}")
+    return False
 
 
 def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False, **kwargs: Any) -> Report:
