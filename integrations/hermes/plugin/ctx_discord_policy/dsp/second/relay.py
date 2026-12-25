@@ -110,15 +110,16 @@ class Hold:
                     logger.warning("ctx_discord_policy: no second Hermes for member profile %r: %s", name, why[name])
             self.why = why
             settings = broker_settings(self.root)
-            serves = (settings, members)
+            # A second Hermes has nothing to look for at the port this very relay listens on.
+            serves = {"settings": settings, "members": members, "shut": (profiles.load(self.root).port,)}
             if self.broker is not None and serves != self._serves:
-                self.broker.change(settings=settings, members=members)
+                self.broker.change(**serves)
                 self.broker.stop()
             if not members:
                 self._serves = serves
                 return {}
             if self.broker is None:
-                self.broker = Broker(port=0, folder=profiles.broker_folder(self.root), settings=settings, members=members)
+                self.broker = Broker(port=0, folder=profiles.broker_folder(self.root), **serves)
             self._serves = serves
             self.broker.start()                         # harmless while it runs
             return {m.name: m.key for m in members if m.name not in why} if self.broker.running() else {}
@@ -306,8 +307,7 @@ class Relay:
             return WITHHELD
 
     def _first_time(self, marks: list[mark.Mark]) -> bool:
-        """A mark is good for one turn: a text with a mark in it that somebody got hold of says nothing about who sends it.
-        Two marks of one text are two messages."""
+        """A mark is good for one turn: a text with a mark in it that somebody got hold of says nothing about who sends it."""
         new = [m.once for m in marks]
         if len(set(new)) != len(new) or any(once in self._seen for once in new):
             return False
@@ -332,14 +332,14 @@ class Relay:
         refused = hooks.member_turn_refusal(instance, text, guild_id=last.guild or None, wait=None)
         if refused is not None:
             return refused, "", ""
-        users = {m.user for m in marks}
-        asker = last.user if len(users) == 1 else ""
+        asker = last.user if len({m.user for m in marks}) == 1 else ""
+        messages = {m.message or m.once for m in marks}             # one that passed the front twice is still one
         guild = manage.configured_guilds(self.root).get(last.guild) if last.guild else None
         if guild is None:
             return None, "", asker
         # The channel-history tool is not in the second Hermes yet, and the model must not be told of it.
         guild = {**guild, "lanes": {**(guild.get("lanes") or {}), "channel_history": {"enabled": False}}}
-        about = facts.read(self.root, last.message, wait=2.0) if asker and len(marks) == 1 and last.message else None
+        about = facts.read(self.root, last.message, wait=2.0) if asker and len(messages) == 1 and last.message else None
         return None, context.build(guild, lane="public", facts=about, channel_id=last.channel, root=self.root,
                                    history_tool=tools.HISTORY_TOOL), asker
 
@@ -406,10 +406,13 @@ _GUARD = threading.Lock()
 
 def start(root: Path) -> Optional[Relay]:
     """The relay of ``root``, started when some profile is switched on and an apply has set its front up; else None, and no
-    thread, no port, no process. A second call keeps the running one. Called when the bot connects."""
+    thread, no port, no process. A second call keeps the running one. Called when the bot connects, on the gateway's loop and
+    before that takes a message: the fronts are what they should be and have the plugin loaded when this returns."""
     with _GUARD:
         relay = _RELAYS.get(str(root))
         if relay is not None and relay.thread.is_alive():
+            front.mend(root)
+            front.load(root)
             return relay
         names = profiles.chosen(root)
         if not names:
@@ -420,6 +423,7 @@ def start(root: Path) -> Optional[Relay]:
                            ", ".join(names))
             return None
         front.mend(root)
+        front.load(root)
         relay = _RELAYS[str(root)] = Relay(Path(root))
         relay.thread.start()
         return relay

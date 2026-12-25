@@ -1221,9 +1221,21 @@ What happens then:
   taken out of an answer. The guidance of the server and what a message quotes reach the model as before. Where Hermes
   joins messages of several people into one turn, nobody's quoted messages are added and the answer pings nobody.
 - **Anything missing means no answer, not a turn in the gateway**: no process, no port, a changed front, a wrong key, a
-  front in which the plugin is not loaded. The member is told to try again later. One case is left: where `config.yaml`
-  and `.env` of the front are both deleted while the gateway runs and has not loaded the plugin there yet, a message
-  within the next half minute would run as in any profile without a configuration, with a login of the default profile.
+  front in which the plugin is not loaded. The member is told to try again later. When the bot connects, the gateway
+  writes the front again where it has to and loads the plugin in it, before it takes a message; from then on the plugin
+  ends a turn there whatever becomes of the files.
+
+  Two cases are left, both with `config.yaml` and `.env` of the front gone and the plugin not loaded in it. A message
+  then runs in the gateway as in any profile without a configuration: with a login of the default profile, and with the
+  tools Hermes gives such a profile, which can run commands and read and write files on your machine. In the first case
+  Hermes loads the plugins of that profile anew, as it does when a plugin is installed, updated or switched on in it,
+  after somebody deleted the two files and before the gateway has written them again, which takes it half a minute at
+  most. In the second one the gateway cannot write them, as in a folder that no longer belongs to its user: then the
+  operators get a direct message that says to stop the gateway.
+
+  Where the two files are gone before the gateway starts, Hermes does not serve the front and drops its members' messages
+  without an answer. The gateway writes the files, and the next start has them.
+
   An administrator's managed settings (`/etc/hermes`) that name a model lie over the front's: there only the plugin's
   copy in the front keeps a command or a picture from that model.
 
@@ -1263,11 +1275,12 @@ What there is on your machine then:
   also between two starts (Linux). Where another program has it all the same, nothing is sent there and the next start
   gets another one.
 
-  From Linux 6.7 on a second Hermes connects neither to the plugin's second port nor to that of another second Hermes. To
-  the plugin's first port, in the gateway, it can, and to a port that another second Hermes got instead of its own while
-  this one was running, until this one is started anew. The kernel does not ask on which machine: a model on another one,
-  at a port that has one of the refused numbers, is out of reach until the gateway is started anew. Without a key all of
-  these ports say that they are alive, and nothing else. Nothing listens on an address other machines reach.
+  From Linux 6.7 on a second Hermes connects neither to the plugin's two ports nor to that of another second Hermes. To a
+  port that another second Hermes got instead of its own while this one was running it can, until this one is started
+  anew. The kernel does not ask on which machine: a model on another one, at a port that has one of the refused numbers,
+  is out of reach until the gateway is started anew, and one at the number of the plugin's first port for good (`port` in
+  `second_hermes.json`; for another one stop the gateway, remove that file, apply, and start it again). Without a key all
+  of these ports say that they are alive, and nothing else. Nothing listens on an address other machines reach.
 - **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
   that process puts them into the second Hermes' environment. No key is written to a file or a command line. The second
   Hermes gets none of the gateway's other keys: of the gateway's environment it gets the user's name, search paths,
@@ -1284,7 +1297,7 @@ What there is on your machine then:
   |---|---|
   | 5.13 | read, change or delete other files: not the Hermes root with your configuration and keys |
   | 6.2 | empty other files |
-  | 6.7 | open a port of its choice, such as another program's, and connect to the plugin's process or to the second Hermes of another member profile (together with the filter below) |
+  | 6.7 | open a port of its choice, such as another program's, and connect to the plugin's two ports or to the second Hermes of another member profile (together with the filter below) |
   | 6.12 | end processes of the gateway's user, the gateway among them |
   | 7.1 | use local sockets of other programs |
 
@@ -1376,12 +1389,12 @@ What there is on your machine then:
   processor. This costs the other profile answers, again and again, and holds it for as long as the disk is full, which
   can be until you make room. On kernels before 6.7, or on a processor without the filter, it can also open connections
   to another second Hermes, until that has more than it may and is ended, or to the plugin's process, until that can
-  take no more: then no member profile gets answers, until its own second Hermes ends.
+  take no more: then no member profile gets answers, until its own second Hermes ends. There it can also keep connections
+  open to the plugin's first port, each of which is an open file of the gateway.
 
-  Two more things are open on every kernel. With sockets that it has mapped into its memory and closed, which nobody counts,
+  One more thing is open on every kernel. With sockets that it has mapped into its memory and closed, which nobody counts,
   it can take all the ports this machine gives out: then no new connection goes out from the same network, the gateway's
-  own to Discord and to its model neither, for as long as that second Hermes runs. And it can keep connections open to
-  the plugin's first port, each of which is an open file of the gateway.
+  own to Discord and to its model neither, for as long as that second Hermes runs.
 
   None of this costs another profile a conversation: none begins again without you. With `member_new_folders` above 0
   that is not certain (above).
