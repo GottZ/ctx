@@ -231,13 +231,12 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
 
     Left as it is, with the reason in ``report.skipped`` (the server stays in ``let_in``, so the next check tries
     again): a package-managed Hermes; a server whose member role the policy store does not name; a server whose
-    member role Hermes' allowlist still holds after the write (an entry the plugin did not write, or
-    ``DISCORD_ALLOWED_ROLES``); and every server of a check whose write would leave Hermes' Discord allowlist
-    without users and roles while Hermes then lets everyone in (``manage.opened_without_lists``): then nothing is
-    written."""
-    from .. import hermes_api, manage
+    members Hermes lets in after the write all the same (its allowlist still holds the role, by an entry the plugin did not
+    write or ``DISCORD_ALLOWED_ROLES``; or everyone gets in); and every server of a check whose write would let everyone in,
+    or where Hermes cannot be asked (:func:`.admission.ask`): then nothing is written."""
+    from .. import hermes_api
+    from . import admission, ledger
     from . import apply as apply_mod
-    from . import docpath, ledger
 
     base = _base(root)
     now = now or hermes_api.now
@@ -273,7 +272,6 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
         found = [item for item in found if item[0] not in report.skipped]
         if not found:
             return report
-        env = manage.admission_env(base)
         stamp = now()
         intent = ledger.clone(led)
         intent[ledger.WITHDRAWN] = {**ledger.withdrawn(led),
@@ -286,23 +284,20 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
             remove[apply_mod.FREE_KEY] |= server.channels
             remove[apply_mod.SHARED_KEY] |= server.channels
         base_entry = ledger.file_entry(ledger.clone(led), "default")
-        held_by_env = set(docpath.read_list(env.get("DISCORD_ALLOWED_ROLES"))[0])
         result: dict[str, Any] = {}
 
         def edit(doc: Any) -> list:
             entry = copy.deepcopy(base_entry)
             changes = apply_mod.take_out(doc, entry, remove)
-            result.update(entry=entry, opens=manage.opened_without_lists(doc, env) if changes else None,
-                          held=apply_mod.roles_let_in(doc) | held_by_env)
-            return [] if result["opens"] else changes
+            answer = admission.ask(base, doc)
+            result.update(entry=entry, opens=answer.opens, then=answer)
+            return [] if answer.opens else changes
 
         done = apply_mod.write_default(base, edit)
         if result.get("opens"):
             for guild_id, profile, why, _server in found:
-                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but taking its member role out would "
-                                            "leave Hermes' Discord allowlist without users and roles, and Hermes then "
-                                            f"lets everyone in by {result['opens']}: nothing written; pause the server "
-                                            "or remove that setting")
+                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but its member role is not taken out: "
+                                            f"{result['opens']}. {admission.REMEDY}")
             ledger.save(data_dir, led)
             return report
         removed: dict[str, set[str]] = {}
@@ -313,7 +308,13 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
         final.setdefault("files", {})["default"] = result.get("entry", base_entry)
         out = set()
         for guild_id, profile, why, server in found:
-            if server.roles & result.get("held", set()):
+            then = result["then"]
+            if then.everyone and not server.roles & then.roles:
+                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; its member role is out, but Hermes lets "
+                                            f"everyone in all the same, by {then.everyone}: remove that")
+                final[ledger.WITHDRAWN].pop(guild_id, None)
+                continue
+            if server.roles & then.roles:
                 report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but its member role stays in Hermes' "
                                             "allowlist by an entry the plugin did not write (discord.allowed_roles, also "
                                             "in the administrator's configuration, or DISCORD_ALLOWED_ROLES): take it out "
@@ -430,6 +431,9 @@ def _stamp(base: Path, trouble: dict[str, Any]) -> None:
 
 def _check(base: Path) -> None:
     """One check of the timer; never raises (logged, and the next interval checks again)."""
+    from .. import hermes_api
+    from . import ledger
+
     report = None
     try:
         report = run(base)
@@ -437,11 +441,15 @@ def _check(base: Path) -> None:
         trouble: dict[str, Any] = {"left": left} if left else {}
     except Exception as exc:  # noqa: BLE001 -- the timer goes on, and status and the operators are told
         trouble = {"failed": _tell_failed(base, exc)}
+    recorded = False
     try:
         _stamp(base, trouble)
+        recorded = True
     except Exception:
         if report is not None:           # else the failed check was told, for one the record that cannot be read
             logger.exception("ctx_discord_policy: recording which version's check runs in this gateway failed")
+    with contextlib.suppress(OSError):
+        ledger.checked(hermes_api.plugin_data_dir(base), recorded)
     if report is None:
         return
     with _GUARD:

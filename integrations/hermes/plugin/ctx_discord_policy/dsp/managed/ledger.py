@@ -25,8 +25,10 @@ before and those the write was letting in.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -55,6 +57,11 @@ ARMED_AFTER = "armed_after"
 # (:func:`running_check`). Beside them ``failed`` or ``left``, where something kept the timer's last check from taking
 # members out (:func:`check_trouble`).
 RUNNING_CHECK = "running_check"
+# An empty file beside the ledger whose time is that of the timer's last check with nothing left to record: what the
+# ledger says of it holds. It takes no room, so it can be touched on a full disk, where the ledger cannot be written;
+# a check that could not record what it met takes it away, and one that cannot do that either leaves it behind
+# (:func:`record_holds`).
+CHECKED = "withdraw-checked"
 # ``admission``: ``{guild: {"roles": [...], "channels": [...]}}``, the member roles and conversation channels an
 # apply wrote into Hermes' Discord allowlist for each server it let in (``apply``: the record of the run, widened by
 # the one before in the intent of a write). The policy store names what is wanted, this what was applied: they differ
@@ -178,6 +185,26 @@ def running_check(ledger: dict[str, Any], version: str, pid: Optional[int], star
         return stamped_start is None and started_at is None
     return isinstance(stamped_start, (int, float)) and not isinstance(stamped_start, bool) \
         and abs(float(stamped_start) - float(started_at)) < START_TOLERANCE
+
+
+def checked(directory: Path, recorded: bool) -> None:
+    """The timer's check is through, and the ledger says what it met (``recorded``) or could not be made to
+    (:data:`CHECKED`)."""
+    path = Path(directory) / CHECKED
+    with contextlib.suppress(OSError):
+        if recorded:
+            path.touch()
+        else:
+            path.unlink()
+
+
+def record_holds(directory: Path, within: float) -> bool:
+    """Whether the ledger says what the timer's last check met: there was one in the last ``within`` seconds that recorded
+    it."""
+    try:
+        return time.time() - (Path(directory) / CHECKED).stat().st_mtime < within
+    except OSError:
+        return False
 
 
 def check_trouble(ledger: dict[str, Any]) -> dict[str, Any]:

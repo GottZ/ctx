@@ -2,6 +2,45 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.15
+
+Whether taking a member role out would let everyone in is asked of Hermes, no longer worked out by the plugin. No setting changed,
+and what passed under 4.2.14 passes. As after every update: update the plugin in each profile, run `check-profile` for each member
+profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **Taking members out does not let everyone in.** With `allow_all_users` or allowed channels set, Hermes lets everyone in once no
+  user and no role is on its list, so the plugin leaves the last role there and says so. It told by rules of its own whether
+  anyone else was on the list, and in some configurations Hermes counted nobody where the plugin still counted someone. Since
+  4.2.14 the gateway takes the members of a damaged member profile out by itself, so this could happen without anyone applying
+  anything. Affected is a bot with one of the two settings and no user id on the list Hermes goes by: `DISCORD_ALLOWED_USERS`
+  where the environment or `.env` sets it, else `discord.allow_from`, the administrator's before yours. Look whether
+  `discord.allowed_roles` still names a role, and name a user by id. Now the plugin has Hermes load the configuration as it would
+  be, in a process of its own, and asks Hermes' Discord adapter whether someone without a role gets in: in the gateway with its
+  environment and with the one its next start has, on the command line with the latter. Where Hermes gives no answer, no role is
+  taken out; the apply, the message to the operators and `status` say why. The withdrawal, an apply, a pause, the removals of a refused run and
+  `uninstall` all ask this way. The contract suite takes the members out in a running gateway in the configurations found, on
+  every Hermes version it tests.
+- **Members are called taken out only when they are.** Where everyone gets in anyway, or an allowed channel lets them in, the
+  gateway says that instead.
+
+### Fixed
+
+- **`status` no longer says "on" while the gateway cannot record its checks.** On a full disk, or with a folder the gateway may not
+  write to, `managed.json` kept what the last good check had left there. `status` says "NOT KNOWN" then, and likewise when no
+  check has run for two minutes.
+- The texts to 4.2.14 named one of its faults too narrowly: an apply from `/policy` took the members out also in a gateway that had
+  not been restarted since they were let in. The entry below and the README say so now.
+
+### Changed
+
+- An apply, a pause or a removal that takes a role out takes a few seconds longer. On the command line and the settings page it is
+  refused where no user would be left on Hermes' list and `.env` or `config.yaml` was changed since the gateway started: do it in
+  `/policy`, or restart the gateway first.
+- User names alone in `discord.allow_from` do not count as a list, because Hermes drops a name Discord does not know. Where
+  `allow_all_users` or allowed channels are set beside them, the last role stays.
+
 ## 4.2.14
 
 What the plugin reads from the environment while the gateway runs is right again in a gateway that serves several profiles, which
@@ -31,7 +70,7 @@ restart the gateway, then apply.
 ### Fixed
 
 - **An apply from `/policy` keeps the members it had let in.** Hermes writes `discord.allowed_roles` from `config.yaml` into its own
-  environment as `DISCORD_ALLOWED_ROLES`. The plugin, asked in the running gateway, took that for a variable the operator had set,
+  environment as `DISCORD_ALLOWED_ROLES`, when it starts and each time the file changes. The plugin, asked in the running gateway, took that for a variable the operator had set,
   said that it "wins over config.yaml", and took the members of every server out; an apply on the command line let them in again.
   What Hermes wrote there from `config.yaml` no longer counts as set in the environment. A variable you set in `.env`, or in the
   environment of the service or container, counts as before.

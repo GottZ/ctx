@@ -21,6 +21,7 @@ sys.path[:0] = [os.environ["HERMES_SRC"], str(PLUGIN_ROOT), str(PLUGIN_ROOT / "t
 
 from agent.secret_scope import is_multiplex_active  # noqa: E402
 from contract.test_without_plugin import _hermes_objects, admit, message  # noqa: E402
+from fakes.hermes_homes import edit_config  # noqa: E402
 from gateway.run import _profile_runtime_scope, load_gateway_config_for_runner  # noqa: E402
 
 from dsp import cli, hermes_api, manage  # noqa: E402
@@ -68,11 +69,22 @@ def lost(world) -> dict:
     told: list = []
     withdraw.set_messenger(ROOT, told.append)
 
-    def member(number: int) -> bool:
+    def comes_in(who, channel, number: int) -> bool:
         with _profile_runtime_scope(ROOT):                          # as every event of the connected adapter
-            return admit(world, message(world, world.d.member, world.d.channel, number, "hi"))[0]
+            return admit(world, message(world, who, channel, number, "hi"))[0]
 
-    before = member(320)
+    def member(number: int) -> bool:
+        return comes_in(world.d.member, world.d.channel, number)
+
+    def stranger(number: int) -> bool:
+        """Someone on no list and without a role, in a server the plugin does not manage."""
+        return comes_in(world.d.stranger, world.d.other_channel, number)
+
+    before, stranger_before = member(320), stranger(330)
+    if "WRITTEN_SINCE_THE_START" in os.environ:                     # .env, which Hermes reads again as it runs
+        (ROOT / ".env").write_text(os.environ["WRITTEN_SINCE_THE_START"], encoding="utf-8")
+    if "TOP_LEVEL_SINCE_THE_START" in os.environ:                   # of config.yaml, which the next gateway exports
+        edit_config(ROOT, lambda doc: doc.update({os.environ["TOP_LEVEL_SINCE_THE_START"]: True}))
     (MEMBERS / "config.yaml").unlink()
     withdraw.start(ROOT, interval=0.1)
     until = time.monotonic() + 20
@@ -83,6 +95,7 @@ def lost(world) -> dict:
         operator = admit(world, message(world, world.d.operator, world.d.channel, 322, "hi"))[0]
     led = ledger.load(hermes_api.plugin_data_dir(ROOT))
     return {"before": before, "after": member(321), "operator": operator, "told": told,
+            "stranger before": stranger_before, "stranger after": stranger(331),
             "roles": roles(),
             "withdrawn": sorted(ledger.withdrawn(led)), "let_in": sorted(ledger.let_in(led)),
             "status": cli._withdrawal_lines(ROOT)}

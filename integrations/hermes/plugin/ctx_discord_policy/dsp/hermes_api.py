@@ -19,6 +19,10 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``tui_gateway.launch_profile_policy.owner_secret_scope`` (:func:`env_values`: a profile's own environment) and
 ``gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX`` with ``gateway.bridged_env.bridged_env_digest``
 (:func:`exported_from_config`: which of it Hermes wrote there from config.yaml),
+``hermes_cli.managed_scope.get_managed_dir`` (:func:`files_beside_config`: whether the administrator's files changed),
+``gateway.run.load_gateway_config_for_runner``, ``gateway.run._profile_runtime_scope`` and
+``plugins.platforms.discord.adapter.DiscordAdapter`` (:func:`who_gets_in`, in a process of its own: whom Hermes lets in by a
+configuration that is not written yet),
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
 process's environment reads it),
 ``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
@@ -650,6 +654,178 @@ def exported_from_config(name: str, env: Mapping[str, str]) -> bool:
         return False
     marker = env.get(BRIDGED_ENV_MARKER_PREFIX + name)
     return marker is not None and bridged_env_digest(env.get(name)) == marker
+
+
+def gateway_environments(home: os.PathLike | str, pid: Optional[int]) -> list[tuple[dict[str, str], bytes]]:
+    """Every environment the bot profile at ``home`` can be read with, each with a ``.env`` of nothing but its gates
+    (:func:`_gate_lines`). In a gateway (``pid`` is this process, or None: no other one runs) the one it has, with what
+    ``.env`` said when it started, and the one the next gateway starts with (this process's own at its start, ``.env`` as it
+    is now); asked from outside, that of the gateway ``pid`` at its start with ``.env`` as it is now. The profile's ``.env``,
+    secret sources and the administrator's ``.env`` lie over each (as in :func:`env_values`). Raises ``HermesUnavailable``
+    where one cannot be read."""
+    try:
+        from agent.secret_scope import build_profile_secret_scope
+    except ImportError as exc:
+        raise HermesUnavailable(f"agent.secret_scope.build_profile_secret_scope: {exc}") from exc
+    files = build_profile_secret_scope(Path(home))
+    # one the file sets to nothing is none to the profile's scope, and stays one to Hermes' loader
+    written = {**{k: "" for k, v in (dotenv_loaded_values(home) or {}).items() if not v.strip()}, **files}
+    mine = pid is None or pid == os.getpid()
+    started = _started_with(os.getpid() if mine else pid)
+    out = [({**started, **files}, _gate_lines(written))]
+    if mine:
+        from tui_gateway.launch_profile_policy import owner_secret_scope
+
+        has = {**os.environ, **owner_secret_scope(Path(home)), **files}
+        since = {k: v for k, v in has.items() if v != started.get(k) and not exported_from_config(k, has)}
+        out.insert(0, (has, _gate_lines({**since, **written})))
+    return [({str(k): str(v) for k, v in env.items() if k and "=" not in str(k) and "\0" not in f"{k}{v}"}, lines)
+            for env, lines in out]
+
+
+def _started_with(pid: int) -> dict[str, str]:
+    try:
+        import psutil  # type: ignore
+
+        started = dict(psutil.Process(int(pid)).environ())
+    except Exception as exc:
+        raise HermesUnavailable(f"the environment of the gateway (process {pid}) cannot be read ({type(exc).__name__}): run "
+                                "this as the gateway's user, or in /policy") from exc
+    if not started:                        # a library that renames its process writes over it
+        raise HermesUnavailable(f"the environment of the gateway (process {pid}) cannot be read (it is empty)")
+    return started
+
+
+_GATES = ("DISCORD_ALLOW", "GATEWAY_ALLOW")          # the start of the names Hermes lets people in by
+
+
+def _gate_lines(values: Mapping[str, str]) -> bytes:
+    """The gates among ``values`` as a ``.env``: Hermes takes one from there before config.yaml's, and config.yaml's before
+    any other environment's. Raises ``ValueError`` for a value that may read as another in such a line."""
+    gates = {k: str(v) for k, v in values.items() if k.startswith(_GATES)}
+    for name, value in gates.items():
+        if set(value) & set("'\\$\r\n\0"):
+            raise ValueError(f"{name} has a quote, a backslash, a $ or a line end in it")
+    return "".join(f"{name}='{value}'\n" for name, value in sorted(gates.items())).encode()
+
+
+def _managed_folder() -> Optional[Path]:
+    """The administrator's managed folder (``hermes_cli.managed_scope.get_managed_dir``), None without one."""
+    try:
+        from hermes_cli.managed_scope import get_managed_dir
+    except ImportError:
+        return None
+    folder = get_managed_dir()
+    return Path(folder) if folder is not None else None
+
+
+def files_beside_config(home: os.PathLike | str) -> list[tuple[str, Optional[bytes]]]:
+    """What decides who gets in beside ``home``'s config.yaml and the environment, as it is: the older ``gateway.json``, the
+    administrator's files, and the ``.env`` of Hermes' own folder. None for one that cannot be read, absent ones left out."""
+    folder, own = _managed_folder(), project_root()
+    paths = [Path(home) / LEGACY_CONFIG, *([folder / "config.yaml", folder / ".env"] if folder else []),
+             *([own / ".env"] if own else [])]
+    out: list[tuple[str, Optional[bytes]]] = []
+    for path in paths:
+        try:
+            out.append((str(path), read_small(path)))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            out.append((str(path), None))
+    return out
+
+
+LEGACY_CONFIG = "gateway.json"     # what the gateway read before config.yaml had its settings, and still reads below it
+
+
+def environment_written_since(home: os.PathLike | str, started: Optional[float]) -> bool:
+    """Whether a file a gateway of ``home`` takes its environment from when it starts was written since one did at
+    ``started`` (its ``.env``, config.yaml, whose top-level values Hermes exports then, the administrator's ``.env`` and the
+    one of Hermes' own folder), or either cannot be told."""
+    if started is None:
+        return True
+    folder, own = _managed_folder(), project_root()
+    paths = [Path(home) / ".env", config_path(home), *([folder / ".env"] if folder else []), *([own / ".env"] if own else [])]
+    for path in paths:
+        try:
+            if path.stat().st_mtime >= started:
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+    return False
+
+
+THEN = "config.then.yaml"          # beside config.yaml: what the file is to hold
+
+
+def who_gets_in(home: Path) -> dict[str, Any]:
+    """Whom Hermes' Discord adapter lets in by ``home``'s config.yaml (``before``), and once :data:`THEN` stands in its place
+    (``after``: as a connected adapter takes the change, and as one of a gateway started with it). Only in a process of its
+    own whose ``HERMES_HOME`` is ``home``, a folder made for the question (:mod:`dsp.managed.admission`): the way there
+    exports what it reads into the environment.
+
+    The way of a gateway's start, with Hermes' own functions: ``gateway.run`` takes ``.env`` and config.yaml's top-level
+    values into the environment as it is imported, ``load_gateway_config_for_runner`` reads the configuration and decides
+    whether the gateway serves several profiles, ``DiscordAdapter`` takes the gates at a connection
+    (``_derive_connect_gates``) and after a change of the file (``_refresh_live_gates``) in the scope of its profile, and
+    decides (``_is_allowed_user``, for a message, a command and a voice alike). The bot is in no server here, so
+    ``_resolve_allowed_usernames`` finds no user by name: that is what Hermes is left with where Discord does not know the
+    name (any more), and a list of nothing else is none."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from gateway.config import Platform, PlatformConfig, load_gateway_config
+    from gateway.run import _profile_runtime_scope, load_gateway_config_for_runner
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    from plugins.platforms.discord.adapter import DiscordAdapter
+
+    for read in (get_hermes_home(), get_default_hermes_root()):
+        if Path(read) != Path(home):
+            raise HermesUnavailable(f"Hermes reads {read} instead of the folder of the question")
+
+    def connected() -> Any:
+        load_gateway_config(strict=True)           # a file that cannot be loaded: the runner's own loader would go on without
+        adapter = DiscordAdapter(load_gateway_config_for_runner().platforms.get(Platform.DISCORD) or PlatformConfig())
+        adapter._client = SimpleNamespace(guilds=(), user=None, get_guild=lambda _id: None)
+        with _profile_runtime_scope(home):
+            adapter._derive_connect_gates()
+        return adapter
+
+    def lets_in(adapter: Any) -> dict[str, Any]:
+        environment, gates = dict(os.environ), dict(adapter._gate_env_snapshot)
+        nobody = SimpleNamespace(id=0, get_member=lambda _id: None)
+        with _profile_runtime_scope(home):
+            asyncio.run(adapter._resolve_allowed_usernames())
+            users, roles, channels = adapter._allowed_user_ids, adapter._allowed_role_ids, adapter._get_allowed_channels()
+            everyone = None
+            if adapter._is_allowed_user("0", None, guild=nobody, channel_ids={"0", *channels}):
+                everyone = ("'*' in the user allowlist (discord.allow_from or DISCORD_ALLOWED_USERS)" if "*" in users else
+                            OPEN_TO_ALL if adapter._discord_allow_all_users() or adapter._gateway_allow_all_users() else
+                            OPEN_CHANNELS)
+        # it wrote the names it found back over the list it had read, and the next state is to be read from that list
+        os.environ.clear()
+        os.environ.update(environment)
+        adapter._gate_env_snapshot = gates
+        return {"everyone": everyone, "roles": sorted(str(role) for role in roles), "listed": bool(users or roles)}
+
+    adapter = connected()
+    before = lets_in(adapter)
+    if (home / THEN).read_bytes() == config_path(home).read_bytes():
+        return {"before": before, "after": [before]}
+    taken = adapter._live_gate_version
+    os.replace(home / THEN, config_path(home))
+    with _profile_runtime_scope(home):
+        adapter._refresh_live_gates()
+    if adapter._live_gate_version == taken:
+        raise HermesUnavailable("Hermes does not take the changed config.yaml")
+    return {"before": before, "after": [lets_in(adapter), lets_in(connected())]}
+
+
+OPEN_TO_ALL = "allow_all_users (or GATEWAY_ALLOW_ALL_USERS / DISCORD_ALLOW_ALL_USERS)"
+OPEN_CHANNELS = "allowed_channels (or DISCORD_ALLOWED_CHANNELS)"
 
 
 def default_discord_keys() -> frozenset[str]:
@@ -1338,7 +1514,7 @@ def _kind(mode: int) -> Optional[str]:
 
 
 @contextlib.contextmanager
-def _as_written_folder() -> Iterator[Path]:
+def as_written_folder() -> Iterator[Path]:
     """An empty folder of the plugin's own (``plugin-data``, 0700) to ask Hermes about a file that is not written yet,
     removed afterwards. A process killed in between leaves it: the next call removes one older than ten minutes."""
     import shutil
@@ -1359,7 +1535,7 @@ def _as_written_folder() -> Iterator[Path]:
 def config_as_written(home: os.PathLike | str, document: dict[str, Any]) -> bytes:
     """``config.yaml`` of ``home`` as :func:`write_config_raw` would leave it with ``document``, without touching it:
     Hermes' own writer (``atomic_config_replace``: it merges ``document`` into the file, comments kept, and lays it out
-    anew) run on a copy of the file (:func:`_as_written_folder`)."""
+    anew) run on a copy of the file (:func:`as_written_folder`)."""
     import shutil
 
     try:
@@ -1367,7 +1543,7 @@ def config_as_written(home: os.PathLike | str, document: dict[str, Any]) -> byte
     except ImportError as exc:
         raise HermesUnavailable(f"hermes_cli.config.atomic_config_replace: {exc}") from exc
     source = config_path(home)
-    with _as_written_folder() as folder:
+    with as_written_folder() as folder:
         path = config_path(folder)
         if source.is_file():
             shutil.copyfile(source, path)
@@ -2088,12 +2264,12 @@ def left_core_installs_as_written(home: Path, document: dict[str, Any]) -> list[
     there. Hermes says yes or no to a feature, never why, and a home can use one for two reasons (Spotify: the toolset in
     the Discord row an apply replaces, and a login in ``auth.json``), so what stays is asked of Hermes, not guessed: about
     a folder of the same name whose ``config.yaml`` is ``document`` and whose other entries are links to those of
-    ``home`` (:func:`_as_written_folder`), but for the folders Hermes writes while it reads a home
+    ``home`` (:func:`as_written_folder`), but for the folders Hermes writes while it reads a home
     (:data:`_WRITTEN_WHILE_READ`: its copy of the file it parsed is not to land among the profile's own). Hermes reads
     nothing but the files of the folder it is asked about (``feature_in_use`` with ``process_env=False``; 0.23.2, 1.0.6 to
     1.0.8 and main). Raises as :func:`left_core_installs`, and ``OSError`` where that folder cannot be made."""
     home = Path(os.path.abspath(home))
-    with _as_written_folder() as folder:
+    with as_written_folder() as folder:
         stand_in = folder / home.name
         stand_in.mkdir()
         for name in os.listdir(home):

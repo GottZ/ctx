@@ -423,10 +423,23 @@ def _remedy(setting: str) -> str:
             "or the profile is meant to be that large")
 
 
+@dataclass(frozen=True)
+class Told:
+    """What the process answered, or ``why`` it did not and what to do about it."""
+    answer: Any
+    took: float
+    why: str = ""
+    remedy: str = ""
+    most: Optional[int] = None
+
+
 class Process:
     """One checker's process: started within limits, asked one profile after another, ended by its own number."""
 
-    def __init__(self, bound: Limits, root: Path) -> None:
+    def __init__(self, bound: Limits, root: Path, *, home: Optional[Path] = None,
+                 environment: Optional[dict[str, str]] = None) -> None:
+        """``home`` and ``environment``: Hermes' home and the environment of the process, where they are not ``root`` and
+        this process's own."""
         self.bound = bound
         self.began = now()
         self.asked = False
@@ -444,8 +457,8 @@ class Process:
             raise OSError("this Python does not say where its interpreter is (sys.executable)")
         self.popen = subprocess.Popen(
             [sys.executable, "-I", "-c", _BOOT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**os.environ, "HERMES_HOME": str(root)}, start_new_session=True, close_fds=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            env={**(os.environ if environment is None else environment), "HERMES_HOME": str(home or root)},
+            start_new_session=True, close_fds=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self._reader = self._error_reader = self._writer = None
         try:
             self._reader = self._thread(self._read, "answers")
@@ -493,31 +506,37 @@ class Process:
             pass
 
     def ask(self, asked: Question) -> Answer:
+        told = self.tell(asked.order(self.bound.seconds))
+        if told.answer is None:
+            return _not_finished(asked, told.why, told.remedy, told.took, told.most)
+        return _read_answer(asked, told.answer, told.took)
+
+    def tell(self, order: dict[str, Any]) -> "Told":
+        """Give the process ``order`` and wait for what comes of it."""
         began = now() if self.asked else self.began
         self.asked = True
-        self._send(json.dumps(asked.order(self.bound.seconds)).encode() + b"\n")
+        self._send(json.dumps({"seconds": self.bound.seconds, **order}).encode() + b"\n")
         end = began + self.bound.seconds
         while True:
             try:
                 said = self.said.get(timeout=max(0.0, end - now()))
             except queue.Empty:
                 self.end()
-                return _not_finished(asked, f"{_AT_TIME} {self.bound.seconds:g} seconds and was ended (it was {self.stage})",
-                                     _remedy(SECONDS_SETTING), now() - began)
+                return Told(None, now() - began, f"{_AT_TIME} {self.bound.seconds:g} seconds and was ended (it was "
+                            f"{self.stage})", _remedy(SECONDS_SETTING))
             if said is None or "broken" in said:
                 self.end()
-                return _not_finished(asked, self._ending(said), "The gateway's log has the details", now() - began)
+                return Told(None, now() - began, self._ending(said), "The gateway's log has the details")
             if "stage" in said:
                 self.stage = said["stage"]
             elif "log" in said:
                 logger.log(int(said["log"]), "%s", said["text"])
             elif "out_of_memory" in said:
                 self.end()
-                most = said["out_of_memory"]
-                return _not_finished(asked, f"it needed more than {self.bound.megabytes} MiB of memory (it was {self.stage})",
-                                     _remedy(MEGABYTES_SETTING), now() - began, most)
+                return Told(None, now() - began, f"it needed more than {self.bound.megabytes} MiB of memory (it was "
+                            f"{self.stage})", _remedy(MEGABYTES_SETTING), said["out_of_memory"])
             elif "answer" in said:
-                return _read_answer(asked, said["answer"], now() - began)
+                return Told(said["answer"], now() - began)
 
     def _ending(self, said: Optional[dict]) -> str:
         code = self.popen.returncode

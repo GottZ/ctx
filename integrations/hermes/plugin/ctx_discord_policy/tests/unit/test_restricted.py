@@ -17,7 +17,7 @@ from fakes.managed_world import World, member_profile_config
 
 from dsp import hermes_api, manage
 from dsp.managed import ledger as ledger_mod
-from dsp.managed import restricted, workspace
+from dsp.managed import admission, restricted, workspace
 from dsp.managed.apply import Refused, apply, release_profiles
 from dsp.managed.desired import Desired, Server
 from dsp.capabilities import Capabilities
@@ -1125,6 +1125,7 @@ def test_a_list_written_as_text_is_not_added_to_and_keeps_members_out(world, mon
 
 def test_where_hermes_cannot_name_its_toolsets_the_check_fails_and_apply_keeps_its_entries(world, monkeypatch):
     state = _hermes(monkeypatch)
+    monkeypatch.setattr(admission, "ask", admission._by_rule)          # a stand-in for Hermes names toolsets, not who gets in
     _admit(world)
     state["names_known"] = False
     assert any("cannot be known" in p for p in check(world).problems), check(world).problems

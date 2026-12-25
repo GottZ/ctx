@@ -50,7 +50,7 @@ from .. import __version__, hermes_api
 from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
-from . import checker, workspace
+from . import admission, checker, workspace
 from .desired import (Desired, FileWish, Server, default_wish, is_own_route, members_route_name, owner_wish, route_name,
                       routes, scheme_parts)
 from .examine import MISSING_FILE, failed_check
@@ -760,17 +760,15 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
                 except Exception as exc:  # noqa: BLE001 -- the refusal and this failure both reach the operator
                     refusals.append(f"default: the removals could not be written either ({_problem_text(exc)})")
             raise Refused(refusals)
-        admission_env = None if open_admission else _admission_env(root)
-        open_before = None if open_admission else _opening(default_doc, admission_env)
         try:
             changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
         except docpath.Conflict as exc:
             raise Refused([f"default profile: {exc}; the default profile is not written"]) from exc
-        opens = None if open_admission or open_before else _opening(default_doc, admission_env)
+        opens = None if open_admission else _opening(root, default_doc, changes)
         if opens:
-            raise Refused([_OPENS.format(why=opens) + "; the default profile is not written. Add a user allowlist "
-                           "(discord.allow_from) or remove that setting, then apply (with the plugin loaded, the "
-                           "members of a server the policy does not let in are dropped meanwhile)"])
+            raise Refused([f"the member roles are not taken out: {opens}; the default profile is not written. "
+                           f"{admission.REMEDY}, then apply (with the plugin loaded, the members of a server the policy "
+                           "does not let in are dropped meanwhile)"])
         if changes:
             planned.append(("default", default_doc, default, changes))
             report.changes += changes
@@ -884,23 +882,13 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
     return report
 
 
-_OPENS = ("taking the member roles out would leave Hermes' Discord allowlist without users and roles, and Hermes "
-          "would then let everyone in by {why}")
-
-
-def _admission_env(root: Path) -> dict[str, str]:
-    """The environment through which Hermes admits on Discord (``manage.admission_env``)."""
-    from .. import manage
-
-    return manage.admission_env(root)
-
-
-def _opening(doc: Any, env: dict[str, str]) -> Optional[str]:
-    """Why Hermes would let everyone in by ``doc`` (the default profile's file) and ``env`` once neither a user nor a
-    role allowlist is left (``manage.opened_without_lists``), or None."""
-    from .. import manage
-
-    return manage.opened_without_lists(doc, env)
+def _opening(root: Path, doc: Any, changes: list[Change]) -> Optional[str]:
+    """Why the default profile's file must not become ``doc``, whose ``changes`` take a role out of the allowlist: Hermes
+    would then let everyone in, or cannot be asked (:func:`.admission.ask`). None where it may, and where no role goes:
+    nothing else the plugin writes there lets anyone in."""
+    if not any(change.key == ROLES_KEY and change.kind != "add" for change in changes):
+        return None
+    return admission.ask(root, doc).opens
 
 
 def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: FileWish,
@@ -914,20 +902,17 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
     base = ledger_mod.file_entry(ledger_mod.clone(led), "default")
     result: dict[str, dict] = {}
 
-    env = _admission_env(root)
-
     def edit(doc: Any) -> list[Change]:
         entry = copy.deepcopy(base)
-        opened_before = _opening(doc, env)
         changes = take_out(doc, entry, remove)
-        opens = _opening(doc, env) if changes and not opened_before else None
+        opens = _opening(root, doc, changes)
         result.update(entry=entry, opens=opens)
         return [] if opens else changes
 
     done = write_default(root, edit)
     if result.get("opens"):
         # Not written: the ledger stays as it is on disk (``saved``), so the servers stay let in and are checked again.
-        return ["default: the removals are not written: " + _OPENS.format(why=result["opens"])]
+        return [f"default: the removals are not written: {result['opens']}. {admission.REMEDY}"]
     final = ledger_mod.clone(saved)
     final.setdefault("files", {})["default"] = result.get("entry", base)
     final["let_in"] = sorted(ledger_mod.let_in(led) & admitted)
