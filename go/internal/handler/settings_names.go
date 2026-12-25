@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
@@ -46,15 +47,13 @@ var settingNames = map[string]settingNaming{
 // settingReader renders settings values for one caller.
 type settingReader struct {
 	ar *auth.AuthResult
-	// scope is the scope the answer shows: the caller's home scope, or the one
-	// ?scope= names.
-	scope string
 	// owned reads the scopes ar's tenant owns, once and only when a value
 	// names a scope the key itself does not read.
 	owned func() ([]string, error)
-	// foreign reads whether another tenant owns scope (only as the home scope:
-	// a server-admin alone mints such a key, and a named scope is of the
-	// caller's tenant), once and only for a value, a row or a history that can
+	// foreign reads whether another tenant owns the scope the answer shows, the
+	// caller's home scope or the one ?scope= names (only as the home scope: a
+	// server-admin alone mints such a key, and a named scope is of the caller's
+	// tenant), once and only for a value, a row or a history that can
 	// be of the row at it: the row there is the other tenant's.
 	foreign func() (bool, error)
 }
@@ -65,8 +64,7 @@ func (h *SettingsHandler) reader(r *http.Request, lv settingsLevel) *settingRead
 		_, scope = lv.key(ar)
 	}
 	return &settingReader{
-		ar:    ar,
-		scope: scope,
+		ar: ar,
 		owned: sync.OnceValues(func() ([]string, error) {
 			return store.TenantScopes(r.Context(), h.pool, ar.TenantID)
 		}),
@@ -112,17 +110,13 @@ func (s *settingReader) value(view settings.TenantView, info config.KeyInfo, ove
 	}
 	switch v := v.(type) {
 	case config.ScopeFloor:
-		// Merged per scope (config.MergeMax), so the own row's levels are
-		// taken from the row: the one at the scope shown. The tenant's rows at
-		// its other scopes raise the levels of its own scopes alone
-		// (settings.OwnerFloor), which the caller knows: a scope of others one
-		// of them names is not in effect here, and showing it where the
-		// operator floors it would tell that it does.
+		// Merged per scope (config.MergeMax), so the levels of the tenant's
+		// rows are taken from the rows, the strictest per scope: each of them
+		// binds the tenant's keys, whichever of its scopes it lies at
+		// (settings.KeyFloor).
 		var own config.ScopeFloor
-		for _, row := range view.Rows {
-			if ownRow && row.Scope == s.scope {
-				own, _ = row.Value.(config.ScopeFloor)
-			}
+		if ownRow {
+			own = strictestOf(view.Rows)
 		}
 		return s.floor(v, own)
 	case []string:
@@ -153,12 +147,25 @@ func (s *settingReader) value(view settings.TenantView, info config.KeyInfo, ove
 	return v, nil
 }
 
+// strictestOf is the strictest level per scope that rows, rows on the scope
+// floor, name.
+func strictestOf(rows []settings.TenantRow) config.ScopeFloor {
+	out := config.ScopeFloor{}
+	for _, row := range rows {
+		floor, _ := row.Value.(config.ScopeFloor)
+		for scope, level := range floor {
+			out[scope] = backends.MaxSensitivity(out.Apply(backends.SensPublic, scope), level)
+		}
+	}
+	return out
+}
+
 // floor is the effective floor f without the scopes the caller does not know.
-// One that its own row names is there with the level of that row: that the
-// operator holds a higher one there would tell that the scope exists. Whether f
+// One that own names, a row of its tenant, is there with the level of own: that
+// the operator holds a higher one there would tell that the scope exists. Whether f
 // has it is not asked: f can be the generation from before the row was written,
 // and then only the operator's floor has it there.
-func (s *settingReader) floor(f, own config.ScopeFloor) (any, error) {
+func (s *settingReader) floor(f, own config.ScopeFloor) (config.ScopeFloor, error) {
 	out := config.ScopeFloor{}
 	maps.Copy(out, own)
 	for scope, level := range f {
