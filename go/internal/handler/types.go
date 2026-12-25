@@ -65,7 +65,7 @@ func MountTypes(r chi.Router, h *TypesHandler) {
 	// scope is pinned by role inside the handler (typeWriteScope), never read
 	// from the body — the gate ADMITS, the handler SCOPES (K-T1).
 	r.Group(func(r chi.Router) {
-		r.Use(RequireAdminOrTenantAdmin)
+		r.Use(RequireAdminOrTenantAdmin, configuresHome(h.pool))
 		r.Put("/api/types/{name}", h.HandlePut)
 		r.Delete("/api/types/{name}", h.HandleDelete)
 	})
