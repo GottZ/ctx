@@ -122,6 +122,14 @@ func DestroyWebSession(ctx context.Context, pool *pgxpool.Pool, sessionID string
 	if uuid.Validate(sessionID) != nil {
 		return nil //nolint:nilerr // deliberate: logout of a malformed id is a no-op, not an oracle
 	}
+	err := destroyWebSessionOnce(ctx, pool, sessionID)
+	if pgxdb.SerializationConflict(err) { // beside the sweep, see lockFamilySQL
+		return destroyWebSessionOnce(ctx, pool, sessionID)
+	}
+	return err
+}
+
+func destroyWebSessionOnce(ctx context.Context, pool *pgxpool.Pool, sessionID string) error {
 	return pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "web sessions: begin destroy"}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, lockFamilySQL+`context_web_sessions WHERE id = $1`, sessionID); err != nil {
 			return fmt.Errorf("web sessions: lock family: %w", err)

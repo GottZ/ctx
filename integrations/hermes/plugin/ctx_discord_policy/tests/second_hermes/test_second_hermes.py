@@ -198,7 +198,7 @@ def test_the_second_hermes_reaches_nothing_outside_of_its_folder(world):
     assert not names & {"HERMES_SRC", "CONTRACT_OUT", "DISCORD_BOT_TOKEN"}, "more of the gateway's than it was given"
     if not landlock_abi():
         pytest.fail("this kernel has no Landlock; the test needs one that has it")
-    assert status["confined"] == (landlock_abi() >= 9), status
+    assert status["confined"] == (landlock_abi() >= 10), status
     for what in ("read the root's file", "list the root", "write into the root", "a FIFO in the root",
                  "the gateway's environment", "a limit for the gateway"):
         assert seen[what] == "PermissionError", (what, seen)
