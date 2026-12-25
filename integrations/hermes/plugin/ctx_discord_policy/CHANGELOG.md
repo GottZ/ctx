@@ -2,6 +2,34 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.14
+
+What the plugin reads from the environment while the gateway runs is right again in a gateway that serves several profiles, which
+is every gateway with a member profile. No setting changed, and what passed under 4.2.13 passes. As after every update: update the
+plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
+restart the gateway, then apply.
+
+### Security
+
+- **Members are taken out when their member profile loses its `config.yaml` or the plugin.** The check that does it
+  (`withdraw_on_lost_second_line`, on by default) failed each time in a gateway that serves several profiles: it asked Hermes for
+  the environment's allowlists outside of any profile, which Hermes refuses there. The members of such a server kept their access,
+  in a profile without the plugin's checks or with Hermes' default tools. Affected is a bot whose member profile lost one of the
+  two while the gateway ran; the gateway's log then names `UnscopedSecretError` every 30 seconds. The plugin now names the profile
+  whose environment it asks for, in every place it reads one. The contract suite runs this in a gateway process that Hermes itself
+  set up for several profiles, on every Hermes version it tests.
+- **A check that fails is no longer silent.** `status` says "NOT WORKING" and why, until a check gets through, and it names each
+  server whose members could not be taken out, with the reason. The operators get one direct message. Before, only the gateway's
+  log said so, and `status` said "on".
+
+### Fixed
+
+- **An apply from `/policy` keeps the members it had let in.** Hermes writes `discord.allowed_roles` from `config.yaml` into its own
+  environment as `DISCORD_ALLOWED_ROLES`. The plugin, asked in the running gateway, took that for a variable the operator had set,
+  said that it "wins over config.yaml", and took the members of every server out; an apply on the command line let them in again.
+  What Hermes wrote there from `config.yaml` no longer counts as set in the environment. A variable you set in `.env`, or in the
+  environment of the service or container, counts as before.
+
 ## 4.2.13
 
 Two settings Hermes main added since 4.2.12 are taken in, and three kinds of value are refused that passed before. No setting of

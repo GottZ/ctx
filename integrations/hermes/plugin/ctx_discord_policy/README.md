@@ -381,7 +381,9 @@ the server), or under `plugins.isolation: host` (no listener, no timer). `status
 the running gateway runs this version's check (its timer records version and process in `managed.json`), "on after
 the next gateway restart" when the gateway still runs an older version's, and "on from the next apply" before
 that; the gateway's log says once that it stands still while servers are let in and no apply of its version has
-run. Messages that arrive before the check still run with the lost
+run. Where the check itself fails, `status` says "NOT WORKING" and why, until one gets through, the operators get one
+direct message, and the log has the details; a server whose members it could not take out has a line of its own there.
+Messages that arrive before the check still run with the lost
 profile's settings, and where the lost profile is the general member profile, so does everyone else the catch-all
 route takes there (users on Hermes' allowlist, pairing, allowed bots): no member role lets them in. The
 last member role is not taken out where Hermes would then let everyone in (`allow_all_users`, allowed channels,
@@ -760,6 +762,19 @@ applies it (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 configuration (a server's state, member role, channels, wake names) it shows read-only, and its import leaves the
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
+
+## Upgrading from 4.2.13
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. What passed under 4.2.13 passes; no setting changed.
+
+Up to 4.2.13 the gateway did not take members out when their member profile lost its `config.yaml` or the plugin ("When a
+member profile loses the plugin"). Now it does: where a member profile of yours has lost one of them, its members are out
+after that apply, or after the first check that follows it. `hermes ctx-discord-policy status` says after the restart and the
+apply whether the check works.
 
 ## Upgrading from 4.2.12
 
@@ -1456,7 +1471,8 @@ Tested on Linux only.
   the keys that win over what the plugin writes: `DISCORD_ALLOWED_ROLES`, `DISCORD_HISTORY_BACKFILL`,
   `GATEWAY_MULTIPLEX_PROFILES`, `DISCORD_ALLOWED_USERS`, `DISCORD_ALLOW_ALL_USERS`, `GATEWAY_ALLOW_ALL_USERS`,
   `DISCORD_IGNORED_CHANNELS`, `DISCORD_FREE_RESPONSE_CHANNELS`, `DISCORD_ALLOW_BOTS`); the same keys from the
-  environment of the running gateway process (`psutil` returns all of it; the plugin keeps these keys only); for
+  environment of the running gateway process (`psutil` returns all of it; the plugin keeps these keys only, and none
+  Hermes wrote there itself from `config.yaml`); for
   `uninstall` and the withdrawal, which ask whom Hermes lets in without a member role, also `GATEWAY_ALLOWED_USERS`
   and `DISCORD_ALLOWED_CHANNELS` from both, and for `uninstall` Hermes' pairing approvals for Discord
   (`platforms/pairing/discord-approved.json`, or `pairing/discord-approved.json` of older Hermes; counted, never

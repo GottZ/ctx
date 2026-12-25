@@ -155,13 +155,9 @@ def _truthy(value: Optional[str]) -> bool:
 
 
 def environment(root: Path, start: GatewayStart, keys: tuple[str, ...] = ENV_KEYS) -> dict[str, str]:
-    """The ``keys`` (default :data:`ENV_KEYS`) that are set for the default home (``.env``/scope) or in the running
-    gateway."""
-    out: dict[str, str] = {}
-    for key in keys:
-        value = hermes_api.env_value(root, key)
-        if value not in (None, ""):
-            out[key] = value
+    """The ``keys`` (default :data:`ENV_KEYS`) the operator set for the default home (``hermes_api.env_values``) or in the
+    environment of the running gateway."""
+    out = {key: value for key, value in hermes_api.env_values(root, keys).items() if value != ""}
     if start.pid:
         for key, value in (hermes_api.process_environ(start.pid, keys) or {}).items():
             if value != "":
