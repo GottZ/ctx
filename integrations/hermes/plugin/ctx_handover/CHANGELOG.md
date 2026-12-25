@@ -7,9 +7,10 @@
   project is handed over. When the other machine changed or deleted the database, the project goes to a new folder now,
   and the final message names both files. Repositories and folders without git follow the same rule. It looks at the
   disk, so a log that was written after the handover counts too, and it looks again at the last step.
-- The same when a program here has a SQLite database open in WAL mode, and when the other machine sent a SQLite database
-  that cannot be read without the log it kept (in the middle of a transaction, or with a part of the log copied back).
-  What lies here can be read. Both machines need this version for the second one.
+- The same when a program here has a SQLite database open in WAL mode or is in the middle of a transaction, also when all
+  files of the database travelled. And when the other machine sent a SQLite database that cannot be read without the log
+  it kept (in the middle of a transaction, or with a part of the log copied back). What lies here can be read. Both
+  machines need this version for the last one.
 - **Taking a return back** after a later step failed leaves a database alone that a program has written to since, and says
   where the version from before is.
 - **A file the other machine never had is not replaced** (folders without git). Of `Foo.txt` and `foo.txt` a machine

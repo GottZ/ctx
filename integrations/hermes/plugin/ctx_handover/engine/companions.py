@@ -74,17 +74,26 @@ def _begins(path: bytes, n: int) -> bytes | None:
         return None
 
 
+def _unreadable(path: bytes) -> bool:
+    """A regular file that cannot be read: nobody can say what is in it."""
+    return os.path.isfile(path) and _begins(path, 1) is None
+
+
 def _idle(path: bytes) -> bool:
-    """Is this a rollback journal with nothing in it? With ``journal_mode`` ``TRUNCATE`` or ``PERSIST`` it stays beside
-    the database for good, empty or with a header of zeros (sqlite.org/lockingv3.html, "hot journals")."""
-    return _ends(path, (b"-journal",)) and _begins(path, 1) in (b"", b"\0")
+    """Is this a rollback journal of a transaction that is over? With ``journal_mode`` ``TRUNCATE`` or ``PERSIST`` it
+    stays beside the database for good, empty or with a header of zeros. All 28 bytes of it: in a transaction that has
+    not written to the database yet, only the first 12 are zeros (``writeJournalHdr`` and ``zeroJournalHdr`` in SQLite's
+    ``pager.c``). An empty ``-wal`` says nothing: with ``locking_mode=exclusive`` a program can be in the middle of a
+    transaction beside it, without a ``-shm``."""
+    head = _begins(path, 28) if _ends(path, (b"-journal",)) else None
+    return head is not None and not head.strip(b"\0")
 
 
 def beside(root: str | os.PathLike, paths: Iterable[bytes]) -> Iterator[tuple[Sequence[bytes], Sequence[bytes]]]:
     """What belongs together: some of ``paths`` (raw, relative to ``root``, there or not) and all their partners on the
     disk. The caller knows which ones came from the other machine as well. Upper and lower case and the Unicode form
     make no difference: not every disk without them is known as one. In the folder of a LevelDB each file belongs to all
-    of them."""
+    of them. A file a program here is at work with (``in_use``) is its own partner."""
     base = os.fsencode(root)
     folders: dict[bytes, list[bytes]] = {}
     for path in paths:
@@ -97,11 +106,13 @@ def beside(root: str | os.PathLike, paths: Iterable[bytes]) -> Iterator[tuple[Se
             here = [entry.name for entry in it if not entry.is_dir(follow_symlinks=False)]
         if here is None or any(_ends(n, _ALL_ENDINGS) for n in (*here, *names)):
             for name, partner in _named_after(where, names, here):
-                if partner != name and not _idle(os.path.join(where, partner)):
+                if (partner != name or in_use(name)) and not _idle(os.path.join(where, partner)):
                     yield (up + name,), (up + partner,)
         store = [up + n for n in names if _STORE_FILE.fullmatch(n)]
+        current = os.path.join(where, b"CURRENT")
         if store and (
-            _begins(os.path.join(where, b"CURRENT"), 9) == b"MANIFEST-"
+            _begins(current, 9) == b"MANIFEST-"
+            or _unreadable(current)
             or any(_STORE_MARK.fullmatch(n) for n in here or ())
         ):
             yield store, [up + n for n in sorted(here or ()) if _STORE_FILE.fullmatch(n)]
@@ -113,6 +124,9 @@ def _named_after(where: bytes, names: Iterable[bytes], here: Iterable[bytes] | N
     for n in here or ():
         alike.setdefault(fold_key(os.fsdecode(n), _NO_CASE), []).append(n)
     for name in names:
+        needs = name[: -len(_SHARED)] + b"-wal" if name.endswith(_SHARED) else name
+        if in_use(name) and all(os.path.lexists(os.path.join(where, n)) for n in (name, needs)):
+            yield name, name
         for partner in _partners(name):
             full = os.path.join(where, partner)
             if here is not None:
@@ -128,29 +142,31 @@ def _named_after(where: bytes, names: Iterable[bytes], here: Iterable[bytes] | N
 
 
 def in_use(partner: bytes) -> bool:
-    """Does ``beside`` name this file only because a program here has the database open? SQLite removes ``-wal`` and
-    ``-shm`` when the last program closes it (sqlite.org/wal.html, 2.2). Such a program goes on with the files it has
-    open, whatever takes their place, so it does not count that the other machine has this one too."""
-    return partner.endswith(_SHARED)
+    """Does ``beside`` name this file only because a program here is at work with the database? SQLite removes ``-wal``
+    and ``-shm`` when the last program closes it (sqlite.org/wal.html, 2.2), and a journal is over with its transaction
+    (``_idle``). Such a program goes on with the files it has open, whatever takes their place, so it does not count
+    that the other machine has this one too."""
+    return partner.endswith(_SHARED) or _ends(partner, (b"-journal",))
 
 
 def _half_copied(wal: bytes) -> bool:
     """Is a part of this write-ahead log in its database already, and another one not? Then the database alone cannot be
     read. The index beside the log says how far a checkpoint came (sqlite.org/walformat.html, 2.1: ``mxFrame``,
-    ``nBackfill``, ``nBackfillAttempted``, in the byte order of the machine)."""
+    ``nBackfill``, ``nBackfillAttempted``, in the byte order of the machine) once it is filled (``isInit``): it does not
+    outlast a power failure."""
     if _begins(wal, 1) in (b"", None):
-        return False
+        return _unreadable(wal)
     said = []
     try:
         with open(wal[: -len(b"-wal")] + _SHARED, "rb", buffering=0) as fh:
-            for at in (16, 96, 128):  # not in one go: Windows locks what lies between
+            for at in (12, 16, 96, 128):  # not in one go: Windows locks what lies between
                 fh.seek(at)
                 said.append(fh.read(4))
     except OSError:
         said = []
-    if [len(part) for part in said] != [4, 4, 4]:
+    if [len(part) for part in said] != [4, 4, 4, 4] or not said[0][0]:
         return True  # nobody can say
-    last, done, tried = (int.from_bytes(part, sys.byteorder) for part in said)
+    last, done, tried = (int.from_bytes(part, sys.byteorder) for part in said[1:])
     return tried > 0 and done < last
 
 
@@ -160,16 +176,20 @@ def mark_unfinished(root: str | os.PathLike, names: dict[bytes, str]) -> None:
     base = os.fsencode(root)
     for name in names:
         path = os.path.join(base, name)
-        journal = _ends(name, (b"-journal",)) and _begins(path, 1) not in (b"", b"\0", None)
+        # the magic number is there before anything is written to the database (``syncJournal`` in ``pager.c``)
+        journal = _ends(name, (b"-journal",)) and (_begins(path, 1) not in (b"", b"\0", None) or _unreadable(path))
         if journal or (_ends(name, (b"-wal",)) and _half_copied(path)):
             names[name] = UNFINISHED
 
 
 def refuse_unfinished(paths: Iterable[bytes], left: Mapping[bytes, str], root: str | os.PathLike, *, kind: str) -> None:
     """``ConflictError`` when one of ``paths``, files here that something newer replaces, was sent without such a log:
-    the version here can be read, the one that arrived cannot."""
-    for path in paths:
-        log = next((path + end for end in (b"-wal", b"-journal") if left.get(path + end) == UNFINISHED), None)
+    the version here can be read, the one that arrived cannot. In other letters too: a log is named as the program named
+    its database, not as the disk does."""
+    logs = {fold_key(os.fsdecode(name), _NO_CASE): name for name, why in left.items() if why == UNFINISHED}
+    for path in paths if logs else ():
+        key = fold_key(os.fsdecode(path), _NO_CASE)
+        log = next((logs[key + end] for end in ("-wal", "-journal") if key + end in logs), None)
         if log is not None:
             raise ConflictError(
                 f"the other machine sent {os.fsdecode(path)[:200]!r} half written: a program was working with it "
@@ -181,9 +201,11 @@ def refuse_unfinished(paths: Iterable[bytes], left: Mapping[bytes, str], root: s
 
 def refusal(path: bytes, partner: bytes, root: str | os.PathLike, *, kind: str) -> ConflictError:
     mine, theirs = (repr(os.fsdecode(name)[:200]) for name in (partner, path))
+    what = f"{mine} of this machine lies beside {theirs}, which the other machine changed or deleted, and the two make "
+    if path == partner:
+        what = f"the other machine changed or deleted {mine}, and a program on this machine is at work with it: it is "
     return ConflictError(
-        f"{mine} of this machine lies beside {theirs}, which the other machine changed or deleted, and the two make "
-        "one database",
+        what + "one database",
         kind=kind,
         path=str(root),
     )

@@ -1280,6 +1280,14 @@ def _beside(state: TreeApplyState, finals: Iterable[Path]) -> Iterator[tuple[lis
         yield [_join(state.dest, rel) for rel in some], [_join(state.dest, rel) for rel in partners]
 
 
+def _seen(partner: Path) -> tuple[int, int, int] | None:
+    """``_stamp``; None when it is gone by now: a program has just ended its transaction."""
+    try:
+        return _stamp(partner)
+    except FileNotFoundError:
+        return None
+
+
 def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
     """Those of ``finals`` with a partner beside them that PREPARE did not see like that and this step did not put
     there: a program has written to that database since."""
@@ -1287,7 +1295,7 @@ def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
     known |= {(size, mtime, ino) for ino, size, mtime, _ in state.staged_meta}
     found: dict[Path, Path] = {}
     for some, partners in _beside(state, finals):
-        since = next((partner for partner in partners if _stamp(partner) not in known), None)
+        since = next((partner for partner in partners if _seen(partner) not in known), None)
         if since is not None:
             found = dict.fromkeys(some, since) | found
     return found

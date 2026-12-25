@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import filetree
+from ctx_handover.engine import companions, filetree
 from ctx_handover.engine.errors import ConflictError, HandoverError
 from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
 from ctx_handover.engine.paths import PlatformRules
@@ -74,6 +74,19 @@ def _in_a_transaction(path: Path) -> sqlite3.Connection:
     con.execute("begin immediate")
     con.execute("update t set text = 'half done'")
     assert Path(f"{path}-journal").read_bytes()[:1] == b"\xd9"
+    return con
+
+
+def _begun(path: Path, journal: str = "delete") -> sqlite3.Connection:
+    """600 rows and a transaction that has written nothing to the database yet. SQLite puts the magic number into the
+    journal only when it syncs it: until then it begins with zeros, as one does that is over."""
+    con = _connect(path, journal)
+    if not con.execute("select count(*) from t").fetchone()[0]:
+        _add(con, 0, 600, "here")
+    con.execute("begin immediate")
+    con.execute("update t set text = 'typed' where id = 1")
+    head = Path(f"{path}-journal").read_bytes()[:28]
+    assert head[:12] == bytes(12) and head.strip(b"\0")
     return con
 
 
@@ -148,7 +161,7 @@ def _stays(t: Trip, name: str) -> None:
 
 @pytest.mark.parametrize("there", ACTS)
 @pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
-@pytest.mark.parametrize("make_db", [_with_log, _in_a_transaction], ids=["wal", "journal"])
+@pytest.mark.parametrize("make_db", [_with_log, _in_a_transaction, _begun], ids=["wal", "journal", "journal begun"])
 @KINDS
 def test_a_database_keeps_every_row_that_was_readable_here(trip, tmp_path, programs, kind, make_db, tracked, there):  # noqa: F811
     if tracked and kind is ItemKind.FILE_TREE:
@@ -296,12 +309,102 @@ def test_a_journal_with_nothing_in_it_is_in_nobodys_way(trip, tmp_path, kind, jo
     _add(con, 0, 600, "here")
     con.close()
     left = (t.a / "app.db-journal").read_bytes()
-    assert not left.strip(b"\0")[:1] or left[:1] == b"\0"
+    assert left == b"" if journal == "truncate" else left.strip(b"\0") and not left[:28].strip(b"\0")
     t.go()
     _edit(t.b / "app.db")
     assert t.back() == t.a, t.warnings
     assert _rows(t.a / "app.db", tmp_path) == _rows(t.b / "app.db", tmp_path)
     assert (t.a / "app.db-journal").read_bytes() == left
+
+
+@pytest.mark.parametrize("parts", ["the journal stays here", "both travel"])
+@pytest.mark.parametrize("journal", ["delete", "persist", "truncate"])
+@KINDS
+def test_a_program_in_the_middle_of_a_transaction_can_finish_it(trip, tmp_path, programs, kind, journal, parts):  # noqa: F811
+    """What it has written is in its journal and in its memory only. Whatever took the place of the database would be
+    written to, or would lose what the program says it has saved, also when the other machine had the journal too."""
+    t = _project(trip, kind, ignored=IGNORED if parts == "the journal stays here" else "nothing\n")
+    programs.append(_begun(t.a / "app.db", journal))
+    t.go()
+    _edit(t.b / "app.db")
+    _stays(t, "app.db-journal")
+    programs[0].execute("pragma cache_size=5")
+    programs[0].execute("update t set text = text || ' and more'")  # more than it keeps in memory
+    programs[0].execute("commit")
+    rows = dict(_rows(t.a / "app.db", tmp_path))
+    assert len(rows) == 600 and rows[1] == "typed and more"
+    assert all(text.endswith(" and more") for text in rows.values())
+
+
+@pytest.mark.parametrize("act", ["changed", "deleted"])
+@pytest.mark.parametrize("name", ["app.db-journal", "app.db-shm"])
+@KINDS
+def test_a_file_a_program_works_with_is_not_replaced_on_its_own(trip, programs, kind, name, act):  # noqa: F811
+    """All of it travelled, and the other machine changed only what is beside the database."""
+    t = _project(trip, kind, ignored="nothing\n")
+    programs.append((_begun if name == "app.db-journal" else _with_log)(t.a / "app.db"))
+    t.go()
+    (t.b / name).unlink()
+    if act == "changed":
+        (t.b / name).write_bytes(b"there")
+    _stays(t, f"'{name}', and a program on this machine is at work with it")
+
+
+@pytest.mark.parametrize("here", ["a journal that is over", "an index without its log", "a log without its index"])
+@KINDS
+def test_such_a_file_nobody_works_with_comes_back_in_place(trip, kind, here):  # noqa: F811
+    t = _project(trip, kind, ignored="nothing\n")
+    _files(t.a, {"other.db": "one\n", "other.db-wal": "one\n"})
+    name = "app.db-journal" if here == "a journal that is over" else "app.db-shm"
+    if here == "a log without its index":
+        _left_by_a_crash(t.a / "app.db")
+    else:
+        _connect(t.a / "app.db", "delete").close()
+        (t.a / name).write_bytes(b"\0" * 4096)
+    t.go()
+    (t.b / name).write_bytes(b"\0" * 28 + b"there")
+    assert t.back() == t.a, t.warnings
+    assert (t.a / name).read_bytes() == b"\0" * 28 + b"there"
+
+
+@KINDS
+def test_an_empty_write_ahead_log_may_be_in_use(trip, tmp_path, programs, kind):  # noqa: F811
+    """With ``locking_mode=exclusive`` SQLite keeps the index of the log in memory: an empty ``-wal`` and no ``-shm`` is
+    all there is to see of a program in the middle of a transaction."""
+    t = _project(trip, kind)
+    _with_log(t.a / "app.db").close()
+    t.go()
+    _edit(t.b / "app.db")
+    con = sqlite3.connect(t.a / "app.db", isolation_level=None)
+    programs.append(con)
+    con.execute("pragma locking_mode=exclusive")
+    con.execute("begin immediate")
+    con.execute("insert into t values(5000, 'typed')")
+    assert (t.a / "app.db-wal").stat().st_size == 0 and not (t.a / "app.db-shm").exists()
+    _stays(t, "app.db-wal")
+    con.execute("commit")
+    assert len(_rows(t.a / "app.db", tmp_path)) == 601
+
+
+@KINDS
+def test_a_journal_nobody_can_read_counts(trip, monkeypatch, kind):  # noqa: F811
+    t = _project(trip, kind)
+    _files(t.a, {"app.db": "one\n", "app.db-journal": ""})
+    t.go()
+    (t.b / "app.db").write_text("two\n")
+    _unreadable(monkeypatch, "app.db-journal")
+    _stays(t, "app.db-journal")
+
+
+def _unreadable(monkeypatch, *names: str) -> None:
+    """For ``companions`` only, and for root as well."""
+
+    def locked(path, *args, **kwargs):
+        if os.path.basename(os.fsdecode(path)) in names:
+            raise PermissionError(13, "Permission denied", path)
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(companions, "open", locked, raising=False)
 
 
 @pytest.mark.parametrize("ci", [True, False], ids=["by the rules", "a disk nobody knows"])
@@ -383,6 +486,44 @@ def test_a_write_ahead_log_that_stayed_there(trip, tmp_path, programs, kind, cop
         assert _alone(t.a / "app.db", tmp_path)
 
 
+@pytest.mark.parametrize("index", ["gone", "zeros", "too short", "not readable"])
+@KINDS
+def test_a_log_that_stayed_there_and_nothing_says_how_far_it_was_copied(trip, monkeypatch, kind, index):  # noqa: F811
+    """The index does not outlast a power failure, and a program can do without it: then the database that arrived may
+    be half written."""
+    t = _project(trip, kind)
+    _files(t.a, {"app.db": "one\n"})
+    t.go()
+    _files(t.b, {"app.db": "two\n", "app.db-wal": "copied back in part?\n"})
+    if index != "gone":
+        (t.b / "app.db-shm").write_bytes(b"\0" * (32768 if index == "zeros" else 40))
+    if index == "not readable":
+        _unreadable(monkeypatch, "app.db-shm")
+    assert t.back() != t.a
+    assert any("'app.db' half written" in w and "'app.db-wal'" in w for w in t.warnings), t.warnings
+    assert (t.a / "app.db").read_text() == "one\n"
+
+
+@pytest.mark.parametrize("log", ["app.db-wal", "app.db-journal"])
+@KINDS
+def test_a_log_that_stayed_there_and_cannot_be_read(trip, monkeypatch, kind, log):  # noqa: F811
+    t = _project(trip, kind)
+    _files(t.a, {"app.db": "one\n"})
+    t.go()
+    _files(t.b, {"app.db": "two\n", log: "of another user\n"})
+    _unreadable(monkeypatch, log)
+    assert t.back() != t.a
+    assert any("'app.db' half written" in w for w in t.warnings), t.warnings
+
+
+def test_the_log_that_stayed_there_in_other_letters():
+    """Windows and macOS: the program named the database in other letters than the disk, and its log follows it."""
+    left = {b"data/APP.DB-wal": companions.UNFINISHED, b"data/other.db-wal": "ignored"}
+    companions.refuse_unfinished([b"data/other.db", b"App.db"], left, "/x", kind="dirty")
+    with pytest.raises(ConflictError, match=r"'data/App\.db' half written.*'data/APP\.DB-wal'"):
+        companions.refuse_unfinished([b"data/other.db", b"data/App.db"], left, "/x", kind="dirty")
+
+
 @KINDS
 def test_a_program_that_has_both_parts_open_goes_on_with_them(trip, tmp_path, programs, kind):  # noqa: F811
     """Nothing is ignored and all of it travelled, so nothing here is unknown there. But the program here would go on
@@ -437,10 +578,10 @@ def test_duckdb(trip, kind, end):  # noqa: F811
     _stays(t, f"sales.duckdb{end}")
 
 
-@pytest.mark.parametrize("current", ["MANIFEST-000004\n", "release 4\n", None, "marker"])
+@pytest.mark.parametrize("current", ["MANIFEST-000004\n", "not readable", "release 4\n", None, "marker"])
 @pytest.mark.parametrize("act", ["written", "a table deleted"])
 @KINDS
-def test_a_folder_that_is_a_database(trip, kind, act, current):  # noqa: F811
+def test_a_folder_that_is_a_database(trip, monkeypatch, kind, act, current):  # noqa: F811
     """LevelDB, RocksDB, Pebble: the log is ``000003.log``, and ``*.log`` is ignored in many projects. Files that only
     look like it belong to nothing."""
     t = _project(trip, kind)
@@ -460,7 +601,9 @@ def test_a_folder_that_is_a_database(trip, kind, act, current):  # noqa: F811
         (t.b / "cache/store/MANIFEST-000004").write_text("two\n")
     else:
         (t.b / "cache/store/000005.ldb").unlink()
-    if current in ("MANIFEST-000004\n", "marker"):
+    if current == "not readable":
+        _unreadable(monkeypatch, "CURRENT")
+    if current in ("MANIFEST-000004\n", "marker", "not readable"):
         _stays(t, "cache/store/000003.log")
     else:
         assert t.back() == t.a, t.warnings
@@ -542,6 +685,40 @@ def test_a_program_that_writes_while_the_files_are_moved(trip, tmp_path, program
     txn.discard()
     assert programs and {n for n, _ in _rows(t.a / "app.db", tmp_path)} >= {0, 599, 5000, 5049}
     assert (t.a / "w.txt").read_text() == "one\n"
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["not over", "over while the plugin looks"])
+@pytest.mark.parametrize("when", ["before the last step", "before the way back"])
+@KINDS
+def test_a_transaction_that_begins_after_the_look(trip, tmp_path, programs, monkeypatch, kind, when, ended):  # noqa: F811
+    t = _project(trip, kind)
+    con = _connect(t.a / "app.db", "delete")
+    _add(con, 0, 600, "here")
+    con.close()
+    t.go()
+    _edit(t.b / "app.db")
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    if when == "before the way back":
+        forward()
+        assert txn.dests()[0][1] == str(t.a), txn.warnings
+    programs.append(_begun(t.a / "app.db"))
+    beside = companions.beside
+
+    def look(*args):
+        found = list(beside(*args))
+        if programs[0].in_transaction:
+            programs[0].execute("commit")
+        return found
+
+    if ended:
+        monkeypatch.setattr(companions, "beside", look)
+    with pytest.raises(ConflictError, match=r"app\.db"):
+        (inverse if when == "before the way back" else forward)()
+    monkeypatch.undo()
+    if not ended:
+        programs[0].execute("commit")
+    assert (1, "typed") in _rows(t.a / "app.db", tmp_path)
 
 
 @pytest.mark.parametrize("since", [False, True], ids=["unchanged", "written to"])

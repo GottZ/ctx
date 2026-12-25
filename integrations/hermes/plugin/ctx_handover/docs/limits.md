@@ -210,11 +210,18 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     folder that is the database). Most projects ignore these files, so they stay behind. When such a file lies here that
     the other machine does not have like that, also one that was written after the handover, and what comes back changes
     or deletes its database (or the reverse), the project goes to a new folder. The final message names both files, and
-    the folder here stays as it is. The same holds when a program here has a SQLite database open in WAL mode
-    (`app.db-shm` lies there), and when the other machine sent a SQLite database that cannot be read without the log it
-    kept: in the middle of a transaction, or with only a part of the log copied back. An empty journal (SQLite's
-    `journal_mode` `TRUNCATE` and `PERSIST` leave one) changes nothing. What the plugin cannot see: a program that has a
-    database open without such a file, and other programs whose files belong together (Berkeley DB, HSQLDB, the data
+    the folder here stays as it is. An empty log or one that cannot be read counts too, because a program can be at work
+    beside it. Only the journal of a SQLite transaction that is over changes nothing (`journal_mode` `TRUNCATE` and
+    `PERSIST` leave one: empty, or with zeros where its header was).
+    The same holds while a program here is at work with a SQLite database, also when all of its files travelled: it has
+    the database open in WAL mode (`app.db-shm` lies beside `app.db-wal`), or it is in the middle of a transaction that
+    has changed something (`app.db-journal`). What a crash left behind looks the same. And it holds when the other
+    machine sent a SQLite database that cannot be read without the log it kept: in the middle of a transaction that had
+    reached the database, or with a part of the log copied back, or when nothing there says how much of it was. That
+    last one needs 0.1.12 on both machines, the others on the one the project comes back to.
+    What the plugin cannot see: a program that has a database open and keeps no such file beside it at that moment; a
+    program that has a DuckDB or LevelDB database open, or a SQLite database in WAL mode with `locking_mode=exclusive`,
+    when all of its files travelled; and other programs whose files belong together (Berkeley DB, HSQLDB, the data
     folder of a database server) when only a part of them travels. And a database whose log stayed behind arrives
     without what is only in the log. So close the program that uses a database before you hand over, on either machine.
   - *Two folders of one handover, one in the other* (the conversation used `~/data` and `~/data/raw`): only one of them
