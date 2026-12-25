@@ -433,8 +433,10 @@ the nightly run on the production image up to 1.8 times (three nights of Decembe
    bash .github/scripts/test-parts.sh record "$runs"/*
    ```
 
-   For the rows of the production image take `--event schedule` and
-   `--pattern 'integration-tests-production-*'`.
+   For the rows of the production image take `--event schedule` without
+   `--status success`, and `--pattern 'integration-tests-production-*'`: a night
+   that is red for its time alone has the seconds that are needed, and `record`
+   leaves out a run in which a part has none.
 3. All parts take about as long: one more part. That is a number in
    `test-parts.sh` plus a row (`part: true`) in the matrix of `integration-tests`;
    `.github/scripts/test-parts.test.sh` (lint job) fails when the two differ. For

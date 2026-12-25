@@ -1430,6 +1430,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+      # Behind the upload: when this is red, the seconds of the part are what
+      # the next cut is made by.
       - name: The time against the package budget
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         env:
