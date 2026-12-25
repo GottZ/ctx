@@ -20,7 +20,8 @@ profile, fix what it finds and run it again until the profile passes, restart th
   be, in a process of its own, and asks Hermes' Discord adapter whether someone without a role gets in: for the gateway that runs,
   by the environment that one has, and for the one that starts next. Where the two differ, the role goes only if nobody gets in anew
   by either; where Hermes gives no answer, or what the running gateway has is not known, it stays. The apply, the message to the
-  operators and `status` say why. The withdrawal, an apply, a pause, the removals of a refused run and `uninstall` all ask this way.
+  operators and `status` say why. The withdrawal, an apply, a pause, the removals of a refused run and `uninstall` all ask this way;
+  `uninstall --yes` goes ahead all the same and names what follows.
   The contract suite takes the members out in a running gateway in the configurations found, on every Hermes version it tests.
 - **Members are called taken out only when they are.** Where everyone gets in anyway, or an allowed channel lets them in, the
   gateway says that instead.
@@ -39,8 +40,8 @@ profile, fix what it finds and run it again until the profile passes, restart th
   configuration lock, then starts again under it. Other writers do not wait for Hermes, also where it hangs.
 - The gateway writes down which of its variables let people in (`running-gateway.json` in the plugin's data folder, readable by you
   alone), because nothing outside it can read them. On the command line and the settings page a run that takes a role out goes by
-  that. While an older version of the plugin runs in the gateway, such a run is refused there if `.env` or `config.yaml` was changed
-  since the gateway started: do it in `/policy`, or restart the gateway first.
+  that. While an older version of the plugin runs in the gateway (and in `/policy` with it), such a run is refused there if `.env`
+  or `config.yaml` was changed since the gateway started: restart the gateway first.
 - User names alone in `discord.allow_from` do not count as a list, because Hermes drops a name Discord does not know. Where
   `allow_all_users` or allowed channels are set beside them, the last role stays.
 

@@ -47,8 +47,9 @@ def _held(root: Path) -> list[hermes_api.Held]:
 def record(root: Path) -> None:
     """In the gateway: write down what it goes by, where that is not what the record says. Never raises: without a record
     nothing is known."""
-    path = hermes_api.plugin_data_dir(root) / FILENAME
+    path = None
     try:
+        path = hermes_api.plugin_data_dir(root) / FILENAME
         looks = hermes_api.dotenv_looks(root)              # before the environment: one written since is not in it
         pid = os.getpid()
         started = hermes_api.process_started_at(pid)
@@ -68,7 +69,8 @@ def record(root: Path) -> None:
     except Exception:  # noqa: BLE001 -- what stands there may be old: outside, nothing is known then
         logger.debug("ctx_discord_policy: what this gateway lets people in by could not be recorded", exc_info=True)
         with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
+            if path is not None:
+                path.unlink(missing_ok=True)
 
 
 @dataclasses.dataclass(frozen=True)

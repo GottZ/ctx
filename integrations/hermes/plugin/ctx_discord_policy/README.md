@@ -359,8 +359,8 @@ one that starts next, and a role goes only where nobody gets in anew by either: 
 of `config.yaml` into its environment as it starts and keeps them, so a user you name in one of them later can count for the
 next one only. Restart the gateway after such a change. The gateway knows what it has; for the command line and the settings
 page it writes that down (`running-gateway.json`, when the bot connects and every 30 seconds where it changed). Without that (an
-older version of the plugin runs in the gateway) a role goes there only where `.env` and `config.yaml` are older than the
-gateway: else do it in `/policy`, or restart the gateway first. Where Hermes gives no answer, the role stays, and the run says
+older version of the plugin runs in the gateway, and in `/policy` with it) a role goes there only where `.env` and
+`config.yaml` are older than the gateway: else restart the gateway first. Where Hermes gives no answer, the role stays, and the run says
 why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is taken again for the write, and what
 changed meanwhile is asked anew.
 

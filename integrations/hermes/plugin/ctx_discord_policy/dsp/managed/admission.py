@@ -176,7 +176,7 @@ def _question(root: Path, after: Any) -> _Question:
         # what .env and config.yaml said when that gateway started is still in its environment
         if hermes_api.environment_written_since(root, start.started_at):
             raise hermes_api.HermesUnavailable(".env or config.yaml was changed since the gateway started, and it has not said "
-                                               "what it goes by: do this in /policy, or restart the gateway first")
+                                               "what it goes by: restart the gateway first")
         has = running.Known()
     views = hermes_api.views(root, start.pid, has.held, has.settled, names)
     parts = files, beside, start.pid, start.started_at, [view.key(names) for view in views]

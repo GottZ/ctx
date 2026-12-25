@@ -382,6 +382,13 @@ def test_without_a_record_that_holds_none_is_left(gateway, monkeypatch):
     assert _known(gateway) is None
 
 
+def test_a_folder_that_cannot_be_reached_does_not_end_the_timer(gateway, monkeypatch):
+    def gone(home=None):
+        raise NotADirectoryError("plugin-data")
+    monkeypatch.setattr(hermes_api, "plugin_data_dir", gone)
+    running.record(gateway.root)
+
+
 def test_the_timer_keeps_the_record(let_in, monkeypatch):
     kept: list = []
     monkeypatch.setattr(running, "record", kept.append)
