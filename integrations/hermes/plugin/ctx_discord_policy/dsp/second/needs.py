@@ -114,6 +114,13 @@ def held_notice(name: str, state: dict[str, Any]) -> str:
     return head + whole_sentences(plain(state.get("why") or "no reason given"), NOTICE_LIMIT - len(head) - len(tail)) + tail
 
 
+def full_notice(name: str, folder: Any) -> str:
+    """The direct message to the operators once pictures are left out for want of room (``.attachments.room``)."""
+    return (f"Pictures that members of profile {name} send me are left out from now on: the folder of their second Hermes is more "
+            f"than half full, and the rest is for their conversations. Their messages are answered as before. What helps: raise "
+            f"member_folder_mb, or make room on the disk. The folder: {plain(folder)}")
+
+
 def lines(root: Any, gateway: Optional[int]) -> list[str]:
     """The part of ``status`` about the second Hermes. Nothing while no profile is switched on."""
     names, wrong = profiles.chosen(root), profiles.without_effect(root)

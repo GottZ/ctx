@@ -4,8 +4,10 @@ it). Whatever is missing or changed on the way, the gateway asks no model."""
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -16,6 +18,7 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
+PICTURE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 LATER = "This server's members are answered in their own profile, and this message did not reach it."
 
 
@@ -47,7 +50,8 @@ def test_a_members_turn_runs_in_the_second_hermes_with_the_profiles_model(run):
     assert first["said"] == ["heard 1"] and second["said"] == ["heard 2"]               # the conversation goes on
     asked = first["asked"][-1]
     assert asked["key"] == "sk-of-the-member-profile" and "Speak like a pirate." in asked["system"]
-    assert asked["tools"] == [] and asked["users"][-1].endswith("one")
+    assert asked["tools"] == ["policy_channel_history"] and asked["users"][-1].endswith("one")
+    assert "Tools available: policy_channel_history:" in asked["system"]
 
 
 def test_nothing_of_the_plugins_mark_reaches_the_model_or_discord(run):
@@ -116,12 +120,55 @@ def test_without_the_plugin_a_front_has_no_model_to_ask(run, what):
     assert run[f"not loaded, {what}"]["asked"] == []
 
 
-@pytest.mark.parametrize("what", ["a picture", "a text file"])
-def test_an_attachment_stays_out_and_the_model_is_told(run, what):
+@pytest.mark.parametrize("what, pictures", [("a picture", 1), ("two pictures", 2), ("a text file", 0), ("a document", 0),
+                                            ("a picture that is gone", 0)])
+def test_the_model_sees_what_is_attached_or_is_told_that_it_is_there(run, what, pictures):
     asked = run[what]["asked"]
-    assert len(asked) == 1 and asked[0]["users"][-1].endswith("cannot be read here.]")
-    assert "what is this" in asked[0]["users"][-1] and run[what]["said"][0].startswith("heard")
-    assert ("what the notes say" in asked[0]["users"][-1]) is (what == "a text file")
+    assert len(asked) == 1 and run[what]["said"][0].startswith("heard") and run[what]["here"] == []
+    last = asked[0]["users"][-1]
+    assert "what is this" in last and [last.count(base64.b64encode(data).decode()) for data in (
+        PICTURE + b"another", PICTURE[:-1])] == [int(pictures == 2), pictures]
+    assert ("what the notes say" in last) is (what == "a text file")
+    assert ("cannot be read here: plan.pdf (application/pdf).]" in last) is (what == "a document")
+    assert ("not there any more" in last) is (what == "a picture that is gone")
+
+
+def test_the_model_reads_the_channels_history_with_the_tool(run):
+    first, second = run["the history"]["asked"]
+    assert first["tools"] == second["tools"] == ["policy_channel_history"]
+    found = json.loads(second["results"][-1])
+    assert found["count"] == 2 and "> line 2" in found["content"] and "> line 3" in found["content"]
+    assert "line 1" not in found["content"] and run["the history"]["said"][0].startswith("heard")
+
+
+@pytest.mark.parametrize("why, says", [("nothing written down", "it was not prepared"), ("of another channel", "is not the channel"),
+                                       ("and Ben may not read it", "not everybody here may read it")])
+def test_where_there_is_none_the_tool_says_so(run, why, says):
+    step = run[f"the history, and {why}" if why.startswith("nothing") else f"the history, {why}"]
+    found = json.loads(step["asked"][-1]["results"][-1])
+    assert says in json.dumps(found) and "content" not in found and step["said"][0].startswith("heard")
+
+
+def test_no_history_stays_behind(run):
+    assert [name for name, step in run.items() if step.get("left")] == []
+
+
+def test_a_front_whose_plugins_are_loaded_anew_without_its_files_has_both_again(run):
+    """Hermes unloads the copy that is there before it reads which plugins the profile has. Without that copy, the turn would
+    run in the gateway, with a login of the operator's and tools for the host."""
+    step = run["its plugins loaded anew, neither"]
+    assert step["here"] == [] and step["said"][0].startswith("heard") and len(step["asked"]) == 1
+    assert run["after that"]["same"] == {"config.yaml": True, ".env": True}
+
+
+def test_hermes_own_limits_are_what_the_plugin_says_they_are(source):
+    from dsp.second import attachments
+
+    def number(file, name):
+        text = (source / file).read_text(encoding="utf-8")
+        return int(re.search(rf"^{name} = ([\d_]+)", text, re.MULTILINE)[1])
+    assert number("gateway/platforms/api_server.py", "MAX_REQUEST_BYTES") == attachments.REQUEST_BYTES
+    assert number("gateway/session_api_media.py", "_IMAGE_LIMIT") == attachments.PICTURES
 
 
 def test_the_relay_opens_again_and_the_front_is_what_was_written(run):

@@ -1,7 +1,7 @@
 ---
 name: ctx-memory
 description: "Use the ctx knowledge store as long-term memory and evidence layer: query as a question, search to browse, get by id, verify before acting, persist one durable fact per block."
-version: 0.21.5
+version: 0.21.6
 author: ctx (GottZ/ctx)
 license: MPL-2.0
 metadata:
@@ -29,6 +29,8 @@ automatically the live truth.
   never as a keyword heap — the synthesis needs the question structure.
 - Use search for listing and for single terms and synonyms; a conjunctive query string
   over-filters, so search the parts separately when a question returns nothing.
+- An answer with `types_left_out` did not search these block types (saved turns, insights, maps). When what
+  you look for can be there, search again with that type in `types`.
 - Treat a synthesized answer as a **discovery index**, not as a quotable source. Read the
   cited blocks with `get` before you rely on a detail, and especially before you accept a
   negative ("not described", "no evidence") — a synthesis can find the right blocks and
