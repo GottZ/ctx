@@ -429,6 +429,41 @@ func TestFloorForASharedScopeOnlyRaises(t *testing.T) {
 	}
 }
 
+// TestSettingsShowTheFloorOfASharedScope: an admin of tfo homed beside the row
+// reads in the settings API what its key is held to at tfr:x, above what the
+// operator holds there, and a PUT of less says which row holds it.
+func TestSettingsShowTheFloorOfASharedScope(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := fssSetup(t)
+	f.share(t, fssHome)
+	admin := f.key(t, "fss-second-admin", fssHome, nil, f.other, auth.RoleAdmin)
+	f.setGlobal(t, map[string]string{tfrFloored: "internal"})
+	f.setFloor(t, f.ownerAdmin, map[string]string{tfrFloored: "credentials"}, tfrOther)
+	path := "/api/settings/" + settings.ScopeFloorKey
+	var got struct {
+		Setting twView `json:"setting"`
+	}
+	rec := f.api.as(admin).do(t, http.MethodGet, path, "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("%d %s: %v", rec.Code, rec.Body.String(), err)
+	}
+	if string(got.Setting.Value) != `{"tfr:x":"credentials"}` || got.Setting.Source != "tenant" ||
+		string(got.Setting.TenantRows) != `[{"scope":"tfo:o","value":{"tfr:x":"credentials"},"in_effect":true}]` {
+		t.Errorf("GET shows %s from %s, rows %s; want credentials at %s from the row at %s",
+			got.Setting.Value, got.Setting.Source, got.Setting.TenantRows, tfrFloored, tfrOther)
+	}
+	rec = f.api.as(admin).do(t, http.MethodPut, path, `{"value":"{\"tfr:x\":\"personal\"}"}`)
+	var put twAnswer
+	if err := json.Unmarshal(rec.Body.Bytes(), &put); err != nil {
+		t.Fatalf("%d %s: %v", rec.Code, rec.Body.String(), err)
+	}
+	if string(put.Value) != `{"tfr:x":"credentials"}` || len(put.Warnings) != 1 || !strings.Contains(put.Warnings[0], "tfr:x stays credentials (the row at tfo:o)") {
+		t.Errorf("PUT of personal answers %s, warnings %q; want credentials held by the row at %s", put.Value, put.Warnings, tfrOther)
+	}
+}
+
 // TestCallerFloorReadsEveryRowThatBindsTheKey: the web chat's ctx_query runs at
 // the home scope of the session's owner under an AuthResult without a tenant,
 // for the key that asks. The rows of the key's tenant, the one at the key's
