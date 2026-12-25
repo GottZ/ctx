@@ -178,6 +178,13 @@ def test_rv_a_an_update_starts_from_the_copy_it_belongs_to(env):  # noqa: F811
         env.ledger.map_put(MapRow("/here", peer, "/there/one", "in", state=state, last_job_id=came))
         _, in_row = env.target._map_rows("/here", item, pack)
         assert ("unsure" not in in_row.state) is sure, (kept, pack)
+    # two handover files of one folder, the later one first
+    state = {"tree": tree, "from": one, "packed_at": 100.0}
+    env.ledger.map_put(MapRow("/here", peer, "/there/one", "in", state=state, last_job_id=came))
+    pack = {"left": None, "copy_of": [], "folder": one}
+    for at, said in ((101.0, None), (100.0, None), (99.0, materialize.AN_OLDER_ONE), (None, materialize.AN_OLDER_ONE)):
+        _, in_row = env.target._map_rows("/here", item, {**pack, "packed_at": at})
+        assert in_row.state.get("unsure") == said, at
     env.ledger.map_put(MapRow("/other", peer, "/there/none", "in", state=None, last_job_id=came))
     lost = dataclasses.replace(item, source_path="/there/none")
     assert env.target._map_rows("/other", lost, {"left": None})[1].state == {"unsure": materialize.ANOTHER_COPY}

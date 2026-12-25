@@ -463,6 +463,10 @@ class LocalTarget:
             )
         if other or not all(ws.same_state(r, base) for r in later):
             said["unsure"] = ws.ANOTHER_COPY
+        elif pack is not None and base.direction == "in" and "packed_at" in state:
+            at = pack.get("packed_at")  # two handover files can come in the wrong order, and an interrupted job late
+            if not isinstance(at, (int, float)) or at < state["packed_at"]:
+                said["unsure"] = ws.AN_OLDER_ONE
         if said:
             base = dataclasses.replace(base, state={**state, **said})
         return (base, in_row) if out_row is not None else (None, base)

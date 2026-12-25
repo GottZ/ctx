@@ -23,7 +23,7 @@ from ctx_handover.engine import plan as planning
 from ctx_handover.engine import session_import as real_session_import
 from ctx_handover.engine.errors import NotFound, PolicyDenied
 from ctx_handover.engine.jsonutil import canonical_bytes, doc_id, object_id, object_manifest, sha256_hex, to_wire
-from ctx_handover.engine.materialize import ANOTHER_COPY, same_state
+from ctx_handover.engine.materialize import AN_OLDER_ONE, ANOTHER_COPY, same_state
 from ctx_handover.engine.model import (
     CapsuleInfo,
     ContinueResult,
@@ -465,6 +465,7 @@ class PackStandIn:
         checked_out=None,
         copy_of=None,
         folder=None,
+        packed_at=None,
     ):
         from ctx_handover.engine.policy import check_source_file
 
@@ -711,6 +712,7 @@ def target_ports(txn_cls=WorkspaceTxn):
             only_copies=lambda _staging: [],
             same_state=same_state,
             ANOTHER_COPY=ANOTHER_COPY,
+            AN_OLDER_ONE=AN_OLDER_ONE,
         ),
         note=SimpleNamespace(compose=compose, case_collision_texts=real_note.case_collision_texts),
         pathmap=SimpleNamespace(

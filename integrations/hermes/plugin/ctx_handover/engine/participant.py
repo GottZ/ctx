@@ -492,6 +492,9 @@ class ParticipantRegistry:
             and self.ledger.owner_alive(row["job_id"], Role.CONDUCTOR, STALE_OWNER_S)
         ):
             return "kept"
+        now = self.ledger.job(row["job_id"], role) or row
+        if role is Role.SOURCE and any(now[k] != row[k] for k in ("owner", "owner_heartbeat_at", "updated_at")):
+            return "kept"  # somebody works on it since the janitor read its list (a pull that was resumed)
         api, job = self._internal_job(row)
         if role is Role.SOURCE:
             src = self.ledger.source_state(row["job_id"])
@@ -499,9 +502,8 @@ class ParticipantRegistry:
             if state in ("locking", "locked", "preparing", "releasing"):
                 st = api.start_release(job, OWNER_DIED)
                 # the release runs as an operation: "released" only when it finished, else it is under way
-                if getattr(st, "state", None) is not OpState.DONE:
-                    return "release_started"
-                return "kept" if (st.result or {}).get("state") == state else "released"
+                done = {OpState.DONE: "released", OpState.FAILED: "kept"}
+                return done.get(getattr(st, "state", None), "release_started")
             if state == "retiring" and src and src.get("ack"):
                 from .model import CommitAck
 

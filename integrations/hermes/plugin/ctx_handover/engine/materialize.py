@@ -221,6 +221,9 @@ ANOTHER_COPY = (
 )
 
 
+AN_OLDER_ONE = "a later copy of the same folder came here before, and this one was packed earlier"
+
+
 def _landed_mode(ack: object, dest: str) -> str | None:
     """The mode the receiving machine named for ``dest`` in its answer (``CommitAck.dests``, as the ledger keeps it)."""
     dests = ack.get("dests") if isinstance(ack, Mapping) else None
@@ -1436,9 +1439,11 @@ class WorkspaceTxn:
             else:
                 continue
             if state is not None:
-                folder = p.pack_item.get("folder")
-                if is_sha(folder):  # which one there it came from (``_map_rows``)
+                folder, at = p.pack_item.get("folder"), p.pack_item.get("packed_at")
+                if is_sha(folder):  # which one there it came from, and when (``_map_rows``)
                     state["from"] = folder
+                if isinstance(at, (int, float)):
+                    state["packed_at"] = at
                 out[p.item_id] = state
         return out
 
@@ -1510,6 +1515,7 @@ def pack_plan_item(
     checked_out: bool | None = None,
     copy_of: Sequence[str] | None = None,
     folder: str | None = None,
+    packed_at: float | None = None,
 ) -> PackedItem:
     """Pack one included plan item into ``store`` and build its pack-document item (DESIGN §9.1, §9.3, §9.6).
 
@@ -1532,14 +1538,16 @@ def pack_plan_item(
     in it was not deleted by anybody; None when nobody knows. ``copy_of``: the handovers this folder took part in, as
     far as it is still the same folder (``local_source``); it travels too, so that the receiver does not take another
     copy of its project for the one that a row of its map is about. ``folder``: the folder in a word (a digest of what
-    the file system knows it by), for a receiver that got an earlier copy in a file and has no handover to name.
+    the file system knows it by), for a receiver that got an earlier copy in a file and has no handover to name;
+    ``packed_at`` (this machine's clock) says which of two copies of it is the later one.
     A single file the policy refuses at pack time becomes ``{"item_id", "kind", "object": None, "skipped": why}``
     (the target skips it; the conductor reports it as left behind).
 
     Raises like ``gitpack.pack_repo`` (``CapabilityMissing`` for shallow/partial clones,
     ``ConflictError(in_progress)``, ``PolicyDenied(untracked_count)``), ``filetree.scan`` (``max_files``) and
     ``Cancelled``; ``PolicyDenied(reason=special)`` for an unknown item kind."""
-    copies = ({} if copy_of is None else {"copy_of": list(copy_of)}) | ({} if folder is None else {"folder": folder})
+    said = {"copy_of": None if copy_of is None else list(copy_of), "folder": folder, "packed_at": packed_at}
+    copies = {key: value for key, value in said.items() if value is not None}
     if item.kind is ItemKind.GIT_REPO:
         res = gitpack.pack_repo(
             git,

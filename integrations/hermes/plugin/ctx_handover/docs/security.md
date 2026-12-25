@@ -84,7 +84,7 @@ handover sends the other side this machine's environment facts: OS and architect
 folder, Hermes home and profile name, shell, locale, time zone, Hermes and Python versions, model and provider,
 whether it runs in WSL or a container, tool versions and paths, the workspace root and allowed roots with their free
 disk space — never values of environment variables. The project files go with the names of what stays here, the ids of
-earlier handovers of that folder with the other side, and a digest that tells the folder from another one in its place
+earlier handovers of that folder with the other side (in a handover file: with anybody), and a digest that tells the folder from another one in its place
 (see [Limits](limits.md)). With ctx_checkpoint as memory provider and your consent in
 `/handover setup`, one redacted record for this side of a handover goes to that ctx server, after a `search` there for
 the checkpoint head (none for a session that `export --keep` leaves active; see *ctx (optional)* below). Apart from this

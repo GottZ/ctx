@@ -9,6 +9,7 @@ an object only when it is registered with the job, and the blocks of such object
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -51,6 +52,7 @@ from ctx_handover.engine.model import (
     TargetDecision,
 )
 from ctx_handover.engine.ops import OpRunner, doc_refs
+from ctx_handover.engine.participant import ParticipantRegistry
 from ctx_handover.engine.plan import WHY_PEER_SECRET
 from ctx_handover.engine.policy import PolicyConfig
 from ctx_handover.tests.fakes.apis_fake import RecordingReporter, make_facts
@@ -329,11 +331,64 @@ def test_l2_source_a_resumed_handover_is_not_released_under_its_feet(mk, monkeyp
     assert env.source.ops.wait(job.job_id, janitor.op_id, 60).result == {"state": "released"}
 
     env.source.lock(job, env.ref, plan.revision)
-    late = env.source.start_release(job, OWNER_DIED)
-    assert env.source.ops.wait(job.job_id, late.op_id, 60).result == {"state": "locked"}
-    assert env.ledger.source_state(job.job_id)["state"] == "locked"
-    gives_up = env.source.start_release(job, "aborted")
+    for _ in range(3):  # at one moment of the clock, too: what kept the hold must not answer the release below
+        late = env.source.start_release(job, OWNER_DIED)
+        late = env.source.ops.wait(job.job_id, late.op_id, 60)
+        assert late.state is OpState.FAILED and late.error["details"]["reason"] == "resumed"
+        assert env.ledger.source_state(job.job_id)["state"] == "locked"
+    # a conductor that took over a dead one's job aborts it with this reason (``JobRunner.recover``)
+    gives_up = env.source.start_release(job, "owner_died")
     assert env.source.ops.wait(job.job_id, gives_up.op_id, 60).result == {"state": "released"}
+
+
+def test_l2_source_a_pull_that_was_resumed_is_not_released(mk, monkeypatch):
+    """The conductor of a pull is on the other machine. Its lock says that it is back: between the janitor's list and
+    its release, or between the start of the release and its work."""
+    env = mk(remote_driven=True)
+    janitor = ParticipantRegistry(env.ledger, lambda role, peer: env.source, clock=env.clock)
+    job = env.job()
+    plan = env.plan(job)
+
+    def stale() -> dict:
+        env.clock.advance(3600)
+        (row,) = env.ledger.stale_jobs(60)
+        return row
+
+    env.source.lock(job, env.ref, plan.revision)
+    row = stale()
+    env.source.lock(job, env.ref, plan.revision)
+    assert janitor.recover(row) == "kept" and env.ledger.source_state(job.job_id)["state"] == "locked"
+
+    real = env.source._start
+
+    def resumed_meanwhile(*args, **kw):
+        env.source.lock(job, env.ref, plan.revision)
+        return real(*args, **kw)
+
+    row = stale()
+    monkeypatch.setattr(env.source, "_start", resumed_meanwhile)
+    env.clock.advance(1)
+    assert janitor.recover(row) == "kept" and env.ledger.source_state(job.job_id)["state"] == "locked"
+    monkeypatch.setattr(env.source, "_start", real)
+    assert janitor.recover(stale()) == "released"
+
+
+def test_l2_source_the_row_is_about_the_folder_that_was_packed(mk):
+    """The answer of the other machine can come late. Another clone that has the place of the folder by then took no
+    part in the handover."""
+    env = mk(remote_driven=False)
+    job = env.job()
+    plan = env.plan(job)
+    env.source.lock(job, env.ref, plan.revision)
+    assert env.source.start_pack(job, env.final(plan)).state is OpState.DONE
+    root, repo = env.repo.root, next(i for i in plan.items if i.kind is ItemKind.GIT_REPO)
+    packed = folder_number(root)
+    shutil.copytree(root, root.parent / "anew")
+    shutil.rmtree(root)
+    (root.parent / "anew").rename(root)
+    ack = CommitAck("n", "n", "T", ((repo.item_id, "/there", DestMode.FRESH),), (), None, False, (), 1.0)
+    (row,) = env.source._out_rows(job, ack)
+    assert row.state["inode"] == packed != folder_number(root)
 
 
 @pytest.mark.parametrize("mode", [DestMode.FRESH, DestMode.NO_CHECKOUT])
@@ -417,8 +472,9 @@ def test_l2_source_says_whether_the_files_were_ever_here(mk):
 
 
 def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
-    """``LocalSource._copy_of``: by the folder itself, not by its path. What no row proves is not named: a row of an
-    older plugin, or of 0.1.9, does not know its folder, and neither does a ledger without one."""
+    """``LocalSource._copy_of``: the folder itself at its path. What no row proves is not named: a row of an older
+    plugin, or of 0.1.9, does not know its folder, and neither does a ledger without one. Two folders can have come in
+    one handover, so one that has the place of the other is not that one either."""
     env = mk(remote_driven=True)
     home = env.repo.root.parent
     one, two = home / "one", home / "two"
@@ -448,9 +504,10 @@ def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
     assert ask(str(two)) == [second] and env.source._copy_of(str(two), None) == sorted([second, third])
     one.rename(home / "before")
     two.rename(one)
-    assert ask(str(one)) == [second], "nothing of the folder that was here before"
+    assert ask(str(one)) == ask(str(two)) == [], "nothing of the folder that was here before"
     row(one, "in", "/a", "1:1")
-    assert ask(str(one)) == [second] and ask(str(two)) == []
+    fourth = row(one, "in", "/c", folder_number(one))
+    assert ask(str(one)) == [fourth] and ask(str(two)) == []
     keep = home / "keep"
     one.rename(keep)
     one.mkdir()

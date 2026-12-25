@@ -10,7 +10,7 @@ import shutil
 
 import pytest
 
-from ctx_handover.engine.model import Mode, SessionRef
+from ctx_handover.engine.model import Mode, Options, PlanHints, SessionRef
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
 from ctx_handover.tests.integration._int3_helpers import arrival, run_job, session_in, surface
 from ctx_handover.tests.integration.conftest import builder
@@ -325,6 +325,61 @@ def test_int_a_second_handover_file_updates_only_the_copy_of_its_folder(homes, g
     beside = list(there.parent.glob("proj-handover-*"))
     assert (there / "gone.txt").exists() is anew and len(beside) == int(anew)
     assert not any((d / "gone.txt").exists() for d in beside)
+
+
+def test_int_two_folders_of_one_handover_do_not_stand_in_for_each_other(online):
+    """A project and an older copy of it go to the server together, and there the older copy takes the place of the
+    project. Both came with the same handover; what the older one never had was not deleted."""
+    server, laptop, _listener, peer = online
+    origin, data, old = (laptop.home / n for n in ("proj", "data", "data-old"))
+    for folder, names in ((origin, ("a.txt",)), (data, ("x.txt", "new.txt")), (old, ("x.txt",))):
+        folder.mkdir()
+        for name in names:
+            (folder / name).write_text(MINE)
+
+    def carry(mode: Mode, home, folder, *include) -> None:
+        hints = PlanHints(include=tuple(str(p) for p in include))
+        job = run_job(
+            laptop,
+            mode,
+            peer,
+            SessionRef(id=session_in(home, folder, "T")),
+            confirm=lambda q: "yes",
+            options=Options(refine="off", yes=True, hints=hints),
+        )
+        assert job.rc == 0, job.why()
+
+    carry(Mode.PUSH, laptop, origin, data, old)
+    there = {p.name: p for p in server.home.rglob("data*") if p.is_dir()}
+    there["data"].rename(there["data"].parent / "parked")
+    there["data-old"].rename(there["data"])
+    carry(Mode.PULL, server, server.home / "hermes-handover" / "proj", there["data"])
+    assert (data / "new.txt").read_text() == MINE
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["repository", "folder"])
+def test_int_an_older_handover_file_does_not_undo_a_later_one(homes, git):
+    """Two handover files of one folder, the later one is imported first."""
+    server, laptop = homes
+    origin, there = laptop.home / "proj", server.home / "hermes-handover" / "proj"
+    origin.mkdir()
+    (origin / "w.txt").write_text("one\n")
+    if git:
+        RepoBuilder.init(origin).commit_all("one")
+    bundles = []
+    for title in ("one", "two"):
+        bundles.append(laptop.home / f"{title}.ctxh.tar")
+        sid = session_in(laptop, origin, title)
+        call, _ = surface(laptop, f"export {bundles[-1]} --session {sid} --yes --json")
+        assert call.exit_code == 0, call.out
+        (origin / "w.txt").write_text("two\n")
+        (origin / "new.txt").write_text("made after the first file\n")
+    for bundle in reversed(bundles):
+        call, _ = surface(server, f"import {bundle} --trust-unsigned --yes --json")
+        assert call.exit_code == 0, call.out
+    assert (there / "w.txt").read_text() == "two\n" and (there / "new.txt").exists()
+    (beside,) = there.parent.glob("proj-handover-*")
+    assert (beside / "w.txt").read_text() == "one\n" and not (beside / "new.txt").exists()
 
 
 def test_int_a_link_on_the_way_to_the_folder_there_does_not_hide_the_way_back(online):
