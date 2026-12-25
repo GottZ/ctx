@@ -1268,9 +1268,7 @@ class Conductor:
         if reasons and (not self.job.options.yes or exempt):
             choice = None
             if interactive and self.confirm is not None:
-                summary = planner.presend_summary(
-                    final, instructions=instructions, target_facts=tf, source_facts=sf, include=self._includes()
-                )
+                summary = self._presend(final, instructions)
                 choice = self.confirm(
                     {
                         "reasons": reasons,
@@ -1289,7 +1287,7 @@ class Conductor:
             choice = "dry_run"  # the plan is shown, nothing is locked (W113)
         if choice in ("show_plan", "cancel", "dry_run"):
             self._info("planning_ended", ended_by=choice, reasons=reasons)
-            self._note(ended_by=choice)
+            self._note(ended_by=choice, presend=self._presend(final, instructions))
             err = Cancelled(
                 "stopped after the plan was shown; the session was not locked and nothing was sent", ended_by=choice
             )
@@ -1299,8 +1297,30 @@ class Conductor:
         if not importing:
             # always (X06): "yes" takes proposals along except suspected secrets (R25), "no_proposed" drops them
             final = self._settle(final, choice)
-        self._note(final_plan=final, confirmed=True, choice=choice, reasons=reasons, instructions=instructions)
+        # the first message is written before the job goes on (``commands``), so the summary is there by now
+        presend = self._presend(final, instructions)
+        self._note(
+            final_plan=final,
+            confirmed=True,
+            choice=choice,
+            reasons=reasons,
+            instructions=instructions,
+            presend=presend,
+        )
         return final
+
+    def _presend(self, final: FinalPlan, instructions: Sequence[dict]) -> dict:
+        """``plan.presend_summary`` with what this side knows of both machines."""
+        return dict(
+            self._planner().presend_summary(
+                final,
+                instructions=instructions,
+                target_facts=self._get("target_facts", EnvFacts),
+                source_facts=self._get("source_facts", EnvFacts),
+                include=self._includes(),
+                hellos=(self._hello_of("source"), self._hello_of("target")),
+            )
+        )
 
     def _settle(self, negotiated: FinalPlan, choice: str, drop: frozenset[str] = frozenset()) -> FinalPlan:
         """The confirmed FinalPlan: ``drop`` items excluded, ``plan.apply_choice(choice)`` applied — and when that
@@ -1333,14 +1353,7 @@ class Conductor:
         than the target model's window, R32); the surfaces render it — no text line from here."""
         self._check_cancel()
         final = self._confirm(interactive=False)
-        presend = self._planner().presend_summary(
-            final,
-            instructions=self._ctx.get("instructions") or (),
-            target_facts=self._get("target_facts", EnvFacts),
-            source_facts=self._get("source_facts", EnvFacts),
-            include=self._includes(),
-        )
-        self._go(S.LOCKING, presend=dict(presend))
+        self._go(S.LOCKING, presend=self._presend(final, self._ctx.get("instructions") or ()))
 
     def _includes(self) -> tuple[str, ...]:
         """The paths this job's user named to be included here: ``--include`` and ``--include-secret`` (L3-F24). Both

@@ -290,8 +290,9 @@ def test_memory_ends_where_the_limit_is(make, world):
 
 
 def test_one_that_does_not_start_gets_a_new_folder(make, world):
-    """T12: a FIFO where Hermes reads its identity file. Members are told at once; the old folder is kept."""
-    stuck = make({"member_start_seconds": 8, "member_lives_before_new_folder": 2})
+    """T12: a FIFO where Hermes reads its identity file. Members are told at once; the old folder is kept. That is where the
+    operator allowed it: else it goes on in the old one (``tests/unit``)."""
+    stuck = make({"member_start_seconds": 8, "member_lives_before_new_folder": 2, "member_new_folders": 1})
     stuck.home.mkdir(parents=True)
     os.mkfifo(stuck.home / "SOUL.md")
     stuck.broker.start()

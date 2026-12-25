@@ -48,7 +48,7 @@ class Server:
         # Not 0, which means "however long": a request in the middle of an answer does not hold up the end.
         self._runner = web.AppRunner(self.app, access_log=None, shutdown_timeout=0.1)
         await self._runner.setup()
-        await web.SockSite(self._runner, listener, backlog=socket.SOMAXCONN).start()
+        await web.SockSite(self._runner, listener).start()
 
     async def close(self) -> None:
         if self._runner is not None:
