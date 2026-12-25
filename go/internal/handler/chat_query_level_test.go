@@ -14,7 +14,8 @@ import (
 // TestChatQueryGoesOutAtTheConversationsLevel (issue #750): the embedding of
 // ctx_query's question reaches only a backend that takes the level of the
 // conversation the model wrote it from, and never one below the tenant's
-// default for a question. The query handler is the real one (chatToolQuery);
+// default for a question. The query handler is the real one (chatToolQuery), and
+// the runner is the one NewChatHandler wires, with the store the default is in;
 // the pool holds an embed backend of each trust, the least trusted first, so
 // the one that gets the question is the lowest it was allowed to go to.
 func TestChatQueryGoesOutAtTheConversationsLevel(t *testing.T) {
@@ -49,7 +50,7 @@ func TestChatQueryGoesOutAtTheConversationsLevel(t *testing.T) {
 			bpool := backends.NewPool(nil, nil)
 			bpool.SeedSnapshotForTest(rows)
 			h := NewQueryHandler(brokenPool(t), st, bpool, nil, blocktype.NewRegistry(), snapshotTestAdmitter(t))
-			qr := &chatQueryRunner{handler: http.HandlerFunc(h.HandleQuery), cfg: st}
+			qr := NewChatHandler(nil, st, bpool, nil, http.HandlerFunc(h.HandleQuery), nil, nil).queryRunner
 			caller := &auth.AuthResult{ApiKeyID: "019e0011-aaaa-7000-9000-000000000001", HomeScope: "work", ReadScopes: []string{"work"}, IsValid: true}
 			for _, n := range hits {
 				n.Store(0)
