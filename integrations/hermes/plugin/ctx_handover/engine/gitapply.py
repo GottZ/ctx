@@ -1302,14 +1302,15 @@ def _refuse_never_arrived(
     and of names that differ only in case one file is there for both. ``back``: what the pack changes here.
 
     ``checked_out``: what the other machine answered when it got the repository from here; the pack may say it too. When
-    neither does (it went out with a plugin before 0.1.9, or never went out from here), files are missing in it and
-    one of the names here is not valid everywhere, it may never have been checked out."""
+    neither does (it went out with a plugin before 0.1.9, or never went out from here), an empty index beside a commit
+    with files means that it never was, and when files are missing in it and one of the names here is not valid
+    everywhere, it may never have been checked out. When it was, an empty index is somebody's work."""
     never = "the repository was never checked out on the other machine, so what is missing in it was not deleted"
     said = {checked_out, item.checked_out}
     if False in said:
         raise ConflictError(never, kind="dirty")
     empty = git.out([*_bare(q), "hash-object", "-t", "tree", "--stdin"], cwd=None, spec=RECEIVED, input=b"")
-    if item.index_tree == empty and worktree_tree != empty:
+    if True not in said and item.index_tree == empty and worktree_tree != empty:
         there = _rev(git, _bare(q), None, RECEIVED, f"{item.head_commit}^{{tree}}") if item.head_commit else None
         if there != empty and (there is not None or item.worktree_tree == empty):
             raise ConflictError(never, kind="dirty")

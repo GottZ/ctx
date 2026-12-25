@@ -12,11 +12,12 @@ import dataclasses
 import errno
 import os
 import shutil
+import time
 from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import gitops, materialize
+from ctx_handover.engine import filetree, gitops, materialize
 from ctx_handover.engine.gitops import GitProbe
 from ctx_handover.engine.model import (
     DestMode,
@@ -574,6 +575,62 @@ def test_folder_an_older_version_did_not_see_what_was_saved_while_it_packed(fold
     before = tree_digest(folder.a)
     folder.row = dataclasses.replace(folder.row, state={**folder.row.state, **older(saved - 60)})
     assert folder.back() != folder.a and tree_digest(folder.a) == before
+
+
+def test_folder_a_name_that_reads_like_an_encoded_one_is_a_name(folder):
+    """``b64:`` stands for a name that is no UTF-8 text in a fingerprint. A file can be called so: that ended the
+    handover, or named another file (``b64:bi50eHQ=`` is ``n.txt``)."""
+    raw = os.fsdecode(b"caf\xe9.txt")
+    names = ["b64:notes", "b64:bi50eHQ=", "b64:gIA=", raw]
+    keys = [filetree.fp_key(os.fsencode(n)) for n in names]
+    assert keys[:3] == names[:3] and keys[3].startswith("b64:")
+    assert [filetree._key_bytes(k) for k in (*keys[:2], keys[3])] == [os.fsencode(n) for n in (*names[:2], raw)]
+    for name in (*names, "n.txt"):
+        (folder.a / name).write_text(MINE)
+        assert filetree.touched_ns(folder.a, filetree.fp_key(os.fsencode(name))) == (folder.a / name).stat().st_ctime_ns
+    row = dataclasses.replace(folder.row, state={"tree": {"v": 1, "files": {k: ["file", 1, 0, "x"] for k in keys}}})
+    row = dataclasses.replace(row, local_path=str(folder.a))
+    now = time.time()
+    assert materialize.older_out_state(row, None, now + 60) == {}
+    assert materialize.older_out_state(row, None, now - 60) == {"unsure": materialize._SAVED_WHILE_PACKED}
+
+
+def test_folder_a_missing_name_that_reads_like_an_encoded_one_is_kept_and_named(trip):
+    """Windows takes no colon: such a file may never have arrived. The way back failed on it."""
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir()
+    names = ["b64:bi50eHQ=", "b64:notes", "n.txt", "w.txt"]
+    for name in names:
+        (t.a / name).write_text(MINE)
+    t.go()
+    for name in names[:2]:
+        (t.b / name).unlink()
+    assert t.back() == t.a
+    assert sorted(p.name for p in t.a.iterdir()) == names and t.named(names[0]) and t.named(names[1])
+
+
+@pytest.mark.parametrize("files", ["deleted", "kept"])
+def test_git_everything_taken_out_of_the_index_there_is_somebodys_work(trip, files):
+    """An empty index beside a commit with files is what a repository looks like that was never checked out. The other
+    machine said that it was."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for name in ("w.txt", "x.txt"):
+        t.ra.write(name, MINE)
+    t.ra.commit_all("one")
+    t.go()
+    rb = RepoBuilder(t.b)
+    rb.run("rm", "-q", "-r", "--cached", ".")
+    if files == "deleted":
+        for name in ("w.txt", "x.txt"):
+            (t.b / name).unlink()
+    row = t.row
+    t.row = dataclasses.replace(row, state={**row.state, "checked_out": True})
+    assert t.back() == t.a
+    assert sorted(p.name for p in t.a.iterdir() if p.name != ".git") == (
+        [] if files == "deleted" else ["w.txt", "x.txt"]
+    )
+    assert RepoBuilder(t.a).run("ls-files").stdout == b""
 
 
 @pytest.mark.parametrize("by", ["file", "link", "files", "gone"])

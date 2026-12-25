@@ -1823,7 +1823,7 @@ def gc_job(ledger: Ledger, job_id: str, *, data_dir: Path, store=None, force: bo
 
     A job whose staging folder has the only copy of files of this machine (``only_copy_of``) stays as it is:
     ``InvalidState`` with ``reason=only_copy`` and the files in ``details.files``. With ``force`` they are deleted, and
-    their names are returned."""
+    their names are returned; when one cannot be deleted, the job stays and the same error names what is still there."""
     for role in (Role.CONDUCTOR, Role.SOURCE, Role.TARGET):
         row = ledger.job(job_id, role)
         if row is not None and row["state"] not in (
@@ -1863,6 +1863,18 @@ def gc_job(ledger: Ledger, job_id: str, *, data_dir: Path, store=None, force: bo
     if store is not None and callable(getattr(store, "release_job", None)):
         store.release_job(job_id, keep=False)
     shutil.rmtree(Path(data_dir) / "staging" / job_id, ignore_errors=True)
+    still = [line for line in only if os.path.lexists(line.partition(" (was ")[0])]
+    if still:
+        gone = [line for line in only if line not in still]
+        raise InvalidState(
+            f"the folder of handover {short(job_id)} could not be deleted, these files are still there: "
+            f"{materialize.files_named(still)}"
+            + (f"; deleted, the only copy of: {materialize.files_named(gone)}" if gone else "")
+            + ". Check the rights of that folder, then run this again",
+            reason="only_copy",
+            state=_MARK,
+            files=still,
+        )
     for path in (Path(data_dir) / "reports" / f"{job_id}.md", *_continuation_files(Path(data_dir) / "logs", job_id)):
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
