@@ -422,45 +422,46 @@ def test_a_dotenv_put_back_between_the_start_and_the_first_look_settles_nothing(
 
 @pytest.fixture
 def unnamed(gateway, monkeypatch):
-    """The command line, to which Hermes names none, beside the record of one that held its lock (``world.lock``) in this
-    container (``world.space``)."""
+    """The command line, to which Hermes names none, beside the record of one that held its lock (``world.lock``) on this
+    system (``world.system``), in which a process id can be one of another container (``world.containers``)."""
     world = gateway
-    world.pid, world.lock, world.space, world.runs = None, (False, 7), ["this start", "1"], None
+    world.pid, world.lock, world.system, world.runs, world.containers = None, (False, 7), "this start", False, True
     monkeypatch.setattr(hermes_api, "gateway_lock", lambda home: world.lock)
     monkeypatch.setattr(hermes_api, "own_gateway_lock", lambda home: 7)
-    monkeypatch.setattr(hermes_api, "process_space", lambda: list(world.space))
+    monkeypatch.setattr(hermes_api, "system_start", lambda: world.system)
     monkeypatch.setattr(hermes_api, "process_runs", lambda pid, started: world.runs)
     running.record(world.root)
     world.record = hermes_api.plugin_data_dir(world.root) / running.FILENAME
     return world
 
 
-# what is there: the lock (does a process hold it, which file), where this process runs, whether the process is there, the record
+# what is there: the lock (does a process hold it, which file), the system, whether the process is to be seen, the record
 MAY_RUN = {
     "its lock is held": dict(lock=(True, 7), record=None),
     "its lock cannot be looked at": dict(lock=(None, None), record=None),
-    "its record, and its lock is held": dict(lock=(True, 7), runs=False),
+    "its record, and its lock is held": dict(lock=(True, 7)),
     "its record, and its process": dict(runs=True),
-    "its record, in another container, and another file for the lock": dict(space=["this start", "2"], lock=(False, 8)),
-    "its record, in another container, and no lock": dict(space=["this start", "2"], lock=(False, None)),
-    "its record, and the system was started anew": dict(space=["another start", "1"], runs=False),
-    "its record, and nothing says where this is": dict(space=[None, None], runs=False),
+    "its record, no process to be seen, and another file for the lock": dict(lock=(False, 8)),
+    "its record, no process to be seen, and no lock": dict(lock=(False, None)),
+    "its record, another process of its number, and another file for the lock": dict(lock=(False, 8), runs=None, containers=False),
+    "its record, and the system was started anew": dict(system="another start"),
+    "its record, and nothing says which system this is": dict(system=None),
     "its record, which cannot be read": dict(record="{"),
     "a record without what it needs": dict(record='{"pid": 1}'),
     "a record that is none": dict(record="[]"),
 }
 IS_OVER = {
     "nothing": dict(record=None),
-    "its record, and no process": dict(runs=False, lock=(False, 8)),
-    "its record, and the lock it held is free": dict(space=["this start", "2"]),
-    "its record, another process of its number, and the lock it held is free": dict(),
+    "its record, and the lock it held is free": dict(),
+    "its record, another process of its number, and the lock it held is free": dict(runs=None),
+    "its record, and no process where there are no containers": dict(lock=(False, 8), containers=False),
 }
 
 
-def _there_is(world, lock=(False, 7), record="", **more) -> GatewayStart:
-    world.lock = lock
+def _there_is(world, monkeypatch, record="", **more) -> GatewayStart:
     for name, value in more.items():
         setattr(world, name, value)
+    monkeypatch.setattr(hermes_api, "CONTAINERS", world.containers)
     if record is None:
         world.record.unlink()
     elif record:
@@ -469,8 +470,8 @@ def _there_is(world, lock=(False, 7), record="", **more) -> GatewayStart:
 
 
 @pytest.mark.parametrize("sign", list(MAY_RUN))
-def test_no_name_from_hermes_does_not_mean_that_no_gateway_runs(unnamed, sign):
-    start = _there_is(unnamed, **MAY_RUN[sign])
+def test_no_name_from_hermes_does_not_mean_that_no_gateway_runs(unnamed, monkeypatch, sign):
+    start = _there_is(unnamed, monkeypatch, **MAY_RUN[sign])
     assert start.pid is None and "where the gateway runs" in start.unnamed
     with pytest.raises(hermes_api.HermesUnavailable, match="where the gateway runs"):
         _known(unnamed, start=start)
@@ -478,8 +479,8 @@ def test_no_name_from_hermes_does_not_mean_that_no_gateway_runs(unnamed, sign):
 
 
 @pytest.mark.parametrize("sign", list(IS_OVER))
-def test_no_gateway_runs_where_nothing_holds_its_lock_and_the_last_one_is_over(unnamed, sign):
-    start = _there_is(unnamed, **IS_OVER[sign])
+def test_no_gateway_runs_where_nothing_holds_its_lock_and_the_last_one_is_over(unnamed, monkeypatch, sign):
+    start = _there_is(unnamed, monkeypatch, **IS_OVER[sign])
     assert start == GatewayStart(None, None) and _known(unnamed, start=start) == running.Known()
 
 
@@ -519,17 +520,19 @@ def test_the_lock_of_a_gateway_is_asked_of_hermes(world, monkeypatch, said):  # 
     assert asked == [lock]
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="no list of open files elsewhere")
-def test_the_lock_of_a_gateway_is_the_file_it_has_open(world):  # noqa: F811
+def test_the_lock_of_a_gateway_is_the_file_it_holds(world):  # noqa: F811
     """Someone puts a copy in its place: that one is free, and says nothing of the gateway."""
+    fcntl = pytest.importorskip("fcntl")
     lock = world.root / "gateway.lock"
     assert hermes_api.own_gateway_lock(world.root) is None
-    with lock.open("w", encoding="utf-8"):
-        assert hermes_api.own_gateway_lock(world.root) == lock.stat().st_ino
+    with lock.open("w", encoding="utf-8") as held:
+        assert hermes_api.own_gateway_lock(world.root) is None
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for _ in range(2):                                                  # asking leaves it held
+            assert hermes_api.own_gateway_lock(world.root) == lock.stat().st_ino
         (world.root / "a copy").touch()
         os.replace(world.root / "a copy", lock)
         assert hermes_api.own_gateway_lock(world.root) is None
-    assert hermes_api.own_gateway_lock(world.root) is None
 
 
 def test_whether_a_process_runs_is_told_only_where_it_is_known(monkeypatch):

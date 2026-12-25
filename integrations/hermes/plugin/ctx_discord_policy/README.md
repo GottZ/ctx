@@ -1667,8 +1667,8 @@ Tested on Linux only.
   that on, and the version and process of the gateway whose timer runs the check) and its lock file, `withdraw-checked`
   (empty; its time is that of the timer's last check), `running-gateway.json` (readable by you alone: the variables of the
   running gateway that let people in, as `DISCORD_ALLOWED_USERS`, and of others that `config.yaml` names in such a setting a
-  salted hash; which process it is, by its number, its start and the ids Linux gives this start of the machine and the container;
-  for the command line and the settings page),
+  salted hash; which process it is, by its number, its start, the id Linux gives this start of the machine and the number of the
+  file it holds as `gateway.lock`; for the command line and the settings page),
   `checker-bytecode/` (Hermes' modules as Python compiled them, about 26 MB; only where the gateway runs with
   `PYTHONDONTWRITEBYTECODE`, as Hermes' container images do, where every process would compile Hermes anew; it can be removed
   at any time), `bot.json` (the bot's application id), `facts/` (one file per message that can become a turn in a server that is

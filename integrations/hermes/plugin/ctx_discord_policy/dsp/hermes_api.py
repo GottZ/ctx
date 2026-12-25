@@ -2725,36 +2725,38 @@ def gateway_lock(home: os.PathLike | str) -> tuple[Optional[bool], Optional[int]
 
 
 def own_gateway_lock(home: os.PathLike | str) -> Optional[int]:
-    """In a gateway: the number of ``home``'s ``gateway.lock``, the file it holds. None where the one that is there is another
-    by now (someone put a copy in its place), or where the system does not say which files a process has open."""
+    """In a gateway: the number of ``home``'s ``gateway.lock``, the file it holds, asked as another process would. None where the
+    one that is there is another by now (someone put a copy in its place, which nobody holds), or where the system has no such
+    lock (Windows)."""
     try:
-        there = (Path(home) / "gateway.lock").stat()
-        numbers = os.listdir("/proc/self/fd")
-    except OSError:
-        return None
-    for number in numbers:
-        with contextlib.suppress(OSError):                      # closed meanwhile
-            if os.path.samestat(os.stat(f"/proc/self/fd/{number}"), there):
-                return there.st_ino
+        import fcntl
+
+        with (Path(home) / "gateway.lock").open(encoding="utf-8") as file:
+            try:
+                fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)          # given back as the file is closed
+            except BlockingIOError:
+                return os.fstat(file.fileno()).st_ino
+    except (ImportError, OSError):
+        pass
     return None
 
 
-def process_space() -> list[Optional[str]]:
-    """Where a process id of this process' world counts: the system as it was started last, and in it the PID namespace (a
-    container has one of its own). None for what cannot be told."""
-    if not sys.platform.startswith("linux"):
-        return [platform.node() or None, ""]
-    out: list[Optional[str]] = [None, None]
-    with contextlib.suppress(OSError):
-        out[0] = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip() or None
-    with contextlib.suppress(OSError):
-        out[1] = str(os.stat("/proc/self/ns/pid").st_ino)
-    return out
+def system_start() -> Optional[str]:
+    """Which system this is, since it was started last: the same in every container on it. None where that cannot be told."""
+    if not CONTAINERS:
+        return platform.node() or None
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip() or None
+    except OSError:
+        return None
+
+
+CONTAINERS = sys.platform.startswith("linux")        # a process id can be one of another container, which says nothing here
 
 
 def process_runs(pid: int, started_at: Optional[float]) -> Optional[bool]:
-    """Whether the process ``pid`` of this PID namespace that started at ``started_at`` runs; None where that cannot be told,
-    also where one of that number runs that started at another time (a clock set anew moves it)."""
+    """Whether the process ``pid`` that started at ``started_at`` runs among those this process can see; None where that cannot be
+    told, also where one of that number runs that started at another time (a clock set anew moves it)."""
     try:
         import psutil  # type: ignore
     except ImportError:

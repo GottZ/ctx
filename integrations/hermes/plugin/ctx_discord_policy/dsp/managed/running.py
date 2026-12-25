@@ -69,7 +69,7 @@ def record(root: Path) -> None:
         config = hermes_api.config_path(root)
         files = [content or b"" for name, content in hermes_api.files_beside_config(root) if not name.endswith(".env")]
         names = hermes_api.named_by_gates([*files, hermes_api.read_small(config, limit=sys.maxsize) if config.is_file() else b""])
-        told = {"pid": pid, "started_at": started, "space": hermes_api.process_space(),
+        told = {"pid": pid, "started_at": started, "system": hermes_api.system_start(),
                 "lock": hermes_api.own_gateway_lock(root), "salt": salt, "first": first, "last": looks, "held": [
             {"how": has.how, "dotenv": has.dotenv, "gates": has.gates,
              "named": {name: _digest(salt, name, has.environment.get(name)) for name in sorted(names)}} for has in _held(root)]}
@@ -107,7 +107,7 @@ def unnamed(root: Path) -> Optional[str]:
         over = _over(told, lock)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError, IndexError):
+    except (OSError, ValueError, KeyError, TypeError):
         over = False
     return None if over else (f"{_MAYBE}: one left its record, and nothing here says that it has ended: {_THERE}. Where none "
                               f"runs any more, start it, or delete {path}")
@@ -119,16 +119,14 @@ _THERE = "do this where the gateway runs (in its container, as its user), or in 
 
 def _over(told: Any, lock: Optional[int]) -> bool:
     """Whether the gateway that left the record ``told`` has ended, while no process holds ``gateway.lock`` (``lock``: that
-    file's number). False where that cannot be told: after the system was started anew or on another one, and in another
-    container where the lock is not the file that gateway held."""
-    system, pids = hermes_api.process_space()
-    theirs, its_pids = told["space"]
+    file's number): that is the file it held, or where a process id says it, its process is gone. False where that cannot be
+    told: after the system was started anew, on another one, and where the lock is another file by now."""
+    system, theirs = hermes_api.system_start(), told["system"]
     if system is None or theirs != system:
         return False
-    if pids is not None and its_pids == pids:
-        runs = hermes_api.process_runs(told["pid"], told["started_at"])
-        if runs is not None:
-            return not runs
+    runs = hermes_api.process_runs(told["pid"], told["started_at"])
+    if runs or runs is False and not hermes_api.CONTAINERS:
+        return not runs
     return lock is not None and told["lock"] == lock
 
 
@@ -178,7 +176,7 @@ def _digest(salt: str, name: str, value: Optional[str]) -> Optional[str]:
 
 def _of(root: Path, start: GatewayStart) -> dict[str, Any]:
     """The record of the gateway ``start``, ``{}`` without one."""
-    kinds = {"pid": int, "started_at": float, "space": list, "salt": str, "first": (dict, type(None)), "last": dict, "held": list}
+    kinds = {"pid": int, "started_at": float, "system": (str, type(None)), "salt": str, "first": (dict, type(None)), "last": dict, "held": list}
     try:
         told = json.loads((hermes_api.plugin_data_dir(root) / FILENAME).read_text(encoding="utf-8"))
         theirs = all(isinstance(told[key], kind) for key, kind in kinds.items()) and told["pid"] == start.pid \
