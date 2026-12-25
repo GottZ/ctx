@@ -6,9 +6,12 @@
 
 - **A file or link git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) counted as
   unchanged on the other machine when it was deleted there, when a link, a pipe or a folder git takes nothing from had
-  its place, and when it was a link with another target than in the last commit. Nobody was told. The way back then put
-  the last commit's version over uncommitted changes to it here. It is named now and stays here as it is, like a file
-  that was edited there. In a sparse checkout git takes such files away itself; there a missing one is no change.
+  its place, and when it was a link with another target or a file with another executable bit than in the last commit.
+  Nobody was told. The way back then put the last commit's version over uncommitted changes to it here. It is named now
+  and stays here as it is, like a file that was edited there. In a sparse checkout git takes such files away itself;
+  there a missing one is no change.
+- **A handover from a repository with such a file** failed ("beyond a symbolic link") when a link had the place of a
+  folder above it and another file lay behind that link.
 
 ## 0.1.9
 

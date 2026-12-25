@@ -764,7 +764,50 @@ def test_git_a_submodule_hidden_from_git_is_no_file(trip):
     assert t.doc["skipped"] == [] and (t.a / "sub/in.txt").read_text() == "one\n"
 
 
-@pytest.mark.parametrize("there", ["left alone", "another target", "gone"])
+@pytest.mark.parametrize("mine", [False, True])
+@pytest.mark.parametrize("behind", ["nothing", "another file"])
+@pytest.mark.parametrize("name", ["conf/l.txt", "conf/deep/l.txt"])
+def test_git_a_link_in_place_of_the_folder_of_a_file_hidden_from_git_arrives(trip, name, behind, mine):
+    """git packs the link, so the index's version is out of the pack, and refuses to be told of a path behind it."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write(name, "committed\n")
+    r.write("other/o.txt", "o\n")
+    r.commit_all("one")
+    if mine:
+        r.write(name, MINE)
+    t.go()
+    far = RepoBuilder(t.b)
+    far.run("update-index", "--skip-worktree", name)
+    shutil.rmtree(t.b / "conf")
+    far.path("conf").symlink_to("other")
+    if behind == "another file":
+        far.write("other/" + name.removeprefix("conf/"), "there\n")
+    landed = t.back()
+    assert os.readlink(landed / "conf") == "other"
+    assert (landed == t.a) == (not mine) and (not mine or r.path(name).read_text() == MINE)
+
+
+@pytest.mark.parametrize("filemode", ["true", "false"])
+def test_git_an_executable_bit_the_other_machine_hides_from_git_stays_here(trip, filemode):
+    """No commit has it. A repository that is told not to look at that bit has no change in it."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write("run.sh", "x\n")
+    r.write("w.txt", "x\n")
+    r.commit_all("one")
+    r.path("run.sh").chmod(0o755)
+    t.go()
+    far = RepoBuilder(t.b)
+    assert far.path("run.sh").stat().st_mode & 0o100
+    far.run("config", "core.fileMode", filemode)
+    far.run("update-index", "--skip-worktree", "run.sh")
+    assert t.back() == t.a
+    named = "run.sh" in {entry["path"] for entry in t.doc["skipped"]}
+    assert named == (filemode == "true") and (not named or r.path("run.sh").stat().st_mode & 0o100)
+
+
+@pytest.mark.parametrize("there", ["left alone", "another target", "a file with the old target", "gone"])
 @pytest.mark.parametrize("mark", ["--assume-unchanged", "--skip-worktree"])
 def test_git_a_link_the_other_machine_hides_from_git_does_not_undo_the_one_here(trip, mark, there):
     """A gave a tracked link another target. No commit has it, so the index there does not either."""
@@ -784,6 +827,8 @@ def test_git_a_link_the_other_machine_hides_from_git_does_not_undo_the_one_here(
         far.path("mine").unlink()
     if there == "another target":
         far.path("mine").symlink_to("three.txt")
+    elif there == "a file with the old target":
+        far.path("mine").write_text("one.txt")
     assert t.back() == t.a
     assert os.readlink(r.path("mine")) == "two.txt"
     assert t.named("mine") and "clean" not in {entry["path"] for entry in t.doc["skipped"]}

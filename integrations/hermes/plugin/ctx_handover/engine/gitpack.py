@@ -194,6 +194,16 @@ _WITHHOLDS = frozenset({"secret", "hermes", "unreadable"})
 reads nothing through a linked folder."""
 
 
+def _behind_link(root: Path, rel: bytes, known: dict[bytes, bool]) -> bool:
+    """Is a folder above ``rel`` a link here? ``known`` keeps the answer for each folder."""
+    above = rel.rpartition(b"/")[0]
+    if not above:
+        return False
+    if above not in known:
+        known[above] = _behind_link(root, above, known) or _abs(root, above).is_symlink()
+    return known[above]
+
+
 def _unwatched_changes(
     git: Git,
     root: Path,
@@ -203,10 +213,11 @@ def _unwatched_changes(
     cancelled: Callable[[], bool],
 ) -> list[bytes]:
     """The paths among ``marked`` (``assume-unchanged``, ``skip-worktree``, each with its tag of ``ls-files -v``) that
-    are not what the index has: another content or target, something else in their place, or nothing there. git packs
-    the index's and says nothing. Not named are a folder in their place of which git packs a file (``left``: the
-    untracked ones it does not), then the index's is gone, and what a sparse checkout does not have: git took it away
-    itself."""
+    are not what the index has: another content, target or executable bit, something else in their place, or nothing
+    there. git packs the index's and says nothing. Not named are a folder in their place of which git packs a file
+    (``left``: the untracked ones it does not) and a path behind a link that took the place of a folder: the index's is
+    gone from the pack then, and git refuses a pathspec behind a link. Nor is what a sparse checkout does not have: git
+    took it away itself."""
     if not marked:
         return []
     staged: dict[bytes, list[bytes]] = {}
@@ -214,22 +225,29 @@ def _unwatched_changes(
         meta, _, path = entry.partition(b"\t")
         if path in marked:
             staged[path] = meta.split()
-    sparse = git.run(["config", "--type=bool", "core.sparseCheckout"], cwd=root, spec=spec, check=False).stdout.strip()
+    asked = ["config", "--type=bool", "--get-regexp", r"^core\.(sparsecheckout|filemode|symlinks)$"]
+    core = dict(line.split() for line in git.run(asked, cwd=root, spec=spec, check=False).stdout.splitlines())
+    links: dict[bytes, bool] = {}
     here, changed = [], []
     for rec, (kind, oid, *_) in sorted(staged.items()):
+        if _behind_link(root, rec, links):
+            continue
         path = _abs(root, rec)
         try:
             mode = os.lstat(path).st_mode
             target = os.fsencode(os.readlink(path)) if stat.S_ISLNK(mode) else None
         except OSError:
-            if sparse != b"true" or marked[rec].upper() != b"S":
+            if core.get(b"core.sparsecheckout") != b"true" or marked[rec].upper() != b"S":
                 changed.append(rec)
             continue
         if stat.S_ISREG(mode):
-            here.append(rec)
+            if kind == b"120000":  # without links git writes the target into a file
+                same = core.get(b"core.symlinks") == b"false"
+            else:
+                same = core.get(b"core.filemode") == b"false" or (kind == b"100755") == bool(mode & stat.S_IXUSR)
+            (here if same else changed).append(rec)
         elif target is not None:
-            blob = ["cat-file", "blob", "--end-of-options", oid]
-            if kind != b"120000" or git.run(blob, cwd=root, spec=spec, check=False).stdout != target:
+            if kind != b"120000" or _blob_id(target, oid) != oid:
                 changed.append(rec)
         elif not stat.S_ISDIR(mode):
             changed.append(rec)
@@ -242,6 +260,12 @@ def _unwatched_changes(
     proc = git.run(["hash-object", "--stdin-paths"], cwd=root, spec=spec, input=lines, check=False, cancelled=cancelled)
     now = dict(zip(named, proc.stdout.split(), strict=False)) if proc.returncode == 0 else {}
     return [*changed, *(rec for rec in here if now.get(rec) != staged[rec][1])]
+
+
+def _blob_id(data: bytes, like: bytes) -> bytes:
+    """The id git gives a blob of ``data``, in the hash the id ``like`` is of."""
+    name = "sha256" if len(like) == 64 else "sha1"
+    return hashlib.new(name, b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest().encode()
 
 
 def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled: Callable[[], bool]) -> None:
