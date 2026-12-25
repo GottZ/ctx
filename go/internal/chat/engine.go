@@ -787,14 +787,15 @@ func (e *Engine) toolsFor(b *backends.Backend, toolsEnabled, closing bool) (tool
 }
 
 // answerGrace is how long an answer may still take to be stored once its client
-// has left (storeAnswer), inside the HTTP drain of a shutdown. A package var so
-// tests can shrink it.
+// has left (storeAnswer), inside the HTTP drain of a shutdown. A COMMIT that is
+// on its way when it ends gets up to 5 s more (pgxdb.WithAwaitedCommit, on every
+// request). A package var so tests can shrink it.
 var answerGrace = 10 * time.Second
 
 // storeAnswer appends m, the answer a turn ends with. The client may be gone by
 // now, and the request's context with it: the answer is stored all the same,
-// for at most answerGrace after that context ended. While the client is there
-// the store has no bound of its own.
+// for at most answerGrace after that context ended, and the wait for a COMMIT
+// already sent. While the client is there the store has no bound of its own.
 func (e *Engine) storeAnswer(ctx context.Context, sessID string, m store.NewMessage) (*store.ChatMessage, error) {
 	sctx, stop := pgxdb.Outlive(ctx, answerGrace)
 	defer stop()
