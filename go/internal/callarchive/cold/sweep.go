@@ -241,29 +241,30 @@ func clearRewrites(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 // the generation before as current; but a's file was published, and that one is
 // gone. So of an attempt that was found in the catalog, and is not the caller's
 // own, the files go only beside the file that the catalog has as current. The
-// caller of its own has read that one: another in its place is no reason to stay,
-// but when there is none at all any more, a's is all that is left.
+// caller of its own has read that one a moment ago: only a finished new file has
+// to look for it (errKept), and an operator who entered it as offline since has it.
 func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, found bool) error {
 	var published bool
 	var current string // "": it is none of a file any more
+	var offline bool
 	var bytes int64
 	err := pgxdb.Write(ctx, pool, pgxdb.At("call archive: a stopped rewrite"), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_call_archive_cold WHERE id = $1::uuid FOR NO KEY UPDATE`, a.archive); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.file_name = $2), coalesce(p.file_name, ''), c.file_bytes
-		  FROM context_call_archive_cold c LEFT JOIN LATERAL (SELECT x.file_name FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.generation = c.generation ORDER BY x.state <> 'present', x.created_at LIMIT 1) p ON true
-		 WHERE c.id = $1::uuid`, a.archive, a.file()).Scan(&published, &current, &bytes)
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.file_name = $2), coalesce(p.file_name, ''), coalesce(p.state = 'offline', false), c.file_bytes
+		  FROM context_call_archive_cold c LEFT JOIN LATERAL (SELECT x.file_name, x.state FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.generation = c.generation ORDER BY x.state <> 'present', x.created_at LIMIT 1) p ON true
+		 WHERE c.id = $1::uuid`, a.archive, a.file()).Scan(&published, &current, &offline, &bytes)
 	})
 	switch {
 	case err != nil || published:
 	case found:
 		err = beside(d, a.file(), current, bytes)
-	default:
-		_, old := d.Stat(current)
-		_, its := d.Stat(a.file())
-		if errors.Is(old, fs.ErrNotExist) && !errors.Is(its, fs.ErrNotExist) {
-			err = fmt.Errorf("%s is gone since it was read, so %s stays", current, a.file())
+	case !offline:
+		if _, its := d.Stat(a.file()); !errors.Is(its, fs.ErrNotExist) {
+			if gone := beside(d, a.file(), current, bytes); gone != nil {
+				err = fmt.Errorf("%w: %w", errKept, gone)
+			}
 		}
 	}
 	if err == nil && !published {
@@ -279,6 +280,10 @@ func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, 
 	}
 	return nil
 }
+
+// errKept: a run leaves its own new file, because the old one is not there any more
+// as it was read.
+var errKept = errors.New("the new file of the rewrite stays")
 
 // beside refuses to let name go when the file current, which the catalog has as
 // the valid one, is not there with its size: name can be all that is left of the

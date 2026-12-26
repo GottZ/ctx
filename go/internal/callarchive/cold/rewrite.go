@@ -227,7 +227,10 @@ func (w *rewrite) next(ctx context.Context, a attempt, res *AppliedFile) (err er
 		}
 		dctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
 		defer stop()
-		if derr := discardRewrite(dctx, w.Pool, w.place, a, false); derr != nil {
+		derr := discardRewrite(dctx, w.Pool, w.place, a, false)
+		if errors.Is(derr, errKept) { // err stands: a refusal is one of this file alone
+			slog.Warn("call archive: a rewrite has not ended, and the old file is not there any more", "error", derr)
+		} else if derr != nil {
 			err = fmt.Errorf("%v; what the run left is still there, the next run removes it: %w", err, derr) //nolint:errorlint // the run is over, whatever err was
 		}
 	}()

@@ -304,10 +304,14 @@ func TestLateRowsOutliveTheFile(t *testing.T) {
 }
 
 // TestTheOldFileVanishes (L3 of the review of #917): somebody takes the old file
-// away while the new one is finished, and the run ends without its COMMIT. The new
-// one is all there is of the rows then, and stays.
+// away, or cuts it, while the new one is finished, and the run ends without its
+// COMMIT. The new one is all there is of the rows then, and stays.
 func TestTheOldFileVanishes(t *testing.T) {
-	for _, step := range []int{4, 6} {
+	for _, c := range []struct {
+		step  int
+		spoil func(old string) error
+	}{{4, os.Remove}, {6, os.Remove}, {6, func(old string) error { return os.Truncate(old, 100) }}} {
+		step := c.step
 		f := newPackFixture(t)
 		f.seed(t, 12)
 		packed := f.pack(t, testHooks{})
@@ -319,7 +323,7 @@ func TestTheOldFileVanishes(t *testing.T) {
 			if n != step {
 				return nil
 			}
-			return errors.Join(os.Remove(old), errDisk)
+			return errors.Join(c.spoil(old), errDisk)
 		}}), ApplyRequest{}); err == nil {
 			t.Fatal("the run did not end")
 		}
@@ -328,7 +332,7 @@ func TestTheOldFileVanishes(t *testing.T) {
 		}
 		found := false
 		for _, name := range f.files(t) {
-			if strings.HasSuffix(name, arcfile.Suffix) {
+			if strings.HasSuffix(name, arcfile.Suffix) && name != packed.File {
 				found = true
 				if lines, _ := f.lines(t, name); len(lines) != 8 {
 					t.Errorf("%s has %d rows, want 8", name, len(lines))
@@ -346,6 +350,61 @@ func TestTheOldFileVanishes(t *testing.T) {
 			t.Errorf("%+v", res)
 		}
 		f.current(t)
+	}
+}
+
+// TestARefusedFileHoldsUpNoOther: the old file of one day goes away while it is
+// written anew, and the run refuses that day. The next day is done all the same. An
+// operator who has put the file away and said so has it, and nothing is left behind;
+// otherwise the new file stays.
+func TestARefusedFileHoldsUpNoOther(t *testing.T) {
+	ctx := context.Background()
+	next := packDay.AddDate(0, 0, 1)
+	for _, offline := range []bool{true, false} {
+		f := newPackFixture(t)
+		f.seed(t, 12)
+		f.row(t, next.Add(time.Hour), 1) // pk-b, beside one of pk-a
+		first := f.pack(t, testHooks{})
+		second, err := Pack(ctx, f.options(testHooks{}), next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clear(t, "pk-b")
+		away := false
+		res, err := Apply(ctx, f.options(testHooks{applied: func(n int, _ pgx.Tx) error {
+			if n != 6 || away {
+				return nil
+			}
+			away = true
+			if offline {
+				if _, err := store.SetArchiveFilesOffline(ctx, f.pool, first.ID, nil, "tape 3"); err != nil {
+					return err
+				}
+			}
+			if err := os.Remove(filepath.Join(f.dir, first.File)); err != nil || offline {
+				return err // the transaction finds the catalog changed
+			}
+			return refuse("not now")
+		}}), ApplyRequest{})
+		if err != nil {
+			t.Fatalf("offline %v: %v", offline, err)
+		}
+		if len(res.Files) != 2 || res.Files[0].Refused == "" || res.Files[0].OrdersOpen != 1 || res.Files[1].Refused != "" || res.Files[1].RowsRemoved != 1 {
+			t.Errorf("offline %v: %+v", offline, res.Files)
+		}
+		names := f.files(t)
+		if slices.Contains(names, second.File) || !slices.Contains(names, res.Files[1].File) {
+			t.Errorf("offline %v: %q", offline, names)
+		}
+		// Of the first day the index of the old file, and the new one if it stays.
+		if kept := slices.ContainsFunc(names, func(n string) bool {
+			return strings.HasPrefix(n, "2026-12-10.p1.g2.") && strings.HasSuffix(n, arcfile.Suffix)
+		}); kept == offline {
+			t.Errorf("offline %v: the new file is there: %v; %q", offline, kept, names)
+		}
+		if err := Tidy(ctx, f.options(testHooks{})); (err == nil) != offline {
+			t.Errorf("offline %v: tidy: %v", offline, err)
+		}
 	}
 }
 
