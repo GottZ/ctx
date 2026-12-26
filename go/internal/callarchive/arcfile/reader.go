@@ -31,10 +31,12 @@ type reader struct {
 	dec   *zstd.Decoder
 	lines *bufio.Reader
 	limit int64
-	buf   []byte
-	rows  rowParser
-	visit func(*Row) error
-	idx   *indexer
+	// window is the largest window of a frame.
+	window uint64
+	buf    []byte
+	rows   rowParser
+	visit  func(*Row) error
+	idx    *indexer
 
 	version int // 0: the header is still to come
 	lineMax int64
@@ -57,6 +59,19 @@ func (e visitError) Unwrap() error { return e.error }
 // only a nil error at the end says that the file is. The row is valid until
 // visit returns. An error of visit ends the read and comes back as it is.
 func Read(src io.Reader, o ReaderOptions, visit func(*Row) error) (*Index, error) {
+	r, free, err := newReader(o, visit)
+	if err != nil {
+		return nil, err
+	}
+	defer free()
+	r.src, r.idx = newFrameSource(src, r.window), newIndexer(r.limit)
+	if err := r.run(); err != nil {
+		return nil, readError(err, r.frameNo, r.src.off, r.lineNo)
+	}
+	return r.idx.finish(r.src.off, r.src.sum.Sum(nil)), nil
+}
+
+func newReader(o ReaderOptions, visit func(*Row) error) (r *reader, free func(), err error) {
 	if o.Memory <= 0 {
 		o.Memory = DefaultMemory
 	}
@@ -66,23 +81,23 @@ func Read(src io.Reader, o ReaderOptions, visit func(*Row) error) (*Index, error
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(o.maxWindow),
 		zstd.WithDecoderMaxMemory(1<<63)) // of the whole text, which is never held
 	if err != nil {
-		return nil, fmt.Errorf("arcfile: zstd decoder: %w", err)
+		return nil, nil, fmt.Errorf("arcfile: zstd decoder: %w", err)
 	}
-	defer dec.Close()
-	r := &reader{src: newFrameSource(src, o.maxWindow), dec: dec, lines: bufio.NewReader(nil), limit: o.Memory,
-		lineMax: o.Memory, visit: visit, idx: newIndexer(o.Memory)}
-	if err := r.run(); err != nil {
-		var v visitError
-		switch {
-		case errors.As(err, &v):
-			return nil, v.error
-		case errors.Is(err, ErrMemory), errors.Is(err, ErrFormat):
-		default:
-			err = fmt.Errorf("%w: %w", ErrDamaged, err)
-		}
-		return nil, fmt.Errorf("frame %d, byte %d, line %d: %w", r.frameNo, r.src.off, r.lineNo, err)
+	return &reader{dec: dec, lines: bufio.NewReader(nil), limit: o.Memory, window: o.maxWindow, lineMax: o.Memory, visit: visit}, dec.Close, nil
+}
+
+// readError says where in the file err was found; an error of visit comes back
+// as visit gave it.
+func readError(err error, frame int, off, line int64) error {
+	var v visitError
+	switch {
+	case errors.As(err, &v):
+		return v.error
+	case errors.Is(err, ErrMemory), errors.Is(err, ErrFormat):
+	default:
+		err = fmt.Errorf("%w: %w", ErrDamaged, err)
 	}
-	return r.idx.finish(r.src.off, r.src.sum.Sum(nil)), nil
+	return fmt.Errorf("frame %d, byte %d, line %d: %w", frame, off, line, err)
 }
 
 func (r *reader) run() error {
