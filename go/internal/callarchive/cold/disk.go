@@ -24,8 +24,8 @@ type disk interface {
 	// Open opens a file to be read back from the disk, not from the memory it
 	// was written in.
 	Open(name string) (io.ReadCloser, error)
-	// Size is the size of a file.
-	Size(name string) (int64, error)
+	// Stat says which file has a name now, and its size and time.
+	Stat(name string) (fs.FileInfo, error)
 	// Remove removes a file; one that is not there is no error.
 	Remove(name string) error
 	// Free is the space a file may still take; known is false where the system
@@ -108,13 +108,7 @@ func (d directory) Open(name string) (io.ReadCloser, error) {
 	return f, nil
 }
 
-func (d directory) Size(name string) (int64, error) {
-	st, err := d.root.Stat(name)
-	if err != nil {
-		return 0, err
-	}
-	return st.Size(), nil
-}
+func (d directory) Stat(name string) (fs.FileInfo, error) { return d.root.Stat(name) }
 
 func (d directory) Remove(name string) error {
 	if err := d.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {

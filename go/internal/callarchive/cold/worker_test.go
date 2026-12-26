@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/testtree"
 )
 
@@ -124,12 +125,17 @@ func TestWorkerChild(t *testing.T) {
 	}
 	switch mode {
 	case "answer":
-		if string(in) != `{"day":"2026-12-10T00:00:00Z"}` {
+		if string(in) != `{"day":"2026-12-10T00:00:00Z","drop":false}` {
 			t.Fatalf("stdin %s", in)
 		}
 		_, _ = os.Stdout.WriteString(`{"result":{"file":"f","rows":3}}`)
 	case "refuse":
 		_, _ = os.Stdout.WriteString(`{"refusal":"not today"}`)
+	case "busy drop":
+		if string(in) != `{"day":"2026-12-10T00:00:00Z","drop":true}` {
+			t.Fatalf("stdin %s", in)
+		}
+		_, _ = os.Stdout.WriteString(`{"refusal":"held","busy":true}`)
 	case "nonsense":
 		_, _ = os.Stdout.WriteString(`{}`)
 	case "fail":
@@ -164,8 +170,12 @@ func TestWorker(t *testing.T) {
 		t.Errorf("an answer: %+v %v", res, err)
 	}
 	var no *Refusal
-	if _, err := pack("refuse"); !errors.As(err, &no) || no.Reason != "not today" {
+	if _, err := pack("refuse"); !errors.As(err, &no) || no.Reason != "not today" || errors.Is(err, record.ErrBusy) {
 		t.Errorf("a refusal: %v", err)
+	}
+	t.Setenv("WORKER_CHILD", "busy drop")
+	if _, err := w.Drop(gone, time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)); !errors.As(err, &no) || no.Reason != "held" || !errors.Is(err, record.ErrBusy) {
+		t.Errorf("a refusal that goes away: %v", err)
 	}
 	if _, err := pack("nonsense"); err == nil || errors.As(err, &no) || !strings.Contains(err.Error(), "no answer") {
 		t.Errorf("no answer: %v", err)
@@ -192,7 +202,7 @@ func TestWorker(t *testing.T) {
 }
 
 func TestReadRequest(t *testing.T) {
-	for _, bad := range []string{"", "{", `{"day":"2026-12-10"}`, `{"day":"2026-12-10T00:00:00Z","drop":true}`} {
+	for _, bad := range []string{"", "{", `{"day":"2026-12-10"}`, `{"day":"2026-12-10T00:00:00Z","dorp":true}`} {
 		if _, err := ReadRequest(bytes.NewReader([]byte(bad))); err == nil {
 			t.Errorf("%q is taken for a request", bad)
 		}

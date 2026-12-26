@@ -52,6 +52,12 @@ type Log struct {
 func (r *Row) ID() string           { return r.id.String() }
 func (r *Row) CreatedAt() time.Time { return r.createdAt }
 
+// Names are the scopes of the row, "" for an entry without a name, and the
+// blocks it shows; unknown: an entry of its block_ids is null.
+func (r *Row) Names() (scopes []string, blocks []uuid.UUID, unknown bool) {
+	return r.scopes, r.blockIDs, r.blockUnknown
+}
+
 // contents are the three bodies of a row by their name in a line.
 var contents = [...]string{"request", "response", "inputs"}
 

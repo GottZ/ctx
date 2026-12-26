@@ -4,8 +4,10 @@ package record_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,75 +17,404 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// TestJanitorDropsAPackedDay (#698): the janitor drops a day for its age or its
-// size whether or not a file holds it. It does so as the catalog of the files
-// has to see it: under the erase lock, so that no deletion runs beside it, and
-// with the day entered as cold in the same transaction, since its rows are in the
-// file alone from then on. Behind a deletion that runs for long it steps aside,
-// and the next run drops the day.
-func TestJanitorDropsAPackedDay(t *testing.T) {
-	f := newFixture(t, record.Options{})
-	ctx := context.Background()
-	day := func(ago int) time.Time {
-		return time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -ago)
-	}
-	for ago, n := range map[int]int{60: 2, 40: 1, 3: 1} {
-		for range n {
-			if _, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes, stored_bytes) VALUES ($1, 'jd', '{jd}', 10)`, day(ago).Add(time.Hour)); err != nil {
-				t.Fatal(err)
+// catalogFixture is an archive with rows at given ages, in days.
+type catalogFixture struct {
+	*fixture
+	asked  []time.Time // DropPacked was asked for
+	answer error
+}
+
+func day(ago int) time.Time {
+	return time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -ago)
+}
+
+func newCatalogFixture(t *testing.T, withDirectory bool, ages ...int) *catalogFixture {
+	t.Helper()
+	return newCatalogFixtureEvery(t, 0, withDirectory, ages...)
+}
+
+func newCatalogFixtureEvery(t *testing.T, every time.Duration, withDirectory bool, ages ...int) *catalogFixture {
+	t.Helper()
+	f := &catalogFixture{}
+	o := record.Options{JanitorEvery: every}
+	if withDirectory {
+		o.DropPacked = func(ctx context.Context, d time.Time) error {
+			f.asked = append(f.asked, d)
+			if f.answer != nil {
+				return f.answer
 			}
+			// What the drop of a packed day does to the table (cold.Drop).
+			if _, err := f.pool.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'cold', cold_at = now() WHERE range_start = $1 AND state = 'packed'`, d); err != nil {
+				return err
+			}
+			_, err := f.pool.Exec(ctx, `SELECT drop_chunks('context_call_archive', newer_than => $1::timestamptz, older_than => $1::timestamptz + interval '1 day')`, d)
+			return err
 		}
 	}
-	old := testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1})
-	young := testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(3), Rows: 1})
-	// The old day has a row that came after its file was read; the day of 40
-	// days ago is being packed.
-	late := testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Part: 2, State: "packing", Rows: 1})
-	running := testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), State: "packing"})
-	if _, err := f.pool.Exec(ctx, `UPDATE context_call_archive_cold SET attempt = gen_random_uuid() WHERE id = $1::uuid`, running); err != nil {
+	f.fixture = newFixture(t, o)
+	for i, ago := range ages {
+		if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_call_archive (created_at, pipeline, prompt_version, scopes, stored_bytes) VALUES ($1, 'jd', $2::int::text, '{jd}', 10)`, day(ago).Add(time.Hour), i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func (f *catalogFixture) janitor(t *testing.T) record.Stats {
+	t.Helper()
+	if err := f.rec.Janitor(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	states := func() (out []string) {
-		t.Helper()
-		rows, err := f.pool.Query(ctx, `SELECT CASE id::text WHEN $1 THEN 'old' WHEN $2 THEN 'young' WHEN $3 THEN 'late' ELSE 'running' END || ' ' || state || CASE WHEN cold_at IS NULL THEN '' ELSE ' cold_at' END
-		  FROM context_call_archive_cold ORDER BY 1`, old, young, late)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if out, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-			t.Fatal(err)
-		}
-		return out
-	}
-	before := []string{"late packing", "old packed", "running packing", "young packed"}
-	f.setPolicy(func(p *record.Policy) { p.RetentionDays = 30 })
+	return f.rec.Stats()
+}
 
+// ages are the days that have rows, in days ago, oldest first.
+func (f *catalogFixture) ages(t *testing.T) (out []int) {
+	t.Helper()
+	rows, err := f.pool.Query(context.Background(), `SELECT ($1::date - (created_at AT TIME ZONE 'UTC')::date)::int FROM context_call_archive GROUP BY 1 ORDER BY 1 DESC`, day(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err = pgx.CollectRows(rows, pgx.RowTo[int]); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestJanitorAndFiles (#698): a day no file holds goes for its age or its size
+// as it always did. A packed one goes by the way that reads its file, and stays
+// when it does not get through there, or when this instance has no directory to
+// read it in. Rows that came after the file of their day are in no file, and stay.
+func TestJanitorAndFiles(t *testing.T) {
+	age := func(p *record.Policy) { p.RetentionDays = 30 }
+	size := func(p *record.Policy) { p.MaxBytes = 25 } // two rows of 10
+	t.Run("no file", func(t *testing.T) {
+		f := newCatalogFixture(t, true, 60, 40, 3)
+		f.setPolicy(age)
+		if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{3}) || s.ChunksDropped != 2 || s.StrataLost != 2 || s.DaysKept != 0 || len(f.asked) != 0 {
+			t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
+		}
+	})
+	t.Run("a day being packed has no file yet", func(t *testing.T) {
+		f := newCatalogFixture(t, true, 40, 3)
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), State: "packing"})
+		f.setPolicy(age)
+		if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{3}) || s.DaysKept != 0 {
+			t.Errorf("left %v, %+v", left, s)
+		}
+	})
+	t.Run("the file was given up", func(t *testing.T) {
+		f := newCatalogFixture(t, true, 40, 3)
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), State: "expired", Rows: 1})
+		f.setPolicy(age)
+		if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{3}) || s.DaysKept != 0 || len(f.asked) != 0 {
+			t.Errorf("left %v, %+v", left, s)
+		}
+	})
+	for name, limit := range map[string]func(*record.Policy){"by age": age, "by size": size} {
+		t.Run("packed, "+name, func(t *testing.T) {
+			f := newCatalogFixture(t, true, 60, 40, 3)
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1})
+			f.setPolicy(limit)
+			want := map[string][]int{"by age": {3}, "by size": {40, 3}}[name]
+			if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, want) || len(f.asked) != 1 || !f.asked[0].Equal(day(60)) || s.StrataLost != int64(2-len(want)) || s.DaysKept != 0 {
+				t.Errorf("left %v, asked %v, %+v; what a file holds is not lost", left, f.asked, s)
+			}
+		})
+		t.Run("packed and not to be checked, "+name, func(t *testing.T) {
+			for _, with := range []bool{true, false} {
+				f := newCatalogFixture(t, with, 60, 40, 3)
+				f.answer = errors.New("the file is damaged")
+				testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1})
+				f.setPolicy(limit)
+				// For its size, the day behind it stays as well: nothing holds it.
+				want := map[string][]int{"by age": {60, 3}, "by size": {60, 40, 3}}[name]
+				for range 2 {
+					if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, want) || s.DaysKept != 1 || s.DropsSkipped != 0 {
+						t.Errorf("with a directory %v: left %v, %+v", with, left, s)
+					}
+				}
+				if with && len(f.asked) != 1 {
+					t.Errorf("the file was read %d times in two runs", len(f.asked))
+				}
+			}
+		})
+		t.Run("rows that came late, "+name, func(t *testing.T) {
+			f := newCatalogFixture(t, true, 60, 40, 3)
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1, State: "cold"})
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Part: 2, State: "packing", Rows: 1})
+			f.setPolicy(limit)
+			if left := f.ages(t); len(left) != 3 {
+				t.Fatal(left)
+			}
+			if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{60, 3}) || len(f.asked) != 0 || s.DaysKept != 1 {
+				t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
+			}
+		})
+	}
+	t.Run("late rows that are deleted", func(t *testing.T) {
+		f := newCatalogFixture(t, true, 60, 3)
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1, State: "cold"})
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Part: 2, State: "packing", Rows: 1})
+		if _, err := f.pool.Exec(context.Background(), `DELETE FROM context_call_archive WHERE created_at < $1`, day(30)); err != nil {
+			t.Fatal(err)
+		}
+		f.setPolicy(age)
+		s := f.janitor(t)
+		var chunks, parts int
+		if err := f.pool.QueryRow(context.Background(), `SELECT (SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_name = 'context_call_archive'), (SELECT count(*) FROM context_call_archive_cold)`).Scan(&chunks, &parts); err != nil || chunks != 1 || parts != 1 || s.DaysKept != 0 {
+			t.Errorf("%d chunks, %d parts in the catalog (%v), %+v", chunks, parts, err, s)
+		}
+	})
+	t.Run("a day that stays is asked for ever less often", func(t *testing.T) {
+		const every = 300 * time.Millisecond
+		f := newCatalogFixtureEvery(t, every, true, 60, 3)
+		f.answer = errors.New("the file is damaged")
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1})
+		f.setPolicy(age)
+		var at []time.Time
+		for began := time.Now(); len(at) < 4 && time.Since(began) < 30*time.Second; time.Sleep(5 * time.Millisecond) {
+			f.janitor(t)
+			if len(f.asked) > len(at) {
+				at = append(at, time.Now())
+			}
+		}
+		for i, want := 1, every; i < len(at); i, want = i+1, 2*want {
+			if gap := at[i].Sub(at[i-1]); gap < want-50*time.Millisecond {
+				t.Errorf("try %d came %s after the one before, want %s", i+1, gap, want)
+			}
+		}
+		if len(at) != 4 {
+			t.Errorf("%d tries", len(at))
+		}
+	})
+	t.Run("the archive is held", func(t *testing.T) {
+		f := newCatalogFixture(t, true, 60, 50, 3)
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1})
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(50), Rows: 1})
+		f.answer = fmt.Errorf("behind a dump: %w", record.ErrBusy)
+		f.setPolicy(age)
+		f.setPolicy(func(p *record.Policy) { p.MaxBytes = 5 }) // and the archive is over its limit
+		if s := f.janitor(t); s.DaysKept != 0 || s.DropsSkipped != 1 || s.LastDropSkipped == nil || len(f.asked) != 1 {
+			t.Errorf("asked %d times, %+v", len(f.asked), s)
+		}
+		f.answer = nil
+		if s := f.janitor(t); s.DropsSkipped != 1 || s.ChunksDropped != 2 {
+			t.Errorf("the next run: %+v", s)
+		}
+	})
+}
+
+// TestJanitorLooksAgainUnderTheLock: what the janitor saw before it had the lock
+// can have changed. The packer publishes a day that had no file, and a row comes
+// into a day that had none left: both stay.
+func TestJanitorLooksAgainUnderTheLock(t *testing.T) {
+	ctx := context.Background()
+	for name, c := range map[string]struct {
+		before, meanwhile func(t *testing.T, f *catalogFixture)
+	}{
+		"a file": {func(*testing.T, *catalogFixture) {}, func(t *testing.T, f *catalogFixture) {
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1})
+		}},
+		"a late row": {func(t *testing.T, f *catalogFixture) {
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1, State: "cold"})
+			if _, err := f.pool.Exec(ctx, `DELETE FROM context_call_archive WHERE created_at < $1`, day(30)); err != nil {
+				t.Fatal(err)
+			}
+		}, func(t *testing.T, f *catalogFixture) {
+			if _, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'jd', '{jd}')`, day(60)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCatalogFixture(t, true, 60, 3)
+			c.before(t, f)
+			f.setPolicy(func(p *record.Policy) { p.RetentionDays = 30 })
+			packer, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = packer.Rollback(ctx) }()
+			if _, err := packer.Exec(ctx, testdb.HoldEraseLock); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- f.rec.Janitor(ctx) }()
+			for end := time.Now().Add(record.LockWait); testdb.EraseLockWaiters(t, f.pool) == 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("the janitor does not wait for the packer")
+				}
+			}
+			c.meanwhile(t, f)
+			if err := packer.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if left := f.ages(t); !slices.Equal(left, []int{60, 3}) || len(f.asked) != 0 {
+				t.Errorf("left %v, asked %v", left, f.asked)
+			}
+		})
+	}
+}
+
+// reader holds the day that is ago days old for a while, as a long query does.
+func (f *catalogFixture) reader(t *testing.T, ago int, during time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	var chunk string
+	if err := f.pool.QueryRow(ctx, `SELECT format('%I.%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks WHERE hypertable_name = 'context_call_archive' AND range_start = $1`, day(ago)).Scan(&chunk); err != nil {
+		t.Fatal(err)
+	}
+	f.hold(t, `LOCK TABLE `+chunk+` IN ACCESS SHARE MODE`, during)
+}
+
+func (f *catalogFixture) hold(t *testing.T, lock string, during time.Duration) {
+	t.Helper()
+	tx, err := f.pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), lock); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	time.AfterFunc(during, func() { defer close(done); _ = tx.Rollback(context.Background()) })
+	t.Cleanup(func() { <-done })
+}
+
+const holdEraseLockShared = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`
+
+// TestJanitorDropsOneDayAtATime (review of #911, L1): with three days due and a
+// reader on each, that let go one after the other, no deletion waits behind the
+// janitor for longer than LockWait: it takes one day in a transaction. In one for
+// all three the lock was held for as long as the last reader read.
+func TestJanitorDropsOneDayAtATime(t *testing.T) {
+	ctx := context.Background()
+	f := newCatalogFixture(t, false, 60, 50, 40, 3)
+	f.setPolicy(func(p *record.Policy) { p.RetentionDays = 30 })
+	for i, ago := range []int{60, 50, 40} {
+		f.reader(t, ago, time.Duration(i+1)*record.LockWait*9/10)
+	}
+	stop, longest := make(chan struct{}), make(chan time.Duration)
+	go func() {
+		var most time.Duration
+		defer func() { longest <- most }()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+			began := time.Now()
+			if _, err := f.pool.Exec(ctx, holdEraseLockShared); err != nil {
+				t.Error(err)
+				return
+			}
+			most = max(most, time.Since(began))
+		}
+	}()
+	s := f.janitor(t)
+	close(stop)
+	if waited := <-longest; waited < record.LockWait/2 || waited > record.LockWait+time.Second/2 {
+		t.Errorf("the longest a deletion waited is %s, want about %s", waited, record.LockWait*9/10)
+	}
+	if left := f.ages(t); !slices.Equal(left, []int{3}) || s.ChunksDropped != 3 {
+		t.Errorf("left %v, %+v", left, s)
+	}
+}
+
+// TestJanitorWaitsForAllItsLocksTogether: what it waited for the first lock is
+// gone from its wait for the second. Here each comes within LockWait, and both
+// together do not.
+func TestJanitorWaitsForAllItsLocksTogether(t *testing.T) {
+	f := newCatalogFixture(t, false, 60, 3)
+	f.setPolicy(func(p *record.Policy) { p.RetentionDays = 30 })
+	f.hold(t, holdEraseLockShared, record.LockWait*7/10)
+	f.reader(t, 60, record.LockWait*14/10)
+	began := time.Now()
+	s := f.janitor(t)
+	if left, waited := f.ages(t), time.Since(began); len(left) != 2 || s.DropsSkipped != 1 || s.LastDropSkipped == nil || waited > record.LockWait*13/10 {
+		t.Errorf("left %v after %s, %+v", left, waited, s)
+	}
+}
+
+// TestJanitorMeasuresBesideADrop: a chunk that is dropped between the list of
+// the chunks and its measurement is no failure of the janitor's run.
+func TestJanitorMeasuresBesideADrop(t *testing.T) {
+	ctx := context.Background()
+	f := newCatalogFixture(t, false, 60, 3)
+	drop, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drop.Rollback(ctx) }()
+	if _, err := drop.Exec(ctx, `SELECT drop_chunks('context_call_archive', older_than => $1::timestamptz)`, day(30)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.rec.Janitor(ctx) }()
+	for waits, end := false, time.Now().Add(30*time.Second); !waits; time.Sleep(time.Millisecond) {
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'relation' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waits); err != nil || time.Now().After(end) {
+			t.Fatalf("the measurement does not wait: %v", err)
+		}
+	}
+	if err := drop.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	if s := f.rec.Stats(); s.Bytes != 10 {
+		t.Errorf("%+v, want the bytes of the row that is left", s)
+	}
+}
+
+// TestJanitorBehindADeletion: a deletion that runs for long keeps the day in the
+// table, within the wait, and the next run drops it.
+func TestJanitorBehindADeletion(t *testing.T) {
+	ctx := context.Background()
+	f := newCatalogFixture(t, false, 60, 3)
+	f.setPolicy(func(p *record.Policy) { p.RetentionDays = 30 })
 	deletion, err := f.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = deletion.Rollback(ctx) }()
-	if _, err := deletion.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`); err != nil {
+	if _, err := deletion.Exec(ctx, holdEraseLockShared); err != nil {
 		t.Fatal(err)
 	}
 	began := time.Now()
-	if err := f.rec.Janitor(ctx); err != nil {
-		t.Errorf("behind a deletion: %v", err)
-	}
-	if n, waited := f.rows(t, `true`), time.Since(began); n != 4 || waited > 2*record.LockWait || !slices.Equal(states(), before) {
-		t.Errorf("behind a deletion: %d rows after %s, catalog %q; want all 4 and the catalog as it was", n, waited, states())
+	s := f.janitor(t)
+	if left, waited := f.ages(t), time.Since(began); len(left) != 2 || waited > 2*record.LockWait || s.DropsSkipped != 1 {
+		t.Errorf("left %v after %s, %+v", left, waited, s)
 	}
 	if err := deletion.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if s, left := f.janitor(t), f.ages(t); len(left) != 1 || s.ChunksDropped != 1 {
+		t.Errorf("left %v, %+v", left, s)
+	}
+}
 
-	if err := f.rec.Janitor(ctx); err != nil {
-		t.Fatal(err)
+// TestJanitorTidiesFirst: what a stopped packing run left goes when ctxd starts,
+// and whatever that comes to, the janitor does its work.
+func TestJanitorTidiesFirst(t *testing.T) {
+	var tidied atomic.Int64
+	f := newFixture(t, record.Options{Tidy: func(context.Context) error {
+		tidied.Add(1)
+		return errors.New("the disk is not there")
+	}})
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); f.rec.Run(ctx) }()
+	for end := time.Now().Add(30 * time.Second); f.rec.Stats().LastJanitor == nil && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 	}
-	if n, s := f.rows(t, `true`), f.rec.Stats(); n != 1 || s.ChunksDropped != 2 {
-		t.Errorf("%d rows, %d chunks dropped, want the young day's row and 2", n, s.ChunksDropped)
-	}
-	if got, want := states(), []string{"old cold cold_at", "running packing", "young packed"}; !slices.Equal(got, want) {
-		t.Errorf("catalog %q, want %q", strings.Join(got, ", "), want)
+	stop()
+	<-done
+	if s := f.rec.Stats(); tidied.Load() != 1 || s.LastJanitor == nil || s.JanitorError != "" {
+		t.Errorf("tidied %d times, %+v", tidied.Load(), s)
 	}
 }
