@@ -194,6 +194,20 @@ func ScopedSettingRows(ctx context.Context, pool *pgxpool.Pool, keys []string) (
 	return out, nil
 }
 
+// ScopedSettingRowsVersion changes with every write to the rows
+// ScopedSettingRows returns, also one beside the API: the row versions, without
+// their values (a floor map can be as large as a request body).
+func ScopedSettingRowsVersion(ctx context.Context, pool *pgxpool.Pool, keys []string) (string, error) {
+	var v string
+	err := pool.QueryRow(ctx,
+		`SELECT COALESCE(md5(string_agg(ctid::text || ' ' || xmin::text, ',' ORDER BY ctid)), '')
+		   FROM context_settings WHERE key = ANY($1::text[]) AND scope <> $2`, keys, GlobalScope).Scan(&v)
+	if err != nil {
+		return "", fmt.Errorf("settings: scoped rows version: %w", err)
+	}
+	return v, nil
+}
+
 // AllowSharedSecretsKey is the global-only opt-in flag a tenant's _global
 // secret fallback is gated on (03-W5 / D2). It is read DIRECTLY at the TENANT
 // scope, NOT through the config snapshot: the registry classifies it

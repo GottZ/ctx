@@ -59,7 +59,7 @@ import (
 // that find the rows read their values, and until the notification of a write
 // is through (another instance, a listener that lost its connection) the cached
 // generation is the one from before it. So a row that is committed raises from
-// the next read on, and one that is lowered or gone from its notification on.
+// the next read on, and one that is lowered lowers from its notification on.
 
 // ScopeFloorKey is the registry key of config.PoolConfig.ScopeSensitivityFloor
 // (pinned by TestTenantFloorKeysAreTheRegistryKeys).

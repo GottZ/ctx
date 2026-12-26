@@ -195,12 +195,24 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 			t.Fatalf("premise: /api/status carries sensitivity_floor %s over readable tenant rows", got)
 		}
 		lbBreakRow(t, f, floorKey, tfrHome, `"{\"`+tfrFloored+`\":\"bogus\"}"`)
+		if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_settings (key, scope, value) VALUES
+			('pool.default_block_sensitivity', $1, '"bogus"'), ('pool.llm_audit_min_sensitivity', $1, '"internal"'), ('rerank.enabled', $1, '"bogus"')`, tfrOther); err != nil {
+			t.Fatal(err)
+		}
 		cs := bootStore(t, f, false, true)
 		if st, fl := osHealth(t, f, cs); st != "degraded" || fl != "unreadable" {
 			t.Errorf("/health is %s with sensitivity_floor %q, want degraded, unreadable", st, fl)
 		}
-		if got, want := osStatusFloor(t, f, cs), `{"refused":[{"key":"pool.scope_sensitivity_floor","scope":"`+tfrHome+`"}],"settings_unread":false}`; got != want {
+		if got, want := osStatusFloor(t, f, cs), `{"refused":[{"key":"pool.default_block_sensitivity","scope":"`+tfrOther+`"},{"key":"pool.scope_sensitivity_floor","scope":"`+tfrHome+`"}],"settings_unread":false}`; got != want {
 			t.Errorf("/api/status sensitivity_floor = %s, want %s", got, want)
+		}
+		// Fixed by hand, past the API: the next look sees it.
+		if _, err := f.pool.Exec(context.Background(), `UPDATE context_settings SET value = CASE key WHEN $1 THEN '"{}"'::jsonb ELSE '"internal"'::jsonb END
+			WHERE key IN ($1, 'pool.default_block_sensitivity') AND scope <> '_global'`, floorKey); err != nil {
+			t.Fatal(err)
+		}
+		if st, fl := osHealth(t, f, cs); st != "ok" || fl != "ok" {
+			t.Errorf("/health after the rows were fixed is %s, %s; want ok, ok", st, fl)
 		}
 	})
 

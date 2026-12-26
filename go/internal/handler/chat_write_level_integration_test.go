@@ -356,11 +356,12 @@ func TestWebChatWritesTakeTheLevelOfTheirConversation(t *testing.T) {
 	})
 	t.Run("a_confirmed_card_keeps_the_level_it_was_stored_at", func(t *testing.T) {
 		low, _ := f.put(t, public)
-		sid, cards := f.turn(t, "", cwlUpdate(low, map[string]any{"content": "x"}), cwlStore(f.title("beside"), nil))
-		if len(cards) != 2 {
-			t.Fatalf("premise: %d cards, want 2", len(cards))
+		sid, cards := f.turn(t, "", cwlUpdate(low, map[string]any{"content": "x"}), cwlStore(f.title("beside"), nil), cwlStore(f.title("open"), nil))
+		if len(cards) != 3 {
+			t.Fatalf("premise: %d cards, want 3", len(cards))
 		}
 		f.confirm(t, cards[0])
+		f.confirm(t, cards[1])
 		f.turn(t, sid, cwlGet(secret)) // the conversation rises after the confirm
 		noted := map[string]any{}
 		for _, m := range wcsGet(t, wcsHandler(t, f.tfrFixture, f.cs), f.key, sid, "").Messages {
@@ -368,8 +369,8 @@ func TestWebChatWritesTakeTheLevelOfTheirConversation(t *testing.T) {
 				noted[fmt.Sprint(m.Seq)] = v
 			}
 		}
-		if len(noted) != 1 || noted["3"] != string(public) {
-			t.Errorf("stored levels by message %v; want public on the confirmed card (3) and none on the open one", noted)
+		if len(noted) != 2 || noted["3"] != string(public) || noted["5"] != string(internal) {
+			t.Errorf("stored levels by message %v; want public on the update (3), internal on the store (5) and none on the open card", noted)
 		}
 	})
 	t.Run("a_floor_that_could_not_be_read", func(t *testing.T) {

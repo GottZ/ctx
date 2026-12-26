@@ -141,6 +141,8 @@ func (n *healthNotice) run(r *healthRound, db *pgxpool.Pool, snap []backends.Bac
 		probes  = newHostProbes()
 	)
 	wg.Go(func() {
+		// Without a database nothing is known of the rows; services.database
+		// says so.
 		if dbErr = db.Ping(ctx); dbErr == nil {
 			r.floors = readTenantFloorRows(ctx, db)
 		}

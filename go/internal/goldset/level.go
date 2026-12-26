@@ -12,7 +12,7 @@ import (
 // first call and sends nothing. The prompt is not left out instead: a slice
 // drawn from the blocks a backend may see is another slice than the one asked
 // for, and its result would not say so.
-var ErrAboveTrust = errors.New("the backend's trust does not admit the level of the blocks")
+var ErrAboveTrust = errors.New("the backend's trust does not admit the level of the blocks (one that is archived or gone counts as credentials)")
 
 // Levels are the effective levels of blocks by id: the block's sensitivity
 // raised by the floor of its scope, as every other call sends it (issue #750).
