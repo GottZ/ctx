@@ -11,11 +11,12 @@ again until the profile passes, restart the gateway, then apply.
 ### Changed
 
 - **`dashboard.replay_coalesce_deltas` was read and stays allowed in a member profile**, with the block it is in. Hermes main
-  (03c5a0cdb689) has the new setting. It says how Hermes keeps the text its dashboard, Desktop app or terminal client missed
-  while the connection was away: in one piece, which is the default and what every value but `false` means, or token by token.
-  The memory for it has the same limits either way. The gateway takes the setting once, as it starts, from the profile it was
-  started with; that of a member profile counts only for a dashboard you start in that profile. A contract test pins that a
-  member's turn asks for no setting of the `dashboard` block and changes nothing about what the gateway took.
+  (03c5a0cdb689) has the new setting. It says how Hermes keeps a text its dashboard, Desktop app or terminal client missed while
+  the connection was away: its pieces as one entry, which is the default and what every value but `false` means, or each piece
+  on its own. The memory for it has the same limits either way. The gateway takes the setting once, as it starts, from the
+  profile it was started with; that of a member profile counts only for a gateway or dashboard you start in that profile. A
+  contract test pins that a turn of Hermes' agent in a member profile asks for no setting of the `dashboard` block and changes
+  nothing about what the gateway took.
 
 ## 4.2.17
 

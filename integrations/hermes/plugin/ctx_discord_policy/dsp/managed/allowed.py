@@ -473,12 +473,14 @@ RULES += _rules(ALLOWED, _under("approvals", "approvers approvers_only cron_mode
 RULES += _rules(ALLOWED, "attachments desktop bot_desktop bot_mode max_live_sessions",
                 f"{_N}: TUI, desktop or dashboard only", "tui_gateway/prompt_attachments.py:108-140")
 # dashboard: the web server that Hermes' dashboard, Desktop app and terminal client talk to, its login and what it shows. Hermes
-# reads the block in that server, for those clients and in its command line; a member's turn has none of them.
-# replay_coalesce_deltas (Hermes main 03c5a0cdb689, after 1.1.1) says whether text such a client missed while it was away is kept
-# in one piece (Hermes' default, and what every value but false means) or token by token; the memory for it has the same limits
-# either way. The gateway takes it once, as it starts, from the profile it was started with; a member profile's own counts only
-# for a server the operator starts in that profile. tests/contract/test_member_profile_reach.py pins that a turn asks the block
-# for nothing; should it turn red, the block is to be read key by key.
+# reads the block in that server, for those clients, in its command line, and as the gateway starts and loads a profile's
+# plugins, where it takes a login only from the profile it was started with (hermes_cli/plugins_context.py:
+# register_dashboard_auth_provider); a member's turn asks for none of it.
+# replay_coalesce_deltas (Hermes main 03c5a0cdb689, after 1.1.1) says whether the pieces of a text such a client missed while it
+# was away are kept as one entry (Hermes' default, and what every value but false means) or each on its own; the memory for them
+# has the same limits either way. The gateway takes it once, as it starts, from the profile it was started with; a member
+# profile's own counts only for a server the operator starts in that profile. tests/contract/test_member_profile_reach.py pins
+# that a turn asks the block for nothing; should it turn red, the block is to be read key by key.
 RULES += _rules(ALLOWED, "dashboard", f"{_N}: only the server of the dashboard, the Desktop app and the terminal client",
                 "hermes_cli/web_server_lifecycle.py:build_listener_server; hermes_cli/web_server.py:_build_uvicorn_server; "
                 "tui_gateway/event_replay.py:configure (main 03c5a0cdb689)")

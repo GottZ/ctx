@@ -15,9 +15,11 @@ The red half of each test shows the gap on Hermes; the check then reports it, wh
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -1228,13 +1230,15 @@ def _without_the_two_lists(doc: dict) -> None:
     doc["platform_toolsets"].pop("discord")
 
 
-def _keys_read(monkeypatch, name: str) -> set[str]:
-    """The keys of the profile's block ``name`` that are asked for from now on (``get``, ``[]``, ``in``), in the two
-    configurations a reader in a turn takes it from: the user's own (``load_user_config_effective``: ``browser_section``,
-    ``hermes_cli/browser_connect.py`` for the choice of the profile) and that one laid over Hermes' defaults
-    (``load_config_readonly``: Hermes' ``delegation`` settings; ``load_config``: its ``dashboard`` settings)."""
-    from hermes_cli import config, config_effective
+# Hermes' loaders of a profile's configuration: the file as it stands, the user's own settings, and those over Hermes' defaults.
+LOADERS = {"hermes_cli.config": ("load_config", "load_config_readonly", "read_raw_config", "read_raw_config_readonly",
+                                 "read_user_config_raw"),
+           "hermes_cli.config_effective": ("load_user_config_effective", "load_user_config_raw_last_good")}
 
+
+def _keys_read(monkeypatch, name: str) -> set[str]:
+    """The keys of the profile's block ``name`` that are asked for from now on (``get``, ``[]``, ``in``) in what one of
+    ``LOADERS`` gives, also where a module took the loader by name as it was imported."""
     read: set[str] = set()
 
     class Block(dict):
@@ -1253,13 +1257,20 @@ def _keys_read(monkeypatch, name: str) -> set[str]:
     def watched(real):
         def load(*args, **kwargs):
             loaded = real(*args, **kwargs)
-            block = loaded.get(name)
+            block = loaded.get(name) if isinstance(loaded, dict) else None
             return {**loaded, name: Block(block)} if isinstance(block, dict) else loaded
         return load
 
-    monkeypatch.setattr(config_effective, "load_user_config_effective", watched(config_effective.load_user_config_effective))
-    for loader in ("load_config_readonly", "load_config"):
-        monkeypatch.setattr(config, loader, watched(getattr(config, loader)))
+    for module in map(importlib.import_module, LOADERS):
+        for loader in LOADERS[module.__name__]:
+            real = getattr(module, loader, None)
+            if real is None:                                             # 0.23.2 has not all of them
+                continue
+            watching = watched(real)
+            for holder in list(sys.modules.values()):
+                if getattr(holder, "__dict__", {}).get(loader) is real:
+                    monkeypatch.setattr(holder, loader, watching)
+            assert getattr(module, loader) is watching, loader
     return read
 
 
@@ -1313,8 +1324,8 @@ def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_member
 
 def test_no_dashboard_setting_of_a_member_profile_counts_for_a_members_turn(hermes, tmp_path, monkeypatch):
     """``dashboard.replay_coalesce_deltas`` is new on Hermes main after 1.1.1: one setting for the whole process, taken as the
-    server is built. A server built in the member profile (the operator's ``hermes -p members dashboard``) takes the profile's:
-    the red half, by which the reading is seen."""
+    server is built. A server built in the member profile (the operator's ``hermes -p members gateway run``) takes the
+    profile's: the red half, by which the reading is seen."""
     from gateway.run import _profile_runtime_scope
     from hermes_cli.config import DEFAULT_CONFIG
     from hermes_cli.web_server_lifecycle import build_listener_server
@@ -1331,7 +1342,8 @@ def test_no_dashboard_setting_of_a_member_profile_counts_for_a_members_turn(herm
     assert _check(w).ok, _check(w).problems
     home, source = _home(w), _member_source(w, 463)
     monkeypatch.setattr(event_replay, "_coalesce_deltas", "as the gateway took it", raising=False)
-    _turn_tools(w, source)
+    _turn_tools(w, source)       # Hermes loads the profile's plugins, as the gateway does when it starts: those for the login of
+    #                              the dashboard ask for theirs there, and Hermes takes none from a profile it only serves
     read = _keys_read(monkeypatch, "dashboard")
     with _fake_llm(hermes, monkeypatch).FakeLLMServer() as srv:
         store, agent = _member_agent(w, source, srv, home)
