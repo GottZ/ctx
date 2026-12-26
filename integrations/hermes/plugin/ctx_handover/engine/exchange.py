@@ -207,7 +207,7 @@ def tidy(parts: Iterable[Part]) -> None:
                 os.unlink(kept) if os.path.lexists(slot) else os.rename(kept, slot)
         if near in left:
             free, names = not os.path.lexists(there), [name for name in (*some, there) if os.path.lexists(name)]
-            half = [slot for slot in some if _copied(slot) in left]
+            half = [slot for slot in some if _copied(slot) in left or _half(slot) in left]
             if any(_inode(near) == _inode(name) for name in names):  # it has another name
                 os.unlink(near)
             elif half and not free:  # it was leaving for this slot, and its place is taken: it has left
@@ -277,10 +277,18 @@ def _aside(p: Part) -> bytes:
     except OSError as exc:
         if exc.errno == errno.EXDEV:
             _copy(p.place, spare)  # before it leaves: that can take a while
+        else:
+            _mark(p.slot)
     except NotImplementedError:
-        pass
+        _mark(p.slot)
     os.rename(p.place, way)
     return way
+
+
+def _mark(slot: bytes) -> None:
+    """Something is leaving for ``slot``, and nothing of it can be there before (``tidy``)."""
+    with open(_half(slot), "wb"):
+        pass
 
 
 def _twice(p: Part) -> bool:
@@ -328,7 +336,7 @@ def take(parts: Collection[Part]) -> bytes | None:
         _back(ways)
         raise
     if stop is not None and _back(ways):  # and its log has never been away, whatever became of it
-        _drop(*(_copied(p.slot) for p, _ in ways))
+        _drop(*(name(p.slot) for p, _ in ways for name in (_copied, _half)))
         for p in logs:
             if p.slot not in before:
                 with contextlib.suppress(FileNotFoundError):
@@ -340,7 +348,7 @@ def take(parts: Collection[Part]) -> bytes | None:
     for p in logs:
         if os.path.lexists(p.place) and same(p.place, p.slot):
             leave(p.place, p.slot)
-    _drop(*(way for _, way in across))
+    _drop(*(way for _, way in across), *(_half(p.slot) for p, _ in across))
     return stop
 
 
