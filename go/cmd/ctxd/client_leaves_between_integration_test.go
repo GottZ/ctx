@@ -423,7 +423,10 @@ func TestConfirmOfALapsedCardSaysThatNothingWasWritten(t *testing.T) {
 		f.block(t, "clb lapse b"+tag)
 		f.confirmWrites(t, true)
 		expired := f.stage(t, "store", `{"category":"learnings","title":"clb expired`+tag+`","content":"x"}`)
-		f.exec(t, `UPDATE context_pending_writes SET created_at = created_at - interval '1 minute', expires_at = now() - interval '1 second' WHERE payload_hash = $1`, expired)
+		// A card that lived for a microsecond, not one that is a minute old: the
+		// table is a hypertable with chunks of an hour on created_at, and a row
+		// moved back over the full hour violates the constraint of its chunk.
+		f.exec(t, `UPDATE context_pending_writes SET expires_at = created_at + interval '1 microsecond' WHERE payload_hash = $1`, expired)
 		if a := f.ask(t, path, confirmOver(path, expired)); !strings.Contains(a, "it expired at ") || !strings.Contains(a, saysExpired) {
 			t.Errorf("%s: a confirm of an expired card: %s", path, a)
 		}

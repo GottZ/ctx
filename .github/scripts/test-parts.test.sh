@@ -3,9 +3,10 @@
 # seconds, that `go test` with their flags runs every test of a package once (a
 # throwaway module), that `complete` fails on every way a test can be lost,
 # that `budget` speaks up past half of the time and names the tests that grew,
-# that `record` writes what the next cut reads, and that ci.yml has a row for
-# every part and the job that checks them. Runs in the lint job of ci.yml and
-# locally:
+# that `record` writes what the next cut reads, that ci.yml has a row for
+# every part and the job that checks them, and that the nightly run on the
+# production image (production-image.sh) has both too. Runs in the lint job of
+# ci.yml and locally:
 #
 #   bash .github/scripts/test-parts.test.sh
 #
@@ -15,6 +16,7 @@ set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT=${SCRIPT:-$HERE/test-parts.sh}
+IMAGE=${IMAGE:-$HERE/production-image.sh}
 CI_YML=${CI_YML:-$HERE/../workflows/ci.yml}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -242,11 +244,88 @@ check "the record is the median of the runs, and a shard without one keeps its r
   diff "$RECORD" <(printf '%s\n' '# head' 'handler * 0.750' 'handler TestBig 10.0' 'store * 2.000' 'store TestKept 7.0')
 unset RECORD
 
+# The production image, on numbers of parts of its own: the rows of its matrix,
+# and every way one of its parts can lose a test, a JIT test above all: it runs
+# in no other job.
+sed '/^declare -A PARTS=(/,/^)/c\declare -A PARTS=([handler]=9 [production-store]=3 [production-events]=2)' "$SCRIPT" >"$WORK/image-parts.sh"
+image() { out=$(TEST_PARTS=${PARTS_SCRIPT:-$WORK/image-parts.sh} bash "$IMAGE" "$@" 2>&1) && rc=0 || rc=$?; }
+image_matrix() {
+  image matrix
+  [ "$rc" = 0 ] || return 1
+  out=$(jq -r '.include[] | select(.shard | test("^(store|handler|events)")) | "\(.shard) \(.part)"' <<<"$out" | paste -sd ' ' -)
+  [ "$out" = "store-1 true store-2 true store-3 true handler false events-1 true events-2 true" ]
+}
+check "production image: a job for every part, one for a shard without parts" image_matrix
+sed 's/\[production-events\]/[production-event]/' "$WORK/image-parts.sh" >"$WORK/no-shard.sh"
+PARTS_SCRIPT="$WORK/no-shard.sh" image matrix
+check "production image: parts of a shard it does not have are refused" says 1 "production-event has parts in test-parts.sh, but there is no shard event"
+image packages stores-1
+check "production image: a part of a shard it does not have is refused" says 1 "unknown shard stores-1"
+
+jit=(TestMigration177_JitOfAFirstCallDoesNotStick TestTransitionTablePlansDoNotKeepJit TestMigration180ReplansABackendThatKeptJit)
+printf '%s\n' "=== RUN   ${jit[0]}" "--- PASS: ${jit[0]} (2.80s)" >"$WORK/jit.log"
+image jit-tests store-1 "$WORK/jit.log"
+jit_of_a_part() { says 0 "ran: ${jit[0]}" && says 0 "not in store-1: ${jit[1]}"; }
+check "production image: a part names the JIT tests it ran, and those it did not" jit_of_a_part
+echo "--- SKIP: ${jit[1]} (0.00s)" >>"$WORK/jit.log"
+image jit-tests store-1 "$WORK/jit.log"
+check "production image: a JIT test that a part skipped is red" says 1 "::error::${jit[1]} skipped"
+printf '%s\n' '=== RUN   TestNewJit' '    new_test.go:1: the server has no JIT (pg_jit_available() is false)' '--- SKIP: TestNewJit (0.00s)' >"$WORK/skip.log"
+image jit-tests events-1 "$WORK/skip.log"
+check "production image: any test that skipped for want of JIT is red" says 1 "a test skipped for want of JIT"
+sed 's/ \[production-store\]=3//' "$WORK/image-parts.sh" >"$WORK/store-whole.sh"
+PARTS_SCRIPT="$WORK/store-whole.sh" image jit-tests store "$WORK/jit.log"
+check "production image: of the whole shard each JIT test has to run" says 1 "::error::${jit[2]} did not run"
+
+I=$WORK/image/integration-tests-production
+image_lists() { # every part of both shards ran its tests
+  local shard i d
+  rm -rf "$WORK/image"
+  for i in 1 2 3; do
+    mkdir -p "$I-store-$i"
+    printf '%s\n' "${jit[i - 1]}" "TestStore$i" >"$I-store-$i/ran.txt"
+  done
+  for i in 1 2; do
+    mkdir -p "$I-events-$i"
+    echo "TestEvents$i" >"$I-events-$i/ran.txt"
+  done
+  for d in "$I"-*; do
+    shard=${d%-*}
+    cat "$shard"-*/ran.txt >"$d/listed.txt"
+    sed 's/$/ 1.00/' "$d/ran.txt" >"$d/seconds.txt"
+    echo 1 >"$d/attempt.txt"
+  done
+}
+image_lists
+image complete "$WORK/image"
+image_whole() { says 0 "the 3 parts of production-store ran every test" && says 0 "the 2 parts of production-events ran every test"; }
+check "production image: every shard in parts is checked" image_whole
+sed -i '/^TestEvents2$/d' "$I-events-2/ran.txt"
+echo TestOther >>"$I-events-2/ran.txt"
+image complete "$WORK/image"
+check "production image: a test in no part is red and named" says 1 "in no part: TestEvents2"
+image_lists
+rm -r "$I-store-1"
+image complete "$WORK/image"
+red_and_goes_on() {
+  says 1 "part production-store-1 left no list" && says 1 "the 2 parts of production-events ran every test" &&
+    ! grep -qF "ran in no part of" <<<"$out" # the JIT test of the missing part was not renamed
+}
+check "production image: a part without its lists is red, and the other shards are checked" red_and_goes_on
+image_lists
+sed -i "s/^${jit[1]}$/TestRenamed/" "$I"-store-*/{ran,listed}.txt
+image complete "$WORK/image"
+check "production image: a JIT test that was renamed is red" says 1 "::error::${jit[1]} ran in no part of store"
+PARTS_SCRIPT="$WORK/none.sh" image complete "$WORK/image"
+check "production image: without the numbers of parts it is red, not empty and green" test "$rc" != 0
+
 # ci.yml: a row in integration-tests for every part of every shard, and a row
-# for the shard in integration-tests-complete. And the record that is in the
-# repository has rows for each of the shards and for no other.
+# for the shard in integration-tests-complete; the jobs of the production image
+# take theirs from the script. And the record that is in the repository has
+# rows for each of the shards and for no other.
 job() { awk -v j="  $1:" '$0 == j { on = 1; next } on && /^  [A-Za-z_][A-Za-z0-9_-]*:$/ { exit } on' "$CI_YML"; }
-shards=$(sed -n 's/^  \[\([a-z]*\)\]=\([0-9]*\)$/\1 \2/p' "$SCRIPT")
+all_shards=$(bash "$SCRIPT" parts)
+shards=$(grep -v '^production-' <<<"$all_shards")
 rows_match_the_parts() {
   local shard n i want="" have
   while read -r shard n; do
@@ -259,15 +338,51 @@ rows_match_the_parts() {
   [ -n "$shards" ] && [ "$(tr ' ' '\n' <<<"$have" | sort)" = "$(tr ' ' '\n' <<<"$want" | sort)" ]
 }
 check "ci.yml runs every part and checks the shard" rows_match_the_parts
+rest_leaves_out_the_rows() {
+  out=$(diff <(job integration-tests | sed -n 's/^ *packages: "\(.*\)"$/\1/p' | tr ' ' '\n' | sed -n 's#^\./\(.*\)/\.\.\.$#\1#p' | sort -u) \
+    <(job integration-tests | sed -n "s#.*grep -vE '/(\(.*\))(/|[$])'.*#\1#p" | tr '|' '\n' | sort))
+}
+check "ci.yml: rest leaves out what the other rows name, and nothing else" rest_leaves_out_the_rows
+image_rows_match_the_parts() {
+  local want run whole line
+  want=$(sed -n 's/^production-//p' <<<"$all_shards" | while read -r shard n; do seq -f "$shard-%.0f" 1 "$n"; done | sort)
+  out="production-image.sh and test-parts.sh do not have the same parts"
+  [ -n "$want" ] && [ "$(bash "$IMAGE" matrix | jq -r '.include[] | select(.part) | .shard' | sort)" = "$want" ] || return 1
+  run=$(job integration-production-image-shards; job integration-production-image)
+  whole=$(job integration-production-image-complete)
+  while read -r line; do
+    out="integration-production-image has no line: $line"
+    grep -qF -- "$line" <<<"$run" || return 1
+  done <<'YML'
+MATRIX=$(bash .github/scripts/production-image.sh matrix)
+matrix: ${{ fromJSON(needs.integration-production-image-shards.outputs.matrix) }}
+PART: ${{ matrix.part && format('production-{0}', matrix.shard) || '' }}
+-timeout="$PKG_TIMEOUT" "${part_flags[@]}" "${packages[@]}"
+production-image.sh jit-tests "$SHARD" "$RUNNER_TEMP/go-test.log"
+name: integration-tests-production-${{ matrix.shard }}
+YML
+  while read -r line; do
+    out="integration-production-image-complete has no line: $line"
+    grep -qF -- "$line" <<<"$whole" || return 1
+  done <<'YML'
+pattern: integration-tests-production-*
+PARTS_RESULT: ${{ needs.integration-production-image.result }}
+production-image.sh complete "$RUNNER_TEMP/parts"
+YML
+}
+check "the nightly run on the production image runs every part and checks the shards" image_rows_match_the_parts
 every_job_says_its_time() {
-  out=$(job integration-tests | grep -A6 'name: The time against the package budget')
-  grep -qF "if: \${{ !cancelled() && steps.tests.outcome != 'skipped' }}" <<<"$out" &&
-    grep -qF "OVER_BUDGET: \${{ github.event_name == 'schedule' && 'error' || 'warning' }}" <<<"$out" &&
-    grep -qF 'test-parts.sh budget "${{ matrix.shard }}" "${{ matrix.pkg_timeout }}"' <<<"$out"
+  local name
+  for name in integration-tests: integration-production-image:production-; do
+    out=$(job "${name%:*}" | grep -A6 'name: The time against the package budget')
+    grep -qF "if: \${{ !cancelled() && steps.tests.outcome != 'skipped' }}" <<<"$out" &&
+      grep -qF "OVER_BUDGET: \${{ github.event_name == 'schedule' && 'error' || 'warning' }}" <<<"$out" &&
+      grep -qF "test-parts.sh budget \"${name#*:}\${{ matrix.shard }}\" \"\${{ matrix.pkg_timeout }}\"" <<<"$out" || return 1
+  done
 }
 check "every integration job ends with its time, red in the nightly run alone" every_job_says_its_time
 recorded_shards() {
-  out=$(diff <(awk '!/^#/ && NF == 3 && $2 == "*" { print $1 }' "$HERE/test-parts.seconds" | sort) <(cut -d' ' -f1 <<<"$shards" | sort)) &&
+  out=$(diff <(awk '!/^#/ && NF == 3 && $2 == "*" { print $1 }' "$HERE/test-parts.seconds" | sort) <(cut -d' ' -f1 <<<"$all_shards" | sort)) &&
     out=$(awk '!/^#/ && !(NF == 3 && $2 ~ /^([A-Z]|\*$)/ && $3 ~ /^[0-9]+\.[0-9]+$/)' "$HERE/test-parts.seconds") && [ -z "$out" ]
 }
 check "the record has every shard, and no other" recorded_shards

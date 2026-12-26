@@ -874,6 +874,7 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 		return fmt.Errorf("store: prune tenant scopes: %w", err)
 	}
 	scopes = sortedScopes(scopes)
+	d := newArchiveDeletion("tenant_delete", tenantID, stamp)
 	// 7b + 7, before every data pass (issue #555): the key step — HARD-delete
 	// the tenant's model keys and model consumers (7b, see above), then its
 	// knowledge keys and every key whose home is one of its scopes (7), and
@@ -896,17 +897,17 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 		if err := pruneForeignMaps(ctx, pool, tenantID, scopes); err != nil {
 			return err
 		}
-		if err := pruneScopeBlocks(ctx, pool, tenantID, scopes); err != nil {
+		if err := pruneScopeBlocks(ctx, pool, d, scopes); err != nil {
 			return err
 		}
-		for _, d := range pruneScopeDeletes {
-			if err := pruneDrain(ctx, pool, d.sql, scopes, tenantID); err != nil {
-				return fmt.Errorf("store: prune %s: %w", d.table, err)
+		for _, sd := range pruneScopeDeletes {
+			if err := pruneDrain(ctx, pool, sd.sql, scopes, tenantID); err != nil {
+				return fmt.Errorf("store: prune %s: %w", sd.table, err)
 			}
 		}
 		// The call archive (issue #677): the recorded wire of the tenant's
 		// model calls, prompts with its blocks in them.
-		if err := pruneCallArchive(ctx, pool, tenantID, scopes); err != nil {
+		if err := pruneCallArchive(ctx, pool, d, scopes); err != nil {
 			return err
 		}
 	}
@@ -926,10 +927,13 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 			if err := takePruneTurn(ctx, tx); err != nil {
 				return err
 			}
+			if err := holdEraseLock(ctx, tx); err != nil {
+				return err
+			}
 			if err := stampAudit(ctx, tx, stamp); err != nil {
 				return err
 			}
-			_, err := pruneSweep(ctx, tx, tenantID, scopes)
+			_, err := pruneSweep(ctx, tx, d, scopes)
 			return err
 		}); err != nil {
 			return fmt.Errorf("store: prune tenant %w", err)
@@ -945,7 +949,7 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	}
 	// 8: the closing rounds over the scopes, then the tenant row in the round
 	// that finds nothing; ON DELETE CASCADE clears context_tenant_scopes.
-	return pruneTenantClose(ctx, pool, tenantID, scopes, stamp)
+	return pruneTenantClose(ctx, pool, d, scopes, stamp)
 }
 
 // pruneTenantModelConsumers is step 7b (see PruneTenant, "MODEL CONSUMERS"):

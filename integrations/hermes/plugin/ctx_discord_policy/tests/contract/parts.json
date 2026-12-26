@@ -2,7 +2,8 @@
   "profile": [
     "test_member_home_bounds.py",
     "test_member_profile.py",
-    "test_member_profile_copy.py"
+    "test_member_profile_copy.py",
+    "test_withdraw_never_opens.py"
   ],
   "check": [
     "test_checker_contract.py",
@@ -32,6 +33,8 @@
     "test_ui_contract.py",
     "test_waiting_reads.py",
     "test_with_plugin.py",
+    "test_withdraw_under_multiplexing.py",
+    "test_withdraw_without_an_answer.py",
     "test_without_plugin.py"
   ]
 }

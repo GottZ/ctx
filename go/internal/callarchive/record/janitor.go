@@ -2,13 +2,16 @@ package record
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -20,6 +23,8 @@ type janitorStats struct {
 	// chunks and chunksRead: the archive's chunks at the last measurement,
 	// and how many of them it read (the young and the changed ones).
 	chunks, chunksRead int
+	skipped            time.Time // the last drop that gave up behind a lock
+	daysKept           int
 }
 
 // Run is the janitor loop: once at the start, then every JanitorEvery until
@@ -45,6 +50,11 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 				err = fmt.Errorf("call archive: janitor panicked: %v", p)
 			}
 		}()
+		if r.opts.Tidy != nil {
+			if err := r.opts.Tidy(ctx); err != nil {
+				slog.Warn("call archive: what a stopped packing run left is still there, the next run tries again", "error", err)
+			}
+		}
 		err = r.Janitor(ctx)
 	}()
 	r.jmu.Lock()
@@ -59,40 +69,18 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 	}
 }
 
-// presentSQL: the table exists (a schema before migration 204 has none);
-// and the database's clock, which the rows' times and the retention are on.
-const presentSQL = `SELECT to_regclass('context_call_archive') IS NOT NULL, now()`
-
-// chunksSQL lists the archive's chunks, oldest first, with their end.
-const chunksSQL = `SELECT range_end FROM timescaledb_information.chunks
- WHERE hypertable_schema = current_schema() AND hypertable_name = 'context_call_archive'
- ORDER BY range_end`
-
-// strataLostSQL counts the strata (pipeline, prompt version, outcome class)
-// whose every row lies before $1, the end of the chunks about to be dropped:
-// what the archive will no longer hold an example of (ENTWURF §E6, the
-// measure the durable sample of a later wave would hang on).
-const strataLostSQL = `WITH doomed AS (
-   SELECT DISTINCT pipeline, coalesce(prompt_version, '') AS v,
-          CASE WHEN status IS NULL THEN coalesce(error_class, 'none')
-               WHEN status BETWEEN 200 AND 299 THEN 'ok' ELSE 'http_' || status::text END AS outcome
-     FROM context_call_archive WHERE created_at < $1)
- SELECT count(*)::bigint FROM doomed d
-  WHERE NOT EXISTS (
-   SELECT 1 FROM context_call_archive a
-    WHERE a.created_at >= $1 AND a.pipeline = d.pipeline AND coalesce(a.prompt_version, '') = d.v
-      AND CASE WHEN a.status IS NULL THEN coalesce(a.error_class, 'none')
-               WHEN a.status BETWEEN 200 AND 299 THEN 'ok' ELSE 'http_' || a.status::text END = d.outcome)`
-
-// dropSQL drops every chunk that ends at or before $1.
-const dropSQL = `SELECT count(*)::bigint FROM drop_chunks('context_call_archive', older_than => $1::timestamptz)`
+// presentSQL: the table exists (a schema before migration 204 has none), and
+// the catalog of its files (before 216 there is none); and the database's
+// clock, which the rows' times and the retention are on.
+const presentSQL = `SELECT to_regclass('context_call_archive') IS NOT NULL, to_regclass('context_call_archive_cold') IS NOT NULL, now()`
 
 // Janitor is one run: drop the chunks past archive.retention_days, on the
 // database's clock (#698 point L), measure the stored bytes per pipeline for
 // the writer's running sum, then — as a fallback, since the writer keeps the
 // budget at the admission — drop the oldest chunk while the archive holds
 // more than archive.max_bytes (never the newest chunk); count the strata
-// whose last row went with a dropped chunk.
+// whose last row went with a dropped chunk. How a day is dropped follows from
+// what the archive has of it in a file (dropDay).
 //
 // A chunk is a day of every tenant's rows, so an eviction is decided on what
 // the table holds and on nothing else: the running sum counts a row twice
@@ -108,16 +96,24 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	if pool == nil {
 		return nil
 	}
-	var present bool
+	var present, catalog bool
 	var now time.Time
-	if err := pool.QueryRow(ctx, presentSQL).Scan(&present, &now); err != nil {
+	if err := pool.QueryRow(ctx, presentSQL).Scan(&present, &catalog, &now); err != nil {
 		return fmt.Errorf("call archive: janitor: %w", err)
 	}
 	if !present {
 		return nil
 	}
+	held := false // something holds the archive: no more drops in this run
+	kept := map[time.Time]bool{}
+	defer func() {
+		r.jmu.Lock()
+		r.jstats.daysKept = len(kept)
+		r.jmu.Unlock()
+	}()
 	if days := r.policy().RetentionDays; days > 0 {
-		if _, err := r.dropBefore(ctx, pool, retentionCutoff(now, days)); err != nil {
+		var err error
+		if held, err = r.dropAged(ctx, pool, catalog, retentionCutoff(now, days), kept); err != nil {
 			return err
 		}
 	}
@@ -128,7 +124,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		limit := r.policy().MaxBytes // as it is now: raised meanwhile, it saves the chunk
 		return limit > 0 && bytes > limit
 	}
-	for over(r.budget.total()) {
+	for !held && over(r.budget.total()) {
 		stored, err := r.measure(ctx, pool, true)
 		if err != nil {
 			return err
@@ -136,18 +132,30 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		if !over(stored) {
 			break
 		}
-		ends, err := chunkEnds(ctx, pool)
+		days, err := archiveDays(ctx, pool, catalog)
 		if err != nil {
 			return err
 		}
-		if len(ends) < 2 {
-			break // the newest chunk stays
+		// The oldest day but the newest, and none whose rows came after its file:
+		// they are few, in no file, and nothing packs them yet. A packed day that
+		// has to stay ends the run: the next one in turn may be in no file.
+		i := slices.IndexFunc(days, func(d archiveDay) bool { return d.file != fileLate })
+		if i < 0 || i >= len(days)-1 {
+			i = len(days) - 1
 		}
-		dropped, err := r.dropBefore(ctx, pool, ends[0])
+		for _, d := range days[:max(i, 0)] {
+			kept[d.start] = true
+		}
+		if i == len(days)-1 {
+			break
+		}
+		lost, err := strataBefore(ctx, pool, days[i].end)
 		if err != nil {
 			return err
 		}
-		if dropped == 0 {
+		if dropped, _, err := r.dropDay(ctx, pool, catalog, days[i], lost, kept); err != nil {
+			return err
+		} else if !dropped {
 			break // nothing more this run can drop: no loop on a chunk that stays
 		}
 		if _, err := r.measure(ctx, pool, false); err != nil {
@@ -177,55 +185,6 @@ const durationDays = int(math.MaxInt64 / (24 * time.Hour))
 // that old, so the setting still means what it says: nothing is due.
 func retentionCutoff(now time.Time, days int) time.Time {
 	return now.Add(-time.Duration(min(days, durationDays)) * 24 * time.Hour)
-}
-
-func chunkEnds(ctx context.Context, pool *pgxpool.Pool) ([]time.Time, error) {
-	rows, err := pool.Query(ctx, chunksSQL)
-	if err != nil {
-		return nil, fmt.Errorf("call archive: janitor: chunks: %w", err)
-	}
-	defer rows.Close()
-	var out []time.Time
-	for rows.Next() {
-		var t time.Time
-		if err := rows.Scan(&t); err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
-}
-
-// dropBefore drops the chunks that end at or before cutoff, counting the
-// strata that lose their last row first; it returns how many it dropped.
-func (r *Recorder) dropBefore(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time) (int64, error) {
-	ends, err := chunkEnds(ctx, pool)
-	if err != nil {
-		return 0, err
-	}
-	var edge time.Time
-	for _, e := range ends {
-		if !e.After(cutoff) {
-			edge = e
-		}
-	}
-	if edge.IsZero() {
-		return 0, nil
-	}
-	var lost int64
-	if err := pool.QueryRow(ctx, strataLostSQL, edge).Scan(&lost); err != nil {
-		return 0, fmt.Errorf("call archive: janitor: strata: %w", err)
-	}
-	var dropped int64
-	if err := pool.QueryRow(ctx, dropSQL, edge).Scan(&dropped); err != nil {
-		return 0, fmt.Errorf("call archive: janitor: drop chunks: %w", err)
-	}
-	r.cnt.chunksDropped.Add(dropped)
-	r.cnt.strataLost.Add(lost)
-	if dropped > 0 {
-		slog.Info("call archive: chunks dropped", "chunks", dropped, "before", edge, "strata_lost", lost)
-	}
-	return dropped, nil
 }
 
 // ensureMeasured makes sure that one measurement of the table succeeded
@@ -306,7 +265,12 @@ func (r *Recorder) measureLocked(ctx context.Context, pool *pgxpool.Pool, fresh 
 	for _, c := range chunks {
 		sums, ok := r.chunkCache[c.name]
 		if fresh || !ok || c.young || sums.version != c.version {
-			if sums.bytes, err = chunkSizes(ctx, pool, c.schema, c.table); err != nil {
+			sums.bytes, err = chunkSizes(ctx, pool, c.schema, c.table)
+			var pg *pgconn.PgError
+			if errors.As(err, &pg) && pg.Code == undefinedTable {
+				continue // dropped since the chunks were listed
+			}
+			if err != nil {
 				return 0, err
 			}
 			sums.version = c.version
@@ -335,6 +299,9 @@ func (r *Recorder) measureLocked(ctx context.Context, pool *pgxpool.Pool, fresh 
 	r.measured.Store(true)
 	return stored, nil
 }
+
+// undefinedTable is the SQLSTATE of a table that is not there.
+const undefinedTable = "42P01"
 
 // hotChunkAge: a chunk whose end lies less than this in the past may still
 // take rows (a call that started before midnight, its insert queued) and is

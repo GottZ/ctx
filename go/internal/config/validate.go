@@ -2523,6 +2523,12 @@ func validateArchive(c *Config) []Issue {
 				Msg: fmt.Sprintf("archive.tenants: %q is not a tenant id (a uuid, as tenant-list shows it)", id)})
 		}
 	}
+	// A comma is refused, not taken for part of a name: a later release reads
+	// several places there.
+	if d := c.Archive.ColdDir; d != "" && (!filepath.IsAbs(d) || strings.Contains(d, ",")) {
+		issues = append(issues, Issue{Field: "archive.cold_dir", Severity: SeverityError,
+			Msg: fmt.Sprintf("archive.cold_dir %q must be one absolute path without a comma, or empty (packing is off)", d)})
+	}
 	if s := c.Archive.PipelineShare; !(s >= 0 && s <= 1) {
 		issues = append(issues, Issue{Field: "archive.pipeline_share", Severity: SeverityError,
 			Msg: fmt.Sprintf("archive.pipeline_share (%v) must be between 0 and 1 (0: no share of its own)", s)})

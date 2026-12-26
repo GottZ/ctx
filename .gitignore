@@ -39,8 +39,10 @@ go/web/dist/*
 *~
 Thumbs.db
 
-# Call archive exports (ctx-callarchive export): prompts and answers of real calls, never committed
+# Call archive exports (ctx-callarchive export): prompts and answers of real calls, never committed.
+# Their indexes hold no contents, but the names and ids of a real instance.
 *.ctxarc
+*.ctxidx
 
 # Python bytecode (hermes plugin tests)
 __pycache__/

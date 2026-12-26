@@ -516,12 +516,12 @@ func TestStricterWriteLimit(t *testing.T) {
 	}
 	c := generation(t, "g")
 	before, source := c.Query.RateLimitWrite, c.Source("query.rate_limit_write")
-	next := c.WithWriteLimit(3, SourceTenant)
+	next := c.WithValue("query.rate_limit_write", 3, SourceTenant)
 	if next.Query.RateLimitWrite != 3 || next.Source("query.rate_limit_write") != SourceTenant {
 		t.Errorf("copy: %d from %q, want 3 from tenant", next.Query.RateLimitWrite, next.Source("query.rate_limit_write"))
 	}
 	if c.Query.RateLimitWrite != before || c.Source("query.rate_limit_write") != source {
-		t.Error("WithWriteLimit changed the generation it copied")
+		t.Error("WithValue changed the generation it copied")
 	}
 }
 

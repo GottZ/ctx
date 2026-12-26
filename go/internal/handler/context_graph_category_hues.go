@@ -46,7 +46,7 @@ func NewGraphCategoryHuesHandler(pool *pgxpool.Pool) *GraphCategoryHuesHandler {
 func MountGraphCategoryHues(r chi.Router, h *GraphCategoryHuesHandler) {
 	r.With(EndsWithAnswer).Get("/api/graph/category-hues", h.HandleList) // member-tier (02a §A4-W5)
 	r.Group(func(r chi.Router) {
-		r.Use(RequireAdminOrTenantAdmin)
+		r.Use(RequireAdminOrTenantAdmin, configuresHome(h.pool))
 		r.Put("/api/graph/category-hues/{category}", h.HandlePut)
 		r.Delete("/api/graph/category-hues/{category}", h.HandleDelete)
 	})

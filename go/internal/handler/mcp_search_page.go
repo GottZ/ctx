@@ -13,10 +13,10 @@ import (
 // such (the Hermes ctx_checkpoint plugin json-loads the text; Hermes joins
 // several text blocks with a newline, so a second block would break that parse).
 // The array therefore stays exactly as it was for every call that sends neither
-// new argument, and the signals such a call can now carry ride BESIDE it in
-// the result's _meta, under mcpSearchPageMetaKey: a lowered limit, the cursor
-// when more rows exist, and the types an empty answer did not search (#342).
-// Not in structuredContent: that field is the
+// new argument (one exception, below), and the signals such a call can now carry
+// ride BESIDE it in the result's _meta, under mcpSearchPageMetaKey: a lowered
+// limit, the cursor when more rows exist, and the types an empty answer did not
+// search (#342). Not in structuredContent: that field is the
 // tool's structured RESULT, and a client that prefers it to the text would see
 // the signals and lose the rows. A client that reads only the text sees the old
 // bytes; one that hands _meta on (Hermes gives it to the model next to the
@@ -25,6 +25,15 @@ import (
 // A call that sends `after` or `include_content` asked for the new contract and
 // gets one JSON object as its text: the signals FIRST, so a client that cuts a
 // long answer still keeps the cursor, then the rows.
+//
+// The exception: a full-text search that left types out on its own
+// (search.leave_out_never_ranked, off by default) answers that object as well.
+// Its caller, a model, has to read that part of the store was not searched and
+// how to search it, and most clients show a model the text alone: `[]` read as
+// "nothing there" (#342). The object is the form the clients known to parse the
+// text already take (ctx_checkpoint since it speaks MCP, ctx_handover); a second
+// text block or a sentence behind the array would leave them no JSON. What rode
+// in _meta beside the array still does.
 
 // mcpSearchPageMetaKey is the _meta key of the signals of an array answer. The
 // "ctx/" prefix keeps it out of the names the protocol reserves.
@@ -61,14 +70,18 @@ const mcpSearchAfterNeedsBrowseMsg = "after pages a listing with an empty query;
 // takes `{}` or both fields.
 const mcpSearchAfterHalfMsg = "after takes both after_updated and after_id from next_after, or {} for the first page"
 
+// mcpSearchLeftOutNote stands next to types_left_out in the text of an answer.
+const mcpSearchLeftOutNote = "Not searched: the block types in types_left_out. To search one of them, name it in types."
+
 // mcpSearchSignals is what the tool tells a caller about the page beyond its
 // rows. Limit is the effective page size; RequestedLimit is the caller's limit
 // when the cap lowered it; NextAfter resumes after the last row when the
 // listing goes on; Truncated says that the rows budget ended the page before
-// `limit` rows (the rows present are whole). TypesLeftOut stands on an answer
-// without rows only: the types search.leave_out_never_ranked kept out of a
-// full-text search that names none (#342); the same call with one of them in
-// `types` searches it.
+// `limit` rows (the rows present are whole). TypesLeftOut are the types
+// search.leave_out_never_ranked kept out of a full-text search that names none
+// (#342); the same call with one of them in `types` searches it. They say what
+// was not searched, not that something is there: whether a block of these types
+// matches would take the search that was saved.
 type mcpSearchSignals struct {
 	NextAfter      *store.SearchCursor `json:"next_after,omitempty"`
 	Limit          int                 `json:"limit"`
@@ -78,9 +91,11 @@ type mcpSearchSignals struct {
 }
 
 // mcpSearchAnswer is the page object of a call with `after` or
-// `include_content`.
+// `include_content`, and of a search that left types out. Note
+// (mcpSearchLeftOutNote) stands exactly when TypesLeftOut does.
 type mcpSearchAnswer struct {
 	mcpSearchSignals
+	Note    string               `json:"note,omitempty"`
 	Results []store.BlockPreview `json:"results"`
 }
 
@@ -117,14 +132,11 @@ func serializedSizes(rows []store.BlockPreview) []int {
 // include_content page early. Those rows are what the caller was handed, the
 // rows the read record books (issue #345).
 func renderMCPSearch(input searchInput, page searchPage) (*mcp.CallToolResult, []store.BlockPreview) {
-	sig := mcpSearchSignals{Limit: page.Limit, NextAfter: page.NextAfter}
+	sig := mcpSearchSignals{Limit: page.Limit, NextAfter: page.NextAfter, TypesLeftOut: page.TypesLeftOut}
 	if input.Limit > page.Limit {
 		sig.RequestedLimit = input.Limit
 	}
 	rows := page.Rows
-	if len(rows) == 0 {
-		sig.TypesLeftOut = page.TypesLeftOut
-	}
 	if input.IncludeContent {
 		if n := fitSearchBudget(serializedSizes(rows), mcpSearchRowsBudget); n < len(rows) {
 			rows = rows[:n]
@@ -135,14 +147,21 @@ func renderMCPSearch(input searchInput, page searchPage) (*mcp.CallToolResult, [
 		}
 	}
 
-	if input.After != nil || input.IncludeContent {
-		data, _ := json.MarshalIndent(mcpSearchAnswer{mcpSearchSignals: sig, Results: rows}, "", "  ")
-		return &mcp.CallToolResult{Content: []mcp.Content{textContent(string(data))}}, rows
+	asked := input.After != nil || input.IncludeContent
+	var answer any = rows
+	if asked || len(sig.TypesLeftOut) > 0 {
+		object := mcpSearchAnswer{mcpSearchSignals: sig, Results: rows}
+		if len(sig.TypesLeftOut) > 0 {
+			object.Note = mcpSearchLeftOutNote
+		}
+		if rows == nil {
+			object.Results = []store.BlockPreview{} // null is no list of rows
+		}
+		answer = object
 	}
-
-	data, _ := json.MarshalIndent(rows, "", "  ")
+	data, _ := json.MarshalIndent(answer, "", "  ")
 	res := &mcp.CallToolResult{Content: []mcp.Content{textContent(string(data))}}
-	if sig.RequestedLimit != 0 || sig.NextAfter != nil || len(sig.TypesLeftOut) > 0 {
+	if !asked && (sig.RequestedLimit != 0 || sig.NextAfter != nil || (len(rows) == 0 && len(sig.TypesLeftOut) > 0)) {
 		res.Meta = mcp.Meta{mcpSearchPageMetaKey: sig}
 	}
 	return res, rows
