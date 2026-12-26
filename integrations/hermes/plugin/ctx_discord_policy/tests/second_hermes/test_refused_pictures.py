@@ -38,6 +38,14 @@ A_MESSAGE = 1_000_000
 
 @pytest.fixture(scope="module")
 def run(source):
+    """Two gateways, one after the other: with all of these conversations in one, a second Hermes of 0.23 came to the end of
+    the memory it may have (``member_memory_mb``), where the machine had 16 GB. That is not about pictures that are refused."""
+    turns = [turn for scenarios in (SCENARIOS.keys() - BENS.keys(), BENS.keys())
+             for turn in _ran(source, [scenario for scenario in SCENARIOS if scenario in scenarios])]
+    return {scenario: [turn for turn in turns if turn["scenario"] == scenario] for scenario in SCENARIOS}
+
+
+def _ran(source, scenarios):
     folder = Path(tempfile.mkdtemp(prefix="dsp-", dir=os.environ.get("TMPDIR")))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -50,7 +58,7 @@ def run(source):
         assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
         return done.stdout
     python("gateway.py", "build", port)
-    said = python("refusing.py", "run", port, *(f"{scenario}:{texts}" for scenario, texts in SCENARIOS.items()))
+    said = python("refusing.py", "run", port, *(f"{scenario}:{SCENARIOS[scenario]}" for scenario in scenarios))
     turns = [json.loads(line) for line in said.splitlines() if line[:1] == "{"]
     for before, turn in zip(turns, turns[1:]):
         turn["grew"] = turn["size"] - before["size"]
@@ -60,8 +68,8 @@ def run(source):
                                        if "INFO" not in line[:60]][-25:])
             for log in ([*folder.rglob("*.log*")] if unasked else [])]
     assert not unasked, "\n".join([*map(str, unasked[:3]), *logs])
-    yield {scenario: [turn for turn in turns if turn["scenario"] == scenario] for scenario in SCENARIOS}
     shutil.rmtree(folder, ignore_errors=True)
+    return turns
 
 
 def texts(run, scenario):
