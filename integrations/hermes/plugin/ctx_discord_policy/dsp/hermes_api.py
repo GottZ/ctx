@@ -19,7 +19,8 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``tui_gateway.launch_profile_policy.owner_secret_scope`` (:func:`env_values`: a profile's own environment) and
 ``gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX`` with ``gateway.bridged_env.bridged_env_digest``
 (:func:`exported_from_config`: which of it Hermes wrote there from config.yaml),
-``hermes_cli.managed_scope.get_managed_dir`` (:func:`files_beside_config`: whether the administrator's files changed),
+``hermes_cli.managed_scope.get_managed_dir`` and ``_DEFAULT_MANAGED_DIR`` (:func:`managed_folder`: where the administrator's
+files are), ``gateway.run_sessions_only.running_gateway_is_sessions_only`` (:func:`serves_no_bot`),
 ``gateway.run.load_gateway_config_for_runner``, ``gateway.run._profile_runtime_scope`` and
 ``plugins.platforms.discord.adapter.DiscordAdapter`` (:func:`who_gets_in`, in a process of its own: whom Hermes lets in by a
 configuration that is not written yet), ``tui_gateway.launch_profile_policy.capture_launch_env``,
@@ -73,7 +74,6 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Mapping, Optional
 
 from .plain import plain_key
@@ -739,16 +739,17 @@ class View:
         """The same for two views Hermes decides alike by."""
         named = set(names)
         return repr((self.running, self.as_connected, self.dotenv and sorted(self.dotenv.items()),
-                     sorted((k, v) for k, v in self.environment.items() if is_gate(k) or k in named)))
+                     sorted((k, v) for k, v in self.environment.items() if is_gate(k) or k in named or k == MANAGED_DIR)))
 
 
 def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], settled: bool, names: Iterable[str],
-          given: Mapping[str, str] = MappingProxyType({})) -> list[View]:
+          given: Optional[Mapping[str, Optional[str]]] = None) -> list[View]:
     """Every :class:`View` the bot profile at ``home`` can be decided by: the ones of the gateway that runs (``running``; none
     without one), by what it holds and, where it reads ``.env`` again, with the file as it is now; and the next gateway's,
     with the environment that one (``pid``; None: this process) was started with, or with the one it has, which it hands to a
-    gateway it starts itself. ``given``: the gates of the environment the last one was started with, where none runs: the next
-    is started with them, too. ``settled``: no ``.env`` has changed since the running one started. ``names``: what else in an
+    gateway it starts itself. ``given``, where none runs with the bot: what the last one was started with of what counts, None
+    for what it had not: the next is started so by its service or container, which has none of what counts here only.
+    ``settled``: no ``.env`` has changed since the running one started. ``names``: what else in an
     environment counts, being named in a file as ``${NAME}``; of two views that differ in nothing that counts one is left.
     Raises ``HermesUnavailable`` where one cannot be told."""
     files = profile_files(home)
@@ -767,8 +768,8 @@ def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], 
         differs = sorted(name for name in named_in(loaded)
                          if name not in loaded and os.environ.get(name) != started.get(name))
         if differs:
-            raise HermesUnavailable(f"its .env names {', '.join(differs)}, which this process has not as the gateway has: do "
-                                    "this in /policy")
+            raise HermesUnavailable(f"its .env names {', '.join(differs)}, which this process has not as process {pid} has: do this "
+                                    "in /policy, or where the bot does not run, stop that process first")
     out = []
     for has in running:
         now = {**{k: v for k, v in has.environment.items() if not is_gate(k) and not _is_marker(k)}, **has.gates}
@@ -783,7 +784,10 @@ def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], 
     # what config.yaml said once, handed on by the gateway that started this one: Hermes replaces or drops it by the file
     left = {name for name in started if _is_marker(name) or exported_from_config(name, started)}
     next_one = {name: value for name, value in started.items() if name not in left}
-    out += [View({**next_one, **more, **files}, own, None) for more in ({}, given)]
+    out.append(View({**next_one, **files}, own, None))
+    if given is not None:
+        rest = {name: value for name, value in next_one.items() if not is_gate(name) and name not in given}
+        out.append(View({**rest, **{k: v for k, v in given.items() if v is not None}, **files}, own, None))
     different: dict[str, View] = {}
     for view in out:
         environment = {k: v for k, v in view.environment.items() if k and "=" not in k and "\0" not in f"{k}{v}"}
@@ -866,6 +870,32 @@ def named_by_gates(files: Iterable[bytes]) -> set[str]:
     return out
 
 
+def named_on_the_way(home: os.PathLike | str, names: Iterable[str], beside: Iterable[tuple[str, Optional[bytes]]]) -> set[str]:
+    """The variables that count by the files, beside ``names``, those config.yaml names in a setting that lets people in: what a
+    gate in a ``.env`` (``home``'s, and those among ``beside``) names as ``${NAME}``, and what stands there, or at the top of
+    config.yaml, for one that counts names in turn."""
+    places: list[dict[str, Any]] = []
+    try:
+        texts = [read_small(Path(home) / ".env")]
+    except (OSError, ValueError):
+        texts = []
+    for text in [*texts, *(content or b"" for name, content in beside if name.endswith(".env"))]:
+        lines, name = {}, ""
+        for line in text.decode("utf-8", "replace").splitlines():
+            before, is_one, after = line.partition("=")                  # a line without a "=" belongs to the value before it
+            name, line = (before.strip().removeprefix("export").strip(" \t'\""), after) if is_one else (name, line)
+            lines[name] = f"{lines.get(name, '')}\n{line}"
+        places.append(lines)
+    left = {*names, *(name for lines in places for name in lines if is_gate(name))}
+    places.append({str(name): value for name, value in read_config_raw(home).items()})
+    found: set[str] = set()
+    while left:
+        name = left.pop()
+        found.add(name)
+        left |= set().union(*(named_in(place.get(name)) for place in places)) - found
+    return {name for name in found if not is_gate(name)} - set(names)
+
+
 def gate_lines(values: Mapping[str, str]) -> bytes:
     """The gates among ``values`` as a ``.env``: Hermes takes one from there before config.yaml's, and config.yaml's before
     any other environment's. Raises ``ValueError`` for a value that may read as another in such a line."""
@@ -886,11 +916,44 @@ def _managed_folder() -> Optional[Path]:
     return Path(folder) if folder is not None else None
 
 
-def files_beside_config(home: os.PathLike | str) -> list[tuple[str, Optional[bytes]]]:
+MANAGED_DIR = "HERMES_MANAGED_DIR"        # names the administrator's folder; Hermes takes it from no file, only as it is started
+
+
+def managed_folder(named: Optional[str] = None) -> Optional[Path]:
+    """The administrator's folder for a Hermes started with ``named`` as :data:`MANAGED_DIR` ("": without; None: as this process
+    was), None where there is none. Raises ``HermesUnavailable`` where that cannot be told: ``get_managed_dir`` calls a folder
+    it may not look at none, and the gateway may look at it, as another user."""
+    try:
+        from hermes_cli import managed_scope
+    except ImportError:
+        return None
+    named = (os.environ.get(MANAGED_DIR, "") if named is None else named).strip()
+    folder = named or getattr(managed_scope, "_DEFAULT_MANAGED_DIR", "/etc/hermes")
+    if folder is None or not named and "PYTEST_CURRENT_TEST" in os.environ:                  # as Hermes has it
+        return None
+    try:
+        return Path(folder) if stat.S_ISDIR(os.stat(folder).st_mode) else None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise HermesUnavailable(f"the administrator's folder {folder} cannot be looked at ({type(exc).__name__}), and the gateway "
+                                "may go by it: do this as the gateway's user, or in /policy") from exc
+
+
+def managed_mark(folder: Optional[Path]) -> Optional[dict[str, Any]]:
+    """Which folder ``folder`` is: another container can have another one of that name. None without one."""
+    if folder is None:
+        return None
+    info = os.stat(folder)
+    return {"folder": str(folder), "is": [info.st_dev, info.st_ino]}
+
+
+def files_beside_config(home: os.PathLike | str, folders: Iterable[Path]) -> list[tuple[str, Optional[bytes]]]:
     """What decides who gets in beside ``home``'s config.yaml and the environment, as it is: the older ``gateway.json``, the
-    administrator's files, and the ``.env`` of Hermes' own folder. None for one that cannot be read, absent ones left out."""
-    folder, own = _managed_folder(), project_root()
-    paths = [Path(home) / LEGACY_CONFIG, *([folder / "config.yaml", folder / ".env"] if folder else []),
+    administrator's files in ``folders``, and the ``.env`` of Hermes' own folder. None for one that cannot be read, absent
+    ones left out."""
+    own = project_root()
+    paths = [Path(home) / LEGACY_CONFIG, *(folder / name for folder in dict.fromkeys(folders) for name in ("config.yaml", ".env")),
              *([own / ".env"] if own else [])]
     out: list[tuple[str, Optional[bytes]]] = []
     for path in paths:
@@ -930,14 +993,13 @@ def looks_older(look: Optional[list[int]], started: Optional[float]) -> bool:
     return started is not None and (look is None or max(look[2:]) / 1e9 + MARGIN < started)
 
 
-def environment_written_since(home: os.PathLike | str, started: Optional[float]) -> bool:
+def environment_written_since(home: os.PathLike | str, started: Optional[float], folders: Iterable[Path]) -> bool:
     """Whether a file a gateway of ``home`` takes its environment from when it starts was written or replaced since one did at
-    ``started`` (its ``.env``, config.yaml, whose top-level values Hermes exports then, both of the administrator's and the
-    ``.env`` of Hermes' own folder), or either cannot be told (:func:`_file_times`)."""
+    ``started`` (its ``.env``, config.yaml, whose top-level values Hermes exports then, both in the administrator's ``folders`` and
+    the ``.env`` of Hermes' own folder), or either cannot be told (:func:`_file_times`)."""
     if started is None:
         return True
-    folder = _managed_folder()
-    for path in (config_path(home), *([folder / "config.yaml"] if folder else []), *_dotenvs(home)):
+    for path in (config_path(home), *(folder / name for folder in folders for name in ("config.yaml", ".env")), *_dotenvs(home)):
         try:
             if max(_file_times(path)) / 1e9 + MARGIN >= started:
                 return True
@@ -2716,6 +2778,22 @@ def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
     return int(pid) if pid else None
 
 
+def serves_no_bot(home: os.PathLike | str, pid: int) -> bool:
+    """Whether the gateway ``pid`` of ``home`` is one without a bot, as Hermes starts it for the sessions of its dashboard and
+    command line (``gateway run --sessions-only``): by its own command line, or by the one Hermes wrote down."""
+    with contextlib.suppress(Exception):
+        import psutil  # type: ignore
+
+        if "--sessions-only" in psutil.Process(int(pid)).cmdline():
+            return True
+    try:
+        from gateway.run_sessions_only import running_gateway_is_sessions_only
+
+        return bool(running_gateway_is_sessions_only(Path(home), int(pid)))
+    except Exception:  # noqa: BLE001 -- an older Hermes has none
+        return False
+
+
 def gateway_lock(home: os.PathLike | str) -> tuple[Optional[bool], Optional[int]]:
     """``home``'s ``gateway.lock``, which a gateway holds as long as it runs: whether a process does (``gateway.status``; a lock
     answers across containers, where a process id says nothing), None where that cannot be told; and the number of the file.
@@ -2775,7 +2853,7 @@ def last_state(home: os.PathLike | str) -> tuple[Optional[tuple[Any, Any]], Opti
     except (ImportError, OSError, ValueError):
         return None, None
     try:
-        said = json.loads(path.read_text(encoding="utf-8-sig"))
+        said = json.loads(read_small(path).decode("utf-8-sig"))
         process = said["pid"], said.get("start_time")
         stopped = said.get("gateway_state") == "stopped" and \
             abs(datetime.fromisoformat(said["updated_at"]).timestamp() - changed) < MARGIN

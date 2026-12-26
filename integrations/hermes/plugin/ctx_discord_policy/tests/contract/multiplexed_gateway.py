@@ -10,7 +10,6 @@ gateway of its own. Prints one line of JSON."""
 
 from __future__ import annotations
 
-import atexit
 import contextvars
 import json
 import os
@@ -27,6 +26,7 @@ sys.path[:0] = [os.environ["HERMES_SRC"], str(PLUGIN_ROOT), str(PLUGIN_ROOT / "t
 
 from agent.secret_scope import is_multiplex_active  # noqa: E402
 from contract.test_without_plugin import _hermes_objects, admit, message  # noqa: E402
+from fakes import another_gateway  # noqa: E402
 from fakes.hermes_homes import edit_config  # noqa: E402
 from gateway.run import _profile_runtime_scope, load_gateway_config_for_runner  # noqa: E402
 from hermes_cli import gateway_multiplex_mode  # noqa: E402
@@ -195,33 +195,6 @@ def on_the_command_line(pid: int) -> str:
     return done.stdout.strip() or done.stderr[-2000:]
 
 
-ANOTHER = """
-import sys, time
-sys.path.insert(0, %r)
-from gateway.status import acquire_gateway_runtime_lock, write_pid_file, write_runtime_status
-assert acquire_gateway_runtime_lock()
-write_pid_file()
-write_runtime_status(gateway_state="running")
-time.sleep(600)
-"""
-
-
-def another_gateway() -> subprocess.Popen:
-    """One that serves no bot, by all Hermes looks at: its command line, the lock, and its files. Hermes' dashboard starts such a
-    one since 1.0.6 (``gateway run --sessions-only``), where nobody holds the lock that is there."""
-    program = ROOT.parent / "hermes_cli" / "main.py"
-    program.parent.mkdir(exist_ok=True)
-    program.write_text(ANOTHER % os.environ["HERMES_SRC"], encoding="utf-8")
-    (ROOT / "gateway.pid").unlink()
-    other = subprocess.Popen([sys.executable, str(program), "gateway", "run"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    atexit.register(other.kill)
-    until = time.monotonic() + 60
-    while time.monotonic() < until and hermes_api.live_gateway_pid(ROOT) != other.pid:
-        time.sleep(0.1)
-    assert hermes_api.live_gateway_pid(ROOT) == other.pid, "Hermes does not take it for a gateway"
-    return other
-
-
 def paused_outside(world) -> dict:
     """The operator pauses the only server on the command line, once the timer has run in the gateway. ``NOT_NAMED``: this
     process holds the gateway's lock and has written Hermes' files, and Hermes, which finds no gateway by its command line, names
@@ -252,12 +225,17 @@ def paused_outside(world) -> dict:
         if not (ROOT / f"{name}.copy").exists():
             shutil.copy2(ROOT / name, ROOT / f"{name}.copy")
         os.replace(ROOT / f"{name}.copy", ROOT / name)
-    other = another_gateway() if "WITHOUT_A_BOT" in os.environ else None
+    other = another_gateway.start(ROOT) if "WITHOUT_A_BOT" in os.environ else None
     since_the_start()
     said = on_the_command_line(0 if "NOT_NAMED" in os.environ else os.getpid())
     if other is not None:
         other.kill()
     return {"said": said, "before": before, "after": who_comes_in(world, 350), "roles": roles()}
+
+
+def comes_in(world) -> dict:
+    """Who this gateway lets in as it starts."""
+    return who_comes_in(world, 360)
 
 
 def once_it_is_over(_world) -> dict:
@@ -307,7 +285,7 @@ def main() -> None:
     out = {"multiplexes": bool(config.multiplex_profiles) and is_multiplex_active(),
            **{"lost": lost, "reads": reads, "started_with": started_with, "applies": applies,
               "paused": paused, "paused_outside": paused_outside, "once_it_is_over": once_it_is_over,
-              "keeps_house": keeps_house}[sys.argv[2]](world)}
+              "keeps_house": keeps_house, "comes_in": comes_in}[sys.argv[2]](world)}
     print("\n" + json.dumps(out), flush=True)
     os._exit(0)
 

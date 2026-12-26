@@ -786,9 +786,8 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
             raise Refused([f"default profile: {exc}; the default profile is not written"]) from exc
         opens = None if open_admission else opening(root, default_doc, changes)
         if opens:
-            raise Refused([f"the member roles are not taken out: {opens}; the default profile is not written. "
-                           f"{admission.REMEDY}, then apply (with the plugin loaded, the members of a server the policy "
-                           "does not let in are dropped meanwhile)"])
+            raise Refused(["the default profile is not written (with the plugin loaded, the members of a server the policy does "
+                           f"not let in are dropped meanwhile), and the member roles are not taken out: {opens}"])
         if changes:
             planned.append(("default", default_doc, default, changes))
             report.changes += changes
@@ -932,7 +931,7 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
     done = write_default(root, edit)
     if result.get("opens"):
         # Not written: the ledger stays as it is on disk (``saved``), so the servers stay let in and are checked again.
-        return [f"default: the removals are not written: {result['opens']}. {admission.REMEDY}"]
+        return [f"default: the removals are not written: {result['opens']}"]
     final = ledger_mod.clone(saved)
     final.setdefault("files", {})["default"] = result.get("entry", base)
     final["let_in"] = sorted(ledger_mod.let_in(led) & admitted)

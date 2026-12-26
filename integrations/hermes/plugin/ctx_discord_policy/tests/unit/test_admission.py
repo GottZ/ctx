@@ -22,7 +22,7 @@ from dsp.managed.admission import Answer
 from dsp.managed.apply import Refused, configuration_lock
 from dsp.managed.liveness import GatewayStart, gateway_start, in_force
 
-NO_ANSWER = Answer(unknown="its process ended with status 1")
+NO_ANSWER = Answer(unknown=f"its process ended with status 1. {running.BY_HAND}")
 
 
 @pytest.fixture
@@ -44,7 +44,8 @@ def test_no_role_is_taken_out_where_everybody_would_get_in_or_hermes_gives_no_an
     monkeypatch.setattr(admission, "ask", lambda root, doc: answer)
     with pytest.raises(Refused) as refused:
         manage.pause(BOT, GUILD, by=OP, root=let_in.root)
-    assert "everyone in" in str(refused.value) and "discord.allow_from" in str(refused.value), str(refused.value)
+    wayout = "take the role out of discord.allowed_roles in config.yaml by hand" if answer is NO_ANSWER else "discord.allow_from"
+    assert "everyone in" in str(refused.value) and wayout in str(refused.value), str(refused.value)
     (let_in.home("members") / "config.yaml").unlink()
     withdraw._check(let_in.root)
     assert ROLE in roles(let_in) and GUILD in ledger.let_in(ledger.load(hermes_api.plugin_data_dir(let_in.root)))
@@ -81,7 +82,7 @@ def asked(world, monkeypatch):  # noqa: F811
     """``admission.ask`` with Hermes there, its process counted instead of started: the questions, and what is known of the
     gateway that runs (``world.start``, ``world.has``: by its own record)."""
     world.env_now, world.answer, world.has = {"DISCORD_ALLOWED_USERS": "1"}, Answer(), None
-    world.start = GatewayStart(None, None, ())
+    world.start, world.folders = GatewayStart(None, None, ()), []
 
     def answers(root, question) -> Answer:
         asked.append(question)
@@ -95,7 +96,8 @@ def asked(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hermes_api, "config_as_written", lambda home, doc: repr(doc).encode())
     monkeypatch.setattr(hermes_api, "views", views)
-    monkeypatch.setattr(running, "known", lambda root, start, names: world.has or (running.Known() if start.pid is None else None))
+    monkeypatch.setattr(running, "known", lambda root, start, *names: world.has or (running.Known() if start.pid is None else None))
+    monkeypatch.setattr(running, "folders", lambda root, start: world.folders)
     monkeypatch.setattr(admission, "_answers", answers)
     monkeypatch.setattr("dsp.managed.liveness.gateway_start", lambda root: world.start)
     monkeypatch.setattr(admission, "_LAST", {})
@@ -168,9 +170,9 @@ def test_a_link_that_leads_elsewhere_now_counts_as_changed(world, changed_at):  
         (world.root / name).touch()
         os.utime(world.root / name, (now - 60, now - 60))
     (world.root / ".env").symlink_to(world.root / "old")
-    assert hermes_api.environment_written_since(world.root, now)
+    assert hermes_api.environment_written_since(world.root, now, ())
     os.utime(world.root / ".env", (now - 60, now - 60), follow_symlinks=False)
-    assert not hermes_api.environment_written_since(world.root, now)
+    assert not hermes_api.environment_written_since(world.root, now, ())
 
 
 @pytest.mark.parametrize("name", ["gateway.json", "config.yaml", ".env", "the profile's config.yaml"])
@@ -178,7 +180,7 @@ def test_a_file_that_cannot_be_read_is_not_taken_for_an_empty_one(world, asked, 
     """The gateway may read it, as another user. Up to 4.2.15 only ``gateway.json`` said so."""
     managed = tmp_path / "managed"
     managed.mkdir()
-    monkeypatch.setattr(hermes_api, "_managed_folder", lambda: managed)
+    world.folders = [managed]
     path = hermes_api.config_path(world.root) if "profile" in name else (world.root if name == "gateway.json" else managed) / name
     path.unlink(missing_ok=True)
     assert admission.ask(world.root, {}) == world.answer
@@ -195,10 +197,10 @@ def test_a_file_put_in_place_with_an_old_time_counts_as_changed(world, changed_a
     for file in (".env", "config.yaml"):
         (world.root / file).touch()
         os.utime(world.root / file, (now - 60, now - 60))
-    assert not hermes_api.environment_written_since(world.root, now)
+    assert not hermes_api.environment_written_since(world.root, now, ())
     before = hermes_api.dotenv_looks(world.root)
     changed_at[name] = now
-    assert hermes_api.environment_written_since(world.root, now)
+    assert hermes_api.environment_written_since(world.root, now, ())
     assert (hermes_api.dotenv_looks(world.root) != before) is (name == ".env")
 
 
@@ -218,14 +220,14 @@ def test_a_link_on_the_way_to_a_file_counts_as_the_file_does(world, changed_at, 
     def all_old() -> bool:
         for path in old:
             os.utime(path, (now - 60, now - 60), follow_symlinks=False)
-        return not hermes_api.environment_written_since(world.root, now)
+        return not hermes_api.environment_written_since(world.root, now, ())
     assert all_old()
     (store / "current").unlink()
     (store / "current").symlink_to("two")
-    assert hermes_api.environment_written_since(world.root, now) and all_old()
+    assert hermes_api.environment_written_since(world.root, now, ()) and all_old()
     (store / "two" / ".env").unlink()
     old.remove(store / "two" / ".env")
-    assert hermes_api.environment_written_since(world.root, now) and all_old()
+    assert hermes_api.environment_written_since(world.root, now, ()) and all_old()
 
 
 def test_from_outside_a_dotenv_taken_away_since_the_gateway_started_is_not_guessed(world, asked):  # noqa: F811
@@ -559,9 +561,13 @@ def test_a_gateway_without_a_bot_does_not_hide_the_one_that_may_run(unnamed, mon
     start = _there_is(unnamed, monkeypatch, lock=(False, None) if sign == "no lock" else (True, 8),
                       record="{" if "read" in sign else "")
     assert start.pid is None and f"beside {'process' if 'reached' in sign else 'the one Hermes names'}" in start.unnamed
-    assert "where the gateway runs" in start.unnamed and ("delete" in start.unnamed) is ("reached" not in sign)
+    assert "where the gateway runs" in start.unnamed and ("start the gateway" in start.unnamed) is ("reached" not in sign)
+    assert "or delete" not in start.unnamed
     with pytest.raises(hermes_api.HermesUnavailable, match="beside"):
         _known(unnamed, start=start)
+
+
+NONE = GatewayStart(None, None)
 
 
 def test_the_next_gateway_is_asked_with_what_the_last_was_started_with(gateway, monkeypatch):
@@ -570,20 +576,168 @@ def test_the_next_gateway_is_asked_with_what_the_last_was_started_with(gateway, 
     monkeypatch.setattr(hermes_api, "exported_from_config", lambda name, env: name == "DISCORD_ALLOWED_ROLES")    # by one before
     running.record(gateway.root)
     monkeypatch.setenv("OPS", "1")
-    none = GatewayStart(None, None)
-    assert _known(gateway, start=none) == running.Known(given={"DISCORD_ALLOW_ALL_USERS": "true"})
-    monkeypatch.setenv("OPS", "2")                                          # config.yaml names it: allow_from: '${OPS}'
-    with pytest.raises(hermes_api.HermesUnavailable, match="was started with OPS"):
-        _known(gateway, start=none)
+    assert _known(gateway, start=NONE) == running.Known(given={"DISCORD_ALLOW_ALL_USERS": "true", "OPS": "1"})
     gateway.files = {"OPS": "3"}                                            # .env has it now, and goes first
-    assert _known(gateway, start=none).given == {"DISCORD_ALLOW_ALL_USERS": "true"}
+    assert _known(gateway, start=NONE).unsure is None
+
+
+def test_what_only_this_process_has_is_none_of_the_next_gateway(gateway, monkeypatch):
+    """Up to 4.2.16 what the shell of the command line sets counted for the next gateway as well."""
+    gateway.started = {"PATH": "/bin"}
+    running.record(gateway.root)
+    monkeypatch.setenv("OPS", "1")
+    known = _known(gateway, start=NONE)
+    assert known == running.Known(given={"OPS": None})
+    monkeypatch.setattr(hermes_api, "dotenv_loaded_values", lambda home, name=".env": {})
+    monkeypatch.setattr(hermes_api, "dotenv_values", lambda home, name=".env": {})
+    gateway.started = {"DISCORD_ALLOWED_USERS": "7", "OPS": "1", "PATH": "/here"}                  # this process, now
+    here, there = hermes_api.views(gateway.root, None, (), False, {"OPS"}, known.given)
+    assert here.environment == gateway.started and there.environment == {"PATH": "/here"}
+
+
+UNSURE = {                       # what the record says of the start of the last gateway, and what is said of it
+    "nothing: there is none": (None, "left no record"),
+    "nothing: it cannot be read": ("{", "does not say all"),
+    "nothing: a FIFO is in its place": ("fifo", "does not say all"),
+    "nothing: 4.2.15 wrote it": (lambda told: told.pop("given"), "does not say all"),
+    "not where the administrator's files are: 4.2.16 wrote it": (lambda told: told["given"].pop("managed"), "does not say all"),
+    "that the gateway could not read it": (lambda told: told.update(given=None), "could not read what it was started with"),
+    "nothing of a variable config.yaml names since": (lambda told: told["given"]["named"].pop("OPS"), "started with OPS"),
+    "another value of it": (lambda told: told["given"]["named"].update(OPS="another"), "was started with OPS"),
+}
+
+
+@pytest.mark.parametrize("told", list(UNSURE))
+def test_what_the_record_of_the_last_gateway_does_not_say_is_not_known(gateway, monkeypatch, told):
+    """And that is no sign that nobody gets in: the last role stays, whatever Hermes answers by what is known. Red on 4.2.16."""
     path = hermes_api.plugin_data_dir(gateway.root) / running.FILENAME
-    told = json.loads(path.read_text(encoding="utf-8"))
-    for without in (None, {}, "gone"):                                      # it could not read it, or a version before wrote it
-        path.write_text(json.dumps({**told, "given": without}), encoding="utf-8")
-        assert _known(gateway, start=none) == running.Known()
-    path.unlink()
-    assert _known(gateway, start=none) == running.Known()
+    change, says = UNSURE[told]
+    monkeypatch.setenv("OPS", "1")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if callable(change):
+        change(record)
+        path.write_text(json.dumps(record), encoding="utf-8")
+    else:
+        path.unlink()
+        if change == "fifo":
+            os.mkfifo(path)
+        elif change:
+            path.write_text(change, encoding="utf-8")
+    known = _known(gateway, start=NONE)
+    assert says in known.unsure and "tart the gateway" in known.unsure and "by hand" in known.unsure
+    assert known.given["OPS"] is None and "or delete" not in known.unsure
+    if callable(change) and "managed" in (record.get("given") or {}):
+        assert known.given["DISCORD_ALLOWED_USERS"] == "3"
+
+
+@pytest.mark.parametrize("left", [["5"], []])
+def test_what_is_not_known_of_the_next_gateway_keeps_the_last_role_only(world, monkeypatch, left):  # noqa: F811
+    """Another role on the list keeps everybody else out, whatever the gateway is started with."""
+    told = {"before": {"everyone": None, "roles": ["4", *left]}, "after": {"everyone": None, "roles": left}}
+    monkeypatch.setattr(checker, "Process", lambda *a, **k: SimpleNamespace(
+        tell=lambda order: SimpleNamespace(answer=told, why=None), end=lambda: None))
+    question = admission._Question({}, frozenset(), [hermes_api.View({}, None, None)], "", "it is not known")
+    assert admission._answers(world.root, question) == (Answer(roles=frozenset(left)) if left else Answer(unknown="it is not known"))
+
+
+@pytest.mark.parametrize("place", ["a .env", "the top of config.yaml"])
+def test_a_variable_on_the_way_to_what_lets_people_in_counts(gateway, monkeypatch, place):
+    """``.env`` sets a gate by ``${NAME}``, or what config.yaml names. What it stands for here is in what was read of the files."""
+    if place == "a .env":
+        (gateway.root / ".env").write_text("DISCORD_ALLOW_ALL_USERS=${A}\nexport A='${EVERY}'\nOTHER=${MORE}\n", encoding="utf-8")
+        names, way = set(), {"A", "EVERY"}
+    else:
+        (gateway.root / "config.yaml").write_text("discord: {allow_all_users: '${A}'}\nA: ${EVERY}\nB: ${MORE}\n", encoding="utf-8")
+        names, way = {"A"}, {"EVERY"}
+    assert hermes_api.named_on_the_way(gateway.root, names, []) == way
+    gateway.files = {"A": "x"} if place == "a .env" else {}
+    with pytest.raises(hermes_api.HermesUnavailable, match="is started with EVERY, which.*Start the gateway"):
+        running.known(gateway.root, NONE, names, way)
+    gateway.started = {"PATH": "/bin"}
+    running.record(gateway.root)
+    assert running.known(gateway.root, NONE, names, way).unsure is None
+    monkeypatch.setenv("EVERY", "yes")
+    with pytest.raises(hermes_api.HermesUnavailable, match="was started with EVERY"):
+        running.known(gateway.root, NONE, names, way)
+    (hermes_api.plugin_data_dir(gateway.root) / running.FILENAME).unlink()
+    with pytest.raises(hermes_api.HermesUnavailable, match="left no record.*names EVERY"):
+        running.known(gateway.root, NONE, names, way)
+
+
+@pytest.fixture
+def administrator(gateway, monkeypatch, tmp_path):
+    """Hermes' ``managed_scope`` for this process, and a gateway that went by ``there`` (None: by no folder)."""
+    monkeypatch.setitem(sys.modules, "hermes_cli", ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.managed_scope", ModuleType("hermes_cli.managed_scope"))
+    scope = sys.modules["hermes_cli"].managed_scope = sys.modules["hermes_cli.managed_scope"]
+    monkeypatch.setenv(hermes_api.MANAGED_DIR, str(tmp_path / "etc"))
+    monkeypatch.setenv("OPS", "1")
+
+    def went_by(there) -> None:
+        scope.get_managed_dir = lambda: there
+        running.record(gateway.root)
+    return went_by
+
+
+def test_the_administrators_folder_is_the_last_gateways(gateway, administrator, tmp_path):
+    """Its service names it, and this process does not know it, or has another. Up to 4.2.16 there was none then."""
+    etc, there = tmp_path / "etc", tmp_path / "there"
+    there.mkdir()
+    administrator(None)
+    assert running.folders(gateway.root, NONE) == [] and hermes_api.MANAGED_DIR not in _known(gateway, start=NONE).given
+    etc.mkdir()                                                             # made since, or for this process alone
+    known = _known(gateway, start=NONE)
+    assert running.folders(gateway.root, NONE) == [etc] and known.unsure is None
+    assert not Path(known.given[hermes_api.MANAGED_DIR]).exists()
+    administrator(etc)
+    assert hermes_api.MANAGED_DIR not in _known(gateway, start=NONE).given
+    administrator(there)
+    known = _known(gateway, start=NONE)
+    assert running.folders(gateway.root, NONE) == [etc, there] and known.given[hermes_api.MANAGED_DIR] == str(there)
+    assert known.unsure is None
+    there.rename(tmp_path / "elsewhere")
+    for _ in range(2):                                                      # none here, another one here
+        known = _known(gateway, start=NONE)
+        assert running.folders(gateway.root, NONE) == [etc] and f"folder {there}, which is not the same here" in known.unsure
+        assert "as its user" in known.unsure and "by hand" in known.unsure
+        there.mkdir(exist_ok=True)
+
+
+def test_an_administrators_folder_that_cannot_be_looked_at_is_not_none(gateway, administrator, tmp_path, monkeypatch):
+    """The gateway may look at it, as another user. ``Path.is_dir`` says that it is none."""
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    administrator(etc)
+    real = os.stat
+
+    def refused(path, *args, **more):
+        if str(path) == str(etc):
+            raise PermissionError(13, "no")
+        return real(path, *args, **more)
+    monkeypatch.setattr(hermes_api.os, "stat", refused)
+    with pytest.raises(hermes_api.HermesUnavailable, match="cannot be looked at.*as the gateway's user"):
+        running.folders(gateway.root, NONE)
+    assert "cannot be looked at" in _known(gateway, start=NONE).unsure
+
+
+@pytest.mark.parametrize("bot", [False, True])
+def test_a_gateway_without_a_bot_is_not_the_one_that_starts_next(gateway, monkeypatch, bot):
+    """Hermes' dashboard starts one for its sessions; its environment is not what the bot's service gives. Red on 4.2.16."""
+    monkeypatch.setenv("OPS", "1")
+    monkeypatch.setattr(hermes_api, "serves_no_bot", lambda home, pid: not bot)
+    gateway.started = {"OPS": "1", "DISCORD_ALLOW_ALL_USERS": "true"}
+    running.record(gateway.root)
+    other = GatewayStart(os.getpid() + 1, 300.0, ())
+    assert _known(gateway, start=other) == (None if bot else running.Known(given=dict(gateway.started)))
+    (hermes_api.plugin_data_dir(gateway.root) / running.FILENAME).unlink()
+    known = _known(gateway, start=other)
+    assert known is None if bot else "left no record" in known.unsure
+
+
+def test_a_gateway_without_a_bot_is_known_by_its_command_line(world, monkeypatch):  # noqa: F811
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(Process=lambda pid: SimpleNamespace(
+        cmdline=lambda: ["python", "-m", "hermes_cli.main", "gateway", "run", *(["--sessions-only"] if pid == 5 else [])])))
+    assert hermes_api.serves_no_bot(world.root, 5) and not hermes_api.serves_no_bot(world.root, 6)
 
 
 def test_an_environment_a_gateway_cannot_read_of_itself_leaves_the_rest_of_its_record(gateway, monkeypatch):
