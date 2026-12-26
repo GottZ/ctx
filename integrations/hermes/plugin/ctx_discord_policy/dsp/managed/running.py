@@ -71,7 +71,8 @@ def record(root: Path) -> None:
         files = [content or b"" for name, content in hermes_api.files_beside_config(root) if not name.endswith(".env")]
         names = hermes_api.named_by_gates([*files, hermes_api.read_small(config, limit=sys.maxsize) if config.is_file() else b""])
         told = {"pid": pid, "started_at": started, "mark": hermes_api.process_mark(pid), "system": hermes_api.system_start(),
-                "lock": hermes_api.own_gateway_lock(root), "given": _given(salt, names), "salt": salt, "first": first, "last": looks, "held": [
+                "lock": hermes_api.own_gateway_lock(root), "given": _given(salt, names), "salt": salt, "first": first,
+                "last": looks, "held": [
             {"how": has.how, "dotenv": has.dotenv, "gates": has.gates,
              "named": {name: _digest(salt, name, has.environment.get(name)) for name in sorted(names)}} for has in _held(root)]}
         if told != before:

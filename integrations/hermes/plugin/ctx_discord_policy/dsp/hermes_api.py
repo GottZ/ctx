@@ -2762,7 +2762,7 @@ def last_state(home: os.PathLike | str) -> tuple[Optional[tuple[Any, Any]], Opti
     writes it: :func:`process_mark`), None where none can be read; and whether it has ended, None where that cannot be told.
 
     It has where nobody wrote the file for longer than Hermes grants one that runs (``runtime_status_is_stale``): a gateway
-    writes it every minute, and anew where it is gone. The time is the file's own, not the one written in it, which a copy put
+    writes it with each round of its housekeeping, once a minute, and anew where it is gone. The time is the file's own, not the one written in it, which a copy put
     back keeps; for a file that is not there, that of its folder (:func:`_file_times`). It has at once where the file says
     "stopped", is as that gateway left it, and ``gateway.pid`` is gone, too. A process seen or not seen here says nothing: it
     can be one of another container."""
