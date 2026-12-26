@@ -230,6 +230,9 @@ def paused_outside(world) -> dict:
     said = on_the_command_line(0 if "NOT_NAMED" in os.environ else os.getpid())
     if other is not None:
         other.kill()
+    if "STOPS" in os.environ:                                       # as Hermes ends one that is told to stop
+        (ROOT / "gateway.pid").unlink()
+        write_runtime_status(gateway_state="stopped")
     return {"said": said, "before": before, "after": who_comes_in(world, 350), "roles": roles()}
 
 

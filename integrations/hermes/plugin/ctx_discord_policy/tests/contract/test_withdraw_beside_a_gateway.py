@@ -4,6 +4,7 @@ Split off so that no part of the suite nears its time limit (``parts.json``)."""
 
 from __future__ import annotations
 
+import json
 import time
 
 import pytest
@@ -101,6 +102,18 @@ def test_a_gateway_for_the_dashboards_sessions_does_not_hide_the_bots(root):  # 
     out = gateway(root, "paused_outside", NOT_NAMED="1", TAKEN_AWAY=LOCK, WITHOUT_A_BOT="1", **environment, **_since(written))
     assert out["before"]["stranger"] is False and out["after"]["stranger"] is False, out
     assert GUILD in out["roles"] and "beside the one Hermes names" in out["said"], out
+
+
+@pytest.mark.parametrize("ended", ["by itself", "with the machine"])
+def test_a_gateway_that_stopped_is_over_also_after_the_machine_was_started_anew(root, ended):  # noqa: F811
+    """What it wrote as it stopped says so; of one that went down with the machine, nothing does until one is started."""
+    _discord(root)
+    assert GUILD in gateway(root, "paused_outside", NOT_NAMED="1", **({"STOPS": "1"} if "itself" in ended else {}))["roles"]
+    record = json.loads((root / RECORD).read_text(encoding="utf-8"))
+    (root / RECORD).write_text(json.dumps({**record, "system": "another start"}), encoding="utf-8")
+    out = gateway(root, "once_it_is_over")
+    assert out["said"].startswith("paused" if "itself" in ended else "refused:"), out
+    assert "itself" in ended or "start the gateway" in out["said"] and "by hand" in out["said"], out
 
 
 def test_once_the_gateway_is_over_the_command_line_goes_on(root):  # noqa: F811

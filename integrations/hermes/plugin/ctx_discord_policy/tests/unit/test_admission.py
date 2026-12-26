@@ -1191,3 +1191,10 @@ def test_a_gateway_that_stopped_is_over_also_after_the_machine_was_started_anew(
     start = _there_is(unnamed, monkeypatch, system="another start")
     assert (start == GatewayStart(None, None)) is (by == "itself")
     assert by == "itself" or "by hand" in start.unnamed
+
+
+def test_a_process_that_gives_no_answer_leaves_a_way_out(world, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(checker, "Process", lambda *a, **k: SimpleNamespace(
+        tell=lambda order: SimpleNamespace(answer=None, why="it ended with status 1"), end=lambda: None))
+    question = admission._Question({}, frozenset(), [hermes_api.View({}, None, None)], "")
+    assert admission._answers(world.root, question) == Answer(unknown=f"it ended with status 1. Do it again. {hermes_api.BY_HAND}")
