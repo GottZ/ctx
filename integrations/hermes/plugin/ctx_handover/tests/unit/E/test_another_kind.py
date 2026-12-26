@@ -28,13 +28,16 @@ def _away(path: Path) -> None:
 
 
 def _put(root: Path, what: dict[str, str]) -> None:
-    """``{path: text}``: a file with that text; ``-> x`` makes a link to ``x``, ``db`` and ``db, log`` a database."""
+    """``{path: text}``: a file with that text; ``-> x`` makes a link to ``x``, ``= x`` a copy of it with its time,
+    ``db`` and ``db, log`` a database."""
     for rel, text in what.items():
         path = root / rel
         _away(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         if text.startswith("-> "):
             path.symlink_to(text[3:])
+        elif text.startswith("= "):
+            shutil.copy2(root / text[2:], path)
         elif text.startswith("db"):
             _left_by_a_crash(path, str(root))
             if text == "db":
@@ -56,6 +59,12 @@ KINDS = {  # how the project travels, does git know what is in it, what lies her
         {"data/app.db": "db, log", "other/app.db": ""},
         {"data": "-> other"},
     ),
+    "a link to an old copy of the log for the folder": (
+        REPO,
+        True,
+        {"data/app.db": "db, log", "other/app.db": "older\n", "other/app.db-wal": "= data/app.db-wal"},
+        {"data": "-> other"},
+    ),
     "a link to itself for the folder": (REPO, True, DB, {"data": "-> data"}),
     "a folder for the database": (REPO, False, DB, {"data/app.db": "", "data/app.db/x": "there\n"}),
     "a folder for the log": (REPO, False, DB, {"data/app.db-wal": "", "data/app.db-wal/x": "there\n"}),
@@ -69,7 +78,9 @@ KINDS = {  # how the project travels, does git know what is in it, what lies her
 }
 
 
-LIKE_THE_FIRST = [name for name in KINDS if name.startswith(("a file for the folder of", "a file for a", "a link to"))]
+LIKE_THE_FIRST = [
+    name for name in KINDS if name.startswith(("a file for the folder of", "a file for a", "a link to itself"))
+]
 
 
 class _Kinds:
@@ -205,9 +216,11 @@ def test_git_a_database_does_not_arrive_where_its_folder_is_none(trip, tmp_path,
 
 @pytest.mark.parametrize("since", ["a file", "a link that leads nowhere", "a link to itself", "nothing"])
 @pytest.mark.parametrize("then", ["goes on", "is taken back"])
-def test_folder_what_somebody_put_in_the_place_of_one(trip, tmp_path, monkeypatch, since, then):  # noqa: F811
+@pytest.mark.parametrize("used", [False, True])
+def test_folder_what_somebody_put_in_the_place_of_one(trip, tmp_path, monkeypatch, since, then, used):  # noqa: F811
     """The version from before is in its backup when Hermes is stopped. Nothing can go back into a file; the message
-    says what to move away, and then it can. A folder that is gone is made anew."""
+    says what to move away, and then it can. A folder that is gone is made anew. ``used``: a program went on with the
+    version from before."""
     case = _Case(trip, FOLDER, tmp_path, "both")
     t = case.ready()
     before, txn = tree_digest(t.a / "data"), t.prepare_back()
@@ -220,6 +233,8 @@ def test_folder_what_somebody_put_in_the_place_of_one(trip, tmp_path, monkeypatc
         patch.setattr(exchange, "put", dies)
         forward()
     shutil.rmtree(t.a / "data")
+    if used:
+        os.utime(dict(txn.items[0].state.backups)[case.db], (1, 1))
     if since != "nothing":
         _put(t.a, {"data": {"a file": "mine\n", "a link to itself": "-> data"}.get(since, "-> nowhere")})
     ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()

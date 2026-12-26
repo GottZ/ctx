@@ -1674,8 +1674,10 @@ def _refuse_companions(
         since = _step(git, where, base, received, cwd=cwd, spec=spec, env=env).keys() - received.held
         group = companions.groups(repo, {*received.held, *since, *changes})
         both = {group[p] for p in received.held} & {group[p] for p in changes}
-        for path in sorted(p for p in since if group[p] in both):
-            stayed = min(p for p in received.held if group[p] == group[path])
+        sent = sorted(p for p in since if group[p] in both)
+        # what git does not track there and stays does not arrive in another version, but not at all
+        old = _tree_entries(git, where, received.worktree_tree, cwd=cwd, spec=spec, env=env) if sent else {}
+        for path, stayed in ((p, h) for p in sent for h in sorted(received.held & old.keys()) if group[p] == group[h]):
             raise ConflictError(
                 f"the other machine held back changes to {display_path(stayed)!r} and sent those to "
                 f"{display_path(path)!r}, and the two make one database",
@@ -3106,13 +3108,12 @@ def _give_back(
     kept = _held(where / "old") & changes.keys()
     away = {p: os.path.join(old, p) for p in kept}
     group = companions.groups(repo, changes, away)
-    there = _placed(root, kept)
-    twice = {p for p in there if exchange.same(os.path.join(root, p), away[p])}  # at its place still, or again
+    twice = {p for p in kept if exchange.same(os.path.join(root, p), away[p])}  # at its place still, or again
     for p in {p for p in twice if companions.order(p)}:  # there a program finds it
         os.unlink(away.pop(p))
         kept.discard(p)
         twice.discard(p)
-    for p in there & kept - twice:
+    for p in _placed(root, kept - twice):
         exchange.clear(exchange.Part(p, os.path.join(root, p), away[p]))
     known = companions.stamps(repo, sorted(changes))
     opened = {p for p in _opened(git, repo, state, received, spec, alt) if group[p] not in late}

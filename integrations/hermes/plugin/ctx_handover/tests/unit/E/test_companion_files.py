@@ -278,6 +278,18 @@ def test_a_part_the_other_machine_has_and_did_not_send(trip, kind):  # noqa: F81
 
 
 @KINDS
+def test_a_database_whose_log_is_too_large_there_travels_without_it(trip, kind):  # noqa: F811
+    """No other version of the log arrives, and none is here."""
+    t = _project(trip, kind, ignored="nothing\n")
+    _files(t.a, {"sales.duckdb": "one\n"})
+    t.go()
+    _files(t.b, {"sales.duckdb": "two\n", "sales.duckdb.wal": "of two\n" * 90_000})
+    t.cfg = make_cfg(t.home, t.hermes_home, max_file_bytes=500_000)
+    assert t.back() == t.a, t.warnings
+    assert (t.a / "sales.duckdb").read_text() == "two\n" and not (t.a / "sales.duckdb.wal").exists()
+
+
+@KINDS
 def test_a_log_that_arrives_does_not_go_beside_a_database_of_this_machine(trip, tmp_path, kind):  # noqa: F811
     t = _project(trip, kind, ignored="*.db\n")
     _with_log(t.a / "app.db").close()
