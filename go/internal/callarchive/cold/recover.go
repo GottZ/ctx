@@ -106,8 +106,10 @@ func Tidy(ctx context.Context, o Options) error {
 //
 // Its files are in the place that was in use when it began, the last one that
 // had been entered by then: places follow one another. If that is not p any
-// more, they cannot be removed from here, and a warning names them.
-func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place) error {
+// more, they cannot be removed from here: a warning names them, and the attempt
+// stays in the catalog, where deletions and the report find it. Only a run that
+// packs the same day, which begins at day, takes its place there.
+func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place, day time.Time) error {
 	rows, err := pool.Query(ctx, `SELECT c.id::text, c.attempt::text, c.range_start, c.part, c.generation + 1,
 	    coalesce((SELECT CASE WHEN s.id <> $1::uuid THEN s.place END FROM context_call_archive_stores s WHERE s.created_at <= c.created_at ORDER BY s.created_at DESC LIMIT 1), '')
 	   FROM context_call_archive_cold c WHERE c.state = 'packing' AND c.attempt IS NOT NULL ORDER BY c.range_start, c.part`, p.id)
@@ -127,7 +129,10 @@ func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 	}
 	for _, a := range stopped {
 		if a.elsewhere != "" {
-			slog.Warn("call archive: a packing attempt stopped in a place that is retired; remove these files there, if they exist", "place", a.elsewhere, "files", a.names())
+			slog.Warn("call archive: a packing attempt stopped in a place that is retired; remove these files there, if they exist, and then its row in context_call_archive_cold", "place", a.elsewhere, "files", a.names(), "id", a.archive)
+			if !a.start.Equal(day) {
+				continue
+			}
 		}
 		published, e := discard(ctx, pool, p, a.attempt)
 		err = errors.Join(err, e)

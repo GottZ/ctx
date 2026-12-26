@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"os"
 	"slices"
 	"time"
 
@@ -83,15 +84,15 @@ func Drop(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		return nil, refuse("the file of %s, %s, is in another place (%s) than this instance's (%s): it cannot be checked from here", name, have.File, have.Place, r.place.dir)
 	}
 	// A round that finds the day changed starts anew. Deletions take rows, so
-	// each of these finds more of them gone than the one before; one that does
+	// each of these ends with more of them gone than the one before; one that does
 	// not has another cause, and that could go on for ever.
-	for n, before := 1, 0; ; n++ {
-		stats, gone, err := r.dropRound(ctx, have)
+	for n, before := 1, int64(0); ; n++ {
+		stats, err := r.dropRound(ctx, have)
 		if errors.Is(err, errChanged) && ctx.Err() == nil {
-			if n > 1 && gone <= before {
+			if n > 1 && stats.ErasedRows <= before {
 				return nil, refuse("the rows or the file of %s keep changing while the day is dropped (%v)", name, err)
 			}
-			before = gone
+			before = stats.ErasedRows
 			continue
 		}
 		if err != nil {
@@ -109,58 +110,61 @@ func Drop(ctx context.Context, o Options, day time.Time) (*Result, error) {
 	}
 }
 
-// dropRound takes the day through the four steps once. gone is how many rows
-// of the file the table did not have.
-func (r *run) dropRound(ctx context.Context, have *Result) (stats *DropStats, gone int, err error) {
+// dropRound takes the day through the four steps once. Whatever it comes to,
+// stats.ErasedRows are the rows of the file that it found gone from the table.
+func (r *run) dropRound(ctx context.Context, have *Result) (stats *DropStats, err error) {
+	stats = &DropStats{}
 	c, err := r.findChunk(ctx)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, 0, refuse("the table has no chunk of %s any more, and no drop of the packed day took it", r.start.Format(time.DateOnly))
+		return stats, refuse("the table has no chunk of %s any more, and no drop of the packed day took it", r.start.Format(time.DateOnly))
 	}
 	if err != nil {
-		return nil, 0, err
+		return stats, err
 	}
 	if err := noDump(ctx, r.Pool); err != nil {
-		return nil, 0, err
+		return stats, err
 	}
 	began := time.Now()
-	stats = &DropStats{}
+	which, _ := r.place.Stat(have.File) // that it is not there, readFile finds
 	inFile, lost, err := r.readFile(ctx, have)
 	if err != nil {
-		return stats, 0, err
+		return stats, err
 	}
 	stats.VerifyMS = time.Since(began).Milliseconds()
 	if err := r.test.dropStep(1, nil); err != nil {
-		return stats, 0, err
+		return stats, err
 	}
 
 	began = time.Now()
 	same, err := r.compare(ctx, inFile)
 	if err != nil {
-		return stats, 0, err
+		return stats, err
 	}
-	gone = len(inFile) - same
-	stats.CompareMS, stats.ErasedRows = time.Since(began).Milliseconds(), int64(gone)
+	stats.CompareMS, stats.ErasedRows = time.Since(began).Milliseconds(), int64(len(inFile)-same)
 	if err := r.test.dropStep(2, nil); err != nil {
-		return stats, gone, err
+		return stats, err
 	}
 
-	if gone != len(lost) {
-		return stats, gone, fmt.Errorf("%w: rows were deleted or put back while the file was read", errChanged)
+	if stats.ErasedRows != int64(len(lost)) {
+		return stats, fmt.Errorf("%w: rows were deleted or put back while the file was read", errChanged)
 	}
 	if err := r.named(ctx, have, lost); err != nil {
-		return stats, gone, err
-	}
-	if n, err := r.place.Size(have.File); err != nil || n != have.FileBytes {
-		return stats, gone, fmt.Errorf("%w: the file is not what was read (%d bytes, %v)", errChanged, n, err) //nolint:errorlint // the next round finds it
+		return stats, err
 	}
 	if err := r.test.dropStep(3, nil); err != nil {
-		return stats, gone, err
+		return stats, err
+	}
+	// The comparison took as long as the reading. The name has to be that of the
+	// file that was read, untouched; if not, the next round reads what is there now.
+	// What happens to it from here on is like what happens after the COMMIT.
+	if now, err := r.place.Stat(have.File); err != nil || which == nil || !os.SameFile(which, now) || which.Size() != now.Size() || !which.ModTime().Equal(now.ModTime()) {
+		return stats, fmt.Errorf("%w: the file is not the one that was read (%v)", errChanged, err) //nolint:errorlint // the next round finds it
 	}
 	err = r.dropOnce(ctx, have, c, inFile, same, stats)
 	if err == nil {
 		err = r.test.dropStep(7, nil)
 	}
-	return stats, gone, err
+	return stats, err
 }
 
 // noDump refuses while a pg_dump of this database runs: it has read the list of
@@ -199,6 +203,7 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 	}
 	defer func() { _ = f.Close() }()
 	inFile, lost := map[uuid.UUID]fileRow{}, map[uuid.UUID]goneRow{}
+	r.columns = map[string]bool{}
 	idx, err := arcfile.Read(f, arcfile.ReaderOptions{Memory: r.Memory}, func(row *arcfile.Row) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -207,7 +212,7 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 		if err != nil {
 			return err
 		}
-		sum, err := sumOf(row.Columns, row.Request, row.Response, row.Inputs)
+		sum, err := sumOf(r.columns, row.Columns, row.Request, row.Response, row.Inputs)
 		if err != nil {
 			return fmt.Errorf("row %s: %w", id, err)
 		}
@@ -267,7 +272,8 @@ func goneOf(row *arcfile.Row) goneRow {
 // bodies. contentOf takes in who owned the scopes and who made the call, which
 // changes after the file was written and is no part of the row. A column that is
 // NULL counts as one that is not there: a migration may have added it since.
-func sumOf(columns json.RawMessage, bodies ...[]byte) (sum [sha256.Size]byte, err error) {
+// The names go into named, with whether the column has a value.
+func sumOf(named map[string]bool, columns json.RawMessage, bodies ...[]byte) (sum [sha256.Size]byte, err error) {
 	var cols map[string]jsontext.Value
 	if err := jsonv2.Unmarshal(columns, &cols, jsontext.AllowDuplicateNames(true)); err != nil {
 		return sum, fmt.Errorf("columns: %w", err)
@@ -283,7 +289,7 @@ func sumOf(columns json.RawMessage, bodies ...[]byte) (sum [sha256.Size]byte, er
 	}
 	for _, name := range slices.Sorted(maps.Keys(cols)) {
 		v := cols[name]
-		if v.Kind() == 'n' {
+		if named[name] = v.Kind() != 'n'; !named[name] {
 			continue
 		}
 		if err := v.Format(jsontext.AllowDuplicateNames(true)); err != nil {
@@ -326,11 +332,17 @@ func (r *run) compare(ctx context.Context, inFile map[uuid.UUID]fileRow) (same i
 		if err != nil {
 			return err
 		}
-		sum, err := sumOf(row.Meta, row.Request, row.Response, row.Inputs)
+		named := map[string]bool{}
+		sum, err := sumOf(named, row.Meta, row.Request, row.Response, row.Inputs)
 		if err != nil {
 			return fmt.Errorf("call archive: row %s: %w", id, err)
 		}
 		if sum != f.content {
+			for name, value := range named {
+				if _, known := r.columns[name]; value && !known {
+					return refuse("the table has a column %q that no row of the file has: a release added it after %s was packed, and it would be lost with the day, which stays in the table", name, r.start.Format(time.DateOnly))
+				}
+			}
 			return refuse("row %s has another content in the table than in the file: it was changed after %s was packed, and the day stays in the table", id, r.start.Format(time.DateOnly))
 		}
 		f.inTable, f.version = true, raw.Version
@@ -426,7 +438,7 @@ func (r *run) dropOnce(ctx context.Context, have *Result, c chunk, inFile map[uu
 			return err
 		}
 		stats.WaitMS = time.Since(began).Milliseconds()
-		return r.takeOut(within, tx, locks, have, c, inFile, same)
+		return r.takeOut(within, tx, locks, have, c, inFile, same, stats)
 	})
 	defer stop()
 	stats.LockMS = time.Since(held).Milliseconds()
@@ -472,11 +484,12 @@ func lockDay(ctx context.Context, locks *record.Locks, have *Result, c chunk) er
 
 // takeOut drops the chunk, with every lock held, puts back what no file has and
 // enters the state.
-func (r *run) takeOut(ctx context.Context, tx pgx.Tx, locks *record.Locks, have *Result, c chunk, inFile map[uuid.UUID]fileRow, same int) error {
+func (r *run) takeOut(ctx context.Context, tx pgx.Tx, locks *record.Locks, have *Result, c chunk, inFile map[uuid.UUID]fileRow, same int, stats *DropStats) error {
 	if err := noDump(ctx, tx); err != nil {
 		return err
 	}
-	late, ids, err := r.lateIn(ctx, tx, inFile, same)
+	late, ids, missing, err := r.lateIn(ctx, tx, inFile, same)
+	stats.ErasedRows += int64(missing)
 	if err != nil {
 		return err
 	}
@@ -516,11 +529,12 @@ func (r *run) takeOut(ctx context.Context, tx pgx.Tx, locks *record.Locks, have 
 
 // lateIn holds the rows of the table against the file once more, now that
 // nobody can change them: those of the file, same of them, are there in the
-// version that was compared, and every other row came late.
-func (r *run) lateIn(ctx context.Context, tx pgx.Tx, inFile map[uuid.UUID]fileRow, same int) (late lateRows, ids []uuid.UUID, err error) {
+// version that was compared, and every other row came late. missing are those
+// of them that are gone.
+func (r *run) lateIn(ctx context.Context, tx pgx.Tx, inFile map[uuid.UUID]fileRow, same int) (late lateRows, ids []uuid.UUID, missing int, err error) {
 	found, err := tx.Query(ctx, `SELECT t.id, t.xmin, t.created_at FROM context_call_archive t WHERE `+inRange, r.start, r.end)
 	if err != nil {
-		return late, nil, fmt.Errorf("the rows of the day: %w", err)
+		return late, nil, 0, fmt.Errorf("the rows of the day: %w", err)
 	}
 	var id uuid.UUID
 	var version uint32
@@ -538,12 +552,12 @@ func (r *run) lateIn(ctx context.Context, tx pgx.Tx, inFile map[uuid.UUID]fileRo
 		}
 		return nil
 	}); err != nil {
-		return late, nil, fmt.Errorf("the rows of the day: %w", err)
+		return late, nil, 0, fmt.Errorf("the rows of the day: %w", err)
 	}
 	if same != 0 {
-		return late, nil, fmt.Errorf("%w: %d rows are gone", errChanged, same)
+		return late, nil, same, fmt.Errorf("%w: %d rows are gone", errChanged, same)
 	}
-	return late, ids, nil
+	return late, ids, 0, nil
 }
 
 // putBack puts the late rows into the table again, where they make a new chunk,

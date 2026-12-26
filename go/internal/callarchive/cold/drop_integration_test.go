@@ -27,6 +27,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 func (f *packFixture) drop(t testing.TB, h testHooks) *Result {
@@ -233,6 +234,9 @@ func TestDropRefuses(t *testing.T) {
 		"a row went without an order": {func(t *testing.T, f *packFixture, _ *Result) {
 			f.exec(t, `DELETE FROM context_call_archive WHERE created_at = $1`, packDay)
 		}, "lacks 1 of the 12 rows", "present"},
+		"a release added a column": {func(t *testing.T, f *packFixture, _ *Result) {
+			f.exec(t, `ALTER TABLE context_call_archive ADD COLUMN zz_null TEXT, ADD COLUMN zz_new INT NOT NULL DEFAULT 7`)
+		}, `has a column "zz_new"`, "present"},
 		"every row went without an order": {func(t *testing.T, f *packFixture, _ *Result) {
 			f.exec(t, `DELETE FROM context_call_archive WHERE created_at >= $1 AND created_at < $2`, packDay, packDay.AddDate(0, 0, 1))
 		}, "lacks 12 of the 12 rows", "present"},
@@ -260,6 +264,44 @@ func TestDropRefuses(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a column without a value", func(t *testing.T) {
+		f := newPackFixture(t)
+		ids := f.seed(t, 12)
+		f.pack(t, testHooks{})
+		f.exec(t, `ALTER TABLE context_call_archive ADD COLUMN zz_null TEXT`)
+		f.drop(t, testHooks{})
+		f.once(t, ids)
+	})
+	// The comparison takes as long as the reading: what has the name then has to
+	// be the file that was read.
+	for at := 1; at <= 3; at++ {
+		t.Run(fmt.Sprintf("exchanged after step %d", at), func(t *testing.T) {
+			f := newPackFixture(t)
+			f.seed(t, 12)
+			res := f.pack(t, testHooks{})
+			var once bool
+			f.stays(t, f.options(testHooks{dropped: func(n int, _ pgx.Tx) error {
+				if n != at || once {
+					return nil
+				}
+				once = true
+				b := must(os.ReadFile(file(f, res)))
+				b[len(b)/2] ^= 1
+				return errors.Join(os.WriteFile(file(f, res)+".new", b, 0o600), os.Rename(file(f, res)+".new", file(f, res)))
+			}}), "is damaged")
+		})
+	}
+	t.Run("the copy is given up while it is compared", func(t *testing.T) {
+		f := newPackFixture(t)
+		f.seed(t, 12)
+		f.pack(t, testHooks{})
+		f.stays(t, f.options(testHooks{dropped: func(n int, _ pgx.Tx) error {
+			if n == 3 {
+				f.exec(t, `UPDATE context_call_archive_copies SET state = 'removed'`)
+			}
+			return nil
+		}}), "not as it was a moment ago")
+	})
 	t.Run("the directory", func(t *testing.T) {
 		f := newPackFixture(t)
 		f.seed(t, 12)
@@ -378,6 +420,27 @@ func TestDeletedWhileDropping(t *testing.T) {
 			}
 			f.once(t, ids)
 		}
+	})
+	t.Run("one after the other", func(t *testing.T) {
+		f := newPackFixture(t)
+		ids := f.seed(t, 30)
+		f.pack(t, testHooks{})
+		round := 0
+		res := f.drop(t, testHooks{dropped: func(n int, _ pgx.Tx) error {
+			if n == 1 {
+				if round++; round == 1 {
+					f.clear(t, "pk-a")
+				}
+			}
+			if n == 2 && round == 2 {
+				f.clear(t, "pk-b")
+			}
+			return nil
+		}})
+		if round != 3 || res.Drop.ErasedRows != 20 {
+			t.Errorf("%d rounds, %+v", round, res.Drop)
+		}
+		f.once(t, ids)
 	})
 	t.Run("behind the lock", func(t *testing.T) {
 		f := newPackFixture(t)
@@ -735,6 +798,28 @@ func TestDeletionsNameAStoppedAttempt(t *testing.T) {
 	f.nothingPacked(t)
 	if got := *f.clear(t, "pk-b").ColdArchives; got != (store.ColdArchives{}) {
 		t.Errorf("afterwards: %+v", got)
+	}
+}
+
+// TestTidyKeepsWhatItCannotRemove: the files of an attempt that stopped in a
+// place that is retired since are out of reach. Deletions go on counting them.
+func TestTidyKeepsWhatItCannotRemove(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	f.child(t, 5).kill()
+	until(t, "the dead run's lock is free", func() bool { return f.runLockFree(t) })
+	f.exec(t, `UPDATE context_call_archive_stores SET retired_at = now()`)
+	old := f.dir
+	f.dir = testtree.Scratch(t)
+	if err := Tidy(context.Background(), f.options(testHooks{})); err != nil {
+		t.Fatal(err)
+	}
+	if got := *f.clear(t, "pk-b").ColdArchives; got != (store.ColdArchives{Unpublished: 1}) {
+		t.Errorf("%+v, and the files are still in %s", got, old)
+	}
+	// Another day is packed beside it.
+	if res, err := Pack(context.Background(), f.options(testHooks{}), packDay.AddDate(0, 0, 1)); err != nil {
+		t.Errorf("%+v %v", res, err)
 	}
 }
 

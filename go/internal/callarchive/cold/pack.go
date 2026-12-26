@@ -63,7 +63,8 @@ func read(sums map[uuid.UUID]rowSum) (n int) {
 type run struct {
 	Options
 	start, end time.Time
-	place      *place // nil: not opened yet
+	place      *place          // nil: not opened yet
+	columns    map[string]bool // Drop: those that the rows of the file have
 	closePlace func()
 	sums       map[uuid.UUID]rowSum // of the last attempt
 }
@@ -153,7 +154,7 @@ func (r *run) open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := clearStopped(ctx, r.Pool, p); err != nil {
+	if err := clearStopped(ctx, r.Pool, p, r.start); err != nil {
 		closePlace()
 		return err
 	}

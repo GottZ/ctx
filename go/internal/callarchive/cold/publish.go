@@ -105,9 +105,9 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 		if err := stillMine(tag); err != nil {
 			return err
 		}
-		if n, err := r.place.Size(a.file()); err != nil {
+		if st, err := r.place.Stat(a.file()); err != nil {
 			return fmt.Errorf("%w: %w", errSuperseded, err)
-		} else if n != idx.File.Bytes {
+		} else if n := st.Size(); n != idx.File.Bytes {
 			return fmt.Errorf("%w: its file has %d bytes, not %d", errSuperseded, n, idx.File.Bytes)
 		}
 		if _, err := tx.Exec(ctx, record.EraseLockSQL); err != nil {

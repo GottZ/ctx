@@ -62,6 +62,7 @@ func Waited(err error) bool {
 // archiveDay is one chunk of the archive, and what its files say about it.
 type archiveDay struct {
 	start, end time.Time
+	chunk      string // the table of the day, quoted
 	file       string // "", filePacked or fileLate
 }
 
@@ -75,7 +76,7 @@ const (
 	// empty or expired is no file any more: its day counts as one without.
 	publishedOfSQL = `SELECT CASE WHEN bool_or(f.state = 'packed') THEN 'packed' ELSE 'late' END
   FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND f.state IN ('packed', 'cold') HAVING count(*) > 0`
-	daysSQL = `SELECT c.range_start, c.range_end, coalesce((%s), '') FROM timescaledb_information.chunks c
+	daysSQL = `SELECT c.range_start, c.range_end, format('%%I.%%I', c.chunk_schema, c.chunk_name), coalesce((%s), '') FROM timescaledb_information.chunks c
  WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' ORDER BY c.range_end`
 )
 
@@ -91,7 +92,7 @@ func archiveDays(ctx context.Context, pool *pgxpool.Pool, catalog bool) ([]archi
 		return nil, fmt.Errorf("call archive: janitor: chunks: %w", err)
 	}
 	days, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (d archiveDay, err error) {
-		err = row.Scan(&d.start, &d.end, &d.file)
+		err = row.Scan(&d.start, &d.end, &d.chunk, &d.file)
 		return d, err
 	})
 	if err != nil {
@@ -184,8 +185,11 @@ func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog boo
 func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool, d archiveDay, lost strata, kept map[time.Time]bool) (dropped bool, err error) {
 	switch d.file {
 	case fileLate:
-		r.keep(ctx, d, errors.New("its rows came after the file of the day was read, and nothing packs them yet"), kept)
-		return false, nil
+		// Nothing is left of them, for one after a deletion: then the chunk goes.
+		if dropped, err = r.dropEmpty(ctx, pool, d); err == nil && !dropped {
+			r.keep(ctx, d, errors.New("its rows came after the file of the day was read, and nothing packs them yet"), kept)
+			return false, nil
+		}
 	case filePacked:
 		if k := r.kept[d.start]; time.Now().Before(k.until) {
 			kept[d.start] = true
@@ -222,7 +226,7 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 		n = lost.drop(d)
 		r.cnt.strataLost.Add(n)
 	}
-	slog.Info("call archive: a day was dropped", "day", d.start, "in_a_file", d.file == filePacked, "strata_lost", n)
+	slog.Info("call archive: a day was dropped", "day", d.start, "in_a_file", d.file != "", "strata_lost", n)
 	return true, nil
 }
 
@@ -245,6 +249,41 @@ func (r *Recorder) keep(ctx context.Context, d archiveDay, why error, kept map[t
 		level = slog.LevelDebug // nothing changes about it
 	}
 	slog.Log(ctx, level, "call archive: a day is due to be dropped and stays in the table", "day", d.start, "reason", why)
+}
+
+// dropEmpty drops the chunk of a day whose rows are in a file or deleted, if it
+// has none, and the catalog's entry for the rows that had come late.
+func (r *Recorder) dropEmpty(ctx context.Context, pool *pgxpool.Pool, d archiveDay) (dropped bool, err error) {
+	const some = `SELECT EXISTS (SELECT 1 FROM context_call_archive WHERE created_at >= $1 AND created_at < $2)`
+	var rows bool
+	if err := pool.QueryRow(ctx, some, d.start, d.end).Scan(&rows); err != nil || rows {
+		return false, err
+	}
+	err = pgxdb.Write(ctx, pool, pgxdb.At("call archive: janitor: drop"), func(tx pgx.Tx) error {
+		locks := NewLocks(tx)
+		if _, err := locks.Take(ctx, EraseLockSQL); err != nil {
+			return err
+		}
+		if _, err := locks.Take(ctx, `LOCK TABLE `+d.chunk+` IN ACCESS EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, some, d.start, d.end).Scan(&rows); err != nil || rows {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND range_start = $1 AND range_end = $2`, d.start, d.end); err != nil {
+			return err
+		}
+		return dropChunk(ctx, tx, d, &dropped)
+	})
+	return dropped && err == nil, asBusy(err)
+}
+
+// asBusy: a lock that was not had in time is an ErrBusy.
+func asBusy(err error) error {
+	if Waited(err) {
+		return fmt.Errorf("%w: %w", ErrBusy, err)
+	}
+	return err
 }
 
 // dropSQL drops the chunk [$1, $2).
@@ -272,21 +311,20 @@ func (r *Recorder) dropUnpacked(ctx context.Context, pool *pgxpool.Pool, catalog
 		if err := locks.Limit(ctx); err != nil {
 			return err
 		}
-		var n int64
-		if err := tx.QueryRow(ctx, dropSQL, d.start, d.end).Scan(&n); err != nil {
-			return err
-		}
-		if n > 1 {
-			return fmt.Errorf("%d chunks between %s and %s, not one", n, d.start, d.end)
-		}
-		dropped = n == 1
-		return nil
+		return dropChunk(ctx, tx, d, &dropped)
 	})
-	if err != nil {
-		if Waited(err) {
-			err = fmt.Errorf("%w: %w", ErrBusy, err)
-		}
-		return false, err
+	return dropped && err == nil, asBusy(err)
+}
+
+// dropChunk drops the chunk of d; not dropped: somebody else has.
+func dropChunk(ctx context.Context, tx pgx.Tx, d archiveDay, dropped *bool) error {
+	var n int64
+	if err := tx.QueryRow(ctx, dropSQL, d.start, d.end).Scan(&n); err != nil {
+		return err
 	}
-	return dropped, nil
+	if n > 1 {
+		return fmt.Errorf("%d chunks between %s and %s, not one", n, d.start, d.end)
+	}
+	*dropped = n == 1
+	return nil
 }

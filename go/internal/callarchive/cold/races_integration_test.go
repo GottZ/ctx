@@ -928,7 +928,7 @@ func TestClearingBesideThePublication(t *testing.T) {
 			return
 		}
 		p := &place{disk: d, id: storeID(t, f.pool)}
-		go func() { cleared <- clearStopped(ctx, f.pool, p) }()
+		go func() { cleared <- clearStopped(ctx, f.pool, p, packDay) }()
 		until(t, "the clearing waits for the attempt's row", func() bool {
 			var n int
 			if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'`).Scan(&n); err != nil {
@@ -958,7 +958,7 @@ func TestClearedHalfway(t *testing.T) {
 			return err
 		}
 		p := &place{disk: brokenDisk{d, "sync names", new([]string)}, id: storeID(t, f.pool)}
-		if err := clearStopped(context.Background(), f.pool, p); err == nil {
+		if err := clearStopped(context.Background(), f.pool, p, packDay); err == nil {
 			t.Error("the clearing did not fail")
 		}
 		return nil

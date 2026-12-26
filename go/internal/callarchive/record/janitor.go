@@ -2,6 +2,7 @@ package record
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -255,7 +257,12 @@ func (r *Recorder) measureLocked(ctx context.Context, pool *pgxpool.Pool, fresh 
 	for _, c := range chunks {
 		sums, ok := r.chunkCache[c.name]
 		if fresh || !ok || c.young || sums.version != c.version {
-			if sums.bytes, err = chunkSizes(ctx, pool, c.schema, c.table); err != nil {
+			sums.bytes, err = chunkSizes(ctx, pool, c.schema, c.table)
+			var pg *pgconn.PgError
+			if errors.As(err, &pg) && pg.Code == undefinedTable {
+				continue // dropped since the chunks were listed
+			}
+			if err != nil {
 				return 0, err
 			}
 			sums.version = c.version
@@ -284,6 +291,9 @@ func (r *Recorder) measureLocked(ctx context.Context, pool *pgxpool.Pool, fresh 
 	r.measured.Store(true)
 	return stored, nil
 }
+
+// undefinedTable is the SQLSTATE of a table that is not there.
+const undefinedTable = "42P01"
 
 // hotChunkAge: a chunk whose end lies less than this in the past may still
 // take rows (a call that started before midnight, its insert queued) and is
