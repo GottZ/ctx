@@ -1281,22 +1281,23 @@ What happens then:
   along with each message after them, so one that is refused would make each of them fail. In the second Hermes such a request is
   sent once more without pictures, after what Hermes itself does about a failure: make a picture smaller, try again, ask your
   fallback model. What becomes of the pictures then depends on whether this model has taken them in this conversation before:
-  - *One it has never taken* is left out from then on, until somebody sends it again, where the provider refused the request
-    with it and answered the one without it, where nothing was heard until the time limit, or where the provider's filter ended
-    the answer. Whoever wrote reads that below the answer, once. Which of several new pictures in one message it was is not
-    found out: all of them are left out.
+  - *One it has never taken* is left out from then on, until somebody sends it again, where, for the message it came with, the
+    provider refused the request with it and answered the one without it, nothing was heard until the time limit, or the
+    provider's filter ended the answer. Whoever wrote reads that below the answer, once. Which of several new pictures in one
+    message it was is not found out: all of them are left out. After any other failure it is tried again, less and less often:
+    it is left out of the next answer, then of the next 3, of 7 and so on.
   - *One it has taken* stays, as the reason can be what somebody else wrote. Only the answer that was not to be had with it is
-    without it. Where messages go on failing with it, one after the other, it is left out of the next answers, of one at
-    first, then of 3, of 7 and so on; then it is tried again by itself, and sooner if somebody sends it again.
+    without it. Where one message after the other fails with it, it is left out of more and more answers in the same way, and
+    is then tried again by itself, or sooner if somebody sends it again.
   - *What says nothing about a picture* (too many requests, a provider that is overloaded or down, a wrong key, no credit, a
-    message or a conversation that is too long for the model) never takes out one that was taken before. One that never was is
-    tried again less and less often, as above.
+    message or a conversation that is too long for the model) does not even do that to one that was taken before; nor does a
+    model that is still writing or thinking at the time limit. (A long call of a tool counts as silence, as Hermes does not
+    say that the model writes one, and so does a provider that fails and is asked again until the limit.)
 
-  Every answer that is without a picture for one of these reasons, or because the folder has no room for it, says so below, or
-  the one before said for how many answers; and the model is told as well. A model that is still writing or thinking at the
-  time limit has not kept silent (one that writes a long call of a tool counts as silent: Hermes does not say so). Where a
-  conversation is too long with the pictures, the answer comes without them, and Hermes shortens the conversation only where it is too
-  long without them too; its summary of the older messages holds no pictures.
+  An answer that is without a picture for one of these reasons, or because the folder has no room for it, says so below, or
+  the one before said for how many answers; and the model is told as well. Where a conversation is too long with the pictures,
+  the answer comes without them, and Hermes shortens the conversation where it is too long without them too; its summary of the older
+  messages holds no pictures.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the

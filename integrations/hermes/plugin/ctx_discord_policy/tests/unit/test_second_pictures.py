@@ -594,8 +594,183 @@ def test_a_model_that_writes_until_the_limit_kept_no_silence(tmp_path):
         assert urls(hermes.sent[0])[0] == A
         hermes.said = {"unanswered": True}
     hermes.restart()                                                    # it is written down
+    # The other was never taken, and it may be what keeps the model at it: twice, and then there is an answer without it.
     hermes.provider = lambda request: good()
+    assert hermes.ask("text").endswith(pictures.for_now(1)) and urls(hermes.sent[0]) == [A]
+    hermes.said = {}
     assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A, B]
+
+
+@pytest.mark.parametrize("begins", [False, True])
+def test_no_new_picture_keeps_a_conversation_from_its_answers(tmp_path, begins):
+    """One at which the model keeps silent, or writes and writes; also where the member who sent it stopped that turn."""
+    def goes_on(request):
+        if not urls(request):
+            return good()
+        if begins:
+            hermes.plugin.heard(turn_id=next(iter(hermes.plugin._turns)), iteration=0)
+        raise Stopped
+    hermes = Hermes(tmp_path, goes_on)
+    with pytest.raises(Stopped):
+        hermes.ask("look", A)                                           # and then: /stop
+    dead = 0
+    for _ in range(12):
+        try:
+            hermes.ask("text")
+            hermes.said = {}
+        except Stopped:
+            hermes.said, dead = {"unanswered": True}, dead + 1
+    assert dead == (4 if begins else 1)                                 # and the next only after seven answers more
+
+
+@pytest.mark.parametrize("text", ["this model does not support images", "does not support images of type image/webp"])
+def test_what_somebody_wrote_blinds_no_model(tmp_path, monkeypatch, text):
+    """Hermes takes a refusal that reads so for the model's own word, and sends it no picture any more."""
+    module = ModuleType("agent.message_sanitization")
+    module._looks_like_image_content_rejection = lambda said: "not support images" in said
+    monkeypatch.setitem(sys.modules, "agent", ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.message_sanitization", module)
+    refusals = []
+
+    def refuses(request):
+        refusals.append(Refused(400))
+        refusals[-1].body = {"message": f"Invalid content: {text}"}
+        raise refusals[-1]
+    hermes = Hermes(tmp_path, refuses)
+    assert hermes.ask("look", A) is None and "not support images" in str(refusals[0].body)      # that may be so
+    hermes.provider = lambda request: good()
+    hermes.ask("text")
+    refusals.clear()
+    hermes.provider = refuses
+    hermes.ask("Ben")
+    assert urls(hermes.sent[0]) == [A] and "not support images" not in str(refusals[0].body)    # it has taken one
+    hermes.provider = lambda request: good()
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+ONLY = {
+    "thought": good(None), "white space": good(" \n"), "Anthropic's, empty": SimpleNamespace(stop_reason="end_turn", content=[]),
+    "Anthropic's, thought": SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="thinking", thinking="hm")]),
+    "Bedrock's": {"stopReason": "end_turn", "output": {"message": {"content": []}}},
+    "a response": SimpleNamespace(status="incomplete", incomplete_details=None, output=[SimpleNamespace(type="reasoning")])}
+ONLY["thought"].choices[0].message.reasoning_content = "hm"
+SAYS = {
+    "Anthropic's": SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text="yes")]),
+    "Anthropic's call": SimpleNamespace(stop_reason="tool_use", content=[SimpleNamespace(type="tool_use", name="x")]),
+    "Bedrock's": {"stopReason": "end_turn", "output": {"message": {"content": [{"text": "yes"}]}}},
+    "Bedrock's call": {"stopReason": "tool_use", "output": {"message": {"content": [{"toolUse": {"name": "x"}}]}}},
+    "a response": SimpleNamespace(output=[SimpleNamespace(type="reasoning"), SimpleNamespace(type="message", content=[
+        SimpleNamespace(type="output_text", text="yes")])]),
+    "a response's call": SimpleNamespace(output=[SimpleNamespace(type="function_call", name="x")]),
+    "a call": SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=SimpleNamespace(
+        content=None, tool_calls=[1]))]), "something else": SimpleNamespace(new=1)}
+
+
+@pytest.mark.parametrize("what", ONLY)
+def test_an_answer_nobody_can_read_shows_no_picture_to_be_taken(tmp_path, what):
+    assert pictures._is_none(ONLY[what]) == "empty"
+    hermes = Hermes(tmp_path, lambda request: copy.deepcopy(ONLY[what]) if urls(request) else good())
+    asked = []
+    for number in range(12):
+        hermes.ask("look", *[A] * (not number))
+        asked.append(len(urls(hermes.sent[0])))
+    assert sum(asked) == 4 and asked[:3] == [1, 1, 0]
+
+
+@pytest.mark.parametrize("what", SAYS)
+def test_and_one_somebody_can_does(what):
+    assert pictures._is_none(SAYS[what]) == ""
+
+
+@pytest.mark.parametrize("reason", ["context_overflow", "payload_too_large"])
+def test_no_other_model_is_waited_for_where_hermes_asks_none(tmp_path, called, reason):
+    (tmp_path / "config.yaml").write_text(json.dumps({"fallback_model": {"model": "another"}}), encoding="utf-8")
+    called.reason = reason
+    hermes = Hermes(tmp_path, lambda request: good())
+    hermes.ask("look", A)
+    hermes.provider = refusing()
+    assert all((hermes.ask("text") or "").endswith(pictures.for_now(1)) for _ in range(6))
+
+
+def test_one_that_is_made_smaller_is_the_same_picture(tmp_path):
+    """Hermes makes all of them smaller where one is too large, and keeps those from then on."""
+    here = pictures.Pictures(tmp_path, lambda: {"pictures": came})
+
+    def turn(number, *bodies, fails):
+        for body in bodies:
+            request = {"messages": [user("look", *body)]}
+            about = {"turn_id": number, "session_id": "s", "model": "m"}
+            changed = here.request(request=request, **about)
+            request = changed["request"] if changed else request
+            try:
+                here.execution(request=request, **about, next_call=lambda _: (_ for _ in ()).throw(Downstream())
+                               if urls(request) and fails else good())
+            except Downstream:
+                pass
+        return urls(request), here.answer(response_text="fine", turn_id=number)
+    came = 1
+    turn("1", (A,), fails=False)
+    turn("2", (A, B), (A[:90], B[:90]), (), fails=True)                 # Ben's, and nothing of it is taken
+    came = 0
+    assert turn("3", (A[:90],), (), fails=True)[1].endswith(pictures.for_now(1))
+    assert turn("4", (A[:90],), fails=False)[0] == [A[:90]]
+
+
+def test_one_message_counts_once_however_many_requests_it_takes(tmp_path):
+    hermes = Hermes(tmp_path, while_there_is("Ben", refusing()))
+    hermes.ask("look", A)
+    assert hermes.ask("Ben", calls=4) == f"fine\n\n{pictures.for_now(1)}"
+    assert [len(urls(request)) for request in hermes.sent] == [1, 0, 0, 0, 0]
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+def test_one_that_no_model_takes_is_out_for_all_of_them(tmp_path):
+    here = pictures.Pictures(tmp_path, lambda: {"pictures": came})
+    here.others = 1
+
+    def turn(number, *requests):
+        for model, body, fails in requests:
+            about = {"turn_id": number, "session_id": "s", "model": model}
+            request = {"messages": [user("look", *body)]}
+            changed = here.request(request=request, **about)
+            request = changed["request"] if changed else request
+            try:
+                here.execution(request=request, **about, next_call=lambda _, fails=fails: (_ for _ in ()).throw(Downstream())
+                               if fails else good())
+            except Downstream:
+                pass
+        return urls(request), here.answer(response_text="fine", turn_id=number)
+    came = 1
+    turn("1", ("one", (A,), False))
+    said_ = turn("2", ("one", (A, B), True), ("two", (A, B), True), ("two", (), False))[1]
+    assert said_ == f"fine\n\n{pictures.told(1)}\n\n{pictures.for_now(1)}"
+    came = 0
+    assert turn("3", ("one", (A, B), False))[0] == [A] == turn("4", ("two", (A, B), False))[0]
+
+
+def test_a_message_with_pictures_of_its_own_blames_no_other(tmp_path):
+    """Neither one that nobody knows anything of yet, nor one that was taken, although it comes a second time."""
+    def down(request):
+        raise Refused(503)
+    hermes = Hermes(tmp_path, down)
+    assert hermes.ask("look", A) is None
+    hermes.provider = refusing(B, C)
+    for one in (B, C):
+        assert hermes.ask("Ben", one).startswith(f"fine\n\n{pictures.told(1)}")
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+    hermes.provider = while_there_is("Ben", refusing())
+    assert hermes.ask("Ben", A).endswith(pictures.for_now(1))
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A, A]
+
+
+def test_one_that_was_never_taken_is_not_out_for_what_somebody_else_wrote(tmp_path):
+    def down(request):
+        raise Refused(503)
+    hermes = Hermes(tmp_path, down)
+    assert hermes.ask("look", A) is None
+    hermes.provider = while_there_is("Ben", refusing())
+    assert hermes.ask("Ben").endswith(pictures.for_now(1))
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
 
 
 @pytest.mark.parametrize("of", [{"turn_id": "t1", "iteration": 5}, {"turn_id": "another", "iteration": 0}, {}])

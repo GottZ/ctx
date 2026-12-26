@@ -18,12 +18,13 @@ A conversation can be several people's, and what one of them writes can make a r
 a text that is too long, one the model works on until the time limit, one the provider's filter stops at. So what counts is
 whether the provider has taken the picture in this conversation before, which an answer to a request with it shows:
 
-* One it has never taken is out where a request with it was refused and the same one without it was not, or where nothing at all
-  was heard of the message it came with, or its filter ended that answer. It is until somebody sends it again.
+* One it has never taken is out where, for the message it came with, a request with it was refused and the same one without it
+  was not, or nothing at all was heard, or its filter ended the answer. It is until somebody sends it again.
 * One it has taken stays. It is missing in the answer that was only to be had without it; and where requests with it go on coming
   to nothing, message after message, in more and more answers after that (:func:`rests`). Then it is there again by itself.
 * What says nothing about a picture (:data:`ABOUT_IT`, :data:`PASSING`: too many requests, a wrong key, no money, too long a text,
   a provider that is down) takes none out that was taken before, however often it comes, and any other for some answers at most.
+  Nor does a model that was still writing at the time limit; one it has never taken is held to have kept it at it, as it may.
 
 Blamed are those the provider has never taken, and of these the ones that came with the message; the others only where there are
 none. A provider that keeps silent until the time limit ends the turn, or this Hermes with it: the gateway says so with the next
@@ -55,7 +56,8 @@ GIVES_UP = frozenset((
     "format_error", "unknown", "image_corrupt", "context_overflow", "payload_too_large", "content_policy_blocked",
     "guardrail_blocked", "data_policy_denied", "provider_policy_blocked", "upstream_blocked", "region_blocked", "auth",
     "auth_permanent", "billing", "model_not_found", "model_entitlement"))
-# And what can be about a picture, of all it calls a failure. What is not among them is about something else.
+TOO_LONG = frozenset(("context_overflow", "payload_too_large"))         # and it asks no other model about these
+# What can be about a picture, of all it calls a failure. What is not among them is about something else.
 ABOUT_IT = frozenset((
     "format_error", "unknown", "image_corrupt", "image_too_large", "multimodal_tool_content_unsupported",
     "content_policy_blocked", "guardrail_blocked"))
@@ -67,7 +69,8 @@ WITHOUT = "[The provider of the model did not take this request with the picture
 NO_ROOM = "[A picture was here. There is no room to send it along at the moment.]"
 
 UNTIL_SENT = -1                     # see State.rests
-NEW, OLD, LEFT_OUT = "+", "=", "-"  # before a picture on its way: it came with the message; it did not; it is not in there
+# Before a picture on its way: it came with the message; it did not; it is not in the request; the model has begun to write.
+NEW, OLD, LEFT_OUT, BEGUN = "+", "=", "-", "~"
 
 
 class State(NamedTuple):
@@ -98,7 +101,7 @@ def for_now(number: int, more: int = 0) -> str:
     return f"(This answer is without {which} of this conversation, which the model could not be given just now{after}.)"
 
 
-def _signed(keys: Iterable[str], signs: str = NEW + OLD + LEFT_OUT) -> set[str]:
+def _signed(keys: Iterable[str], signs: str = NEW + OLD + LEFT_OUT + BEGUN) -> set[str]:
     return {sign + key for key in keys for sign in signs}
 
 
@@ -115,7 +118,10 @@ class Turn:
         self.unseen = 0                         # and how many of the new ones Hermes took out before anybody asked
         self.out: set[str] = set()              # those left out of it by what was known before
         self.against: set[str] = set()          # those something in this turn has been held against
-        self.gave_in = False                    # it got its answer only without pictures
+        self.without: set[str] = set()          # it got an answer only without these, and is not sent them again
+        self.sent: list[str] = []               # the pictures of its last request, in their order
+        self.sent_to = ""                       # and where that went
+        self.also: dict[str, set[str]] = {}     # what one of them was called before: at another model, or before it was smaller
         self.answered = False                   # the last request has an answer
         self.failed_at: set[str] = set()        # the models a request failed with for good
         self.on_the_way: set[str] = set()       # what is written down of the request it is at
@@ -167,6 +173,7 @@ class Pictures:
             before = dict(self._known), set(self._on_the_way)
             if begins:
                 self._begin(turn, found, where)
+            self._called(turn, [picture.key for picture in found], where)
             new = self._new(turn, found) - turn.new             # another model, or made smaller: under another name
             turn.new |= new
             for key in new:                                     # somebody sends it again: it is tried again
@@ -176,10 +183,11 @@ class Pictures:
             for picture in found:
                 state = self._known.get(picture.key, State())
                 if state.rests:
-                    notes[id(picture.part)] = OUT
                     turn.out.add(picture.key)
                     if not state.told:
                         turn.missing.add(picture.key)
+                if state.rests or picture.key in turn.without:
+                    notes[id(picture.part)] = OUT
             # Newest first: the one somebody has just sent is what the message is about.
             room = turn.said.get("room")
             left, turn.omitted = room - self._carried if isinstance(room, int) else None, 0
@@ -224,6 +232,8 @@ class Pictures:
             error = exc.__cause__ or exc        # Hermes puts what the provider said into one of its own
             if not isinstance(error, InterruptedError):             # that is the member, who stopped it, or the time limit
                 with self._lock:
+                    if any(self._known.get(key, State()).taken for key in keys):
+                        _of_no_blindness(error)
                     self._failed(turn, keys, error, where)
             raise
         finally:
@@ -237,13 +247,15 @@ class Pictures:
         return answer
 
     def heard(self, turn_id: str = "", iteration: Any = None, **_: Any) -> None:
-        """The model has begun to write. How long it goes on is up to what it was asked, and no picture's doing."""
+        """The model has begun to write. How long it goes on is up to what it was asked, not to a picture that it takes."""
         with self._lock:
             turn = self._turns.get(turn_id)
             if turn is None or not turn.on_the_way or iteration != turn.call:
                 return
             before = dict(self._known), set(self._on_the_way)
             self._on_the_way -= turn.on_the_way
+            self._on_the_way |= {BEGUN + sign[1:] for sign in turn.on_the_way
+                                 if sign[0] in NEW + OLD and not self._known.get(sign[1:], State()).taken}
             turn.on_the_way = set()
             self._keep(before)
 
@@ -263,7 +275,7 @@ class Pictures:
                 if not passing and reason not in GIVES_UP and reason not in turn.remedies:
                     turn.remedies.add(reason)
                     return None
-                if len(turn.failed_at) <= self.others:
+                if len(turn.failed_at) <= self.others and reason not in TOO_LONG:
                     return None                 # another model is asked, and may take them
             turn.about_it, turn.heard_of_it = not passing and reason in ABOUT_IT, a_word or not passing
             number = len(turn.failed)
@@ -324,7 +336,7 @@ class Pictures:
     def _over(self, turn: Optional[Turn]) -> None:
         if turn is None:
             return
-        (self._hasty.add if turn.gave_in else self._hasty.discard)(turn.session)
+        (self._hasty.add if turn.without else self._hasty.discard)(turn.session)
         self._stuck.pop(turn.session, None)
         if turn.failed:
             self._stuck[turn.session] = self._blamed(turn, turn.failed)
@@ -335,19 +347,23 @@ class Pictures:
         came = said.get("pictures")
         turn.unseen = came if isinstance(came, int) and not found and where in self._blind else 0
         old = {picture.key for picture in found}
-        new, others, without = ({key for key in old if sign + key in self._on_the_way} for sign in (NEW, OLD, LEFT_OUT))
+        new, others, without, begun = ({key for key in old if sign + key in self._on_the_way}
+                                       for sign in (NEW, OLD, LEFT_OUT, BEGUN))
         self._on_the_way -= _signed(old)
         if not said.get("unanswered"):
+            turn.new |= new                     # whoever sent it stopped it, and nobody knows yet whether it is taken
             return
-        if new or others:
+        if new or others or begun:
             self._hold_against(new, for_good=True)
-            self._hold_against(others)
+            self._hold_against(others | begun)
         elif stuck := old & self._stuck.get(turn.session, set()):   # it was heard, and tried again until the time limit
             self._hold_against(stuck)
         else:                                   # it had gone without these, and nothing was heard all the same
             for key in without:
                 if (state := self._known.get(key, State())).rests > 0 or state.rests and not state.told:
                     self._clear(key)
+                    if not state.taken:
+                        turn.new.add(key)
 
     @staticmethod
     def _new(turn: Turn, found: "list[_Picture]") -> set[str]:
@@ -363,6 +379,16 @@ class Pictures:
         where there is one that was not, and of these those that came with the message."""
         never = {key for key in keys if not self._known.get(key, State()).taken}
         return never & turn.new or never or set(keys)
+
+    def _called(self, turn: Turn, keys: list[str], where: str) -> None:
+        """The same request again, with pictures that look different or for another model: which of them is which."""
+        if len(keys) == len(turn.sent):
+            for before, now in zip(turn.sent, keys):
+                if before != now:
+                    turn.also[now] = turn.also.get(before, set()) | {before}
+                    if where == turn.sent_to and before in self._known:         # made smaller: what is known of it is still so
+                        self._known.setdefault(now, self._known[before])
+        turn.sent, turn.sent_to = keys, where
 
     def _hold_against(self, keys: Iterable[str], for_good: bool = False) -> None:
         """A request with these came to nothing. ``for_good``: one that was never taken before is out with that."""
@@ -385,6 +411,7 @@ class Pictures:
         before = dict(self._known), set(self._on_the_way)
         if self._fewer(turn, keys):             # without them it fails as well: it was not the pictures
             self._on_the_way -= _signed(turn.failed)
+            self._blind.add(where)
             turn.missing |= set(turn.failed) - set(keys)
         if isinstance(getattr(error, "status_code", None), int):    # that is a word from the provider
             self._on_the_way -= _signed(keys) | turn.on_the_way
@@ -407,10 +434,12 @@ class Pictures:
         if not fewer:
             return
         self._blind.add(where)                  # it may have been Hermes that took them out, and then it goes on doing so
-        turn.gave_in = True
+        blamed = {also for key in blamed for also in turn.also.get(key, set()) | {key}} - turn.against
+        turn.without |= gone
         if heard_of_it and not about_it:
             blamed = {key for key in blamed if not self._known.get(key, State()).taken}
-        self._hold_against(blamed, for_good=about_it)
+        self._hold_against(blamed & turn.new, for_good=about_it)
+        self._hold_against(blamed - turn.new)
         turn.against |= blamed
         logger.warning("ctx_discord_policy: a request with %d pictures was answered only without them; the next ones go without "
                        "%d of them", len(gone), sum(self._known.get(key, State()).rests != 0 for key in gone))
@@ -521,16 +550,40 @@ def _is_none(answer: Any) -> str:
     def of(thing: Any, name: str) -> Any:
         return thing.get(name) if isinstance(thing, Mapping) else getattr(thing, name, None)
 
+    def says(thing: Any) -> bool:
+        """Something to read, or a call of a tool. What the model thought is neither."""
+        if isinstance(thing, str):
+            return bool(thing.strip())
+        if isinstance(thing, (list, tuple)):
+            return any(map(says, thing))
+        kind = str(of(thing, "type") or "")
+        if thing is None or kind in ("thinking", "redacted_thinking", "reasoning"):
+            return False
+        return kind == "tool_use" or kind.endswith("_call") or bool(of(thing, "tool_calls") or of(thing, "toolUse")) \
+            or any(says(of(thing, name)) for name in ("message", "content", "text"))
+
     if of(answer, "id") == CUT_OFF:
         return CUT_OFF
     choices = of(answer, "choices")
     first = choices[0] if isinstance(choices, (list, tuple)) and choices else None
-    for ends in (of(answer, "stop_reason"), of(answer, "stopReason"), of(first, "finish_reason")):
+    for ends in (of(answer, "stop_reason"), of(answer, "stopReason"), of(first, "finish_reason"),
+                 of(of(answer, "incomplete_details"), "reason")):
         if ends in DECLINED:
             return str(ends)
-    said = of(first, "message")
-    return "empty" if said is not None and not any(
-        of(said, name) for name in ("content", "tool_calls", "reasoning_content", "reasoning")) else ""
+    parts = [part for part in (first, of(answer, "content"), of(answer, "output")) if part is not None]
+    return "empty" if parts and not says(parts) else ""         # of another kind of answer nobody here knows
+
+
+def _of_no_blindness(error: BaseException) -> None:
+    """A model that has taken a picture takes pictures. Hermes sends one none any more, for as long as it has the conversation in
+    mind, once a refusal reads as if it took none; and that can be the provider saying back what somebody wrote."""
+    try:
+        from agent.message_sanitization import _looks_like_image_content_rejection as reads_so
+
+        if reads_so(str(getattr(error, "body", None) or getattr(error, "message", None) or error)):
+            error.body = {"message": "The request was refused."}  # type: ignore[attr-defined]
+    except Exception:                           # noqa: BLE001 -- another Hermes, or an error that takes nothing
+        logger.debug("ctx_discord_policy: a refusal stays as it is", exc_info=True)
 
 
 def _said_instead(answer: Any, text: str) -> bool:

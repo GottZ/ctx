@@ -27,8 +27,8 @@ SCENARIOS = {"refused": TEXTS, "refused, five": TEXTS, "one of two": FEW, "too l
 # What a member can do with a text to a conversation that has another one's picture in it, and what can befall the provider
 # meanwhile: how many requests that turn takes, and whether it is answered (without the picture).
 BENS = {"it writes until the limit": False, "it thinks until the limit": False, "it calls a tool until the limit": False,
-        "he stops it": False, "his text is too long": True, "his text is too large": True, "a filter refuses his text": False,
-        "a filter ends the answer": False, "nothing until the limit, twice": False, "too many requests, twice": True,
+        "he stops it": False, "his text is too long": True, "his text is too large": True, "his text is said back to him": True,
+        "a filter refuses his text": False, "a filter ends the answer": False, "nothing until the limit, twice": False, "too many requests, twice": True,
         "a wrong key, once": True, "no answer five times": True}
 SCENARIOS.update(dict.fromkeys(BENS, FEW))
 # What a message and its answer take in Hermes' database, however it writes it (pages of 4 KiB, a journal beside it). Measured
@@ -55,6 +55,10 @@ def run(source):
     for before, turn in zip(turns, turns[1:]):
         turn["grew"] = turn["size"] - before["size"]
         print(turn["scenario"], turn["turn"], turn["grew"], turn["requests"], turn["seconds"], turn["said"][:60])
+    unasked = [turn for turn in turns if not turn["requests"]]          # that has nothing to do with pictures
+    log = (folder / "gateway.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    log = [line for line in log if not line.startswith("INFO:")]
+    assert not unasked, "\n".join([*map(str, unasked[:3]), *log[-60:]])[:20_000]
     yield {scenario: [turn for turn in turns if turn["scenario"] == scenario] for scenario in SCENARIOS}
     shutil.rmtree(folder, ignore_errors=True)
 
@@ -173,4 +177,6 @@ def test_what_the_plugin_knows_of_hermes_is_so(source):
     reasons = set(re.findall(r'^    (\w+) = "\1"', text("agent/error_classifier.py"), re.MULTILINE))
     assert (pictures.GIVES_UP | pictures.ABOUT_IT) - reasons <= {"region_blocked"}              # which there is since 1.1
     assert '"on_stream_delta"' in text("hermes_cli/plugins.py")
+    assert "def _looks_like_image_content_rejection(error_body: str)" in text("agent/message_sanitization.py")
+    assert pictures.TOO_LONG <= pictures.GIVES_UP and not pictures.TOO_LONG & pictures.ABOUT_IT
     assert '"plugins", "stream_reasoning_deltas"' in text("agent/plugin_stream_hooks.py")
