@@ -998,28 +998,167 @@ func TestApplyDiskFailures(t *testing.T) {
 	}
 }
 
+// loseTheLock ends the session that holds the run lock.
+func (f *packFixture) loseTheLock(t testing.TB) {
+	t.Helper()
+	f.exec(t, `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND classid = hashtext('ctx:archive-cold-run')::oid AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)
+	until(t, "the run lock is free", func() bool { return f.runLockFree(t) })
+}
+
 // TestApplyLosesTheLock: a rewrite whose session with the run lock ends does not
-// publish, whatever its other connections still do.
+// publish, whatever its other connections still do. It leaves nothing behind
+// either, even when another run has cleared up, or done its work, in between.
 func TestApplyLosesTheLock(t *testing.T) {
-	for _, step := range []int{3, 6, inSettle} {
-		f := newPackFixture(t)
-		f.seed(t, 12)
-		packed := f.pack(t, testHooks{})
-		f.clear(t, "pk-b")
-		_, err := Apply(context.Background(), f.options(testHooks{applied: func(n int, _ pgx.Tx) error {
-			if n == step {
-				f.exec(t, `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND classid = hashtext('ctx:archive-cold-run')::oid AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)
+	for _, between := range []string{"", "Tidy", "Apply"} {
+		for _, step := range []int{2, 3, 4, 5, 6, inSettle} {
+			if step == inSettle && between != "" {
+				continue // it would wait for the transaction, which has the row
 			}
-			return nil
-		}}), ApplyRequest{})
-		if err == nil {
-			t.Errorf("step %d: went through", step)
+			t.Run(fmt.Sprintf("%s after step %d", between, step), func(t *testing.T) {
+				f := newPackFixture(t)
+				f.seed(t, 12)
+				packed := f.pack(t, testHooks{})
+				f.clear(t, "pk-b")
+				var other AppliedFile
+				res, err := Apply(context.Background(), f.options(testHooks{applied: func(n int, _ pgx.Tx) error {
+					if n != step {
+						return nil
+					}
+					f.loseTheLock(t)
+					switch between {
+					case "Tidy":
+						return Tidy(context.Background(), f.options(testHooks{}))
+					case "Apply":
+						other = f.one(t, testHooks{})
+					}
+					return nil
+				}}), ApplyRequest{})
+				if err == nil && res.Files[0].Refused == "" {
+					t.Errorf("went through: %+v", res)
+				}
+				name, _ := f.current(t)
+				if between == "Apply" && (name != other.File || f.openOrders(t) != 0) || between != "Apply" && (name != packed.File || f.openOrders(t) != 1) {
+					t.Errorf("the file is %s, %d open orders", name, f.openOrders(t))
+				}
+				f.apply(t, testHooks{})
+				f.current(t)
+			})
 		}
-		if name, _ := f.current(t); name != packed.File || f.openOrders(t) != 1 {
-			t.Errorf("step %d: the file is %s, %d open orders", step, name, f.openOrders(t))
+	}
+}
+
+// TestClearingKeepsTheOnlyFile (reading of #917 by a stranger): a catalog that was
+// restored from a dump, taken while a file was written anew, has that attempt as
+// open. But it was published, and the file before it is gone: what the attempt
+// wrote is all there is.
+func TestClearingKeepsTheOnlyFile(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	packed := f.pack(t, testHooks{})
+	f.drop(t, testHooks{})
+	old := must(os.ReadFile(filepath.Join(f.dir, packed.File)))
+	f.clear(t, "pk-b")
+	tables := []string{"cold", "copies", "erasures", "erasure_targets"}
+	res := f.one(t, testHooks{applied: func(n int, _ pgx.Tx) error {
+		if n == 2 {
+			for _, table := range tables {
+				f.exec(t, `CREATE TABLE dump_`+table+` AS SELECT * FROM context_call_archive_`+table)
+			}
 		}
-		f.apply(t, testHooks{})
-		f.current(t)
+		return nil
+	}})
+	f.exec(t, `TRUNCATE context_call_archive_cold, context_call_archive_copies, context_call_archive_erasures, context_call_archive_erasure_targets`)
+	for _, table := range tables {
+		f.exec(t, `INSERT INTO context_call_archive_`+table+` SELECT * FROM dump_`+table)
+	}
+	if err := Tidy(ctx, f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), res.File) {
+		t.Errorf("the clearing: %v, want it to name %s", err, res.File)
+	}
+	if _, err := Pack(ctx, f.options(testHooks{}), packDay.AddDate(0, 0, 1)); err != nil {
+		t.Errorf("another day beside it: %v", err)
+	}
+	if lines, idx := f.lines(t, res.File); len(lines) != 8 || idx.File.SHA256 != res.SHA256 {
+		t.Errorf("%d rows are left, want 8", len(lines))
+	}
+	refused, err := Apply(ctx, f.options(testHooks{}), ApplyRequest{})
+	if err != nil || len(refused.Files) != 1 || !strings.Contains(refused.Files[0].Refused, "is missing") {
+		t.Errorf("%+v %v", refused, err)
+	}
+	// With the file that the catalog knows back in its place, all goes on.
+	if err := os.WriteFile(filepath.Join(f.dir, packed.File), old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if again := f.one(t, testHooks{}); again.RowsRemoved != 4 {
+		t.Errorf("%+v", again)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, res.File)); !os.IsNotExist(err) {
+		t.Errorf("the attempt's file: %v", err)
+	}
+}
+
+// TestReplacedFileStaysWithoutTheNewOne: a rewrite was stopped behind its COMMIT,
+// and the new file is lost before the old one is removed. The old one is what is
+// left of the rows.
+func TestReplacedFileStaysWithoutTheNewOne(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	packed := f.pack(t, testHooks{})
+	f.clear(t, "pk-b")
+	res := f.one(t, testHooks{disk: func(d disk) disk { return keeping{d} }})
+	good := must(os.ReadFile(filepath.Join(f.dir, res.File)))
+	if err := os.Truncate(filepath.Join(f.dir, res.File), res.FileBytes-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := Tidy(context.Background(), f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), packed.File+" stays") || !slices.Contains(f.files(t), packed.File) {
+		t.Errorf("%v, files %q", err, f.files(t))
+	}
+	f.exec(t, `UPDATE context_call_archive_copies SET state = 'offline' WHERE state = 'present'`)
+	if err := Tidy(context.Background(), f.options(testHooks{})); err != nil || slices.Contains(f.files(t), packed.File) {
+		t.Errorf("with the new one put away: %v, files %q", err, f.files(t))
+	}
+	f.exec(t, `UPDATE context_call_archive_copies SET state = 'present' WHERE state = 'offline'`)
+	if err := os.WriteFile(filepath.Join(f.dir, res.File), good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.current(t)
+}
+
+// TestApplyFindsAFileThatIsBack: a file that was put away, or found missing or
+// damaged, is present again when somebody asks for it and it is whole, with no
+// order that waits for it.
+func TestApplyFindsAFileThatIsBack(t *testing.T) {
+	for _, state := range []string{"offline", "missing", "damaged"} {
+		t.Run(state, func(t *testing.T) {
+			f := newPackFixture(t)
+			ids := f.seed(t, 12)
+			packed := f.pack(t, testHooks{})
+			f.exec(t, `UPDATE context_call_archive_copies SET state = $1, note = 'tape 3'`, state)
+			f.stays(t, f.options(testHooks{}), "as "+state)
+			hidden := filepath.Join(f.dir, "hidden")
+			if err := os.Rename(filepath.Join(f.dir, packed.File), hidden); err != nil {
+				t.Fatal(err)
+			}
+			res, err := Apply(context.Background(), f.options(testHooks{}), ApplyRequest{Day: &packDay})
+			if err != nil || len(res.Files) != 1 || res.Files[0].Refused == "" {
+				t.Errorf("while it is away: %+v %v", res, err)
+			}
+			if err := os.Rename(hidden, filepath.Join(f.dir, packed.File)); err != nil {
+				t.Fatal(err)
+			}
+			if res := f.apply(t, testHooks{}); len(res.Files) != 0 {
+				t.Errorf("without a name: %+v", res)
+			}
+			res, err = Apply(context.Background(), f.options(testHooks{}), ApplyRequest{Day: &packDay})
+			if err != nil || len(res.Files) != 1 || res.Files[0].Refused != "" || res.Files[0].Generation != 1 || res.Files[0].RowsRemoved != 0 {
+				t.Errorf("once it is back: %+v %v", res, err)
+			}
+			if name, _ := f.current(t); name != packed.File {
+				t.Errorf("the file is %s", name)
+			}
+			f.drop(t, testHooks{})
+			f.once(t, ids)
+		})
 	}
 }
 

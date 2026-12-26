@@ -69,6 +69,7 @@ type rewrite struct {
 	rows   []readRow
 	hits   []int64 // per order, the rows it takes
 	idx    *arcfile.Index
+	atEnd  bool // the transaction has come to its COMMIT
 }
 
 // apply takes the file through its steps (package comment). A Refusal says why
@@ -397,6 +398,7 @@ func (w *rewrite) check(ctx context.Context, a attempt, written *arcfile.Index) 
 func (w *rewrite) settle(ctx context.Context, a attempt, idx *arcfile.Index, res *AppliedFile) error {
 	for until := time.Now().Add(time.Duration(res.VerifyMS+res.WriteMS) * time.Millisecond); ; {
 		var held time.Time
+		w.atEnd = false
 		err := w.lock.session(func(conn *pgxpool.Conn) error {
 			return pgxdb.Write(ctx, conn, pgxdb.At("call archive: apply"), func(tx pgx.Tx) error {
 				locks := record.NewLocks(tx)
@@ -407,7 +409,9 @@ func (w *rewrite) settle(ctx context.Context, a attempt, idx *arcfile.Index, res
 				return w.enterResult(ctx, tx, locks, a, idx, res)
 			})
 		})
-		res.LockMS = time.Since(held).Milliseconds()
+		if !held.IsZero() {
+			res.LockMS = time.Since(held).Milliseconds()
+		}
 		var no *Refusal
 		switch {
 		case err == nil:
@@ -415,7 +419,7 @@ func (w *rewrite) settle(ctx context.Context, a attempt, idx *arcfile.Index, res
 		case errors.As(err, &no), errors.Is(err, errSuperseded):
 			return err
 		case !record.Waited(err):
-			return w.unlessSettled(ctx, err)
+			return w.unlessSettled(ctx, a, err)
 		case time.Now().After(until):
 			return busy("a deletion or a report has been holding the archive for longer than the work on the file took (%v); ask again when it is done", err)
 		}
@@ -424,24 +428,32 @@ func (w *rewrite) settle(ctx context.Context, a attempt, idx *arcfile.Index, res
 
 // unlessSettled is err, unless the transaction went through and only the answer
 // to its COMMIT was lost. A COMMIT under way holds the row until it has ended.
-// The lock is one that no deletion waits for.
-func (w *rewrite) unlessSettled(ctx context.Context, err error) error {
+// The lock is one that no deletion waits for. That the orders are applied can be
+// the work of another run, once this one has lost its lock; a new file is this
+// one's by its name.
+func (w *rewrite) unlessSettled(ctx context.Context, a attempt, err error) error {
+	err = fmt.Errorf("call archive: apply the orders of %s: %w", w.t.File, withCause(ctx, err))
+	if !w.atEnd {
+		return err
+	}
 	sctx, end := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
 	defer end()
-	var open int
-	serr := pgxdb.Write(sctx, w.Pool, pgxdb.At("call archive: is it applied"), func(tx pgx.Tx) error {
+	var settled bool
+	if serr := pgxdb.Write(sctx, w.Pool, pgxdb.At("call archive: is it applied"), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(sctx, `SELECT 1 FROM context_call_archive_cold WHERE id = $1::uuid FOR NO KEY UPDATE`, w.t.ID); err != nil {
 			return err
 		}
-		return tx.QueryRow(sctx, `SELECT count(*) FROM context_call_archive_erasure_targets WHERE archive_id = $1::uuid AND erasure_id = ANY($2::uuid[]) AND applied_at IS NULL`, w.t.ID, w.orderIDs()).Scan(&open)
-	})
-	if serr == nil && open == 0 {
-		return nil
+		return tx.QueryRow(sctx, `SELECT CASE WHEN $3 <> '' THEN EXISTS (SELECT 1 FROM context_call_archive_copies WHERE archive_id = $1::uuid AND file_name = $4)
+		  ELSE cardinality($2::uuid[]) > 0 AND NOT EXISTS (SELECT 1 FROM context_call_archive_erasure_targets WHERE archive_id = $1::uuid AND erasure_id = ANY($2::uuid[]) AND applied_at IS NULL) END`,
+			w.t.ID, w.orderIDs(), a.id, a.file()).Scan(&settled)
+	}); serr != nil || !settled {
+		return err
 	}
-	return fmt.Errorf("call archive: apply the orders of %s: %w", w.t.File, withCause(ctx, err))
+	return nil
 }
 
-func (w *rewrite) orderIDs() (ids []string) {
+func (w *rewrite) orderIDs() []string {
+	ids := []string{}
 	for _, o := range w.orders.List {
 		ids = append(ids, o.ID)
 	}
@@ -517,5 +529,6 @@ func (w *rewrite) enterResult(ctx context.Context, tx pgx.Tx, locks *record.Lock
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_erasure_targets WHERE archive_id = $1::uuid AND applied_at IS NULL`, w.t.ID).Scan(&res.OrdersOpen); err != nil {
 		return fmt.Errorf("the orders: %w", err)
 	}
+	w.atEnd = true
 	return w.test.applyStep(7, tx)
 }

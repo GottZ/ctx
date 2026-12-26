@@ -144,7 +144,9 @@ func (r *run) applyTo(ctx context.Context, lock *runLock, id string) (*AppliedFi
 	}
 	res := &AppliedFile{ID: t.ID, RangeStart: t.Start, RangeEnd: t.End, Part: t.Part, State: t.State, Generation: t.Generation, File: t.File, SHA256: t.SHA256, FileBytes: t.FileBytes,
 		RowsBefore: t.Rows, OrdersOpen: t.Open}
-	if t.Open == 0 {
+	// Without an order there is one thing to do: a file that was offline, missing or
+	// damaged, and was asked for by name, can be back.
+	if t.Open == 0 && (t.Copy == copyPresent || t.State != "packed" && t.State != "cold") {
 		return res, nil
 	}
 	before := *res
@@ -206,16 +208,32 @@ func clearRewrites(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 }
 
 // discardRewrite takes back what a, which writes the next generation of a
-// published file, left: its files, then its id in the catalog. If the catalog
-// does not have the id, a has published them, and nothing is touched. A COMMIT of
-// a that is under way holds the row, so the look at it comes behind that; no
-// deletion waits for the row's lock, nor for the directory.
+// published file, left: its files, then its id in the catalog. If the catalog has
+// a's file, a has published it, and nothing is touched. A COMMIT of a that is
+// under way holds the row, so the look at it comes behind that; no deletion waits
+// for the row's lock, nor for the directory.
+//
+// The id alone does not say it: another run can have cleared a while a went on, and
+// what a wrote since is then still to go. Nor does the catalog say it for certain.
+// One that was restored from a dump, taken while a was at work, has a as open and
+// the generation before as current; but a's file was published, and that one is
+// gone. So a's files go only beside the file that the catalog has as current.
 func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) error {
-	var open bool
+	var published bool
+	var current string // "": it is none of a file any more
+	var bytes int64
 	err := pgxdb.Write(ctx, pool, pgxdb.At("call archive: a stopped rewrite"), func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT attempt IS NOT DISTINCT FROM $2::uuid FROM context_call_archive_cold WHERE id = $1::uuid FOR NO KEY UPDATE`, a.archive, a.id).Scan(&open)
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_call_archive_cold WHERE id = $1::uuid FOR NO KEY UPDATE`, a.archive); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.file_name = $2), coalesce(p.file_name, ''), c.file_bytes
+		  FROM context_call_archive_cold c LEFT JOIN LATERAL (SELECT x.file_name FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.generation = c.generation ORDER BY x.state <> 'present', x.created_at LIMIT 1) p ON true
+		 WHERE c.id = $1::uuid`, a.archive, a.file()).Scan(&published, &current, &bytes)
 	})
-	if err == nil && open {
+	if err == nil && !published {
+		err = beside(d, a.file(), current, bytes)
+	}
+	if err == nil && !published {
 		for _, name := range a.names() {
 			err = errors.Join(err, d.Remove(name))
 		}
@@ -229,22 +247,49 @@ func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) 
 	return nil
 }
 
+// beside refuses to let name go when the file current, which the catalog has as
+// the valid one, is not there with its size: name can be all that is left of the
+// rows. current is "" when the catalog has none.
+func beside(d disk, name, current string, bytes int64) error {
+	if current == "" {
+		return nil
+	}
+	if st, err := d.Stat(current); err != nil || st.Size() != bytes {
+		return fmt.Errorf("%s, which the catalog has as the valid file, is not there as it should be, so %s stays: was the database restored from a dump? (%v)", current, name, err) //nolint:errorlint // it stays, whatever the reason
+	}
+	return nil
+}
+
 // removeReplaced removes the files of p that a later generation has replaced,
 // with their indexes. Only a name that the catalog has as replaced, below the
-// generation that is current, is touched.
+// generation that is current, is touched, and only beside that one; an operator
+// can have put that away since (offline).
 func removeReplaced(ctx context.Context, pool *pgxpool.Pool, p *place) error {
-	names, err := collect[string](pool.Query(ctx, `SELECT p.file_name FROM context_call_archive_copies p JOIN context_call_archive_cold c ON c.id = p.archive_id
-	  WHERE p.state = 'replaced' AND p.store_id = $1::uuid AND p.generation < c.generation ORDER BY 1`, p.id))
+	type old struct {
+		Name, Current string
+		Bytes         int64
+	}
+	found, err := pool.Query(ctx, `SELECT p.file_name, CASE WHEN v.state = 'offline' THEN '' ELSE coalesce(v.file_name, '') END, c.file_bytes
+	  FROM context_call_archive_copies p JOIN context_call_archive_cold c ON c.id = p.archive_id
+	  LEFT JOIN LATERAL (SELECT x.state, x.file_name FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.generation = c.generation ORDER BY x.state <> 'present', x.created_at LIMIT 1) v ON true
+	 WHERE p.state = 'replaced' AND p.store_id = $1::uuid AND p.generation < c.generation ORDER BY 1`, p.id)
 	if err != nil {
 		return fmt.Errorf("call archive: the replaced files: %w", err)
 	}
-	for _, name := range names {
-		e := errors.Join(p.Remove(name), p.Remove(indexName(name)), p.Sync())
+	files, err := pgx.CollectRows(found, pgx.RowToStructByPos[old])
+	if err != nil {
+		return fmt.Errorf("call archive: the replaced files: %w", err)
+	}
+	for _, f := range files {
+		e := beside(p, f.Name, f.Current, f.Bytes)
 		if e == nil {
-			_, e = pool.Exec(ctx, `UPDATE context_call_archive_copies SET state = 'removed', removed_at = statement_timestamp() WHERE store_id = $1::uuid AND file_name = $2 AND state = 'replaced'`, p.id, name)
+			e = errors.Join(p.Remove(f.Name), p.Remove(indexName(f.Name)), p.Sync())
+		}
+		if e == nil {
+			_, e = pool.Exec(ctx, `UPDATE context_call_archive_copies SET state = 'removed', removed_at = statement_timestamp() WHERE store_id = $1::uuid AND file_name = $2 AND state = 'replaced'`, p.id, f.Name)
 		}
 		if e != nil {
-			err = errors.Join(err, fmt.Errorf("call archive: remove %s: %w", name, e))
+			err = errors.Join(err, fmt.Errorf("call archive: remove %s: %w", f.Name, e))
 		}
 	}
 	return err

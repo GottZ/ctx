@@ -898,7 +898,7 @@ The day has to be `packed`; one that is not is refused, not packed on the way, s
 
 **It is refused,** with `409` and the reason, and the day stays in the table:
 
-- when the file is cut, changed or gone. The catalog then has it as `damaged` or `missing`, and no later try reads it again; put the right file back and set `state` to `present` in `context_call_archive_copies` to have it checked anew. The day is still in the table, but this release does not pack it a second time.
+- when the file is cut, changed or gone. The catalog then has it as `damaged` or `missing`, and no later drop reads it again; put the right file back and run [`call-archive-apply`](#taking-deleted-rows-out-of-the-files-manage-call-archive-apply) for the day, which checks it and enters it as `present`. The day is still in the table, but this release does not pack it a second time.
 - when the file is replaced or written to while it is checked; it is then read once more, and refused as `damaged` if it is not the one of the catalog. After the drop nothing watches it: from then on it is yours to keep.
 - when a row was changed in the table after it was packed, or a later release added a column with values to the table.
 - when the table lacks rows of the file and no erasure order for the file says why: rows deleted by hand, or by a purge that found them by a block which was gone before ([the exception above](#erasure-orders-and-the-report-manage-call-archive-report)). The file would bring them back.
@@ -927,12 +927,12 @@ ctx manage call-archive-apply '' '{"archive_id":"<uuid>"}'          # one file, 
 - **The source is the file, never the table.** After a restore the table is empty, and the files keep their rows.
 - **No row goes:** the orders are applied, and the file stays the one it is. **Every row goes:** the file is removed, and its catalog row stays as `empty` with 0 rows.
 - **An order that comes while a file is written** stays open and is in the answer's `orders_open`. Ask again.
-- **A run that was stopped** leaves one valid file in the catalog, the old one or the new one. What else it left is removed by the next run of any kind, and by ctxd at its start and before each run of the janitor. That applies no order.
+- **A run that was stopped** leaves one valid file in the catalog, the old one or the new one. What else it left is removed by the next run that opens the directory, and by ctxd at its start and before each run of the janitor. That applies no order. Neither removes a file while the one that the catalog has as valid is not there: it can be all that is left of the rows, and a `WARN` names both.
 - **A packed day** can be dropped afterwards as before.
 
 **The answer** has per file `rows_before`, `rows_removed`, `orders_applied`, `orders_open`, the `generation`, `file` and `sha256` it has now, the times, and `replaced`: name and checksum of the file before. It is `200` with `success: true` when each file asked for was done. If one was not, it is `409` with `success: false`, and `files` still says what was done: `refused` has the reason. **A file that is refused stays as it was, its orders stay open, and the report goes on naming it:**
 
-- it is gone, cut, changed or not the one of the catalog. The catalog then has it as `missing` or `damaged`. Put the right file back under its name (your second copy) and ask again; the state in the catalog need not be changed for that.
+- it is gone, cut, changed or not the one of the catalog. The catalog then has it as `missing` or `damaged`. Put the right file back under its name (your second copy) and ask again; the state in the catalog need not be changed for that. Asked for by `day` or `archive_id`, a file is checked and entered as `present` also when no order waits for it.
 - it is `offline` (below), or in another place than this instance's directory.
 - the directory has less space free than the file takes, or the container less memory than writing it anew needs: 448 MiB beside the server and six times the longest row. As shipped that is enough for every row that could be packed.
 - something held the archive for longer than the work on the file took (a deletion, a long report).
@@ -943,7 +943,7 @@ ctx manage call-archive-apply '' '{"archive_id":"<uuid>"}'          # one file, 
 ctx manage call-archive-offline '' '{"day":"2026-12-10","note":"tape 3, safe"}'
 ```
 
-It touches no file. The report shows the note and `reachable: false`, the orders stay open, and a `packed` day does not leave the table. When a deletion has to reach the file, bring it back to its place under its name and run `call-archive-apply`: it reads the file whole and puts the new generation in its place, or, when no row goes, enters it as `present` again. After that put the **new** file away.
+It touches no file. The report shows the note and `reachable: false`, the orders stay open, and a `packed` day does not leave the table. When a deletion has to reach the file, bring it back to its place under its name and run `call-archive-apply`: it reads the file whole and puts the new generation in its place, or, when no row goes, enters it as `present` again. Without an order that waits for it, name it by `day` or `archive_id`; `all` passes over it. After an order was applied put the **new** file away.
 
 **After it was applied** the report does not name the file for that tenant, scope or block any more, because its index has nothing of it, and `cold_archives.pending` of a repeated deletion does not count it. The orders stay as the record: `applied_at`, `applied_generation` and `rows_removed` in `context_call_archive_erasure_targets`.
 
@@ -956,7 +956,7 @@ SELECT p.file_name, encode(p.file_sha256, 'hex') AS sha256, p.state, p.removed_a
  WHERE p.state IN ('replaced', 'removed') GROUP BY 1, 2, 3, 4 ORDER BY p.removed_at;
 ```
 
-`replaced` is a file that is still to go (the next run removes it, or it is in a place this instance does not have), `removed` one that is gone from the directory. A dump of the database from before the run names the old generation: after restoring it, do not remove the newer file, which that catalog does not know.
+`replaced` is a file that is still to go (the next run removes it, or it is in a place this instance does not have), `removed` one that is gone from the directory. A dump of the database from before the run names the old generation: after restoring it, do not remove the newer file, which that catalog does not know. ctx does not remove it either.
 
 **What it costs.** For the made-up day of 24,000 rows and 1,076 MB of text, one row in a hundred deleted and those spread over the whole file (`TestApplyCost`): 42 s, 26 of them to write 35 MB anew, in a process of its own with a peak of 641 MiB. The transaction held the erase lock for 16 ms, and a deletion beside it waited 15 ms at most; with 100,000 blocks in the index it was 0.44 s. Files are done one after the other under one run lock, so nothing is packed or dropped meanwhile, and the answer comes after the last: a client that leaves does not stop the run.
 

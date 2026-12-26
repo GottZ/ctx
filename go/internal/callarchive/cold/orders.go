@@ -3,6 +3,7 @@ package cold
 import (
 	"encoding/json"
 	"slices"
+	"time"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 	"github.com/GottZ/ctx/internal/callarchive/rows"
@@ -28,5 +29,7 @@ func archiveRow(row *arcfile.Row) store.ArchiveRow {
 			a.NoBlocks = false // no start to go by: no order by the start takes it
 		}
 	}
+	// The database rounds to what it can tell apart, and so do the deletions there.
+	a.CallStart = a.CallStart.Round(time.Microsecond)
 	return a
 }
