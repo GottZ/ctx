@@ -378,16 +378,20 @@ nothing else.
 A gateway that has stopped is started again with the environment its service or container gives it, which the command line does
 not have. What lets people in there is in the record of the last one that had the bot connected: the variables themselves, whether
 what `config.yaml` or `.env` names as `${NAME}` was set, which administrator's folder it went by (`HERMES_MANAGED_DIR`), and
-whether a secret source gave it something of that.
+whether a secret source gave it something of that. `.env` is read for this by the parser of Hermes' own loader. A line there that takes
+`${NAME}` takes it from the environment unless a line above sets it: what the file sets it to below, or by the same line
+(`NAME=${NAME:-no}`), changes nothing of that.
 Hermes is asked with that, also while a gateway of the dashboard runs, which has no bot. **What the record does not say is not
 known, and then the last member role stays**; another one goes, as the one that is left keeps everybody else out (unless what
 `.env` or a secret source gives is another here than there: then none goes). That is so where
 there is no record, where a version of the plugin before 4.2.17 wrote it, where the gateway could not read its own environment,
 where `config.yaml` or `.env` names a variable since it stopped that it did not name before, where one of them is set here
 otherwise than there, where a secret source gives something else here, and where the administrator's folder is not the same here,
-is there only by now, or cannot be looked at. The run says which it is.
+is there only by now, or cannot be looked at. The run says which it is. No role goes at all where Hermes would read a line of `.env`
+that lets people in otherwise once it has written the file anew (save it as UTF-8), or where such a line takes a variable that
+`config.yaml` sets at its top level (set it in `.env`, above that line).
 Start the gateway: once its bot is connected, it is known, also after the gateway has stopped again. Where only the command line
-differs, set the variable there as well, or run the command where the gateway runs. Where the gateway cannot be started, look at
+differs, set the variable there as well and run the command in the default profile, or run it where the gateway runs. Where the gateway cannot be started, look at
 what its service or container sets, and if nobody gets in by that, take the role out of `discord.allowed_roles` by hand; then
 the run goes on.
 
@@ -396,7 +400,7 @@ answer: the role stays, and the run says why. While Hermes is asked, nothing els
 taken again for the write, and what changed meanwhile is asked anew. Not covered: a file changed in the moment between that and
 the write, or after it; two gateways with a bot that run on one folder at once; one that is started in two ways in turn (by its
 service and from a shell), as the record is the last one's; what was changed in the environment of a service or container, in an
-administrator's folder the command line does not see, or in a secret source, since its gateway last had the bot connected; a
+administrator's folder the command line does not see, or in a secret source, since its gateway started; a
 command that runs another installation of Hermes than the gateway, where a `.env` stands beside one of them; and a file the
 command's user may read and the gateway's may not.
 
@@ -818,7 +822,8 @@ Hermes' configuration beyond the plugin's own settings.
 
 ## Upgrading from 4.2.16
 
-As from 4.2.14 (below). What passed under 4.2.16 passes; no setting changed. The restart of the gateway is what makes known what it
+As from 4.2.14 (below). A member profile that passed `check-profile` under 4.2.16 passes; no setting changed. A member role is taken
+out in fewer cases than before (CHANGELOG, "Changed"). The restart of the gateway is what makes known what it
 is started with: until one has run with 4.2.17 and its bot connected, the command line takes the last member role out only beside
 the running gateway, not once it has stopped. To take it out before, do it while the gateway runs, or in `/policy`.
 

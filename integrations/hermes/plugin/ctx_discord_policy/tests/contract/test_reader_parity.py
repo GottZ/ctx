@@ -259,11 +259,14 @@ def _dotenvs(rng: random.Random, count: int):
             for _ in range(rng.randint(1, 4))))
 
 
-def test_red_a_dotenv_says_to_the_plugin_what_it_says_to_a_gateway_that_starts(api, hermes, tmp_path, monkeypatch, seed=917, count=1500):
+@pytest.mark.parametrize("folder", ["the profile's", "Hermes' own"])
+def test_red_a_dotenv_says_to_the_plugin_what_it_says_to_a_gateway_that_starts(
+        api, hermes, tmp_path, monkeypatch, folder, seed=917, count=1500):
     """A gateway writes ``.env`` anew where it has to, reads it, and fills ``${NAME}`` in from the lines above or from what its
     service gives it. Each variable by which that lets somebody in is one the plugin knows of, and what it takes for set is what
     the gateway will have; or the plugin says that it cannot tell. Red before: a byte order mark, UTF-16, a NUL, a line of a value over
-    several, a name the file sets itself below or by the same line, and one that begins like a gate's."""
+    several, a name the file sets itself below or by the same line, and one that begins like a gate's. The one in Hermes' own folder
+    fills in what is not set: the environment goes before its lines, and Hermes itself reads its values where it is asked."""
     from hermes_cli.env_loader import _parse_dotenv_file, _resolve_dotenv_assignments, _sanitize_env_file_if_needed
 
     varied = ("XV", "A", "B", "exportA", "DISCORD_ALLOW_ANY")
@@ -271,31 +274,35 @@ def test_red_a_dotenv_says_to_the_plugin_what_it_says_to_a_gateway_that_starts(a
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("discord: {allow_from: '${B}'}\n", encoding="utf-8")
-    started = tmp_path / "started"
+    started, own = tmp_path / "started", folder == "Hermes' own"
+    monkeypatch.setattr(api, "project_root", lambda: tmp_path / "hermes")
+    if own:
+        (tmp_path / ".env").write_text("TOKEN=x\n", encoding="utf-8")
     tally, missed = {"files": 0, "by the environment": 0, "not known": 0}, []
     for data in _dotenvs(random.Random(seed), count):
         tally["files"] += 1
-        (tmp_path / ".env").write_bytes(data)
+        if not own:
+            (tmp_path / ".env").write_bytes(data)
         started.write_bytes(data)
         _sanitize_env_file_if_needed(started)
         lines = _parse_dotenv_file(started)
 
         def counts(environment, lines=lines):
-            values = _resolve_dotenv_assignments(lines, environment, override=True)
+            values = _resolve_dotenv_assignments(lines, environment, override=not own)
             return {name: " ".join(value.split()) for name, value in values.items() if value and value.strip() and (name == "B" or api.is_gate(name))}
 
         takes = {name for name in varied if any(counts({name: value}) != counts({}) for value in ("true", "", "x"))}
         tally["by the environment"] += bool(takes)
         try:
-            way = api.named_on_the_way(tmp_path, ("B",), [])
+            way = api.named_on_the_way(tmp_path, ("B",), [(str(tmp_path / "hermes" / ".env"), data)] if own else [])
             view = api.views(tmp_path, None, (), False, ("B",), None, way)[-1]
         except api.HermesUnavailable:
             tally["not known"] += 1
             continue
         found = {name: " ".join(value.split()) for name, value in {**view.counts(("B",)), **(view.dotenv or {})}.items() if value.strip()}
-        if {name for name in takes if not way.get(name)} or found != counts({}):
+        if {name for name in takes if not way.get(name) and not (own and name == "B")} or not own and found != counts({}):
             missed.append((data, sorted(takes), way, found, counts({})))
-    hermes.write_report("dotenv-parity", {**tally, "missed": len(missed)})
+    hermes.write_report(f"dotenv-parity-{'hermes' if own else 'profile'}", {**tally, "missed": len(missed)})
     assert not missed, f"{len(missed)} of {tally}: {missed[:4]}"
     assert tally["by the environment"] > tally["files"] / 10 and tally["not known"] < tally["files"] * 0.6, tally
     for text in ORDINARY:                                   # what people write is known: the plugin does not call for help over nothing

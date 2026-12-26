@@ -4,9 +4,10 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 ## 4.2.17
 
-What is not known of the gateway that starts next no longer counts as a sign that nobody would get in. No setting changed, and what
-passed under 4.2.16 passes. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix
-what it finds and run it again until the profile passes, restart the gateway, then apply.
+What is not known of the gateway that starts next no longer counts as a sign that nobody would get in. No setting changed, and a member
+profile that passed `check-profile` under 4.2.16 passes; a member role is taken out in fewer cases than before ("Changed", below). As
+after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again
+until the profile passes, restart the gateway, then apply.
 
 ### Security
 
@@ -17,7 +18,12 @@ what it finds and run it again until the profile passes, restart the gateway, th
   as before where another one stays on the list, which keeps everybody else out.
 - **What the last gateway was started with counts also beside a gateway without a bot.** Where Hermes' dashboard ran one for its
   sessions, 4.2.16 asked with the environment of that one alone.
-- **A `${NAME}` in `.env` counts as one in `config.yaml` does,** also where it is named by way of another variable.
+- **A `${NAME}` in `.env` counts as one in `config.yaml` does,** also where it is named by way of another variable, and also where the
+  file sets that name itself below, or by the same line (`NAME=${NAME:-no}`): there Hermes takes what the environment gives. `.env` is
+  read for this by the parser of Hermes' own loader, as it stands and as a gateway that starts leaves it, so a byte order mark or
+  another encoding hides no line. Where the two differ in what lets people in, or where that parser gives no answer, no role goes.
+- **`.op.env` is read by both of Hermes' readers,** which differ on Hermes 0.23.2, and what the administrator's `config.yaml` sets at its
+  top level counts like what the profile's own does.
 - **What only the shell of the command line sets no longer counts for the gateway its service starts,** as a user it lets in.
 - **The administrator's folder is the one the gateway goes by.** Where only its service names it, where it is another one here, or
   where this user may not look at it, 4.2.16 went on as if there were none. A role that only such a folder of the command line sets
@@ -38,7 +44,10 @@ what it finds and run it again until the profile passes, restart the gateway, th
 - Beside a gateway of the dashboard, a stopped bot no longer has to be started first where nothing lets everyone in.
 - A gateway that was stopped counts as stopped also after the machine was started anew.
 - Where this process sets a variable otherwise than the gateway, and `.env` names it where it lets people in, no role goes, also
-  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there.
+  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there. The same holds for a
+  command that runs in another profile than the default one.
+- Where a line of `.env` that lets people in takes a variable `config.yaml` sets at its top level, no role goes: Hermes has that value
+  only once it has read the line, and takes it when it reads `.env` again. Set the variable in `.env`, above that line.
 
 ### Corrected
 
@@ -51,7 +60,7 @@ what it finds and run it again until the profile passes, restart the gateway, th
 - A file changed in the moment between Hermes' answer and the write, or after it; two gateways with a bot that run on one folder at
   once; one that is started in two ways in turn (by its service and from a shell): the record is the last one's.
 - What was changed in the environment of a service or container, in an administrator's folder the command line does not see, or in a
-  secret source, since its gateway last had the bot connected.
+  secret source, since its gateway started.
 - A command that runs another installation of Hermes than the gateway, where a `.env` stands beside one of them.
 - A file that decides who gets in, which the user of the command may read and the gateway's may not.
 

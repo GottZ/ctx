@@ -933,7 +933,9 @@ def named_on_the_way(home: os.PathLike | str, names: Iterable[str], beside: Iter
     sets it to below, or by the same line (``A=${A:-no}``), says nothing of it: a gate and one of ``names`` are here only as such.
     Raises ``HermesUnavailable`` where it is not known what one of these files says, or what such a line takes."""
     files = [*_as_read([Path(home) / ".env"]), *((name, content) for name, content in beside if name.endswith(".env"))]
-    lines = [taken_outside(reading) for name, content in files for reading in dotenv_readings(name, content)]
+    own = project_root()
+    lines = [taken_outside(reading, fills=own is not None and Path(name) == own / ".env")
+             for name, content in files for reading in dotenv_readings(name, content)]
     tops = [yaml_mapping(content) or {} for name, content in beside if name.endswith("config.yaml") and content]
     with contextlib.suppress(Exception):                    # of a file that is no block, every name counts already
         tops.append({str(name): value for name, value in read_config_raw(home).items()})
@@ -1006,12 +1008,15 @@ def dotenv_readings(name: str, content: Optional[bytes]) -> list[list[tuple[str,
         raise HermesUnavailable(f"Hermes' reader does not say what {name} sets ({type(exc).__name__})") from exc
 
 
-def taken_outside(reading: Iterable[tuple[str, str]]) -> dict[str, set[str]]:
+def taken_outside(reading: Iterable[tuple[str, str]], *, fills: bool = False) -> dict[str, set[str]]:
     """For each name a ``.env`` sets (``reading``, :func:`dotenv_readings`) the variables its value takes as ``${NAME}`` from the
-    environment, not from a line above, as Hermes fills them in (``hermes_cli/env_loader.py``: ``_resolve_dotenv_assignments``)."""
+    environment, not from a line above, as Hermes fills them in (``hermes_cli/env_loader.py``: ``_resolve_dotenv_assignments``).
+    ``fills``: the one of Hermes' own folder, which only fills in what is not set: there the environment goes before a line above."""
     out: dict[str, set[str]] = {}
     for name, value in reading:
-        out[name] = set().union(*(out.get(other, {other}) for other in _ENV_NAMED.findall(value)))
+        takes = _ENV_NAMED.findall(value)
+        above = set().union(*(out.get(other, {other}) for other in takes))
+        out[name] = {*above, *takes, *out.get(name, ())} if fills else above
     return out
 
 

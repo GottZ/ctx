@@ -751,6 +751,15 @@ def test_what_config_yaml_sets_for_a_line_of_a_dotenv_is_there_only_later(gatewa
     assert hermes_api.named_on_the_way(gateway.root, (), beside) == {}
 
 
+def test_the_dotenv_in_hermes_own_folder_only_fills_in_what_is_not_set(gateway, monkeypatch, tmp_path):
+    """There the environment goes before a line above, which the profile's own ``.env`` goes before."""
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path / "hermes")
+    (gateway.root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    text = f"A=no\n{GATE}=${{A}}\n".encode()
+    assert hermes_api.named_on_the_way(gateway.root, (), [(str(tmp_path / "hermes" / ".env"), text)]) == {"A": True}
+    assert hermes_api.named_on_the_way(gateway.root, (), [("/etc/hermes/.env", text)]) == {}
+
+
 def test_what_the_administrators_top_level_names_counts(gateway):
     (gateway.root / "config.yaml").write_text("{}\n", encoding="utf-8")
     assert hermes_api.named_on_the_way(gateway.root, ("A",), [("/etc/hermes/config.yaml", b"A: ${EVERY}\n")]) == {"EVERY": False}
