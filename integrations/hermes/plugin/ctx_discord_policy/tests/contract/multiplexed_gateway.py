@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -164,8 +165,13 @@ def paused(_world) -> dict:
 
 # The command line beside the gateway: Hermes' record of a running gateway is this one's, or it names none (pid 0).
 PAUSE = """
-import sys
+import os, sys
 sys.path[:0] = %r
+if "MINUTES_LATER" in os.environ:                    # by Hermes' clock for the last sign of a gateway
+    import datetime, gateway.status
+    class Later(datetime.datetime):
+        now = classmethod(lambda cls, tz=None: datetime.datetime.now(tz) + datetime.timedelta(minutes=float(os.environ["MINUTES_LATER"])))
+    gateway.status.datetime = Later
 from pathlib import Path
 from dsp import hermes_api, manage
 from dsp.managed import apply, liveness
@@ -190,12 +196,20 @@ def on_the_command_line(pid: int) -> str:
 
 def paused_outside(world) -> dict:
     """The operator pauses the only server on the command line, once the timer has run in the gateway. ``NOT_NAMED``: this
-    process holds the gateway's lock, and Hermes, which finds no gateway by its command line, names none."""
+    process holds the gateway's lock and has written Hermes' files, and Hermes, which finds no gateway by its command line, names
+    none. ``TAKEN_AWAY``: the names of the files somebody removes then, ``PUT_BACK``: of the ones a copy takes the place of."""
     before = who_comes_in(world, 340)
     if "NOT_NAMED" in os.environ:
-        from gateway.status import acquire_gateway_runtime_lock
+        from gateway.status import acquire_gateway_runtime_lock, write_pid_file, write_runtime_status
 
-        assert acquire_gateway_runtime_lock() and hermes_api.live_gateway_pid(ROOT) is None
+        if "gateway_state.json" in os.environ.get("PUT_BACK", ""):              # what an earlier one left as it ended
+            write_runtime_status(gateway_state="stopped")
+            shutil.copy2(ROOT / "gateway_state.json", ROOT / "gateway_state.json.copy")
+            time.sleep(2 * hermes_api.MARGIN)
+        assert acquire_gateway_runtime_lock()
+        write_pid_file()
+        write_runtime_status(gateway_state="running")
+        assert hermes_api.live_gateway_pid(ROOT) is None
     CONNECTION.run(withdraw.start, ROOT, interval=0.1)
     record = hermes_api.plugin_data_dir(ROOT) / running.FILENAME
     until = time.monotonic() + 20
@@ -204,14 +218,54 @@ def paused_outside(world) -> dict:
     withdraw.stop(ROOT)
     if "NO_RECORD" in os.environ:
         record.unlink()
+    for name in os.environ.get("TAKEN_AWAY", "").split():
+        (ROOT / name).unlink()
+    for name in os.environ.get("PUT_BACK", "").split():
+        if not (ROOT / f"{name}.copy").exists():
+            shutil.copy2(ROOT / name, ROOT / f"{name}.copy")
+        os.replace(ROOT / f"{name}.copy", ROOT / name)
     since_the_start()
     said = on_the_command_line(0 if "NOT_NAMED" in os.environ else os.getpid())
     return {"said": said, "before": before, "after": who_comes_in(world, 350), "roles": roles()}
 
 
 def once_it_is_over(_world) -> dict:
-    """The command line beside what the gateway of ``paused_outside`` left; this process is none, and holds no lock."""
+    """The command line beside what the gateway of ``paused_outside`` left; this process is none, and holds no lock.
+    ``STOPPED``: that one ended by itself, not by the end of its process alone; ``NO_RECORD``: with an older version of the
+    plugin."""
+    if "STOPPED" in os.environ:
+        from gateway.status import write_runtime_status
+
+        (ROOT / "gateway.pid").unlink()
+        write_runtime_status(gateway_state="stopped")
+    if "NO_RECORD" in os.environ:
+        (hermes_api.plugin_data_dir(ROOT) / running.FILENAME).unlink()
     return {"said": on_the_command_line(0), "roles": roles()}
+
+
+def keeps_house(_world) -> dict:
+    """What Hermes' own housekeeping of a gateway does with its state file, once it is there and once it was taken away: how
+    often it runs by itself, how long it may stay away (``runtime_status_is_stale``), and how often the file was written."""
+    import inspect
+
+    from gateway import run, status
+
+    state, stop, written = ROOT / hermes_api.STATE_FILE, threading.Event(), []
+    status.write_runtime_status(gateway_state="running")
+    thread = threading.Thread(target=run._start_gateway_housekeeping, args=(stop,), kwargs={"interval": 0.2}, daemon=True)
+    for taken_away in (False, True, True):
+        if taken_away:
+            state.unlink()
+        before = None if taken_away else state.stat().st_mtime_ns
+        if not thread.is_alive():
+            thread.start()
+        until = time.monotonic() + 20
+        while time.monotonic() < until and (state.stat().st_mtime_ns if state.exists() else None) == before:
+            time.sleep(0.02)
+        written.append((state.stat().st_mtime_ns if state.exists() else None) != before)
+    stop.set()
+    return {"every": inspect.signature(run._start_gateway_housekeeping).parameters["interval"].default,
+            "within": inspect.signature(status.runtime_status_is_stale).parameters["ttl_s"].default, "written": written}
 
 
 def main() -> None:
@@ -221,7 +275,8 @@ def main() -> None:
     world = CONNECTION.run(_hermes_objects, ROOT, config)
     out = {"multiplexes": bool(config.multiplex_profiles) and is_multiplex_active(),
            **{"lost": lost, "reads": reads, "started_with": started_with, "applies": applies,
-              "paused": paused, "paused_outside": paused_outside, "once_it_is_over": once_it_is_over}[sys.argv[2]](world)}
+              "paused": paused, "paused_outside": paused_outside, "once_it_is_over": once_it_is_over,
+              "keeps_house": keeps_house}[sys.argv[2]](world)}
     print("\n" + json.dumps(out), flush=True)
     os._exit(0)
 

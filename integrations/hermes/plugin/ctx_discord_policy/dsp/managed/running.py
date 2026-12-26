@@ -25,6 +25,7 @@ from typing import Any, Iterable, Optional
 
 from .. import hermes_api
 from ..store.file import _write_atomic
+from . import ledger
 from .ledger import START_TOLERANCE
 from .liveness import GatewayStart
 
@@ -69,7 +70,7 @@ def record(root: Path) -> None:
         config = hermes_api.config_path(root)
         files = [content or b"" for name, content in hermes_api.files_beside_config(root) if not name.endswith(".env")]
         names = hermes_api.named_by_gates([*files, hermes_api.read_small(config, limit=sys.maxsize) if config.is_file() else b""])
-        told = {"pid": pid, "started_at": started, "system": hermes_api.system_start(),
+        told = {"pid": pid, "started_at": started, "mark": hermes_api.process_mark(pid), "system": hermes_api.system_start(),
                 "lock": hermes_api.own_gateway_lock(root), "salt": salt, "first": first, "last": looks, "held": [
             {"how": has.how, "dotenv": has.dotenv, "gates": has.gates,
              "named": {name: _digest(salt, name, has.environment.get(name)) for name in sorted(names)}} for has in _held(root)]}
@@ -91,8 +92,10 @@ class Known:
 
 
 def unnamed(root: Path) -> Optional[str]:
-    """Why a gateway may run although Hermes names none (:func:`dsp.hermes_api.live_gateway_pid`), and what to do; None where
-    none does: no process holds its lock, and the one that left its record is over."""
+    """Why a gateway may run although Hermes names none (:func:`dsp.hermes_api.live_gateway_pid`), and what to do; None only
+    where something says that none does: nobody holds its lock, and the last one here is over, by the record it left or by the
+    file Hermes keeps of it (:func:`dsp.hermes_api.last_state`), or none has run here yet. That one of its files is gone says
+    nothing: someone may have taken it away."""
     try:
         path = hermes_api.plugin_data_dir(root) / FILENAME
     except Exception as exc:  # noqa: BLE001 -- what cannot be looked at is no sign of anything
@@ -102,15 +105,26 @@ def unnamed(root: Path) -> Optional[str]:
         return f"{_MAYBE}, as {Path(root) / 'gateway.lock'} cannot be looked at: {_THERE}"
     if locked:
         return f"a process holds {Path(root) / 'gateway.lock'}, and Hermes does not say here which gateway runs: {_THERE}"
+    told, over = {}, None
     try:
         told = json.loads(path.read_text(encoding="utf-8"))
         over = _over(told, lock)
     except FileNotFoundError:
-        return None
+        pass
     except (OSError, ValueError, KeyError, TypeError):
         over = False
-    return None if over else (f"{_MAYBE}: one left its record, and nothing here says that it has ended: {_THERE}. Where none "
-                              f"runs any more, start it, or delete {path}")
+    if over is False:
+        return (f"{_MAYBE}: one left its record, and nothing here says that it has ended: {_THERE}. Where none runs any more, "
+                f"start it, or delete {path}")
+    wrote, ended = hermes_api.last_state(root)
+    if ended or over and _of_the_same(told, wrote) or over is None and _none_yet(root):
+        return None
+    state = Path(root) / hermes_api.STATE_FILE
+    if ended is None:
+        return f"{_MAYBE}: nobody holds {Path(root) / 'gateway.lock'}, but {state} cannot be looked at: {_THERE}"
+    found = "is not there, and its folder changed a moment ago" if hermes_api.absent(state) else "changed a moment ago"
+    return (f"{_MAYBE}: nobody holds {Path(root) / 'gateway.lock'}, but {state} {found}, and one that runs writes it every "
+            f"minute: {_THERE}. Where none runs any more, do it again in a few minutes")
 
 
 _MAYBE = "it is not known whether a gateway runs"
@@ -128,6 +142,24 @@ def _over(told: Any, lock: Optional[int]) -> bool:
     if runs or runs is False and not hermes_api.CONTAINERS:
         return not runs
     return lock is not None and told["lock"] == lock
+
+
+def _of_the_same(told: dict[str, Any], wrote: Optional[tuple[Any, Any]]) -> bool:
+    """Whether the gateway that left the record ``told`` is the one Hermes' file names (``wrote``), or that names none. A later
+    one leaves no record before its bot connects, nor with an older version of the plugin."""
+    return wrote is None or wrote[0] == told["pid"] and told.get("mark") in (None, wrote[1])
+
+
+def _none_yet(root: Path) -> bool:
+    """Whether no gateway has run on ``root``: it has none of the files one leaves, and the plugin's own record has nothing
+    only a running one brings there: a server that is let in, and the timer."""
+    if not all(hermes_api.absent(Path(root) / name) for name in hermes_api.GATEWAY_FILES):
+        return False
+    try:
+        led = ledger.load(hermes_api.plugin_data_dir(root))
+    except ledger.LedgerError:
+        return False
+    return not ledger.let_in(led) and ledger.RUNNING_CHECK not in led
 
 
 def known(root: Path, start: GatewayStart, names: Iterable[str]) -> Optional[Known]:

@@ -361,14 +361,19 @@ next one only. Restart the gateway after such a change. The gateway knows what i
 page it writes that down (`running-gateway.json`, when the bot connects and every 30 seconds where it changed). Without that (an
 older version of the plugin runs in the gateway, and in `/policy` with it) a role goes there only where `.env` and
 `config.yaml`, yours and the administrator's, were neither written nor replaced since the gateway started: else restart the gateway
-first. Hermes names the running gateway to a command line that can see its process. Where it names none, one may run all the same:
-while a process holds `gateway.lock`, or a gateway has left `running-gateway.json` and it is not known that it has ended, no role is
-taken out, `status` says `gateway: NOT KNOWN`, and the run says what to do: run the command where the gateway runs (with
-`docker exec` in its container, not in a second one on the same folder), or use `/policy`. After the machine went down without
-stopping the gateway, start it, or delete that file. Where Hermes gives no answer, the role stays, and the run says
-why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is taken again for the write, and what
-changed meanwhile is asked anew. Not covered: a file changed in the moment between that and the write, or after it, and two
-gateways that run on one folder at once.
+first. Hermes names the running gateway to a command line that can see its process. Where it names none, one may run all the same, and
+that one of its files is not there says nothing. None counts as running only where no process holds `gateway.lock` and the last
+gateway is over by what it left: by its record (`running-gateway.json`), or without one by Hermes' own `gateway_state.json`, which
+says "stopped", or has not changed for two minutes (a gateway that runs writes it every minute, and anew where it is gone). Else
+no role is taken out, `status` says `gateway: NOT KNOWN`, and the run says why and what to do: run the command where the gateway
+runs (with `docker exec` in its container, not in a second one on the same folder), or use `/policy`. After the machine went down
+without stopping the gateway, start it, or delete its record. Where a gateway was ended from outside, as `docker stop` does, and
+left no record (an older version of the plugin ran in it, or its bot had not connected), do it again after two minutes. The same
+holds where a file that decides who gets in cannot be read, the administrator's among them, and where Hermes gives no answer: the
+role stays, and the run says why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is taken again for the write, and what
+changed meanwhile is asked anew. Not covered: a file changed in the moment between that and the write, or after it; two
+gateways that run on one folder at once; and a gateway whose files were taken away or replaced by hand while it hangs, so that it
+writes none of them again.
 
 **When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable (one beyond a
 bound of the check's look counts as unreadable: larger than 1 MiB, nested more than 100 deep, more than 100 000 values
@@ -402,7 +407,8 @@ the next gateway restart" when the gateway still runs an older version's, and "o
 that; the gateway's log says once that it stands still while servers are let in and no apply of its version has
 run. Where the check itself fails, `status` says "NOT WORKING" and why, until one gets through; the operators get a direct
 message when that begins, and the log has the details. It says "NOT KNOWN" where the gateway could not record its last check
-in `managed.json` (a full disk, a folder it may not write to), or none ran for two minutes. A server whose members it could not take out has a line of its own
+in `managed.json` (a full disk, a folder it may not write to), or none ran for two minutes; where the gateway may not even change
+the mark of the check before (`withdraw-checked`), `status` says so only once those two minutes have passed. A server whose members it could not take out has a line of its own
 in `status`. Messages that arrive before the check still run with the lost
 profile's settings, and where the lost profile is the general member profile, so does everyone else the catch-all
 route takes there (users on Hermes' allowlist, pairing, allowed bots): no member role lets them in. The
@@ -784,6 +790,10 @@ applies it (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 configuration (a server's state, member role, channels, wake names) it shows read-only, and its import leaves the
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
+
+## Upgrading from 4.2.15
+
+As from 4.2.14 (below). What passed under 4.2.15 passes; no setting changed.
 
 ## Upgrading from 4.2.14
 
@@ -1565,7 +1575,8 @@ Tested on Linux only.
   (`platforms/pairing/discord-approved.json`, or `pairing/discord-approved.json` of older Hermes; counted, never
   shown); in the gateway process its own
   `DISCORD_REQUIRE_MENTION` and `DISCORD_FREE_RESPONSE_CHANNELS` (whether a message can become a turn); the
-  gateway's own record `gateway_state.json` and whether a process holds its `gateway.lock` (`gateway.status`); the `config.yaml` of
+  gateway's own record `gateway_state.json`, whether a process holds its `gateway.lock` (`gateway.status`) and whether its
+  `gateway.pid` is there; the `config.yaml` of
   member and operators' profiles;
   the names a member profile's `.env` and `.op.env` set (Hermes' `agent.secret_scope.load_env_file` and, for the process
   environment, `hermes_cli.env_loader._parse_dotenv_file`, the only readers that open the file: the plugin itself looks

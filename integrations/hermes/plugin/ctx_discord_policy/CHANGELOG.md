@@ -2,6 +2,50 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.16
+
+That a file of the gateway is missing no longer counts as a sign that none runs. No setting changed, and what passed under 4.2.15
+passes. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and
+run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **The last role stays where the files of a running gateway are missing.** Outside the gateway's container, the command line knows
+  of it only by its files. Where its `gateway.lock` and its record (`running-gateway.json`) were both missing, or another file stood
+  in place of the lock, 4.2.15 took it for stopped, said so in `status`, and asked Hermes only for the gateway that starts next: a
+  role could go that alone kept the running one from letting everyone in. It takes a folder two containers share and files removed or
+  put back by hand while the gateway runs. Now none counts as running only where something says so: the record the last one left,
+  Hermes' `gateway_state.json` with "stopped" in it, or that file unchanged for two minutes, which a running gateway writes every
+  minute. Else the role stays, and `status` and the run say `NOT KNOWN` and why.
+- **A file that cannot be read is no empty one.** Where the administrator's `config.yaml` or `.env`, or Hermes' own `.env`, cannot
+  be read on the command line, the last role stays, too: the gateway may read it, as another user. Hermes' pairing approvals
+  count as somebody approved then, also on Python 3.14, where they were passed over.
+
+### Changed
+
+- After a gateway was ended from outside (`docker stop`) and left no record, because an older version of the plugin ran in it or its
+  bot had not connected, a run that takes the last role out is refused for two minutes; the message says to do it again then. With
+  a record, or after `hermes gateway stop`, it goes on at once as before.
+- Where the command line cannot read the environment of the running gateway (it runs as another user), an apply says that it names
+  nothing of what is set only there. Before, it was silent about it.
+- On a Hermes that takes changed routes over without a restart (none released does), a server is let in only by a gateway that is
+  known to run and to serve its member profile.
+
+### Fixed
+
+- `status` no longer gives the reason of an earlier check as the last one's, where the last could not be recorded: it says "NOT
+  KNOWN", and names the earlier reason as that.
+- The report of an apply or a pause names the working directory it made for a member profile also where the profile's file needed no
+  change.
+- `status` says "no running gateway is known" of a second Hermes where it said that the gateway is not running.
+
+### Not covered
+
+- A file changed in the moment between Hermes' answer and the write, or after it; two gateways that run on one folder at once.
+- A gateway whose files were taken away or replaced by hand while it hangs, so that it writes none of them again.
+- Where the gateway may neither write its record of the checks nor change the mark of the last one, `status` says so only two minutes
+  after that one.
+
 ## 4.2.15
 
 Whether taking a member role out would let everyone in is asked of Hermes, no longer worked out by the plugin. No setting changed,

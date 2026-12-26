@@ -475,6 +475,41 @@ def test_no_running_gateway_keeps_an_earlier_admission(world):
     assert run(world, desired(server())).admitted == [GUILD]
 
 
+@pytest.mark.parametrize("gateway", ["none", "one that may run", "one that does not serve the profile"])
+def test_where_hermes_reloads_routes_a_server_waits_for_a_gateway_known_to_serve_it(world, monkeypatch, gateway):
+    """No Hermes does yet (``ROUTES_FOLLOW_CONFIG``). A route is in force there without a restart, but in no gateway that is
+    not known. Red on 4.2.15: that a while had passed was enough."""
+    from dsp.managed.liveness import still_routed
+
+    wanted = desired(server(), caps=Capabilities(routes_follow_config=True))
+    run(world, wanted)
+    world.tick(100)
+    pid, world.pid = world.pid, world.pid if "serve" in gateway else None
+    served, world.served = world.served, ("default",) if "serve" in gateway else world.served
+    if "may run" in gateway:
+        monkeypatch.setattr(hermes_api, "gateway_lock", lambda home: (True, 7))
+    report = run(world, wanted)
+    assert report.admitted == [] and "gateway" in report.pending[GUILD], report
+    assert ("gateway.lock" in report.pending[GUILD]) is ("may run" in gateway)
+    former = [{"profile": "members", "route": "r", "until": 1.0}]
+    start = apply_mod.gateway_start(world.root)
+    assert bool(still_routed(former, start, follows_config=True, now=world.now)) is (start.pid is None)
+    world.pid, world.served = pid, served
+    assert run(world, wanted).admitted == [GUILD]
+
+
+def test_an_environment_that_cannot_be_read_is_named(world, monkeypatch):
+    """The command line runs as another user than the gateway: what only the gateway has is not said to be fine."""
+    run(world, desired(server()))
+    world.restart()
+    assert not [note for note in run(world, desired(server())).notes if "cannot be read here" in note]
+    monkeypatch.setattr(hermes_api, "process_environ", lambda pid, keys: None)
+    note, = [note for note in run(world, desired(server())).notes if "cannot be read here" in note]
+    assert f"process {world.pid}" in note and "DISCORD_ALLOWED_ROLES" in note and "the gateway's user" in note
+    world.pid = None
+    assert not [note for note in run(world, desired(server())).notes if "cannot be read here" in note]
+
+
 def test_the_running_gateways_environment_counts(world):
     run(world, desired(server()))
     world.restart()

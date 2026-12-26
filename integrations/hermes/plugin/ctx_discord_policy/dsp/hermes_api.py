@@ -71,6 +71,7 @@ import stat
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Optional
 
@@ -2708,7 +2709,9 @@ def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
 
 def gateway_lock(home: os.PathLike | str) -> tuple[Optional[bool], Optional[int]]:
     """``home``'s ``gateway.lock``, which a gateway holds as long as it runs: whether a process does (``gateway.status``; a lock
-    answers across containers, where a process id says nothing), None where that cannot be told; and the number of the file."""
+    answers across containers, where a process id says nothing), None where that cannot be told; and the number of the file.
+    That nobody holds the file that is there, or that there is none, does not say that none runs: the one it holds may have
+    been taken away (:func:`last_state`)."""
     path = Path(home) / "gateway.lock"
     try:
         number = path.stat().st_ino
@@ -2739,6 +2742,58 @@ def own_gateway_lock(home: os.PathLike | str) -> Optional[int]:
     except (ImportError, OSError):
         pass
     return None
+
+
+STATE_FILE = "gateway_state.json"
+GATEWAY_FILES = ("gateway.lock", "gateway.pid", STATE_FILE)          # what a gateway leaves in its home
+
+
+def last_state(home: os.PathLike | str) -> tuple[Optional[tuple[Any, Any]], Optional[bool]]:
+    """Of the gateway that wrote ``home``'s :data:`STATE_FILE` last: the process it names (its number, and its start as Hermes
+    writes it: :func:`process_mark`), None where none can be read; and whether it has ended, None where that cannot be told.
+
+    It has where nobody wrote the file for longer than Hermes grants one that runs (``runtime_status_is_stale``): a gateway
+    writes it every minute, and anew where it is gone. The time is the file's own, not the one written in it, which a copy put
+    back keeps; for a file that is not there, that of its folder (:func:`_file_times`). It has at once where the file says
+    "stopped", is as that gateway left it, and ``gateway.pid`` is gone, too. A process seen or not seen here says nothing: it
+    can be one of another container."""
+    path = Path(home) / STATE_FILE
+    try:
+        from gateway.status import runtime_status_is_stale
+
+        changed = max(_file_times(path)) / 1e9
+        ended = bool(runtime_status_is_stale({"updated_at": datetime.fromtimestamp(changed, timezone.utc).isoformat()}))
+    except (ImportError, OSError, ValueError):
+        return None, None
+    try:
+        said = json.loads(path.read_text(encoding="utf-8-sig"))
+        process = said["pid"], said.get("start_time")
+        stopped = said.get("gateway_state") == "stopped" and \
+            abs(datetime.fromisoformat(said["updated_at"]).timestamp() - changed) < MARGIN
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, ended
+    return process, ended or stopped and absent(Path(home) / "gateway.pid")
+
+
+def absent(path: os.PathLike | str) -> bool:
+    """Whether nothing is there; False also where that cannot be told, which ``Path.exists`` answers like a missing file."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def process_mark(pid: int) -> Any:
+    """When process ``pid`` started, as Hermes writes it into a gateway's files; None where it does not say."""
+    try:
+        from gateway.status import get_process_start_time
+
+        return get_process_start_time(int(pid))
+    except Exception:
+        return None
 
 
 def system_start() -> Optional[str]:

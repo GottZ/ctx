@@ -9,7 +9,8 @@
     "test_look_costs.py",
     "test_member_profile_reach.py",
     "test_reader_parity.py",
-    "test_withdraw_never_opens.py"
+    "test_withdraw_never_opens.py",
+    "test_withdraw_without_an_answer.py"
   ],
   "plugin": [
     "test_config_contract.py",

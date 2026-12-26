@@ -173,6 +173,46 @@ def test_a_gateway_hermes_does_not_name_counts_as_one_that_runs(root, since):  #
     assert "where the gateway runs" in out["said"], out
 
 
+RECORD = "plugin-data/ctx_discord_policy/running-gateway.json"
+LOCK, NUMBER, STATE = "gateway.lock", "gateway.pid", "gateway_state.json"
+GONE = {
+    "its lock and its record": dict(TAKEN_AWAY=f"{LOCK} {RECORD}"),
+    "its lock, its record and its state": dict(TAKEN_AWAY=f"{LOCK} {RECORD} {STATE}"),
+    "everything": dict(TAKEN_AWAY=f"{LOCK} {RECORD} {STATE} {NUMBER}"),
+    "its record, and its lock for a copy": dict(TAKEN_AWAY=RECORD, PUT_BACK=LOCK),
+    "its lock, its record and its number, and its state for that of one that stopped": dict(
+        TAKEN_AWAY=f"{LOCK} {RECORD} {NUMBER}", PUT_BACK=STATE),
+}
+
+
+@pytest.mark.parametrize("gone", list(GONE))
+def test_a_gateway_whose_files_were_taken_away_counts_as_one_that_may_run(root, gone):  # noqa: F811
+    """Up to 4.2.15 a lock and a record that are not there said that none runs. A gateway writes the rest again in a while."""
+    keys, environment, written = HAS["a user at the top of config.yaml"]
+    _discord(root, **keys)
+    out = gateway(root, "paused_outside", NOT_NAMED="1", **GONE[gone], **environment, **_since(written))
+    assert out["before"]["stranger"] is False and out["after"]["stranger"] is False, out
+    assert GUILD in out["roles"] and out["said"].startswith("refused:") and "not known whether a gateway runs" in out["said"], out
+    assert STATE in out["said"] and "in a few minutes" in out["said"], out
+
+
+def test_a_gateway_that_runs_writes_its_state_again_in_the_time_hermes_grants_it(root):  # noqa: F811
+    """What :func:`dsp.hermes_api.last_state` rests on, also where the file was taken away."""
+    out = gateway(root, "keeps_house")
+    assert out["written"] == [True, True, True] and 0 < 2 * out["every"] <= out["within"], out
+
+
+@pytest.mark.parametrize("ended", [dict(STOPPED="1"), dict(MINUTES_LATER="3"), dict()])
+def test_without_a_record_the_gateway_is_over_once_its_state_says_so_or_stays_as_it_is(root, ended):  # noqa: F811
+    """An older version of the plugin ran in it. It ended by itself, or its process was ended: a while ago, or just now."""
+    _discord(root, allow_all_users=True)
+    assert GUILD in gateway(root, "paused_outside", NOT_NAMED="1")["roles"]
+    _discord(root, allow_from=[OP], allow_all_users=True)
+    out = gateway(root, "once_it_is_over", NO_RECORD="1", **ended)
+    assert out["said"].startswith("paused" if ended else "refused:") and (out["roles"] == []) is bool(ended), out
+    assert ended or "in a few minutes" in out["said"], out
+
+
 def test_once_the_gateway_is_over_the_command_line_goes_on(root):  # noqa: F811
     """It leaves its record and the file of its lock."""
     _discord(root, allow_all_users=True)

@@ -159,16 +159,18 @@ def _question(root: Path, after: Any) -> _Question:
     from . import running
     from .liveness import gateway_start
 
-    path = hermes_api.config_path(root)
-    now = hermes_api.read_small(path, limit=sys.maxsize) if path.is_file() else b""
+    try:
+        now = hermes_api.read_small(hermes_api.config_path(root), limit=sys.maxsize)
+    except FileNotFoundError:
+        now = b""
     files = {hermes_api.NOW: now, hermes_api.THEN: hermes_api.config_as_written(root, after)}
     beside = hermes_api.files_beside_config(root)
-    settings = [*files.values(), *(content or b"" for name, content in beside if not name.endswith(".env"))]
     for name, content in beside:
+        if content is None:             # the gateway may read it, as another user: what stands there may let people in
+            raise hermes_api.HermesUnavailable(f"{name} cannot be read")
         if Path(name) == root / hermes_api.LEGACY_CONFIG:
-            if content is None:
-                raise hermes_api.HermesUnavailable(f"{hermes_api.LEGACY_CONFIG} cannot be read")
             files[hermes_api.LEGACY_CONFIG] = content
+    settings = [*files.values(), *(content for name, content in beside if not name.endswith(".env"))]
     names = frozenset(hermes_api.named_by_gates(settings) - {"HOME", "LOCALAPPDATA", "HERMES_HOME"})    # the folder's there
     start = gateway_start(root)
     has = running.known(root, start, names)
