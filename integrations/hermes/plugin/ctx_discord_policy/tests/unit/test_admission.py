@@ -677,6 +677,16 @@ def test_a_configuration_that_is_no_block_leaves_the_gateway_its_record(gateway)
     assert set(json.loads(path.read_text(encoding="utf-8"))["given"]["named"]) == {"EVERY"}
 
 
+@pytest.mark.parametrize("line", ["exportA=${EVERY}", "export exportA=${EVERY}", "export\t'exportA'='${EVERY}'", 'exportA="\n${EVERY}"'])
+def test_a_line_of_a_dotenv_is_found_by_its_name(tmp_path, line):
+    """``export`` is a word of its own there, and a name can begin so."""
+    (tmp_path / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(f"{line}\nDISCORD_ALLOW_ALL_USERS=${{exportA}}\n", encoding="utf-8")
+    assert hermes_api.named_on_the_way(tmp_path, (), []) == {"exportA", "EVERY"}
+    (tmp_path / ".env").write_text(f"DISCORD_ALLOW_ALL_USERS=${{exportA}}\n{line}\n" + "# a note\n" * 100_000, encoding="utf-8")
+    assert hermes_api.named_on_the_way(tmp_path, (), []) == {"exportA", "EVERY"}
+
+
 @pytest.fixture
 def administrator(gateway, monkeypatch, tmp_path):
     """Hermes' ``managed_scope`` for this process, whose environment names ``etc``, and a gateway whose service named ``there``."""

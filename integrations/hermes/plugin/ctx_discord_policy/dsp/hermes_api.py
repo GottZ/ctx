@@ -904,11 +904,13 @@ def named_on_the_way(home: os.PathLike | str, names: Iterable[str], beside: Iter
     except (OSError, ValueError):
         texts = []
     for text in [*texts, *(content or b"" for name, content in beside if name.endswith(".env"))]:
-        lines, name = {}, ""
+        lines: dict[str, list[str]] = {}
+        name = ""
         for line in text.decode("utf-8", "replace").splitlines():
             before, is_one, after = line.partition("=")                  # a line without a "=" belongs to the value before it
-            name, line = (before.strip().removeprefix("export").strip(" \t'\""), after) if is_one else (name, line)
-            lines[name] = f"{lines.get(name, '')}\n{line}"
+            if is_one:
+                name, line = re.sub(r"^\s*export\s+", "", before).strip(" \t'\""), after
+            lines.setdefault(name, []).append(line)
         places.append(lines)
     left = {*names, *(name for lines in places for name in lines if is_gate(name))}
     with contextlib.suppress(Exception):                    # of a file that is no block, every name counts already
