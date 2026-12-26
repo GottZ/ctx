@@ -48,8 +48,8 @@ func (w *walker) miss(u *coldfile.Unreadable) error {
 // what fn sees of a day is in the table or in a cold file, and not half of each.
 func locked(ctx context.Context, pool *pgxpool.Pool, what string, fn func(tx pgx.Tx) error) error {
 	return pgxdb.Read(ctx, pool, pgxdb.At("call archive export: "+what), func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, coldfile.ShareLockSQL); err != nil {
-			return fmt.Errorf("the erase lock: %w", err)
+		if err := coldfile.Share(ctx, tx); err != nil {
+			return err
 		}
 		return fn(tx)
 	})
@@ -72,13 +72,15 @@ type coldRow struct {
 // readCold reads the cold file f and hands visit the rows of the window that
 // no erasure order names and that the credentials rule lets through. Of those it
 // holds back it keeps count, if count says so. What visit was given counts only
-// when the error is nil.
+// when the error is nil. Rows of a file that is Lost are not handed on; if there
+// is one, that is the error.
 func (w *walker) readCold(ctx context.Context, f coldfile.File, count bool, visit func(coldRow) error) (*coldfile.Whole, error) {
 	orders, err := w.orders(ctx, f.ID)
 	if err != nil {
 		return nil, err
 	}
 	var held Counts
+	var lost int64
 	n := int64(-1)
 	whole, err := w.dir().Read(ctx, f, arcfile.ReaderOptions{Memory: w.opts.Memory}, func(r *arcfile.Row) error {
 		n++
@@ -100,11 +102,19 @@ func (w *walker) readCold(ctx context.Context, f coldfile.File, count bool, visi
 		if err != nil {
 			return fmt.Errorf("call archive export: row %s: header columns: %w", r.ID(), err)
 		}
+		if f.Lost {
+			lost++
+			return nil
+		}
 		if !w.opts.IncludeCredentials && held.hold(m.Sensitivity, withHeaders) {
 			return nil
 		}
 		return visit(coldRow{r, n, scopes, withHeaders, m.Sensitivity})
 	})
+	if lost > 0 && err == nil {
+		f.Rows = lost
+		return nil, &coldfile.Unreadable{File: f, Err: coldfile.ErrLost}
+	}
 	if err == nil && count {
 		w.counts.SkippedCredentials += held.SkippedCredentials
 		w.counts.SkippedUnclassified += held.SkippedUnclassified
@@ -198,7 +208,7 @@ func (w *walker) moved(ctx context.Context, plan *rows.Plan, from, to time.Time)
 		return err
 	}
 	for _, f := range files {
-		if w.read[f.ID] {
+		if w.read[f.ID] || f.Lost { // of a day that is Lost now the rows were deleted
 			continue
 		}
 		w.read[f.ID] = true
@@ -292,7 +302,9 @@ func (n *newest) takes(p place) bool {
 	return n.edge.before(p)
 }
 
+// add keeps s, and of what s was made of nothing more than it prints.
 func (n *newest) add(s *shown) {
+	s.own()
 	heap.Push(&n.kept, s)
 	n.held += s.size()
 	for len(n.kept) > 1 && (n.rows > 0 && len(n.kept) > n.rows || n.held > n.bytes) {
@@ -372,18 +384,17 @@ func (w *walker) coldDay(ctx context.Context, s *section, at place, left int, em
 		if w.missed[f.ID] {
 			continue
 		}
-		_, err := w.readCold(ctx, f, w.known[f.ID] && !w.read[f.ID], func(r coldRow) error {
+		again := w.read[f.ID]
+		_, err := w.readCold(ctx, f, w.known[f.ID] && !again, func(r coldRow) error {
 			if p := (place{r.CreatedAt(), r.ID()}); !p.before(at) || !keep.takes(p) {
 				return nil
 			}
-			row := w.shown(&Row{Row: *plain(r.Row, r.level), CredentialHeaders: r.held})
-			row.own()
-			keep.add(row)
+			keep.add(w.shown(&Row{Row: *plain(r.Row, r.level), CredentialHeaders: r.held}))
 			return nil
 		})
 		w.read[f.ID] = true
 		var u *coldfile.Unreadable
-		if errors.As(err, &u) {
+		if errors.As(err, &u) && !again { // if so, some of its rows are out already
 			// keep can have rows of it, which nobody vouches for: from the start,
 			// without the file.
 			w.missed[f.ID] = true
@@ -440,6 +451,12 @@ func (w *walker) section(ctx context.Context, at place, left int) (*section, err
 				s.floor = day[0].End
 			} else {
 				s.floor, s.day = day[0].Start, day
+				// The filter on the page takes today's owners as well.
+				if w.opts.TenantID != "" {
+					if w.owner, err = coldfile.Owners(ctx, tx, day); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		q, args := w.pageSQL(at, s.floor, want)
@@ -449,7 +466,8 @@ func (w *walker) section(ctx context.Context, at place, left int) (*section, err
 	})
 }
 
-// own copies what s has from buffers that are used again.
+// own copies what s has: from buffers that are used again, or a piece of a
+// content that would be kept whole for it.
 func (s *shown) own() {
 	s.Meta = bytes.Clone(s.Meta)
 	for i := range s.contents {

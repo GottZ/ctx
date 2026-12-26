@@ -17,6 +17,17 @@ func SetPassBytes(n int) (back func()) {
 	return func() { passBytes = was }
 }
 
+// TestNewestKeepsNoContent: of a content that is longer than what is printed of
+// it only that is kept, or the bound would not hold.
+func TestNewestKeepsNoContent(t *testing.T) {
+	body := make([]byte, 1<<20)
+	n := &newest{bytes: 1 << 20}
+	n.add(show(&Row{Row: rows.Row{Request: body}}, ShowOptions{Content: true, ContentMax: 10}))
+	if head := n.kept[0].contents[0].head; len(head) != 11 || cap(head) > 64 || n.held != 11 {
+		t.Errorf("%d bytes with room for %d, counted as %d", len(head), cap(head), n.held)
+	}
+}
+
 // TestNewest: whatever order and size the rows come in, those that are kept are
 // all the rows behind the newest one that is not, and within the bounds.
 func TestNewest(t *testing.T) {

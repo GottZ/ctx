@@ -36,11 +36,11 @@ const pageBytes = 16 << 20
 type Plan struct {
 	Rows int
 
-	// Lock is a statement that begins the transaction of every page. Moved is
+	// Lock begins the transaction of every page. Moved is
 	// asked when a page lacks rows of the table, which are created from from to
 	// to: they are deleted, or they are in a file by now, which it then hands to
 	// Move. Both are for a plan that is read while days leave the table.
-	Lock  string
+	Lock  func(ctx context.Context, tx pgx.Tx) error
 	Moved func(ctx context.Context, from, to time.Time) error
 
 	groups  [][]key
@@ -411,9 +411,9 @@ func (p *Plan) page(ctx context.Context, pool *pgxpool.Pool, where string, args 
 	n := len(args)
 	var got []Raw
 	if err := pgxdb.Read(ctx, pool, pgxdb.Stages{Begin: "call archive rows: page: begin"}, func(tx pgx.Tx) error {
-		if p.Lock != "" {
-			if _, err := tx.Exec(ctx, p.Lock); err != nil {
-				return fmt.Errorf("call archive rows: page: lock: %w", err)
+		if p.Lock != nil {
+			if err := p.Lock(ctx, tx); err != nil {
+				return fmt.Errorf("call archive rows: page: %w", err)
 			}
 		}
 		got, err = Page(ctx, tx, where+fmt.Sprintf(

@@ -9,10 +9,18 @@
 // A row of a day is in the table until the day's file is cold in the catalog,
 // and from then on in the file. The transaction that takes the day out of the
 // table changes both at once and holds the erase lock for it, so a transaction
-// that begins with ShareLockSQL sees the day either in the table or cold, and
+// that begins with Share sees the day either in the table or cold, and
 // everything it reads belongs to the same of the two. A packed day is in both;
 // the table counts, and List does not name its file. Rows that came after the
 // file of their day was read stay in the table when the day turns cold.
+//
+// A packed day of which the table has no row is neither: either every row was
+// deleted, or the table lost the day in a way the catalog was not told of (a
+// database restored from a dump has the catalog and not the rows, backup.sh).
+// List names its file as Lost, and a reader says so if it holds a row that no
+// order names. It does not show the row: rows can be deleted without an order
+// (by hand, by a purge that finds them by a block that is gone), and a day that
+// is left to the table is not brought back from its file.
 //
 // Nobody reads a file under the lock: a directory that hangs would keep every
 // drop from its turn, and the deletions that queue behind one.
@@ -34,10 +42,21 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 )
 
-// ShareLockSQL takes the call archive's erase lock, shared, for the length of
-// the transaction, as every deletion does (internal/store,
-// call_archive_erasure.go); record.EraseLockSQL is the exclusive side.
-const ShareLockSQL = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`
+// Share takes the call archive's erase lock, shared, for the length of tx, as
+// every deletion does (internal/store, call_archive_erasure.go);
+// record.EraseLockSQL is the exclusive side. It has to be the first statement: it
+// names the isolation level, because under another one than READ COMMITTED (a
+// default a role or a database can have) tx would see the archive as it was
+// before it waited for the lock.
+func Share(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `SET TRANSACTION ISOLATION LEVEL READ COMMITTED`); err != nil {
+		return fmt.Errorf("the erase lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`); err != nil {
+		return fmt.Errorf("the erase lock: %w", err)
+	}
+	return nil
+}
 
 // File is a cold file as the catalog has it.
 type File struct {
@@ -51,7 +70,12 @@ type File struct {
 	// Name is the name in its directory, "" when the catalog has no copy of it;
 	// State and Note are what the catalog says about that copy.
 	Name, State, Note string
+	// Lost: the day is packed, and the table has no row of it (package comment).
+	Lost bool
 }
+
+// ErrLost is what is wrong with a day whose file is Lost and has rows.
+var ErrLost = errors.New("the catalog has the day as packed, so its rows should be in the table, and the table has none of them (after a restore from a dump, for one); show -file reads the file")
 
 // Day is the name of the file's day.
 func (f *File) Day() string { return f.Start.UTC().Format(time.DateOnly) }
@@ -75,16 +99,18 @@ const catalogSQL = `SELECT CASE WHEN c.t IS NULL OR pg_relation_size(c.t) = 0 TH
    AND has_table_privilege('context_call_archive_erasures', 'SELECT') AND has_table_privilege('context_call_archive_erasure_targets', 'SELECT') THEN 'read'
   ELSE 'no right' END FROM (SELECT to_regclass('context_call_archive_cold') AS t) c`
 
-// The copy that is present comes first; the name is the same in every place.
+// The copy that is present comes first; the name is the same in every place. A
+// packed day without rows whose file was removed on purpose is no loss.
 const listSQL = `SELECT c.id::text, c.range_start, c.range_end, c.part, c.generation, c.rows, c.file_bytes, encode(c.file_sha256, 'hex'),
-       coalesce(p.file_name, ''), coalesce(p.state, ''), coalesce(p.note, '')
+       coalesce(p.file_name, ''), coalesce(p.state, ''), coalesce(p.note, ''), c.state = 'packed'
   FROM context_call_archive_cold c LEFT JOIN LATERAL (
        SELECT p.file_name, p.state, p.note FROM context_call_archive_copies p WHERE p.archive_id = c.id AND p.generation = c.generation
         ORDER BY p.state = 'present' DESC, p.store_id LIMIT 1) p ON true
- WHERE c.state = 'cold'`
+ WHERE (c.state = 'cold' OR c.state = 'packed' AND c.rows > 0 AND p.state IS DISTINCT FROM 'removed'
+        AND NOT EXISTS (SELECT 1 FROM context_call_archive t WHERE t.created_at >= c.range_start AND t.created_at < c.range_end))`
 
-// List names the cold files that can hold rows f selects, oldest day first. tx
-// has to hold the erase lock (ShareLockSQL).
+// List names the cold files that can hold rows f selects, and those that are
+// Lost, oldest day first. tx has to hold the erase lock (Share).
 func List(ctx context.Context, tx pgx.Tx, f Filter) ([]File, error) {
 	var catalog string
 	if err := tx.QueryRow(ctx, catalogSQL).Scan(&catalog); err != nil {

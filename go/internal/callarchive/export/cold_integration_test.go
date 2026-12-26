@@ -172,6 +172,7 @@ func (f *coldFixture) windows(ids []string) map[string]export.Options {
 		"one row":               {Until: end, IncludeCredentials: true, Limit: 1},
 		"some rows":             {Until: end, IncludeCredentials: true, Limit: 17, BatchSize: 4},
 		"most rows":             {Until: end, Limit: 32, BatchSize: 4},
+		"few rows":              {Until: end, IncludeCredentials: true, Limit: 4},
 	}
 }
 
@@ -296,8 +297,12 @@ func (d *dropAt) Write(p []byte) (int, error) {
 // TestDropWhileItIsRead: a day that turns cold while it is exported or shown,
 // at any place, is read to its end.
 func TestDropWhileItIsRead(t *testing.T) {
-	for n := 1; n < 52; n += 7 {
-		t.Run(fmt.Sprint(n), func(t *testing.T) {
+	for n := 1; n < 66; n += 7 {
+		n, tenant := n, false
+		if n > 50 {
+			n, tenant = n-54, true // before row 3 and row 10 of the 13 of one tenant
+		}
+		t.Run(fmt.Sprintf("%d, one tenant %v", n, tenant), func(t *testing.T) {
 			f := newColdFixture(t)
 			f.seed(t, 2, 24)
 			f.pack(t, 0)
@@ -305,6 +310,9 @@ func TestDropWhileItIsRead(t *testing.T) {
 			f.row(t, coldDay.Add(3*time.Hour), 1)
 			f.row(t, coldDay.Add(27*time.Hour), 2)
 			o := export.Options{Until: coldDay.AddDate(0, 0, 3), IncludeCredentials: n%2 == 0 || n > 25, BatchSize: 3, ColdDir: f.dir}
+			if tenant {
+				o.TenantID, o.IncludeCredentials = f.b, true
+			}
 			o.File.FrameBytes = 1 // a row in a frame, so that each is a write
 			var want, shown bytes.Buffer
 			if _, err := export.Export(context.Background(), f.pool, &want, o); err != nil {
@@ -586,6 +594,51 @@ func TestColdFileThatChangesWhileItIsRead(t *testing.T) {
 	_, err = export.Export(context.Background(), f.pool, out, export.Options{Until: coldDay.AddDate(0, 0, 3), IncludeCredentials: true, ColdDir: f.dir})
 	if err == nil || !strings.Contains(err.Error(), "2026-12-10 (12 rows in ") || !strings.Contains(err.Error(), "changed while it was read") {
 		t.Errorf("the export ends with %v", err)
+	}
+
+	// A listing in several passes has shown rows of the day when its file is gone:
+	// then it is no day to go on without.
+	defer export.SetPassBytes(1)()
+	out = &dropAt{n: 4, drop: func() { check(t, os.Remove(file)) }}
+	sum, err := export.Show(context.Background(), f.pool, out, export.Options{Until: coldDay.AddDate(0, 0, 3), IncludeCredentials: true, ColdDir: f.dir, Partial: true}, export.ShowOptions{})
+	if err == nil || !strings.Contains(err.Error(), "it is not in ") || len(sum.Missing) != 0 {
+		t.Errorf("the listing ends with %v, %+v", err, sum)
+	}
+}
+
+// TestPackedDayWithoutRows: a packed day the table has no row of any more was
+// deleted, and the orders say so, or it was lost, and the readers do.
+func TestPackedDayWithoutRows(t *testing.T) {
+	ctx := context.Background()
+	f := newColdFixture(t)
+	f.seed(t, 2, 12)
+	f.pack(t, 0)
+	f.pack(t, 1)
+	o := export.Options{Until: coldDay.AddDate(0, 0, 3), IncludeCredentials: true, ColdDir: f.dir}
+	for _, scope := range []string{"cf-a", "cf-b", "cf-gone"} {
+		_, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{scope}, Stamp: store.APIStamp(uuid.NewString(), "cf")})
+		check(t, err)
+	}
+	var out bytes.Buffer
+	if sum, err := export.Export(ctx, f.pool, &out, o); err != nil || sum.Counts.Rows != 0 {
+		t.Errorf("an export of deleted days: %+v (%v)", sum.Counts, err)
+	}
+	if sum, err := export.Show(ctx, f.pool, &out, o, export.ShowOptions{}); err != nil || sum.Counts.Rows != 0 {
+		t.Errorf("a listing of deleted days: %+v (%v)", sum.Counts, err)
+	}
+	// What a database has that was restored from a dump: the catalog, and no row.
+	_, err := f.pool.Exec(ctx, `TRUNCATE context_call_archive_erasures CASCADE`)
+	check(t, err)
+	o.TenantID = f.a
+	if _, err := export.Export(ctx, f.pool, &out, o); !errors.Is(err, export.ErrMissing) || !strings.Contains(err.Error(), "2026-12-10 (3 rows in ") || !strings.Contains(err.Error(), "restore from a dump") {
+		t.Errorf("an export of lost days: %v", err)
+	}
+	if _, err := export.Show(ctx, f.pool, &out, o, export.ShowOptions{}); !errors.Is(err, export.ErrMissing) || !strings.Contains(err.Error(), "2026-12-11 (3 rows in ") {
+		t.Errorf("a listing of lost days: %v", err)
+	}
+	o.Partial = true
+	if sum, err := export.Show(ctx, f.pool, &out, o, export.ShowOptions{}); err != nil || len(sum.Missing) != 2 || sum.Counts.Rows != 0 {
+		t.Errorf("a partial listing of lost days: %+v (%v)", sum, err)
 	}
 }
 

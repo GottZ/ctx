@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 	"github.com/GottZ/ctx/internal/callarchive/export"
@@ -107,7 +108,18 @@ func TestReadersInTheMiddleOfADrop(t *testing.T) {
 				if n == 0 {
 					drop()
 				}
-				got, err := read(f, &readWriter{n: n, fn: drop})
+				// Another default than READ COMMITTED must not let it see the archive as it
+				// was before it waited.
+				cfg := f.pool.Config()
+				cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+				reader, err := pgxpool.NewWithConfig(context.Background(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				of := *f
+				of.pool = reader
+				got, err := read(&of, &readWriter{n: n, fn: drop})
 				if err != nil {
 					t.Fatal(err)
 				}

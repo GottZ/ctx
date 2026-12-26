@@ -578,7 +578,7 @@ func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) 
 		sum.Counts = wk.counts
 		return sum, err
 	}
-	order.Lock = coldfile.ShareLockSQL
+	order.Lock = coldfile.Share
 	order.Moved = func(ctx context.Context, from, to time.Time) error { return wk.moved(ctx, order, from, to) }
 	head, err := wk.header(ctx)
 	if err != nil {
