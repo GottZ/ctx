@@ -1,4 +1,4 @@
-package cold
+package coldfile
 
 import (
 	"encoding/json"
@@ -10,9 +10,9 @@ import (
 	"github.com/GottZ/ctx/internal/store"
 )
 
-// archiveRow reads out of a row of a file what an erasure order goes by. It
+// ArchiveRow reads out of a row of a file what an erasure order goes by. It
 // keeps nothing of the row.
-func archiveRow(row *arcfile.Row) store.ArchiveRow {
+func ArchiveRow(row *arcfile.Row) store.ArchiveRow {
 	scopes, blocks, _ := row.Names()
 	a := store.ArchiveRow{At: row.CreatedAt(), CallStart: row.CreatedAt(), Scopes: slices.Clone(scopes), Owners: slices.Clone(row.ScopeTenants), Blocks: slices.Clone(blocks)}
 	var c struct {
@@ -31,6 +31,13 @@ func archiveRow(row *arcfile.Row) store.ArchiveRow {
 	}
 	a.CallStart = asStored(a.CallStart)
 	return a
+}
+
+// Deleted says whether an order takes row: the file still has it, and it is
+// deleted. Which orders take a row is asked there and nowhere else
+// (store.ArchiveOrders).
+func Deleted(o *store.ArchiveOrders, row *arcfile.Row) bool {
+	return len(o.List) > 0 && len(o.Taking(ArchiveRow(row))) > 0
 }
 
 // asStored is t as the database has it, and the deletions there compare it: to

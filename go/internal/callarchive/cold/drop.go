@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/coldfile"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/callarchive/rows"
 	"github.com/GottZ/ctx/internal/pgxdb"
@@ -209,7 +210,7 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 		}
 		inFile[id] = fileRow{content: sum}
 		if !inTable[id] {
-			lost[id] = archiveRow(row)
+			lost[id] = coldfile.ArchiveRow(row)
 		}
 		return nil
 	})
@@ -333,13 +334,7 @@ func (r *run) named(ctx context.Context, have *Result, lost map[uuid.UUID]store.
 	if len(lost) == 0 {
 		return nil
 	}
-	shown := map[uuid.UUID]struct{}{}
-	for _, g := range lost {
-		for _, b := range g.Blocks {
-			shown[b] = struct{}{}
-		}
-	}
-	orders, err := store.OpenArchiveOrders(ctx, r.Pool, have.ID, slices.Collect(maps.Keys(shown)))
+	orders, err := store.OpenArchiveOrders(ctx, r.Pool, have.ID)
 	if err != nil {
 		return err
 	}

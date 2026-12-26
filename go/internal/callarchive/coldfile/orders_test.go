@@ -1,4 +1,4 @@
-package cold
+package coldfile
 
 import (
 	"bytes"
@@ -44,7 +44,7 @@ func TestArchiveRow(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := arcfile.Read(&b, arcfile.ReaderOptions{}, func(r *arcfile.Row) error {
-			if a := archiveRow(r); a.NoBlocks != c.noBlocks || !c.start.IsZero() && !a.CallStart.Equal(c.start) || !a.At.Equal(at) {
+			if a := ArchiveRow(r); a.NoBlocks != c.noBlocks || !c.start.IsZero() && !a.CallStart.Equal(c.start) || !a.At.Equal(at) {
 				t.Errorf("%s: %+v", name, a)
 			}
 			return nil

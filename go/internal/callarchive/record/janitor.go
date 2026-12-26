@@ -153,7 +153,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if dropped, err := r.dropDay(ctx, pool, catalog, days[i], lost, kept); err != nil {
+		if dropped, _, err := r.dropDay(ctx, pool, catalog, days[i], lost, kept); err != nil {
 			return err
 		} else if !dropped {
 			break // nothing more this run can drop: no loop on a chunk that stays

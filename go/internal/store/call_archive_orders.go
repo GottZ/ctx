@@ -113,11 +113,11 @@ func (o *ArchiveOrders) Taking(r ArchiveRow) []int {
 // openOrders are the orders that wait for the file $1.
 const openOrders = ` FROM context_call_archive_erasure_targets g JOIN context_call_archive_erasures e ON e.id = g.erasure_id`
 
-// OpenArchiveOrders reads the orders that wait for the file archive. blocks are
-// those that will be asked about; of the orders over blocks nothing else is
-// read. Orders and their targets are never taken back or changed, so what they
-// name now they name for good.
-func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, blocks []uuid.UUID) (*ArchiveOrders, error) {
+// OpenArchiveOrders reads the orders that wait for the file archive. An order can
+// name many more blocks than the file shows: of those the file's catalog row does
+// not list nothing is read. Orders and their targets are never taken back or
+// changed, so what they name now they name for good.
+func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string) (*ArchiveOrders, error) {
 	o := &ArchiveOrders{byBlock: map[uuid.UUID][]int{}}
 	found, err := q.Query(ctx, `SELECT e.id::text, e.covers, coalesce(e.scopes, '{}'), coalesce(e.tenant_id::text, ''), e.as_of`+openOrders+`
 	  WHERE g.archive_id = $1::uuid AND g.applied_at IS NULL ORDER BY e.id`, archive)
@@ -134,11 +134,12 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, blo
 		}
 		at[order.ID] = i
 	}
-	if len(o.List) == 0 || len(blocks) == 0 {
+	if len(o.List) == 0 {
 		return o, nil
 	}
 	if found, err = q.Query(ctx, `SELECT e.id::text, u.id`+openOrders+` CROSS JOIN LATERAL (SELECT DISTINCT b.id FROM unnest(e.block_ids) AS b(id)) u
-	  WHERE g.archive_id = $1::uuid AND g.applied_at IS NULL AND e.covers = 'blocks' AND u.id = ANY($2::uuid[])`, archive, blocks); err != nil {
+	  WHERE g.archive_id = $1::uuid AND g.applied_at IS NULL AND e.covers = 'blocks'
+	    AND u.id IN (SELECT unnest(c.block_ids) FROM context_call_archive_cold c WHERE c.id = $1::uuid)`, archive); err != nil {
 		return nil, fmt.Errorf("store: the blocks of a file's orders: %w", err)
 	}
 	var id string

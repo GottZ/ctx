@@ -32,6 +32,7 @@ SET: dict[tuple[str, ...], Any] = {
     ("memory", "user_profile_enabled"): False,
     ("plugins", "enabled"): [HISTORY_PLUGIN],
     ("plugins", "auto_apply"): False,
+    ("plugins", "stream_reasoning_deltas"): True,       # that plugin hears as well that the model thinks (.pictures)
     ("display", "credits_notices"): False,
     # Hermes' own work beside the turns: a title for each conversation (a model call), looking after skills nobody has,
     # and a board nobody sees. Its scheduler has no job in a home without any.

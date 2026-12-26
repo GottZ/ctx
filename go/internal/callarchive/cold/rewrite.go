@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/coldfile"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/provenance"
@@ -80,7 +81,7 @@ func (w *rewrite) apply(ctx context.Context, res *AppliedFile) error {
 		return err
 	}
 	var err error
-	if w.orders, err = store.OpenArchiveOrders(ctx, w.Pool, w.t.ID, w.t.Blocks); err != nil {
+	if w.orders, err = store.OpenArchiveOrders(ctx, w.Pool, w.t.ID); err != nil {
 		return err
 	}
 	if err := w.judge(ctx); err != nil {
@@ -139,7 +140,7 @@ func (w *rewrite) judge(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		taking := w.orders.Taking(archiveRow(row))
+		taking := w.orders.Taking(coldfile.ArchiveRow(row))
 		for _, i := range taking {
 			w.hits[i]++
 		}
@@ -368,7 +369,7 @@ func (w *rewrite) check(ctx context.Context, a attempt, written *arcfile.Index) 
 			return fmt.Errorf("row %s is one too many", row.ID())
 		case w.rows[at].line != sha256.Sum256(row.Line()):
 			return fmt.Errorf("row %s stands where %s was, or has another line", row.ID(), w.rows[at].id)
-		case len(w.orders.Taking(archiveRow(row))) > 0:
+		case coldfile.Deleted(w.orders, row):
 			return fmt.Errorf("an order takes row %s", row.ID())
 		}
 		at++

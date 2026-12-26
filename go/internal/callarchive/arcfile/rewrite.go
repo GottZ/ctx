@@ -27,57 +27,61 @@ func Rewrite(dst io.Writer, src io.Reader, h Header, o WriterOptions, whole func
 	if err != nil {
 		return nil, nil, err
 	}
+	r, free, err := newReader(ReaderOptions{Memory: w.opts.Memory}, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer free()
 	copied := false // the open frame is
-	from, err = read(src, ReaderOptions{Memory: w.opts.Memory}, func(r *reader) {
-		r.begin = func() error {
-			r.src.tee, copied = nil, false
-			// Frame 1 is the header. The trailer comes when the caller has no more
-			// frames to say yes to.
-			if n := r.frameNo - 2; n >= 0 && r.src.window <= uint64(w.opts.WindowBytes) && whole(n) { //nolint:gosec // G115: a size
-				w.frame = Frame{Offset: w.out.n}
-				r.src.tee, copied = w.out, true
-			}
+	r.begin = func() error {
+		r.src.tee, copied = nil, false
+		// Frame 1 is the header. The trailer comes when the caller has no more
+		// frames to say yes to.
+		if n := r.frameNo - 2; n >= 0 && r.src.window <= uint64(w.opts.WindowBytes) && whole(n) { //nolint:gosec // G115: a size
+			w.frame = Frame{Offset: w.out.n}
+			r.src.tee, copied = w.out, true
+		}
+		return nil
+	}
+	r.visit = func(row *Row) error {
+		if r.version != Version {
+			return fmt.Errorf("%w: version %d, only one of version %d is rewritten", ErrFormat, r.version, Version)
+		}
+		stays, err := keep(row)
+		switch {
+		case err != nil:
+			return err
+		case !stays && copied:
+			return fmt.Errorf("arcfile: row %s: %w", row.id, ErrFrames)
+		case !stays:
 			return nil
 		}
-		r.visit = func(row *Row) error {
-			if r.version != Version {
-				return fmt.Errorf("%w: version %d, only one of version %d is rewritten", ErrFormat, r.version, Version)
-			}
-			stays, err := keep(row)
-			switch {
-			case err != nil:
-				return err
-			case !stays && copied:
-				return fmt.Errorf("arcfile: row %s: %w", row.id, ErrFrames)
-			case !stays:
-				return nil
-			}
-			if !copied && !w.open {
-				w.beginFrame()
-			}
-			if err := w.idx.row(row, len(row.line), &w.frame); err != nil {
-				return fmt.Errorf("arcfile: row %s: %w", row.id, err)
-			}
-			if !copied {
-				if _, err := w.enc.Write(row.line); err != nil {
-					return fmt.Errorf("arcfile: write row %s: %w", row.id, err)
-				}
-			}
-			return nil
+		if !copied && !w.open {
+			w.beginFrame()
 		}
-		r.end = func() error {
-			switch {
-			case copied:
-				w.frame.Bytes = w.out.n - w.frame.Offset
-				return w.idx.frame(w.frame)
-			case w.open:
-				if err := w.endFrame(); err != nil {
-					return visitError{err}
-				}
-			}
-			return nil
+		if err := w.idx.row(row, len(row.line), &w.frame); err != nil {
+			return fmt.Errorf("arcfile: row %s: %w", row.id, err)
 		}
-	})
+		if !copied {
+			if _, err := w.enc.Write(row.line); err != nil {
+				return fmt.Errorf("arcfile: write row %s: %w", row.id, err)
+			}
+		}
+		return nil
+	}
+	r.end = func() error {
+		switch {
+		case copied:
+			w.frame.Bytes = w.out.n - w.frame.Offset
+			return w.idx.frame(w.frame)
+		case w.open:
+			if err := w.endFrame(); err != nil {
+				return visitError{err}
+			}
+		}
+		return nil
+	}
+	from, err = r.whole(src)
 	switch {
 	case err != nil:
 		return nil, nil, err

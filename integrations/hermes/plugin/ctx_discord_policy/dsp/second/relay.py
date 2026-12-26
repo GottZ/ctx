@@ -203,7 +203,7 @@ class Relay:
         self._lines: dict[str, Line] = {}
         self._at_work: collections.Counter[str] = collections.Counter()         # turns with the second Hermes, by profile
         self._clearing: dict[str, asyncio.Lock] = {}    # no turn begins while what turns leave is taken away
-        self._silent: set[str] = set()                  # conversations whose last turn ended without a word from the model
+        self._unanswered: set[str] = set()              # conversations whose last turn ended at its limit or with that Hermes
         self._turns = itertools.count(1)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._over: Optional[asyncio.Event] = None
@@ -408,18 +408,18 @@ class Relay:
         beside = {"session_id": f"{session}~{'0' * 8}", "instructions": looked.instructions}
         said = await asyncio.to_thread(attachments.content, text, attached, beside)
         snapshot = history.Snapshot(run, session, looked.history, looked.until, number, {
-            "room": None if space is None else space.spare, "silent": session in self._silent,
+            "room": None if space is None else space.spare, "unanswered": session in self._unanswered,
             "pictures": attachments.pictures_in(said)})
         try:
             await asyncio.to_thread(snapshot.begin)
             await asyncio.to_thread(snapshot.write)
-            self._silent.add(session)
+            self._unanswered.add(session)               # whether a word came until then is known there (.pictures)
             answer = await self._ask(self.hold.broker.port, member, session, looked.instructions, said, response,
                                      snapshot.write)
             if answer not in (REFUSALS["too_long"], REFUSALS["ended"]):
-                self._silent.discard(session)
+                self._unanswered.discard(session)
         except (GivenUp, asyncio.CancelledError):       # by whoever asked: that says nothing about the model
-            self._silent.discard(session)
+            self._unanswered.discard(session)
             raise
         finally:
             await asyncio.to_thread(snapshot.end)
