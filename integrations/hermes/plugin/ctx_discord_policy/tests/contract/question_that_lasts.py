@@ -42,7 +42,10 @@ def _asked(self, *args, **kwargs):
     elif CASE != "the name is another one":
         os.utime(HOME / "config.yaml")
     if CASE == "it reads its lists again by another way":
+        had = self._allowed_user_ids
         refresh(self)
+        had |= self._allowed_user_ids                       # into the set it has, as it may
+        self._allowed_user_ids = had
     try:
         return decide(self, *args, **kwargs)
     finally:
