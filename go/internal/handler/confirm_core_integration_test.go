@@ -28,6 +28,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
@@ -113,7 +114,7 @@ func TestUpdateConfirmCrossSurface(t *testing.T) {
 	var chatHash string
 	t.Run("chat ctx_update is ALWAYS staged and touches nothing", func(t *testing.T) {
 		newContent := "chat updated content"
-		staged, reject, err := runner.StageUpdate(authedCtx(), seed.ID, nil, nil, &newContent, nil, nil)
+		staged, reject, err := runner.StageUpdate(authedCtx(), chat.StageLevel{}, seed.ID, nil, nil, &newContent, nil, nil)
 		if err != nil || reject != "" {
 			t.Fatalf("stage update: err=%v reject=%q", err, reject)
 		}
@@ -191,7 +192,7 @@ func TestUpdateConfirmCrossSurface(t *testing.T) {
 
 	t.Run("TOCTOU drift via HTTP is 409 without burning the token", func(t *testing.T) {
 		newContent := "will be stale"
-		staged, reject, err := runner.StageUpdate(authedCtx(), seed.ID, nil, nil, &newContent, nil, nil)
+		staged, reject, err := runner.StageUpdate(authedCtx(), chat.StageLevel{}, seed.ID, nil, nil, &newContent, nil, nil)
 		if err != nil || reject != "" {
 			t.Fatalf("stage update: err=%v reject=%q", err, reject)
 		}

@@ -102,6 +102,8 @@ func (h *ConfirmHandler) HandleConfirm(w http.ResponseWriter, r *http.Request) {
 			"op":      out.Op,
 			"block": map[string]any{
 				"id": out.Block.ID, "title": out.Block.Title, "category": out.Block.Category, "scope": out.Block.Scope,
+				// The level the block now has: the web chat's card shows it (issue #750).
+				"sensitivity": out.Block.Sensitivity,
 			},
 		}
 		if out.Supersedes != "" {

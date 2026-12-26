@@ -60,6 +60,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -674,14 +675,14 @@ func TestGuardKeysWritePaths(t *testing.T) {
 		k := keyIn(t, gkChatStaged, store.DefaultTenantID, false)
 		runner := &chatStageRunner{pool: f.pool, cfg: f.cfg, blocktypes: f.reg}
 
-		staged, reject, err := runner.StageUpdate(k.ctx, fb[0].id, nil, nil, nil, nil, gkForged("chat-update"))
+		staged, reject, err := runner.StageUpdate(k.ctx, chat.StageLevel{}, fb[0].id, nil, nil, nil, nil, gkForged("chat-update"))
 		if err != nil || reject != "" || staged == nil {
 			t.Fatalf("chat StageUpdate: err=%v reject=%q", err, reject)
 		}
 		httpConfirm(t, k, staged.PayloadHash)
 		checkKept(t, fb[0], "chat-update", false)
 
-		staged, reject, err = runner.StageWrite(k.ctx, "learnings", titleOf(t, fb[1].id), f.content(t, fb[1].id)+" (rewritten)", nil, gkForged("chat-store"))
+		staged, reject, err = runner.StageWrite(k.ctx, chat.StageLevel{}, "learnings", titleOf(t, fb[1].id), f.content(t, fb[1].id)+" (rewritten)", nil, gkForged("chat-store"))
 		if err != nil || reject != "" || staged == nil {
 			t.Fatalf("chat StageWrite: err=%v reject=%q", err, reject)
 		}

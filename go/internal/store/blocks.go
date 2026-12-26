@@ -163,6 +163,17 @@ type SensitivityWrite struct {
 	// unaffected — who writes does not change because what was written scanned
 	// positive.
 	Derived bool `json:"-"`
+
+	// Floor is a level the block must not be left below, "" for none (issue
+	// #750): the level of the web-chat conversation the text was written
+	// from. A new block takes the higher of Value and Floor; the write over a
+	// block that is there raises its level to Floor and never lowers it, also
+	// where Value alone changes nothing there (a default). A level Floor
+	// decides has sensitivity_source='derived' without being the derived
+	// layer's badge (Derived): it was folded from what the conversation read,
+	// so the LLM audit, which re-decides 'default' levels from the text alone,
+	// does not take it back. Set by the server only, like Derived.
+	Floor backends.Sensitivity `json:"-"`
 }
 
 // untrustedOf resolves retrieval.untrusted of one type name against the
@@ -637,7 +648,9 @@ func identicalContentCompare(content, scope, category, title string,
 	args := []any{content, scope, category, title, tags, md}
 
 	sensEqual := "true"
-	if applies, op, source := sensConflict(sens); applies {
+	if floor := sens.floorOver(); floor != "" {
+		sensEqual = "NOT " + floorDecidesSQL(floor)
+	} else if applies, op, source := sensConflict(sens); applies {
 		args = append(args, string(sens.Value), source)
 		v, s := len(args)-1, len(args)
 		sensEqual = fmt.Sprintf(
@@ -1033,11 +1046,10 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	insertVals := "$1, $2, $3, $4, $5::jsonb, $6"
 	args := []any{category, tags, title, content, metadata, scope}
 
-	if sens.Value != "" {
-		_, _, source := sensConflict(sens)
+	if value, source := sens.inserted(); value != "" {
 		insertCols += ", sensitivity, sensitivity_source"
 		insertVals += ", $7, $8"
-		args = append(args, string(sens.Value), source)
+		args = append(args, string(value), source)
 	}
 
 	if typeName != "" {
@@ -1136,7 +1148,11 @@ func upsertOverRow(sent func(column string) string, scopeExplicit bool, sens Sen
 	if scopeExplicit {
 		set = append(set, "scope = "+sent("scope"))
 	}
-	if applies, op, source := sensConflict(sens); applies {
+	if floor := sens.floorOver(); floor != "" {
+		for _, a := range floorAssignments(floor) {
+			set = append(set, a.col+" = "+a.expr)
+		}
+	} else if applies, op, source := sensConflict(sens); applies {
 		upgrades := fmt.Sprintf("%s %s %s", sensRankSQL(sent("sensitivity")), op, sensRankSQL("context_blocks.sensitivity"))
 		set = append(set,
 			fmt.Sprintf("sensitivity = CASE WHEN %s THEN %s ELSE context_blocks.sensitivity END", upgrades, sent("sensitivity")),
@@ -1986,6 +2002,10 @@ type UpdateBlockData struct {
 	// confirm; the store applies.
 	Sensitivity                 *string `json:"sensitivity,omitempty"`
 	ConfirmSensitivityDowngrade bool    `json:"confirm_sensitivity_downgrade,omitempty"`
+	// SensitivityFloor raises the block to this level and never lowers it, as
+	// SensitivityWrite.Floor does for an upsert; "" for none. Not together with
+	// Sensitivity. Set by the server only (issue #750).
+	SensitivityFloor backends.Sensitivity `json:"-"`
 	// Type re-types the block (WF T10): type_source becomes 'manual', which
 	// permanently overrides the auto-classifier (T4 semantics — the classify
 	// hook only touches type_source='auto' rows). The handler validates the
@@ -2414,6 +2434,7 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 		args = append(args, *data.Sensitivity)
 		argIdx++
 	}
+	u.assign = append(u.assign, floorAssignments(sensFloor(data.SensitivityFloor))...) // not beside a Sensitivity (CheckUpdatePatch)
 	if data.Type != nil {
 		// Handler has validated the name against the registry (WF T10).
 		u.assign = append(u.assign,

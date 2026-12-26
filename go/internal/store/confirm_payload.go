@@ -21,8 +21,10 @@ import (
 //   - Metadata map keys are sorted by encoding/json itself (maps marshal in
 //     sorted key order, recursively) — no hand-rolled walker needed.
 //   - The hash BINDS the resolved post-gate sensitivity (value + manual +
-//     detector): a confirm can never execute under a different classification
-//     than the card promised.
+//     detector, and the floor of a web-chat write): a confirm can never
+//     execute under a lower classification than the card promised, and only a
+//     web-chat write whose conversation rose since under a higher one
+//     (SensitivityFloor).
 //
 // JSONB lesson (D-W1, pending_write_integration_test.go): the hash is formed
 // over THIS client-side canonical serialization, NEVER over bytes read back
@@ -113,6 +115,15 @@ type CanonicalWrite struct {
 	// keeps its exact bytes and every payload_hash a client already holds stays
 	// confirmable.
 	MetadataMerge map[string]any `json:"metadata_merge,omitempty"`
+
+	// SensitivityFloor (ops 'store' and 'update' of the web chat, issue #750)
+	// is the level the write leaves its block at at least: that of the
+	// conversation it was written from, or a higher one the model named.
+	// ChatSession is that conversation, whose level the confirm reads again:
+	// the higher of the two holds. LAST fields and omitempty, so every
+	// canonicalization of another surface keeps its exact bytes.
+	SensitivityFloor string `json:"sensitivity_floor,omitempty"`
+	ChatSession      string `json:"chat_session,omitempty"`
 }
 
 // OpStoreBatch is the sixth staged op (issue #211): an all-or-none batch of

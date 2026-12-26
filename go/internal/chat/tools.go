@@ -88,7 +88,14 @@ type StagedWrite struct {
 	Scope          string     `json:"scope"`
 	Category       string     `json:"category"`
 	Title          string     `json:"title"`
-	Sensitivity    string     `json:"sensitivity"` // resolved post-gate (detector included); '' for updates (unchanged)
+	// Sensitivity is the level the confirm leaves the block at, as of the
+	// stage: the level this write would have by itself (the default or the
+	// detector's for a new block, the stored one for a block that is there, a
+	// higher one the model named), or the conversation's where that is higher
+	// (StageLevel). SensitivityWithout is then the level by itself, "" when the
+	// conversation raised nothing.
+	Sensitivity        string `json:"sensitivity"`
+	SensitivityWithout string `json:"sensitivity_without,omitempty"`
 	ContentPreview string     `json:"content_preview"`
 	ContentChars   int        `json:"content_chars"`
 	ExpiresAt      *time.Time `json:"expires_at"` // nil = never (writes.confirm_ttl = 0)
@@ -97,11 +104,36 @@ type StagedWrite struct {
 	// CanonicalWrite.UpdateFields — the card shows WHAT will change).
 	TargetID     string   `json:"target_id,omitempty"`
 	UpdateFields []string `json:"update_fields,omitempty"`
-	// TargetSensitivity is the target block's sensitivity as read by the
-	// stage runner's TOCTOU base read (update form only). Not serialised: it
-	// sets the ctx_update outcome sensitivity, because the card carries the
-	// target's category, title and scope (§9h); '' fails closed.
+	// TargetSensitivity is the level of what the card shows beside the model's
+	// own text. Not serialised: it goes into the outcome's sensitivity. For an
+	// update the target block's, as read by the stage runner's TOCTOU base
+	// read, because the card carries the target's category, title and scope
+	// (§9h). For a store that of the block it overwrites, whose level the card
+	// names, or credentials where the detector fired; public for neither. ''
+	// fails closed.
 	TargetSensitivity string `json:"-"`
+}
+
+// StageLevel is what the level of a staged write is decided from (issue #750).
+// The block ends at the highest of what the write would give it by itself,
+// Conversation, Named and, when the confirm executes it, the level Session has
+// reached by then. Nothing here lowers a level.
+type StageLevel struct {
+	// Session is the conversation the write was staged in.
+	Session string
+	// Conversation is the level of the model call that wrote the arguments
+	// (Executor.At): they can carry any of what it was sent. "" is credentials.
+	Conversation backends.Sensitivity
+	// Named is the level the model asked for, "" for none.
+	Named backends.Sensitivity
+}
+
+// Floor is the level the write must not leave its block below.
+func (l StageLevel) Floor() backends.Sensitivity {
+	if l.Named == "" {
+		return backends.MaxSensitivity(l.Conversation)
+	}
+	return backends.MaxSensitivity(l.Conversation, l.Named)
 }
 
 // StageRunner stages a chat-initiated write (F6-C6 D-W6b). The chat surface is
@@ -116,12 +148,12 @@ type StagedWrite struct {
 // reject != "" is a pre-stage gate rejection (model-visible, turn continues);
 // err is infrastructural (DB down etc.).
 type StageRunner interface {
-	StageWrite(ctx context.Context, category, title, content string, tags []string, metadata map[string]any) (staged *StagedWrite, reject string, err error)
+	StageWrite(ctx context.Context, level StageLevel, category, title, content string, tags []string, metadata map[string]any) (staged *StagedWrite, reject string, err error)
 	// StageUpdate stages a field-level block update (op 'update', D-W6c) with
 	// the D1-M3 TOCTOU pin captured at stage time. nil pointer/slice/map =
 	// field unchanged; a non-nil empty tags slice / metadata map is a clear
 	// (the update_fields list, not value presence, is authoritative).
-	StageUpdate(ctx context.Context, id string, category, title, content *string, tags []string, metadata map[string]any) (staged *StagedWrite, reject string, err error)
+	StageUpdate(ctx context.Context, level StageLevel, id string, category, title, content *string, tags []string, metadata map[string]any) (staged *StagedWrite, reject string, err error)
 }
 
 // QueryResult is the retrieval-only outcome the QueryRunner hands back.
@@ -207,8 +239,10 @@ type Executor struct {
 	// floor is the sensitivity floor of the scopes of a result's blocks
 	// (WithFloor, issue #750); nil applies none (an unwired executor).
 	floor FloorFunc
-	// level is the sensitivity of the tool calls' arguments (At).
-	level backends.Sensitivity
+	// level is the sensitivity of the tool calls' arguments, session the
+	// conversation they were written in (At).
+	level   backends.Sensitivity
+	session string
 }
 
 // FloorFunc resolves the sensitivity floor of scopes, the scopes of the
@@ -261,16 +295,28 @@ func (ex *Executor) WithFloor(f FloorFunc) *Executor {
 	return ex
 }
 
-// At is a copy of ex for the tool calls of one model call, which was routed at
-// level. The model wrote their arguments from a conversation of that level, so
-// they can carry any of it: a text among them that goes to another model
-// (ctx_query's question) goes out at no less (issue #750). Without At the level
-// is empty and counts as credentials, like every level nobody declared.
-func (ex *Executor) At(level backends.Sensitivity) *Executor {
+// At is a copy of ex for the tool calls of one model call of session, which was
+// routed at level. The model wrote their arguments from a conversation of that
+// level, so they can carry any of it: a text among them that goes to another
+// model (ctx_query's question) goes out at no less, and one that is staged for
+// the store (ctx_store, ctx_update) is stored at no less (issue #750). Without
+// At the level is empty and counts as credentials, like every level nobody
+// declared.
+func (ex *Executor) At(level backends.Sensitivity, session string) *Executor {
 	at := *ex
-	at.level = level
+	at.level, at.session = level, session
 	return &at
 }
+
+// stageLevel is the StageLevel of a tool call whose arguments name the level
+// named; ok is false for a name that is none.
+func (ex *Executor) stageLevel(named string) (level StageLevel, ok bool) {
+	n := backends.Sensitivity(named)
+	return StageLevel{Session: ex.session, Conversation: ex.level, Named: n}, named == "" || backends.ValidSensitivity(n)
+}
+
+// badLevelMsg is the refusal of a level the model named that is none.
+const badLevelMsg = "sensitivity must be one of credentials, personal, internal, public"
 
 // HasStage reports whether the staging tool is armed (system-prompt gate).
 func (ex *Executor) HasStage() bool { return ex.stage != nil }
@@ -686,10 +732,14 @@ var toolDefs = []llm.ToolDef{
 	}},
 }
 
+// sensitivityParam is the level a staged write may name (StageLevel.Named).
+const sensitivityParam = `"sensitivity":{"type":"string","enum":["credentials","personal","internal","public"],"description":"only when the user asks for a stricter level than the conversation has; a lower one has no effect"}`
+
 // storeToolDef is the ctx_store schema — offered ONLY by an armed executor
-// (Defs). No sensitivity/scope parameters on purpose: sensitivity resolves
-// from the settings default + the credentials detector at stage time, the
-// scope is the caller key's home_scope — the model steers neither.
+// (Defs). No scope parameter on purpose: the scope is the caller key's
+// home_scope. The sensitivity resolves from the settings default, the
+// credentials detector and the conversation (StageLevel); the model can name a
+// higher level and never a lower one.
 var storeToolDef = llm.ToolDef{Type: "function", Function: llm.ToolDefFunction{
 	Name:        "ctx_store",
 	Description: "Save a NEW knowledge block. The write is NOT executed immediately: it is STAGED and the user must approve it via a confirmation card shown in the UI. After staging, tell the user to confirm or dismiss the card — never call ctx_store again for the same content.",
@@ -698,15 +748,15 @@ var storeToolDef = llm.ToolDef{Type: "function", Function: llm.ToolDefFunction{
 		`"title":{"type":"string","description":"precise block title (category+title upserts)"},` +
 		`"content":{"type":"string","description":"the block content (markdown)"},` +
 		`"tags":{"type":"array","items":{"type":"string"}},` +
-		`"metadata":{"type":"object"}},` +
+		`"metadata":{"type":"object"},` + sensitivityParam + `},` +
 		`"required":["category","title","content"]}`),
 }}
 
 // updateToolDef is the ctx_update schema (D-W6c) — offered ONLY by an armed
 // executor (Defs), staged like ctx_store (default-confirm by birth). Field
 // semantics mirror the MCP update tool: omit = unchanged, [] / {} = clear.
-// No scope/type/sensitivity parameters — an update never moves a block's
-// scope and the model steers no classification.
+// No scope/type parameters — an update never moves a block's scope and the
+// model steers no type. A sensitivity it names only raises (StageLevel).
 var updateToolDef = llm.ToolDef{Type: "function", Function: llm.ToolDefFunction{
 	Name:        "ctx_update",
 	Description: "Update an EXISTING knowledge block (partial: only the fields you pass change; [] clears tags, {} clears metadata). The update is NOT executed immediately: it is STAGED and the user must approve a confirmation card in the UI. If the block changes before the user confirms, the confirmation is rejected and you must re-stage. Never call ctx_update twice for the same change.",
@@ -716,7 +766,7 @@ var updateToolDef = llm.ToolDef{Type: "function", Function: llm.ToolDefFunction{
 		`"title":{"type":"string","description":"new title (omit = unchanged)"},` +
 		`"content":{"type":"string","description":"new content (omit = unchanged)"},` +
 		`"tags":{"type":"array","items":{"type":"string"},"description":"replacement tag set ([] clears, omit = unchanged)"},` +
-		`"metadata":{"type":"object","description":"replacement metadata ({} clears, omit = unchanged)"}},` +
+		`"metadata":{"type":"object","description":"replacement metadata ({} clears, omit = unchanged)"},` + sensitivityParam + `},` +
 		`"required":["id"]}`),
 }}
 
@@ -724,7 +774,12 @@ var updateToolDef = llm.ToolDef{Type: "function", Function: llm.ToolDefFunction{
 // runner runs every direct-path write gate first; a gate rejection comes back
 // as a normal OK=false tool outcome (the model self-corrects, §3.7). On
 // success the outcome content tells the model the write awaits the USER's
-// confirmation, and Staged carries the card payload for the UI.
+// confirmation, and Staged carries the card payload for the UI. The outcome
+// is as sensitive as the text the model wrote, which the assistant message
+// before it holds already, and what the card adds (TargetSensitivity). The
+// level the block will have is not its measure: the default for new blocks
+// says nothing about this text, and would raise the conversation, and with it
+// every later write of it, to that default (issue #750).
 func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutcome {
 	if ex.stage == nil {
 		return errOutcome("ctx_store is not available")
@@ -735,11 +790,16 @@ func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutco
 		Content  string         `json:"content"`
 		Tags     []string       `json:"tags"`
 		Metadata map[string]any `json:"metadata"`
+		Level    string         `json:"sensitivity"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return errOutcome("ctx_store: invalid arguments")
 	}
-	staged, reject, err := ex.stage.StageWrite(ctx, a.Category, a.Title, a.Content, a.Tags, a.Metadata)
+	level, ok := ex.stageLevel(a.Level)
+	if !ok {
+		return errOutcome("ctx_store: " + badLevelMsg)
+	}
+	staged, reject, err := ex.stage.StageWrite(ctx, level, a.Category, a.Title, a.Content, a.Tags, a.Metadata)
 	if err != nil {
 		return errOutcome("ctx_store: staging failed")
 	}
@@ -751,7 +811,7 @@ func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutco
 			"staged": staged,
 			"note":   "Write staged, NOT saved yet. The user must confirm the card shown in the UI. Tell the user to confirm or dismiss it; do not call ctx_store again for this content.",
 		}),
-		Sensitivity: backends.Sensitivity(staged.Sensitivity),
+		Sensitivity: backends.MaxSensitivity(ex.level, backends.Sensitivity(staged.TargetSensitivity)),
 		OK:          true,
 		Summary:     "staged — awaiting user confirmation",
 		Staged:      staged,
@@ -777,14 +837,19 @@ func (ex *Executor) runUpdate(ctx context.Context, raw json.RawMessage) ToolOutc
 		Content  *string        `json:"content"`
 		Tags     []string       `json:"tags"`
 		Metadata map[string]any `json:"metadata"`
+		Level    string         `json:"sensitivity"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return errOutcome("ctx_update: invalid arguments")
 	}
+	level, ok := ex.stageLevel(a.Level)
+	if !ok {
+		return errOutcome("ctx_update: " + badLevelMsg)
+	}
 	if a.ID == "" {
 		return errOutcome("ctx_update: id is required")
 	}
-	staged, reject, err := ex.stage.StageUpdate(ctx, a.ID, a.Category, a.Title, a.Content, a.Tags, a.Metadata)
+	staged, reject, err := ex.stage.StageUpdate(ctx, level, a.ID, a.Category, a.Title, a.Content, a.Tags, a.Metadata)
 	if err != nil {
 		return errOutcome("ctx_update: staging failed")
 	}
