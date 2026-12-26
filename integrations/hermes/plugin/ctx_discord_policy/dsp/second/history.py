@@ -1,9 +1,10 @@
 """How the channel-history tool gets into the second Hermes, and what it answers from there.
 
 The second Hermes loads no plugin of the operator's and not this one either: it may not read the Hermes root, and with the
-whole plugin it would get code that manages Hermes' configuration. What it gets is one file, :mod:`.history_tool`, as a plugin
-of its own beside the configuration that is written into its home before each start (:func:`plugin_files`). It reads what lies in that
-home, where the second Hermes reads and writes anyway: nothing of its confinement is opened for it.
+whole plugin it would get code that manages Hermes' configuration. What it gets is two files, :mod:`.history_tool` and
+:mod:`.pictures`, as a plugin of its own beside the configuration that is written into its home before each start
+(:func:`plugin_files`). They read and write in that home alone, where the second Hermes does so anyway: nothing of its confinement
+is opened for them.
 
 The snapshot comes from the gateway (:class:`Snapshot`): the relay knows whose turn it is, so it takes what the bot's listener
 found out for exactly that message, and writes only that, under the name of the turn's conversation, for as long as the turn
@@ -26,8 +27,8 @@ from .home import HISTORY_PLUGIN as NAME
 logger = logging.getLogger("ctx_discord_policy")
 
 MANIFEST = f"""name: {NAME}
-version: 1.0.0
-description: "The recent messages of the Discord channel a member wrote in. Written by the plugin ctx_discord_policy."
+version: 1.1.0
+description: "The recent messages of the Discord channel a member wrote in, and what becomes of a picture the model does not take. Written by the plugin ctx_discord_policy."
 provides_tools: [{history_tool.HISTORY_TOOL}]
 """
 
@@ -47,20 +48,23 @@ _FOLDERS: dict[str, _Folder] = {}
 @functools.cache
 def plugin_files() -> dict[str, str]:
     """Below the second Hermes' home. Read once: of the version of the plugin that is loaded."""
-    source = Path(__file__).with_name("history_tool.py").read_text(encoding="utf-8")
-    return {f"plugins/{NAME}/plugin.yaml": MANIFEST, f"plugins/{NAME}/__init__.py": source}
+    source = {to: Path(__file__).with_name(name).read_text(encoding="utf-8")
+              for to, name in (("__init__.py", "history_tool.py"), ("pictures.py", "pictures.py"))}
+    return {f"plugins/{NAME}/{name}": text for name, text in {"plugin.yaml": MANIFEST, **source}.items()}
 
 
 class Snapshot:
     """What the tool answers from during one turn. ``said``: what ``dsp.tools.prepared`` made; None where there is nothing,
-    and then the tool says so. ``number``: which turn it is, in the order they came. Called from the relay's worker threads."""
+    and then the tool says so. ``number``: which turn it is, in the order they came. ``beside``: what else the plugin there is
+    told of the turn (:mod:`.pictures`). Called from the relay's worker threads."""
 
-    def __init__(self, run: Path, session: str, said: Optional[Mapping[str, Any]], until: float, number: int = 0) -> None:
-        self.run, self.said = Path(run), None if said is None else {**said, "until": until}
+    def __init__(self, run: Path, session: str, said: Optional[Mapping[str, Any]], until: float, number: int = 0,
+                 beside: Optional[Mapping[str, Any]] = None) -> None:
+        self.run, self.said = Path(run), {**(beside or {}), **({} if said is None else {**said, "until": until})}
         self.name = history_tool.file_name(session)
         self._of = _FOLDERS.setdefault(str(self.run), _Folder())
         self.number = number
-        self.there = said is None                   # nothing (more) to be written
+        self.there = not self.said                  # nothing (more) to be written
 
     def begin(self) -> None:
         """What an earlier turn of the conversation left is gone when this returns: it may be of another message. Raises
