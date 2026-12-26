@@ -1381,8 +1381,9 @@ def _of_before(state: TreeApplyState, opened: Mapping[Path, Path], still: Collec
     originals = {final: (size, mtime, ino) for final, size, mtime, ino in state.expect}
     used: dict[Path, Path] = {}
     group = _groups(state, {*_finals(state), *(partner for partner, *_ in state.partners)})
-    first = {f for f in group if companions.order(_rel(state, f)) and (f in originals or f in _held(state))}
-    away = {group[f] for f in first if os.path.lexists(_slots(state)[f])}
+    slots = _slots(state)
+    first = {f for f in group.keys() & slots.keys() if companions.order(_rel(state, f))}
+    away = {group[f] for f in first if os.path.lexists(slots[f])}
     here = {group[f] for f in first} - away  # never left its place: whoever works with it works with what lies there
     for final, backup in state.backups:
         now, was = companions.stamp(backup), originals.get(final)
