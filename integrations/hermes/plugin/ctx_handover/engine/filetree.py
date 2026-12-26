@@ -1544,8 +1544,8 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     (``discard`` drops them). A backup does not return over a file somebody changed since the step, nor over or beside
     a database a program has written to since (``_opened``), and no part of that database goes: a log is only ever left
     beside the version it was written for (``_of_before``; ``still`` as there). The rest returns, then ``ConflictError``
-    (``needs_attention``) names what stays and its backups. An empty file in the place of a database is not one: a
-    program made it that found none."""
+    (``needs_attention``) names what stays and its backups. An empty file in the place of a database is not one
+    (``exchange.clear``)."""
     metas: list[tuple[int, int, int, str] | None] = list(state.staged_meta)
     if len(metas) != len(state.staged):
         metas = [None] * len(state.staged)
@@ -1571,12 +1571,12 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     for final in {final for final in twice if group[final] not in begun}:  # nothing of that database was moved yet
         twice.discard(final)
         back.pop(final).unlink()
+    for final in back.keys() - written - twice:
+        exchange.clear(_part(state, final, back[final]))
     opened = _opened(state, written | back.keys())
     before = _of_before(state, opened, still)
     there = {final: _stamp(final) for final in back.keys() - written - twice if os.path.lexists(final)}
     stays = {f for f, now in there.items() if now != originals.get(f)}
-    made = {f for f in stays if there[f][0] == 0 and companions.is_database(back[f]) and not companions.still_open(f)}
-    stays -= made
     stays |= opened.keys() - before.keys()  # a program has written to that database
     # a database that never left its place while its log did (0.1.12 took the log first): it has to be the same still
     for final, one in group.items():
@@ -1632,8 +1632,6 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     for one, finals in sets.items():
         if not stays.isdisjoint(finals):
             continue
-        for f in made & set(finals):
-            f.unlink(missing_ok=True)
         parts = [_part(state, f, back[f]) for f in finals if f in back and f not in twice]
         try:
             exchange.put(parts)

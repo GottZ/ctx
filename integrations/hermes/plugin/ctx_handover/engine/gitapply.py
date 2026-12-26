@@ -3019,6 +3019,8 @@ def _give_back(
         os.unlink(away.pop(p))
         kept.discard(p)
         twice.discard(p)
+    for p in kept - twice:
+        exchange.clear(exchange.Part(p, os.path.join(root, p), away[p]))
     known = companions.stamps(repo, sorted(changes))
     opened = {p for p in _opened(git, repo, state, received, spec, alt) if group[p] not in late}
     opened |= {p for p in changes if group[p] in {group[path] for path in recalled}}
@@ -3028,7 +3030,7 @@ def _give_back(
     asked = {p: _Change(b"M", changes[p].new, changes[p].new) for p in names if changes[p].status != b"D"}
     changed = set(_private_changes(git, repo, asked, env=alt, scratch=state.tmp)) - twice
     tree = item.worktree_tree  # a large file, or one git had not written to the end, is for git
-    names -= {p for p in changed if _is_part_of(git, repo, tree, p, spec, alt, lfs=True)}
+    names -= {p for p in changed - kept if _is_part_of(git, repo, tree, p, spec, alt, lfs=True)}
     # nor can anything be put into a folder that is a file now
     names -= {p for p in names if group[p] in {group[x] for x in names if not _folder_or_none(root, x)}}
     # a program goes on with the version from before and has begun a log of its own: the other log stays where it is

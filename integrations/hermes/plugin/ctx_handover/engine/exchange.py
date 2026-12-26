@@ -20,6 +20,8 @@ import contextlib
 import errno
 import os
 import shutil
+import stat
+import sys
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
@@ -146,6 +148,28 @@ def tidy(parts: Iterable[Part]) -> None:
             os.unlink(near)
 
 
+def clear(p: Part) -> bool:
+    """Remove an empty file from the place of a database. A program that found none there made it, and has gone: while
+    it has the file open it may delete a log by its name, so where the system does not say that, the file stays."""
+    if not companions.order(p.path) or not companions.is_database(p.slot) or not _empty(p.place):
+        return False
+    if sys.platform != "linux":
+        return False
+    near = _near(p.place)
+    os.rename(p.place, near)
+    if _empty(near) and not companions.still_open(near):
+        os.unlink(near)
+        return True
+    with contextlib.suppress(FileExistsError):
+        place(near, p.place)
+    return False
+
+
+def _empty(name: bytes) -> bool:
+    st = os.lstat(name) if os.path.lexists(name) else None
+    return st is not None and stat.S_ISREG(st.st_mode) and st.st_size == 0
+
+
 def _in_two(parts: Iterable[Part]) -> tuple[list[Part], list[Part]]:
     """What a program opens first (the database), and what belongs to it (its log)."""
     parts = sorted(parts, key=lambda p: p.path)
@@ -246,7 +270,7 @@ def put(parts: Collection[Part]) -> None:
 
     def look(some: Iterable[Part]) -> None:
         for p in some:
-            if os.path.lexists(p.place) and not same(p.place, p.slot):
+            if os.path.lexists(p.place) and not same(p.place, p.slot) and not clear(p):
                 raise _appeared(p.place)
 
     look((*first, *logs))
