@@ -84,8 +84,8 @@ describe('statusLine', () => {
     const s = new ChatStore(() => 'k')
     s.messages = [user(1), answer(2, 900, 20, 500, 8192)]
     expect(statusLine(s).usage).toBe('Context 900 / 8192 tok · answer 20 tok · 40.0 tok/s')
-    s.liveBackend = { backend: 'b', model: 'm', trust: 'public', tools_active: false, fallback: false, window: 4096 }
-    s.liveUsage = [{ iteration: 1, prompt_tokens: 1000, completion_tokens: 10, draft_accept: 0, duration_ms: 250 }]
+    s.applyEvent('backend', { backend: 'b', model: 'm', trust: 'public', tools_active: false, fallback: false, window: 4096 })
+    s.applyEvent('usage', { iteration: 1, prompt_tokens: 1000, completion_tokens: 10, draft_accept: 0, duration_ms: 250 })
     expect(statusLine(s).usage).toBe('Context 1000 / 4096 tok · answer 10 tok · 40.0 tok/s')
   })
 

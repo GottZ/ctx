@@ -1,8 +1,8 @@
 """How the channel-history tool gets into the second Hermes, and what it answers from there.
 
 The second Hermes loads no plugin of the operator's and not this one either: it may not read the Hermes root, and with the
-whole plugin it would get code that manages Hermes' configuration. What it gets is two files, :mod:`.history_tool` and
-:mod:`.pictures`, as a plugin of its own beside the configuration that is written into its home before each start
+whole plugin it would get code that manages Hermes' configuration. What it gets is three files, :mod:`.history_tool`,
+:mod:`.pictures` and :mod:`.memory`, as a plugin of its own beside the configuration that is written into its home before each start
 (:func:`plugin_files`). They read and write in that home alone, where the second Hermes does so anyway: nothing of its confinement
 is opened for them.
 
@@ -49,7 +49,7 @@ _FOLDERS: dict[str, _Folder] = {}
 def plugin_files() -> dict[str, str]:
     """Below the second Hermes' home. Read once: of the version of the plugin that is loaded."""
     source = {to: Path(__file__).with_name(name).read_text(encoding="utf-8")
-              for to, name in (("__init__.py", "history_tool.py"), ("pictures.py", "pictures.py"))}
+              for to, name in (("__init__.py", "history_tool.py"), ("pictures.py", "pictures.py"), ("memory.py", "memory.py"))}
     return {f"plugins/{NAME}/{name}": text for name, text in {"plugin.yaml": MANIFEST, **source}.items()}
 
 

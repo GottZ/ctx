@@ -52,6 +52,8 @@ func TestActionTier_Classification(t *testing.T) {
 		// server-global (not yet isolated, or operator-level by nature)
 		// call-archive-offload (#698): a file holds a day of every tenant.
 		{"call-archive-offload", "", tierServerAdmin},
+		{"call-archive-apply", "", tierServerAdmin},
+		{"call-archive-offline", "", tierServerAdmin},
 		// call-archive-report (#698): the index of a file names every tenant
 		// whose calls are in it.
 		{"call-archive-report", "", tierServerAdmin},

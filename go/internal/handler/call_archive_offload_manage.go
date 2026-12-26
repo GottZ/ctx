@@ -11,16 +11,17 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/cold"
 )
 
-// CallArchivePacker packs one UTC day of the call archive into a file, and
-// takes a packed day out of the table (cold.Worker). A run does not end with the
-// request.
+// CallArchivePacker packs one UTC day of the call archive into a file, takes a
+// packed day out of the table, and applies erasure orders to files (cold.Worker).
+// A run does not end with the request.
 type CallArchivePacker interface {
 	Pack(ctx context.Context, day time.Time) (*cold.Result, error)
 	Drop(ctx context.Context, day time.Time) (*cold.Result, error)
+	Apply(ctx context.Context, q cold.ApplyRequest) (*cold.Applied, error)
 }
 
-// SetCallArchivePacker wires call-archive-offload; nil: archive.cold_dir is
-// not set, and the action answers 503.
+// SetCallArchivePacker wires call-archive-offload and call-archive-apply; nil:
+// archive.cold_dir is not set, and the two answer 503.
 func (h *ManageHandler) SetCallArchivePacker(p CallArchivePacker) { h.archivePacker = p }
 
 // callArchiveOffloadSpec is the data of `manage call-archive-offload` (#698).

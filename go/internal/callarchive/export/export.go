@@ -1,7 +1,8 @@
 // Package export is the operator's reader of the call archive
 // (context_call_archive, migration 204, issue #677): the commands show and
 // export of cmd/ctx-callarchive, and show over a file (ShowFile). It reads
-// the table and never writes it. Every statement runs in a pgxdb.Read transaction (READ ONLY),
+// the table, and the files of the days that left it, and never writes either.
+// Every statement runs in a pgxdb.Read transaction (READ ONLY),
 // and the fence of the DB-direct tools (cmd/dbaccess_test.go) judges this
 // package like every other tool package: no server binary reaches it.
 //
@@ -23,6 +24,19 @@
 // its sensitivity. Every row the walk hands on is checked once more in Go;
 // a row the SQL filter should have held back is an error, not a line of
 // output.
+//
+// # Cold days
+//
+// A day can be in a file alone (internal/callarchive/cold). A walk reads every
+// row once, from wherever it is: from the table what is there, and from the
+// files of the cold days (internal/callarchive/coldfile) the rows no erasure
+// order names. What it gives is what it would give if every row stood in the
+// table. A day can turn cold while a walk runs. Each page of the table is read
+// under the erase lock, shared, together with the catalog, so a page has a day
+// as it was before the drop or as it is after it. show goes from new to old and
+// asks the catalog with every page (section). export has its list of rows from
+// the start, and looks for one that its page lacks in the files that turned cold
+// since (moved). No lock is held while a file is read.
 //
 // # The .ctxarc file
 //
@@ -80,6 +94,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/coldfile"
 	"github.com/GottZ/ctx/internal/callarchive/rows"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/provenance"
@@ -118,6 +133,14 @@ type Options struct {
 	// counted.
 	IncludeCredentials bool
 	BatchSize          int // rows per page; <= 0: 100
+	// ColdDir is the directory with the files of the archive's cold days
+	// (archive.cold_dir, or a copy of it), Memory bounds the reading of one as
+	// arcfile.ReaderOptions.Memory does.
+	ColdDir string
+	Memory  int64
+	// Partial goes on without the cold days whose file cannot be read, which
+	// Summary.Missing then names. Without it they are an ErrMissing.
+	Partial bool
 	// File is how Export packs the file.
 	File arcfile.WriterOptions
 }
@@ -182,6 +205,10 @@ type Counts struct {
 	// not cut by Limit). A row counts here and under its sensitivity alike.
 	IncludedCredentialHeaders int64 `json:"included_credential_headers"`
 	SkippedCredentialHeaders  int64 `json:"skipped_credential_headers"`
+	// FilesNotRead counts the files of cold days behind the limit, which were not
+	// read: what they hold of rows to be left out is in none of the counts. Only
+	// without IncludeCredentials.
+	FilesNotRead int64 `json:"files_not_read,omitempty"`
 	// LimitReached: the walk stopped at Limit; the window may hold more.
 	LimitReached bool `json:"limit_reached"`
 	// Tenants is how many tenants own the scopes of the rows shown or
@@ -199,6 +226,9 @@ type Counts struct {
 type Summary struct {
 	Filters Filters `json:"filters"`
 	Counts  Counts  `json:"counts"`
+	// Missing are the days that are not among the rows because their file could
+	// not be read (Options.Partial). The trailer of an export names them too.
+	Missing []MissingDay `json:"missing_days,omitempty"`
 	// Bytes is what export wrote to its writer (compressed), on every path.
 	Bytes int64 `json:"bytes,omitempty"`
 }
@@ -226,57 +256,82 @@ type walker struct {
 	args    []any
 	filters Filters
 	counts  Counts
+	missing []MissingDay
 	dec     *rows.Decoder
+	view    ShowOptions // of a listing
+	// cold are the cold files of the window when the walk began, known their
+	// ids. owner is who owned the scopes they name, for the tenant filter. read
+	// are those that were read since, missed those of them that could not be.
+	cold                []coldfile.File
+	owner               map[string]string
+	known, read, missed map[string]bool
 	// scopes are the scopes of the rows handed on, for Counts.Tenants.
 	scopes map[string]bool
 }
 
-// open validates the options, pins the window's right edge to the
-// database's now(), and counts what the filter leaves in the database. order
-// is the reading order as the filters state it.
-func open(ctx context.Context, pool *pgxpool.Pool, opts Options, order string) (*walker, error) {
-	if opts.CallID != "" {
-		if _, err := uuid.Parse(opts.CallID); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrCallID, err)
+// open validates the options, and in one transaction pins the window's right
+// edge to the database's now(), finds the cold files of the window, counts what
+// the filter leaves in the table and runs list, if there is one. order is the
+// reading order as the filters state it.
+func open(ctx context.Context, pool *pgxpool.Pool, opts Options, order string, list func(tx pgx.Tx, w *walker) error) (*walker, error) {
+	for _, id := range []struct {
+		value *string
+		bad   error
+	}{{&opts.CallID, ErrCallID}, {&opts.TenantID, ErrTenantID}} {
+		if *id.value == "" {
+			continue
 		}
-	}
-	if opts.TenantID != "" {
-		if _, err := uuid.Parse(opts.TenantID); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrTenantID, err)
+		parsed, err := uuid.Parse(*id.value)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", id.bad, err)
 		}
+		*id.value = parsed.String()
 	}
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 100
 	}
 	opts.trimEdges()
-	w := &walker{pool: pool, opts: opts}
-	var pin time.Time
-	if err := pgxdb.Read(ctx, pool, pgxdb.Stages{Begin: "call archive export: pin: begin"}, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT now()`).Scan(&pin)
-	}); err != nil {
-		return nil, fmt.Errorf("call archive export: pin until: %w", err)
-	}
-	until := opts.Until
-	if until.IsZero() || until.After(pin) {
-		until = pin
-	}
-	w.filters = opts.filters(order)
-	w.filters.Until = until.UTC()
-	window, args := windowClauses(opts, until)
-	if !opts.IncludeCredentials {
-		q := `SELECT count(*) FILTER (WHERE t.sensitivity = 'credentials'),
-		             count(*) FILTER (WHERE t.sensitivity IS NULL
-		                 OR t.sensitivity NOT IN ('public', 'internal', 'personal', 'credentials')),
-		             count(*) FILTER (WHERE ` + credentialHeadersSQL + `)
-		      FROM context_call_archive t WHERE ` + window
-		if err := pgxdb.Read(ctx, pool, pgxdb.Stages{Begin: "call archive export: count: begin"}, func(tx pgx.Tx) error {
-			return tx.QueryRow(ctx, q, args...).Scan(&w.counts.SkippedCredentials, &w.counts.SkippedUnclassified, &w.counts.SkippedCredentialHeaders)
-		}); err != nil {
-			return nil, fmt.Errorf("call archive export: count skipped: %w", err)
+	w := &walker{pool: pool, opts: opts, known: map[string]bool{}, read: map[string]bool{}, missed: map[string]bool{}}
+	if err := locked(ctx, pool, "begin", func(tx pgx.Tx) error {
+		var pin time.Time
+		if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&pin); err != nil {
+			return fmt.Errorf("pin until: %w", err)
 		}
-		window += " AND " + admittedSQL + " AND NOT " + credentialHeadersSQL
+		if opts.Until.IsZero() || opts.Until.After(pin) {
+			opts.Until = pin
+		}
+		w.filters = opts.filters(order)
+		w.filters.Until = opts.Until.UTC()
+		w.opts.Until = opts.Until
+		var err error
+		if w.cold, err = coldfile.List(ctx, tx, w.filter(opts.Since, opts.Until)); err != nil {
+			return err
+		}
+		if w.owner, err = coldfile.Owners(ctx, tx, w.cold); err != nil {
+			return err
+		}
+		for _, f := range w.cold {
+			w.known[f.ID] = true
+		}
+		w.where, w.args = windowClauses(opts, opts.Until)
+		if !opts.IncludeCredentials {
+			q := `SELECT count(*) FILTER (WHERE t.sensitivity = 'credentials'),
+			             count(*) FILTER (WHERE t.sensitivity IS NULL
+			                 OR t.sensitivity NOT IN ('public', 'internal', 'personal', 'credentials')),
+			             count(*) FILTER (WHERE ` + credentialHeadersSQL + `)
+			      FROM context_call_archive t WHERE ` + w.where
+			if err := tx.QueryRow(ctx, q, w.args...).Scan(&w.counts.SkippedCredentials, &w.counts.SkippedUnclassified, &w.counts.SkippedCredentialHeaders); err != nil {
+				return fmt.Errorf("count skipped: %w", err)
+			}
+			w.where += " AND " + admittedSQL + " AND NOT " + credentialHeadersSQL
+		}
+		if list == nil {
+			return nil
+		}
+		return list(tx, w)
+	}); err != nil {
+		return nil, err
 	}
-	w.where, w.args = window, args
 	dec, err := rows.NewDecoder()
 	if err != nil {
 		return nil, err
@@ -351,55 +406,83 @@ func windowClauses(opts Options, until time.Time) (string, []any) {
 	return strings.Join(clauses, " AND "), args
 }
 
-// pageSQL is the page query, newest first. The cursor repeats the plain
-// created_at bound next to the row comparison: the plain bound is the form
-// the planner uses for the time index and the chunk exclusion of the
-// hypertable (the same reasoning as internal/llmlogexport).
-func (w *walker) pageSQL(cursor bool, lastTS time.Time, lastID string, limit int) (string, []any) {
+// pageSQL is the page query, newest first: the rows before at, down to floor
+// (zero: to the end of the window). The cursor repeats the plain created_at
+// bound next to the row comparison: the plain bound is the form the planner uses
+// for the time index and the chunk exclusion of the hypertable (the same
+// reasoning as internal/llmlogexport).
+func (w *walker) pageSQL(at place, floor time.Time, limit int) (string, []any) {
 	args := append([]any(nil), w.args...)
 	where := w.where
-	if cursor {
-		args = append(args, lastTS, lastID)
+	if at.id != "" {
+		args = append(args, at.at, at.id)
 		where += fmt.Sprintf(" AND t.created_at <= $%d AND (t.created_at, t.id) < ($%d::timestamptz, $%d::uuid)",
 			len(args)-1, len(args)-1, len(args))
+	} else {
+		args = append(args, at.at)
+		where += fmt.Sprintf(" AND t.created_at < $%d", len(args))
+	}
+	if !floor.IsZero() {
+		args = append(args, floor)
+		where += fmt.Sprintf(" AND t.created_at >= $%d", len(args))
 	}
 	args = append(args, limit)
 	return where + fmt.Sprintf(" ORDER BY t.created_at DESC, t.id DESC LIMIT $%d", len(args)), args
 }
 
-// run walks the window page by page, newest first, and hands every row to
-// emit until the window or the limit ends. Each page is its own short READ
-// ONLY transaction; rows are decoded and emitted after it ended.
-func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
-	var lastTS time.Time
-	var lastID string
-	cursor := false
+// run walks the window, newest first, and hands every row to emit until the
+// window or the limit ends. It goes page by page through the table and day by
+// day through the cold ones (section, coldDay); each page is its own short READ
+// ONLY transaction, and rows are decoded and emitted after it ended.
+func (w *walker) run(ctx context.Context, emit func(*shown) error) error {
+	at := place{at: w.opts.Until}
 	for {
-		want := w.opts.BatchSize
+		left := 0
 		if w.opts.Limit > 0 {
-			left := int64(w.opts.Limit) - w.counts.Rows
-			if left <= 0 {
+			if left = w.opts.Limit - int(w.counts.Rows); left <= 0 {
 				w.counts.LimitReached = true
+				w.countUnread()
 				return nil
 			}
-			want = int(min(int64(want), left))
 		}
-		q, args := w.pageSQL(cursor, lastTS, lastID, want)
-		page, err := rows.Page(ctx, w.pool, q, args)
+		s, err := w.section(ctx, at, left)
 		if err != nil {
 			return err
 		}
-		for i := range page {
-			if err := w.hand(&page[i], emit); err != nil {
+		if len(s.day) > 0 {
+			if at, err = w.coldDay(ctx, s, at, left, emit); err != nil {
 				return err
 			}
-			lastTS, lastID = page[i].CreatedAt, page[i].ID
+			continue
 		}
-		cursor = true
-		if len(page) < want {
+		for i := range s.page {
+			row, err := w.decode(&s.page[i])
+			if err != nil {
+				return err
+			}
+			at = place{row.CreatedAt, row.ID}
+			if err := w.show(w.shown(row), emit); err != nil {
+				return err
+			}
+		}
+		if s.full {
+			continue
+		}
+		if s.floor.IsZero() {
 			return nil
 		}
+		at = place{at: s.floor}
 	}
+}
+
+// show hands a row to emit and counts it once emit has it.
+func (w *walker) show(s *shown, emit func(*shown) error) error {
+	if err := emit(s); err != nil {
+		return err
+	}
+	w.counts.add(&s.Row)
+	w.noteScopes(s.Meta)
+	return nil
 }
 
 // hand decodes a row, hands it to emit and counts it once emit has it.
@@ -480,22 +563,29 @@ func admitted(sensitivity *string) bool {
 // comment) and returns its account. Bytes is set on every path; on an error
 // the stream has no trailer.
 func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) (sum Summary, err error) {
-	wk, err := open(ctx, pool, opts, "by tenant group, oldest first")
+	var order *rows.Plan
+	wk, err := open(ctx, pool, opts, "by tenant group, oldest first", func(tx pgx.Tx, w *walker) (err error) {
+		order, err = rows.ListIn(ctx, tx, w.where, w.args, w.opts.Limit)
+		return err
+	})
 	if err != nil {
 		return sum, err
 	}
 	defer wk.close()
 	sum.Filters = wk.filters
-	order, err := rows.List(ctx, pool, wk.where, wk.args, wk.opts.Limit)
-	if err != nil {
+	order.Own(wk.owner)
+	if err := wk.putCold(ctx, order); err != nil {
+		sum.Counts = wk.counts
 		return sum, err
 	}
+	order.Lock = coldfile.Share
+	order.Moved = func(ctx context.Context, from, to time.Time) error { return wk.moved(ctx, order, from, to) }
 	head, err := wk.header(ctx)
 	if err != nil {
 		return sum, err
 	}
 	cw := &countingWriter{w: w}
-	defer func() { sum.Counts, sum.Bytes = wk.counts, cw.n }()
+	defer func() { sum.Counts, sum.Missing, sum.Bytes = wk.counts, wk.missing, cw.n }()
 	aw, err := arcfile.NewWriter(cw, head, opts.File)
 	if err != nil {
 		return sum, fmt.Errorf("call archive export: %w", err)
@@ -522,7 +612,10 @@ func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) 
 		}
 	}
 	wk.counts.Tenants = int64(len(tenants))
-	if _, err := aw.Close(wk.counts); err != nil {
+	if _, err := aw.Close(struct {
+		Counts
+		Missing []MissingDay `json:"missing_days,omitempty"`
+	}{wk.counts, wk.missing}); err != nil {
 		return sum, fmt.Errorf("call archive export: %w", err)
 	}
 	return sum, nil

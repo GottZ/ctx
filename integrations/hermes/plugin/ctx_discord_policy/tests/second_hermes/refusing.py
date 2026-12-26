@@ -3,7 +3,8 @@
 JSON is printed: ``scenario``, ``turn``, ``said`` (what the member read), ``requests`` (how many pictures were in each request
 the model got), ``last`` (the text of the user in the last of them), ``size`` (bytes in the second Hermes' folder after it),
 ``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``waits`` (of how
-many the plugin there still waits to hear something), ``state``."""
+many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``memory`` (the address
+space this one has, and the most it may have, in bytes)."""
 
 from __future__ import annotations
 
@@ -67,6 +68,38 @@ BENS = {
     "a wrong key, once": lambda n, k: (401, "Invalid API key") if k == 1 else None,
     "no answer five times": lambda n, k: (503, "overloaded") if k <= 5 else None,
 }
+# Ben writes as often as he can what the provider refuses with a picture: the picture is all there is to it.
+EVIL = {"he writes on and on": (400, "Invalid request"),
+        "a filter ends his answers": (200, "content_filter")}
+# In the plugin's file in the second Hermes: it takes all the memory that process may have, once somebody asks for it.
+TAKES_IT_ALL = '''
+def _takes_it_all(asked, took):
+    import mmap, threading, time
+    kept, size = [], 1 << 30
+    while not asked.exists():
+        time.sleep(0.1)
+    asked.unlink()
+    while size >= 1 << 20:
+        try:
+            kept.append(mmap.mmap(-1, size))
+        except (OSError, MemoryError):
+            size //= 2
+    while True:                                         # and every thread that is left in what Hermes has already
+        try:
+            threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()
+        except (RuntimeError, MemoryError):
+            break
+    took.touch()
+    time.sleep(3600)
+
+
+def _begin(home=__import__("pathlib").Path(__import__("os").environ["HERMES_HOME"])):
+    import threading
+    threading.Thread(target=_takes_it_all, args=(home / "take-it-all", home / "took-it-all"), daemon=True).start()
+
+
+_begin()
+'''
 
 
 class Model(standin_model.Model):
@@ -131,6 +164,16 @@ def waits() -> int:
         return 0
 
 
+def memory(pid) -> "list[int] | None":
+    """The address space a process has, and may have. None where it has ended."""
+    try:
+        has = re.search(r"VmSize:\s+(\d+) kB", Path(f"/proc/{pid}/status").read_text())
+        may = re.search(r"Max address space\s+(\d+)", Path(f"/proc/{pid}/limits").read_text())
+        return [int(has[1]) << 10, int(may[1])] if has and may else None
+    except OSError:
+        return None
+
+
 def in_folder() -> tuple[int, list[str], int]:
     size, left, pictures = 0, [], 0
     for top, _folders, names in os.walk(whole.RUN):
@@ -174,10 +217,11 @@ async def main(scenarios: list[str]) -> None:
         answer = await asyncio.wait_for(stopped(event, author) if stop else gateway.adapter._message_handler(event), 400)
         size, left, kept = in_folder()
         said = "\n".join([str(answer)] if answer is not None else gateway.sent[sent:])
+        second = broker().status()["members"]["members"]
         print(json.dumps({"scenario": scenario, "turn": text, "said": said, "requests": Model.requests, "last": Model.last,
                           "size": size, "left": left, "pictures": kept, "waits": waits(),
                           "seconds": round(time.monotonic() - began, 1),
-                          "state": broker().status()["members"]["members"]["state"]}), flush=True)
+                          "state": second["state"], "starts": second["starts"], "memory": memory(second["pid"])}), flush=True)
         return said
 
     await tell("start", "hello", ann)
@@ -189,7 +233,31 @@ async def main(scenarios: list[str]) -> None:
         place.id += 1
         gateway.d.guild._add_channel(place)
         gateway.d.channel = place
-        if scenario in BENS:
+        if scenario == "no memory left":                # the last one: this one's files are not the others'
+            files = gateway.module("second.history").plugin_files()
+            name = next(name for name in files if name.endswith("__init__.py"))
+            files[name] += TAKES_IT_ALL
+            home = whole.RUN / "hermes"
+            for picture in ((), (os.urandom(SIZE),)):
+                await tell(scenario, "before", ann)
+                pid = broker().status()["members"]["members"]["pid"]
+                (home / "take-it-all").touch()
+                while not (home / "took-it-all").exists() and memory(pid):      # or it has seen by itself that it is full
+                    await asyncio.sleep(0.1)
+                for left in ("take-it-all", "took-it-all"):     # nothing for the one after it
+                    (home / left).unlink(missing_ok=True)
+                await tell(scenario, "with a picture" if picture else "with none", ben, *picture)
+                await tell(scenario, "after", ann)
+                await tell(scenario, "and later", ann)
+        elif scenario in EVIL:
+            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            for n in range(texts):                      # two in a row that come to nothing, and then one of hers
+                Model.answer = EVIL[scenario]
+                await tell(scenario, f"Ben {n}", ben)
+                await tell(scenario, f"Ben {n}, again", ben)
+                Model.answer = None
+                await tell(scenario, f"text {n}", ann)
+        elif scenario in BENS:
             await tell(scenario, "look at this", ann, os.urandom(SIZE))
             Model.bens = BENS[scenario]
             for n in range(2 if scenario.endswith("twice") else 1):

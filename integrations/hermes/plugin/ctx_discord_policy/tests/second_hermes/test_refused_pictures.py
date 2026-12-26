@@ -1,6 +1,7 @@
 """A picture that the model's provider does not take, with Hermes' own gateway and a real second Hermes: the folder of that one
-does not grow with every message that follows, and the conversation goes on, for everybody in it (``refusing.py`` beside this
-file runs it once; every test reads what came of it). A second Hermes that is held answers nobody of the profile."""
+does not grow with every message that follows, nor does its memory, and the conversation goes on, for everybody in it
+(``refusing.py`` beside this file runs it once; every test reads what came of it). A second Hermes that is held, or has no memory
+left, answers nobody of the profile."""
 
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ import tempfile
 from pathlib import Path
 
 import pytest
+
+from dsp.broker.turns import REFUSALS
 
 HERE = Path(__file__).resolve().parent
 TEXTS = 20                      # after one picture, and after five
@@ -31,21 +34,22 @@ BENS = {"it writes until the limit": False, "it thinks until the limit": False, 
         "a filter refuses his text": False, "a filter ends the answer": False, "nothing until the limit, twice": False, "too many requests, twice": True,
         "a wrong key, once": True, "no answer five times": True}
 SCENARIOS.update(dict.fromkeys(BENS, FEW))
+EVIL = ("he writes on and on", "a filter ends his answers")
+SCENARIOS.update(dict.fromkeys(EVIL, 4))
+FULL = "no memory left"
 # What a message and its answer take in Hermes' database, however it writes it (pages of 4 KiB, a journal beside it). Measured
 # at the four Hermes this runs with: 0.02 MB, now and then 0.5; a picture takes 4, and 5.3 as text in a request.
 A_MESSAGE = 1_000_000
 
 
 @pytest.fixture(scope="module")
-def run(source):
-    """Two gateways, one after the other: with all of these conversations in one, a second Hermes of 0.23 came to the end of
-    the memory it may have (``member_memory_mb``), where the machine had 16 GB. That is not about pictures that are refused."""
-    turns = [turn for scenarios in (SCENARIOS.keys() - BENS.keys(), BENS.keys())
-             for turn in _ran(source, [scenario for scenario in SCENARIOS if scenario in scenarios])]
+def run(turns):
     return {scenario: [turn for turn in turns if turn["scenario"] == scenario] for scenario in SCENARIOS}
 
 
-def _ran(source, scenarios):
+@pytest.fixture(scope="module")
+def turns(source):
+    """One after the other in one gateway and one second Hermes, and at the end what becomes of that when it is full."""
     folder = Path(tempfile.mkdtemp(prefix="dsp-", dir=os.environ.get("TMPDIR")))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -53,17 +57,22 @@ def _ran(source, scenarios):
     env = {name: os.environ[name] for name in ("PATH", "LANG", "PYTHONPATH", "TMPDIR") if name in os.environ}
 
     def python(script: str, *what: str) -> str:
-        done = subprocess.run([sys.executable, str(HERE / script), str(folder), *what], capture_output=True, text=True,
-                              timeout=1200, env={**env, "HERMES_SRC": str(source), "PYTHONDONTWRITEBYTECODE": "1"})
+        try:
+            done = subprocess.run([sys.executable, str(HERE / script), str(folder), *what], capture_output=True, text=True,
+                                  timeout=1200, env={**env, "HERMES_SRC": str(source), "PYTHONDONTWRITEBYTECODE": "1"})
+        except subprocess.TimeoutExpired as exc:            # how far it came, and what the broker said of it
+            log = folder / "root/plugin-data/ctx_discord_policy/broker/broker.log"
+            pytest.fail(f"{script} did not end:\n{(exc.stdout or b'').decode(errors='replace')[-3000:]}\n"
+                        + (log.read_text(encoding="utf-8", errors="replace")[-3000:] if log.exists() else "no log"), pytrace=False)
         assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
         return done.stdout
     python("gateway.py", "build", port)
-    said = python("refusing.py", "run", port, *(f"{scenario}:{SCENARIOS[scenario]}" for scenario in scenarios))
+    said = python("refusing.py", "run", port, *(f"{scenario}:{SCENARIOS[scenario]}" for scenario in SCENARIOS), FULL)
     turns = [json.loads(line) for line in said.splitlines() if line[:1] == "{"]
     for before, turn in zip(turns, turns[1:]):
         turn["grew"] = turn["size"] - before["size"]
-        print(turn["scenario"], turn["turn"], turn["grew"], turn["requests"], turn["seconds"], turn["said"][:60])
-    unasked = [turn for turn in turns if not turn["requests"]]          # that has nothing to do with pictures
+        print(turn["scenario"], turn["turn"], turn["grew"], turn["requests"], turn["seconds"], turn["memory"], turn["said"][:60])
+    unasked = [turn for turn in turns if not turn["requests"] and turn["scenario"] != FULL]     # nothing to do with pictures
     logs = [f"== {log}\n" + "\n".join([line[:400] for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
                                        if "INFO" not in line[:60]][-25:])
             for log in ([*folder.rglob("*.log*")] if unasked else [])]
@@ -88,6 +97,67 @@ def test_no_turn_leaves_anything_that_nobody_reads(run, scenario):
     assert [(turn["turn"], turn["left"]) for turn in run[scenario] if turn["left"]] == []
 
 
+def test_its_memory_does_not_grow_with_the_messages(turns):
+    """One second Hermes for all of them. It may have a quarter of the machine's memory, but no less than 2 GB: after a request it
+    is where it was before that, however many went before. Without that one of Hermes 0.23 was at 4 GB with these."""
+    of_one = [turn for turn in turns if turn["scenario"] != FULL]
+    assert {turn["starts"] for turn in of_one} == {1}
+    sizes = [turn["memory"][0] for turn in of_one if turn["memory"]]
+    assert len(sizes) == len(of_one)
+    first, last = sizes[:len(sizes) // 3], sizes[-len(sizes) // 3:]
+    assert max(last) < 1.5 * max(first), [size >> 20 for size in sizes]
+
+
+def test_one_that_is_full_is_started_anew(turns):
+    """All of its memory is taken, twice. The message that finds that out gets an honest word, and at once, and it is not a picture
+    that is to blame. One that has room again once that message is gone goes on; where that is too little for the next one, that
+    gets an honest word as well, and then it ends, by itself or, where it cannot even do that, by its broker at the time limit. So
+    the one after that is answered whatever came before."""
+    said = [turn for turn in turns if turn["scenario"] == FULL]
+    assert len(said) == 8
+    for before, during, after, later in (said[:4], said[4:]):
+        assert before["said"].startswith("heard") and before["state"] == "up"
+        for turn in (during, after):
+            assert turn["said"].startswith(("heard", REFUSALS["ended"], REFUSALS["failed"], REFUSALS["too_long"])), turn
+        if during["said"].startswith(REFUSALS["ended"]):
+            assert after["said"].startswith("heard") and after["starts"] == before["starts"] + 1, (during, after)
+        assert later["said"].startswith("heard") and later["state"] == "up", (during, after, later)
+        assert LEFT_OUT not in later["said"]
+    assert said[-1]["starts"] > said[0]["starts"]
+
+
+def test_hermes_own_function_around_the_plugins_holds_no_request(source, tmp_path):
+    """What of Hermes ``dsp.second.memory`` takes apart, by Hermes' own code: with the collector off, the request is gone."""
+    script = """
+import gc, sys, weakref
+from pathlib import Path
+from types import SimpleNamespace
+from hermes_cli import middleware, plugins
+from dsp.second import memory, pictures
+class Request(dict): pass
+here = pictures.Pictures(Path(sys.argv[1]))
+manager = plugins._delivery_manager()
+manager._middleware["llm_execution"] = [here.execution]
+memory.gc = SimpleNamespace(collect=lambda: 0, freeze=lambda: None, unfreeze=lambda: None)
+gc.collect(); gc.disable()
+for fails in (False, True):                 # one that fails is held by Hermes' failure around the failure as well: once more, with
+    if fails: memory.gc = gc                # what the collector takes away
+    def call(asked):
+        if fails: raise ValueError("no")
+        return SimpleNamespace(choices=[])
+    request = Request(messages=[]); gone = weakref.ref(request)
+    try: middleware.run_llm_execution_middleware(request, call, turn_id="t", session_id="s", api_call_count=1)
+    except ValueError: pass
+    del request
+    if fails: middleware.run_llm_execution_middleware(Request(messages=[]), lambda asked: SimpleNamespace(choices=[]), turn_id="t",
+                                                      session_id="s", api_call_count=2)
+    print("gone" if gone() is None else "still there")
+"""
+    done = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=120, cwd=source, env={
+        **os.environ, "PYTHONPATH": os.pathsep.join([str(source), str(HERE.parents[1])]), "HERMES_HOME": str(tmp_path / "home")})
+    assert done.stdout.split("\n")[:2] == ["gone", "gone"], done.stdout + done.stderr[-3000:]
+
+
 def test_the_profile_is_never_held(run):
     assert {turn["state"] for turns in run.values() for turn in turns} == {"up"}
 
@@ -105,8 +175,8 @@ def test_whoever_wrote_is_told_once_and_everybody_goes_on(run, scenario):
 
 
 @pytest.mark.parametrize("scenario, tries", [
-    ("refused, five", (0, 1, 3, 7, 15)),        # taken until then
-    ("too long", (0, 2)), ("moderated", (0,)),  # never taken, and what the provider says is about the text, or the key
+    ("refused, five", (0, 1, 2, 3, 6, 7, 14, 15)),      # taken until then: 0, 1, 3, 7 of the messages of each of the two
+    ("too long", (0, 1)), ("moderated", (0, 1)),        # never taken, and what the provider says is about the text, or the key
     ("broken off", (1,))])                      # twice with the first message, as Hermes asks again by itself
 def test_what_may_be_another_time_is_tried_again_less_and_less_often(run, scenario, tries):
     assert all("heard" in turn["said"] and LEFT_OUT not in turn["said"] for turn in run[scenario])
@@ -137,6 +207,19 @@ def test_what_one_member_writes_costs_the_other_no_picture(run, scenario):
     assert not [turn for turn in run[scenario] if LEFT_OUT in turn["said"]]
 
 
+@pytest.mark.parametrize("scenario, tried", [("he writes on and on", [1, 1, 0, 1, 0, 0, 0, 1]),
+                                             ("a filter ends his answers", [1, 1, 1, 0, 0, 0, 1, 0])])
+def test_however_often_he_writes_it_is_his_answers_that_are_without_it(run, scenario, tried):
+    """Hers have it. But for one: where his second in a row got no answer, Hermes puts that text to her next message, and so
+    that comes without the picture instead of not at all."""
+    turns = run[scenario]
+    assert [turn["requests"][0] for turn in turns if turn["turn"].startswith("Ben")] == tried
+    hers = [(before, turn) for before, turn in zip(turns, turns[1:]) if turn["turn"].startswith("text")]
+    assert len(hers) == 4 and all(turn["said"].startswith("heard") for _, turn in hers) and LEFT_OUT not in str(turns)
+    without = [turn for before, turn in hers if turn["requests"] != [1] or FOR_NOW in turn["said"]]
+    assert without == ([hers[0][1]] if scenario == "a filter ends his answers" else [])
+
+
 @pytest.mark.parametrize("scenario, waits", [("it writes until the limit", 0), ("it thinks until the limit", 0),
                                              ("nothing until the limit, twice", 1)])
 def test_a_model_at_work_is_heard(run, scenario, waits):
@@ -152,7 +235,7 @@ def test_one_that_the_providers_filter_answers_is_said_to_be_the_reason(run):
 
 def test_one_that_was_taken_before_is_left_out_of_an_answer_after_two_that_were_none(run):
     said = [turn["said"] for turn in texts(run, "filtered later")]
-    assert [answer.startswith("heard") for answer in said] == [False, False, True, False]
+    assert [answer.startswith("heard") for answer in said] == [False, False, True, False]         # by one and the other in turn
     assert [FOR_NOW in answer for answer in said] == [False, False, True, False] and LEFT_OUT not in "".join(said)
 
 
@@ -177,7 +260,7 @@ def test_a_provider_that_takes_nothing_does_not_cost_the_pictures(run, scenario)
 
 
 def test_what_the_plugin_knows_of_hermes_is_so(source):
-    from dsp.second import pictures
+    from dsp.second import memory, pictures
 
     def text(file):
         return (source / file).read_text(encoding="utf-8")
@@ -186,6 +269,7 @@ def test_what_the_plugin_knows_of_hermes_is_so(source):
     reasons = set(re.findall(r'^    (\w+) = "\1"', text("agent/error_classifier.py"), re.MULTILINE))
     assert (pictures.GIVES_UP | pictures.ABOUT_IT) - reasons <= {"region_blocked"}              # which there is since 1.1
     assert '"on_stream_delta"' in text("hermes_cli/plugins.py")
+    assert int(re.search(r"^MAX_REQUEST_BYTES = ([\d_]+)", text("gateway/platforms/api_server.py"), re.MULTILINE)[1]) == memory.MOST
     assert "def _looks_like_image_content_rejection(error_body: str)" in text("agent/message_sanitization.py")
     assert pictures.TOO_LONG <= pictures.GIVES_UP and not pictures.TOO_LONG & pictures.ABOUT_IT
     assert '"plugins", "stream_reasoning_deltas"' in text("agent/plugin_stream_hooks.py")

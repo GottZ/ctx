@@ -108,3 +108,53 @@ func TestCallArchiveReport(t *testing.T) {
 		t.Errorf("%d orders name who asked (%v), want the clear's and the purge's", actors, err)
 	}
 }
+
+// TestCallArchiveOffline: a file that an operator has put away is reported with
+// the note, unreachable, with its orders open.
+func TestCallArchiveOffline(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	h := NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil)
+	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	id := testdb.PutColdFile(t, pool, testdb.ColdFile{Day: day, State: "cold", Scopes: map[string]map[string]int64{"car-a": {"": 3}}})
+	testdb.PutColdFile(t, pool, testdb.ColdFile{Day: day.AddDate(0, 0, 1), State: "empty"})
+	if _, err := pool.Exec(ctx, `WITH s AS (INSERT INTO context_call_archive_stores (id, place) VALUES (gen_random_uuid(), '/mnt/x') RETURNING id)
+	  INSERT INTO context_call_archive_copies (archive_id, generation, store_id, file_name, file_bytes, file_sha256, state) SELECT c.id, c.generation, s.id, c.range_start::text, 1, sha256(''), 'present' FROM s, context_call_archive_cold c`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClearCallArchive(ctx, pool, store.ArchiveClear{Scopes: []string{"car-a"}, Stamp: store.APIStamp("", "r")}); err != nil {
+		t.Fatal(err)
+	}
+	call := func(data string) (int, map[string]any) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"call-archive-offline","data":`+data+`}`))
+		rec := httptest.NewRecorder()
+		h.HandleManage(rec, r.WithContext(context.WithValue(r.Context(), authResultKey, &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%v: %s", err, rec.Body)
+		}
+		return rec.Code, body
+	}
+	if code, body := call(`{"day":"2026-12-11","note":"tape 3"}`); code != http.StatusConflict {
+		t.Errorf("a day without a file: %d %v", code, body)
+	}
+	for _, data := range []string{`{"day":"2026-12-10","note":"tape 2"}`, `{"archive_id":"` + id + `","note":" tape 3 "}`} {
+		code, body := call(data)
+		files, _ := body["files"].([]any)
+		if code != http.StatusOK || body["success"] != true || len(files) != 1 || files[0].(map[string]any)["id"] != id || files[0].(map[string]any)["orders_open"] != 1.0 {
+			t.Errorf("%s: %d %v", data, code, body)
+		}
+	}
+	report, err := store.ReportCallArchive(ctx, pool, store.ArchiveQuestion{Scopes: []string{"car-a"}})
+	if err != nil || len(report.Files) != 1 || report.Erasure != 1 {
+		t.Fatalf("%+v %v", report, err)
+	}
+	if f := report.Files[0]; f.Reachable || f.Copies[0].State != "offline" || *f.Copies[0].Note != "tape 3" || len(f.Erasures) != 1 {
+		t.Errorf("the report: %+v", f)
+	}
+	var others int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_copies WHERE state = 'present'`).Scan(&others); err != nil || others != 1 {
+		t.Errorf("%d other files are as they were (%v), want 1", others, err)
+	}
+}

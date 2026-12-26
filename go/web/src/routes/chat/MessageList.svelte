@@ -1,7 +1,8 @@
 <script lang="ts">
   // The message thread: persisted history (via buildRenderItems) plus the live
-  // turn below it while streaming. Auto-scrolls to the newest content unless the
-  // user has scrolled up (scroll-lock + a "jump to latest" affordance).
+  // turn below it, while it streams and until the stored one has replaced it.
+  // Auto-scrolls to the newest content unless the user has scrolled up
+  // (scroll-lock + a "jump to latest" affordance).
   import { buildRenderItems } from '../../lib/chat/render'
   import type { ChatStore } from '../../lib/chat/store.svelte'
   import BackendBadge from './BackendBadge.svelte'
@@ -13,6 +14,7 @@
   let { store }: { store: ChatStore } = $props()
 
   const items = $derived(buildRenderItems(store.messages))
+  const live = $derived(store.streaming || store.liveAssistant !== '' || store.liveTools.length > 0)
 
   let scroller = $state<HTMLElement | null>(null)
   let pinned = $state(true)
@@ -56,7 +58,7 @@
     {/if}
   {/each}
 
-  {#if store.streaming}
+  {#if live}
     <div class="live">
       {#if store.liveQueued}
         <!-- MW8 queued keepalive: waiting for a free model slot, not thinking.
@@ -75,7 +77,7 @@
         {/if}
       {/each}
       {#if !store.liveQueued && (store.liveAssistant !== '' || store.liveTools.length === 0)}
-        <MessageBubble role="assistant" content={store.liveAssistant} streaming={true} />
+        <MessageBubble role="assistant" content={store.liveAssistant} streaming={store.streaming} />
       {/if}
     </div>
   {/if}

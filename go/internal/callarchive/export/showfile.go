@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -71,7 +72,10 @@ func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arc
 		if err := rows.Exact(r.Columns, &m); err != nil {
 			return fmt.Errorf("call archive show: row %s: columns: %w", r.ID(), err)
 		}
-		if in, err := opts.window(r, &m); err != nil || !in {
+		if !opts.window(r.CreatedAt(), &m) {
+			return nil
+		}
+		if in, err := opts.tenant(r); err != nil || !in {
 			return err
 		}
 		held, err := credentialHeaders(r.Columns)
@@ -81,9 +85,8 @@ func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arc
 		if !opts.IncludeCredentials && c.hold(m.Sensitivity, held) {
 			return nil
 		}
-		row := &Row{Row: rows.Row{CreatedAt: r.CreatedAt(), ID: r.ID(), Sensitivity: m.Sensitivity, Meta: r.Columns,
-			Request: r.Request, Response: r.Response, Inputs: r.Inputs}, CredentialHeaders: held}
-		if err := showRow(bw, row, view); err != nil {
+		row := &Row{Row: *plain(r, m.Sensitivity), CredentialHeaders: held}
+		if err := showRow(bw, show(row, view), view); err != nil {
 			return err
 		}
 		c.add(row)
@@ -120,19 +123,20 @@ type fileMeta struct {
 	Sensitivity *string  `json:"sensitivity"`
 }
 
-// window is windowClauses over a row of a file.
-func (o *Options) window(r *arcfile.Row, m *fileMeta) (bool, error) {
-	at := r.CreatedAt()
+// window is windowClauses over a row of a file, without the tenant filter.
+func (o *Options) window(at time.Time, m *fileMeta) bool {
 	switch {
 	case !o.Since.IsZero() && at.Before(o.Since),
 		!o.Until.IsZero() && !at.Before(o.Until),
 		len(o.Pipelines) > 0 && !slices.Contains(o.Pipelines, m.Pipeline),
 		o.CallID != "" && o.CallID != m.CallID:
-		return false, nil
+		return false
 	}
-	if len(o.Scopes) > 0 && slices.ContainsFunc(m.Scopes, func(s string) bool { return !slices.Contains(o.Scopes, s) }) {
-		return false, nil
-	}
+	return len(o.Scopes) == 0 || !slices.ContainsFunc(m.Scopes, func(s string) bool { return !slices.Contains(o.Scopes, s) })
+}
+
+// tenant is the tenant filter by the owners a file names.
+func (o *Options) tenant(r *arcfile.Row) (bool, error) {
 	if o.TenantID == "" {
 		return true, nil
 	}

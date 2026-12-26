@@ -40,6 +40,8 @@ type Row struct {
 	scopes                []string // "" for an entry without a name
 	blockIDs              []uuid.UUID
 	blockUnknown          bool // an entry of block_ids is null
+
+	line []byte // of a row that was read
 }
 
 // Log is who made a call, from its row in context_llm_log ("": not this
@@ -51,6 +53,10 @@ type Log struct {
 // ID is the row's id, CreatedAt its created_at.
 func (r *Row) ID() string           { return r.id.String() }
 func (r *Row) CreatedAt() time.Time { return r.createdAt }
+
+// Line is the line of a row that was read, with its newline and every byte as
+// the file has it.
+func (r *Row) Line() []byte { return r.line }
 
 // Names are the scopes of the row, "" for an entry without a name, and the
 // blocks it shows; unknown: an entry of its block_ids is null.

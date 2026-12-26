@@ -309,10 +309,14 @@ export const contracts: PageContract[] = [
           )
           await page.reload()
           await expect(page.locator('.shell')).toBeVisible()
-          // < sm the session list is a drawer behind its toggle.
+          // < sm the session list is a drawer behind its toggle. isVisible()
+          // does not wait, so the page has to be drawn before it is asked:
+          // the shell stands before the chat does.
+          const row = page.locator('#session-list button.row').first()
+          await row.waitFor({ state: 'attached' })
           const toggle = page.getByRole('button', { name: 'Sessions' })
           if (await toggle.isVisible()) await toggle.click()
-          await page.locator('#session-list button.row').first().click()
+          await row.click()
           const line = page.getByRole('status').filter({ hasText: 'tok/s' })
           await expect(line).toContainText("⚠ 1 earlier tool result from home is below today's floor (internal); this chat sends it at public.")
           await expect(line).toContainText('Context 1290 / 32768 tok · answer 120 tok · 39.9 tok/s')

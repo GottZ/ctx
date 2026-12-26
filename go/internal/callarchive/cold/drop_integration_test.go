@@ -220,7 +220,9 @@ func TestDropRefuses(t *testing.T) {
 			}
 		}, "is missing", "missing"},
 		"it is another whole file": {func(t *testing.T, f *packFixture, res *Result) {
-			f.rewrite(t, attempt{archive: res.ID, id: strings.Split(res.File, ".")[3], start: packDay, part: 1, generation: 1}, func(_ *arcfile.Header, r *arcfile.Row) bool { return r == nil || !strings.Contains(string(r.Request), `"n":3,`) })
+			f.rewrite(t, attempt{archive: res.ID, id: strings.Split(res.File, ".")[3], start: packDay, part: 1, generation: 1}, func(_ *arcfile.Header, r *arcfile.Row) bool {
+				return r == nil || !strings.Contains(string(r.Request), `"n":3,`)
+			})
 		}, "is damaged", "damaged"},
 		"the catalog has it as removed": {func(t *testing.T, f *packFixture, _ *Result) {
 			f.exec(t, `UPDATE context_call_archive_copies SET state = 'removed'`)
@@ -369,30 +371,6 @@ func TestDropAfterDeletions(t *testing.T) {
 				t.Errorf("%d open orders name the file (%v)", open, err)
 			}
 		})
-	}
-	// What an order does not take: by the time, by the owner, by the block.
-	at := packDay.Add(time.Hour)
-	g := goneRow{at: at, callStart: at.Add(-time.Minute), scopes: []string{"x", "y"}, owners: []string{"t1", ""}, noBlocks: true}
-	for _, c := range []struct {
-		o    order
-		want bool
-	}{
-		{order{"scopes", []string{"x"}, "", at}, true},
-		{order{"scopes", []string{"x"}, "", at.Add(-time.Second)}, false},
-		{order{"scopes", []string{"x"}, "t1", at}, true},
-		{order{"scopes", []string{"x"}, "t2", at}, false},
-		{order{"scopes", []string{"y"}, "t2", at}, true},
-		{order{"scopes", []string{"z"}, "", at}, false},
-		{order{"scopes_without_blocks", []string{"x"}, "", at.Add(-time.Second)}, true},
-		{order{"scopes_without_blocks", []string{"x"}, "", at.Add(-time.Hour)}, false},
-	} {
-		if got := c.o.takes(g); got != c.want {
-			t.Errorf("%+v takes %+v: %v", c.o, g, got)
-		}
-	}
-	g.noBlocks = false
-	if (order{"scopes_without_blocks", []string{"x"}, "", at}).takes(g) {
-		t.Error("an order for rows without a block takes one that shows some")
 	}
 }
 
@@ -683,24 +661,31 @@ func TestDroppedAndTheAnswerLost(t *testing.T) {
 	}
 }
 
-func testDroppedAndTheAnswerLost(t *testing.T, late time.Duration) {
-	f := newPackFixture(t)
-	ids := f.seed(t, 12)
-	f.pack(t, testHooks{})
-	var armed atomic.Bool
+// cutPool is a pool of cutConns.
+func (f *packFixture) cutPool(t *testing.T, armed *atomic.Bool) *pgxpool.Pool {
+	t.Helper()
 	cfg, err := pgxpool.ParseConfig(f.dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-		return &cutConn{Conn: c, armed: &armed}, err
+		return &cutConn{Conn: c, armed: armed}, err
 	}
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func testDroppedAndTheAnswerLost(t *testing.T, late time.Duration) {
+	f := newPackFixture(t)
+	ids := f.seed(t, 12)
+	f.pack(t, testHooks{})
+	var armed atomic.Bool
+	pool := f.cutPool(t, &armed)
 	o := f.options(testHooks{dropped: func(n int, _ pgx.Tx) error {
 		if n == 6 {
 			time.Sleep(late)

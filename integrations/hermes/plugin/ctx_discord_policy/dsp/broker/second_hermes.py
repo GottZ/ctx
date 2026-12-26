@@ -63,6 +63,7 @@ MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOT
 PROCESSES = 71          # of one with ten answers at once (settings.py)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
 TRY_AGAIN = 75          # how Hermes ends itself where its event loop got nowhere for long: "restart me" (EX_TEMPFAIL)
+NO_MEMORY = 71          # how the plugin in it ends it where it can answer nobody any more for want of memory (dsp/second/memory.py)
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
 
@@ -497,8 +498,8 @@ class Life:
     def killed(self) -> bool:
         """Whether it went by a signal from outside, or its keeper did (then nobody has said how it went), or because it
         got too little of a processor: it wanted to work to the last. One that something in its folder holds up ends the
-        same way, but wants none."""
-        return self.exit is None or self.exit in FROM_OUTSIDE or self.exit == TRY_AGAIN and self.watch.works
+        same way, but wants none. One that has used up its memory has not got too much in its folder, either."""
+        return self.exit is None or self.exit in (*FROM_OUTSIDE, NO_MEMORY) or self.exit == TRY_AGAIN and self.watch.works
 
     async def pause(self, seconds: float) -> None:
         """Wait, or until it is ended."""
@@ -869,7 +870,8 @@ class SecondHermes:
         """Nobody here ended it, and it, or its keeper, is gone: a turn that waits for it hears of it now."""
         if life.ended.is_set():
             return
-        life.why = f"it ended by itself (exit {life.exit})"
+        life.why = f"it ended by itself (exit {life.exit})" if life.exit != NO_MEMORY else \
+            "it had used up the memory it may have (member_memory_mb)"
         life.ended.set()
         if self.life is life:
             self.why = life.why

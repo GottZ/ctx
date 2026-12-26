@@ -71,9 +71,10 @@ func guardTexts(in []string) []string {
 // the session OWNER's scope (sess.Scope): it becomes the delegated request's
 // home scope, so the query's embed/rerank chains see the owner tenant's
 // backends and run under its quota — the same binding the chat chain itself
-// has (PoolProvider.ChatChain).
+// has (PoolProvider.ChatChain). level is the sensitivity of the query's text
+// (Executor.At): no model gets it at less.
 type QueryRunner interface {
-	RunQuery(ctx context.Context, scope string, readScopes []string, query string, limit int) (QueryResult, error)
+	RunQuery(ctx context.Context, scope string, readScopes []string, level backends.Sensitivity, query string, limit int) (QueryResult, error)
 }
 
 // StagedWrite is the card payload of one staged chat write (F6-C6 D-W6b). It
@@ -206,6 +207,8 @@ type Executor struct {
 	// floor is the sensitivity floor of the scopes of a result's blocks
 	// (WithFloor, issue #750); nil applies none (an unwired executor).
 	floor FloorFunc
+	// level is the sensitivity of the tool calls' arguments (At).
+	level backends.Sensitivity
 }
 
 // FloorFunc resolves the sensitivity floor of scopes, the scopes of the
@@ -256,6 +259,17 @@ func (ex *Executor) WithSearchWorkMemMax(kB *int64) *Executor {
 func (ex *Executor) WithFloor(f FloorFunc) *Executor {
 	ex.floor = f
 	return ex
+}
+
+// At is a copy of ex for the tool calls of one model call, which was routed at
+// level. The model wrote their arguments from a conversation of that level, so
+// they can carry any of it: a text among them that goes to another model
+// (ctx_query's question) goes out at no less (issue #750). Without At the level
+// is empty and counts as credentials, like every level nobody declared.
+func (ex *Executor) At(level backends.Sensitivity) *Executor {
+	at := *ex
+	at.level = level
+	return &at
 }
 
 // HasStage reports whether the staging tool is armed (system-prompt gate).
@@ -314,7 +328,7 @@ func (ex *Executor) runQuery(ctx context.Context, scope string, readScopes []str
 		return errOutcome("query is required")
 	}
 	limit := clamp(a.Limit, 5, 1, 10)
-	res, err := ex.query.RunQuery(ctx, scope, readScopes, a.Query, limit)
+	res, err := ex.query.RunQuery(ctx, scope, readScopes, ex.level, a.Query, limit)
 	if err != nil {
 		return errOutcome("query failed") // laundered — raw error goes to slog upstream
 	}
