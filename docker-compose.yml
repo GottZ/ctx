@@ -386,6 +386,11 @@ services:
       CTX_WEBCHAT_CONCURRENT_TURNS: ${CTX_WEBCHAT_CONCURRENT_TURNS:-}
       CTX_WEBCHAT_SESSION_RETENTION: ${CTX_WEBCHAT_SESSION_RETENTION:-}
 
+      # ── archive.* (1) ── (the rest of archive.* is settings-only)
+      # A directory of this container; it needs a volume (docs/operations.md,
+      # "Packing a day into a file").
+      CTX_ARCHIVE_COLD_DIR: ${CTX_ARCHIVE_COLD_DIR:-}
+
       # ── writes.* (5) ──
       CTX_WRITES_CONFIRM_TTL: ${CTX_WRITES_CONFIRM_TTL:-}
       CTX_WRITES_CONFIRM_RETENTION: ${CTX_WRITES_CONFIRM_RETENTION:-}

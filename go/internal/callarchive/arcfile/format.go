@@ -50,6 +50,13 @@ const (
 	Version = 2
 )
 
+// Suffix is the file name ending of an archive file, IndexSuffix that of the
+// index of one; the repository's .gitignore names both.
+const (
+	Suffix      = ".ctxarc"
+	IndexSuffix = ".ctxidx"
+)
+
 // PrivateNote is the header's word to whoever finds the file.
 const PrivateNote = "contains prompts and answers of real calls; do not share, do not commit"
 

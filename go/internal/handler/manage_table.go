@@ -172,7 +172,7 @@ func gamingModeTier(req manageRequest) adminTier {
 	return tierOpen
 }
 
-// manageActions is the dispatch table: 126 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202 + embed-migration-serving of #669 + call-archive-clear of #677 + the two date pass actions of #451 + call-archive-report of #698), alphabetical, one row each.
+// manageActions is the dispatch table: 127 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202 + embed-migration-serving of #669 + call-archive-clear of #677 + the two date pass actions of #451 + call-archive-report and call-archive-offload of #698), alphabetical, one row each.
 //
 // The tiers are the pre-table behaviour, action for action — this wave routes
 // differently, it does not re-cut permissions.
@@ -230,6 +230,9 @@ var manageActions = map[string]manageAction{
 	// call-archive-clear (#677): the archive rows of the own tenant or of one
 	// owned scope (a server-admin: any), by the purge's reader rule.
 	"call-archive-clear": {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleCallArchiveClear},
+	// call-archive-offload (#698): a file holds a day of every tenant's calls —
+	// server-admin only.
+	"call-archive-offload": {tier: tierServerAdmin, handle: (*ManageHandler).handleCallArchiveOffload},
 	// call-archive-report (#698): the index of a file names everybody whose
 	// calls are in it — server-admin only.
 	"call-archive-report":    {tier: tierServerAdmin, reads: true, handle: (*ManageHandler).handleCallArchiveReport},

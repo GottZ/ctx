@@ -107,7 +107,7 @@ type Options struct {
 	AccountBytes  int64         // the memory account (defaultAccountBytes)
 	MaxQueue      int           // rows waiting for an insert slot (defaultMaxQueue)
 	Slots         int           // concurrent inserts (defaultSlots)
-	InsertTimeout time.Duration // per insert (defaultInsertTimeout)
+	InsertTimeout time.Duration // per insert (DefaultInsertTimeout)
 	JanitorEvery  time.Duration // janitor interval (defaultJanitorEvery)
 }
 
@@ -124,9 +124,10 @@ const (
 	// defaultSlots: two concurrent inserts out of ctxd's 20 connections
 	// (llmlog takes four, the gateway's recordings four).
 	defaultSlots = 2
-	// defaultInsertTimeout bounds one insert, gate included; a COMMIT whose
-	// answer it cuts off is asked about afterwards (committed).
-	defaultInsertTimeout = 5 * time.Second
+	// DefaultInsertTimeout bounds one insert, gate included; a COMMIT whose
+	// answer it cuts off is asked about afterwards (committed). What else locks
+	// the archive waits for less than this (internal/callarchive/cold).
+	DefaultInsertTimeout = 5 * time.Second
 	// defaultJanitorEvery is the janitor's interval.
 	defaultJanitorEvery = 10 * time.Minute
 	// lossWarnInterval throttles the loss WARN, process-wide.
@@ -234,7 +235,7 @@ func New(opts Options) *Recorder {
 		opts.Slots = defaultSlots
 	}
 	if opts.InsertTimeout <= 0 {
-		opts.InsertTimeout = defaultInsertTimeout
+		opts.InsertTimeout = DefaultInsertTimeout
 	}
 	if opts.JanitorEvery <= 0 {
 		opts.JanitorEvery = defaultJanitorEvery

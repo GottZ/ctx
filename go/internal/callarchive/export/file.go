@@ -3,19 +3,20 @@ package export
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 	"github.com/GottZ/ctx/internal/llmlogexport"
+	"github.com/GottZ/ctx/internal/perimeter"
 )
 
 // Suffix is the file name ending of an export file, IndexSuffix that of the
-// index of one; the repository's .gitignore names both.
+// index of one.
 const (
-	Suffix      = ".ctxarc"
-	IndexSuffix = ".ctxidx"
+	Suffix      = arcfile.Suffix
+	IndexSuffix = arcfile.IndexSuffix
 )
 
 // ErrSuffix reports a target whose name does not end in the suffix of what it
@@ -56,7 +57,7 @@ func resolveTarget(path, suffix string, intoGitTree bool) (string, error) {
 		return "", fmt.Errorf("%w: %w", ErrGitTree, err)
 	}
 	for _, p := range []string{abs, filepath.Dir(target)} {
-		root, err := GitTreeRoot(p)
+		root, err := perimeter.GitTreeRoot(p)
 		if err != nil {
 			return "", fmt.Errorf("%w: %s: %w", ErrGitTree, p, err)
 		}
@@ -65,31 +66,6 @@ func resolveTarget(path, suffix string, intoGitTree bool) (string, error) {
 		}
 	}
 	return target, nil
-}
-
-// GitTreeRoot is the nearest directory at or above dir (an absolute path)
-// that holds a .git entry: a directory, or the file a worktree or a
-// submodule carries. "" when there is none up to the root.
-func GitTreeRoot(dir string) (string, error) { return gitTreeRoot(dir, os.Lstat) }
-
-// gitTreeRoot is GitTreeRoot over lstat: os.Lstat, or a test's view of the
-// filesystem.
-func gitTreeRoot(dir string, lstat func(string) (fs.FileInfo, error)) (string, error) {
-	d := filepath.Clean(dir)
-	for {
-		_, err := lstat(filepath.Join(d, ".git"))
-		if err == nil {
-			return d, nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
-		}
-		parent := filepath.Dir(d)
-		if parent == d {
-			return "", nil
-		}
-		d = parent
-	}
 }
 
 // CreateFile checks the target (CheckTarget) and creates it, at the path the

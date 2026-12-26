@@ -1,0 +1,97 @@
+package cold
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/pgxdb"
+)
+
+// attempt is one try to write a generation of an archive. Its id is in the
+// catalog row while it lasts and in every name it gives a file, so no two
+// attempts ever have a name in common, and what one left behind is found from
+// its catalog row alone.
+type attempt struct {
+	archive, id string
+	start       time.Time // of the range, a UTC day
+	part        int
+	generation  int
+}
+
+// The names of an attempt's files: while they are written, and for good.
+func (a attempt) tmp() string      { return a.archive + "." + a.id + arcfile.Suffix + ".tmp" }
+func (a attempt) tmpIndex() string { return a.archive + "." + a.id + arcfile.IndexSuffix + ".tmp" }
+func (a attempt) file() string     { return a.base() + arcfile.Suffix }
+func (a attempt) index() string    { return a.base() + arcfile.IndexSuffix }
+
+func (a attempt) base() string {
+	return fmt.Sprintf("%s.p%d.g%d.%s", a.start.UTC().Format(time.DateOnly), a.part, a.generation, a.id)
+}
+
+func (a attempt) names() []string {
+	return []string{a.tmp(), a.tmpIndex(), a.file(), a.index()}
+}
+
+// discard takes back what a left: its files, then its catalog row. If the
+// catalog has published them it touches nothing and says so: a COMMIT whose
+// answer was lost may have gone through. The row is locked first, so a
+// publishing transaction of a that is still under way ends before this one
+// looks, or finds nothing to publish after it.
+func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (published bool, err error) {
+	err = pgxdb.Write(ctx, pool, pgxdb.At("call archive: discard an attempt"), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_call_archive_cold WHERE id = $1::uuid FOR UPDATE`, a.archive); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_copies WHERE archive_id = $1::uuid AND file_name = $2)`, a.archive, a.file()).
+			Scan(&published); err != nil || published {
+			return err
+		}
+		for _, name := range a.names() {
+			if err := d.Remove(name); err != nil {
+				return err
+			}
+		}
+		if err := d.Sync(); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing'`, a.archive, a.id)
+		return err
+	})
+	if err != nil {
+		err = fmt.Errorf("call archive: discard attempt %s: %w", a.id, err)
+	}
+	return published, err
+}
+
+// clearStopped discards every attempt that a run left open. The run lock is
+// held, so none of them has a run any more, or one that has lost the lock and
+// cannot publish once its row is gone.
+func clearStopped(ctx context.Context, pool *pgxpool.Pool, d disk) error {
+	rows, err := pool.Query(ctx, `SELECT id::text, attempt::text, range_start, part, generation + 1 FROM context_call_archive_cold
+	  WHERE state = 'packing' AND attempt IS NOT NULL ORDER BY range_start, part`)
+	if err != nil {
+		return fmt.Errorf("call archive: stopped attempts: %w", err)
+	}
+	stopped, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (a attempt, err error) {
+		err = row.Scan(&a.archive, &a.id, &a.start, &a.part, &a.generation)
+		return a, err
+	})
+	if err != nil {
+		return fmt.Errorf("call archive: stopped attempts: %w", err)
+	}
+	for _, a := range stopped {
+		published, e := discard(ctx, pool, d, a)
+		err = errors.Join(err, e)
+		if e == nil {
+			slog.Info("call archive: a stopped packing attempt was cleared", "day", a.start.UTC().Format(time.DateOnly), "attempt", a.id, "published", published)
+		}
+	}
+	return err
+}

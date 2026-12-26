@@ -15,6 +15,7 @@ import (
 // settingsWithoutNames are the keys with a value of text that names neither
 // a tenant nor a scope.
 var settingsWithoutNames = []string{
+	"archive.cold_dir", // a directory of the container
 	"archive.headers", "archive.pipelines", "cluster.centroid_work_mem", "contract.mode", "digest.mode",
 	"dispatch.external_order", "dispatch.external_retry_after_steps", "distill.block_type", "distill.category",
 	"distill.checkpoint_category", "distill.ctx_source_label", "distill.dryrun_dir", "dream.backoff_mode",
