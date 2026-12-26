@@ -29,7 +29,16 @@ func archiveRow(row *arcfile.Row) store.ArchiveRow {
 			a.NoBlocks = false // no start to go by: no order by the start takes it
 		}
 	}
-	// The database rounds to what it can tell apart, and so do the deletions there.
-	a.CallStart = a.CallStart.Round(time.Microsecond)
+	a.CallStart = asStored(a.CallStart)
 	return a
+}
+
+// asStored is t as the database has it, and the deletions there compare it: to
+// the microsecond, a half to the even one.
+func asStored(t time.Time) time.Time {
+	r := t.Round(time.Microsecond) // a half goes up
+	if t.Nanosecond()%1000 == 500 && r.Nanosecond()/1000%2 == 1 {
+		r = r.Add(-time.Microsecond)
+	}
+	return r
 }

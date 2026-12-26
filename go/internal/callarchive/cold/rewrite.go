@@ -42,7 +42,7 @@ type target struct {
 	Blocks           []uuid.UUID
 	Store, Place     string // of the current generation's copy, this place's first
 	File, Copy, Note string
-	Open             int64 // orders that wait for it
+	Waiting          int64 // orders, for it
 }
 
 const targetSQL = `SELECT c.id::text, c.state, c.range_start, c.range_end, c.part, c.generation, c.rows, c.file_bytes, encode(c.file_sha256, 'hex'), c.block_ids,
@@ -226,7 +226,7 @@ func (w *rewrite) next(ctx context.Context, a attempt, res *AppliedFile) (err er
 		}
 		dctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
 		defer stop()
-		if derr := discardRewrite(dctx, w.Pool, w.place, a); derr != nil {
+		if derr := discardRewrite(dctx, w.Pool, w.place, a, false); derr != nil {
 			err = fmt.Errorf("%v; what the run left is still there, the next run removes it: %w", err, derr) //nolint:errorlint // the run is over, whatever err was
 		}
 	}()

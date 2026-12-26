@@ -141,6 +141,8 @@ func TestWorkerChild(t *testing.T) {
 			t.Fatalf("stdin %s", in)
 		}
 		_, _ = os.Stdout.WriteString(`{"applied":{"files":[{"file":"g","rows_removed":2}]}}`)
+	case "something else":
+		_, _ = os.Stdout.WriteString(`{"result":{}}`)
 	case "nonsense":
 		_, _ = os.Stdout.WriteString(`{}`)
 	case "fail":
@@ -189,8 +191,12 @@ func TestWorker(t *testing.T) {
 	if res, err := pack("answer"); err != nil || res == nil {
 		t.Errorf("%+v %v", res, err)
 	}
-	if _, err := w.Apply(gone, ApplyRequest{}); err == nil {
-		t.Error("the answer to a packing run is taken for that to a rewrite")
+	t.Setenv("WORKER_CHILD", "something else")
+	if _, err := w.Apply(gone, ApplyRequest{}); !errors.Is(err, errNoAnswer) {
+		t.Errorf("the answer to a packing run is taken for that to a rewrite: %v", err)
+	}
+	if _, err := pack("apply"); err == nil {
+		t.Error("the answer to a rewrite is taken for that to a packing run")
 	}
 	if _, err := pack("nonsense"); err == nil || errors.As(err, &no) || !strings.Contains(err.Error(), "no answer") {
 		t.Errorf("no answer: %v", err)

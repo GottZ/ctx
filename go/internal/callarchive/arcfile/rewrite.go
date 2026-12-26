@@ -13,8 +13,9 @@ var ErrFrames = errors.New("a row that is to go is in a frame that was to be cop
 // Rewrite writes the file src to dst without the rows that keep refuses, and
 // under the header h. Every row that stays keeps its line, byte for byte, and
 // its place. A frame that whole, asked with its number from 0, says yes to is
-// copied as it stands: not one of its rows may be refused. Of any other the
-// lines that stay make a new frame, or none when none is left.
+// copied as it stands: not one of its rows may be refused. (One with a larger
+// window than o allows is not: the header would promise too little.) Of any other
+// the lines that stay make a new frame, or none when none is left.
 //
 // src is read and checked as Read does, and has to be of the version that this
 // package writes: the lines of an older one are not lines of this file. from is
@@ -32,7 +33,7 @@ func Rewrite(dst io.Writer, src io.Reader, h Header, o WriterOptions, whole func
 			r.src.tee, copied = nil, false
 			// Frame 1 is the header. The trailer comes when the caller has no more
 			// frames to say yes to.
-			if n := r.frameNo - 2; n >= 0 && whole(n) {
+			if n := r.frameNo - 2; n >= 0 && r.src.window <= uint64(w.opts.WindowBytes) && whole(n) { //nolint:gosec // G115: a size
 				w.frame = Frame{Offset: w.out.n}
 				r.src.tee, copied = w.out, true
 			}

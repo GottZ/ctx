@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"time"
 
@@ -47,8 +46,9 @@ type AppliedFile struct {
 	// those that came while it was written.
 	OrdersApplied int64 `json:"orders_applied"`
 	OrdersOpen    int64 `json:"orders_open"`
-	// Replaced is the file of the generation before, when there is a new one. A
-	// copy of it in a backup still has the rows.
+	// Replaced is the file of the generation before, when there is a new one, or a
+	// file of an earlier run that is still to go. A copy of it in a backup still has
+	// the rows.
 	Replaced *ReplacedFile `json:"replaced,omitempty"`
 	// Refused says why the file is as it was, with its orders open.
 	Refused string `json:"refused,omitempty"`
@@ -143,17 +143,18 @@ func (r *run) applyTo(ctx context.Context, lock *runLock, id string) (*AppliedFi
 		return nil, err
 	}
 	res := &AppliedFile{ID: t.ID, RangeStart: t.Start, RangeEnd: t.End, Part: t.Part, State: t.State, Generation: t.Generation, File: t.File, SHA256: t.SHA256, FileBytes: t.FileBytes,
-		RowsBefore: t.Rows, OrdersOpen: t.Open}
+		RowsBefore: t.Rows, OrdersOpen: t.Waiting}
 	// Without an order there is one thing to do: a file that was offline, missing or
 	// damaged, and was asked for by name, can be back.
-	if t.Open == 0 && (t.Copy == copyPresent || t.State != "packed" && t.State != "cold") {
-		return res, nil
+	if t.Waiting == 0 && (t.Copy == copyPresent || t.State != "packed" && t.State != "cold") {
+		res.Replaced, err = r.stillThere(ctx, id)
+		return res, err
 	}
 	before := *res
 	err = (&rewrite{run: r, lock: lock, t: t}).apply(ctx, res)
 	var no *Refusal
 	if errors.As(err, &no) {
-		slog.Warn("call archive: erasure orders were not applied", "file", t.File, "orders", t.Open, "reason", no.Reason)
+		slog.Warn("call archive: erasure orders were not applied", "file", t.File, "orders", t.Waiting, "reason", no.Reason)
 		*res = before
 		res.Refused, res.TookMS = no.Reason, time.Since(began).Milliseconds()
 		return res, nil
@@ -164,14 +165,34 @@ func (r *run) applyTo(ctx context.Context, lock *runLock, id string) (*AppliedFi
 	if res.Generation != t.Generation {
 		res.Replaced = &ReplacedFile{Generation: t.Generation, File: t.File, SHA256: t.SHA256, Removed: true}
 		if err := removeReplaced(ctx, r.Pool, r.place); err != nil {
-			_, serr := r.place.Stat(t.File)
-			res.Replaced.Removed = errors.Is(serr, fs.ErrNotExist) // the error can be another file's
-			slog.Warn("call archive: the file that was replaced is still there, the next run removes it", "file", t.File, "error", err)
+			slog.Warn("call archive: a file that was replaced is still there, the next run removes it", "error", err)
+		}
+		// The error can be another file's, and an older one of this can have stayed.
+		// The work is done, so a lost connection does not make it an error.
+		if old, err := r.stillThere(ctx, id); err != nil {
+			res.Replaced.Removed = false
+		} else if old != nil {
+			res.Replaced = old
 		}
 	}
 	res.TookMS = time.Since(began).Milliseconds()
 	slog.Info("call archive: erasure orders applied", "day", t.Start.Format(time.DateOnly), "file", res.File, "rows_removed", res.RowsRemoved, "orders", res.OrdersApplied, "orders_open", res.OrdersOpen, "ms", res.TookMS)
 	return res, nil
+}
+
+// stillThere is the latest file of the archive id that was replaced and is still to
+// go from this place; nil: none is.
+func (r *run) stillThere(ctx context.Context, id string) (*ReplacedFile, error) {
+	var f ReplacedFile
+	err := r.Pool.QueryRow(ctx, `SELECT generation, file_name, encode(file_sha256, 'hex') FROM context_call_archive_copies
+	  WHERE archive_id = $1::uuid AND store_id = $2::uuid AND state = 'replaced' ORDER BY generation DESC LIMIT 1`, id, r.place.id).Scan(&f.Generation, &f.File, &f.SHA256)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("call archive: the replaced files: %w", err)
+	}
+	return &f, nil
 }
 
 // clearRewrites takes back what rewrites that were stopped left in p, and ends
@@ -199,7 +220,7 @@ func clearRewrites(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 			slog.Warn("call archive: a rewrite stopped in a place that is retired; remove these files there, if they exist, and then attempt from its row in context_call_archive_cold", "files", a.names(), "id", a.archive)
 			continue
 		}
-		e := discardRewrite(ctx, pool, p, a.attempt)
+		e := discardRewrite(ctx, pool, p, a.attempt, true)
 		if err = errors.Join(err, e); e == nil {
 			slog.Info("call archive: a stopped rewrite was cleared", "day", a.start.UTC().Format(time.DateOnly), "attempt", a.id)
 		}
@@ -217,8 +238,9 @@ func clearRewrites(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 // what a wrote since is then still to go. Nor does the catalog say it for certain.
 // One that was restored from a dump, taken while a was at work, has a as open and
 // the generation before as current; but a's file was published, and that one is
-// gone. So a's files go only beside the file that the catalog has as current.
-func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) error {
+// gone. So of an attempt that was found in the catalog, and is not the caller's
+// own, the files go only beside the file that the catalog has as current.
+func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, found bool) error {
 	var published bool
 	var current string // "": it is none of a file any more
 	var bytes int64
@@ -230,7 +252,7 @@ func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) 
 		  FROM context_call_archive_cold c LEFT JOIN LATERAL (SELECT x.file_name FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.generation = c.generation ORDER BY x.state <> 'present', x.created_at LIMIT 1) p ON true
 		 WHERE c.id = $1::uuid`, a.archive, a.file()).Scan(&published, &current, &bytes)
 	})
-	if err == nil && !published {
+	if err == nil && !published && found {
 		err = beside(d, a.file(), current, bytes)
 	}
 	if err == nil && !published {

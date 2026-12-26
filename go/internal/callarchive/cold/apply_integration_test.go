@@ -258,6 +258,22 @@ func TestApplyLeavesWhatNoOrderNames(t *testing.T) {
 	}
 }
 
+// TestAsStored: the start of a call is compared as the database would have it.
+func TestAsStored(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	base := time.Date(2026, 12, 10, 0, 59, 59, 0, time.UTC)
+	for _, ns := range []int{0, 1, 499, 500, 501, 1499, 1500, 1501, 2500, 3500, 123_456_499, 123_456_500, 123_457_500, 999_999_499, 999_999_500, 999_999_999} {
+		at := base.Add(time.Duration(ns))
+		var want time.Time
+		if err := pool.QueryRow(context.Background(), `SELECT $1::text::timestamptz`, at.Format(time.RFC3339Nano)).Scan(&want); err != nil {
+			t.Fatal(err)
+		}
+		if got := asStored(at); !got.Equal(want) {
+			t.Errorf("%s: %s, the database has %s", at.Format(time.RFC3339Nano), got.Format(time.RFC3339Nano), want.UTC().Format(time.RFC3339Nano))
+		}
+	}
+}
+
 // TestApplyReadsTheFileAlone: after a restore the table is empty. The file keeps
 // its rows all the same.
 func TestApplyReadsTheFileAlone(t *testing.T) {
@@ -575,7 +591,7 @@ func TestApplyRefuses(t *testing.T) {
 	refused := func(o Options, q ApplyRequest, text string) {
 		t.Helper()
 		res, err := Apply(ctx, o, q)
-		f.exec(t, `UPDATE context_call_archive_copies SET file_name = ltrim(file_name, 'x')`) // the last case
+		f.exec(t, `UPDATE context_call_archive_copies SET state = 'present'`) // the last case
 		var no *Refusal
 		if errors.As(err, &no) {
 			err = nil
@@ -602,7 +618,7 @@ func TestApplyRefuses(t *testing.T) {
 	refused(f.options(testHooks{disk: func(d disk) disk { return fullDisk{d} }}), ApplyRequest{}, "1000 bytes free")
 	refused(f.options(testHooks{applied: func(n int, _ pgx.Tx) error {
 		if n == 6 {
-			f.exec(t, `UPDATE context_call_archive_copies SET file_name = 'x' || file_name`)
+			f.exec(t, `UPDATE context_call_archive_copies SET state = 'offline'`)
 		}
 		return nil
 	}}), ApplyRequest{}, "not as it was a moment ago")
@@ -965,6 +981,10 @@ func TestApplyDiskFailures(t *testing.T) {
 		if _, err := Apply(context.Background(), stuck, ApplyRequest{}); !errors.As(err, &no) || !strings.Contains(no.Reason, packed.File) {
 			t.Errorf("asked again: %v", err)
 		}
+		// Asked for by its name, the file is done, and what is left of it is said.
+		if res, err := Apply(context.Background(), stuck, ApplyRequest{Day: &packDay}); err != nil || len(res.Files) != 1 || res.Files[0].Replaced == nil || res.Files[0].Replaced.File != packed.File || res.Files[0].Replaced.Removed {
+			t.Errorf("asked for by its day: %+v %v", res, err)
+		}
 		if res, err := Drop(context.Background(), stuck, packDay); err != nil || res.State != "cold" {
 			t.Errorf("the drop beside it: %+v %v", res, err)
 		}
@@ -1214,7 +1234,7 @@ func TestDiscardLeavesAPublishedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = d.root.Close() }()
-	if err := discardRewrite(context.Background(), f.pool, d, attempt{archive: res.ID, id: strings.Split(res.File, ".")[3], start: packDay, part: 1, generation: 2}); err != nil {
+	if err := discardRewrite(context.Background(), f.pool, d, attempt{archive: res.ID, id: strings.Split(res.File, ".")[3], start: packDay, part: 1, generation: 2}, true); err != nil {
 		t.Error(err)
 	}
 	if name, _ := f.current(t); name != res.File {

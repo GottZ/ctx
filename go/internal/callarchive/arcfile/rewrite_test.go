@@ -119,6 +119,21 @@ func TestRewrite(t *testing.T) {
 	}
 }
 
+// TestRewriteWithASmallerWindow: a copied frame keeps the limits that the header
+// of the new file gives.
+func TestRewriteWithASmallerWindow(t *testing.T) {
+	src, was := rewriteSource(t)
+	var out bytes.Buffer
+	if _, _, err := Rewrite(&out, bytes.NewReader(src), Header{Archive: was.Archive}, WriterOptions{WindowBytes: 128 << 10}, func(f int) bool { return f < len(was.Frames) },
+		func(*Row) (bool, error) { return true, nil }, func() any { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := fileLines(t, src)
+	if got, _ := fileLines(t, out.Bytes()); !slices.Equal(got, want) {
+		t.Errorf("%d lines, want %d as they were", len(got), len(want))
+	}
+}
+
 func seq(from, to int) (s []int) {
 	for ; from < to; from++ {
 		s = append(s, from)
