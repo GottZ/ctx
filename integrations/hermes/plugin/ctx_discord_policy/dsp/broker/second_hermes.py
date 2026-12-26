@@ -858,6 +858,7 @@ class SecondHermes:
                     self.end(life, word["too_much"], hard=True, from_outside=True)
                 if "exit" in word:
                     life.exit = word["exit"]
+                    self.ran_out += life.exit == NO_MEMORY      # also where it was being ended anyway
                     self._ended_by_itself(life)         # what it started may take longer
         finally:
             self._ended_by_itself(life)
@@ -876,7 +877,6 @@ class SecondHermes:
         """Nobody here ended it, and it, or its keeper, is gone: a turn that waits for it hears of it now."""
         if life.ended.is_set():
             return
-        self.ran_out += life.exit == NO_MEMORY
         life.why = f"it ended by itself (exit {life.exit})" if life.exit != NO_MEMORY else \
             f"it had used up the memory it may have (member_memory_mb), {self.ran_out} of {self.starts} did"
         life.ended.set()

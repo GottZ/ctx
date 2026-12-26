@@ -4,8 +4,10 @@ ends. With a real one: ``tests/second_hermes``."""
 from __future__ import annotations
 
 import _thread
+import asyncio
 import errno
 import gc
+import json
 import logging
 import threading
 import time
@@ -445,7 +447,7 @@ def test_the_log_is_heard_of(tmp_path):
 def test_the_broker_knows_what_that_exit_means(tmp_path):
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
     after = []
-    second.starts = 3
+    second.starts, second.ran_out = 3, 1
     second._after = lambda life, outside: after.append((life.why, outside))
     for code in (second_hermes.NO_MEMORY, 1):
         life = SimpleNamespace(ended=SimpleNamespace(is_set=lambda: False, set=lambda: None), exit=code, why="", watch=None)
@@ -454,4 +456,28 @@ def test_the_broker_knows_what_that_exit_means(tmp_path):
         second._ended_by_itself(life)
     assert after == [("it had used up the memory it may have (member_memory_mb), 1 of 3 did", True),
                      ("it ended by itself (exit 1)", False)]
-    assert second.ran_out == 1
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_each_end_for_want_of_memory_is_counted_once(tmp_path, ended):
+    """Also of one that the broker was ending just then, for something else."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
+    second._after = lambda life, outside: None
+
+    async def lives(code):
+        lines = [json.dumps({"exit": code}).encode() + b"\n", b""]
+
+        async def line():
+            return lines.pop(0)
+
+        async def nothing():
+            return 0
+        life = SimpleNamespace(ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=0, close=nothing,
+                               process=SimpleNamespace(stdout=SimpleNamespace(readline=line), wait=nothing, pid=0))
+        life.killed = lambda: second_hermes.Life.killed(life)
+        if ended:
+            life.ended.set()
+        await second._listen(life)
+    for code in (second_hermes.NO_MEMORY, 1, second_hermes.NO_MEMORY):
+        asyncio.run(lives(code))
+    assert second.ran_out == 2

@@ -21,7 +21,7 @@ def of(home: Path, pid: "int | None", seconds: float = 5) -> str:
     """The stacks of all its threads. Hermes has that written into a file of its own at a SIGUSR2 (``faulthandler``), which takes
     no memory and no thread and waits for none; to a process that has not opened that file the signal would be the end."""
     file = Path(home).joinpath(*STACKS)
-    if not pid or not file.exists():
+    if not pid or not file.exists() or not _is_of(pid, home):
         return f"no stacks: process {pid}, {file} {'is' if file.exists() else 'is not'} there"
     before, until, has = file.stat().st_size, time.monotonic() + seconds, 0
     try:
@@ -34,6 +34,14 @@ def of(home: Path, pid: "int | None", seconds: float = 5) -> str:
     with open(file, "rb") as written:
         written.seek(before)
         return f"process {pid} stands at:\n{written.read().decode(errors='replace')}"
+
+
+def _is_of(pid: int, home: Path) -> bool:
+    """Whether this process has that home, and not one that has got the number since."""
+    try:
+        return any(os.fsencode(str(home)) in Path(f"/proc/{pid}/{name}").read_bytes() for name in ("environ", "cmdline"))
+    except OSError:
+        return False
 
 
 def of_the_member(root: Path) -> str:
@@ -81,4 +89,5 @@ def run(command: "list[str]", seconds: float, env: Mapping[str, str], root: Path
         process.kill()
         out, err = process.communicate()
         err += f"\nit had not ended after {seconds:g} s; its second Hermes:\n{there}"
+        return subprocess.CompletedProcess(command, process.returncode or 3, out, err)      # it may have come to its end since
     return subprocess.CompletedProcess(command, process.returncode, out, err)

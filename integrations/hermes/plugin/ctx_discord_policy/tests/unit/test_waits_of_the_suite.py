@@ -70,6 +70,21 @@ def test_a_wait_that_nothing_comes_of_ends_with_where_everybody_stands(root, end
     assert ("it was to say so: nothing after 0.5 s" if ends == "by itself" else "had not ended after 3 s") in done.stderr
 
 
+def test_one_that_ends_while_it_is_asked_has_not_ended_in_time(tmp_path):
+    done = stacks.run([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGUSR2, lambda *_: None); time.sleep(1.5)"],
+                      1, os.environ, tmp_path)
+    assert done.returncode == 3 and "had not ended after 1 s" in done.stderr
+
+
+def test_no_signal_goes_to_one_that_has_got_its_number(root):
+    """The file with the stacks is still there, and the process that wrote it is not."""
+    home = root / "plugin-data" / "ctx_discord_policy" / "members" / "members" / "run" / "hermes"
+    with subprocess.Popen([sys.executable, "-c", "import time; print(1, flush=True); time.sleep(600)"], stdout=subprocess.PIPE) as other:
+        other.stdout.readline()
+        assert "no stacks" in stacks.of(home, other.pid) and other.poll() is None
+        other.kill()
+
+
 def test_no_signal_goes_to_one_that_does_not_know_it(tmp_path):
     with subprocess.Popen([sys.executable, "-c", "import time; print(1, flush=True); time.sleep(600)"], stdout=subprocess.PIPE) as other:
         other.stdout.readline()

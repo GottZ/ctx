@@ -155,19 +155,22 @@ def unpacks(picture: bytes) -> float:
         width, height, each = _beginning(data)
         if each == math.inf:
             return each
-        # Of a thin picture those pixels that Hermes makes of it, and it writes more of these than there were in the file
-        larger = max(1.0, LEAST / max(1, min(width, height))) ** 2
-        pixels = int(width * height * larger)
-        return pixels * (each if larger == 1 else each + WRITTEN) + len(data) * WRITTEN if pixels else 0
+        return _pixels(width, height, each) + len(data) * WRITTEN if width * height else 0
     except MemoryError:
         return math.inf
     except (ValueError, IndexError):
         return 0
 
 
+def _pixels(width: int, height: int, each: float) -> float:
+    """What they take. Of a thin picture those that Hermes makes of it, and it writes more of these than there were in the file."""
+    larger = max(1.0, LEAST / max(1, min(width, height))) ** 2
+    return int(width * height * larger) * (each if larger == 1 else each + WRITTEN)
+
+
 def _beginning(data: bytes) -> tuple[int, int, float]:
     """How wide and how high a picture is, and what each pixel takes; three times 0 where it is none. Of a file that says its size
-    more than once, the largest."""
+    more than once, the one that takes the most."""
     if data[:4] == b"\x89PNG":
         found, at = [(0, 0, 0.0)], 8
         while data[at + 4:at + 8] not in (b"IDAT", b""):
@@ -175,7 +178,7 @@ def _beginning(data: bytes) -> tuple[int, int, float]:
                 found.append((int.from_bytes(data[at + 8:at + 12], "big"), int.from_bytes(data[at + 12:at + 16], "big"),
                               WITH_ALPHA if data[at + 17] & 4 else PNG))
             at += 12 + int.from_bytes(data[at:at + 4], "big")
-        return max(found, key=lambda one: one[0] * one[1] * one[2])
+        return max(found, key=lambda one: _pixels(*one))
     if data[:4] == b"GIF8":
         width, height = int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
         at = 13 + (3 << (data[10] & 7) + 1 if data[10] & 0x80 else 0)
@@ -207,7 +210,7 @@ def _jpeg(data: bytes) -> tuple[int, int, float]:
         passes, parts = passes + (kind == 0xda), parts + (not passes)
         if 0xc0 <= kind <= 0xcf and kind not in (0xc4, 0xc8, 0xcc):
             high, wide = int.from_bytes(data[at + 3:at + 5], "big"), int.from_bytes(data[at + 5:at + 7], "big")
-            width, height = max((width, height), (wide, high), key=lambda one: one[0] * one[1])
+            width, height = max((width, height), (wide, high), key=lambda one: _pixels(*one, OTHER))
             in_passes = in_passes or kind & 3 == 2
         at += int.from_bytes(data[at:at + 2], "big")
     return width, height, math.inf if passes > PASSES or parts > PARTS else IN_PASSES if in_passes or passes > 1 else OTHER

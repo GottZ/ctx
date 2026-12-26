@@ -1824,6 +1824,8 @@ def test_a_thin_picture_counts_as_what_hermes_makes_of_it():
 
 def test_a_file_that_says_its_size_twice_is_as_large_as_the_larger():
     assert takes(png((5, 5), (9000, 9000), (7, 7))) == (81_000_000, memory.PNG)
+    assert takes(png((1000, 1000), (1, 9000))) == (9000, memory.PNG)       # which Hermes makes 64 pixels wide, and as much higher
+    assert takes(b"\xff\xd8" + frame(0xc0, 9000, 1) + frame(0xc0, 1000, 1000) + PASS) == (9000, memory.OTHER)
     assert takes(png((100, 100), colours=6)) == (10_000, memory.WITH_ALPHA) == takes(png((100, 100), colours=4))
     gif = b"GIF89a" + struct.pack("<HHBBB", 10, 20, 0x80, 0, 0) + b"\1" * 6 + b"\x21\xfe\x02ab\x01c\0" + b"\x21\xf9\0" + b"\x2c"
     assert takes(gif + struct.pack("<HHHHB", 5, 6, 7000, 8000, 0)) == (7005 * 8006, memory.OTHER)
