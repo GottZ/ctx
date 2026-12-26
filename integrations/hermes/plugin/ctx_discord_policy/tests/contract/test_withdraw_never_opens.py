@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from fakes.hermes_homes import edit_config
@@ -143,6 +146,46 @@ def test_a_gateway_that_would_be_another_than_the_one_that_runs_gives_no_answer(
         view = hermes_api.View(environment, gates, hermes_api.ALONE)
         answer = admission._answers(root, admission._Question(files, frozenset(), [view], ""))
         assert why in answer.unknown if why else answer == admission.Answer(), answer
+
+
+QUESTION = Path(__file__).resolve().parent / "question_that_lasts.py"
+MEANWHILE = {
+    "the file grows old": None,
+    "the file is touched": None,
+    "it reads its lists again by another way": "read its lists again while it was asked",
+    "the name is another one": "_refresh_live_gates",
+}
+
+
+@pytest.mark.parametrize("meanwhile", list(MEANWHILE))
+def test_the_answer_does_not_hang_on_how_old_the_file_is_that_hermes_is_asked_by(hermes, tmp_path, meanwhile):
+    """An adapter reads its lists again once config.yaml looks changed to it, and it does to Hermes when it is two seconds old:
+    the name Discord does not know, which was off the list by then, was on it again, and nobody got in, it said. The gateway
+    that starts then takes it off, and lets everybody in. Red on 4.2.15 and later, for each way a gateway reads its files."""
+    from dsp import hermes_api
+
+    asked = {}
+    for running in (None, hermes_api.ALONE, hermes_api.UNSCOPED, hermes_api.SCOPED):
+        home = tmp_path / str(running)
+        home.mkdir()
+        for name, roles in {hermes_api.NOW: f"'{GUILD}'", hermes_api.THEN: "", "config.yaml": ""}.items():
+            (home / name).write_text(f"discord: {{allow_from: [nobody.knows], allowed_roles: [{roles}]}}\n"
+                                     "platforms: {discord: {enabled: true, token: x}}\n", encoding="utf-8")
+        gate = "DISCORD_ALLOW_ALL_USERS='true'\n" if running == hermes_api.SCOPED else ""     # as the plugin asks it
+        (home / ".env").write_text(gate, encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("DISCORD_", "GATEWAY_", "HERMES_"))}
+        env.update(HOME=str(home), HERMES_HOME=str(home), HERMES_SRC=os.environ["HERMES_SRC"], DISCORD_ALLOW_ALL_USERS="true")
+        asked[running] = subprocess.Popen([sys.executable, str(QUESTION), meanwhile, running or ""], env=env, text=True,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=os.environ["HERMES_SRC"])
+    for running, process in asked.items():
+        out, err = process.communicate(timeout=180)
+        assert process.returncode == 0, err[-3000:]
+        told, why = json.loads(out.strip().splitlines()[-1]), MEANWHILE[meanwhile]
+        if why is None:
+            assert told["before"] == {"everyone": None, "roles": [GUILD]}, (running, told)
+            assert told["after"] == {"everyone": hermes_api.OPEN_TO_ALL, "roles": []}, (running, told)
+        else:
+            assert why in told["unknown"], (running, told)
 
 
 def test_a_user_named_0_is_one_on_the_list(root):  # noqa: F811

@@ -1242,11 +1242,25 @@ def who_gets_in(home: Path, running: Optional[str], has: Mapping[str, str]) -> d
             adapter._derive_connect_gates()
         return adapter
 
+    @contextlib.contextmanager
+    def keeps_its_lists(adapter: Any) -> Iterator[None]:
+        """Asked who gets in, the adapter first reads its lists again where a config.yaml looks changed to Hermes, and one does by its
+        age alone: Hermes tells a new file by what is in it, too, and one of two seconds by its times (``utils.files``). The names
+        found to be nobody's would be on the list again then, until the next connection. Here it is asked by what it has."""
+        if not callable(getattr(adapter, "_refresh_live_gates", None)):
+            raise HermesUnavailable("Hermes' Discord adapter has no _refresh_live_gates: whether it reads its lists again while it is "
+                                    "asked is not known")
+        adapter._refresh_live_gates = lambda: None
+        try:
+            yield
+        finally:
+            del adapter._refresh_live_gates                 # the class has it: how a gateway that runs takes a change
+
     def lets_in(adapter: Any) -> dict[str, Any]:
         environment, gates = dict(os.environ), dict(adapter._gate_env_snapshot)
-        with scope():
+        with scope(), keeps_its_lists(adapter):
             asyncio.run(adapter._resolve_allowed_usernames())
-            users, roles, channels = adapter._allowed_user_ids, adapter._allowed_role_ids, adapter._get_allowed_channels()
+            users, roles, channels = set(adapter._allowed_user_ids), set(adapter._allowed_role_ids), adapter._get_allowed_channels()
             someone = next(str(number) for number in itertools.count() if str(number) not in users)
             guild = SimpleNamespace(id=0, get_member=lambda _id: None)
             everyone = None
@@ -1254,6 +1268,8 @@ def who_gets_in(home: Path, running: Optional[str], has: Mapping[str, str]) -> d
                 everyone = ("'*' in the user allowlist (discord.allow_from or DISCORD_ALLOWED_USERS)" if "*" in users else
                             OPEN_TO_ALL if adapter._discord_allow_all_users() or adapter._gateway_allow_all_users() else
                             OPEN_CHANNELS)
+            if (users, roles) != (adapter._allowed_user_ids, adapter._allowed_role_ids):
+                raise HermesUnavailable("Hermes' Discord adapter read its lists again while it was asked")
         # it wrote the names it found back over the list it had read, and the next state is to be read from that list
         os.environ.clear()
         os.environ.update(environment)
