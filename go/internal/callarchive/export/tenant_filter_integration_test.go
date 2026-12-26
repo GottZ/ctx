@@ -87,8 +87,8 @@ func TestExportOfOneTenant(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, rows, trailer, raw := readArchive(t, out.Bytes())
-		// The contents are base64 in the file; decode every row's request and
-		// response so that a text check sees them.
+		// The contents stand in the file as JSON text; decode every row's
+		// request and response so that a text check sees them as they were.
 		var all strings.Builder
 		all.Write(raw)
 		for _, r := range rows {

@@ -204,8 +204,8 @@ type searchPage struct {
 	TypesExclude []string
 	// TypesLeftOut is the part of TypesExclude the request did not ask for: the
 	// never-ranked types the setting left out (store.SearchTypesLeftOut), nil
-	// when it left none. An answer without rows names them, so its caller knows
-	// that naming one in types searches it (#342).
+	// when it left none. The answer names them, so its caller knows that naming
+	// one in types searches it (#342).
 	TypesLeftOut []string
 }
 

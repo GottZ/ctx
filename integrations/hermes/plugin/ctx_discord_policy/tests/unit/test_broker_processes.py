@@ -21,13 +21,17 @@ import pytest
 pytest.importorskip("aiohttp")
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 
+from dsp.broker.confine import landlock_abi  # noqa: E402
+from dsp.broker.launch import Broker  # noqa: E402
+from dsp.broker.second_hermes import Member  # noqa: E402
 from dsp.broker.settings import Settings  # noqa: E402
-from fakes.broker_world import KEY, World, _children, below, gone, processes  # noqa: E402
+from fakes.broker_world import KEY, World, _children, below, gone, makes_sockets_elsewhere, processes  # noqa: E402
 
 TESTS = Path(__file__).resolve().parents[1]
 FAKE = str(TESTS / "fakes" / "second_hermes.py")
 QUICK = {"member_turn_seconds": 5, "member_start_seconds": 5, "member_silence_seconds": 5, "member_stop_seconds": 0.5,
-         "member_end_seconds": 1, "member_restart_pause_seconds": 1}
+         "member_end_seconds": 1, "member_restart_pause_seconds": 1,
+         "member_new_folders": 9}                       # as the operator may allow it; what is without that: 0 below
 
 
 @pytest.fixture
@@ -306,6 +310,201 @@ def test_a_gateway_that_restarts_during_the_trial_loses_nothing(make):
     kept = [*world.member.folder.glob("run*/hermes/conversations"), *world.member.folder.glob(
         "set-aside/*/run/hermes/conversations")]
     assert [p.read_text() for p in kept] == ["theirs"], world.log()
+
+
+@pytest.mark.parametrize("start", ["stuck", "exit"])
+def test_without_the_operator_no_conversation_begins_again(make, start):
+    """It starts in its folder again and again, the state says what the operator can do, and what he does helps: here he
+    mends what is wrong."""
+    world = make({"member_new_folders": 0, "member_lives_before_new_folder": 2})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    (world.home / "start").write_text(start)
+    os.kill(world.status()["pid"], signal.SIGKILL)
+    status = world.until("paused", 40, starts=4)
+    assert "in a row answered nobody" in status["why"] and "with the gateway stopped" in status["why"]
+    assert status["set_aside"] == [] and "not available" in world.ask("two")["text"]
+    (world.home / "start").unlink()
+    world.until("up", 20, starts=5)
+    assert world.ask("two")["text"] == "heard 2" and world.aside() == [] and "trying a new folder" not in world.log()
+
+
+def test_without_the_operator_a_folder_that_grew_too_large_is_held(make):
+    """With all in it. He moves it away, as the state says, and members' conversations begin again in a new one."""
+    world = make({"member_new_folders": 0, "member_folder_mb": 256, "member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("FILL 270")["done"]
+    status = world.until("held", 20)
+    assert "grown too large" in status["why"] and "member_new_folders is 0" in status["why"] and world.aside() == []
+    place = world.member.folder / "set-aside" / "mine"
+    place.mkdir(parents=True)
+    os.rename(world.home.parent, place / "run")
+    world.until("up", 20, starts=2)
+    assert world.ask("one")["text"] == "heard 1"
+    assert (place / "run" / "hermes" / "filled").exists() and world.aside() == [place / "run"]
+
+
+@pytest.mark.parametrize("when", ["between two", "during the start"])
+def test_who_takes_its_port_costs_no_conversation(make, thief, when):
+    """Whoever opens it as Hermes does, which another second Hermes cannot: the next start has another port, nothing is
+    sent to the one that has the old one, and one start in vain would be enough for a new folder here."""
+    world = make({"member_lives_before_new_folder": 1})
+    world.broker.start()
+    first = world.until("up", 20)["pid"]
+    assert world.ask("one")["text"] == "heard 1"
+    port = _port_of(first)
+    if when == "between two":
+        heard = thief(port)
+        os.kill(first, signal.SIGKILL)
+    else:
+        (world.home / "start").write_text("slow 3")
+        os.kill(first, signal.SIGKILL)
+        world.until("starting", 20, starts=2)
+        heard = thief(port)
+        end = time.monotonic() + 20
+        while "its port" not in world.status()["why"] and time.monotonic() < end:
+            time.sleep(0.02)
+        assert "something else answers on its port" in world.status()["why"], world.log()
+        (world.home / "start").unlink()
+    assert _port_of(world.until("up", 20, starts=2 if when == "between two" else 3)["pid"]) != port
+    assert world.ask("two")["text"] == "heard 2" and world.aside() == [] and heard() == "in\n"
+
+
+REACHES = """
+import json, socket
+
+def reaches(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), 5).close()
+        return True
+    except PermissionError:
+        return False
+
+print(json.dumps([reaches(port) for port in PORTS]), flush=True)
+"""
+
+
+class Two:
+    """One broker with two member profiles, ``a`` and ``b``."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder, self.members = folder, {
+            name: Member(name=name, folder=folder / name, key=f"{KEY}-{name}", path=FAKE, code=(str(TESTS),)) for name in "ab"}
+        self.broker = Broker(port=0, folder=folder, settings=QUICK, members=list(self.members.values()))
+
+    def until_up(self, **starts) -> dict:
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            said = self.broker.status().get("members", {})
+            if said and all(m["state"] == "up" and m["starts"] >= starts.get(name, 1) for name, m in said.items()):
+                return said
+            time.sleep(0.05)
+        raise AssertionError((self.folder / "broker.log").read_text())
+
+    def does(self, name: str, code: str) -> str:
+        """The line that Python prints in the second Hermes of ``name``."""
+        link = http.client.HTTPConnection("127.0.0.1", self.broker.port, timeout=25)
+        link.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": f"DO {code}"}]}), {
+            "Authorization": f"Bearer {self.members[name].key}", "Content-Type": "application/json",
+            "X-Hermes-Session-Id": "s"})
+        assert b"heard " in link.getresponse().read()
+        link.close()
+        return (self.folder / name / "run" / "hermes" / "did").read_text()
+
+
+@pytest.fixture
+def two(tmp_path):
+    both = Two(tmp_path)
+    both.broker.start()
+    try:
+        yield both
+    finally:
+        both.broker.close(10)
+
+
+@pytest.mark.skipif(landlock_abi() < 4, reason="Landlock says nothing about ports before that, and the state says so")
+def test_no_second_hermes_reaches_the_broker_or_another_one(two, thief):
+    """With enough connections to either, held where nobody counts them, one member profile kept all of them from being
+    answered. It reaches what else listens on the machine, as its model may. The same where the other one has another port
+    by now, as a program took its own: this one still runs, and what it is shut out from was said when it started."""
+    pids = {name: said["pid"] for name, said in two.until_up().items()}
+
+    def reaches(*ports) -> list:
+        return json.loads(two.does("a", REACHES.replace("PORTS", json.dumps(ports))))
+
+    first = _port_of(pids["b"])
+    with socket.create_server(("127.0.0.1", 0)) as model:
+        assert reaches(two.broker.port, first, _port_of(pids["a"]), model.getsockname()[1]) == [False, False, True, True]
+    heard = thief(first)
+    os.kill(pids["b"], signal.SIGKILL)
+    said = two.until_up(b=2)
+    second = _port_of(said["b"]["pid"])
+    assert heard() == "in\n" and second != first
+    assert said["a"]["pid"] == pids["a"] and reaches(second) == [False]
+
+
+SHARE = """
+import json, socket
+some = [socket.socket(), socket.socket(socket.AF_INET6), socket.socket(type=socket.SOCK_DGRAM), socket.socket(), socket.socket()]
+some[0].listen(), some[1].listen(), some[2].connect(("127.0.0.1", 53)), some[3].bind(("127.0.0.1", 0))
+some[4].connect(("127.0.0.1", PORT))
+print(json.dumps([each.getsockname()[1] for each in some]), flush=True)
+"""
+
+
+@pytest.mark.skipif(not makes_sockets_elsewhere(), reason="a kernel before 6.3, and the state says so")
+def test_each_has_ports_of_its_own_share_only(two):
+    """And the state says which."""
+    members = two.until_up()
+    shares = {name: range(said["limits"]["ports"][0], said["limits"]["ports"][1] + 1) for name, said in members.items()}
+    first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    assert not set(shares["a"]) & set(shares["b"]) and len(shares["a"]) == len(shares["b"]) == (last - first + 1) // 8
+    for name, share in shares.items():
+        has = json.loads(two.does(name, SHARE.replace("PORT", str(_port_of(members[name]["pid"])))))
+        assert set(has) <= set(share), (name, has, share)
+
+
+def test_its_files_are_counted_while_it_asks_for_sockets_without_a_pause(make):
+    """The one that counts and the one that makes its sockets are the same process."""
+    world = make({"member_open_files": 256})
+    world.broker.start()
+    world.until("up", 20)
+    world.ask("DO " + DOING + """
+def asks():
+    while True:
+        socket.socket().close()
+for _ in range(20):
+    if os.fork() == 0:
+        asks()
+time.sleep(1)
+kept = [socket.socket() for _ in range(300)]
+print("done", flush=True)
+time.sleep(3600)""")
+    began = time.monotonic()
+    world.until("up", 20, starts=2)
+    assert "more than the 256 open files" in world.log() and time.monotonic() - began < 15
+
+
+def test_it_has_the_same_port_after_every_start(world):
+    ports = set()
+    for starts in (1, 2, 3):
+        pid = world.until("up", 20, starts=starts)["pid"]
+        ports.add(_port_of(pid))
+        os.kill(pid, signal.SIGKILL)
+    assert len(ports) == 1
+
+
+def test_it_has_the_same_port_after_the_broker_ended_it(make):
+    """It still listens there when the next start begins, and is not taken for somebody else: the others are kept from
+    this port, not from one it would get instead."""
+    world = make({"member_folder_mb": 256})
+    world.broker.start()
+    port = _port_of(world.until("up", 20)["pid"])
+    with open(world.home / "large", "wb") as large:
+        os.posix_fallocate(large.fileno(), 0, 300 << 20)
+    assert _port_of(world.until("up", 20, starts=2)["pid"]) == port, world.log()
 
 
 @pytest.mark.parametrize("which", ["second", "keeper"])
@@ -713,8 +912,9 @@ def test_a_folder_that_grew_right_before_its_end_is_laid_aside(make, which):
     if which == "broker":                               # nobody is left who heard of it but its keeper
         broker.wait()
         world.broker.start()
-    world.until("up", 20, starts=1 if which == "broker" else 2)
-    assert "new folder" in world.log() and world.ask("next")["text"] == "heard 1"
+    # Not from the log: where its keeper was faster, the broker that was killed has said it, in its own.
+    aside, = world.until("up", 20, starts=1 if which == "broker" else 2)["set_aside"]
+    assert "grown too large" in aside["why"] and world.ask("next")["text"] == "heard 1"
 
 
 def test_a_folder_that_is_too_large_without_having_grown_keeps_its_conversations(make):
@@ -849,6 +1049,24 @@ def test_nothing_is_started_on_a_disk_that_is_nearly_full(make, disk):
     assert not reserve.exists()
 
 
+def test_how_much_of_the_disk_has_to_be_left_is_a_setting(make, disk):
+    """For the reserve, before a start and while one runs."""
+    disk.has(45)
+    world = make({"member_disk_free_mb": 20})
+    world.broker.start()
+    world.until("up", 20)
+    assert (world.folder / "reserve").stat().st_size == 20 << 20
+    disk.has(21)
+    time.sleep(1.5)
+    assert world.status()["state"] == "up" and world.status()["starts"] == 1
+    disk.has(19)
+    said = "nearly full: it has 19 MiB left, and a start needs 20"
+    assert said in world.until("held", 20)["why"]
+    assert world.log().count(said) >= 2                 # its keeper ended it for that, and nothing is started
+    disk.has(45)
+    world.until("up", 20, starts=2)
+
+
 def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
     """It lies in memory on most machines, where it is not this program's to fill: files are refused (with Landlock), the
     rest is counted, and it is removed whatever was made of it."""
@@ -857,7 +1075,7 @@ def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
     runtime = tmp_path / "runtime"
     runtime.mkdir(mode=0o700)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
-    world = make()
+    world = make({"member_open_files": 1000})           # no more than that in there can be of use: it makes 1100
     world.broker.start()
     world.until("up", 20)
     (first,) = runtime.iterdir()
@@ -877,6 +1095,7 @@ def test_no_open_file_it_was_given_can_be_written(world):
         flags = Path(f"/proc/{pid}/fdinfo/{number}").read_text().split("flags:")[1].split()[0]
         if where.startswith("/") and where != "/dev/null" and not where.startswith(f"{world.member.folder / 'run'}/"):
             assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY, (number, where)
+        assert "seccomp" not in where, "it could answer itself what it asks its keeper for"
 
 
 def test_a_file_of_the_system_that_was_replaced_is_given_anew(make, monkeypatch, tmp_path):
@@ -1184,10 +1403,12 @@ time.sleep(3600)
 
 async def test_a_second_hermes_whose_port_another_has_is_sent_nothing(tmp_path, thief):
     """Its own is dead, or has closed it: the key and the message are for nobody else. It counts as gone at once."""
-    from dsp.broker.second_hermes import Life, Member, NoAnswer, _free_port
+    from dsp.broker.second_hermes import Life, Member, NoAnswer, Port
     from dsp.broker.settings import Settings
 
-    port, member = _free_port(), Member(name="m", folder=tmp_path, key=KEY)
+    free = Port()
+    port, member = free.take(), Member(name="m", folder=tmp_path, key=KEY)
+    free.let_go()
     heard = thief(port)
     while not heard():
         time.sleep(0.01)
@@ -1212,6 +1433,36 @@ async def test_a_second_hermes_whose_port_another_has_is_sent_nothing(tmp_path, 
         died.wait()
     time.sleep(0.3)
     assert heard() == "in\n"
+
+
+async def test_the_broker_goes_nowhere_a_second_hermes_sends_it(tmp_path):
+    """It is shut out from the others, and the broker is not: an answer that says "ask there" would get it there."""
+    import asyncio
+
+    from dsp.broker.second_hermes import Life
+
+    came = []
+
+    async def there(reader, writer):
+        came.append(await reader.readline())
+        writer.close()
+
+    async def sends(reader, writer):
+        while (await reader.readline()).strip():
+            pass
+        writer.write(f"HTTP/1.1 307 Look there\r\nLocation: http://127.0.0.1:{port}/health\r\nContent-Length: 0\r\n\r\n".encode())
+        await writer.drain()
+
+    neighbour = await asyncio.start_server(there, "127.0.0.1", 0)
+    port = neighbour.sockets[0].getsockname()[1]
+    second = await asyncio.start_server(sends, "127.0.0.1", 0)
+    life = Life(Member(name="m", folder=tmp_path, key=KEY), Settings(), second.sockets[0].getsockname()[1], None, os.getpid())
+    try:
+        assert await life.ask("GET", "/health", with_key=False) == (307, {}) and came == []
+    finally:
+        await life.close()
+        neighbour.close()
+        second.close()
 
 
 def test_a_conversation_goes_on_after_the_broker_was_killed(world):
@@ -1362,6 +1613,10 @@ def test_its_limits(make):
     most = 2 * Settings().member_open_files
     assert f"{most if hard == resource.RLIM_INFINITY else min(most, hard)}" in next(
         line for line in limits.splitlines() if line.startswith("Max open files"))
+    if makes_sockets_elsewhere():                       # nor does its keeper make sockets for it before the gateway's turn
+        nice = {int(stat.read_text().rpartition(")")[2].split()[16])
+                for stat in Path(f"/proc/{processes()[pid][0]}/task").glob("*/stat")}
+        assert nice == {os.nice(0), min(os.nice(0) + 7, 19)}
     rights = [line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("Cap")]
     assert set(rights[:3] + rights[4:]) == {"0" * 16}   # all but those it could be given: nobody gives it any
     assert processes()[pid][0] in _children(world.broker.process.pid)

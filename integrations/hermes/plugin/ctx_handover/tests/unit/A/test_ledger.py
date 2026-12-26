@@ -8,6 +8,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -564,6 +567,51 @@ def test_ledger_a_folder_made_anew_has_a_number_of_its_own(tmp_path):
         moved = folder.rename(tmp_path / "moved")
         assert folder_number(moved) == number and folder_number(folder) is None
         moved.rmdir()
+
+
+linux = pytest.mark.skipif(sys.platform != "linux", reason="the other systems say it in os.stat")
+
+
+@linux
+def test_two_file_systems_do_not_have_one_folder(tmp_path, monkeypatch):
+    """The top folder of every xfs has one inode and no generation, a tmpfs starts to count anew: another mount in the
+    place of the folder has its number. What the file system calls itself counts, the device number only where it does
+    not say it, or says no more than that (xfs, whose UUID then stands in): a restart may give that anew."""
+    st = tmp_path.stat()
+    assert folder_number(tmp_path).partition(":")[2].startswith(str(st.st_ino))
+    monkeypatch.setattr(ledger_mod, "_made", lambda path: "7.5")
+    uuid = bytes([4, 1, 2, 3, 4]) + bytes(12)
+    for fsid, said, want in (
+        (0xABC, None, "abc"),
+        (0xABC, uuid, "abc"),
+        (st.st_dev, uuid, "01020304"),
+        (st.st_dev, bytes(17), f"{st.st_dev:x}"),
+        (st.st_dev, None, f"{st.st_dev:x}"),
+        (0, None, f"{st.st_dev:x}"),
+    ):
+        monkeypatch.setattr(ledger_mod.os, "statvfs", lambda path, n=fsid: SimpleNamespace(f_fsid=n))
+        monkeypatch.setattr(ledger_mod, "_ioctl", lambda path, request, size, u=said: u if size == 17 else None)
+        assert folder_number(tmp_path) == f"{want}:{st.st_ino}.7.5"
+
+
+@linux
+def test_a_file_system_without_generations_says_when_a_folder_was_made(tmp_path, monkeypatch):
+    """overlay (a container without a volume) and tmpfs have none, and the top folder of a file system has 0."""
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    if ledger_mod._made(folder) is None:
+        pytest.skip("this file system or C library does not say it")
+    for generation in (None, 0):
+        monkeypatch.setattr(ledger_mod, "_generation", lambda path, n=generation: n)
+        before = folder_number(folder)
+        assert before == folder_number(folder) and before.endswith(ledger_mod._made(folder))
+        folder.rmdir()
+        time.sleep(0.05)
+        folder.mkdir()
+        assert folder_number(folder).rpartition(".")[2] != before.rpartition(".")[2]
+    monkeypatch.setattr(ledger_mod, "_generation", lambda path: None)
+    monkeypatch.setattr(ledger_mod, "_made", lambda path: None)
+    assert folder_number(folder).endswith(f":{folder.stat().st_ino}")
 
 
 def test_ledger_workspace_map(led):

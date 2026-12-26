@@ -481,3 +481,16 @@ def test_a_resume_follows_the_recovery_it_meets(tmp_path, clock, monkeypatch):
     follower.join(30)
     assert ran == [("recover", "of the resume"), ("resume", "of the resume")]
     assert "J1" not in runner._threads and "J1" not in runner._ctxs
+
+
+def test_gc_force_looks_at_the_files_not_at_the_lines_about_them(tmp_path):
+    """The line of a file names where it was moved from ("… (was …)"). A data folder can have that in its own name."""
+    (tmp_path / "data").mkdir()
+    data = tmp_path / "data (was here)" / "plugin"
+    led, job_id = Ledger(data / "ledger.sqlite3"), ulid()
+    slot = data / "staging" / job_id / "tree-backup" / "w0" / "b0000001"
+    slot.parent.mkdir(parents=True)
+    slot.write_text("the only copy")
+    assert jobs.gc_job(led, job_id, data_dir=data, force=True) == [str(slot)]
+    assert not slot.exists()
+    led.close()

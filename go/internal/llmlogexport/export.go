@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/perimeter"
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
@@ -91,10 +92,6 @@ var ErrSinceID = errors.New("llmlog export: -since-id requires -since and a vali
 // Shared-Temp-Pfad).
 var ErrExportPerimeter = errors.New("llmlog export: target directory outside containment perimeter")
 
-// sharedTempRoots sind welt-lesbare Ablagen, in die kein Prompt-Body darf
-// (CLAUDE.md-Verbot: /tmp ist jederzeit anderen Prozessen exposed).
-var sharedTempRoots = []string{"/tmp", "/var/tmp", "/dev/shm"}
-
 // CheckExportDir prüft das Zielverzeichnis fail-closed: es muss existieren,
 // darf keine group-/other-Bits tragen und darf (auch nach Symlink-Auflösung)
 // nicht unter einem Shared-Temp-Pfad liegen.
@@ -107,10 +104,10 @@ func CheckExportDir(dir string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrExportPerimeter, err)
 	}
-	for _, root := range sharedTempRoots {
-		if real == root || strings.HasPrefix(real, root+string(filepath.Separator)) {
-			return fmt.Errorf("%w: %s liegt unter %s", ErrExportPerimeter, real, root)
-		}
+	// Welt-lesbare Ablagen, in die kein Prompt-Body darf (CLAUDE.md-Verbot:
+	// /tmp ist jederzeit anderen Prozessen exposed).
+	if root := perimeter.SharedTempRoot(real); root != "" {
+		return fmt.Errorf("%w: %s liegt unter %s", ErrExportPerimeter, real, root)
 	}
 	st, err := os.Stat(real)
 	if err != nil {

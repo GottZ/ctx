@@ -25,6 +25,7 @@ import re
 import secrets
 import sqlite3
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -235,32 +236,65 @@ def _dumps(value: object) -> str:
 
 
 def folder_number(path: str | os.PathLike) -> str | None:
-    """What tells a folder from another one that takes its place under the same name: its inode, and what tells that
-    from an earlier use of the same number (ext4 gives it to the next folder at once): the generation on Linux, the time
-    it was made elsewhere, where the file system has one. None: not there. Kept in the ``state`` of a map row."""
+    """What tells a folder from another one that takes its place under the same name: its file system (two of them give
+    the same numbers, and the top folder of each has one that never changes), its inode there, and what tells that from
+    an earlier use of the same number (ext4 gives it to the next folder at once): the generation on Linux, else the time
+    it was made, where the file system has one. None: not there. Kept in the ``state`` of a map row."""
     try:
         st = os.stat(path)
-        again = getattr(st, "st_birthtime", None)
+        again = getattr(st, "st_birthtime", st.st_ctime if os.name == "nt" else None)
         if again is None:
-            again = _generation(path)
+            again = _generation(path) or _made(path)
+        where = _file_system(path, st.st_dev)
     except OSError:
         return None
-    return f"{st.st_ino}" if again is None else f"{st.st_ino}.{again}"
+    return f"{where}:{st.st_ino}" if again is None else f"{where}:{st.st_ino}.{again}"
+
+
+def _file_system(path: str | os.PathLike, dev: int) -> str:
+    """The id a file system gives itself: a restart or a new mount leaves it as it is, and a snapshot of btrfs has its
+    own. The device number does neither, so it only stands in: xfs answers with that number (then its UUID counts), some
+    network file systems with nothing."""
+    own = os.statvfs(path).f_fsid if hasattr(os, "statvfs") else 0
+    if own not in (0, dev):
+        return f"{own:x}"
+    uuid = _ioctl(path, 2 << 30 | 17 << 16 | 0x15 << 8, 17)  # FS_IOC_GETFSUUID: a length and up to 16 bytes
+    return uuid[1 : 1 + uuid[0]].hex() if uuid and any(uuid[1:]) else f"{dev:x}"
 
 
 def _generation(path: str | os.PathLike) -> int | None:
-    try:
-        import fcntl
-    except ImportError:
+    size = struct.calcsize("l")
+    said = _ioctl(path, 2 << 30 | size << 16 | ord("v") << 8 | 1, size)  # FS_IOC_GETVERSION
+    return None if said is None else struct.unpack_from("I", said)[0]
+
+
+def _ioctl(path: str | os.PathLike, request: int, size: int) -> bytes | None:
+    """What the file system of a folder on Linux answers; None when it does not know the question."""
+    if sys.platform != "linux":
         return None
-    getversion = 2 << 30 | struct.calcsize("l") << 16 | ord("v") << 8 | 1  # FS_IOC_GETVERSION
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    import fcntl
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        return struct.unpack_from("I", fcntl.ioctl(fd, getversion, bytes(struct.calcsize("l"))))[0]
-    except OSError:  # a file system without one
+        return fcntl.ioctl(fd, request, bytes(size))
+    except OSError:
         return None
     finally:
         os.close(fd)
+
+
+def _made(path: str | os.PathLike) -> str | None:
+    """When a folder was made, on Linux (``os.stat`` does not say it there): overlay and tmpfs have no generation."""
+    try:
+        import ctypes
+
+        statx = ctypes.CDLL(None).statx
+    except (ImportError, AttributeError, OSError, TypeError):
+        return None
+    buf, birth = ctypes.create_string_buffer(256), 0x800  # AT_FDCWD, STATX_BTIME; the mask first, stx_btime at 80
+    if statx(-100, os.fsencode(path), 0, birth, buf) or not struct.unpack_from("I", buf)[0] & birth:
+        return None
+    return "{}.{}".format(*struct.unpack_from("qI", buf, 80))
 
 
 def _loads(text: str | None) -> object:
@@ -1515,10 +1549,11 @@ class Ledger:
         ]
 
     def map_folders(self) -> list[tuple[MapRow, str | None]]:
-        """Every row, oldest first, with the ``inode`` of its folder (``folder_number``). Without ``state``: that of one
-        large folder takes a hundred megabytes."""
+        """Every row, oldest first, with the ``inode`` of its folder (``folder_number``); None for a row that does not
+        know its folder: 0.1.8 and older wrote none, 0.1.9 a number without its file system. Without ``state``: that of
+        one large folder takes a hundred megabytes."""
         return [
-            (self._map({**dict(r), "state": None}), r["inode"])
+            (self._map({**dict(r), "state": None}), r["inode"] if ":" in str(r["inode"]) else None)
             for r in self._q(
                 "SELECT local_path, peer_id, remote_path, direction, repo_identity, last_job_id, at,"
                 " json_extract(state, '$.inode') AS inode FROM workspace_map ORDER BY at"

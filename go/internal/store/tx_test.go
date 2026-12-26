@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -207,4 +208,19 @@ func sentinelOf(expr ast.Expr) string {
 		}
 	}
 	return ""
+}
+
+// A refusal outlives its client and is not cut short while the client waits:
+// the revoke of a token family can wait for a row lock longer than followUp.
+func TestRefusalContext(t *testing.T) {
+	ctx, leave := context.WithCancel(t.Context())
+	rctx, stop := refusalContext(ctx)
+	defer stop()
+	if at, bounded := rctx.Deadline(); bounded {
+		t.Errorf("the refusal of a client that waits ends at %s", at)
+	}
+	leave()
+	if err := rctx.Err(); err != nil {
+		t.Errorf("the refusal ended with its client: %v", err)
+	}
 }

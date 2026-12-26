@@ -426,9 +426,9 @@ func (ex *Executor) runSearch(ctx context.Context, readScopes []string, raw json
 		events[i] = EventBlock{ID: p.ID, Title: p.Title, Category: p.Category}
 	}
 	answer := map[string]any{"count": len(blocks), "blocks": blocks}
-	// Nothing found, and types were left out: the model learns which, so it can
-	// name one in types (#342). With rows the answer is the one before.
-	if leftOut := store.SearchTypesLeftOut(ex.searchTypes, ex.leaveOutNeverRanked, a.Query, a.Types, nil); len(blocks) == 0 && len(leftOut) > 0 {
+	// Types were left out: the model learns which, so it can name one in types
+	// (#342), also next to hits, which do not show it.
+	if leftOut := store.SearchTypesLeftOut(ex.searchTypes, ex.leaveOutNeverRanked, a.Query, a.Types, nil); len(leftOut) > 0 {
 		answer["types_left_out"] = leftOut
 	}
 	return ToolOutcome{
