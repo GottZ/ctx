@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // Dropping days of the archive (janitor.go), one chunk in a transaction.
@@ -65,6 +66,9 @@ type archiveDay struct {
 	chunk      string // the table of the day, quoted
 	file       string // "", filePacked, fileLate or fileOwed
 }
+
+// is: o is the day.
+func (d archiveDay) is(o store.OwedArchiveDay) bool { return o.Day.Equal(d.start) }
 
 const (
 	// filePacked: a file holds the day, and so does the table.
@@ -198,7 +202,10 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 		if dropped, err = r.dropEmpty(ctx, pool, d); err == nil && !dropped {
 			why := lateRows
 			if d.file == fileOwed {
-				why = "a packing run has it open, or was stopped and has left the day without a file that the catalog knows: pack it again (manage call-archive-offload), then it is dropped"
+				why = "a packing run has taken it up a moment ago" // since findOwed
+				if i := slices.IndexFunc(r.owed, d.is); i >= 0 {
+					why = r.owed[i].Reason
+				}
 			}
 			r.keep(ctx, d, errors.New(why), kept)
 			return false, false, nil
@@ -332,25 +339,32 @@ const dropSQL = `SELECT count(*)::bigint FROM drop_chunks('context_call_archive'
 
 // dropUnpacked drops a day no file has, in a transaction of its own. With a
 // catalog of files it takes the erase lock first, as everything does that moves
-// a day: no deletion or report runs beside it, and the catalog is asked once
-// more, since a packer may have begun with the day meanwhile, or published it.
+// a day: no deletion or report runs beside it. The catalog is asked once more, since
+// a packer may have begun with the day meanwhile, or published it, and that is the
+// last thing before the drop: behind the lock of the day, which can be long in coming,
+// and with the catalog closed to writers (SHARE), so an entry is either seen or comes
+// when the day is gone, and its run finds no row. Who writes to the catalog has the
+// erase lock by then or waits for no lock that is held here.
 func (r *Recorder) dropUnpacked(ctx context.Context, pool *pgxpool.Pool, catalog bool, d archiveDay) error {
 	return asBusy(pgxdb.Write(ctx, pool, pgxdb.At("call archive: janitor: drop"), func(tx pgx.Tx) error {
 		locks := NewLocks(tx)
-		if catalog {
-			if _, err := locks.Take(ctx, EraseLockSQL); err != nil {
+		if !catalog {
+			if err := locks.Limit(ctx); err != nil {
 				return err
 			}
-			var wanted bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (`+fmt.Sprintf(filesOfSQL, "$1", "$2")+`)`, d.start, d.end).Scan(&wanted); err != nil {
+			return dropChunk(ctx, tx, d)
+		}
+		for _, sql := range []string{EraseLockSQL, `LOCK TABLE ` + d.chunk + ` IN ACCESS EXCLUSIVE MODE`, `LOCK TABLE context_call_archive_cold IN SHARE MODE`} {
+			if _, err := locks.Take(ctx, sql); err != nil {
 				return err
-			}
-			if wanted {
-				return fmt.Errorf("%w: a packing run has taken the day up a moment ago", ErrBusy)
 			}
 		}
-		if err := locks.Limit(ctx); err != nil {
+		var wanted bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (`+fmt.Sprintf(filesOfSQL, "$1", "$2")+`)`, d.start, d.end).Scan(&wanted); err != nil {
 			return err
+		}
+		if wanted {
+			return fmt.Errorf("%w: a packing run has taken the day up a moment ago", ErrBusy)
 		}
 		return dropChunk(ctx, tx, d)
 	}))

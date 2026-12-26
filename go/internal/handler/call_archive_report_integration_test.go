@@ -117,6 +117,37 @@ func TestCallArchiveReport(t *testing.T) {
 		t.Errorf("unpublished_files %s", got)
 	}
 
+	// Every day that waits for its packing, one that is cleared with them, with what this
+	// instance can do about it. Not one outside of the question.
+	owed := day.AddDate(0, 0, 5)
+	for _, at := range []time.Time{owed, day.AddDate(0, 0, -1), day.AddDate(0, 0, 8)} {
+		testdb.PutColdFile(t, pool, testdb.ColdFile{Day: at, State: "packing"})
+		if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'car', '{car-b}')`, at.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const cannot, command = "this instance has no archive.cold_dir", `ctx manage call-archive-offload '' '{"day":"2026-12-15","drop":false}'`
+	for _, directory := range []bool{false, true} {
+		if directory {
+			h.SetCallArchivePacker(packerFunc(nil))
+			defer h.SetCallArchivePacker(nil)
+		}
+		_, body = call(server, "call-archive-report", "", map[string]any{"scope": "car-a", "since": day.AddDate(0, 0, 1), "until": day.AddDate(0, 0, 7)})
+		report, _ = body["report"].(map[string]any)
+		days, _ := report["owed_days"].([]any)
+		if len(days) != 3 {
+			t.Fatalf("owed_days %v, want three", report["owed_days"])
+		}
+		first, last := days[0].(map[string]any), days[2].(map[string]any)
+		if why, _ := first["reason"].(string); first["attempt"] != known || !strings.Contains(why, "f.ctxarc") || !strings.Contains(why, "5 of its 12 rows") ||
+			!strings.Contains(why, "can be the only copy: look at it") || !strings.Contains(why, "in the table again, pack the day again") || strings.Contains(why, "nothing is left") {
+			t.Errorf("the day of the file that stays: %v", first)
+		}
+		if why, _ := last["reason"].(string); last["day"] != "2026-12-15T00:00:00Z" || last["attempt"] != nil || !strings.Contains(why, command) || strings.Contains(why, cannot) == directory {
+			t.Errorf("with a directory %v: %v", directory, last)
+		}
+	}
+
 	// The deletions say how many files they reach.
 	want := func(what string, body map[string]any, matched, pending float64) {
 		t.Helper()

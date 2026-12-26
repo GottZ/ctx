@@ -62,6 +62,9 @@ type ArchiveReport struct {
 	// run has open, or left when it was stopped: nobody knows yet what is in one,
 	// and any row of its day can be (openAttempt).
 	Unpublished []UnpublishedFile `json:"unpublished_files"`
+	// Owed are the days in the question's range whose packing was begun and has no file
+	// yet: those of Unpublished, and those of which nothing is left but the entry.
+	Owed []OwedArchiveDay `json:"owed_days"`
 	// Unfinished: deletions that run now or stopped part-way, whatever was asked.
 	Unfinished []UnfinishedErasure `json:"unfinished_deletions"`
 }
@@ -259,6 +262,9 @@ func ReportCallArchive(ctx context.Context, pool *pgxpool.Pool, q ArchiveQuestio
 		}
 		if r.Unpublished, err = pgx.CollectRows(rows, pgx.RowToStructByPos[UnpublishedFile]); err != nil {
 			return fmt.Errorf("the packing runs: %w", err)
+		}
+		if r.Owed, err = OwedArchiveDays(ctx, tx, q.Since, q.Until); err != nil {
+			return err
 		}
 		rows, err = tx.Query(ctx, reportUnfinishedSQL)
 		if err != nil {

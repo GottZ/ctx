@@ -117,7 +117,9 @@
 // it in its order. A run never holds it while it reads or writes files.
 //
 // Of a published file the erase lock comes before its catalog row, and both
-// before the chunk. A deletion holds the first and asks for the second (the key
+// before the chunk. Behind the erase lock the janitor takes the chunk of a day that has
+// no file first, and then closes the catalog to writers (record, dropUnpacked): who has
+// a row of it to write by then waits for neither. A deletion holds the first and asks for the second (the key
 // its orders refer to); one that waited for the lock behind a chunk that is
 // being dropped would not see the rows that are put back.
 //
@@ -132,13 +134,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/record"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // The run lock (package comment). The erase lock is record.EraseLockSQL; the
 // shared side of it is eraseLockSQL of internal/store.
 const (
-	tryRunLockSQL     = `SELECT pg_try_advisory_lock(hashtext('ctx:archive-cold-run'), 0)`
-	releaseRunLockSQL = `SELECT pg_advisory_unlock(hashtext('ctx:archive-cold-run'), 0)`
+	tryRunLockSQL     = `SELECT pg_try_advisory_lock(` + store.ArchiveRunLock + `)`
+	releaseRunLockSQL = `SELECT pg_advisory_unlock(` + store.ArchiveRunLock + `)`
 )
 
 // Options are what a run works with.

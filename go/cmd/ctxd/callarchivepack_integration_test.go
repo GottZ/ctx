@@ -123,7 +123,8 @@ func init() {
 // was killed left in archive.cold_dir is removed when ctxd starts, by the
 // janitor's first run, if the table has every row of its file. One of them is not
 // enough: the file has the others alone, and it stays (R1 of the review of #917).
-// Without the setting ctxd does not touch the directory.
+// Without the setting ctxd does not touch the directory, starts no process for it, and
+// says from the catalog that the day waits.
 func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 	ctx := context.Background()
 	pool, dsn := testdb.SetupTestDBWithDSN(t)
@@ -177,7 +178,7 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 		slog.SetDefault(before)
 		// The file is read by the child, not in the server.
 		child, named := strings.Index(log.String(), "the packing process"), strings.Index(log.String(), attempt)
-		if c.setting == "" && named >= 0 || c.setting != "" && (child < 0 || named < child) {
+		if c.setting == "" && (child >= 0 || named < 0 || !strings.Contains(log.String(), "this instance has no archive.cold_dir")) || c.setting != "" && (child < 0 || named < child) {
 			t.Errorf("CTX_ARCHIVE_COLD_DIR=%q: the log:\n%s", c.setting, log.String())
 		}
 		var attempts int

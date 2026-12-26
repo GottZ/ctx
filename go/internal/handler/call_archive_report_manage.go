@@ -104,5 +104,8 @@ func (h *ManageHandler) handleCallArchiveReport(w http.ResponseWriter, r *http.R
 			report.Unpublished[i].Kept = &k
 		}
 	}
+	for i := range report.Owed {
+		report.Owed[i].Explain(h.archivePacker != nil, files)
+	}
 	writeJSON(ka, http.StatusOK, map[string]any{"success": true, "action": "call-archive-report", "report": report})
 }

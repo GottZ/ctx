@@ -148,6 +148,10 @@ func TestADayWithAFileThatStays(t *testing.T) {
 				if got := f.dayIDs(t); !slices.Equal(got, ids) || !slices.Equal(f.files(t), files) || s.DaysKept != 1 {
 					t.Fatalf("run %d: %d of %d rows are in the table, files %q of %q, %+v", i+1, len(got), len(ids), f.files(t), files, s)
 				}
+				// To pack it again is refused as long as the file is there, and the status says so.
+				if why := s.KeptDays[0].Reason; directory && (!strings.Contains(why, files[0]) || !strings.Contains(why, "nowhere else")) || !directory && !strings.Contains(why, "no archive.cold_dir") {
+					t.Errorf("run %d: the day stays because %q", i+1, why)
+				}
 			}
 			for _, name := range files {
 				if err := os.Remove(filepath.Join(f.dir, name)); err != nil {
@@ -287,6 +291,102 @@ func TestADayIsNeverBare(t *testing.T) {
 	}
 }
 
+// TestAStoppedPackingBetweenTwoAttempts (L4 of the review of #924): a deletion made the
+// packing begin anew, and it ends before it has: it is told to stop, or the database
+// fails it. It says so, and a day that was owed nothing before is owed nothing now; one
+// that was, is.
+func TestAStoppedPackingBetweenTwoAttempts(t *testing.T) {
+	const owes = `INSERT INTO context_call_archive_cold (id, range_start, range_end, state) VALUES (gen_random_uuid(), $1, $2, 'packing')`
+	for _, how := range []string{"told to stop", "a failure"} {
+		for _, owed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, owed before %v", how, owed), func(t *testing.T) {
+				f := newPackFixture(t)
+				f.seed(t, 12)
+				if owed {
+					f.exec(t, owes, packDay, packDay.AddDate(0, 0, 1))
+				}
+				// It acts on the entry that the first attempt leaves, once that is committed.
+				ctx, stop := context.WithCancel(context.Background())
+				defer stop()
+				f.exec(t, `CREATE TABLE left_behind (n int)`)
+				f.exec(t, `CREATE FUNCTION refuses() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+				  IF NEW.attempt IS NOT NULL AND EXISTS (SELECT 1 FROM left_behind) THEN RAISE EXCEPTION 'the disk of the database is full'; END IF; RETURN NEW; END $$`)
+				f.exec(t, `CREATE TRIGGER refuses BEFORE INSERT ON context_call_archive_cold FOR EACH ROW EXECUTE FUNCTION refuses()`)
+				written := false
+				o := f.options(testHooks{after: func(n int, _ attempt) error {
+					if n == 5 { // what comes next finds the day changed, and removes the files
+						f.clear(t, "pk-b")
+						if how == "a failure" {
+							f.exec(t, `INSERT INTO left_behind VALUES (1)`)
+						}
+						written = true
+					}
+					return nil
+				}, disk: func(d disk) disk {
+					return stops{d, func() {
+						if written && how == "told to stop" {
+							stop()
+						}
+					}}
+				}})
+				_, err := Pack(ctx, o, packDay)
+				if err == nil || strings.Contains(err.Error(), "still there") {
+					t.Fatalf("the run: %v", err)
+				}
+				want := []string(nil)
+				if owed {
+					want = []string{"archive p1 g0 packing rows=?"}
+				}
+				if got := f.catalog(t); !slices.Equal(got, want) || len(f.files(t)) != 0 {
+					t.Errorf("after %v: catalog %q, files %q, want %q", err, got, f.files(t), want)
+				}
+			})
+		}
+	}
+}
+
+// TestAStoppedPackingTakesBackItsOwnEntryAlone: a run has lost its lock in its second
+// attempt, and another instance has cleared that one: the day is owed a file. The first
+// run ends with its error then, and that entry is not the one it had left.
+func TestAStoppedPackingTakesBackItsOwnEntryAlone(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	other := must(pgxpool.New(ctx, f.dsn))
+	defer other.Close()
+	round := 0
+	_, err := Pack(ctx, f.options(testHooks{after: func(n int, _ attempt) error {
+		switch {
+		case n == 1:
+			if round++; round == 2 {
+				f.loseTheLock(t)
+				o := f.options(testHooks{})
+				o.Pool = other
+				if _, err := Tidy(ctx, o); err != nil {
+					t.Error(err)
+				}
+			}
+		case n == 5 && round == 1:
+			f.clear(t, "pk-b")
+		}
+		return nil
+	}}), packDay)
+	if got := f.catalog(t); err == nil || round != 2 || !slices.Equal(got, []string{"archive p1 g0 packing rows=?"}) {
+		t.Errorf("after %v in round %d: catalog %q", err, round, got)
+	}
+}
+
+// stops is a disk that says when a file is removed.
+type stops struct {
+	disk
+	removed func()
+}
+
+func (s stops) Remove(name string) error {
+	defer s.removed()
+	return s.disk.Remove(name)
+}
+
 // TestTidyNamesWhatStaysBesideAFailure: one attempt cannot be cleared, and the file of
 // another stays for its rows. The failure does not hide the second.
 func TestTidyNamesWhatStaysBesideAFailure(t *testing.T) {
@@ -306,5 +406,134 @@ func TestTidyNamesWhatStaysBesideAFailure(t *testing.T) {
 	got, err := Tidy(ctx, f.options(testHooks{disk: stuck.disk}))
 	if k, ok := got[kept]; err == nil || len(got) != 1 || !ok || k.RowsOnlyHere == nil || *k.RowsOnlyHere != 1 {
 		t.Errorf("%v, %v, want the file of attempt %s beside an error", got, err, kept)
+	}
+}
+
+// TestClearingSaysWhatIsLeftToDo (M2 of the review of #924): a run was killed, and what
+// it left is cleared. The day stays for good now, nothing packs it by itself, and the
+// one that cleared it warns of that with the command. Not when it packs that day next,
+// or nothing is left of the day.
+func TestClearingSaysWhatIsLeftToDo(t *testing.T) {
+	ctx := context.Background()
+	const warns = `call-archive-offload '' '{\"day\":\"2026-12-10\",\"drop\":false}'`
+	other := packDay.AddDate(0, 0, 10)
+	for name, c := range map[string]struct {
+		clear func(f *packFixture) error
+		want  int
+	}{
+		"before the janitor": {func(f *packFixture) error { _, err := Tidy(ctx, f.options(testHooks{})); return err }, 1},
+		"another day":        {func(f *packFixture) error { _, err := Pack(ctx, f.options(testHooks{}), other); return err }, 1},
+		"the day itself":     {func(f *packFixture) error { _, err := Pack(ctx, f.options(testHooks{}), packDay); return err }, 0},
+		"a day without a row": {func(f *packFixture) error {
+			if _, err := f.pool.Exec(ctx, `DELETE FROM context_call_archive WHERE created_at < $1`, other); err != nil {
+				return err
+			}
+			_, err := Tidy(ctx, f.options(testHooks{}))
+			return err
+		}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPackFixture(t)
+			f.seed(t, 12)
+			f.row(t, other, 1)
+			f.child(t, 2).kill()
+			until(t, "the dead run's lock is free", func() bool { return f.runLockFree(t) })
+			log := logged(t)
+			if err := c.clear(f); err != nil {
+				t.Fatal(err)
+			}
+			n := 0
+			for line := range strings.Lines(log.String()) {
+				if strings.Contains(line, "level=WARN") && strings.Contains(line, warns) {
+					n++
+				}
+			}
+			if n != c.want || strings.Count(log.String(), "a stopped packing attempt was cleared") != 1 {
+				t.Errorf("%d warnings, want %d:\n%s", n, c.want, log.String())
+			}
+		})
+	}
+}
+
+// TestClearingLooksAtTheDayAlone: the day after a cleared one is owed a file, the cleared
+// one has no row. Where the clocks go back the day of the server's zone has 25 hours.
+func TestClearingLooksAtTheDayAlone(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Skip(err)
+	}
+	f := newPackFixture(t)
+	day := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)
+	f.exec(t, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state) VALUES (gen_random_uuid(), $1, $2, 'packing')`, day.AddDate(0, 0, 1), day.AddDate(0, 0, 2))
+	f.row(t, day.AddDate(0, 0, 1), 1)
+	log := logged(t)
+	(&run{Options: f.options(testHooks{})}).cleared(context.Background(), attempt{id: newID(), start: day.In(berlin), part: 1}, false)
+	if strings.Contains(log.String(), "level=WARN") || !strings.Contains(log.String(), "day=2026-10-25") {
+		t.Errorf("%s", log.String())
+	}
+}
+
+// waits is a disk whose first look for room waits: a run has asked the table for the
+// day then, and has not entered it.
+type waits struct {
+	disk
+	there chan<- struct{}
+	goOn  <-chan struct{}
+}
+
+func (w waits) Free() (uint64, bool, error) {
+	w.there <- struct{}{}
+	<-w.goOn
+	return w.disk.Free()
+}
+
+// TestADayIsPackedThoughItsDropWaits (L1 of the review of #924): a day that nobody
+// packed is due, and the janitor waits for a reader of it. A packing run enters the day
+// meanwhile. The janitor leaves it, and the run comes to its file.
+func TestADayIsPackedThoughItsDropWaits(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	ids := f.seed(t, 12)
+	f.row(t, packDay.AddDate(0, 0, 10), 1)
+	there, goOn, entered := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	packed := make(chan error, 1)
+	go func() {
+		_, err := Pack(ctx, f.options(testHooks{disk: func(d disk) disk { return waits{d, there, goOn} }, after: func(n int, _ attempt) error {
+			if n == 1 {
+				close(entered)
+			}
+			return nil
+		}}), packDay)
+		packed <- err
+	}()
+	select {
+	case <-there:
+	case err := <-packed:
+		t.Fatalf("the run did not come to the day: %v", err)
+	}
+	reader := must(f.pool.Begin(ctx))
+	defer func() { _ = reader.Rollback(ctx) }()
+	if _, err := reader.Exec(ctx, `LOCK TABLE `+f.chunkName(t)+` IN ACCESS SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	dropped := make(chan struct{})
+	go func() { defer close(dropped); f.janitor(t, false, due(t)["by age"]) }()
+	until(t, "the drop waits", func() (some bool) {
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&some); err != nil {
+			t.Fatal(err)
+		}
+		return some
+	})
+	close(goOn)
+	<-entered
+	if err := reader.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-dropped
+	if err := <-packed; err != nil {
+		t.Error(err)
+	}
+	if got := f.dayIDs(t); !slices.Equal(got, ids) || len(f.files(t)) != 2 {
+		t.Errorf("%d of 12 rows are in the table, files %q", len(got), f.files(t))
 	}
 }
