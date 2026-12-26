@@ -15,7 +15,8 @@ one it imports nothing of the plugin. Hermes asks it at four places:
 * when the answer is there (:meth:`Pictures.answer`): whoever wrote reads below it that a picture was left out.
 
 Blamed are the pictures that came with the message; those that were there before only where there is no new one. And twice
-where it can have been something else as well: trouble that passes, or an answer that is none. A provider that keeps silent
+where it can have been something else as well: trouble that passes, or an answer that is none; the second time the one that was
+there the first time as well. A provider that keeps silent
 until the time limit ends the turn, or this Hermes with it: the gateway says so with the next message (``silent``), and what was
 on its way then is out. That is why a request's pictures are written down before it goes out. Somebody who sends such a one
 again has it tried again; one that was refused is not. All of it is known by a hash of the picture, the conversation and the
@@ -74,7 +75,7 @@ class Turn:
         self.session = session
         self.suspect = suspect                  # the turn before it failed for good with pictures in its last request
         self.said: Optional[Mapping[str, Any]] = None       # what the gateway says of it, once it has been asked
-        self.new: set[str] = set()              # pictures that came with this message
+        self.new: set[str] = set()              # pictures that came with this message, as each model was sent them
         self.tell: set[str] = set()             # what the member has to be told of
         self.unseen = 0                         # and how many of its pictures Hermes took out before anybody asked
         self.spared = 0                         # and how many were left out for this answer only
@@ -127,12 +128,17 @@ class Pictures:
             before = dict(self._known), set(self._on_the_way)
             if begins:
                 self._begin(turn, found, where)
+            new = self._new(turn, found) - turn.new             # another model, or made smaller: under another name
+            turn.new |= new
+            for key in new:
+                if self._known.get(key, ("",))[0] == SILENT:
+                    del self._known[key]
             notes = {}
             for picture in found:
                 state, somebody_knows = self._known.get(picture.key, ("", False))
                 if state in (SILENT, REFUSED):
                     notes[id(picture.part)] = OUT
-                    if not somebody_knows or begins and picture.key in turn.new:
+                    if not somebody_knows or picture.key in new:
                         turn.tell.add(picture.key)
             # Newest first: the one somebody has just sent is what the message is about.
             room = turn.said.get("room")
@@ -256,14 +262,10 @@ class Pictures:
             (self._suspect.add if turn.failed else self._suspect.discard)(turn.session)
 
     def _begin(self, turn: Turn, found: "list[_Picture]", where: str) -> None:
-        """The first request of a turn: which pictures are new, and what the turn before it says about the others."""
+        """The first request of a turn: what the turn before it says about the pictures."""
         said = turn.said or {}
         came = said.get("pictures")
-        if isinstance(came, int):               # Hermes joins a message to the one before it where that got no answer
-            turn.new = {picture.key for picture in found[max(0, len(found) - came):]} if came else set()
-            turn.unseen = came if not found and where in self._blind else 0
-        else:
-            turn.new = {picture.key for picture in found if picture.newest}
+        turn.unseen = came if isinstance(came, int) and not found and where in self._blind else 0
         old = {picture.key for picture in found}
         lost = old & self._on_the_way
         self._on_the_way -= old
@@ -273,9 +275,15 @@ class Pictures:
             for key in old & self._known.keys():
                 if self._known[key] == (SILENT, False):
                     del self._known[key]
-        for key in turn.new:
-            if self._known.get(key, ("",))[0] == SILENT:
-                del self._known[key]
+
+    @staticmethod
+    def _new(turn: Turn, found: "list[_Picture]") -> set[str]:
+        """Those of a request that came with the message. The gateway has counted them, as Hermes joins a message to the one
+        before it where that got no answer."""
+        came = (turn.said or {}).get("pictures")
+        if isinstance(came, int):
+            return {picture.key for picture in found[max(0, len(found) - came):]} if came else set()
+        return {picture.key for picture in found if picture.newest}
 
     def _fewer(self, turn: Turn, keys: list[str]) -> bool:
         """Whether this request has gone without pictures that were in it when it failed. As many, and some look different:
@@ -305,9 +313,10 @@ class Pictures:
         if not fewer:
             return
         gone = failed - set(keys)
-        gone = gone & turn.new or gone
+        doubted = {key for key in gone if self._known.get(key, ("",))[0] == DOUBT}
+        gone = passing and doubted or gone & turn.new or gone
         self._blind.add(where)                  # it may have been Hermes that took them out, and then it goes on doing so
-        if passing and not all(self._known.get(key, ("",))[0] == DOUBT for key in gone):
+        if passing and not doubted:
             self._known.update(dict.fromkeys(gone, (DOUBT, False)))
             turn.spared = len(gone)
             return

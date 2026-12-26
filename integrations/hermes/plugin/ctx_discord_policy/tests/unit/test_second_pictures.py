@@ -146,6 +146,15 @@ def test_trouble_that_may_pass_has_to_come_twice(tmp_path, status):
     assert hermes.ask("text") == "fine" and [len(urls(request)) for request in hermes.sent] == [0]
 
 
+def test_the_second_time_it_is_the_one_that_was_there_the_first_time(tmp_path):
+    hermes = Hermes(tmp_path, lambda request: good())
+    hermes.ask("look", A)
+    hermes.provider = refusing(B, status=503)
+    assert hermes.ask("and at this", B).endswith(pictures.for_now(1))
+    assert hermes.ask("text") == f"fine\n\n{pictures.told(1)}"
+    assert hermes.ask("text") == "fine" and [urls(request) for request in hermes.sent] == [[A]]
+
+
 def test_after_an_outage_everything_is_there_again(tmp_path):
     hermes = Hermes(tmp_path, lambda request: good())
     hermes.ask("look", A)
@@ -505,6 +514,34 @@ def test_another_model_is_asked_before_the_picture_goes(tmp_path, says):
             here.execution(request=request, next_call=fails, turn_id="t", session_id="s", model=model, api_call_count=model)
         verdicts.append(here.classify(error=error, status_code=400))
     assert verdicts == [None, {"reason": "image_corrupt"}]
+
+
+@pytest.mark.parametrize("second", ["another model", "made smaller"])
+def test_a_new_picture_is_new_under_every_name_it_gets(tmp_path, second):
+    """The one that was there before is not blamed for it."""
+    here = pictures.Pictures(tmp_path, lambda: {"pictures": 1})
+    here.others = int(second == "another model")
+
+    def turn(number, model, *bodies, fails=()):
+        about = {"turn_id": number, "session_id": "s", "model": model}
+        for body in bodies:
+            request = {"messages": [user("look", *body)]}
+            changed = here.request(request=request, **about)
+            request = changed["request"] if changed else request
+            if body in fails:
+                with pytest.raises(Downstream):
+                    here.execution(request=request, next_call=lambda _: (_ for _ in ()).throw(Downstream()), **about)
+            else:
+                here.execution(request=request, next_call=lambda _: good(), **about)
+        return urls(request)
+    turn("1", "one", (A,))
+    if second == "another model":
+        turn("2", "one", (A, B), fails=[(A, B)])
+        turn("2", "two", (A, B), (), fails=[(A, B)])
+        assert turn("3", "two", (A, B, C)) == [A, C]
+    else:
+        turn("2", "one", (A, B), (A, B[:99]), (), fails=[(A, B), (A, B[:99])])
+        assert turn("3", "one", (A, B[:99], C)) == [A, C]
 
 
 # ── whose it is ──────────────────────────────────────────────────────────────────────────────────────
