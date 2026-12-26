@@ -197,6 +197,35 @@ def test_status_says_so_while_the_gateway_cannot_record_its_checks(world, monkey
     assert "checks every" in _state(world) and ROLE not in roles(world)
 
 
+def test_what_an_earlier_check_met_is_not_said_of_one_that_could_not_be_recorded(world, monkeypatch):
+    """Red on 4.2.15: ``status`` went on naming the reason of the check before, as if it were the last one's."""
+    from dsp.managed import ledger
+
+    _let_in(world)
+    _lose(world)
+    folder = hermes_api.plugin_data_dir(world.root)
+    monkeypatch.setattr(withdraw, "_FAILING", {})
+
+    def fails(home, keys):
+        raise RuntimeError("the reason of an earlier check")
+    with monkeypatch.context() as broken:
+        broken.setattr(hermes_api, "env_values", fails)
+        withdraw._check(world.root)
+    assert "NOT WORKING" in _state(world)
+    ledger.checked(folder, False)                          # the next check met something else, and could not write it down
+    state = _state(world)
+    assert "NOT KNOWN" in state and "NOT WORKING" not in state, state
+    assert "The last one recorded failed (RuntimeError: the reason of an earlier check)" in state, state
+
+    world.env["DISCORD_ALLOWED_ROLES"] = ROLE              # an entry the plugin did not write
+    withdraw._check(world.root)
+    line, = [line for line in cli._withdrawal_lines(world.root) if f"server {GUILD}" in line]
+    assert "NOT taken out" in line, line
+    ledger.checked(folder, False)
+    line, = [line for line in cli._withdrawal_lines(world.root) if f"server {GUILD}" in line]
+    assert "not taken out at the last check recorded" in line and "still let in" not in line, line
+
+
 def test_a_check_not_recorded_counts_as_none_where_the_folder_keeps_the_mark_of_the_last(world, monkeypatch):
     from dsp.managed import ledger
 

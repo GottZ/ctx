@@ -961,6 +961,7 @@ def test_status_names_what_is_held_and_too_little_room(world, monkeypatch):
 
     applied(world)
     assert "no second Hermes in the running gateway" in "\n".join(needs.lines(world.root, world.pid))
+    assert "no second Hermes (no running gateway is known)" in "\n".join(needs.lines(world.root, None))
     folder = profiles.broker_folder(world.root)
     folder.mkdir(parents=True)
     (folder / "broker.json").write_text(json.dumps({"pid": os.getpid(), "gateway_pid": world.pid, "members": {"members": {

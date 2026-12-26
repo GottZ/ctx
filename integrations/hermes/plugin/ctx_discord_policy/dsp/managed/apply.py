@@ -154,12 +154,18 @@ def _truthy(value: Optional[str]) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def environment(root: Path, start: GatewayStart, keys: tuple[str, ...] = ENV_KEYS) -> dict[str, str]:
+def environment(root: Path, start: GatewayStart, keys: tuple[str, ...] = ENV_KEYS,
+                notes: Optional[list[str]] = None) -> dict[str, str]:
     """The ``keys`` (default :data:`ENV_KEYS`) the operator set for the default home (``hermes_api.env_values``) or in the
-    environment of the running gateway."""
+    environment of the running gateway. ``notes`` is told where that one cannot be read."""
     out = {key: value for key, value in hermes_api.env_values(root, keys).items() if value != ""}
     if start.pid:
-        for key, value in (hermes_api.process_environ(start.pid, keys) or {}).items():
+        given = hermes_api.process_environ(start.pid, keys)
+        if given is None and notes is not None:
+            notes.append(f"the environment of the running gateway (process {start.pid}) cannot be read here, so nothing is said "
+                         f"of what is set only there and wins over config.yaml ({', '.join(keys)}): run this as the "
+                         "gateway's user, or in /policy")
+        for key, value in (given or {}).items():
             if value != "":
                 out.setdefault(key, value)
     return out
@@ -384,7 +390,9 @@ def _told(desired: Desired, *, dry_run: bool, **options: Any) -> Report:
     try:
         return _apply(desired, report, dry_run=dry_run, **options)
     except admission.Unasked as asked:
-        asked.done = {"written": list(report.written), "changes": [c for c in report.changes if c.profile in report.written]}
+        # a member profile's working directory is there by now, also where its file needed no change
+        asked.done = {"written": list(report.written), "changes": [c for c in report.changes if c.profile in report.written
+                                                                   or c.key == "workspace"]}
         raise
     except Refused as exc:
         if report.written:
@@ -459,7 +467,7 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
         if start.unnamed:
             report.notes.append(f"what this run needs of the running gateway it does not know: {start.unnamed}")
         default_doc = hermes_api.read_config_raw(root)
-        env = environment(root, start)
+        env = environment(root, start, notes=report.notes)
         outside = _outside_roles(default_doc, led, env)
         hold = _hold(desired, default_doc, outside, led)
         desired, unrouted = hold.desired, hold.unrouted

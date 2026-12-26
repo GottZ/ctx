@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 
 import pytest
+from fakes.hermes_homes import gateway_ended
 
 from contract.test_without_plugin import install_in
 
@@ -47,6 +48,7 @@ def root(hermes, tmp_path, monkeypatch):
 
     create_profile("members", no_alias=True, no_skills=True, seed_model=False)
     install_in(root / "profiles" / "members")
+    gateway_ended(root)
     return root
 
 

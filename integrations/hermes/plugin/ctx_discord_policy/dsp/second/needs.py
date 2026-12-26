@@ -138,7 +138,7 @@ def lines(root: Any, gateway: Optional[int]) -> list[str]:
         if wrong:
             out.append(f"  {name}: {wrong[0]}")
         if state is None:
-            out.append(f"  {name}: no second Hermes" + (" (the gateway is not running)" if gateway is None else
+            out.append(f"  {name}: no second Hermes" + (" (no running gateway is known)" if gateway is None else
                                                         " in the running gateway"))
             continue
         since = state.get("since")

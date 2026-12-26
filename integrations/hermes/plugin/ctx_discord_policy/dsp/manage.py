@@ -691,9 +691,9 @@ def _pairing(root: Path, doc: Any) -> Optional[str]:
     for parts in _PAIRING_APPROVED:
         path = Path(root).joinpath(*parts)
         try:
-            if not path.is_file():
-                continue
             data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, ValueError):
             return f"pairing: Hermes' pairing approvals ({path}) cannot be read"
         approved += len(data) if isinstance(data, (dict, list)) else 1
