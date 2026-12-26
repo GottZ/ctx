@@ -1,0 +1,402 @@
+"""The memory of the second Hermes (``dsp.second.memory``): what a request leaves is gone with it, and one that has none left
+ends. With a real one: ``tests/second_hermes``."""
+
+from __future__ import annotations
+
+import errno
+import gc
+import logging
+import threading
+import weakref
+from types import SimpleNamespace
+
+import pytest
+
+from dsp.broker import second_hermes
+from dsp.second import attachments, memory, pictures
+
+TURN = {"turn_id": "t", "session_id": "s", "provider": "p", "base_url": "u", "model": "m", "api_call_count": 1}
+
+
+class Text(dict):
+    """A request one can see go."""
+
+
+class Failure(Exception):
+    status_code = 503
+
+
+@pytest.fixture(autouse=True)
+def collector():
+    """Off: what goes, goes by itself, or because the plugin asked for it."""
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+
+
+def chain(callback, asked, provider):
+    """What of ``hermes_cli/middleware.py:_run_execution_chain`` (0.23.2 to 1.1.1) holds the request."""
+    kwargs = {"request": asked, **TURN}
+
+    def call_at(index, payload):
+        if index:
+            return provider(payload)
+        used = False
+
+        def next_call(next_payload=None):
+            nonlocal used
+            assert not used
+            used = True
+            return call_at(index + 1, payload if next_payload is None else next_payload)
+        return callback(**{**kwargs, "request": payload, "next_call": next_call})
+    return call_at(0, kwargs["request"])
+
+
+def good(_request):
+    return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="fine"))])
+
+
+def bad(_request):
+    raise Failure
+
+
+def no_thread(_request):
+    raise RuntimeError(memory.NO_THREAD)
+
+
+def request():
+    return Text(messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,A"}}]}])
+
+
+@pytest.mark.parametrize("provider", [good, bad, no_thread])
+def test_hermes_own_function_does_not_hold_the_request(tmp_path, monkeypatch, provider):
+    monkeypatch.setattr(pictures, "tidy", lambda: None)
+    here, asked = pictures.Pictures(tmp_path), request()
+    here.memory.look = lambda error: None
+    gone = weakref.ref(asked)
+    try:
+        chain(here.execution, asked, provider)
+    except (Failure, RuntimeError):
+        pass
+    del asked
+    assert gone() is None and here._turns
+
+
+@pytest.mark.parametrize("provider", [good, bad])
+def test_what_holds_itself_after_a_request_is_gone_with_it(tmp_path, provider):
+    """As each answer and its stream do in httpx. Of one that failed that is with the next, whoever's that is: it is still on its
+    way to Hermes."""
+    here, left = pictures.Pictures(tmp_path), []
+
+    def with_a_stream(asked):
+        answer, stream = Text(request=asked), Text()
+        answer["stream"], stream["answer"] = stream, answer
+        left.append(weakref.ref(answer))
+        return provider(asked)
+    for _ in range(3):
+        try:
+            chain(here.execution, request(), with_a_stream)
+        except Failure:
+            pass
+    chain(here.execution, request(), good)
+    assert [one() for one in left] == [None] * 3
+
+
+def test_where_the_plugin_itself_fails_hermes_can_still_go_on_without_it(tmp_path, monkeypatch):
+    """Then it asks what comes after the plugin by itself, and that is what would have been taken apart."""
+    def fails(*_args):
+        raise ValueError
+    monkeypatch.setattr(pictures, "_pictures", fails)
+
+    def holds_itself(asked):
+        return holds_itself, asked
+
+    def used(asked):
+        return holds_itself(asked)
+    with pytest.raises(ValueError):
+        pictures.Pictures(tmp_path).execution(request=request(), next_call=used, **TURN)
+    assert used(1)[1] == 1
+
+
+def test_there_is_no_second_copy_of_the_pictures_while_a_request_is_on_its_way(tmp_path):
+    here, copies = pictures.Pictures(tmp_path), []
+
+    def provider(asked):
+        copies.append([one for one in gc.get_objects() if isinstance(one, pictures._Picture)])
+        return good(asked)
+    chain(here.execution, request(), provider)
+    assert copies == [[]]
+
+
+def test_a_turn_that_goes_on_does_not_hold_what_failed_in_it(tmp_path):
+    """A failure holds where it came up, and that is the whole request. It is known again all the same."""
+    here, failure = pictures.Pictures(tmp_path), Failure()
+
+    def fails(_request):
+        raise failure
+    for _ in range(3):
+        with pytest.raises(Failure):
+            chain(here.execution, request(), fails)
+    assert here.classify(error=Failure(), status_code=503) is None
+    assert here.classify(error=failure, status_code=503) == {"reason": "image_corrupt"}
+    gone = weakref.ref(failure)
+    del failure, fails
+    gc.collect()
+    assert gone() is None and here._turns["t"].failed
+
+
+def test_everything_is_looked_through_only_as_often_as_the_short_looks_take_as_long(monkeypatch):
+    """What Hermes consists of is set aside, what comes to it since is not, and the longer that takes the sooner it is as well."""
+    now, looks, conversations = [0.0], [], [0]
+
+    def collect():
+        everything = calls[-1] == "unfreeze"
+        looks.append(everything)
+        now[0] += 0.5 + 0.001 * conversations[0] if everything else 0.001 * (conversations[0] - aside[0])
+        calls.append("collect")
+
+    def freeze():
+        aside[0] = conversations[0]
+        calls.append("freeze")
+    calls, aside = [""], [0]
+    monkeypatch.setattr(memory, "_took", 0.0)
+    monkeypatch.setattr(memory, "_since", 0.0)
+    monkeypatch.setattr(memory, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    monkeypatch.setattr(memory, "gc", SimpleNamespace(collect=collect, freeze=freeze, unfreeze=lambda: calls.append("unfreeze")))
+    for conversations[0] in range(1000):
+        memory.tidy()
+    assert calls[1:6] == ["unfreeze", "collect", "freeze", "collect", "collect"]
+    of_everything, of_the_rest = (sum(1 for one in looks if one is which) for which in (True, False))
+    assert of_everything < of_the_rest / 20
+    assert now[0] < 1000 * 0.05                         # 0.5 to 1.5 each without that, and 0.5 on average with one freeze
+
+
+def test_one_thread_looks_and_no_other_waits_for_it(monkeypatch):
+    inside, on = threading.Event(), threading.Event()
+
+    def collect():
+        inside.set()
+        assert on.wait(10)
+    monkeypatch.setattr(memory, "gc", SimpleNamespace(collect=collect, freeze=lambda: None, unfreeze=lambda: None))
+    first = threading.Thread(target=memory.tidy)
+    first.start()
+    assert inside.wait(10)
+    memory.tidy()
+    on.set()
+    first.join()
+    memory.tidy()
+
+
+def test_only_a_function_that_holds_itself_is_cut():
+    def other():
+        return 1
+
+    def call():
+        return other()
+    empty = lambda: later  # noqa: E731, F821
+    memory.cut(call)
+    memory.cut(empty)
+    memory.cut(None)
+    assert call() == 1
+    later = 2
+    assert empty() == 2
+
+
+# ── none left ────────────────────────────────────────────────────────────────────────────────────────
+
+def caused(by, inner):
+    try:
+        try:
+            raise inner
+        except BaseException as exc:
+            raise by from exc
+    except BaseException as exc:
+        return exc
+
+
+@pytest.mark.parametrize("error, so", [
+    (MemoryError(), True), (RuntimeError("can't start new thread"), True), (OSError(errno.ENOMEM, "Cannot allocate memory"), True),
+    (caused(ValueError("connection error"), MemoryError()), True), (ExceptionGroup("two", [ValueError(), MemoryError()]), True),
+    (RuntimeError("Invalid content: can't start new thread"), False), (ValueError("can't start new thread"), False),
+    (caused(Failure("MemoryError: can't start new thread"), OSError(errno.EPIPE, "x")), False), (None, False), ("MemoryError", False)])
+def test_it_ran_out_where_python_says_so_and_not_where_a_text_does(error, so):
+    """A provider can say back what a member wrote, and nobody may end this Hermes for everybody."""
+    assert (memory.ran_out(error) is not None) is so
+
+
+@pytest.fixture
+def full(monkeypatch):
+    here = memory.Memory(lambda: here.done.append("last"))
+    here.done, here.room = [], False
+    here.end = here.done.append
+    monkeypatch.setattr(memory, "room_for", lambda size: here.room)
+    return here
+
+
+def test_one_that_gets_no_memory_ends_itself(full, capfd):
+    full.look(ValueError())
+    assert not full.done
+    full.look(MemoryError())
+    assert full.done == ["last", memory.NO_MEMORY] == ["last", second_hermes.NO_MEMORY]
+    assert "used up the memory" in capfd.readouterr().err
+
+
+def test_a_failure_that_only_says_so_ends_nothing(full):
+    """A picture with a million columns and one row is a MemoryError to what makes it smaller, with all the memory there is."""
+    full.room = True
+    for _ in range(9):
+        full.look(MemoryError())
+    assert not full.done and not full.short
+
+
+def test_it_is_looked_when_nobody_else_can_have_it(full):
+    """Large requests at once can take all there is, and give it back: nobody's answer is lost for that."""
+    full.begins()
+    full.begins()
+    full.look(MemoryError())                            # a message that could not be taken in, say
+    full.begins()
+    full.ends(MemoryError(), 5)
+    full.ends(None, 6)
+    assert not full.done and full.short
+    full.room = True
+    full.ends(None, 7)
+    assert not full.done and not full.short
+    full.begins()
+    full.room = False
+    full.ends(None, 8)
+    assert not full.done                                # nobody has said anything since
+    full.begins()
+    full.ends(MemoryError(), memory.MOST + 1)
+    assert full.done and full.largest == memory.MOST + 1
+
+
+def test_it_does_not_end_while_a_request_is_on_its_way_that_began_meanwhile(full, monkeypatch):
+    """It began while it was tried whether there is room, and took it."""
+    monkeypatch.setattr(memory, "room_for", lambda size: full.begins())
+    full.look(MemoryError())
+    assert not full.done and full.short
+    monkeypatch.setattr(memory, "room_for", lambda size: False)
+    full.ends(None, 1)
+    assert full.done == ["last", memory.NO_MEMORY]
+
+
+def test_what_is_done_last_can_say_something_in_the_log(full):
+    full.last = lambda: full.look(MemoryError())
+    full.end = lambda code: full.done.append(code) or setattr(full, "last", lambda: None)
+    done = threading.Thread(target=full.look, args=(MemoryError(),), daemon=True)
+    done.start()
+    done.join(10)
+    assert not done.is_alive() and memory.NO_MEMORY in full.done
+
+
+def test_a_request_is_over_although_there_is_no_memory_to_look_with(tmp_path, monkeypatch):
+    here, seen = pictures.Pictures(tmp_path), []
+
+    def fails():
+        raise MemoryError
+    monkeypatch.setattr(pictures, "tidy", fails)
+    monkeypatch.setattr(here.memory, "look", lambda error: seen.append((here.memory.at_work, type(error))))
+    assert chain(here.execution, request(), good).choices
+    assert seen == [(0, MemoryError)]
+
+
+@pytest.mark.parametrize("says", [
+    lambda log: log.warning("a run failed: %s", MemoryError()),
+    lambda log: log.warning("a run failed: %s", caused(ValueError(), RuntimeError(memory.NO_THREAD))),
+    lambda log: log.error("Error handling request", exc_info=MemoryError())])
+def test_it_hears_of_it_from_the_log(full, says):
+    log = logging.getLogger("dsp-test-memory")
+    log.addHandler(full)
+    try:
+        log.error("nothing of the kind: %s", ValueError("MemoryError"), exc_info=ValueError("can't start new thread"))
+        log.error("nor %s", "MemoryError")
+        assert not full.done
+        says(log)
+        assert full.done
+    finally:
+        log.removeHandler(full)
+
+
+def test_it_ends_whatever_goes_wrong_meanwhile(full, monkeypatch):
+    def fails(*_args):
+        raise MemoryError
+    full.last = fails
+    monkeypatch.setattr(memory, "room_for", fails)
+    full.look(MemoryError())
+    assert full.done == [memory.NO_MEMORY]
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError(memory.NO_THREAD), Failure()])
+def test_a_request_is_on_its_way_until_what_it_leaves_is_gone(tmp_path, monkeypatch, error):
+    here, seen = pictures.Pictures(tmp_path), []
+    monkeypatch.setattr(pictures, "tidy", lambda: seen.append(here.memory.at_work))
+    monkeypatch.setattr(here.memory, "look", lambda error: seen.append((here.memory.at_work, error)))
+    here.memory.largest = 0
+
+    def provider(asked):
+        seen.append(here.memory.at_work)
+        if error is not None:
+            raise error
+        return good(asked)
+    try:
+        chain(here.execution, request(), provider)
+    except type(error):
+        pass
+    assert seen == [1, 1, (0, error if isinstance(error, RuntimeError) else None)]
+    assert here.memory.largest == len("userimage_urldata:image/png;base64,A")
+
+
+def test_it_is_tried_whether_there_is_room(monkeypatch):
+    assert memory.Memory().largest == attachments.REQUEST_BYTES         # what may come next
+    assert memory.room_for(0) and memory.room_for(1000)
+
+    class NoThread(memory.threading.Thread):
+        def start(self):
+            raise RuntimeError(memory.NO_THREAD)
+    monkeypatch.setattr(memory, "threading", SimpleNamespace(Thread=NoThread))
+    assert not memory.room_for(0)
+    monkeypatch.undo()
+    assert not memory.room_for(1 << 60)
+
+
+@pytest.mark.parametrize("begun", [False, True])
+def test_a_picture_that_was_on_its_way_then_is_not_out_for_good(tmp_path, begun):
+    """The next turn hears that this one had no answer, as after one in which nothing was heard."""
+    here = pictures.Pictures(tmp_path, lambda: {"pictures": 1, "by": "Ann"})
+
+    def ends(asked):
+        if begun:
+            here.heard(turn_id="t", iteration=1)
+        here.lost()
+        raise SystemExit
+    asked = request()
+    here.request(request=asked, **TURN)
+    with pytest.raises(SystemExit):
+        chain(here.execution, asked, ends)
+    said = {"pictures": 0, "by": "Ben", "unanswered": "Ann"}
+    here = pictures.Pictures(tmp_path, lambda: said)
+    assert here.request(request=request(), **{**TURN, "turn_id": "t2"}) is None
+    (state,) = here._known.values()
+    assert (state.failed, state.rests, dict(state.of)) == (1, 0, {})
+
+
+def test_the_log_is_heard_of(tmp_path):
+    ctx = SimpleNamespace(register_middleware=lambda *_: None, register_hook=lambda *_: None)
+    here = pictures.register(ctx, tmp_path, dict)
+    try:
+        assert here.memory in logging.getLogger().handlers and here.memory.last == here.lost
+    finally:
+        logging.getLogger().removeHandler(here.memory)
+
+
+def test_the_broker_knows_what_that_exit_means(tmp_path):
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
+    after = []
+    second._after = lambda life, outside: after.append((life.why, outside))
+    for code in (second_hermes.NO_MEMORY, 1):
+        life = SimpleNamespace(ended=SimpleNamespace(is_set=lambda: False, set=lambda: None), exit=code, why="", watch=None)
+        life.killed = lambda life=life: second_hermes.Life.killed(life)
+        second.life = life
+        second._ended_by_itself(life)
+    assert after == [("it had used up the memory it may have (member_memory_mb)", True), ("it ended by itself (exit 1)", False)]
