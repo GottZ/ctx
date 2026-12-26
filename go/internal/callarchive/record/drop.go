@@ -148,30 +148,31 @@ func (s strata) drop(d archiveDay) (lost int64) {
 
 // dropAged drops the days that end at or before cutoff, oldest first, and enters
 // those that have to stay in kept. Behind something that holds the archive it
-// stops: the days after would wait for the same, and the next run is not far.
-func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog bool, cutoff time.Time, kept map[time.Time]bool) error {
+// stops (held): the days after would wait for the same, and the next run is not
+// far.
+func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog bool, cutoff time.Time, kept map[time.Time]bool) (held bool, err error) {
 	days, err := archiveDays(ctx, pool, catalog)
 	if err != nil {
-		return err
+		return false, err
 	}
 	days = slices.DeleteFunc(days, func(d archiveDay) bool { return d.end.After(cutoff) })
 	if len(days) == 0 {
-		return nil
+		return false, nil
 	}
 	lost, err := strataBefore(ctx, pool, days[len(days)-1].end)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, d := range days {
 		dropped, err := r.dropDay(ctx, pool, catalog, d, lost, kept)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !dropped && !kept[d.start] {
-			return nil
+			return true, nil
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // dropDay takes one day out of the table, unless it has to stay (kept) or
@@ -199,7 +200,16 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 		if r.opts.DropPacked != nil {
 			err = r.opts.DropPacked(ctx, d.start)
 		}
-		dropped = err == nil
+		if dropped = err == nil; dropped {
+			// What came after its file was put back, and stays.
+			var late bool
+			if err := pool.QueryRow(ctx, rowsOfSQL, d.start, d.end).Scan(&late); err != nil {
+				return false, fmt.Errorf("call archive: janitor: late rows: %w", err)
+			}
+			if late {
+				kept[d.start] = true
+			}
+		}
 	default:
 		dropped, err = r.dropUnpacked(ctx, pool, catalog, d)
 	}
@@ -251,12 +261,14 @@ func (r *Recorder) keep(ctx context.Context, d archiveDay, why error, kept map[t
 	slog.Log(ctx, level, "call archive: a day is due to be dropped and stays in the table", "day", d.start, "reason", why)
 }
 
+// rowsOfSQL: the table has rows of the day [$1, $2).
+const rowsOfSQL = `SELECT EXISTS (SELECT 1 FROM context_call_archive WHERE created_at >= $1 AND created_at < $2)`
+
 // dropEmpty drops the chunk of a day whose rows are in a file or deleted, if it
 // has none, and the catalog's entry for the rows that had come late.
 func (r *Recorder) dropEmpty(ctx context.Context, pool *pgxpool.Pool, d archiveDay) (dropped bool, err error) {
-	const some = `SELECT EXISTS (SELECT 1 FROM context_call_archive WHERE created_at >= $1 AND created_at < $2)`
 	var rows bool
-	if err := pool.QueryRow(ctx, some, d.start, d.end).Scan(&rows); err != nil || rows {
+	if err := pool.QueryRow(ctx, rowsOfSQL, d.start, d.end).Scan(&rows); err != nil || rows {
 		return false, err
 	}
 	err = pgxdb.Write(ctx, pool, pgxdb.At("call archive: janitor: drop"), func(tx pgx.Tx) error {
@@ -267,7 +279,7 @@ func (r *Recorder) dropEmpty(ctx context.Context, pool *pgxpool.Pool, d archiveD
 		if _, err := locks.Take(ctx, `LOCK TABLE `+d.chunk+` IN ACCESS EXCLUSIVE MODE`); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, some, d.start, d.end).Scan(&rows); err != nil || rows {
+		if err := tx.QueryRow(ctx, rowsOfSQL, d.start, d.end).Scan(&rows); err != nil || rows {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND range_start = $1 AND range_end = $2`, d.start, d.end); err != nil {

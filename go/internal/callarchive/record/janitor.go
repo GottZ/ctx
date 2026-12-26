@@ -104,6 +104,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	if !present {
 		return nil
 	}
+	held := false // something holds the archive: no more drops in this run
 	kept := map[time.Time]bool{}
 	defer func() {
 		r.jmu.Lock()
@@ -111,7 +112,8 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		r.jmu.Unlock()
 	}()
 	if days := r.policy().RetentionDays; days > 0 {
-		if err := r.dropAged(ctx, pool, catalog, retentionCutoff(now, days), kept); err != nil {
+		var err error
+		if held, err = r.dropAged(ctx, pool, catalog, retentionCutoff(now, days), kept); err != nil {
 			return err
 		}
 	}
@@ -122,7 +124,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		limit := r.policy().MaxBytes // as it is now: raised meanwhile, it saves the chunk
 		return limit > 0 && bytes > limit
 	}
-	for over(r.budget.total()) {
+	for !held && over(r.budget.total()) {
 		stored, err := r.measure(ctx, pool, true)
 		if err != nil {
 			return err
@@ -139,6 +141,12 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		// has to stay ends the run: the next one in turn may be in no file.
 		i := slices.IndexFunc(days, func(d archiveDay) bool { return d.file != fileLate })
 		if i < 0 || i >= len(days)-1 {
+			i = len(days) - 1
+		}
+		for _, d := range days[:max(i, 0)] {
+			kept[d.start] = true
+		}
+		if i == len(days)-1 {
 			break
 		}
 		lost, err := strataBefore(ctx, pool, days[i].end)

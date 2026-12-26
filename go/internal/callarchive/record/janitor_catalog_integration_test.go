@@ -147,9 +147,8 @@ func TestJanitorAndFiles(t *testing.T) {
 			if left := f.ages(t); len(left) != 3 {
 				t.Fatal(left)
 			}
-			f.janitor(t)
-			if left := f.ages(t); !slices.Equal(left, []int{60, 3}) || len(f.asked) != 0 {
-				t.Errorf("left %v, asked %v", left, f.asked)
+			if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{60, 3}) || len(f.asked) != 0 || s.DaysKept != 1 {
+				t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
 			}
 		})
 	}
@@ -195,6 +194,7 @@ func TestJanitorAndFiles(t *testing.T) {
 		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(50), Rows: 1})
 		f.answer = fmt.Errorf("behind a dump: %w", record.ErrBusy)
 		f.setPolicy(age)
+		f.setPolicy(func(p *record.Policy) { p.MaxBytes = 5 }) // and the archive is over its limit
 		if s := f.janitor(t); s.DaysKept != 0 || s.DropsSkipped != 1 || s.LastDropSkipped == nil || len(f.asked) != 1 {
 			t.Errorf("asked %d times, %+v", len(f.asked), s)
 		}

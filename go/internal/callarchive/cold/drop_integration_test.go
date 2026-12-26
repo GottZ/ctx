@@ -678,6 +678,12 @@ func TestDropThatTakesTooLong(t *testing.T) {
 // TestDroppedAndTheAnswerLost: the server has committed and the connection is
 // gone. The day is cold, and the run says so.
 func TestDroppedAndTheAnswerLost(t *testing.T) {
+	for name, late := range map[string]time.Duration{"in time": 0, "when its time is over": dropWithin} {
+		t.Run(name, func(t *testing.T) { testDroppedAndTheAnswerLost(t, late) })
+	}
+}
+
+func testDroppedAndTheAnswerLost(t *testing.T, late time.Duration) {
 	f := newPackFixture(t)
 	ids := f.seed(t, 12)
 	f.pack(t, testHooks{})
@@ -697,6 +703,7 @@ func TestDroppedAndTheAnswerLost(t *testing.T) {
 	defer pool.Close()
 	o := f.options(testHooks{dropped: func(n int, _ pgx.Tx) error {
 		if n == 6 {
+			time.Sleep(late)
 			armed.Store(true)
 		}
 		return nil
@@ -779,6 +786,9 @@ func TestDeletionsNameAStoppedAttempt(t *testing.T) {
 	}
 	if want := (store.ColdArchives{Unpublished: 1}); *dry.ColdArchives != want || *f.clear(t, "pk-b").ColdArchives != want {
 		t.Errorf("a purge would reach %+v, want %+v, and a clear too", dry.ColdArchives, want)
+	}
+	if dry, err = store.PurgeScope(ctx, f.pool, store.PurgeQuery{Scope: "pk-a", AllTenants: true, Filter: store.PurgeFilter{Category: "nothing"}, Stamp: store.APIStamp(uuid.NewString(), "pk")}); err != nil || *dry.ColdArchives != (store.ColdArchives{}) {
+		t.Errorf("a purge that takes nothing: %+v %v", dry, err)
 	}
 	report, err := store.ReportCallArchive(ctx, f.pool, store.ArchiveQuestion{Scopes: []string{"pk-b"}})
 	if err != nil {
@@ -883,7 +893,7 @@ func TestJanitorDropsThroughTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.exec(t, `UPDATE context_call_archive_copies SET state = 'present'`)
-	if s := janitor(); s.DaysKept != 0 || s.ChunksDropped != 1 {
+	if s := janitor(); s.DaysKept != 1 || s.ChunksDropped != 1 { // for the late row
 		t.Errorf("with the file: %+v", s)
 	}
 	f.once(t, append(slices.Clone(ids), late))

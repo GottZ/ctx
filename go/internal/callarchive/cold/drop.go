@@ -156,7 +156,8 @@ func (r *run) dropRound(ctx context.Context, have *Result) (stats *DropStats, er
 	}
 	// The comparison took as long as the reading. The name has to be that of the
 	// file that was read, untouched; if not, the next round reads what is there now.
-	// What happens to it from here on is like what happens after the COMMIT.
+	// What happens to it from here on is like what happens after the COMMIT. This is
+	// not asked under the locks: a disk that hangs would hold every deletion.
 	if now, err := r.place.Stat(have.File); err != nil || which == nil || !os.SameFile(which, now) || which.Size() != now.Size() || !which.ModTime().Equal(now.ModTime()) {
 		return stats, fmt.Errorf("%w: the file is not the one that was read (%v)", errChanged, err) //nolint:errorlint // the next round finds it
 	}
@@ -452,7 +453,7 @@ func (r *run) dropOnce(ctx context.Context, have *Result, c chunk, inFile map[uu
 		return err
 	case record.Waited(err):
 		return busy("something holds the archive or %s (a deletion, a report, a long reader, a dump); the day stays in the table, ask again when it is done (%v)", name, err)
-	case ctx.Err() == nil && within.Err() != nil:
+	case ctx.Err() == nil && within.Err() != nil && !pgxdb.FailedAtCommit(err):
 		return refuse("dropping %s took longer than an insert that waits for it may (%s, its locks included), so it was taken back; the day stays in the table", name, dropWithin)
 	}
 	// The answer to the COMMIT can be lost and the COMMIT not.
