@@ -380,6 +380,26 @@ func TestChangedWhilePacked(t *testing.T) {
 	}
 }
 
+// TestScopeMovesWhilePacked: a deletion goes by the owner a file gives a scope.
+// One that gets another owner while the day is packed has the new one in the
+// file.
+func TestScopeMovesWhilePacked(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	once := true
+	res := f.pack(t, testHooks{after: func(n int, _ attempt) error {
+		if n == 5 && once {
+			once = false
+			_, err := f.pool.Exec(context.Background(), `UPDATE context_tenant_scopes SET tenant_id = $1::uuid WHERE scope = 'pk-a'`, f.b)
+			return err
+		}
+		return nil
+	}})
+	if idx := f.packed(t, res, nil); res.Run.Attempts != 2 || idx.Tenants[f.a] != 0 || idx.Tenants[f.b] != 8 {
+		t.Errorf("%+v, tenants %v", res, idx.Tenants)
+	}
+}
+
 // TestEveryRowDeletedWhilePacked: nothing is left to pack.
 func TestEveryRowDeletedWhilePacked(t *testing.T) {
 	f := newPackFixture(t)
@@ -578,7 +598,7 @@ func TestPublicationStepsAside(t *testing.T) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		held, err := r.publish(ctx, a, nil, nil, 0)
+		held, err := r.publish(ctx, a, &arcfile.Index{}, nil, 0)
 		done <- outcome{held, err}
 	}()
 	until(t, "the publication waits", func() bool { return testdb.EraseLockWaiters(t, f.pool) == 1 })
@@ -670,7 +690,7 @@ func TestLostLock(t *testing.T) {
 			if err := enterIndex(ctx, f.pool, a, &arcfile.Index{File: arcfile.File{SHA256: strings.Repeat("0", 64)}}); !errors.Is(err, errSuperseded) {
 				t.Errorf("its index: %v", err)
 			}
-			if _, err := r.publishOnce(ctx, a, nil, nil); !errors.Is(err, errSuperseded) {
+			if _, err := r.publishOnce(ctx, a, &arcfile.Index{}, nil); !errors.Is(err, errSuperseded) {
 				t.Errorf("its publication: %v", err)
 			}
 			return nil

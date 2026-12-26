@@ -38,9 +38,10 @@ const cleanupGrace = 5 * time.Second
 // inRange selects the rows of a chunk's range.
 const inRange = `t.created_at >= $1 AND t.created_at < $2`
 
-// errRowsGone: the table has rows of the file no more, or not as they were
-// read. The file is thrown away and written anew.
-var errRowsGone = errors.New("call archive: a deletion took rows of the day while it was packed")
+// errChanged: the table has rows of the file no more, or not as they were read,
+// or a scope of them has another owner. The file is thrown away and written
+// anew.
+var errChanged = errors.New("call archive: the day changed while it was packed")
 
 // rowSum is what a run keeps of a row it has read.
 type rowSum struct {
@@ -86,10 +87,11 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		return have, err
 	}
 	// Another round needs a deletion that took a row of this file, and a day
-	// that is over has a finite number of them.
+	// that is over has a finite number of them; or a scope that got another
+	// owner within this minute.
 	for n := 1; ; n++ {
 		stats, err := r.attempt(ctx)
-		if errors.Is(err, errRowsGone) && ctx.Err() == nil {
+		if errors.Is(err, errChanged) && ctx.Err() == nil {
 			continue
 		}
 		if err != nil {
@@ -274,7 +276,10 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 
 	began = time.Now()
 	debug.FreeOSMemory() // the encoder's window, before the decoder takes its own
-	idx, err := r.verify(a, sums)
+	idx, err := r.verify(ctx, a, sums)
+	if err != nil && ctx.Err() != nil {
+		return nil, err
+	}
 	if err != nil {
 		return nil, refuse("the file just written to %s does not hold what was read from the table: %v", r.place.dir, err)
 	}
@@ -485,13 +490,16 @@ func (r *run) callers(ctx context.Context) (map[uuid.UUID]*arcfile.Log, error) {
 // against what write gave it. Reading alone shows that the file is whole in
 // itself; that it holds the day, every row of it with its content, follows from
 // sums.
-func (r *run) verify(a attempt, sums map[uuid.UUID]rowSum) (*arcfile.Index, error) {
+func (r *run) verify(ctx context.Context, a attempt, sums map[uuid.UUID]rowSum) (*arcfile.Index, error) {
 	f, err := r.place.Open(a.file())
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 	idx, err := arcfile.Read(f, arcfile.ReaderOptions{Memory: r.Memory}, func(row *arcfile.Row) error {
+		if err := ctx.Err(); err != nil {
+			return err // told to stop: there is a file to remove yet
+		}
 		id, err := uuid.Parse(row.ID())
 		if err != nil {
 			return err
@@ -616,11 +624,11 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 			return fmt.Errorf("call archive: erase lock: %w", err)
 		}
 		since = time.Now()
-		late, err := r.holdAgainstTable(ctx, tx, sums)
+		late, err := r.holdAgainstTable(ctx, tx, idx, sums)
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'packed', generation = $3, attempt = NULL, packed_at = now()
+		tag, err := tx.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'packed', generation = $3, attempt = NULL, packed_at = statement_timestamp()
 		  WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing'`, a.archive, a.id, a.generation)
 		if err != nil {
 			return fmt.Errorf("call archive: publish: %w", err)
@@ -629,7 +637,7 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO context_call_archive_copies (archive_id, generation, store_id, file_name, file_bytes, file_sha256, state, checked_at)
-		  SELECT id, generation, $2::uuid, $3, file_bytes, file_sha256, 'present', now() FROM context_call_archive_cold WHERE id = $1::uuid`, a.archive, r.place.id, a.file()); err != nil {
+		  SELECT id, generation, $2::uuid, $3, file_bytes, file_sha256, 'present', statement_timestamp() FROM context_call_archive_cold WHERE id = $1::uuid`, a.archive, r.place.id, a.file()); err != nil {
 			return fmt.Errorf("call archive: publish the copy: %w", err)
 		}
 		if late.n == 0 {
@@ -654,8 +662,29 @@ type lateRows struct {
 
 // holdAgainstTable reads the ids and versions of the range's rows and holds the
 // file's against them. A row of the file that the table does not have, or has in
-// another version, is errRowsGone. A row the file does not have came late.
-func (r *run) holdAgainstTable(ctx context.Context, tx pgx.Tx, sums map[uuid.UUID]rowSum) (late lateRows, err error) {
+// another version, is errChanged. A row the file does not have came late.
+//
+// So is a scope whose owner is not the one the file gives: a deletion of the
+// tenant that owns it now goes by the owner in the file (store, nameFilesSQL),
+// and would not name it. A scope that changes hands later has changed hands
+// after its file was written, which is what the orders provide for.
+func (r *run) holdAgainstTable(ctx context.Context, tx pgx.Tx, idx *arcfile.Index, sums map[uuid.UUID]rowSum) (late lateRows, err error) {
+	var scopes, owners []string
+	for _, s := range idx.Scopes {
+		owner := ""
+		if s.TenantID != nil {
+			owner = *s.TenantID
+		}
+		scopes, owners = append(scopes, s.Scope), append(owners, owner)
+	}
+	var moved bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM unnest($1::text[], $2::text[]) AS f(scope, owner)
+	  LEFT JOIN context_tenant_scopes ts ON ts.scope = f.scope WHERE coalesce(ts.tenant_id::text, '') <> f.owner)`, scopes, owners).Scan(&moved); err != nil {
+		return late, fmt.Errorf("call archive: the owners of the scopes: %w", err)
+	}
+	if moved {
+		return late, errChanged
+	}
 	found, err := tx.Query(ctx, `SELECT t.id, t.xmin, t.created_at FROM context_call_archive t WHERE `+inRange, r.start, r.end)
 	if err != nil {
 		return late, fmt.Errorf("call archive: the rows of the day: %w", err)
@@ -682,7 +711,7 @@ func (r *run) holdAgainstTable(ctx context.Context, tx pgx.Tx, sums map[uuid.UUI
 		return late, fmt.Errorf("call archive: the rows of the day: %w", err)
 	}
 	if same != len(sums) {
-		return late, errRowsGone
+		return late, errChanged
 	}
 	return late, nil
 }
