@@ -200,7 +200,7 @@ func lockRun(ctx context.Context, pool *pgxpool.Pool) (context.Context, func(), 
 	}
 	if !got {
 		conn.Release()
-		return nil, nil, refuse("a day is being packed already, here or by another instance; ask again when it is done")
+		return nil, nil, busy("a day is being packed or dropped already, here or by another instance; ask again when it is done")
 	}
 	locked, cancel := context.WithCancelCause(ctx)
 	watch, stop := context.WithCancel(context.WithoutCancel(ctx))
@@ -238,16 +238,29 @@ func (r *run) chunk(ctx context.Context) (size int64, err error) {
 	case !some:
 		return 0, refuse("the table has no rows of %s", name)
 	}
+	c, err := r.findChunk(ctx)
+	return c.size, err
+}
+
+// chunk is the part of the table that is the day.
+type chunk struct {
+	schema, table string
+	name          string // as drop_chunks says it
+	size          int64
+}
+
+func (r *run) findChunk(ctx context.Context) (c chunk, err error) {
 	var from, to time.Time
-	if err := r.Pool.QueryRow(ctx, `SELECT pg_total_relation_size(format('%I.%I', chunk_schema, chunk_name)::regclass), range_start, range_end FROM timescaledb_information.chunks
+	if err := r.Pool.QueryRow(ctx, `SELECT chunk_schema, chunk_name, format('%I.%I', chunk_schema, chunk_name), pg_total_relation_size(format('%I.%I', chunk_schema, chunk_name)::regclass), range_start, range_end
+	   FROM timescaledb_information.chunks
 	  WHERE hypertable_schema = current_schema() AND hypertable_name = 'context_call_archive' AND range_start <= $1 AND range_end > $1`, r.start).
-		Scan(&size, &from, &to); err != nil {
-		return 0, fmt.Errorf("call archive: the chunk of the day: %w", err)
+		Scan(&c.schema, &c.table, &c.name, &c.size, &from, &to); err != nil {
+		return c, fmt.Errorf("call archive: the chunk of the day: %w", err)
 	}
 	if !from.Equal(r.start) || !to.Equal(r.end) {
-		return 0, refuse("the chunk with %s reaches from %s to %s, which is not one UTC day", r.start.Format(time.DateOnly), from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+		return c, refuse("the chunk with %s reaches from %s to %s, which is not one UTC day", r.start.Format(time.DateOnly), from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
 	}
-	return size, nil
+	return c, nil
 }
 
 // roomFor refuses a day of size bytes in the table when the directory has less
@@ -265,39 +278,51 @@ func (r *run) roomFor(size int64) error {
 
 // publishedSQL reads the file of a range as the catalog has it, with the rows
 // that came too late for it (publish).
-const publishedSQL = `SELECT c.id::text, c.state, c.generation, c.part, c.packed_at, c.rows, c.first_row, c.last_row, c.file_bytes, c.plain_bytes, encode(c.file_sha256, 'hex'),
-       coalesce(p.file_name, ''), coalesce(p.state, 'missing'), coalesce(s.place, ''),
+const publishedSQL = `SELECT c.id::text, c.state, c.generation, c.part, c.packed_at, c.cold_at, c.rows, c.first_row, c.last_row, c.file_bytes, c.plain_bytes, encode(c.file_sha256, 'hex'),
+       coalesce(p.file_name, ''), coalesce(p.state, 'missing'), coalesce(s.id::text, ''), coalesce(s.place, ''),
        coalesce((SELECT l.rows FROM context_call_archive_cold l WHERE l.range_start = c.range_start AND l.range_end = c.range_end AND l.part = c.part + 1 AND l.state = 'packing' AND l.attempt IS NULL), 0)
   FROM context_call_archive_cold c
   LEFT JOIN context_call_archive_copies p ON p.archive_id = c.id AND p.generation = c.generation
   LEFT JOIN context_call_archive_stores s ON s.id = p.store_id
  WHERE c.range_start = $1 AND c.range_end = $2 AND c.state <> 'packing' ORDER BY c.part DESC, p.state <> 'present', s.created_at LIMIT 1`
 
-// published is the day's file if the catalog has one. A file the catalog knows
-// to be gone or damaged is no answer, and packing its day again is not this
-// release's.
-func (r *run) published(ctx context.Context) (*Result, error) {
+// catalogued is the day's file as the catalog has it; nil: it has none.
+func (r *run) catalogued(ctx context.Context) (*Result, error) {
 	res := Result{AlreadyPacked: true, RangeStart: r.start, RangeEnd: r.end}
-	var file string // the state of the file in its place
-	err := r.Pool.QueryRow(ctx, publishedSQL, r.start, r.end).Scan(&res.ID, &res.State, &res.Generation, &res.Part, &res.PackedAt, &res.Rows,
-		&res.FirstRow, &res.LastRow, &res.FileBytes, &res.PlainBytes, &res.SHA256, &res.File, &file, &res.Place, &res.LateRows)
+	err := r.Pool.QueryRow(ctx, publishedSQL, r.start, r.end).Scan(&res.ID, &res.State, &res.Generation, &res.Part, &res.PackedAt, &res.ColdAt, &res.Rows,
+		&res.FirstRow, &res.LastRow, &res.FileBytes, &res.PlainBytes, &res.SHA256, &res.File, &res.copy, &res.store, &res.Place, &res.LateRows)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("call archive: the day in the catalog: %w", err)
 	}
-	if res.State != "packed" {
-		return nil, refuse("the catalog has a file of %s in the state %s; this release packs a day only once", r.start.Format(time.DateOnly), res.State)
-	}
-	if file != "present" {
-		return nil, refuse("the catalog has the file of %s, %s, as %s; this release packs a day only once", r.start.Format(time.DateOnly), res.File, file)
-	}
 	if n := len(res.File) - len(arcfile.Suffix); n > 0 {
 		res.Index = res.File[:n] + arcfile.IndexSuffix
 	}
 	return &res, nil
 }
+
+// published is the day's packed file if the catalog has one. A file the catalog
+// knows to be gone or damaged is no answer, and packing its day again is not
+// this release's.
+func (r *run) published(ctx context.Context) (*Result, error) {
+	res, err := r.catalogued(ctx)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	if res.State != "packed" {
+		return nil, refuse("the catalog has a file of %s in the state %s; this release packs a day only once", r.start.Format(time.DateOnly), res.State)
+	}
+	if res.copy != copyPresent {
+		return nil, refuse("the catalog has the file of %s, %s, as %s; this release packs a day only once", r.start.Format(time.DateOnly), res.File, res.copy)
+	}
+	return res, nil
+}
+
+// copyPresent is the state of a file that is where the catalog says
+// (context_call_archive_copies).
+const copyPresent = "present"
 
 // attempt takes the day through the six steps once. Whatever ends it before
 // the publication, its files and its catalog row go again.

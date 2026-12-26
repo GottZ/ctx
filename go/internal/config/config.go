@@ -3776,9 +3776,10 @@ type ArchiveConfig struct {
 	// credential-carrying ones left out and named (no-credentials); none.
 	// The writer reads it per row; the row stores the level it applied.
 	Headers string `key:"archive.headers" env:"-" default:"all" mut:"hot" tenancy:"global-only"`
-	// ColdDir is the directory `manage call-archive-offload` packs days into
-	// (#698, internal/callarchive/cold; V78: one absolute path); empty: the
-	// command answers that it is off. Env-only, read at the start: it is a
+	// ColdDir is the directory `manage call-archive-offload` packs days into and
+	// reads their files in before a day leaves the table (#698,
+	// internal/callarchive/cold; V78: one absolute path); empty: the command
+	// answers that it is off, and the janitor leaves packed days alone. Env-only, read at the start: it is a
 	// property of the container (a mount) and can differ per instance, and
 	// nobody is to say over the API where the server writes files with real
 	// prompts.

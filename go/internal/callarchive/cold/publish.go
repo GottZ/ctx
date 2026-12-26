@@ -110,7 +110,7 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 		} else if n != idx.File.Bytes {
 			return fmt.Errorf("%w: its file has %d bytes, not %d", errSuperseded, n, idx.File.Bytes)
 		}
-		if _, err := tx.Exec(ctx, eraseLockSQL); err != nil {
+		if _, err := tx.Exec(ctx, record.EraseLockSQL); err != nil {
 			return fmt.Errorf("call archive: erase lock: %w", err)
 		}
 		since = time.Now()
@@ -146,6 +146,15 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 type lateRows struct {
 	n           int64
 	first, last time.Time
+}
+
+func (l *lateRows) add(at time.Time) {
+	if l.n++; l.n == 1 || at.Before(l.first) {
+		l.first = at
+	}
+	if at.After(l.last) {
+		l.last = at
+	}
 }
 
 // holdAgainstTable reads the ids and versions of the range's rows and holds the
@@ -185,12 +194,7 @@ func (r *run) holdAgainstTable(ctx context.Context, tx pgx.Tx, idx *arcfile.Inde
 		sum, known := sums[id]
 		switch {
 		case !known:
-			if late.n++; late.n == 1 || at.Before(late.first) {
-				late.first = at
-			}
-			if at.After(late.last) {
-				late.last = at
-			}
+			late.add(at)
 		case sum.unread:
 			// Not gone, as it was taken to be, and not late either.
 			return fmt.Errorf("%w: row %s was listed and not read", errChanged, id)

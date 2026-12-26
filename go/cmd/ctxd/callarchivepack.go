@@ -8,32 +8,55 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/GottZ/ctx/internal/callarchive/cold"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/handler"
 	"github.com/GottZ/ctx/internal/toolboot"
 )
 
-// wireCallArchivePacker gives `manage call-archive-offload` its packer when
-// the operator set a directory for it (archive.cold_dir). Nothing else reads
-// the setting: without the command nothing is written.
-func wireCallArchivePacker(ctx context.Context, h *handler.ManageHandler, cfg *config.Store) {
-	dir := cfg.Snapshot().Archive.ColdDir //nolint:forbidigo // MT 06 BLIND: boot-time read of the restart-only, global-only archive.cold_dir; a directory of the container belongs to no tenant.
-	if dir == "" {
-		return
+// callArchiveWorker is what packs days of the call archive and drops packed
+// ones, and the directory it does it in (archive.cold_dir); nil: the operator
+// set none. Without a directory nothing is written or read, and a packed day
+// stays in the table.
+func callArchiveWorker(ctx context.Context, cfg *config.Store) (w *cold.Worker, dir string) {
+	if dir = cfg.Snapshot().Archive.ColdDir; dir == "" { //nolint:forbidigo // MT 06 BLIND: boot-time read of the restart-only, global-only archive.cold_dir; a directory of the container belongs to no tenant.
+		return nil, ""
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		slog.Warn("call archive: packing is off, the own executable cannot be found", "error", err)
-		return
+		return nil, ""
 	}
-	h.SetCallArchivePacker(&cold.Worker{Argv: []string{exe, cold.WorkerCommand}, Life: ctx})
-	slog.Info("call archive: a day can be packed on command (manage call-archive-offload)", "archive.cold_dir", dir)
+	return &cold.Worker{Argv: []string{exe, cold.WorkerCommand}, Life: ctx}, dir
+}
+
+// wireCallArchivePacker gives `manage call-archive-offload` its packer.
+func wireCallArchivePacker(ctx context.Context, h *handler.ManageHandler, cfg *config.Store) {
+	if w, dir := callArchiveWorker(ctx, cfg); w != nil {
+		h.SetCallArchivePacker(w)
+		slog.Info("call archive: a day can be packed on command (manage call-archive-offload)", "archive.cold_dir", dir)
+	}
+}
+
+// coldOptions gives the archive's janitor its two uses of the directory: it
+// clears what a stopped packing run left, the first time at the start, and it
+// drops a packed day that is due only through the check of its file.
+func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) record.Options {
+	if w, dir := callArchiveWorker(ctx, cfg); w != nil {
+		o.Tidy = func(ctx context.Context) error { return cold.Tidy(ctx, cold.Options{Pool: o.Pool, Dir: dir}) }
+		o.DropPacked = func(ctx context.Context, day time.Time) error {
+			_, err := w.Drop(ctx, day)
+			return err
+		}
+	}
+	return o
 }
 
 // callArchivePackMode is the process entry of `ctxd call-archive-pack-worker`,
-// the child that packs one day (internal/callarchive/cold). It steps behind the
+// the child that packs or drops one day (internal/callarchive/cold). It steps behind the
 // server as the overview worker does (overviewworker.go): lowest priority, the
 // first to die when the container's memory is out, and then a memory limit of
 // its own. The order of the last two matters: should the container run out while

@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
@@ -76,6 +77,27 @@ func stoppedAttempts(ctx context.Context, pool *pgxpool.Pool) (some bool, err er
 		return false, fmt.Errorf("call archive: stopped attempts: %w", err)
 	}
 	return some, nil
+}
+
+// Tidy removes what stopped attempts left in o.Dir, as the next run would: for
+// the time until there is one. A run in progress, here or on another instance,
+// has done it, and an attempt that it has open is its own: Tidy leaves it.
+func Tidy(ctx context.Context, o Options) error {
+	left, err := stoppedAttempts(ctx, o.Pool)
+	if err != nil || !left {
+		return err
+	}
+	ctx, unlock, err := lockRun(ctx, o.Pool)
+	if errors.Is(err, record.ErrBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	r := &run{Options: o}
+	defer r.close()
+	return r.open(ctx)
 }
 
 // clearStopped discards every attempt that a run left open. The run lock is

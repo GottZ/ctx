@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
@@ -65,6 +66,16 @@ func TestPackChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop, _ := strconv.Atoi(os.Getenv("PACK_CHILD_STEP"))
+	if stop > dropping {
+		res, err := Drop(context.Background(), Options{Pool: pool, Dir: os.Getenv("PACK_CHILD_DIR"), Memory: 64 << 20, test: testHooks{dropped: func(n int, _ pgx.Tx) error {
+			if n == stop-dropping {
+				fmt.Printf("\nat step %d\n", stop)
+				select {}
+			}
+			return nil
+		}}}, packDay)
+		t.Fatalf("the child was not killed: %+v %v", res, err)
+	}
 	res, err := Pack(context.Background(), Options{Pool: pool, Dir: os.Getenv("PACK_CHILD_DIR"), Memory: 64 << 20, test: testHooks{after: func(n int, _ attempt) error {
 		if n == stop {
 			fmt.Printf("\nat step %d\n", n)
@@ -82,6 +93,9 @@ func TestPackChild(t *testing.T) {
 
 // inPublish is the step within the publishing transaction.
 const inPublish = -1
+
+// dropping and a step of Drop is what a child stops at that drops the day.
+const dropping = 100
 
 type child struct {
 	cmd *exec.Cmd
@@ -735,7 +749,7 @@ func TestOneRunAtATime(t *testing.T) {
 		o.Pool = other
 		_, err := Pack(context.Background(), o, packDay)
 		var no *Refusal
-		if !errors.As(err, &no) || !strings.Contains(no.Reason, "being packed already") {
+		if !errors.As(err, &no) || !strings.Contains(no.Reason, "being packed or dropped already") {
 			t.Errorf("at step %d the other instance: %v", n, err)
 		}
 		asked++
@@ -984,15 +998,15 @@ func TestStoppedRun(t *testing.T) {
 func TestEraseLockIsOneLock(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
-	if eraseLockSQL != testdb.HoldEraseLock {
-		t.Errorf("the publication asks with %q", eraseLockSQL)
+	if record.EraseLockSQL != testdb.HoldEraseLock {
+		t.Errorf("the publication asks with %q", record.EraseLockSQL)
 	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, eraseLockSQL); err != nil {
+	if _, err := tx.Exec(ctx, record.EraseLockSQL); err != nil {
 		t.Fatal(err)
 	}
 	var got bool
