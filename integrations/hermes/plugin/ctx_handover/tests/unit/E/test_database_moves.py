@@ -150,6 +150,7 @@ class _Case:
         if told is None:
             theirs = self.theirs or set()
             assert w == "two\n" and ours in (theirs, {row for row in theirs if row[0] % 3}), where
+            assert self.theirs is not None or saved or not list(t.a.rglob("app.db*")), f"{where}: a part was left"
             return
         assert w == "one\n", where
         if ours in (self.before, edited):
@@ -488,13 +489,13 @@ def test_git_an_inverse_that_dies_twice(trip, tmp_path, monkeypatch):  # noqa: F
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
 def test_git_an_inverse_with_nothing_left_to_do_touches_no_database(trip, tmp_path):  # noqa: F811
     """It had been over when the process died, and a program has opened the database since."""
-    case, t = _repo(trip, tmp_path, "log dropped")
+    case, t = _repo(trip, tmp_path, "both")
     txn = t.prepare_back()
     ((_, forward, inverse),) = txn.commit_steps()
     forward()
     snap = txn.snapshot()
     inverse()
-    program = _Program(case.db)
+    program = _Program(case.db, "select count(*) from t")
     ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
     _outcome(inverse)
     assert program.says("insert into t values(7001, 'typed')") == "done"
@@ -546,6 +547,43 @@ def test_an_empty_file_a_program_is_about_to_fill(trip, tmp_path, monkeypatch, k
     assert opened[0].says("create table t(id, text)") == "done"
     opened[0].ends()
     assert _rows(t.a / "app.db", tmp_path) == set()
+
+
+@pytest.mark.parametrize("way", ["inverse", "forward"])
+def test_git_a_program_that_writes_twice_after_a_step_that_moved_nothing(trip, tmp_path, monkeypatch, way):  # noqa: F811
+    """The log had a second name when the process died, no more. The program takes the log away and begins another one:
+    what has the second name fits nothing any more."""
+    case, t = _repo(trip, tmp_path, "both")
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    if way == "inverse":
+        forward()
+    snap = txn.snapshot()
+
+    def dies(*args) -> None:
+        raise _Dies
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(exchange, "_aside", dies)
+        inverse() if way == "inverse" else forward()
+    assert _write(case.db, 7000, "rw", "a row")
+    keep = "pragma locking_mode=exclusive", "pragma wal_autocheckpoint=0"
+    _Program(case.db, *keep, "insert into t values(7001, 'typed')").dies()
+    now = _rows(case.db, tmp_path)
+    assert {(7000, "typed"), (7001, "typed")} < now
+    ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    with pytest.raises(HandoverError):
+        inverse() if way == "inverse" else forward()
+    assert _rows(case.db, tmp_path) == now
+
+
+def test_two_files_of_one_size_and_time_are_not_one(tmp_path):
+    for name, text in (("a", "one"), ("b", "two"), ("c", "one")):
+        (tmp_path / name).write_text(text)
+        os.utime(tmp_path / name, ns=(10**18, 10**18))
+    os.link(tmp_path / "b", tmp_path / "d")
+    assert exchange.same(tmp_path / "b", tmp_path / "d") and exchange.same(tmp_path / "a", tmp_path / "c")
+    assert not exchange.same(tmp_path / "a", tmp_path / "b") and not exchange.same(tmp_path / "a", tmp_path / "e")
 
 
 @KINDS
