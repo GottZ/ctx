@@ -322,22 +322,23 @@ func TestDropWhileItIsRead(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// First, so that no day is cold when it begins.
 			dropped := false
-			got := &dropAt{n: n, drop: func() { f.drop(t, 0); dropped = true }}
-			if _, err := export.Export(context.Background(), f.pool, got, o); err != nil {
-				t.Fatal(err)
-			}
-			if !dropped || !bytes.Equal(frames(t, got.Bytes()), frames(t, want.Bytes())) {
-				t.Errorf("an export beside a drop (it was: %v) has other rows", dropped)
-			}
-			got = &dropAt{n: n, drop: func() { f.drop(t, 1); dropped = true }}
-			dropped = false
+			got := &dropAt{n: n, drop: func() { f.drop(t, 1); dropped = true }}
 			gotSum, err := export.Show(context.Background(), f.pool, got, o, export.ShowOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !dropped || !bytes.Equal(got.Bytes(), shown.Bytes()) || gotSum.Counts != wantSum.Counts {
 				t.Errorf("a listing beside a drop (it was: %v) is another one: counts %+v, want %+v", dropped, gotSum.Counts, wantSum.Counts)
+			}
+			dropped = false
+			got = &dropAt{n: n, drop: func() { f.drop(t, 0); dropped = true }}
+			if _, err := export.Export(context.Background(), f.pool, got, o); err != nil {
+				t.Fatal(err)
+			}
+			if !dropped || !bytes.Equal(frames(t, got.Bytes()), frames(t, want.Bytes())) {
+				t.Errorf("an export beside a drop (it was: %v) has other rows", dropped)
 			}
 		})
 	}
