@@ -308,3 +308,68 @@ func TestTidyNamesWhatStaysBesideAFailure(t *testing.T) {
 		t.Errorf("%v, %v, want the file of attempt %s beside an error", got, err, kept)
 	}
 }
+
+// waits is a disk whose first look for room waits: a run has asked the table for the
+// day then, and has not entered it.
+type waits struct {
+	disk
+	there chan<- struct{}
+	goOn  <-chan struct{}
+}
+
+func (w waits) Free() (uint64, bool, error) {
+	w.there <- struct{}{}
+	<-w.goOn
+	return w.disk.Free()
+}
+
+// TestADayIsPackedThoughItsDropWaits (L1 of the review of #924): a day that nobody
+// packed is due, and the janitor waits for a reader of it. A packing run enters the day
+// meanwhile. The janitor leaves it, and the run comes to its file.
+func TestADayIsPackedThoughItsDropWaits(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	ids := f.seed(t, 12)
+	f.row(t, packDay.AddDate(0, 0, 10), 1)
+	there, goOn, entered := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	packed := make(chan error, 1)
+	go func() {
+		_, err := Pack(ctx, f.options(testHooks{disk: func(d disk) disk { return waits{d, there, goOn} }, after: func(n int, _ attempt) error {
+			if n == 1 {
+				close(entered)
+			}
+			return nil
+		}}), packDay)
+		packed <- err
+	}()
+	select {
+	case <-there:
+	case err := <-packed:
+		t.Fatalf("the run did not come to the day: %v", err)
+	}
+	reader := must(f.pool.Begin(ctx))
+	defer func() { _ = reader.Rollback(ctx) }()
+	if _, err := reader.Exec(ctx, `LOCK TABLE `+f.chunkName(t)+` IN ACCESS SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	dropped := make(chan struct{})
+	go func() { defer close(dropped); f.janitor(t, false, due(t)["by age"]) }()
+	until(t, "the drop waits", func() (some bool) {
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&some); err != nil {
+			t.Fatal(err)
+		}
+		return some
+	})
+	close(goOn)
+	<-entered
+	if err := reader.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-dropped
+	if err := <-packed; err != nil {
+		t.Error(err)
+	}
+	if got := f.dayIDs(t); !slices.Equal(got, ids) || len(f.files(t)) != 2 {
+		t.Errorf("%d of 12 rows are in the table, files %q", len(got), f.files(t))
+	}
+}

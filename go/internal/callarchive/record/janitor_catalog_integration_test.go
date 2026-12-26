@@ -344,15 +344,68 @@ func TestJanitorLooksAgainUnderTheLock(t *testing.T) {
 	}
 }
 
+// TestAPackingThatBeginsWhileTheDropWaits (L1 of the review of #924): the catalog is
+// asked behind the last lock. While a reader holds the janitor off the day, a packing
+// run enters it; or its entry is being written as the janitor has the day at last. The
+// day stays in both, for the packing to read.
+func TestAPackingThatBeginsWhileTheDropWaits(t *testing.T) {
+	ctx := context.Background()
+	const enter = `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state, attempt) VALUES (gen_random_uuid(), $1, $2, 1, 'packing', gen_random_uuid())`
+	for name, readerHolds := range map[string]bool{"behind a reader": true, "beside the entry": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newCatalogFixture(t, false, 60, 3)
+			f.setPolicy(func(p *record.Policy) { p.RetentionDays = 30 })
+			tx, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if readerHolds {
+				_, err = tx.Exec(ctx, `LOCK TABLE `+f.chunk(t, 60)+` IN ACCESS SHARE MODE`)
+			} else {
+				_, err = tx.Exec(ctx, enter, day(60), day(59))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- f.rec.Janitor(ctx) }()
+			for waits, end := false, time.Now().Add(record.LockWait); !waits && time.Now().Before(end); time.Sleep(time.Millisecond) {
+				if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'relation' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waits); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if readerHolds {
+				if _, err := f.pool.Exec(ctx, enter, day(60), day(59)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if left, s := f.ages(t), f.rec.Stats(); !slices.Equal(left, []int{60, 3}) || s.DropsSkipped != 1 {
+				t.Errorf("left %v, %+v", left, s)
+			}
+		})
+	}
+}
+
+// chunk is the table of the day that is ago days old.
+func (f *catalogFixture) chunk(t *testing.T, ago int) (name string) {
+	t.Helper()
+	if err := f.pool.QueryRow(context.Background(), `SELECT format('%I.%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks WHERE hypertable_name = 'context_call_archive' AND range_start = $1`, day(ago)).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
 // reader holds the day that is ago days old for a while, as a long query does.
 func (f *catalogFixture) reader(t *testing.T, ago int, during time.Duration) {
 	t.Helper()
-	ctx := context.Background()
-	var chunk string
-	if err := f.pool.QueryRow(ctx, `SELECT format('%I.%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks WHERE hypertable_name = 'context_call_archive' AND range_start = $1`, day(ago)).Scan(&chunk); err != nil {
-		t.Fatal(err)
-	}
-	f.hold(t, `LOCK TABLE `+chunk+` IN ACCESS SHARE MODE`, during)
+	f.hold(t, `LOCK TABLE `+f.chunk(t, ago)+` IN ACCESS SHARE MODE`, during)
 }
 
 func (f *catalogFixture) hold(t *testing.T, lock string, during time.Duration) {
