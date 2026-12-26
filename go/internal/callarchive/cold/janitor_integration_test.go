@@ -228,3 +228,83 @@ func TestAnOwedDayThatIsDeleted(t *testing.T) {
 	}
 	f.nothingPacked(t)
 }
+
+// TestADayIsNeverBare: a deletion makes a packing begin anew. Between the two attempts
+// the catalog has the day as one to pack, so no janitor finds one that nobody packs; and
+// a run that gives up at last leaves nothing of that.
+func TestADayIsNeverBare(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	f.exec(t, `CREATE TABLE bare (n int)`)
+	f.exec(t, `CREATE FUNCTION bare() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+	  IF NOT EXISTS (SELECT 1 FROM context_call_archive_cold) THEN INSERT INTO bare VALUES (1); END IF; RETURN NULL; END $$`)
+	f.exec(t, `CREATE CONSTRAINT TRIGGER bare AFTER DELETE ON context_call_archive_cold DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bare()`)
+	bare := func() (n int) {
+		t.Helper()
+		if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM bare`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	once := true
+	res := f.pack(t, testHooks{after: func(n int, _ attempt) error {
+		if n == 4 && once {
+			once = false
+			f.clear(t, "pk-b")
+		}
+		return nil
+	}})
+	if n := bare(); n != 0 || res.Run.Attempts != 2 {
+		t.Errorf("%d times the catalog had nothing of the day at a COMMIT, in %d attempts", n, res.Run.Attempts)
+	}
+	f.packed(t, res, nil)
+
+	f.exec(t, `DELETE FROM context_call_archive_copies`)
+	f.exec(t, `DELETE FROM context_call_archive_cold`)
+	f.exec(t, `DELETE FROM bare`)
+	for _, name := range f.files(t) {
+		if err := os.Remove(filepath.Join(f.dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changing := testHooks{after: func(n int, _ attempt) error {
+		if n == 4 {
+			f.exec(t, `UPDATE context_call_archive SET pipeline = pipeline || 'x' WHERE created_at = $1`, packDay)
+		}
+		return nil
+	}}
+	_, err := Pack(context.Background(), f.options(changing), packDay)
+	if n := bare(); err == nil || !strings.Contains(err.Error(), "keep changing") || n != 1 {
+		t.Errorf("a day that is given up: %v, %d times nothing, want once, at the end", err, n)
+	}
+	f.nothingPacked(t)
+
+	// One that was owed a file before is so afterwards.
+	f.exec(t, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state) VALUES (gen_random_uuid(), $1, $2, 'packing')`, packDay, packDay.AddDate(0, 0, 1))
+	_, err = Pack(context.Background(), f.options(changing), packDay)
+	if n := bare(); err == nil || n != 1 || !slices.Equal(f.catalog(t), []string{"archive p1 g0 packing rows=?"}) {
+		t.Errorf("an owed day that is given up: %v, %d times nothing, catalog %q", err, n-1, f.catalog(t))
+	}
+}
+
+// TestTidyNamesWhatStaysBesideAFailure: one attempt cannot be cleared, and the file of
+// another stays for its rows. The failure does not hide the second.
+func TestTidyNamesWhatStaysBesideAFailure(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	var stopped attempt
+	stuck := testHooks{after: func(n int, a attempt) error { stopped = a; return map[bool]error{true: errDisk}[n == 5] }, disk: func(d disk) disk { return keeping{d} }}
+	if _, err := Pack(ctx, f.options(stuck), packDay); err == nil {
+		t.Fatal("the run did not stop")
+	}
+	kept := stopped.id
+	f.exec(t, `DELETE FROM context_call_archive WHERE id = $1::uuid`, f.dayIDs(t)[0])
+	if _, err := Pack(ctx, f.options(stuck), packDay.AddDate(0, 0, 1)); err == nil {
+		t.Fatal("the run did not stop")
+	}
+	got, err := Tidy(ctx, f.options(testHooks{disk: stuck.disk}))
+	if k, ok := got[kept]; err == nil || len(got) != 1 || !ok || k.RowsOnlyHere == nil || *k.RowsOnlyHere != 1 {
+		t.Errorf("%v, %v, want the file of attempt %s beside an error", got, err, kept)
+	}
+}

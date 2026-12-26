@@ -104,7 +104,7 @@ func stoppedAttempts(ctx context.Context, pool *pgxpool.Pool) (some bool, err er
 // has done it, and an attempt that it has open is its own: Tidy leaves it.
 //
 // It returns the finished files that stay, by their attempts; nil when it did not come
-// to look at them. With an error they are there when it is about something else.
+// to look at every one. An error about something else comes beside them.
 func Tidy(ctx context.Context, o Options) (map[string]callarchive.KeptFile, error) {
 	left, err := stoppedAttempts(ctx, o.Pool)
 	if err != nil {
@@ -124,13 +124,14 @@ func Tidy(ctx context.Context, o Options) (map[string]callarchive.KeptFile, erro
 	defer unlock()
 	r := &run{Options: o}
 	defer r.close()
-	if err := r.open(ctx); err != nil {
+	err = r.open(ctx)
+	if r.kept == nil {
 		return nil, err
 	}
 	for _, k := range r.kept {
 		kept[k.id] = k.KeptFile
 	}
-	return kept, r.leftover
+	return kept, errors.Join(err, r.leftover)
 }
 
 // clearStopped discards every attempt that a run left open. The run lock is
@@ -166,20 +167,23 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 	if err != nil {
 		return fmt.Errorf("call archive: stopped attempts: %w", err)
 	}
+	r.kept = []keptFile{}
 	for _, a := range stopped {
 		if stays, e := r.stays(ctx, p, a.attempt, a.read); e != nil {
+			r.kept = nil
 			return errors.Join(err, e)
 		} else if stays {
 			continue
 		}
 		if a.elsewhere != "" {
-			slog.Warn("call archive: a packing attempt stopped in a place that is retired; these files there, if they exist, can be the only copy of rows of that day: when the table has them, remove the files, and then its row in context_call_archive_cold", "place", a.elsewhere, "files", a.names(), "id", a.archive)
+			slog.Warn("call archive: a packing attempt stopped in a place that is retired; these files there, if they exist, can be the only copy of rows of that day: when the table has them, pack the day again, which takes the attempt out of the catalog, and then remove the files", "place", a.elsewhere, "files", a.names(), "id", a.archive)
 			// Nothing removes a file there; one that was brought here since has been
 			// asked for. A day without a row is not packed, so nothing takes the
 			// attempt's place either.
 			var some bool
 			if a.start.Equal(r.start) {
 				if e := r.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, r.start, r.end).Scan(&some); e != nil {
+					r.kept = nil
 					return errors.Join(err, fmt.Errorf("call archive: the rows of attempt %s: %w", a.id, e))
 				}
 			}

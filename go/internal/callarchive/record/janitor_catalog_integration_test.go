@@ -3,9 +3,11 @@
 package record_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -185,12 +187,19 @@ func TestJanitorAndFiles(t *testing.T) {
 				testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "packing"})
 				f.setPolicy(limit)
 				want := map[string][]int{"by age": {60, 3}, "by size": {60, 40, 3}}[name]
+				var log bytes.Buffer
+				before := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+				defer slog.SetDefault(before)
 				for range 2 {
 					s, left := f.janitor(t), f.ages(t)
 					if !slices.Equal(left, want) || len(f.asked) != 0 || s.DaysKept != 1 || s.DropsSkipped != 0 {
 						t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
 					}
 					f.because(t, s, "pack it again")
+				}
+				if n := strings.Count(log.String(), "level=WARN"); n != 1 {
+					t.Errorf("%d warnings in two runs, want one:\n%s", n, log.String())
 				}
 				// Packed at last, it goes in the next run: the runs before have not put it off.
 				if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive_cold SET state = 'packed', generation = 1`); err != nil {
