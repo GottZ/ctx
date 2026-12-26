@@ -38,6 +38,13 @@ def test_with_only_the_operator_let_in_and_pairing_ruled_out_uninstall_goes_thro
     assert CATCH_ALL not in _own(closed) and guild(closed)["state"] == "unbound"
 
 
+def test_approvals_that_cannot_be_read_count_as_somebody(closed):
+    """Also where Python calls them no file: 3.14 does for whatever it may not look at. Red on 4.2.15."""
+    (closed.root / "platforms" / "pairing" / "discord-approved.json").mkdir(parents=True)
+    with pytest.raises(Refused, match="pairing approvals .* cannot be read"):
+        manage.uninstall(BOT, by=OP, root=closed.root)
+
+
 def test_a_user_approved_by_pairing_keeps_uninstall_from_taking_the_catch_all_route(closed):
     approved = closed.root / "platforms" / "pairing" / "discord-approved.json"
     approved.parent.mkdir(parents=True)

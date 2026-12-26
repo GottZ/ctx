@@ -31,7 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fakes.hermes_homes import PLUGIN, install_plugin
+from fakes.hermes_homes import PLUGIN, gateway_ended, install_plugin
 
 OP, MEMBER, STRANGER, ROLE_HOLDER = ("910000000000000001", "910000000000000002", "910000000000000003",
                                      "910000000000000004")
@@ -189,6 +189,7 @@ def build_world(hermes, tmp_path, monkeypatch, *, member_role: str = GUILD, extr
         assert first.admitted == [] and GUILD in first.pending        # no role before a restart
         second = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
         assert second.admitted == [GUILD], second.pending
+        gateway_ended(root)
         _forget_plugin_modules()
     return _hermes_objects(root)
 

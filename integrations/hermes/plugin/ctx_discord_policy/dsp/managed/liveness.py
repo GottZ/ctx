@@ -11,7 +11,8 @@ Without a running gateway the answer is "not in force" too: a gateway that is st
 read the file before the write.
 
 Once Hermes reloads routes live (NousResearch/hermes-agent#155908 ask 2, ``capabilities.routes_follow_config``)
-a route counts as in force a few seconds after it was written.
+a route counts as in force in a running gateway a few seconds after it was written. That one runs has to be known all the
+same: which profiles it serves is known of a named one only (:meth:`GatewayStart.serves`).
 """
 
 from __future__ import annotations
@@ -32,7 +33,8 @@ class GatewayStart:
     started_at: Optional[float]
     served_profiles: Optional[tuple[str, ...]] = None   # from the gateway's own record; None = not published
     standalone_reason: Optional[str] = None             # why a gateway asked to multiplex runs standalone
-    unnamed: Optional[str] = None                       # without a pid: why one may run all the same (``running.unnamed``)
+    # without a pid: why one may run all the same, or why the one Hermes names is not all that may (``running.unnamed``, ``beside``)
+    unnamed: Optional[str] = None
 
     @property
     def known(self) -> bool:
@@ -53,11 +55,12 @@ class GatewayStart:
 
 
 def gateway_start(root: Path) -> GatewayStart:
-    pid = hermes_api.live_gateway_pid(root)
-    if not pid:
-        from .running import unnamed
+    from .running import beside, unnamed
 
-        return GatewayStart(None, None, unnamed=unnamed(root))
+    pid = hermes_api.live_gateway_pid(root)
+    unsure = beside(root, pid) if pid else unnamed(root)
+    if unsure or not pid:
+        return GatewayStart(None, None, unnamed=unsure)
     record = hermes_api.gateway_record(root)
     served = None
     reason = None
@@ -74,12 +77,12 @@ def in_force(written_at: Optional[float], start: GatewayStart, *, follows_config
     now = now or hermes_api.now
     if written_at is None:
         return False, "the route has not been written"
-    if follows_config and now() - written_at >= RELOAD_GRACE:
-        return True, "Hermes reloads routes from config.yaml"
     if start.unnamed:
         return False, start.unnamed
     if start.pid is None:
         return False, "no gateway is running for the default profile; start it, then finish"
+    if follows_config and now() - written_at >= RELOAD_GRACE:
+        return True, "Hermes reloads routes from config.yaml"
     if start.started_at is None:
         return False, (f"the start time of the gateway (pid {start.pid}) cannot be read, so it is not known "
                        "whether it has the route; restart it and try again")
