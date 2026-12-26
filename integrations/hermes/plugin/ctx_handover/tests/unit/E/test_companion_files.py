@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import companions, filetree, gitapply
+from ctx_handover.engine import companions, exchange, filetree, gitapply
 from ctx_handover.engine.errors import ConflictError, HandoverError
 from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
 from ctx_handover.engine.paths import PlatformRules
@@ -969,9 +969,9 @@ def _prepare_update(t: Trip):
 
 
 def _when(monkeypatch, t: Trip, point: str, act, *, name: str = "app.db") -> None:
-    """``act()`` once, at that point of the step: ``looked``: before the first file is moved; ``between``: the old files
-    are away, the new ones not there yet; ``there``: the database that arrived has just been put in place, other files
-    are still to come."""
+    """``act()`` once, at that point of the step: ``looked``: before the first database is moved; ``between``: the old
+    files are away, the new ones not there yet; ``there``: the database that arrived has just been put in place, and the
+    step is not over."""
     done: list[bool] = []
 
     def once() -> None:
@@ -992,8 +992,7 @@ def _when(monkeypatch, t: Trip, point: str, act, *, name: str = "app.db") -> Non
         return call
 
     if point == "looked":
-        monkeypatch.setattr(gitapply, "_exchange", before(gitapply._exchange))
-        monkeypatch.setattr(filetree, "_move", before(filetree._move))
+        monkeypatch.setattr(exchange, "take", before(exchange.take))
     elif point == "between":  # both ask for a log then
         real = companions.strangers
 
@@ -1003,10 +1002,8 @@ def _when(monkeypatch, t: Trip, point: str, act, *, name: str = "app.db") -> Non
             return real(root, paths, known, away)
 
         monkeypatch.setattr(companions, "strangers", strangers)
-    elif t.kind is ItemKind.GIT_REPO:
-        monkeypatch.setattr(gitapply, "_exchange", after(gitapply._exchange))
     else:
-        monkeypatch.setattr(filetree, "_swap_in", after(filetree._swap_in))
+        monkeypatch.setattr(exchange, "put", after(exchange.put))
 
 
 @pytest.mark.parametrize("journal", ["wal", "delete"])
@@ -1029,8 +1026,6 @@ def test_a_program_that_opens_what_arrived_before_the_step_is_over(
     t = _replaced(trip, kind, ignored=IGNORED if parts == "ignored" else "nothing\n", journal=journal)
     theirs = _rows(t.b / "app.db", tmp_path)
     txn = t.prepare_back()
-    if locks and end == "goes on":  # another one has the old version open, and does nothing with it
-        started.append(_Program(t.a / "app.db"))
 
     def write() -> None:
         begin = (*WAL, "begin immediate") if journal == "wal" else ("begin immediate",)
@@ -1051,41 +1046,54 @@ def test_a_program_that_opens_what_arrived_before_the_step_is_over(
     assert (t.a / "w.txt").read_text() == "edited there\n" and not list(t.a.glob(".git/ctxh-*"))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="only Linux says which version is open")
+OPENED = ["before the plan", "after the plan", "at the last step"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
 @pytest.mark.parametrize("mode", ["return", "update"])
-@pytest.mark.parametrize("ended", [False, True], ids=["goes on", "closed again"])
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+@pytest.mark.parametrize("when", OPENED)
 @KINDS
-def test_a_program_that_still_has_the_old_version_open(trip, tmp_path, started, monkeypatch, kind, ended, mode):  # noqa: F811
-    """It opened the database before the step and first writes when the file has gone from its place: its log carries
-    the name of the new version, but belongs to the old one. That one comes back, the file itself: the program goes on
-    with it."""
-    t = _replaced(trip, kind) if mode == "return" else _copied(trip, kind)
+def test_a_program_that_has_the_database_open_and_has_not_read_it(
+    trip,  # noqa: F811
+    tmp_path,
+    started,
+    monkeypatch,
+    kind,
+    when,
+    journal,
+    mode,
+):
+    """It holds no lock, and nothing lies beside the database. When it reads for the first time, maybe long after the
+    return, it looks for the log by its name: that log would belong to the old version and lie beside the new one."""
+    t = _replaced(trip, kind, journal=journal) if mode == "return" else _copied(trip, kind)
     before = _rows(t.a / "app.db", tmp_path)
-    started.append(_Program(t.a / "app.db"))
     file = (t.a / "app.db").stat().st_ino
-    txn = t.prepare_back() if mode == "return" else _prepare_update(t)
-
-    def write() -> None:
-        for line in (*WAL, TYPED):
-            assert started[0].says(line) == "done"
-        if ended:
-            started[0].ends()
-        else:  # and it goes on while the return is taken back
-            _when(monkeypatch, t, "looked", lambda: started[0].says("insert into t values(5002, 'meanwhile')"))
-
-    _when(monkeypatch, t, "there", write)
-    with pytest.raises(ConflictError, match=r"app\.db") as stopped:
+    if when == OPENED[0]:
+        started.append(_Program(t.a / "app.db"))
+        txn = t.prepare_back() if mode == "return" else _prepare_update(t)
+        assert txn.dests()[0][1] != str(t.a) and any("at work with it" in w for w in txn.warnings), txn.warnings
         t.commit(txn)
-    assert "needs_attention" not in stopped.value.details
-    monkeypatch.undo()
-    txn.discard()
-    if not ended:
-        assert started[0].says("insert into t values(5001, 'and more')") == "done"
-        started[0].ends()
-    more = set() if ended else {(5001, "and more"), (5002, "meanwhile")}
-    assert _rows(t.a / "app.db", tmp_path) == before | {(5000, "typed")} | more
-    assert (t.a / "w.txt").read_text() == "one\n"
-    assert not list(t.a.glob(".git/ctxh-*")) and (t.a / "app.db").stat().st_ino == file
+    else:
+        txn = t.prepare_back() if mode == "return" else _prepare_update(t)
+        if when == OPENED[1]:
+            started.append(_Program(t.a / "app.db"))
+        else:
+            _when(monkeypatch, t, "looked", lambda: started.append(_Program(t.a / "app.db")))
+        with pytest.raises(ConflictError, match="at work with it") as stopped:
+            t.commit(txn)
+        monkeypatch.undo()
+        assert "needs_attention" not in stopped.value.details
+        txn.discard()
+    if journal == "wal":
+        assert started[0].says(TYPED) == "done"
+    else:
+        for line in ("begin", TYPED, "commit"):
+            assert started[0].says(line) == "done"
+    started[0].ends()
+    assert _rows(t.a / "app.db", tmp_path) == before | {(5000, "typed")}
+    assert (t.a / "w.txt").read_text() == "one\n" and (t.a / "app.db").stat().st_ino == file
+    assert not list(t.a.glob(".git/ctxh-*")) and not list(t.a.glob(".*ctxh*"))
 
 
 @pytest.mark.parametrize("parts", ["ignored", "travels"])
@@ -1111,7 +1119,7 @@ def test_a_program_that_opens_what_arrived_while_the_return_is_taken_back(
         if ended:
             started[0].ends()
 
-    look, exchange = filetree._opened, gitapply._exchange
+    look, moves = filetree._opened, gitapply._exchange
 
     def looks(*args):
         found = look(*args)
@@ -1120,7 +1128,7 @@ def test_a_program_that_opens_what_arrived_while_the_return_is_taken_back(
         return found
 
     monkeypatch.setattr(filetree, "_opened", looks)
-    monkeypatch.setattr(gitapply, "_exchange", lambda *a: (started or write(), exchange(*a))[1])
+    monkeypatch.setattr(gitapply, "_exchange", lambda *a: (started or write(), moves(*a))[1])
     with pytest.raises(ConflictError, match=r"app\.db") as stopped:
         inverse()
     monkeypatch.undo()
@@ -1149,31 +1157,49 @@ def test_a_folder_that_is_a_database_is_written_to_after_the_look(trip, monkeypa
     assert {p.name: p.read_text() for p in (t.a / "store").iterdir()} == before | typed
 
 
+@pytest.mark.parametrize("parts", ["both replaced", "only the log replaced", "only the database replaced", "deleted"])
 @KINDS
-def test_the_log_is_there_before_its_database(trip, monkeypatch, kind):  # noqa: F811
-    """Both parts are replaced, and put back later: a program that opens the database in between finds its log."""
+def test_nobody_ever_finds_a_database_without_its_log(trip, monkeypatch, kind, parts):  # noqa: F811
+    """After every single move, forward and back: the database lies there with its log, or it does not lie there."""
     t = _project(trip, kind, ignored="*-shm\n")
     _left_by_a_crash(t.a / "app.db")
     t.go()
-    _left_by_a_crash(t.b / "app.db", "there")
+    if parts == "deleted":
+        (t.b / "app.db").unlink()
+        (t.b / "app.db-wal").unlink()
+    elif parts == "only the database replaced":
+        con = _connect(t.b / "other.db", "wal")
+        con.close()
+        os.replace(t.b / "other.db", t.b / "app.db")
+    elif parts == "both replaced":
+        _left_by_a_crash(t.b / "app.db", "there")
+    else:
+        (t.b / "app.db-wal").write_bytes((t.b / "app.db-wal").read_bytes() + b"\0" * 100)
+    whole = {
+        tuple((root / f"app.db{end}").read_bytes() for end in ("", "-wal") if (root / f"app.db{end}").exists())
+        for root in (t.a, t.b)
+    }
     ((_, forward, inverse),) = t.prepare_back().commit_steps()
-    seen: list[tuple[bool, bool]] = []
+    seen: list[tuple[bytes, ...]] = []
 
     def watched(run):
         def call(*args, **kw):
             found = run(*args, **kw)
-            seen.append(((t.a / "app.db").exists(), (t.a / "app.db-wal").exists()))
+            if (t.a / "app.db").exists():
+                files = [t.a / f"app.db{end}" for end in ("", "-wal")]
+                seen.append(tuple(f.read_bytes() for f in files if f.exists()))
+            else:
+                seen.append(())
             return found
 
         return call
 
-    for where, name in ((filetree, "_move"), (filetree, "_swap_in"), (gitapply, "_put"), (os, "rename")):
-        monkeypatch.setattr(where, name, watched(getattr(where, name)))
+    for name in ("rename", "replace", "link", "unlink"):
+        monkeypatch.setattr(os, name, watched(getattr(os, name)))
     for step in (forward, inverse):
         seen.clear()
         step()
-        steps = [now for n, now in enumerate(seen) if n == 0 or now != seen[n - 1]]
-        assert steps[0] == (True, False) and steps[1:] == [(False, False), (False, True), (True, True)]
+        assert () in seen and set(seen) <= whole | {()}
 
 
 DUCKDB = b"checksumDUCK" + bytes(4000)
@@ -1192,6 +1218,7 @@ def test_a_program_at_work_with_the_old_file_itself(trip, monkeypatch, kind, how
     txn = t.prepare_back()
     with contextlib.ExitStack() as opened:
         if how == "writes to it":
+            monkeypatch.setattr(companions, "still_open", lambda *a: False)  # a system that does not say it
             old = opened.enter_context(open(t.a / "sales.db", "ab", buffering=0))
             _when(monkeypatch, t, "there", lambda: old.write(b"typed"), name="sales.db")
         else:
@@ -1254,9 +1281,10 @@ def test_the_last_look_is_made_up_for_after_a_crash(trip, tmp_path, started, mon
         pytest.skip("only Linux says which version is open")
     t = _replaced(trip, kind)
     before = _rows(t.a / "app.db", tmp_path)
-    started.append(_Program(t.a / "app.db"))
     txn = t.prepare_back()
     snap = txn.snapshot()
+    started.append(_Program(t.a / "app.db"))
+    monkeypatch.setattr(companions, "still_open", lambda *a: False)  # the step had not asked yet
 
     def write() -> None:
         for line in (*WAL, TYPED):
@@ -1366,9 +1394,8 @@ def test_a_part_that_changes_while_the_return_is_taken_back(trip, tmp_path, monk
                 with open(t.a / "app.db-wal", "ab") as fh:
                     fh.write(b"\0" * 100)
 
-    order, exchange = filetree._in_order, gitapply._exchange
-    monkeypatch.setattr(filetree, "_in_order", lambda *a: (order(*a), write())[0])
-    monkeypatch.setattr(gitapply, "_exchange", lambda *a: (write(), exchange(*a))[1])
+    take = exchange.take
+    monkeypatch.setattr(exchange, "take", lambda *a: (write(), take(*a))[1])
     with pytest.raises(ConflictError, match=r"app\.db"):
         inverse()
     monkeypatch.undo()
@@ -1389,11 +1416,41 @@ def test_a_program_that_wrote_after_the_comparison_and_closed_the_database(trip,
         con.execute(TYPED)
         con.close()
 
-    move, exchange = filetree._move, gitapply._exchange
-    monkeypatch.setattr(filetree, "_move", lambda *a, **k: (write(), monkeypatch.undo(), move(*a, **k))[2])
-    monkeypatch.setattr(gitapply, "_exchange", lambda *a, **k: (write(), monkeypatch.undo(), exchange(*a, **k))[2])
+    take = exchange.take
+    monkeypatch.setattr(exchange, "take", lambda *a: (write(), monkeypatch.undo(), take(*a))[2])
     with pytest.raises(ConflictError):
         t.commit(txn)
+    txn.discard()
+    assert _rows(t.a / "app.db", tmp_path) == before | {(5000, "typed")}
+
+
+@pytest.mark.parametrize("parts", ["both replaced", "only the database replaced"])
+@KINDS
+def test_a_program_that_wrote_to_the_log_after_the_comparison_and_was_killed(trip, tmp_path, monkeypatch, kind, parts):  # noqa: F811
+    """With ``locking_mode=exclusive`` it leaves no index beside the log: only the log is another one than before."""
+    t = _project(trip, kind, ignored="*-shm\n")
+    _left_by_a_crash(t.a / "app.db")
+    t.go()
+    if parts == "both replaced":
+        _left_by_a_crash(t.b / "app.db", "there")
+    else:
+        os.utime(t.b / "app.db")
+        with open(t.b / "app.db", "r+b") as fh:
+            fh.seek(60)  # the user version
+            fh.write(b"\0\0\0\7")
+    before = _rows(t.a / "app.db", tmp_path)
+    txn = t.prepare_back()
+    assert txn.dests()[0][1] == str(t.a), txn.warnings
+
+    def write() -> None:
+        run = _Program(t.a / "app.db", "pragma locking_mode=exclusive", "pragma wal_autocheckpoint=0", TYPED)
+        run.dies()
+        assert not (t.a / "app.db-shm").exists()
+
+    _when(monkeypatch, t, "looked", write)
+    with pytest.raises(ConflictError):
+        t.commit(txn)
+    monkeypatch.undo()
     txn.discard()
     assert _rows(t.a / "app.db", tmp_path) == before | {(5000, "typed")}
 
@@ -1443,20 +1500,29 @@ def test_a_file_that_appears_where_the_log_that_comes_back_goes(trip, monkeypatc
     assert (t.a / "app.db-wal").read_text() == "made here\n" and (t.a / "app.db").read_bytes() == before
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
+@pytest.mark.parametrize("still", [False, True], ids=["and closed", "and has it open"])
 @KINDS
-def test_an_empty_database_a_program_made_in_between_is_not_taken_for_one(trip, tmp_path, monkeypatch, kind):  # noqa: F811
-    """A program that makes its database when there is none, in the moment there is none: the one from before comes
-    back."""
+def test_an_empty_database_a_program_made_in_between(trip, tmp_path, started, monkeypatch, kind, still):  # noqa: F811
+    """A program that makes its database when there is none, in the moment there is none. While it has the file open it
+    may be about to write, and SQLite removes a log it finds beside an empty database."""
     t = _replaced(trip, kind)
     before = _rows(t.a / "app.db", tmp_path)
     txn = t.prepare_back()
-    _when(monkeypatch, t, "between", (t.a / "app.db").touch)
+    if not still:
+        _when(monkeypatch, t, "between", (t.a / "app.db").touch)
+        t.commit(txn)
+        assert _rows(t.a / "app.db", tmp_path) == _rows(t.b / "app.db", tmp_path)
+        assert (t.a / "w.txt").read_text() == "edited there\n"
+        return
+    _when(monkeypatch, t, "between", lambda: started.append(_Program(t.a / "app.db")))
     with pytest.raises(ConflictError) as stopped:
         t.commit(txn)
     monkeypatch.undo()
-    assert "needs_attention" not in stopped.value.details
-    txn.discard()
-    assert _rows(t.a / "app.db", tmp_path) == before and (t.a / "w.txt").read_text() == "one\n"
+    assert stopped.value.details["needs_attention"] and (t.a / "w.txt").read_text() == "one\n"
+    where = re.search(r"from before (?:is|are) ([^),]+)", str(stopped.value)).group(1)
+    assert _rows(Path(where), tmp_path) == before
+    assert started[0].says("create table n(x)") == "done"
 
 
 @pytest.mark.parametrize("opened", [False, True], ids=["nobody", "a program opens it"])
@@ -1589,10 +1655,10 @@ def test_a_journal_that_arrives_for_a_database_a_program_has_open(trip, tmp_path
 
 
 @KINDS
-def test_a_program_that_only_reads_is_in_nobodys_way(trip, tmp_path, started, kind):  # noqa: F811
+def test_a_program_that_can_only_read_is_in_nobodys_way(trip, tmp_path, kind):  # noqa: F811
     t = _replaced(trip, kind, journal="delete")
-    started.append(_Program(t.a / "app.db", "begin", "select * from t"))
-    assert t.back() == t.a, t.warnings
+    with open(t.a / "app.db", "rb"):
+        assert t.back() == t.a, t.warnings
     assert _rows(t.a / "app.db", tmp_path) == _rows(t.b / "app.db", tmp_path)
 
 
@@ -1723,7 +1789,58 @@ def test_git_permissions_somebody_chose_after_a_crash_stay(trip, monkeypatch):  
     assert (t.a / "private.txt").stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux says which version is open")
+@KINDS
+def test_a_program_that_reads_the_old_version_without_its_log(trip, tmp_path, started, monkeypatch, kind):  # noqa: F811
+    """The step died before it could ask who has the old version open. The program goes on with that one, without what
+    was only in the log, and begins another log. The old one fits nothing there any more: it stays beside a copy of its
+    database."""
+    t = _project(trip, kind, ignored="*-shm\n")
+    _left_by_a_crash(t.a / "app.db")
+    t.go()
+    (t.b / "app.db-wal").unlink()
+    _anew(t.b / "app.db")
+    before = _rows(t.a / "app.db", tmp_path)
+    txn = t.prepare_back()
+    snap, said = txn.snapshot(), []
+    started.append(_Program(t.a / "app.db"))
+
+    def dies() -> None:
+        said.append(started[0].says(TYPED))
+        raise _Dies
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(companions, "still_open", lambda *a: False)
+        _when(patch, t, "there", dies)
+        t.commit(txn)
+    assert said == ["done"]
+    with pytest.raises(ConflictError) as stopped:
+        t.commit(_resumed(t, snap, txn.staging))
+    assert started[0].says("insert into t values(5001, 'and more')") == "done"
+    started[0].ends()
+    assert _rows(t.a / "app.db", tmp_path) >= {(5000, "typed"), (5001, "and more")}
+    named = [Path(p) for p in re.findall(r"/[^\s,)]+", str(stopped.value).partition("from before")[2])]
+    (where,) = [p for p in named if companions.is_database(p)]
+    assert len(named) == 2 and _rows(where, tmp_path) == before and (t.a / "w.txt").read_text() == "one\n"
+
+
+def test_what_a_program_made_under_the_name_of_a_log_stays(tmp_path):
+    """Between the look and the removal. The one the name is taken from has another one."""
+    folder = tmp_path / "f"
+    folder.mkdir()
+    log, other = folder / "app.db-wal", folder / "backup"
+    log.write_text("made since\n")
+    other.write_text("ours\n")
+    exchange.leave(os.fsencode(log), os.fsencode(other))
+    assert log.read_text() == "made since\n" and len(list(folder.iterdir())) == 2
+    log.unlink()
+    os.link(other, log)
+    exchange.leave(os.fsencode(log), os.fsencode(other))
+    assert not log.exists() and other.read_text() == "ours\n"
+
+
 def test_the_parts_of_a_database_move_before_what_is_opened_first(tmp_path):
+    """And they leave after it: ``exchange``."""
     last = [b"d/app.db", b"s/CURRENT", b"w.txt"]
     first = [b"d/app.db-wal", b"s/MANIFEST-000004", b"s/000005.ldb", b"x.duckdb.wal"]
     assert sorted(last + first, key=companions.order) == first + last

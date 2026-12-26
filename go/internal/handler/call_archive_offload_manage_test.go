@@ -18,10 +18,14 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/cold"
 )
 
-type packerFunc func(ctx context.Context, day time.Time) (*cold.Result, error)
+type packerFunc func(day time.Time, drop bool) (*cold.Result, error)
 
-func (f packerFunc) Pack(ctx context.Context, day time.Time) (*cold.Result, error) {
-	return f(ctx, day)
+func (f packerFunc) Pack(_ context.Context, day time.Time) (*cold.Result, error) {
+	return f(day, false)
+}
+
+func (f packerFunc) Drop(_ context.Context, day time.Time) (*cold.Result, error) {
+	return f(day, true)
 }
 
 func TestCallArchiveOffload(t *testing.T) {
@@ -46,10 +50,14 @@ func TestCallArchiveOffload(t *testing.T) {
 		t.Errorf("without a directory: %d %v", code, body)
 	}
 	var asked []time.Time
+	var dropped int
 	var res *cold.Result
 	var err error
-	h.SetCallArchivePacker(packerFunc(func(_ context.Context, day time.Time) (*cold.Result, error) {
+	h.SetCallArchivePacker(packerFunc(func(day time.Time, drop bool) (*cold.Result, error) {
 		asked = append(asked, day)
+		if drop {
+			dropped++
+		}
 		return res, err
 	}))
 	for _, ar := range []*auth.AuthResult{
@@ -66,9 +74,6 @@ func TestCallArchiveOffload(t *testing.T) {
 			t.Errorf("%s: %d %v, want 400 with the help", data, code, body)
 		}
 	}
-	if code, body := call(server, `{"day":"2026-12-10","drop":true}`); code != http.StatusBadRequest || !strings.Contains(body["error"].(string), "packs only") {
-		t.Errorf("drop: %d %v, want 400", code, body)
-	}
 	if len(asked) != 0 {
 		t.Fatalf("a refused request packed %v", asked)
 	}
@@ -81,8 +86,11 @@ func TestCallArchiveOffload(t *testing.T) {
 			t.Errorf("%s: %d %v", data, code, body)
 		}
 	}
-	if want := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC); len(asked) != 2 || !asked[0].Equal(want) {
-		t.Errorf("asked for %v, want %s", asked, want)
+	if want := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC); len(asked) != 2 || !asked[0].Equal(want) || dropped != 0 {
+		t.Errorf("asked for %v (%d drops), want %s", asked, dropped, want)
+	}
+	if code, body := call(server, `{"day":"2026-12-10","drop":true}`); code != http.StatusOK || body["success"] != true || dropped != 1 || len(asked) != 3 {
+		t.Errorf("drop: %d %v, %d drops, asked for %v", code, body, dropped, asked)
 	}
 	res, err = nil, &cold.Refusal{Reason: "no rows"}
 	if code, body := call(server, good); code != http.StatusConflict || body["error"] != "no rows" {

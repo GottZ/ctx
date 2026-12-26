@@ -57,6 +57,10 @@ type ArchiveReport struct {
 	Files []ArchiveFile `json:"files"`
 	// NotExcluded hold none that say so, and rows that do not say it.
 	NotExcluded []ArchiveFile `json:"not_excluded"`
+	// Unpublished are the files of days in the question's range that a packing
+	// run has open, or left when it was stopped: nobody knows yet what is in one,
+	// and any row of its day can be (openAttempt).
+	Unpublished []UnpublishedFile `json:"unpublished_files"`
 	// Unfinished: deletions that run now or stopped part-way, whatever was asked.
 	Unfinished []UnfinishedErasure `json:"unfinished_deletions"`
 }
@@ -97,6 +101,16 @@ type ArchiveFile struct {
 	Reachable bool              `json:"reachable"`
 	Copies    []ArchiveCopy     `json:"copies"`
 	Erasures  []ArchiveErasures `json:"open_erasures"`
+}
+
+// UnpublishedFile is a file that no deletion's orders name.
+type UnpublishedFile struct {
+	// Attempt is in the name of each of its files in archive.cold_dir.
+	Attempt    string    `json:"attempt"`
+	RangeStart time.Time `json:"range_start"`
+	RangeEnd   time.Time `json:"range_end"`
+	Part       int       `json:"part"`
+	StartedAt  time.Time `json:"started_at"`
 }
 
 // ArchiveCopy is one generation of a file in one place. The generations before
@@ -165,6 +179,9 @@ SELECT c.id::text, c.state, c.generation, c.range_start, c.range_end, c.part, c.
  WHERE ` + publishedFile + ` AND ($6::timestamptz IS NULL OR c.range_end > $6) AND ($7::timestamptz IS NULL OR c.range_start < $7)
  ORDER BY c.range_start, c.range_end, c.part`
 
+const reportUnpublishedSQL = `SELECT c.attempt::text, c.range_start, c.range_end, c.part, c.created_at FROM context_call_archive_cold c
+ WHERE ` + openAttempt + ` AND ($1::timestamptz IS NULL OR c.range_end > $1) AND ($2::timestamptz IS NULL OR c.range_start < $2) ORDER BY c.range_start, c.part`
+
 const reportCopiesSQL = `SELECT p.archive_id::text, p.generation, p.store_id::text, s.place, s.note, p.file_name, p.file_bytes, encode(p.file_sha256, 'hex'),
        p.state, p.note, p.checked_at, p.removed_at
   FROM context_call_archive_copies p JOIN context_call_archive_stores s ON s.id = p.store_id
@@ -231,7 +248,14 @@ func ReportCallArchive(ctx context.Context, pool *pgxpool.Pool, q ArchiveQuestio
 		if err := r.readFiles(ctx, tx, q, args); err != nil {
 			return fmt.Errorf("the catalog: %w", err)
 		}
-		rows, err := tx.Query(ctx, reportUnfinishedSQL)
+		rows, err := tx.Query(ctx, reportUnpublishedSQL, q.Since, q.Until)
+		if err != nil {
+			return err
+		}
+		if r.Unpublished, err = pgx.CollectRows(rows, pgx.RowToStructByPos[UnpublishedFile]); err != nil {
+			return fmt.Errorf("the packing runs: %w", err)
+		}
+		rows, err = tx.Query(ctx, reportUnfinishedSQL)
 		if err != nil {
 			return err
 		}

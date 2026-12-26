@@ -287,6 +287,10 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 			return nil, err
 		}
 	}
+	if res.DryRun && !unfiltered && c.Blocks == 0 && c.Blobs == 0 {
+		res.ColdArchives = &ColdArchives{} // as the run below, which has nothing to do
+		return res, nil
+	}
 	if res.DryRun {
 		res.ColdArchives, err = purgeWouldReach(ctx, pool, match, args, unfiltered, tenantID)
 		return res, err

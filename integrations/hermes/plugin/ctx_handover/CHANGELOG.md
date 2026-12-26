@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.13
+
+- **A program never finds a database here without its log**, whatever moment of a return it opens it in, also after the
+  plugin was stopped in the middle. 0.1.12 took the log out of its place before the database. A program that opened the
+  database in between saw it without what was written last. When it wrote to it then, the return stopped and the log came
+  back beside a database that had changed: what the program had saved was gone, or the database could not be read any
+  more. That took a write-ahead log that had travelled too, and a program in a moment that is very short in a repository
+  and longer in a large folder. The database leaves first now and comes back last, and its log has a second name while it
+  is on the way.
+- **A database a program has open is left alone, in every journal mode** (Linux): the project goes to a new folder. Until
+  now one that had a SQLite database open and had not read from it yet was no reason. When it read for the first time
+  after the return, it put its log beside the version that had arrived, and that one could not be read any more. A program
+  that had only read from a database without a write-ahead log went on with the old version until it was restarted, and
+  could not write.
+- When a program made a new database, or wrote to the old one, in that moment, nothing of the version from before goes
+  back beside it. The message names **all files of the version from before**, and in a folder without git they lie side by
+  side under names that belong together: open the first one and the program finds the others.
+- **What a program wrote to a version while a return was being taken back** is not deleted with that version when the
+  plugin was stopped there (repositories).
+- A repository in which git is told not to look at a database (`skip-worktree`, `assume-unchanged`): after a stop in the
+  middle, the next start finishes the return. It ended with a message about a program that was not there.
+- A folder the other machine deleted together with the database in it does not stay behind empty (repositories).
+
 ## 0.1.12
 
 - **A database is left alone when its log lies here and did not come back with it.** SQLite, DuckDB, LevelDB, RocksDB and

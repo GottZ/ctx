@@ -63,6 +63,14 @@ func holdEraseLock(ctx context.Context, tx pgx.Tx) error {
 // published, and one that is empty or expired has no file any more.
 const publishedFile = `c.state IN ('packed', 'cold')`
 
+// openAttempt is a file of the catalog c that a packing run has open. No order
+// names it. While the run goes on, that is right: before it publishes the file it
+// finds the deleted rows missing in the table and writes it anew. When it was
+// stopped, its file can be whole, readable and full of deleted rows until it is
+// removed (internal/callarchive/cold, Tidy). The catalog cannot tell the two
+// apart, so a deletion and the report say of either that it is there.
+const openAttempt = `c.state = 'packing' AND c.attempt IS NOT NULL`
+
 // archiveDeletion is one deletion as its orders name it: a purge, a clear or a
 // tenant delete, whatever number of transactions it takes.
 type archiveDeletion struct {
@@ -189,10 +197,15 @@ type ColdArchives struct {
 	Matched int64 `json:"matched"`
 	// Pending: those of them that an order still has to be applied to.
 	Pending int64 `json:"pending"`
+	// Unpublished: files a packing run has open, or left when it was stopped. No
+	// order names one, and it can hold rows of the deletion until the run writes
+	// it anew or it is removed (openAttempt).
+	Unpublished int64 `json:"unpublished"`
 }
 
 const (
-	countFilesSQL = `SELECT count(DISTINCT g.archive_id), count(DISTINCT g.archive_id) FILTER (WHERE g.applied_at IS NULL)
+	countAttemptsSQL = `SELECT count(*) FROM context_call_archive_cold c WHERE ` + openAttempt
+	countFilesSQL    = `SELECT count(DISTINCT g.archive_id), count(DISTINCT g.archive_id) FILTER (WHERE g.applied_at IS NULL), (` + countAttemptsSQL + `)
   FROM context_call_archive_erasures e JOIN context_call_archive_erasure_targets g ON g.erasure_id = e.id WHERE `
 	countDeletionFilesSQL = countFilesSQL + `e.deletion_id = $1::uuid`
 	countTenantFilesSQL   = countFilesSQL + `e.reason = 'tenant_delete' AND e.tenant_id = $1::uuid`
@@ -205,7 +218,7 @@ func coldArchives(ctx context.Context, pool *pgxpool.Pool, sql, id string) *Cold
 	have, err := haveErasures(ctx, pool)
 	c := &ColdArchives{}
 	if err == nil && have {
-		err = pool.QueryRow(ctx, sql, id).Scan(&c.Matched, &c.Pending)
+		err = pool.QueryRow(ctx, sql, id).Scan(&c.Matched, &c.Pending, &c.Unpublished)
 	}
 	if err != nil {
 		slog.Warn("call archive: the files a deletion reaches could not be counted; manage call-archive-report names them", "id", id, "error", err)
@@ -244,7 +257,7 @@ func purgeWouldReach(ctx context.Context, pool *pgxpool.Pool, match string, args
 	}
 	// Without a file there is nothing to walk the scope's blocks again for.
 	var published bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold c WHERE `+publishedFile+`)`).Scan(&published); err != nil || !published {
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold c WHERE `+publishedFile+`), (`+countAttemptsSQL+`)`).Scan(&published, &c.Unpublished); err != nil || !published {
 		return c, err
 	}
 	sql := fmt.Sprintf(purgeGoneSQL, match) + fmt.Sprintf(purgeFilesSQL, len(args)+1, len(args)+2)

@@ -230,8 +230,8 @@ var manageActions = map[string]manageAction{
 	// call-archive-clear (#677): the archive rows of the own tenant or of one
 	// owned scope (a server-admin: any), by the purge's reader rule.
 	"call-archive-clear": {tier: tierTenantAdmin, ownTenant: true, handle: (*ManageHandler).handleCallArchiveClear},
-	// call-archive-offload (#698): a file holds a day of every tenant's calls —
-	// server-admin only.
+	// call-archive-offload (#698): a file holds a day of every tenant's calls,
+	// and drop takes that day out of the table — server-admin only.
 	"call-archive-offload": {tier: tierServerAdmin, handle: (*ManageHandler).handleCallArchiveOffload},
 	// call-archive-report (#698): the index of a file names everybody whose
 	// calls are in it — server-admin only.

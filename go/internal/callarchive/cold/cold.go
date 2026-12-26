@@ -1,10 +1,12 @@
-// Package cold packs a day of the call archive (context_call_archive) into a
-// .ctxarc file (issue #698). This is the first half of taking old days out of
-// the table: the file is written, checked and entered in the catalog
-// (migration 216) as "packed", and every row stays in the table. Dropping a
-// packed day is a later release's.
+// Package cold takes old days of the call archive (context_call_archive) out
+// of the table and into files (issue #698), in two steps that are asked for one
+// by one. Pack writes a day into a .ctxarc file, checks it and enters it in the
+// catalog (migration 216) as "packed"; every row stays in the table. Drop reads
+// that file whole once more and takes the day out of the table; its rows are in
+// the file alone from then on, and the catalog says "cold". So a row is at any
+// time in the table, or in a file that is cold.
 //
-// # A run
+// # Packing
 //
 // Pack takes one UTC day, which is one chunk of the table, through six steps:
 //
@@ -23,24 +25,52 @@
 //
 // A run that stops anywhere before the end of step 6 leaves the table as it was
 // and the catalog without a published file. The names of what it left in the
-// directory follow from the attempt's catalog row, and the next run removes
-// exactly those files before it begins.
+// directory follow from the attempt's catalog row, and exactly those files are
+// removed by the next run before it begins, or by Tidy, which ctxd calls at its
+// start and before each run of the archive's janitor. Until then the file of
+// step 3 can be read and holds rows that are deleted meanwhile, so deletions
+// and the report say that it is there (internal/store).
+//
+// # Dropping
+//
+// Drop takes a packed day, whose copy in this directory the catalog has as
+// present, through four steps:
+//
+//  1. the file is read whole, without a lock: its checksum is the catalog's, and
+//     of each row its id and a digest of its content stay in memory
+//  2. the rows of the day are read from the table and held against the digests
+//  3. rows of the file that the table does not have have to be named by an
+//     erasure order for this file; one that none names was taken away behind the
+//     catalog's back, and the day stays
+//  4. the dropping transaction: the erase lock, then the file's catalog row, then
+//     the chunk; the rows are held against the file once more, by id and
+//     version; those that came after the file was read are set aside, the chunk is
+//     dropped, they are put back, and the state becomes cold
+//
+// Nothing of it lasts unless the COMMIT does. A row that is deleted or changed
+// between steps 1 and 4 starts Drop anew. A file found damaged or gone is
+// entered as that, and its day stays in the table.
 //
 // # Two locks
 //
 // The run lock ("ctx:archive-cold-run") belongs to the session of a
-// connection and lasts for the run: one instance packs at a time. If the
+// connection and lasts for the run: one instance packs or drops at a time. If the
 // connection ends, the lock is free, and the run it belonged to stops. Should it
 // go on for a moment, it does so under its own attempt id, which is in the names
 // of its files and which step 6 looks for in the catalog.
 //
-// The erase lock ("ctx:archive-erase") belongs to the publishing transaction,
-// exclusively. Every deletion of archive rows holds it, shared, from before
+// The erase lock ("ctx:archive-erase") belongs to the publishing and to the
+// dropping transaction, exclusively. Every deletion of archive rows holds it, shared, from before
 // its first look at the rows to its commit
 // (internal/store/call_archive_erasure.go). So a deletion lies wholly before the
 // publication, and then the file has rows the table has not and is written
 // anew, or wholly after it, and then it finds the file in the catalog and names
 // it in its order. A run never holds it while it reads or writes files.
+//
+// Of a published file the erase lock comes before its catalog row, and both
+// before the chunk. A deletion holds the first and asks for the second (the key
+// its orders refer to); one that waited for the lock behind a chunk that is
+// being dropped would not see the rows that are put back.
 //
 // Source: https://github.com/GottZ/ctx
 package cold
@@ -49,15 +79,17 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/callarchive/record"
 )
 
-// The two locks (package comment). Both sides of the erase lock use these two
-// keys; the shared one is eraseLockSQL of internal/store.
+// The run lock (package comment). The erase lock is record.EraseLockSQL; the
+// shared side of it is eraseLockSQL of internal/store.
 const (
 	tryRunLockSQL     = `SELECT pg_try_advisory_lock(hashtext('ctx:archive-cold-run'), 0)`
 	releaseRunLockSQL = `SELECT pg_advisory_unlock(hashtext('ctx:archive-cold-run'), 0)`
-	eraseLockSQL      = `SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0)`
 )
 
 // Options are what a run works with.
@@ -81,6 +113,10 @@ type testHooks struct {
 	// publishing runs within step 6, under the erase lock, when the file has been
 	// held against the table and nothing is written yet.
 	publishing func()
+	// dropped runs when step n of Drop has ended; within the transaction, tx is
+	// set: 4 under the erase lock and the chunk's, 5 when the chunk is dropped, 6
+	// with everything done but the COMMIT; 7 comes after it.
+	dropped func(n int, tx pgx.Tx) error
 	// disk wraps what the run does to its directory.
 	disk func(disk) disk
 }
@@ -92,19 +128,36 @@ func (h testHooks) step(n int, a attempt) error {
 	return h.after(n, a)
 }
 
+func (h testHooks) dropStep(n int, tx pgx.Tx) error {
+	if h.dropped == nil {
+		return nil
+	}
+	return h.dropped(n, tx)
+}
+
 // Refusal is a run that was not begun, or not ended, for a reason an operator
 // can act on. The table is as it was.
-type Refusal struct{ Reason string }
+type Refusal struct {
+	Reason string
+	// Busy: nothing is wrong, something holds the archive now. It is then a
+	// record.ErrBusy.
+	Busy bool
+}
 
-func (r *Refusal) Error() string { return r.Reason }
+func (r *Refusal) Error() string        { return r.Reason }
+func (r *Refusal) Is(target error) bool { return r.Busy && target == record.ErrBusy }
 
 func refuse(format string, args ...any) error {
 	return &Refusal{Reason: fmt.Sprintf(format, args...)}
 }
 
+func busy(format string, args ...any) error {
+	return &Refusal{Reason: fmt.Sprintf(format, args...), Busy: true}
+}
+
 // Result is the packed file of a day as the catalog has it.
 type Result struct {
-	// AlreadyPacked: the file was there before this run, which wrote nothing.
+	// AlreadyPacked: the file was there before this run, which wrote no file.
 	AlreadyPacked bool   `json:"already_packed"`
 	ID            string `json:"id"`
 	State         string `json:"state"`
@@ -118,6 +171,7 @@ type Result struct {
 	RangeStart time.Time  `json:"range_start"`
 	RangeEnd   time.Time  `json:"range_end"`
 	PackedAt   time.Time  `json:"packed_at"`
+	ColdAt     *time.Time `json:"cold_at,omitempty"`
 	Rows       int64      `json:"rows"`
 	FirstRow   *time.Time `json:"first_row"`
 	LastRow    *time.Time `json:"last_row"`
@@ -125,10 +179,29 @@ type Result struct {
 	PlainBytes int64      `json:"plain_bytes"`
 	SHA256     string     `json:"sha256"`
 	// LateRows are rows of the day that came after the file was read, as of
-	// PackedAt: no file holds them, the table does.
+	// PackedAt, or of ColdAt once the day is cold: no file holds them, the table
+	// does.
 	LateRows int64 `json:"late_rows"`
-	// Run is what this run did; nil when it wrote nothing.
-	Run *RunStats `json:"run,omitempty"`
+	// Run is what this run did; nil when it wrote nothing. Drop is what it took
+	// to drop the day; nil when this run did not.
+	Run  *RunStats  `json:"run,omitempty"`
+	Drop *DropStats `json:"drop,omitempty"`
+
+	store, copy string // the place of the file, and its state there
+}
+
+// DropStats is the account of a run that dropped a day.
+type DropStats struct {
+	// ErasedRows are rows of the file that the table did not have any more; an
+	// erasure order names the file for each.
+	ErasedRows int64 `json:"erased_rows"`
+	// The time to read the file, to hold the table's rows against it, to wait for
+	// the locks of the dropping transaction, and how long that held the erase lock
+	// then.
+	VerifyMS  int64 `json:"verify_ms"`
+	CompareMS int64 `json:"compare_ms"`
+	WaitMS    int64 `json:"wait_ms"`
+	LockMS    int64 `json:"lock_ms"`
 }
 
 // RunStats is the account of a run that packed.

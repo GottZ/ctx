@@ -109,6 +109,15 @@ type Options struct {
 	Slots         int           // concurrent inserts (defaultSlots)
 	InsertTimeout time.Duration // per insert (defaultInsertTimeout)
 	JanitorEvery  time.Duration // janitor interval (defaultJanitorEvery)
+
+	// Tidy runs before each run of the janitor, the first one at the start:
+	// what a packing run that was stopped has left (cold.Tidy). DropPacked
+	// takes the packed day that begins at day out of the table once its file
+	// is checked (cold.Worker.Drop); its error says why the day stays, ErrBusy
+	// for as long as something holds the archive. Both nil: this instance has
+	// no directory for the archive's files.
+	Tidy       func(ctx context.Context) error
+	DropPacked func(ctx context.Context, day time.Time) error
 }
 
 const (
@@ -127,11 +136,12 @@ const (
 	// DefaultInsertTimeout bounds one insert, gate included; a COMMIT whose
 	// answer it cuts off is asked about afterwards (committed).
 	defaultInsertTimeout = 5 * time.Second
-	// LockWait bounds the wait of what locks the archive against deletions and
-	// inserts, the janitor's drop and the packer's publication
-	// (internal/callarchive/cold): who asks for the lock behind it waits as long.
+	// LockWait bounds the wait of a transaction that locks the archive against
+	// deletions and inserts, for all its locks together (Locks): the drop of a
+	// day, one a transaction, here and in internal/callarchive/cold, and the
+	// publication of a file there. Who asks for a lock behind it waits as long.
 	// It is half of what an insert may take, so the wait and the work under the
-	// lock together stay below it.
+	// locks together stay below it.
 	LockWait = defaultInsertTimeout / 2
 	// defaultJanitorEvery is the janitor's interval.
 	defaultJanitorEvery = 10 * time.Minute
@@ -164,6 +174,16 @@ type Stats struct {
 	Chunks       int    `json:"chunks"`
 	ChunksRead   int    `json:"chunks_read"`
 	JanitorError string `json:"janitor_error,omitempty"`
+	// DropsSkipped counts the drops of a day that was due which gave up behind
+	// something that held the archive, LastDropSkipped is the last of them: the
+	// next run tries again.
+	DropsSkipped    int64      `json:"drops_skipped"`
+	LastDropSkipped *time.Time `json:"last_drop_skipped,omitempty"`
+	// DaysKept: days that were due at the janitor's last run and stay in the
+	// table, because the archive has a file of them that did not pass its check
+	// or cannot be read by this instance, or because their rows came after it
+	// (the log says which).
+	DaysKept int `json:"days_kept"`
 }
 
 type counters struct {
@@ -172,6 +192,7 @@ type counters struct {
 	skippedTenant, skippedPipeline, skippedOff          atomic.Int64
 	skippedGone, skippedConsumer                        atomic.Int64
 	teeOffMemory, chunksDropped, strataLost             atomic.Int64
+	dropsSkipped                                        atomic.Int64
 }
 
 // Recorder is the archive's tap and writer.
@@ -221,6 +242,8 @@ type Recorder struct {
 	// read, under it. measured: one measurement succeeded; unmeasured: the
 	// writer waited for one in vain and waits no more.
 	janitorRun sync.Mutex
+	// kept are the days the janitor had to leave in the table, under janitorRun.
+	kept       map[time.Time]keptDay
 	measureRun chan struct{}
 	chunkCache map[string]chunkSums
 	measured   atomic.Bool
@@ -250,7 +273,7 @@ func New(opts Options) *Recorder {
 		// Only invalid options fail here; the options above are constant.
 		panic("record: zstd encoder: " + err.Error())
 	}
-	r := &Recorder{opts: opts, enc: enc, now: time.Now, encoders: make(chan *zstd.Encoder, opts.Slots), measureRun: make(chan struct{}, 1)}
+	r := &Recorder{opts: opts, enc: enc, now: time.Now, encoders: make(chan *zstd.Encoder, opts.Slots), measureRun: make(chan struct{}, 1), kept: map[time.Time]keptDay{}}
 	r.account.limit = opts.AccountBytes
 	r.budget.base = map[string]int64{}
 	r.budget.since = map[string]int64{}
@@ -315,6 +338,12 @@ func (r *Recorder) Stats() Stats {
 		JanitorError:       j.err,
 		Chunks:             j.chunks,
 		ChunksRead:         j.chunksRead,
+		DropsSkipped:       r.cnt.dropsSkipped.Load(),
+		DaysKept:           j.daysKept,
+	}
+	if !j.skipped.IsZero() {
+		k := j.skipped
+		s.LastDropSkipped = &k
 	}
 	if !j.oldest.IsZero() {
 		o := j.oldest

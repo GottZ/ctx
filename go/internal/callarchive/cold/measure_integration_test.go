@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -141,7 +143,7 @@ func (f *packFixture) largeRows(t testing.TB, n int) {
 // TestPackCostChild is the process TestPackCost measures.
 func TestPackCostChild(t *testing.T) {
 	if os.Getenv("PACK_COST_DSN") == "" {
-		t.Skip("a child of TestPackCost")
+		t.Skip("a child of TestPackCost or TestDropCost")
 	}
 	pool, err := pgxpool.New(context.Background(), os.Getenv("PACK_COST_DSN"))
 	if err != nil {
@@ -160,7 +162,7 @@ func TestPackCostChild(t *testing.T) {
 			report(n)
 		}
 		return nil
-	}}}, Request{Day: packDay}, &out)
+	}, dropped: func(n int, _ pgx.Tx) error { report(n); return nil }}}, Request{Day: packDay, Drop: os.Getenv("PACK_COST_DROP") != ""}, &out)
 	fmt.Fprintf(os.Stderr, "line limit %d MiB, answer %s, error %v\n", memory>>20, out.String(), err)
 }
 
@@ -202,5 +204,64 @@ func TestPackCost(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+// TestDropCost measures the drop of such a day in a process of its own, and what
+// waits for it: inserts into the day and into the one after, and deletions (here
+// the lock each of them asks for first). 500 rows of the day came late. By hand,
+// as TestPackCost.
+func TestDropCost(t *testing.T) {
+	if os.Getenv("PACK_COST") == "" {
+		t.Skip("a measurement; set PACK_COST=1")
+	}
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.bigDay(t, 24000)
+	// Each in a child: the peak of one starts at what its parent has taken.
+	child := func(drop string) ([]byte, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPackCostChild$", "-test.v") //nolint:gosec // G204: the test binary itself
+		cmd.Env = append(os.Environ(), "PACK_COST_DSN="+f.dsn, "PACK_COST_DIR="+f.dir, "PACK_COST_CONTAINER=1536", "PACK_COST_SERVER=768", "PACK_COST_DROP="+drop)
+		return cmd.CombinedOutput()
+	}
+	if out, err := child(""); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for i := range 500 {
+		f.row(t, packDay.Add(time.Hour), i)
+	}
+	stop := make(chan struct{})
+	var wait sync.WaitGroup
+	worst := map[string]*atomic.Int64{}
+	for name, sql := range map[string]string{
+		"an insert into the day":       `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ('2026-12-10T05:00Z', 'pk', '{pk-late}')`,
+		"an insert into the day after": `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ('2026-12-11T05:00Z', 'pk', '{pk-late}')`,
+		"a deletion":                   `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`,
+	} {
+		most := &atomic.Int64{}
+		worst[name] = most
+		wait.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(3 * time.Millisecond):
+				}
+				began := time.Now()
+				if _, err := f.pool.Exec(ctx, sql); err != nil {
+					t.Errorf("%s: %v", name, err)
+				}
+				most.Store(max(most.Load(), int64(time.Since(began))))
+			}
+		})
+	}
+	began := time.Now()
+	out, err := child("1")
+	took := time.Since(began)
+	close(stop)
+	wait.Wait()
+	t.Logf("%.1f s (%v)\n%s", took.Seconds(), err, out)
+	for name, most := range worst {
+		t.Logf("%s waited %s at most", name, time.Duration(most.Load()))
 	}
 }

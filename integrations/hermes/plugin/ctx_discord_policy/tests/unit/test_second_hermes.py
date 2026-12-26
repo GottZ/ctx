@@ -475,7 +475,7 @@ def test_the_second_hermes_gets_the_model_and_no_key_in_a_file(world):
     assert ours["model"]["max_tokens"] == 5 and ours["custom_providers"][0]["key_env"] == "NAME"
     assert ours["custom_providers"][0]["api_key"] == "${OPENROUTER_API_KEY}"
     assert "discord" not in ours and "mcp_servers" not in ours and ours["plugins"] == {
-        "enabled": ["ctx_discord_policy_history"], "auto_apply": False}
+        "enabled": ["ctx_discord_policy_history"], "auto_apply": False, "stream_reasoning_deltas": True}
     assert ours["platform_toolsets"] == {"api_server": ["ctx_discord_policy", "no_mcp"]} and made["files"]["SOUL.md"] == "You are kind.\n"
     assert ours["auxiliary"]["title_generation"]["enabled"] is False and ours["curator"]["enabled"] is False
     assert ours["kanban"]["dispatch_in_gateway"] is False and ours["memory"]["memory_enabled"] is False
