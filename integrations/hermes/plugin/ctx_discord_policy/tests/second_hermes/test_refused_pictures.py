@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -79,7 +80,9 @@ def test_whoever_wrote_is_told_once_and_everybody_goes_on(run, scenario):
     said = [turn["said"] for turn in run[scenario]]
     assert all("heard" in answer for answer in said) and sum(LEFT_OUT in answer for answer in said) == 1
     first = next(turn for turn in run[scenario] if LEFT_OUT in turn["said"])
-    assert first["requests"][-1] == 0 and "You are asked without them" in first["last"]
+    assert first["requests"][-1] == 0
+    if scenario != "broken off":                # there Hermes asks the model to go on, in words of its own
+        assert "You are asked without them" in first["last"]
     after = run[scenario][run[scenario].index(first) + 1:]
     assert after and all(turn["requests"] == [int(scenario == "one of two")] for turn in after)
 
@@ -103,7 +106,9 @@ def test_one_that_was_taken_before_is_left_out_after_two_answers_that_were_none(
 
 
 def test_one_that_is_too_large_is_made_smaller_as_hermes_does(run):
-    assert all(turn["said"].startswith("heard") and turn["requests"] == [1, 1] and LEFT_OUT not in turn["said"]
+    """With each message anew before Hermes 1.0; since then it keeps the smaller one."""
+    assert run["too large"][0]["requests"] == [1, 1]
+    assert all(turn["said"].startswith("heard") and turn["requests"][-1] == 1 and LEFT_OUT not in turn["said"]
                for turn in run["too large"])
 
 
@@ -118,3 +123,14 @@ def test_a_provider_that_takes_nothing_does_not_cost_the_pictures(run, scenario)
     """They are there again once it is back, and nobody was told that they are not."""
     assert run[scenario][-1]["requests"] == [2] and run[scenario][-1]["said"].startswith("heard")
     assert not [turn for turn in run[scenario] if LEFT_OUT in turn["said"]]
+
+
+def test_what_the_plugin_knows_of_hermes_is_so(source):
+    from dsp.second import pictures
+
+    def text(file):
+        return (source / file).read_text(encoding="utf-8")
+    assert int(re.search(r'"api_max_retries": (\d+)', text("hermes_cli/config_defaults.py"))[1]) == pictures.ATTEMPTS
+    assert f'PARTIAL_STREAM_STUB_ID = "{pictures.CUT_OFF}"' in text("hermes_constants.py")
+    reasons = set(re.findall(r'^    (\w+) = "\1"', text("agent/error_classifier.py"), re.MULTILINE))
+    assert pictures.GIVES_UP - reasons <= {"region_blocked"}            # which there is since 1.1

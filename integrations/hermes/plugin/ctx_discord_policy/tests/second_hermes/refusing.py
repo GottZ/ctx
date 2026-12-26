@@ -185,7 +185,7 @@ if __name__ == "__main__":
                       HOME=str(whole.FOLDER / "home"), HERMES_DISABLE_LAZY_INSTALLS="1")
     (whole.FOLDER / "home").mkdir(exist_ok=True)
     edit_config(whole.ROOT, lambda doc: doc["plugins"]["entries"]["ctx_discord_policy"]["settings"].update(
-        member_folder_mb=int(os.environ.get("FOLDER_MB") or 600), member_turn_seconds=30))
+        member_folder_mb=int(os.environ.get("FOLDER_MB") or 1000), member_turn_seconds=30))
     logging.basicConfig(level=logging.INFO, filename=str(whole.FOLDER / "gateway.log"))
     server = standin_model._Server(("127.0.0.1", int(sys.argv[3])), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
