@@ -103,7 +103,9 @@ func TestCallArchivePackProcess(t *testing.T) {
 
 // TestStoppedPackingGoesAtTheStart (review of #911, M1): what a packing run that
 // was killed left in archive.cold_dir is removed when ctxd starts, by the
-// janitor's first run. Without the setting ctxd does not touch the directory.
+// janitor's first run, unless the table has no row of its day: then it can be the
+// only copy (H1 of the review of #917). Without the setting ctxd does not touch the
+// directory.
 func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
@@ -124,10 +126,18 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		setting string
-		gone    bool
-	}{{"", false}, {dir, true}} {
+		setting   string
+		row, gone bool
+	}{{"", true, false}, {dir, false, false}, {dir, true, true}} {
 		t.Setenv("CTX_ARCHIVE_COLD_DIR", c.setting)
+		if _, err := pool.Exec(ctx, `DELETE FROM context_call_archive WHERE created_at < $1`, day); err != nil {
+			t.Fatal(err)
+		}
+		if c.row {
+			if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'pk', '{private}')`, day.Add(-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		var rec *record.Recorder
 		func() {
 			run, stop := context.WithCancel(ctx)
@@ -139,7 +149,7 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 			}
 		}()
 		if _, err := os.Stat(left); os.IsNotExist(err) != c.gone {
-			t.Errorf("CTX_ARCHIVE_COLD_DIR=%q: %v", c.setting, err)
+			t.Errorf("CTX_ARCHIVE_COLD_DIR=%q, a row in the table %v: %v", c.setting, c.row, err)
 		}
 	}
 	if _, err := cold.Drop(ctx, cold.Options{Pool: pool, Dir: dir}, day); err != nil {
