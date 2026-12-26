@@ -10,13 +10,15 @@ import io
 import json
 import os
 import re
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [os.environ["HERMES_SRC"], str(HERE.parents[1])]
 WIDE, HIGH = 8128, 4096         # above what the provider is said to take, so that Hermes begins
-KINDS = {"png, transparent": ("RGBA", "PNG", {}), "png": ("RGB", "PNG", {}), "gif": ("P", "GIF", {}),
+KINDS = {"png, transparent": ("RGBA", "PNG", {"anew": 1}), "png": ("RGB", "PNG", {"anew": 1}), "gif": ("P", "GIF", {}),
          "jpeg": ("RGB", "JPEG", {"quality": 10}), "jpeg, four colours": ("CMYK", "JPEG", {"quality": 1}),
          "jpeg, in passes": ("CMYK", "JPEG", {"quality": 1, "progressive": True, "subsampling": 0}),
          "webp": ("RGB", "WEBP", {"quality": 1, "method": 0}), "webp, transparent": ("RGBA", "WEBP", {"lossless": True, "quality": 0})}
@@ -29,6 +31,14 @@ def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
     """Noise that comes again and again."""
     from PIL import Image
 
+    if how.pop("anew", 0):                              # every row is the one above and a bit: small in a file that says it so
+        high, each, rows = HIGH, len(mode), zlib.compressobj(9)
+        wide = min(WIDE, 32_500 // each)                # a row further back than that it cannot refer to
+        row = b"\2" + bytes(65 + n % 127 for n in os.urandom(wide * each))
+        out = b"".join([*(rows.compress(row * 64) for _ in range(high // 64)), rows.flush()])
+        return b"\x89PNG\r\n\x1a\n" + b"".join(
+            struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data)) for name, data in (
+                (b"IHDR", struct.pack(">IIBBBBB", wide, high, 8, {3: 2, 4: 6}[each], 0, 0, 0)), (b"IDAT", out), (b"IEND", b"")))
     if thin := how.pop("thin", 0):
         Image.frombytes(mode, (thin, HIGH * 4), os.urandom(thin * HIGH * 16)).save(out := io.BytesIO(), kind)
         return out.getvalue()
@@ -73,6 +83,6 @@ if __name__ == "__main__":
     from PIL import Image
 
     said, before = memory.unpacks(url.encode()), size("VmSize")
-    assert Image.core.get_block_size() == memory.BLOCK
+    assert Image.core.get_block_size() == memory.BLOCK and memory._beginning(data)[:2] == Image.open(io.BytesIO(data)).size
     done = smaller(messages, max_dimension=8000)
     print(json.dumps({"said": said, "took": size("VmPeak") - before, "done": done, "file": len(data)}))

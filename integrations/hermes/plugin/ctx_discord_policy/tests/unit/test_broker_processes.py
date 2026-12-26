@@ -111,21 +111,36 @@ def test_a_slow_answer_is_stopped_and_the_process_kept(world):
 
 
 def test_an_answer_that_does_not_stop(make):
-    """Its own refusal comes in time; the other conversation's answer in the same process is interrupted, and both go
-    on in the next one with what they knew."""
+    """Its own refusal comes in time. The process answers and works, so it ends only after as long again: an answer that another
+    conversation waits for then is interrupted, and both go on in the next one with what they knew."""
     world = make({"member_turn_seconds": 8})
     world.broker.start()
     before = world.until("up", 20)
     world.ask("one", "hang")
     hanging = world.ask_meanwhile("HANG", "hang")
+    first = hanging.answer(12)
     time.sleep(7)                                       # its own time limit is later than the other's end
     beside = world.ask_meanwhile("SLOW 60", "beside")
-    first, second = hanging.answer(10), beside.answer(10)
+    second = beside.answer(10)
     assert "took too long" in first["text"] and first["seconds"] < 9.5
     assert "interrupted" in second["text"] and second["done"]
     assert world.until("up", 10, starts=2)["pid"] != before["pid"]
     assert world.ask("two", "hang")["text"] == "heard 3"
     assert world.ask("two", "beside")["text"] == "heard 2"
+
+
+def test_an_answer_that_works_on_and_holds_up_nobody_is_let_come_to_its_end(make):
+    """As while Hermes makes pictures smaller, in which it cannot be stopped: the others have their answers meanwhile, and it is the
+    same process all the time. Its own refusal comes in time."""
+    world = make({"member_turn_seconds": 12})
+    world.broker.start()
+    before = world.until("up", 20)
+    working = world.ask_meanwhile("WORK 22", "work")
+    time.sleep(12 + 0.5 + 5 - 3)                        # until shortly before it was the end of all of them
+    beside = world.ask_meanwhile("SLOW 6", "beside")
+    assert "took too long" in working.answer(10)["text"] and beside.answer(20)["text"].startswith("heard")
+    time.sleep(3)
+    assert world.status()["pid"] == before["pid"] and world.ask("next", "work")["text"].startswith("heard")
 
 
 @pytest.mark.parametrize("settings,at_least,at_most", [({"member_turn_seconds": 60}, 5, 12), ({}, 5, 6.5)])

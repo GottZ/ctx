@@ -1322,7 +1322,7 @@ What happens then:
   the model has taken one before or somebody wrote those words: Hermes would send none any more. What the provider said is in the
   log.
 - **A picture of very many pixels ends the second Hermes for nobody.** Hermes makes a picture smaller where the provider refuses
-  it as too large, and unpacks it for that, whatever its file takes. So how large it is is read from its beginning before that, and
+  it as too large, and unpacks it for that, whatever its file takes. So the plugin reads its size from its beginning before that, and
   Hermes gets to do it only where that fits into the memory its process has left, with what others are unpacking at that moment
   and with room for a message. There is no number of pixels in the settings: with more memory (`member_memory_mb`) larger ones
   fit. All the pictures of one request count together, as Hermes unpacks one after the other and nobody can stop it meanwhile. Whoever sent
@@ -1541,7 +1541,8 @@ What there is on your machine then:
 - **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
   and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
   answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members
-  who waited for an answer from it are asked to try again. `dsp/broker/settings.py` has all of the settings, with what
+  who waited for an answer from it are asked to try again. That is after 30 seconds more, or, while its process works and answers,
+  as when Hermes makes pictures smaller, after as long again as an answer may take. `dsp/broker/settings.py` has all of the settings, with what
   most of them were measured on.
 
 Tested on Linux only.

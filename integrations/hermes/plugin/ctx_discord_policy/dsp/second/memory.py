@@ -34,7 +34,6 @@ import base64
 import contextlib
 import errno
 import gc
-import io
 import logging
 import math
 import mmap
@@ -42,7 +41,6 @@ import os
 import re
 import threading
 import time
-import warnings
 from typing import Any, Callable, Iterator, Optional
 
 logger = logging.getLogger("ctx_discord_policy")
@@ -51,13 +49,15 @@ NO_MEMORY = 71                      # how it ends itself: EX_OSERR, "cannot fork
 NO_THREAD = "can't start new thread"                    # as Python says it, in a RuntimeError with nothing else in it
 MOST = 10_000_000                   # bytes of a message Hermes takes (its MAX_REQUEST_BYTES)
 # Bytes for each pixel at the most, while Hermes makes a picture smaller (``tools/vision_tools.py:_resize_image_for_vision``), with
-# Pillow 13.0.0: measured, and one more; the suite holds them against every Hermes it runs with. One with transparency is there
-# twice, half as wide, and half as high as well; a WebP twice in its decoder besides, and as what comes from that; a JPEG written
-# in several passes has its coefficients beside it.
-WITH_ALPHA, WEBP, IN_PASSES, OTHER = 12, 17, 14, 9
+# Pillow 13.0.0: measured, and one more; the suite holds them against every Hermes it runs with. A PNG is there once, and what is
+# written of it four times over, of which nothing need be saved for all that its file is small; a WebP twice in its decoder, and as
+# what comes from that; a JPEG written in several passes has its coefficients beside it.
+WITH_ALPHA, PNG, WEBP, IN_PASSES, OTHER = 22, 16, 17, 14, 9
 LEAST = 64                          # pixels: narrower than that it makes none, so it makes a thin one larger before it gives up
 WRITTEN = 16                        # and for each byte of its file: what Hermes writes of it, in all the forms it has that in
 PASSES = 100                        # of a JPEG. Encoders make 10 to 20; each goes through the whole picture, also one of 200 bytes
+PARTS = 1000                        # and before the first one: a profile of colours can have 255. Pillow puts them together one by
+                                    # one, and takes half a minute for a file full of them
 BLOCK = 64 << 20                    # as Pillow gets its memory. In pieces above 32 MiB the C library gives each back by itself
                                     # (glibc: DEFAULT_MMAP_THRESHOLD_MAX); with Pillow's 16 every picture left some of its behind
 _MARKER = re.compile(rb"\xff[^\x00\x01\xd0-\xd8\xff]")          # in a JPEG, but for those that stand alone and those within a pass
@@ -141,9 +141,9 @@ def room_for(size: int, beside: int = 0) -> bool:
 
 
 def unpacks(picture: bytes) -> float:
-    """How many bytes Hermes takes at the most to make this picture smaller: of its beginning, nothing is unpacked here.
-    ``picture``: as it stands in a request. 0 where Hermes does not get to unpack it either, infinite where it would not get to an
-    end with it."""
+    """How many bytes Hermes takes at the most to make this picture smaller: of its beginning, nothing is unpacked here, and Pillow
+    is not asked, as some pictures keep that at their beginning for half a minute. ``picture``: as it stands in a request. 0 where it
+    is none, infinite where Hermes would not get to an end with it."""
     data = picture
     with contextlib.suppress(Exception):                # another Pillow, or none
         from PIL import Image
@@ -152,52 +152,65 @@ def unpacks(picture: bytes) -> float:
     try:
         if data[:5] == b"data:" or data[:4] not in (b"\x89PNG", b"GIF8", b"RIFF") and data[:3] != b"\xff\xd8\xff":
             data = base64.b64decode(data.partition(b",")[2] if data[:5] == b"data:" else data)
-        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":           # Pillow asks for its decoder's memory before it says how
-            return _pixels(*_canvas(data), WEBP) + len(data) * WRITTEN          # large one is
-        from PIL import Image
-
-        file = io.BytesIO(data)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            found = Image.open(file)                    # its size and its kind, and no more
-        each, passes = WITH_ALPHA if "A" in found.mode and found.format == "PNG" else OTHER, 1
-        if data[:2] == b"\xff\xd8":
-            passes = _passes(data, file.tell())
-            each = IN_PASSES if passes > 1 or found.info.get("progressive") else OTHER
-        return math.inf if passes > PASSES else _pixels(found.width, found.height, each) + len(data) * WRITTEN
+        width, height, each = _beginning(data)
+        if each == math.inf:
+            return each
+        # Of a thin picture those pixels that Hermes makes of it, and it writes more of these than there were in the file
+        larger = max(1.0, LEAST / max(1, min(width, height))) ** 2
+        pixels = int(width * height * larger)
+        return pixels * (each if larger == 1 else each + WRITTEN) + len(data) * WRITTEN if pixels else 0
     except MemoryError:
         return math.inf
-    except Exception:                                   # noqa: BLE001 -- no Pillow, no picture, or one with more than Pillow opens
+    except (ValueError, IndexError):
         return 0
 
 
-def _pixels(width: int, height: int, each: int) -> int:
-    """What they take, at ``each`` for one. Of a thin picture those that Hermes makes of it, and it writes more of these than there
-    were in the file."""
-    larger = max(1.0, LEAST / max(1, min(width, height))) ** 2
-    return int(width * height * larger * (each if larger == 1 else each + WRITTEN))
+def _beginning(data: bytes) -> tuple[int, int, float]:
+    """How wide and how high a picture is, and what each pixel takes; three times 0 where it is none. Of a file that says its size
+    more than once, the largest."""
+    if data[:4] == b"\x89PNG":
+        found, at = [(0, 0, 0.0)], 8
+        while data[at + 4:at + 8] not in (b"IDAT", b""):
+            if data[at + 4:at + 8] == b"IHDR":
+                found.append((int.from_bytes(data[at + 8:at + 12], "big"), int.from_bytes(data[at + 12:at + 16], "big"),
+                              WITH_ALPHA if data[at + 17] & 4 else PNG))
+            at += 12 + int.from_bytes(data[at:at + 4], "big")
+        return max(found, key=lambda one: one[0] * one[1] * one[2])
+    if data[:4] == b"GIF8":
+        width, height = int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+        at = 13 + (3 << (data[10] & 7) + 1 if data[10] & 0x80 else 0)
+        while data[at] == 0x21:                         # what is said before the first picture in it
+            at += 2
+            while data[at]:
+                at += 1 + data[at]
+            at += 1
+        left, top, wide, high = (int.from_bytes(data[at + n:at + n + 2], "little") for n in (1, 3, 5, 7))
+        return max(width, left + wide), max(height, top + high), OTHER
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        kind, sizes = data[12:16], int.from_bytes(data[21:25], "little")
+        if kind == b"VP8X":
+            return int.from_bytes(data[24:27], "little") + 1, int.from_bytes(data[27:30], "little") + 1, WEBP
+        if kind == b"VP8L":
+            return (sizes & 0x3fff) + 1, (sizes >> 14 & 0x3fff) + 1, WEBP
+        return int.from_bytes(data[26:28], "little") & 0x3fff, int.from_bytes(data[28:30], "little") & 0x3fff, WEBP
+    return _jpeg(data) if data[:2] == b"\xff\xd8" else (0, 0, 0)
 
 
-def _passes(jpeg: bytes, at: int) -> int:
-    """How often a JPEG goes through its picture. ``at``: behind the marker of the first time."""
-    passes = 1
-    while found := _MARKER.search(jpeg, at):
-        kind, at = jpeg[found.end() - 1], found.end()
-        if kind == 0xd9:                                # its end; what follows is another one, as phones put it there
+def _jpeg(data: bytes) -> tuple[int, int, float]:
+    """The same of a JPEG, up to its end: what follows is another one, as phones put it there."""
+    width = height = passes = parts = at = 0
+    in_passes = False
+    while found := _MARKER.search(data, at):
+        kind, at = data[found.end() - 1], found.end()
+        if kind == 0xd9 or passes > PASSES or parts > PARTS:
             break
-        passes += kind == 0xda
-        at += int.from_bytes(jpeg[at:at + 2], "big")
-    return passes
-
-
-def _canvas(webp: bytes) -> tuple[int, int]:
-    """How wide and how high a WebP is, as it says at its beginning."""
-    kind, at = webp[12:16], int.from_bytes(webp[21:25], "little")
-    if kind == b"VP8X":
-        return int.from_bytes(webp[24:27], "little") + 1, int.from_bytes(webp[27:30], "little") + 1
-    if kind == b"VP8L":
-        return (at & 0x3fff) + 1, (at >> 14 & 0x3fff) + 1
-    return int.from_bytes(webp[26:28], "little") & 0x3fff, int.from_bytes(webp[28:30], "little") & 0x3fff
+        passes, parts = passes + (kind == 0xda), parts + (not passes)
+        if 0xc0 <= kind <= 0xcf and kind not in (0xc4, 0xc8, 0xcc):
+            high, wide = int.from_bytes(data[at + 3:at + 5], "big"), int.from_bytes(data[at + 5:at + 7], "big")
+            width, height = max((width, height), (wide, high), key=lambda one: one[0] * one[1])
+            in_passes = in_passes or kind & 3 == 2
+        at += int.from_bytes(data[at:at + 2], "big")
+    return width, height, math.inf if passes > PASSES or parts > PARTS else IN_PASSES if in_passes or passes > 1 else OTHER
 
 
 def _is_so(still: Callable[[], bool]) -> bool:

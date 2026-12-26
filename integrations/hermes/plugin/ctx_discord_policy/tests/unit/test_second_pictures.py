@@ -8,6 +8,7 @@ import base64
 import copy
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -1786,7 +1787,7 @@ def test_a_picture_that_was_taken_before_is_not_out_for_good(tmp_path, unpacking
      16383 * 100)])
 def test_a_webp_is_measured_without_its_decoder(webp, pixels):
     """That takes eight bytes for each pixel to say how many there are."""
-    assert memory.unpacks(webp) == pixels * memory.WEBP + len(webp) * memory.WRITTEN
+    assert memory.unpacks(webp) == pixels * memory.WEBP + len(webp) * memory.WRITTEN == pixels * 17 + 480
     text = b"data:image/webp;base64," + base64.b64encode(webp)
     assert memory.unpacks(text) == memory.unpacks(base64.b64encode(webp)) == memory.unpacks(webp)
 
@@ -1798,23 +1799,67 @@ def test_one_that_cannot_even_be_read_for_want_of_memory_does_not_fit(monkeypatc
     assert memory.unpacks(A.encode()) == float("inf")
 
 
+def png(*sizes, colours=2, before=b""):
+    def chunk(kind, data):
+        return len(data).to_bytes(4, "big") + kind + data + b"crc!"
+    return b"\x89PNG\r\n\x1a\n" + before + b"".join(chunk(b"IHDR", struct.pack(">IIBBBBB", *size, 8, colours, 0, 0, 0)) + chunk(
+        b"tEXt", b"IDAT") for size in sizes) + chunk(b"IDAT", b"")
+
+
+def takes(data):
+    """What each pixel takes, and how many there are, of what the plugin says."""
+    width, height, each = memory._beginning(data)
+    return width * height, each
+
+
 def test_a_thin_picture_counts_as_what_hermes_makes_of_it():
     """It halves both sides, and none below 64: so it makes a column of pixels wider, and as much higher."""
-    each = 3 + memory.WRITTEN
-    assert memory._pixels(1, 1000, 3) == 64 * 64_000 * each and memory._pixels(1000, 32, 3) == 64 * 2000 * each
-    assert memory._pixels(64, 1000, 3) == 64_000 * 3 and memory._pixels(8000, 8000, 3) == 64_000_000 * 3
-    assert memory._pixels(0, 0, 3) == 0
+    each = memory.PNG + memory.WRITTEN
+    for size, there in (((1, 1000), 64 * 64_000 * each), ((1000, 32), 64 * 2000 * each), ((64, 1000), 64_000 * memory.PNG),
+                        ((8000, 8000), 64_000_000 * memory.PNG), ((0, 5), None)):
+        data = png(size)
+        assert memory.unpacks(data) == (0 if there is None else there + len(data) * memory.WRITTEN), size
+        assert isinstance(memory.unpacks(data), int)
+
+
+def test_a_file_that_says_its_size_twice_is_as_large_as_the_larger():
+    assert takes(png((5, 5), (9000, 9000), (7, 7))) == (81_000_000, memory.PNG)
+    assert takes(png((100, 100), colours=6)) == (10_000, memory.WITH_ALPHA) == takes(png((100, 100), colours=4))
+    gif = b"GIF89a" + struct.pack("<HHBBB", 10, 20, 0x80, 0, 0) + b"\1" * 6 + b"\x21\xfe\x02ab\x01c\0" + b"\x21\xf9\0" + b"\x2c"
+    assert takes(gif + struct.pack("<HHHHB", 5, 6, 7000, 8000, 0)) == (7005 * 8006, memory.OTHER)
+    assert takes(gif + struct.pack("<HHHHB", 0, 0, 1, 1, 0)) == (200, memory.OTHER)
+
+
+def part(kind, data=b"ab"):
+    return bytes([0xff, kind]) + (len(data) + 2).to_bytes(2, "big") + data
+
+
+def frame(kind, wide=100, high=50):
+    return part(kind, struct.pack(">BHHB", 8, high, wide, 3))
+
+
+PASS = part(0xda) + b"\x01\xff\x00\xff\xd0\x02"
 
 
 def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_does():
     """Not one in a table or a remark, nor what a phone puts behind the picture."""
-    def pass_(data=b"\x01\xff\x00\xff\xd0\x02"):
-        return b"\xff\xda\x00\x04ab" + data
-    remark = b"\xff\xfe\x00\x08\xff\xda\xff\xd9ab"
-    jpeg = b"\xff\xd8" + remark + pass_() + remark + pass_() * 3 + b"\xff\xd9" + pass_() * 5
-    assert memory._passes(jpeg, jpeg.index(pass_()) + 2) == 4
+    start, end, remark = b"\xff\xd8", b"\xff\xd9", part(0xfe, b"\xff\xda\xff\xd9\xff\xc0")
+    assert takes(start + remark + frame(0xc0) + remark + PASS + end + PASS * 500 + frame(0xc2)) == (5000, memory.OTHER)
+    assert takes(start + frame(0xc0) + PASS + remark + PASS + end) == (5000, memory.IN_PASSES)
+    assert takes(start + frame(0xc2) + PASS + end)[1] == takes(start + frame(0xca) + PASS)[1] == memory.IN_PASSES
+    assert takes(start + frame(0xc1, 3, 3) + frame(0xc0, 200, 200) + PASS) == (40_000, memory.OTHER)
+    assert takes(start + frame(0xc2) + PASS * memory.PASSES + end)[1] == memory.IN_PASSES
+    assert memory.unpacks(start + frame(0xc2) + PASS * (memory.PASSES + 1) + end) == float("inf")
 
 
-@pytest.mark.parametrize("none", [b"https://example.org/a.png", b"data:image/png;base64,AAAA", b"data:image/png;base64,A", b""])
+def test_a_jpeg_full_of_small_parts_is_measured_at_once_and_not_unpacked():
+    """Pillow puts those together one by one, and took 25 seconds for each such file, in which nobody could stop it."""
+    began = time.monotonic()
+    full = b"\xff\xd8" + part(0xe1, b"Exif\0\0" + b"\0" * 10) * 365_000 + frame(0xc0, 16, 16) + PASS
+    assert memory.unpacks(full) == float("inf") and time.monotonic() - began < 5
+    assert memory.unpacks(b"\xff\xd8" + part(0xe2, b"x" * 60_000) * 100 + frame(0xc0, 16, 16) + PASS) < 1 << 30
+
+
+@pytest.mark.parametrize("none", [b"https://example.org/a.png", b"data:image/png;base64,AAAA", b"data:image/png;base64,A", b"", b"\x89PNG", b"GIF89a", b"\xff\xd8\xff\xe0"])
 def test_what_is_no_picture_is_unpacked_by_nobody(none):
     assert memory.unpacks(none) == 0

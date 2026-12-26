@@ -4,7 +4,8 @@ a process by the broker's own keeper (``Member.path``), so everything around it 
 
 A message says what its run does: ``HANG`` never ends and does not stop, ``MUTE`` makes the whole process answer
 nothing from then on, ``SPIN`` the same while using a processor, ``SLOW <s>`` takes that long and can be stopped,
-``LATE`` ends two seconds after it was stopped and uses a processor until then, ``DIE`` ends the process, ``LEAVE``
+``LATE`` ends two seconds after it was stopped and uses a processor until then, ``WORK <s>`` uses one for that long and does not
+stop, ``DIE`` ends the process, ``LEAVE``
 starts a process in a session of its own, ``HOP <n>`` so many that start another and end, over and over (each writes a
 byte into ``hops``), ``PRINT <n>`` prints and ``FILL <n>`` keeps so many MiB, ``CROWD <n>`` starts so many processes, ``OPEN <n>`` opens so many ports, ``STUFF``
 puts a file and 1100 folders into the folder for sockets and closes one, ``DO <code>`` runs that Python in a process of
@@ -67,6 +68,8 @@ def work(run_id):
         while not run.get("stop"):
             pass
         busy(2)
+    elif text.startswith("WORK "):
+        busy(int(text.split()[1]))
     elif text == "DIE":
         os._exit(3)
     elif text == "FAIL":
