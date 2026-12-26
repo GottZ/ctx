@@ -39,7 +39,7 @@ that a handover is one command, and it runs in six steps:
 | 1. Plan | The plugin shows what it would move: the project folder and its size, other files the conversation used, and what it leaves out. You say yes. |
 | 2. Pause | The session is paused on this machine, so nothing changes while it travels. |
 | 3. Copy and check | The conversation is copied row by row (message by message), and both machines compare hashes of every message. A git project travels as git data, other folders as files. |
-| 4. Land | The other machine stores the session and puts the project into a folder. A project that came from there goes back into its old folder when nothing changed there meanwhile. |
+| 4. Land | The other machine stores the session and puts the project into a folder. A project that came from there goes back into its old folder when nothing changed there meanwhile. What had stayed there (a `.env`, `node_modules`) stays as it is and is no change. |
 | 5. Switch | Only when the other machine confirms that everything arrived is the session ended and archived here. If anything fails before that, the session here stays usable as before. |
 | 6. Carry on | You open the session on the other machine. With `--continue` the agent there starts on your task by itself. |
 

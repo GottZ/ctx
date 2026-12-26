@@ -50,6 +50,11 @@ func TestActionTier_Classification(t *testing.T) {
 		// (design/05 B-8) — server-admin only.
 		{"model-alias-preview", "", tierServerAdmin},
 		// server-global (not yet isolated, or operator-level by nature)
+		// call-archive-offload (#698): a file holds a day of every tenant.
+		{"call-archive-offload", "", tierServerAdmin},
+		// call-archive-report (#698): the index of a file names every tenant
+		// whose calls are in it.
+		{"call-archive-report", "", tierServerAdmin},
 		{"mcp-client-create", "", tierServerAdmin},
 		{"mcp-client-list", "", tierServerAdmin},
 		{"mcp-client-delete", "", tierServerAdmin},

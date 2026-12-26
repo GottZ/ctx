@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from . import capabilities, config, hermes_api
-from .managed import checker, docpath, restricted
-from .managed.apply import Refused, Report, apply, configuration_lock, environment, release_profiles
+from .managed import admission, checker, docpath, restricted
+from .managed.apply import Refused, Report, apply, configuration_lock, environment, opening, release_profiles
 from .managed.desired import Desired, Server, route_name
 from .managed.liveness import gateway_start
 from .managed.reconcile import own_routes
@@ -291,13 +291,16 @@ def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False
 
     A run that writes reads the store and the operators under the configuration lock and writes under the same
     hold: of two runs at once (the CLI and ``/policy``, or two operators), the one that writes last read the
-    store last, so a run that read the store before a pause cannot let the paused server's members back in."""
-    with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
-        snapshot = store(root).read()
-        if not snapshot.writable and snapshot.state != "missing":
-            raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
-                           "is repaired"])
-        return _planned(snapshot, bot_id, root=root, dry_run=dry_run, lock_held=not dry_run, **kwargs)
+    store last, so a run that read the store before a pause cannot let the paused server's members back in. Where a role
+    goes, Hermes is asked who gets in then without the lock, and the run starts again (:func:`.managed.admission.unlocked`)."""
+    def run() -> Report:
+        with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
+            snapshot = store(root).read()
+            if not snapshot.writable and snapshot.state != "missing":
+                raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
+                               "is repaired"])
+            return _planned(snapshot, bot_id, root=root, dry_run=dry_run, lock_held=not dry_run, **kwargs)
+    return run() if dry_run else admission.unlocked(run)
 
 
 def _planned(snapshot: Snapshot, bot_id: str, *, root: Optional[Path], dry_run: bool, **kwargs: Any) -> Report:
@@ -511,11 +514,16 @@ def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: boo
         report = _unbound_plan(s, bot_id, root)
         report.problems += uninstall_problems(report, root)
         return report
+    return admission.unlocked(lambda: _uninstall(s, bot_id, by, root, force))
+
+
+def _uninstall(s: PolicyStore, bot_id: str, by: str, root: Optional[Path], force: bool) -> Report:
     with configuration_lock(root):
         found = uninstall_problems(_unbound_plan(s, bot_id, root), root)
         if found and not force:
-            raise Refused(found + ["nothing was written; `hermes ctx-discord-policy uninstall --yes` uninstalls all "
-                                   "the same"])
+            left = "nothing was written" if admission.done_before() is None else \
+                "the servers are out of the plugin's policy by now, Hermes' configuration is as it was"
+            raise Refused(found + [f"{left}; `hermes ctx-discord-policy uninstall --yes` uninstalls all the same"])
         snapshot = s.read()
         for guild_id, guild in sorted(((snapshot.data.get("bots") or {}).get(str(bot_id)) or {})
                                       .get("guilds", {}).items()):
@@ -575,16 +583,21 @@ def uninstall_problems(plan: Report, root: Optional[Path] = None) -> list[str]:
             out.append(f"uninstall leaves the admin list discord.{name} empty, which turns Hermes' command gating "
                        f"off (everyone is an admin of the bot's commands), while Hermes lets in people besides the "
                        f"operators ({who})")
+    opens = None if out else opening(base, after, plan.changes)       # what the apply would refuse once the servers are out
+    if opens:
+        out.append(f"uninstall takes the member roles out: {opens}")
     return out
 
 
 def admitted_without_role(root: Path, doc: Any) -> list[str]:
     """Who Hermes lets into the bot without a member role written by the plugin, operators aside (the setting, and
-    the ids the plugin wrote into the admin lists as operators), by ``doc`` (the default profile's config.yaml) and
-    the environment (the default home's and the running gateway's): users on its allowlist, everyone, other bots,
-    roles in its allowlist, the members of allowed channels, pairing. Each reason as text; none: nobody but the
+    the ids the plugin wrote into the admin lists as operators), by ``doc`` (the default profile's config.yaml, as Hermes
+    loads it: ``hermes_api.as_loaded``) and the environment (the default home's and the running gateway's): users on its
+    allowlist, everyone or the members of allowed channels (Hermes says so: :func:`.managed.admission.ask`), other bots,
+    roles in its allowlist, pairing. Each reason as text; none: nobody but the
     operators and the plugin's member roles."""
-    env = admission_env(root)
+    answer = admission.ask(root, doc)
+    doc, env = hermes_api.as_loaded(doc), admission_env(root)
     operators = set(config.operators(root)) | _written_operators(root)
     out = []
     users = _discord_users(doc, env) + _env_list(env, "GATEWAY_ALLOWED_USERS")
@@ -594,10 +607,12 @@ def admitted_without_role(root: Path, doc: Any) -> list[str]:
     if strangers:
         out.append(f"{len(strangers)} user{'s' if len(strangers) != 1 else ''} on the allowlist who "
                    f"{'are' if len(strangers) != 1 else 'is'} no operator")
-    if _allow_all(doc, env) and not (_discord_users(doc, env) or _discord_roles(doc, env)):
-        # Hermes reads allow-all (Discord's or the gateway's) only while no user and no role allowlist is set
-        # (``plugins/platforms/discord/adapter.py:_is_allowed_user``), as :func:`opened_without_lists`.
-        out.append("everyone: allow_all_users")
+    if answer.unknown is not None:
+        out.append(f"perhaps everyone: Hermes cannot be asked ({answer.unknown})")
+    elif answer.everyone == hermes_api.OPEN_CHANNELS:
+        out.append("everyone in the allowed channels (allowed_channels, with no user or role allowlist)")
+    elif answer.everyone and "*" not in users:
+        out.append(f"everyone: {answer.everyone}")
     bots = [str(v) for v in _discord_values(doc, "allow_bots")] + [env.get("DISCORD_ALLOW_BOTS", "")]
     if any(b.strip().lower() not in ("", "none") for b in bots):
         out.append("other bots: allow_bots")
@@ -605,9 +620,6 @@ def admitted_without_role(root: Path, doc: Any) -> list[str]:
     if roles:
         out.append(f"the holders of {len(roles)} role{'s' if len(roles) != 1 else ''} in the allowlist that the plugin "
                    "does not manage")
-    channels = _discord_entries(doc, "allowed_channels") + _env_list(env, "DISCORD_ALLOWED_CHANNELS")
-    if channels and not users and not roles:
-        out.append("everyone in the allowed channels (allowed_channels, with no user or role allowlist)")
     pairing = _pairing(root, doc)
     if pairing:
         out.append(pairing)
@@ -620,28 +632,30 @@ def admission_env(root: Path) -> dict[str, str]:
 
 
 def opened_without_lists(doc: Any, env: dict[str, str]) -> Optional[str]:
-    """Why Hermes would let everyone in (or everyone in some channels) by ``doc`` (the default profile's
-    config.yaml) and ``env`` (:func:`admission_env`), because neither a user nor a role allowlist is left for Discord
-    (``adapter.py:_discord_message_admission``: allow-all and allowed channels count only then); None when one is
-    left, or nothing would open. Taking the last member role out must not open the bot that way."""
+    """Why everyone (or everyone in some channels) gets in by ``doc`` (the default profile's config.yaml) and ``env``
+    (:func:`admission_env`), because neither a user nor a role is left on the lists; None when one is, or nothing would open.
+    The plugin's own rule, for its unit tests: with Hermes there, Hermes is asked (:func:`dsp.managed.admission.ask`)."""
+    doc = hermes_api.as_loaded(doc)
     if _discord_users(doc, env) or _discord_roles(doc, env):
         return None
     if _allow_all(doc, env):
-        return "allow_all_users (or GATEWAY_ALLOW_ALL_USERS / DISCORD_ALLOW_ALL_USERS)"
+        return hermes_api.OPEN_TO_ALL
     if _discord_entries(doc, "allowed_channels") or _env_list(env, "DISCORD_ALLOWED_CHANNELS"):
-        return "allowed_channels (or DISCORD_ALLOWED_CHANNELS)"
+        return hermes_api.OPEN_CHANNELS
     return None
 
 
 def _discord_users(doc: Any, env: dict[str, str]) -> list[str]:
-    """Hermes' Discord user allowlist: ``allow_from`` (or ``allowed_users`` where it has none) in every place, and
+    """Hermes' Discord user allowlist: ``allow_from`` (``allowed_users`` only where that is not set) in every place, and
     ``DISCORD_ALLOWED_USERS`` (``adapter_live_gates.py:_get_allowed_users``)."""
-    return _discord_entries(doc, "allow_from") + _discord_entries(doc, "allowed_users") \
-        + _env_list(env, "DISCORD_ALLOWED_USERS")
+    key = "allow_from" if any(v is not None for v in _discord_values(doc, "allow_from")) else "allowed_users"
+    return _discord_entries(doc, key) + _env_list(env, "DISCORD_ALLOWED_USERS")
 
 
 def _discord_roles(doc: Any, env: dict[str, str]) -> set[str]:
-    return set(_discord_entries(doc, "allowed_roles")) | set(_env_list(env, "DISCORD_ALLOWED_ROLES"))
+    """The roles on Hermes' allowlist: ids only, it passes over anything else (``adapter_live_gates.py:_get_allowed_roles``)."""
+    return {role for role in {*_discord_entries(doc, "allowed_roles"), *_env_list(env, "DISCORD_ALLOWED_ROLES")}
+            if role.isdigit()}
 
 
 def _allow_all(doc: Any, env: dict[str, str]) -> bool:
@@ -677,9 +691,9 @@ def _pairing(root: Path, doc: Any) -> Optional[str]:
     for parts in _PAIRING_APPROVED:
         path = Path(root).joinpath(*parts)
         try:
-            if not path.is_file():
-                continue
             data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, ValueError):
             return f"pairing: Hermes' pairing approvals ({path}) cannot be read"
         approved += len(data) if isinstance(data, (dict, list)) else 1

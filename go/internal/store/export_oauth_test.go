@@ -10,6 +10,12 @@ import (
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
+// FamilyStartSQL and SessionStartSQL are the reads of the start of a sign-in.
+const (
+	FamilyStartSQL  = familyStartSQL + `($1::uuid, $2::uuid)`
+	SessionStartSQL = sessionStartSQL
+)
+
 // MintAccessToken is mintAccessToken in a transaction of its own.
 func MintAccessToken(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, accessTTL time.Duration) (pair *TokenPair, err error) {
 	err = pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {

@@ -14,7 +14,9 @@ Hermes' own check (:func:`_undeclared`). Below, "refuses the argument" means bot
 
 - ``search`` → JSON list of block previews (``id``, ``title``, ``category``, ``type``,
   ``untrusted``, ``content``/``content_preview``, ``score`` …) → ``{"success", "results",
-  "count"}``. A block is looked up by its exact ``title`` (0.21.4, GottZ/ctx#343; ctx v5.103.85 on),
+  "count"}``. A search that left types out on ctx's own account (``search.leave_out_never_ranked``) answers an
+  object instead, with ``types_left_out`` beside the list in ``results`` (0.21.6, GottZ/ctx#342).
+  A block is looked up by its exact ``title`` (0.21.4, GottZ/ctx#343; ctx v5.103.85 on),
   on an older ctx by the title as text (:meth:`McpClient.search`). The passages of one conversation are
   searched with ``root_session`` (0.21.5, GottZ/ctx#343; ctx v5.103.89 on), on an older ctx among those of
   every conversation. ``types`` is sent (0.16.0, GottZ/ctx#342): a ctx server with #342 takes every
@@ -811,9 +813,14 @@ class McpClient:
         return rows
 
     def _search_rows(self, payload: Any, body: str) -> dict[str, Any]:
-        """The search answer as ``{"success", "results", "count"}``."""
+        """The search answer as ``{"success", "results", "count"}``, and ``filters.types_left_out`` as over REST where
+        ctx says which types it did not search (:func:`client.types_left_out`)."""
         rows = self._rows(payload, body)
-        return {"success": True, "results": rows, "count": len(rows)}
+        data = {"success": True, "results": rows, "count": len(rows)}
+        answer = self._as_json(body)
+        if isinstance(answer, dict) and "types_left_out" in answer:
+            data["filters"] = {"types_left_out": answer["types_left_out"]}
+        return data
 
     def query(
         self,

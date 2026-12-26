@@ -7,6 +7,8 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -58,6 +60,14 @@ def _line(pid: int) -> str:
         return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
     except OSError:
         return "?"
+
+
+def makes_sockets_elsewhere() -> bool:
+    """Whether this kernel lets one process make the sockets of another, with the ports it may have (Linux 6.3). By its
+    number: one that can and does not is no reason to leave out a test."""
+    if not sys.platform.startswith("linux") or os.uname().machine not in ("x86_64", "aarch64"):
+        return False
+    return tuple(map(int, re.findall(r"\d+", os.uname().release)[:2])) >= (6, 3)
 
 
 class World:

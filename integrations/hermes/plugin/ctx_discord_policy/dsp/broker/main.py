@@ -33,9 +33,9 @@ logger = logging.getLogger("ctx_discord_policy.broker")
 UPKEEP = 5.0            # seconds between two looks at what is idle, at the gateway and at who may open the files
 
 
-def parse(line: str) -> tuple[Any, int, Path, Path, Settings, list[Member], list[str]]:
-    """``(the socket as it was handed over, gateway's process, status file, log, settings, members, what was wrong with
-    the settings)``."""
+def parse(line: str) -> tuple[Any, int, Path, Path, Settings, list[Member], list[int], list[str]]:
+    """``(the socket as it was handed over, gateway's process, status file, log, settings, members, ports of the gateway's no
+    second Hermes may connect to, what was wrong with the settings)``."""
     raw = json.loads(line)
     settings, wrong = read(raw.get("settings") or {})
     members = [Member(name=m["name"], folder=Path(m["folder"]), key=m["key"], env=m.get("env") or {},
@@ -45,23 +45,23 @@ def parse(line: str) -> tuple[Any, int, Path, Path, Settings, list[Member], list
     if len({m.key for m in members}) != len(members) or not all(m.key for m in members):
         raise ValueError("each member profile needs a key of its own")
     return (raw["listener"], int(raw["gateway_pid"]), Path(raw["status_file"]), Path(raw["log_file"]), settings,
-            members, wrong)
+            members, [int(number) for number in raw.get("shut") or ()], wrong)
 
 
 class Broker:
     def __init__(self, listener: socket.socket, gateway: int, status: Path, log: Path, settings: Settings,
-                 members: list[Member]) -> None:
+                 members: list[Member], shut: list[int]) -> None:
         from dsp.broker.server import Server
         from dsp.broker.turns import Turns
 
         self.listener, self.port = listener, int(listener.getsockname()[1])
-        self.gateway, self.status, self.log, self.settings = gateway, status, log, settings
+        self.gateway, self.status, self.log, self.settings, self.shut = gateway, status, log, settings, shut
         self.over = asyncio.Event()
         self.open_to_us()
         self._written: dict[str, Any] = {}
         self.reserve = Reserve(log.parent, settings.disk_free())
         self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members), log.parent,
-                                             self.reserve, self._ports) for m in members}
+                                             self.reserve, self._ports, which) for which, m in enumerate(members)}
         self.turns = Turns(self.helpers)
         self.server = Server({m.name: m for m in members}, self.turns)
 
@@ -71,8 +71,10 @@ class Broker:
         return settle
 
     def _ports(self) -> list[int]:
-        """Where no second Hermes has anything to look for, but at its own. All are kept from the start on."""
-        return [self.port, *(second.port.number for second in self.helpers.values())]
+        """Where no second Hermes has anything to look for, but at its own: the gateway's, this process' and those of the
+        second Hermes. These are kept from the start on, and so is the one each of them has next, if another program takes
+        its own."""
+        return [*self.shut, self.port, *(number for second in self.helpers.values() for number in second.port.all())]
 
     def open_to_us(self) -> None:
         """Before anything here is opened, and now and then: a second Hermes that could close these files to this user
@@ -156,12 +158,12 @@ class Broker:
 
 
 async def _main(line: str) -> None:
-    handed, gateway, status, log, settings, members, wrong = parse(line)
+    handed, gateway, status, log, settings, members, shut, wrong = parse(line)
     listener = socket.socket(fileno=handed) if isinstance(handed, int) else socket.fromshare(bytes.fromhex(handed))
     for sentence in wrong:
         logger.warning("setting %s", sentence)
     alone = await _only_one(log.with_name("broker.lock"))
-    broker, loop = Broker(listener, gateway, status, log, settings, members), asyncio.get_running_loop()
+    broker, loop = Broker(listener, gateway, status, log, settings, members, shut), asyncio.get_running_loop()
 
     def wait_for_the_end() -> None:
         while sys.stdin.readline():

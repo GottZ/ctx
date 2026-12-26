@@ -128,7 +128,7 @@ class World:
         monkeypatch.setattr(api, "write_config_raw", write_config_raw)
         monkeypatch.setattr(api, "config_as_written", config_as_written)
         monkeypatch.setattr(api, "profile_exists", profile_exists)
-        monkeypatch.setattr(api, "env_value", lambda home, key: world.env.get(key))
+        monkeypatch.setattr(api, "env_values", lambda home, keys: {k: world.env[k] for k in keys if k in world.env})
         monkeypatch.setattr(api, "managed_system", lambda: world.managed)
         monkeypatch.setattr(api, "live_gateway_pid", lambda home: world.pid)
         monkeypatch.setattr(api, "gateway_record", lambda home: None if world.pid is None else {

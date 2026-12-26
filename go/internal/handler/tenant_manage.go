@@ -699,7 +699,8 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": msg})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "deleted": req.ID})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "deleted": req.ID,
+		"cold_archives": store.TenantColdArchives(dctx, h.pool, id.String())})
 }
 
 // Cross-tenant grant manage-actions (MT T17, Achse 02-V4; design/02 §V4). The

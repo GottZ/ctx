@@ -1,6 +1,8 @@
 package config
 
 import (
+	"fmt"
+	"maps"
 	"reflect"
 	"sync"
 )
@@ -84,6 +86,18 @@ func KeyByName(key string) (KeyInfo, bool) {
 	return KeyInfo{}, false
 }
 
+// ParseValue is the typed value of raw, one stored or written scalar
+// (settings.ScalarValue), under the parser of key: the one Build applies to a
+// settings row. An error names the reason; a key the registry does not know
+// is one.
+func ParseValue(key, raw string) (any, error) {
+	e, ok := entryByKey()[key]
+	if !ok {
+		return nil, fmt.Errorf("unknown settings key %q", key)
+	}
+	return parserFor(e.typ)(raw, e.defVal)
+}
+
 // RenderValue renders the effective value of one key from this snapshot under
 // the SurfaceAPI redaction rules: secret-class values are presence-only
 // ("set"/""), .host URLs are userinfo-redacted, durations/hours/timezones
@@ -100,4 +114,16 @@ func RenderValue(c *Config, key string) (any, bool) {
 	}
 	rv := reflect.ValueOf(c).Elem()
 	return renderField(e, rv.FieldByIndex(e.path), SurfaceAPI), true
+}
+
+// WithValue is c with the registry key key at value from source, for a reader
+// that shows what holds in place of the scope's own value (the settings API,
+// settings.TenantWide). value is of the field's type. A copy: c is a published
+// generation, which its readers share.
+func (c *Config) WithValue(key string, value any, source string) *Config {
+	next := *c
+	reflect.ValueOf(&next).Elem().FieldByIndex(entryByKey()[key].path).Set(reflect.ValueOf(value))
+	next.sources = maps.Clone(c.sources)
+	next.sources[key] = source
+	return &next
 }

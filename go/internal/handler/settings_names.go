@@ -2,12 +2,14 @@ package handler
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
@@ -20,9 +22,9 @@ import (
 // tenants or scopes, and the operator's value names those of every tenant: a
 // tenant-admin gets of it what concerns its own tenant. All answers of
 // /api/settings render a value through settingReader.value; what else can
-// carry such a name asks it as well (history, issues, heldByGlobalFloor), and
-// the reason of a refused write is about the written value alone
-// (writeRefused).
+// carry such a name asks it as well (tenantRows, history, issues,
+// heldByGlobalFloor), and the reason of a refused write is about the written
+// value alone (writeRefused).
 
 // settingNaming says what the value of a settings key names.
 type settingNaming int
@@ -48,54 +50,59 @@ type settingReader struct {
 	// owned reads the scopes ar's tenant owns, once and only when a value
 	// names a scope the key itself does not read.
 	owned func() ([]string, error)
-	// foreignHome reads whether another tenant owns the key's home scope
-	// (only a server-admin mints such a key), once and only for a row at it:
-	// the row there is the other tenant's.
-	foreignHome func() (bool, error)
+	// foreign reads whether another tenant owns the scope the answer shows, the
+	// caller's home scope or the one ?scope= names (only as the home scope: a
+	// server-admin alone mints such a key, and a named scope is of the caller's
+	// tenant), once and only for a value, a row or a history that can
+	// be of the row at it: the row there is the other tenant's.
+	foreign func() (bool, error)
 }
 
-func (h *SettingsHandler) reader(r *http.Request) *settingReader {
-	ar := AuthResultFromContext(r.Context())
+func (h *SettingsHandler) reader(r *http.Request, lv settingsLevel) *settingReader {
+	ar, scope := AuthResultFromContext(r.Context()), ""
+	if ar != nil {
+		_, scope = lv.key(ar)
+	}
 	return &settingReader{
 		ar: ar,
 		owned: sync.OnceValues(func() ([]string, error) {
 			return store.TenantScopes(r.Context(), h.pool, ar.TenantID)
 		}),
-		foreignHome: sync.OnceValues(func() (bool, error) {
-			owner, _, owned, err := store.TenantOfScope(r.Context(), h.pool, ar.HomeScope)
+		foreign: sync.OnceValues(func() (bool, error) {
+			owner, _, owned, err := store.TenantOfScope(r.Context(), h.pool, scope)
 			return owned && owner != ar.TenantID, err
 		}),
 	}
 }
 
-// shown is what an answer at lv shows of the key info: c with the write budget
-// in effect (withBudget), the rows that was read from, and the value as the
-// caller may read it (settingReader.value). An error means that one of them
-// could not be read: no value may be shown.
+// shown is what an answer at lv shows of the key info: what is in effect on it
+// in place of c's own value, with the tenant's rows that was read from
+// (inEffect), and the value as the caller may read it (settingReader.value). An
+// error means that one of them could not be read: no value may be shown.
 func (h *SettingsHandler) shown(r *http.Request, s *settingReader, c *config.Config, info config.KeyInfo, lv settingsLevel,
-	overrides map[string]json.RawMessage) (*config.Config, []settings.WriteBudgetRow, any, error) {
-	c, rows, err := h.withBudget(r, c, info.Key, lv)
+	overrides map[string]json.RawMessage) (settings.TenantView, any, error) {
+	v, err := h.inEffect(r, c, info.Key, lv)
 	if err != nil {
-		return nil, nil, nil, err
+		return settings.TenantView{}, nil, err
 	}
-	v, err := s.value(c, info, overrides)
-	return c, rows, v, err
+	value, err := s.value(v, info, overrides)
+	return v, value, err
 }
 
-// value is the effective value of a key in c as the caller may read it
+// value is the effective value of a key in v as the caller may read it
 // (renderEffective): a server-admin all of it, a tenant-admin without the
 // names of other tenants and of scopes it does not know (knows). What its own
 // row says it reads as written, and a compiled default is no secret. An error
 // means that the scopes could not be read.
-func (s *settingReader) value(c *config.Config, info config.KeyInfo, overrides map[string]json.RawMessage) (any, error) {
-	v := renderEffective(c, info, overrides)
-	naming, source := settingNames[info.Key], c.Source(info.Key)
+func (s *settingReader) value(view settings.TenantView, info config.KeyInfo, overrides map[string]json.RawMessage) (any, error) {
+	v := renderEffective(view.Config, info, overrides)
+	naming, source := settingNames[info.Key], view.Config.Source(info.Key)
 	if naming == 0 || s.ar.IsServerAdmin() || apiSource(source) == "default" {
 		return v, nil
 	}
 	ownRow := source == config.SourceTenant
 	if ownRow {
-		foreign, err := s.foreignHome()
+		foreign, err := s.foreign()
 		if err != nil {
 			return nil, err
 		}
@@ -103,11 +110,13 @@ func (s *settingReader) value(c *config.Config, info config.KeyInfo, overrides m
 	}
 	switch v := v.(type) {
 	case config.ScopeFloor:
-		// Merged per scope (config.MergeMax), so the own row's levels are
-		// taken from the row.
+		// Merged per scope (config.MergeMax), so the levels of the tenant's
+		// rows are taken from the rows, the strictest per scope: each of them
+		// binds the tenant's keys, whichever of its scopes it lies at
+		// (settings.KeyFloor).
 		var own config.ScopeFloor
-		if text, err := settings.ScalarValue(overrides[info.Key]); ownRow && err == nil {
-			_ = json.Unmarshal([]byte(text), &own) // it took effect, so it is a map of levels
+		if ownRow {
+			own = strictestOf(view.Rows)
 		}
 		return s.floor(v, own)
 	case []string:
@@ -138,11 +147,27 @@ func (s *settingReader) value(c *config.Config, info config.KeyInfo, overrides m
 	return v, nil
 }
 
-// floor is the effective floor f without the scopes the caller does not know.
-// One that its own row names keeps the level of that row: that the operator
-// holds a higher one there would tell that the scope exists.
-func (s *settingReader) floor(f, own config.ScopeFloor) (any, error) {
+// strictestOf is the strictest level per scope that rows, rows on the scope
+// floor, name.
+func strictestOf(rows []settings.TenantRow) config.ScopeFloor {
 	out := config.ScopeFloor{}
+	for _, row := range rows {
+		floor, _ := row.Value.(config.ScopeFloor)
+		for scope, level := range floor {
+			out[scope] = backends.MaxSensitivity(out.Apply(backends.SensPublic, scope), level)
+		}
+	}
+	return out
+}
+
+// floor is the effective floor f without the scopes the caller does not know.
+// One that own names, a row of its tenant, is there with the level of own: that
+// the operator holds a higher one there would tell that the scope exists. Whether f
+// has it is not asked: f can be the generation from before the row was written,
+// and then only the operator's floor has it there.
+func (s *settingReader) floor(f, own config.ScopeFloor) (config.ScopeFloor, error) {
+	out := config.ScopeFloor{}
+	maps.Copy(out, own)
 	for scope, level := range f {
 		ok, err := s.knows(scope)
 		if err != nil {
@@ -150,8 +175,6 @@ func (s *settingReader) floor(f, own config.ScopeFloor) (any, error) {
 		}
 		if ok {
 			out[scope] = level
-		} else if mine, named := own[scope]; named {
-			out[scope] = mine
 		}
 	}
 	return out, nil
@@ -185,16 +208,16 @@ func (s *settingReader) ownTenant(list string) string {
 
 // history is the audit rows of key as the caller may read them: the actors
 // masked (maskServerAdmins), and the values without the ids of other tenants.
-// They are the history of the row at the key's home scope, so the scopes a
-// value names are what its tenant wrote there; at a home scope of another
-// tenant the values are left out.
+// They are the history of the row at the scope shown, so the scopes a value
+// names are what its tenant wrote there; at a home scope of another tenant the
+// values are left out.
 func (s *settingReader) history(key string, audit []store.SettingAudit) ([]store.SettingAudit, error) {
 	audit = maskServerAdmins(s.ar, audit)
 	naming := settingNames[key]
 	if naming == 0 || len(audit) == 0 || s.ar.IsServerAdmin() {
 		return audit, nil
 	}
-	foreign, err := s.foreignHome()
+	foreign, err := s.foreign()
 	if err != nil {
 		return nil, err
 	}
