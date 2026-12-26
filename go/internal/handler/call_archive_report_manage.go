@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -96,6 +97,12 @@ func (h *ManageHandler) handleCallArchiveReport(w http.ResponseWriter, r *http.R
 	if err != nil {
 		internalError(ka, r.Context(), "manage: call-archive-report failed", err)
 		return
+	}
+	files := record.KeptFiles()
+	for i, u := range report.Unpublished {
+		if k, ok := files[u.Attempt]; ok {
+			report.Unpublished[i].Kept = &k
+		}
 	}
 	writeJSON(ka, http.StatusOK, map[string]any{"success": true, "action": "call-archive-report", "report": report})
 }

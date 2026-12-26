@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
@@ -111,6 +112,10 @@ type UnpublishedFile struct {
 	RangeEnd   time.Time `json:"range_end"`
 	Part       int       `json:"part"`
 	StartedAt  time.Time `json:"started_at"`
+	// Kept is why the finished file of a stopped run is still there. The catalog does
+	// not know: the instance that has the directory finds out before each run of its
+	// janitor, and whoever asks there adds it (record.KeptFiles).
+	Kept *callarchive.KeptFile `json:"kept,omitempty" db:"-"`
 }
 
 // ArchiveCopy is one generation of a file in one place. The generations before

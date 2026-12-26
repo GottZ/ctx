@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os/exec"
 	"runtime/debug"
+	"slices"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/callarchive"
 )
 
 // WorkerCommand is the argument that makes ctxd the child process that packs
@@ -38,9 +42,15 @@ type Request struct {
 type Answer struct {
 	Result  *Result  `json:"result,omitempty"`
 	Applied *Applied `json:"applied,omitempty"`
-	Tidied  bool     `json:"tidied,omitempty"`
+	Tidied  *Tidied  `json:"tidied,omitempty"`
 	Refusal string   `json:"refusal,omitempty"`
 	Busy    bool     `json:"busy,omitempty"` // of the refusal
+}
+
+// Tidied is what Tidy returned, both at once.
+type Tidied struct {
+	Kept  map[string]callarchive.KeptFile `json:"kept"`
+	Error string                          `json:"error,omitempty"`
 }
 
 // ReadRequest reads the child's stdin.
@@ -60,8 +70,10 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	var err error
 	switch {
 	case q.Tidy:
-		err = Tidy(ctx, o)
-		a.Tidied = err == nil
+		a.Tidied = &Tidied{}
+		if a.Tidied.Kept, err = Tidy(ctx, o); err != nil && a.Tidied.Kept != nil {
+			a.Tidied.Error, err = err.Error(), nil
+		}
 	case q.Apply != nil:
 		a.Applied, err = Apply(ctx, o, *q.Apply)
 	case q.Drop:
@@ -88,7 +100,8 @@ type Worker struct {
 	Life context.Context
 }
 
-// stderrTail is how much of the child's log an error carries, its end.
+// stderrTail is how much an error carries of what the child wrote to stderr beside its
+// log, the end of it.
 const stderrTail = 4096
 
 // Pack packs day. It does not end with ctx: whoever asked may be gone, and the
@@ -113,16 +126,24 @@ func (w *Worker) Apply(ctx context.Context, q ApplyRequest) (*Applied, error) {
 
 // Tidy clears what stopped runs left, as Pack packs: the file of one is read whole
 // before it goes. Without anything left, which is nearly always, it starts nothing.
-func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) error {
+func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) (map[string]callarchive.KeptFile, error) {
 	left, err := stoppedAttempts(ctx, pool)
-	if err != nil || !left {
-		return err
+	if err != nil {
+		return nil, err
+	}
+	if !left {
+		return map[string]callarchive.KeptFile{}, nil
 	}
 	a, err := w.run(ctx, Request{Tidy: true})
-	if err == nil && !a.Tidied {
-		err = errNoAnswer
+	switch {
+	case err != nil:
+		return nil, err
+	case a.Tidied == nil:
+		return nil, errNoAnswer
+	case a.Tidied.Error != "":
+		err = errors.New(a.Tidied.Error)
 	}
-	return err
+	return a.Tidied.Kept, err
 }
 
 var errNoAnswer = errors.New("call archive: the packing process answered something else")
@@ -143,32 +164,79 @@ func (w *Worker) run(ctx context.Context, q Request) (a Answer, err error) {
 	defer cancel()
 	defer context.AfterFunc(w.Life, cancel)()
 
-	var out, log bytes.Buffer
+	var out bytes.Buffer
+	log := &childLog{ctx: ctx}
 	cmd := exec.CommandContext(ctx, w.Argv[0], w.Argv[1:]...) //nolint:gosec // G204: the server's own binary, never request input
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(in), &out, &log
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(in), &out, log
 	// The child gets the time to clean up that it takes itself, then it is
 	// killed; the next run cleans up after a killed one.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = cleanupGrace
 	err = cmd.Run()
-	tail := bytes.TrimSpace(log.Bytes()[max(0, log.Len()-stderrTail):])
+	other := log.end()
 	if err != nil {
-		return a, fmt.Errorf("call archive: the packing process: %w (its log: %s)", err, tail)
+		return a, fmt.Errorf("call archive: the packing process: %w (it says: %s)", err, other)
 	}
-	if len(tail) > 0 {
-		level := slog.LevelInfo
-		if bytes.Contains(tail, []byte(`"level":"WARN"`)) {
-			level = slog.LevelWarn
-		}
-		slog.Log(ctx, level, "call archive: the packing process", "log", string(tail))
+	if len(other) > 0 {
+		slog.InfoContext(ctx, "call archive: the packing process", "says", string(other))
 	}
-	if err := json.Unmarshal(out.Bytes(), &a); err != nil || (a.Result == nil && a.Applied == nil && !a.Tidied) == (a.Refusal == "") {
+	if err := json.Unmarshal(out.Bytes(), &a); err != nil || (a.Result == nil && a.Applied == nil && a.Tidied == nil) == (a.Refusal == "") {
 		return a, fmt.Errorf("call archive: the packing process gave no answer (%v): %.200q", err, out.Bytes()) //nolint:errorlint // no case of its own
 	}
 	if a.Refusal != "" {
 		return a, &Refusal{Reason: a.Refusal, Busy: a.Busy}
 	}
 	return a, nil
+}
+
+// childLog is the child's stderr. Each record of its log becomes one of the server's
+// when it is written, with its level and all it says, so none is lost, however many
+// there are. What is no record, the reason of a failure or the trace of a crash, is
+// kept for the error.
+type childLog struct {
+	ctx   context.Context
+	line  []byte // the one that has no end yet
+	other []byte
+}
+
+func (l *childLog) Write(p []byte) (int, error) {
+	l.line = append(l.line, p...)
+	for {
+		line, rest, whole := bytes.Cut(l.line, []byte("\n"))
+		if !whole {
+			return len(p), nil
+		}
+		l.take(line)
+		l.line = rest
+	}
+}
+
+func (l *childLog) take(line []byte) {
+	var record map[string]any
+	var level slog.Level
+	if json.Unmarshal(line, &record) == nil {
+		name, _ := record[slog.LevelKey].(string)
+		text, isText := record[slog.MessageKey].(string)
+		if isText && level.UnmarshalText([]byte(name)) == nil {
+			about := []any{"by", "the packing process"}
+			for _, key := range slices.Sorted(maps.Keys(record)) {
+				if key != slog.TimeKey && key != slog.LevelKey && key != slog.MessageKey {
+					about = append(about, key, record[key])
+				}
+			}
+			slog.Log(l.ctx, level, text, about...)
+			return
+		}
+	}
+	l.other = append(append(l.other, line...), '\n')
+}
+
+// end is the end of what was no record, when the child has ended.
+func (l *childLog) end() []byte {
+	if len(l.line) > 0 {
+		l.take(l.line)
+	}
+	return bytes.TrimSpace(l.other[max(0, len(l.other)-stderrTail):])
 }
 
 // What packing takes, measured on days as large as real ones and on rows as large

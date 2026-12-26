@@ -251,6 +251,19 @@ func (f *packFixture) nothingPacked(t testing.TB) {
 	}
 }
 
+// takeOwed fails unless the catalog has exactly n days that are owed a file, because a
+// packing of theirs was stopped, and takes the entries away.
+func (f *packFixture) takeOwed(t testing.TB, n int64) {
+	t.Helper()
+	tag, err := f.pool.Exec(context.Background(), `DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND part = 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tag.RowsAffected(); got != n {
+		t.Errorf("%d days are owed a file, want %d", got, n)
+	}
+}
+
 // TestPackADay: the file holds every row of the day with all it has, the
 // catalog has its index, the table is untouched, and asking again changes
 // nothing.
@@ -468,6 +481,7 @@ func TestStoppedAttemptGoesFirst(t *testing.T) {
 	if _, err := Pack(context.Background(), f.options(testHooks{}), packDay.AddDate(0, 0, 5)); err == nil || !strings.Contains(err.Error(), "no rows of 2026-12-15") {
 		t.Errorf("a day without rows: %v", err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 
 	f.seed(t, 4)
@@ -481,6 +495,7 @@ func TestStoppedAttemptGoesFirst(t *testing.T) {
 	if again := f.pack(t, testHooks{}); !again.AlreadyPacked {
 		t.Errorf("a packed day: %+v", again)
 	}
+	f.takeOwed(t, 1)
 	f.packed(t, res, nil)
 }
 

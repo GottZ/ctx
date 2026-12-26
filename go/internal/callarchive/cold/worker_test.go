@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"os/signal"
@@ -145,13 +147,26 @@ func TestWorkerChild(t *testing.T) {
 		if string(in) != `{"day":"0001-01-01T00:00:00Z","drop":false,"tidy":true}` {
 			t.Fatalf("stdin %s", in)
 		}
-		_, _ = os.Stdout.WriteString(`{"tidied":true}`)
+		_, _ = os.Stdout.WriteString(`{"tidied":{"kept":{"a":{"file":"f"}}}}`)
+	case "tidy beside a run":
+		_, _ = os.Stdout.WriteString(`{"tidied":{"kept":null}}`)
+	case "tidy in part":
+		_, _ = os.Stdout.WriteString(`{"tidied":{"kept":{"a":{"file":"f"}},"error":"a rewrite is stuck"}}`)
+	case "talk":
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+		for i := range 100 {
+			slog.Warn("a file stays", "file", i, "files", []string{strings.Repeat("x", 200), "y"}, "error", errors.New("why"))
+		}
+		_, _ = os.Stderr.WriteString("no record\n")
+		slog.Info("done")
+		_, _ = os.Stderr.WriteString(`{"level":"WARN"`) // the end of a crash
+		_, _ = os.Stdout.WriteString(`{"result":{"file":"f"}}`)
 	case "something else":
 		_, _ = os.Stdout.WriteString(`{"result":{}}`)
 	case "of a rewrite": // whatever was asked
 		_, _ = os.Stdout.WriteString(`{"applied":{"files":[]}}`)
 	case "two answers":
-		_, _ = os.Stdout.WriteString(`{"tidied":true,"refusal":"and not"}`)
+		_, _ = os.Stdout.WriteString(`{"tidied":{},"refusal":"and not"}`)
 	case "nonsense":
 		_, _ = os.Stdout.WriteString(`{}`)
 	case "fail":
@@ -231,6 +246,33 @@ func TestWorker(t *testing.T) {
 	}()
 	if _, err := pack("stop"); err == nil || !strings.Contains(err.Error(), "cleaned up") {
 		t.Errorf("a shutdown: %v", err)
+	}
+}
+
+// TestWorkerPassesTheLogOn (F3 of the review of #922): each record of the child's log is
+// one of the server's, with its level and what it says, however many there are; what is
+// no record is said as well.
+func TestWorkerPassesTheLogOn(t *testing.T) {
+	var log bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(before)
+	t.Setenv("WORKER_CHILD", "talk")
+	w := &Worker{Argv: []string{os.Args[0], "-test.run=^TestWorkerChild$"}, Life: context.Background()}
+	if _, err := w.Pack(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(log.String()), "\n")
+	if len(lines) != 102 {
+		t.Fatalf("%d lines:\n%s", len(lines), log.String())
+	}
+	for i, line := range lines[:100] {
+		if want := fmt.Sprintf(`level=WARN msg="a file stays" by="the packing process" error=why file=%d files="[%s y]"`, i, strings.Repeat("x", 200)); !strings.HasSuffix(line, want) {
+			t.Errorf("line %d: %s", i, line)
+		}
+	}
+	if !strings.HasSuffix(lines[100], `level=INFO msg=done by="the packing process"`) || !strings.Contains(lines[101], "no record") || !strings.Contains(lines[101], "WARN") {
+		t.Errorf("the end: %q", lines[100:])
 	}
 }
 
