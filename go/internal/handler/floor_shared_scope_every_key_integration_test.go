@@ -140,7 +140,7 @@ func (r fssRun) turn(t *testing.T, rec *tfrWire, crossEncoder bool, tool, args s
 	bpool.SeedSnapshotForTest([]backends.Backend{{ID: "c", Name: "fss-chat", Host: llm.srv.URL, Model: "m",
 		Trust: backends.TrustNoCredentials, Roles: []string{backends.RoleChat}, Enabled: true, Priority: 1}})
 	h := &ChatHandler{pool: r.f.pool, cfg: r.cs, blocktypes: r.f.reg,
-		queryRunner: &chatQueryRunner{handler: http.HandlerFunc(r.queryHandler(t, rec, crossEncoder).HandleQuery)}}
+		queryRunner: &chatQueryRunner{handler: http.HandlerFunc(r.queryHandler(t, rec, crossEncoder).HandleQuery), cfg: r.cs}}
 	ex := h.turnExecutor(ctx, r.cs.SnapshotForRequest(ctx))
 	d := dispatch.New(nil, dispatch.DefaultSettings())
 	t.Cleanup(d.Close)
@@ -557,7 +557,7 @@ func TestCallerFloorReadsEveryRowThatBindsTheKey(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{}`))
 	})}
-	if _, err := runner.RunQuery(context.WithValue(context.Background(), authResultKey, key), lbUnowned, nil, "q", 1); err != nil {
+	if _, err := runner.RunQuery(context.WithValue(context.Background(), authResultKey, key), lbUnowned, nil, backends.SensPersonal, "q", 1); err != nil {
 		t.Fatal(err)
 	}
 	want := config.ScopeFloor{"of:its-tenant": backends.SensPersonal, "of:its-home": backends.SensPersonal, "of:the-session": backends.SensPersonal}
