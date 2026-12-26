@@ -27,7 +27,7 @@ thread", ``MemoryError``. :class:`Memory` sees these where they come up, in a re
 say no more than that it is time to look: a picture with a million columns brings a ``MemoryError`` about with gigabytes to spare,
 and several large requests at once can take it all and give it back. So once no other turn is at work, from its first request to
 its end, as Hermes does its own work between two requests, it is tried whether what a message needs is to be had. Only where it is not, this process ends itself. Its broker knows the exit
-(``dsp/broker/second_hermes.py:NO_MEMORY``), says to whoever waits that the answer was interrupted, and starts the next one."""
+(``dsp/broker/second_hermes.py``), says to whoever waits that the answer was interrupted, and starts the next one."""
 
 from __future__ import annotations
 
@@ -38,7 +38,6 @@ import errno
 import gc
 import logging
 import math
-import mmap
 import os
 import re
 import struct
@@ -140,15 +139,34 @@ def ran_out(error: Any) -> Optional[BaseException]:
     return None
 
 
+def takes_of(message: int = MOST) -> int:
+    """How many bytes a message of that length takes here: as text, and as it goes out. The broker goes by this as well."""
+    return 2 * message
+
+
+def left() -> float:
+    """How many bytes more this process may have, infinite where it may have what it likes, or the system does not say."""
+    try:
+        import resource
+
+        most = resource.getrlimit(resource.RLIMIT_AS)[0]
+        with open("/proc/self/statm", encoding="ascii") as said:
+            has = int(said.read().split()[0]) * resource.getpagesize()
+        return math.inf if most == resource.RLIM_INFINITY else most - has
+    except (ImportError, OSError, ValueError):
+        return math.inf
+
+
 def room_for(size: int, beside: int = 0) -> bool:
     """Whether there is what a message needs: a thread, and a request, as text and as it goes out. ``beside``: and so many bytes
-    more, which are asked for and not touched. Nothing here waits: ``threading.Thread.start`` would, until the new thread says
-    that it is there, and one that has no memory for that never does."""
+    more. What is not there is not asked for, so that what this process had at the most (``VmPeak``) says what it needed. Nothing here
+    waits: ``threading.Thread.start`` would, until the new thread says that it is there, and one that has no memory for that never does."""
     try:
-        with contextlib.closing(mmap.mmap(-1, beside)) if beside else contextlib.nullcontext():
-            _thread.start_new_thread(int, ())
-            return bool((" " * size).encode()) or not size
-    except (MemoryError, RuntimeError, OSError, OverflowError, ValueError):
+        if beside + takes_of(size) > left():            # before there is another thread, which takes some for a moment
+            return False
+        _thread.start_new_thread(int, ())
+        return bool((" " * size).encode()) or not size
+    except (MemoryError, RuntimeError, OverflowError):
         return False
 
 

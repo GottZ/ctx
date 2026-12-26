@@ -10,10 +10,12 @@ import gc
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -245,7 +247,7 @@ def test_one_that_gets_no_memory_ends_itself(full, capfd):
     full.look(ValueError())
     assert not full.done
     full.look(MemoryError())
-    assert full.done == ["last", memory.NO_MEMORY] == ["last", second_hermes.NO_MEMORY]
+    assert full.done == ["last", memory.NO_MEMORY]
     assert "used up the memory" in capfd.readouterr().err
 
 
@@ -430,8 +432,37 @@ def test_it_is_tried_whether_there_is_room(monkeypatch):
     monkeypatch.setattr(memory, "_thread", SimpleNamespace(start_new_thread=none))
     assert not memory.room_for(0)
     monkeypatch.undo()
-    assert not memory.room_for(1 << 60) and not memory.room_for(0, beside=1 << 62) and not memory.room_for(0, beside=1 << 70)
-    assert memory.room_for(1000, beside=1 << 30)        # asked for, and not touched
+    assert not memory.room_for(1 << 60) and memory.room_for(1000, beside=1 << 62)          # this process may have what it likes
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="how much a process has, as Linux says it")
+def test_the_look_whether_there_is_room_makes_no_process_full():
+    """It asks for nothing that it would not get. Else one that had been asked for a picture that just fits would be a full one to its
+    broker for ever after, and whatever ends it later an end for want of memory."""
+    child = subprocess.Popen([sys.executable, "-c", """
+import resource, sys
+from dsp.second import memory
+has = lambda: int(open("/proc/self/statm").read().split()[0]) * resource.getpagesize()
+limit = has() + (1 << 30)
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+here = memory.Memory()
+said = [here.takes("a", (1 << 30) - 45_000_000), here.takes("b", 1 << 30), memory.room_for(0, 1 << 70)]
+print(limit, said, flush=True)
+sys.stdin.readline()
+kept = bytes(limit - has() - 5_000_000)
+print("full", flush=True)
+sys.stdin.readline()
+"""], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=Path(memory.__file__).parents[2])
+    try:
+        limit, _, said = child.stdout.readline().partition(" ")
+        assert said == "[True, None, False]\n"
+        assert not second_hermes.was_full(child.pid, int(limit))
+        child.stdin.write("\n")
+        child.stdin.flush()
+        assert child.stdout.readline() == "full\n" and second_hermes.was_full(child.pid, int(limit))
+    finally:
+        child.kill()
+        child.communicate()
 
 
 def test_the_look_whether_there_is_room_waits_for_no_thread(monkeypatch):
@@ -532,7 +563,7 @@ def of_this_process():
 def test_one_that_is_ended_for_its_silence_with_its_memory_full_is_counted_as_well(tmp_path, monkeypatch, left, how, counts):
     """That is how most of them end then: Hermes waits for a thread of its own that never comes to be, and can end itself no more.
     Full is one that had less left than :mod:`dsp.second.memory` asks for before it says that there is room."""
-    assert second_hermes.A_MESSAGE == memory.MOST == attachments.REQUEST_BYTES
+    assert memory.MOST == attachments.REQUEST_BYTES and memory.takes_of() == 2 * memory.MOST
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
     second._after = lambda life, outside=False: None
     monkeypatch.setattr(second, "_insist", lambda life, hard: asyncio.sleep(0))
