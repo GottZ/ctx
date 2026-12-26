@@ -270,8 +270,11 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the files
   (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover
   gc --job <id> --force` deletes them, or says which it could not delete.
-- **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel; the
-  final message names the file. The marks themselves do not survive a return on the machine that gets the project back.
+- **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor
+  that such a file was deleted or is something else now; the final message names the file. The marks themselves do not
+  survive a return on the machine that gets the project back. In a sparse checkout git sets `--skip-worktree` itself and
+  takes the files away. One you marked there by hand and deleted looks the same: it is not named, and uncommitted
+  changes to it on the machine that gets the project back are lost.
 - **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)
   counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to
   the folder of the same name in another profile, is followed.

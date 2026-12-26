@@ -110,7 +110,7 @@ func (w *rewrite) apply(ctx context.Context, res *AppliedFile) error {
 	if err != nil {
 		return err
 	}
-	res.RowsRemoved, res.OrdersApplied = int64(goes), int64(len(w.orders.List))
+	res.RowsRemoved = int64(goes)
 	return w.test.applyStep(8, nil)
 }
 
@@ -227,7 +227,7 @@ func (w *rewrite) next(ctx context.Context, a attempt, res *AppliedFile) (err er
 		}
 		dctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
 		defer stop()
-		derr := discardRewrite(dctx, w.Pool, w.place, a, false)
+		derr := discardRewrite(dctx, w.Pool, w.place, a, w.t.Copy)
 		if errors.Is(derr, errKept) { // err stands: a refusal is one of this file alone
 			slog.Warn("call archive: a rewrite has not ended, and the old file is not there any more", "error", derr)
 		} else if derr != nil {
@@ -525,10 +525,12 @@ func (w *rewrite) enterResult(ctx context.Context, tx pgx.Tx, locks *record.Lock
 	if tag.RowsAffected() != int64(len(w.orders.List)) {
 		return fmt.Errorf("%d of %d orders are still open for the file", tag.RowsAffected(), len(w.orders.List))
 	}
+	res.OrdersApplied = tag.RowsAffected()
 	if everything {
-		if _, err := tx.Exec(ctx, `UPDATE context_call_archive_erasure_targets SET applied_at = statement_timestamp(), applied_generation = $2, rows_removed = 0 WHERE archive_id = $1::uuid AND applied_at IS NULL`, w.t.ID, generation); err != nil {
+		if tag, err = tx.Exec(ctx, `UPDATE context_call_archive_erasure_targets SET applied_at = statement_timestamp(), applied_generation = $2, rows_removed = 0 WHERE archive_id = $1::uuid AND applied_at IS NULL`, w.t.ID, generation); err != nil {
 			return fmt.Errorf("the orders: %w", err)
 		}
+		res.OrdersApplied += tag.RowsAffected()
 	}
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_erasure_targets WHERE archive_id = $1::uuid AND applied_at IS NULL`, w.t.ID).Scan(&res.OrdersOpen); err != nil {
 		return fmt.Errorf("the orders: %w", err)

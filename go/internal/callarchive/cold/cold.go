@@ -28,10 +28,19 @@
 // and the catalog without a published file. The names of what it left in the
 // directory follow from the attempt's catalog row, and exactly those files are
 // removed by the next run before it begins, or by Tidy, which ctxd calls at its
-// start and before each run of the archive's janitor; except that a finished file
-// stays when the table has no row of its day (onlyCopy). Until then the file of
+// start and before each run of the archive's janitor. Until then the file of
 // step 3 can be read and holds rows that are deleted meanwhile, so deletions
 // and the report say that it is there (internal/store).
+//
+// The catalog that calls an attempt stopped can be wrong: a dump that was taken
+// while a day was packed has it so for good, and once it is restored the file of
+// that day may be the only copy of its rows. So a finished file goes only when each
+// of its rows is somewhere else (onlyHere): in the table with the same content, as a
+// drop asks it, or taken by an erasure order that was given since the file was read.
+// Any other stays, also one that cannot be read or does not pass its check, with a
+// warning, until the rows are in the table again or somebody has removed it. A run
+// that fails takes back the file it has just written itself without asking: that one
+// came from the table a moment ago.
 //
 // # Dropping
 //

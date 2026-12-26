@@ -305,18 +305,26 @@ func TestLateRowsOutliveTheFile(t *testing.T) {
 
 // TestTheOldFileVanishes (L3 of the review of #917): somebody takes the old file
 // away, or cuts it, while the new one is finished, and the run ends without its
-// COMMIT. The new one is all there is of the rows then, and stays.
+// COMMIT. The new one is all there is of the rows then, and stays. So it does when
+// the catalog had the old one as offline from before the run, which read it all the
+// same (L1 of the second review): nobody has said since that it was put away.
 func TestTheOldFileVanishes(t *testing.T) {
 	for _, c := range []struct {
-		step  int
-		spoil func(old string) error
-	}{{4, os.Remove}, {6, os.Remove}, {6, func(old string) error { return os.Truncate(old, 100) }}} {
+		step    int
+		spoil   func(old string) error
+		offline bool
+	}{{4, os.Remove, false}, {6, os.Remove, false}, {6, func(old string) error { return os.Truncate(old, 100) }, false}, {4, os.Remove, true}, {6, os.Remove, true}} {
 		step := c.step
 		f := newPackFixture(t)
 		f.seed(t, 12)
 		packed := f.pack(t, testHooks{})
 		f.drop(t, testHooks{})
 		f.clear(t, "pk-b")
+		if c.offline {
+			if _, err := store.SetArchiveFilesOffline(context.Background(), f.pool, packed.ID, nil, "tape 3"); err != nil {
+				t.Fatal(err)
+			}
+		}
 		old := filepath.Join(f.dir, packed.File)
 		data := must(os.ReadFile(old))
 		if _, err := Apply(context.Background(), f.options(testHooks{applied: func(n int, _ pgx.Tx) error {
@@ -506,7 +514,7 @@ func TestApplyTakesEveryRow(t *testing.T) {
 				}
 				return nil
 			}})
-			if res.State != "empty" || res.File != "" || res.RowsRemoved != 12 || res.OrdersOpen != 0 || res.Generation != 2 || res.Replaced == nil || !res.Replaced.Removed {
+			if res.State != "empty" || res.File != "" || res.RowsRemoved != 12 || res.OrdersApplied != 4 || res.OrdersOpen != 0 || res.Generation != 2 || res.Replaced == nil || !res.Replaced.Removed {
 				t.Errorf("%+v", res)
 			}
 			if got, want := f.catalog(t), []string{"archive p1 g2 empty rows=0", "copy " + packed.File + " removed"}; !slices.Equal(got, want) || len(f.files(t)) != 0 || f.openOrders(t) != 0 {
@@ -1244,7 +1252,17 @@ func TestClearingKeepsTheOnlyFile(t *testing.T) {
 	if err != nil || len(refused.Files) != 1 || !strings.Contains(refused.Files[0].Refused, "is missing") {
 		t.Errorf("%+v %v", refused, err)
 	}
-	// With the file that the catalog knows back in its place, all goes on.
+	// The file that the catalog knows is back, and is damaged: a copy of the same
+	// size is not it.
+	bad := slices.Clone(old)
+	bad[len(bad)/2] ^= 1
+	if err := os.WriteFile(filepath.Join(f.dir, packed.File), bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Tidy(ctx, f.options(testHooks{})); err == nil || !slices.Contains(f.files(t), res.File) {
+		t.Fatalf("beside a damaged file: %v, files %q", err, f.files(t))
+	}
+	// With the right one in its place, all goes on.
 	if err := os.WriteFile(filepath.Join(f.dir, packed.File), old, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1266,11 +1284,15 @@ func TestReplacedFileStaysWithoutTheNewOne(t *testing.T) {
 	f.clear(t, "pk-b")
 	res := f.one(t, testHooks{disk: func(d disk) disk { return keeping{d} }})
 	good := must(os.ReadFile(filepath.Join(f.dir, res.File)))
-	if err := os.Truncate(filepath.Join(f.dir, res.File), res.FileBytes-1); err != nil {
-		t.Fatal(err)
-	}
-	if err := Tidy(context.Background(), f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), packed.File+" stays") || !slices.Contains(f.files(t), packed.File) {
-		t.Errorf("%v, files %q", err, f.files(t))
+	bad := slices.Clone(good)
+	bad[len(bad)/2] ^= 1
+	for _, content := range [][]byte{good[:len(good)-1], bad} { // cut, and of the same size
+		if err := os.WriteFile(filepath.Join(f.dir, res.File), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Tidy(context.Background(), f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), packed.File+" stays") || !slices.Contains(f.files(t), packed.File) {
+			t.Fatalf("%v, files %q", err, f.files(t))
+		}
 	}
 	f.exec(t, `UPDATE context_call_archive_copies SET state = 'offline' WHERE state = 'present'`)
 	if err := Tidy(context.Background(), f.options(testHooks{})); err != nil || slices.Contains(f.files(t), packed.File) {
@@ -1373,7 +1395,7 @@ func TestDiscardLeavesAPublishedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = d.root.Close() }()
-	if err := discardRewrite(context.Background(), f.pool, d, attempt{archive: res.ID, id: strings.Split(res.File, ".")[3], start: packDay, part: 1, generation: 2}, true); err != nil {
+	if err := discardRewrite(context.Background(), f.pool, d, attempt{archive: res.ID, id: strings.Split(res.File, ".")[3], start: packDay, part: 1, generation: 2}, ""); err != nil {
 		t.Error(err)
 	}
 	if name, _ := f.current(t); name != res.File {

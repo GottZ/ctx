@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.15
+
+**Update the machine that hands a project back.** It is the one that has to name the file:
+
+- **A file or link git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) counted as
+  unchanged on the other machine when it was deleted there, when a link, a pipe or a folder git takes nothing from had
+  its place, and when it was a link with another target or a file with another executable bit than in the last commit.
+  Nobody was told. The way back then put the last commit's version over uncommitted changes to it here. It is named now
+  and stays here as it is, like a file that was edited there. In a sparse checkout git takes such files away itself;
+  there a missing one is no change.
+- **A link in place of a folder** above such a file, or above a tracked `.env`, ended the handover ("beyond a symbolic
+  link"). When git ignores the link, or it is held back, the file is named and stays here as it is.
+
 ## 0.1.14
 
 - **After a stop in the middle of a return, a database that had not left its place keeps its log**, also when a program
