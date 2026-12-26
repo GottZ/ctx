@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,9 +71,17 @@ func TestPackChild(t *testing.T) {
 			select {}
 		}
 		return nil
+	}, publishing: func() {
+		if stop == inPublish {
+			fmt.Printf("\nat step %d\n", inPublish)
+			select {}
+		}
 	}}}, packDay)
 	t.Fatalf("the child was not killed: %+v %v", res, err)
 }
+
+// inPublish is the step within the publishing transaction.
+const inPublish = -1
 
 type child struct {
 	cmd *exec.Cmd
@@ -93,9 +103,6 @@ func (f *packFixture) child(t *testing.T, step int) *child {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.kill() })
-	if step < 0 {
-		return c
-	}
 	buf := make([]byte, 256)
 	for !strings.Contains(c.out.String(), fmt.Sprintf("at step %d\n", step)) {
 		n, err := pipe.Read(buf)
@@ -128,7 +135,6 @@ func (f *packFixture) runLockFree(t testing.TB) bool {
 // six steps, and within the publishing transaction. The table is as it was, and
 // the next run removes exactly what the dead one left and packs the day.
 func TestKilledAfterEachStep(t *testing.T) {
-	const inPublish = -1
 	for _, step := range []int{0, 1, 2, 3, 4, 5, inPublish, 6} {
 		t.Run(fmt.Sprintf("step %d", step), func(t *testing.T) {
 			f := newPackFixture(t)
@@ -141,23 +147,7 @@ func TestKilledAfterEachStep(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if step == inPublish {
-				tx, err := f.pool.Begin(context.Background())
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := tx.Exec(context.Background(), `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`); err != nil {
-					t.Fatal(err)
-				}
-				c := f.child(t, inPublish)
-				until(t, "the publishing transaction asks for the erase lock", func() bool { return testdb.EraseLockWaiters(t, f.pool) == 1 })
-				c.kill()
-				if err := tx.Rollback(context.Background()); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				f.child(t, step).kill()
-			}
+			f.child(t, step).kill()
 			until(t, "the dead run's lock is free", func() bool { return f.runLockFree(t) })
 
 			if f.table(t) != before {
@@ -408,6 +398,34 @@ func TestKeepsChanging(t *testing.T) {
 	f.nothingPacked(t)
 }
 
+// TestListedAndNotRead: a row that was not there when its page was read counts
+// as deleted. Should it be there at the publication all the same, it is neither
+// gone nor late, and the day is read again.
+func TestListedAndNotRead(t *testing.T) {
+	f := newPackFixture(t)
+	ids := f.seed(t, 12)
+	move := func(id, by string) error {
+		_, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive SET created_at = created_at + $2::interval WHERE id = $1::uuid`, id, by)
+		return err
+	}
+	rounds := 0
+	res := f.pack(t, testHooks{after: func(n int, _ attempt) error {
+		switch {
+		case n == 0 && rounds == 0: // the page of the first tenant's rows is read, the second's is not
+			rounds++
+			return move(ids[1], "-1 hour") // before the first row of its page
+		case n == 4 && rounds == 1:
+			rounds++
+			return move(ids[1], "1 hour")
+		}
+		return nil
+	}})
+	f.packed(t, res, nil)
+	if rounds != 2 || res.Run.Attempts != 2 || res.Rows != 12 || res.LateRows != 0 {
+		t.Errorf("%+v", res)
+	}
+}
+
 // TestScopeMovesWhilePacked: a deletion goes by the owner a file gives a scope.
 // One that gets another owner while the day is packed has the new one in the
 // file.
@@ -594,29 +612,12 @@ func TestDeletionWaitsForThePublication(t *testing.T) {
 	f := newPackFixture(t)
 	f.seed(t, 12)
 	ctx := context.Background()
-	// The publication stops in its middle, at the table of the copies.
-	hold, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = hold.Rollback(ctx) }()
+	inside, goOn := make(chan struct{}), make(chan struct{})
 	packed := make(chan *Result, 1)
 	go func() {
-		packed <- f.pack(t, testHooks{after: func(n int, _ attempt) error {
-			if n == 5 {
-				_, err := hold.Exec(ctx, `LOCK TABLE context_call_archive_copies IN EXCLUSIVE MODE`)
-				return err
-			}
-			return nil
-		}})
+		packed <- f.pack(t, testHooks{publishing: func() { close(inside); <-goOn }})
 	}()
-	until(t, "the publication holds the erase lock and waits", func() bool {
-		var n int
-		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE relation = 'context_call_archive_copies'::regclass AND NOT granted`).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n == 1
-	})
+	<-inside
 	cleared := make(chan store.ArchiveCleared, 1)
 	go func() { cleared <- f.clear(t, "pk-b") }()
 	until(t, "the deletion waits", func() bool { return testdb.EraseLockWaiters(t, f.pool) == 1 })
@@ -626,9 +627,7 @@ func TestDeletionWaitsForThePublication(t *testing.T) {
 	if _, err := f.pool.Exec(insert, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'late', '{pk-a}')`, packDay.Add(time.Hour)); err != nil {
 		t.Errorf("an insert beside the publication: %v", err)
 	}
-	if err := hold.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
+	close(goOn)
 	res := <-packed
 	if gone := <-cleared; gone.Rows != 4 || gone.ColdArchives == nil || gone.ColdArchives.Matched != 1 {
 		t.Errorf("the deletion: %+v %+v", gone, gone.ColdArchives)
@@ -657,40 +656,45 @@ func TestPublicationStepsAside(t *testing.T) {
 	if _, err := long.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`); err != nil {
 		t.Fatal(err)
 	}
-	r := &run{Options: f.options(testHooks{}), start: packDay, end: packDay.AddDate(0, 0, 1)}
-	a := attempt{archive: newID(), id: newID(), start: packDay, part: 1, generation: 1}
-	type outcome struct {
-		held time.Duration
-		err  error
+	done := make(chan error, 1)
+	pack := func(h testHooks) {
+		_, err := Pack(ctx, f.options(h), packDay)
+		done <- err
 	}
-	done := make(chan outcome, 1)
-	go func() {
-		held, err := r.publish(ctx, a, &arcfile.Index{}, nil, 0)
-		done <- outcome{held, err}
-	}()
+	go pack(testHooks{})
 	until(t, "the publication waits", func() bool { return testdb.EraseLockWaiters(t, f.pool) == 1 })
 	began := time.Now()
 	f.clear(t, "pk-b") // queued behind it
 	if waited := time.Since(began); waited > 2*record.LockWait {
 		t.Errorf("a deletion waited %s behind the publication", waited)
 	}
+	// The day took less than that to pack, so there is little to lose.
 	var no *Refusal
-	if o := <-done; !errors.As(o.err, &no) || !strings.Contains(no.Reason, "a deletion of archive rows has been running") {
-		t.Errorf("the publication: %v", o.err)
+	if err := <-done; !errors.As(err, &no) || !strings.Contains(no.Reason, "a deletion of archive rows has been running") {
+		t.Errorf("the publication: %v", err)
 	}
+	f.nothingPacked(t)
 
-	// With work to lose it goes on asking until the deletion is over.
-	go func() { done <- outcome{err: must2(Pack(ctx, f.options(testHooks{}), packDay))} }()
+	// With more work to lose it goes on asking until the deletion is over.
+	go pack(testHooks{after: func(n int, _ attempt) error {
+		if n == 2 {
+			time.Sleep(record.LockWait + time.Second)
+		}
+		return nil
+	}})
 	until(t, "the publication waits", func() bool { return testdb.EraseLockWaiters(t, f.pool) == 1 })
+	// One transaction of another deletion goes through when it has stepped aside.
+	if _, err := f.pool.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`); err != nil {
+		t.Fatal(err)
+	}
+	until(t, "the publication asks again", func() bool { return testdb.EraseLockWaiters(t, f.pool) == 1 })
 	if err := long.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if o := <-done; o.err != nil {
-		t.Errorf("once the deletion is over: %v", o.err)
+	if err := <-done; err != nil {
+		t.Errorf("once the deletion is over: %v", err)
 	}
 }
-
-func must2[T any](_ T, err error) error { return err }
 
 // Two instances.
 
@@ -820,6 +824,113 @@ func TestLostAnswerToTheCommit(t *testing.T) {
 		return nil
 	}})
 	f.packed(t, res, nil)
+}
+
+// cutConn is a connection that, once armed, lets the next COMMIT through and
+// ends before its answer.
+type cutConn struct {
+	net.Conn
+	armed *atomic.Bool
+	cut   atomic.Bool
+}
+
+func (c *cutConn) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("commit\x00")) && c.armed.CompareAndSwap(true, false) {
+		c.cut.Store(true)
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *cutConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.cut.Load() {
+		_ = c.Close()
+		return 0, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+// TestConnectionEndsAtTheCommit is the same on the wire: the server has
+// committed and the connection is gone.
+func TestConnectionEndsAtTheCommit(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	var armed atomic.Bool
+	cfg, err := pgxpool.ParseConfig(f.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		return &cutConn{Conn: c, armed: &armed}, err
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	o := f.options(testHooks{publishing: func() { armed.Store(true) }})
+	o.Pool = pool
+	res, err := Pack(context.Background(), o, packDay)
+	if err != nil || armed.Load() || res.Run == nil {
+		t.Fatalf("%+v %v (armed: %v)", res, err, armed.Load())
+	}
+	f.packed(t, res, nil)
+}
+
+// TestClearingBesideThePublication: whoever clears a stopped attempt waits for
+// a publication of it that has not ended, and then leaves its file alone.
+func TestClearingBesideThePublication(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	ctx := context.Background()
+	cleared := make(chan error, 1)
+	res := f.pack(t, testHooks{publishing: func() {
+		d, err := openDirectory(f.dir)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		p := &place{disk: d, id: storeID(t, f.pool)}
+		go func() { cleared <- clearStopped(ctx, f.pool, p) }()
+		until(t, "the clearing waits for the attempt's row", func() bool {
+			var n int
+			if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n == 1
+		})
+	}})
+	if err := <-cleared; err != nil {
+		t.Error(err)
+	}
+	f.packed(t, res, nil)
+}
+
+// TestClearedHalfway: a run that clears an attempt and fails before its own end
+// has removed the files and left the catalog row. The attempt does not publish
+// a file that is not there.
+func TestClearedHalfway(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	_, err := Pack(context.Background(), f.options(testHooks{after: func(n int, _ attempt) error {
+		if n != 5 {
+			return nil
+		}
+		d, err := openDirectory(f.dir)
+		if err != nil {
+			return err
+		}
+		p := &place{disk: brokenDisk{d, "sync names", new([]string)}, id: storeID(t, f.pool)}
+		if err := clearStopped(context.Background(), f.pool, p); err == nil {
+			t.Error("the clearing did not fail")
+		}
+		return nil
+	}}), packDay)
+	if !errors.Is(err, errSuperseded) {
+		t.Errorf("%v", err)
+	}
+	f.nothingPacked(t)
 }
 
 // TestStoppedRun: a run that is told to stop, at a shutdown, takes back what it

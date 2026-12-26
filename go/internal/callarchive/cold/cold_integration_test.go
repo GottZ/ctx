@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -260,6 +261,9 @@ func TestPackADay(t *testing.T) {
 	if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive SET stored_bytes = 9 << 20 WHERE id = ANY($1::uuid[])`, []string{ids[1], ids[4], ids[7], ids[10], ids[100]}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive SET stored_bytes = 20 << 20 WHERE id = ANY($1::uuid[])`, []string{ids[2], ids[5], ids[329]}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive SET response_z = '' WHERE id = $1::uuid`, ids[0]); err != nil {
 		t.Fatal(err)
 	}
@@ -384,6 +388,23 @@ func TestPackRefuses(t *testing.T) {
 		}
 		f.nothingPacked(t)
 	}
+	// A chunk that is no day: whoever dropped it would drop other rows too.
+	if _, err := f.pool.Exec(ctx, `SELECT set_chunk_time_interval('context_call_archive', interval '6 hours')`); err != nil {
+		t.Fatal(err)
+	}
+	short := packDay.AddDate(0, 0, -20)
+	f.row(t, short.Add(time.Hour), 1)
+	if _, err := Pack(ctx, f.options(testHooks{}), short); err == nil || !strings.Contains(err.Error(), "which is not one UTC day") {
+		t.Errorf("a chunk of six hours: %v", err)
+	}
+	// None of them has made the directory a place, or left a trace in it.
+	var places int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_stores`).Scan(&places); err != nil || places != 0 {
+		t.Errorf("%d places (%v)", places, err)
+	}
+	if entries, err := os.ReadDir(f.dir); err != nil || len(entries) != 0 {
+		t.Errorf("the directory: %v %v", entries, err)
+	}
 	for _, state := range []string{"cold", "empty", "expired"} {
 		id := testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: packDay, State: state, Rows: 3})
 		if _, err := Pack(ctx, f.options(testHooks{}), packDay); err == nil || !strings.Contains(err.Error(), "in the state "+state) {
@@ -395,6 +416,55 @@ func TestPackRefuses(t *testing.T) {
 	}
 	if got := f.files(t); len(got) > 0 {
 		t.Errorf("files %q", got)
+	}
+}
+
+// TestPackedDayAsked: a packed day is answered whatever became of its rows and
+// of the directory; one whose file is gone, by the catalog, is not called packed.
+func TestPackedDayAsked(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	res := f.pack(t, testHooks{})
+	for _, scope := range []string{"pk-a", "pk-b", "pk-gone"} {
+		f.clear(t, scope)
+	}
+	o := f.options(testHooks{disk: func(d disk) disk { return fullDisk{d} }})
+	if again, err := Pack(context.Background(), o, packDay); err != nil || !again.AlreadyPacked || again.File != res.File {
+		t.Errorf("without its rows, on a full disk: %+v %v", again, err)
+	}
+	for _, state := range []string{"removed", "damaged", "missing"} {
+		if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive_copies SET state = $1`, state); err != nil {
+			t.Fatal(err)
+		}
+		var no *Refusal
+		if _, err := Pack(context.Background(), o, packDay); !errors.As(err, &no) || !strings.Contains(no.Reason, res.File+", as "+state) {
+			t.Errorf("with its file %s: %v", state, err)
+		}
+	}
+}
+
+// TestStoppedElsewhere: an attempt that stopped in a place that is retired
+// since does not hold up the next run, and that names the files it leaves.
+func TestStoppedElsewhere(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	var log bytes.Buffer
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	var stopped attempt
+	h := testHooks{after: func(n int, a attempt) error { stopped = a; return map[bool]error{true: errDisk}[n == 3] },
+		disk: func(d disk) disk { return brokenDisk{d, "remove file", new([]string)} }}
+	if _, err := Pack(context.Background(), f.options(h), packDay); err == nil {
+		t.Fatal("the first run did not stop")
+	}
+	if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive_stores SET retired_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	old := f.dir
+	f.dir = testtree.Scratch(t)
+	f.packed(t, f.pack(t, testHooks{}), nil)
+	if out := log.String(); !strings.Contains(out, "retired") || !strings.Contains(out, old) || !strings.Contains(out, stopped.file()) {
+		t.Errorf("the log does not name the files that stay in %s:\n%s", old, out)
 	}
 }
 
@@ -464,6 +534,26 @@ func TestPlace(t *testing.T) {
 	put(half, markerName, `{"format":"ctxarc-store","ver`)
 	refused("half a marker", half, "no marker this release reads")
 
+	// A marker that could not be written is not there, and the next run writes it.
+	var calls []string
+	for _, fails := range []string{"create marker", "write marker", "sync marker", "publish marker"} {
+		o := f.options(testHooks{disk: func(d disk) disk { return brokenDisk{d, fails, new([]string)} }})
+		if _, err := Pack(ctx, o, packDay); err == nil || !strings.Contains(err.Error(), "no space left") {
+			t.Errorf("%s fails: %v", fails, err)
+		}
+		if entries, err := os.ReadDir(f.dir); err != nil || len(entries) != 0 {
+			t.Errorf("%s fails: the directory holds %v (%v)", fails, entries, err)
+		}
+	}
+	put(f.dir, markerName+".tmp", "half of what a killed run wrote")
+	o := f.options(testHooks{disk: func(d disk) disk { return brokenDisk{d, "", &calls} }, after: func(int, attempt) error { return errDisk }})
+	if _, err := Pack(ctx, o, packDay); err == nil {
+		t.Error("the run did not stop")
+	}
+	if want := []string{"remove marker", "create marker", "sync marker", "publish marker", "sync names"}; len(calls) < 5 || !slices.Equal(calls[:5], want) {
+		t.Errorf("the first use calls %q, want %q", calls, want)
+	}
+
 	// The first use writes the marker, and one that a stopped run left is taken.
 	f.pack(t, testHooks{})
 	if _, err := f.pool.Exec(ctx, `DELETE FROM context_call_archive_copies`); err != nil {
@@ -510,7 +600,7 @@ func TestPlace(t *testing.T) {
 	if _, err := f.pool.Exec(ctx, `DELETE FROM context_call_archive_stores`); err != nil {
 		t.Fatal(err)
 	}
-	o := f.options(testHooks{})
+	o = f.options(testHooks{})
 	o.Dir = moved
 	if _, err := Pack(ctx, o, packDay); err != nil {
 		t.Errorf("a marker the catalog does not know yet: %v", err)
@@ -535,6 +625,14 @@ func TestCallersOfLongCalls(t *testing.T) {
 	f.seed(t, 8)
 	if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_call_archive (created_at, pipeline, scopes, call_id) VALUES ($1, 'pk', '{pk-a}', gen_random_uuid()), ($1, 'pk', '{pk-a}', NULL)`, packDay); err != nil {
 		t.Fatal(err)
+	}
+	// A call can have more than one log row. The one that names nobody does not
+	// win, first or last.
+	for _, at := range []string{"-1 minute", "1 minute"} {
+		if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_llm_log (created_at, pipeline, model, host, metadata)
+		  SELECT created_at + $1::interval, 'pk', 'm', 'h', metadata FROM context_llm_log WHERE api_key_id IS NOT NULL OR consumer_id IS NOT NULL`, at); err != nil {
+			t.Fatal(err)
+		}
 	}
 	idx := f.packed(t, f.pack(t, testHooks{}), nil)
 	if idx.APIKeys[f.key] != 4 || idx.Consumers[f.consumer] != 2 || idx.RowsWithoutCaller != 2 || idx.RowsWithoutLog != 2 {
@@ -562,7 +660,7 @@ func (d brokenDisk) call(name string) error {
 // kind is a name without its ids.
 func kind(name string) string {
 	switch {
-	case name == markerName:
+	case strings.HasPrefix(name, markerName):
 		return "marker"
 	case strings.Contains(name, ".ctxidx"):
 		return "index"
@@ -668,6 +766,10 @@ func TestDiskFailures(t *testing.T) {
 		}
 		if got := f.catalog(t); !slices.Equal(got, []string{"archive p1 g0 packing attempt rows=?"}) {
 			t.Errorf("%s fails: catalog %q", fails, got)
+		}
+		// And a next run that cannot remove it either packs nothing.
+		if _, err := Pack(context.Background(), f.options(testHooks{disk: func(d disk) disk { return brokenDisk{d, "remove file", new([]string)} }}), packDay); err == nil {
+			t.Errorf("%s fails: the next run took no notice", fails)
 		}
 		f.packed(t, f.pack(t, testHooks{}), nil)
 		reset()

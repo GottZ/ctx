@@ -90,6 +90,24 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, record.LockWait.Milliseconds())); err != nil {
 			return err
 		}
+		// The attempt's own row before the erase lock, which nothing else takes in
+		// the other order: whoever clears an attempt locks its row before it
+		// removes a file, so the file that is there now stays until this
+		// transaction ends. One that removed it and did not get to the end of its
+		// own transaction has left the row. Looking for the file is the directory's
+		// time, and no deletion waits for it.
+		tag, err := tx.Exec(ctx, `SELECT 1 FROM context_call_archive_cold WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing' FOR UPDATE`, a.archive, a.id)
+		if err != nil {
+			return fmt.Errorf("call archive: the attempt: %w", err)
+		}
+		if err := stillMine(tag); err != nil {
+			return err
+		}
+		if n, err := r.place.Size(a.file()); err != nil {
+			return fmt.Errorf("%w: %w", errSuperseded, err)
+		} else if n != idx.File.Bytes {
+			return fmt.Errorf("%w: its file has %d bytes, not %d", errSuperseded, n, idx.File.Bytes)
+		}
 		if _, err := tx.Exec(ctx, eraseLockSQL); err != nil {
 			return fmt.Errorf("call archive: erase lock: %w", err)
 		}
@@ -98,7 +116,10 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'packed', generation = $3, attempt = NULL, packed_at = statement_timestamp()
+		if r.test.publishing != nil {
+			r.test.publishing()
+		}
+		tag, err = tx.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'packed', generation = $3, attempt = NULL, packed_at = statement_timestamp()
 		  WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing'`, a.archive, a.id, a.generation)
 		if err != nil {
 			return fmt.Errorf("call archive: publish: %w", err)
@@ -153,7 +174,7 @@ func (r *run) holdAgainstTable(ctx context.Context, tx pgx.Tx, idx *arcfile.Inde
 		return late, fmt.Errorf("call archive: the owners of the scopes: %w", err)
 	}
 	if moved {
-		return late, errChanged
+		return late, fmt.Errorf("%w: a scope has another owner", errChanged)
 	}
 	found, err := tx.Query(ctx, `SELECT t.id, t.xmin, t.created_at FROM context_call_archive t WHERE `+inRange, r.start, r.end)
 	if err != nil {
@@ -162,7 +183,7 @@ func (r *run) holdAgainstTable(ctx context.Context, tx pgx.Tx, idx *arcfile.Inde
 	var id uuid.UUID
 	var version uint32
 	var at time.Time
-	same := 0
+	same, inFile := 0, read(sums)
 	if _, err := pgx.ForEachRow(found, []any{&id, &version, &at}, func() error {
 		sum, known := sums[id]
 		switch {
@@ -173,6 +194,9 @@ func (r *run) holdAgainstTable(ctx context.Context, tx pgx.Tx, idx *arcfile.Inde
 			if at.After(late.last) {
 				late.last = at
 			}
+		case sum.unread:
+			// Not gone, as it was taken to be, and not late either.
+			return fmt.Errorf("%w: row %s was listed and not read", errChanged, id)
 		case sum.version == version:
 			same++
 		}
@@ -180,8 +204,8 @@ func (r *run) holdAgainstTable(ctx context.Context, tx pgx.Tx, idx *arcfile.Inde
 	}); err != nil {
 		return late, fmt.Errorf("call archive: the rows of the day: %w", err)
 	}
-	if same != len(sums) {
-		return late, errChanged
+	if same != inFile {
+		return late, fmt.Errorf("%w: %d of %d rows are gone, or are not as they were read", errChanged, inFile-same, inFile)
 	}
 	return late, nil
 }

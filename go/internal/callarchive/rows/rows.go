@@ -19,6 +19,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"time"
 
@@ -213,6 +214,19 @@ func List(ctx context.Context, pool *pgxpool.Pool, where string, args []any, lim
 		return nil, fmt.Errorf("call archive rows: plan: %w", err)
 	}
 	return p, nil
+}
+
+// IDs are the ids of the rows of p, in its order.
+func (p *Plan) IDs() iter.Seq[uuid.UUID] {
+	return func(yield func(uuid.UUID) bool) {
+		for _, group := range p.groups {
+			for _, k := range group {
+				if !yield(k.id) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // Owner is the tenant that owned scope when the rows were listed, "" for

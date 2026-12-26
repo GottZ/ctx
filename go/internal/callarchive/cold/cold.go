@@ -18,7 +18,8 @@
 //     row by row: ids and contents
 //  5. the index goes beside the file, and into the attempt's catalog row
 //  6. the publishing transaction: under the erase lock the rows of the file are
-//     held against the rows of the table, then the state becomes packed
+//     held against the rows of the table, and the owners it gives their scopes
+//     against today's, then the state becomes packed
 //
 // A run that stops anywhere before the end of step 6 leaves the table as it was
 // and the catalog without a published file. The names of what it left in the
@@ -77,6 +78,9 @@ type testHooks struct {
 	// after runs when step n of an attempt has ended (0: a page of step 2 is
 	// written). An error ends the run as a failure of that step would.
 	after func(n int, a attempt) error
+	// publishing runs within step 6, under the erase lock, when the file has been
+	// held against the table and nothing is written yet.
+	publishing func()
 	// disk wraps what the run does to its directory.
 	disk func(disk) disk
 }

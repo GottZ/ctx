@@ -69,6 +69,28 @@ func openPlace(ctx context.Context, o Options) (*place, func(), error) {
 	return p, func() { _ = d.root.Close() }, nil
 }
 
+// writeMarker writes m under a name of its own first: a marker that is cut would
+// refuse the directory for good. One that a run left half written goes.
+func writeMarker(out disk, m marker) (err error) {
+	const tmp = markerName + ".tmp"
+	if err := out.Remove(tmp); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = out.Remove(tmp)
+		}
+	}()
+	if err := write(out, tmp, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(m)
+	}); err != nil {
+		return err
+	}
+	return errors.Join(out.Publish(tmp, markerName), out.Sync())
+}
+
 func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk, dir string) (string, error) {
 	want := marker{Format: markerFormat, Version: markerVersion, About: markerAbout, CreatedAt: time.Now().UTC()}
 	var known []string // the ids of the places that are not retired
@@ -90,14 +112,7 @@ func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk
 		return "", refuse("%s has no %s, and the catalog already knows a place for the archive's files (%s). Is the disk mounted? Nothing was written", dir, markerName, *at)
 	case errors.Is(err, fs.ErrNotExist):
 		want.ID = uuid.Must(uuid.NewV7()).String()
-		if err := write(out, markerName, func(w io.Writer) error {
-			enc := json.NewEncoder(w)
-			enc.SetIndent("", "  ")
-			return enc.Encode(want)
-		}); err != nil {
-			return "", refuse("%s cannot be written: %v", dir, err)
-		}
-		if err := out.Sync(); err != nil {
+		if err := writeMarker(out, want); err != nil {
 			return "", refuse("%s cannot be written: %v", dir, err)
 		}
 	case err != nil:
@@ -105,7 +120,7 @@ func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk
 	default:
 		var m marker
 		if err := json.Unmarshal(b, &m); err != nil || m.Format != markerFormat || m.Version != markerVersion || uuid.Validate(m.ID) != nil {
-			return "", refuse("%s in %s is no marker this release reads. If ctx was stopped while it wrote it and there are no archives here yet, remove it", markerName, dir)
+			return "", refuse("%s in %s is no marker this release reads. Nothing was written", markerName, dir)
 		}
 		if m.Cluster != want.Cluster || m.Database != want.Database {
 			return "", refuse("%s belongs to another database (%q, cluster %s, oid %d; this one is %q, cluster %s, oid %d). Nothing was written", dir, m.Name, m.Cluster, m.Database, want.Name, want.Cluster, want.Database)

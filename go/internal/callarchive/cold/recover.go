@@ -73,21 +73,32 @@ func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (publis
 // clearStopped discards every attempt that a run left open. The run lock is
 // held, so none of them has a run any more, or one that has lost the lock and
 // cannot publish once its row is gone.
-func clearStopped(ctx context.Context, pool *pgxpool.Pool, d disk) error {
-	rows, err := pool.Query(ctx, `SELECT id::text, attempt::text, range_start, part, generation + 1 FROM context_call_archive_cold
-	  WHERE state = 'packing' AND attempt IS NOT NULL ORDER BY range_start, part`)
+//
+// Its files are in the place that was in use when it began. If that has been
+// retired since, they cannot be removed from here, and a warning names them.
+func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place) error {
+	rows, err := pool.Query(ctx, `SELECT c.id::text, c.attempt::text, c.range_start, c.part, c.generation + 1,
+	    coalesce((SELECT s.place FROM context_call_archive_stores s WHERE s.id <> $1::uuid AND s.created_at <= c.created_at AND s.retired_at > c.created_at ORDER BY s.created_at DESC LIMIT 1), '')
+	   FROM context_call_archive_cold c WHERE c.state = 'packing' AND c.attempt IS NOT NULL ORDER BY c.range_start, c.part`, p.id)
 	if err != nil {
 		return fmt.Errorf("call archive: stopped attempts: %w", err)
 	}
-	stopped, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (a attempt, err error) {
-		err = row.Scan(&a.archive, &a.id, &a.start, &a.part, &a.generation)
-		return a, err
+	type left struct {
+		attempt
+		elsewhere string // the place its files are in, when that is another one
+	}
+	stopped, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (l left, err error) {
+		err = row.Scan(&l.archive, &l.id, &l.start, &l.part, &l.generation, &l.elsewhere)
+		return l, err
 	})
 	if err != nil {
 		return fmt.Errorf("call archive: stopped attempts: %w", err)
 	}
 	for _, a := range stopped {
-		published, e := discard(ctx, pool, d, a)
+		if a.elsewhere != "" {
+			slog.Warn("call archive: a packing attempt stopped in a place that is retired; remove these files there, if they exist", "place", a.elsewhere, "files", a.names())
+		}
+		published, e := discard(ctx, pool, p, a.attempt)
 		err = errors.Join(err, e)
 		if e == nil {
 			slog.Info("call archive: a stopped packing attempt was cleared", "day", a.start.UTC().Format(time.DateOnly), "attempt", a.id, "published", published)

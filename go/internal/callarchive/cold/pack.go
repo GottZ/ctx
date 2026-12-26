@@ -40,10 +40,22 @@ const inRange = `t.created_at >= $1 AND t.created_at < $2`
 // anew.
 var errChanged = errors.New("call archive: the day changed while it was packed")
 
-// rowSum is what a run keeps of a row it has read.
+// rowSum is what a run keeps of a row it has read, or, unread, of one that was
+// listed and not there any more when its page was read.
 type rowSum struct {
+	unread  bool
 	content [sha256.Size]byte
 	version uint32 // xmin: an UPDATE gives the row another one
+}
+
+// read counts the rows of sums that were read.
+func read(sums map[uuid.UUID]rowSum) (n int) {
+	for _, s := range sums {
+		if !s.unread {
+			n++
+		}
+	}
+	return n
 }
 
 // run is one Pack.
@@ -69,20 +81,28 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		return nil, err
 	}
 	defer unlock()
+	// What the catalog and the table say comes first: a day that is packed is
+	// answered whatever became of its rows or of the directory, and a refused one
+	// leaves no trace in either.
+	r := &run{Options: o, start: day.UTC(), end: day.UTC().AddDate(0, 0, 1)}
+	if have, err := r.published(ctx); err != nil || have != nil {
+		return have, err
+	}
+	size, err := r.chunk(ctx)
+	if err != nil {
+		return nil, err
+	}
 	p, closePlace, err := openPlace(ctx, o)
 	if err != nil {
 		return nil, err
 	}
 	defer closePlace()
+	r.place = p
 	if err := clearStopped(ctx, o.Pool, p); err != nil {
 		return nil, err
 	}
-	r := &run{Options: o, place: p}
-	if err := r.chunk(ctx, day); err != nil {
+	if err := r.roomFor(size); err != nil {
 		return nil, err
-	}
-	if have, err := r.published(ctx); err != nil || have != nil {
-		return have, err
 	}
 	// A deletion that runs beside this takes rows, so every round reads fewer
 	// than the one before. One that does not has another cause, and that could go
@@ -91,7 +111,7 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		stats, err := r.attempt(ctx)
 		if errors.Is(err, errChanged) && ctx.Err() == nil {
 			if n > 1 && r.read >= before {
-				return nil, refuse("the rows of %s keep changing while they are packed", r.start.Format(time.DateOnly))
+				return nil, refuse("the rows of %s keep changing while they are packed (%v)", r.start.Format(time.DateOnly), err)
 			}
 			continue
 		}
@@ -159,44 +179,40 @@ func lockRun(ctx context.Context, pool *pgxpool.Pool) (context.Context, func(), 
 	}, nil
 }
 
-// chunk finds the chunk of the day. A file holds a chunk whole: the day leaves
-// the table later as a chunk.
-func (r *run) chunk(ctx context.Context, day time.Time) error {
-	r.start = day.UTC()
-	r.end = r.start.AddDate(0, 0, 1)
+// chunk finds the chunk of the day and returns its size in the table. A file
+// holds a chunk whole: the day leaves the table later as a chunk.
+func (r *run) chunk(ctx context.Context) (size int64, err error) {
 	var over, some bool
 	if err := r.Pool.QueryRow(ctx, `SELECT now() >= $2::timestamptz, EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, r.start, r.end).Scan(&over, &some); err != nil {
-		return fmt.Errorf("call archive: the day: %w", err)
+		return 0, fmt.Errorf("call archive: the day: %w", err)
 	}
 	switch name := r.start.Format(time.DateOnly); {
 	case !over:
-		return refuse("%s is not over (UTC): its rows are still coming in", name)
+		return 0, refuse("%s is not over (UTC): its rows are still coming in", name)
 	case !some:
-		return refuse("the table has no rows of %s", name)
+		return 0, refuse("the table has no rows of %s", name)
 	}
-	var schema, table string
 	var from, to time.Time
-	if err := r.Pool.QueryRow(ctx, `SELECT chunk_schema, chunk_name, range_start, range_end FROM timescaledb_information.chunks
+	if err := r.Pool.QueryRow(ctx, `SELECT pg_total_relation_size(format('%I.%I', chunk_schema, chunk_name)::regclass), range_start, range_end FROM timescaledb_information.chunks
 	  WHERE hypertable_schema = current_schema() AND hypertable_name = 'context_call_archive' AND range_start <= $1 AND range_end > $1`, r.start).
-		Scan(&schema, &table, &from, &to); err != nil {
-		return fmt.Errorf("call archive: the chunk of the day: %w", err)
+		Scan(&size, &from, &to); err != nil {
+		return 0, fmt.Errorf("call archive: the chunk of the day: %w", err)
 	}
 	if !from.Equal(r.start) || !to.Equal(r.end) {
-		return refuse("the chunk with %s reaches from %s to %s, which is not one UTC day", r.start.Format(time.DateOnly), from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+		return 0, refuse("the chunk with %s reaches from %s to %s, which is not one UTC day", r.start.Format(time.DateOnly), from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
 	}
-	// Packed, the rows take less than in the table, whatever they are.
+	return size, nil
+}
+
+// roomFor refuses a day of size bytes in the table when the directory has less
+// free: packed it takes less, whatever its rows are.
+func (r *run) roomFor(size int64) error {
 	free, known, err := r.place.Free()
 	if err != nil {
 		return refuse("%s: free space: %v", r.place.dir, err)
 	}
-	if known {
-		var need int64
-		if err := r.Pool.QueryRow(ctx, `SELECT pg_total_relation_size(format('%I.%I', $1::text, $2::text)::regclass)`, schema, table).Scan(&need); err != nil {
-			return fmt.Errorf("call archive: the size of the day: %w", err)
-		}
-		if free < uint64(max(need, 0)) {
-			return refuse("%s has %d bytes free; the day takes %d in the table, and that much has to be free before it is packed", r.place.dir, free, need)
-		}
+	if known && free < uint64(max(size, 0)) {
+		return refuse("%s has %d bytes free; the day takes %d in the table, and that much has to be free before it is packed", r.place.dir, free, size)
 	}
 	return nil
 }
@@ -204,18 +220,21 @@ func (r *run) chunk(ctx context.Context, day time.Time) error {
 // publishedSQL reads the file of a range as the catalog has it, with the rows
 // that came too late for it (publish).
 const publishedSQL = `SELECT c.id::text, c.state, c.generation, c.part, c.packed_at, c.rows, c.first_row, c.last_row, c.file_bytes, c.plain_bytes, encode(c.file_sha256, 'hex'),
-       coalesce(p.file_name, ''), coalesce(s.place, ''),
+       coalesce(p.file_name, ''), coalesce(p.state, 'missing'), coalesce(s.place, ''),
        coalesce((SELECT l.rows FROM context_call_archive_cold l WHERE l.range_start = c.range_start AND l.range_end = c.range_end AND l.part = c.part + 1 AND l.state = 'packing' AND l.attempt IS NULL), 0)
   FROM context_call_archive_cold c
   LEFT JOIN context_call_archive_copies p ON p.archive_id = c.id AND p.generation = c.generation
   LEFT JOIN context_call_archive_stores s ON s.id = p.store_id
- WHERE c.range_start = $1 AND c.range_end = $2 AND c.state <> 'packing' ORDER BY c.part DESC, s.created_at LIMIT 1`
+ WHERE c.range_start = $1 AND c.range_end = $2 AND c.state <> 'packing' ORDER BY c.part DESC, p.state <> 'present', s.created_at LIMIT 1`
 
-// published is the day's file if the catalog has one.
+// published is the day's file if the catalog has one. A file the catalog knows
+// to be gone or damaged is no answer, and packing its day again is not this
+// release's.
 func (r *run) published(ctx context.Context) (*Result, error) {
 	res := Result{AlreadyPacked: true, RangeStart: r.start, RangeEnd: r.end}
+	var file string // the state of the file in its place
 	err := r.Pool.QueryRow(ctx, publishedSQL, r.start, r.end).Scan(&res.ID, &res.State, &res.Generation, &res.Part, &res.PackedAt, &res.Rows,
-		&res.FirstRow, &res.LastRow, &res.FileBytes, &res.PlainBytes, &res.SHA256, &res.File, &res.Place, &res.LateRows)
+		&res.FirstRow, &res.LastRow, &res.FileBytes, &res.PlainBytes, &res.SHA256, &res.File, &file, &res.Place, &res.LateRows)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -224,6 +243,9 @@ func (r *run) published(ctx context.Context) (*Result, error) {
 	}
 	if res.State != "packed" {
 		return nil, refuse("the catalog has a file of %s in the state %s; this release packs a day only once", r.start.Format(time.DateOnly), res.State)
+	}
+	if file != "present" {
+		return nil, refuse("the catalog has the file of %s, %s, as %s; this release packs a day only once", r.start.Format(time.DateOnly), res.File, file)
 	}
 	if n := len(res.File) - len(arcfile.Suffix); n > 0 {
 		res.Index = res.File[:n] + arcfile.IndexSuffix
@@ -247,61 +269,61 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 		case derr != nil:
 			err = fmt.Errorf("%v; what the run left is still there, the next run removes it: %w", err, derr) //nolint:errorlint // the run is over, whatever err was
 		case published:
-			err = nil // the answer to the COMMIT was lost, the COMMIT was not
+			err = nil // the answer to the COMMIT was lost, the COMMIT was not; stats has what is known
 		}
 	}()
 
 	if _, err := r.Pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state, attempt)
 	  VALUES ($1::uuid, $2, $3, $4, 'packing', $5::uuid)`, a.archive, r.start, r.end, a.part, a.id); err != nil {
-		return nil, fmt.Errorf("call archive: enter the attempt: %w", err)
+		return stats, fmt.Errorf("call archive: enter the attempt: %w", err)
 	}
 	if err := r.test.step(1, a); err != nil {
-		return nil, err
+		return stats, err
 	}
 
 	began := time.Now()
 	sums, err := r.write(ctx, a)
 	if err != nil {
-		return nil, r.actionable(err)
+		return stats, r.actionable(err)
 	}
 	if err := r.test.step(2, a); err != nil {
-		return nil, err
+		return stats, err
 	}
 	if err := errors.Join(r.place.Publish(a.tmp(), a.file()), r.place.Sync()); err != nil {
-		return nil, r.actionable(err)
+		return stats, r.actionable(err)
 	}
-	r.read, stats.PackMS = len(sums), time.Since(began).Milliseconds()
+	r.read, stats.PackMS = read(sums), time.Since(began).Milliseconds()
 	if err := r.test.step(3, a); err != nil {
-		return nil, err
+		return stats, err
 	}
 
 	began = time.Now()
 	debug.FreeOSMemory() // the encoder's window, before the decoder takes its own
 	idx, err := r.verify(ctx, a, sums)
 	if err != nil && ctx.Err() != nil {
-		return nil, err
+		return stats, err
 	}
 	if err != nil {
-		return nil, refuse("the file just written to %s does not hold what was read from the table: %v", r.place.dir, err)
+		return stats, refuse("the file just written to %s does not hold what was read from the table: %v", r.place.dir, err)
 	}
 	stats.VerifyMS = time.Since(began).Milliseconds()
 	if err := r.test.step(4, a); err != nil {
-		return nil, err
+		return stats, err
 	}
 
 	if err := errors.Join(write(r.place, a.tmpIndex(), idx.WriteFile), r.place.Publish(a.tmpIndex(), a.index()), r.place.Sync()); err != nil {
-		return nil, r.actionable(err)
+		return stats, r.actionable(err)
 	}
 	if err := enterIndex(ctx, r.Pool, a, idx); err != nil {
-		return nil, err
+		return stats, err
 	}
 	if err := r.test.step(5, a); err != nil {
-		return nil, err
+		return stats, err
 	}
 
 	held, err := r.publish(ctx, a, idx, sums, time.Since(began)+time.Duration(stats.PackMS)*time.Millisecond)
 	if err != nil {
-		return nil, err
+		return stats, err
 	}
 	stats.LockMS = held.Milliseconds()
 	return stats, r.test.step(6, a)
@@ -328,6 +350,7 @@ func (r *run) actionable(err error) error {
 // file was given, row by row.
 func (r *run) write(ctx context.Context, a attempt) (map[uuid.UUID]rowSum, error) {
 	sums := map[uuid.UUID]rowSum{}
+	n := 0
 	// The file comes first: a directory that cannot be written is found before
 	// the day is read.
 	return sums, write(r.place, a.tmp(), func(w io.Writer) error {
@@ -384,21 +407,26 @@ func (r *run) write(ctx context.Context, a attempt) (map[uuid.UUID]rowSum, error
 				return err
 			}
 			sums[id] = rowSum{content: content, version: raw.Version}
-			if len(sums)%pageRows == 1 {
+			if n++; n%pageRows == 1 {
 				return r.test.step(0, a)
 			}
 			return nil
 		}); err != nil {
 			return err
 		}
-		if len(sums) == 0 {
+		if n == 0 {
 			return refuse("the rows of %s were deleted while they were read", r.start.Format(time.DateOnly))
 		}
 		_, err = aw.Close(struct {
 			Rows int `json:"rows"`
 			// Gone were listed and deleted before their page was read.
 			Gone int `json:"rows_gone"`
-		}{len(sums), plan.Rows - len(sums)})
+		}{n, plan.Rows - n})
+		for id := range plan.IDs() {
+			if _, read := sums[id]; !read {
+				sums[id] = rowSum{unread: true}
+			}
+		}
 		return err
 	})
 }
@@ -505,8 +533,8 @@ func (r *run) verify(ctx context.Context, a attempt, sums map[uuid.UUID]rowSum) 
 		if err != nil {
 			return err
 		}
-		want, known := sums[id]
-		if !known {
+		want := sums[id]
+		if want == (rowSum{}) || want.unread {
 			return fmt.Errorf("row %s was not read from the table", id)
 		}
 		got, err := contentOf(row)
@@ -522,8 +550,8 @@ func (r *run) verify(ctx context.Context, a attempt, sums map[uuid.UUID]rowSum) 
 		return nil, err
 	}
 	// The reader refuses an id that comes twice.
-	if idx.Rows != int64(len(sums)) {
-		return nil, fmt.Errorf("%d rows, %d were read from the table", idx.Rows, len(sums))
+	if n := read(sums); idx.Rows != int64(n) {
+		return nil, fmt.Errorf("%d rows, %d were read from the table", idx.Rows, n)
 	}
 	return idx, checkDay(idx, r.header(a))
 }
