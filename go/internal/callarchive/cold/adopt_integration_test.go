@@ -5,6 +5,7 @@ package cold
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -199,12 +200,17 @@ func TestAdoptOneDay(t *testing.T) {
 		"two files of one generation": {
 			lost: func(t *testing.T, f *packFixture, res *Result) {
 				f.forget(t)
-				b := must(os.ReadFile(filepath.Join(f.dir, res.File)))
-				if err := os.WriteFile(filepath.Join(f.dir, strings.Replace(res.File, strings.Split(res.File, ".")[3], newID(), 1)), b, 0o600); err != nil {
-					t.Fatal(err)
-				}
+				f.twin(t, res.File, "g1")
 			},
 			q: word, want: "two files of the highest generation", after: []string{},
+		},
+		"two files of one generation, and one is damaged": {
+			lost: func(t *testing.T, f *packFixture, res *Result) { f.forget(t); f.spoil(t, f.twin(t, res.File, "g1")) },
+			q:    word, want: "cannot be told", after: []string{},
+		},
+		"the catalog has it as packed, the table lost the day, and a later generation is damaged": {
+			lost: func(t *testing.T, f *packFixture, res *Result) { f.exec(t, noRows); f.twin(t, res.File, "g2") },
+			q:    word, want: "another file of the day stays out", after: []string{"2026-12-10 p1 g1 packed"},
 		},
 		"rows that came later": {
 			lost: func(t *testing.T, f *packFixture, _ *Result) { f.forget(t); f.exec(t, noRows); f.row(t, packDay, 3) },
@@ -282,6 +288,65 @@ func TestAdoptOneDay(t *testing.T) {
 	}
 }
 
+// twin copies a file under the name of another attempt and generation, which the header
+// of the copy does not follow.
+func (f *packFixture) twin(t testing.TB, name, generation string) string {
+	t.Helper()
+	part := strings.Split(name, ".")
+	part[2], part[3] = generation, newID()
+	if err := os.WriteFile(filepath.Join(f.dir, strings.Join(part, ".")), must(os.ReadFile(filepath.Join(f.dir, name))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(part, ".")
+}
+
+// atOpen does something when the n-th file is opened.
+type atOpen struct {
+	disk
+	n  *int
+	do func()
+}
+
+func (d atOpen) Open(name string) (io.ReadCloser, error) {
+	if *d.n--; *d.n == 0 {
+		d.do()
+	}
+	return d.disk.Open(name)
+}
+
+// TestAdoptBesideADeletion: the rows go after the table was asked which it has, and
+// before they are read. The file then holds deleted rows that nothing had counted.
+func TestAdoptBesideADeletion(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	packed := f.pack(t, testHooks{})
+	f.forget(t)
+	n := 2 // the file is opened to be checked, and then to be held against the table
+	res, err := Adopt(context.Background(), f.options(testHooks{disk: func(d disk) disk {
+		return atOpen{d, &n, func() { f.exec(t, noRows) }}
+	}}), AdoptRequest{Apply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fate(t, res, packed.File); !strings.Contains(got, "changed while") || len(f.states(t)) != 0 {
+		t.Fatalf("%q, the catalog: %q", got, f.states(t))
+	}
+}
+
+// TestAdoptARetiredPlace: also a run that only reports is refused there.
+func TestAdoptARetiredPlace(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	f.pack(t, testHooks{})
+	f.exec(t, `UPDATE context_call_archive_stores SET retired_at = now()`)
+	for _, apply := range []bool{false, true} {
+		var no *Refusal
+		if _, err := f.adopt(t, AdoptRequest{Apply: apply}); !errors.As(err, &no) || !strings.Contains(no.Reason, "has retired") {
+			t.Errorf("apply %v: %v", apply, err)
+		}
+	}
+}
+
 // spoil turns one byte in the middle of a file.
 func (f *packFixture) spoil(t testing.TB, name string) {
 	t.Helper()
@@ -304,7 +369,7 @@ func TestAdoptGenerations(t *testing.T) {
 	}{
 		"the catalog knows the first": {true, false, "", "cold", []string{"2026-12-10 p1 g2 cold"}},
 		"the catalog knows neither":   {false, false, "there is a later generation", "cold", []string{"2026-12-10 p1 g2 cold"}},
-		"the second is damaged":       {false, true, "which does not pass its check", "does not pass its check", []string{}},
+		"the second is damaged":       {false, true, "cannot be told", "does not pass its check", []string{}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newPackFixture(t)
@@ -321,6 +386,10 @@ func TestAdoptGenerations(t *testing.T) {
 			}
 			if tc.knows1 {
 				restores["the catalog alone"](t, f, dump)
+				// A copy in a place that was given up holds the deleted rows as well.
+				f.exec(t, `WITH s AS (INSERT INTO context_call_archive_stores (id, place, retired_at) VALUES (uuidv7(), '/old', now()) RETURNING id)
+				  INSERT INTO context_call_archive_copies (archive_id, generation, store_id, file_name, file_bytes, file_sha256, state)
+				  SELECT p.archive_id, p.generation, s.id, p.file_name, p.file_bytes, p.file_sha256, 'offline' FROM context_call_archive_copies p, s`)
 			} else {
 				f.forget(t)
 			}
@@ -338,6 +407,9 @@ func TestAdoptGenerations(t *testing.T) {
 			}
 			if got := f.states(t); !slices.Equal(got, tc.after) {
 				t.Fatalf("the catalog: %q, want %q", got, tc.after)
+			}
+			if old := must(collect[string](f.pool.Query(context.Background(), `SELECT state FROM context_call_archive_copies WHERE generation = 1`))); tc.knows1 && !slices.Equal(old, []string{"replaced", "replaced"}) {
+				t.Errorf("the copies of the first: %q", old)
 			}
 			if len(tc.after) > 0 {
 				f.once(t, slices.Sorted(maps.Keys(left)))

@@ -176,6 +176,13 @@ func (a *adoption) claim(ctx context.Context, d directory) error {
 	if a.q.Store != "" && a.q.Store != m.ID {
 		return refuse("the marker of %s has the id %s, not %s. Nothing was written", a.place.dir, m.ID, a.q.Store)
 	}
+	var retired bool
+	if err := a.options.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_stores WHERE id = $1::uuid AND retired_at IS NOT NULL)`, m.ID).Scan(&retired); err != nil {
+		return fmt.Errorf("call archive: place: %w", err)
+	}
+	if retired {
+		return refuse("the catalog has retired %s. Nothing was written", a.place.dir)
+	}
 	a.place.id, a.res.Store = m.ID, m.ID
 	other := m.Cluster != want.Cluster || m.Database != want.Database
 	if other {
@@ -190,7 +197,9 @@ func (a *adoption) claim(ctx context.Context, d directory) error {
 	}
 	if st, err := d.root.Stat("."); err != nil {
 		return refuse("archive.cold_dir: %v", err)
-	} else if uid, known := ownerOf(st); known && uid != os.Geteuid() {
+	} else if uid, known := ownerOf(st); !known {
+		return refuse("whom %s belongs to cannot be told on this system. Nothing was written", a.place.dir)
+	} else if uid != os.Geteuid() {
 		return refuse("%s belongs to uid %d, and this is uid %d: ctxd could not read what this run writes there. Run it as that user. Nothing was written", a.place.dir, uid, os.Geteuid())
 	}
 	if err := enterPlace(ctx, a.options.Pool, m.ID, a.place.dir); err != nil {
@@ -295,6 +304,7 @@ func (a *adoption) day(ctx context.Context, day time.Time) error {
 	r := &run{Options: a.options, place: a.place, start: day, end: day.AddDate(0, 0, 1)}
 	entry := a.catalog[day]
 	pick, err := a.pick(ctx, r, entry, a.days[day])
+	rejected := pick == nil && len(a.days[day]) > 0
 	if err == nil && pick == nil {
 		pick, err = a.packedAlready(ctx, r, entry)
 	}
@@ -302,28 +312,20 @@ func (a *adoption) day(ctx context.Context, day time.Time) error {
 		return err
 	}
 	f := AdoptedFile{File: pick.name, Day: day.Format(time.DateOnly), Generation: pick.generation}
-	inTable, err := r.idsInTable(ctx)
+	h, reason, err := pick.held(ctx, r, entry)
 	if err != nil {
-		return fmt.Errorf("call archive: adopt: %w", err)
+		return fmt.Errorf("call archive: adopt %s: %w", pick.name, err)
 	}
-	idx, inFile, lost, err := r.rowsOf(ctx, pick.name, inTable)
-	switch {
-	case ctx.Err() != nil:
-		return ctx.Err()
-	case err != nil:
-		a.leave(f, "it cannot be read: %v", err)
-		return nil
-	case idx.File.SHA256 != pick.idx.File.SHA256:
-		a.leave(f, "it was changed while it was read")
+	if reason != "" {
+		a.leave(f, "%s", reason)
 		return nil
 	}
-	h := &held{of: pick, entry: entry, inFile: inFile, lost: lost}
-	if h.same, err = r.compare(ctx, inFile, func(uuid.UUID, map[string]bool) error { h.changed++; return nil }); err != nil {
-		return fmt.Errorf("call archive: adopt: %w", err)
-	}
-	f.Rows, f.InTable = len(inFile), h.same+h.changed
+	f.Rows, f.InTable = len(h.inFile), h.same+h.changed
 	v, err := h.decide(ctx, a.options.Pool, a.q)
 	same := err == nil && entry.published() && entry.File == pick.name && v.state == entry.State // as the catalog has it
+	if err == nil && v.reason == "" && rejected && !same {
+		v.reason = "another file of the day stays out: it can be a later one, and this one then holds rows that were deleted since"
+	}
 	if err == nil && v.reason == "" && a.q.Apply && !same {
 		v, err = a.enter(ctx, r, h, v.state)
 	}
@@ -343,6 +345,8 @@ func (a *adoption) day(ctx context.Context, day time.Time) error {
 	}
 	return nil
 }
+
+const changedMeanwhile = "the archive changed while the file was read: ask again"
 
 // packedAlready is the file that the catalog has the day packed in: the table may have
 // lost the rows since. nil: there is none to ask.
@@ -425,8 +429,8 @@ func (a *adoption) pick(ctx context.Context, r *run, entry *catalogEntry, files 
 		return all("the catalog has the file of the day as %s: every row of it was deleted, or it was given up", entry.State)
 	case entry.published() && top.generation <= entry.Generation:
 		return all("the catalog has generation %d of it: this one can hold rows that were deleted since", entry.Generation)
-	case damaged > top.generation:
-		return all("there is a generation %d, which does not pass its check: it was written because rows were deleted, and this one still has them", damaged)
+	case damaged >= top.generation:
+		return all("a file of generation %d does not pass its check: whether this one holds rows that were deleted since cannot be told", damaged)
 	case len(good) > 1 && good[1].generation == top.generation:
 		return all("the directory has two files of the highest generation, and each can lack a deletion that the other has")
 	case entry != nil && entry.Attempt != "" && entry.Attempt != top.attempt && a.leftBy(entry.Attempt):
@@ -456,6 +460,31 @@ type held struct {
 	lost    map[uuid.UUID]store.ArchiveRow // those that the table does not have
 	same    int                            // those that it has as they are in the file
 	changed int                            // those that it has otherwise
+}
+
+// held reads f whole and holds its rows against the table. reason: it stays out.
+func (f *foundFile) held(ctx context.Context, r *run, entry *catalogEntry) (h *held, reason string, err error) {
+	inTable, err := r.idsInTable(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	idx, inFile, lost, err := r.rowsOf(ctx, f.name, inTable)
+	switch {
+	case ctx.Err() != nil:
+		return nil, "", ctx.Err()
+	case err != nil:
+		return nil, fmt.Sprintf("it cannot be read: %v", err), nil
+	case idx.File.SHA256 != f.idx.File.SHA256:
+		return nil, "it was changed while it was read", nil
+	}
+	h = &held{of: f, entry: entry, inFile: inFile, lost: lost}
+	if h.same, err = r.compare(ctx, inFile, func(uuid.UUID, map[string]bool) error { h.changed++; return nil }); err != nil {
+		return nil, "", err
+	}
+	if len(lost)+h.same+h.changed != len(inFile) { // in the table when it was asked, and gone when they were read
+		return nil, changedMeanwhile, nil
+	}
+	return h, "", nil
 }
 
 // verdict is what becomes of a file.
@@ -562,7 +591,7 @@ func (a *adoption) enter(ctx context.Context, r *run, h *held, state string) (v 
 	var pg *pgconn.PgError
 	switch {
 	case errors.Is(err, errChanged):
-		return verdict{reason: "the archive changed while the file was read: ask again"}, nil
+		return verdict{reason: changedMeanwhile}, nil
 	case errors.As(err, &pg) && pg.Code == "55P03":
 		return verdict{reason: "a deletion of archive rows is running: ask again when it is done"}, nil
 	}
@@ -595,8 +624,10 @@ func (a *adoption) enterFile(ctx context.Context, tx pgx.Tx, h *held, state stri
 		if a.names[h.entry.File] {
 			was = "replaced"
 		}
-		if _, err := tx.Exec(ctx, `UPDATE context_call_archive_copies SET state = $3, removed_at = CASE WHEN $3 = 'removed' THEN statement_timestamp() END
-		  WHERE archive_id = $1::uuid AND store_id = $2::uuid AND state NOT IN ('replaced', 'removed')`, id, a.place.id, was); err != nil {
+		// A copy in another place is still to go as well (rewrite.enterResult).
+		if _, err := tx.Exec(ctx, `UPDATE context_call_archive_copies SET state = CASE WHEN store_id = $2::uuid THEN $3 ELSE 'replaced' END,
+		   removed_at = CASE WHEN store_id = $2::uuid AND $3 = 'removed' THEN statement_timestamp() END
+		  WHERE archive_id = $1::uuid AND (state IN ('present', 'offline', 'damaged') OR state = 'missing' AND store_id = $2::uuid)`, id, a.place.id, was); err != nil {
 			return err
 		}
 	} else {
