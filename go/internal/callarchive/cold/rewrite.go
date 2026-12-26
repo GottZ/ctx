@@ -204,8 +204,7 @@ func (w *rewrite) unfit(ctx context.Context, state string, why error) error {
 		return refuse("%s is offline (%s): bring it back to %s, and ask again", w.t.File, w.t.Note, w.place.dir)
 	}
 	slog.Warn("call archive: a file does not pass its check, its erasure orders stay open", "file", w.t.File, "state", state, "error", why)
-	if _, err := w.Pool.Exec(ctx, `UPDATE context_call_archive_copies SET state = $4, note = $5, checked_at = statement_timestamp()
-	  WHERE archive_id = $1::uuid AND generation = $2 AND store_id = $3::uuid AND state IN ('present', 'offline', 'damaged', 'missing')`, w.t.ID, w.t.Generation, w.t.Store, state, why.Error()); err != nil {
+	if err := (copyOf{w.t.ID, w.t.Generation, w.t.Store, w.t.File}).unfit(ctx, w.Pool, state, why); err != nil {
 		return fmt.Errorf("call archive: the file %s is %s (%v), and the catalog could not be told: %w", w.t.File, state, why, err) //nolint:errorlint // the database's error is the one to act on
 	}
 	return refuse("%s is %s: %v", w.t.File, state, why)

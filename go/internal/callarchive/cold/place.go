@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
@@ -54,15 +53,18 @@ type place struct {
 // not do that at once. Once the catalog knows a place, only a directory with
 // the marker of that place is taken.
 func openPlace(ctx context.Context, o Options) (*place, func(), error) {
-	d, err := openDirectory(o.Dir)
-	if err != nil {
+	var d directory
+	if err := o.life.call("open", o.Dir, func() (err error) { d, err = openDirectory(o.Dir); return err }); err != nil {
 		return nil, nil, err
 	}
-	p := &place{disk: d, dir: o.Dir}
+	p, err := &place{disk: d, dir: o.Dir}, error(nil)
 	if o.test.disk != nil {
 		p.disk = o.test.disk(d)
 	}
-	if p.id, err = settleMarker(ctx, o.Pool, d, p.disk, o.Dir); err != nil {
+	if o.life != nil {
+		p.disk = watchedDisk{p.disk, o.life}
+	}
+	if p.id, err = settleMarker(ctx, o, d, p.disk); err != nil {
 		_ = d.root.Close()
 		return nil, nil, err
 	}
@@ -91,7 +93,8 @@ func writeMarker(out disk, m marker) (err error) {
 	return errors.Join(out.Publish(tmp, markerName), out.Sync())
 }
 
-func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk, dir string) (string, error) {
+func settleMarker(ctx context.Context, o Options, d directory, out disk) (string, error) {
+	pool, dir := o.Pool, o.Dir
 	want := marker{Format: markerFormat, Version: markerVersion, About: markerAbout, CreatedAt: time.Now().UTC()}
 	var known []string // the ids of the places that are not retired
 	var at *string     // where the first of them is
@@ -106,7 +109,8 @@ func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk
 		return "", fmt.Errorf("call archive: place: %w", err)
 	}
 
-	b, err := d.root.ReadFile(markerName)
+	var b []byte
+	_, err := o.life.during("read", markerName, func() (n int, err error) { b, err = d.root.ReadFile(markerName); return len(b), err })
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && len(known) > 0:
 		return "", refuse("%s has no %s, and the catalog already knows a place for the archive's files (%s). Is the disk mounted? Nothing was written", dir, markerName, *at)

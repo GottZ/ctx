@@ -154,6 +154,7 @@ type Options struct {
 	// default; below 0: there is not enough to pack at all (LimitMemory).
 	Memory int64
 
+	life *life // what the run does to Dir, for who watches it
 	test testHooks
 }
 
@@ -208,10 +209,15 @@ type Refusal struct {
 	// Busy: nothing is wrong, something holds the archive now. It is then a
 	// record.ErrBusy.
 	Busy bool
+	// Silent: the run was begun, or stands before one that was, and its process does not
+	// come back from the directory (life.go). It is then a record.ErrSilent.
+	Silent bool
 }
 
-func (r *Refusal) Error() string        { return r.Reason }
-func (r *Refusal) Is(target error) bool { return r.Busy && target == record.ErrBusy }
+func (r *Refusal) Error() string { return r.Reason }
+func (r *Refusal) Is(target error) bool {
+	return r.Busy && target == record.ErrBusy || r.Silent && target == record.ErrSilent
+}
 
 func refuse(format string, args ...any) error {
 	return &Refusal{Reason: fmt.Sprintf(format, args...)}

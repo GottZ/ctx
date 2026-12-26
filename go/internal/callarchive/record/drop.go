@@ -28,6 +28,10 @@ const EraseLockSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase')
 // archive, or another run is at work.
 var ErrBusy = errors.New("call archive: something holds the archive")
 
+// ErrSilent: a day stays in the table for now, because the process that would check its
+// file does not come back from their directory (cold, life.go).
+var ErrSilent = errors.New("call archive: the directory of the archive's files does not answer")
+
 // Locks takes the locks of one transaction, which wait no longer than LockWait
 // together. Each alone would be too much: while the second lock is waited for,
 // whoever asks for the first one waits as well.
@@ -184,7 +188,7 @@ func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog boo
 }
 
 // dropDay takes one day out of the table, unless it has to stay (kept), or
-// something holds the archive (held), or somebody else has taken it since the
+// something holds the archive (held), or its file cannot be asked for (kept), or somebody else has taken it since the
 // days were listed (none of the three: nothing is wrong and nothing is waited
 // for).
 //
@@ -233,6 +237,12 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 		err = r.dropUnpacked(ctx, pool, catalog, d)
 	}
 	switch {
+	case errors.Is(err, ErrSilent):
+		// Nothing was found out about the day, so its next try is not put off, and a day
+		// that needs no file is not held up.
+		kept[d.start] = err.Error()
+		slog.Log(ctx, slog.LevelDebug, "call archive: a day is due to be dropped, and its file cannot be asked for now", "day", d.start, "reason", err)
+		return false, false, nil
 	case errors.Is(err, ErrBusy):
 		r.cnt.dropsSkipped.Add(1)
 		r.jmu.Lock()
