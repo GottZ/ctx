@@ -3,7 +3,8 @@
 JSON is printed: ``scenario``, ``turn``, ``said`` (what the member read), ``requests`` (how many pictures were in each request
 the model got), ``last`` (the text of the user in the last of them), ``size`` (bytes in the second Hermes' folder after it),
 ``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``waits`` (of how
-many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``memory`` (the address
+many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``ran_out`` (how many
+of these ended for want of memory), ``memory`` (the address
 space this one has, and the most it may have, in bytes)."""
 
 from __future__ import annotations
@@ -245,7 +246,7 @@ async def main(scenarios: list[str]) -> None:
         print(json.dumps({"scenario": scenario, "turn": text, "said": said, "requests": Model.requests, "last": Model.last,
                           "size": size, "left": left, "pictures": kept, "waits": waits(),
                           "seconds": round(time.monotonic() - began, 1),
-                          "state": second["state"], "starts": second["starts"], "memory": memory(second["pid"])}), flush=True)
+                          "state": second["state"], "starts": second["starts"], "ran_out": second["out_of_memory"], "memory": memory(second["pid"])}), flush=True)
         return said
 
     await tell("start", "hello", ann)

@@ -350,6 +350,7 @@ def test_a_link_in_the_second_hermes_folder_leads_the_gateway_nowhere(second, tm
 def test_the_plugin_in_the_second_hermes_is_three_files_that_need_nothing_of_this_one(world):  # noqa: F811
     files = {**home.make(world.home("members"))["files"], **history.plugin_files()}
     assert f"name: {history.NAME}\n" in files[f"plugins/{history.NAME}/plugin.yaml"]
+    assert home.make(world.home("members"))["env"]["HERMES_VISION_MAX_CONCURRENCY"] == "1"
     ours = json.loads(files["config.yaml"])
     assert ours["plugins"]["enabled"] == [history.NAME] and history_tool.TOOLSET in ours["platform_toolsets"]["api_server"]
     assert {Path(name).name for name in history.plugin_files()} == {"plugin.yaml", "__init__.py", "pictures.py", "memory.py"}

@@ -1791,10 +1791,19 @@ def test_a_webp_is_measured_without_its_decoder(webp, pixels):
     assert memory.unpacks(text) == memory.unpacks(base64.b64encode(webp)) == memory.unpacks(webp)
 
 
+def test_one_that_cannot_even_be_read_for_want_of_memory_does_not_fit(monkeypatch):
+    def none(_text):
+        raise MemoryError
+    monkeypatch.setattr(memory.base64, "b64decode", none)
+    assert memory.unpacks(A.encode()) == float("inf")
+
+
 def test_a_thin_picture_counts_as_what_hermes_makes_of_it():
     """It halves both sides, and none below 64: so it makes a column of pixels wider, and as much higher."""
-    assert memory._pixels(1, 1000) == 64 * 64_000 and memory._pixels(1000, 32) == 64 * 2000
-    assert memory._pixels(64, 1000) == 64_000 and memory._pixels(8000, 8000) == 64_000_000 and memory._pixels(0, 0) == 0
+    each = 3 + memory.WRITTEN
+    assert memory._pixels(1, 1000, 3) == 64 * 64_000 * each and memory._pixels(1000, 32, 3) == 64 * 2000 * each
+    assert memory._pixels(64, 1000, 3) == 64_000 * 3 and memory._pixels(8000, 8000, 3) == 64_000_000 * 3
+    assert memory._pixels(0, 0, 3) == 0
 
 
 def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_does():

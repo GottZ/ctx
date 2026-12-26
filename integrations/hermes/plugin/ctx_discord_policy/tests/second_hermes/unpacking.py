@@ -22,7 +22,7 @@ KINDS = {"png, transparent": ("RGBA", "PNG", {}), "png": ("RGB", "PNG", {}), "gi
          "webp": ("RGB", "WEBP", {"quality": 1, "method": 0}), "webp, transparent": ("RGBA", "WEBP", {"lossless": True, "quality": 0})}
 
 
-KINDS["thin"] = ("RGBA", "PNG", {"thin": 8})
+KINDS.update({"thin": ("RGBA", "PNG", {"thin": 8}), "half as thin": ("RGB", "PNG", {"thin": 40})})
 
 
 def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
@@ -70,6 +70,9 @@ if __name__ == "__main__":
     messages, smaller = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}], shrink()
     import tools.vision_tools  # noqa: F401 -- not part of what a picture takes
 
+    from PIL import Image
+
     said, before = memory.unpacks(url.encode()), size("VmSize")
+    assert Image.core.get_block_size() == memory.BLOCK
     done = smaller(messages, max_dimension=8000)
     print(json.dumps({"said": said, "took": size("VmPeak") - before, "done": done, "file": len(data)}))

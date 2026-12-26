@@ -145,15 +145,17 @@ def unpacks(picture: bytes) -> float:
     ``picture``: as it stands in a request. 0 where Hermes does not get to unpack it either, infinite where it would not get to an
     end with it."""
     data = picture
+    with contextlib.suppress(Exception):                # another Pillow, or none
+        from PIL import Image
+
+        Image.core.set_block_size(BLOCK)
     try:
         if data[:5] == b"data:" or data[:4] not in (b"\x89PNG", b"GIF8", b"RIFF") and data[:3] != b"\xff\xd8\xff":
             data = base64.b64decode(data.partition(b",")[2] if data[:5] == b"data:" else data)
         if data[:4] == b"RIFF" and data[8:12] == b"WEBP":           # Pillow asks for its decoder's memory before it says how
-            return _pixels(*_canvas(data)) * WEBP + len(data) * WRITTEN         # large one is
+            return _pixels(*_canvas(data), WEBP) + len(data) * WRITTEN          # large one is
         from PIL import Image
 
-        with contextlib.suppress(AttributeError, ValueError):
-            Image.core.set_block_size(BLOCK)
         file = io.BytesIO(data)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -162,16 +164,18 @@ def unpacks(picture: bytes) -> float:
         if data[:2] == b"\xff\xd8":
             passes = _passes(data, file.tell())
             each = IN_PASSES if passes > 1 or found.info.get("progressive") else OTHER
-        return math.inf if passes > PASSES else _pixels(found.width, found.height) * each + len(data) * WRITTEN
+        return math.inf if passes > PASSES else _pixels(found.width, found.height, each) + len(data) * WRITTEN
     except MemoryError:
         return math.inf
     except Exception:                                   # noqa: BLE001 -- no Pillow, no picture, or one with more than Pillow opens
         return 0
 
 
-def _pixels(width: int, height: int) -> float:
-    """How many there are, or come to be."""
-    return width * height * max(1.0, LEAST / max(1, min(width, height))) ** 2
+def _pixels(width: int, height: int, each: int) -> int:
+    """What they take, at ``each`` for one. Of a thin picture those that Hermes makes of it, and it writes more of these than there
+    were in the file."""
+    larger = max(1.0, LEAST / max(1, min(width, height))) ** 2
+    return int(width * height * larger * (each if larger == 1 else each + WRITTEN))
 
 
 def _passes(jpeg: bytes, at: int) -> int:

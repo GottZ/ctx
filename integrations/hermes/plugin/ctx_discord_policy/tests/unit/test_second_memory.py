@@ -322,7 +322,7 @@ def test_what_is_done_last_can_say_something_in_the_log(full):
     done = threading.Thread(target=full.look, args=(MemoryError(),), daemon=True)
     done.start()
     done.join(10)
-    assert not done.is_alive() and memory.NO_MEMORY in full.done
+    assert not done.is_alive() and full.done == [memory.NO_MEMORY]
 
 
 def test_a_request_is_over_although_there_is_no_memory_to_look_with(tmp_path, monkeypatch):

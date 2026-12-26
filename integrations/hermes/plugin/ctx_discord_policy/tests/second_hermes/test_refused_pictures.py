@@ -5,6 +5,7 @@ left, answers nobody of the profile."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -120,8 +121,24 @@ def test_nobodys_pictures_end_it_for_everybody(turns):
     assert all(turn["requests"] == [1, 1] for turn in alone if turn["turn"].startswith("one")), alone
 
 
+def test_a_jpeg_that_goes_through_its_picture_without_end_is_not_unpacked():
+    """A pass that says nothing takes 200 bytes, and as long as any other, in which nobody can stop Hermes."""
+    from PIL import Image
+
+    from dsp.second import memory
+
+    Image.new("RGB", (640, 640)).save(out := io.BytesIO(), "JPEG", progressive=True)
+    jpeg = out.getvalue()
+    first, second, third = [found.start() for found in re.finditer(b"\xff\xda", jpeg)][:3]
+
+    def with_more(number):
+        return memory.unpacks(jpeg[:second] + jpeg[second:third] * number + jpeg[second:])
+    assert first < second and with_more(memory.PASSES) == float("inf")
+    assert 640 * 640 * memory.IN_PASSES < with_more(5) < 640 * 640 * memory.IN_PASSES + (1 << 20)
+
+
 @pytest.mark.parametrize("kind", ["png, transparent", "png", "gif", "jpeg", "jpeg, four colours", "jpeg, in passes", "webp",
-                                  "webp, transparent", "thin"])
+                                  "webp, transparent", "thin", "half as thin"])
 def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(source, tmp_path, kind):
     """As its own function does it, with the Pillow it comes with, and the worst picture of each kind."""
     def run(*what, **more):
@@ -132,7 +149,7 @@ def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(sou
     run(str(tmp_path / "picture"))
     seen = json.loads(run(input=(tmp_path / "picture").read_bytes()).splitlines()[-1])
     print(kind, {name: value >> 20 for name, value in seen.items() if name != "done"})
-    assert seen["done"] is (kind != "thin") and seen["took"] <= seen["said"] < 4 * seen["took"], seen
+    assert seen["done"] is ("thin" not in kind) and seen["took"] <= seen["said"] < 4 * seen["took"], seen
 
 
 def test_one_that_is_full_is_started_anew(turns):
@@ -151,6 +168,7 @@ def test_one_that_is_full_is_started_anew(turns):
         assert later["said"].startswith("heard") and later["state"] == "up", (during, after, later)
         assert LEFT_OUT not in later["said"]
     assert said[-1]["starts"] > said[0]["starts"]
+    assert turns[0]["ran_out"] == said[0]["ran_out"] == 0 and said[-1]["ran_out"] <= said[-1]["starts"] - said[0]["starts"]
 
 
 def test_hermes_own_function_around_the_plugins_holds_no_request(source, tmp_path):
@@ -287,7 +305,7 @@ def test_a_provider_that_takes_nothing_does_not_cost_the_pictures(run, scenario)
 
 
 def test_what_the_plugin_knows_of_hermes_is_so(source):
-    from dsp.second import memory, pictures
+    from dsp.second import home, memory, pictures
 
     def text(file):
         return (source / file).read_text(encoding="utf-8")
@@ -303,5 +321,8 @@ def test_what_the_plugin_knows_of_hermes_is_so(source):
     assert "FailoverReason.image_too_large and not _retry.image_shrink_retry_attempted" in recovers
     assert recovers.count("shrink_image_parts_in_messages(") + recovers.count("shrink_and_cache_image_parts(") <= 2
     assert pictures.SMALLER == {"image_too_large", "payload_too_large"} <= reasons
+    (one_at_a_time,) = home.ONE_AT_A_TIME               # and where another model describes pictures
+    assert f'"{one_at_a_time}", "max_concurrency", int' in text("tools/vision_tools.py")
+    assert f"0.5), {memory.LEAST})" in text("tools/vision_tools.py")
     assert pictures.TOO_LONG <= pictures.GIVES_UP and not pictures.TOO_LONG & pictures.ABOUT_IT
     assert '"plugins", "stream_reasoning_deltas"' in text("agent/plugin_stream_hooks.py")
