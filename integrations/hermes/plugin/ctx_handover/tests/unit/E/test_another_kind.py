@@ -53,7 +53,12 @@ KINDS = {  # how the project travels, does git know what is in it, what lies her
     "a link to itself for the folder": (REPO, True, DB, {"data": "-> data"}),
     "a folder for the database": (REPO, False, DB, {"data/app.db": "", "data/app.db/x": "there\n"}),
     "a folder for the log": (REPO, False, DB, {"data/app.db-wal": "", "data/app.db-wal/x": "there\n"}),
-    "a folder for a link": (REPO, False, {"other/k": "k\n", "app.db.d": "-> other"}, {"app.db.d/app.db": "db"}),
+    "a folder for a link": (
+        REPO,
+        False,
+        {"other/k": "k\n", "app.db.d": "-> other"},
+        {"app.db.d": "", "app.db.d/app.db": "db"},
+    ),
     "a link for the database": (FOLDER, False, DB, {"data/app.db": "-> ../w.txt"}),
 }
 
@@ -88,7 +93,7 @@ class _Kinds:
             RepoBuilder.init(t.a).commit_all("one")
         t.go()
         for rel in self.there:
-            _away(t.b / rel.partition("/x")[0])
+            _away(t.b / rel)
         _put(t.b, {rel: text for rel, text in self.there.items() if text})
         (t.b / "w.txt").write_text("two\n")
         self.before = tree_digest(t.a)
@@ -124,6 +129,30 @@ def test_a_return_can_always_be_taken_back(trip, tmp_path, monkeypatch, case, st
         shutil.rmtree(t.tmp)
         if stopped == "at the end":
             break
+
+
+@no_fork
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+def test_folder_a_store_that_arrives_where_none_was(trip, tmp_path, monkeypatch, then):  # noqa: F811
+    """A LevelDB is known by its ``CURRENT``, and that is among what arrives. The step puts it there last, whether it
+    begins or goes on."""
+    files = {"CURRENT": "MANIFEST-000002\n", "MANIFEST-000002": "m\n", "000003.log": "l\n", "000005.ldb": "t\n"}
+    way, at = _Kinds(trip, tmp_path, FOLDER, False, {}, {f"app.db.d/{name}": text for name, text in files.items()}), 0
+    while True:
+        at += 1
+        t = way.ready(at)
+        txn = t.prepare_back()
+        snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+        with monkeypatch.context() as patch:
+            if not _dies(patch, "one disk", forward, at):
+                break
+        there = {path.name for path in t.a.glob("app.db.d/[!.]*")}
+        assert "CURRENT" not in there or there == files.keys(), f"stopped before move {at}"
+        ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+        assert _outcome(forward if then == "goes on" else inverse) is None, f"stopped before move {at}"
+        assert tree_digest(t.a) == (tree_digest(t.b) if then == "goes on" else way.before), f"stopped before move {at}"
+        shutil.rmtree(t.tmp)
+    assert at > 4
 
 
 ARRIVES = {
