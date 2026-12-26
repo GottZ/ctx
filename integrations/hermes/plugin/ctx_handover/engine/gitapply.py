@@ -2464,22 +2464,16 @@ def _movable(repo: Path, changes: Mapping[bytes, _Change], group: Mapping[bytes,
 
 def _gone(
     repo: Path, folder: Path, paths: Collection[bytes], group: Mapping[bytes, companions.Group]
-) -> dict[companions.Group, set[bytes]]:
-    """The databases that have left their place, with what is in ``folder`` of each. ``paths``: what a step has there,
-    and that alone does not say it: a log gets its second name there while its database is still at its place, and stays
-    there when the step dies then (``exchange``). Whoever works with such a database works with what lies at its place,
-    and that is whole."""
+) -> set[companions.Group]:
+    """The databases of ``paths``, which a step has in ``folder``, that have left their place. That something of one is
+    there does not say it: a log gets its second name there while its database is still at its place, and has it still
+    when the step dies then (``exchange``; 0.1.13 gave the database one too). Whoever works with such a database works
+    with what lies at its place, and that is whole."""
     root, slots = os.fsencode(repo), os.fsencode(folder)
-    found: dict[companions.Group, set[bytes]] = {}
-    for path in paths:
-        if not _one_file(os.path.join(slots, path), os.path.join(root, path)):
-            found.setdefault(group[path], set()).add(path)
-    return {
-        one: parts
-        for one, parts in found.items()
-        if any(companions.order(p) for p in parts)
-        or not _has(root, os.path.join(one[0], os.fsencode(one[1] or "CURRENT")))
-    }
+    first = {p for p in paths if companions.order(p)}
+    away = {group[p] for p in first if not _one_file(os.path.join(slots, p), os.path.join(root, p))}
+    rest = {group[p] for p in paths} - away
+    return away | {one for one in rest if not _has(root, os.path.join(one[0], os.fsencode(one[1] or "CURRENT")))}
 
 
 def _still_used(
@@ -2492,8 +2486,9 @@ def _still_used(
     """The databases a program is at work with in their version from before (``old``): it wrote to it since (``was``:
     ``companions.stamp`` of each when it went there), holds a lock on it to write, or began a log beside the new one
     (``began``: those it had open by then) that no program has open."""
-    used = set()
-    for path in {p for parts in _gone(repo, old, _held(old) & group.keys(), group).values() for p in parts}:
+    used, held = set(), _held(old) & group.keys()
+    gone = _gone(repo, old, held, group)
+    for path in (path for path in held if group[path] in gone):
         full, now = (os.path.join(os.fsencode(root), path) for root in (old, repo))
         written = bool(was.get(path)) and companions.stamp(full)[:2] != was[path][:2]  # an inode is not kept by a copy
         if written or companions.locked(full) or (path in began and not companions.locked(now, reading=True)):
@@ -3232,9 +3227,11 @@ def _recall(
     these. When their places are taken they stay where they are (``ConflictError``)."""
     gone, root = os.fsencode(where / "gone"), os.fsencode(repo)
     left = _held(where / "gone") & changes.keys()  # nothing else is of the step
+    # a file with a second name is at its place: whoever writes to it works with what lies there
+    left -= {p for p in left if _one_file(os.path.join(gone, p), os.path.join(root, p))}
     group = companions.groups(repo, left, {p: os.path.join(gone, p) for p in left})
-    sets = _gone(repo, where / "gone", left, group)
-    left = {p for parts in sets.values() for p in parts}
+    away = _gone(repo, where / "gone", left, group)
+    left = {p for p in left if group[p] in away}
     if not left:
         shutil.rmtree(where / "gone", ignore_errors=True)
         return set()
@@ -3247,7 +3244,8 @@ def _recall(
         known[side] = {p for p in entries if _alike(os.path.join(gone, p), os.path.join(told, p))}
         shutil.rmtree(where / "told", ignore_errors=True)
     back: set[bytes] = set()
-    for paths in sets.values():
+    for one in away:
+        paths = {p for p in left if group[p] == one}
         mine = paths <= known["old"] | known["new"]
         log = any(not companions.order(p) for p in paths)
         parts = [exchange.Part(p, os.path.join(root, p), os.path.join(gone, p)) for p in sorted(paths)]
