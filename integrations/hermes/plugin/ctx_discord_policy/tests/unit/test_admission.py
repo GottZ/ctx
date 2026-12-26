@@ -473,6 +473,7 @@ def unnamed(gateway, monkeypatch):
     return world
 
 
+OVER = (None, True)                          # what Hermes' file says of a gateway that has ended
 # what is there: the lock (does a process hold it, which file), the system, whether the process is to be seen, the record
 MAY_RUN = {
     "its lock is held": dict(lock=(True, 7), record=None),
@@ -490,10 +491,11 @@ MAY_RUN = {
     "no record, and its state as of one that runs": dict(record=None),
     "no record and no lock, and its state as of one that runs": dict(record=None, lock=(False, None)),
     "no record, and a state that cannot be looked at": dict(record=None, state=(None, None)),
+    "its record, and no lock, whatever its state": dict(lock=(False, None), state=OVER),
+    "its record, and the system was started anew, whatever its state": dict(system="another start", state=OVER),
     "the record of one before, and the state of another process": dict(state=((1, "its start"), False)),
     "the record of one before, and the state of another process of its number": dict(state=((os.getpid(), "another"), False)),
 }
-OVER = (None, True)
 IS_OVER = {
     "no record, and its state as of one that ended": dict(record=None, state=OVER),
     "no record and no lock, and its state as of one that ended": dict(record=None, lock=(False, None), state=OVER),
@@ -548,6 +550,17 @@ def test_only_where_nothing_was_ever_left_none_has_run_yet(unnamed, monkeypatch,
     start = _there_is(unnamed, monkeypatch, record=None, lock=(False, None))
     assert (start == GatewayStart(None, None)) is (left == "nothing")
     assert left == "nothing" or "in a few minutes" in start.unnamed
+
+
+def test_what_is_said_of_the_state_is_what_is_found(unnamed, monkeypatch):
+    state = unnamed.root / hermes_api.STATE_FILE
+    for there, says, found in ((None, None, "cannot be looked at"), (False, False, "is not there, and its folder changed"),
+                               (True, False, "gateway_state.json changed a moment ago")):
+        if there:
+            state.touch()
+        unnamed.state = (None, says)
+        unnamed.record.unlink(missing_ok=True)
+        assert found in gateway_start(unnamed.root).unnamed
 
 
 def test_a_record_of_the_version_before_goes_by_the_number_of_the_process(unnamed, monkeypatch):

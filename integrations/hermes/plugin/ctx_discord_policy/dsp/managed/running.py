@@ -117,14 +117,14 @@ def unnamed(root: Path) -> Optional[str]:
         return (f"{_MAYBE}: one left its record, and nothing here says that it has ended: {_THERE}. Where none runs any more, "
                 f"start it, or delete {path}")
     wrote, ended = hermes_api.last_state(root)
-    if ended or over and _of_the_same(told, wrote) or over is None and _none_yet(root):
+    if ended or over and _of_the_same(told, wrote) or _none_yet(root):
         return None
     state = Path(root) / hermes_api.STATE_FILE
     if ended is None:
         return f"{_MAYBE}: nobody holds {Path(root) / 'gateway.lock'}, but {state} cannot be looked at: {_THERE}"
     found = "is not there, and its folder changed a moment ago" if hermes_api.absent(state) else "changed a moment ago"
     return (f"{_MAYBE}: nobody holds {Path(root) / 'gateway.lock'}, but {state} {found}, and one that runs writes it every "
-            f"minute: {_THERE}. Where none runs any more, do it again in a few minutes")
+            f"minute: {_THERE}. Where none runs any more, do it again in a few minutes, or start it")
 
 
 _MAYBE = "it is not known whether a gateway runs"
