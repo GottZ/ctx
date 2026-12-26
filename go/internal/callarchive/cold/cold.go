@@ -42,6 +42,11 @@
 // that fails takes back the file it has just written itself without asking: that one
 // came from the table a moment ago.
 //
+// For the same reason a day whose packing was stopped is owed a file, also when its
+// file has gone: an entry in the catalog says so until the day is packed (discard), and
+// the archive's janitor drops no such day. So no run takes away the one copy of a day
+// and a later one the other, with nothing published between the two.
+//
 // # Dropping
 //
 // Drop takes a packed day, whose copy in this directory the catalog has as
