@@ -1,4 +1,4 @@
-{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300", "a223631c1d15", "v1.1.0", "ccf7a54a5d31", "ce69b19d5a11"],
+{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300", "a223631c1d15", "v1.1.0", "ccf7a54a5d31", "ce69b19d5a11", "v1.1.1", "03c5a0cdb689"],
  "defaults": {
   "_config_version": [55, 53, 59, 60, 61],
   "agent.agent_cache.idle_ttl_secs": [3600],
@@ -355,6 +355,7 @@
   "dashboard.oauth.client_id": [""],
   "dashboard.oauth.portal_url": [""],
   "dashboard.public_url": [""],
+  "dashboard.replay_coalesce_deltas": [true],
   "dashboard.session_token_auth.enabled": [true],
   "dashboard.show_token_analytics": [false],
   "dashboard.startup_orphan_sweep": [true],

@@ -2,6 +2,21 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.18
+
+What Hermes main added since 1.1.1 is taken in. No setting of the plugin changed, and what passed under 4.2.17 passes. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it
+again until the profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **`dashboard.replay_coalesce_deltas` was read and stays allowed in a member profile**, with the block it is in. Hermes main
+  (03c5a0cdb689) has the new setting. It says how Hermes keeps the text its dashboard, Desktop app or terminal client missed
+  while the connection was away: in one piece, which is the default and what every value but `false` means, or token by token.
+  The memory for it has the same limits either way. The gateway takes the setting once, as it starts, from the profile it was
+  started with; that of a member profile counts only for a dashboard you start in that profile. A contract test pins that a
+  member's turn asks for no setting of the `dashboard` block and changes nothing about what the gateway took.
+
 ## 4.2.17
 
 What is not known of the gateway that starts next no longer counts as a sign that nobody would get in. No setting changed, and a member

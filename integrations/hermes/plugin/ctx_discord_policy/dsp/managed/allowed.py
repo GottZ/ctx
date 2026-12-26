@@ -43,7 +43,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 and main up to ce69b19d5a11).
+1.0.6, 1.0.8, 1.1.0, 1.1.1 and main up to 03c5a0cdb689).
 """
 
 from __future__ import annotations
@@ -470,8 +470,18 @@ RULES += _rules(ALLOWED, _under("approvals", "approvers approvers_only cron_mode
                 f"{_N}: approvals arise only from command tools, admin slash commands and an approvals.tools rule that "
                 "asks, which only narrows",
                 "tools/approval_context.py:162-172,296-386; approval/tool_policy.py:274-302 (main 77ab3783930)")
-RULES += _rules(ALLOWED, "attachments desktop dashboard bot_desktop bot_mode max_live_sessions",
+RULES += _rules(ALLOWED, "attachments desktop bot_desktop bot_mode max_live_sessions",
                 f"{_N}: TUI, desktop or dashboard only", "tui_gateway/prompt_attachments.py:108-140")
+# dashboard: the web server that Hermes' dashboard, Desktop app and terminal client talk to, its login and what it shows. Hermes
+# reads the block in that server, for those clients and in its command line; a member's turn has none of them.
+# replay_coalesce_deltas (Hermes main 03c5a0cdb689, after 1.1.1) says whether text such a client missed while it was away is kept
+# in one piece (Hermes' default, and what every value but false means) or token by token; the memory for it has the same limits
+# either way. The gateway takes it once, as it starts, from the profile it was started with; a member profile's own counts only
+# for a server the operator starts in that profile. tests/contract/test_member_profile_reach.py pins that a turn asks the block
+# for nothing; should it turn red, the block is to be read key by key.
+RULES += _rules(ALLOWED, "dashboard", f"{_N}: only the server of the dashboard, the Desktop app and the terminal client",
+                "hermes_cli/web_server_lifecycle.py:build_listener_server; hermes_cli/web_server.py:_build_uvicorn_server; "
+                "tui_gateway/event_replay.py:configure (main 03c5a0cdb689)")
 RULES += _rules(ALLOWED, "auth", f"{_N}: provider access", "agent/credential_sources.py:30-47")
 RULES += _rules(ALLOWED, "auxiliary", f"{_N}: model and provider of side tasks", "agent/auxiliary_client.py:2420-2428")
 RULES += _rules(ALLOWED, "bedrock vertex nous openrouter prompt_caching credential_pool_strategies model_catalog "
