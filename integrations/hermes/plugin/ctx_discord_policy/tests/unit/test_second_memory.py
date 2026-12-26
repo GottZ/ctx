@@ -9,6 +9,8 @@ import errno
 import gc
 import json
 import logging
+import os
+import sys
 import threading
 import time
 import weakref
@@ -384,6 +386,41 @@ def test_what_a_request_leaves_is_gone_before_anybody_looks(tmp_path, monkeypatc
     assert here.memory.largest == len("userimage_urldata:image/png;base64,A")
 
 
+def try_shrink_image_parts_in_messages(until):
+    """As Hermes calls what makes pictures smaller. (That it does, at each of them: ``tests/second_hermes/unpacking.py``.)"""
+    until.wait(10)
+
+
+def test_a_turn_that_is_over_holds_no_room_and_one_that_was_stopped_does_until_hermes_is_done(monkeypatch):
+    """Hermes before 1.0 does not say of each that it is over. And where its member stopped one, nobody waits for it, and Hermes goes
+    on unpacking all the same."""
+    monkeypatch.setattr(memory, "room_for", lambda size, beside=0: beside <= 10)
+    here, waits, done = memory.Memory(), {"a": True, "b": True}, threading.Event()
+    for turn in waits:
+        here.begins(turn, lambda turn=turn: waits[turn])
+    assert here.takes("a", 6) is True and here.takes("b", 6) is None
+    waits["a"] = False
+    assert here.takes("b", 6) is True and here.takes("c", 6) is None
+    waits["b"] = False
+
+    def makes_smaller():
+        assert here.takes("d", 6) is True
+        came.set()
+        try_shrink_image_parts_in_messages(done)
+    came = threading.Event()
+    here.begins("d", lambda: False)                     # stopped by now
+    thread = threading.Thread(target=makes_smaller)
+    thread.start()
+    assert came.wait(10)
+    until = time.monotonic() + 10
+    while not memory._makes_smaller(thread.ident) and time.monotonic() < until:
+        time.sleep(0.01)
+    assert here.takes("c", 6) is None
+    done.set()
+    thread.join()
+    assert here.takes("c", 6) is True
+
+
 def test_it_is_tried_whether_there_is_room(monkeypatch):
     assert memory.Memory().largest == attachments.REQUEST_BYTES         # what may come next
     assert memory.room_for(0) and memory.room_for(1000)
@@ -472,7 +509,7 @@ def test_each_end_for_want_of_memory_is_counted_once(tmp_path, ended):
 
         async def nothing():
             return 0
-        life = SimpleNamespace(ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=0, close=nothing,
+        life = SimpleNamespace(ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=0, full=False, close=nothing,
                                process=SimpleNamespace(stdout=SimpleNamespace(readline=line), wait=nothing, pid=0))
         life.killed = lambda: second_hermes.Life.killed(life)
         if ended:
@@ -481,3 +518,45 @@ def test_each_end_for_want_of_memory_is_counted_once(tmp_path, ended):
     for code in (second_hermes.NO_MEMORY, 1, second_hermes.NO_MEMORY):
         asyncio.run(lives(code))
     assert second.ran_out == 2
+
+
+def of_this_process():
+    with open("/proc/self/status", encoding="ascii") as said:
+        return next(int(line.split()[1]) << 10 for line in said if line.startswith("VmPeak:"))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="how much a process has, as Linux says it")
+@pytest.mark.parametrize("left, how, counts", [
+    (memory.MOST, {}, True), (100 * memory.MOST, {}, False), (None, {}, False), (memory.MOST, {"hard": False}, False),
+    (memory.MOST, {"from_outside": True}, False)])
+def test_one_that_is_ended_for_its_silence_with_its_memory_full_is_counted_as_well(tmp_path, monkeypatch, left, how, counts):
+    """That is how most of them end then: Hermes waits for a thread of its own that never comes to be, and can end itself no more.
+    Full is one that had less left than :mod:`dsp.second.memory` asks for before it says that there is room."""
+    assert second_hermes.A_MESSAGE == memory.MOST == attachments.REQUEST_BYTES
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
+    second._after = lambda life, outside=False: None
+    monkeypatch.setattr(second, "_insist", lambda life, hard: asyncio.sleep(0))
+    written = []
+
+    async def lives():
+        said, lines = asyncio.Event(), [json.dumps({"exit": -9}).encode() + b"\n", b""]
+
+        async def line():
+            await said.wait()
+            return lines.pop(0)
+
+        async def nothing():
+            return 0
+        life = SimpleNamespace(ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=os.getpid(), full=False,
+                               limits={} if left is None else {"memory_bytes": of_this_process() + left}, close=nothing,
+                               process=SimpleNamespace(stdout=SimpleNamespace(readline=line), stdin=SimpleNamespace(write=written.append),
+                                                       wait=nothing, pid=0))
+        listens = asyncio.ensure_future(second._listen(life))
+        second.end(life, "it neither answered nor worked for 30 s", **{"hard": True, **how})
+        second.end(life, "again", hard=True)            # said once is enough
+        said.set()
+        await listens
+        return life.why
+    why = asyncio.run(lives())
+    assert second.ran_out == counts and why.startswith("it neither answered nor worked for 30 s") and len(written) == 1
+    assert ("member_memory_mb" in why) is counts

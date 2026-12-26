@@ -64,6 +64,7 @@ PROCESSES = 71          # of one with ten answers at once (settings.py)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
 TRY_AGAIN = 75          # how Hermes ends itself where its event loop got nowhere for long: "restart me" (EX_TEMPFAIL)
 NO_MEMORY = 71          # how the plugin in it ends it where it can answer nobody any more for want of memory (dsp/second/memory.py)
+A_MESSAGE = 10_000_000  # bytes of the longest one, as there (MOST); it takes it twice, as text and as it goes out
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
 
@@ -357,6 +358,17 @@ def used_seconds(pid: int) -> Optional[float]:
         return None
 
 
+def was_full(pid: int, limit: int) -> bool:
+    """Whether the process has had less left of the ``limit`` bytes it may have than a message takes in it, so than the plugin in it
+    looks for before it says that there is room (``dsp/second/memory.py:room_for``). At any time: what it stands still for does not
+    come back when others in it have given back what they took. False where the system does not say."""
+    with suppress(OSError, ValueError, StopIteration):
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as said:
+            has = next(int(line.split()[1]) << 10 for line in said if line.startswith("VmPeak:"))
+        return limit - has < 2 * A_MESSAGE
+    return False
+
+
 def wants_to_run(pid: int) -> bool:
     """Whether one of its threads runs, or would if it were given a processor or its disk answered. One that waits for
     a FIFO, a lock or a message sleeps."""
@@ -459,6 +471,7 @@ class Life:
         self.ended = asyncio.Event()                    # no longer to be used; the process may still be on its way out
         self.over = asyncio.Event()                     # the keeper has said that nothing of it is left
         self.why = ""
+        self.full = False                               # its memory had been, when it was ended for what it did not do
         self.exit: Optional[int] = None
         self.asked = self.answered = 0                  # turns
         self.took = 1.0                                 # its start, in seconds
@@ -862,7 +875,7 @@ class SecondHermes:
                     self.end(life, word["too_much"], hard=True, from_outside=True)
                 if "exit" in word:
                     life.exit = word["exit"]
-                    self.ran_out += life.exit == NO_MEMORY      # also where it was being ended anyway
+                    self.ran_out += life.full or life.exit == NO_MEMORY         # also where it was being ended anyway
                     self._ended_by_itself(life)         # what it started may take longer
         finally:
             self._ended_by_itself(life)
@@ -893,10 +906,13 @@ class SecondHermes:
     def end(self, life: Life, why: str, *, hard: bool, again: bool = True, from_outside: bool = False) -> None:
         """End it: ``hard`` at once, else it is asked and has ``member_end_seconds``. Everybody who waits for it hears
         of it now. ``again``: start the next one. ``from_outside``: the reason may lie elsewhere, so its folder is not
-        blamed."""
+        blamed. One that stands still and had no memory left does so for want of that, most likely: said, and counted
+        (``ran_out``)."""
         if life.ended.is_set():
             return
-        life.why = why
+        may = life.limits.get("memory_bytes")
+        life.full = hard and not from_outside and bool(may) and was_full(life.pid, may)
+        life.why = why = why + "; its memory (member_memory_mb) had been full" * life.full
         life.ended.set()
         logger.warning("%s: ending process %d: %s", self.member.name, life.pid, why)
         try:

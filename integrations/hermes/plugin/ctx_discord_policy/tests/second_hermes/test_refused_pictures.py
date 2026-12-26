@@ -150,7 +150,7 @@ def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(sou
     run(str(tmp_path / "picture"))
     seen = json.loads(run(input=(tmp_path / "picture").read_bytes()).splitlines()[-1])
     print(kind, {name: value >> 20 for name, value in seen.items() if name != "done"})
-    assert seen["done"] is ("thin" not in kind) and seen["took"] <= seen["said"] < 4 * seen["took"], seen
+    assert seen["done"] is (kind not in ("thin", "half as thin", "gif, very many words")) and seen["took"] <= seen["said"] < 4 * seen["took"], seen
 
 
 def test_no_picture_is_said_to_be_smaller_than_the_pillow_of_this_hermes_opens_it():
