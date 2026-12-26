@@ -104,14 +104,15 @@ def test_its_memory_does_not_grow_with_the_messages(turns):
 
 
 def test_one_that_is_full_is_started_anew(turns):
-    """All of its memory is taken. The message that finds that out gets an answer or an honest word, and the next one an answer."""
+    """All of its memory is taken, twice. The message that finds that out gets an honest word, and at once, and the next one an
+    answer; and it is not a picture that is to blame."""
     said = [turn for turn in turns if turn["scenario"] == FULL]
     assert len(said) == 6
     for before, during, after in (said[:3], said[3:]):
         assert before["said"].startswith("heard") and before["state"] == "up"
-        assert during["said"].startswith(("heard", REFUSALS["ended"])), during
-        assert after["said"].startswith("heard") and after["state"] == "up", (during, after)
-    assert said[4]["said"].startswith(REFUSALS["ended"]) and said[5]["starts"] == said[4]["starts"] + 1
+        assert during["said"].startswith(REFUSALS["ended"]) and during["seconds"] < 20, during
+        assert after["said"].startswith("heard") and after["state"] == "up" and after["starts"] == before["starts"] + 1, after
+        assert LEFT_OUT not in after["said"]
 
 
 def test_hermes_own_function_around_the_plugins_holds_no_request(source, tmp_path):

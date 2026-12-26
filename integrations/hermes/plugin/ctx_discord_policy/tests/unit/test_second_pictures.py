@@ -318,6 +318,24 @@ def test_one_whose_turn_was_stopped_is_not_out_for_what_somebody_else_writes(tmp
     assert ask(hermes, "Ben", "text") == "fine" and urls(hermes.sent[0]) == []
 
 
+def test_nor_for_a_provider_that_takes_nothing_meanwhile(tmp_path):
+    hermes = Hermes(tmp_path, stopped)
+    for provider, by in ((stopped, "Ann"), (lambda request: fails(lambda: Refused(503))(), "Ben")):
+        hermes.provider = provider
+        assert ask(hermes, by, "look", *[A] * (by == "Ann")) is None
+        hermes.said.pop("silent", None)
+    hermes.provider = refusing()
+    assert ask(hermes, "Ann", "text").endswith(pictures.told(1))
+
+
+def test_one_that_somebody_else_got_an_answer_with_is_waited_for_no_more(tmp_path):
+    hermes = Hermes(tmp_path, stopped)
+    ask(hermes, "Ann", "look", A)
+    del hermes.said["silent"]
+    hermes.provider = lambda request: good()
+    assert hermes.plugin._on_the_way and ask(hermes, "Ben", "text") == "fine" and not hermes.plugin._on_the_way
+
+
 @pytest.mark.parametrize("what", EVIL)
 def test_a_picture_in_a_message_of_several_is_not_out_for_what_the_other_wrote(tmp_path, what):
     """Hermes makes one message of those that came while a turn ran, and puts one that got no answer to the next one."""
@@ -326,6 +344,26 @@ def test_a_picture_in_a_message_of_several_is_not_out_for_what_the_other_wrote(t
     assert urls(hermes.sent[0]) == [A]
     ask(hermes, "Cid", "text")
     assert urls(hermes.sent[0]) == [A] and ask(hermes, "Ann", "text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+def test_one_that_did_not_go_with_its_own_message_is_left_out_for_the_next_who_fails_with_it(tmp_path):
+    """It was never taken, so what its own message says of it is for everybody."""
+    hermes = Hermes(tmp_path, refusing(status=503))
+    assert ask(hermes, "Ann", "look", A).endswith(pictures.for_now(1))
+    assert ask(hermes, "Ben", "text").endswith(pictures.for_now(1, 1)) and ask(hermes, "Cid", "text").endswith(pictures.for_now(1, 1))
+    hermes.provider = lambda request: good()
+    assert ask(hermes, "Ben", "text") == "fine" and urls(hermes.sent[0]) == []
+    assert ask(hermes, "Ann", "text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+@pytest.mark.parametrize("what", ["refused", "silence"])
+def test_the_same_picture_from_somebody_else_makes_no_other_impatient(tmp_path, what):
+    """Ann's was taken. Ben sends the very same one, with a text that comes to nothing: that is his."""
+    hermes = Hermes(tmp_path, with_a_picture(EVIL[what]))
+    ask(hermes, "Ann", "look", A)
+    ask(hermes, "Ben", "evil", A)
+    hermes.provider = once(Refused(503))
+    assert ask(hermes, "Ann", "text") == "fine" and [len(urls(request)) for request in hermes.sent] == [2, 2]
 
 
 def test_what_failed_for_one_makes_no_other_impatient(tmp_path):

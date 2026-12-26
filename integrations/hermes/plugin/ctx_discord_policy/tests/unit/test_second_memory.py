@@ -34,8 +34,10 @@ def collector():
     gc.enable()
 
 
-def chain(callback, request, provider):
+def chain(callback, asked, provider):
     """What of ``hermes_cli/middleware.py:_run_execution_chain`` (0.23.2 to 1.1.1) holds the request."""
+    kwargs = {"request": asked, **TURN}
+
     def call_at(index, payload):
         if index:
             return provider(payload)
@@ -46,8 +48,8 @@ def chain(callback, request, provider):
             assert not used
             used = True
             return call_at(index + 1, payload if next_payload is None else next_payload)
-        return callback(request=payload, next_call=next_call, **TURN)
-    return call_at(0, request)
+        return callback(**{**kwargs, "request": payload, "next_call": next_call})
+    return call_at(0, kwargs["request"])
 
 
 def good(_request):
@@ -204,6 +206,7 @@ def test_one_failure_counts_once_wherever_it_is_written_down(full):
             raise error
         except MemoryError:
             log.exception("Error handling request")
+        assert full.before
         log.warning("a run failed: %s", error)
         log.error("nothing of the kind: %s", ValueError("MemoryError"), exc_info=True)
         assert full.look(error) and full.before and not full.done

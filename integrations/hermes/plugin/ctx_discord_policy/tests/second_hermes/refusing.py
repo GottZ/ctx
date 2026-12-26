@@ -75,7 +75,7 @@ EVIL = {"he writes on and on": (400, "Invalid request"),
 # In the plugin's file in the second Hermes: it takes all the memory that process may have, once somebody asks for it.
 TAKES_IT_ALL = '''
 def _takes_it_all(asked, took):
-    import mmap, time
+    import mmap, threading, time
     kept, size = [], 1 << 30
     while not asked.exists():
         time.sleep(0.1)
@@ -85,6 +85,11 @@ def _takes_it_all(asked, took):
             kept.append(mmap.mmap(-1, size))
         except (OSError, MemoryError):
             size //= 2
+    while True:                                         # and every thread that is left in what Hermes has already
+        try:
+            threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()
+        except (RuntimeError, MemoryError):
+            break
     took.touch()
     time.sleep(3600)
 
