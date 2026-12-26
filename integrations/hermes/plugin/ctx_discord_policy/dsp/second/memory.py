@@ -262,7 +262,7 @@ def _jpeg(data: bytes) -> Head:
     """Part by part to its first pass, and the passes to its end: what follows that is another one, as phones put it there. Between
     two passes, too, nothing is skipped that is not understood: a sign that means nothing has no length to the decoder, which looks
     for the next one right behind it, and what seems to belong to such a sign can be passes without end."""
-    at, parts, kind, sizes, in_passes = 2, 0, 0, [], False
+    at, parts, kind, sizes, in_passes, colours = 2, 0, 0, [], False, 0
     while kind != 0xda:
         begins = _PART.match(data, at)
         kind, at = begins[2][0], begins.end()
@@ -276,8 +276,9 @@ def _jpeg(data: bytes) -> Head:
             sizes.append((width, height))
         else:
             _expect(kind in _OTHERS)
-        at += length
+        first, at = data[at + 2], at + length
     ((width, height),) = sizes                          # it says so once
+    in_passes = in_passes or first < colours            # one that has not all of them: all is kept for those that follow, if any do
     passes = 1
     while (found := _MARKER.search(data, at)) and data[found.end() - 1] != 0xd9:
         kind, at = data[found.end() - 1], found.end()
