@@ -62,6 +62,19 @@ def test_a_pause_does_not_take_the_last_member_role_out_where_hermes_would_then_
     assert GUILD in _let_in_now(world)
 
 
+@pytest.mark.parametrize("beside", [{"allow_from": [], "allowed_users": [OP]}, {"allowed_roles": ["Moderators"]}])
+def test_what_hermes_counts_as_nobody_is_no_allowlist(world, beside):
+    """``allowed_users`` where ``allow_from`` is set, a role's name."""
+    _only_member_roles(world, allow_all_users=True)
+    cfg = world.read("default")
+    cfg["discord"].update(beside)
+    world.write("default", cfg)
+    _let_in(world)
+    with pytest.raises(Refused):
+        manage.pause(BOT, GUILD, by=OP, root=world.root)
+    assert ROLE in roles(world)
+
+
 def test_a_pause_takes_the_role_out_while_a_user_allowlist_is_left(world):
     _only_member_roles(world, allow_all_users=True)
     cfg = world.read("default")

@@ -42,7 +42,7 @@ def gateway(root: Path, case: str, **started_with: str) -> dict:
                           env={**env, "HERMES_HOME": str(root), **started_with}, capture_output=True, text=True, timeout=180, cwd=os.environ["HERMES_SRC"])
     assert done.returncode == 0, done.stderr[-3000:]
     out = json.loads(done.stdout.strip().splitlines()[-1])
-    assert out.pop("multiplexes") is True
+    assert out.pop("multiplexes") is ("ALONE" not in started_with)
     return out
 
 

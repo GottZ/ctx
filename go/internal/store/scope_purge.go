@@ -156,6 +156,10 @@ type PurgeResult struct {
 	AsOf    time.Time     `json:"as_of"`
 	Counted PurgeCounts   `json:"counted"`
 	Deleted *PurgeDeleted `json:"deleted,omitempty"`
+	// ColdArchives: the files of the call archive that hold rows the run
+	// deletes in the table, or would (call_archive_erasure.go); nil when they
+	// could not be counted.
+	ColdArchives *ColdArchives `json:"cold_archives"`
 }
 
 var (
@@ -222,10 +226,9 @@ func purgeMatch(scope string, asOf time.Time, f PurgeFilter) (string, []any) {
 	return b.String(), args
 }
 
-// purgeCountSQL counts in one statement. kids is the parent_id closure below
-// the non-derived matches (UNION: a cycle terminates); gone is what the run
-// would delete.
-const purgeCountSQL = `WITH RECURSIVE m AS (
+// purgeGoneSQL is what a run would delete: kids is the parent_id closure below
+// the non-derived matches (UNION: a cycle terminates), gone both together.
+const purgeGoneSQL = `WITH RECURSIVE m AS (
   SELECT b.id, ` + purgeDerivedExpr + ` AS derived
   %s
 ), hit AS (SELECT id FROM m WHERE NOT derived),
@@ -233,7 +236,10 @@ kids AS (
   SELECT c.id, c.scope, ` + purgeDerivedExpr + ` AS derived FROM context_blocks c JOIN hit ON c.parent_id = hit.id
   UNION
   SELECT c.id, c.scope, ` + purgeDerivedExpr + ` FROM context_blocks c JOIN kids k ON c.parent_id = k.id
-), gone AS (SELECT id FROM hit UNION SELECT id FROM kids)
+), gone AS (SELECT id FROM hit UNION SELECT id FROM kids)`
+
+// purgeCountSQL counts it in one statement.
+const purgeCountSQL = purgeGoneSQL + `
 SELECT (SELECT count(*) FROM gone),
        (SELECT count(*) FROM gone) - (SELECT count(*) FROM hit),
        (SELECT count(*) FROM context_dream_links l
@@ -282,7 +288,8 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		}
 	}
 	if res.DryRun {
-		return res, nil
+		res.ColdArchives, err = purgeWouldReach(ctx, pool, match, args, unfiltered, tenantID)
+		return res, err
 	}
 	if *q.ConfirmBlocks != c.Blocks {
 		return res, ErrPurgeConfirmMismatch
@@ -298,16 +305,28 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 	// without block ids, whether or not it counted any, and its audit row
 	// marks the cutoff for the rows still on their way to the writer.
 	if !unfiltered && c.Blocks == 0 && c.Blobs == 0 {
-		res.Deleted = &PurgeDeleted{}
+		res.Deleted, res.ColdArchives = &PurgeDeleted{}, &ColdArchives{}
 		return res, nil
 	}
 	if err := writePurgeAudit(ctx, pool, q, tenantID, res); err != nil {
 		return nil, err
 	}
+	d := newArchiveDeletion("purge", tenantID, q.Stamp)
+	err = runPurge(ctx, pool, q, d, res, match, args)
+	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, d.id)
+	return res, err
+}
+
+// runPurge is the confirmed run: the blocks, the scope's blobs and the call
+// archive. res.Deleted is what its committed batches removed, also when it
+// stops with an error.
+func runPurge(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery, d archiveDeletion, res *PurgeResult, match string, args []any) error {
 	del := &PurgeDeleted{}
+	res.Deleted = del
+	unfiltered := q.Filter.empty()
 	pick := `SELECT b.id::text ` + match + purgeNotDerivedFrag + fmt.Sprintf("\n LIMIT $%d FOR UPDATE", len(args)+1)
 	pickArgs := append(append([]any{}, args...), pruneBatchSize)
-	b := purgeBatch{scope: q.Scope, asOf: res.AsOf, confirmed: c.Blocks, pick: pick, pickArgs: pickArgs}
+	b := purgeBatch{scope: q.Scope, asOf: res.AsOf, confirmed: res.Counted.Blocks, pick: pick, pickArgs: pickArgs, deletion: d}
 	for attempt := 0; ; {
 		n, err := purgeBlockBatch(ctx, pool, b, del)
 		if isPurgeRetryable(err) && attempt < purgeBatchRetries {
@@ -315,8 +334,7 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 			continue
 		}
 		if err != nil {
-			res.Deleted = del // what the committed batches before this one removed
-			return res, err
+			return err
 		}
 		if n == 0 {
 			break
@@ -325,28 +343,22 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 	}
 	if unfiltered {
 		n, err := drainBatched(ctx, pool, purgeBlobsSQL, q.Scope, res.AsOf, pruneBatchSize)
-		if err != nil {
-			del.Blobs = n
-			res.Deleted = del
-			return res, fmt.Errorf("store: purge blobs: %w", err)
-		}
 		del.Blobs = n
-	}
-	if unfiltered {
+		if err != nil {
+			return fmt.Errorf("store: purge blobs: %w", err)
+		}
 		// The inserts of archive rows without block ids that hold the
 		// scope's gate commit before the pass below reads the table.
 		if err := waitArchiveScope(ctx, pool, q.Scope); err != nil {
-			res.Deleted = del
-			return res, err
+			return err
 		}
 	}
-	n, err := purgeCallArchive(ctx, pool, q.Scope, res.AsOf, unfiltered)
+	n, err := purgeCallArchive(ctx, pool, d, q.Scope, res.AsOf, unfiltered)
 	del.CallArchive += n
-	res.Deleted = del
 	if err != nil {
-		return res, fmt.Errorf("store: purge call archive: %w", err)
+		return fmt.Errorf("store: purge call archive: %w", err)
 	}
-	return res, nil
+	return nil
 }
 
 // purgeScopeOwner applies the reader rule of PurgeQuery and returns the
@@ -396,6 +408,7 @@ type purgeBatch struct {
 	confirmed int64 // the confirmed Blocks: no run deletes more
 	pick      string
 	pickArgs  []any
+	deletion  archiveDeletion
 }
 
 // purgeBlockBatch deletes one batch (steps 1-4 of the comment above
@@ -409,6 +422,11 @@ func purgeBlockBatch(ctx context.Context, pool *pgxpool.Pool, pb purgeBatch, del
 	picked := 0
 	var blocks, links, archived int64
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: purge batch"), func(tx pgx.Tx) error {
+		// Before every other lock (call_archive_erasure.go): a batch that waits
+		// for a day of the call archive to be dropped keeps nobody waiting.
+		if err := holdEraseLock(ctx, tx); err != nil {
+			return err
+		}
 		// The scope's supersedes lock, exclusive and first (issue #284): the
 		// batch locks its blocks in scan order and then deletes their link
 		// rows and reconciles the targets left behind; a declaration of the
@@ -466,8 +484,8 @@ func purgeBlockBatch(ctx context.Context, pool *pgxpool.Pool, pb purgeBatch, del
 		}
 		// The call archive's rows that show a block of the closure, in this
 		// transaction and whatever scope they name (a block moved since it
-		// was recorded included).
-		if archived, err = deleteArchiveOfBlocks(ctx, tx, all); err != nil {
+		// was recorded included), and their erasure order.
+		if archived, err = deleteArchiveOfBlocks(ctx, tx, pb.deletion, all); err != nil {
 			return err
 		}
 		if _, err := ReconcileSupersedesTargets(ctx, tx, targets, ""); err != nil {

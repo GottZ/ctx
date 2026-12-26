@@ -346,10 +346,29 @@ applies that at once; its routes stay, except the members' route of a server on 
 only traces its member role (it routes as the catch-all route does). Removing it takes them out in the same write
 that removes its routes; those (they only narrow) stay in force until the next restart. No run takes the last member
 role out where Hermes would then let everyone in: Hermes reads `allow_all_users` (Discord's or the gateway's) and
-`allowed_channels` only while no user and no role allowlist is set, so with one of them set and no user allowlist
-(`discord.allow_from`) a pause or removal of the last server let in is refused, and so are the removals of a
+`allowed_channels` only while no user and no role is on its list, so with one of them set and no user on the list
+a pause or removal of the last server let in is refused, and so are the removals of a
 refused or failed run; the run says so, and with the plugin loaded the members of a server the policy does not let
-in are dropped meanwhile. Add a user allowlist or remove that setting, then apply.
+in are dropped meanwhile. Name at least one user by id in `discord.allow_from` (in `DISCORD_ALLOWED_USERS` where `.env` sets
+that: Hermes takes it first) or remove that setting, then apply.
+Whether anyone is left on the list is for Hermes to say: before a run takes a role out, the plugin has Hermes read the
+configuration as it would be, on the way a gateway's start takes, in a process of its own (a few seconds; the limits are those
+of "Limits of the check"), and asks Hermes' Discord adapter whether it lets someone in who has no role and is on no list. A
+user's name counts for nobody there: Hermes drops a name Discord does not know. It asks for the gateway that runs and for the
+one that starts next, and a role goes only where nobody gets in anew by either: a gateway takes `.env` and the top-level values
+of `config.yaml` into its environment as it starts and keeps them, so a user you name in one of them later can count for the
+next one only. Restart the gateway after such a change. The gateway knows what it has; for the command line and the settings
+page it writes that down (`running-gateway.json`, when the bot connects and every 30 seconds where it changed). Without that (an
+older version of the plugin runs in the gateway, and in `/policy` with it) a role goes there only where `.env` and
+`config.yaml`, yours and the administrator's, were neither written nor replaced since the gateway started: else restart the gateway
+first. Hermes names the running gateway to a command line that can see its process. Where it names none, one may run all the same:
+while a process holds `gateway.lock`, or a gateway has left `running-gateway.json` and it is not known that it has ended, no role is
+taken out, `status` says `gateway: NOT KNOWN`, and the run says what to do: run the command where the gateway runs (with
+`docker exec` in its container, not in a second one on the same folder), or use `/policy`. After the machine went down without
+stopping the gateway, start it, or delete that file. Where Hermes gives no answer, the role stays, and the run says
+why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is taken again for the write, and what
+changed meanwhile is asked anew. Not covered: a file changed in the moment between that and the write, or after it, and two
+gateways that run on one folder at once.
 
 **When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable (one beyond a
 bound of the check's look counts as unreadable: larger than 1 MiB, nested more than 100 deep, more than 100 000 values
@@ -382,15 +401,16 @@ the running gateway runs this version's check (its timer records version and pro
 the next gateway restart" when the gateway still runs an older version's, and "on from the next apply" before
 that; the gateway's log says once that it stands still while servers are let in and no apply of its version has
 run. Where the check itself fails, `status` says "NOT WORKING" and why, until one gets through; the operators get a direct
-message when that begins, and the log has the details. A server whose members it could not take out has a line of its own
+message when that begins, and the log has the details. It says "NOT KNOWN" where the gateway could not record its last check
+in `managed.json` (a full disk, a folder it may not write to), or none ran for two minutes. A server whose members it could not take out has a line of its own
 in `status`. Messages that arrive before the check still run with the lost
 profile's settings, and where the lost profile is the general member profile, so does everyone else the catch-all
 route takes there (users on Hermes' allowlist, pairing, allowed bots): no member role lets them in. The
 last member role is not taken out where Hermes would then let everyone in (`allow_all_users`, allowed channels,
-with no user allowlist): the gateway says so instead, and the same when the role stays in the allowlist by an entry
-the plugin did not write or when neither the policy store nor the plugin's record names it. For both the plugin reads the
-default profile's `config.yaml` as Hermes loads it: a `${VAR}` in it, and what the administrator's managed configuration
-sets over it, count.
+with no user on the list), or gives no answer: the gateway says so instead, and the same when the role stays in the allowlist
+by an entry the plugin did not write, when everyone gets in anyway, or when neither the policy store nor the plugin's record
+names the role. Hermes is asked, as before a pause (above): a `${VAR}`, `.env`, and what
+the administrator's managed configuration sets over `config.yaml` count as they do for Hermes.
 
 ## What the plugin writes into Hermes' configuration
 
@@ -765,6 +785,18 @@ configuration (a server's state, member role, channels, wake names) it shows rea
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
 
+## Upgrading from 4.2.14
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. What passed under 4.2.14 passes; no setting changed.
+
+If you set `allow_all_users` or allowed channels, name at least one user by id in `discord.allow_from` (in
+`DISCORD_ALLOWED_USERS` where `.env` sets that), and look whether `discord.allowed_roles` still names a role: without a user or
+a role on its list Hermes lets everyone in.
+
 ## Upgrading from 4.2.13
 
 Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
@@ -778,8 +810,8 @@ member profile loses the plugin"). Now it does: where a member profile of yours 
 after that apply, or after the first check that follows it. `hermes ctx-discord-policy status` says after the restart and the
 apply whether the check works.
 
-Up to 4.2.13 an apply from `/policy` in a gateway that had been restarted since the members were let in took them out again. Now it
-keeps them. If your `config.yaml` sets `allow_all_users` or allowed channels and no `discord.allow_from`, look whether
+Up to 4.2.13 an apply from `/policy` took the members out again that an apply before it had let in, whether or not the gateway
+had been restarted in between. Now it keeps them. If your `config.yaml` sets `allow_all_users` or allowed channels and no `discord.allow_from`, look whether
 `discord.allowed_roles` still names a role: without either list Hermes lets everyone in.
 
 ## Upgrading from 4.2.12
@@ -1536,13 +1568,15 @@ Tested on Linux only.
   `GATEWAY_MULTIPLEX_PROFILES`, `DISCORD_ALLOWED_USERS`, `DISCORD_ALLOW_ALL_USERS`, `GATEWAY_ALLOW_ALL_USERS`,
   `DISCORD_IGNORED_CHANNELS`, `DISCORD_FREE_RESPONSE_CHANNELS`, `DISCORD_ALLOW_BOTS`); the same keys from the
   environment of the running gateway process (`psutil` returns all of it; the plugin keeps these keys only, and none
-  Hermes wrote there itself from `config.yaml`); for
+  Hermes wrote there itself from `config.yaml`; before it takes a role out it hands all of it to the process in which Hermes
+  says who gets in then, in memory only); for
   `uninstall` and the withdrawal, which ask whom Hermes lets in without a member role, also `GATEWAY_ALLOWED_USERS`
   and `DISCORD_ALLOWED_CHANNELS` from both, and for `uninstall` Hermes' pairing approvals for Discord
   (`platforms/pairing/discord-approved.json`, or `pairing/discord-approved.json` of older Hermes; counted, never
   shown); in the gateway process its own
   `DISCORD_REQUIRE_MENTION` and `DISCORD_FREE_RESPONSE_CHANNELS` (whether a message can become a turn); the
-  gateway's own record `gateway_state.json` (`gateway.status`); the `config.yaml` of member and operators' profiles;
+  gateway's own record `gateway_state.json` and whether a process holds its `gateway.lock` (`gateway.status`); the `config.yaml` of
+  member and operators' profiles;
   the names a member profile's `.env` and `.op.env` set (Hermes' `agent.secret_scope.load_env_file` and, for the process
   environment, `hermes_cli.env_loader._parse_dotenv_file`, the only readers that open the file: the plugin itself looks
   at its type, size and access only; the values stay in memory, only names are shown), the same of the administrator's
@@ -1563,7 +1597,7 @@ Tested on Linux only.
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Twenty names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Thirty-four names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -1606,6 +1640,19 @@ Tested on Linux only.
     `hermes_cli.runtime_provider_custom.named_custom_provider_config_path`: which providers a member profile's fallback
     chain names, and whether a provider name is an endpoint of the profile's own, so that a main provider from a plugin
     turned off for members is a finding only where nothing else answers; where either cannot be asked, it counts as no;
+  - `gateway.run.load_gateway_config_for_runner`, `gateway.run._profile_runtime_scope` and
+    `plugins.platforms.discord.adapter.DiscordAdapter`, only in the process that asks whom Hermes lets in by a
+    `config.yaml` that is not written yet: the way of a gateway's start and the adapter's own decision; where one is
+    missing or fails, there is no answer and no member role is taken out;
+  - what the environment says there, and who put it there: `tui_gateway.launch_profile_policy.owner_secret_scope` and
+    `tui_gateway.launch_profile_policy.capture_launch_env` (a profile's own environment, and the one a gateway of several
+    profiles froze), `gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX` with `gateway.bridged_env.bridged_env_digest` and
+    `gateway.config_loader.bridged_allow_all_users` (what Hermes wrote there from `config.yaml`),
+    `hermes_cli.env_loader.has_nonblank_dotenv_value` and `hermes_cli.env_loader.get_secret_source_values` (what came from
+    `.env` or a secret source), and `hermes_cli.managed_scope.get_managed_dir` (where the administrator's files are);
+  - `hermes_cli.plugins._resolve_hook_callback_timeout` (how long Hermes waits for a hook), and
+    `hermes_cli.plugins.discover_plugins` with `hermes_cli.plugins.get_plugin_manager` (a member profile's plugins, loaded in
+    the checker's process with the call Hermes' gateway makes);
   - the write: `hermes_cli.config_backups.backup_config` with `hermes_cli.config_backups.list_config_backups`,
     after an apply wrote a member
     profile's `config.yaml` (of a file that parses only): the good copy Hermes falls back to when the file breaks,
@@ -1621,12 +1668,17 @@ Tested on Linux only.
   choice of a profile, looks at a `config.yaml` of more than about 130 KB as it would be written, a copy of that file in a
   folder `as-written-…`, readable by you alone and removed right after (one a killed process leaves goes with the next);
   such a folder too, with that file and links to the other entries of the profile's home, while Hermes is asked whether the
-  profile would still use a feature that left its core once the plugin's Discord row stands in it;
+  profile would still use a feature that left its core once the plugin's Discord row stands in it; and one with the bot
+  profile's `config.yaml` and the lines of its `.env` that let people in, while Hermes is asked who gets in once a role is out;
   a file that cannot be used is kept as
   `policy.json.corrupt-<hash>`) and its lock file `policy.json.lock`, `managed.json` (what the plugin wrote into
   `config.yaml`, the member profiles a replaced route led to until the gateway restarts, the servers it took out by
   itself, the member roles and conversation channels an apply wrote for each server, the version whose apply turned
-  that on, and the version and process of the gateway whose timer runs the check) and its lock file,
+  that on, and the version and process of the gateway whose timer runs the check) and its lock file, `withdraw-checked`
+  (empty; its time is that of the timer's last check), `running-gateway.json` (readable by you alone: the variables of the
+  running gateway that let people in, as `DISCORD_ALLOWED_USERS`, and of others that `config.yaml` names in such a setting a
+  salted hash; which process it is, by its number, its start, the id Linux gives this start of the machine and the number of the
+  file it holds as `gateway.lock`; for the command line and the settings page),
   `checker-bytecode/` (Hermes' modules as Python compiled them, about 26 MB; only where the gateway runs with
   `PYTHONDONTWRITEBYTECODE`, as Hermes' container images do, where every process would compile Hermes anew; it can be removed
   at any time), `bot.json` (the bot's application id), `facts/` (one file per message that can become a turn in a server that is

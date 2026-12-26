@@ -177,6 +177,52 @@ def test_status_says_that_nobody_is_taken_out_while_the_plugins_record_cannot_be
     assert "NOT WORKING" in state and "managed.json cannot be read" in state, state
 
 
+def test_status_says_so_while_the_gateway_cannot_record_its_checks(world, monkeypatch):
+    """A full disk: the record keeps what the last good check left there, and ``status`` said "on". Red on 4.2.14."""
+    from dsp.managed import ledger
+
+    _let_in(world)
+    withdraw._check(world.root)
+    assert "checks every" in _state(world)
+    _lose(world)
+
+    def full(directory, data):
+        raise ledger.LedgerNotSaved("managed.json cannot be saved", reason="cannot be saved (No space left on device)")
+    with monkeypatch.context() as disk:
+        disk.setattr(ledger, "save", full)
+        withdraw._check(world.root)
+    state = _state(world)
+    assert "NOT KNOWN" in state and "managed.json" in state and "keep their access" in state and "checks every" not in state
+    withdraw._check(world.root)
+    assert "checks every" in _state(world) and ROLE not in roles(world)
+
+
+def test_a_check_not_recorded_counts_as_none_where_the_folder_keeps_the_mark_of_the_last(world, monkeypatch):
+    from dsp.managed import ledger
+
+    folder = hermes_api.plugin_data_dir(world.root)
+    ledger.checked(folder, True)
+    assert ledger.record_holds(folder, 120)
+
+    def kept(self, missing_ok=False):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(type(folder), "unlink", kept)
+    ledger.checked(folder, False)
+    assert (folder / ledger.CHECKED).exists() and not ledger.record_holds(folder, 120)
+
+
+def test_status_says_so_when_no_check_has_run_for_a_while(world):
+    """The folder is read-only, or the timer is gone: nothing can say so but the time of the last check."""
+    from dsp.managed import ledger
+
+    _let_in(world)
+    withdraw._check(world.root)
+    mark = hermes_api.plugin_data_dir(world.root) / ledger.CHECKED
+    old = mark.stat().st_mtime - 5 * withdraw.INTERVAL
+    os.utime(mark, (old, old))
+    assert "NOT KNOWN" in _state(world) and "none ran for 120 s" in _state(world), _state(world)
+
+
 # The review bot's major point on README.md:645 at 118a66f9 (PR #714): an apply from /policy in a gateway that loaded
 # the plugin before an update runs the old version's code and stamps that version; after the restart the new version's
 # check waits for an apply of its own. The apply says so now (the stamp stays the running version's).

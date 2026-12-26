@@ -192,6 +192,19 @@ def test_readme_names_the_reads_outside_the_published_api():
                "from hermes_cli.left_core_migration import retired_platform_keys":
                    "`hermes_cli.left_core_migration.retired_platform_keys`",
                "from hermes_cli.left_core_migration import migrate": "`hermes_cli.left_core_migration.migrate`",
+               "from gateway.run import _profile_runtime_scope, load_gateway_config_for_runner":
+                   "`gateway.run.load_gateway_config_for_runner`",
+               "from plugins.platforms.discord.adapter import DiscordAdapter":
+                   "`plugins.platforms.discord.adapter.DiscordAdapter`",
+               "from tui_gateway.launch_profile_policy import owner_secret_scope":
+                   "`tui_gateway.launch_profile_policy.owner_secret_scope`",
+               "from tui_gateway.launch_profile_policy import capture_launch_env":
+                   "`tui_gateway.launch_profile_policy.capture_launch_env`",
+               "from hermes_cli.env_loader import get_secret_source_values, has_nonblank_dotenv_value":
+                   "`hermes_cli.env_loader.has_nonblank_dotenv_value`",
+               "from gateway.config_loader import bridged_allow_all_users":
+                   "`gateway.config_loader.bridged_allow_all_users`",
+               "from hermes_cli.managed_scope import get_managed_dir": "`hermes_cli.managed_scope.get_managed_dir`",
                "from hermes_cli.fallback_config import get_fallback_chain":
                    "`hermes_cli.fallback_config.get_fallback_chain`",
                "from hermes_cli.runtime_provider_custom import named_custom_provider_config_path":
@@ -201,8 +214,8 @@ def test_readme_names_the_reads_outside_the_published_api():
         assert named in section, named
     assert "`hermes_cli.config_backups.list_config_backups`" in section
     assert "`hermes_cli.left_core_migration.LEFT_CORE`" in section
-    # the count the README gives is the number of names (the install contract test pins the same twenty)
-    assert "Twenty names outside Hermes' published plugin API" in section
+    # the count the README gives is the number of names (the install contract test pins the same ones)
+    assert "Thirty-four names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():
@@ -272,6 +285,7 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     texts = {
         "README Install": _readme_section("Install"),
+        "README Upgrading from 4.2.14": _readme_section("Upgrading from 4.2.14"),
         "README Upgrading from 4.2.13": _readme_section("Upgrading from 4.2.13"),
         "README Upgrading from 4.2.12": _readme_section("Upgrading from 4.2.12"),
         "README Upgrading from 4.2.10": _readme_section("Upgrading from 4.2.10"),
@@ -281,6 +295,7 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.15": changelog[changelog.index("## 4.2.15"):changelog.index("\n## ", changelog.index("## 4.2.15"))],
         "CHANGELOG 4.2.14": changelog[changelog.index("## 4.2.14"):changelog.index("\n## ", changelog.index("## 4.2.14"))],
         "CHANGELOG 4.2.13": changelog[changelog.index("## 4.2.13"):changelog.index("\n## ", changelog.index("## 4.2.13"))],
         "CHANGELOG 4.2.12": changelog[changelog.index("## 4.2.12"):changelog.index("\n## ", changelog.index("## 4.2.12"))],

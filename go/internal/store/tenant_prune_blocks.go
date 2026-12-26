@@ -152,9 +152,9 @@ const pruneClosingRounds = 10
 // batches, which the next batch deletes first. A child in a scope of ANOTHER
 // tenant (or of no tenant) stays: the batch detaches it from the parent it
 // deletes, under that scope's lock (pruneBlockBatch).
-func pruneScopeBlocks(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
+func pruneScopeBlocks(ctx context.Context, pool *pgxpool.Pool, d archiveDeletion, scopes []string) error {
 	for {
-		_, more, err := pruneScopeBatch(ctx, pool, tenantID, scopes, nil)
+		_, more, err := pruneScopeBatch(ctx, pool, d, scopes, nil)
 		if err != nil {
 			return fmt.Errorf("store: prune context_dream_links: %w", err)
 		}
@@ -164,7 +164,7 @@ func pruneScopeBlocks(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 	}
 	for _, scope := range scopes {
 		for {
-			_, more, err := pruneScopeBatch(ctx, pool, tenantID, scopes, []string{scope})
+			_, more, err := pruneScopeBatch(ctx, pool, d, scopes, []string{scope})
 			if err != nil {
 				return fmt.Errorf("store: prune context_blocks: %w", err)
 			}
@@ -188,15 +188,20 @@ func pruneScopeBlocks(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 // it never ended. Since the key step runs before the passes, no request
 // write and no run write of the tenant comes after them; the closing rounds
 // (pruneTenantClose) take whatever still does.
-func pruneScopeBatch(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes, blockScopes []string) (int64, bool, error) {
+func pruneScopeBatch(ctx context.Context, pool *pgxpool.Pool, d archiveDeletion, scopes, blockScopes []string) (int64, bool, error) {
 	var n int64
 	var more bool
 	err := writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: prune batch"), func(tx pgx.Tx, extra []string) error {
 		if err := takePruneTurn(ctx, tx); err != nil {
 			return err
 		}
+		if len(blockScopes) > 0 { // it deletes rows of the call archive
+			if err := holdEraseLock(ctx, tx); err != nil {
+				return err
+			}
+		}
 		var err error
-		n, more, err = pruneBatchTx(ctx, tx, tenantID, scopes, blockScopes, extra)
+		n, more, err = pruneBatchTx(ctx, tx, d, scopes, blockScopes, extra)
 		return err
 	})
 	return n, more, err
@@ -208,14 +213,14 @@ func pruneScopeBatch(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 // of those scopes (pruneBlockBatch). It returns the rows it deleted and
 // whether a further batch may find more: a full batch of links or blocks, or
 // links met in a block round (their blocks come in the next).
-func pruneBatchTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes, blockScopes, extra []string) (int64, bool, error) {
+func pruneBatchTx(ctx context.Context, tx pgx.Tx, d archiveDeletion, scopes, blockScopes, extra []string) (int64, bool, error) {
 	held := sortedScopes(append(slices.Clone(scopes), extra...))
 	for _, scope := range held {
 		if err := LockSupersedesScope(ctx, tx, scope); err != nil {
 			return 0, false, err
 		}
 	}
-	tag, err := tx.Exec(ctx, pruneLinksSQL, scopes, pruneBatchSize, tenantID)
+	tag, err := tx.Exec(ctx, pruneLinksSQL, scopes, pruneBatchSize, d.tenantID)
 	if err != nil {
 		return 0, false, err
 	}
@@ -224,7 +229,7 @@ func pruneBatchTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes, block
 	} else if n > 0 {
 		return n, true, nil
 	}
-	return pruneBlockBatch(ctx, tx, tenantID, scopes, blockScopes, held)
+	return pruneBlockBatch(ctx, tx, d, scopes, blockScopes, held)
 }
 
 // pruneBlockBatch deletes up to pruneBatchSize blocks of blockScopes and
@@ -247,18 +252,19 @@ func pruneBatchTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes, block
 //     an archive cascades nothing. Neither removes a row of another scope;
 //  4. the dream links that name a block of the closure, whatever their scope;
 //  5. the blocks — the cascade takes the rest of the closure;
-//  6. the call archive's rows that show a block of the closure.
+//  6. the call archive's rows that show a block of the closure, and their
+//     erasure order.
 //
 // It returns the blocks it deleted of step 1, and whether that picked a full
 // batch, after which there may be more: one that went between the pick and its
 // lock is no end of the pass.
-func pruneBlockBatch(ctx context.Context, tx pgx.Tx, tenantID string, scopes, blockScopes, held []string) (int64, bool, error) {
-	picked, err := collectStrings(ctx, tx, prunePickSQL, blockScopes, pruneBatchSize, tenantID)
+func pruneBlockBatch(ctx context.Context, tx pgx.Tx, d archiveDeletion, scopes, blockScopes, held []string) (int64, bool, error) {
+	picked, err := collectStrings(ctx, tx, prunePickSQL, blockScopes, pruneBatchSize, d.tenantID)
 	if err != nil || len(picked) == 0 {
 		return 0, false, err
 	}
 	more := len(picked) >= pruneBatchSize
-	ids, err := collectStrings(ctx, tx, pruneLockSQL, blockScopes, tenantID, picked)
+	ids, err := collectStrings(ctx, tx, pruneLockSQL, blockScopes, d.tenantID, picked)
 	if err != nil || len(ids) == 0 {
 		return 0, more, err
 	}
@@ -294,7 +300,7 @@ func pruneBlockBatch(ctx context.Context, tx pgx.Tx, tenantID string, scopes, bl
 	// 6. the call archive's rows that show a block of the closure, whatever
 	// scope they name — a block moved in from another tenant's scope since
 	// it was recorded included (deleteArchiveOfBlocks).
-	if _, err := deleteArchiveOfBlocks(ctx, tx, closure); err != nil {
+	if _, err := deleteArchiveOfBlocks(ctx, tx, d, closure); err != nil {
 		return 0, false, err
 	}
 	return tag.RowsAffected(), more, nil
@@ -344,11 +350,15 @@ func pruneDetachForeignChildren(ctx context.Context, tx pgx.Tx, closure, scopes,
 // #555), only a writer that holds no gate still writes then.
 // More than pruneClosingRounds rounds with rows: an error, the tenant row
 // stays.
-func pruneTenantClose(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string, stamp AuditStamp) error {
+func pruneTenantClose(ctx context.Context, pool *pgxpool.Pool, d archiveDeletion, scopes []string, stamp AuditStamp) error {
+	tenantID := d.tenantID
 	for round := 1; ; round++ {
 		var left int64
 		err := writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: prune closing round"), func(tx pgx.Tx, extra []string) error {
 			if err := takePruneTurn(ctx, tx); err != nil {
+				return err
+			}
+			if err := holdEraseLock(ctx, tx); err != nil {
 				return err
 			}
 			// Then the run tenant's gate, exclusively: a run's write that
@@ -369,7 +379,7 @@ func pruneTenantClose(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 				return err
 			}
 			var err error
-			if left, err = pruneClosingRound(ctx, tx, tenantID, scopes, extra); err != nil || left > 0 {
+			if left, err = pruneClosingRound(ctx, tx, d, scopes, extra); err != nil || left > 0 {
 				return err
 			}
 			if err := pruneTenantLast(ctx, tx, tenantID, scopes); err != nil {
@@ -475,25 +485,25 @@ func pruneRowsLeft(ctx context.Context, pool *pgxpool.Pool, tenantID string, sco
 // pruneClosingRound deletes, in tx, what the closing round finds in scopes
 // (sorted; extra: the scopes of another tenant's children an earlier run met)
 // and returns how many rows that was.
-func pruneClosingRound(ctx context.Context, tx pgx.Tx, tenantID string, scopes, extra []string) (int64, error) {
+func pruneClosingRound(ctx context.Context, tx pgx.Tx, d archiveDeletion, scopes, extra []string) (int64, error) {
 	if len(scopes) == 0 {
 		return 0, nil
 	}
-	left, more, err := pruneBatchTx(ctx, tx, tenantID, scopes, scopes, extra)
+	left, more, err := pruneBatchTx(ctx, tx, d, scopes, scopes, extra)
 	if more && left == 0 {
 		left = 1 // a full batch that went before its lock: not the last round
 	}
 	if err != nil || left > 0 {
 		return left, err
 	}
-	for _, d := range pruneScopeDeletes {
-		tag, err := tx.Exec(ctx, d.sql, scopes, pruneBatchSize, tenantID)
+	for _, sd := range pruneScopeDeletes {
+		tag, err := tx.Exec(ctx, sd.sql, scopes, pruneBatchSize, d.tenantID)
 		if err != nil {
-			return 0, fmt.Errorf("%s: %w", d.table, err)
+			return 0, fmt.Errorf("%s: %w", sd.table, err)
 		}
 		left += tag.RowsAffected()
 	}
-	n, err := pruneSweep(ctx, tx, tenantID, scopes)
+	n, err := pruneSweep(ctx, tx, d, scopes)
 	return left + n, err
 }
 
