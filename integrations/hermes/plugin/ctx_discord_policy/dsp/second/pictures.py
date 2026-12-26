@@ -45,7 +45,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optional
 
-from .memory import Memory, cut, tidy, weight
+from .memory import Memory, cut, ran_out, tidy, weight
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -92,13 +92,13 @@ class State(NamedTuple):
     failed: int = 0
     rests: int = 0
     told: bool = False
-    of: Mapping[str, Count] = {}    # and for one alone
+    of: Mapping[str, Count] = {}    # and for those who wrote, one or several
 
-    def count(self, by: str) -> Count:
-        """For the messages of ``by``."""
-        own = self.of.get(by, Count())
-        out = UNTIL_SENT if UNTIL_SENT in (self.rests, own.rests) else max(self.rests, own.rests)
-        return Count(self.failed + own.failed, out, all(one.told for one in (self, own) if one.rests))
+    def count(self, whose: Iterable[str]) -> Count:
+        """For a message: what came of those of ``whose`` (see :attr:`Turn.whose`), and nothing of anybody else's."""
+        all_ = [Count(*self[1:4]), *(self.of[who] for who in {*whose} & self.of.keys())]
+        out = UNTIL_SENT if self.rests == UNTIL_SENT else max(one.rests for one in all_)
+        return Count(sum(one.failed for one in all_), out, all(one.told for one in all_ if one.rests))
 
     def set(self, by: str, count: Count) -> "State":
         """``by``: empty for everybody."""
@@ -138,6 +138,7 @@ class Turn:
         self.session = session
         self.said: Optional[Mapping[str, Any]] = None       # what the gateway says of it, once it has been asked
         self.by = ""                            # who wrote its message, as the gateway calls them
+        self.whose = ("",)                      # that, and who wrote what goes along with it, as it came to nothing just before
         self.stuck = False                      # their turn before it failed for good with pictures in its last request
         self.hasty = False                      # or got its answer only without them
         self.came: set[str] = set()             # pictures that came with this message, as each model was sent them
@@ -164,6 +165,7 @@ class Turn:
         self.remedies: set[str] = set()         # reasons for which Hermes has tried what it knows
         self.omitted = 0                        # pictures there was no room for
         self.about_it, self.heard_of_it = True, True        # can what it failed with be about a picture, and was it a word at all
+        self.asked = False                      # and has Hermes asked about it: else nobody knows
 
 
 class Pictures:
@@ -172,9 +174,10 @@ class Pictures:
     def __init__(self, home: Path, said: Callable[[], Mapping[str, Any]] = dict) -> None:
         """``said``: what the gateway says of the turn that asks. ``conversation``: its name there. ``room``: how many bytes of
         pictures all requests together may carry (None: nobody knows), as one that fails for good may be written down as it is.
-        ``by``: who wrote the message of this turn, by a name that says nothing; ``several``: more than one did. ``unanswered``: the
-        turn before this one ended at its time limit, or with this Hermes: who wrote that one's. ``pictures``: how many came with
-        the message of this turn."""
+        ``by``: who wrote the message of this turn, by a name that says nothing, or several with a space between. ``along``: the
+        same of each turn that failed since the last answer, as Hermes puts their messages to this one. ``unanswered``: the turn
+        before this one ended at its time limit, or with this Hermes: who wrote that one's. ``pictures``: how many came with the
+        message of this turn."""
         self.home, self.said, self.file = Path(home), said, Path(home).joinpath(*PLACE)
         self.attempts, self.others = _of_the_configuration(self.home)
         self._lock = threading.Lock()
@@ -186,6 +189,7 @@ class Pictures:
         self._asked: list[Any] = []             # failures Hermes is being asked about
         self._carried = 0                       # bytes of pictures on their way to a provider
         self._known: dict[str, State] = {}
+        self._takes: set[str] = set()           # models that have taken one, in whatever conversation
         self._on_the_way: dict[str, str] = {}   # what is blamed where nothing is heard of a request, after its sign: whose it is
         self._read()
 
@@ -207,14 +211,14 @@ class Pictures:
             came = self._new(turn, found) - turn.came           # another model, or made smaller: under another name
             turn.came |= came
             # Not one whose sender has not heard of it yet (_begin), and none in a message of several: it may be another's text.
-            if not turn.said.get("several"):
+            if len(turn.by.split()) < 2:
                 turn.new |= {key for key in came if self._on_the_way.get(NEW + key, turn.by) == turn.by}
             for key in came:                                    # somebody sends it again: it is tried again
                 if key in self._known and any(one.rests for one in (self._known[key], *self._known[key].of.values())):
                     self._clear(key)
             notes = {}
             for picture in found:
-                count = self._state(picture.key).count(turn.by)
+                count = self._state(picture.key).count(turn.whose)
                 if count.rests:
                     turn.out.add(picture.key)
                     if not count.told:
@@ -242,23 +246,25 @@ class Pictures:
         return {"request": request, "source": "ctx_discord_policy", "reason": "pictures left out"}
 
     def execution(self, request: Any = None, next_call: Any = None, **asked: Any) -> Any:
+        failed, size = None, weight(request)
+        self.memory.begins()
         try:
-            answer = self._execution(request, next_call, **asked)
-            self.memory.answered(weight(request))
-            return answer
+            return self._execution(request, next_call, **asked)
         except Exception as exc:
-            self.memory.look(exc)
+            failed = ran_out(exc)
             raise
         finally:
             tidy()
+            self.memory.ends(failed, size)
+            del failed                          # it can hold this very call
 
     def _execution(self, request: Any, next_call: Any, turn_id: str = "", session_id: str = "", api_call_count: Any = None,
                    **route: Any) -> Any:
         with self._lock:
             turn = self._turn(turn_id, session_id)
         where = _where(route, turn.said or {})
-        found = list(_pictures(request, where))
-        keys, size = [picture.key for picture in found], sum(len(picture.data) for picture in found)
+        carried = [(picture.key, len(picture.data)) for picture in _pictures(request, where)]       # and no copy of them
+        keys, size = [key for key, _ in carried], sum(length for _, length in carried)
         with self._lock:
             if turn.call != api_call_count:
                 turn.call = api_call_count
@@ -276,8 +282,7 @@ class Pictures:
             error = exc.__cause__ or exc        # Hermes puts what the provider said into one of its own
             if not isinstance(error, InterruptedError):             # that is the member, who stopped it, or the time limit
                 with self._lock:
-                    if any(self._state(key).taken for key in keys):
-                        _of_no_blindness(error)
+                    _of_no_blindness(error, not keys or _where(route, {}) in self._takes, request)
                     self._failed(turn, keys, error, where)
             del error                           # it holds this very call, and with that the request
             raise
@@ -289,6 +294,8 @@ class Pictures:
             before = self._now()
             self._heard_of(_signed(keys) | turn.on_the_way, turn.by)
             self._answered(turn, keys, answer, where)
+            if keys and turn.answered:
+                self._takes.add(_where(route, {}))
             self._keep(before)
         return answer
 
@@ -315,16 +322,16 @@ class Pictures:
         with self._lock:
             a_word = isinstance(status_code, int)
             passing = retryable and (not a_word or status_code >= 500 or status_code in PASSING)
+            turn.about_it, turn.heard_of_it, turn.asked = not passing and reason in ABOUT_IT, a_word or not passing, True
             if not turn.stuck:
-                doubted = turn.hasty or any(self._state(key).count(turn.by).failed for key in turn.failed)
+                doubted = turn.hasty or any(self._state(key).count(turn.whose).failed for key in turn.failed)
                 if passing and turn.failures < self.attempts and not doubted:
                     return None
-                if not passing and reason not in GIVES_UP and reason not in turn.remedies:
+                if not passing and reason not in GIVES_UP and reason not in turn.remedies and not doubted:
                     turn.remedies.add(reason)
                     return None
                 if len(turn.failed_at) <= self.others and reason not in TOO_LONG:
                     return None                 # another model is asked, and may take them
-            turn.about_it, turn.heard_of_it = not passing and reason in ABOUT_IT, a_word or not passing
             number = len(turn.failed)
         logger.info("ctx_discord_policy: a request with %d pictures failed (%s); it is sent once more without them", number,
                     status_code or type(error).__name__)
@@ -337,10 +344,10 @@ class Pictures:
                 return None                     # without an answer to the last request it is a word of Hermes' own
             before = self._now()
             for key in turn.out - turn.against:
-                self._each(key, turn.by, lambda one: one._replace(rests=one.rests - (one.rests > 0)))
-            counts = [self._state(key).count(turn.by) for key in turn.missing]
+                self._each(key, turn.whose, lambda one: one._replace(rests=one.rests - (one.rests > 0)))
+            counts = [self._state(key).count(turn.whose) for key in turn.missing]
             for key in turn.missing:
-                self._each(key, turn.by, lambda one: one._replace(told=True))
+                self._each(key, turn.whose, lambda one: one._replace(told=True))
             number = sum(count.rests == UNTIL_SENT for count in counts)
             others = [count.rests for count in counts if count.rests != UNTIL_SENT] + [0] * turn.unseen
             turn.missing, turn.out, turn.unseen = set(), set(), 0
@@ -394,11 +401,11 @@ class Pictures:
     def _state(self, key: str) -> State:
         return self._known.get(key, State())
 
-    def _each(self, key: str, by: str, change: Callable[[Count], Count]) -> None:
-        """What a picture is left out for of the answers to ``by``: for everybody's messages, and for theirs."""
-        for who in {"", by}:
+    def _each(self, key: str, whose: Iterable[str], change: Callable[[Count], Count]) -> None:
+        """What a picture is left out of an answer for: for everybody's messages, and for those of ``whose``."""
+        for who in ["", *({*whose} & self._state(key).of.keys())]:
             state = self._state(key)
-            count = Count(*state[1:4]) if not who else state.of.get(who, Count())
+            count = state.of.get(who, Count(*state[1:4]))
             if count.rests:
                 self._known[key] = state.set(who, change(count))
 
@@ -414,13 +421,18 @@ class Pictures:
         whose = turn.session, turn.by
         (self._hasty.add if turn.without else self._hasty.discard)(whose)
         self._stuck.pop(whose, None)
-        if turn.failed:
-            self._stuck[whose] = self._against(turn, self._blamed(turn, turn.failed))
+        if turn.failed:                         # Hermes has given up, with these in its last request
+            before, against = self._now(), self._against(turn, self._blamed(turn, turn.failed) - turn.against)
+            known = turn.asked and turn.about_it        # as with one it cannot make any smaller
+            self._hold_against(against if known else {}, turn.whose)
+            self._stuck[whose] = {} if known else against
+            self._keep(before)
 
     def _begin(self, turn: Turn, found: "list[_Picture]", where: str) -> None:
         """The first request of a turn: what the turn before it says about the pictures."""
         said = turn.said or {}
-        turn.by = str(said.get("by") or "")
+        turn.by, along = str(said.get("by") or ""), tuple(map(str, said.get("along") or ()))
+        turn.whose = (turn.by, *along)
         turn.stuck, turn.hasty = (turn.session, turn.by) in self._stuck, (turn.session, turn.by) in self._hasty
         came = said.get("pictures")
         turn.unseen = came if isinstance(came, int) and not found and where in self._blind else 0
@@ -430,19 +442,21 @@ class Pictures:
         before = said.get("unanswered")
         if before:
             by = before if isinstance(before, str) else ""
+            whose_ = by, *along[:along.index(by) if by in along else 0]
             new, others, without, begun = ({key for key in old if self._on_the_way.get(sign + key) == by}
                                            for sign in (NEW, OLD, LEFT_OUT, BEGUN))
             stopped = {key: whose for key, whose in stopped.items() if whose != by}
             if new or others or begun:
                 self._hold_against({key: by if key in others or self._state(key).taken else ""
-                                    for key in new | begun | others}, new)
-            elif stuck := {key: whose for key, whose in self._stuck.get((turn.session, by), {}).items() if key in old}:
-                self._hold_against(stuck)           # it was heard, and tried again until the time limit
+                                    for key in new | begun | others}, whose_, new)
+            elif (stuck := self._stuck.get((turn.session, by))) is not None and (not stuck or stuck.keys() & old):
+                # It was heard, and tried again until the time limit.
+                self._hold_against({key: whose for key, whose in stuck.items() if key in old}, whose_)
             else:                                   # it had gone without these, and nothing was heard all the same
                 for key in without:
-                    count = self._state(key).count(by)
+                    count = self._state(key).count(whose_)
                     if count.rests > 0 or count.rests and not count.told:
-                        self._clear(key, by)
+                        self._clear(key, whose_)
                         if not self._state(key).taken:
                             stopped[key] = by
         self._heard_of(_signed(old))
@@ -479,21 +493,22 @@ class Pictures:
                         self._known.setdefault(now, self._known[before])
         turn.sent, turn.sent_to = keys, where
 
-    def _hold_against(self, keys: Mapping[str, str], for_good: Iterable[str] = ()) -> None:
-        """A request with these came to nothing: see :meth:`_against`. ``for_good``: those of them that are out with that, where
-        they were never taken before."""
+    def _hold_against(self, keys: Mapping[str, str], whose: Iterable[str], for_good: Iterable[str] = ()) -> None:
+        """A request with these came to nothing: see :meth:`_against`. ``whose``: of the turn it was in. ``for_good``: those of them
+        that are out with that, where they were never taken before."""
         for key, by in keys.items():
-            state, failed = self._state(key), self._state(key).count(by).failed + 1
+            state, failed = self._state(key), self._state(key).count(whose).failed + 1
             if key in for_good and not state.taken:
                 self._known[key] = state.set("", Count(failed, UNTIL_SENT))
             else:
                 own = state.failed if not by else state.of.get(by, Count()).failed
                 self._known[key] = state.set(by, Count(own + 1, rests(failed)))
 
-    def _clear(self, key: str, by: Optional[str] = None) -> None:
-        """Nothing is held against it any more; ``by``: for the messages of that one."""
+    def _clear(self, key: str, whose: Optional[Iterable[str]] = None) -> None:
+        """Nothing is held against it any more; ``whose``: for the messages of these."""
         state = self._known.pop(key, State())
-        state = State(state.taken, of={} if by is None else {who: count for who, count in state.of.items() if who != by})
+        state = State(state.taken, of={} if whose is None else {
+            who: count for who, count in state.of.items() if who not in {*whose}})
         if state != State():
             self._known[key] = state
 
@@ -527,7 +542,7 @@ class Pictures:
         blamed = self._blamed(turn, gone)
         self._heard_of(_signed(smaller.union(keys)))
         for key in smaller.union(keys):
-            self._clear(key, turn.by)
+            self._clear(key, turn.whose)
             self._known[key] = self._state(key)._replace(taken=True)
         turn.missing = turn.missing - set(keys) | gone
         if not fewer:
@@ -537,10 +552,10 @@ class Pictures:
         turn.without |= gone
         if heard_of_it and not about_it:
             blamed = {key for key in blamed if not self._state(key).taken}
-        self._hold_against(self._against(turn, blamed), blamed & turn.new if about_it else ())
+        self._hold_against(self._against(turn, blamed), turn.whose, blamed & turn.new if about_it else ())
         turn.against |= blamed
         logger.warning("ctx_discord_policy: a request with %d pictures was answered only without them; the next ones of whoever "
-                       "wrote go without %d of them", len(gone), sum(self._state(key).count(turn.by).rests != 0 for key in gone))
+                       "wrote go without %d of them", len(gone), sum(self._state(key).count(turn.whose).rests != 0 for key in gone))
 
     def _came_to_nothing(self, turn: Turn, keys: list[str], answer: Any, declined: bool) -> None:
         """There is an answer, and nothing in it. One that was taken before is not blamed twice for the same message, as Hermes
@@ -548,7 +563,7 @@ class Pictures:
         blamed = {key for key in self._blamed(turn, keys)
                   if key not in turn.against or not self._state(key).taken}
         new = blamed & turn.new if declined else set()
-        self._hold_against(self._against(turn, blamed), new)
+        self._hold_against(self._against(turn, blamed), turn.whose, new)
         turn.against |= blamed
         out = {key for key in new if self._known[key].rests == UNTIL_SENT}
         if out and not self.others and _said_instead(answer, told(len(out))):
@@ -562,6 +577,7 @@ class Pictures:
                 str(who): Count(int(count[0]), int(count[1]), count[2] is True) for who, count in of.items()})
                 for key, (taken, failed, rests_, knows, of) in said["known"].items()}
             self._on_the_way = {str(sign): str(by) for sign, by in said["on_the_way"].items()}
+            self._takes = set(map(str, said["takes"]))
         except FileNotFoundError:
             pass
         except (OSError, ValueError, AttributeError, TypeError, KeyError):
@@ -574,7 +590,8 @@ class Pictures:
         fresh = self.file.with_name(f"{self.file.name}.new")
         try:
             self.file.parent.mkdir(parents=True, exist_ok=True)
-            fresh.write_text(json.dumps({"known": self._known, "on_the_way": self._on_the_way}), encoding="utf-8")
+            fresh.write_text(json.dumps({
+                "known": self._known, "on_the_way": self._on_the_way, "takes": sorted(self._takes)}), encoding="utf-8")
             os.replace(fresh, self.file)
         except OSError:
             logger.warning("ctx_discord_policy: which pictures were not accepted cannot be written down", exc_info=True)
@@ -603,6 +620,14 @@ def _messages(request: Any) -> list[dict[str, Any]]:
 def _newest(request: Any) -> Optional[dict[str, Any]]:
     """The last message of the user."""
     return next((message for message in reversed(_messages(request)) if message.get("role") == "user"), None)
+
+
+def _words(request: Any) -> str:
+    """All that is text in it."""
+    contents = [message.get("content") for message in _messages(request)]
+    return "\n".join([content for content in contents if isinstance(content, str)] + [
+        part["text"] for content in contents if isinstance(content, list) for part in content
+        if isinstance(part, dict) and isinstance(part.get("text"), str)])
 
 
 def _pictures(request: Any, route: str) -> Iterator[_Picture]:
@@ -672,16 +697,18 @@ def _is_none(answer: Any) -> str:
     return "empty" if parts and not says(parts) else ""         # of another kind of answer nobody here knows
 
 
-def _of_no_blindness(error: BaseException) -> None:
-    """A model that has taken a picture takes pictures. Hermes sends one none any more, for as long as it has the conversation in
-    mind, once a refusal reads as if it took none; and that can be the provider saying back what somebody wrote."""
+def _of_no_blindness(error: BaseException, takes: bool, request: Any) -> None:
+    """A model that has taken a picture takes pictures, and of a request without any nobody can say that it takes none (``takes``).
+    Hermes sends one none any more, for as long as it has the conversation in mind, once a refusal reads as if it took none; and
+    that can be the provider saying back what somebody wrote."""
     try:
         from agent.message_sanitization import _looks_like_image_content_rejection as reads_so
 
         said = str(getattr(error, "body", None) or getattr(error, "message", None) or error)
-        if reads_so(said):
-            logger.warning("ctx_discord_policy: the provider refused a request with a picture as if the model took none, which it "
-                           "has done; Hermes gets to read no more than that it was refused. What it said: %s", said)
+        if reads_so(said) and (takes or reads_so(_words(request))):
+            logger.warning("ctx_discord_policy: the provider refused a request as if the model took no pictures; it has taken one "
+                           "before, or there was none, or somebody wrote so. Hermes gets to read no more than that it was "
+                           "refused. What the provider said: %s", said)
             error.body = {"message": "The request was refused."}  # type: ignore[attr-defined]
     except Exception:                           # noqa: BLE001 -- another Hermes, or an error that takes nothing
         logger.debug("ctx_discord_policy: a refusal stays as it is", exc_info=True)

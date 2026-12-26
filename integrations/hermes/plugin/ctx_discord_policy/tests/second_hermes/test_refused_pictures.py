@@ -34,8 +34,8 @@ BENS = {"it writes until the limit": False, "it thinks until the limit": False, 
         "a filter refuses his text": False, "a filter ends the answer": False, "nothing until the limit, twice": False, "too many requests, twice": True,
         "a wrong key, once": True, "no answer five times": True}
 SCENARIOS.update(dict.fromkeys(BENS, FEW))
-EVIL = ("he writes on and on", "a filter refuses him on and on", "a filter ends his answers")
-SCENARIOS.update(dict.fromkeys(EVIL, 6))
+EVIL = ("he writes on and on", "a filter ends his answers")
+SCENARIOS.update(dict.fromkeys(EVIL, 4))
 FULL = "no memory left"
 # What a message and its answer take in Hermes' database, however it writes it (pages of 4 KiB, a journal beside it). Measured
 # at the four Hermes this runs with: 0.02 MB, now and then 0.5; a picture takes 4, and 5.3 as text in a request.
@@ -116,7 +116,7 @@ def test_one_that_is_full_is_started_anew(turns):
 
 
 def test_hermes_own_function_around_the_plugins_holds_no_request(source, tmp_path):
-    """What of Hermes ``dsp.second.memory.cut`` takes apart, by Hermes' own code: with the collector off, the request is gone."""
+    """What of Hermes ``dsp.second.memory`` takes apart, by Hermes' own code: with the collector off, the request is gone."""
     script = """
 import gc, sys, weakref
 from pathlib import Path
@@ -127,9 +127,10 @@ class Request(dict): pass
 here = pictures.Pictures(Path(sys.argv[1]))
 manager = plugins._delivery_manager()
 manager._middleware["llm_execution"] = [here.execution]
-memory.gc = SimpleNamespace(collect=lambda: 0, freeze=lambda: None)
+memory.gc = SimpleNamespace(collect=lambda: 0, freeze=lambda: None, unfreeze=lambda: None)
 gc.collect(); gc.disable()
-for fails in (False, True):
+for fails in (False, True):                 # one that fails is held by Hermes' failure around the failure as well: once more, with
+    if fails: memory.gc = gc                # what the collector takes away
     def call(asked):
         if fails: raise ValueError("no")
         return SimpleNamespace(choices=[])
@@ -137,6 +138,8 @@ for fails in (False, True):
     try: middleware.run_llm_execution_middleware(request, call, turn_id="t", session_id="s", api_call_count=1)
     except ValueError: pass
     del request
+    if fails: middleware.run_llm_execution_middleware(Request(messages=[]), lambda asked: SimpleNamespace(choices=[]), turn_id="t",
+                                                      session_id="s", api_call_count=2)
     print("gone" if gone() is None else "still there")
 """
     done = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=120, cwd=source, env={
@@ -193,12 +196,17 @@ def test_what_one_member_writes_costs_the_other_no_picture(run, scenario):
     assert not [turn for turn in run[scenario] if LEFT_OUT in turn["said"]]
 
 
-@pytest.mark.parametrize("scenario", EVIL)
-def test_however_often_he_writes_it_is_his_answers_that_are_without_it(run, scenario):
-    bens = [turn for turn in run[scenario] if turn["turn"].startswith("Ben")]
-    assert all(turn["requests"] == [1] and turn["said"].startswith("heard") and FOR_NOW not in turn["said"]
-               for turn in texts(run, scenario)) and LEFT_OUT not in str(run[scenario])
-    assert [turn["requests"][0] for turn in bens] == [1, 1, 0, 1, 0, 0]
+@pytest.mark.parametrize("scenario, tried", [("he writes on and on", [1, 1, 0, 1, 0, 0, 0, 1]),
+                                             ("a filter ends his answers", [1, 1, 1, 0, 0, 0, 1, 0])])
+def test_however_often_he_writes_it_is_his_answers_that_are_without_it(run, scenario, tried):
+    """Hers have it. But for one: where his second in a row got no answer, Hermes puts that text to her next message, and so
+    that comes without the picture instead of not at all."""
+    turns = run[scenario]
+    assert [turn["requests"][0] for turn in turns if turn["turn"].startswith("Ben")] == tried
+    hers = [(before, turn) for before, turn in zip(turns, turns[1:]) if turn["turn"].startswith("text")]
+    assert len(hers) == 4 and all(turn["said"].startswith("heard") for _, turn in hers) and LEFT_OUT not in str(turns)
+    without = [turn for before, turn in hers if turn["requests"] != [1] or FOR_NOW in turn["said"]]
+    assert without == ([hers[0][1]] if scenario == "a filter ends his answers" else [])
 
 
 @pytest.mark.parametrize("scenario, waits", [("it writes until the limit", 0), ("it thinks until the limit", 0),
@@ -216,7 +224,7 @@ def test_one_that_the_providers_filter_answers_is_said_to_be_the_reason(run):
 
 def test_one_that_was_taken_before_is_left_out_of_an_answer_after_two_that_were_none(run):
     said = [turn["said"] for turn in texts(run, "filtered later")]
-    assert [answer.startswith("heard") for answer in said] == [False, False, True, False]
+    assert [answer.startswith("heard") for answer in said] == [False, False, True, False]         # by one and the other in turn
     assert [FOR_NOW in answer for answer in said] == [False, False, True, False] and LEFT_OUT not in "".join(said)
 
 

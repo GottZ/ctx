@@ -204,7 +204,10 @@ class Relay:
         self._at_work: collections.Counter[str] = collections.Counter()         # turns with the second Hermes, by profile
         self._clearing: dict[str, asyncio.Lock] = {}    # no turn begins while what turns leave is taken away
         self._unanswered: dict[str, str] = {}           # conversations whose last turn ended at its limit or with that Hermes: whose
-        self._joined: dict[str, set[str]] = {}          # who wrote what had no answer yet: Hermes puts it to the next message
+        # Of a conversation since its last answer, as Hermes puts what had none to the next message: who wrote that, and whose
+        # turns had come to nothing, but for those somebody stopped.
+        self._joined: dict[str, set[str]] = {}
+        self._failed: dict[str, list[str]] = {}
         self._turns = itertools.count(1)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._over: Optional[asyncio.Event] = None
@@ -405,15 +408,15 @@ class Relay:
         member = (await asyncio.to_thread(self.hold.keep, name)).get(name)
         if member is None:
             return TURN_REFUSED
-        # Who wrote what the model is asked now, under a name that is of use to nobody.
+        # Who wrote what the model is asked now, each under a name that is of use to nobody.
         authors = self._joined.setdefault(session, set())
-        authors.update(m.user for m in marks)
-        by = hmac.new(member.encode(), "\0".join(["who wrote", *sorted(authors)]).encode(), hashlib.sha256).hexdigest()[:32]
+        authors.update(hmac.new(member.encode(), b"who wrote " + m.user.encode(), hashlib.sha256).hexdigest()[:16] for m in marks)
+        by = " ".join(sorted(authors))
         # A conversation the broker has to begin anew gets a longer name.
         beside = {"session_id": f"{session}~{'0' * 8}", "instructions": looked.instructions}
         said = await asyncio.to_thread(attachments.content, text, attached, beside)
         snapshot = history.Snapshot(run, session, looked.history, looked.until, number, {
-            "room": None if space is None else space.spare, "by": by, "several": len(authors) > 1,
+            "room": None if space is None else space.spare, "by": by, "along": list(self._failed.get(session, ())),
             "unanswered": self._unanswered.get(session, ""), "pictures": attachments.pictures_in(said)})
         try:
             await asyncio.to_thread(snapshot.begin)
@@ -425,6 +428,9 @@ class Relay:
                 self._unanswered.pop(session, None)
             if answer not in REFUSALS.values():
                 self._joined.pop(session, None)
+                self._failed.pop(session, None)
+            else:
+                self._failed.setdefault(session, []).append(by)
         except (GivenUp, asyncio.CancelledError):       # by whoever asked: that says nothing about the model
             self._unanswered.pop(session, None)
             raise

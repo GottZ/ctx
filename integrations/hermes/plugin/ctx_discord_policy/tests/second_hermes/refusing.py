@@ -70,7 +70,6 @@ BENS = {
 }
 # Ben writes as often as he can what the provider refuses with a picture: the picture is all there is to it.
 EVIL = {"he writes on and on": (400, "Invalid request"),
-        "a filter refuses him on and on": (400, "Your request was rejected as a result of our safety system."),
         "a filter ends his answers": (200, "content_filter")}
 # In the plugin's file in the second Hermes: it takes all the memory that process may have, once somebody asks for it.
 TAKES_IT_ALL = '''
@@ -249,9 +248,10 @@ async def main(scenarios: list[str]) -> None:
                 await tell(scenario, "after", ann)
         elif scenario in EVIL:
             await tell(scenario, "look at this", ann, os.urandom(SIZE))
-            for n in range(texts):
+            for n in range(texts):                      # two in a row that come to nothing, and then one of hers
                 Model.answer = EVIL[scenario]
                 await tell(scenario, f"Ben {n}", ben)
+                await tell(scenario, f"Ben {n}, again", ben)
                 Model.answer = None
                 await tell(scenario, f"text {n}", ann)
         elif scenario in BENS:

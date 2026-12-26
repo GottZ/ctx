@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import gc
 import logging
+import threading
 import weakref
 from types import SimpleNamespace
 
@@ -130,13 +131,46 @@ def test_a_turn_that_goes_on_does_not_hold_what_failed_in_it(tmp_path):
     assert gone() is None and here._turns["t"].failed
 
 
-def test_what_hermes_consists_of_is_looked_through_once(monkeypatch):
-    calls = []
-    monkeypatch.setattr(memory, "_first", memory.threading.Lock())
-    monkeypatch.setattr(memory, "gc", SimpleNamespace(collect=lambda: calls.append("collect"), freeze=lambda: calls.append("freeze")))
+def test_everything_is_looked_through_only_as_often_as_the_short_looks_take_as_long(monkeypatch):
+    """What Hermes consists of is set aside, what comes to it since is not, and the longer that takes the sooner it is as well."""
+    now, looks, conversations = [0.0], [], [0]
+
+    def collect():
+        everything = calls[-1] == "unfreeze"
+        looks.append(everything)
+        now[0] += 0.5 + 0.001 * conversations[0] if everything else 0.001 * (conversations[0] - aside[0])
+        calls.append("collect")
+
+    def freeze():
+        aside[0] = conversations[0]
+        calls.append("freeze")
+    calls, aside = [""], [0]
+    monkeypatch.setattr(memory, "_took", 0.0)
+    monkeypatch.setattr(memory, "_since", 0.0)
+    monkeypatch.setattr(memory, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    monkeypatch.setattr(memory, "gc", SimpleNamespace(collect=collect, freeze=freeze, unfreeze=lambda: calls.append("unfreeze")))
+    for conversations[0] in range(1000):
+        memory.tidy()
+    assert calls[1:6] == ["unfreeze", "collect", "freeze", "collect", "collect"]
+    of_everything, of_the_rest = (sum(1 for one in looks if one is which) for which in (True, False))
+    assert of_everything < of_the_rest / 20
+    assert now[0] < 1000 * 0.05                         # 0.5 to 1.5 each without that, and 0.5 on average with one freeze
+
+
+def test_one_thread_looks_and_no_other_waits_for_it(monkeypatch):
+    inside, on = threading.Event(), threading.Event()
+
+    def collect():
+        inside.set()
+        assert on.wait(10)
+    monkeypatch.setattr(memory, "gc", SimpleNamespace(collect=collect, freeze=lambda: None, unfreeze=lambda: None))
+    first = threading.Thread(target=memory.tidy)
+    first.start()
+    assert inside.wait(10)
     memory.tidy()
+    on.set()
+    first.join()
     memory.tidy()
-    assert calls == ["collect", "freeze", "collect"]
 
 
 def test_only_a_function_that_holds_itself_is_cut():
@@ -179,38 +213,61 @@ def test_it_ran_out_where_python_says_so_and_not_where_a_text_does(error, so):
 @pytest.fixture
 def full(monkeypatch):
     here = memory.Memory(lambda: here.done.append("last"))
-    here.done, here.room = [], True
+    here.done, here.room = [], False
     here.end = here.done.append
     monkeypatch.setattr(memory, "room_for", lambda size: here.room)
     return here
 
 
 def test_one_that_gets_no_memory_ends_itself(full, capfd):
-    full.room = False
-    assert full.look(MemoryError()) and full.done == ["last", memory.NO_MEMORY] == ["last", second_hermes.NO_MEMORY]
+    full.look(ValueError())
+    assert not full.done
+    full.look(MemoryError())
+    assert full.done == ["last", memory.NO_MEMORY] == ["last", second_hermes.NO_MEMORY]
     assert "used up the memory" in capfd.readouterr().err
 
 
-def test_one_that_has_room_again_goes_on_unless_the_next_message_fails_as_well(full):
-    assert full.look(MemoryError()) and not full.done
-    full.answered(1)
-    assert full.look(MemoryError()) and not full.done
-    assert full.look(RuntimeError(memory.NO_THREAD)) and full.done
+def test_a_failure_that_only_says_so_ends_nothing(full):
+    """A picture with a million columns and one row is a MemoryError to what makes it smaller, with all the memory there is."""
+    full.room = True
+    for _ in range(9):
+        full.look(MemoryError())
+    assert not full.done and not full.short
 
 
-def test_one_failure_counts_once_wherever_it_is_written_down(full):
-    error, log = MemoryError(), logging.getLogger("dsp-test-memory")
+def test_it_is_looked_when_nobody_else_can_have_it(full):
+    """Large requests at once can take all there is, and give it back: nobody's answer is lost for that."""
+    full.begins()
+    full.begins()
+    full.look(MemoryError())                            # a message that could not be taken in, say
+    full.begins()
+    full.ends(MemoryError(), 5)
+    full.ends(None, 6)
+    assert not full.done and full.short
+    full.room = True
+    full.ends(None, 7)
+    assert not full.done and not full.short
+    full.begins()
+    full.room = False
+    full.ends(None, 8)
+    assert not full.done                                # nobody has said anything since
+    full.begins()
+    full.ends(MemoryError(), memory.MOST + 1)
+    assert full.done and full.largest == memory.MOST + 1
+
+
+@pytest.mark.parametrize("says", [
+    lambda log: log.warning("a run failed: %s", MemoryError()),
+    lambda log: log.warning("a run failed: %s", caused(ValueError(), RuntimeError(memory.NO_THREAD))),
+    lambda log: log.error("Error handling request", exc_info=MemoryError())])
+def test_it_hears_of_it_from_the_log(full, says):
+    log = logging.getLogger("dsp-test-memory")
     log.addHandler(full)
     try:
-        try:
-            raise error
-        except MemoryError:
-            log.exception("Error handling request")
-        assert full.before
-        log.warning("a run failed: %s", error)
-        log.error("nothing of the kind: %s", ValueError("MemoryError"), exc_info=True)
-        assert full.look(error) and full.before and not full.done
-        log.warning("a run failed: %s", caused(ValueError(), MemoryError()))
+        log.error("nothing of the kind: %s", ValueError("MemoryError"), exc_info=ValueError("can't start new thread"))
+        log.error("nor %s", "MemoryError")
+        assert not full.done
+        says(log)
         assert full.done
     finally:
         log.removeHandler(full)
@@ -221,22 +278,28 @@ def test_it_ends_whatever_goes_wrong_meanwhile(full, monkeypatch):
         raise MemoryError
     full.last = fails
     monkeypatch.setattr(memory, "room_for", fails)
-    assert full.look(MemoryError()) and full.done == [memory.NO_MEMORY]
+    full.look(MemoryError())
+    assert full.done == [memory.NO_MEMORY]
 
 
-def test_a_failed_request_is_looked_at(tmp_path):
-    here = pictures.Pictures(tmp_path)
-    looked = []
-    here.memory.look = looked.append
+@pytest.mark.parametrize("error", [None, RuntimeError(memory.NO_THREAD), Failure()])
+def test_a_request_is_on_its_way_until_what_it_leaves_is_gone(tmp_path, monkeypatch, error):
+    here, seen = pictures.Pictures(tmp_path), []
+    monkeypatch.setattr(pictures, "tidy", lambda: seen.append(here.memory.at_work))
+    monkeypatch.setattr(here.memory, "look", lambda error: seen.append((here.memory.at_work, error)))
+    here.memory.largest = 0
 
-    def no_thread(_request):
-        raise RuntimeError(memory.NO_THREAD)
-    with pytest.raises(RuntimeError):
-        chain(here.execution, request(), no_thread)
-    assert [str(error) for error in looked] == [memory.NO_THREAD]
-    here.memory.before, here.memory.largest = True, 0
-    chain(here.execution, request(), good)
-    assert not here.memory.before and here.memory.largest == len("userimage_urldata:image/png;base64,A")
+    def provider(asked):
+        seen.append(here.memory.at_work)
+        if error is not None:
+            raise error
+        return good(asked)
+    try:
+        chain(here.execution, request(), provider)
+    except type(error):
+        pass
+    assert seen == [1, 1, (0, error if isinstance(error, RuntimeError) else None)]
+    assert here.memory.largest == len("userimage_urldata:image/png;base64,A")
 
 
 def test_it_is_tried_whether_there_is_room(monkeypatch):

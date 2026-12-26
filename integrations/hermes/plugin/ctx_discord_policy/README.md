@@ -1303,8 +1303,9 @@ What happens then:
   An answer that is without a picture for one of these reasons, or because the folder has no room for it, says so below, or
   the one before said for how many answers; and the model is told as well. Where a conversation is too long with the pictures,
   the answer comes without them, and Hermes shortens the conversation where it is too long without them too; its summary of the older
-  messages holds no pictures. A refusal that reads as if the model took no pictures at all, although it has taken one in this
-  conversation, reaches Hermes without its text, as it would send none any more; what the provider said is in the log.
+  messages holds no pictures. A refusal that reads as if the model took no pictures at all reaches Hermes without its text where
+  the model has taken one before or somebody wrote those words: Hermes would send none any more. What the provider said is in the
+  log.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the
@@ -1502,9 +1503,10 @@ What there is on your machine then:
   that is not certain (above).
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
-  first. One that has used up what it may have itself, so that it can start no thread or hold no message any more, ends: whoever
-  waits for an answer from it is asked to try again, the state says so (`why`), and the next one is started at once. What a
-  request to the model leaves in memory is taken away after each request, so many pictures alone do not bring that about.
+  first. One that has used up what it may have itself, so that it can start no thread or hold no message any more, ends once no
+  request to the model is on its way in it: whoever still waits for an answer is asked to try again, the log of the plugin's
+  process says so, and the next one is started. What a request leaves in memory is taken away after it, so many pictures alone
+  do not bring that about.
   One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are
   counted twice a second, and until then it can use up what a container allows the gateway to start (measured with

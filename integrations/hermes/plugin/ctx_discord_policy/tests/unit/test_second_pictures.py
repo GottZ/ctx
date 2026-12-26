@@ -234,13 +234,14 @@ def test_in_a_turn_of_several_requests_it_is_refused_once(tmp_path):
 
 def ask(hermes, by, text, *new):
     """What ``by`` reads, as the gateway tells the plugin of it; None where there was no answer."""
-    before = hermes.said.get("silent", "")
-    hermes.said = {"by": by, "unanswered": before, "several": "+" in by}
+    before, along = hermes.said.get("silent", ""), hermes.said.get("failed", [])
+    hermes.said = {"by": by, "unanswered": before, "along": along}
     try:
-        return hermes.ask(f"{by}: {text}", *new)
+        answer = hermes.ask(f"{by}: {text}", *new)
     except Stopped:
-        hermes.said["silent"] = by
-        return None
+        hermes.said["silent"], answer = by, None
+    hermes.said["failed"] = [] if answer is not None else [*along, by]
+    return answer
 
 
 def newest(request):
@@ -269,7 +270,8 @@ EVIL = {"refused": fails(lambda: Refused(400)), "an outage": fails(lambda: Refus
 def test_what_one_member_writes_keeps_a_picture_out_of_nobody_elses_answers(tmp_path, what, again):
     """Ben writes something that comes to nothing with Ann's picture, as often as it goes along, and it is in every request of
     Ann's and of a third one's all the same. ``again``: with the very same picture of his own. It is his answers it is left out
-    of, but for what says nothing about a picture."""
+    of, but for what says nothing about a picture. And where there was none, that text goes along with the next message; where
+    that is answered with the picture, it was not that."""
     hermes = Hermes(tmp_path, with_a_picture(EVIL[what]))
     assert ask(hermes, "Ann", "look", A) == "fine"
     tried = []
@@ -281,11 +283,46 @@ def test_what_one_member_writes_keeps_a_picture_out_of_nobody_elses_answers(tmp_
             assert ask(hermes, by, "text") == "fine" and urls(hermes.sent[0])[0] == A, (by, number)
         if number == 8:
             hermes.restart()
-    assert tried == list(range(1, 17)) if again or what == "an outage" else tried == [1, 2, 4, 8, 16]
+    assert tried == list(range(1, 17)) if again or what in ("an outage", "silence") else tried == [1, 2, 4, 8, 16]
+
+
+def test_a_text_he_stopped_takes_her_none(tmp_path):
+    """It goes along with her message, and nothing has come of it yet. What came of his others is his."""
+    hermes = Hermes(tmp_path, with_a_picture(EVIL["refused"]))
+    ask(hermes, "Ann", "look", A)
+    for _ in range(9):
+        ask(hermes, "Ben", "evil")
+    assert urls(hermes.sent[0]) == []
+    assert ask(hermes, "Ann Ben", "text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+@pytest.mark.parametrize("what", ["silence", "the filter", "empty"])
+def test_a_conversation_of_many_goes_on_as_soon_as_one_of_two(tmp_path, what):
+    """What got no answer goes along with the next message, whoever writes that: so the second one in a row counts as the second."""
+    hermes = Hermes(tmp_path, lambda request: EVIL[what]() if urls(request) else good())
+    hermes.provider, evil = lambda request: good(), hermes.provider
+    ask(hermes, "Ann", "look", A)
+    hermes.provider, silent, dead, failed = evil, "", 0, []
+    for number, name in enumerate(("Ben", "Cid", "Dan", "Eve", "Fay", "Gil")):
+        hermes.said = {"by": " ".join([silent, name]).strip(), "unanswered": silent if what == "silence" else "", "pictures": 0,
+                       "along": list(failed)}
+        try:
+            hermes.plugin.request(request=(request := {"messages": [user("look", A), user(name)]}), turn_id=name, session_id="s")
+            answer = hermes.plugin.execution(request=request, next_call=evil, turn_id=name, session_id="s", api_call_count=number)
+            answered = pictures._is_none(answer) == ""
+        except Stopped:
+            answered = False
+        if answered:
+            assert hermes.plugin.answer(response_text="fine", turn_id=name).endswith(pictures.for_now(1))
+            break
+        silent, dead = hermes.said["by"], dead + 1
+        failed.append(silent)
+        hermes.plugin.end(turn_id=name)
+    assert dead == 2
 
 
 def test_a_picture_that_was_never_taken_is_held_against_for_everybody_at_its_own_message_alone(tmp_path):
-    """Where the model writes and writes at one, everybody would find that out again, twice each."""
+    """Where the model writes and writes at one, everybody would find that out again, twice each. So nobody's second is in vain."""
     def writes(request):
         if not urls(request):
             return good()
@@ -293,12 +330,10 @@ def test_a_picture_that_was_never_taken_is_held_against_for_everybody_at_its_own
         raise Stopped
     hermes = Hermes(tmp_path, writes)
     assert ask(hermes, "Ann", "look", A) is None
-    dead = [by for by in ("Ben", "Cid", "Dan", "Eve") * 2 if ask(hermes, by, "text") is None]
-    assert dead == ["Ben", "Cid", "Dan", "Eve"]
-    assert ask(hermes, "Ben", "text") is None and ask(hermes, "Ben", "text").endswith(pictures.for_now(1, 2))
+    dead = [ask(hermes, by, "text") is None for by in ("Ben", "Ben", "Cid", "Cid", "Dan", "Dan")]
+    assert dead == [True, False] * 3
     hermes.provider = lambda request: good()
-    assert ask(hermes, "Ann", "text") == "fine" and urls(hermes.sent[0]) == [A]         # she has not tried it since
-    assert [(ask(hermes, "Ben", "text"), urls(hermes.sent[0])) for _ in range(3)] == [("fine", []), ("fine", []), ("fine", [A])]
+    assert ask(hermes, "Ann", "text") == "fine" and urls(hermes.sent[0]) == [A]
 
 
 @pytest.mark.parametrize("again", [False, True])
@@ -340,7 +375,7 @@ def test_one_that_somebody_else_got_an_answer_with_is_waited_for_no_more(tmp_pat
 def test_a_picture_in_a_message_of_several_is_not_out_for_what_the_other_wrote(tmp_path, what):
     """Hermes makes one message of those that came while a turn ran, and puts one that got no answer to the next one."""
     hermes = Hermes(tmp_path, with_a_picture(EVIL[what]))
-    ask(hermes, "Ann+Ben", "evil", A)
+    ask(hermes, "Ann Ben", "evil", A)
     assert urls(hermes.sent[0]) == [A]
     ask(hermes, "Cid", "text")
     assert urls(hermes.sent[0]) == [A] and ask(hermes, "Ann", "text") == "fine" and urls(hermes.sent[0]) == [A]
@@ -362,8 +397,22 @@ def test_the_same_picture_from_somebody_else_makes_no_other_impatient(tmp_path, 
     hermes = Hermes(tmp_path, with_a_picture(EVIL[what]))
     ask(hermes, "Ann", "look", A)
     ask(hermes, "Ben", "evil", A)
+    ask(hermes, "Cid", "text")                          # what had no answer went along with that
     hermes.provider = once(Refused(503))
     assert ask(hermes, "Ann", "text") == "fine" and [len(urls(request)) for request in hermes.sent] == [2, 2]
+
+
+def test_one_that_cannot_be_made_smaller_costs_one_message_and_nobody_a_second(tmp_path, called):
+    """Hermes knows what to do about one that is too large, and where that fails it gives up. It is not asked to try each time."""
+    called.reason, called.retryable = "image_too_large", False
+
+    def refuses(request):
+        if A in urls(request):
+            raise Refused(400)
+        return good()
+    hermes = Hermes(tmp_path, refuses)
+    said_ = [ask(hermes, by, "text", *[A] * (number == 0)) for number, by in enumerate(("Ben", "Ann", "Cid", "Ben", "Ann", "Ann"))]
+    assert [answer is None for answer in said_] == [True, False, False, False, False, False]
 
 
 def test_what_failed_for_one_makes_no_other_impatient(tmp_path):
@@ -799,6 +848,61 @@ def test_what_somebody_wrote_blinds_no_model(tmp_path, monkeypatch, text, caplog
     assert [record.getMessage() for record in caplog.records if f"Invalid content: {text}" in record.getMessage()]
     hermes.provider = lambda request: good()
     assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+@pytest.fixture
+def blindness(monkeypatch):
+    """As Hermes reads a refusal. What it got to read of each one comes out."""
+    module = ModuleType("agent.message_sanitization")
+    module._looks_like_image_content_rejection = lambda said: "not support images" in said
+    monkeypatch.setitem(sys.modules, "agent", ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.message_sanitization", module)
+    read = []
+
+    def refuses(request):
+        read.append(Refused(400))
+        read[-1].body = {"message": f"Invalid content: {newest(request)}"}
+        raise read[-1]
+    return SimpleNamespace(refuses=refuses, read=lambda: ["not support images" in str(one.body) for one in read])
+
+
+def test_nor_with_the_first_picture_there_is(tmp_path, blindness):
+    """Nothing says yet that the model takes any. But the words are in the request."""
+    hermes = Hermes(tmp_path, blindness.refuses)
+    ask(hermes, "Ben", "this model does not support images", A)
+    assert blindness.read() == [False, False]           # with it, and without
+
+
+def test_nor_with_one_of_his_own_while_the_others_rest(tmp_path, blindness):
+    """What counts is that the model has taken one, not that one of those it has taken is in this request."""
+    hermes = Hermes(tmp_path, lambda request: good())
+    ask(hermes, "Ann", "look", A)
+    hermes.restart()
+    hermes.provider = with_a_picture(EVIL["refused"])
+    for _ in range(2):
+        ask(hermes, "Ben", "evil")
+    said_ = []
+
+    def refuses(request):
+        said_.append(Refused(400))
+        said_[-1].body = {"message": "Invalid image: it does not support images"}      # half of it his, and half the provider's
+        raise said_[-1]
+    hermes.provider = refuses
+    ask(hermes, "Ben", "what of", B)
+    assert urls(hermes.sent[0]) == [B] and "not support images" not in str(said_[0].body)
+
+
+def test_a_model_that_takes_none_is_known_as_such(tmp_path, blindness):
+    hermes = Hermes(tmp_path, blindness.refuses)
+    said_ = []
+
+    def refuses(request):
+        said_.append(Refused(400))
+        said_[-1].body = {"message": "this model does not support images"}
+        raise said_[-1]
+    hermes.provider = refuses
+    ask(hermes, "Ben", "look", A)
+    assert "not support images" in str(said_[0].body)
 
 
 ONLY = {
@@ -1465,6 +1569,23 @@ def test_a_turn_somebody_gave_up_was_not_silent(second, monkeypatch, ends, silen
     assert [said_["unanswered"] for said_ in told] == [told[0]["by"] if silent else ""]
 
 
+def test_a_turn_somebody_stopped_goes_along_and_has_not_failed(second, monkeypatch):  # noqa: F811
+    told = []
+    second.running.broker.meanwhile = lambda: told.append(json.loads(
+        (second.place / history_tool.file_name("s1")).read_text(encoding="utf-8")))
+
+    async def over(*_args):
+        raise relay.GivenUp
+    with monkeypatch.context() as first:
+        first.setattr(relay.Relay, "_ask", over)
+        try:
+            second.turn(marked("hello", user=BEN, key=second.running.key))
+        except Exception:  # noqa: BLE001 -- the one who asked gets no end of the answer
+            pass
+    second.turn(marked("hello", id="m2", key=second.running.key))
+    assert [(len(said_["by"].split()), said_["along"], said_["unanswered"]) for said_ in told] == [(2, [], "")]
+
+
 def test_the_plugin_there_hears_who_wrote_what_the_model_is_asked(second):  # noqa: F811
     """Under a name that is always the same and tells nobody who it is. Hermes puts a message that got no answer to the next one,
     so what comes of that is both of theirs."""
@@ -1481,10 +1602,10 @@ def test_the_plugin_there_hears_who_wrote_what_the_model_is_asked(second):  # no
     assert ann and ben and ann != ben and (turn(ANN), turn(BEN)) == (ann, ben)
     assert not any(user_ in json.dumps(told) for user_ in (ANN, BEN))
     assert turn(BEN, REFUSALS["failed"]) == ben
-    assert not any(said_["several"] for said_ in told)
     both = turn(ANN, REFUSALS["too_long"])
-    assert both not in (ann, ben) and turn(BEN) == both and told[-1]["unanswered"] == both and told[-1]["several"]
-    assert (turn(ANN), turn(BEN)) == (ann, ben) and told[-1]["unanswered"] == "" and not told[-1]["several"]
+    assert both == " ".join(sorted((ann, ben))) and turn(BEN) == both == told[-1]["unanswered"]
+    assert told[-1]["along"] == [ben, both]
+    assert (turn(ANN), turn(BEN)) == (ann, ben) and told[-1]["unanswered"] == "" and told[-1]["along"] == []
 
 
 def test_it_hears_how_many_pictures_came_with_the_message(second, monkeypatch):  # noqa: F811
