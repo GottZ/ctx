@@ -69,13 +69,15 @@ type archiveDay struct {
 const (
 	// filePacked: a file holds the day, and so does the table.
 	filePacked = "packed"
-	// fileLate: a file holds the day, the table has rows that came after it.
+	// fileLate: a file holds the day, or orders took every row of it, and what the
+	// table has came after it.
 	fileLate = "late"
 
-	// publishedOfSQL is what the files of the range [$1, $2) are. One that is
-	// empty or expired is no file any more: its day counts as one without.
+	// publishedOfSQL is what the files of the range [$1, $2) are. An expired one was
+	// given up, and its day counts as one without. An empty one has no file either,
+	// but the rows that came after it are in none, as before its last row went.
 	publishedOfSQL = `SELECT CASE WHEN bool_or(f.state = 'packed') THEN 'packed' ELSE 'late' END
-  FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND f.state IN ('packed', 'cold') HAVING count(*) > 0`
+  FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND f.state IN ('packed', 'cold', 'empty') HAVING count(*) > 0`
 	daysSQL = `SELECT c.range_start, c.range_end, format('%%I.%%I', c.chunk_schema, c.chunk_name), coalesce((%s), '') FROM timescaledb_information.chunks c
  WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' ORDER BY c.range_end`
 )

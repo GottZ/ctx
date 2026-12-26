@@ -157,7 +157,29 @@ func TestJanitorAndFiles(t *testing.T) {
 				t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
 			}
 		})
+		// M1 of the review of #917: they do not lose that with the last row of the file.
+		t.Run("rows that came late, and orders took all of the file, "+name, func(t *testing.T) {
+			f := newCatalogFixture(t, true, 60, 40, 3)
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "empty"})
+			f.setPolicy(limit)
+			if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{60, 3}) || len(f.asked) != 0 || s.DaysKept != 1 {
+				t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
+			}
+		})
 	}
+	t.Run("no row in the table and none in the file", func(t *testing.T) {
+		f := newCatalogFixture(t, true, 60, 3)
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "empty"})
+		if _, err := f.pool.Exec(context.Background(), `DELETE FROM context_call_archive WHERE created_at < $1`, day(30)); err != nil {
+			t.Fatal(err)
+		}
+		f.setPolicy(age)
+		s := f.janitor(t)
+		var chunks int
+		if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_name = 'context_call_archive'`).Scan(&chunks); err != nil || chunks != 1 || s.DaysKept != 0 || s.ChunksDropped != 1 {
+			t.Errorf("%d chunks (%v), %+v", chunks, err, s)
+		}
+	})
 	t.Run("late rows that are deleted", func(t *testing.T) {
 		f := newCatalogFixture(t, true, 60, 3)
 		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1, State: "cold"})

@@ -258,6 +258,51 @@ func TestApplyLeavesWhatNoOrderNames(t *testing.T) {
 	}
 }
 
+// TestLateRowsOutliveTheFile (M1 of the review of #917): a row that came after its
+// day was packed is in no file and stays past the retention, also when an order
+// has taken every row of that file. It goes when the operator gives the file up.
+func TestLateRowsOutliveTheFile(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range []string{"packed", "cold"} {
+		t.Run(state, func(t *testing.T) {
+			f := newPackFixture(t)
+			for i := range 6 {
+				f.row(t, packDay.Add(time.Duration(i)*time.Hour), 2) // pk-gone
+			}
+			f.pack(t, testHooks{})
+			late := []string{f.row(t, packDay.Add(20*time.Hour), 1)} // pk-b
+			if state == "cold" {
+				f.drop(t, testHooks{})
+			}
+			f.clear(t, "pk-gone")
+			if res := f.one(t, testHooks{}); res.State != "empty" {
+				t.Fatalf("%+v", res)
+			}
+			janitor := func() {
+				t.Helper()
+				rec := record.New(record.Options{Pool: f.pool, Policy: func() record.Policy {
+					return record.Policy{Record: true, RetentionDays: int(time.Since(packDay)/(24*time.Hour)) - 2, MaxBytes: 1 << 40}
+				}, DropPacked: func(ctx context.Context, d time.Time) error {
+					_, err := Drop(ctx, f.options(testHooks{}), d)
+					return err
+				}})
+				if err := rec.Janitor(ctx); err != nil {
+					t.Error(err)
+				}
+			}
+			janitor()
+			if got := f.dayIDs(t); !slices.Equal(got, late) {
+				t.Errorf("the day has the rows %q, want the late one, %q", got, late)
+			}
+			f.exec(t, `UPDATE context_call_archive_cold SET state = 'expired' WHERE part = 1`)
+			janitor()
+			if got := f.dayIDs(t); len(got) != 0 {
+				t.Errorf("the day was given up and has the rows %q", got)
+			}
+		})
+	}
+}
+
 // TestApplyReadsTheFileAlone: after a restore the table is empty. The file keeps
 // its rows all the same.
 func TestApplyReadsTheFileAlone(t *testing.T) {
