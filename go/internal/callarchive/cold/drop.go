@@ -1,7 +1,6 @@
 package cold
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -37,15 +36,6 @@ type fileRow struct {
 	content [sha256.Size]byte // sumOf
 	inTable bool
 	version uint32 // xmin, of a row in the table
-}
-
-// goneRow is a row of the file that the table does not have: what an erasure
-// order goes by.
-type goneRow struct {
-	at, callStart  time.Time
-	scopes, owners []string // owners: when the file was written, "" for nobody
-	blocks         []uuid.UUID
-	noBlocks       bool
 }
 
 // Drop takes the packed UTC day that begins at day out of the table (package
@@ -184,7 +174,7 @@ func noDump(ctx context.Context, q pgxdb.Rower) error {
 // readFile is step 1: it reads the day's file whole and returns its rows, and
 // of those that the table does not have what an order would go by. What is
 // wrong with the file goes into the catalog.
-func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow, map[uuid.UUID]goneRow, error) {
+func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow, map[uuid.UUID]store.ArchiveRow, error) {
 	inTable := map[uuid.UUID]bool{}
 	ids, err := r.Pool.Query(ctx, `SELECT t.id FROM context_call_archive t WHERE `+inRange, r.start, r.end)
 	if err != nil {
@@ -203,7 +193,7 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 		return nil, nil, refuse("%s: %v", r.place.dir, err)
 	}
 	defer func() { _ = f.Close() }()
-	inFile, lost := map[uuid.UUID]fileRow{}, map[uuid.UUID]goneRow{}
+	inFile, lost := map[uuid.UUID]fileRow{}, map[uuid.UUID]store.ArchiveRow{}
 	r.columns = map[string]bool{}
 	idx, err := arcfile.Read(f, arcfile.ReaderOptions{Memory: r.Memory}, func(row *arcfile.Row) error {
 		if err := ctx.Err(); err != nil {
@@ -219,7 +209,7 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 		}
 		inFile[id] = fileRow{content: sum}
 		if !inTable[id] {
-			lost[id] = goneOf(row)
+			lost[id] = archiveRow(row)
 		}
 		return nil
 	})
@@ -250,23 +240,6 @@ func (r *run) unfit(ctx context.Context, have *Result, state string, why error) 
 		return fmt.Errorf("call archive: the file %s is %s (%v), and the catalog could not be told: %w", have.File, state, why, err) //nolint:errorlint // the database's error is the one to act on
 	}
 	return refuse("the file of %s, %s, is %s: %v. The day stays in the table", r.start.Format(time.DateOnly), have.File, state, why)
-}
-
-// goneOf reads what an erasure order goes by.
-func goneOf(row *arcfile.Row) goneRow {
-	scopes, blocks, unknown := row.Names()
-	g := goneRow{at: row.CreatedAt(), callStart: row.CreatedAt(), scopes: slices.Clone(scopes), owners: slices.Clone(row.ScopeTenants),
-		blocks: slices.Clone(blocks), noBlocks: len(blocks) == 0 && !unknown}
-	var c struct {
-		Decode json.RawMessage `json:"decode"`
-	}
-	var decode map[string]json.RawMessage
-	if rows.Exact(row.Columns, &c) == nil && json.Unmarshal(c.Decode, &decode) == nil {
-		if v, ok := decode[store.ArchiveCallStartKey]; ok && string(v) != "null" && json.Unmarshal(v, &g.callStart) != nil {
-			g.noBlocks = false // no start to go by: no order by the start takes it
-		}
-	}
-	return g
 }
 
 // sumOf is the digest of what the table has of a row: its columns and its
@@ -354,63 +327,25 @@ func (r *run) compare(ctx context.Context, inFile map[uuid.UUID]fileRow) (same i
 	return same, err
 }
 
-// order is an erasure order that does not go by blocks.
-type order struct {
-	Covers string
-	Scopes []string
-	Tenant string // "": whoever owned the scopes
-	AsOf   time.Time
-}
-
-// takes says whether the deletion that wrote o took g.
-func (o order) takes(g goneRow) bool {
-	if o.Covers == "scopes" && g.at.After(o.AsOf) || o.Covers != "scopes" && (!g.noBlocks || g.callStart.After(o.AsOf)) {
-		return false
-	}
-	for i, s := range g.scopes {
-		if slices.Contains(o.Scopes, s) && (o.Tenant == "" || i < len(g.owners) && cmp.Or(g.owners[i], o.Tenant) == o.Tenant) {
-			return true
-		}
-	}
-	return false
-}
-
 // named is step 3: every row of lost has to be one that an open order for the
-// file takes, by the words of the deletion that wrote it (migration 216, "THE
-// ORDERS"). Orders and their targets are never taken back, so what is named now
-// is named for good.
-func (r *run) named(ctx context.Context, have *Result, lost map[uuid.UUID]goneRow) error {
+// file takes, by the words of the deletion that wrote it (store.ArchiveOrders).
+func (r *run) named(ctx context.Context, have *Result, lost map[uuid.UUID]store.ArchiveRow) error {
 	if len(lost) == 0 {
 		return nil
 	}
-	shown := map[uuid.UUID]bool{}
+	shown := map[uuid.UUID]struct{}{}
 	for _, g := range lost {
-		for _, b := range g.blocks {
-			shown[b] = true
+		for _, b := range g.Blocks {
+			shown[b] = struct{}{}
 		}
 	}
-	const open = ` FROM context_call_archive_erasure_targets g JOIN context_call_archive_erasures e ON e.id = g.erasure_id`
-	blocks := map[uuid.UUID]bool{} // of the shown ones, those that an order names
-	found, err := r.Pool.Query(ctx, `SELECT DISTINCT u.id`+open+` CROSS JOIN LATERAL unnest(e.block_ids) AS u(id)
-	  WHERE g.archive_id = $1::uuid AND g.applied_at IS NULL AND e.covers = 'blocks' AND u.id = ANY($2::uuid[])`, have.ID, slices.Collect(maps.Keys(shown)))
+	orders, err := store.OpenArchiveOrders(ctx, r.Pool, have.ID, slices.Collect(maps.Keys(shown)))
 	if err != nil {
-		return fmt.Errorf("call archive: the orders of the file: %w", err)
-	}
-	var id uuid.UUID
-	if _, err := pgx.ForEachRow(found, []any{&id}, func() error { blocks[id] = true; return nil }); err != nil {
-		return fmt.Errorf("call archive: the orders of the file: %w", err)
-	}
-	if found, err = r.Pool.Query(ctx, `SELECT e.covers, e.scopes, coalesce(e.tenant_id::text, ''), e.as_of`+open+`
-	  WHERE g.archive_id = $1::uuid AND g.applied_at IS NULL AND e.covers <> 'blocks'`, have.ID); err != nil {
-		return fmt.Errorf("call archive: the orders of the file: %w", err)
-	}
-	orders, err := pgx.CollectRows(found, pgx.RowToStructByPos[order])
-	if err != nil {
-		return fmt.Errorf("call archive: the orders of the file: %w", err)
+		return err
 	}
 	unnamed, example := 0, uuid.UUID{}
 	for id, g := range lost {
-		if !slices.ContainsFunc(g.blocks, func(b uuid.UUID) bool { return blocks[b] }) && !slices.ContainsFunc(orders, func(o order) bool { return o.takes(g) }) {
+		if len(orders.Taking(g)) == 0 {
 			unnamed, example = unnamed+1, id
 		}
 	}

@@ -65,12 +65,20 @@ func TestCallArchivePackProcess(t *testing.T) {
 	if _, err := w.Pack(context.Background(), day.AddDate(0, 0, 1)); !errors.As(err, &no) || !strings.Contains(no.Reason, "no rows of 2026-12-11") {
 		t.Errorf("a day without rows: %v", err)
 	}
+	if _, err := pool.Exec(context.Background(), `WITH o AS (INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of) VALUES (gen_random_uuid(), 'clear', 'scopes', '{private}', $1) RETURNING id)
+	  INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id) SELECT id, $2::uuid FROM o`, day.Add(5*time.Minute), res.ID); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := w.Apply(context.Background(), cold.ApplyRequest{Day: &day})
+	if err != nil || len(applied.Files) != 1 || applied.Files[0].RowsRemoved != 5 || applied.Files[0].Generation != 2 || applied.Files[0].Refused != "" {
+		t.Fatalf("applied: %+v %v", applied, err)
+	}
 	dropped, err := w.Drop(context.Background(), day)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var left int
-	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM context_call_archive`).Scan(&left); err != nil || left != 0 || dropped.State != "cold" || dropped.ID != res.ID || dropped.Drop == nil {
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM context_call_archive`).Scan(&left); err != nil || left != 5 || dropped.State != "cold" || dropped.ID != res.ID || dropped.Drop == nil {
 		t.Errorf("dropped: %+v, %d rows are left (%v)", dropped, left, err)
 	}
 	if _, err := w.Drop(context.Background(), day.AddDate(0, 0, 1)); !errors.As(err, &no) || no.Busy {

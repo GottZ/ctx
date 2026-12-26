@@ -79,7 +79,7 @@ It begins with the bytes `{"trailer":true`, which no row does.
 | `trailer` | `true` |
 | `rows` | the number of row lines |
 | `row_ids_sha256` | SHA-256 over the `id` of every row line, in the order of the lines, each followed by a newline |
-| `counts` | the writer's own account, where it kept one. An export says here what it held back (`skipped_credentials` and others) |
+| `counts` | the writer's own account, where it kept one. An export says here what it held back (`skipped_credentials` and others), a file from which deleted rows were taken how many went since the generation before (`rows_erased`) |
 
 ```bash
 zstd -dc day.ctxarc | jq -r 'select(.id) | .id' | sha256sum

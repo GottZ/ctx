@@ -377,7 +377,7 @@ Three plugins for [Hermes](https://github.com/NousResearch/hermes-agent) live in
   answered, vectors included), byte for byte and backend keys included, for 30 days (`archive.retention_days`);
   deleting a web chat session leaves its calls there; on a server admin's command a day of it is
   packed into a file, in a directory you name (`CTX_ARCHIVE_COLD_DIR`; unset, there is none), and on a second command
-  taken out of the table; such a file stays until you delete it
+  taken out of the table; such a file stays until you delete it, and a deletion reaches it on a further command
   ([operations](docs/operations.md#the-call-archive-context_call_archive-and-ctx-callarchive)). Of every purge, archive
   clear and tenant delete, the ids of the deleted blocks and the names of the scopes, kept as the record of the deletion.
 - **Background work, server:** embeddings and duplicate checks for new blocks; on days with new activity, a daily

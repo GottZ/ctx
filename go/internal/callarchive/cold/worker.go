@@ -26,13 +26,16 @@ type Request struct {
 	Day time.Time `json:"day"`
 	// Drop: take the packed day out of the table (Drop), and not Pack.
 	Drop bool `json:"drop"`
+	// Apply: apply the erasure orders to files (Apply); day and drop are not read.
+	Apply *ApplyRequest `json:"apply,omitempty"`
 }
 
-// Answer is what the child writes to stdout. One of the two is set.
+// Answer is what the child writes to stdout. One of the three is set.
 type Answer struct {
-	Result  *Result `json:"result,omitempty"`
-	Refusal string  `json:"refusal,omitempty"`
-	Busy    bool    `json:"busy,omitempty"` // of the refusal
+	Result  *Result  `json:"result,omitempty"`
+	Applied *Applied `json:"applied,omitempty"`
+	Refusal string   `json:"refusal,omitempty"`
+	Busy    bool     `json:"busy,omitempty"` // of the refusal
 }
 
 // ReadRequest reads the child's stdin.
@@ -46,27 +49,29 @@ func ReadRequest(r io.Reader) (Request, error) {
 	return q, nil
 }
 
-// RunWorker packs or drops in the child process and answers on stdout.
+// RunWorker does what q asks for in the child process and answers on stdout.
 func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) error {
 	var a Answer
-	do := Pack
-	if q.Drop {
-		do = Drop
+	var err error
+	switch {
+	case q.Apply != nil:
+		a.Applied, err = Apply(ctx, o, *q.Apply)
+	case q.Drop:
+		a.Result, err = Drop(ctx, o, q.Day)
+	default:
+		a.Result, err = Pack(ctx, o, q.Day)
 	}
-	res, err := do(ctx, o, q.Day)
 	var no *Refusal
 	switch {
 	case errors.As(err, &no):
-		a.Refusal, a.Busy = err.Error(), no.Busy
+		a = Answer{Refusal: err.Error(), Busy: no.Busy}
 	case err != nil:
 		return err
-	default:
-		a.Result = res
 	}
 	return json.NewEncoder(stdout).Encode(a)
 }
 
-// Worker runs Pack and Drop in a child process of the server.
+// Worker runs Pack, Drop and Apply in a child process of the server.
 type Worker struct {
 	// Argv is the child's command line: this binary and WorkerCommand.
 	Argv []string
@@ -81,18 +86,36 @@ const stderrTail = 4096
 // Pack packs day. It does not end with ctx: whoever asked may be gone, and the
 // work of a minute is still worth having. Ctx's values go along.
 func (w *Worker) Pack(ctx context.Context, day time.Time) (*Result, error) {
-	return w.run(ctx, Request{Day: day})
+	return result(w.run(ctx, Request{Day: day}))
 }
 
 // Drop takes the packed day out of the table, as Pack packs it.
 func (w *Worker) Drop(ctx context.Context, day time.Time) (*Result, error) {
-	return w.run(ctx, Request{Day: day, Drop: true})
+	return result(w.run(ctx, Request{Day: day, Drop: true}))
 }
 
-func (w *Worker) run(ctx context.Context, q Request) (*Result, error) {
+// Apply applies the erasure orders to the files q asks for, as Pack packs.
+func (w *Worker) Apply(ctx context.Context, q ApplyRequest) (*Applied, error) {
+	a, err := w.run(ctx, Request{Apply: &q})
+	if err == nil && a.Applied == nil {
+		err = errNoAnswer
+	}
+	return a.Applied, err
+}
+
+var errNoAnswer = errors.New("call archive: the packing process answered something else")
+
+func result(a Answer, err error) (*Result, error) {
+	if err == nil && a.Result == nil {
+		err = errNoAnswer
+	}
+	return a.Result, err
+}
+
+func (w *Worker) run(ctx context.Context, q Request) (a Answer, err error) {
 	in, err := json.Marshal(q)
 	if err != nil {
-		return nil, err
+		return a, err
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
@@ -108,7 +131,7 @@ func (w *Worker) run(ctx context.Context, q Request) (*Result, error) {
 	err = cmd.Run()
 	tail := bytes.TrimSpace(log.Bytes()[max(0, log.Len()-stderrTail):])
 	if err != nil {
-		return nil, fmt.Errorf("call archive: the packing process: %w (its log: %s)", err, tail)
+		return a, fmt.Errorf("call archive: the packing process: %w (its log: %s)", err, tail)
 	}
 	if len(tail) > 0 {
 		level := slog.LevelInfo
@@ -117,14 +140,13 @@ func (w *Worker) run(ctx context.Context, q Request) (*Result, error) {
 		}
 		slog.Log(ctx, level, "call archive: the packing process", "log", string(tail))
 	}
-	var a Answer
-	if err := json.Unmarshal(out.Bytes(), &a); err != nil || (a.Result == nil) == (a.Refusal == "") {
-		return nil, fmt.Errorf("call archive: the packing process gave no answer (%v): %.200q", err, out.Bytes()) //nolint:errorlint // no case of its own
+	if err := json.Unmarshal(out.Bytes(), &a); err != nil || (a.Result == nil && a.Applied == nil) == (a.Refusal == "") {
+		return a, fmt.Errorf("call archive: the packing process gave no answer (%v): %.200q", err, out.Bytes()) //nolint:errorlint // no case of its own
 	}
 	if a.Refusal != "" {
-		return nil, &Refusal{Reason: a.Refusal, Busy: a.Busy}
+		return a, &Refusal{Reason: a.Refusal, Busy: a.Busy}
 	}
-	return a.Result, nil
+	return a, nil
 }
 
 // What packing takes, measured on days as large as real ones and on rows as large

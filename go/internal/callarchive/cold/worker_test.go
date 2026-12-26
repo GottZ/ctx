@@ -136,6 +136,11 @@ func TestWorkerChild(t *testing.T) {
 			t.Fatalf("stdin %s", in)
 		}
 		_, _ = os.Stdout.WriteString(`{"refusal":"held","busy":true}`)
+	case "apply":
+		if string(in) != `{"day":"0001-01-01T00:00:00Z","drop":false,"apply":{"archive":"a"}}` {
+			t.Fatalf("stdin %s", in)
+		}
+		_, _ = os.Stdout.WriteString(`{"applied":{"files":[{"file":"g","rows_removed":2}]}}`)
 	case "nonsense":
 		_, _ = os.Stdout.WriteString(`{}`)
 	case "fail":
@@ -176,6 +181,16 @@ func TestWorker(t *testing.T) {
 	t.Setenv("WORKER_CHILD", "busy drop")
 	if _, err := w.Drop(gone, time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)); !errors.As(err, &no) || no.Reason != "held" || !errors.Is(err, record.ErrBusy) {
 		t.Errorf("a refusal that goes away: %v", err)
+	}
+	t.Setenv("WORKER_CHILD", "apply")
+	if res, err := w.Apply(gone, ApplyRequest{Archive: "a"}); err != nil || len(res.Files) != 1 || res.Files[0].RowsRemoved != 2 {
+		t.Errorf("applied: %+v %v", res, err)
+	}
+	if res, err := pack("answer"); err != nil || res == nil {
+		t.Errorf("%+v %v", res, err)
+	}
+	if _, err := w.Apply(gone, ApplyRequest{}); err == nil {
+		t.Error("the answer to a packing run is taken for that to a rewrite")
 	}
 	if _, err := pack("nonsense"); err == nil || errors.As(err, &no) || !strings.Contains(err.Error(), "no answer") {
 		t.Errorf("no answer: %v", err)

@@ -35,6 +35,9 @@ type reader struct {
 	rows  rowParser
 	visit func(*Row) error
 	idx   *indexer
+	// begin runs before the first byte of a frame that is not the seal is read,
+	// end behind the last of a frame of rows; nil but in Rewrite.
+	begin, end func() error
 
 	version int // 0: the header is still to come
 	lineMax int64
@@ -57,6 +60,11 @@ func (e visitError) Unwrap() error { return e.error }
 // only a nil error at the end says that the file is. The row is valid until
 // visit returns. An error of visit ends the read and comes back as it is.
 func Read(src io.Reader, o ReaderOptions, visit func(*Row) error) (*Index, error) {
+	return read(src, o, func(r *reader) { r.visit = visit })
+}
+
+// read is Read, with what set gives the reader.
+func read(src io.Reader, o ReaderOptions, set func(*reader)) (*Index, error) {
 	if o.Memory <= 0 {
 		o.Memory = DefaultMemory
 	}
@@ -70,7 +78,8 @@ func Read(src io.Reader, o ReaderOptions, visit func(*Row) error) (*Index, error
 	}
 	defer dec.Close()
 	r := &reader{src: newFrameSource(src, o.maxWindow), dec: dec, lines: bufio.NewReader(nil), limit: o.Memory,
-		lineMax: o.Memory, visit: visit, idx: newIndexer(o.Memory)}
+		lineMax: o.Memory, idx: newIndexer(o.Memory)}
+	set(r)
 	if err := r.run(); err != nil {
 		var v visitError
 		switch {
@@ -90,7 +99,7 @@ func (r *reader) run() error {
 		sealed, err := r.src.next()
 		switch {
 		case errors.Is(err, io.EOF):
-			return r.end()
+			return r.atEnd()
 		case err != nil && r.version == 0:
 			return fmt.Errorf("%w: %w", ErrFormat, err)
 		case r.sealed:
@@ -112,8 +121,8 @@ func (r *reader) run() error {
 	}
 }
 
-// end judges a stream that ends at the boundary of a frame.
-func (r *reader) end() error {
+// atEnd judges a stream that ends at the boundary of a frame.
+func (r *reader) atEnd() error {
 	switch {
 	case r.version == 0:
 		return fmt.Errorf("%w: empty", ErrFormat)
@@ -140,6 +149,11 @@ func (r *reader) frame() error {
 	}
 	if r.version == 1 {
 		return errors.New("a second frame in a version 1 file")
+	}
+	if r.begin != nil {
+		if err := r.begin(); err != nil {
+			return err
+		}
 	}
 	f := Frame{Offset: r.src.off}
 	if err := r.dec.Reset(r.src); err != nil {
@@ -180,7 +194,10 @@ func (r *reader) frame() error {
 		return nil
 	}
 	f.Bytes = r.src.off - f.Offset
-	return r.idx.frame(f)
+	if err := r.idx.frame(f); err != nil || r.end == nil {
+		return err
+	}
+	return r.end()
 }
 
 // readLine returns the next line of the frame with its newline, valid until
@@ -235,6 +252,7 @@ func (r *reader) line(line []byte, f *Frame) (isRow bool, err error) {
 		return true, err
 	}
 	if r.visit != nil {
+		row.line = line
 		if err := r.visit(row); err != nil {
 			return true, visitError{err}
 		}

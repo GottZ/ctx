@@ -143,7 +143,7 @@ func (f *packFixture) largeRows(t testing.TB, n int) {
 // TestPackCostChild is the process TestPackCost measures.
 func TestPackCostChild(t *testing.T) {
 	if os.Getenv("PACK_COST_DSN") == "" {
-		t.Skip("a child of TestPackCost or TestDropCost")
+		t.Skip("a child of TestPackCost, TestDropCost or TestApplyCost")
 	}
 	pool, err := pgxpool.New(context.Background(), os.Getenv("PACK_COST_DSN"))
 	if err != nil {
@@ -156,13 +156,17 @@ func TestPackCostChild(t *testing.T) {
 		_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
 		fmt.Fprintf(os.Stderr, "step %d: peak %d MiB\n", n, ru.Maxrss>>10)
 	}
+	q := Request{Day: packDay, Drop: os.Getenv("PACK_COST_DROP") == "1"}
+	if os.Getenv("PACK_COST_DROP") == "apply" {
+		q.Apply = &ApplyRequest{}
+	}
 	var out bytes.Buffer
 	err = RunWorker(context.Background(), Options{Pool: pool, Dir: os.Getenv("PACK_COST_DIR"), Memory: memory, test: testHooks{after: func(n int, _ attempt) error {
 		if n > 0 {
 			report(n)
 		}
 		return nil
-	}, dropped: func(n int, _ pgx.Tx) error { report(n); return nil }}}, Request{Day: packDay, Drop: os.Getenv("PACK_COST_DROP") != ""}, &out)
+	}, dropped: func(n int, _ pgx.Tx) error { report(n); return nil }, applied: func(n int, _ pgx.Tx) error { report(n); return nil }}}, q, &out)
 	fmt.Fprintf(os.Stderr, "line limit %d MiB, answer %s, error %v\n", memory>>20, out.String(), err)
 }
 
@@ -264,4 +268,72 @@ func TestDropCost(t *testing.T) {
 	for name, most := range worst {
 		t.Logf("%s waited %s at most", name, time.Duration(most.Load()))
 	}
+}
+
+// TestApplyCost measures a rewrite of the file of such a day in a process of its
+// own, after an order for blocks that a hundredth of its rows show, and what waits
+// for it. PACK_COST_LARGE: a file of four rows with a body of that many MiB, one of
+// which goes. PACK_COST_IDS: the index lists that many blocks more. By hand, as
+// TestPackCost.
+func TestApplyCost(t *testing.T) {
+	if os.Getenv("PACK_COST") == "" {
+		t.Skip("a measurement; set PACK_COST=1")
+	}
+	ctx := context.Background()
+	f := newPackFixture(t)
+	number := func(name string, or int) int {
+		if v := os.Getenv(name); v != "" {
+			return must(strconv.Atoi(v))
+		}
+		return or
+	}
+	container := number("PACK_COST_LIMIT", 1536)
+	child := func(what string) ([]byte, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPackCostChild$", "-test.v") //nolint:gosec // G204: the test binary itself
+		cmd.Env = append(os.Environ(), "PACK_COST_DSN="+f.dsn, "PACK_COST_DIR="+f.dir, fmt.Sprint("PACK_COST_CONTAINER=", container), "PACK_COST_SERVER=768", "PACK_COST_DROP="+what)
+		return cmd.CombinedOutput()
+	}
+	large := number("PACK_COST_LARGE", 0)
+	if large > 0 {
+		f.largeRows(t, large<<20)
+	} else {
+		f.bigDay(t, number("PACK_COST_ROWS", 24000))
+	}
+	if n := number("PACK_COST_IDS", 0); n > 0 {
+		f.exec(t, `INSERT INTO context_call_archive (created_at, pipeline, scopes, block_ids) SELECT $1::timestamptz + make_interval(secs => i), 'pk', '{pk-a}', ARRAY(SELECT gen_random_uuid() FROM generate_series(1, 1000) WHERE i > 0) FROM generate_series(1, $2::int / 1000) i`, packDay, n)
+	}
+	if out, err := child(""); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if large > 0 {
+		f.exec(t, `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of) VALUES (gen_random_uuid(), 'clear', 'scopes', '{pk-a}', $1)`, packDay)
+	} else {
+		f.exec(t, `WITH shown AS (SELECT u.id, count(*) AS n FROM context_call_archive a, unnest(a.block_ids) u(id) WHERE a.pipeline <> 'pk' GROUP BY u.id),
+		   picked AS (SELECT id, sum(n) OVER (ORDER BY n, id) AS total FROM shown)
+		 INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, block_ids, as_of) SELECT gen_random_uuid(), 'purge', 'blocks', array_agg(id), now() FROM picked WHERE total <= $1`, number("PACK_COST_ROWS", 24000)/100)
+	}
+	f.exec(t, `INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id) SELECT e.id, c.id FROM context_call_archive_erasures e, context_call_archive_cold c WHERE c.state = 'packed'`)
+	stop := make(chan struct{})
+	var wait sync.WaitGroup
+	var most atomic.Int64
+	wait.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(3 * time.Millisecond):
+			}
+			began := time.Now()
+			if _, err := f.pool.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`); err != nil {
+				t.Error(err)
+			}
+			most.Store(max(most.Load(), int64(time.Since(began))))
+		}
+	})
+	began := time.Now()
+	out, err := child("apply")
+	took := time.Since(began)
+	close(stop)
+	wait.Wait()
+	t.Logf("%.1f s (%v)\n%s\na deletion waited %s at most", took.Seconds(), err, out, time.Duration(most.Load()))
 }

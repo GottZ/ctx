@@ -154,7 +154,7 @@ func (r *run) open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := clearStopped(ctx, r.Pool, p, r.start); err != nil {
+	if err := errors.Join(clearStopped(ctx, r.Pool, p, r.start), clearRewrites(ctx, r.Pool, p)); err != nil {
 		closePlace()
 		return err
 	}
@@ -186,10 +186,26 @@ func withCause(ctx context.Context, err error) error {
 	return err
 }
 
+// runLock is the run lock while a run has it: the session of conn holds it.
+type runLock struct {
+	conn  *pgxpool.Conn
+	base  context.Context // of the run, without its end
+	lost  context.CancelCauseFunc
+	pause func() // ends the watch over conn
+}
+
 // lockRun takes the run lock on a connection of its own. The context it returns
 // ends when that connection does: the lock is gone then, and another instance
 // may be packing.
 func lockRun(ctx context.Context, pool *pgxpool.Pool) (context.Context, func(), error) {
+	ctx, l, err := takeRunLock(ctx, pool)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ctx, l.release, nil
+}
+
+func takeRunLock(ctx context.Context, pool *pgxpool.Pool) (context.Context, *runLock, error) {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("call archive: run lock: %w", err)
@@ -201,29 +217,44 @@ func lockRun(ctx context.Context, pool *pgxpool.Pool) (context.Context, func(), 
 	}
 	if !got {
 		conn.Release()
-		return nil, nil, busy("a day is being packed or dropped already, here or by another instance; ask again when it is done")
+		return nil, nil, busy("a day is being packed or dropped already, or a file is written anew, here or by another instance; ask again when it is done")
 	}
 	locked, cancel := context.WithCancelCause(ctx)
-	watch, stop := context.WithCancel(context.WithoutCancel(ctx))
+	l := &runLock{conn: conn, base: context.WithoutCancel(ctx), lost: cancel}
+	l.watch()
+	return locked, l, nil
+}
+
+func (l *runLock) watch() {
+	watch, stop := context.WithCancel(l.base)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		// Nobody notifies: this returns when the connection ends, or stop does.
-		if _, err := conn.Conn().WaitForNotification(watch); err != nil && watch.Err() == nil {
-			cancel(fmt.Errorf("call archive: the run lock is lost: %w", err))
+		if _, err := l.conn.Conn().WaitForNotification(watch); err != nil && watch.Err() == nil {
+			l.lost(fmt.Errorf("call archive: the run lock is lost: %w", err))
 		}
 	}()
-	return locked, func() {
-		stop()
-		<-done
-		cancel(nil)
-		uctx, end := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
-		defer end()
-		if _, err := conn.Exec(uctx, releaseRunLockSQL); err != nil {
-			_ = conn.Conn().Close(uctx) // the lock ends with its session
-		}
-		conn.Release()
-	}, nil
+	l.pause = func() { stop(); <-done }
+}
+
+// session runs fn on the connection that holds the lock. A transaction in there
+// ends no later than the lock does, so while it is open no other run has begun.
+func (l *runLock) session(fn func(*pgxpool.Conn) error) error {
+	l.pause()
+	defer l.watch()
+	return fn(l.conn)
+}
+
+func (l *runLock) release() {
+	l.pause()
+	l.lost(nil)
+	uctx, end := context.WithTimeout(l.base, cleanupGrace)
+	defer end()
+	if _, err := l.conn.Exec(uctx, releaseRunLockSQL); err != nil {
+		_ = l.conn.Conn().Close(uctx) // the lock ends with its session
+	}
+	l.conn.Release()
 }
 
 // chunk finds the chunk of the day and returns its size in the table. A file
@@ -321,9 +352,13 @@ func (r *run) published(ctx context.Context) (*Result, error) {
 	return res, nil
 }
 
-// copyPresent is the state of a file that is where the catalog says
+// copyPresent is the state of a file that is where the catalog says,
+// copyOffline that of one an operator has put where ctx cannot read it
 // (context_call_archive_copies).
-const copyPresent = "present"
+const (
+	copyPresent = "present"
+	copyOffline = "offline"
+)
 
 // attempt takes the day through the six steps once. Whatever ends it before
 // the publication, its files and its catalog row go again.
