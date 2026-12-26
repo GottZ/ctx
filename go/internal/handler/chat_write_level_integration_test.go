@@ -29,6 +29,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
@@ -376,6 +377,36 @@ func TestWebChatWriteTakesTheHigherLevelAtTheConfirm(t *testing.T) {
 		sid, _, cards := staged(t)
 		if got, _ := f.turn(t, sid, cwlGet(secret)); got != sid {
 			t.Fatalf("premise: the second turn is of session %s, want %s", got, sid)
+		}
+		confirmed(t, cards)
+	})
+	t.Run("the_conversation_never_got_there", func(t *testing.T) {
+		// The card's own level holds where the session has none as high: its
+		// result was not stored, or the turn ran at credentials because a floor
+		// could not be read, which raises no session.
+		sid, _ := f.turn(t, "")
+		target, _ := f.put(t, backends.SensPublic)
+		runner := &chatStageRunner{pool: f.pool, cfg: f.cs, blocktypes: f.reg}
+		actx := context.WithValue(ctx, authResultKey, f.key)
+		level := chat.StageLevel{Session: sid, Conversation: backends.SensCredentials}
+		text := "x"
+		var cards []map[string]any
+		for _, stage := range []func() (*chat.StagedWrite, string, error){
+			func() (*chat.StagedWrite, string, error) {
+				return runner.StageWrite(actx, level, "cwl", f.title("bound"), text, nil, nil)
+			},
+			func() (*chat.StagedWrite, string, error) {
+				return runner.StageUpdate(actx, level, target, nil, nil, &text, nil, nil)
+			},
+		} {
+			card, reject, err := stage()
+			if err != nil || reject != "" {
+				t.Fatalf("stage: %v %q", err, reject)
+			}
+			cards = append(cards, map[string]any{"op": card.Op, "payload_hash": card.PayloadHash})
+		}
+		if got := wcsGet(t, wcsHandler(t, f.tfrFixture, f.cs), f.key, sid, "").Session.MaxSensitivity; got != "public" {
+			t.Fatalf("premise: the session is at %s, want public", got)
 		}
 		confirmed(t, cards)
 	})
