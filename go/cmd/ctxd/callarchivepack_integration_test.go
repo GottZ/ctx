@@ -249,7 +249,7 @@ func TestADirectoryThatHangs(t *testing.T) {
 	workerEnv(t, dsn) // archiveConfig has set another database's
 	run, stop := context.WithCancel(ctx)
 	defer stop()
-	rec := record.New(coldOptions(run, record.Options{Pool: pool, Policy: func() record.Policy { return record.Policy{RetentionDays: 10} }, JanitorEvery: time.Second}, config.NewStore(cfg)))
+	rec := record.New(coldOptions(run, record.Options{Pool: pool, Policy: func() record.Policy { return record.Policy{RetentionDays: 10} }, JanitorEvery: 2 * time.Second}, config.NewStore(cfg)))
 	done := make(chan struct{})
 	go func() { defer close(done); rec.Run(run) }()
 	wait := func(what string, is func(s record.Stats) bool) record.Stats {
@@ -289,13 +289,16 @@ func TestADirectoryThatHangs(t *testing.T) {
 		}
 		return n
 	}
-	one := children()
+	// One that began before the first fell silent finds the run lock taken and ends.
+	wait("the first child is alone", func(s record.Stats) bool {
+		return s.SilentRun != nil && time.Since(s.SilentRun.Since) > 10*time.Second && children() == 1
+	})
 	for range 3 {
 		last := *s.LastJanitor
 		s = wait("the next run ends", func(s record.Stats) bool { return s.LastJanitor.After(last) })
 	}
-	if n := children(); n != one || s.SilentRun == nil || !slices.Equal(left(), []int{40, 38, 0}) {
-		t.Errorf("three runs later: %d children, before %d; silent: %+v; days %v", n, one, s.SilentRun, left())
+	if n := children(); n != 1 || s.SilentRun == nil || !slices.Equal(left(), []int{40, 38, 0}) {
+		t.Errorf("three runs later: %d children, not one; silent: %+v; days %v", n, s.SilentRun, left())
 	}
 
 	// The directory answers: the file that is read then is none. It is put back.

@@ -189,7 +189,7 @@ func TestWorkerChild(t *testing.T) {
 		}
 		o := &life{}
 		still := o.tell(os.Stdout, q.Pulse)
-		for i := range 50 { // longer than Every together, none of them alone
+		for i := range 30 { // longer than Every together, none of them alone
 			_, _ = o.during("read", fmt.Sprint(i), func() (int, error) { time.Sleep(q.Pulse / 10); return 1, nil })
 		}
 		_, _ = o.during("read", "f", gone)
@@ -310,12 +310,12 @@ func TestWorkerPassesTheLogOn(t *testing.T) {
 // before it and than a run of the janitor is away. Until then, and for one that moves, it is.
 // While it is silent no other is started; when it moves again, or ends, the next one is.
 func TestASilentChild(t *testing.T) {
-	const every = 400 * time.Millisecond
+	const every = 2 * time.Second // a child under the race detector takes a while to begin
 	var log syncBuffer
 	before := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
 	defer slog.SetDefault(before)
-	for mode, want := range map[string]callarchive.SilentRun{"hang": {Doing: "read", File: "f", Bytes: 50}, "mute": {}} {
+	for mode, want := range map[string]callarchive.SilentRun{"hang": {Doing: "read", File: "f", Bytes: 30}, "mute": {}} {
 		t.Run(mode, func(t *testing.T) {
 			hold := filepath.Join(t.TempDir(), "hold")
 			if err := os.WriteFile(hold, nil, 0o600); err != nil {
@@ -335,9 +335,9 @@ func TestASilentChild(t *testing.T) {
 			if s == nil || s.Doing != want.Doing || s.File != want.File || s.Bytes != want.Bytes || s.Since.Before(began) {
 				t.Fatalf("silent: %+v", s)
 			}
-			// 50 calls of a twentieth of every have gone before: the one that hangs has to
+			// 30 calls of a twentieth of every have gone before: the one that hangs has to
 			// be longer than these together.
-			if worked := s.Since.Sub(began); mode == "hang" && (worked < 2*every || took < 2*worked) {
+			if worked := s.Since.Sub(began); mode == "hang" && (worked < every || took < 2*worked) {
 				t.Errorf("silent after %s, of which %s in calls that came back", took, worked)
 			}
 			other := &Worker{Argv: []string{"/nope"}, Life: context.Background(), Every: every, Watch: w.Watch}
@@ -356,7 +356,7 @@ func TestASilentChild(t *testing.T) {
 			}
 			says := []string{`level=WARN msg="call archive: the packing process is silent`, "that was silent has ended"}
 			if mode == "hang" {
-				says = append(says, "doing=read file=f bytes=50", "moves again")
+				says = append(says, "doing=read file=f bytes=30", "moves again")
 			} else {
 				says = append(says, `error="not today"`)
 			}
@@ -397,6 +397,24 @@ func TestALateCallIsNoSilence(t *testing.T) {
 			t.Errorf("%+v: silent after its end", c)
 		}
 	}
+}
+
+// TestTwoSilentRuns: the end of one does not say that the other moves.
+func TestTwoSilentRuns(t *testing.T) {
+	w := &Watch{}
+	a, b := follow(context.Background(), w, time.Minute), follow(context.Background(), w, time.Minute)
+	for _, f := range []*follower{b, a} {
+		f.pulse(Pulse{Doing: "open", Lasts: time.Hour}, f.began.Add(time.Hour))
+	}
+	b.end(nil)
+	if s := w.Silent(); s == nil || s != a.silent {
+		t.Errorf("one has ended: %+v", s)
+	}
+	a.pulse(Pulse{}, time.Now())
+	if s := w.Silent(); s != nil {
+		t.Errorf("the other moves: %+v", s)
+	}
+	a.end(nil)
 }
 
 // syncBuffer is a buffer that more than one goroutine writes to.

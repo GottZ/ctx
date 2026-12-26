@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -157,33 +158,42 @@ func (f watchedReader) Read(p []byte) (int, error) {
 }
 func (f watchedReader) Close() error { return f.life.call("close", f.name, f.ReadCloser.Close) }
 
-// Watch knows the run that is silent. A process has one for all its Workers: they work in
-// one directory.
+// Watch knows the runs that are silent. A process has one for all its Workers: they work in
+// one directory. More than one is there when the second began before the first fell silent.
 type Watch struct {
 	mu     sync.Mutex
-	silent *callarchive.SilentRun
+	silent []*callarchive.SilentRun
 }
 
-// Silent is the run that is silent now; nil: none is.
+// Silent is the run that has been silent the longest; nil: none is.
 func (w *Watch) Silent() *callarchive.SilentRun {
 	if w == nil {
 		return nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.silent
+	if len(w.silent) == 0 {
+		return nil
+	}
+	return w.silent[0]
 }
 
-// swap puts now in the place of was, if that is there.
-func (w *Watch) swap(was, now *callarchive.SilentRun) {
+func (w *Watch) enter(s *callarchive.SilentRun) {
 	if w == nil {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.silent == was {
-		w.silent = now
+	w.silent = append(w.silent, s)
+}
+
+func (w *Watch) leave(s *callarchive.SilentRun) {
+	if w == nil {
+		return
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.silent = slices.DeleteFunc(w.silent, func(o *callarchive.SilentRun) bool { return o == s })
 }
 
 // silent refuses for as long as s is silent.
@@ -262,7 +272,7 @@ func (f *follower) pulse(p Pulse, now time.Time) {
 		f.falls(p.run(since))
 	case f.silent != nil:
 		slog.InfoContext(f.ctx, "call archive: the packing process moves again", "silent_since", f.silent.Since, "bytes", p.Bytes)
-		f.watch.swap(f.silent, nil)
+		f.watch.leave(f.silent)
 		f.silent = nil
 	}
 }
@@ -277,7 +287,7 @@ func (f *follower) falls(s callarchive.SilentRun) {
 		return
 	}
 	f.silent = &s
-	f.watch.swap(nil, f.silent)
+	f.watch.enter(f.silent)
 	slog.WarnContext(f.ctx, "call archive: the packing process is silent, and nothing waits for it: what needs the directory of the archive's files stands still until it answers, the rest goes on",
 		"since", s.Since, "doing", s.Doing, "file", s.File, "bytes", s.Bytes)
 	if !f.left {
@@ -295,7 +305,7 @@ func (f *follower) end(err error) {
 	if f.mute != nil {
 		f.mute.Stop()
 	}
-	f.watch.swap(f.silent, nil)
+	f.watch.leave(f.silent)
 	if f.left {
 		slog.InfoContext(f.ctx, "call archive: the packing process that was silent has ended", "error", err)
 	}
