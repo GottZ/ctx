@@ -303,6 +303,52 @@ func TestLateRowsOutliveTheFile(t *testing.T) {
 	}
 }
 
+// TestTheOldFileVanishes (L3 of the review of #917): somebody takes the old file
+// away while the new one is finished, and the run ends without its COMMIT. The new
+// one is all there is of the rows then, and stays.
+func TestTheOldFileVanishes(t *testing.T) {
+	for _, step := range []int{4, 6} {
+		f := newPackFixture(t)
+		f.seed(t, 12)
+		packed := f.pack(t, testHooks{})
+		f.drop(t, testHooks{})
+		f.clear(t, "pk-b")
+		old := filepath.Join(f.dir, packed.File)
+		data := must(os.ReadFile(old))
+		if _, err := Apply(context.Background(), f.options(testHooks{applied: func(n int, _ pgx.Tx) error {
+			if n != step {
+				return nil
+			}
+			return errors.Join(os.Remove(old), errDisk)
+		}}), ApplyRequest{}); err == nil {
+			t.Fatal("the run did not end")
+		}
+		if err := Tidy(context.Background(), f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), packed.File) {
+			t.Errorf("tidy: %v", err)
+		}
+		found := false
+		for _, name := range f.files(t) {
+			if strings.HasSuffix(name, arcfile.Suffix) {
+				found = true
+				if lines, _ := f.lines(t, name); len(lines) != 8 {
+					t.Errorf("%s has %d rows, want 8", name, len(lines))
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("stopped at step %d: no file is left: %q", step, f.files(t))
+		}
+		// The old one comes back: the orders are applied to it as ever.
+		if err := os.WriteFile(old, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if res := f.one(t, testHooks{}); res.RowsRemoved != 4 || res.Generation != 2 {
+			t.Errorf("%+v", res)
+		}
+		f.current(t)
+	}
+}
+
 // TestApplyReadsTheFileAlone: after a restore the table is empty. The file keeps
 // its rows all the same.
 func TestApplyReadsTheFileAlone(t *testing.T) {

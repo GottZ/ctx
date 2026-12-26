@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"time"
 
@@ -239,7 +240,9 @@ func clearRewrites(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 // One that was restored from a dump, taken while a was at work, has a as open and
 // the generation before as current; but a's file was published, and that one is
 // gone. So of an attempt that was found in the catalog, and is not the caller's
-// own, the files go only beside the file that the catalog has as current.
+// own, the files go only beside the file that the catalog has as current. The
+// caller of its own has read that one: another in its place is no reason to stay,
+// but when there is none at all any more, a's is all that is left.
 func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, found bool) error {
 	var published bool
 	var current string // "": it is none of a file any more
@@ -252,8 +255,16 @@ func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, 
 		  FROM context_call_archive_cold c LEFT JOIN LATERAL (SELECT x.file_name FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.generation = c.generation ORDER BY x.state <> 'present', x.created_at LIMIT 1) p ON true
 		 WHERE c.id = $1::uuid`, a.archive, a.file()).Scan(&published, &current, &bytes)
 	})
-	if err == nil && !published && found {
+	switch {
+	case err != nil || published:
+	case found:
 		err = beside(d, a.file(), current, bytes)
+	default:
+		_, old := d.Stat(current)
+		_, its := d.Stat(a.file())
+		if errors.Is(old, fs.ErrNotExist) && !errors.Is(its, fs.ErrNotExist) {
+			err = fmt.Errorf("%s is gone since it was read, so %s stays", current, a.file())
+		}
 	}
 	if err == nil && !published {
 		for _, name := range a.names() {
