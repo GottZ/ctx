@@ -389,7 +389,9 @@ where `config.yaml` or `.env` names a variable since it stopped that it did not 
 otherwise than there, where a secret source gives something else here, and where the administrator's folder is not the same here,
 is there only by now, or cannot be looked at. The run says which it is. No role goes at all where Hermes would read a line of `.env`
 that lets people in otherwise once it has written the file anew (save it as UTF-8), or where such a line takes a variable that
-`config.yaml` sets at its top level (write the value itself into that line).
+`config.yaml` sets at its top level, or one in the administrator's `.env` a variable that is set only after it (write the value itself
+into that line). Nor does one where the command runs in another profile than the default one and `NAME` is set for it: what Hermes
+gives that line there is not known.
 Start the gateway: once its bot is connected, it is known, also after the gateway has stopped again. Where only the command line
 differs, set the variable there as well and run the command in the default profile, or run it where the gateway runs. Where the
 gateway cannot be started, look at what lets people in, at each place that sets it: `allow_all_users` and the allowed channels in
@@ -401,7 +403,9 @@ The same holds where a file that decides who gets in cannot be read, the adminis
 answer: the role stays, and the run says why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is
 taken again for the write, and what changed meanwhile is asked anew. Not covered: a file changed in the moment between that and
 the write, or after it; two gateways with a bot that run on one folder at once; one that is started in two ways in turn (by its
-service and from a shell), as the record is the last one's; what was changed in the environment of a service or container, in an
+service and from a shell), as the record is the last one's; a line of `.env` that is no proper one and that Hermes takes otherwise than
+the plugin (on 0.23.2 a variable set to nothing that stands there again without `=`, or within a value of several lines; a byte order
+mark behind a space at the start of the file); what was changed in the environment of a service or container, in an
 administrator's folder the command line does not see, or in a secret source, since its gateway started; a
 command that runs another installation of Hermes than the gateway, where a `.env` stands beside one of them; and a file the
 command's user may read and the gateway's may not.

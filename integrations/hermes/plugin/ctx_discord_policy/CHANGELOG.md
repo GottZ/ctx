@@ -24,6 +24,9 @@ until the profile passes, restart the gateway, then apply.
   another encoding hides no line. Where the two differ in what lets people in, or where that parser gives no answer, no role goes.
 - **`.op.env` is read by both of Hermes' readers,** which differ on Hermes 0.23.2, and what the administrator's `config.yaml` sets at its
   top level counts like what the profile's own does.
+- **Hermes' answer no longer hangs on how old `config.yaml` is while it is asked.** Hermes read its lists again in the middle of the
+  question where the file grew two seconds old just then, and a name on the users' list that Discord does not know counted once more:
+  the answer was that nobody gets in, and the last role could go. This is so since 4.2.15.
 - **What only the shell of the command line sets no longer counts for the gateway its service starts,** as a user it lets in.
 - **The administrator's folder is the one the gateway goes by.** Where only its service names it, where it is another one here, or
   where this user may not look at it, 4.2.16 went on as if there were none. A role that only such a folder of the command line sets
@@ -44,10 +47,12 @@ until the profile passes, restart the gateway, then apply.
 - Beside a gateway of the dashboard, a stopped bot no longer has to be started first where nothing lets everyone in.
 - A gateway that was stopped counts as stopped also after the machine was started anew.
 - Where this process sets a variable otherwise than the gateway, and `.env` names it where it lets people in, no role goes, also
-  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there. The same holds
-  for a command that runs in another profile than the default one.
+  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there. A command that
+  runs in another profile than the default one takes no role out as soon as that variable is set for it or for the gateway, be it by
+  the `.env` of that profile: what Hermes gives such a line there is not known. Run it in the default profile.
 - Where a line of `.env` that lets people in takes a variable `config.yaml` sets at its top level, no role goes: Hermes has that value
-  only once it has read the line, and takes it when it reads `.env` again. Write the value itself into that line.
+  only once it has read the line, and takes it when it reads `.env` again. Write the value itself into that line. The same holds where
+  such a line of the administrator's `.env`, or of the one in Hermes' own folder, takes a variable that is set only after it.
 
 ### Corrected
 
@@ -63,6 +68,9 @@ until the profile passes, restart the gateway, then apply.
   secret source, since its gateway started.
 - A command that runs another installation of Hermes than the gateway, where a `.env` stands beside one of them.
 - A file that decides who gets in, which the user of the command may read and the gateway's may not.
+- Lines of `.env` that are no proper ones and that Hermes and the plugin take differently: on Hermes 0.23.2, a variable that is set to
+  nothing and stands there again without `=`, or that is set to nothing within a value of several lines; on every version, a byte order
+  mark behind a space at the start of a file written since the gateway started.
 
 ## 4.2.16
 

@@ -724,7 +724,8 @@ def test_what_a_line_of_a_dotenv_takes_from_the_environment_counts_whatever_the_
         monkeypatch.setenv(name, "true")
         running.record(gateway.root)
         monkeypatch.setattr(hermes_api, "runs_in", lambda home: False)
-        assert "run this in the default profile" in running.known(gateway.root, NONE, names, way).unsure
+        with pytest.raises(hermes_api.HermesUnavailable, match=f"takes {name} from the environment.*run this in the default profile"):
+            running.known(gateway.root, NONE, names, way)
         monkeypatch.setattr(hermes_api, "runs_in", lambda home: True)
         assert running.known(gateway.root, NONE, names, way).unsure is None
     gateway.started = {"PATH": "/bin"}
@@ -736,6 +737,57 @@ def test_what_a_line_of_a_dotenv_takes_from_the_environment_counts_whatever_the_
         monkeypatch.setenv(name, "true")
         with pytest.raises(hermes_api.HermesUnavailable, match=f"takes .*{name}.* from the environment.*write the value into .env"):
             hermes_api.views(gateway.root, None, (), False, names, None, way)
+
+
+@pytest.mark.parametrize("service", [None, "true"])
+@pytest.mark.parametrize("here", [None, "true", "no"])
+def test_in_another_profile_only_what_neither_has_is_known_to_be_the_same(gateway, monkeypatch, service, here):
+    """Hermes gives a line of the bot's ``.env`` some of what is set there (``HERMES_KANBAN_...``, ``TERMINAL_...``), whoever set it,
+    be it the ``.env`` of that profile. It was taken for nothing, and the last role went by a user nobody but that profile has."""
+    (gateway.root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (gateway.root / ".env").write_text(f"{GATE}=${{TERMINAL_X}}\n", encoding="utf-8")
+    way = hermes_api.named_on_the_way(gateway.root, (), [])
+    gateway.started = {"PATH": "/bin", **({} if service is None else {"TERMINAL_X": service})}
+    running.record(gateway.root)
+    monkeypatch.setattr(hermes_api, "runs_in", lambda home: False)
+    if here is not None:
+        monkeypatch.setenv("TERMINAL_X", here)
+        for asked in (lambda: running.known(gateway.root, NONE, set(), way), lambda: hermes_api.views(gateway.root, 1, (), False, (), None, way)):
+            with pytest.raises(hermes_api.HermesUnavailable, match="takes TERMINAL_X from the environment.*run this in the default profile"):
+                asked()
+        return
+    gateway.started = {"PATH": "/bin"}
+    unsure = running.known(gateway.root, NONE, set(), way).unsure
+    assert unsure is None if service is None else "was started with TERMINAL_X, which" in unsure
+
+
+AGAIN = {                                 # the administrator's .env, the one in Hermes' own folder, the profile's; what is not known
+    "a line below sets it": (f"{GATE}=${{A:-true}}\nA=no\n", "", "", "A"),
+    "a line of a line does": (f"{GATE}=${{A}}\nA=${{B:-true}}\nB=no\n", "", "", "A, B"),
+    "its own line does": (f"A=${{A:-true}}\n{GATE}=${{A}}\n", "", "", "A"),
+    "a line above does": (f"A=no\n{GATE}=${{A}}\n", "", "", None),
+    "the profile's does": (f"{GATE}=${{A:-true}}\n", "", "A=no\n", None),
+    "nothing does": (f"{GATE}=${{A:-true}}\n", "", "", None),
+    "the administrator's does for Hermes' own": ("A=no\n", f"{GATE}=${{A:-true}}\n", "", "A"),
+    "a line below in Hermes' own": ("", f"{GATE}=${{A:-true}}\nA=no\n", "", None),
+}
+
+
+@pytest.mark.parametrize("form", list(AGAIN))
+def test_what_a_file_hermes_reads_again_takes_and_a_file_sets_is_not_known(gateway, monkeypatch, tmp_path, form):
+    """The process that is asked has the values of the files when it reads the administrator's ``.env``, a gateway that starts has not:
+    ``A`` was "no" to the one and not set to the other, who let everybody in."""
+    administrators, own, profiles, why = AGAIN[form]
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path / "hermes")
+    gateway.files = dict.fromkeys(["A"] if "A=no" in administrators + profiles else [], "no")       # what Hermes makes of its files
+    (gateway.root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (gateway.root / ".env").write_text(profiles, encoding="utf-8")
+    beside = [("/etc/hermes/.env", administrators.encode()), (str(tmp_path / "hermes" / ".env"), own.encode())]
+    if why is None:
+        hermes_api.named_on_the_way(gateway.root, (), beside)
+        return
+    with pytest.raises(hermes_api.HermesUnavailable, match=f"takes {why} from the environment.*write the value itself into that line"):
+        hermes_api.named_on_the_way(gateway.root, (), beside)
 
 
 @pytest.mark.parametrize("where", ["config.yaml", "the administrator's config.yaml"])

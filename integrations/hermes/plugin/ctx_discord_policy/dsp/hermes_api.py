@@ -74,7 +74,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Optional
+from typing import Any, Container, Iterable, Iterator, Mapping, Optional
 
 from .plain import plain_key
 
@@ -840,10 +840,14 @@ def names_in_op_env(home: os.PathLike | str) -> Optional[set[str]]:
 
 
 def for_dotenv(home: os.PathLike | str, name: str) -> Optional[str]:
-    """What a line of ``home``'s ``.env`` that takes ``${name}`` from the environment gets for it in this process: nothing where that
-    runs in another profile, and never what Hermes took into the environment from that file
-    (``hermes_cli.env_loader._DOTENV_PUBLISHED``)."""
+    """What a line of ``home``'s ``.env`` that takes ``${name}`` from the environment gets for it in this process: never what Hermes
+    took into the environment from that file (``hermes_cli.env_loader._DOTENV_PUBLISHED``). Raises ``HermesUnavailable`` where this
+    runs in another profile and has a variable of that name: Hermes gives such a line some of them there, by a list of its own, and
+    for the rest nothing, and one may come from the ``.env`` of that other profile."""
     if not runs_in(home):
+        if name in os.environ:
+            raise HermesUnavailable(f"its .env takes {name} from the environment, and what that line gets is not known in another profile "
+                                    f"where {name} is set, too: run this in the default profile. {BY_HAND}")
         return None
     return (started_with(os.getpid()) if name in names_in_dotenvs(home) else os.environ).get(name)
 
@@ -933,23 +937,38 @@ def named_on_the_way(home: os.PathLike | str, names: Iterable[str], beside: Iter
     line there or by config.yaml's top level. True for one a line of a ``.env`` takes from the environment, where what that file
     sets it to below, or by the same line (``A=${A:-no}``), says nothing of it: a gate and one of ``names`` are here only as such.
     Raises ``HermesUnavailable`` where it is not known what one of these files says, or what such a line takes."""
-    files = [*_as_read([Path(home) / ".env"]), *((name, content) for name, content in beside if name.endswith(".env"))]
     own = project_root()
-    lines = [_Lines(reading, fills=own is not None and Path(name) == own / ".env")
-             for name, content in files for reading in dotenv_readings(name, content)]
+    lines: list[tuple[_Lines, Container[str]]] = [
+        (_Lines(reading, fills=False), ()) for name, content in _as_read([Path(home) / ".env"]) for reading in dotenv_readings(name, content)]
+    # Hermes reads these itself where it is asked, too. What the files set is there by then; as a gateway starts, a line has not all of it
+    for name, content in beside:
+        if name.endswith(".env"):
+            fills = own is not None and Path(name) == own / ".env"
+            for reading in dotenv_readings(name, content):
+                each = _Lines(reading, fills=fills)
+                lines.append((each, profile_files(home) if fills else each.names))
     tops = [yaml_mapping(content) or {} for name, content in beside if name.endswith("config.yaml") and content]
     with contextlib.suppress(Exception):                    # of a file that is no block, every name counts already
         tops.append({str(name): value for name, value in read_config_raw(home).items()})
     names = set(names)
-    left, seen, found = {*names, *(name for each in lines for name in each.names if is_gate(name))}, set[str](), dict[str, bool]()
+    left, seen, found = {*names, *(name for each, _set_there in lines for name in each.names if is_gate(name))}, set[str](), dict[str, bool]()
+    twice = set[str]()
     while left:
         name = left.pop()
         seen.add(name)
-        outside, at_the_top = set[str]().union(*(each.outside(name) for each in lines)), named_in([top.get(name) for top in tops])
+        outside, at_the_top = set[str](), named_in([top.get(name) for top in tops])
+        for each, set_there in lines:
+            takes = each.outside(name)
+            outside |= takes
+            twice |= {other for other in takes if other in set_there}
         found.update(dict.fromkeys(outside, True))
         for other in at_the_top:
             found.setdefault(other, False)
         left |= (outside | at_the_top) - seen
+    if twice:
+        raise HermesUnavailable(f"the administrator's .env, or the one in Hermes' own folder, takes {', '.join(sorted(twice))} from the "
+                                "environment where it lets people in, and a .env or a secret source sets that, too, which a line above it "
+                                "has not: write the value itself into that line")
     late = sorted(name for name, outside in found.items() if outside and any(name in top for top in tops))
     if late:                                                # and at each turn it reads .env again
         raise HermesUnavailable(f"config.yaml sets {', '.join(late)} at its top level, and a line of .env takes that where it lets people "
