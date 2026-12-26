@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/llm"
 )
 
@@ -36,7 +37,7 @@ func (f *fakeStage) StageUpdate(_ context.Context, _ string, _, _, _ *string, _ 
 // fakeQuery lives behind the integration build tag).
 type unitFakeQuery struct{}
 
-func (unitFakeQuery) RunQuery(context.Context, string, []string, string, int) (QueryResult, error) {
+func (unitFakeQuery) RunQuery(context.Context, string, []string, backends.Sensitivity, string, int) (QueryResult, error) {
 	return QueryResult{}, nil
 }
 

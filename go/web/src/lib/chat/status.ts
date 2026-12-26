@@ -63,6 +63,6 @@ export function floorKey(id: string | null, f: FloorCheck | null): string {
 
 /** The status line of store s: the live turn's usage, else the last stored one. */
 export function statusLine(s: ChatStore): { usage: string | null; warning: string | null; sent: boolean } {
-  const calls = s.liveUsage.length > 0 ? s.liveUsage.map((u) => ({ ...u, window: s.liveBackend?.window })) : lastTurn(s.messages)
+  const calls = s.liveUsage.length > 0 ? s.liveUsage : lastTurn(s.messages)
   return { usage: usageText(calls), warning: floorText(s.floor), sent: s.floorSent === floorKey(s.currentId, s.floor) }
 }

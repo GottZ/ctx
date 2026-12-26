@@ -135,15 +135,19 @@ const (
 // (authorization_code grant at /token, or Achse 05 login): two rows, one
 // fresh refresh_family, refresh parent_id NULL (the family anchor). Both
 // rows share the INV-A single-key selector and all issuance attributes.
-// The family absolute cap (E-TTL 90d) is measured from this anchor row's
-// created_at — RotateRefreshToken enforces it on every rotation.
+// The family absolute cap (E-TTL 90d) is measured from the created_at of these
+// rows — RotateRefreshToken hands it on and enforces it on every rotation.
+//
+// It is for a sign-in: somebody has just shown a credential. New tokens for a
+// session that already exists come from MintSessionTokenPair or a rotation,
+// which keep the start of its sign-in.
 func MintTokenPair(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, accessTTL, refreshTTL time.Duration) (*TokenPair, error) {
 	var pair *TokenPair
 	if err := pgxdb.Write(ctx, pool,
 		pgxdb.Stages{Begin: "oauth tokens: begin mint pair", Commit: "oauth tokens: commit mint pair"},
 		func(tx pgx.Tx) error {
 			var err error
-			pair, err = mintTokenPair(ctx, tx, t, accessTTL, refreshTTL)
+			pair, err = mintTokenPair(ctx, tx, t, accessTTL, refreshTTL, nil)
 			return err
 		}); err != nil {
 		return nil, err
@@ -151,8 +155,58 @@ func MintTokenPair(ctx context.Context, pool *pgxpool.Pool, t OAuthToken, access
 	return pair, nil
 }
 
-// mintTokenPair is MintTokenPair in the caller's transaction.
-func mintTokenPair(ctx context.Context, tx pgx.Tx, t OAuthToken, accessTTL, refreshTTL time.Duration) (*TokenPair, error) {
+// familyStartSQL, completed by a family and its key, reads when the sign-in of a
+// token family began: the oldest created_at and not the presented row's, as a
+// release that did not hand the start on may have written that one, with older
+// rows still there.
+//
+// All rows of a family have the key it was minted for, and tokens have an index
+// on the key. The index on the family holds the refresh rows only, and the
+// oldest row left may be an access token.
+const familyStartSQL = `SELECT min(created_at) FROM context_access_tokens WHERE (refresh_family, api_key_id) = `
+
+// sessionStartSQL reads when the sign-in of web session $1 began.
+const sessionStartSQL = `SELECT (` + familyStartSQL + `(ws.refresh_family, t.api_key_id))
+	  FROM context_web_sessions ws
+	  JOIN context_access_tokens t ON t.id = ws.access_token_id
+	 WHERE ws.id = $1`
+
+// MintSessionTokenPair mints a pair of a NEW token family for the sign-in that
+// web session sessionID belongs to: its user chose a key, and showed no
+// credential for it. So the pair carries the start of that sign-in, and the
+// family cap (capAge) counts on from there. ok is false, and nothing is
+// written, when the sign-in is over: the cap is reached, or the session is gone.
+func MintSessionTokenPair(ctx context.Context, pool *pgxpool.Pool, sessionID string, t OAuthToken, accessTTL, refreshTTL, capAge time.Duration) (pair *TokenPair, ok bool, err error) {
+	err = pgxdb.Write(ctx, pool,
+		pgxdb.Stages{Begin: "oauth tokens: begin mint session pair", Commit: "oauth tokens: commit mint session pair"},
+		func(tx pgx.Tx) error {
+			var start time.Time
+			err := tx.QueryRow(ctx, sessionStartSQL, sessionID).Scan(&start)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pgxdb.ErrRollback
+			}
+			if err != nil {
+				return fmt.Errorf("oauth tokens: session start: %w", err)
+			}
+			left := capAge - time.Since(start)
+			if left <= 0 {
+				return pgxdb.ErrRollback
+			}
+			pair, err = mintTokenPair(ctx, tx, t, accessTTL, min(refreshTTL, left), &start)
+			return err
+		})
+	if errors.Is(err, pgxdb.ErrRollback) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return pair, true, nil
+}
+
+// mintTokenPair is MintTokenPair in the caller's transaction. start is when the
+// sign-in began, nil for one that begins now.
+func mintTokenPair(ctx context.Context, tx pgx.Tx, t OAuthToken, accessTTL, refreshTTL time.Duration, start *time.Time) (*TokenPair, error) {
 	access, err := newOpaqueToken(AccessTokenPrefix)
 	if err != nil {
 		return nil, err
@@ -187,9 +241,9 @@ func mintTokenPair(ctx context.Context, tx pgx.Tx, t OAuthToken, accessTTL, refr
 	} {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO context_access_tokens
-			     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, refresh_family, issued_via, expires_at)
-			 VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8::uuid, $9, $10)`,
-			row.hash, row.typ, t.APIKeyID, t.PrincipalID, clientID, t.Audiences, scope, family, t.IssuedVia, row.expires,
+			     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, refresh_family, issued_via, expires_at, created_at)
+			 VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8::uuid, $9, $10, COALESCE($11::timestamptz, now()))`,
+			row.hash, row.typ, t.APIKeyID, t.PrincipalID, clientID, t.Audiences, scope, family, t.IssuedVia, row.expires, start,
 		); err != nil {
 			return nil, fmt.Errorf("oauth tokens: mint pair (%s): %w", row.typ, err)
 		}
@@ -246,9 +300,13 @@ func mintAccessToken(ctx context.Context, tx pgx.Tx, t OAuthToken, accessTTL tim
 // the victim re-used it after the thief did; indistinguishable, so the
 // family dies either way and the human re-authorizes).
 //
-// The family absolute cap (E-TTL, capAge from the family anchor row's
-// created_at) bounds how long rolling rotation can keep a family alive: a
-// capped-out family is revoked (hygiene) and the attempt is a miss.
+// The family absolute cap (E-TTL, capAge from the start of the family) bounds
+// how long rolling rotation can keep a family alive: a capped-out family is
+// revoked (hygiene) and the attempt is a miss. Every rotated row carries the
+// start of its family in created_at (when it was written is in its id, a
+// uuidv7), so the token that is presented knows it: no other row of the family
+// has to outlive the sweep (EvictExpiredOAuthTokens), which deletes the first
+// ones long before the cap.
 //
 // Both revokes stand once they are decided, whether or not the client waits
 // for the answer (refusalContext), and they leave no token of a rotation
@@ -287,11 +345,24 @@ func RotateWebSession(ctx context.Context, pool *pgxpool.Pool, presented, sessio
 // cycle with them. It is taken before any row, so its holder never waits for
 // one who waits for it, and in a statement of its own, so the next one sees
 // what the holder before committed.
+//
+// The sweep (EvictExpiredOAuthTokens) works on many families and takes the lock
+// of none, so what holds one can still meet a deadlock with it. Its transaction
+// is rolled back whole then and runs once more, if the client still waits for
+// it: rotateRefreshToken, DestroyWebSession.
 const lockFamilySQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:token-family'), hashtext(refresh_family::text)) FROM `
 
 // rotateRefreshToken is RotateRefreshToken; then, when set, is the last step of
 // the transaction of a successful rotation.
 func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clientID string, accessTTL, refreshTTL, capAge time.Duration, then func(pgx.Tx, *TokenPair) error) (*TokenPair, RotateOutcome, error) {
+	pair, outcome, err := rotateRefreshTokenOnce(ctx, pool, presented, clientID, accessTTL, refreshTTL, capAge, then)
+	if pgxdb.SerializationConflict(err) { // beside the sweep, see lockFamilySQL
+		return rotateRefreshTokenOnce(ctx, pool, presented, clientID, accessTTL, refreshTTL, capAge, then)
+	}
+	return pair, outcome, err
+}
+
+func rotateRefreshTokenOnce(ctx context.Context, pool *pgxpool.Pool, presented, clientID string, accessTTL, refreshTTL, capAge time.Duration, then func(pgx.Tx, *TokenPair) error) (*TokenPair, RotateOutcome, error) {
 	var (
 		pair    *TokenPair
 		outcome = RotateMiss
@@ -375,12 +446,9 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 				return fmt.Errorf("oauth tokens: take refresh: %w", err)
 			}
 
-			// Family absolute cap (E-TTL 90d): anchored at the family's first row.
+			// Family absolute cap (E-TTL 90d).
 			var familyStart time.Time
-			if err := tx.QueryRow(ctx,
-				`SELECT min(created_at) FROM context_access_tokens WHERE refresh_family = $1::uuid`,
-				family,
-			).Scan(&familyStart); err != nil {
+			if err := tx.QueryRow(ctx, familyStartSQL+`($1::uuid, $2::uuid)`, family, apiKeyID).Scan(&familyStart); err != nil {
 				return fmt.Errorf("oauth tokens: family anchor: %w", err)
 			}
 			capEnd := familyStart.Add(capAge)
@@ -435,9 +503,9 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 			} {
 				if _, err := tx.Exec(ctx,
 					`INSERT INTO context_access_tokens
-					     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, refresh_family, parent_id, issued_via, expires_at)
-					 VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8::uuid, $9::uuid, $10, $11)`,
-					row.hash, row.typ, apiKeyID, principalID, clientVal, audiences, scopeVal, family, oldID, issuedVia, row.expires,
+					     (token_hash, token_type, api_key_id, principal_id, client_id, audiences, scope, refresh_family, parent_id, issued_via, expires_at, created_at)
+					 VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8::uuid, $9::uuid, $10, $11, $12)`,
+					row.hash, row.typ, apiKeyID, principalID, clientVal, audiences, scopeVal, family, oldID, issuedVia, row.expires, familyStart,
 				); err != nil {
 					return fmt.Errorf("oauth tokens: mint rotated (%s): %w", row.typ, err)
 				}
@@ -455,7 +523,8 @@ func rotateRefreshToken(ctx context.Context, pool *pgxpool.Pool, presented, clie
 
 // EvictExpiredOAuthTokens deletes token rows 7 days past expiry (scheduler
 // janitor tick, design 03 §4 GC). Correctness never depends on this sweep —
-// LookupAccessToken's expires_at predicate rejects stale tokens regardless.
+// LookupAccessToken's expires_at predicate rejects stale tokens regardless,
+// and the family cap does not count from a row that is gone (RotateRefreshToken).
 // The long grace deliberately keeps expired/revoked REFRESH rows around:
 // S4's reuse-detection (replayed rotated refresh → family revoke) needs the
 // rotated row to still exist as evidence; S4 revisits the retention split.

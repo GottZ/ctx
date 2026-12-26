@@ -10,7 +10,9 @@ hands it the text of a turn of a front; it answers with the text Hermes sends to
    reference to host content);
 3. does the broker serve the profile as it is configured now: started, or started anew, when it does not;
 4. the turn: the server's guidance as instructions, what the sender's message refers to only where the whole turn is that
-   one person's; Hermes' own description of the chat is not passed on, as it names people by the session;
+   one person's; Hermes' own description of the chat is not passed on, as it names people by the session. The pictures
+   attached to its messages go with it (:mod:`.attachments`), and for as long as it runs the channel's history lies there for
+   the tool that reads it, as the message's sender may see it (:mod:`.history`);
 5. the answer goes through the filter every member's answer goes through.
 
 Whatever fails here ends in the sentence members get when their profile is not available. Nothing falls back to a turn in
@@ -21,18 +23,22 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import functools
 import hashlib
 import hmac
+import itertools
 import json
 import logging
+import os
 import threading
+import time
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
 from .. import config, hermes_api, manage
 from ..managed import withdraw
 from ..turn import answer as answer_filter
-from . import front, mark, needs, profiles
+from . import attachments, front, history, leftovers, mark, needs, profiles
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -44,6 +50,15 @@ WITHHELD = "(The answer could not be checked and was withheld.)"
 
 class GivenUp(Exception):
     """Hermes no longer waits for the answer."""
+
+
+class Looked(NamedTuple):
+    """What :meth:`Relay._look` found out about a turn."""
+    refused: Optional[str] = None           # why it gets no answer
+    instructions: str = ""
+    asker: str = ""                         # empty where the turn is several people's
+    history: Optional[dict[str, Any]] = None        # what the channel-history tool answers from
+    until: float = 0.0                      # and for how long
 
 
 def _member_key(key: str) -> str:
@@ -62,6 +77,46 @@ def broker_settings(root: Any) -> dict[str, Any]:
 
     said = hermes_api.plugin_settings(root) or {}
     return {name: said[name] for name in Settings.__dataclass_fields__ if name in said}
+
+
+class Line:
+    """The turns with pictures of one profile, in the order they came: as many at a time as together carry no more than one
+    request may (or one alone). The broker writes every open request down at each step and Hermes keeps several copies of it,
+    so many large ones at once would hold everybody's answers up. Of the relay's loop only."""
+
+    def __init__(self) -> None:
+        self.carried = 0
+        self.waiting: collections.deque[tuple[int, asyncio.Future]] = collections.deque()
+
+    def _on(self) -> None:
+        while self.waiting and (not self.carried or self.carried + self.waiting[0][0] <= attachments.REQUEST_BYTES):
+            size, go = self.waiting.popleft()
+            self.carried += size
+            go.set_result(None)
+
+    async def enter(self, size: int, beat: Any) -> None:
+        """Returns when it is this one's turn. ``beat``: called every second until then; what it raises ends the waiting."""
+        from ..broker.server import BEAT as SECONDS
+
+        place = size, asyncio.get_running_loop().create_future()
+        self.waiting.append(place)
+        self._on()
+        try:
+            while not place[1].done():
+                await asyncio.wait({place[1]}, timeout=SECONDS)
+                if not place[1].done():
+                    await beat()
+        except BaseException:
+            if place[1].done():
+                self.leave(size)
+            else:
+                self.waiting.remove(place)
+                self._on()
+            raise
+
+    def leave(self, size: int) -> None:
+        self.carried -= size
+        self._on()
 
 
 class Hold:
@@ -103,22 +158,24 @@ class Hold:
             members = []
             for name, home in ({} if stops else self._made).items():
                 members.append(Member(name=name, folder=profiles.member_folder(self.root, name),
-                                      key=_member_key(keys[name]), env=home["env"], files=home["files"], code=code,
+                                      key=_member_key(keys[name]), env=home["env"],
+                                      files={**home["files"], **history.plugin_files()}, code=code,
                                       keep_out=(str(self.root),)))
             for name in sorted(why):
                 if self.why.get(name) != why[name]:
                     logger.warning("ctx_discord_policy: no second Hermes for member profile %r: %s", name, why[name])
             self.why = why
             settings = broker_settings(self.root)
-            serves = (settings, members)
+            # A second Hermes has nothing to look for at the port this very relay listens on.
+            serves = {"settings": settings, "members": members, "shut": (profiles.load(self.root).port,)}
             if self.broker is not None and serves != self._serves:
-                self.broker.change(settings=settings, members=members)
+                self.broker.change(**serves)
                 self.broker.stop()
             if not members:
                 self._serves = serves
                 return {}
             if self.broker is None:
-                self.broker = Broker(port=0, folder=profiles.broker_folder(self.root), settings=settings, members=members)
+                self.broker = Broker(port=0, folder=profiles.broker_folder(self.root), **serves)
             self._serves = serves
             self.broker.start()                         # harmless while it runs
             return {m.name: m.key for m in members if m.name not in why} if self.broker.running() else {}
@@ -142,6 +199,12 @@ class Relay:
         self.port = 0
         self._seen: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._told: dict[str, Any] = {}
+        self._full: set[str] = set()                    # profiles whose pictures are left out, and the operators know it
+        self._lines: dict[str, Line] = {}
+        self._at_work: collections.Counter[str] = collections.Counter()         # turns with the second Hermes, by profile
+        self._clearing: dict[str, asyncio.Lock] = {}    # no turn begins while what turns leave is taken away
+        self._unanswered: set[str] = set()              # conversations whose last turn ended at its limit or with that Hermes
+        self._turns = itertools.count(1)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._over: Optional[asyncio.Event] = None
         self._up = threading.Event()
@@ -173,6 +236,7 @@ class Relay:
         from ..broker.launch import _listen             # for this process alone, on Windows too
 
         self._loop, self._over = asyncio.get_running_loop(), asyncio.Event()
+        self._clearing, self._at_work = {}, collections.Counter()               # of a loop before this one nothing goes on
         record = profiles.load(self.root)
         app = web.Application(client_max_size=0)        # only the gateway gets this far
         app.router.add_post("/v1/chat/completions", self._chat)
@@ -185,12 +249,14 @@ class Relay:
             self._up.set()
             if self._ended.is_set():                    # told to end while it began
                 return
+            await self._clear()                         # before it is weighed: that may be what holds it
             await asyncio.to_thread(self._warm)
             while not self._over.is_set():
                 try:
                     await asyncio.wait_for(self._over.wait(), withdraw.INTERVAL)
                 except asyncio.TimeoutError:
                     await asyncio.to_thread(front.mend, self.root)
+                    await self._clear()
                     await asyncio.to_thread(self._tell_held)
         finally:
             await runner.cleanup()
@@ -202,6 +268,18 @@ class Relay:
         except Exception:  # health: allow BLE001 -- asked again with the first message
             logger.exception("ctx_discord_policy: the second Hermes for members could not be started; the next message tries "
                              "again")
+
+    async def _clear(self) -> None:
+        """What a turn left that nobody waited for any more, or a gateway that was killed."""
+        for name in profiles.chosen(self.root):
+            await self._tidy(name)
+
+    async def _tidy(self, name: str, begins: int = 0) -> None:
+        """What turns left in the folder of the second Hermes of ``name`` is taken away: before a turn begins (``begins``: 1),
+        after one, and now and then. One that Hermes gave up counts no more, and may go on for a moment."""
+        async with self._clearing.setdefault(name, asyncio.Lock()):
+            await asyncio.to_thread(leftovers.clear, profiles.member_folder(self.root, name) / "run", not self._at_work[name])
+            self._at_work[name] += begins
 
     def _tell_held(self) -> None:
         """A profile nothing is started for until the operator has made room: said once for each time it comes to that."""
@@ -283,31 +361,91 @@ class Relay:
             logger.info("ctx_discord_policy: Hermes gave a member's turn up; the second Hermes was told to stop")
         return response
 
-    async def _turn(self, name: str, key: str, session: str, said: str, response: Any) -> str:
+    async def _turn(self, name: str, key: str, session: str, sent: str, response: Any) -> str:
         from ..policy.hooks import TURN_REFUSED
 
-        text, marks = await asyncio.to_thread(mark.take, said, key)
+        number = next(self._turns)
+        text, marks = await asyncio.to_thread(mark.take, sent, key)
         if not session or not marks or not self._first_time(marks):
             logger.warning("ctx_discord_policy: a turn of profile %r reached the relay without having passed its front's "
                            "check; it gets no answer", profiles.front_name(name))
             return TURN_REFUSED
-        refused, instructions, asker = await asyncio.to_thread(self._look, name, text, marks)
-        if refused is not None:
+        files = [file for m in marks for file in m.files]
+        size = attachments.carried(files)
+        if not size:
+            return await self._tidy_turn(name, session, text, marks, files, number, response)
+        line = self._lines.setdefault(name, Line())
+        await line.enter(size, functools.partial(_beat, response))
+        try:
+            return await self._tidy_turn(name, session, text, marks, files, number, response)
+        finally:
+            line.leave(size)
+
+    async def _tidy_turn(self, name: str, *turn: Any) -> str:
+        await self._tidy(name, 1)
+        try:
+            return await self._run_turn(name, *turn)
+        finally:
+            self._at_work[name] -= 1
+            await self._tidy(name)
+
+    async def _run_turn(self, name: str, session: str, text: str, marks: list[mark.Mark], files: list[attachments.File],
+                        number: int, response: Any) -> str:
+        from ..broker.turns import REFUSALS
+        from ..policy.hooks import TURN_REFUSED
+
+        run = profiles.member_folder(self.root, name) / "run"
+        space = await asyncio.to_thread(attachments.space, run)
+        attached = await asyncio.to_thread(self._attached, name, run, files, space) if files else []
+        looked = await asyncio.to_thread(self._look, name, attachments.longest(text, attached), marks)
+        if looked.refused is not None:
             logger.info("ctx_discord_policy: a member's turn for the second Hermes of %r was ended", name)
-            return refused
+            return looked.refused
         member = (await asyncio.to_thread(self.hold.keep, name)).get(name)
         if member is None:
             return TURN_REFUSED
-        answer = await self._ask(self.hold.broker.port, member, session, instructions, text, response)
+        # A conversation the broker has to begin anew gets a longer name.
+        beside = {"session_id": f"{session}~{'0' * 8}", "instructions": looked.instructions}
+        said = await asyncio.to_thread(attachments.content, text, attached, beside)
+        snapshot = history.Snapshot(run, session, looked.history, looked.until, number, {
+            "room": None if space is None else space.spare, "unanswered": session in self._unanswered,
+            "pictures": attachments.pictures_in(said)})
         try:
-            return await asyncio.to_thread(answer_filter.member_answer, answer, asker) or WITHHELD
+            await asyncio.to_thread(snapshot.begin)
+            await asyncio.to_thread(snapshot.write)
+            self._unanswered.add(session)               # whether a word came until then is known there (.pictures)
+            answer = await self._ask(self.hold.broker.port, member, session, looked.instructions, said, response,
+                                     snapshot.write)
+            if answer not in (REFUSALS["too_long"], REFUSALS["ended"]):
+                self._unanswered.discard(session)
+        except (GivenUp, asyncio.CancelledError):       # by whoever asked: that says nothing about the model
+            self._unanswered.discard(session)
+            raise
+        finally:
+            await asyncio.to_thread(snapshot.end)
+        for folder in {f"{run}{os.sep}", f"{os.path.realpath(run)}{os.sep}"}:       # Hermes tells the model where it keeps
+            answer = answer.replace(folder, "")                                     # a picture, and that is nobody's business
+        try:
+            return await asyncio.to_thread(answer_filter.member_answer, answer, looked.asker) or WITHHELD
         except Exception:
             logger.exception("ctx_discord_policy: a member's answer could not be filtered; it is withheld")
             return WITHHELD
 
+    def _attached(self, name: str, run: Path, files: list[attachments.File],
+                  space: Optional[attachments.Space]) -> list[attachments.Taken]:
+        room = space.room if space is not None and any(file.picture for file in files) else None
+        attached = attachments.taken(files, front.homes_of_pictures(name, self.root), room)
+        if not any(one.why == attachments.NO_ROOM for one in attached):
+            if room:
+                self._full.discard(name)
+        elif name not in self._full:
+            self._full.add(name)
+            logger.warning("ctx_discord_policy: %s is more than half full; members' pictures are left out", run)
+            withdraw.tell_operators(self.root, needs.full_notice(name, run), f"profile {name}, whose pictures are left out")
+        return attached
+
     def _first_time(self, marks: list[mark.Mark]) -> bool:
-        """A mark is good for one turn: a text with a mark in it that somebody got hold of says nothing about who sends it.
-        Two marks of one text are two messages."""
+        """A mark is good for one turn: a text with a mark in it that somebody got hold of says nothing about who sends it."""
         new = [m.once for m in marks]
         if len(set(new)) != len(new) or any(once in self._seen for once in new):
             return False
@@ -316,9 +454,9 @@ class Relay:
             self._seen.popitem(last=False)
         return True
 
-    def _look(self, name: str, text: str, marks: list[mark.Mark]) -> tuple[Optional[str], str, str]:
-        """``(why it gets no answer, instructions, who asks)``. ``who asks`` is empty where the turn is several people's:
-        Hermes joins what it was sent while a turn ran, and the message replied to is one person's."""
+    def _look(self, name: str, text: str, marks: list[mark.Mark]) -> Looked:
+        """Whether the turn may run now, and what goes with it. Hermes joins what it was sent while a turn ran: what the
+        message of one person replied to is not the others', nor is what that person may read."""
         from .. import tools
         from ..instance import Instance
         from ..policy import hooks
@@ -328,45 +466,46 @@ class Relay:
         last = marks[-1]
         if len({(m.guild, m.channel) for m in marks}) != 1:
             logger.warning("ctx_discord_policy: a turn of messages from several channels gets no answer")
-            return hooks.TURN_REFUSED, "", ""
+            return Looked(hooks.TURN_REFUSED)
         refused = hooks.member_turn_refusal(instance, text, guild_id=last.guild or None, wait=None)
         if refused is not None:
-            return refused, "", ""
-        users = {m.user for m in marks}
-        asker = last.user if len(users) == 1 else ""
+            return Looked(refused)
+        asker = last.user if len({m.user for m in marks}) == 1 else ""
+        messages = {m.message or m.once for m in marks}             # one that passed the front twice is still one
         guild = manage.configured_guilds(self.root).get(last.guild) if last.guild else None
         if guild is None:
-            return None, "", asker
-        # The channel-history tool is not in the second Hermes yet, and the model must not be told of it.
-        guild = {**guild, "lanes": {**(guild.get("lanes") or {}), "channel_history": {"enabled": False}}}
-        about = facts.read(self.root, last.message, wait=2.0) if asker and len(marks) == 1 and last.message else None
-        return None, context.build(guild, lane="public", facts=about, channel_id=last.channel, root=self.root,
-                                   history_tool=tools.HISTORY_TOOL), asker
+            return Looked(asker=asker)
+        about = facts.read(self.root, last.message, wait=2.0) if asker and last.message else None
+        text = context.build(guild, lane="public", facts=about if len(messages) == 1 else None, channel_id=last.channel,
+                             root=self.root, history_tool=tools.HISTORY_TOOL)
+        written = (about or {}).get("written_at") or time.time()
+        return Looked(None, text, asker, _history(about, last), written + facts.TTL_SECONDS)
 
-    async def _ask(self, port: int, key: str, session: str, instructions: str, text: str, response: Any) -> str:
+    async def _ask(self, port: int, key: str, session: str, instructions: str, said: Any, response: Any,
+                   meanwhile: Any) -> str:
         """The broker's answer. Its signs of life are passed on: a request Hermes has given up breaks off here, and with it
-        the turn."""
+        the turn. ``meanwhile`` is done at each of them, in a thread: with the first message of all there is a second Hermes'
+        folder only once it is being started. ``said`` is what Hermes' ``/v1/runs`` takes as ``input``; the broker hands it on
+        as it is."""
         from aiohttp import ClientSession, ClientTimeout
 
         from ..broker.settings import read as read_settings
 
         body = {"messages": ([{"role": "system", "content": instructions}] if instructions else [])
-                + [{"role": "user", "content": text}]}
+                + [{"role": "user", "content": said}]}
         # The answer is one line; written as JSON a byte of it takes six at most.
         longest = 6 * read_settings(broker_settings(self.root))[0].member_answer_bytes + (1 << 16)
         parts: list[str] = []
         done = False
         async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10)) as http:
             async with http.post(f"http://127.0.0.1:{port}/v1/chat/completions", json=body, headers={
-                    "Authorization": f"Bearer {key}", "X-Hermes-Session-Id": session}, read_bufsize=longest) as said:
-                if said.status != 200:
-                    raise RuntimeError(f"the broker said {said.status}")
-                async for line in said.content:
+                    "Authorization": f"Bearer {key}", "X-Hermes-Session-Id": session}, read_bufsize=longest) as heard:
+                if heard.status != 200:
+                    raise RuntimeError(f"the broker said {heard.status}")
+                async for line in heard.content:
                     if line.startswith(b":"):
-                        try:
-                            await response.write(BEAT)
-                        except ConnectionError as exc:
-                            raise GivenUp from exc
+                        await _beat(response)
+                        await asyncio.to_thread(meanwhile)
                     elif line.startswith(b"data: [DONE]"):
                         done = True
                         break
@@ -375,6 +514,30 @@ class Relay:
         if not done or not "".join(parts).strip():
             raise RuntimeError("the broker ended in the middle of an answer" if not done else "an empty answer")
         return "".join(parts)
+
+
+async def _beat(response: Any) -> None:
+    try:
+        await response.write(BEAT)
+    except ConnectionError as exc:
+        raise GivenUp from exc
+
+
+def _history(about: Optional[Mapping[str, Any]], of: mark.Mark) -> dict[str, Any]:
+    """What the channel-history tool answers from: what the bot's listener wrote down of exactly this message, if it was in
+    this server and channel (or in a thread of it) and this person's."""
+    from .. import tools
+
+    if about is None:
+        return {"refusal": tools.history_tool.refusal("unavailable", "The channel history is not available for this message: "
+                                                      "it was not prepared, or several people wrote it.")}
+    place = {str(about.get(name) or "") for name in ("channel_id", "parent_channel_id")}
+    if of.channel not in place or str(about.get("guild_id") or "") != of.guild or str(about.get("author_id") or "") != of.user:
+        logger.warning("ctx_discord_policy: what was written down of message %s is of another channel or person; no channel "
+                       "history for it", of.message)
+        return {"refusal": tools.history_tool.refusal("unavailable", "The channel history is not available: this turn's channel "
+                                                      "is not the channel of its message.")}
+    return tools.prepared(about)
 
 
 def _delta(data: bytes) -> str:
@@ -406,10 +569,13 @@ _GUARD = threading.Lock()
 
 def start(root: Path) -> Optional[Relay]:
     """The relay of ``root``, started when some profile is switched on and an apply has set its front up; else None, and no
-    thread, no port, no process. A second call keeps the running one. Called when the bot connects."""
+    thread, no port, no process. A second call keeps the running one. Called when the bot connects, on the gateway's loop and
+    before that takes a message: the fronts are what they should be and have the plugin loaded when this returns."""
     with _GUARD:
         relay = _RELAYS.get(str(root))
         if relay is not None and relay.thread.is_alive():
+            front.mend(root)
+            front.load(root)
             return relay
         names = profiles.chosen(root)
         if not names:
@@ -420,6 +586,7 @@ def start(root: Path) -> Optional[Relay]:
                            ", ".join(names))
             return None
         front.mend(root)
+        front.load(root)
         relay = _RELAYS[str(root)] = Relay(Path(root))
         relay.thread.start()
         return relay

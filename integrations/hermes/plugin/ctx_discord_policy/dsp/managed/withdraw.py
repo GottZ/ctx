@@ -19,7 +19,8 @@ Who asks for a check: the bot profile's timer (:func:`start`, every :data:`INTER
 started by the platform handler when the bot connects), and :func:`nudge` (the platform handler when the bot
 connects, the listener on a non-operator's message in a configured server), which wakes that timer at most once per
 interval. The member profiles' files are looked at without the configuration lock; only when one has lost the
-second line is the lock taken and everything read again before the one write.
+second line is the lock taken and everything read again before the one write. Hermes is asked who gets in then
+without the lock (:func:`.admission.unlocked`).
 """
 
 from __future__ import annotations
@@ -42,6 +43,11 @@ INTERVAL = 30.0                            # seconds between two checks of the b
 NOTICE_LIMIT = 1900                        # characters of one direct message (Discord cuts a message at 2000)
 STOP_WAIT = 5.0                            # seconds :func:`stop` waits for a check in progress
 GOVERNED = "the running gateway governs this server itself"   # why :func:`skip` leaves a server: no one is told
+# What the operators are told when the check itself fails.
+_FAILED = ("I cannot check whether a member profile still has what keeps its members' turns narrow, or cannot take its "
+           "members out. Until this works again (`hermes ctx-discord-policy status` says so), the members of a server whose "
+           "member profile loses its config.yaml or the plugin keep their access; you can take the server's member role out "
+           "of discord.allowed_roles in config.yaml by hand. The reason: {why}")
 # What brings members back, in the log, the message to the operators and ``status`` (#731, point 3): the check only takes
 # out, so repairing the profile changes nothing by itself.
 BACK_IN = ("Repairing the profile does not let them in again by itself: repair it, then apply (/policy → Apply "
@@ -215,34 +221,40 @@ def _enabled(base: Path) -> bool:
     return bool(config.setting(base, SETTING))
 
 
-def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = None,
-        lock_held: bool = False) -> WithdrawReport:
+def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = None) -> WithdrawReport:
     """One check: every server whose members Hermes' configuration lets in (``ledger.let_in``) and whose member
     profile :func:`lost_second_line`, unless :func:`skip` names it, is withdrawn in **one** write of the default
     profile (``apply.write_default``, from a fresh read), and recorded under ``ledger.WITHDRAWN``. The ledger is
     written before (the record, nothing else) and after the write (the server's entries and its admission out).
-    ``lock_held``: the caller holds ``apply.configuration_lock``. Raises what reading the ledger or writing the file
+    Raises what reading the ledger or writing the file
     raises (``ledger.LedgerError``, ``apply.Refused``); the timer logs it and checks again.
 
     Left as it is, with the reason in ``report.skipped`` (the server stays in ``let_in``, so the next check tries
     again): a package-managed Hermes; a server whose member role the policy store does not name; a server whose
-    member role Hermes' allowlist still holds after the write (an entry the plugin did not write, or
-    ``DISCORD_ALLOWED_ROLES``); and every server of a check whose write would leave Hermes' Discord allowlist
-    without users and roles while Hermes then lets everyone in (``manage.opened_without_lists``): then nothing is
-    written."""
-    from .. import hermes_api, manage
-    from . import apply as apply_mod
-    from . import docpath, ledger
+    members Hermes lets in after the write all the same (its allowlist still holds the role, by an entry the plugin did not
+    write or ``DISCORD_ALLOWED_ROLES``; or everyone gets in); and every server of a check whose write would let everyone in,
+    or where Hermes cannot be asked (:func:`.admission.ask`): then nothing is written."""
+    from .. import hermes_api
+    from . import admission, ledger
 
     base = _base(root)
-    now = now or hermes_api.now
     report = WithdrawReport()
     if not _enabled(base):
         return report
     data_dir = hermes_api.plugin_data_dir(base)
     if not _lost(base, ledger.load(data_dir), report):      # the usual answer, without the configuration lock
         return report
-    with (apply_mod.configuration_lock(base) if not lock_held else contextlib.nullcontext()):
+    return admission.unlocked(lambda: _run(base, now or hermes_api.now))
+
+
+def _run(base: Path, now: Callable[[], float]) -> WithdrawReport:
+    """:func:`run`, once a member profile seems to have lost the second line."""
+    from .. import hermes_api
+    from . import admission, ledger
+    from . import apply as apply_mod
+
+    data_dir = hermes_api.plugin_data_dir(base)
+    with apply_mod.configuration_lock(base):
         report = WithdrawReport()
         if not _enabled(base):          # the settings page writes the setting under this lock: read it again
             return report
@@ -268,36 +280,33 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
         found = [item for item in found if item[0] not in report.skipped]
         if not found:
             return report
-        env = manage.admission_env(base)
-        stamp = now()
-        intent = ledger.clone(led)
-        intent[ledger.WITHDRAWN] = {**ledger.withdrawn(led),
-                                    **{guild_id: {"at": stamp, "reason": why, "profile": profile, "roles": [],
-                                                  "channels": []} for guild_id, profile, why, _server in found}}
-        ledger.save(data_dir, intent)
         remove = {apply_mod.ROLES_KEY: set(), apply_mod.FREE_KEY: set(), apply_mod.SHARED_KEY: set()}
         for _guild_id, _profile, _why, server in found:
             remove[apply_mod.ROLES_KEY] |= server.roles
             remove[apply_mod.FREE_KEY] |= server.channels
             remove[apply_mod.SHARED_KEY] |= server.channels
         base_entry = ledger.file_entry(ledger.clone(led), "default")
-        held_by_env = set(docpath.read_list(env.get("DISCORD_ALLOWED_ROLES"))[0])
         result: dict[str, Any] = {}
 
         def edit(doc: Any) -> list:
             entry = copy.deepcopy(base_entry)
             changes = apply_mod.take_out(doc, entry, remove)
-            result.update(entry=entry, opens=manage.opened_without_lists(doc, env) if changes else None,
-                          held=apply_mod.allowlist_roles(doc) | held_by_env)
-            return [] if result["opens"] else changes
+            answer = admission.ask(base, doc)
+            result.update(entry=entry, opens=answer.opens, then=answer)
+            return [] if answer.opens else changes
 
+        edit(hermes_api.read_config_raw(base))             # a question not asked yet ends the run here, with nothing written
+        stamp = now()
+        intent = ledger.clone(led)
+        intent[ledger.WITHDRAWN] = {**ledger.withdrawn(led),
+                                    **{guild_id: {"at": stamp, "reason": why, "profile": profile, "roles": [],
+                                                  "channels": []} for guild_id, profile, why, _server in found}}
+        ledger.save(data_dir, intent)
         done = apply_mod.write_default(base, edit)
         if result.get("opens"):
             for guild_id, profile, why, _server in found:
-                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but taking its member role out would "
-                                            "leave Hermes' Discord allowlist without users and roles, and Hermes then "
-                                            f"lets everyone in by {result['opens']}: nothing written; pause the server "
-                                            "or remove that setting")
+                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but its member role is not taken out: "
+                                            f"{result['opens']}. {admission.REMEDY}")
             ledger.save(data_dir, led)
             return report
         removed: dict[str, set[str]] = {}
@@ -308,10 +317,17 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
         final.setdefault("files", {})["default"] = result.get("entry", base_entry)
         out = set()
         for guild_id, profile, why, server in found:
-            if server.roles & result.get("held", set()):
+            then = result["then"]
+            if then.everyone and not server.roles & then.roles:
+                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; its member role is out, but Hermes lets "
+                                            f"everyone in all the same, by {then.everyone}: remove that")
+                final[ledger.WITHDRAWN].pop(guild_id, None)
+                continue
+            if server.roles & then.roles:
                 report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but its member role stays in Hermes' "
-                                            "allowlist by an entry the plugin did not write (discord.allowed_roles or "
-                                            "DISCORD_ALLOWED_ROLES): take it out there by hand")
+                                            "allowlist by an entry the plugin did not write (discord.allowed_roles, also "
+                                            "in the administrator's configuration, or DISCORD_ALLOWED_ROLES): take it out "
+                                            "there by hand")
                 final[ledger.WITHDRAWN].pop(guild_id, None)
                 continue
             roles = tuple(sorted(server.roles & removed.get(apply_mod.ROLES_KEY, set())))
@@ -391,13 +407,15 @@ _TIMERS: dict[str, _Timer] = {}
 _MESSENGERS: dict[str, Callable[[str], None]] = {}
 _TOLD: set[tuple[str, str, str]] = set()     # (home, server, why) of a server left as it is, told already
 _IDLE_TOLD: set[str] = set()                 # homes whose idle check (``WithdrawReport.idle``) was logged, until it acts
+_FAILING: dict[str, tuple[type, str]] = {}   # home -> what its last check failed with, while none has got through since
 
 
-def _stamp(base: Path) -> None:
+def _stamp(base: Path, trouble: dict[str, Any]) -> None:
     """Record in the ledger that this process runs this version's timer (``ledger.RUNNING_CHECK``: the version, the
     process id and its start time), so ``status`` can tell whether the running gateway runs this version's check or
-    an older one's until it restarts. Written only when it differs, under the configuration lock (every writer of the
-    ledger holds it), creating the ledger where no apply has written one yet."""
+    an older one's until it restarts, and what kept the check from taking members out (``trouble``:
+    ``ledger.check_trouble``). Written only when it differs, under the configuration lock (every writer of the ledger
+    holds it), creating the ledger where no apply has written one yet."""
     from .. import __version__, hermes_api
     from . import apply as apply_mod
     from . import ledger
@@ -405,28 +423,49 @@ def _stamp(base: Path) -> None:
     pid = os.getpid()
     started = hermes_api.process_started_at(pid)
     data_dir = hermes_api.plugin_data_dir(base)
-    if ledger.running_check(ledger.load(data_dir), __version__, pid, started):
+
+    def recorded(led: dict) -> bool:
+        return ledger.running_check(led, __version__, pid, started) and ledger.check_trouble(led) == trouble
+
+    if recorded(ledger.load(data_dir)):
         return
     with apply_mod.configuration_lock(base):
         led = ledger.load(data_dir)
-        if ledger.running_check(led, __version__, pid, started):
+        if recorded(led):
             return
-        led[ledger.RUNNING_CHECK] = {"version": __version__, "pid": pid, "started_at": started, "at": time.time()}
+        led[ledger.RUNNING_CHECK] = {"version": __version__, "pid": pid, "started_at": started, "at": time.time(),
+                                     **trouble}
         ledger.save(data_dir, led)
 
 
 def _check(base: Path) -> None:
     """One check of the timer; never raises (logged, and the next interval checks again)."""
-    try:
-        _stamp(base)
-    except Exception:
-        logger.exception("ctx_discord_policy: recording which version's check runs in this gateway failed")
+    from .. import hermes_api
+    from . import ledger, running
+
+    report = None
+    running.record(base)
     try:
         report = run(base)
+        left = {g: why for g, why in report.skipped.items() if why != GOVERNED}
+        trouble: dict[str, Any] = {"left": left} if left else {}
+    except Exception as exc:  # noqa: BLE001 -- the timer goes on, and status and the operators are told
+        trouble = {"failed": _tell_failed(base, exc)}
+    recorded = False
+    try:
+        _stamp(base, trouble)
+        recorded = True
     except Exception:
-        logger.exception("ctx_discord_policy: checking whether a member profile lost the second line failed; the "
-                         "next check runs in %.0f s", INTERVAL)
+        if report is not None:           # else the failed check was told, for one the record that cannot be read
+            logger.exception("ctx_discord_policy: recording which version's check runs in this gateway failed")
+    with contextlib.suppress(OSError):
+        ledger.checked(hermes_api.plugin_data_dir(base), recorded)
+    if report is None:
         return
+    with _GUARD:
+        worked_again = _FAILING.pop(str(base), None) is not None
+    if worked_again:
+        logger.warning("ctx_discord_policy: the check whether a member profile lost the second line works again")
     _tell_idle(base, report)
     for item in report.withdrawn:
         logger.warning("ctx_discord_policy: took the members of server %s out of Hermes' Discord allowlist: member "
@@ -441,6 +480,25 @@ def _check(base: Path) -> None:
     text = notice(WithdrawReport(withdrawn=report.withdrawn, skipped=fresh))
     if text:
         tell_operators(base, text, "the withdrawal")
+
+
+def _tell_failed(base: Path, exc: Exception) -> str:
+    """Why a check failed, for ``status``. Until one gets through, the log has each kind of failure once, with its traceback,
+    and the operators are told of the first (the timer checks every :data:`INTERVAL` seconds, and a text can differ each
+    time: the name of a temporary file)."""
+    from . import ledger
+
+    why = f"{ledger.FILENAME} {exc.reason}" if isinstance(exc, ledger.LedgerError) else f"{type(exc).__name__}: {exc}"
+    with _GUARD:
+        before = _FAILING.get(str(base))
+        if before is not None and before[0] is type(exc):
+            return before[1]
+        _FAILING[str(base)] = (type(exc), why)
+    logger.error("ctx_discord_policy: the check whether a member profile lost the second line failed; until one gets "
+                 "through, no member is taken out (the next runs within %.0f s)", INTERVAL, exc_info=exc)
+    if before is None:
+        tell_operators(base, _FAILED.format(why=why)[:NOTICE_LIMIT], "the failed check of the member profiles")
+    return why
 
 
 def tell_operators(base: Path, text: str, what: str) -> None:
@@ -498,6 +556,9 @@ def nudge(root: Optional[Path] = None, guild_id: Optional[str] = None) -> None:
     :data:`INTERVAL` (a burst of messages asks once), nothing where no timer runs. ``guild_id``: the server the
     message came from (one check covers every server). Never raises, never blocks."""
     try:
+        from . import running
+
+        running.connected(_base(root))
         key = str(_base(root))
         with _GUARD:
             timer = _TIMERS.get(key)
@@ -516,7 +577,10 @@ def start(root: Optional[Path] = None, *, interval: Optional[float] = None) -> N
     """Start the bot profile's timer: :func:`run` every ``interval`` seconds (default :data:`INTERVAL`), off the
     event loop, once per process and home (a second call keeps the running timer). The platform handler starts it
     when the bot connects."""
+    from . import running
+
     base = _base(root)
+    running.connected(base)
     with _GUARD:
         timer = _TIMERS.get(str(base))
         if timer is not None and timer.thread.is_alive():

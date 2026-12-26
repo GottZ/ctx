@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .. import hermes_api
+from ..managed.withdraw import NOTICE_LIMIT
 from . import profiles
 
 NO_PROXY_MODE = ("this Hermes cannot hand a profile's turns to another process (its proxy mode, gateway.proxy_url, is missing "
@@ -88,19 +90,35 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def plain(text: Any, most: int = 300) -> str:
+def plain(text: Any) -> str:
     """Text a member may have had a hand in (a file's name in a reason) for a terminal or a chat: one line, nothing that
-    moves a cursor, nobody mentioned."""
-    line = "".join(c if c.isprintable() else " " for c in str(text)).replace("@", "@\u200b").replace("<", "\u2039")
-    return line if len(line) <= most else line[:most] + "..."
+    moves a cursor, nobody mentioned. All of it: what the operator has to do stands at the end of a reason."""
+    return "".join(c if c.isprintable() else " " for c in str(text)).replace("@", "@\u200b").replace("<", "\u2039")
+
+
+def whole_sentences(text: str, room: int) -> str:
+    """``text``, or as many of its sentences from the start as fit into ``room`` characters, and that there is more."""
+    if len(text) <= room:
+        return text
+    more = "... (there is more: see status)"
+    ends = [end.end() for end in re.finditer(r"[.;:](?=\s)", text[:max(0, room - len(more))])]
+    return f"{text[:ends[-1]]} {more}" if ends else more
 
 
 def held_notice(name: str, state: dict[str, Any]) -> str:
-    """The direct message to the operators about a member profile that is held."""
-    return (f"Members of profile {name} get no answers from me: their second Hermes is held since {plain(state.get('since'))} "
-            f"({plain(state.get('why') or 'no reason given')}). It goes on by itself once this is mended; its conversations "
-            f"are kept in {plain(state.get('folder'))}. What to do: `hermes ctx-discord-policy status`, and the plugin's "
-            "README, \"No conversation is removed\".")
+    """The direct message to the operators about a member profile that is held. Discord takes no longer one than
+    ``withdraw.NOTICE_LIMIT``: only for that the reason is cut, where a sentence of it ends."""
+    head = f"Members of profile {name} get no answers from me: their second Hermes is held since {plain(state.get('since'))} ("
+    tail = (f"). It goes on by itself once this is mended; its conversations are kept in {plain(state.get('folder'))}. What to "
+            "do: `hermes ctx-discord-policy status`, and the plugin's README, \"No conversation is removed\".")
+    return head + whole_sentences(plain(state.get("why") or "no reason given"), NOTICE_LIMIT - len(head) - len(tail)) + tail
+
+
+def full_notice(name: str, folder: Any) -> str:
+    """The direct message to the operators once pictures are left out for want of room (``.attachments.room``)."""
+    return (f"Pictures that members of profile {name} send me are left out from now on: the folder of their second Hermes is more "
+            f"than half full, and the rest is for their conversations. Their messages are answered as before. What helps: raise "
+            f"member_folder_mb, or make room on the disk. The folder: {plain(folder)}")
 
 
 def lines(root: Any, gateway: Optional[int]) -> list[str]:
@@ -120,7 +138,7 @@ def lines(root: Any, gateway: Optional[int]) -> list[str]:
         if wrong:
             out.append(f"  {name}: {wrong[0]}")
         if state is None:
-            out.append(f"  {name}: no second Hermes" + (" (the gateway is not running)" if gateway is None else
+            out.append(f"  {name}: no second Hermes" + (" (no running gateway is known)" if gateway is None else
                                                         " in the running gateway"))
             continue
         since = state.get("since")

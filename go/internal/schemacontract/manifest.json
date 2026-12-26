@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 215,
-    "migration_count": 103,
-    "migration_chain_sha256": "facf7297c8b197e32881be81c1f25e21066fc7ead7c3fc12aec9aec160b0a08e",
+    "migration_max": 216,
+    "migration_count": 104,
+    "migration_chain_sha256": "7e2ba09546fe3d5602d5ded2723a02b4b5a17b57d8ce7dbd3c501a100fc624f1",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -1389,6 +1389,447 @@
           "type": "text[]",
           "not_null": false,
           "storage": "x"
+        }
+      ],
+      "row_security": false
+    },
+    "context_call_archive_cold": {
+      "columns": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "range_start",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "range_end",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "part",
+          "type": "integer",
+          "not_null": true,
+          "default": "1",
+          "storage": "p"
+        },
+        {
+          "name": "state",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "generation",
+          "type": "integer",
+          "not_null": true,
+          "default": "0",
+          "storage": "p"
+        },
+        {
+          "name": "attempt",
+          "type": "uuid",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": "now()",
+          "storage": "p"
+        },
+        {
+          "name": "packed_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "cold_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "ended_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "format_version",
+          "type": "integer",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "ctx_version",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "migration",
+          "type": "integer",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "file_sha256",
+          "type": "bytea",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "file_bytes",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "plain_bytes",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "rows",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "first_row",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "last_row",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "scopes",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "tenants",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "pipelines",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "sensitivities",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "api_keys",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "consumers",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "block_ids",
+          "type": "uuid[]",
+          "not_null": false,
+          "storage": "e"
+        },
+        {
+          "name": "rows_without_scope",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "rows_without_tenant",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "rows_without_pipeline",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "rows_without_sensitivity",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "rows_without_block_ids",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "rows_without_log",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "rows_without_caller",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        }
+      ],
+      "row_security": false
+    },
+    "context_call_archive_copies": {
+      "columns": [
+        {
+          "name": "archive_id",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "generation",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "store_id",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "file_name",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "file_bytes",
+          "type": "bigint",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "file_sha256",
+          "type": "bytea",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "state",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "note",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": "now()",
+          "storage": "p"
+        },
+        {
+          "name": "checked_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "removed_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        }
+      ],
+      "row_security": false
+    },
+    "context_call_archive_erasure_targets": {
+      "columns": [
+        {
+          "name": "erasure_id",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "archive_id",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": "now()",
+          "storage": "p"
+        },
+        {
+          "name": "applied_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "applied_generation",
+          "type": "integer",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "rows_removed",
+          "type": "bigint",
+          "not_null": false,
+          "storage": "p"
+        }
+      ],
+      "row_security": false
+    },
+    "context_call_archive_erasures": {
+      "columns": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "not_null": true,
+          "default": "uuidv7()",
+          "storage": "p"
+        },
+        {
+          "name": "deletion_id",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "reason",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "covers",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "block_ids",
+          "type": "uuid[]",
+          "not_null": false,
+          "storage": "e"
+        },
+        {
+          "name": "scopes",
+          "type": "text[]",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "as_of",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "tenant_id",
+          "type": "uuid",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "actor_key_id",
+          "type": "uuid",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "request_id",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": "now()",
+          "storage": "p"
+        },
+        {
+          "name": "completed_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
+        }
+      ],
+      "row_security": false
+    },
+    "context_call_archive_stores": {
+      "columns": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "place",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "note",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "default": "now()",
+          "storage": "p"
+        },
+        {
+          "name": "retired_at",
+          "type": "timestamp with time zone",
+          "not_null": false,
+          "storage": "p"
         }
       ],
       "row_security": false
@@ -6073,6 +6514,10 @@
       "def_hash": "2c18e8af5f5382f1542cfe75da781ae7d424d0a9d8fc3f6df348ca6f74d0211e",
       "def": "CREATE UNIQUE INDEX _migrations_pkey ON public._migrations USING btree (version)"
     },
+    "call_archive_cold_range_part": {
+      "def_hash": "bb30ff2716bff1b985cd3e9de037a11ef19d57f55b5423827b85cfa6e49477e2",
+      "def": "CREATE UNIQUE INDEX call_archive_cold_range_part ON public.context_call_archive_cold USING btree (range_start, range_end, part)"
+    },
     "context_access_log_pkey": {
       "def_hash": "cad3b88fdcde6721aabbc301eb3efe9b4f7528ecc96337a7ba3be3f4c16e3147",
       "def": "CREATE UNIQUE INDEX context_access_log_pkey ON public.context_access_log USING btree (id)"
@@ -6117,13 +6562,33 @@
       "def_hash": "4000194f82c719f914999715ffa4714b07c9a15ea9a69ea2f384a3f0c83d7e3e",
       "def": "CREATE UNIQUE INDEX context_blocks_pkey ON public.context_blocks USING btree (id)"
     },
+    "context_call_archive_cold_pkey": {
+      "def_hash": "9324164991879f84a3bb0672ed7f7c2b82885ef02e8ccaa31587758be0e177db",
+      "def": "CREATE UNIQUE INDEX context_call_archive_cold_pkey ON public.context_call_archive_cold USING btree (id)"
+    },
+    "context_call_archive_copies_pkey": {
+      "def_hash": "c2defc2fb92251b66adb87fa15b069c74cd29360193d71e4aa9cdc7870bbbd59",
+      "def": "CREATE UNIQUE INDEX context_call_archive_copies_pkey ON public.context_call_archive_copies USING btree (archive_id, generation, store_id)"
+    },
     "context_call_archive_created_at_idx": {
       "def_hash": "5fa003d7000009d7cc4b5891656897c25c8a6c51ea7607d46444283250cd1680",
       "def": "CREATE INDEX context_call_archive_created_at_idx ON public.context_call_archive USING btree (created_at DESC)"
     },
+    "context_call_archive_erasure_targets_pkey": {
+      "def_hash": "6069019501a34a5dc5b894a76d28e27a1f242a9c7f0d9a7654acbfd576d6d8de",
+      "def": "CREATE UNIQUE INDEX context_call_archive_erasure_targets_pkey ON public.context_call_archive_erasure_targets USING btree (erasure_id, archive_id)"
+    },
+    "context_call_archive_erasures_pkey": {
+      "def_hash": "430f34c09037a79702452b0ba575e98b18a8eae425acea70ecff4774788a2516",
+      "def": "CREATE UNIQUE INDEX context_call_archive_erasures_pkey ON public.context_call_archive_erasures USING btree (id)"
+    },
     "context_call_archive_pkey": {
       "def_hash": "28ad70ca739d6a960d25033e76c865a06767eb673950f2ae4d54d664fae4c4e4",
       "def": "CREATE UNIQUE INDEX context_call_archive_pkey ON public.context_call_archive USING btree (id, created_at)"
+    },
+    "context_call_archive_stores_pkey": {
+      "def_hash": "7265ddb28db24c279c3a4a688efa0dfcbfb4336aed43d3c44984cc48994030dd",
+      "def": "CREATE UNIQUE INDEX context_call_archive_stores_pkey ON public.context_call_archive_stores USING btree (id)"
     },
     "context_chat_messages_pkey": {
       "def_hash": "7566dec432d98f353e75f28aab1a66e2527184d177b691e82d79b4bd4a5c7959",
@@ -6575,6 +7040,25 @@
     "idx_call_archive_call": {
       "def_hash": "acabf9b3faaa1a77e52c3b8f38280d98591136960c62354d0fdaff8101b875f0",
       "def": "CREATE INDEX idx_call_archive_call ON public.context_call_archive USING btree (call_id)"
+    },
+    "idx_call_archive_cold_block_ids": {
+      "def_hash": "5fc0f1be8afe2f4c06f52fffae213f906e009fb11d34a0502d2f2f0b66be0e49",
+      "def": "CREATE INDEX idx_call_archive_cold_block_ids ON public.context_call_archive_cold USING gin (block_ids) WITH (fastupdate=off)",
+      "rel_options": {
+        "fastupdate": "off"
+      }
+    },
+    "idx_call_archive_erasure_targets_open": {
+      "def_hash": "980da576463fed30254026a51d43d54194a319b3c4d59ae18722280eff122606",
+      "def": "CREATE INDEX idx_call_archive_erasure_targets_open ON public.context_call_archive_erasure_targets USING btree (archive_id) WHERE (applied_at IS NULL)"
+    },
+    "idx_call_archive_erasures_deletion": {
+      "def_hash": "196fb5de3b61129767be68ba9caf0fcacee764cb7548f5f894a686d7b61eca51",
+      "def": "CREATE INDEX idx_call_archive_erasures_deletion ON public.context_call_archive_erasures USING btree (deletion_id)"
+    },
+    "idx_call_archive_erasures_open": {
+      "def_hash": "0d4da8759abb25a9636b3eef07d23923dbe6c401699da8f6ad2b53375c30ec66",
+      "def": "CREATE INDEX idx_call_archive_erasures_open ON public.context_call_archive_erasures USING btree (created_at) WHERE (completed_at IS NULL)"
     },
     "idx_call_archive_pipeline": {
       "def_hash": "3f9fd3d16412fa7aadcf071cfde8e83eed7e017a4c02949649b6fb31b36fe929",
@@ -7387,6 +7871,60 @@
     "context_call_archive.context_call_archive_stored_bytes_check": {
       "def_hash": "60446f477161d2a903b2e68d3398d2931dbed7a72d4e31915b5ca85441fbd845"
     },
+    "context_call_archive_cold.call_archive_cold_index": {
+      "def_hash": "980616548fa34dc973888d81c1b4ad56961732f7f9a51981e0f0176713bfcbd6"
+    },
+    "context_call_archive_cold.call_archive_cold_packing": {
+      "def_hash": "c4204312e8e7874ac94c2f52299a1c5a8a17d3217984be6abed96ce34b525995"
+    },
+    "context_call_archive_cold.call_archive_cold_range": {
+      "def_hash": "8afdbe0897f1772da016f93207938216d75d1d97f7eb6fe9a3864f670fa1312a"
+    },
+    "context_call_archive_cold.context_call_archive_cold_file_sha256_check": {
+      "def_hash": "659b9f9817c13438e5c34a0c26442b11ed1ea800ef2e1f6dad3e91ad1296686b"
+    },
+    "context_call_archive_cold.context_call_archive_cold_generation_check": {
+      "def_hash": "b00904438eeaafc5c69707ae1d5459a14627e32c4db0b0487caff0cb501717db"
+    },
+    "context_call_archive_cold.context_call_archive_cold_part_check": {
+      "def_hash": "51a512e298d2aab1c865e1848deb6a23d474fe839b45fd211990223ba5edd0e0"
+    },
+    "context_call_archive_cold.context_call_archive_cold_state_check": {
+      "def_hash": "5140ae404abf341f12059ab43a3a2f90b5e31621b1a0e6fac78d095045aeb524"
+    },
+    "context_call_archive_copies.context_call_archive_copies_archive_id_fkey": {
+      "def_hash": "16b16c300fe1340da3699a52c7034d234500fc3fcdf472061bee106a9815fe3c"
+    },
+    "context_call_archive_copies.context_call_archive_copies_file_sha256_check": {
+      "def_hash": "659b9f9817c13438e5c34a0c26442b11ed1ea800ef2e1f6dad3e91ad1296686b"
+    },
+    "context_call_archive_copies.context_call_archive_copies_generation_check": {
+      "def_hash": "28411dac2ae7a9865d4eaf67477c1c0ccd2c224f8b099f726aeff70034dbba53"
+    },
+    "context_call_archive_copies.context_call_archive_copies_state_check": {
+      "def_hash": "bae64b6f7385e5653aa6d6bf62c7e91cac081aa1806886d3e42145fed2a1f191"
+    },
+    "context_call_archive_copies.context_call_archive_copies_store_id_fkey": {
+      "def_hash": "a1d107a52ec7d005d83df01ecd590144877d07c56e4fb4c5f159b09b367f4eb7"
+    },
+    "context_call_archive_erasure_targets.call_archive_erasure_targets_applied": {
+      "def_hash": "c7404c610c1fa43b187b3152684320f53dbed630d615bda193f6dc4afac43473"
+    },
+    "context_call_archive_erasure_targets.context_call_archive_erasure_targets_archive_id_fkey": {
+      "def_hash": "16b16c300fe1340da3699a52c7034d234500fc3fcdf472061bee106a9815fe3c"
+    },
+    "context_call_archive_erasure_targets.context_call_archive_erasure_targets_erasure_id_fkey": {
+      "def_hash": "817995ef72039771da6cd48152f1865988206306911308ea0bc4fa08bb340659"
+    },
+    "context_call_archive_erasures.call_archive_erasures_covers": {
+      "def_hash": "9d32ca2c6178a9ecbc6b6b57f590c88857d854b1b11a8eedf9cfe76a72a2563e"
+    },
+    "context_call_archive_erasures.context_call_archive_erasures_covers_check": {
+      "def_hash": "e44803b32895b323b0a7e7663ca79997282e795f993a53cf48d662fd7f6f9fe7"
+    },
+    "context_call_archive_erasures.context_call_archive_erasures_reason_check": {
+      "def_hash": "1337c8ae10177bc26a7e74678729a040fc8a66bfa0bea73bc8b14be29a279c13"
+    },
     "context_chat_messages.context_chat_messages_role_check": {
       "def_hash": "8a7c892cb8d0c9b4246927b6f96d8029ac1b85f8bbb9cde18757260f84800ebc",
       "restore_hash": "1aa36bc19baf887107f108df707b08775efdd8f5eb81cc03f0afdd8e7811ee2f"
@@ -7981,6 +8519,9 @@
     },
     "ctx_block_type_never_embedded(p_name text, p_scope text)": {
       "src_hash": "11f473e5609f9caf81170b663b24387e2aead26d9cd38500087adc5007ce3303"
+    },
+    "ctx_call_archive_files_of(p_blocks uuid[])": {
+      "src_hash": "4527d302100a8dce23a9ab721d6d1dc6c323aac0c27486fbb230b79372e7ffe2"
     },
     "ctx_embed_excluded_group(p_scope text)": {
       "src_hash": "e41d2f3be4d13901cb4f12f158c951b9f9e252ce66bd0f39af306aac4594e216"

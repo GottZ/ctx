@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -275,6 +276,60 @@ type openAIStreamRequest struct {
 	Reasoning        *reasoningOption `json:"reasoning,omitempty"`
 }
 
+// answeredToolCalls is msgs as a server that keeps OpenAI's rules takes them:
+// every tool call has an id, and the tool messages right behind the call's
+// message answer each one. OpenAI refuses a history without that with a 400,
+// and such a history stays with its session: a turn whose client left while a
+// tool ran has stored the call and no result, and every later turn sends it.
+// Nothing is taken out, what is missing is added:
+//
+//   - a call nothing answered gets orphanToolResult, behind the results that
+//     are there;
+//   - a call without an id (llama.cpp streams calls without one, and the
+//     parser here tolerates it) gets one, and the tool messages without an id
+//     behind it take those in order, as the harness appended them.
+//
+// The anthropic wire repairs both in the form of its own blocks
+// (anthropicMessages). msgs is not written to: the next row of the chain gets
+// it, on whichever wire.
+func answeredToolCalls(msgs []ChatMsg) []ChatMsg {
+	out := make([]ChatMsg, 0, len(msgs))
+	var open, nameless []string // the last calls without an answer yet; the ids given here no result has taken
+	given := 0
+	answerOpen := func() {
+		for _, id := range open {
+			out = append(out, ChatMsg{Role: "tool", Content: orphanToolResult, ToolCallID: id})
+		}
+		open, nameless = nil, nil
+	}
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			if m.ToolCallID == "" && len(nameless) > 0 {
+				m.ToolCallID, nameless = nameless[0], nameless[1:]
+			}
+			if i := slices.Index(open, m.ToolCallID); i >= 0 {
+				open = slices.Delete(open, i, i+1)
+			}
+			out = append(out, m)
+			continue
+		}
+		answerOpen()
+		m.ToolCalls = slices.Clone(m.ToolCalls)
+		for i := range m.ToolCalls {
+			c := &m.ToolCalls[i]
+			if c.ID == "" {
+				given++
+				c.ID = fmt.Sprintf("ctxcall_%d", given)
+				nameless = append(nameless, c.ID)
+			}
+			open = append(open, c.ID)
+		}
+		out = append(out, m)
+	}
+	answerOpen()
+	return out
+}
+
 // buildStreamBody marshals the request. Deliberately absent fields:
 // tool_choice ("none" emits tool syntax as plain text, "required" is not
 // enforced — E4/E5; "no more tools" means omitting the tools array) and
@@ -288,7 +343,7 @@ type openAIStreamRequest struct {
 func buildStreamBody(model string, msgs []ChatMsg, tools []ToolDef, opts Options, extraBody map[string]any) ([]byte, error) {
 	req := openAIStreamRequest{
 		Model:         model,
-		Messages:      msgs,
+		Messages:      answeredToolCalls(msgs),
 		Stream:        true,
 		StreamOptions: streamOptions{IncludeUsage: true},
 		MaxTokens:     opts.NumPredict,

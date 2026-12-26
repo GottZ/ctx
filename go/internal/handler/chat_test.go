@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/config"
 )
@@ -156,7 +157,7 @@ func TestChatQueryRunnerDelegation(t *testing.T) {
 	caller := &auth.AuthResult{ApiKeyID: "k1", HomeScope: "caller-home", TenantID: "t-caller", ReadScopes: []string{"work", "shared", "caller-home"}, IsValid: true}
 	ctx := context.WithValue(context.Background(), authResultKey, caller)
 
-	res, err := qr.RunQuery(ctx, "work", []string{"work", "shared"}, "dream backoff", 5)
+	res, err := qr.RunQuery(ctx, "work", []string{"work", "shared"}, backends.SensPersonal, "dream backoff", 5)
 	if err != nil {
 		t.Fatalf("RunQuery: %v", err)
 	}
@@ -198,7 +199,7 @@ func TestChatQueryRunnerError(t *testing.T) {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": "synthesis failed"})
 	})
 	qr := &chatQueryRunner{handler: fake}
-	if _, err := qr.RunQuery(context.Background(), "private", []string{"private"}, "q", 5); err == nil {
+	if _, err := qr.RunQuery(context.Background(), "private", []string{"private"}, backends.SensPersonal, "q", 5); err == nil {
 		t.Fatal("RunQuery must return an error when the query envelope carries one")
 	}
 
@@ -208,7 +209,7 @@ func TestChatQueryRunnerError(t *testing.T) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"success": false, "error_code": "quota_exceeded"})
 	})
 	qr = &chatQueryRunner{handler: quota}
-	if _, err := qr.RunQuery(context.Background(), "private", []string{"private"}, "q", 5); err == nil {
+	if _, err := qr.RunQuery(context.Background(), "private", []string{"private"}, backends.SensPersonal, "q", 5); err == nil {
 		t.Fatal("RunQuery must return an error on a 429 quota_exceeded refusal")
 	}
 }

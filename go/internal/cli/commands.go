@@ -328,7 +328,8 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			"types:<a,b> restricts the result to these block types. With the server's\n" +
 			"search.leave_out_never_ranked on, a search with query: and without types:\n" +
 			"leaves out the types query never ranks (checkpoint, system-meta, the\n" +
-			"derived layers); name them here to search them by text.\n\n" +
+			"derived layers); name them here to search them by text. A note on stderr\n" +
+			"then says which types were not searched.\n\n" +
 			"root_session:<id> with types:checkpoint keeps the checkpoint blocks of one\n" +
 			"saved conversation: with query: the passages that match, without it all of\n" +
 			"them, newest first. The id is root_session_id in the metadata of its head.",
@@ -405,10 +406,15 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 				return err
 			}
 			if lines {
-				return printSearchLines(resp)
+				err = printSearchLines(resp)
+			} else {
+				PrintJSON(resp)
+				err = checkEnvelope(resp, envelopeRequired)
 			}
-			PrintJSON(resp)
-			return checkEnvelope(resp, envelopeRequired)
+			if err == nil {
+				noteTypesLeftOut(resp, lines)
+			}
+			return err
 		},
 	}
 	cmd.Flags().BoolVar(&lines, "lines", false, "print one hit per line: id, category, title (tab-separated)")
@@ -444,9 +450,7 @@ func checkFiltersApplied(body map[string]any, resp []byte) error {
 // line, id, category and title tab-separated, after the precedent of `ctx guard
 // list --ids-only`. A failed search prints nothing on stdout, so `| cut -f1`
 // never reads an error body as ids; no hit, no line. A hit's V-11 framing
-// goes to stderr, one line per note, led by the hit's id (framingNotes). So do
-// the types a search without a hit did not look at (filters.types_left_out,
-// #342).
+// goes to stderr, one line per note, led by the hit's id (framingNotes).
 func printSearchLines(resp []byte) error {
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
 		return err
@@ -459,15 +463,9 @@ func printSearchLines(resp []byte) error {
 			Untrusted       bool   `json:"untrusted"`
 			UntrustedOrigin string `json:"untrusted_origin"`
 		} `json:"results"`
-		Filters struct {
-			TypesLeftOut []string `json:"types_left_out"`
-		} `json:"filters"`
 	}
 	if err := json.Unmarshal(resp, &answer); err != nil {
 		return fmt.Errorf("unexpected answer: %s", truncateForError(resp))
-	}
-	if len(answer.Results) == 0 && len(answer.Filters.TypesLeftOut) > 0 {
-		Errorf("no hit; not searched: the types %s (name one with types:<a,b>)", strings.Join(answer.Filters.TypesLeftOut, ", "))
 	}
 	tty := StdoutIsTTY()
 	for _, r := range answer.Results {
@@ -477,6 +475,35 @@ func printSearchLines(resp []byte) error {
 		}
 	}
 	return nil
+}
+
+// noteTypesLeftOut says on stderr which types a text search did not look at
+// (filters.types_left_out, #342) and how to search them, below the answer.
+//
+// stdout stays the answer alone. Where stdout and stderr are one stream (`2>&1`)
+// the note would land in what a reader parses, so it stays away there: from the
+// JSON always, which names the types itself, and from hits of --lines in a pipe
+// (`| cut -f1`). It does stand below the hits in a file, since that is how an
+// agent's shell hands both streams to its model, and the lines name the types
+// nowhere else. Without a hit --lines always said it (v5.103.85).
+func noteTypesLeftOut(resp []byte, lines bool) {
+	var answer struct {
+		Results []json.RawMessage `json:"results"`
+		Filters struct {
+			TypesLeftOut []string `json:"types_left_out"`
+		} `json:"filters"`
+	}
+	if err := json.Unmarshal(resp, &answer); err != nil || len(answer.Filters.TypesLeftOut) == 0 {
+		return
+	}
+	lead := ""
+	if len(answer.Results) == 0 {
+		lead = "no hit; "
+	}
+	if shared, pipe := stderrIsStdout(); shared && (!lines || (pipe && lead == "")) {
+		return
+	}
+	Errorf("%snot searched: the types %s (name one with types:<a,b>)", lead, strings.Join(answer.Filters.TypesLeftOut, ", "))
 }
 
 // ── stats ────────────────────────────────────────────────────────────.

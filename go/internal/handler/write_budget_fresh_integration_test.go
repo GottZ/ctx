@@ -428,6 +428,9 @@ func TestWriteBudgetThatCannotBeReadIsNoBudget(t *testing.T) {
 		{"the owner", f.tn.owner, http.MethodGet, ssBudgetPath},
 		{"the owner", f.tn.owner, http.MethodGet, "/api/settings"},
 		{"the owner", f.tn.owner, http.MethodPut, ssBudgetPath},
+		{"the owner", f.tn.owner, http.MethodGet, "/api/settings/" + settings.OptOutKey},
+		{"the owner", f.tn.owner, http.MethodGet, "/api/settings/" + settings.ScopeFloorKey},
+		{"the owner", f.tn.owner, http.MethodGet, "/api/settings/" + settings.AuditMinKey},
 	} {
 		if code, body := f.inst.do(c.key, c.method, c.path, map[string]any{"value": 9}); code != http.StatusInternalServerError || strings.Contains(body, "100") {
 			t.Errorf("%s, %s %s without a limit to read: %d %s, want 500 and no value", c.who, c.method, c.path, code, body)
@@ -501,13 +504,9 @@ func TestWriteBudgetOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 	if v, _ := scopeRowValue(t, base.pool, settings.WriteBudgetKey, home); v != "5" {
 		t.Errorf("the row at %s is %q, want the 5 of its tenant", home, v)
 	}
-	// It owns its tenant, whose rows it writes by name, and its other settings
-	// stay the ones at its home scope.
+	// It owns its tenant, whose rows it writes by name.
 	a.budgetOK(cross, http.MethodPut, "?scope="+other.home, 4)
 	budgets("the key lowers its own tenant's limit", 4, 1, 4)
-	if code, body := a.do(cross, http.MethodPut, "/api/settings/rerank.blend_weight", map[string]any{"value": 0.6}); code != http.StatusOK {
-		t.Errorf("another key at the home scope: %d %s, want 200", code, body)
-	}
 }
 
 // TestWriteBudgetRowOfAScopeThatMoves: a write of the budget at a scope that
@@ -515,18 +514,28 @@ func TestWriteBudgetOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 // nothing: the row holds for every key of the tenant that owns the scope now
 // (review of PR #794). The move is the UPDATE an operator makes in SQL, and it
 // is open when the request finds the owner. The caller names the scope (the
-// owner, a server-admin) or is homed there (an admin).
+// owner, a server-admin) or is homed there (an admin). The same on a floor and
+// on the archive's opt-out, whose rows hold for the whole tenant too. The
+// answer names the move; the tenant is not being deleted.
 func TestWriteBudgetRowOfAScopeThatMoves(t *testing.T) {
 	a, base := newSSAPI(t)
 	ctx := context.Background()
 	other := a.tenant("ssb")
-	for i, c := range []struct{ who, method string }{
-		{"owner", http.MethodPut}, {"owner", http.MethodDelete},
-		{"operator", http.MethodPut}, {"operator", http.MethodDelete},
-		{"admin", http.MethodPut}, {"admin", http.MethodDelete},
+	const budget = settings.WriteBudgetKey
+	for i, c := range []struct {
+		who, method, key string
+		value            any
+	}{
+		{"owner", http.MethodPut, budget, 5}, {"owner", http.MethodDelete, budget, 5},
+		{"operator", http.MethodPut, budget, 5}, {"operator", http.MethodDelete, budget, 5},
+		{"admin", http.MethodPut, budget, 5}, {"admin", http.MethodDelete, budget, 5},
+		{"owner", http.MethodDelete, settings.ScopeFloorKey, `{"ssm:x":"personal"}`}, {"admin", http.MethodPut, settings.ScopeFloorKey, `{"ssm:x":"personal"}`},
+		{"admin", http.MethodDelete, settings.AuditMinKey, "internal"}, {"admin", http.MethodPut, settings.OptOutKey, true},
+		{"admin", http.MethodPut, "scheduler.home_scope", "ssm"}, {"admin", http.MethodDelete, "webhook.rate_limit", 5},
 	} {
 		tn := a.tenant(fmt.Sprintf("ssm%d", i))
-		a.budgetOK(tn.admin, http.MethodPut, "", 5)
+		a.setting(tn.admin, http.MethodPut, c.key, "", c.value)
+		held, _ := scopeRowValue(t, base.pool, c.key, tn.side)
 		key, query := map[string]string{"owner": tn.owner, "operator": ssOperatorKey, "admin": tn.admin}[c.who], "?scope="+tn.side
 		if c.who == "admin" {
 			query = ""
@@ -544,7 +553,7 @@ func TestWriteBudgetRowOfAScopeThatMoves(t *testing.T) {
 		}
 		done := make(chan answer, 1)
 		go func() {
-			code, body := a.do(key, c.method, ssBudgetPath+query, map[string]any{"value": 7})
+			code, body := a.do(key, c.method, "/api/settings/"+c.key+query, map[string]any{"value": c.value})
 			done <- answer{code, body}
 		}()
 		// Until the write waits for the move, or answered without it.
@@ -574,11 +583,11 @@ func TestWriteBudgetRowOfAScopeThatMoves(t *testing.T) {
 			g := <-done
 			got = &g
 		}
-		if got.code != http.StatusConflict {
-			t.Errorf("%s %s into a scope that moved: %d %s, want 409", c.who, c.method, got.code, got.body)
+		if got.code != http.StatusConflict || !strings.Contains(got.body, scopeLeftTenantMsg) || strings.Contains(got.body, "deleted") {
+			t.Errorf("%s %s of %s into a scope that moved: %d %s, want 409 naming the move", c.who, c.method, c.key, got.code, got.body)
 		}
-		if v, _ := scopeRowValue(t, base.pool, settings.WriteBudgetKey, tn.side); v != "5" {
-			t.Errorf("%s %s into a scope that moved: the row is %q, want the 5 it held", c.who, c.method, v)
+		if v, _ := scopeRowValue(t, base.pool, c.key, tn.side); v != held {
+			t.Errorf("%s %s of %s into a scope that moved: the row is %q, want the %s it held", c.who, c.method, c.key, v, held)
 		}
 	}
 }
