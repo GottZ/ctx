@@ -29,12 +29,12 @@ describe('phaseAfterFailure', () => {
 // The card names the level its block is stored at, and says so in one sentence
 // when the conversation is why (issue #750).
 describe('the level on the card', () => {
-  const text = (sensitivity: string, without: string | undefined, conversation: string): string =>
+  const text = (sensitivity: string, without: string | undefined, conversation: string, stored?: string): string =>
     render(ConfirmCard, {
       props: {
         staged: {
           payload_hash: '0123456789abcdef', op: 'update', scope: 's', category: 'c', title: 't', content_preview: '', content_chars: 0,
-          expires_at: null, sensitivity, sensitivity_without: without,
+          expires_at: null, sensitivity, sensitivity_without: without, stored,
         },
         conversation,
       },
@@ -53,6 +53,12 @@ describe('the level on the card', () => {
     const t = text(sensitivity, without, conversation)
     expect(t).toContain('sensitivity credentials')
     expect(t).toContain('The level of this conversation; without it the block would be at internal.')
+  })
+
+  it('shows the level the server kept of the confirm when the conversation is loaded again', () => {
+    const t = text('internal', undefined, 'credentials', 'internal')
+    expect(t).toContain('sensitivity internal')
+    expect(t).not.toContain('conversation')
   })
 
   it('keeps the level the confirm answered when the conversation rises later', () => {

@@ -42,7 +42,7 @@
 
   // The level the block is stored at (issue #750).
   const at = $derived(cardLevel(staged, conversation))
-  const level = $derived(storedAt[staged.payload_hash] ?? at.level)
+  const level = $derived(storedAt[staged.payload_hash] ?? staged.stored ?? at.level)
 
   const expiry = $derived.by(() => {
     if (!staged.expires_at) return 'never expires'

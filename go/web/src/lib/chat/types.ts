@@ -138,6 +138,9 @@ export interface StagedWriteInfo {
   // absent when that raised nothing (issue #750).
   sensitivity: string
   sensitivity_without?: string
+  // Not of the card: metadata.stored_sensitivity of the stored tool message,
+  // the level its confirm stored the block at (render.ts).
+  stored?: string
   content_preview: string
   content_chars: number
   expires_at: string | null

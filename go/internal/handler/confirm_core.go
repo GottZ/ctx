@@ -396,8 +396,26 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 	switch out.Kind {
 	case confirmExecGone, confirmExecRejected, confirmExecDrift:
 		refuseCard(ctx, pool, card)
+	case confirmOK:
+		noteCardLevel(ctx, pool, cw, payloadHash, out.Block)
 	}
 	return out
+}
+
+// noteCardLevel keeps on the card in its conversation the level its confirm
+// stored the block at (store.NoteStagedStored, issue #750), for a client that
+// loads the conversation again. The write is committed: this runs detached from
+// the client, and without it the card shows what the conversation gives it, as
+// before.
+func noteCardLevel(ctx context.Context, pool *pgxpool.Pool, cw store.CanonicalWrite, payloadHash string, block *store.Block) {
+	if cw.ChatSession == "" || block == nil {
+		return
+	}
+	ctx, cancel := followUpContext(ctx)
+	defer cancel()
+	if err := store.NoteStagedStored(ctx, pool, cw.ChatSession, payloadHash, backends.Sensitivity(block.Sensitivity)); err != nil {
+		slog.Warn("confirm: the stored level could not be kept on the card", "error", err, "block_id", block.ID)
+	}
 }
 
 // executeStaged runs the card's op. Each arm hands card.spend(ctx) to the one
