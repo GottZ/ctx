@@ -255,10 +255,17 @@ func (f *packFixture) nothingPacked(t testing.TB) {
 // nothing.
 func TestPackADay(t *testing.T) {
 	f := newPackFixture(t)
-	f.seed(t, 230) // three pages
+	ids := f.seed(t, 330) // three groups of 110 rows: each ends its pages by their number
+	// Rows the plan takes for large ones, and a column of no bytes at all.
+	if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive SET stored_bytes = 9 << 20 WHERE id = ANY($1::uuid[])`, []string{ids[1], ids[4], ids[7], ids[10], ids[100]}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive SET response_z = '' WHERE id = $1::uuid`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
 	before := f.table(t)
 	res := f.pack(t, testHooks{})
-	if res.AlreadyPacked || res.State != "packed" || res.Rows != 230 || res.Run == nil || res.Run.Attempts != 1 || res.Place != f.dir {
+	if res.AlreadyPacked || res.State != "packed" || res.Rows != 330 || res.Run == nil || res.Run.Attempts != 1 || res.Place != f.dir {
 		t.Errorf("result %+v", res)
 	}
 	if !strings.HasPrefix(res.File, "2026-12-10.p1.g1.") || !strings.HasSuffix(res.File, ".ctxarc") {
@@ -276,10 +283,10 @@ func TestPackADay(t *testing.T) {
 	if idx.Filters != nil || idx.Archive.ID != res.ID || idx.Migration == 0 || idx.CtxVersion == "" || idx.File.Version != 2 {
 		t.Errorf("header %+v", idx)
 	}
-	if want := map[string]int64{f.key: 115}; !reflect.DeepEqual(idx.APIKeys, want) {
+	if want := map[string]int64{f.key: 165}; !reflect.DeepEqual(idx.APIKeys, want) {
 		t.Errorf("API keys %v, want %v", idx.APIKeys, want)
 	}
-	if want := map[string]int64{f.consumer: 58}; !reflect.DeepEqual(idx.Consumers, want) || idx.RowsWithoutLog != 0 || idx.RowsWithoutCaller != 57 {
+	if want := map[string]int64{f.consumer: 83}; !reflect.DeepEqual(idx.Consumers, want) || idx.RowsWithoutLog != 0 || idx.RowsWithoutCaller != 82 {
 		t.Errorf("consumers %v (want %v), without log %d, without caller %d", idx.Consumers, want, idx.RowsWithoutLog, idx.RowsWithoutCaller)
 	}
 
@@ -338,7 +345,7 @@ func TestPackADay(t *testing.T) {
 		t.Fatalf("report %+v", report)
 	}
 	file1 := report.Files[0]
-	if m := file1.Matches; m.APIKeyID[f.key] != 115 || !slices.Equal(m.BlockID, []string{f.blockA}) || m.TenantID[f.b] != 77 || !reflect.DeepEqual(m.Scope["pk-gone"], map[string]int64{"": 76}) ||
+	if m := file1.Matches; m.APIKeyID[f.key] != 165 || !slices.Equal(m.BlockID, []string{f.blockA}) || m.TenantID[f.b] != 110 || !reflect.DeepEqual(m.Scope["pk-gone"], map[string]int64{"": 110}) ||
 		!file1.Reachable || file1.OnlyInFile || file1.Name != res.File || file1.Copies[0].CheckedAt == nil {
 		t.Errorf("report %+v", file1)
 	}
