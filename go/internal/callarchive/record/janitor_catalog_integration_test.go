@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -197,7 +199,7 @@ func TestJanitorAndFiles(t *testing.T) {
 					if !slices.Equal(left, want) || len(f.asked) != 0 || s.DaysKept != 1 || s.DropsSkipped != 0 {
 						t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
 					}
-					f.because(t, s, map[bool]string{true: "pack it again", false: "NO copy of it is left"}[with])
+					f.because(t, s, map[bool]string{true: "pack the day again", false: "NO copy of it is left"}[with])
 				}
 				for _, says := range []string{"waits to be packed again", "is due to be dropped and stays"} {
 					if n := strings.Count(log.String(), says); n != 1 {
@@ -366,7 +368,7 @@ func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
 				t.Errorf("%d warnings in three runs, want one a day:\n%s", n, log.String())
 			}
 			if with {
-				if strings.Contains(says[60]+says[20], "no archive.cold_dir") {
+				if strings.Contains(says[60]+says[20], "no archive.cold_dir") || !strings.Contains(says[20], "the files of attempt 00000000-0000-4000-8000-00000000abcd, is not cleared") {
 					t.Errorf("an instance that has the directory: %v", says)
 				}
 			} else {
@@ -383,6 +385,16 @@ func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
 					t.Errorf("given up: %v, left %v", says, f.ages(t))
 				}
 				return
+			}
+			// Without a row in the table there is nothing to pack, and what the run left counts.
+			if _, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), $1, $2, 'packing', gen_random_uuid())`, day(10), day(9)); err != nil {
+				t.Fatal(err)
+			}
+			if says = f.owed(t, f.janitor(t)); !strings.Contains(says[10], "nothing is left to pack. The table has no row of the day") || strings.Contains(says[10], "call-archive-offload") {
+				t.Errorf("a day without a row: %v", says)
+			}
+			if _, err := f.pool.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE range_start = $1`, day(10)); err != nil {
+				t.Fatal(err)
 			}
 			// Packed, it waits no more; and one that loses its last row goes.
 			if _, err := f.pool.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'packed', generation = 1 WHERE range_start = $1`, day(60)); err != nil {
@@ -401,6 +413,28 @@ func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
 				t.Errorf("nothing is left of the other: %v", says)
 			}
 		})
+	}
+}
+
+// TestAnOwedDayIsNamedInAnyTimeZone: an archive's day has 24 hours, that of the session
+// 23 where the clocks go forward. All rows of this one came in the last of them.
+func TestAnOwedDayIsNamedInAnyTimeZone(t *testing.T) {
+	ctx := context.Background()
+	f := newCatalogFixture(t, true)
+	conf := f.pool.Config()
+	conf.ConnConfig.RuntimeParams["timezone"] = "Europe/Berlin"
+	pool, err := pgxpool.NewWithConfig(ctx, conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	at := time.Date(2026, 3, 29, 0, 0, 0, 0, time.UTC)
+	testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: at, State: "packing"})
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'jd', '{jd}')`, at.Add(23*time.Hour+30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if days, err := store.OwedArchiveDays(ctx, pool, nil, nil); err != nil || len(days) != 1 || !days[0].Day.Equal(at) {
+		t.Errorf("%+v, %v", days, err)
 	}
 }
 
@@ -494,7 +528,10 @@ func TestAPackingThatBeginsWhileTheDropWaits(t *testing.T) {
 				}
 			}
 			if readerHolds {
-				if _, err := f.pool.Exec(ctx, enter, day(60), day(59)); err != nil {
+				// The janitor waits for the day, and keeps nobody from the catalog for that.
+				soon, stop := context.WithTimeout(ctx, record.LockWait/4)
+				defer stop()
+				if _, err := f.pool.Exec(soon, enter, day(60), day(59)); err != nil {
 					t.Fatal(err)
 				}
 			}

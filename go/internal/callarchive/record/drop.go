@@ -250,7 +250,6 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 		return false, false, fmt.Errorf("call archive: janitor: drop chunks: %w", err)
 	}
 	delete(r.kept, d.start)
-	r.owed = slices.DeleteFunc(r.owed, d.is)
 	r.cnt.chunksDropped.Add(1)
 	var n int64
 	if d.file == "" { // what a file holds is not lost

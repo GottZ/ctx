@@ -117,7 +117,9 @@
 // it in its order. A run never holds it while it reads or writes files.
 //
 // Of a published file the erase lock comes before its catalog row, and both
-// before the chunk. A deletion holds the first and asks for the second (the key
+// before the chunk. Behind the erase lock the janitor takes the chunk of a day that has
+// no file first, and then closes the catalog to writers (record, dropUnpacked): who has
+// a row of it to write by then waits for neither. A deletion holds the first and asks for the second (the key
 // its orders refer to); one that waited for the lock behind a chunk that is
 // being dropped would not see the rows that are put back.
 //

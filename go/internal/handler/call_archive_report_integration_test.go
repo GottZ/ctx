@@ -120,7 +120,7 @@ func TestCallArchiveReport(t *testing.T) {
 	// Every day that waits for its packing, one that is cleared with them, with what this
 	// instance can do about it. Not one outside of the question.
 	owed := day.AddDate(0, 0, 5)
-	for _, at := range []time.Time{owed, day.AddDate(0, 0, 8)} {
+	for _, at := range []time.Time{owed, day.AddDate(0, 0, -1), day.AddDate(0, 0, 8)} {
 		testdb.PutColdFile(t, pool, testdb.ColdFile{Day: at, State: "packing"})
 		if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'car', '{car-b}')`, at.Add(time.Hour)); err != nil {
 			t.Fatal(err)
@@ -132,7 +132,7 @@ func TestCallArchiveReport(t *testing.T) {
 			h.SetCallArchivePacker(packerFunc(nil))
 			defer h.SetCallArchivePacker(nil)
 		}
-		_, body = call(server, "call-archive-report", "", map[string]any{"scope": "car-a", "until": day.AddDate(0, 0, 7)})
+		_, body = call(server, "call-archive-report", "", map[string]any{"scope": "car-a", "since": day.AddDate(0, 0, 1), "until": day.AddDate(0, 0, 7)})
 		report, _ = body["report"].(map[string]any)
 		days, _ := report["owed_days"].([]any)
 		if len(days) != 3 {

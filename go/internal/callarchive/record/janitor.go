@@ -197,8 +197,8 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 
 // findOwed reads the days whose packing was begun and has no file (r.owed). Each is
 // named in the log when this instance sees it for the first time, long before it is
-// due: until it is packed it takes the room of new rows. Not while a run is at work,
-// which can be its packing.
+// due: until it is packed it takes the room of new rows. Not one with an attempt while a
+// run is at work, which can be its packing.
 func (r *Recorder) findOwed(ctx context.Context, pool *pgxpool.Pool, catalog bool) error {
 	if !catalog {
 		return nil

@@ -345,6 +345,37 @@ func TestAStoppedPackingBetweenTwoAttempts(t *testing.T) {
 	}
 }
 
+// TestAStoppedPackingTakesBackItsOwnEntryAlone: a run has lost its lock in its second
+// attempt, and another instance has cleared that one: the day is owed a file. The first
+// run ends with its error then, and that entry is not the one it had left.
+func TestAStoppedPackingTakesBackItsOwnEntryAlone(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	other := must(pgxpool.New(ctx, f.dsn))
+	defer other.Close()
+	round := 0
+	_, err := Pack(ctx, f.options(testHooks{after: func(n int, _ attempt) error {
+		switch {
+		case n == 1:
+			if round++; round == 2 {
+				f.loseTheLock(t)
+				o := f.options(testHooks{})
+				o.Pool = other
+				if _, err := Tidy(ctx, o); err != nil {
+					t.Error(err)
+				}
+			}
+		case n == 5 && round == 1:
+			f.clear(t, "pk-b")
+		}
+		return nil
+	}}), packDay)
+	if got := f.catalog(t); err == nil || round != 2 || !slices.Equal(got, []string{"archive p1 g0 packing rows=?"}) {
+		t.Errorf("after %v in round %d: catalog %q", err, round, got)
+	}
+}
+
 // stops is a disk that says when a file is removed.
 type stops struct {
 	disk

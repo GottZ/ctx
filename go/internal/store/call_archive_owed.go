@@ -26,8 +26,11 @@ type OwedArchiveDay struct {
 	Since time.Time `json:"since"`
 	// Attempt is that of a packing that nobody has cleared; its files are named after it.
 	Attempt *string `json:"attempt,omitempty"`
-	// Working: a run over the archive's files is at work, and can be that packing.
+	// Working: Attempt is there and a run over the archive's files is at work, which can be
+	// that packing. Between two attempts of its own a run leaves the day for some
+	// milliseconds as a stopped one does.
 	Working bool `json:"-"`
+	inTable bool // the table has rows of it
 	// Reason is why the day stays, and what to do about it (Explain).
 	Reason string `json:"reason" db:"-"`
 }
@@ -58,14 +61,11 @@ func OwedArchiveDays(ctx context.Context, q interface {
 	}
 	days := []OwedArchiveDay{}
 	for _, d := range found {
-		some := d.Attempt != nil
-		if !some {
-			if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive WHERE created_at >= $1 AND created_at < $1 + interval '1 day')`, d.Day).Scan(&some); err != nil {
-				return nil, fmt.Errorf("store: the rows of an owed day: %w", err)
-			}
+		d.Day = d.Day.UTC() // of 24 hours, whatever the zone of the session has
+		if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive WHERE created_at >= $1 AND created_at < $2)`, d.Day, d.Day.AddDate(0, 0, 1)).Scan(&d.inTable); err != nil {
+			return nil, fmt.Errorf("store: the rows of an owed day: %w", err)
 		}
-		if some {
-			d.Day = d.Day.UTC()
+		if d.inTable || d.Attempt != nil {
 			days = append(days, d)
 		}
 	}
@@ -80,21 +80,27 @@ func PackCommand(day time.Time) string {
 // Explain writes d.Reason for an instance that has archive.cold_dir, or has not. kept
 // are the finished files of stopped attempts that it knows to stay, by attempt.
 func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.KeptFile) {
-	const stays = "neither archive.retention_days nor archive.max_bytes takes it out of the table before it is packed, and it goes on counting against archive.max_bytes, at which the archive records nothing new"
-	var file callarchive.KeptFile
-	if d.Attempt != nil {
-		file = kept[*d.Attempt]
+	stays := "Until then neither archive.retention_days nor archive.max_bytes takes it out of the table, and it goes on counting against archive.max_bytes, at which the archive records nothing new"
+	then := fmt.Sprintf("pack the day again (%s)", PackCommand(d.Day))
+	if !d.inTable {
+		stays, then = "The table has no row of the day, so what the run left can be the only copy", "nothing is left to pack"
 	}
-	switch {
+	var attempt string
+	if d.Attempt != nil {
+		attempt = *d.Attempt
+	}
+	switch file := kept[attempt]; {
 	case file.File != "":
-		d.Reason = fmt.Sprintf("its packing was stopped and has left the file %s, which stays: %s. When these rows are in the table again, or somebody has looked at the file and removed it, pack the day again (%s). Until then %s", file.File, file.Reason, PackCommand(d.Day), stays)
+		d.Reason = fmt.Sprintf("its packing was stopped and has left the file %s, which stays: %s. When these rows are in the table again, or somebody has looked at the file and removed it, %s. %s", file.File, file.Reason, then, stays)
 	case d.Working:
-		d.Reason = "a packing run has it open, or a stopped one had while another is at work now, which clears that: " + stays
+		d.Reason = "a packing run has it open, or a stopped one had while another is at work now, which clears that. " + stays
+	case directory && attempt != "":
+		d.Reason = fmt.Sprintf("its packing was stopped, and what that left, the files of attempt %s, is not cleared: the log says why. Once it is, %s. %s", attempt, then, stays)
 	case directory:
-		d.Reason = fmt.Sprintf("its packing was stopped, and no file that the catalog knows has it: pack it again (%s). Until then %s", PackCommand(d.Day), stays)
-	case d.Attempt != nil:
-		d.Reason = fmt.Sprintf("its packing was stopped, and this instance has no archive.cold_dir, so it can neither clear what that left nor pack the day. The files of attempt %s can be the only copy of rows: set CTX_ARCHIVE_COLD_DIR to their directory, here or at another instance, and pack the day again there (%s). Until then %s", *d.Attempt, PackCommand(d.Day), stays)
+		d.Reason = fmt.Sprintf("its packing was stopped, and no file that the catalog knows has it: %s. %s", then, stays)
+	case attempt != "":
+		d.Reason = fmt.Sprintf("its packing was stopped, and this instance has no archive.cold_dir, so it can neither clear what that left nor pack the day. The files of attempt %s can be the only copy of rows: set CTX_ARCHIVE_COLD_DIR to their directory, here or at another instance; once they are cleared, %s. %s", attempt, then, stays)
 	default:
-		d.Reason = fmt.Sprintf("its packing was stopped, no file that the catalog knows has it, and this instance has no archive.cold_dir to pack it in: set CTX_ARCHIVE_COLD_DIR, here or at another instance, and pack the day again there (%s). Until then %s. To give the day up, so that it goes for its age or size and NO copy of it is left anywhere: DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND part = 1 AND range_start = '%sZ'", PackCommand(d.Day), stays, d.Day.UTC().Format(time.DateOnly))
+		d.Reason = fmt.Sprintf("its packing was stopped, no file that the catalog knows has it, and this instance has no archive.cold_dir to pack it in: set CTX_ARCHIVE_COLD_DIR, here or at another instance, and %s there. %s. To give the day up, so that it goes for its age or size and NO copy of it is left anywhere: DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND part = 1 AND range_start = '%sZ'", then, stays, d.Day.UTC().Format(time.DateOnly))
 	}
 }
