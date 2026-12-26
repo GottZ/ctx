@@ -1145,11 +1145,7 @@ class WorkspaceTxn:
     def _ours_by_content(self, p: _Prepared, path: Path) -> bool:
         """A snapshot of format 1 carries no file identity: a file at ``path`` counts as this step's only when it is
         a regular file holding the packed content (never just because something exists there)."""
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            return False
-        if not stat.S_ISREG(st.st_mode):
+        if os.path.islink(path) or not os.path.isfile(path):
             return False
         return sha256_file(path) == object_manifest(self.store, p.pack_item.get("object")).sha256
 

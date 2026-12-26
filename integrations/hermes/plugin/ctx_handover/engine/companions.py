@@ -183,13 +183,23 @@ def in_use(partner: bytes) -> bool:
 Stamp = tuple[int, int, int]
 
 
-def stamp(path: str | bytes | os.PathLike) -> Stamp | None:
-    """Size, time and inode of a file; None when it is gone by now: a program has just ended its transaction."""
+@contextlib.contextmanager
+def gone() -> Iterator[None]:
+    """For what is only done with a file that is there: it may have gone, or its folder is something else by now, a file
+    or a link that leads to itself. Every other error is one."""
     try:
+        yield
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise
+
+
+def stamp(path: str | bytes | os.PathLike) -> Stamp | None:
+    """Size, time and inode of a file; None when there is none (``gone``): a program has just ended its transaction."""
+    with gone():
         st = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    return st.st_size, st.st_mtime_ns, st.st_ino
+        return st.st_size, st.st_mtime_ns, st.st_ino
+    return None
 
 
 def stamps(root: str | os.PathLike, paths: Iterable[bytes]) -> set[Stamp | None]:
