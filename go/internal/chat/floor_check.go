@@ -106,6 +106,24 @@ func (ex *Executor) CheckFloor(ctx context.Context, msgs []store.ChatMessage, re
 	return check
 }
 
+// MayBeBelow reports whether a history of a session that reads readScopes can
+// hold a result CheckFloor finds below its floor, or finds the floor
+// unreadable: one of readScopes has a floor above route, or their floor cannot
+// be read. False means that CheckFloor is ok over every history (a result takes
+// a scope of readScopes and no other), so a caller that has not read the
+// history need not.
+func (ex *Executor) MayBeBelow(ctx context.Context, readScopes []string, route backends.Sensitivity) bool {
+	if ex.floor == nil {
+		return false
+	}
+	apply, err := ex.floor(ctx, readScopes)
+	if err != nil {
+		return true
+	}
+	check := FloorCheck{Route: route}
+	return check.count(readScopes, apply)
+}
+
 // count notes the scopes among of whose floor (apply) is above the check's
 // Route, and reports whether there is one.
 func (c *FloorCheck) count(of []string, apply func(backends.Sensitivity, string) backends.Sensitivity) bool {

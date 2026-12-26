@@ -483,7 +483,7 @@ func (h *ChatHandler) HandleListSessions(w http.ResponseWriter, r *http.Request)
 }
 
 // HandleGetSession returns one session + its messages (full tool-result
-// contents) and the floor check of the whole history (floorCheck). Gated by
+// contents) and the floor check of the whole history (floorChecker). Gated by
 // read_scopes ⊆ caller (§3.1) → 404 on miss. Pagination is additive:
 // ?after_seq=N&limit=M (default = all).
 func (h *ChatHandler) HandleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -506,9 +506,16 @@ func (h *ChatHandler) HandleGetSession(w http.ResponseWriter, r *http.Request) {
 	afterSeq := atoiDefault(r.URL.Query().Get("after_seq"), 0)
 	limit := atoiDefault(r.URL.Query().Get("limit"), 0)
 	msgs, err := store.ListMessages(r.Context(), h.pool, sess.ID, afterSeq, limit)
+	checker, route := h.floorChecker(r.Context(), sess)
 	all := msgs
 	if err == nil && (afterSeq > 0 || limit > 0) {
-		all, err = store.ListMessages(r.Context(), h.pool, sess.ID, 0, 0)
+		// A page: the rest of the history is read only where one of its
+		// results can be below the floor (issue #750), so that a page costs
+		// its own size and not the session's.
+		all = nil
+		if checker.MayBeBelow(r.Context(), sess.ReadScopes, route) {
+			all, err = store.ListMessages(r.Context(), h.pool, sess.ID, 0, 0)
+		}
 	}
 	if err != nil {
 		logRequestError(r.Context(), "chat: list messages", "error", err, "request_id", RequestIDFromContext(r.Context()))
@@ -516,16 +523,16 @@ func (h *ChatHandler) HandleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "session": viewOf(*sess), "messages": messageViewsOf(msgs),
-		"floor_check": h.floorCheck(r.Context(), sess, all)})
+		"floor_check": checker.CheckFloor(r.Context(), all, sess.ReadScopes, route)})
 }
 
-// floorCheck reads a session's stored tool results against today's floor
-// (issue #750, chat.FloorCheck) for the status line of the web chat: the
-// next turn sends the history at max(request, session high-water mark),
+// floorChecker is what reads a session's stored tool results against today's
+// floor (issue #750, chat.FloorCheck) for the status line of the web chat, and
+// the level it reads them for: the next turn sends the history at max(request, session high-water mark),
 // the request's level being pool.default_query_sensitivity, the one a turn
 // without a sensitivity takes (HandleStream); the floor is the one a new
 // tool result of that turn is raised to (toolFloor).
-func (h *ChatHandler) floorCheck(ctx context.Context, sess *store.ChatSession, msgs []store.ChatMessage) chat.FloorCheck {
+func (h *ChatHandler) floorChecker(ctx context.Context, sess *store.ChatSession) (*chat.Executor, backends.Sensitivity) {
 	route := sess.MaxSensitivity
 	var floor chat.FloorFunc
 	if h.cfg != nil {
@@ -533,7 +540,7 @@ func (h *ChatHandler) floorCheck(ctx context.Context, sess *store.ChatSession, m
 		route = backends.MaxSensitivity(route, cfg.Pool.DefaultQuerySensitivity)
 		floor = h.toolFloor(cfg)
 	}
-	return chat.NewExecutor(h.pool, nil, 0).WithFloor(floor).CheckFloor(ctx, msgs, sess.ReadScopes, route)
+	return chat.NewExecutor(h.pool, nil, 0).WithFloor(floor), route
 }
 
 // HandleDeleteSession hard-deletes a session (messages cascade) within the
