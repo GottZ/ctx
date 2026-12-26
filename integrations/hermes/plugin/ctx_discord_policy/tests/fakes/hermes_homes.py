@@ -24,8 +24,18 @@ def install_plugin(target: Path) -> Path:
 
 
 def gateway_ended(home: Path) -> None:
-    """What Hermes' gateway leaves in ``home`` as it ends by itself. A test that lets members in says that one ran, and has none:
-    without a word of it, one may run all the same (``dsp.managed.running.unnamed``)."""
+    """What Hermes' gateway leaves in ``home`` as it ends by itself, and the plugin's record of it: its service set nothing. A test
+    that lets members in says that one ran, and has none: without a word of it, one may run all the same
+    (``dsp.managed.running.unnamed``), and what the next one is started with is not known (``Known.unsure``)."""
+    from dsp import hermes_api
+    from dsp.managed import running
+
+    (home / "gateway.lock").touch()
+    folder = hermes_api.plugin_data_dir(home)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / running.FILENAME).write_text(json.dumps({
+        "pid": 2 ** 22 + 1, "started_at": 1.0, "mark": 1, "system": hermes_api.system_start(), "salt": "", "first": None, "last": {},
+        "lock": (home / "gateway.lock").stat().st_ino, "held": [], "given": {"gates": {}, "named": {}, "managed": None}}), "utf-8")
     (home / "gateway_state.json").write_text(json.dumps({
         "pid": 1, "start_time": 1, "gateway_state": "stopped", "updated_at": datetime.now(timezone.utc).isoformat()}), "utf-8")
 

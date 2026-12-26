@@ -226,7 +226,7 @@ def _asked(root: Path, after: Any) -> tuple[Answer, str]:
 def _answers(root: Path, question: _Question) -> Answer:
     """One process after the other (each has Hermes in memory, about 200 MB), until one says that somebody gets in anew or gives
     no answer."""
-    from . import checker, running
+    from . import checker
 
     states: list[dict[str, Any]] = []
     with hermes_api.as_written_folder() as folder:
@@ -245,7 +245,7 @@ def _answers(root: Path, question: _Question) -> Answer:
                 process.end()
             if told.answer is None:
                 why = str(told.why).replace(str(home), "its folder")
-                return Answer(unknown=f"{why}. Do it again; where that does not help: {running.BY_HAND}")
+                return Answer(unknown=f"{why}. Do it again. {hermes_api.BY_HAND}")
             states.append(told.answer["after"])
             anew = told.answer["after"]["everyone"]
             if anew and not (view.as_connected and told.answer["before"]["everyone"]):

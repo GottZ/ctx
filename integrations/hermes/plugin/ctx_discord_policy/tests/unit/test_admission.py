@@ -22,7 +22,7 @@ from dsp.managed.admission import Answer
 from dsp.managed.apply import Refused, configuration_lock
 from dsp.managed.liveness import GatewayStart, gateway_start, in_force
 
-NO_ANSWER = Answer(unknown=f"its process ended with status 1. {running.BY_HAND}")
+NO_ANSWER = Answer(unknown=f"its process ended with status 1. {hermes_api.BY_HAND}")
 
 
 @pytest.fixture
@@ -624,7 +624,7 @@ def test_what_the_record_of_the_last_gateway_does_not_say_is_not_known(gateway, 
         elif change:
             path.write_text(change, encoding="utf-8")
     known = _known(gateway, start=NONE)
-    assert says in known.unsure and "tart the gateway" in known.unsure and "by hand" in known.unsure
+    assert says in known.unsure and "tart the gateway" in known.unsure and "Where that is not possible" in known.unsure and "by hand" in known.unsure
     assert known.given["OPS"] is None and "or delete" not in known.unsure
     if callable(change) and "managed" in (record.get("given") or {}):
         assert known.given["DISCORD_ALLOWED_USERS"] == "3"
@@ -660,8 +660,15 @@ def test_a_variable_on_the_way_to_what_lets_people_in_counts(gateway, monkeypatc
     with pytest.raises(hermes_api.HermesUnavailable, match="was started with EVERY"):
         running.known(gateway.root, NONE, names, way)
     (hermes_api.plugin_data_dir(gateway.root) / running.FILENAME).unlink()
-    with pytest.raises(hermes_api.HermesUnavailable, match="left no record.*names EVERY"):
+    with pytest.raises(hermes_api.HermesUnavailable, match="left no record.*Start the gateway"):
         running.known(gateway.root, NONE, names, way)
+
+
+def test_a_configuration_that_is_no_block_leaves_the_gateway_its_record(gateway):
+    path = hermes_api.plugin_data_dir(gateway.root) / running.FILENAME
+    (gateway.root / "config.yaml").write_text("discord: [\n  allow_all_users: ${EVERY}\n", encoding="utf-8")
+    running.record(gateway.root)
+    assert set(json.loads(path.read_text(encoding="utf-8"))["given"]["named"]) == {"EVERY"}
 
 
 @pytest.fixture
@@ -1041,3 +1048,16 @@ def test_each_gateway_is_an_answer_of_its_own(world, monkeypatch, now, next_star
     views = [hermes_api.View({"OPS": "3", "X": "y"}, {"DISCORD_ALLOWED_USERS": "2"}, of, connected) for of in (hermes_api.UNSCOPED, None)]
     answer = admission._answers(world.root, admission._Question({}, frozenset({"OPS"}), views, ""))
     assert answer.anew == anew and answer.everyone == "'*'"
+
+
+def test_a_record_of_the_plugin_that_may_not_be_looked_at_is_not_an_empty_one(tmp_path, monkeypatch):
+    """Python 3.14 calls such a file none. A FIFO in its place holds nobody up."""
+    def refused(path, limit=None):
+        raise PermissionError(13, "no", str(path))
+    assert ledger.load(tmp_path) == ledger.empty()
+    os.mkfifo(tmp_path / ledger.FILENAME)
+    with pytest.raises(ledger.LedgerError, match="cannot be read"):
+        ledger.load(tmp_path)
+    monkeypatch.setattr(hermes_api, "read_small", refused)
+    with pytest.raises(ledger.LedgerError, match="cannot be read"):
+        ledger.load(tmp_path)

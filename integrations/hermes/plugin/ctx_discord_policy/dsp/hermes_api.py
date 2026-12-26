@@ -806,6 +806,12 @@ def profile_files(home: os.PathLike | str) -> dict[str, str]:
     return {str(k): str(v) for k, v in build_profile_secret_scope(Path(home)).items()}
 
 
+# the way out that is left where it cannot be known what a gateway is started with
+BY_HAND = ("Where that is not possible or does not help, look at what the gateway's service or container sets: DISCORD_ALLOW..., "
+           "GATEWAY_ALLOW..., what config.yaml or .env names, and HERMES_MANAGED_DIR. If nobody gets in by that, take the role "
+           "out of discord.allowed_roles in config.yaml by hand; this command goes on then")
+
+
 def started_with(pid: int) -> dict[str, str]:
     """The environment process ``pid`` was started with. Raises ``HermesUnavailable`` where it cannot be read."""
     try:
@@ -813,11 +819,17 @@ def started_with(pid: int) -> dict[str, str]:
 
         started = dict(psutil.Process(int(pid)).environ())
     except Exception as exc:
-        raise HermesUnavailable(f"the environment of the gateway (process {pid}) cannot be read ({type(exc).__name__}): run "
-                                "this as the gateway's user, or in /policy") from exc
+        raise HermesUnavailable(_unread(pid, type(exc).__name__)) from exc
     if not started:                        # a library that renames its process writes over it
-        raise HermesUnavailable(f"the environment of the gateway (process {pid}) cannot be read (it is empty)")
+        raise HermesUnavailable(_unread(pid, "it is empty"))
     return started
+
+
+def _unread(pid: int, why: str) -> str:
+    if int(pid) == os.getpid():
+        return f"what this process was started with cannot be read ({why}). {BY_HAND}"
+    return (f"the environment of the gateway (process {pid}) cannot be read ({why}): run this as the gateway's user, or in /policy. "
+            f"{BY_HAND}")
 
 
 _GATES = ("DISCORD_ALLOW", "GATEWAY_ALLOW")          # the start of the names Hermes lets people in by
@@ -887,7 +899,8 @@ def named_on_the_way(home: os.PathLike | str, names: Iterable[str], beside: Iter
             lines[name] = f"{lines.get(name, '')}\n{line}"
         places.append(lines)
     left = {*names, *(name for lines in places for name in lines if is_gate(name))}
-    places.append({str(name): value for name, value in read_config_raw(home).items()})
+    with contextlib.suppress(OSError, ValueError, ConfigNotWritable):          # of one that is no block, every name counts already
+        places.append({str(name): value for name, value in read_config_raw(home).items()})
     found: set[str] = set()
     while left:
         name = left.pop()

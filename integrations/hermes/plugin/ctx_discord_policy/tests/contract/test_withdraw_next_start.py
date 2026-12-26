@@ -61,6 +61,7 @@ def _next_start(root: Path, environment: dict) -> bool:  # noqa: F811
 
 def _ran(root: Path, environment: dict) -> None:  # noqa: F811
     """A gateway with the bot, started by its service, as long as it takes to write its record; then its process ends."""
+    (root / "gateway.pid").unlink(missing_ok=True)          # of one whose process was ended: Hermes' start clears it away
     assert GUILD in gateway(root, "paused_outside", NOT_NAMED="1", **environment)["roles"]
 
 

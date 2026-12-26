@@ -214,7 +214,7 @@ def paused_outside(world) -> dict:
     CONNECTION.run(withdraw.start, ROOT, interval=0.1)
     record = hermes_api.plugin_data_dir(ROOT) / running.FILENAME
     until = time.monotonic() + 20
-    while time.monotonic() < until and not record.exists():
+    while time.monotonic() < until and not (record.exists() and json.loads(record.read_text("utf-8"))["pid"] == os.getpid()):
         time.sleep(0.05)
     withdraw.stop(ROOT)
     if "NO_RECORD" in os.environ:
