@@ -1677,6 +1677,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     changed = sorted((f for f in back if f in stays), key=lambda f: (not os.path.lexists(f), f))
     # another program made a database while one was at work with the version that had arrived, and that was away
     away = {f: temp for f, temp in temps.items() if os.path.lexists(temp) and os.path.lexists(f)}
+    away = {f: temp for f, temp in away.items() if not _same_file(temp, f)}
     away = {f: temp for f, temp in away.items() if companions.still_open(temp) or not _ours(temp, meta[f], copy=True)}
     more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
     if changed or more:

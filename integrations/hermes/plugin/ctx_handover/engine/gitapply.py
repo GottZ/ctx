@@ -3330,10 +3330,6 @@ def rollback(
     mine = back.keys()
     if state.mode is DestMode.RETURN and not (partial or opened):
         partial = not _merge_back(git, repo, state, item, back, spec, alt)
-    # with all its parts not for git, which writes a file anew when only the index says that it differs
-    own = companions.groups(repo, opened)
-    there = {one for p, one in own.items() if companions.order(p) and _lstat(os.path.join(os.fsencode(repo), p))}
-    in_use = {p for p, one in own.items() if one in there}
     if state.mode is DestMode.RETURN and (partial or opened) and item is not None:
         out = state.out_state
         assert out is not None  # noqa: S101 - return states carry it
@@ -3341,7 +3337,7 @@ def rollback(
         saved = _save_originals(git, repo, state, foreign, item)
         kept = _keep_changed(git, repo, state.added_paths, opened, spec, alt)
         _release_added(git, repo, state, kept, spec, alt)
-        _reset(git, repo, state, out.worktree_tree, foreign | mine | in_use, spec, alt)
+        _reset(git, repo, state, out.worktree_tree, foreign | mine | _in_use(repo, opened, foreign), spec, alt)
         _store_tree(git, repo, out.index_tree, spec, alt, state.tmp)
         git.run(["read-tree", "--end-of-options", out.index_tree], cwd=repo, spec=spec, env_extra=alt)
         _restage(git, repo, state, spec, alt)
@@ -3354,7 +3350,7 @@ def rollback(
             saved = _save_originals(git, repo, state, foreign, item)
             kept = _keep_changed(git, repo, state.added_paths, opened, spec, alt)
         _release_added(git, repo, state, kept, spec, alt, base=state.h0)
-        _reset(git, repo, state, state.h0, foreign | mine | in_use, spec, alt)
+        _reset(git, repo, state, state.h0, foreign | mine | _in_use(repo, opened, foreign), spec, alt)
     _set_modes(git, repo, state, after=False, but=foreign)
     shutil.rmtree(_step_dir(git, repo, state), ignore_errors=True)
     cmds = []
@@ -3390,6 +3386,16 @@ def rollback(
             path=str(repo),
             count=len(saved),
         )
+
+
+def _in_use(repo: Path, opened: set[bytes], foreign: set[bytes]) -> set[bytes]:
+    """The files of ``opened`` that are not for git, which writes one anew when only the index says that it differs: all
+    of a database that lies there, also a log that has gone since when the database was written to (``foreign``). A log
+    that is not there beside a database as it was before comes back, and so does a database that is away."""
+    root, own = os.fsencode(repo), companions.groups(repo, opened)
+    here = {p for p in own if _lstat(os.path.join(root, p))}
+    there, written = ({own[p] for p in some if companions.order(p)} for some in (here, here & foreign))
+    return {p for p, one in own.items() if one in written or (one in there and p in here)}
 
 
 def _merge_back(
