@@ -231,6 +231,21 @@ func TestRestoredBesideRowsOfTheDay(t *testing.T) {
 			if n := len(f.dayIDs(t)); n != c.of-c.only+map[bool]int{true: 1}[c.drop] || len(catalog) != 1 || !strings.HasPrefix(catalog[0], "archive p1 g0 packing attempt") {
 				t.Fatalf("restored: %d rows of the day, catalog %q: not the case of this test", n, catalog)
 			}
+			// The questions of docs/operations.md: the file is in the first answer when the
+			// catalog knows it, and its attempt in the second.
+			_, doc, _ := strings.Cut(string(must(os.ReadFile("../../../../docs/operations.md"))), "#### Restoring a database that has packed days")
+			_, doc, _ = strings.Cut(doc, "```sql\n")
+			known, open, found := strings.Cut(doc, ";\n")
+			open, _, _ = strings.Cut(open, ";")
+			var names int
+			var day time.Time
+			var attempt string
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM (`+known+`) q`).Scan(&names); err != nil || !found || names != 0 {
+				t.Errorf("the files that the catalog knows: %d %v", names, err)
+			}
+			if err := pool.QueryRow(ctx, open).Scan(&day, &attempt); err != nil || !day.Equal(packDay) || !strings.Contains(res.File, attempt) {
+				t.Errorf("the stopped attempts: %v %s %v", day, attempt, err)
+			}
 			files := f.files(t)
 			stays := func(when string) {
 				t.Helper()
