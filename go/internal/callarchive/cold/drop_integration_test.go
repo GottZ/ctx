@@ -394,7 +394,7 @@ func TestDeletedWhileDropping(t *testing.T) {
 			return nil
 		}})
 		cleared := <-done
-		if cleared.Rows != 1 || cleared.ColdArchives.Matched != 1 || res.LateRows != 2 {
+		if cleared.Rows != 1 || *cleared.ColdArchives != (store.ColdArchives{Matched: 1, Pending: 1}) || res.LateRows != 2 {
 			t.Errorf("the deletion took %+v %+v of %+v", cleared, cleared.ColdArchives, res)
 		}
 		f.once(t, append(ids, other))
@@ -403,13 +403,18 @@ func TestDeletedWhileDropping(t *testing.T) {
 		f := newPackFixture(t)
 		f.seed(t, 12)
 		f.pack(t, testHooks{})
+		rounds := 0
 		o := f.options(testHooks{dropped: func(n int, _ pgx.Tx) error {
 			if n == 3 {
+				rounds++
 				f.exec(t, `UPDATE context_call_archive SET pipeline = pipeline WHERE created_at = $1`, packDay)
 			}
 			return nil
 		}})
 		f.stays(t, o, "keep changing")
+		if rounds != 2 {
+			t.Errorf("gave up after %d rounds, want 2", rounds)
+		}
 	})
 }
 

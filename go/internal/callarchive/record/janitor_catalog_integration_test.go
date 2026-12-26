@@ -98,6 +98,14 @@ func TestJanitorAndFiles(t *testing.T) {
 			t.Errorf("left %v, %+v", left, s)
 		}
 	})
+	t.Run("the file was given up", func(t *testing.T) {
+		f := newCatalogFixture(t, true, 40, 3)
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), State: "expired", Rows: 1})
+		f.setPolicy(age)
+		if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{3}) || s.DaysKept != 0 || len(f.asked) != 0 {
+			t.Errorf("left %v, %+v", left, s)
+		}
+	})
 	for name, limit := range map[string]func(*record.Policy){"by age": age, "by size": size} {
 		t.Run("packed, "+name, func(t *testing.T) {
 			f := newCatalogFixture(t, true, 60, 40, 3)

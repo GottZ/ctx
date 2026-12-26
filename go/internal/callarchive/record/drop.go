@@ -71,9 +71,10 @@ const (
 	// fileLate: a file holds the day, the table has rows that came after it.
 	fileLate = "late"
 
-	// publishedOfSQL is what the catalog has of the days in the range [$1, $2).
+	// publishedOfSQL is what the files of the range [$1, $2) are. One that is
+	// empty or expired is no file any more: its day counts as one without.
 	publishedOfSQL = `SELECT CASE WHEN bool_or(f.state = 'packed') THEN 'packed' ELSE 'late' END
-  FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND f.state <> 'packing' HAVING count(*) > 0`
+  FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND f.state IN ('packed', 'cold') HAVING count(*) > 0`
 	daysSQL = `SELECT c.range_start, c.range_end, coalesce((%s), '') FROM timescaledb_information.chunks c
  WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' ORDER BY c.range_end`
 )
@@ -178,8 +179,8 @@ func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog boo
 // A day no file has goes as it is: that is what a retention and a limit mean.
 // A packed day goes when its file has been read and found whole and holds every
 // row that goes (DropPacked), so nothing of it is lost. Rows that came after
-// the file of their day was read are in no file, and the file says that the day
-// is kept: they stay until a release packs them.
+// the file of their day was read are in no file, and somebody wanted that day
+// kept: they stay until a release packs them.
 func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool, d archiveDay, lost strata, kept map[time.Time]bool) (dropped bool, err error) {
 	switch d.file {
 	case fileLate:
