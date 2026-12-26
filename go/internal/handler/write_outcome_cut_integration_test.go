@@ -44,6 +44,7 @@ import (
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
@@ -1014,14 +1015,14 @@ func TestWriteOutcomeCutRemainingPaths(t *testing.T) {
 		runner := &chatStageRunner{pool: f.pool, cfg: f.cfg.Cfg, blocktypes: f.reg}
 		logs := installRejectLogCapture(t)
 		f.cutDuring(t, "context_pending_writes", func() {
-			_, _, _ = runner.StageWrite(cctx, "i483", "i483 cut chat stage", "staged by the chat", nil, nil)
+			_, _, _ = runner.StageWrite(cctx, chat.StageLevel{}, "i483", "i483 cut chat stage", "staged by the chat", nil, nil)
 		})
 		wantCutUnknown(t, logs, "chat: stage pending write failed", "", false)
 		id := f.seedBlock(t, "i483 cut chat update")
 		content := "changed by the chat"
 		logs = installRejectLogCapture(t)
 		f.cutDuring(t, "context_pending_writes", func() {
-			_, _, _ = runner.StageUpdate(cctx, id, nil, nil, &content, nil, nil)
+			_, _, _ = runner.StageUpdate(cctx, chat.StageLevel{}, id, nil, nil, &content, nil, nil)
 		})
 		wantCutUnknown(t, logs, "chat: stage pending update failed", "", false)
 		f.waitLanded(t, `SELECT count(*)::int FROM context_pending_writes WHERE origin = 'chat' AND op = 'update'`)

@@ -8,6 +8,7 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -21,15 +22,18 @@ type fakeStage struct {
 	reject string
 	err    error
 	calls  int
+	level  StageLevel // of the last call
 }
 
-func (f *fakeStage) StageWrite(_ context.Context, _, _, _ string, _ []string, _ map[string]any) (*StagedWrite, string, error) {
+func (f *fakeStage) StageWrite(_ context.Context, l StageLevel, _, _, _ string, _ []string, _ map[string]any) (*StagedWrite, string, error) {
 	f.calls++
+	f.level = l
 	return f.staged, f.reject, f.err
 }
 
-func (f *fakeStage) StageUpdate(_ context.Context, _ string, _, _, _ *string, _ []string, _ map[string]any) (*StagedWrite, string, error) {
+func (f *fakeStage) StageUpdate(_ context.Context, l StageLevel, _ string, _, _, _ *string, _ []string, _ map[string]any) (*StagedWrite, string, error) {
 	f.calls++
+	f.level = l
 	return f.staged, f.reject, f.err
 }
 
@@ -76,9 +80,9 @@ func TestRunStoreStagesAndCarriesTheCardPayload(t *testing.T) {
 	exp := time.Now().Add(10 * time.Minute).UTC()
 	fs := &fakeStage{staged: &StagedWrite{
 		PayloadHash: "abc123", Op: "store", Scope: "private", Category: "test",
-		Title: "t", Sensitivity: "personal", ContentPreview: "p", ContentChars: 1, ExpiresAt: &exp,
+		Title: "t", Sensitivity: "credentials", TargetSensitivity: "public", ContentPreview: "p", ContentChars: 1, ExpiresAt: &exp,
 	}}
-	ex := NewExecutor(nil, &unitFakeQuery{}, 0).WithStage(fs)
+	ex := NewExecutor(nil, &unitFakeQuery{}, 0).WithStage(fs).At(backends.SensPersonal, "s1")
 
 	out := ex.Run(context.Background(), "", nil, "key1", storeCall(`{"category":"test","title":"t","content":"c"}`))
 	if !out.OK {
@@ -91,10 +95,80 @@ func TestRunStoreStagesAndCarriesTheCardPayload(t *testing.T) {
 		t.Fatalf("model content must carry hash + not-saved note: %s", out.Content)
 	}
 	if string(out.Sensitivity) != "personal" {
-		t.Fatalf("outcome sensitivity = %q, want the resolved stage sensitivity", out.Sensitivity)
+		t.Fatalf("outcome sensitivity = %q, want personal: that of the conversation, not the level a new block takes (issue #750)", out.Sensitivity)
 	}
 	if fs.calls != 1 {
 		t.Fatalf("stage runner calls = %d, want 1", fs.calls)
+	}
+}
+
+// Issue #750: both staging tools hand the stage the level of the conversation
+// their arguments were written from, its id, and the level the model named; an
+// executor nobody told a level counts as credentials, and a level that is none
+// is refused before anything is staged. The outcome of a store is as sensitive
+// as the conversation, or as what the card adds where that is higher.
+func TestStagedWritesCarryTheLevelOfTheConversation(t *testing.T) {
+	calls := map[string]func(args string) llm.ToolCall{
+		"ctx_store":  func(a string) llm.ToolCall { return storeCall(`{"category":"c","title":"t","content":"x"` + a + `}`) },
+		"ctx_update": func(a string) llm.ToolCall { return updateCall(`{"id":"0198aaaa","content":"x"` + a + `}`) },
+	}
+	for tool, call := range calls {
+		run := func(ex *Executor, fs *fakeStage, args string) ToolOutcome {
+			return ex.WithStage(fs).Run(context.Background(), "", nil, "key1", call(args))
+		}
+		fs := &fakeStage{staged: &StagedWrite{TargetSensitivity: "public"}}
+		run(NewExecutor(nil, &unitFakeQuery{}, 0).At(backends.SensInternal, "s1"), fs, `,"sensitivity":"personal"`)
+		if want := (StageLevel{Session: "s1", Conversation: backends.SensInternal, Named: backends.SensPersonal}); fs.level != want {
+			t.Errorf("%s: stage level = %+v, want %+v", tool, fs.level, want)
+		}
+		run(NewExecutor(nil, &unitFakeQuery{}, 0), fs, "")
+		if got := fs.level.Floor(); got != backends.SensCredentials {
+			t.Errorf("%s: floor of a conversation nobody declared = %s, want credentials", tool, got)
+		}
+		fs = &fakeStage{staged: &StagedWrite{}}
+		if out := run(NewExecutor(nil, &unitFakeQuery{}, 0).At(backends.SensInternal, "s1"), fs, `,"sensitivity":"secret"`); out.OK || fs.calls != 0 || !strings.Contains(out.Content, badLevelMsg) {
+			t.Errorf("%s: a level that is none: ok=%v, %d stages, %s", tool, out.OK, fs.calls, out.Content)
+		}
+	}
+	for tool, call := range calls { // a refused write was written all the same
+		for name, fs := range map[string]*fakeStage{"rejected": {reject: "no"}, "failed": {err: errors.New("down")}} {
+			ex := NewExecutor(nil, &unitFakeQuery{}, 0).WithStage(fs).At(backends.SensInternal, "s1")
+			for args, want := range map[string]backends.Sensitivity{`,"sensitivity":"credentials"`: backends.SensCredentials, "": backends.SensPublic} {
+				if out := ex.Run(context.Background(), "", nil, "key1", call(args)); out.OK || out.Sensitivity != want {
+					t.Errorf("%s %s with %q: ok=%v at %s, want an error at %s", tool, name, args, out.OK, out.Sensitivity, want)
+				}
+			}
+		}
+	}
+	for _, c := range []struct{ conversation, named, floor backends.Sensitivity }{
+		{"public", "", "public"}, {"internal", "public", "internal"}, {"internal", "credentials", "credentials"}, {"", "public", "credentials"},
+	} {
+		if got := (StageLevel{Conversation: c.conversation, Named: c.named}).Floor(); got != c.floor {
+			t.Errorf("floor of a conversation at %q with %q named = %s, want %s", c.conversation, c.named, got, c.floor)
+		}
+	}
+	// The model that names a level says what its text is: the next model call,
+	// which is sent that text, is routed at it.
+	for _, c := range []struct{ tool, conversation, shown, named, want string }{
+		{"ctx_store", "internal", "public", "", "internal"},
+		{"ctx_store", "internal", "credentials", "", "credentials"},
+		{"ctx_store", "public", "", "", "credentials"},
+		{"ctx_store", "internal", "public", "credentials", "credentials"},
+		{"ctx_store", "internal", "public", "public", "internal"},
+		{"ctx_update", "internal", "public", "", "public"},
+		{"ctx_update", "internal", "public", "credentials", "credentials"},
+		{"ctx_update", "internal", "personal", "public", "personal"},
+	} {
+		args := ""
+		if c.named != "" {
+			args = `,"sensitivity":"` + c.named + `"`
+		}
+		fs := &fakeStage{staged: &StagedWrite{Sensitivity: "credentials", TargetSensitivity: c.shown}}
+		out := NewExecutor(nil, &unitFakeQuery{}, 0).WithStage(fs).At(backends.Sensitivity(c.conversation), "s1").
+			Run(context.Background(), "", nil, "key1", calls[c.tool](args))
+		if string(out.Sensitivity) != c.want {
+			t.Errorf("%s of a conversation at %s, card %q, named %q: outcome %s, want %s", c.tool, c.conversation, c.shown, c.named, out.Sensitivity, c.want)
+		}
 	}
 }
 

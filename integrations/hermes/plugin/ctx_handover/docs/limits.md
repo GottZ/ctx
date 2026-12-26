@@ -227,20 +227,27 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     says how much of it was. That last one needs 0.1.12 on both machines, the others on the one the project comes back
     to.
     The plugin looks once more at the last step, when the old files have gone from their place and the new ones are not
-    there yet, also when Hermes was stopped in between. The database goes first and comes last, so a program that opens it
-    in that moment finds all of it or nothing. A program that has the old version open, or wrote to it until then, keeps
-    it: the handover stops, everything here is as it was, and you start it again. A program that opens the database once
-    the new version is there works with that one, and the return goes on. A program that makes a new database when it finds
-    none may do that in this moment. The new one stays then, and so it does when a later step fails, the return is taken
-    back and a program has worked with the version that had arrived. The message names all files of the version from
-    before: they are one database, keep them together. Where the system does not say who has a file open (see above), a
-    program that opened the old version but reads it for the first time after the change puts its log beside the new one.
-    What the plugin cannot see: where the system does not say who has a file open, a program that has a database open and
-    keeps neither such a file beside it nor a lock at that moment; on Windows and macOS a program that has a DuckDB or LevelDB database open, or a SQLite database with
-    `locking_mode=exclusive`, when all of its files travelled; and other programs whose files belong together (Berkeley
-    DB, HSQLDB, the data folder of a database server) when only a part of them travels. And a database whose log stayed
-    behind arrives without what is only in the log. So close the program that uses a database before you hand over, on
-    either machine.
+    there yet, also when Hermes was stopped in between. The database goes first and comes last, so a program that opens
+    it in that moment finds all of it or nothing (since 0.1.13; since 0.1.14 also when Hermes was stopped in that
+    moment and starts again while the program is still at work). Two cases are not covered. When Hermes was stopped
+    twice in such a moment and two programs work with two versions of one database, what the one whose version was away
+    writes from then on is not kept. And a program that makes a new LevelDB database while the `CURRENT` file of the
+    old one is away writes into files that still lie there: the new one cannot be read after that, and in a folder
+    without git the old one may be gone too. The return ends with a message then. A program that has the old version
+    open, or wrote to it until then, keeps it: the handover stops, everything here is as it was, and you start it
+    again. A program that opens the database once the new version is there works with that one, and the return goes on.
+    A program that makes a new database when it finds none may do that in this moment. (One you copy there by hand is
+    not safe until Hermes has started again: when Hermes was stopped in that very moment, a log can lie there alone,
+    and the first program that opens your copy reads it.) The new one stays then, and so it does when a later step
+    fails, the return is taken back and a program has worked with the version that had arrived. The message names all
+    files of the version from before: they are one database, keep them together. Where the system does not say who has
+    a file open (see above), a program that opened the old version but reads it for the first time after the change
+    puts its log beside the new one. What the plugin cannot see: where the system does not say who has a file open, a
+    program that has a database open and keeps neither such a file beside it nor a lock at that moment; on Windows and
+    macOS a program that has a DuckDB or LevelDB database open, or a SQLite database with `locking_mode=exclusive`,
+    when all of its files travelled; and other programs whose files belong together (Berkeley DB, HSQLDB, the data
+    folder of a database server) when only a part of them travels. And a database whose log stayed behind arrives
+    without what is only in the log. So close the program that uses a database before you hand over, on either machine.
   - *Two folders of one handover, one in the other* (the conversation used `~/data` and `~/data/raw`): only one of them
     goes back to its place, the other one into a new folder. A repository goes first, then the folder the plan names
     first.
@@ -258,13 +265,16 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     yourself when something in the project is on the secrets list, over `max_file_mb` or ignored only on this machine.
 - **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never was
   part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
-  committed, the handover ends marked `needs_attention` and the message says where that version lies. The same mark, and
-  nothing is changed, when you committed, checked out another branch or started a merge in the meantime. The staging
-  folder of such a handover stays. `/handover gc --all` passes over it and names the files (the first 20; `--json` has all
-  of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover gc --job <id> --force` deletes
-  them, or says which it could not delete.
-- **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel; the
-  final message names the file. The marks themselves do not survive a return on the machine that gets the project back.
+  committed, or when it is a database, the handover ends marked `needs_attention` and the message says where that
+  version lies. The same mark, and nothing is changed, when you committed, checked out another branch or started a merge
+  in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the files
+  (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover
+  gc --job <id> --force` deletes them, or says which it could not delete.
+- **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor
+  that such a file was deleted or is something else now; the final message names the file. The marks themselves do not
+  survive a return on the machine that gets the project back. In a sparse checkout git sets `--skip-worktree` itself and
+  takes the files away. One you marked there by hand and deleted looks the same: it is not named, and uncommitted
+  changes to it on the machine that gets the project back are lost.
 - **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)
   counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to
   the folder of the same name in another profile, is followed.

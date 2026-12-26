@@ -58,6 +58,8 @@ export class ChatStore {
   // session could not be read again, stays in view (issue #750).
   liveAssistant = $state('')
   liveTools = $state<LiveTool[]>([])
+  /** The level the turn in view has put the session at, as its events name it. */
+  liveLevel = $state('public')
   liveBackend = $state<BackendEvent | null>(null)
   /** The turn's finished calls, each with the window of the backend that answered it. */
   liveUsage = $state<(UsageEvent & Pick<BackendEvent, 'window'>)[]>([])
@@ -302,6 +304,7 @@ export class ChatStore {
     switch (name) {
       case 'session':
         this.currentId = (data as { session_id: string }).session_id
+        this.liveLevel = (data as { max_sensitivity?: string }).max_sensitivity ?? 'public'
         if (this.#floorPending) this.floorSent = this.#floorPending
         break
       case 'queued':
@@ -325,6 +328,7 @@ export class ChatStore {
       case 'tool_result': {
         const e = data as ToolResultEvent
         this.liveTools = this.liveTools.map((t) => (t.id === e.id ? { ...t, result: e } : t))
+        this.liveLevel = e.max_sensitivity ?? this.liveLevel
         break
       }
       case 'usage':
@@ -366,6 +370,7 @@ export class ChatStore {
   #clearLive(): void {
     this.liveAssistant = ''
     this.liveTools = []
+    this.liveLevel = 'public'
     this.liveBackend = null
     this.liveUsage = []
     this.liveQueued = false

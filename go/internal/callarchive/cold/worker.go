@@ -12,6 +12,8 @@ import (
 	"runtime/debug"
 	"syscall"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // WorkerCommand is the argument that makes ctxd the child process that packs
@@ -28,12 +30,15 @@ type Request struct {
 	Drop bool `json:"drop"`
 	// Apply: apply the erasure orders to files (Apply); day and drop are not read.
 	Apply *ApplyRequest `json:"apply,omitempty"`
+	// Tidy: clear what stopped runs left (Tidy), and nothing else.
+	Tidy bool `json:"tidy,omitempty"`
 }
 
-// Answer is what the child writes to stdout. One of the three is set.
+// Answer is what the child writes to stdout. One of the four is set.
 type Answer struct {
 	Result  *Result  `json:"result,omitempty"`
 	Applied *Applied `json:"applied,omitempty"`
+	Tidied  bool     `json:"tidied,omitempty"`
 	Refusal string   `json:"refusal,omitempty"`
 	Busy    bool     `json:"busy,omitempty"` // of the refusal
 }
@@ -54,6 +59,9 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	var a Answer
 	var err error
 	switch {
+	case q.Tidy:
+		err = Tidy(ctx, o)
+		a.Tidied = err == nil
 	case q.Apply != nil:
 		a.Applied, err = Apply(ctx, o, *q.Apply)
 	case q.Drop:
@@ -71,7 +79,7 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	return json.NewEncoder(stdout).Encode(a)
 }
 
-// Worker runs Pack, Drop and Apply in a child process of the server.
+// Worker runs Pack, Drop, Apply and Tidy in a child process of the server.
 type Worker struct {
 	// Argv is the child's command line: this binary and WorkerCommand.
 	Argv []string
@@ -101,6 +109,20 @@ func (w *Worker) Apply(ctx context.Context, q ApplyRequest) (*Applied, error) {
 		err = errNoAnswer
 	}
 	return a.Applied, err
+}
+
+// Tidy clears what stopped runs left, as Pack packs: the file of one is read whole
+// before it goes. Without anything left, which is nearly always, it starts nothing.
+func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) error {
+	left, err := stoppedAttempts(ctx, pool)
+	if err != nil || !left {
+		return err
+	}
+	a, err := w.run(ctx, Request{Tidy: true})
+	if err == nil && !a.Tidied {
+		err = errNoAnswer
+	}
+	return err
 }
 
 var errNoAnswer = errors.New("call archive: the packing process answered something else")
@@ -140,7 +162,7 @@ func (w *Worker) run(ctx context.Context, q Request) (a Answer, err error) {
 		}
 		slog.Log(ctx, level, "call archive: the packing process", "log", string(tail))
 	}
-	if err := json.Unmarshal(out.Bytes(), &a); err != nil || (a.Result == nil && a.Applied == nil) == (a.Refusal == "") {
+	if err := json.Unmarshal(out.Bytes(), &a); err != nil || (a.Result == nil && a.Applied == nil && !a.Tidied) == (a.Refusal == "") {
 		return a, fmt.Errorf("call archive: the packing process gave no answer (%v): %.200q", err, out.Bytes()) //nolint:errorlint // no case of its own
 	}
 	if a.Refusal != "" {

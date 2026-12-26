@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
@@ -107,7 +108,7 @@ func TestStagedUpdateOfDerivativeRefusedAtStage(t *testing.T) {
 	t.Run("chat", func(t *testing.T) {
 		runner := &chatStageRunner{pool: pool, cfg: mcpCfg.Cfg, blocktypes: mcpCfg.Blocktypes}
 		content := "chat text"
-		staged, reject, err := runner.StageUpdate(keyCtx, derivative.ID, nil, nil, &content, nil, nil)
+		staged, reject, err := runner.StageUpdate(keyCtx, chat.StageLevel{}, derivative.ID, nil, nil, &content, nil, nil)
 		if err != nil {
 			t.Fatalf("chat StageUpdate: %v", err)
 		}

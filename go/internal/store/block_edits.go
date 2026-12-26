@@ -120,7 +120,7 @@ var ErrEditedContentTooLarge = errors.New("the content would exceed 50KB")
 // CheckUpdatePatch refuses the field combinations an update cannot mean:
 // content beside edits, metadata beside metadata_merge, an empty edit list or
 // one longer than MaxContentEdits, an edit with an empty old (it would match
-// at every position) or without new.
+// at every position) or without new, a sensitivity beside the server's floor.
 // nil = admissible. The update surfaces call it before they resolve the block
 // and answer its message as a 400; UpdateBlock calls it again, so a surface
 // cannot reach the statement past it.
@@ -130,6 +130,9 @@ func CheckUpdatePatch(d UpdateBlockData) error {
 	}
 	if d.Metadata != nil && d.MetadataMerge != nil {
 		return errors.New("metadata and metadata_merge are mutually exclusive — send a replacement object or a merge, not both")
+	}
+	if d.Sensitivity != nil && d.SensitivityFloor != "" {
+		return errors.New("a sensitivity and a sensitivity floor are mutually exclusive")
 	}
 	if d.Edits != nil && len(d.Edits) == 0 {
 		return errors.New("edits: the list is empty — send at least one edit")

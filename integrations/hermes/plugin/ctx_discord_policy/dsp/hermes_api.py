@@ -19,14 +19,15 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``tui_gateway.launch_profile_policy.owner_secret_scope`` (:func:`env_values`: a profile's own environment) and
 ``gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX`` with ``gateway.bridged_env.bridged_env_digest``
 (:func:`exported_from_config`: which of it Hermes wrote there from config.yaml),
-``hermes_cli.managed_scope.get_managed_dir`` (:func:`files_beside_config`: whether the administrator's files changed),
+``hermes_cli.managed_scope.get_managed_dir`` and ``hermes_cli.managed_scope._DEFAULT_MANAGED_DIR`` (:func:`managed_folder`:
+where the administrator's files are), ``gateway.run_sessions_only.running_gateway_is_sessions_only`` (:func:`serves_no_bot`),
 ``gateway.run.load_gateway_config_for_runner``, ``gateway.run._profile_runtime_scope`` and
 ``plugins.platforms.discord.adapter.DiscordAdapter`` (:func:`who_gets_in`, in a process of its own: whom Hermes lets in by a
 configuration that is not written yet), ``tui_gateway.launch_profile_policy.capture_launch_env``,
 ``hermes_cli.env_loader.has_nonblank_dotenv_value``, ``hermes_cli.env_loader.get_secret_source_values`` and
 ``gateway.config_loader.bridged_allow_all_users`` (:func:`held`: what the running gateway goes by there),
-``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
-process's environment reads it),
+``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`, :func:`dotenv_readings`: a profile's .env as the
+loader of a process's environment reads it),
 ``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
 ``hermes_cli.plugins.discover_plugins`` and ``hermes_cli.plugins.get_plugin_manager`` (:func:`load_plugins`: loads a
 profile's plugins, which Hermes' gateway does with the same call),
@@ -73,8 +74,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Iterable, Iterator, Mapping, Optional
+from typing import Any, Container, Iterable, Iterator, Mapping, Optional
 
 from .plain import plain_key
 
@@ -739,25 +739,35 @@ class View:
         """The same for two views Hermes decides alike by."""
         named = set(names)
         return repr((self.running, self.as_connected, self.dotenv and sorted(self.dotenv.items()),
-                     sorted((k, v) for k, v in self.environment.items() if is_gate(k) or k in named)))
+                     sorted((k, v) for k, v in self.environment.items() if is_gate(k) or k in named or k == MANAGED_DIR)))
 
 
 def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], settled: bool, names: Iterable[str],
-          given: Mapping[str, str] = MappingProxyType({})) -> list[View]:
+          given: Optional[Mapping[str, Optional[str]]] = None, on_the_way: Mapping[str, bool] = {}) -> list[View]:
     """Every :class:`View` the bot profile at ``home`` can be decided by: the ones of the gateway that runs (``running``; none
     without one), by what it holds and, where it reads ``.env`` again, with the file as it is now; and the next gateway's,
     with the environment that one (``pid``; None: this process) was started with, or with the one it has, which it hands to a
-    gateway it starts itself. ``given``: the gates of the environment the last one was started with, where none runs: the next
-    is started with them, too. ``settled``: no ``.env`` has changed since the running one started. ``names``: what else in an
+    gateway it starts itself. ``given``, where none runs with the bot: what the last one was started with of what counts, None
+    for what it had not: the next is started so by its service or container, which has none of what counts here only.
+    ``settled``: no ``.env`` has changed since the running one started. ``names``: what else in an
     environment counts, being named in a file as ``${NAME}``; of two views that differ in nothing that counts one is left.
+    ``on_the_way``: what counts beside them (:func:`named_on_the_way`).
     Raises ``HermesUnavailable`` where one cannot be told."""
     files = profile_files(home)
     loaded = dotenv_loaded_values(home)
-    beside = dotenv_values(home, ".op.env")
+    beside = names_in_op_env(home)
     if loaded is None or beside is None:
         raise HermesUnavailable("its .env (or .op.env) cannot be read")
     if any(map(is_gate, beside)):
         raise HermesUnavailable("its .op.env sets who gets in, which Hermes reads only at times: move that to .env")
+    scope = {} if (read := dotenv_values(home)) is None else read
+    apart = {name for name in {*filter(is_gate, {*loaded, *scope}), *names} if _spaced(loaded.get(name)) != _spaced(scope.get(name))}
+    for path, content in _as_read([Path(home) / ".env"]):
+        first, *others = (set(enumerate(_what_counts(reading, names))) for reading in dotenv_readings(path, content))
+        apart |= {name for other in others for _number, (name, _value) in first ^ other}
+    if apart and hermes_available():         # 0.23.2: a name in quotes, or a tab after "export"; a file that is no UTF-8
+        raise HermesUnavailable(f"its .env sets {', '.join(sorted(apart))} so that Hermes reads it at one place otherwise than at another: "
+                                "write it as NAME=value, in a file saved as UTF-8")
     # one the file sets to nothing is none to the profile's scope, and stays one to Hermes' loader
     written = {name: value for name, value in {**{k: "" for k, v in loaded.items() if not v.strip()}, **files}.items()
                if is_gate(name)}
@@ -767,8 +777,13 @@ def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], 
         differs = sorted(name for name in named_in(loaded)
                          if name not in loaded and os.environ.get(name) != started.get(name))
         if differs:
-            raise HermesUnavailable(f"its .env names {', '.join(differs)}, which this process has not as the gateway has: do "
-                                    "this in /policy")
+            raise HermesUnavailable(f"its .env names {', '.join(differs)}, which this process has not as process {pid} has: do this "
+                                    "in /policy, or where the bot does not run, stop that process first")
+    differs = sorted(name for name, outside in on_the_way.items() if outside and for_dotenv(home, name) != started.get(name))
+    if differs:
+        raise HermesUnavailable(f"its .env takes {', '.join(differs)} from the environment, which is not here what the gateway is "
+                                f"started with: {'do this in /policy, or ' if pid not in (None, os.getpid()) else ''}write the value into "
+                                f".env itself. {BY_HAND}")
     out = []
     for has in running:
         now = {**{k: v for k, v in has.environment.items() if not is_gate(k) and not _is_marker(k)}, **has.gates}
@@ -783,7 +798,10 @@ def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], 
     # what config.yaml said once, handed on by the gateway that started this one: Hermes replaces or drops it by the file
     left = {name for name in started if _is_marker(name) or exported_from_config(name, started)}
     next_one = {name: value for name, value in started.items() if name not in left}
-    out += [View({**next_one, **more, **files}, own, None) for more in ({}, given)]
+    out.append(View({**next_one, **files}, own, None))
+    if given is not None:
+        rest = {name: value for name, value in next_one.items() if not is_gate(name) and name not in given}
+        out.append(View({**rest, **{k: v for k, v in given.items() if v is not None}, **files}, own, None))
     different: dict[str, View] = {}
     for view in out:
         environment = {k: v for k, v in view.environment.items() if k and "=" not in k and "\0" not in f"{k}{v}"}
@@ -802,6 +820,47 @@ def profile_files(home: os.PathLike | str) -> dict[str, str]:
     return {str(k): str(v) for k, v in build_profile_secret_scope(Path(home)).items()}
 
 
+# the way out that is left where it cannot be known what a gateway is started with
+BY_HAND = ("Where that is not possible or does not help, look at what lets people in, at each place that sets it: allow_all_users and the "
+           "allowed channels in config.yaml, DISCORD_ALLOW... and GATEWAY_ALLOW... in .env, in a secret source and in the gateway's "
+           "service or container, what these name, and HERMES_MANAGED_DIR. If nobody gets in by that once no role is left, take the "
+           "role out of discord.allowed_roles in config.yaml by hand; this command goes on then")
+
+
+def names_in_dotenvs(home: os.PathLike | str) -> set[str]:
+    """The names the ``.env`` files of ``home`` set, its own and the administrator's: what :func:`profile_files` has beside them is a
+    secret source's."""
+    return {name for values in (dotenv_values(home), dotenv_loaded_values(home), managed_env_values()) for name in values or ()}
+
+
+def names_in_op_env(home: os.PathLike | str) -> Optional[set[str]]:
+    """The names ``.op.env`` of ``home`` sets by one of Hermes' two readers, None where it cannot be read."""
+    readings = [read(home, ".op.env") for read in (dotenv_values, dotenv_loaded_values)]
+    return None if None in readings else {name for reading in readings for name in reading or ()}
+
+
+def for_dotenv(home: os.PathLike | str, name: str) -> Optional[str]:
+    """What a line of ``home``'s ``.env`` that takes ``${name}`` from the environment gets for it in this process: never what Hermes
+    took into the environment from that file (``hermes_cli.env_loader._DOTENV_PUBLISHED``). Raises ``HermesUnavailable`` where this
+    runs in another profile and has a variable of that name: Hermes gives such a line some of them there, by a list of its own, and
+    for the rest nothing, and one may come from the ``.env`` of that other profile."""
+    if not runs_in(home):
+        if name in os.environ:
+            raise HermesUnavailable(f"its .env takes {name} from the environment, and what that line gets is not known in another profile "
+                                    f"where {name} is set, too: run this in the default profile. {BY_HAND}")
+        return None
+    return (started_with(os.getpid()) if name in names_in_dotenvs(home) else os.environ).get(name)
+
+
+def runs_in(home: os.PathLike | str) -> bool:
+    """Whether ``home`` is the profile this process runs in, as Hermes tells where it reads a ``.env``."""
+    try:
+        from hermes_constants import get_routing_process_hermes_home
+    except ImportError:
+        return False
+    return Path(home).resolve() == Path(get_routing_process_hermes_home()).resolve()
+
+
 def started_with(pid: int) -> dict[str, str]:
     """The environment process ``pid`` was started with. Raises ``HermesUnavailable`` where it cannot be read."""
     try:
@@ -809,11 +868,17 @@ def started_with(pid: int) -> dict[str, str]:
 
         started = dict(psutil.Process(int(pid)).environ())
     except Exception as exc:
-        raise HermesUnavailable(f"the environment of the gateway (process {pid}) cannot be read ({type(exc).__name__}): run "
-                                "this as the gateway's user, or in /policy") from exc
+        raise HermesUnavailable(_unread(pid, type(exc).__name__)) from exc
     if not started:                        # a library that renames its process writes over it
-        raise HermesUnavailable(f"the environment of the gateway (process {pid}) cannot be read (it is empty)")
+        raise HermesUnavailable(_unread(pid, "it is empty"))
     return started
+
+
+def _unread(pid: int, why: str) -> str:
+    if int(pid) == os.getpid():
+        return f"what this process was started with cannot be read ({why}). {BY_HAND}"
+    return (f"the environment of the gateway (process {pid}) cannot be read ({why}): run this as the gateway's user, or in /policy. "
+            f"{BY_HAND}")
 
 
 _GATES = ("DISCORD_ALLOW", "GATEWAY_ALLOW")          # the start of the names Hermes lets people in by
@@ -866,6 +931,135 @@ def named_by_gates(files: Iterable[bytes]) -> set[str]:
     return out
 
 
+def named_on_the_way(home: os.PathLike | str, names: Iterable[str], beside: Iterable[tuple[str, Optional[bytes]]]) -> dict[str, bool]:
+    """The variables that count by the files, beside ``names``, those config.yaml names in a setting that lets people in: what a
+    gate in a ``.env`` (``home``'s, and those among ``beside``) takes as ``${NAME}``, and what one that counts takes in turn, by its
+    line there or by config.yaml's top level. True for one a line of a ``.env`` takes from the environment, where what that file
+    sets it to below, or by the same line (``A=${A:-no}``), says nothing of it: a gate and one of ``names`` are here only as such.
+    Raises ``HermesUnavailable`` where it is not known what one of these files says, or what such a line takes."""
+    own = project_root()
+    lines: list[tuple[_Lines, Container[str]]] = [
+        (_Lines(reading, fills=False), ()) for name, content in _as_read([Path(home) / ".env"]) for reading in dotenv_readings(name, content)]
+    # Hermes reads these itself where it is asked, too. What the files set is there by then; as a gateway starts, a line has not all of it
+    for name, content in beside:
+        if name.endswith(".env"):
+            fills = own is not None and Path(name) == own / ".env"
+            for reading in dotenv_readings(name, content):
+                each = _Lines(reading, fills=fills)
+                lines.append((each, profile_files(home) if fills else each.names))
+    tops = [yaml_mapping(content) or {} for name, content in beside if name.endswith("config.yaml") and content]
+    with contextlib.suppress(Exception):                    # of a file that is no block, every name counts already
+        tops.append({str(name): value for name, value in read_config_raw(home).items()})
+    names = set(names)
+    left, seen, found = {*names, *(name for each, _set_there in lines for name in each.names if is_gate(name))}, set[str](), dict[str, bool]()
+    twice = set[str]()
+    while left:
+        name = left.pop()
+        seen.add(name)
+        outside, at_the_top = set[str](), named_in([top.get(name) for top in tops])
+        for each, set_there in lines:
+            takes = each.outside(name)
+            outside |= takes
+            twice |= {other for other in takes if other in set_there}
+        found.update(dict.fromkeys(outside, True))
+        for other in at_the_top:
+            found.setdefault(other, False)
+        left |= (outside | at_the_top) - seen
+    if twice:
+        raise HermesUnavailable(f"the administrator's .env, or the one in Hermes' own folder, takes {', '.join(sorted(twice))} from the "
+                                "environment where it lets people in, and a .env or a secret source sets that, too, which a line above it "
+                                "has not: write the value itself into that line")
+    late = sorted(name for name, outside in found.items() if outside and any(name in top for top in tops))
+    if late:                                                # and at each turn it reads .env again
+        raise HermesUnavailable(f"config.yaml sets {', '.join(late)} at its top level, and a line of .env takes that where it lets people "
+                                "in: Hermes has it there only once it has read that line: write the value itself into that line")
+    return {name: outside for name, outside in found.items() if outside or not is_gate(name) and name not in names}
+
+
+def _what_counts(reading: Iterable[tuple[str, str]], names: Iterable[str]) -> list[tuple[str, str]]:
+    """The lines of a ``.env`` (``reading``, :func:`dotenv_readings`) that set a gate or one of ``names``, or what such a line takes
+    in turn."""
+    reading = list(reading)
+    takes: dict[str, set[str]] = {}
+    for name, value in reading:
+        takes.setdefault(name, set()).update(_ENV_NAMED.findall(value))
+    counts, left = set[str](), {*names, *filter(is_gate, takes)}
+    while left:
+        counts |= left
+        left = set[str]().union(*(takes.get(name, ()) for name in left)) - counts
+    return [(name, _spaced(value)) for name, value in reading if name in counts]
+
+
+def _spaced(value: Optional[str]) -> str:
+    return " ".join((value or "").split())
+
+
+@dataclass(frozen=True)
+class _Content:
+    """A file as it was read, for a reader of Hermes', which takes its path and reads it whole."""
+    data: bytes
+
+    def read_bytes(self) -> bytes:
+        return self.data
+
+
+def dotenv_readings(name: str, content: Optional[bytes]) -> list[list[tuple[str, str]]]:
+    """What the ``.env`` ``name`` with ``content`` assigns, every line in its order and each value as it is written, by the parser
+    of Hermes' loader (:func:`dotenv_loaded_values` names it), once for every text Hermes may read there: the file as it stands, and
+    as a gateway that starts leaves it before it reads it (``hermes_cli.env_loader._sanitize_env_file_if_needed``: UTF-16 as UTF-8,
+    no NUL, another character for what is no UTF-8). Raises ``HermesUnavailable`` where the file cannot be read, or that parser is
+    not there or fails: that is no file that says nothing."""
+    if content is None:
+        raise HermesUnavailable(f"{name} cannot be read")
+    wide = content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    texts = [content]
+    with contextlib.suppress(UnicodeDecodeError):           # then Hermes leaves the file as it is, too
+        text = content.decode("utf-16") if wide else content.decode("utf-8-sig", "replace")
+        texts.append(text.replace("\0", "").encode())
+    try:
+        from hermes_cli.env_loader import _parse_dotenv_file
+    except ImportError as exc:
+        with contextlib.suppress(ImportError):
+            import hermes_cli
+
+            if hasattr(hermes_cli, "__path__"):              # not the plugin's unit tests, which run without Hermes
+                raise HermesUnavailable(f"Hermes' reader of {name} is not where it was ({exc})") from exc
+        return [[(key, value or "") for key, value in _as_people_write(_env_text(content))]]
+    try:
+        return [[(str(k), str(v)) for k, v in _parse_dotenv_file(_Content(text)) if v is not None] for text in dict.fromkeys(texts)]
+    except Exception as exc:
+        raise HermesUnavailable(f"Hermes' reader does not say what {name} sets ({type(exc).__name__})") from exc
+
+
+class _Lines:
+    """The lines of a ``.env`` (``reading``, :func:`dotenv_readings`), asked for what the value a name ends up with takes as ``${NAME}``
+    from the environment, not from a line above, as Hermes fills them in (``hermes_cli/env_loader.py``:
+    ``_resolve_dotenv_assignments``). ``fills``: the one of Hermes' own folder, which only fills in what is not set: there the
+    environment goes before a line above."""
+
+    def __init__(self, reading: Iterable[tuple[str, str]], *, fills: bool) -> None:
+        self.names: dict[str, int] = {}                      # name -> its last line
+        self._lines: list[tuple[set[int], set[str]]] = []    # what each takes: lines above, variables of the environment
+        self._told: set[int] = set()
+        for number, (name, value) in enumerate(reading):
+            takes = set(_ENV_NAMED.findall(value))
+            above = {self.names[other] for other in takes if other in self.names}
+            self._lines.append((above, takes if fills else {other for other in takes if other not in self.names}))
+            self.names[name] = number
+
+    def outside(self, name: str) -> set[str]:
+        """Those of ``name``. What a line takes is told once, whichever name leads there."""
+        out: set[str] = set()
+        left = {self.names[name]} if name in self.names else set[int]()
+        while left:
+            number = left.pop()
+            self._told.add(number)
+            above, outside = self._lines[number]
+            out |= outside
+            left |= above - self._told
+        return out
+
+
 def gate_lines(values: Mapping[str, str]) -> bytes:
     """The gates among ``values`` as a ``.env``: Hermes takes one from there before config.yaml's, and config.yaml's before
     any other environment's. Raises ``ValueError`` for a value that may read as another in such a line."""
@@ -886,12 +1080,52 @@ def _managed_folder() -> Optional[Path]:
     return Path(folder) if folder is not None else None
 
 
-def files_beside_config(home: os.PathLike | str) -> list[tuple[str, Optional[bytes]]]:
+MANAGED_DIR = "HERMES_MANAGED_DIR"        # names the administrator's folder; Hermes takes it from no file, only as it is started
+
+
+def managed_folder(named: Optional[str] = None) -> Optional[Path]:
+    """The administrator's folder for a Hermes started with ``named`` as :data:`MANAGED_DIR` ("": without; None: as this process
+    was), None where there is none. Raises ``HermesUnavailable`` where that cannot be told: ``get_managed_dir`` calls a folder
+    it may not look at none, and the gateway may look at it, as another user."""
+    try:
+        from hermes_cli.managed_scope import _DEFAULT_MANAGED_DIR as usual
+    except ModuleNotFoundError:
+        return None
+    except ImportError:
+        usual = Path("/etc/hermes")
+    named = (os.environ.get(MANAGED_DIR, "") if named is None else named).strip()
+    folder = named or usual
+    if folder is None or not named and "PYTEST_CURRENT_TEST" in os.environ:                  # as Hermes has it
+        return None
+    try:
+        return Path(folder) if stat.S_ISDIR(os.stat(folder).st_mode) else None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise HermesUnavailable(f"the administrator's folder {folder} cannot be looked at ({type(exc).__name__}), and the gateway "
+                                "may go by it: do this as the gateway's user, or in /policy") from exc
+
+
+def managed_mark(folder: Optional[Path]) -> Optional[list[int]]:
+    """Which folder ``folder`` is: another container can have another one of that name. None without one."""
+    if folder is None:
+        return None
+    info = os.stat(folder)
+    return [info.st_dev, info.st_ino]
+
+
+def files_beside_config(home: os.PathLike | str, folders: Iterable[Path]) -> list[tuple[str, Optional[bytes]]]:
     """What decides who gets in beside ``home``'s config.yaml and the environment, as it is: the older ``gateway.json``, the
-    administrator's files, and the ``.env`` of Hermes' own folder. None for one that cannot be read, absent ones left out."""
-    folder, own = _managed_folder(), project_root()
-    paths = [Path(home) / LEGACY_CONFIG, *([folder / "config.yaml", folder / ".env"] if folder else []),
+    administrator's files in ``folders``, and the ``.env`` of Hermes' own folder. None for one that cannot be read, absent
+    ones left out."""
+    own = project_root()
+    paths = [Path(home) / LEGACY_CONFIG, *(folder / name for folder in dict.fromkeys(folders) for name in ("config.yaml", ".env")),
              *([own / ".env"] if own else [])]
+    return _as_read(paths)
+
+
+def _as_read(paths: Iterable[Path]) -> list[tuple[str, Optional[bytes]]]:
+    """What stands in each of ``paths``, None for one that cannot be read; one that is not there is left out."""
     out: list[tuple[str, Optional[bytes]]] = []
     for path in paths:
         try:
@@ -930,14 +1164,13 @@ def looks_older(look: Optional[list[int]], started: Optional[float]) -> bool:
     return started is not None and (look is None or max(look[2:]) / 1e9 + MARGIN < started)
 
 
-def environment_written_since(home: os.PathLike | str, started: Optional[float]) -> bool:
+def environment_written_since(home: os.PathLike | str, started: Optional[float], folders: Iterable[Path]) -> bool:
     """Whether a file a gateway of ``home`` takes its environment from when it starts was written or replaced since one did at
-    ``started`` (its ``.env``, config.yaml, whose top-level values Hermes exports then, both of the administrator's and the
-    ``.env`` of Hermes' own folder), or either cannot be told (:func:`_file_times`)."""
+    ``started`` (its ``.env``, config.yaml, whose top-level values Hermes exports then, both in the administrator's ``folders`` and
+    the ``.env`` of Hermes' own folder), or either cannot be told (:func:`_file_times`)."""
     if started is None:
         return True
-    folder = _managed_folder()
-    for path in (config_path(home), *([folder / "config.yaml"] if folder else []), *_dotenvs(home)):
+    for path in (config_path(home), *(folder / name for folder in folders for name in ("config.yaml", ".env")), *_dotenvs(home)):
         try:
             if max(_file_times(path)) / 1e9 + MARGIN >= started:
                 return True
@@ -1028,11 +1261,25 @@ def who_gets_in(home: Path, running: Optional[str], has: Mapping[str, str]) -> d
             adapter._derive_connect_gates()
         return adapter
 
+    @contextlib.contextmanager
+    def keeps_its_lists(adapter: Any) -> Iterator[None]:
+        """Asked who gets in, the adapter first reads its lists again where a config.yaml looks changed to Hermes, and one does by its
+        age alone: Hermes tells a new file by what is in it, too, and one of two seconds by its times (``utils.files``). The names
+        found to be nobody's would be on the list again then, until the next connection. Here it is asked by what it has."""
+        if not callable(getattr(adapter, "_refresh_live_gates", None)):
+            raise HermesUnavailable("Hermes' Discord adapter has no _refresh_live_gates: whether it reads its lists again while it is "
+                                    "asked is not known")
+        adapter._refresh_live_gates = lambda: None
+        try:
+            yield
+        finally:
+            del adapter._refresh_live_gates                 # the class has it: how a gateway that runs takes a change
+
     def lets_in(adapter: Any) -> dict[str, Any]:
         environment, gates = dict(os.environ), dict(adapter._gate_env_snapshot)
-        with scope():
+        with scope(), keeps_its_lists(adapter):
             asyncio.run(adapter._resolve_allowed_usernames())
-            users, roles, channels = adapter._allowed_user_ids, adapter._allowed_role_ids, adapter._get_allowed_channels()
+            users, roles, channels = set(adapter._allowed_user_ids), set(adapter._allowed_role_ids), adapter._get_allowed_channels()
             someone = next(str(number) for number in itertools.count() if str(number) not in users)
             guild = SimpleNamespace(id=0, get_member=lambda _id: None)
             everyone = None
@@ -1040,6 +1287,8 @@ def who_gets_in(home: Path, running: Optional[str], has: Mapping[str, str]) -> d
                 everyone = ("'*' in the user allowlist (discord.allow_from or DISCORD_ALLOWED_USERS)" if "*" in users else
                             OPEN_TO_ALL if adapter._discord_allow_all_users() or adapter._gateway_allow_all_users() else
                             OPEN_CHANNELS)
+            if (users, roles) != (adapter._allowed_user_ids, adapter._allowed_role_ids):
+                raise HermesUnavailable("Hermes' Discord adapter read its lists again while it was asked")
         # it wrote the names it found back over the list it had read, and the next state is to be read from that list
         os.environ.clear()
         os.environ.update(environment)
@@ -2130,11 +2379,15 @@ def _env_assignments(path: Path, text: str) -> list[tuple[str, Optional[str]]]:
     try:
         from hermes_cli.env_loader import _parse_dotenv_file
     except ImportError:
-        return [(found[1], next(value for value in found.groups()[1:] if value is not None)) for found in _ENV_LINE.finditer(text)]
+        return _as_people_write(text)
     try:
         return list(_parse_dotenv_file(path))
     except Exception:
         return []
+
+
+def _as_people_write(text: str) -> list[tuple[str, Optional[str]]]:
+    return [(found[1], next(value for value in found.groups()[1:] if value is not None)) for found in _ENV_LINE.finditer(text)]
 
 
 _ENV_LINE = re.compile(r"""^[ \t]*(?:export[ \t]+)?([^\s=#]+)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)'|([^\r\n]*))""", re.MULTILINE)
@@ -2716,6 +2969,22 @@ def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
     return int(pid) if pid else None
 
 
+def serves_no_bot(home: os.PathLike | str, pid: int) -> bool:
+    """Whether the gateway ``pid`` of ``home`` is one without a bot, as Hermes starts it for the sessions of its dashboard and
+    command line (``gateway run --sessions-only``): by its own command line, or by the one Hermes wrote down."""
+    with contextlib.suppress(Exception):
+        import psutil  # type: ignore
+
+        if "--sessions-only" in psutil.Process(int(pid)).cmdline():
+            return True
+    try:
+        from gateway.run_sessions_only import running_gateway_is_sessions_only
+
+        return bool(running_gateway_is_sessions_only(Path(home), int(pid)))
+    except Exception:  # noqa: BLE001 -- an older Hermes has none
+        return False
+
+
 def gateway_lock(home: os.PathLike | str) -> tuple[Optional[bool], Optional[int]]:
     """``home``'s ``gateway.lock``, which a gateway holds as long as it runs: whether a process does (``gateway.status``; a lock
     answers across containers, where a process id says nothing), None where that cannot be told; and the number of the file.
@@ -2775,13 +3044,37 @@ def last_state(home: os.PathLike | str) -> tuple[Optional[tuple[Any, Any]], Opti
     except (ImportError, OSError, ValueError):
         return None, None
     try:
-        said = json.loads(path.read_text(encoding="utf-8-sig"))
+        said = json.loads(read_small(path).decode("utf-8-sig"))
         process = said["pid"], said.get("start_time")
         stopped = said.get("gateway_state") == "stopped" and \
             abs(datetime.fromisoformat(said["updated_at"]).timestamp() - changed) < MARGIN
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None, ended
     return process, ended or stopped and absent(Path(home) / "gateway.pid")
+
+
+def ended_itself(home: os.PathLike | str) -> Optional[tuple[Any, Any]]:
+    """The process that wrote into ``home``'s :data:`STATE_FILE` that it stopped (as :func:`last_state` names it), where the file is
+    as it left it and ``gateway.pid`` is gone, too; None otherwise. That holds however long ago it was, and after the machine was
+    started anew."""
+    path = Path(home) / STATE_FILE
+    try:
+        said = json.loads(read_small(path).decode("utf-8-sig"))
+        if said["gateway_state"] == "stopped" and absent(Path(home) / "gateway.pid") and \
+                abs(datetime.fromisoformat(said["updated_at"]).timestamp() - max(_file_times(path)) / 1e9) < MARGIN:
+            return said["pid"], said.get("start_time")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def supplied(home: os.PathLike | str) -> dict[str, str]:
+    """In a gateway: what a secret source gave it, which another process may not reach."""
+    try:
+        from hermes_cli.env_loader import get_secret_source_values
+    except ImportError:
+        return {}
+    return {str(name): str(value) for name, value in get_secret_source_values(Path(home)).items()}
 
 
 def absent(path: os.PathLike | str) -> bool:

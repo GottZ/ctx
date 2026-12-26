@@ -938,14 +938,258 @@ def test_git_uncommitted_changes_of_a_held_back_tracked_file_stay(repo):
     assert repo.named("w.txt")
 
 
+@pytest.mark.parametrize(
+    "there", ["edited", "gone", "a link", "a pipe", "an empty folder", "ignored files", "a secret"]
+)
 @pytest.mark.parametrize("mark", ["--assume-unchanged", "--skip-worktree"])
-def test_git_changes_the_other_machine_hides_from_git_do_not_undo_the_ones_here(repo, mark):
-    """git packs the index's version of such a file: the one from before A's own changes."""
+def test_git_changes_the_other_machine_hides_from_git_do_not_undo_the_ones_here(repo, mark, there):
+    """git packs the index's version of such a file, whatever is in its place: the one from before A's own changes."""
     repo.rb.run("update-index", mark, "w.txt", "clean.txt")
-    repo.rb.write("w.txt", "hidden there\n")
+    repo.rb.path("w.txt").unlink()
+    if there == "edited":
+        repo.rb.write("w.txt", "hidden there\n")
+    elif there == "a link":
+        repo.rb.path("w.txt").symlink_to("clean.txt")
+    elif there == "a pipe":
+        os.mkfifo(repo.rb.path("w.txt"))
+    elif there == "an empty folder":
+        repo.rb.path("w.txt").mkdir()
+    elif there == "ignored files":
+        repo.rb.write("w.txt/cache/x", "x\n")
+        repo.rb.write(".gitignore", "cache/\n")
+    elif there == "a secret":
+        repo.rb.write("w.txt/.env", "TOKEN=x\n")
     assert repo.back() == repo.a
     assert repo.ra.path("w.txt").read_text() == MINE
     assert repo.named("w.txt") and not repo.named("clean.txt")
+    assert "clean.txt" not in {entry["path"] for entry in repo.doc["skipped"]}
+
+
+def test_git_a_folder_in_place_of_a_file_hidden_from_git_arrives(repo):
+    """Of this one git packs a file, so the index's version is out of the pack: what the other machine did."""
+    repo.rb.run("update-index", "--skip-worktree", "w.txt")
+    repo.rb.path("w.txt").unlink()
+    repo.rb.write("w.txt/inner.txt", "there\n")
+    assert repo.back() == repo.a
+    assert repo.ra.path("w.txt/inner.txt").read_text() == "there\n" and not repo.named("w.txt")
+
+
+def test_git_a_submodule_hidden_from_git_is_no_file(trip):
+    """Its folder is empty there anyway (``_scan_tracked``: git packs its commit)."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    inner = RepoBuilder.init(t.a / "sub")
+    inner.write("in.txt", "one\n")
+    inner.commit_all("inner")
+    r.add("sub")
+    r.commit("one")
+    t.go()
+    RepoBuilder(t.b).run("update-index", "--assume-unchanged", "sub")
+    assert t.back() == t.a
+    assert t.doc["skipped"] == [] and (t.a / "sub/in.txt").read_text() == "one\n"
+
+
+def test_git_the_staged_commit_of_a_submodule_hidden_from_git_arrives(trip):
+    """Also when its folder is gone: git packs the commit in the index, whatever lies there."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write("w.txt", "x\n")
+    r.commit_all("one")
+    old = r.out("rev-parse", "HEAD").strip()
+    r.run("update-index", "--add", "--cacheinfo", f"160000,{old},sub")
+    r.commit("two")
+    new = r.out("rev-parse", "HEAD").strip()
+    t.go()
+    far = RepoBuilder(t.b)
+    far.run("update-index", "--cacheinfo", f"160000,{new},sub")
+    far.run("update-index", "--assume-unchanged", "sub")
+    shutil.rmtree(t.b / "sub", ignore_errors=True)
+    assert t.back() == t.a and t.doc["skipped"] == []
+    assert r.out("rev-parse", ":sub").strip() == new
+
+
+def test_no_folder_above_takes_a_path_of_any_depth(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "l").symlink_to("a")
+    deep = b"/a" * 1500
+    assert not gitops.no_folder_above(tmp_path, b"a" + deep, {})
+    assert gitops.no_folder_above(tmp_path, b"l" + deep, {})
+
+
+@pytest.mark.parametrize("mine", [False, True])
+@pytest.mark.parametrize("behind", ["nothing", "another file"])
+@pytest.mark.parametrize("name", ["conf/l.txt", "conf/deep/l.txt"])
+def test_git_a_link_in_place_of_the_folder_of_a_file_hidden_from_git_arrives(trip, name, behind, mine):
+    """git packs the link, so the index's version is out of the pack, and refuses to be told of a path behind it."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write(name, "committed\n")
+    r.write("other/o.txt", "o\n")
+    r.commit_all("one")
+    if mine:
+        r.write(name, MINE)
+    t.go()
+    far = RepoBuilder(t.b)
+    far.run("update-index", "--skip-worktree", name)
+    shutil.rmtree(t.b / "conf")
+    far.path("conf").symlink_to("other")
+    if behind == "another file":
+        far.write("other/" + name.removeprefix("conf/"), "there\n")
+    landed = t.back()
+    assert os.readlink(landed / "conf") == "other"
+    assert (landed == t.a) == (not mine) and (not mine or r.path(name).read_text() == MINE)
+
+
+@pytest.mark.parametrize("behind", ["nothing", "another file", "a file in its place"])
+@pytest.mark.parametrize("why", ["ignored", "held back"])
+def test_git_a_link_that_stays_there_does_not_undo_the_file_hidden_from_git_behind_it(trip, why, behind):
+    """The link has the place of the file's folder. It is not in the pack, so the index's version of the file is."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    folder = "conf" if why == "ignored" else "id_rsa"
+    r.write(folder + "/deep/l.txt", "committed\n")
+    r.write("other/o.txt", "o\n")
+    r.commit_all("one")
+    r.write(folder + "/deep/l.txt", MINE)
+    t.go()
+    far = RepoBuilder(t.b)
+    far.run("update-index", "--skip-worktree", folder + "/deep/l.txt")
+    if why == "ignored":
+        far.write(".git/info/exclude", "/conf\n")
+    shutil.rmtree(t.b / folder)
+    if behind == "a file in its place":
+        far.write(folder, KEY)
+    else:
+        far.path(folder).symlink_to("other")
+    if behind == "another file":
+        far.write("other/deep/l.txt", "there\n")
+    assert t.back() == t.a
+    assert r.path(folder + "/deep/l.txt").read_text() == MINE and t.named(folder + "/deep/l.txt")
+
+
+@pytest.mark.parametrize("tracked", ["in the last commit", "only staged", "a folder by then"])
+@pytest.mark.parametrize("by", ["link", "file"])
+def test_git_a_secret_whose_folder_is_back_before_git_reads_it_stays_there(trip, monkeypatch, by, tracked):
+    """When the paths to leave out are written a link or a file has its place, and git finds the folder."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write("o.txt", "o\n")
+    if tracked != "only staged":
+        r.write("conf/.env", "A=committed\n")
+    r.commit_all("one")
+    t.go()
+    far = RepoBuilder(t.b)
+    far.write("conf/.env", "A=staged there\n")
+    far.add("conf/.env")
+    far.write("conf/.env", "TOKEN=edited there\n")
+    oids = {far.out("rev-parse", ":conf/.env").strip(), far.out("hash-object", "conf/.env").strip()}
+    if tracked == "a folder by then":
+        far.path("conf/.env").unlink()
+        far.write("conf/.env/t.txt", "TOKEN=edited there\n")
+    far.path("conf").rename(t.b.parent / "aside")
+    if by == "link":
+        far.path("conf").symlink_to("nowhere")
+    else:
+        far.write("conf", "a file\n")
+    run = gitops.Git.run
+    back = []
+
+    def swapped(self, args, **kw):
+        if args[0] == "add" and kw["cwd"] == t.b and not back:
+            far.path("conf").unlink()
+            (t.b.parent / "aside").rename(t.b / "conf")
+            back.append(True)
+        return run(self, args, **kw)
+
+    monkeypatch.setattr(gitops.Git, "run", swapped)
+    landed = t.back()
+    assert back and "TOKEN" not in "".join(p.read_text() for p in (landed / "conf").rglob("*") if p.is_file())
+    there = RepoBuilder(landed).out("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
+    assert len(oids) == 2 and not oids & set(there)
+
+
+@pytest.mark.parametrize("link", ["travels", "is ignored"])
+def test_git_a_tracked_secret_behind_a_link_there_stays_there(trip, link):
+    """git refuses to be told of a path behind a link. What was staged of the file does not leave either."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write("conf/.env", "A=committed\n")
+    r.write("other/o.txt", "o\n")
+    r.commit_all("one")
+    t.go()
+    far = RepoBuilder(t.b)
+    far.write("conf/.env", "TOKEN=staged there\n")
+    far.add("conf/.env")
+    oid = far.out("rev-parse", ":conf/.env").strip()
+    shutil.rmtree(t.b / "conf")
+    far.path("conf").symlink_to("other")
+    if link == "is ignored":
+        far.write(".git/info/exclude", "/conf\n")
+    assert t.back() == t.a
+    assert (os.path.islink(t.a / "conf")) == (link == "travels")
+    known = r.out("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
+    assert oid and oid not in known and r.out("rev-parse", "HEAD:conf/.env").strip() in known
+
+
+@pytest.mark.parametrize("filemode", ["true", "false"])
+def test_git_an_executable_bit_the_other_machine_hides_from_git_stays_here(trip, filemode):
+    """No commit has it. A repository that is told not to look at that bit has no change in it."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    r.write("run.sh", "x\n")
+    r.write("w.txt", "x\n")
+    r.commit_all("one")
+    r.path("run.sh").chmod(0o755)
+    t.go()
+    far = RepoBuilder(t.b)
+    assert far.path("run.sh").stat().st_mode & 0o100
+    far.run("config", "core.fileMode", filemode)
+    far.run("update-index", "--skip-worktree", "run.sh")
+    assert t.back() == t.a
+    named = "run.sh" in {entry["path"] for entry in t.doc["skipped"]}
+    assert named == (filemode == "true") and (not named or r.path("run.sh").stat().st_mode & 0o100)
+
+
+@pytest.mark.parametrize("there", ["left alone", "another target", "a file with the old target", "gone"])
+@pytest.mark.parametrize("mark", ["--assume-unchanged", "--skip-worktree"])
+def test_git_a_link_the_other_machine_hides_from_git_does_not_undo_the_one_here(trip, mark, there):
+    """A gave a tracked link another target. No commit has it, so the index there does not either."""
+    t = trip(ItemKind.GIT_REPO)
+    r = RepoBuilder.init(t.a)
+    for rel in ("one.txt", "two.txt", "three.txt"):
+        r.write(rel, "x\n")
+    for link in ("mine", "clean"):
+        r.path(link).symlink_to("one.txt")
+    r.commit_all("one")
+    r.path("mine").unlink()
+    r.path("mine").symlink_to("two.txt")
+    t.go()
+    far = RepoBuilder(t.b)
+    far.run("update-index", mark, "mine", "clean")
+    if there != "left alone":
+        far.path("mine").unlink()
+    if there == "another target":
+        far.path("mine").symlink_to("three.txt")
+    elif there == "a file with the old target":
+        far.path("mine").write_text("one.txt")
+    assert t.back() == t.a
+    assert os.readlink(r.path("mine")) == "two.txt"
+    assert t.named("mine") and "clean" not in {entry["path"] for entry in t.doc["skipped"]}
+
+
+def test_git_a_sparse_checkout_there_leaves_nothing_out(repo):
+    """git marks the files outside of it and takes them away itself. One somebody marked and deleted is named there
+    too."""
+    repo.rb.write("far/x.txt", "x\n")
+    repo.rb.add("far/x.txt")
+    repo.rb.run("commit", "-qm", "two", "far/x.txt", identity=True)
+    repo.rb.run("sparse-checkout", "set", "sub")
+    assert not repo.rb.path("far/x.txt").exists()
+    repo.rb.run("update-index", "--assume-unchanged", "w.txt")
+    repo.rb.path("w.txt").unlink()
+    assert repo.back() == repo.a
+    assert repo.ra.path("far/x.txt").read_text() == "x\n" and repo.ra.path("w.txt").read_text() == MINE
+    assert repo.named("w.txt") and "far/x.txt" not in {entry["path"] for entry in repo.doc["skipped"]}
 
 
 def test_git_staged_content_of_a_held_back_file_stays_staged(repo):

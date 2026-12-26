@@ -777,7 +777,7 @@ def test_undoing_a_return_leaves_a_database_that_was_written_to_since(trip, tmp_
     programs.append(_connect(t.a / "app.db", "wal"))
     _add(programs[0], 5000, 50, "typed since")
     now = _rows(t.a / "app.db", tmp_path)
-    if new or tracked:  # nothing of before to come back for, or git has it
+    if new:  # nothing of before to come back for
         inverse()
     else:
         with pytest.raises(ConflictError, match=r"app\.db") as stopped:

@@ -205,6 +205,8 @@ def test_readme_names_the_reads_outside_the_published_api():
                "from gateway.config_loader import bridged_allow_all_users":
                    "`gateway.config_loader.bridged_allow_all_users`",
                "from hermes_cli.managed_scope import get_managed_dir": "`hermes_cli.managed_scope.get_managed_dir`",
+               "from hermes_cli.managed_scope import _DEFAULT_MANAGED_DIR": "`hermes_cli.managed_scope._DEFAULT_MANAGED_DIR`",
+               "from gateway.run_sessions_only import": "`gateway.run_sessions_only.running_gateway_is_sessions_only`",
                "from hermes_cli.fallback_config import get_fallback_chain":
                    "`hermes_cli.fallback_config.get_fallback_chain`",
                "from hermes_cli.runtime_provider_custom import named_custom_provider_config_path":
@@ -295,6 +297,7 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.17": changelog[changelog.index("## 4.2.17"):changelog.index("\n## ", changelog.index("## 4.2.17"))],
         "CHANGELOG 4.2.16": changelog[changelog.index("## 4.2.16"):changelog.index("\n## ", changelog.index("## 4.2.16"))],
         "CHANGELOG 4.2.15": changelog[changelog.index("## 4.2.15"):changelog.index("\n## ", changelog.index("## 4.2.15"))],
         "CHANGELOG 4.2.14": changelog[changelog.index("## 4.2.14"):changelog.index("\n## ", changelog.index("## 4.2.14"))],
