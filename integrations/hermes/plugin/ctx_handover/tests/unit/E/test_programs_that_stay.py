@@ -725,8 +725,8 @@ def test_git_what_belongs_to_a_database_in_use_is_not_for_git(tmp_path):
     assert gitapply._in_use(tmp_path, parts, set()) == {b"data/app.db"}
 
 
-def test_git_a_step_that_failed_puts_the_database_back_before_it_asks_git(trip, tmp_path, monkeypatch):  # noqa: F811
-    """It waits beside its place when the disk fails, and somebody works with git in that moment, so git changes nothing.
+def test_git_a_step_that_failed_puts_the_database_back_first(trip, tmp_path, monkeypatch):  # noqa: F811
+    """It waits beside its place when the disk fails, and somebody works with git at that moment: git changes nothing.
     The database is at its place again all the same, not under a name nobody looks for."""
     case = _Stays(trip, REPO, tmp_path, "no log")
     t = case.ready()
