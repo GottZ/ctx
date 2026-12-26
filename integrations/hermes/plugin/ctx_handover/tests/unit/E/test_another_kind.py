@@ -50,6 +50,12 @@ KINDS = {  # how the project travels, does git know what is in it, what lies her
     "a file for the folder of one without a log": (REPO, False, ALONE, {"data": "there\n"}),
     "a file for a folder above": (REPO, True, {"up/data/app.db": "db, log"}, {"up": "there\n"}),
     "a link for the folder": (REPO, True, {**DB, "other/app.db": "db, log"}, {"data": "-> other"}),
+    "a link to an empty file of that name for the folder": (
+        REPO,
+        True,
+        {"data/app.db": "db, log", "other/app.db": ""},
+        {"data": "-> other"},
+    ),
     "a link to itself for the folder": (REPO, True, DB, {"data": "-> data"}),
     "a folder for the database": (REPO, False, DB, {"data/app.db": "", "data/app.db/x": "there\n"}),
     "a folder for the log": (REPO, False, DB, {"data/app.db-wal": "", "data/app.db-wal/x": "there\n"}),

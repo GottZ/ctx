@@ -3107,12 +3107,13 @@ def _give_back(
     kept = _held(where / "old") & changes.keys()
     away = {p: os.path.join(old, p) for p in kept}
     group = companions.groups(repo, changes, away)
-    twice = {p for p in kept if exchange.same(os.path.join(root, p), away[p])}  # at its place still, or again
+    there = _placed(root, kept)
+    twice = {p for p in there if exchange.same(os.path.join(root, p), away[p])}  # at its place still, or again
     for p in {p for p in twice if companions.order(p)}:  # there a program finds it
         os.unlink(away.pop(p))
         kept.discard(p)
         twice.discard(p)
-    for p in kept - twice:
+    for p in there & kept - twice:
         exchange.clear(exchange.Part(p, os.path.join(root, p), away[p]))
     known = companions.stamps(repo, sorted(changes))
     opened = {p for p in _opened(git, repo, state, received, spec, alt) if group[p] not in late}
@@ -3185,7 +3186,7 @@ def _part_from(repo: Path, where: Path, changes: Mapping[bytes, _Change], near: 
     root, slots = os.fsencode(repo), [where / name for name in ("old", "new", "gone", "base")]
     old, new, gone, base = map(os.fsencode, slots)
     has = {os.fsencode(folder): _held(folder) for folder in slots}
-    held = set().union(*has.values())
+    held = _placed(root, set().union(*has.values()))
     group = companions.groups(repo, held, {p: os.path.join(old, p) for p in has[old]})
     for path in (p for p in held if companions.order(p) and (p in changes or p in near)):
         at, change = os.path.join(root, path), changes.get(path)

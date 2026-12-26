@@ -194,8 +194,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     given other rights after the handover had begun: that version did not notice when an older one had travelled.
   - *A new folder* takes the project where the plugin cannot decide: a link or a repository of its own has the place of a
     folder with uncommitted files, or anything the place of a submodule that has files here; without git, a file has the
-    place of a folder or the reverse; the other machine sends
-    a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
+    place of a folder or the reverse; the folder of a database comes back where a file or a link is here; the other
+    machine sends a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
     replace changes here that were not handed over; the branch checked out there has other commits here.
   - *Held back in a folder without git.* What stayed here when the folder was packed (a `.env`, `node_modules`, a file
     over `max_file_mb`) is no change, whatever became of it since. It goes by the name, and the name of a folder stands
@@ -226,6 +226,12 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     middle of a transaction that had reached the database, or with a part of the log copied back, or when nothing there
     says how much of it was. That last one needs 0.1.12 on both machines, the others on the one the project comes back
     to.
+    In a repository a database and its log travel together or not at all (since 0.1.16 on the machine that hands over).
+    When git tracks one of them and it is held back, because git is told not to look at it or for its name, the other
+    one is held back with it, and the final message names both; what the program wrote there since the last commit stays
+    there. The same for a log whose database is held back (too large, for example). From an older version such a pair
+    goes to a new folder here, and there the two do not fit each other. A log that git ignores still stays behind while
+    its database travels.
     The plugin looks once more at the last step, when the old files have gone from their place and the new ones are not
     there yet, also when Hermes was stopped in between. The database goes first and comes last, so a program that opens
     it in that moment finds all of it or nothing (since 0.1.13; since 0.1.14 also when Hermes was stopped in that
@@ -266,12 +272,15 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never was
   part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
   committed, or when it is a database, the handover ends marked `needs_attention` and the message says where that
-  version lies. The same mark, and nothing is changed, when you committed, checked out another branch or started a merge
+  version lies. The same when you put something in the place of a folder since: it stays, and the message asks you to
+  move it away. The same mark, and nothing is changed, when you committed, checked out another branch or started a merge
   in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the files
   (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover
   gc --job <id> --force` deletes them, or says which it could not delete.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor
-  that such a file was deleted or is something else now; the final message names the file. The marks themselves do not
+  that such a file was deleted or is something else now; the final message names the file. A folder in its place is the
+  exception when git packs something of what is in it: the folder travels then, and takes the place of the file here
+  too, also when that one has uncommitted changes. The marks themselves do not
   survive a return on the machine that gets the project back. In a sparse checkout git sets `--skip-worktree` itself and
   takes the files away. One you marked there by hand and deleted looks the same: it is not named, and uncommitted
   changes to it on the machine that gets the project back are lost.
