@@ -3003,6 +3003,7 @@ def _give_back(
     item, where, root = _applied(received, state), _step_dir(git, repo, state), os.fsencode(repo)
     look = {"cwd": repo, "spec": spec, "env": alt}
     changes = _step(git, [], base, item, **look)
+    _part_from(repo, where, changes)
     for name in ("new", "base"):
         shutil.rmtree(where / name, ignore_errors=True)
     old = os.fsencode(where / "old")
@@ -3057,6 +3058,22 @@ def _give_back(
         opened |= {p for p in names if group[p] in stay}
         names -= opened
     return opened | lent, {}
+
+
+def _part_from(repo: Path, where: Path, changes: Mapping[bytes, _Change]) -> None:
+    """Somebody made a database in the place of one that was away when the step died: no log of the step is for it."""
+    root, new, old = (os.fsencode(folder) for folder in (repo, where / "new", where / "old"))
+    waits, gone = _held(where / "new"), _held(where / "old")
+    group = companions.groups(repo, waits | gone, {p: os.path.join(old, p) for p in gone})
+    for path in waits | gone:
+        at = os.path.join(root, path)
+        arrived = path in changes and changes[path].status != b"D" and path not in waits  # and was changed since
+        ours = any(exchange.same(at, os.path.join(folder, path)) for folder in (new, old))
+        if companions.order(path) and os.path.lexists(at) and not arrived and not ours:
+            for log in (p for p in waits | gone if group[p] == group[path] and p != path):
+                for folder in (new, old):
+                    if exchange.same(os.path.join(root, log), os.path.join(folder, log)):
+                        exchange.leave(os.path.join(root, log), os.path.join(folder, log))
 
 
 def _near(

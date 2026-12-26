@@ -24,7 +24,7 @@ from ctx_handover.engine import companions, exchange, gitapply
 from ctx_handover.engine.errors import ConflictError, HandoverError
 from ctx_handover.engine.model import ItemKind
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
-from ctx_handover.tests.unit.E.test_companion_files import KINDS, _anew, _connect, _left_by_a_crash, _rows
+from ctx_handover.tests.unit.E.test_companion_files import KINDS, _anew, _connect, _left_by_a_crash, _Program, _rows
 from ctx_handover.tests.unit.E.test_return_keeps import Trip, _resumed, trip  # noqa: F401 (fixture)
 
 _WRITER = """
@@ -265,11 +265,13 @@ DISKS = {
 }
 
 
-@pytest.mark.parametrize("parts", ["both", "only the log"])
+@pytest.mark.parametrize("parts", ["both", "only the log", "deleted"])
 @pytest.mark.parametrize("way", ["a program", "dies, goes on", "dies, is taken back"])
 @pytest.mark.parametrize("disk", DISKS)
 @KINDS
 def test_the_same_on_other_disks(trip, tmp_path, monkeypatch, kind, disk, way, parts):  # noqa: F811
+    if parts == "deleted" and kind is REPO:
+        pytest.skip("the folder is gone with the database")
     if disk == "no second names" and way == "a program":
         pytest.skip("nothing there moves a file to a free name in one step: a file made in that moment is replaced")
     case, at = _Case(trip, kind, tmp_path, parts), 0
@@ -306,6 +308,157 @@ def test_the_same_on_other_disks(trip, tmp_path, monkeypatch, kind, disk, way, p
 
 
 # -- one place each ---------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("since", ["nobody", "a row", "only open"])
+@KINDS
+def test_a_step_of_an_older_version_that_died_with_the_log_in_its_hands(trip, tmp_path, kind, since):  # noqa: F811
+    """0.1.12 took the log first. What lies at the place then is the database without it: a program may have written to
+    it since, and then the log fits nothing any more."""
+    if since == "only open" and (sys.platform != "linux" or kind is REPO):
+        pytest.skip("only Linux says who has a file open; git puts the log back beside what lies there")
+    case = _Case(trip, kind, tmp_path, "both")
+    t = case.ready()
+    txn = t.prepare_back()
+    log, state = Path(f"{case.db}-wal"), txn.items[0].state
+    if kind is REPO:
+        slot = gitapply._step_dir(t.git, t.a, state) / "old/data/app.db-wal"
+        slot.parent.mkdir(parents=True)
+    else:
+        slot = dict(state.backups)[log]
+    os.rename(log, slot)
+    program = sqlite3.connect(case.db) if since == "only open" else None
+    if since == "a row":
+        assert _write(case.db, 7000, "rw", "a row")
+    ((_, _, inverse),) = _resumed(t, txn.snapshot(), txn.staging).commit_steps()
+    if since == "nobody":
+        inverse()
+        assert _rows(case.db, tmp_path) == case.before
+        return
+    with pytest.raises(ConflictError) as stopped:
+        inverse()
+    assert "app.db" in stopped.value.message and stopped.value.details["needs_attention"]
+    if program is not None:
+        assert slot.exists() and not log.exists()
+        program.close()
+    else:
+        assert (7000, "typed") in _rows(case.db, tmp_path)
+
+
+def test_a_step_that_died_before_it_moved_anything(trip, tmp_path, monkeypatch):  # noqa: F811
+    """The log has a second name then, and nothing else was done: a program that has written since is in nobody's
+    way when the return is taken back."""
+    case = _Case(trip, FOLDER, tmp_path, "both")
+    t = case.ready()
+    txn = t.prepare_back()
+    snap = txn.snapshot()
+
+    def dies(*args) -> None:
+        raise _Dies
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(exchange, "_aside", dies)
+        t.commit(txn)
+    slot = dict(txn.items[0].state.backups)[Path(f"{case.db}-wal")]
+    assert slot.stat().st_ino == Path(f"{case.db}-wal").stat().st_ino
+    with open(f"{case.db}-wal", "ab") as fh:
+        fh.write(b"\0" * 100)
+    ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    inverse()
+    assert _rows(case.db, tmp_path) == case.before and not slot.exists()
+
+
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+@KINDS
+def test_a_database_somebody_put_beside_the_log_that_had_arrived(trip, tmp_path, monkeypatch, kind, then):  # noqa: F811
+    """The step died with the log in its place and the database still to come. A database that is copied there then was
+    never opened beside that log: no program has removed it."""
+    case = _Case(trip, kind, tmp_path, "both")
+    t = case.ready()
+    txn = t.prepare_back()
+    snap, look = txn.snapshot(), exchange.place
+
+    def dies(src: bytes, dst: bytes) -> None:
+        if dst == os.fsencode(case.db):
+            raise _Dies
+        look(src, dst)
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(exchange, "place", dies)
+        t.commit(txn)
+    assert Path(f"{case.db}-wal").exists() and not case.db.exists()
+    con = _connect(tmp_path / "other.db", "delete")
+    con.execute("insert into t values(1, 'mine')")
+    con.close()
+    shutil.copy2(tmp_path / "other.db", case.db)
+    ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    with pytest.raises(ConflictError):
+        forward() if then == "goes on" else inverse()
+    assert _rows(case.db, tmp_path) == {(1, "mine")} and not Path(f"{case.db}-wal").exists()
+
+
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+@KINDS
+def test_a_program_that_was_killed_while_the_database_had_two_names(trip, tmp_path, monkeypatch, kind, then):  # noqa: F811
+    """The step died right after the database was in its place. What the program wrote is in the log only, and that has
+    two names as well: it is the program's now."""
+    case = _Case(trip, kind, tmp_path, "both")
+    t = case.ready()
+    txn = t.prepare_back()
+    snap, link = txn.snapshot(), exchange._link
+
+    def dies(src: bytes, dst: bytes) -> bool:
+        done = link(src, dst)
+        if dst == os.fsencode(case.db):
+            raise _Dies
+        return done
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(exchange, "_link", dies)
+        t.commit(txn)
+    typed = "insert into t values(7000, 'typed')"
+    _Program(case.db, "pragma locking_mode=exclusive", "pragma wal_autocheckpoint=0", typed).dies()
+    now = _rows(case.db, tmp_path)
+    assert (7000, "typed") in now
+    ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    told = _outcome(forward if then == "goes on" else inverse)
+    assert _rows(case.db, tmp_path) == now == case.theirs | {(7000, "typed")}
+    assert (then == "goes on" and told is None) or "from before" in told
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
+@KINDS
+def test_an_empty_database_made_after_the_step_had_died(trip, tmp_path, monkeypatch, kind):  # noqa: F811
+    """A program looked for its database, found none and ended."""
+    case = _Case(trip, kind, tmp_path, "both")
+    t = case.ready()
+    txn = t.prepare_back()
+    snap = txn.snapshot()
+
+    def dies(*args) -> None:
+        raise _Dies
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(exchange, "put", dies)
+        t.commit(txn)
+    case.db.touch()
+    ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    inverse()
+    assert _rows(case.db, tmp_path) == case.before and (t.a / "w.txt").read_text() == "one\n"
+
+
+@KINDS
+def test_a_file_that_is_no_database_is_replaced_while_a_program_has_it_open(trip, tmp_path, kind):  # noqa: F811
+    t = trip(kind)
+    t.a.mkdir()
+    (t.a / "notes.txt").write_text("one\n")
+    if kind is REPO:
+        RepoBuilder.init(t.a).commit_all("one")
+    t.go()
+    (t.b / "notes.txt").write_text("two\n")
+    with open(t.a / "notes.txt", "a"):
+        assert t.back() == t.a, t.warnings
+    assert (t.a / "notes.txt").read_text() == "two\n"
 
 
 def _repo(make, tmp: Path, parts: str) -> tuple[_Case, Trip]:
