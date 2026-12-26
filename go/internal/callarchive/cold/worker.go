@@ -36,8 +36,15 @@ type Request struct {
 	Apply *ApplyRequest `json:"apply,omitempty"`
 	// Tidy: clear what stopped runs left (Tidy), and nothing else.
 	Tidy bool `json:"tidy,omitempty"`
+	// Check: check one file again (Check), and nothing else.
+	Check *CheckRequest `json:"check,omitempty"`
 	// Pulse is how often the child says what it does (life.go); 0: never.
 	Pulse time.Duration `json:"pulse,omitempty"`
+}
+
+// CheckRequest is Check's tried.
+type CheckRequest struct {
+	Tried map[string]time.Time `json:"tried,omitempty"`
 }
 
 // Answer is a line of what the child writes to stdout: a Pulse, as many as there are, and
@@ -47,6 +54,7 @@ type Answer struct {
 	Result  *Result  `json:"result,omitempty"`
 	Applied *Applied `json:"applied,omitempty"`
 	Tidied  *Tidied  `json:"tidied,omitempty"`
+	Checked *Checked `json:"checked,omitempty"`
 	Refusal string   `json:"refusal,omitempty"`
 	Busy    bool     `json:"busy,omitempty"` // of the refusal
 }
@@ -83,6 +91,8 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 		if a.Tidied.Kept, err = Tidy(ctx, o); err != nil && a.Tidied.Kept != nil {
 			a.Tidied.Error, err = err.Error(), nil
 		}
+	case q.Check != nil:
+		a.Checked, err = Check(ctx, o, q.Check.Tried)
 	case q.Apply != nil:
 		a.Applied, err = Apply(ctx, o, *q.Apply)
 	case q.Drop:
@@ -101,7 +111,7 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	return json.NewEncoder(stdout).Encode(a)
 }
 
-// Worker runs Pack, Drop, Apply and Tidy in a child process of the server.
+// Worker runs Pack, Drop, Apply, Tidy and Check in a child process of the server.
 type Worker struct {
 	// Argv is the child's command line: this binary and WorkerCommand.
 	Argv []string
@@ -159,6 +169,15 @@ func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) (map[string]calla
 		err = errors.New(a.Tidied.Error)
 	}
 	return a.Tidied.Kept, err
+}
+
+// Check has the file checked whose last check is the longest ago, as Pack packs.
+func (w *Worker) Check(ctx context.Context, tried map[string]time.Time) (*Checked, error) {
+	a, err := w.run(ctx, Request{Check: &CheckRequest{Tried: tried}})
+	if err == nil && a.Checked == nil {
+		err = errNoAnswer
+	}
+	return a.Checked, err
 }
 
 var errNoAnswer = errors.New("call archive: the packing process answered something else")
@@ -223,7 +242,7 @@ func (w *Worker) child(ctx context.Context, in []byte, out *follower) (a Answer,
 		slog.InfoContext(ctx, "call archive: the packing process", "says", string(other))
 	}
 	answer := append(out.answer, out.line...) //nolint:gocritic // the child has ended
-	if err := json.Unmarshal(answer, &a); err != nil || (a.Result == nil && a.Applied == nil && a.Tidied == nil) == (a.Refusal == "") {
+	if err := json.Unmarshal(answer, &a); err != nil || (a.Result == nil && a.Applied == nil && a.Tidied == nil && a.Checked == nil) == (a.Refusal == "") {
 		return a, fmt.Errorf("call archive: the packing process gave no answer (%v): %.200q", err, answer) //nolint:errorlint // no case of its own
 	}
 	if a.Refusal != "" {

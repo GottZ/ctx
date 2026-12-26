@@ -47,9 +47,10 @@ func wireCallArchivePacker(ctx context.Context, h *handler.ManageHandler, cfg *c
 	}
 }
 
-// coldOptions gives the archive's janitor its two uses of the directory: it
-// clears what a stopped packing run left, the first time at the start, and it
-// drops a packed day that is due only through the check of its file. Both read
+// coldOptions gives the archive's janitor its three uses of the directory: it
+// clears what a stopped packing run left, the first time at the start, it
+// drops a packed day that is due only through the check of its file, and it has one
+// file a run checked again. All read
 // files whole, and that is the child's work.
 func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) record.Options {
 	if w, _ := callArchiveWorker(ctx, cfg); w != nil {
@@ -60,6 +61,7 @@ func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) recor
 			return err
 		}
 		o.Silent = archiveWatch.Silent
+		o.Check = (&cold.Checker{Pool: o.Pool, Ask: w.Check}).Check
 	}
 	return o
 }

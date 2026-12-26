@@ -31,6 +31,8 @@ type janitorStats struct {
 	keptDays           []KeptDay // never changed in place, as the next two
 	owedDays           []store.OwedArchiveDay
 	keptFiles          map[string]callarchive.KeptFile
+	fileCheck          callarchive.FileCheck
+	unfitFiles         []callarchive.UnfitFile // never changed in place
 }
 
 // Run is the janitor loop: once at the start, then every JanitorEvery until
@@ -40,6 +42,7 @@ func (r *Recorder) Run(ctx context.Context) {
 	defer t.Stop()
 	for {
 		r.janitorOnce(ctx)
+		r.checkFiles(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -79,6 +82,53 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 	if err != nil {
 		slog.Warn("call archive: janitor failed", "error", err)
 	}
+}
+
+// checkFiles has one of the archive's files checked again, behind the janitor's own work:
+// nothing of that waits for it. What does not pass is named in the log when this instance
+// sees it for the first time, and in the status for as long as it is so.
+func (r *Recorder) checkFiles(ctx context.Context) {
+	if r.opts.Check == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("call archive: the check of a file panicked", "panic", p)
+		}
+	}()
+	last, unfit, err := r.opts.Check(ctx)
+	r.jmu.Lock()
+	before := r.jstats.fileCheck
+	switch {
+	case err == nil:
+		r.jstats.fileCheck = last
+	case !errors.Is(err, ErrBusy) && !errors.Is(err, ErrSilent): // the next run comes to it
+		r.jstats.fileCheck.Error = err.Error()
+	}
+	now := r.jstats.fileCheck
+	if unfit != nil {
+		r.jstats.unfitFiles = unfit
+	}
+	r.jmu.Unlock()
+	if now.Error != before.Error && now.Error != "" && ctx.Err() == nil {
+		slog.Warn("call archive: no file of the archive can be checked", "error", err)
+	}
+	if unfit == nil {
+		return
+	}
+	named := map[string]callarchive.UnfitFile{}
+	for _, f := range unfit {
+		if was, known := r.unfitNamed[f.File]; !known || was.State != f.State {
+			slog.Warn("call archive: a file does not pass its check, and nothing is removed or replaced for it", "file", f.File, "day", f.Day, "state", f.State, "since", f.Since, "only_copy", f.OnlyCopy, "reason", f.Reason)
+		}
+		named[f.File] = f
+	}
+	for file, f := range r.unfitNamed {
+		if _, still := named[file]; !still {
+			slog.Info("call archive: a file that did not pass its check is in order again, or not one of the archive any more", "file", file, "day", f.Day, "was", f.State)
+		}
+	}
+	r.unfitNamed = named
 }
 
 // presentSQL: the table exists (a schema before migration 204 has none), and

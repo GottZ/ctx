@@ -122,6 +122,10 @@ type Options struct {
 	Tidy       func(ctx context.Context) (map[string]callarchive.KeptFile, error)
 	DropPacked func(ctx context.Context, day time.Time) error
 	Silent     func() *callarchive.SilentRun
+	// Check runs after each run of the janitor: it has one of the archive's files checked,
+	// and returns which, and those that did not pass their last check; nil: that is not
+	// known (cold.Checker). Nil without a directory.
+	Check func(ctx context.Context) (callarchive.FileCheck, []callarchive.UnfitFile, error)
 }
 
 const (
@@ -198,6 +202,11 @@ type Stats struct {
 	// their directory, now. Until it does no packed day is dropped, and what needs no
 	// file goes on.
 	SilentRun *callarchive.SilentRun `json:"silent_run,omitempty"`
+	// LastFileCheck is the last check of a file of the archive, one a run of the janitor,
+	// and UnfitFiles are those that did not pass their last one, damaged, missing or
+	// unreadable, oldest day first. Both only with archive.cold_dir.
+	LastFileCheck *callarchive.FileCheck  `json:"last_file_check,omitempty"`
+	UnfitFiles    []callarchive.UnfitFile `json:"unfit_files,omitempty"`
 }
 
 // KeptDay is a day that is due and stays in the table.
@@ -266,8 +275,11 @@ type Recorder struct {
 	kept map[time.Time]keptDay
 	// owed are the days that wait for their packing, as its last run found them, and
 	// owedNamed those of them that the log has named; under janitorRun.
-	owed       []store.OwedArchiveDay
-	owedNamed  map[time.Time]bool
+	owed      []store.OwedArchiveDay
+	owedNamed map[time.Time]bool
+	// unfitNamed are the files that did not pass their check, as the log has named them;
+	// of the janitor's loop.
+	unfitNamed map[string]callarchive.UnfitFile
 	measureRun chan struct{}
 	chunkCache map[string]chunkSums
 	measured   atomic.Bool
@@ -379,6 +391,11 @@ func (r *Recorder) Stats() Stats {
 		KeptDays:           j.keptDays,
 		OwedDays:           j.owedDays,
 		SilentRun:          r.silent(),
+		UnfitFiles:         j.unfitFiles,
+	}
+	if j.fileCheck != (callarchive.FileCheck{}) {
+		c := j.fileCheck
+		s.LastFileCheck = &c
 	}
 	if !j.skipped.IsZero() {
 		k := j.skipped
