@@ -2,6 +2,7 @@ package record
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -9,7 +10,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // janitorStats is the janitor's last run.
@@ -59,9 +63,10 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 	}
 }
 
-// presentSQL: the table exists (a schema before migration 204 has none);
-// and the database's clock, which the rows' times and the retention are on.
-const presentSQL = `SELECT to_regclass('context_call_archive') IS NOT NULL, now()`
+// presentSQL: the table exists (a schema before migration 204 has none), and
+// the catalog of its files (before 216 there is none); and the database's
+// clock, which the rows' times and the retention are on.
+const presentSQL = `SELECT to_regclass('context_call_archive') IS NOT NULL, to_regclass('context_call_archive_cold') IS NOT NULL, now()`
 
 // chunksSQL lists the archive's chunks, oldest first, with their end.
 const chunksSQL = `SELECT range_end FROM timescaledb_information.chunks
@@ -87,6 +92,15 @@ const strataLostSQL = `WITH doomed AS (
 // dropSQL drops every chunk that ends at or before $1.
 const dropSQL = `SELECT count(*)::bigint FROM drop_chunks('context_call_archive', older_than => $1::timestamptz)`
 
+// droppedDaysSQL enters in the catalog of the archive's files (migration 216)
+// that the days before $1 have left the table: a packed file is what is left of
+// its day, and the rows that came after it was read, which the catalog has as
+// the day's next part without an attempt (internal/callarchive/cold), went with
+// the chunk.
+const droppedDaysSQL = `WITH late AS (
+   DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND range_end <= $1)
+ UPDATE context_call_archive_cold SET state = 'cold', cold_at = statement_timestamp() WHERE state = 'packed' AND range_end <= $1`
+
 // Janitor is one run: drop the chunks past archive.retention_days, on the
 // database's clock (#698 point L), measure the stored bytes per pipeline for
 // the writer's running sum, then — as a fallback, since the writer keeps the
@@ -108,16 +122,16 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	if pool == nil {
 		return nil
 	}
-	var present bool
+	var present, catalog bool
 	var now time.Time
-	if err := pool.QueryRow(ctx, presentSQL).Scan(&present, &now); err != nil {
+	if err := pool.QueryRow(ctx, presentSQL).Scan(&present, &catalog, &now); err != nil {
 		return fmt.Errorf("call archive: janitor: %w", err)
 	}
 	if !present {
 		return nil
 	}
 	if days := r.policy().RetentionDays; days > 0 {
-		if _, err := r.dropBefore(ctx, pool, retentionCutoff(now, days)); err != nil {
+		if _, err := r.dropBefore(ctx, pool, catalog, retentionCutoff(now, days)); err != nil {
 			return err
 		}
 	}
@@ -143,7 +157,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		if len(ends) < 2 {
 			break // the newest chunk stays
 		}
-		dropped, err := r.dropBefore(ctx, pool, ends[0])
+		dropped, err := r.dropBefore(ctx, pool, catalog, ends[0])
 		if err != nil {
 			return err
 		}
@@ -198,7 +212,13 @@ func chunkEnds(ctx context.Context, pool *pgxpool.Pool) ([]time.Time, error) {
 
 // dropBefore drops the chunks that end at or before cutoff, counting the
 // strata that lose their last row first; it returns how many it dropped.
-func (r *Recorder) dropBefore(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time) (int64, error) {
+//
+// With a catalog of files it takes the erase lock first, exclusively, as
+// everything does that moves a day (internal/store/call_archive_erasure.go):
+// no deletion or report runs beside it, and what they see of the catalog is what
+// they see of the table. If it does not get its locks within LockWait it drops
+// nothing, and the next run tries again.
+func (r *Recorder) dropBefore(ctx context.Context, pool *pgxpool.Pool, catalog bool, cutoff time.Time) (int64, error) {
 	ends, err := chunkEnds(ctx, pool)
 	if err != nil {
 		return 0, err
@@ -217,7 +237,28 @@ func (r *Recorder) dropBefore(ctx context.Context, pool *pgxpool.Pool, cutoff ti
 		return 0, fmt.Errorf("call archive: janitor: strata: %w", err)
 	}
 	var dropped int64
-	if err := pool.QueryRow(ctx, dropSQL, edge).Scan(&dropped); err != nil {
+	err = pgxdb.Write(ctx, pool, pgxdb.At("call archive: janitor: drop"), func(tx pgx.Tx) error {
+		if !catalog {
+			return tx.QueryRow(ctx, dropSQL, edge).Scan(&dropped)
+		}
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, LockWait.Milliseconds())); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0)`); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, dropSQL, edge).Scan(&dropped); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, droppedDaysSQL, edge)
+		return err
+	})
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == lockNotAvailable {
+		slog.Warn("call archive: days are due to be dropped and something holds the archive, the next run tries again", "before", edge, "error", err)
+		return 0, nil
+	}
+	if err != nil {
 		return 0, fmt.Errorf("call archive: janitor: drop chunks: %w", err)
 	}
 	r.cnt.chunksDropped.Add(dropped)

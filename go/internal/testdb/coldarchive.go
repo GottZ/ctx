@@ -32,8 +32,9 @@ type ColdFile struct {
 	WithoutBlocks, WithoutLog, WithoutTenant, WithoutScope int64
 }
 
-// PutColdFile writes f into the catalog and returns its id. No release writes
-// the catalog yet, so this is the row the packer will write, by hand.
+// PutColdFile writes f into the catalog and returns its id. It is the row the
+// packer writes (internal/callarchive/cold), by hand: for the states no release
+// brings a file into yet, and for indexes no day of rows is worth making for.
 func PutColdFile(t testing.TB, pool *pgxpool.Pool, f ColdFile) (id string) {
 	t.Helper()
 	day := f.Day.UTC().Truncate(24 * time.Hour)

@@ -124,9 +124,15 @@ const (
 	// defaultSlots: two concurrent inserts out of ctxd's 20 connections
 	// (llmlog takes four, the gateway's recordings four).
 	defaultSlots = 2
-	// defaultInsertTimeout bounds one insert, gate included; a COMMIT whose
+	// DefaultInsertTimeout bounds one insert, gate included; a COMMIT whose
 	// answer it cuts off is asked about afterwards (committed).
 	defaultInsertTimeout = 5 * time.Second
+	// LockWait bounds the wait of what locks the archive against deletions and
+	// inserts, the janitor's drop and the packer's publication
+	// (internal/callarchive/cold): who asks for the lock behind it waits as long.
+	// It is half of what an insert may take, so the wait and the work under the
+	// lock together stay below it.
+	LockWait = defaultInsertTimeout / 2
 	// defaultJanitorEvery is the janitor's interval.
 	defaultJanitorEvery = 10 * time.Minute
 	// lossWarnInterval throttles the loss WARN, process-wide.

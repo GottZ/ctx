@@ -52,7 +52,8 @@ type ArchiveReport struct {
 	Access int64 `json:"files_for_access"`
 	// Erasure: the files with asked rows that an order still has to be applied to.
 	Erasure int64 `json:"files_for_erasure"`
-	// Files hold rows that were asked for.
+	// Files hold rows that were asked for, or wait for an order of an asked tenant
+	// or over an asked scope.
 	Files []ArchiveFile `json:"files"`
 	// NotExcluded hold none that say so, and rows that do not say it.
 	NotExcluded []ArchiveFile `json:"not_excluded"`
@@ -143,7 +144,10 @@ type UnfinishedErasure struct {
 // consumers ($4) and blocks ($5), and with
 // the rows that do not say it. A packed file is a copy as long as its day is in
 // the table; where the table holds no row of the range any more (a day dropped
-// for its age before the catalog knew), the file is what is left.
+// for its age before the catalog knew), the file is what is left. The last
+// column: the file waits for an order of an asked tenant or over an asked scope.
+// Its index need not say so: its rows can name others' scopes and show a block of
+// the tenant, and once the tenant is deleted its order alone knows that block.
 const reportFilesSQL = `WITH b AS (
   SELECT f.id, array_agg(q.id::text ORDER BY q.id) AS ids
     FROM unnest($5::uuid[]) AS q(id), ctx_call_archive_files_of(ARRAY[q.id]) AS f(id) GROUP BY f.id
@@ -154,7 +158,9 @@ SELECT c.id::text, c.state, c.generation, c.range_start, c.range_end, c.part, c.
        (SELECT jsonb_object_agg(k, c.api_keys->k) FROM unnest($3::text[]) k WHERE c.api_keys ? k),
        (SELECT jsonb_object_agg(k, c.consumers->k) FROM unnest($4::text[]) k WHERE c.consumers ? k),
        b.ids, c.rows_without_tenant, c.rows_without_scope, c.rows_without_log, c.rows_without_block_ids,
-       c.state = 'cold' OR NOT EXISTS (SELECT 1 FROM context_call_archive a WHERE a.created_at >= c.range_start AND a.created_at < c.range_end)
+       c.state = 'cold' OR NOT EXISTS (SELECT 1 FROM context_call_archive a WHERE a.created_at >= c.range_start AND a.created_at < c.range_end),
+       EXISTS (SELECT 1 FROM context_call_archive_erasure_targets g JOIN context_call_archive_erasures e ON e.id = g.erasure_id
+         WHERE g.archive_id = c.id AND g.applied_at IS NULL AND (e.tenant_id = ANY($1::text[]::uuid[]) OR e.scopes && $2::text[]))
   FROM context_call_archive_cold c LEFT JOIN b ON b.id = c.id
  WHERE ` + publishedFile + ` AND ($6::timestamptz IS NULL OR c.range_end > $6) AND ($7::timestamptz IS NULL OR c.range_start < $7)
  ORDER BY c.range_start, c.range_end, c.part`
@@ -301,6 +307,7 @@ func (r *ArchiveReport) readTable(ctx context.Context, tx pgx.Tx, q ArchiveQuest
 type reportedFile struct {
 	f                                         ArchiveFile
 	noTenant, noScope, noCaller, noBlockInRow int64
+	waits                                     bool // for an order of who was asked for
 }
 
 // readFiles sorts the files into those that hold what was asked for and those
@@ -314,7 +321,7 @@ func (r *ArchiveReport) readFiles(ctx context.Context, tx pgx.Tx, q ArchiveQuest
 		f := &x.f
 		err = row.Scan(&f.ID, &f.State, &f.Generation, &f.RangeStart, &f.RangeEnd, &f.Part, &f.Rows, &f.FirstRow, &f.LastRow, &f.Bytes, &f.SHA256,
 			&f.Matches.TenantID, &f.Matches.Scope, &f.Matches.APIKeyID, &f.Matches.ConsumerID, &f.Matches.BlockID,
-			&x.noTenant, &x.noScope, &x.noCaller, &x.noBlockInRow, &f.OnlyInFile)
+			&x.noTenant, &x.noScope, &x.noCaller, &x.noBlockInRow, &f.OnlyInFile, &x.waits)
 		return x, err
 	})
 	if err != nil {
@@ -324,7 +331,7 @@ func (r *ArchiveReport) readFiles(ctx context.Context, tx pgx.Tx, q ArchiveQuest
 	var ids []string
 	for i := range files {
 		x := &files[i]
-		if x.sort(q); x.f.asked(q) || len(x.f.Unknown) > 0 {
+		if x.sort(q); x.f.asked(q) || x.waits || len(x.f.Unknown) > 0 {
 			ids = append(ids, x.f.ID)
 		}
 	}
@@ -342,9 +349,9 @@ func (r *ArchiveReport) readFiles(ctx context.Context, tx pgx.Tx, q ArchiveQuest
 			}
 		}
 		switch {
-		case f.asked(q):
+		case f.asked(q) || files[i].waits:
 			r.Files = append(r.Files, f)
-			if f.OnlyInFile {
+			if f.OnlyInFile && f.asked(q) {
 				r.Access++
 			}
 			if len(f.Erasures) > 0 {

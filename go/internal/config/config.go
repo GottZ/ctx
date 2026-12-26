@@ -3718,9 +3718,10 @@ func (c *Config) DSN() string {
 // asynchronously into context_call_archive as test material for local
 // development (docs/operations.md, "The call archive").
 //
-// Every key is settings-only (env:"-"): an env would switch recording on or
-// widen it by a compose edit that leaves no audit row. All but opt_out are
-// global-only: they bound a process-wide writer and a server-wide table.
+// Every key but cold_dir is settings-only (env:"-"): an env would switch
+// recording on or widen it by a compose edit that leaves no audit row. All but
+// opt_out are global-only: they bound a process-wide writer and a server-wide
+// table.
 //
 // Recording a tenant needs THREE things — archive.record on, the tenant's id
 // in archive.tenants, and no archive.opt_out = true for it. The per-tenant
@@ -3775,6 +3776,13 @@ type ArchiveConfig struct {
 	// credential-carrying ones left out and named (no-credentials); none.
 	// The writer reads it per row; the row stores the level it applied.
 	Headers string `key:"archive.headers" env:"-" default:"all" mut:"hot" tenancy:"global-only"`
+	// ColdDir is the directory `manage call-archive-offload` packs days into
+	// (#698, internal/callarchive/cold; V78: one absolute path); empty: the
+	// command answers that it is off. Env-only, read at the start: it is a
+	// property of the container (a mount) and can differ per instance, and
+	// nobody is to say over the API where the server writes files with real
+	// prompts.
+	ColdDir string `key:"archive.cold_dir" env:"CTX_ARCHIVE_COLD_DIR" default:"" mut:"restart" tenancy:"global-only"`
 }
 
 // ArchiveTenants is archive.tenants as a set of ids (V78 has checked them).

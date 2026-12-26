@@ -16,6 +16,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/callarchive/rows"
 )
 
 // ShowOptions shape the listing of show.
@@ -122,7 +124,7 @@ func (h *headerText) UnmarshalJSON(b []byte) error {
 // row prints can be many times what it holds.
 func showRow(b *bufio.Writer, r *Row, view ShowOptions) error {
 	var m showMeta
-	if err := exact(r.Meta, &m); err != nil {
+	if err := rows.Exact(r.Meta, &m); err != nil {
 		return fmt.Errorf("call archive show: row %s: columns: %w", r.ID, err)
 	}
 	names := strings.Join(m.Scopes, ",")
