@@ -111,6 +111,8 @@ class _Scan:
     warnings: list[str] = field(default_factory=list)
     names: dict[bytes, str] = field(default_factory=dict)
     """Raw path and reason of everything left out (``gitops.LeftOut``)."""
+    untracked: set[bytes] = field(default_factory=set)
+    """What git does not track and that is sent."""
 
     def withhold(self, rec: bytes, why: str) -> None:
         """What the policy does not release: named as left behind, and taken out of what git read when it came in
@@ -167,6 +169,8 @@ def _scan_untracked(
         if stat.S_ISLNK(st.st_mode):
             if is_denied_name(os.fsdecode(rec), case_insensitive=cfg.case_insensitive) and not _lifted(cfg, path):
                 out.withhold(rec, "secret")
+            else:
+                out.untracked.add(rec)
             continue
         if not stat.S_ISREG(st.st_mode):
             out.skip(rec, "special")
@@ -174,6 +178,7 @@ def _scan_untracked(
         explicit = os.path.normpath(str(path)) in include
         verdict = check_source_file(path, cfg, explicit=explicit, item_root=root, cache=policy_cache)
         if verdict.allowed:
+            out.untracked.add(rec)
             continue
         why = verdict.reason or "special"
         if why in {"size", "missing", "unreadable", "special"}:
@@ -231,8 +236,9 @@ def _unwatched_changes(
         try:
             mode = os.lstat(path).st_mode
             target = os.fsencode(os.readlink(path)) if stat.S_ISLNK(mode) else None
-        except OSError:
-            if core.get(b"core.sparsecheckout") != b"true" or marked[rec].upper() != b"S":
+        except OSError as exc:  # a folder nobody can read says nothing: git did not take the file away
+            sparse = core.get(b"core.sparsecheckout") == b"true" and marked[rec].upper() == b"S"
+            if not (sparse and isinstance(exc, FileNotFoundError)):
                 changed.append(rec)
             continue
         if stat.S_ISREG(mode):
@@ -257,6 +263,20 @@ def _unwatched_changes(
     return [*changed, *(rec for rec in here if now.get(rec) != staged[rec][1])]
 
 
+def _with_a_part_that_stays(root: Path, held: Mapping[bytes, str], more: Iterable[bytes]) -> dict[bytes, str]:
+    """Those of ``more`` that belong to a database of which one of ``held`` is a part (``companions.groups``), with the
+    reason. The part that stays arrives as the last commit has it, or not at all, and the others beside it as they are
+    now would make another database of the two. A database that travels without a log git does not track is none of
+    these: it can be read (``companions.mark_unfinished`` says when it cannot)."""
+    if not held:
+        return {}
+    folders = {os.path.dirname(rec) for rec in held}
+    rest = {rec for rec in more if os.path.dirname(rec) in folders} - held.keys()
+    group = companions.groups(root, {*held, *rest}) if rest else {}
+    why = {group[rec]: reason if reason in {"secret", "hermes"} else "partner" for rec, reason in held.items() if group}
+    return {rec: why[group[rec]] for rec in sorted(rest) if group[rec] in why}
+
+
 def _blob_id(data: bytes, like: bytes) -> bytes:
     """The id git gives a blob of ``data``, in the hash the id ``like`` is of."""
     name = "sha256" if len(like) == 64 else "sha1"
@@ -269,9 +289,10 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
     holds, because the file was changed or deleted after ``git add`` or git was told not to look at it. Changed means
     against the last commit, or against nothing in a repository without one. The size limit does not apply to what git
     tracks, and a file with two names is refused only when it is known to be a credential (``proven_only``): what is
-    left out here arrives as the last commit has it. Changes git is told not to look at do not travel either."""
+    left out here arrives as the last commit has it. Changes git is told not to look at do not travel either, nor the
+    rest of a database of which a part stays (``_with_a_part_that_stays``)."""
     spec = GitEnvSpec(profile="source", ceiling=root.parent)
-    denied: dict[bytes, str] = {}
+    not_tracked, denied = dict(out.names), dict[bytes, str]()
     unwatched: dict[bytes, bytes] = {}
     for tagged in git.iter_z(["ls-files", "-v", "-z", "--cached"], cwd=root, spec=spec, cancelled=cancelled):
         tag, _, rec = tagged.partition(b" ")
@@ -327,6 +348,13 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
             f"{doubtful[0]}{more} went along although a second name (hard link) could not be compared with every place "
             "that holds credentials: there are too many files in them"
         )
+    parts = {rec: why for rec, why in not_tracked.items() if companions.order(rec) and why != "nested_repo"}
+    parts |= {rec: why for rec, why in out.names.items() if rec not in not_tracked} | denied
+    for rec, why in _with_a_part_that_stays(root, parts, {*edited, *staged, *out.untracked}).items():
+        if why == "partner":
+            out.skip(rec, why)
+        else:
+            denied[rec] = why
     for rec, why in denied.items():
         in_head = head is not None and (
             git.run(["cat-file", "-e", b"HEAD:" + rec], cwd=root, spec=spec, check=False).returncode == 0

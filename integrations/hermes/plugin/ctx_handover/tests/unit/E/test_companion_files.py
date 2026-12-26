@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import companions, exchange, filetree, gitapply
+from ctx_handover.engine import companions, exchange, filetree, gitapply, gitpack
 from ctx_handover.engine.errors import ConflictError, HandoverError
 from ctx_handover.engine.model import DestMode, ItemKind, TargetDecision
 from ctx_handover.engine.paths import PlatformRules
@@ -304,6 +304,102 @@ def test_git_a_log_with_changes_git_is_told_not_to_look_at(trip, tmp_path):  # n
     _stays(t, "app.db-wal")
     assert _rows(t.a / "app.db", tmp_path) == before and len(before) == 700
     con.close()
+
+
+def _tracked(make, tmp: Path) -> tuple[Trip, set]:
+    """git tracks the database and its log, and both are as in the last commit. The rows that can be read."""
+    t = _project(make, ItemKind.GIT_REPO, ignored="*-shm\n")
+    _left_by_a_crash(t.a / "app.db")
+    t.ra.commit_all("both")
+    return t, _rows(t.a / "app.db", tmp)
+
+
+def _write_there(b: Path, tmp: Path, there: str) -> None:
+    db, log = b / "app.db", b / "app.db-wal"
+    was = db.read_bytes(), log.read_bytes()
+    if there == "both deleted":
+        db.unlink()
+        log.unlink()
+    elif there == "the log was copied into it":
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("insert into t values(5000, 'there')")
+            con.commit()
+        log.unlink(missing_ok=True)
+    else:
+        _left_by_a_crash(db, "there")
+        if there == "only the database":
+            log.write_bytes(was[1])
+        elif there == "only the log":
+            db.write_bytes(was[0])
+
+
+BOTH = ["both", "both deleted", "the log was copied into it"]
+
+
+@pytest.mark.parametrize("sender", ["0.1.16", "older"])
+@pytest.mark.parametrize(
+    ("marked", "there"),
+    [("app.db", "only the database"), ("app.db-wal", "only the log")]
+    + [(name, act) for name in ("app.db", "app.db-wal") for act in BOTH],
+)
+def test_git_a_database_and_its_log_travel_together_or_not_at_all(trip, tmp_path, monkeypatch, marked, there, sender):  # noqa: F811
+    """git is told not to look at one of them there. That one would arrive as the last commit has it, beside the other
+    one as it is now: a third database, which nobody ever had."""
+    t, before = _tracked(trip, tmp_path)
+    t.go()
+    RepoBuilder(t.b).run("update-index", "--skip-worktree", marked)
+    _write_there(t.b, tmp_path, there)
+    (t.b / "w.txt").write_text("two\n")
+    if sender == "older":
+        monkeypatch.setattr(gitpack, "_with_a_part_that_stays", lambda *a: {})
+    where = t.back()
+    assert _rows(t.a / "app.db", tmp_path) == before
+    if sender == "older" and there in BOTH:
+        assert where != t.a and re.search("the two make one database|half written", " ".join(t.warnings)), t.warnings
+        return
+    assert where == t.a, t.warnings
+    assert (t.a / "w.txt").read_text() == "two\n" and t.ra.out("status", "--porcelain") == "M w.txt"
+    if sender != "older":
+        named = {entry["path"]: entry["why"] for entry in t.doc["skipped"]}
+        assert named.pop(marked) == "unwatched" and set(named.values()) <= {"partner"}
+        assert there not in BOTH or named.keys() | {marked} == {"app.db", "app.db-wal"}
+
+
+def test_git_a_new_copy_gets_no_mixture_either(trip, tmp_path):  # noqa: F811
+    t, before = _tracked(trip, tmp_path)
+    t.ra.run("update-index", "--assume-unchanged", "app.db")
+    _left_by_a_crash(t.a / "app.db", "later")
+    t.go()
+    assert _rows(t.b / "app.db", tmp_path) == before
+
+
+@pytest.mark.parametrize("sender", ["0.1.16", "older"])
+def test_git_both_as_a_commit_there_has_them_come_back_in_place(trip, tmp_path, monkeypatch, sender):  # noqa: F811
+    """What is held back there changed after that commit, and the log did not: the two belong together."""
+    t, _ = _tracked(trip, tmp_path)
+    t.go()
+    b = RepoBuilder(t.b)
+    _left_by_a_crash(t.b / "app.db", "committed there")
+    b.commit_all("there")
+    committed = _rows(t.b / "app.db", tmp_path)
+    b.run("update-index", "--skip-worktree", "app.db")
+    (t.b / "app.db").chmod(0o755)
+    if sender == "older":
+        monkeypatch.setattr(gitpack, "_with_a_part_that_stays", lambda *a: {})
+    assert t.back() == t.a, t.warnings
+    assert _rows(t.a / "app.db", tmp_path) == committed
+
+
+@pytest.mark.parametrize(("name", "log"), [("vault.kdbx", "vault.kdbx-journal"), ("big.db", "big.db-wal")])
+def test_git_a_log_does_not_travel_without_its_database(trip, name, log):  # noqa: F811
+    """The database is held back for its name or its size, and git tracks neither. The other one is not alone: a file
+    that only begins like it."""
+    t = _project(trip, ItemKind.GIT_REPO, ignored="nothing\n")
+    _files(t.a, {name: "x" * 600_000, log: "what was written last\n", f"{name}.txt": "a text\n"})
+    t.go(cfg=make_cfg(t.home, t.hermes_home, max_file_bytes=500_000))
+    assert not (t.b / name).exists() and not (t.b / log).exists() and (t.b / f"{name}.txt").exists()
+    _files(t.b, {"w.txt": "two\n"})
+    assert t.back() == t.a and (t.a / log).read_text() == "what was written last\n"
 
 
 @pytest.mark.parametrize("journal", ["truncate", "persist"])

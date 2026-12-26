@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import filetree, gitapply, gitops, materialize
-from ctx_handover.engine.gitops import GitProbe
+from ctx_handover.engine import filetree, gitapply, gitops, gitpack, materialize
+from ctx_handover.engine.gitops import GitEnvSpec, GitProbe
 from ctx_handover.engine.model import (
     DestMode,
     Include,
@@ -50,6 +50,10 @@ def _item(kind: ItemKind, source: Path) -> PlanItem:
         reasons=("cwd",),
         size_estimate=1000,
     )
+
+
+def _source(repo: Path) -> GitEnvSpec:
+    return GitEnvSpec(profile="source", ceiling=repo.parent)
 
 
 class Trip:
@@ -1190,6 +1194,25 @@ def test_git_a_sparse_checkout_there_leaves_nothing_out(repo):
     assert repo.back() == repo.a
     assert repo.ra.path("far/x.txt").read_text() == "x\n" and repo.ra.path("w.txt").read_text() == MINE
     assert repo.named("w.txt") and "far/x.txt" not in {entry["path"] for entry in repo.doc["skipped"]}
+
+
+def test_git_a_folder_nobody_can_read_in_a_sparse_checkout_there_is_named(repo, monkeypatch):
+    """git takes files away in a sparse checkout, and then nothing is there. A folder that cannot be read is no such
+    case: what is in it may have changed."""
+    repo.rb.run("sparse-checkout", "set", "sub")
+    repo.rb.run("update-index", "--skip-worktree", "w.txt")
+    lstat = os.lstat
+
+    def refused(path, **kw):
+        if os.fsdecode(path) == str(repo.b / "w.txt"):
+            raise PermissionError(errno.EACCES, "Permission denied", os.fsdecode(path))
+        return lstat(path, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gitpack.os, "lstat", refused)
+        assert gitpack._unwatched_changes(repo.git, repo.b, {b"w.txt": b"S"}, (), _source(repo.b), lambda: False)
+    repo.rb.path("w.txt").unlink()
+    assert not gitpack._unwatched_changes(repo.git, repo.b, {b"w.txt": b"S"}, (), _source(repo.b), lambda: False)
 
 
 def test_git_staged_content_of_a_held_back_file_stays_staged(repo):

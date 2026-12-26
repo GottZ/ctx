@@ -2909,10 +2909,27 @@ def _save_originals(
     own = {path: one for path, one in own.items() if one in step.values()}  # not one this machine keeps for itself
     stay = {own[path] for path in companions.databases(repo, own)}
     now = {path: _lstat(os.path.join(os.fsencode(repo), path)) for path in own}
-    empty = {path for path, at in now.items() if at is not None and not at.st_size} - changes.keys()  # one, or none
-    there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay or empty else {}
+
+    def write(path: bytes, oid: bytes) -> Path:
+        target = Path(state.tmp) / "before" / os.fsdecode(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        blob = git.iter_z(["cat-file", "blob", "--end-of-options", oid], cwd=repo, spec=spec, sep=None, env_extra=alt)
+        with open(target, "wb") as fh:
+            for chunk in blob:
+                fh.write(chunk)
+        return target
+
+    # an empty file or a folder does not say it: only the version from before does
+    unsure = {path for path, at in now.items() if at is not None and (not at.st_size or stat.S_ISDIR(at.st_mode))}
+    there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay or unsure - changes.keys() else {}
+    for path in sorted(path for path in unsure - changes.keys() if there.get(path, (b"",))[0] in _PLAIN):
+        target = write(path, there[path][1])
+        if companions.is_database(target):
+            stay.add(own[path])
+        else:
+            target.unlink()
     for path, one in companions.groups(repo, there).items():
-        if one in stay or path in empty:
+        if one in stay:
             changes.setdefault(path, _Change(b"M", there[path], there[path]))
     group = companions.groups(repo, changes)
     parts = companions.databases(repo, group)  # of a database all files, one without the others is worth nothing
@@ -2925,18 +2942,7 @@ def _save_originals(
             or change.new[0] not in (*_PLAIN, _LINK_MODE)
         ):
             continue
-        target = Path(state.tmp) / "before" / os.fsdecode(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        blob = git.iter_z(
-            ["cat-file", "blob", "--end-of-options", change.new[1]], cwd=repo, spec=spec, sep=None, env_extra=alt
-        )
-        with open(target, "wb") as fh:
-            for chunk in blob:
-                fh.write(chunk)
-        if path in empty and group[path] not in stay and not companions.is_database(target):
-            target.unlink()
-            continue
-        saved.append((display_path(path), target))
+        saved.append((display_path(path), write(path, change.new[1])))
     return saved
 
 

@@ -1,0 +1,188 @@
+"""What lies at a path is not of the kind it was: a file, a link or a folder where another one of these was (0.1.16).
+
+The other machine may have made it so, or somebody here after Hermes was stopped in the middle of a return. A return can
+be taken back all the same, from wherever it stopped, and says what it could not do.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from ctx_handover.engine import exchange
+from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
+from ctx_handover.tests.unit.E.test_companion_files import _left_by_a_crash, _rows
+from ctx_handover.tests.unit.E.test_database_moves import FOLDER, REPO, _Case, _Dies, _outcome
+from ctx_handover.tests.unit.E.test_programs_that_stay import EVERY, _dies
+from ctx_handover.tests.unit.E.test_return_keeps import Trip, _resumed, trip  # noqa: F401 (fixture)
+
+pytestmark = pytest.mark.filterwarnings("ignore:.*use of fork:DeprecationWarning")
+no_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="the plugin dies in a process of its own")
+
+
+def _away(path: Path) -> None:
+    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink(missing_ok=True)
+
+
+def _put(root: Path, what: dict[str, str]) -> None:
+    """``{path: text}``: a file with that text; ``-> x`` makes a link to ``x``, ``db`` and ``db, log`` a database."""
+    for rel, text in what.items():
+        path = root / rel
+        _away(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if text.startswith("-> "):
+            path.symlink_to(text[3:])
+        elif text.startswith("db"):
+            _left_by_a_crash(path, str(root))
+            if text == "db":
+                path.with_name(f"{path.name}-wal").unlink()
+        else:
+            path.write_text(text)
+
+
+DB, ALONE = {"data/app.db": "db, log"}, {"data/app.db": "db"}
+KINDS = {  # how the project travels, does git know what is in it, what lies here, what comes back
+    "a file for the folder": (REPO, False, DB, {"data": "there\n"}),
+    "a file for the folder of a tracked one": (REPO, True, DB, {"data": "there\n"}),
+    "a file for the folder of one without a log": (REPO, False, ALONE, {"data": "there\n"}),
+    "a file for a folder above": (REPO, True, {"up/data/app.db": "db, log"}, {"up": "there\n"}),
+    "a link for the folder": (REPO, True, {**DB, "other/app.db": "db, log"}, {"data": "-> other"}),
+    "a link to itself for the folder": (REPO, True, DB, {"data": "-> data"}),
+    "a folder for the database": (REPO, False, DB, {"data/app.db": "", "data/app.db/x": "there\n"}),
+    "a folder for the log": (REPO, False, DB, {"data/app.db-wal": "", "data/app.db-wal/x": "there\n"}),
+    "a folder for a link": (REPO, False, {"other/k": "k\n", "app.db.d": "-> other"}, {"app.db.d/app.db": "db"}),
+    "a link for the database": (FOLDER, False, DB, {"data/app.db": "-> ../w.txt"}),
+}
+
+
+LIKE_THE_FIRST = [name for name in KINDS if name.startswith(("a file for the folder of", "a file for a", "a link to"))]
+
+
+class _Kinds:
+    """One return, made anew for every point at which it stops."""
+
+    def __init__(self, make, tmp: Path, kind, tracked: bool, here: dict[str, str], there: dict[str, str]):
+        self.git, self.tmp, self.kind, self.tracked, self.here, self.there = (
+            make(kind).git,
+            tmp,
+            kind,
+            tracked,
+            here,
+            there,
+        )
+
+    def ready(self, at: int) -> Trip:
+        base = self.tmp / f"r{at}"
+        home = base / "home"
+        for folder in ("hermes-handover", "hh", "proj"):
+            (home / folder).mkdir(parents=True)
+        t = Trip(self.git, base, home, home / "hh", home / "hermes-handover", self.kind)
+        (t.a / "w.txt").write_text("one\n")
+        if self.kind is REPO and not self.tracked:
+            RepoBuilder.init(t.a).commit_all("one")
+        _put(t.a, self.here)
+        if self.kind is REPO and self.tracked:
+            RepoBuilder.init(t.a).commit_all("one")
+        t.go()
+        for rel in self.there:
+            _away(t.b / rel.partition("/x")[0])
+        _put(t.b, {rel: text for rel, text in self.there.items() if text})
+        (t.b / "w.txt").write_text("two\n")
+        self.before = tree_digest(t.a)
+        return t
+
+
+@no_fork
+@pytest.mark.parametrize("stopped", ["on the way", "at the end", "taking it back"])
+@pytest.mark.parametrize("case", KINDS)
+def test_a_return_can_always_be_taken_back(trip, tmp_path, monkeypatch, case, stopped):  # noqa: F811
+    """Twice: what the first attempt leaves has to be as good a start."""
+    if not EVERY and case in LIKE_THE_FIRST and stopped != "at the end":
+        pytest.skip("CTXH_ALL_MOVES")
+    way, at = _Kinds(trip, tmp_path, *KINDS[case]), 0
+    while True:
+        at += 1
+        t = way.ready(at)
+        txn = t.prepare_back()
+        assert txn.dests()[0][1] == str(t.a), txn.warnings
+        snap, ((_, step, inverse),) = txn.snapshot(), txn.commit_steps()
+        if stopped != "on the way":
+            step()
+            assert (t.a / "w.txt").read_text() == "two\n"
+            step, snap = inverse, txn.snapshot()
+        if stopped != "at the end":
+            with monkeypatch.context() as patch:
+                if not _dies(patch, "one disk", step, at):
+                    break
+        for _ in range(2):
+            ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+            assert _outcome(inverse) is None, f"stopped before move {at}"
+            assert tree_digest(t.a) == way.before, f"stopped before move {at}"
+        shutil.rmtree(t.tmp)
+        if stopped == "at the end":
+            break
+
+
+ARRIVES = {
+    "a file here": {"data": "here\n"},
+    "a link here": {"other/k": "k\n", "data": "-> other"},
+    "a database here": {"data": "db, log"},
+}
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("case", ARRIVES)
+def test_git_a_database_does_not_arrive_where_its_folder_is_none(trip, tmp_path, case, tracked):  # noqa: F811
+    """git would take away what lies there later than the plugin puts the database in its place. A link would lead it
+    into another folder."""
+    way = _Kinds(trip, tmp_path, REPO, tracked, ARRIVES[case], {"data": "", "data-wal": "", "data/app.db": "db, log"})
+    t = way.ready(1)
+    where = t.back()
+    assert where != t.a and "the folder of a database on the other machine" in " ".join(t.warnings), t.warnings
+    assert tree_digest(t.a) == way.before and _rows(where / "data/app.db", tmp_path)
+
+
+@pytest.mark.parametrize("since", ["a file", "a link that leads nowhere", "a link to itself", "nothing"])
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+def test_folder_what_somebody_put_in_the_place_of_one(trip, tmp_path, monkeypatch, since, then):  # noqa: F811
+    """The version from before is in its backup when Hermes is stopped. Nothing can go back into a file; the message
+    says what to move away, and then it can. A folder that is gone is made anew."""
+    case = _Case(trip, FOLDER, tmp_path, "both")
+    t = case.ready()
+    before, txn = tree_digest(t.a / "data"), t.prepare_back()
+    snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+
+    def dies(parts) -> None:
+        raise _Dies
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(exchange, "put", dies)
+        forward()
+    shutil.rmtree(t.a / "data")
+    if since != "nothing":
+        _put(t.a, {"data": {"a file": "mine\n", "a link to itself": "-> data"}.get(since, "-> nowhere")})
+    ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    told = [_outcome(forward if then == "goes on" else inverse), _outcome(inverse)]
+    if since != "nothing":
+        assert all("move it away" in text and "from before" in text for text in told), told
+        (t.a / "data").unlink()
+        assert _outcome(inverse) is None
+    assert tree_digest(t.a / "data") == before and (t.a / "w.txt").read_text() == "one\n"
+
+
+def test_git_a_folder_somebody_put_in_the_place_of_a_tracked_database(trip, tmp_path):  # noqa: F811
+    """It stays, and nobody sees from it that a database was there. The message names the version from before, with its
+    log."""
+    case = _Case(trip, REPO, tmp_path, "both", tracked=True)
+    t = case.ready()
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    forward()
+    case.db.unlink()
+    _put(t.a, {"data/app.db/mine": "mine\n"})
+    told = _outcome(inverse) or ""
+    assert "before/data/app.db" in told and "before/data/app.db-wal" in told, told
+    (saved,) = (p for p in case.here.rglob("before/data/app.db"))
+    assert _rows(saved, tmp_path) == case.before and (case.db / "mine").read_text() == "mine\n"

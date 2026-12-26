@@ -7,6 +7,7 @@ plugin dies for real: a process of its own that ends before one of the calls tha
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import sqlite3
@@ -339,8 +340,14 @@ def test_git_a_log_with_a_second_name_belongs_to_what_lies_there(trip, tmp_path,
     ((_, forward, inverse),) = txn.commit_steps()
     forward()
     snap, at = txn.snapshot(), 0
-    while at < 40 and not (case.db.exists() and list(t.a.glob(".git/ctxh-step-*/gone/data/app.db"))):
+
+    def two_names() -> bool:
+        gone = list(t.a.glob(".git/ctxh-step-*/gone/data/app.db"))
+        return case.db.exists() and bool(gone) and case.db.stat().st_ino != gone[0].stat().st_ino
+
+    while not two_names():
         at += 1
+        assert at < 40, "it never came to the point this is about"
         ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
         with monkeypatch.context() as patch:
             _dies(patch, "one disk", inverse, at)
@@ -705,6 +712,36 @@ def test_a_database_in_use_leaves_no_copy_on_the_other_disk(tmp_path, monkeypatc
     assert not list(slot.iterdir()) and {p.name: p.read_text() for p in place.iterdir()} == {
         n: n for n in ("app.db", "app.db-wal")
     }
+
+
+def test_git_what_belongs_to_a_database_in_use_is_not_for_git(tmp_path):
+    """Also a log that has gone since a program wrote to the database: git would put the one from before beside it.
+    When the database is as it was, the log that is missing comes back."""
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data/app.db").write_text("a database")
+    parts = {b"data/app.db", b"data/app.db-wal"}
+    assert gitapply._in_use(tmp_path, parts, {b"data/app.db"}) == parts
+    assert gitapply._in_use(tmp_path, parts, set()) == {b"data/app.db"}
+
+
+def test_git_a_step_that_failed_with_a_database_git_does_not_look_at(trip, tmp_path, monkeypatch):  # noqa: F811
+    """It waits beside its place when the disk fails. For git nothing has changed then, so the step has to look for
+    itself what it still has in its hands."""
+    case = _Stays(trip, REPO, tmp_path, "no log", tracked=True)
+    t = case.ready()
+    RepoBuilder(t.a).run("update-index", "--skip-worktree", "data/app.db")
+    ((_, forward, _),) = t.prepare_back().commit_steps()
+    replace = os.replace
+
+    def fails(src, dst, **kw) -> None:
+        if os.fsdecode(dst).endswith("old/data/app.db"):
+            raise OSError(errno.EIO, "Input/output error")
+        replace(src, dst, **kw)
+
+    monkeypatch.setattr(os, "replace", fails)
+    with pytest.raises(OSError, match="Input/output error"):
+        forward()
+    assert _rows(case.db, tmp_path) == case.before and [p.name for p in case.db.parent.iterdir()] == ["app.db"]
 
 
 def test_git_a_store_whose_log_only_has_a_second_name(trip, tmp_path):  # noqa: F811

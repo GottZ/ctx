@@ -1346,7 +1346,8 @@ def _away(state: TreeApplyState) -> dict[bytes, Path]:
 
 def _groups(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, companions.Group]:
     rels = {_rel(state, final): final for final in finals}
-    return {rels[rel]: group for rel, group in companions.groups(state.dest, rels, _away(state)).items()}
+    comes = {_rel(state, final): temp for temp, final in state.staged if os.path.lexists(temp)}
+    return {rels[rel]: group for rel, group in companions.groups(state.dest, rels, comes | _away(state)).items()}
 
 
 def _part(state: TreeApplyState, final: Path, slot: Path, was: companions.Stamp | None = None) -> exchange.Part:
@@ -1428,8 +1429,9 @@ def _let_go(state: TreeApplyState) -> None:
     for finals in _databases(state):
         first = [f for f in finals if f in names and companions.order(_rel(state, f))]
         there = [_same_file(names[f], f) or (f in temps and not os.path.lexists(temps[f])) for f in first]
-        if there and all(there) and all(os.path.lexists(f) for f in first):
-            for f in names.keys() & set(finals):
+        mine = names.keys() & set(finals)
+        if there and all(there) and all(os.path.lexists(f) for f in mine):
+            for f in mine:
                 names[f].unlink(missing_ok=True)
 
 
