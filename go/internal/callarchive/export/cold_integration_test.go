@@ -253,6 +253,8 @@ func TestReadersSeeColdDays(t *testing.T) {
 	same(t, "one day cold", f.read(t, ids), want)
 	f.drop(t, 1)
 	same(t, "both days cold", f.read(t, ids), want)
+	defer export.SetPassBytes(1500)()
+	same(t, "in several passes", f.read(t, ids), want)
 }
 
 // TestScopesThatChangedHands: a scope that has another owner than when the file

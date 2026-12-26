@@ -332,14 +332,18 @@ func (p place) before(o place) bool {
 
 func (s *shown) place() place { return place{s.CreatedAt, s.ID} }
 
+// passBytes is what a pass over a cold day keeps of it to print: as much as the
+// window of its file takes anyway. A variable for the tests.
+var passBytes = arcfile.MaxWindow
+
 // coldDay shows the rows of a cold day before at, newest first: those of its
 // files and those that came after them, which are in the table (s.page is the
 // first page). A file has its rows in another order, so each pass over it keeps
-// the newest ones that memory has room for, as much as its window takes anyway.
+// the newest ones that passBytes has room for.
 // It returns where the walk goes on: at the end of the day, or within it for
 // another pass.
 func (w *walker) coldDay(ctx context.Context, s *section, at place, left int, emit func(*shown) error) (place, error) {
-	keep := &newest{rows: left, bytes: arcfile.MaxWindow}
+	keep := &newest{rows: left, bytes: passBytes}
 	for next, p := at, s; ; {
 		older := false
 		for i := range p.page {

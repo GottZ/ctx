@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -41,9 +40,11 @@ func TestReadCostChild(t *testing.T) {
 	default:
 		sum, err = export.Show(ctx, pool, io.Discard, o, export.ShowOptions{Content: strings.HasSuffix(what, "-content")})
 	}
-	var ru syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
-	fmt.Fprintf(os.Stderr, "MEASURED %-14s %5.1f s, peak %4d MiB, %d rows, %v\n", what, time.Since(began).Seconds(), ru.Maxrss>>10, sum.Counts.Rows, err)
+	took := time.Since(began)
+	status, _ := os.ReadFile("/proc/self/status") // rusage would have the peak of the parent
+	_, peak, _ := strings.Cut(string(status), "VmHWM:")
+	peak, _, _ = strings.Cut(strings.TrimSpace(peak), "\n")
+	fmt.Fprintf(os.Stderr, "MEASURED %s: %.1f s, peak %s, %d rows, %v\n", what, took.Seconds(), peak, sum.Counts.Rows, err)
 }
 
 // TestReadCost measures the readers on a day of the size of a real one, from the
