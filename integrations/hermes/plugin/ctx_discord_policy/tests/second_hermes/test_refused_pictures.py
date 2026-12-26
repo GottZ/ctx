@@ -138,7 +138,8 @@ def test_a_jpeg_that_goes_through_its_picture_without_end_is_not_unpacked():
 
 
 @pytest.mark.parametrize("kind", ["png, transparent", "png", "gif", "jpeg", "jpeg, four colours", "jpeg, in passes", "webp",
-                                  "webp, transparent", "thin", "half as thin"])
+                                  "webp, transparent", "thin", "half as thin", "gif, a larger one behind it", "png, packed texts",
+                                  "gif, very many words"])
 def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(source, tmp_path, kind):
     """As its own function does it, with the Pillow it comes with, and the worst picture of each kind."""
     def run(*what, **more):
@@ -150,6 +151,17 @@ def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(sou
     seen = json.loads(run(input=(tmp_path / "picture").read_bytes()).splitlines()[-1])
     print(kind, {name: value >> 20 for name, value in seen.items() if name != "done"})
     assert seen["done"] is ("thin" not in kind) and seen["took"] <= seen["said"] < 4 * seen["took"], seen
+
+
+def test_no_picture_is_said_to_be_smaller_than_the_pillow_of_this_hermes_opens_it():
+    """What ``tests/unit/test_second_measure.py`` holds, with another of the many heads."""
+    from dsp.second import memory
+    from fakes import heads
+
+    seen = heads.compare(40_000, seed=2)
+    assert seen.short == [] and min(seen.measured[kind] for kind in memory.FORMATS) > 500, seen
+    for name, data in heads.hidden().items():
+        assert memory.unpacks(data) == float("inf"), name
 
 
 def test_one_that_is_full_is_started_anew(turns):
@@ -168,7 +180,7 @@ def test_one_that_is_full_is_started_anew(turns):
         assert later["said"].startswith("heard") and later["state"] == "up", (during, after, later)
         assert LEFT_OUT not in later["said"]
     assert said[-1]["starts"] > said[0]["starts"]
-    assert turns[0]["ran_out"] == said[0]["ran_out"] == 0 and said[-1]["ran_out"] <= said[-1]["starts"] - said[0]["starts"]
+    assert turns[0]["ran_out"] == said[0]["ran_out"] == 0 and said[-1]["ran_out"] == said[-1]["starts"] - said[0]["starts"], said
 
 
 def test_hermes_own_function_around_the_plugins_holds_no_request(source, tmp_path):

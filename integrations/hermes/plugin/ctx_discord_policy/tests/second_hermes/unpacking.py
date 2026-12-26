@@ -24,7 +24,10 @@ KINDS = {"png, transparent": ("RGBA", "PNG", {"anew": 1}), "png": ("RGB", "PNG",
          "webp": ("RGB", "WEBP", {"quality": 1, "method": 0}), "webp, transparent": ("RGBA", "WEBP", {"lossless": True, "quality": 0})}
 
 
-KINDS.update({"thin": ("RGBA", "PNG", {"thin": 8}), "half as thin": ("RGB", "PNG", {"thin": 40})})
+KINDS.update({"thin": ("RGBA", "PNG", {"thin": 8}), "half as thin": ("RGB", "PNG", {"thin": 40}),
+              # What is large in these is not the picture: one behind it, what is packed beside it, what is said before it.
+              "gif, a larger one behind it": ("P", "GIF", {"behind": (16_000, 10_000)}), "png, packed texts": ("RGB", "PNG", {"texts": 60}),
+              "gif, very many words": ("P", "GIF", {"words": 1_500_000})})
 
 
 def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
@@ -39,6 +42,20 @@ def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
         return b"\x89PNG\r\n\x1a\n" + b"".join(
             struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data)) for name, data in (
                 (b"IHDR", struct.pack(">IIBBBBB", wide, high, 8, {3: 2, 4: 6}[each], 0, 0, 0)), (b"IDAT", out), (b"IEND", b"")))
+    if behind := how.pop("behind", None):
+        Image.new(mode, behind).save(out := io.BytesIO(), kind)
+        first = picture(mode, kind, {})
+        return first[:-1] + out.getvalue()[out.getvalue().index(b"\x2c"):]
+    if texts := how.pop("texts", 0):                    # each a mebibyte of letters, and one that makes them take four times that
+        Image.new(mode, (WIDE, 128)).save(out := io.BytesIO(), kind)
+        text = zlib.compress("\U0001f600".encode() + b"a" * ((1 << 20) - 9), 9)
+        parts = [b"iTXt" + b"k%d" % n + b"\0\1\0\0\0" + text for n in range(texts)]
+        return out.getvalue()[:33] + b"".join(struct.pack(">I", len(part) - 4) + part + struct.pack(">I", zlib.crc32(part))
+                                              for part in parts) + out.getvalue()[33:]
+    if words := how.pop("words", 0):
+        Image.new(mode, (WIDE, 128)).save(out := io.BytesIO(), kind)
+        begins = out.getvalue().index(b"\x2c")
+        return out.getvalue()[:begins] + b"\x21\xfe" + b"\2ab" * words + b"\0" + out.getvalue()[begins:]
     if thin := how.pop("thin", 0):
         Image.frombytes(mode, (thin, HIGH * 4), os.urandom(thin * HIGH * 16)).save(out := io.BytesIO(), kind)
         return out.getvalue()
@@ -84,5 +101,6 @@ if __name__ == "__main__":
 
     said, before = memory.unpacks(url.encode()), size("VmSize")
     assert Image.core.get_block_size() == memory.BLOCK and memory._beginning(data)[:2] == Image.open(io.BytesIO(data)).size
+    assert smaller.__name__ == memory.SHRINKS
     done = smaller(messages, max_dimension=8000)
     print(json.dumps({"said": said, "took": size("VmPeak") - before, "done": done, "file": len(data)}))

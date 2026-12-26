@@ -18,7 +18,9 @@ that together. So there is no more than twice the work, however many conversatio
 takes: a picture of half a megabyte can have two gigabytes in it. So its beginning is read first (:func:`unpacks`), and Hermes
 gets to do it only where that fits into what this process has left, with what others are at that moment unpacking and with room
 for a message (:meth:`Memory.takes`). All the pictures of a request count together: Hermes unpacks one after the other, and
-nobody can stop it in between.
+nobody can stop it in between. What is read here has to be what Pillow reads there, and it reads a file that is not as it should be in
+ways of its own: it skips what means nothing, or takes the file for one of another kind. So there is one rule: a picture has a size
+only where each byte up to that is understood, and any other never fits. ``tests/unit/test_second_measure.py`` holds it against Pillow.
 
 **None left.** The process goes on then, answers whoever asks how it is, and fails with every message: "can't start new
 thread", ``MemoryError``. :class:`Memory` sees these where they come up, in a request or in what Hermes writes into its log. They
@@ -39,9 +41,11 @@ import math
 import mmap
 import os
 import re
+import struct
+import sys
 import threading
 import time
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, NamedTuple, Optional
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -57,10 +61,18 @@ LEAST = 64                          # pixels: narrower than that it makes none, 
 WRITTEN = 16                        # and for each byte of its file: what Hermes writes of it, in all the forms it has that in
 PASSES = 100                        # of a JPEG. Encoders make 10 to 20; each goes through the whole picture, also one of 200 bytes
 PARTS = 1000                        # and before the first one: a profile of colours can have 255. Pillow puts them together one by
-                                    # one, and takes half a minute for a file full of them
+                                    # one, and takes half a minute for a file full of them. So many of a PNG, too, but for its pixels
+TEXT = 5 << 20                      # bytes for each packed text in a PNG, which Pillow unpacks: up to a mebibyte (its MAX_TEXT_CHUNK), and
+                                    # four times that where one letter in it needs it
+PIECE = 128                         # and for each piece of what a GIF says before its picture, however small that is. Measured: 90
+FORMATS = ("PNG", "JPEG", "GIF", "WEBP")                # all that comes here (.attachments), and what Pillow is to take a file for
+SHRINKS = "try_shrink_image_parts_in_messages"          # in Hermes: it is in there for as long as it makes pictures smaller
 BLOCK = 64 << 20                    # as Pillow gets its memory. In pieces above 32 MiB the C library gives each back by itself
                                     # (glibc: DEFAULT_MMAP_THRESHOLD_MAX); with Pillow's 16 every picture left some of its behind
 _MARKER = re.compile(rb"\xff[^\x00\x01\xd0-\xd8\xff]")          # in a JPEG, but for those that stand alone and those within a pass
+_PART = re.compile(rb"(\xff+)([^\x00\xff])", re.DOTALL)         # how each part of one begins, before the first pass
+_FRAMES = (0xc0, 0xc1, 0xc2, 0xc9, 0xca)                # what says its size: each kind that its decoder knows
+_OTHERS = (0xc4, 0xcc, 0xda, 0xdb, 0xdd, *range(0xe0, 0xf0), 0xfe)          # and what else there is before that
 LAST_WORDS = (b"ctx_discord_policy: this Hermes has used up the memory it may have (member_memory_mb) and could answer nobody any "
               b"more; it ends, and the next one is started\n")
 
@@ -140,80 +152,134 @@ def room_for(size: int, beside: int = 0) -> bool:
         return False
 
 
+class Head(NamedTuple):
+    """What the beginning of a picture says."""
+    width: int
+    height: int
+    each: int                       # bytes for each pixel
+    besides: int = 0                # and for what else is packed in it
+
+
 def unpacks(picture: bytes) -> float:
     """How many bytes Hermes takes at the most to make this picture smaller: of its beginning, nothing is unpacked here, and Pillow
-    is not asked, as some pictures keep that at their beginning for half a minute. ``picture``: as it stands in a request. 0 where it
-    is none, infinite where Hermes would not get to an end with it."""
-    data = picture
+    is not asked, as some pictures keep that at their beginning for half a minute. ``picture``: as it stands in a request. Infinite for
+    every one that is not understood to the last byte of that, whatever the reason; this is the one place that says so."""
     with contextlib.suppress(Exception):                # another Pillow, or none
         from PIL import Image
 
         Image.core.set_block_size(BLOCK)
+        Image.init()
+        known = [name for name in FORMATS if name in Image.OPEN]
+        if Image.ID != known:                           # one that is spoiled as what it seems to be can be another kind, and large
+            Image.ID[:] = known
     try:
+        data = picture
         if data[:5] == b"data:" or data[:4] not in (b"\x89PNG", b"GIF8", b"RIFF") and data[:3] != b"\xff\xd8\xff":
             data = base64.b64decode(data.partition(b",")[2] if data[:5] == b"data:" else data)
-        width, height, each = _beginning(data)
-        if each == math.inf:
-            return each
-        return _pixels(width, height, each) + len(data) * WRITTEN if width * height else 0
-    except MemoryError:
+        head = _beginning(data)
+        if head.width < 1 or head.height < 1:
+            return math.inf
+        return _pixels(head) + head.besides + len(data) * WRITTEN
+    except Exception:  # noqa: BLE001 -- it ends too early, there is something else than there should be, or no memory to look
         return math.inf
-    except (ValueError, IndexError):
-        return 0
 
 
-def _pixels(width: int, height: int, each: float) -> float:
+def _pixels(head: Head) -> int:
     """What they take. Of a thin picture those that Hermes makes of it, and it writes more of these than there were in the file."""
-    larger = max(1.0, LEAST / max(1, min(width, height))) ** 2
-    return int(width * height * larger) * (each if larger == 1 else each + WRITTEN)
+    larger = max(1.0, LEAST / min(head.width, head.height)) ** 2
+    return int(head.width * head.height * larger) * (head.each if larger == 1 else head.each + WRITTEN)
 
 
-def _beginning(data: bytes) -> tuple[int, int, float]:
-    """How wide and how high a picture is, and what each pixel takes; three times 0 where it is none. Of a file that says its size
-    more than once, the one that takes the most."""
-    if data[:4] == b"\x89PNG":
-        found, at = [(0, 0, 0.0)], 8
-        while data[at + 4:at + 8] not in (b"IDAT", b""):
-            if data[at + 4:at + 8] == b"IHDR":
-                found.append((int.from_bytes(data[at + 8:at + 12], "big"), int.from_bytes(data[at + 12:at + 16], "big"),
-                              WITH_ALPHA if data[at + 17] & 4 else PNG))
-            at += 12 + int.from_bytes(data[at:at + 4], "big")
-        return max(found, key=lambda one: _pixels(*one))
-    if data[:4] == b"GIF8":
-        width, height = int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
-        at = 13 + (3 << (data[10] & 7) + 1 if data[10] & 0x80 else 0)
-        while data[at] == 0x21:                         # what is said before the first picture in it
-            at += 2
-            while data[at]:
-                at += 1 + data[at]
-            at += 1
-        left, top, wide, high = (int.from_bytes(data[at + n:at + n + 2], "little") for n in (1, 3, 5, 7))
-        return max(width, left + wide), max(height, top + high), OTHER
+def _expect(so: Any) -> None:
+    if not so:
+        raise ValueError("this is not understood")
+
+
+def _beginning(data: bytes) -> Head:
+    """Raises something where that is not there, or is not clear."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return _png(data)
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return _gif(data)
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        kind, sizes = data[12:16], int.from_bytes(data[21:25], "little")
-        if kind == b"VP8X":
-            return int.from_bytes(data[24:27], "little") + 1, int.from_bytes(data[27:30], "little") + 1, WEBP
-        if kind == b"VP8L":
-            return (sizes & 0x3fff) + 1, (sizes >> 14 & 0x3fff) + 1, WEBP
-        return int.from_bytes(data[26:28], "little") & 0x3fff, int.from_bytes(data[28:30], "little") & 0x3fff, WEBP
-    return _jpeg(data) if data[:2] == b"\xff\xd8" else (0, 0, 0)
+        return _webp(data)
+    _expect(data[:3] == b"\xff\xd8\xff")
+    return _jpeg(data)
 
 
-def _jpeg(data: bytes) -> tuple[int, int, float]:
-    """The same of a JPEG, up to its end: what follows is another one, as phones put it there."""
-    width = height = passes = parts = at = 0
-    in_passes = False
-    while found := _MARKER.search(data, at):
-        kind, at = data[found.end() - 1], found.end()
-        if kind == 0xd9 or passes > PASSES or parts > PARTS:
-            break
-        passes, parts = passes + (kind == 0xda), parts + (not passes)
-        if 0xc0 <= kind <= 0xcf and kind not in (0xc4, 0xc8, 0xcc):
-            high, wide = int.from_bytes(data[at + 3:at + 5], "big"), int.from_bytes(data[at + 5:at + 7], "big")
-            width, height = max((width, height), (wide, high), key=lambda one: _pixels(*one, OTHER))
-            in_passes = in_passes or kind & 3 == 2
+def _png(data: bytes) -> Head:
+    """To its end, as Pillow unpacks a text behind the pixels as well."""
+    length, kind, width, height, _, colours = struct.unpack_from(">I4sIIBB", data, 8)
+    _expect((length, kind) == (13, b"IHDR"))
+    each = {0: PNG, 2: PNG, 3: PNG, 4: WITH_ALPHA, 6: WITH_ALPHA}[colours]
+    at, parts, texts, pixels = 33, 0, 0, False
+    while kind != b"IEND":
+        length, kind = struct.unpack_from(">I4s", data, at)
+        _expect(kind.isalpha() and kind != b"IHDR")
+        of_them = kind in (b"IDAT", b"fdAT", b"fcTL")   # the last two: of a picture that moves
+        pixels, parts, texts = pixels or of_them, parts + (not of_them), texts + (kind in (b"zTXt", b"iTXt", b"iCCP"))
+        _expect(parts <= PARTS)
+        at += 12 + length
+    _expect(pixels)
+    return Head(width, height, each, texts * TEXT)
+
+
+def _gif(data: bytes) -> Head:
+    """To its first picture: Hermes takes no other."""
+    width, height, flags = struct.unpack_from("<HHB", data, 6)
+    at, pieces = 13 + (3 << (flags & 7) + 1 if flags & 0x80 else 0), 0
+    while data[at] == 0x21:                             # what is said before
+        kind, at = data[at + 1], at + 2
+        # Pillow looks into the first piece, and into the second where it says how often a picture repeats; but for a remark it takes
+        # an empty one of these for a piece, not for the end, and goes on in what follows.
+        _expect(data[at] and (data[at + 1:at + 12] != b"NETSCAPE2.0" or data[at + 1 + data[at]]) or kind == 0xfe)
+        while data[at]:
+            at, pieces = at + 1 + data[at], pieces + 1
+        at += 1
+    _expect(data[at] == 0x2c)
+    left, top, wide, high = struct.unpack_from("<HHHH", data, at + 1)
+    return Head(max(width, left + wide), max(height, top + high), OTHER, pieces * PIECE)
+
+
+def _webp(data: bytes) -> Head:
+    kind, (length,) = data[12:16], struct.unpack_from("<I", data, 16)
+    if kind == b"VP8X":
+        low, high, low_, high_ = struct.unpack_from("<HBHB", data, 24)
+        _expect(length >= 10)
+        return Head((high << 16 | low) + 1, (high_ << 16 | low_) + 1, WEBP)
+    if kind == b"VP8L":
+        mark, sizes = struct.unpack_from("<BI", data, 20)
+        _expect(mark == 0x2f)
+        return Head((sizes & 0x3fff) + 1, (sizes >> 14 & 0x3fff) + 1, WEBP)
+    mark, width, height = struct.unpack_from("<3sHH", data, 23)
+    _expect(kind == b"VP8 " and mark == b"\x9d\x01\x2a")
+    return Head(width & 0x3fff, height & 0x3fff, WEBP)
+
+
+def _jpeg(data: bytes) -> Head:
+    """Part by part to its first pass, and the passes to its end: what follows that is another one, as phones put it there."""
+    at, parts, kind, sizes, in_passes = 2, 0, 0, [], False
+    while kind != 0xda:
+        begins = _PART.match(data, at)
+        kind, at = begins[2][0], begins.end()
+        length = int.from_bytes(data[at:at + 2], "big")
+        parts += len(begins[1])                         # what only fills up between two of them takes its time as well
+        _expect(length >= 2 and parts <= PARTS)
+        if kind in _FRAMES:
+            bits, height, width, colours = struct.unpack_from(">BHHB", data, at + 2)
+            _expect(bits == 8 and colours in (1, 3, 4) and length == 8 + 3 * colours)
+            in_passes = kind & 3 == 2
+            sizes.append((width, height))
+        else:
+            _expect(kind in _OTHERS)
+        at += length
+    ((width, height),) = sizes                          # it says so once
+    passes = 1
+    while (found := _MARKER.search(data, at)) and data[found.end() - 1] != 0xd9:
+        passes, at = passes + (data[found.end() - 1] == 0xda), found.end()
         at += int.from_bytes(data[at:at + 2], "big")
-    return width, height, math.inf if passes > PASSES or parts > PARTS else IN_PASSES if in_passes or passes > 1 else OTHER
+        _expect(passes <= PASSES)
+    return Head(width, height, IN_PASSES if in_passes or passes > 1 else OTHER)
 
 
 def _is_so(still: Callable[[], bool]) -> bool:
@@ -221,6 +287,14 @@ def _is_so(still: Callable[[], bool]) -> bool:
         return still()
     except MemoryError:                                 # not even that is to be had
         return False
+
+
+def _makes_smaller(thread: int) -> bool:
+    """Whether Hermes is making pictures smaller in this one."""
+    at = sys._current_frames().get(thread)
+    while at is not None and at.f_code.co_name != SHRINKS:
+        at = at.f_back
+    return at is not None
 
 
 class Memory(logging.Handler):
@@ -235,7 +309,8 @@ class Memory(logging.Handler):
         self.short = False                              # it ran out, and nobody has looked since
         self._ending = False
         self._turns: dict[Any, Callable[[], bool]] = {}         # those at work, and whether one still is
-        self._unpacking: dict[Any, float] = {}          # turns whose pictures Hermes is making smaller, and what that takes
+        self._unpacking: dict[Any, tuple[float, int]] = {}      # turns whose pictures Hermes is making smaller, what that takes, and
+                                                        # the thread it does it in
         self._count = threading.RLock()                 # what is done last can come by here again
 
     def begins(self, turn: Any, still: Callable[[], bool] = lambda: True) -> None:
@@ -262,11 +337,17 @@ class Memory(logging.Handler):
         until :meth:`gives_back`. None: there is not, and others are at the same."""
         with self._count:
             self._unpacking.pop(turn, None)
-            others = sum(self._unpacking.values())
+            for other in [other for other in self._unpacking if not self._is_at_it(other)]:
+                del self._unpacking[other]
+            others = sum(size for size, _ in self._unpacking.values())
             if size < math.inf and room_for(self.largest, int(size + others)):
-                self._unpacking[turn] = size
+                self._unpacking[turn] = size, threading.get_ident()
                 return True
             return None if others and size < math.inf else False
+
+    def _is_at_it(self, turn: Any) -> bool:
+        """Whether that one still needs its room: somebody waits for it, or it was stopped and Hermes is not done yet."""
+        return _is_so(self._turns.get(turn, lambda: True)) or _makes_smaller(self._unpacking[turn][1])
 
     def gives_back(self, turn: Any) -> None:
         with self._count:

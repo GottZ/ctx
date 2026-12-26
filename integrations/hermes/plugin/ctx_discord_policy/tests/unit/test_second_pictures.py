@@ -22,7 +22,18 @@ from dsp.broker.turns import REFUSALS
 from dsp.second import attachments, history_tool, leftovers, memory, pictures, profiles, relay
 
 posix = pytest.mark.skipif(os.name != "posix", reason="links as POSIX has them")
-A, B, C = ("data:image/png;base64," + letter * 400 for letter in "ABC")
+
+
+def chunk(kind, data):
+    return len(data).to_bytes(4, "big") + kind + data + b"crc!"
+
+
+def png(*sizes, colours=2, more=b""):
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunk(b"IHDR", struct.pack(">IIBBBBB", *size, 8, colours, 0, 0, 0)) for size in sizes) + chunk(
+        b"tEXt", b"IDAT" + more) + chunk(b"IDAT", b"") + chunk(b"IEND", b"")
+
+
+A, B, C = ("data:image/png;base64," + base64.b64encode(png((9, 9), more=letter * 215)).decode() for letter in (b"A", b"B", b"C"))
 
 
 class Refused(Exception):
@@ -1799,35 +1810,36 @@ def test_one_that_cannot_even_be_read_for_want_of_memory_does_not_fit(monkeypatc
     assert memory.unpacks(A.encode()) == float("inf")
 
 
-def png(*sizes, colours=2, before=b""):
-    def chunk(kind, data):
-        return len(data).to_bytes(4, "big") + kind + data + b"crc!"
-    return b"\x89PNG\r\n\x1a\n" + before + b"".join(chunk(b"IHDR", struct.pack(">IIBBBBB", *size, 8, colours, 0, 0, 0)) + chunk(
-        b"tEXt", b"IDAT") for size in sizes) + chunk(b"IDAT", b"")
-
-
 def takes(data):
     """What each pixel takes, and how many there are, of what the plugin says."""
-    width, height, each = memory._beginning(data)
-    return width * height, each
+    head = memory._beginning(data)
+    return head.width * head.height, head.each
 
 
 def test_a_thin_picture_counts_as_what_hermes_makes_of_it():
     """It halves both sides, and none below 64: so it makes a column of pixels wider, and as much higher."""
     each = memory.PNG + memory.WRITTEN
     for size, there in (((1, 1000), 64 * 64_000 * each), ((1000, 32), 64 * 2000 * each), ((64, 1000), 64_000 * memory.PNG),
-                        ((8000, 8000), 64_000_000 * memory.PNG), ((0, 5), None)):
+                        ((8000, 8000), 64_000_000 * memory.PNG)):
         data = png(size)
-        assert memory.unpacks(data) == (0 if there is None else there + len(data) * memory.WRITTEN), size
+        assert memory.unpacks(data) == there + len(data) * memory.WRITTEN, size
         assert isinstance(memory.unpacks(data), int)
 
 
-def test_a_file_that_says_its_size_twice_is_as_large_as_the_larger():
-    assert takes(png((5, 5), (9000, 9000), (7, 7))) == (81_000_000, memory.PNG)
-    assert takes(png((1000, 1000), (1, 9000))) == (9000, memory.PNG)       # which Hermes makes 64 pixels wide, and as much higher
-    assert takes(b"\xff\xd8" + frame(0xc0, 9000, 1) + frame(0xc0, 1000, 1000) + PASS) == (9000, memory.OTHER)
+def test_a_file_that_says_its_size_twice_or_not_is_not_measured():
+    """Which of them counts is up to whoever reads it."""
+    for sizes in ((5, 5), (9000, 9000)), ((9000, 9000), (5, 5)), (), ((0, 5),), ((5, 0),):
+        assert memory.unpacks(png(*sizes)) == float("inf"), sizes
+    small, large = frame(0xc0, 10, 10), frame(0xc0, 9000, 9000)
+    for frames in small + large, large + small, small + small, b"", frame(0xc0, 0, 10), frame(0xc0, 10, 0):
+        assert memory.unpacks(b"\xff\xd8" + frames + PASS) == float("inf"), frames
+
+
+def test_how_transparent_a_png_is_and_how_large_the_first_picture_of_a_gif():
     assert takes(png((100, 100), colours=6)) == (10_000, memory.WITH_ALPHA) == takes(png((100, 100), colours=4))
-    gif = b"GIF89a" + struct.pack("<HHBBB", 10, 20, 0x80, 0, 0) + b"\1" * 6 + b"\x21\xfe\x02ab\x01c\0" + b"\x21\xf9\0" + b"\x2c"
+    assert takes(png((100, 100), colours=0)) == takes(png((100, 100), colours=3)) == (10_000, memory.PNG)
+    assert memory.unpacks(png((100, 100), colours=5)) == float("inf")
+    gif = b"GIF89a" + struct.pack("<HHBBB", 10, 20, 0x80, 0, 0) + b"\1" * 6 + b"\x21\xfe\x02ab\x01c\0" + b"\x21\xf9\x04abcd\0" + b"\x2c"
     assert takes(gif + struct.pack("<HHHHB", 5, 6, 7000, 8000, 0)) == (7005 * 8006, memory.OTHER)
     assert takes(gif + struct.pack("<HHHHB", 0, 0, 1, 1, 0)) == (200, memory.OTHER)
 
@@ -1837,7 +1849,7 @@ def part(kind, data=b"ab"):
 
 
 def frame(kind, wide=100, high=50):
-    return part(kind, struct.pack(">BHHB", 8, high, wide, 3))
+    return part(kind, struct.pack(">BHHB", 8, high, wide, 3) + b"\1\x11\0" * 3)
 
 
 PASS = part(0xda) + b"\x01\xff\x00\xff\xd0\x02"
@@ -1849,7 +1861,7 @@ def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_does():
     assert takes(start + remark + frame(0xc0) + remark + PASS + end + b"\0\2" + PASS * 500 + frame(0xc2)) == (5000, memory.OTHER)
     assert takes(start + frame(0xc0) + PASS + remark + PASS + end) == (5000, memory.IN_PASSES)
     assert takes(start + frame(0xc2) + PASS + end)[1] == takes(start + frame(0xca) + PASS)[1] == memory.IN_PASSES
-    assert takes(start + frame(0xc1, 3, 3) + frame(0xc0, 200, 200) + frame(0xc0, 5, 5) + PASS) == (40_000, memory.OTHER)
+    assert takes(start + frame(0xc1, 200, 200) + PASS) == takes(start + frame(0xc9, 200, 200) + PASS) == (40_000, memory.OTHER)
     assert takes(start + frame(0xc2) + PASS * memory.PASSES + end)[1] == memory.IN_PASSES
     assert memory.unpacks(start + frame(0xc2) + PASS * (memory.PASSES + 1) + end) == float("inf")
 
@@ -1863,5 +1875,6 @@ def test_a_jpeg_full_of_small_parts_is_measured_at_once_and_not_unpacked():
 
 
 @pytest.mark.parametrize("none", [b"https://example.org/a.png", b"data:image/png;base64,AAAA", b"data:image/png;base64,A", b"", b"\x89PNG", b"GIF89a", b"\xff\xd8\xff\xe0"])
-def test_what_is_no_picture_is_unpacked_by_nobody(none):
-    assert memory.unpacks(none) == 0
+def test_what_is_not_understood_does_not_fit(none):
+    """However little of a picture there seems to be in it: what is said to take nothing is unpacked."""
+    assert memory.unpacks(none) == float("inf")
