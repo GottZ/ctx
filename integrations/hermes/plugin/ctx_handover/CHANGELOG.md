@@ -6,12 +6,20 @@
   put a file, or a link that leads to one or to itself, where the folder of a database is here (repositories), taking
   the return back ended with `NotADirectoryError`, also the second time. The same in a folder without git when somebody
   had put one there after Hermes was stopped, and with `FileNotFoundError` when the folder was gone. Everything comes
-  back now, a missing folder is made anew, and what somebody put there stays: the message asks to move it away and
-  names the files from before. Nothing was lost before, but the version from before lay in the job's own folder.
+  back now, and what somebody put there stays: the message asks to move it away and names the files from before. A
+  missing folder is made anew, and the message says where. Nothing was lost before, but the version from before lay in
+  the job's own folder.
+- **When the project itself was moved or renamed after a stop** (folders without git), nothing is made at the old place:
+  the return stops, the files from before stay in the job's own folder, and the message names them. Move the project
+  back and try again.
+- **Nothing is written through a link** (folders without git). When somebody had put a link to a folder that is there in
+  the place of a folder of the project after a stop, the files from before went into that folder, and an empty file of
+  the name of the database was replaced there. The link is left alone now, and the message asks to move it away.
 - **A database and its log no longer arrive as a mixture** when git tracks both and is told not to look at one of them on
   the other machine. That one arrived as the last commit has it, beside the other one as it was there. A program here
   read rows of both versions, or none, and what only the log had held here was gone. The machine that hands over holds
-  back both now and names them. A return from an older version goes to a new folder.
+  back both now and names them, so update that one. Such a return from 0.1.15 goes to a new folder. A sender up to
+  0.1.14 does not say what it held back, and nothing here can tell: from there the mixture still arrives in place.
 - A log whose database is held back, for its name or its size, no longer travels alone (repositories).
 - Taking a return back told of a change nobody had made, and asked for attention, when the other machine had put a folder
   in the place of a file or a link in the place of a folder, or the reverse. In a folder without git it did not come

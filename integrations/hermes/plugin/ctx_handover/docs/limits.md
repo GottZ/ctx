@@ -229,9 +229,10 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     In a repository a database and its log travel together or not at all (since 0.1.16 on the machine that hands over).
     When git tracks one of them and it is held back, because git is told not to look at it or for its name, the other
     one is held back with it, and the final message names both; what the program wrote there since the last commit stays
-    there. The same for a log whose database is held back (too large, for example). From an older version such a pair
-    goes to a new folder here, and there the two do not fit each other. A log that git ignores still stays behind while
-    its database travels.
+    there. The same for a log whose database is held back (too large, for example). From 0.1.15 such a pair goes to a new
+    folder here, and there the two do not fit each other. A machine with 0.1.14 or older does not say what it held back:
+    from there the two can still arrive in place as a mixture, whatever version is here. Both machines have to be up to
+    date. A log that git ignores still stays behind while its database travels.
     The plugin looks once more at the last step, when the old files have gone from their place and the new ones are not
     there yet, also when Hermes was stopped in between. The database goes first and comes last, so a program that opens
     it in that moment finds all of it or nothing (since 0.1.13; since 0.1.14 also when Hermes was stopped in that
@@ -272,8 +273,11 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never was
   part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
   committed, or when it is a database, the handover ends marked `needs_attention` and the message says where that
-  version lies. The same when you put something in the place of a folder since: it stays, and the message asks you to
-  move it away. The same mark, and nothing is changed, when you committed, checked out another branch or started a merge
+  version lies. The same when you put something in the place of a folder since, a file or a link, wherever it leads: it
+  stays, nothing is written through it, and the message asks you to move it away. Do not move or rename the project, or
+  a folder in it, before Hermes has finished. In a folder without git the return stops when the project is not there:
+  move it back and try again. A folder in it that is gone is made anew for the files from before, and the message says
+  where; what else was in it stays where you moved it. The same mark, and nothing is changed, when you committed, checked out another branch or started a merge
   in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the files
   (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover
   gc --job <id> --force` deletes them, or says which it could not delete.
