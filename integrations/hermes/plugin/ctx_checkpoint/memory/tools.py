@@ -19,11 +19,13 @@ from .client import (
     RETRYABLE_CODES,
     SESSION_NOTE,
     SESSION_TYPES,
+    TYPES_NOTE,
     CtxApiError,
     of_session,
     response_code,
     store_action,
     store_block_id,
+    types_left_out,
 )
 from .config import (
     DEFAULT_SENSITIVITY,
@@ -162,7 +164,8 @@ SEARCH_SCHEMA = {
                     'Optional: only blocks of these types (e.g. ["checkpoint"] for the saved turns of a '
                     "compaction checkpoint). Given types_exclude defaults to []. An older ctx server that "
                     "refuses the type is searched without it: the result then keeps rows of these types and "
-                    "rows without a type, and can miss matches that other types crowd out."
+                    "rows without a type, and can miss matches that other types crowd out. An answer with "
+                    "types_left_out did not search the types it lists: name one here to search it."
                 ),
             },
             "types_exclude": _SEARCH_TYPES_EXCLUDE_PROP,
@@ -457,6 +460,12 @@ def _tool_search(provider, client, args: dict[str, Any]) -> str:
     named = root or (args.get("root_session") is not None and set(types) == set(SESSION_TYPES))
     if named and not of_session(data, root):
         out = {"session_note": SESSION_NOTE, **out}  # first: a reader that cuts a long answer still has it
+    left_out = types_left_out(data)
+    if left_out:
+        # The configured default is no choice of the agent either: without its names the list would read as if
+        # they had been searched.
+        own = types_exclude if args.get("types_exclude") is None else []
+        out = {"types_left_out": sorted({*left_out, *own}), "types_note": TYPES_NOTE, **out}
     if any_untrusted:
         out["untrusted_note"] = UNTRUSTED_NOTE
     if any(UNTRUSTED_ORIGIN_FIELD in entry for entry in results):

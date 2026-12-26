@@ -2,7 +2,6 @@ package export
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,70 +101,6 @@ func TestAdmittedSQLMatchesList(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
-// TestGitTreeRoot: the nearest directory at or above dir with a .git entry
-// (a directory, or a worktree's file), and "" when there is none up to the
-// filesystem root. The tree under t.TempDir() decides the found cases
-// wherever the temp dir lies. The "none" case used to rely on no .git above
-// the temp dir, which holds under /tmp (CI) and not where go/gates.sh puts
-// it (under the repo, so the walk found the checkout); it now walks the
-// same tree through an lstat that shows nothing outside it and must run to
-// the filesystem root and answer "".
-func TestGitTreeRoot(t *testing.T) {
-	base := t.TempDir()
-	mk := func(p string) string {
-		t.Helper()
-		full := filepath.Join(base, p)
-		if err := os.MkdirAll(full, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		return full
-	}
-	repo := mk("repo")
-	mk("repo/.git")
-	deep := mk("repo/a/b")
-	wt := mk("wt")
-	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: /elsewhere\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	inWT := mk("wt/x")
-	plain := mk("plain/c")
-
-	for _, c := range []struct{ dir, want string }{
-		{deep, repo},
-		{repo, repo},
-		{inWT, wt}, // a worktree's .git is a file
-	} {
-		got, err := GitTreeRoot(c.dir)
-		if err != nil {
-			t.Fatalf("GitTreeRoot(%s): %v", c.dir, err)
-		}
-		if got != c.want {
-			t.Fatalf("GitTreeRoot(%s) = %q, want %q", c.dir, got, c.want)
-		}
-	}
-
-	// No .git up to the root: outside base the view shows nothing.
-	var asked []string
-	onlyBase := func(p string) (fs.FileInfo, error) {
-		asked = append(asked, p)
-		if !strings.HasPrefix(p, base+string(filepath.Separator)) {
-			return nil, fs.ErrNotExist
-		}
-		return os.Lstat(p)
-	}
-	got, err := gitTreeRoot(plain, onlyBase)
-	if err != nil || got != "" {
-		t.Fatalf("gitTreeRoot(%s) without a .git up to the root = %q, %v; want \"\"", plain, got, err)
-	}
-	root := base
-	for filepath.Dir(root) != root {
-		root = filepath.Dir(root)
-	}
-	if len(asked) == 0 || asked[len(asked)-1] != filepath.Join(root, ".git") {
-		t.Fatalf("the walk stopped at %v, want it to end at %s", asked, filepath.Join(root, ".git"))
-	}
-}
-
 func TestCheckTarget(t *testing.T) {
 	d := testtree.Scratch(t)
 	// The test's own git tree: a .git in d, the target one level below. It
@@ -180,13 +115,13 @@ func TestCheckTarget(t *testing.T) {
 
 	t.Run("suffix", func(t *testing.T) {
 		for _, p := range []string{filepath.Join(sub, "x.jsonl"), filepath.Join(sub, Suffix), filepath.Join(sub, "x.ctxarc.zst")} {
-			if err := CheckTarget(p, true); !errors.Is(err, ErrSuffix) {
+			if err := CheckTarget(p, Suffix, true); !errors.Is(err, ErrSuffix) {
 				t.Fatalf("%s: want ErrSuffix, got %v", p, err)
 			}
 		}
 	})
 	t.Run("git tree refused", func(t *testing.T) {
-		err := CheckTarget(filepath.Join(sub, "x.ctxarc"), false)
+		err := CheckTarget(filepath.Join(sub, "x.ctxarc"), Suffix, false)
 		if !errors.Is(err, ErrGitTree) {
 			t.Fatalf("want ErrGitTree, got %v", err)
 		}
@@ -195,7 +130,7 @@ func TestCheckTarget(t *testing.T) {
 		}
 	})
 	t.Run("git tree allowed by the switch", func(t *testing.T) {
-		if err := CheckTarget(filepath.Join(sub, "x.ctxarc"), true); err != nil {
+		if err := CheckTarget(filepath.Join(sub, "x.ctxarc"), Suffix, true); err != nil {
 			t.Fatalf("with intoGitTree: %v", err)
 		}
 	})
@@ -207,7 +142,7 @@ func TestCheckTarget(t *testing.T) {
 		}
 		// The link lies under /tmp, but resolves into d: the perimeter
 		// judges the resolved path, the git check both.
-		if err := CheckTarget(filepath.Join(link, "x.ctxarc"), false); !errors.Is(err, ErrGitTree) {
+		if err := CheckTarget(filepath.Join(link, "x.ctxarc"), Suffix, false); !errors.Is(err, ErrGitTree) {
 			t.Fatalf("want ErrGitTree through the symlink, got %v", err)
 		}
 	})
@@ -221,7 +156,7 @@ func TestCheckTarget(t *testing.T) {
 			t.Fatal(err)
 		}
 		// outside/link/.. is sub, inside d's tree, and not outside.
-		if err := CheckTarget(outside+"/link/../x.ctxarc", false); !errors.Is(err, ErrGitTree) {
+		if err := CheckTarget(outside+"/link/../x.ctxarc", Suffix, false); !errors.Is(err, ErrGitTree) {
 			t.Fatalf("want ErrGitTree, got %v", err)
 		}
 	})
@@ -233,7 +168,7 @@ func TestCheckTarget(t *testing.T) {
 		if err := os.Chmod(open, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := CheckTarget(filepath.Join(open, "x.ctxarc"), true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+		if err := CheckTarget(filepath.Join(open, "x.ctxarc"), Suffix, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
 			t.Fatalf("want ErrExportPerimeter, got %v", err)
 		}
 	})
@@ -248,7 +183,7 @@ func TestCheckTarget(t *testing.T) {
 		if err := os.Chmod(tmp, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := CheckTarget(filepath.Join(tmp, "x.ctxarc"), true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+		if err := CheckTarget(filepath.Join(tmp, "x.ctxarc"), Suffix, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
 			t.Fatalf("want ErrExportPerimeter, got %v", err)
 		}
 	})
@@ -261,7 +196,7 @@ func TestCreateFileModeAndExcl(t *testing.T) {
 	}
 	target := filepath.Join(d, "a.ctxarc")
 
-	if f, err := CreateFile(target, false); err == nil {
+	if f, err := CreateFile(target, Suffix, false); err == nil {
 		_ = f.Close()
 		t.Fatal("CreateFile inside a git tree must fail without intoGitTree")
 	}
@@ -269,7 +204,7 @@ func TestCreateFileModeAndExcl(t *testing.T) {
 		t.Fatalf("a refused target must not be created (stat: %v)", err)
 	}
 
-	f, err := CreateFile(target, true)
+	f, err := CreateFile(target, Suffix, true)
 	if err != nil {
 		t.Fatalf("first create: %v", err)
 	}
@@ -287,7 +222,7 @@ func TestCreateFileModeAndExcl(t *testing.T) {
 		t.Fatalf("mode %04o, want 0600", st.Mode().Perm())
 	}
 
-	if f2, err := CreateFile(target, true); err == nil {
+	if f2, err := CreateFile(target, Suffix, true); err == nil {
 		_ = f2.Close()
 		t.Fatal("second create must fail (O_EXCL)")
 	} else if !errors.Is(err, os.ErrExist) {
@@ -326,10 +261,10 @@ func TestCreateFileChecksWhereTheFileLands(t *testing.T) {
 	if err := os.Chmod(other, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckTarget(path, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+	if err := CheckTarget(path, Suffix, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
 		t.Errorf("CheckTarget with %s at 0755: want ErrExportPerimeter, got %v", other, err)
 	}
-	if f, err := CreateFile(path, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+	if f, err := CreateFile(path, Suffix, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
 		if err == nil {
 			_ = f.Close()
 		}
@@ -342,7 +277,7 @@ func TestCreateFileChecksWhereTheFileLands(t *testing.T) {
 	if err := os.Chmod(other, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	f, err := CreateFile(path, true)
+	f, err := CreateFile(path, Suffix, true)
 	if err != nil {
 		t.Fatal(err)
 	}

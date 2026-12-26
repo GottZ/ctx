@@ -107,7 +107,7 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 		var done *store.PurgeDeleted
 		if res != nil && res.Deleted != nil {
 			done = res.Deleted
-			body["deleted"] = done
+			body["deleted"], body["cold_archives"] = done, res.ColdArchives
 		}
 		logRequestError(runCtx, "manage: purge failed", "scope", spec.Scope, "error", err, "deleted", done,
 			"write_outcome", purgeOutcome(done, err), "api_key_id", ar.ApiKeyID, "request_id", reqID)
@@ -117,6 +117,7 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 	body := map[string]any{
 		"action": "purge", "success": true, "scope": spec.Scope, "filter": filter,
 		"dry_run": res.DryRun, "as_of": res.AsOf, "counted": res.Counted,
+		"cold_archives": res.ColdArchives,
 	}
 	if res.DryRun {
 		body["confirm_blocks"] = res.Counted.Blocks
@@ -153,7 +154,7 @@ func writePurgeRefusal(w http.ResponseWriter, res *store.PurgeResult, filter sto
 		body["counted"] = res.Counted
 		body["confirm_blocks"] = res.Counted.Blocks
 		if res.Deleted != nil {
-			body["deleted"] = res.Deleted
+			body["deleted"], body["cold_archives"] = res.Deleted, res.ColdArchives
 		}
 	}
 	writeJSON(w, http.StatusConflict, body)

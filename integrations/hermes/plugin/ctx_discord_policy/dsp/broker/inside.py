@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import runpy
+import socket
 import sys
 from pathlib import Path
 
@@ -50,6 +51,20 @@ def _close(confine, orders: dict, done: dict) -> list:
     return []
 
 
+def _share(confine, orders: dict, done: dict) -> "tuple[list, list]":
+    """Its part of the machine's ports (``confine.ask_for_sockets``): the open file for its keeper, and what is open where
+    there is none."""
+    try:
+        if not orders["ports"]:
+            raise OSError("the system does not say which ports it gives out")
+        asked = confine.ask_for_sockets(orders["ports"])
+        done["ports"] = orders["ports"]
+        return [asked], []
+    except OSError as exc:
+        done["ports_error"] = str(exc)
+        return [], [f"{confine.ALL_PORTS} ({exc})"]
+
+
 def main() -> None:
     orders = json.loads(os.environ.pop(ORDERS))
     confine = _confine()
@@ -58,15 +73,18 @@ def main() -> None:
     done = confine.limits(int(orders["memory_bytes"]), int(orders["nice"]), int(orders["open_files"]))
     unprivileged = confine.give_up_privileges()
     connects = _close(confine, orders, done)
+    asked, ports = _share(confine, orders, done)
     done["filtered"] = confine.refuse_calls()
     # What it can do all the same, for the state and for a setting that asks for everything. Nothing here: confined.
-    done["open"] = confine.missing(done["landlock"], done["filtered"], unprivileged) + connects + [
+    done["open"] = confine.missing(done["landlock"], done["filtered"], unprivileged) + connects + ports + [
         f"read {path}, which lies in a folder Hermes needs"
         for path in confine.left_open([*orders["reads"], *orders["writes"]], orders["keep_out"]) if done["landlock"]]
     report = orders.get("report_fd")
     if report is not None:
-        with os.fdopen(int(report), "w", encoding="utf-8") as out:
-            out.write(json.dumps(done) + "\n")
+        with socket.socket(fileno=int(report)) as out:
+            socket.send_fds(out, [json.dumps(done).encode() + b"\n"], asked)
+    for file in asked:                                  # its keeper has it; whoever had it here could give away every port
+        os.close(file)
     if orders["confinement_required"] and done["open"]:
         sys.exit("ctx_discord_policy: not started, as the settings require that it is confined to its own folder. "
                  "It could still " + "; ".join(done["open"]))

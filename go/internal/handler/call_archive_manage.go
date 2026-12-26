@@ -45,7 +45,7 @@ func (h *ManageHandler) handleCallArchiveClear(w http.ResponseWriter, r *http.Re
 	notFound := func(what string) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": what + " not found"})
 	}
-	var scopes []string
+	clearing := store.ArchiveClear{Stamp: auditStamp(r, ar)}
 	switch {
 	case spec.TenantID != "":
 		id, err := uuid.Parse(spec.TenantID)
@@ -57,7 +57,8 @@ func (h *ManageHandler) handleCallArchiveClear(w http.ResponseWriter, r *http.Re
 			notFound("tenant")
 			return
 		}
-		if scopes, err = store.TenantScopes(ctx, h.pool, id.String()); err != nil {
+		clearing.TenantID = id.String()
+		if clearing.Scopes, err = store.TenantScopes(ctx, h.pool, clearing.TenantID); err != nil {
 			internalError(w, ctx, "manage: call-archive-clear: tenant scopes", err)
 			return
 		}
@@ -76,14 +77,17 @@ func (h *ManageHandler) handleCallArchiveClear(w http.ResponseWriter, r *http.Re
 				notFound("scope")
 				return
 			}
+			clearing.TenantID = ar.TenantID
 		}
-		scopes = []string{spec.Scope}
+		clearing.Scopes = []string{spec.Scope}
 	}
-	n, err := store.ClearCallArchive(ctx, h.pool, scopes)
+	cleared, err := store.ClearCallArchive(ctx, h.pool, clearing)
 	if err != nil {
 		internalError(w, ctx, "manage: call-archive-clear failed", err)
 		return
 	}
-	slog.Info("manage: call archive cleared", "rows", n, "scopes", len(scopes), "request_id", RequestIDFromContext(ctx))
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "action": "call-archive-clear", "scopes": scopes, "deleted": n})
+	slog.Info("manage: call archive cleared", "rows", cleared.Rows, "scopes", len(clearing.Scopes),
+		"request_id", RequestIDFromContext(ctx))
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "action": "call-archive-clear", "scopes": clearing.Scopes,
+		"deleted": cleared.Rows, "cold_archives": cleared.ColdArchives})
 }

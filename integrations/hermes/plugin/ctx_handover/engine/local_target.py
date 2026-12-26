@@ -36,7 +36,7 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,7 +94,7 @@ from .model import (
     TargetDecision,
 )
 from .ops import OpRunner, error_dict
-from .paths import expand_handover_root
+from .paths import expand_handover_root, under_any
 from .policy import HERMES_FILE_KINDS, PolicyConfig, check_target_dest
 
 HOOK_KIND = "hook_outputs"
@@ -551,6 +551,7 @@ class LocalTarget:
                     warnings=tuple(a.warnings),
                 )
             )
+        self._keep_apart(items, decisions, lambda i, d: self._fallback_for(job, i, sf, tf, now)(d))
         self._check_total(job, plan, decisions)
         need, free, short = self._disk_check(decisions, plan)
         if short is not None:
@@ -580,6 +581,26 @@ class LocalTarget:
         if row["state"] in ("open", "negotiated"):
             self._go(job, ("open", "negotiated"), "negotiated")
         return final
+
+    def _keep_apart(
+        self, items: Sequence[PlanItem], decisions: list[TargetDecision], fallback: Callable[[PlanItem, str], str]
+    ) -> None:
+        """Two items never update in place where one folder lies in the other (two folders the conversation searched, or
+        one with a repository in it): each would take what the other puts there for a change, or for its own. The
+        repository keeps its place, of two folders the first; ``decisions`` is changed."""
+        kept: list[Path] = []
+        ci = self.policy.case_insensitive
+        for n in sorted(range(len(items)), key=lambda n: items[n].kind is not ItemKind.GIT_REPO):
+            d, dest = decisions[n], Path(decisions[n].dest)
+            if d.mode not in (DestMode.UPDATE, DestMode.RETURN):
+                continue
+            around = [k for k in kept if under_any(k, [dest], case_insensitive=ci)]
+            if items[n].kind is ItemKind.GIT_REPO or not (around or under_any(dest, kept, case_insensitive=ci)):
+                kept.append(dest)
+                continue
+            why = "another folder of this handover, in it or around it, goes back to its place"
+            alt = fallback(items[n], d.dest)
+            decisions[n] = dataclasses.replace(d, dest=alt, mode=DestMode.FRESH, conflict=Conflict("overlap", why, alt))
 
     def _check_total(self, job: JobContext, plan: ResourcePlan, decisions) -> None:
         """``max_total_gb`` per handover, checked at negotiation (DESIGN §9.4, §10.2; review R6-B), together with
@@ -789,7 +810,7 @@ class LocalTarget:
         if prior_pack is not None and prior_pack != req.pack.pack_id:
             self._txn(job, restore=True).discard()  # a re-pack prepares the work trees again from scratch
             self._remember(job, ws_snapshot=None, prepared_pack=None)
-        hermes_files = []
+        hermes_files, planned = [], []
         if prior_pack != req.pack.pack_id:
             txn = self._txn(job, restore=False)
             for pack_item in pack_doc.get("items") or []:
@@ -808,9 +829,13 @@ class LocalTarget:
                     continue
                 out_row, in_row = self._map_rows(decision.dest, item, pack_item)
                 txn.prepare_item(item, decision, pack_item, out_row=out_row or in_row, in_row=in_row)
+                before = self._folder_before(item, decision.dest) if decision.conflict is not None else None
+                if before is not None:  # decided by the plan; what PREPARE itself finds, the transaction says
+                    why = " ".join(decision.conflict.detail.split())[:300]
+                    planned.append(f"{before}: {why}; the copy went to a new folder instead: {decision.dest}")
             dests = [list(d) for d in txn.dests()]
             # what the workspace fell back to (a conflict ⇒ fresh directory, no git-lfs …) is told at the end
-            ws_warnings = [str(w) for w in getattr(txn, "warnings", ()) or ()]
+            ws_warnings = [*planned, *(str(w) for w in getattr(txn, "warnings", ()) or ())]
             self._remember(job, ws_snapshot=txn.snapshot(), ws_warnings=ws_warnings)
         else:
             dests = ctx.get("dests") or []
@@ -1059,12 +1084,18 @@ class LocalTarget:
             fresh = decision.mode if decision.mode is DestMode.NO_CHECKOUT else DestMode.FRESH
             decision = dataclasses.replace(decision, dest=landed, mode=fresh, conflict=conflict)
         if decision.conflict is not None:
-            lookup = self._lookup()
-            before = lookup(item.source_path, "out") or lookup(item.source_path, "in")
-            if before is not None and before.local_path != landed and os.path.isdir(before.local_path):
-                stays = f"what was here before is untouched in {before.local_path}"
+            before = self._folder_before(item, landed)
+            if before is not None:
+                stays = f"what was here before is untouched in {before}"
                 decision = dataclasses.replace(decision, warnings=(*decision.warnings, stays))
         return decision
+
+    def _folder_before(self, item: PlanItem, landed: str) -> str | None:
+        """The folder here that ``item`` went out from or came to before, when it did not land in it."""
+        lookup = self._lookup()
+        before = lookup(item.source_path, "out") or lookup(item.source_path, "in")
+        there = before is not None and before.local_path != landed and os.path.isdir(before.local_path)
+        return before.local_path if there else None
 
     def start_apply_delta(self, job: JobContext, delta: DeltaInfo) -> OpStatus:
         def fn(report) -> dict:

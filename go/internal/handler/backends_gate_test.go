@@ -25,6 +25,7 @@ func manageReqWithPool(t *testing.T, ar *auth.AuthResult, bp *backends.Pool, bod
 		t.Fatalf("marshal body: %v", err)
 	}
 	h := NewManageHandler(nil, nil, nil, bp, nil, nil, nil, nil)
+	h.ownsHome = homedInItsTenant
 	req := httptest.NewRequest(http.MethodPost, "/api/manage", bytes.NewReader(jsonBody))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(context.WithValue(req.Context(), authResultKey, ar))
@@ -37,6 +38,10 @@ func manageReqWithPool(t *testing.T, ar *auth.AuthResult, bp *backends.Pool, bod
 	h.HandleManage(rec, req)
 	return rec
 }
+
+// homedInItsTenant stands for administersHome where there is no database to
+// ask for the owner of the home scope: the key administers it.
+func homedInItsTenant(http.ResponseWriter, *http.Request) bool { return true }
 
 // TestBackendActionsRequireAdmin: every backend-* action (reads INCLUDED —
 // the list discloses egress topology) answers 403 to a valid non-admin key.

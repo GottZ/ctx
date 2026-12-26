@@ -195,7 +195,7 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		var floor config.ScopeFloor
 		if level != backends.SensCredentials {
 			var err error
-			floor, err = searchCeilingFloor(ctx, h.cfg, h.pool, RequestTenantScope(ctx), cfgSnap.Pool.ScopeSensitivityFloor, authResult.ReadScopes)
+			floor, err = searchCeilingFloor(ctx, h.cfg, h.pool, cfgSnap, authResult.ReadScopes)
 			if err != nil {
 				internalError(w, ctx, "search: sensitivity ceiling floor", err)
 				return

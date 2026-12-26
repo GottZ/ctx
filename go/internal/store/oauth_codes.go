@@ -80,7 +80,7 @@ func RedeemOAuthCode(ctx context.Context, pool *pgxpool.Pool, codeHash string, w
 			return errTxCommitted
 		}
 		if withRefresh {
-			pair, err = mintTokenPair(ctx, tx, tok, accessTTL, refreshTTL)
+			pair, err = mintTokenPair(ctx, tx, tok, accessTTL, refreshTTL, nil)
 		} else {
 			pair, err = mintAccessToken(ctx, tx, tok, accessTTL)
 		}

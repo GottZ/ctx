@@ -25,7 +25,7 @@ from dsp.broker.confine import landlock_abi  # noqa: E402
 from dsp.broker.launch import Broker  # noqa: E402
 from dsp.broker.second_hermes import Member  # noqa: E402
 from dsp.broker.settings import Settings  # noqa: E402
-from fakes.broker_world import KEY, World, _children, below, gone, processes  # noqa: E402
+from fakes.broker_world import KEY, World, _children, below, gone, makes_sockets_elsewhere, processes  # noqa: E402
 
 TESTS = Path(__file__).resolve().parents[1]
 FAKE = str(TESTS / "fakes" / "second_hermes.py")
@@ -386,30 +386,105 @@ print(json.dumps([reaches(port) for port in PORTS]), flush=True)
 """
 
 
-@pytest.mark.skipif(landlock_abi() < 4, reason="Landlock says nothing about ports before that, and the state says so")
-def test_no_second_hermes_reaches_the_broker_or_another_one(tmp_path):
-    """With enough connections to either, held where nobody counts them, one member profile kept all of them from being
-    answered. It reaches what else listens on the machine, as its model may."""
-    members = [Member(name=name, folder=tmp_path / name, key=f"{KEY}-{name}", path=FAKE, code=(str(TESTS),)) for name in "ab"]
-    broker = Broker(port=0, folder=tmp_path, settings=QUICK, members=members)
-    broker.start()
-    try:
+class Two:
+    """One broker with two member profiles, ``a`` and ``b``."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder, self.members = folder, {
+            name: Member(name=name, folder=folder / name, key=f"{KEY}-{name}", path=FAKE, code=(str(TESTS),)) for name in "ab"}
+        self.broker = Broker(port=0, folder=folder, settings=QUICK, members=list(self.members.values()))
+
+    def until_up(self, **starts) -> dict:
         end = time.monotonic() + 20
-        while {m["state"] for m in broker.status().get("members", {}).values()} != {"up"} and time.monotonic() < end:
+        while time.monotonic() < end:
+            said = self.broker.status().get("members", {})
+            if said and all(m["state"] == "up" and m["starts"] >= starts.get(name, 1) for name, m in said.items()):
+                return said
             time.sleep(0.05)
-        pids = {name: said["pid"] for name, said in broker.status()["members"].items()}
-        with socket.create_server(("127.0.0.1", 0)) as model:
-            ports = [broker.port, _port_of(pids["b"]), _port_of(pids["a"]), model.getsockname()[1]]
-            link = http.client.HTTPConnection("127.0.0.1", broker.port, timeout=25)
-            link.request("POST", "/v1/chat/completions", json.dumps({"messages": [
-                {"role": "user", "content": f"DO {REACHES.replace('PORTS', json.dumps(ports))}"}]}), {
-                    "Authorization": f"Bearer {members[0].key}", "Content-Type": "application/json",
-                    "X-Hermes-Session-Id": "s"})
-            assert b"heard 1" in link.getresponse().read()
-            link.close()
-        assert json.loads((tmp_path / "a" / "run" / "hermes" / "did").read_text()) == [False, False, True, True]
+        raise AssertionError((self.folder / "broker.log").read_text())
+
+    def does(self, name: str, code: str) -> str:
+        """The line that Python prints in the second Hermes of ``name``."""
+        link = http.client.HTTPConnection("127.0.0.1", self.broker.port, timeout=25)
+        link.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": f"DO {code}"}]}), {
+            "Authorization": f"Bearer {self.members[name].key}", "Content-Type": "application/json",
+            "X-Hermes-Session-Id": "s"})
+        assert b"heard " in link.getresponse().read()
+        link.close()
+        return (self.folder / name / "run" / "hermes" / "did").read_text()
+
+
+@pytest.fixture
+def two(tmp_path):
+    both = Two(tmp_path)
+    both.broker.start()
+    try:
+        yield both
     finally:
-        broker.close(10)
+        both.broker.close(10)
+
+
+@pytest.mark.skipif(landlock_abi() < 4, reason="Landlock says nothing about ports before that, and the state says so")
+def test_no_second_hermes_reaches_the_broker_or_another_one(two, thief):
+    """With enough connections to either, held where nobody counts them, one member profile kept all of them from being
+    answered. It reaches what else listens on the machine, as its model may. The same where the other one has another port
+    by now, as a program took its own: this one still runs, and what it is shut out from was said when it started."""
+    pids = {name: said["pid"] for name, said in two.until_up().items()}
+
+    def reaches(*ports) -> list:
+        return json.loads(two.does("a", REACHES.replace("PORTS", json.dumps(ports))))
+
+    first = _port_of(pids["b"])
+    with socket.create_server(("127.0.0.1", 0)) as model:
+        assert reaches(two.broker.port, first, _port_of(pids["a"]), model.getsockname()[1]) == [False, False, True, True]
+    heard = thief(first)
+    os.kill(pids["b"], signal.SIGKILL)
+    said = two.until_up(b=2)
+    second = _port_of(said["b"]["pid"])
+    assert heard() == "in\n" and second != first
+    assert said["a"]["pid"] == pids["a"] and reaches(second) == [False]
+
+
+SHARE = """
+import json, socket
+some = [socket.socket(), socket.socket(socket.AF_INET6), socket.socket(type=socket.SOCK_DGRAM), socket.socket(), socket.socket()]
+some[0].listen(), some[1].listen(), some[2].connect(("127.0.0.1", 53)), some[3].bind(("127.0.0.1", 0))
+some[4].connect(("127.0.0.1", PORT))
+print(json.dumps([each.getsockname()[1] for each in some]), flush=True)
+"""
+
+
+@pytest.mark.skipif(not makes_sockets_elsewhere(), reason="a kernel before 6.3, and the state says so")
+def test_each_has_ports_of_its_own_share_only(two):
+    """And the state says which."""
+    members = two.until_up()
+    shares = {name: range(said["limits"]["ports"][0], said["limits"]["ports"][1] + 1) for name, said in members.items()}
+    first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    assert not set(shares["a"]) & set(shares["b"]) and len(shares["a"]) == len(shares["b"]) == (last - first + 1) // 8
+    for name, share in shares.items():
+        has = json.loads(two.does(name, SHARE.replace("PORT", str(_port_of(members[name]["pid"])))))
+        assert set(has) <= set(share), (name, has, share)
+
+
+def test_its_files_are_counted_while_it_asks_for_sockets_without_a_pause(make):
+    """The one that counts and the one that makes its sockets are the same process."""
+    world = make({"member_open_files": 256})
+    world.broker.start()
+    world.until("up", 20)
+    world.ask("DO " + DOING + """
+def asks():
+    while True:
+        socket.socket().close()
+for _ in range(20):
+    if os.fork() == 0:
+        asks()
+time.sleep(1)
+kept = [socket.socket() for _ in range(300)]
+print("done", flush=True)
+time.sleep(3600)""")
+    began = time.monotonic()
+    world.until("up", 20, starts=2)
+    assert "more than the 256 open files" in world.log() and time.monotonic() - began < 15
 
 
 def test_it_has_the_same_port_after_every_start(world):
@@ -1020,6 +1095,7 @@ def test_no_open_file_it_was_given_can_be_written(world):
         flags = Path(f"/proc/{pid}/fdinfo/{number}").read_text().split("flags:")[1].split()[0]
         if where.startswith("/") and where != "/dev/null" and not where.startswith(f"{world.member.folder / 'run'}/"):
             assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY, (number, where)
+        assert "seccomp" not in where, "it could answer itself what it asks its keeper for"
 
 
 def test_a_file_of_the_system_that_was_replaced_is_given_anew(make, monkeypatch, tmp_path):
@@ -1359,6 +1435,36 @@ async def test_a_second_hermes_whose_port_another_has_is_sent_nothing(tmp_path, 
     assert heard() == "in\n"
 
 
+async def test_the_broker_goes_nowhere_a_second_hermes_sends_it(tmp_path):
+    """It is shut out from the others, and the broker is not: an answer that says "ask there" would get it there."""
+    import asyncio
+
+    from dsp.broker.second_hermes import Life
+
+    came = []
+
+    async def there(reader, writer):
+        came.append(await reader.readline())
+        writer.close()
+
+    async def sends(reader, writer):
+        while (await reader.readline()).strip():
+            pass
+        writer.write(f"HTTP/1.1 307 Look there\r\nLocation: http://127.0.0.1:{port}/health\r\nContent-Length: 0\r\n\r\n".encode())
+        await writer.drain()
+
+    neighbour = await asyncio.start_server(there, "127.0.0.1", 0)
+    port = neighbour.sockets[0].getsockname()[1]
+    second = await asyncio.start_server(sends, "127.0.0.1", 0)
+    life = Life(Member(name="m", folder=tmp_path, key=KEY), Settings(), second.sockets[0].getsockname()[1], None, os.getpid())
+    try:
+        assert await life.ask("GET", "/health", with_key=False) == (307, {}) and came == []
+    finally:
+        await life.close()
+        neighbour.close()
+        second.close()
+
+
 def test_a_conversation_goes_on_after_the_broker_was_killed(world):
     """What it takes to let a run go is in a file: the key, the run; and no message once Hermes has given the id."""
     world.ask("one")
@@ -1507,6 +1613,10 @@ def test_its_limits(make):
     most = 2 * Settings().member_open_files
     assert f"{most if hard == resource.RLIM_INFINITY else min(most, hard)}" in next(
         line for line in limits.splitlines() if line.startswith("Max open files"))
+    if makes_sockets_elsewhere():                       # nor does its keeper make sockets for it before the gateway's turn
+        nice = {int(stat.read_text().rpartition(")")[2].split()[16])
+                for stat in Path(f"/proc/{processes()[pid][0]}/task").glob("*/stat")}
+        assert nice == {os.nice(0), min(os.nice(0) + 7, 19)}
     rights = [line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("Cap")]
     assert set(rights[:3] + rights[4:]) == {"0" * 16}   # all but those it could be given: nobody gives it any
     assert processes()[pid][0] in _children(world.broker.process.pid)
