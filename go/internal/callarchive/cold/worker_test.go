@@ -143,6 +143,10 @@ func TestWorkerChild(t *testing.T) {
 		_, _ = os.Stdout.WriteString(`{"applied":{"files":[{"file":"g","rows_removed":2}]}}`)
 	case "something else":
 		_, _ = os.Stdout.WriteString(`{"result":{}}`)
+	case "of a rewrite": // whatever was asked
+		_, _ = os.Stdout.WriteString(`{"applied":{"files":[]}}`)
+	case "two answers":
+		_, _ = os.Stdout.WriteString(`{"tidied":true,"refusal":"and not"}`)
 	case "nonsense":
 		_, _ = os.Stdout.WriteString(`{}`)
 	case "fail":
@@ -195,8 +199,11 @@ func TestWorker(t *testing.T) {
 	if _, err := w.Apply(gone, ApplyRequest{}); !errors.Is(err, errNoAnswer) {
 		t.Errorf("the answer to a packing run is taken for that to a rewrite: %v", err)
 	}
-	if _, err := pack("apply"); err == nil {
-		t.Error("the answer to a rewrite is taken for that to a packing run")
+	if _, err := pack("of a rewrite"); !errors.Is(err, errNoAnswer) {
+		t.Errorf("the answer to a rewrite is taken for that to a packing run: %v", err)
+	}
+	if _, err := pack("two answers"); err == nil || !strings.Contains(err.Error(), "no answer") {
+		t.Errorf("two answers: %v", err)
 	}
 	if _, err := pack("nonsense"); err == nil || errors.As(err, &no) || !strings.Contains(err.Error(), "no answer") {
 		t.Errorf("no answer: %v", err)

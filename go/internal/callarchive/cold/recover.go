@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // attempt is one try to write a generation of an archive. Its id is in the
@@ -117,10 +121,11 @@ func Tidy(ctx context.Context, o Options) error {
 // stays in the catalog, where deletions and the report find it. Only a run that
 // packs the same day, which begins at day, takes its place there.
 //
-// An attempt whose finished file can be the only copy of its day (onlyCopy) stays as
-// it is, with a warning, until somebody has looked at it.
-func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place, day time.Time) error {
-	rows, err := pool.Query(ctx, `SELECT c.id::text, c.attempt::text, c.range_start, c.part, c.generation + 1,
+// An attempt whose finished file has rows that nothing else has (onlyHere), or cannot
+// be asked, stays as it is, with a warning, until they are in the table again or
+// somebody has removed it. It holds up no other day.
+func (r *run) clearStopped(ctx context.Context, p *place) error {
+	rows, err := r.Pool.Query(ctx, `SELECT c.id::text, c.attempt::text, c.range_start, c.part, c.generation + 1, c.packed_at,
 	    coalesce((SELECT CASE WHEN s.id <> $1::uuid THEN s.place END FROM context_call_archive_stores s WHERE s.created_at <= c.created_at ORDER BY s.created_at DESC LIMIT 1), '')
 	   FROM context_call_archive_cold c WHERE c.state = 'packing' AND c.attempt IS NOT NULL ORDER BY c.range_start, c.part`, p.id)
 	if err != nil {
@@ -128,10 +133,11 @@ func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place, day time.Ti
 	}
 	type left struct {
 		attempt
-		elsewhere string // the place its files are in, when that is another one
+		read      *time.Time // when every row of its file was; nil: it did not come to that
+		elsewhere string     // the place its files are in, when that is another one
 	}
 	stopped, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (l left, err error) {
-		err = row.Scan(&l.archive, &l.id, &l.start, &l.part, &l.generation, &l.elsewhere)
+		err = row.Scan(&l.archive, &l.id, &l.start, &l.part, &l.generation, &l.read, &l.elsewhere)
 		return l, err
 	})
 	if err != nil {
@@ -139,22 +145,24 @@ func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place, day time.Ti
 	}
 	for _, a := range stopped {
 		if a.elsewhere != "" {
-			slog.Warn("call archive: a packing attempt stopped in a place that is retired; remove these files there, if they exist, and then its row in context_call_archive_cold", "place", a.elsewhere, "files", a.names(), "id", a.archive)
-			if !a.start.Equal(day) {
+			slog.Warn("call archive: a packing attempt stopped in a place that is retired; these files there, if they exist, can be the only copy of rows of that day: when the table has them, remove the files, and then its row in context_call_archive_cold", "place", a.elsewhere, "files", a.names(), "id", a.archive)
+			// Nothing removes a file there. A day without a row is not packed, so
+			// nothing takes the attempt's place either.
+			var some bool
+			if a.start.Equal(r.start) {
+				if e := r.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, r.start, r.end).Scan(&some); e != nil {
+					return errors.Join(err, fmt.Errorf("call archive: the rows of attempt %s: %w", a.id, e))
+				}
+			}
+			if !some {
 				continue
 			}
-		}
-		only, e := onlyCopy(ctx, pool, p, a.attempt, a.elsewhere != "")
-		if e != nil {
-			err = errors.Join(err, e)
+		} else if stays, e := r.stays(ctx, p, a.attempt, a.read); e != nil {
+			return errors.Join(err, e)
+		} else if stays {
 			continue
 		}
-		if only {
-			slog.Warn("call archive: the file of a stopped packing attempt stays: the table has no row of its day, so it can be the only copy. Was the database restored from a dump? If the rows were deleted, remove the files by hand",
-				"day", a.start.UTC().Format(time.DateOnly), "file", a.file(), "files", a.names(), "id", a.archive)
-			continue
-		}
-		published, e := discard(ctx, pool, p, a.attempt)
+		published, e := discard(ctx, r.Pool, p, a.attempt)
 		err = errors.Join(err, e)
 		if e == nil {
 			slog.Info("call archive: a stopped packing attempt was cleared", "day", a.start.UTC().Format(time.DateOnly), "attempt", a.id, "published", published)
@@ -163,23 +171,76 @@ func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place, day time.Ti
 	return err
 }
 
-// onlyCopy says whether a has a finished file, here or elsewhere, and the table no
-// row of its day. The catalog has a as stopped, and need not be right: a database
-// that was restored from a dump, taken while a packed the day, has a as open and
-// not that it published the file, nor that the day left the table since; and
-// backup.sh leaves the rows of the archive out of the dump. That every row was
-// deleted looks the same, so whoever sees it decides, not this run.
-func onlyCopy(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, elsewhere bool) (bool, error) {
-	if !elsewhere {
-		if _, err := d.Stat(a.file()); errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		} else if err != nil {
-			return false, fmt.Errorf("call archive: the file of attempt %s: %w", a.id, err)
+// stays says whether the finished file of the stopped attempt a, whose rows were read
+// by the time read, has to stay, and warns of it. The catalog has a as stopped, and
+// need not be right: a database that was restored from a dump, taken while a packed
+// the day, has a as open and not that it published the file, nor that the day left
+// the table since. So the file is asked, and one that cannot be read whole may hold
+// anything. An error is the end of ctx.
+func (r *run) stays(ctx context.Context, p *place, a attempt, read *time.Time) (bool, error) {
+	if _, err := p.Stat(a.file()); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	of := &run{Options: r.Options, place: p, start: a.start.UTC(), end: a.start.UTC().AddDate(0, 0, 1)}
+	only, all, err := of.onlyHere(ctx, a, read)
+	if ctx.Err() != nil {
+		return true, fmt.Errorf("call archive: the file of attempt %s: %w", a.id, ctx.Err())
+	}
+	about := []any{"day", of.start.Format(time.DateOnly), "file", a.file(), "files", a.names(), "id", a.archive}
+	switch {
+	case err != nil:
+		slog.Warn("call archive: the finished file of a stopped packing attempt stays: what it holds cannot be told, so it can be the only copy of its day", append(about, "error", err)...)
+	case only > 0:
+		slog.Warn("call archive: the finished file of a stopped packing attempt stays: it has rows that the table does not have as they are in the file and that no later erasure order names, so it can be the only copy of them. Was the database restored from a dump? If they are to go, remove the files by hand",
+			append(about, "rows_only_here", only, "rows", all)...)
+	default:
+		return false, nil
+	}
+	if r.kept == nil {
+		r.kept = map[time.Time]string{}
+	}
+	r.kept[of.start] = a.file()
+	return true, nil
+}
+
+// onlyHere counts the rows of the finished file of a that nothing else has: the table
+// does not have them with the same content, as Drop asks it (rowsOf, compare), and
+// none of the orders that were given since the file was read takes them (Taking). No
+// order names the file itself: the catalog never had it as published, or has
+// forgotten it.
+func (r *run) onlyHere(ctx context.Context, a attempt, read *time.Time) (only, all int, err error) {
+	if r.Memory < 0 {
+		return 0, 0, errors.New("the container leaves less memory beside the server (its limit less GOMEMLIMIT) than reading a file takes")
+	}
+	idx, inFile, lost, err := r.rowsOf(ctx, a.file())
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := checkDay(idx, r.header(a)); err != nil {
+		return 0, 0, err
+	}
+	same, err := r.compare(ctx, inFile, func(uuid.UUID, map[string]bool) error { return nil })
+	if err != nil {
+		return 0, 0, err
+	}
+	only = len(inFile) - same
+	if len(lost) == 0 || read == nil {
+		return only, len(inFile), nil
+	}
+	blocks := map[uuid.UUID]bool{}
+	for id, row := range lost {
+		if inFile[id].inTable {
+			delete(lost, id) // it was put back meanwhile
+			continue
+		}
+		for _, b := range row.Blocks {
+			blocks[b] = true
 		}
 	}
-	var some bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, a.start, a.start.AddDate(0, 0, 1)).Scan(&some); err != nil {
-		return false, fmt.Errorf("call archive: the rows of attempt %s: %w", a.id, err)
+	orders, err := store.ArchiveOrdersSince(ctx, r.Pool, *read, slices.Collect(maps.Keys(blocks)))
+	if err != nil {
+		return 0, 0, err
 	}
-	return !some, nil
+	n, _ := unnamed(orders, lost)
+	return only - (len(lost) - n), len(inFile), nil
 }

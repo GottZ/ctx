@@ -115,7 +115,7 @@ func (o *ArchiveOrders) Taking(r ArchiveRow) []int {
 // this. The first ones have an index of their own. For the others the table is asked
 // only when the catalog has a later generation, which one statement sees together
 // with the orders that made it.
-const openOrders = ` FROM (
+const openOrders = `(
     SELECT erasure_id, false AS applied FROM context_call_archive_erasure_targets WHERE archive_id = $1::uuid AND applied_at IS NULL
     UNION ALL
     SELECT erasure_id, true FROM context_call_archive_erasure_targets WHERE archive_id = $1::uuid AND applied_generation > $2
@@ -133,9 +133,24 @@ const openOrders = ` FROM (
 // of those orders every block is read. Orders and their targets are never taken
 // back or changed, so what they name now they name for good.
 func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, generation int) (*ArchiveOrders, error) {
+	return readArchiveOrders(ctx, q, openOrders, `g.applied OR u.id IN (SELECT unnest(c.block_ids) FROM context_call_archive_cold c WHERE c.id = $1::uuid)`, archive, generation)
+}
+
+// ArchiveOrdersSince reads the orders that were given after since, for rows of a
+// file that no order can name because the catalog never had it as published. The file
+// was read from the table by since, so such an order has deleted the rows it takes.
+// An older one says nothing of them, whatever its words are: they were in the table
+// after it. blocks are those that the rows show.
+func ArchiveOrdersSince(ctx context.Context, q pgxdb.Querier, since time.Time, blocks []uuid.UUID) (*ArchiveOrders, error) {
+	return readArchiveOrders(ctx, q, `(SELECT * FROM context_call_archive_erasures WHERE created_at > $1 AND (covers <> 'blocks' OR block_ids && $2::uuid[])) e`, `u.id = ANY($2::uuid[])`, since, blocks)
+}
+
+// readArchiveOrders reads the orders e of from, and of the blocks u that they name
+// those of which which is true. Both have the same args.
+func readArchiveOrders(ctx context.Context, q pgxdb.Querier, from, which string, args ...any) (*ArchiveOrders, error) {
 	o := &ArchiveOrders{byBlock: map[uuid.UUID][]int{}}
-	found, err := q.Query(ctx, `SELECT e.id::text, e.covers, coalesce(e.scopes, '{}'), coalesce(e.tenant_id::text, ''), e.as_of`+openOrders+`
-	 ORDER BY e.id`, archive, generation)
+	found, err := q.Query(ctx, `SELECT e.id::text, e.covers, coalesce(e.scopes, '{}'), coalesce(e.tenant_id::text, ''), e.as_of FROM `+from+`
+	 ORDER BY e.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: the orders of a file: %w", err)
 	}
@@ -152,8 +167,8 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, gen
 	if len(o.List) == 0 {
 		return o, nil
 	}
-	if found, err = q.Query(ctx, `SELECT e.id::text, u.id`+openOrders+` CROSS JOIN LATERAL (SELECT DISTINCT b.id FROM unnest(e.block_ids) AS b(id)) u
-	 WHERE e.covers = 'blocks' AND (g.applied OR u.id IN (SELECT unnest(c.block_ids) FROM context_call_archive_cold c WHERE c.id = $1::uuid))`, archive, generation); err != nil {
+	if found, err = q.Query(ctx, `SELECT e.id::text, u.id FROM `+from+` CROSS JOIN LATERAL (SELECT DISTINCT b.id FROM unnest(e.block_ids) AS b(id)) u
+	 WHERE e.covers = 'blocks' AND (`+which+`)`, args...); err != nil {
 		return nil, fmt.Errorf("store: the blocks of a file's orders: %w", err)
 	}
 	var id string

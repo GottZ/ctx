@@ -20,26 +20,34 @@ import (
 	"github.com/GottZ/ctx/internal/testtree"
 )
 
-// TestCallArchivePackProcess drives what `manage call-archive-offload` starts
-// (#698): the server's own binary in its packing mode, configured by the
-// environment alone, against a database and a directory.
-func TestCallArchivePackProcess(t *testing.T) {
-	pool, dsn := testdb.SetupTestDBWithDSN(t)
+// workerEnv is the environment of a child that works on the database of dsn.
+func workerEnv(t *testing.T, dsn string) {
+	t.Helper()
 	u, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	password, _ := u.User.Password()
+	for k, v := range map[string]string{
+		"CONTEXT_DB_HOST": u.Hostname(), "CONTEXT_DB_PORT": u.Port(), "CONTEXT_DB": strings.TrimPrefix(u.Path, "/"),
+		"CONTEXT_DB_USER": u.User.Username(), "CONTEXT_DB_PASSWORD": password, "CONTEXT_DB_SSLMODE": "disable",
+	} {
+		t.Setenv(k, v)
+	}
+}
+
+// TestCallArchivePackProcess drives what `manage call-archive-offload` starts
+// (#698): the server's own binary in its packing mode, configured by the
+// environment alone, against a database and a directory.
+func TestCallArchivePackProcess(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	argv, err := json.Marshal([]string{cold.WorkerCommand})
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := testtree.Scratch(t)
-	for k, v := range map[string]string{
-		"CONTEXT_DB_HOST": u.Hostname(), "CONTEXT_DB_PORT": u.Port(), "CONTEXT_DB": strings.TrimPrefix(u.Path, "/"),
-		"CONTEXT_DB_USER": u.User.Username(), "CONTEXT_DB_PASSWORD": password, "CONTEXT_DB_SSLMODE": "disable",
-		"CTX_ARCHIVE_COLD_DIR": dir, argsHelperEnv: "1", argsHelperArgvEnv: string(argv),
-	} {
+	workerEnv(t, dsn)
+	for k, v := range map[string]string{"CTX_ARCHIVE_COLD_DIR": dir, argsHelperEnv: "1", argsHelperArgvEnv: string(argv)} {
 		t.Setenv(k, v)
 	}
 	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
@@ -101,58 +109,75 @@ func TestCallArchivePackProcess(t *testing.T) {
 	}
 }
 
+// The test binary is the server's child when the server's own code starts it as that
+// (callArchiveWorker takes the binary that runs).
+func init() {
+	if len(os.Args) == 2 && os.Args[1] == cold.WorkerCommand {
+		os.Exit(callArchivePackMode())
+	}
+}
+
 // TestStoppedPackingGoesAtTheStart (review of #911, M1): what a packing run that
 // was killed left in archive.cold_dir is removed when ctxd starts, by the
-// janitor's first run, unless the table has no row of its day: then it can be the
-// only copy (H1 of the review of #917). Without the setting ctxd does not touch the
-// directory.
+// janitor's first run, if the table has every row of its file. One of them is not
+// enough: the file has the others alone, and it stays (R1 of the review of #917).
+// Without the setting ctxd does not touch the directory.
 func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 	ctx := context.Background()
-	pool := testdb.SetupTestDB(t)
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	dir := testtree.Scratch(t)
 	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'pk', '{private}')`, day); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) SELECT $1::timestamptz + make_interval(mins => i), 'pk', '{private}' FROM generate_series(1, 3) i`, day); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cold.Pack(ctx, cold.Options{Pool: pool, Dir: dir}, day); err != nil {
+	res, err := cold.Pack(ctx, cold.Options{Pool: pool, Dir: dir}, day)
+	if err != nil {
 		t.Fatal(err)
 	}
-	attempt := "01a2b067-06d4-72f3-a7fc-1097ee4cfff9"
-	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), $1::timestamptz, $1::timestamptz + interval '1 day', 'packing', $2::uuid)`, day.AddDate(0, 0, -1), attempt); err != nil {
-		t.Fatal(err)
-	}
-	left := filepath.Join(dir, "2026-12-09.p1.g1."+attempt+".ctxarc")
-	if err := os.WriteFile(left, []byte("a whole file"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct {
-		setting   string
-		row, gone bool
-	}{{"", true, false}, {dir, false, false}, {dir, true, true}} {
-		t.Setenv("CTX_ARCHIVE_COLD_DIR", c.setting)
-		if _, err := pool.Exec(ctx, `DELETE FROM context_call_archive WHERE created_at < $1`, day); err != nil {
+	// The catalog as a run leaves it that is killed before it publishes the file.
+	left, attempt := filepath.Join(dir, res.File), strings.Split(res.File, ".")[3]
+	for _, sql := range []string{
+		`DELETE FROM context_call_archive_copies`,
+		`UPDATE context_call_archive_cold SET state = 'packing', generation = 0, attempt = '` + attempt + `'`,
+		`CREATE TABLE kept AS SELECT * FROM context_call_archive`,
+	} {
+		if _, err := pool.Exec(ctx, sql); err != nil {
 			t.Fatal(err)
 		}
-		if c.row {
-			if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'pk', '{private}')`, day.Add(-time.Hour)); err != nil {
-				t.Fatal(err)
-			}
+	}
+	for _, c := range []struct {
+		setting string
+		rows    int
+		gone    bool
+	}{{"", 3, false}, {dir, 0, false}, {dir, 1, false}, {dir, 3, true}} {
+		t.Setenv("CTX_ARCHIVE_COLD_DIR", c.setting)
+		if _, err := pool.Exec(ctx, `DELETE FROM context_call_archive`); err != nil {
+			t.Fatal(err)
 		}
+		if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive SELECT * FROM kept ORDER BY id LIMIT $1`, c.rows); err != nil {
+			t.Fatal(err)
+		}
+		cfg := archiveConfig(t, nil)
+		workerEnv(t, dsn) // archiveConfig has set another database's
 		var rec *record.Recorder
 		func() {
 			run, stop := context.WithCancel(ctx)
 			defer stop()
-			startCallArchive(run, pool, config.NewStore(archiveConfig(t, nil)))
+			startCallArchive(run, pool, config.NewStore(cfg))
 			rec = record.Installed()
 			defer record.Install(nil)
-			for end := time.Now().Add(30 * time.Second); rec.Stats().LastJanitor == nil && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			for end := time.Now().Add(60 * time.Second); rec.Stats().LastJanitor == nil && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 			}
 		}()
-		if _, err := os.Stat(left); os.IsNotExist(err) != c.gone {
-			t.Errorf("CTX_ARCHIVE_COLD_DIR=%q, a row in the table %v: %v", c.setting, c.row, err)
+		var attempts int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_cold`).Scan(&attempts); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(left); rec.Stats().LastJanitor == nil || os.IsNotExist(err) != c.gone || (attempts == 0) != c.gone {
+			t.Errorf("CTX_ARCHIVE_COLD_DIR=%q, %d of 3 rows in the table: the file: %v, attempts in the catalog: %d", c.setting, c.rows, err, attempts)
 		}
 	}
-	if _, err := cold.Drop(ctx, cold.Options{Pool: pool, Dir: dir}, day); err != nil {
-		t.Errorf("the packed day beside it: %v", err)
+	if again, err := cold.Pack(ctx, cold.Options{Pool: pool, Dir: dir}, day); err != nil || again.Rows != 3 {
+		t.Errorf("the day is packed anew: %+v %v", again, err)
 	}
 }
