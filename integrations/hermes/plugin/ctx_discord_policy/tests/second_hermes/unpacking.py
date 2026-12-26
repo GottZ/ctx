@@ -27,7 +27,8 @@ KINDS = {"png, transparent": ("RGBA", "PNG", {"anew": 1}), "png": ("RGB", "PNG",
 KINDS.update({"thin": ("RGBA", "PNG", {"thin": 8}), "half as thin": ("RGB", "PNG", {"thin": 40}),
               # What is large in these is not the picture: one behind it, what is packed beside it, what is said before it.
               "gif, a larger one behind it": ("P", "GIF", {"behind": (16_000, 10_000)}), "png, packed texts": ("RGB", "PNG", {"texts": 60}),
-              "gif, very many words": ("P", "GIF", {"words": 1_500_000})})
+              "gif, very many words": ("P", "GIF", {"words": 1_500_000}),
+              "jpeg, called a png": ("RGB", "JPEG", {"quality": 8, "all": True})})
 
 
 def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
@@ -42,6 +43,9 @@ def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
         return b"\x89PNG\r\n\x1a\n" + b"".join(
             struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data)) for name, data in (
                 (b"IHDR", struct.pack(">IIBBBBB", wide, high, 8, {3: 2, 4: 6}[each], 0, 0, 0)), (b"IDAT", out), (b"IEND", b"")))
+    if how.pop("all", False):                           # noise that never comes again: a PNG of it is no smaller
+        Image.frombytes(mode, (WIDE, HIGH), os.urandom(WIDE * HIGH * len(mode))).save(out := io.BytesIO(), kind, **how)
+        return out.getvalue()
     if behind := how.pop("behind", None):
         Image.new(mode, behind).save(out := io.BytesIO(), kind)
         first = picture(mode, kind, {})
@@ -93,7 +97,8 @@ if __name__ == "__main__":
         Path(sys.argv[2]).write_bytes(picture(*KINDS[sys.argv[1]]))
         raise SystemExit
     data = sys.stdin.buffer.read()
-    url = "data:image/%s;base64,%s" % (KINDS[sys.argv[1]][1].lower(), base64.b64encode(data).decode())
+    called = "png" if "called a png" in sys.argv[1] else KINDS[sys.argv[1]][1].lower()
+    url = "data:image/%s;base64,%s" % (called, base64.b64encode(data).decode())
     messages, smaller = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}], shrink()
     import tools.vision_tools  # noqa: F401 -- not part of what a picture takes
 

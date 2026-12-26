@@ -139,7 +139,7 @@ def test_a_jpeg_that_goes_through_its_picture_without_end_is_not_unpacked():
 
 @pytest.mark.parametrize("kind", ["png, transparent", "png", "gif", "jpeg", "jpeg, four colours", "jpeg, in passes", "webp",
                                   "webp, transparent", "thin", "half as thin", "gif, a larger one behind it", "png, packed texts",
-                                  "gif, very many words"])
+                                  "gif, very many words", "jpeg, called a png"])
 def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(source, tmp_path, kind):
     """As its own function does it, with the Pillow it comes with, and the worst picture of each kind."""
     def run(*what, **more):

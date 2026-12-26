@@ -173,12 +173,14 @@ def unpacks(picture: bytes) -> float:
         if Image.ID != known:                           # one that is spoiled as what it seems to be can be another kind, and large
             Image.ID[:] = known
     try:
-        data = picture
+        data, called = picture, picture[:15]
         if data[:5] == b"data:" or data[:4] not in (b"\x89PNG", b"GIF8", b"RIFF") and data[:3] != b"\xff\xd8\xff":
             data = base64.b64decode(data.partition(b",")[2] if data[:5] == b"data:" else data)
         head = _beginning(data)
         if head.width < 1 or head.height < 1:
             return math.inf
+        if called == b"data:image/png;" and head.each != PNG:           # Hermes writes it as what it is called there
+            head = head._replace(each=WITH_ALPHA)
         return _pixels(head) + head.besides + len(data) * WRITTEN
     except Exception:  # noqa: BLE001 -- it ends too early, there is something else than there should be, or no memory to look
         return math.inf

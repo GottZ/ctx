@@ -3,6 +3,7 @@ the second Hermes: never smaller, whatever a member made of the file. With the P
 
 from __future__ import annotations
 
+import base64
 import math
 import os
 import struct
@@ -54,6 +55,16 @@ def test_an_ordinary_picture_is_measured_exactly(name):
     said, size = heads.says(data)
     assert size == heads.opened(data)[1] == heads.SMALL
     assert 200 * 200 * memory.OTHER <= said - len(data) * memory.WRITTEN <= 200 * 200 * memory.WITH_ALPHA + 4 * memory.TEXT
+
+
+@pytest.mark.parametrize("name", ["jpeg", "jpeg, in passes", "gif", "webp, transparent", "png", "png, transparent"])
+def test_a_picture_that_is_called_a_png_counts_as_one(name):
+    """Hermes writes the smaller one as what the request calls it, whatever it is, and a PNG takes more than any other to write."""
+    data = heads.ordinary()[name]
+    text = base64.b64encode(data)
+    said = memory.unpacks(b"data:image/png;base64," + text)
+    assert said - len(data) * memory.WRITTEN == 200 * 200 * (memory.PNG if name == "png" else memory.WITH_ALPHA)
+    assert memory.unpacks(b"data:image/jpeg;base64," + text) == memory.unpacks(text) == memory.unpacks(data) <= said
 
 
 @pytest.mark.parametrize("name", heads.hidden())
