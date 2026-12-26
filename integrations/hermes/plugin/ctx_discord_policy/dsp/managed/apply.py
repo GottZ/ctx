@@ -786,8 +786,8 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
             raise Refused([f"default profile: {exc}; the default profile is not written"]) from exc
         opens = None if open_admission else opening(root, default_doc, changes)
         if opens:
-            raise Refused(["the default profile is not written (with the plugin loaded, the members of a server the policy does "
-                           f"not let in are dropped meanwhile), and the member roles are not taken out: {opens}"])
+            raise Refused([f"the member roles are not taken out: {opens}. The default profile is not written; with the plugin "
+                           "loaded, the members of a server the policy does not let in are dropped meanwhile"])
         if changes:
             planned.append(("default", default_doc, default, changes))
             report.changes += changes

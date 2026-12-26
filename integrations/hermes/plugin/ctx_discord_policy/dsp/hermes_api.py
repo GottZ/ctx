@@ -899,7 +899,7 @@ def named_on_the_way(home: os.PathLike | str, names: Iterable[str], beside: Iter
             lines[name] = f"{lines.get(name, '')}\n{line}"
         places.append(lines)
     left = {*names, *(name for lines in places for name in lines if is_gate(name))}
-    with contextlib.suppress(OSError, ValueError, ConfigNotWritable):          # of one that is no block, every name counts already
+    with contextlib.suppress(Exception):                    # of a file that is no block, every name counts already
         places.append({str(name): value for name, value in read_config_raw(home).items()})
     found: set[str] = set()
     while left:

@@ -22,6 +22,7 @@ from dsp.managed.admission import Answer
 from dsp.managed.apply import Refused, configuration_lock
 from dsp.managed.liveness import GatewayStart, gateway_start, in_force
 
+STATE = hermes_api.last_state
 NO_ANSWER = Answer(unknown=f"its process ended with status 1. {hermes_api.BY_HAND}")
 
 
@@ -651,13 +652,17 @@ def test_a_variable_on_the_way_to_what_lets_people_in_counts(gateway, monkeypatc
         names, way = {"A"}, {"EVERY"}
     assert hermes_api.named_on_the_way(gateway.root, names, []) == way
     gateway.files = {"A": "x"} if place == "a .env" else {}
+    unsure = running.known(gateway.root, NONE, names, way).unsure            # it stands for nothing here
+    assert "is started with EVERY, which" in unsure and "Start the gateway" in unsure
+    monkeypatch.setenv("EVERY", "yes")
     with pytest.raises(hermes_api.HermesUnavailable, match="is started with EVERY, which.*Start the gateway"):
         running.known(gateway.root, NONE, names, way)
+    monkeypatch.delenv("EVERY")
     gateway.started = {"PATH": "/bin"}
     running.record(gateway.root)
     assert running.known(gateway.root, NONE, names, way).unsure is None
     monkeypatch.setenv("EVERY", "yes")
-    with pytest.raises(hermes_api.HermesUnavailable, match="was started with EVERY"):
+    with pytest.raises(hermes_api.HermesUnavailable, match="was started with EVERY.*Set it here as there"):
         running.known(gateway.root, NONE, names, way)
     (hermes_api.plugin_data_dir(gateway.root) / running.FILENAME).unlink()
     with pytest.raises(hermes_api.HermesUnavailable, match="left no record.*Start the gateway"):
@@ -739,6 +744,26 @@ def test_a_gateway_without_a_bot_is_not_the_one_that_starts_next(gateway, monkey
     (hermes_api.plugin_data_dir(gateway.root) / running.FILENAME).unlink()
     known = _known(gateway, start=other)
     assert known is None if bot else "left no record" in known.unsure
+
+
+@pytest.mark.parametrize("bot", [False, True])
+def test_the_administrators_folder_of_the_bots_counts_beside_a_gateway_without_one(gateway, administrator, tmp_path, monkeypatch, bot):
+    there = tmp_path / "there"
+    there.mkdir()
+    administrator(there)
+    monkeypatch.setattr(hermes_api, "serves_no_bot", lambda home, pid: not bot)
+    assert running.folders(gateway.root, GatewayStart(os.getpid() + 1, 300.0, ())) == ([] if bot else [there])
+
+
+def test_what_is_not_known_of_the_next_gateway_reaches_the_answer(world, asked, monkeypatch):  # noqa: F811
+    """With what ``.env`` names on the way, which only the record can say."""
+    (world.root / ".env").write_text("DISCORD_ALLOW_ALL_USERS=${EVERY}\n", encoding="utf-8")
+    told: list = []
+    world.has = running.Known(unsure="it is not known")
+    known = running.known
+    monkeypatch.setattr(running, "known", lambda root, start, *names: told.append(names) or known(root, start, *names))
+    admission.ask(world.root, {})
+    assert told == [(frozenset(), {"EVERY"})] and asked[0].unsure == "it is not known"
 
 
 def test_a_gateway_without_a_bot_is_known_by_its_command_line(world, monkeypatch):  # noqa: F811
@@ -1061,3 +1086,52 @@ def test_a_record_of_the_plugin_that_may_not_be_looked_at_is_not_an_empty_one(tm
     monkeypatch.setattr(hermes_api, "read_small", refused)
     with pytest.raises(ledger.LedgerError, match="cannot be read"):
         ledger.load(tmp_path)
+
+
+@pytest.mark.parametrize("where", ["no gateway is named", "another one is", "its own", "Hermes' state"])
+def test_a_pipe_in_the_place_of_a_file_holds_nobody_up(unnamed, state, monkeypatch, where):
+    """Read as a file, it would wait for whoever writes to it."""
+    path = unnamed.root / hermes_api.STATE_FILE if "state" in where else unnamed.record
+    path.unlink(missing_ok=True)
+    os.mkfifo(path)
+    done: list = []
+    reads = {"no gateway is named": lambda: running.unnamed(unnamed.root), "another one is": lambda: running.beside(unnamed.root, 5),
+             "its own": lambda: running._of(unnamed.root, unnamed.start) == {},
+             "Hermes' state": lambda: STATE(unnamed.root) == (None, False)}
+    thread = threading.Thread(target=lambda: done.append(reads[where]()), daemon=True)
+    thread.start()
+    thread.join(20)
+    assert done and done[0]
+
+
+def test_a_gateway_that_goes_by_another_administrators_folder_is_not_asked_about_this_one(gateway, administrator, tmp_path):
+    """It runs, and its own user may not look at the folder its service names, or that was another one when it looked."""
+    there = tmp_path / "there"
+    there.mkdir()
+    gateway.started[hermes_api.MANAGED_DIR] = str(there)
+    running_one = GatewayStart(os.getpid() + 1, 100.0, ())
+    for went_by, known_here in ((there, True), (None, False)):
+        administrator(went_by)
+        path = hermes_api.plugin_data_dir(gateway.root) / running.FILENAME
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "pid": running_one.pid}), encoding="utf-8")
+        assert running._of(gateway.root, running_one)
+        if known_here:
+            assert running.folders(gateway.root, running_one) == [there]
+        else:
+            with pytest.raises(hermes_api.HermesUnavailable, match="another administrator's folder.*as the gateway's user"):
+                running.folders(gateway.root, running_one)
+
+
+def test_what_a_process_cannot_read_of_itself_sends_nobody_in_a_circle(monkeypatch):
+    """In ``/policy`` the gateway itself is asked: there is no other user or place to do it as."""
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(Process=lambda pid: SimpleNamespace(environ=lambda: {})))
+    with pytest.raises(hermes_api.HermesUnavailable) as own:
+        hermes_api.started_with(os.getpid())
+    with pytest.raises(hermes_api.HermesUnavailable) as other:
+        hermes_api.started_with(os.getpid() + 1)
+    assert "/policy" not in str(own.value) and "by hand" in str(own.value) and "or in /policy" in str(other.value)
+
+
+def test_two_starts_that_differ_in_the_administrators_folder_alone_are_two():
+    here, there = (hermes_api.View({hermes_api.MANAGED_DIR: name}, None, None).key(()) for name in ("a", "b"))
+    assert here != there

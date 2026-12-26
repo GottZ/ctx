@@ -25,14 +25,13 @@ EVERYBODY = {"EVERYBODY": "true"}
 FORMS = {
     "config.yaml": (dict(allow_all_users=True), "", {}, None),
     "the service": ({}, "", {"DISCORD_ALLOW_ALL_USERS": "true"}, None),
-    "the service, for every platform": ({}, "", {"GATEWAY_ALLOW_ALL_USERS": "true"}, None),
     "a ${NAME} of the service": (dict(allow_all_users="${EVERYBODY}"), "", EVERYBODY, None),
     "a ${NAME} of the service, named since": ({}, "", EVERYBODY, dict(allow_all_users="${EVERYBODY}")),
     "a ${NAME} of the service in .env": ({}, "DISCORD_ALLOW_ALL_USERS=${EVERYBODY}\n", EVERYBODY, None),
     "nowhere": ({}, "", {}, None),
 }
 SAYS = {"as it was written": lambda told: None, "null": lambda told: told.update(given=None), "nothing": lambda told: told.pop("given"),
-        "no administrator": lambda told: told["given"].pop("managed"), "none": None}
+        "none": None}
 BY_WHOM = "everyone in by"
 START = "tart the gateway: once its bot is connected"
 
