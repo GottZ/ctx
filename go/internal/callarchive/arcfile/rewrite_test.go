@@ -169,7 +169,7 @@ func TestRewriteFails(t *testing.T) {
 			t.Errorf("a cut source: %v", err)
 		}
 	}
-	if err := run(big(), src, all, func(*Row) (bool, error) { return false, nil }); err == nil || !strings.Contains(err.Error(), "to be copied") {
+	if err := run(big(), src, all, func(*Row) (bool, error) { return false, nil }); !errors.Is(err, ErrFrames) {
 		t.Errorf("a row of a copied frame is to go: %v", err)
 	}
 	if err := run(big(), src, none, func(*Row) (bool, error) { return false, nil }); err == nil || !strings.Contains(err.Error(), "no row is left") {

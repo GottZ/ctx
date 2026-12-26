@@ -6,6 +6,10 @@ import (
 	"io"
 )
 
+// ErrFrames reports a row that is to go out of a frame that was to be copied: src
+// has other frames than whoever said so knew.
+var ErrFrames = errors.New("a row that is to go is in a frame that was to be copied")
+
 // Rewrite writes the file src to dst without the rows that keep refuses, and
 // under the header h. Every row that stays keeps its line, byte for byte, and
 // its place. A frame that whole, asked with its number from 0, says yes to is
@@ -43,7 +47,7 @@ func Rewrite(dst io.Writer, src io.Reader, h Header, o WriterOptions, whole func
 			case err != nil:
 				return err
 			case !stays && copied:
-				return fmt.Errorf("arcfile: row %s is to go, and its frame was to be copied", row.id)
+				return fmt.Errorf("arcfile: row %s: %w", row.id, ErrFrames)
 			case !stays:
 				return nil
 			}

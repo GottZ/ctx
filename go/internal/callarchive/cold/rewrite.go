@@ -235,7 +235,7 @@ func (w *rewrite) next(ctx context.Context, a attempt, res *AppliedFile) (err er
 	began := time.Now()
 	debug.FreeOSMemory() // what the first reading took
 	written, err := w.write(ctx, a)
-	if errors.Is(err, errOther) || errors.Is(err, arcfile.ErrDamaged) || errors.Is(err, arcfile.ErrFormat) {
+	if errors.Is(err, errOther) || errors.Is(err, arcfile.ErrFrames) || errors.Is(err, arcfile.ErrDamaged) || errors.Is(err, arcfile.ErrFormat) {
 		return refuse("%s changed while it was written anew (%v): ask again", w.t.File, err)
 	}
 	if err != nil {
@@ -327,7 +327,7 @@ func (w *rewrite) write(ctx context.Context, a attempt) (to *arcfile.Index, err 
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				if n == len(w.rows) || w.rows[n].id.String() != row.ID() { // the rest follows from its checksum
+				if n == len(w.rows) { // whatever else is another row in there, its checksum tells
 					return false, errOther
 				}
 				goes := w.rows[n].goes

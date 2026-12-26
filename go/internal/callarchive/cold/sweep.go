@@ -108,6 +108,9 @@ func Apply(ctx context.Context, o Options, q ApplyRequest) (*Applied, error) {
 	if err := r.open(ctx); err != nil {
 		return nil, err
 	}
+	if len(ids) == 0 && r.leftover != nil {
+		return nil, refuse("%v", r.leftover)
+	}
 	done := &Applied{Files: make([]AppliedFile, 0, len(ids))}
 	for _, id := range ids {
 		f, err := r.applyTo(ctx, lock, id)

@@ -721,7 +721,7 @@ func TestApplyPublishesNoUncheckedFile(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f.wrongOnPurpose(t, packed.ID, change, name == "it has another header")
+			f.wrongOnPurpose(t, packed.ID, nil, change, name == "it has another header")
 			res, err := Apply(context.Background(), f.options(testHooks{disk: func(d disk) disk { return changing{d, change} }}), ApplyRequest{})
 			if err != nil || len(res.Files) != 1 || !strings.Contains(res.Files[0].Refused, "the file just written") {
 				t.Errorf("%+v %v", res, err)
@@ -731,13 +731,21 @@ func TestApplyPublishesNoUncheckedFile(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a row was not marked as one that goes", func(t *testing.T) {
+		f.wrongOnPurpose(t, packed.ID, func(w *rewrite) {
+			for i := range w.rows {
+				w.rows[i].goes = false
+			}
+		}, func(string) {}, false)
+	})
 	f.apply(t, testHooks{})
 }
 
 // wrongOnPurpose takes a rewrite of the file up to its check, with what change
 // makes of the new file taken for what was written: the check has to find it by
-// the rows alone. harmless: it is no other file by its rows.
-func (f *packFixture) wrongOnPurpose(t *testing.T, id string, change func(name string), harmless bool) {
+// the rows alone. spoil changes what the rewrite knows of the rows before it
+// writes. harmless: it is no other file by its rows.
+func (f *packFixture) wrongOnPurpose(t *testing.T, id string, spoil func(w *rewrite), change func(name string), harmless bool) {
 	t.Helper()
 	ctx := context.Background()
 	r := &run{Options: f.options(testHooks{})}
@@ -755,6 +763,9 @@ func (f *packFixture) wrongOnPurpose(t *testing.T, id string, change func(name s
 	}
 	if err := w.judge(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if spoil != nil {
+		spoil(w)
 	}
 	a := attempt{archive: id, id: newID(), start: file.Start, part: file.Part, generation: file.Generation + 1}
 	defer func() {
@@ -785,7 +796,13 @@ func TestApplyExchangedMeanwhile(t *testing.T) {
 	for name, change := range map[string]func(r *arcfile.Row) bool{
 		"without the last row":   func(r *arcfile.Row) bool { return r == nil || !strings.Contains(string(r.Request), `"n":11,`) },
 		"without the first ones": func(r *arcfile.Row) bool { return r == nil || !strings.Contains(string(r.Columns), "pk-a") },
-		"another header":         func(*arcfile.Row) bool { return true },
+		"in one frame": func(r *arcfile.Row) bool {
+			if r != nil {
+				r.ScopeTenants = []string{""}
+			}
+			return true
+		},
+		"another header": func(*arcfile.Row) bool { return true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newPackFixture(t)
@@ -938,6 +955,18 @@ func TestApplyDiskFailures(t *testing.T) {
 		}
 		if !slices.Contains(f.files(t), packed.File) || !slices.Contains(f.catalog(t), "copy "+packed.File+" replaced") {
 			t.Errorf("files %q, catalog %q", f.files(t), f.catalog(t))
+		}
+		// It says so as long as that is so, and stands in the way of nothing else.
+		stuck := f.options(testHooks{disk: func(d disk) disk { return keeping{d} }})
+		var no *Refusal
+		if err := Tidy(context.Background(), stuck); err == nil {
+			t.Error("the clearing says that all is well")
+		}
+		if _, err := Apply(context.Background(), stuck, ApplyRequest{}); !errors.As(err, &no) || !strings.Contains(no.Reason, packed.File) {
+			t.Errorf("asked again: %v", err)
+		}
+		if res, err := Drop(context.Background(), stuck, packDay); err != nil || res.State != "cold" {
+			t.Errorf("the drop beside it: %+v %v", res, err)
 		}
 		if err := Tidy(context.Background(), f.options(testHooks{})); err != nil {
 			t.Error(err)

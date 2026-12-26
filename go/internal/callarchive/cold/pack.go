@@ -66,6 +66,7 @@ type run struct {
 	place      *place          // nil: not opened yet
 	columns    map[string]bool // Drop: those that the rows of the file have
 	closePlace func()
+	leftover   error                // of a rewrite, that could not be cleared
 	sums       map[uuid.UUID]rowSum // of the last attempt
 }
 
@@ -154,9 +155,13 @@ func (r *run) open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := errors.Join(clearStopped(ctx, r.Pool, p, r.start), clearRewrites(ctx, r.Pool, p)); err != nil {
+	if err := clearStopped(ctx, r.Pool, p, r.start); err != nil {
 		closePlace()
 		return err
+	}
+	// What a rewrite left stands in the way of its own file alone.
+	if r.leftover = clearRewrites(ctx, r.Pool, p); r.leftover != nil {
+		slog.Warn("call archive: what a rewrite left is still there, the next run tries again", "error", r.leftover)
 	}
 	r.place, r.closePlace = p, closePlace
 	return nil

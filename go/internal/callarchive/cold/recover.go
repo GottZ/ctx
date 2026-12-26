@@ -100,7 +100,10 @@ func Tidy(ctx context.Context, o Options) error {
 	defer unlock()
 	r := &run{Options: o}
 	defer r.close()
-	return r.open(ctx)
+	if err := r.open(ctx); err != nil {
+		return err
+	}
+	return r.leftover
 }
 
 // clearStopped discards every attempt that a run left open. The run lock is
