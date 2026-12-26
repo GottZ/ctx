@@ -226,7 +226,7 @@ def tidy(parts: Iterable[Part]) -> None:
         for name in (there, *some):
             for spare in (_copied(name), _half(name), _half(_copied(name)), _copied(name) + b".part"):  # (0.1.13)
                 if spare in left:
-                    os.unlink(spare)
+                    _drop(spare)  # unless it has just served
 
 
 def _unfinished(folders: Iterable[bytes]) -> Iterator[bytes]:

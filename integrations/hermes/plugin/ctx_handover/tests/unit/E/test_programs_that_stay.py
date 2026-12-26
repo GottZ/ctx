@@ -638,6 +638,19 @@ def test_git_a_program_reads_a_database_that_0_1_13_had_copied(tmp_path, reads):
         con.close()
 
 
+def test_a_database_that_left_for_another_disk_is_copied_anew(tmp_path, monkeypatch):
+    """Its place is taken, and an earlier copy had not come to its end."""
+    place, slot = tmp_path / "proj", tmp_path / "ctxh-step"
+    for folder, files in ((place, {GONE: "1", "app.db": "2"}), (slot, {LEAVING: "1", ".app.db.ctxh-part": ""})):
+        folder.mkdir()
+        for name, text in files.items():
+            (folder / name).write_text(text)
+    DISKS["two disks"](monkeypatch)
+    exchange.tidy([exchange.Part(b"app.db", os.fsencode(place / "app.db"), os.fsencode(slot / "app.db"))])
+    found = [{p.name: p.read_text() for p in folder.iterdir()} for folder in (place, slot)]
+    assert found == [{"app.db": "2"}, {"app.db": "1"}]
+
+
 def test_a_database_in_use_leaves_no_copy_on_the_other_disk(tmp_path, monkeypatch):
     place, slot = tmp_path / "proj", tmp_path / "ctxh-step"
     for folder in (place, slot):
