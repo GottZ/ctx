@@ -171,6 +171,29 @@ func SettingRowsForKeys(ctx context.Context, pool *pgxpool.Pool, keys []string) 
 	return refs, rows.Err()
 }
 
+// ScopedSettingRows returns the context_settings rows on keys at every scope but
+// _global, with their values, ordered by key then scope: what a check of the
+// tenants' rows reads (settings.RefusedTenantRows). The size of the rows
+// written on the keys, by the unique index on (key, scope).
+func ScopedSettingRows(ctx context.Context, pool *pgxpool.Pool, keys []string) ([]SettingOverride, error) {
+	rows, err := pool.Query(ctx,
+		`SELECT key, scope, value FROM context_settings
+		  WHERE key = ANY($1::text[]) AND scope <> $2
+		  ORDER BY key, scope`, keys, GlobalScope)
+	if err != nil {
+		return nil, fmt.Errorf("settings: scoped rows: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (SettingOverride, error) {
+		var o SettingOverride
+		err := r.Scan(&o.Key, &o.Scope, &o.Value)
+		return o, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("settings: scoped rows: %w", err)
+	}
+	return out, nil
+}
+
 // AllowSharedSecretsKey is the global-only opt-in flag a tenant's _global
 // secret fallback is gated on (03-W5 / D2). It is read DIRECTLY at the TENANT
 // scope, NOT through the config snapshot: the registry classifies it

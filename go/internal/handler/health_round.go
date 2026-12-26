@@ -11,7 +11,8 @@ import (
 )
 
 // healthRound is one probe round of the process (issue #519): the database
-// ping and the walk of every probed role over one snapshot of the backend
+// ping, the read of the tenants' floor rows behind it (tenantFloorRows, issue
+// #750) and the walk of every probed role over one snapshot of the backend
 // pool, on a context of its own that ends with healthProbeBudget. The calls of
 // /health and of the status collector that arrive while a round over the same
 // inputs runs wait for it instead of probing themselves, and a caller that
@@ -38,8 +39,10 @@ type healthRound struct {
 	key  healthRoundKey
 	seq  uint64
 	done chan struct{}
-	// services is written once, before done is closed, and read only after.
+	// services and floors are written once, before done is closed, and read
+	// only after.
 	services map[string]string
+	floors   tenantFloorRows
 }
 
 // healthRoundKey names the inputs of a round: the database pool, the backend
@@ -71,16 +74,16 @@ func healthRoles(dreamEnabled bool) []struct{ service, role string } {
 // one. It returns when the round has ended, or with every service "error"
 // when ctx ends first — the caller left; the round goes on and records what
 // it finds. A caller whose context has already ended starts no round.
-func (n *healthNotice) observe(ctx context.Context, db *pgxpool.Pool, bp *backends.Pool, dreamEnabled bool) map[string]string {
+func (n *healthNotice) observe(ctx context.Context, db *pgxpool.Pool, bp *backends.Pool, dreamEnabled bool) (map[string]string, tenantFloorRows) {
 	if ctx.Err() != nil {
-		return unansweredServices(dreamEnabled)
+		return unansweredServices(dreamEnabled), tenantFloorRows{}
 	}
 	r := n.round(db, bp, dreamEnabled)
 	select {
 	case <-r.done:
-		return maps.Clone(r.services)
+		return maps.Clone(r.services), r.floors
 	case <-ctx.Done():
-		return unansweredServices(dreamEnabled)
+		return unansweredServices(dreamEnabled), tenantFloorRows{}
 	}
 }
 
@@ -137,7 +140,11 @@ func (n *healthNotice) run(r *healthRound, db *pgxpool.Pool, snap []backends.Bac
 		reached = make([]string, len(roles)) // one slot per goroutine, read after Wait
 		probes  = newHostProbes()
 	)
-	wg.Go(func() { dbErr = db.Ping(ctx) })
+	wg.Go(func() {
+		if dbErr = db.Ping(ctx); dbErr == nil {
+			r.floors = readTenantFloorRows(ctx, db)
+		}
+	})
 	for i, role := range roles {
 		wg.Go(func() { reached[i] = n.roleReachable(ctx, r.seq, snap, role.role, probes) })
 	}

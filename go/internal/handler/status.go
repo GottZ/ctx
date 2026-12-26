@@ -1202,7 +1202,7 @@ func (c *StatusCollector) buildCheap(ctx context.Context, cfg *config.Config) *c
 	contractReport, hasReport := schemacontract.LatestReport()
 	health.SchemaContract = schemaContractHealthValue(contractReport, hasReport)
 	health.Status = foldSchemaContractStatus(health.Status, health.SchemaContract)
-	health.SensitivityFloor = sensitivityFloorHealthValue(cfg)
+	health.SensitivityFloor = sensitivityFloorHealthValue(cfg, health.floors)
 	health.Status = foldSensitivityFloorStatus(health.Status, health.SensitivityFloor)
 	health.ChatWindow = chatWindowHealthValue(cfg, c.backendPool)
 	health.Status = foldChatWindowStatus(health.Status, health.ChatWindow)
@@ -1213,7 +1213,7 @@ func (c *StatusCollector) buildCheap(ctx context.Context, cfg *config.Config) *c
 	snap := &cheapSnapshot{
 		asOf:           time.Now().UTC(),
 		health:         health,
-		floor:          buildSensitivityFloorStatus(cfg),
+		floor:          buildSensitivityFloorStatus(cfg, health.floors),
 		backends:       c.backendPool.Status(), // in-memory, leak-safe admin shape
 		dreamMode:      dreamModeString(mode),
 		dreamThrottleS: int(throttle / time.Second),

@@ -157,8 +157,8 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	return v, nil
 }
 
-// rowValue is the value of a row on one of the two floors; ok is false when it
-// is none this binary reads.
+// rowValue is the value of a row on key; ok is false when it is none this binary
+// reads.
 func rowValue(key string, row store.SettingOverride) (value any, ok bool) {
 	raw, err := ScalarValue(row.Value)
 	if err != nil {
@@ -171,6 +171,27 @@ func rowValue(key string, row store.SettingOverride) (value any, ok bool) {
 		return string(level), true
 	}
 	return value, true
+}
+
+// RefusedTenantRows names the rows beside _global on the sensitivity bound keys
+// (config.MergeMaxKeys) whose value this binary cannot read: on the two floors
+// such a row stops the sends of its tenant and every pass over all scopes
+// (RefusedRow), a default sensitivity holds credentials at its scope. Each
+// row's value alone decides, as in ReadTenantView; no generation is built for
+// it, so a tenant whose rows are withdrawn as a whole (a validation error) is
+// not found here. One statement over the rows on the keys.
+func RefusedTenantRows(ctx context.Context, pool *pgxpool.Pool) ([]store.SettingRowRef, error) {
+	rows, err := store.ScopedSettingRows(ctx, pool, config.MergeMaxKeys())
+	if err != nil {
+		return nil, err
+	}
+	var out []store.SettingRowRef
+	for _, row := range rows {
+		if _, ok := rowValue(row.Key, row); !ok {
+			out = append(out, store.SettingRowRef{Key: row.Key, Scope: row.Scope})
+		}
+	}
+	return out, nil
 }
 
 // optOutView is ReadTenantView of OptOutKey over rows, by the rule of the
