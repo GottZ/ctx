@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
+import filecmp
 import hashlib
 import os
 import re
@@ -46,7 +47,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import companions
+from . import companions, exchange
 from .contracts import BlockSource
 from .errors import (
     BadRequest,
@@ -1684,6 +1685,15 @@ def _refuse_companions(
                 raise companions.refusal(rel, partner, repo, kind="dirty")
     for rel in companions.at_work(repo, changes.keys()):
         raise companions.refusal(rel, rel, repo, kind="dirty")
+    group = companions.groups(repo, changes)
+    near = {rel for rel, _ in pairs}
+    for rel in sorted(companions.databases(repo, group) - _movable(repo, changes, group)):
+        if rel in near or not companions.order(rel):  # git replaces it, and one file after the other
+            raise ConflictError(
+                f"{display_path(rel)!r} is a part of a database here and no plain file on the other machine",
+                kind="dirty",
+                path=str(repo),
+            )
 
 
 def _store_tree(git: Git, repo: Path, tree: str, spec: GitEnvSpec, alt: dict | None, scratch: Path | None) -> None:
@@ -2357,72 +2367,68 @@ def _write_out(
     os.unlink(folder.parent / "index")
 
 
-def _put(src: bytes, dst: bytes) -> None:
-    """Move a file to where nothing is (``FileExistsError`` otherwise)."""
-    try:
-        os.link(src, dst, follow_symlinks=False)
-    except FileExistsError:
-        raise
-    except (NotImplementedError, OSError):
-        if os.path.lexists(dst):
-            raise FileExistsError(errno.EEXIST, "a file appeared", os.fsdecode(dst)) from None
-        os.rename(src, dst)
-    else:
-        os.unlink(src)
-
-
 def _exchange(
     repo: Path,
     was: Mapping[bytes, companions.Stamp | None],
     away: Path,
     arrives: Mapping[bytes, Path],
     known: Collection[companions.Stamp | None],
+    group: Mapping[bytes, companions.Group],
     late: Collection[bytes] = (),
-) -> tuple[dict[bytes, bytes], set[bytes]] | None:
-    """Take the files ``was`` (databases with all their parts; ``companions.stamp`` of each when the caller compared it)
-    out of the work tree to ``away`` and put ``arrives`` in their places. In between nothing is there: a log that is not
-    one of ``known`` (``companions.stamps``) and lies there then belongs to what has just gone. Then, or when a file was
-    written to since the caller compared it, everything goes back, and these files are returned with what shows it.
-    Not for ``late``: the log beside these belongs to what arrives, and it may grow. Second: the files a program still
-    had open by then (``companions.still_open``). None: the files cannot be moved, nothing happened."""
+) -> dict[bytes, bytes]:
+    """Take the files ``was`` (databases with all their parts, by ``group``; ``companions.stamp`` of each when the
+    caller compared it, None where nothing lies) out of the work tree to ``away`` and put ``arrives`` in their places
+    (``exchange``). In between nothing is there: a log that is not one of ``known`` (``companions.stamps``) and lies
+    there then belongs to what has just gone. Then, or when a file was written to since the caller compared it, or a
+    program has it open, everything goes back that finds its place free, and these files are returned with what shows
+    it. Not for ``late``: the log beside these belongs to what arrives, and it may grow. The same, with nothing to show
+    it (``b""``), when a file has appeared where one of ``arrives`` belongs: that database is in ``away`` then."""
     root, out = os.fsencode(repo), os.fsencode(away)
-    names = sorted(was, key=companions.order)
-    moved: list[bytes] = []
-
-    def back() -> None:
-        for path in moved:
-            with contextlib.suppress(FileExistsError):
-                _put(os.path.join(out, path), os.path.join(root, path))
-
-    try:
-        for path in names:
-            if was[path] is not None:
-                os.makedirs(os.path.dirname(os.path.join(out, path)), mode=0o700, exist_ok=True)
-                os.rename(os.path.join(root, path), os.path.join(out, path))
-                moved.append(path)
-    except FileNotFoundError:  # a log goes when its program closes the database
-        back()
-        return {path: path}, set()
-    except OSError:  # another file system, or a program holds it (Windows)
-        back()
-        return None
-    gone = {path: os.path.join(out, path) for path in moved}
-    since = {path: path for path, full in gone.items() if companions.stamp(full) != was[path]}
-    since |= companions.strangers(repo, was.keys() - late, known, gone)
-    still = {path for path, full in gone.items() if companions.still_open(full)}
-    if since:
-        back()
-        return since, still
-    for path in sorted(arrives, key=companions.order):
+    sets: dict[companions.Group, set[bytes]] = {}
+    for path in {*was, *arrives}:
+        sets.setdefault(group[path], set()).add(path)
+    taken: list[list[exchange.Part]] = []
+    since: dict[bytes, bytes] = {}
+    for paths in sets.values():
+        parts = [
+            exchange.Part(p, os.path.join(root, p), os.path.join(out, p), was[p]) for p in sorted(paths) if was.get(p)
+        ]
+        for p in parts:
+            os.makedirs(os.path.dirname(p.slot), mode=0o700, exist_ok=True)
         try:
-            _put(os.path.join(os.fsencode(arrives[path]), path), os.path.join(root, path))
-        except FileExistsError:
-            raise ConflictError(
-                f"a file appeared at the destination while the handover was in progress ({display_path(path)!r})",
-                kind="dirty",
-                path=str(repo),
-            ) from None
-    return {}, still
+            busy = exchange.take(parts)
+        except PermissionError:  # Windows: a program holds it
+            busy = parts[0].path
+        if busy is not None:
+            since[busy] = busy
+            break
+        taken.append(parts)
+    gone = {p.path: p.slot for parts in taken for p in parts}
+    if not since:
+        since = {path: path for path, full in gone.items() if companions.stamp(full)[:2] != was[path][:2]}
+        since |= companions.strangers(repo, was.keys() - late, known, gone)
+    if since:
+        for parts in taken:
+            try:
+                exchange.put(parts)
+            except FileExistsError:  # a program made one of that name, or began a log; its database it goes on with
+                if any(group[path] == group[parts[0].path] for path in since):
+                    first = [p for p in parts if companions.order(p.path)]
+                    if not any(os.path.lexists(p.place) for p in first):
+                        exchange.keep(first)
+        return since
+    for paths in sets.values():
+        parts = [
+            exchange.Part(p, os.path.join(root, p), os.path.join(os.fsencode(arrives[p]), p))
+            for p in sorted(paths & arrives.keys())
+        ]
+        for p in parts:
+            os.makedirs(os.path.dirname(p.place), exist_ok=True)
+        try:
+            exchange.put(parts)
+        except FileExistsError as exc:
+            since[os.fsencode(exc.filename2 or exc.filename or b"")[len(root) + 1 :]] = b""
+    return since
 
 
 def _lstat(path: bytes) -> os.stat_result | None:
@@ -2454,7 +2460,7 @@ def _still_used(
     used = set()
     for path in _held(old) & group.keys():
         full, now = (os.path.join(os.fsencode(root), path) for root in (old, repo))
-        written = path in was and companions.stamp(full) != was[path]
+        written = bool(was.get(path)) and companions.stamp(full)[:2] != was[path][:2]  # an inode is not kept by a copy
         if written or companions.locked(full) or (path in began and not companions.locked(now, reading=True)):
             used.add(group[path])
     return used
@@ -2489,6 +2495,8 @@ def commit(
     repo = state.dest
     scratch = Path(tmp or state.tmp or (Path(state.qdir).parent if state.qdir is not None else repo.parent))
     where = _step_dir(git, repo, state)
+    if not resume and _held(where / "old"):  # only a step that stopped leaves something there: it is all there is
+        raise half_done(state)
     if resume:
         try:
             # the step began in a process that died: a lock left now is that process's git, killed mid-way
@@ -2510,7 +2518,7 @@ def commit(
                 raise
             untouched = False
             with contextlib.suppress(Exception):  # it died before it changed anything, and git is busy here now
-                untouched = _pre_state(git, state, repo, scratch / "resume")
+                untouched = not _held(where / "old") and _pre_state(git, state, repo, scratch / "resume")
             if untouched:
                 raise
             raise half_done(state, exc) from exc
@@ -2566,28 +2574,37 @@ def commit(
         mark()
     group = companions.groups(repo, changes)
     late: set[companions.Group] = set()
-    still: set[bytes] = set()
     untouched = False
     try:
         shutil.rmtree(where, ignore_errors=True)
         moved = _movable(repo, changes, group)
-        was = {path: companions.stamp(os.path.join(os.fsencode(repo), path)) for path in moved}
+        # what the other machine has like that and belongs to one of these goes and comes with it
+        near = {p for _, partners in companions.beside(repo, sorted(moved)) for p in partners} - changes.keys()
+        group = companions.groups(repo, changes.keys() | near)
+        was = {path: companions.stamp(os.path.join(os.fsencode(repo), path)) for path in moved | near}
         asked = {path: changes[path] for path in moved}
         for path in _private_changes(git, repo, asked, env=alt, scratch=state.tmp):  # written to since PREPARE
             untouched = True
             raise companions.refusal(path, path, repo, kind="dirty")
+        for path in sorted(path for path in near if was[path] not in known):
+            untouched = True
+            raise companions.refusal(path, path, repo, kind="dirty")
         taken = {group[path] for path in moved if changes[path].status == b"A" and was[path]}
         moved = {path for path in moved if group[path] not in taken}  # git refuses those
+        was = {path: at for path, at in was.items() if path in moved or (path in near and group[path] not in taken)}
         if moved:
             arrives = {path: changes[path].new for path in moved if changes[path].status != b"D"}
             _write_out(git, repo, where / "new", arrives, spec, state)
-            was = {path: was[path] for path in moved}
-            done = _exchange(repo, was, where / "old", dict.fromkeys(arrives, where / "new"), known)
-            since, still = done or ({}, set())
-            for rel, partner in since.items():
+            source = {**dict.fromkeys(arrives, where / "new"), **dict.fromkeys(near & was.keys(), where / "old")}
+            for rel, partner in _exchange(repo, was, where / "old", source, known, group).items():
                 untouched = not _held(where / "old")  # it is all back
-                raise companions.refusal(rel, partner, repo, kind="dirty")
-            moved = moved if done is not None else set()
+                if partner:
+                    raise companions.refusal(rel, partner, repo, kind="dirty")
+                raise ConflictError(
+                    f"a file appeared at the destination while the handover was in progress ({display_path(rel)!r})",
+                    kind="dirty",
+                    path=str(repo),
+                )
         if state.mode is DestMode.UPDATE:
             # a file that was only touched is no change (checked before), but this step goes by its times
             _index_info(git, [], {path: changes[path].new for path in moved}, cwd=repo, spec=spec, env=alt)
@@ -2620,7 +2637,7 @@ def commit(
                 env_extra=alt,
             )
         opened = _opened(git, repo, state, received, spec, alt)
-        late = _still_used(repo, where / "old", opened & still, was, group)
+        late = _still_used(repo, where / "old", (), was, group)
         # of a file git replaced nobody can say when its log was begun: before, unless a program has the new one open
         late |= {
             group[path]
@@ -2635,6 +2652,7 @@ def commit(
                 kind="dirty",
                 path=str(repo),
             )
+        _remove_empty_parents(repo, [os.fsdecode(path) for path in moved if changes[path].status == b"D"])  # as git
         git.run(["read-tree", "--end-of-options", item.index_tree], cwd=repo, spec=spec, env_extra=alt)
         _restage(git, repo, state, spec, alt)
         git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=alt, check=False)
@@ -2691,7 +2709,10 @@ def _step_back(
     """Undo what a forward step that stopped somewhere did. One that only read a tree into the index left the prepared
     state, except for what is staged outside the handover (``GitApplyState.staged``)."""
     where = _step_dir(git, repo, state)
-    if _pre_state(git, state, repo, scratch, peer):
+    # git does not see everything (``skip-worktree``, ``assume-unchanged``): what the step took away tells more
+    root, old = os.fsencode(repo), os.fsencode(where / "old")
+    away = any(not exchange.same(os.path.join(old, p), os.path.join(root, p)) for p in _held(where / "old"))
+    if not away and _pre_state(git, state, repo, scratch, peer):
         shutil.rmtree(where, ignore_errors=True)
         spec, alt = _wt_spec(repo), _alt_env(state)
         if state.out_state is not None:
@@ -2810,9 +2831,17 @@ def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[byt
     base = state.h0 or git.out(["hash-object", "-t", "tree", "--stdin"], cwd=repo, spec=spec, input=b"")
     args = ["diff-tree", "-r", "-z", "--raw", "--no-renames", "--end-of-options", base, state.out_state.worktree_tree]
     held = {pathspec_path(s) for s in state.out_state.exclude_pathspecs}
+    changes = _changes(git, args, cwd=repo, spec=spec, env=alt)
+    group = companions.groups(repo, changes)
+    parts = companions.databases(repo, group)  # of a database all files, one without the others is worth nothing
+    wanted = {group[path] for path in changes if path in foreign and path in parts}
     saved = []
-    for path, change in sorted(_changes(git, args, cwd=repo, spec=spec, env=alt).items()):
-        if path not in foreign or path in held or change.new[0] not in (*_PLAIN, _LINK_MODE):
+    for path, change in sorted(changes.items(), key=lambda c: (c[0] not in foreign, c[0])):
+        if (
+            (path not in foreign and group[path] not in wanted)
+            or path in held
+            or change.new[0] not in (*_PLAIN, _LINK_MODE)
+        ):
             continue
         target = Path(state.tmp) / "before" / os.fsdecode(path)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2824,6 +2853,10 @@ def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[byt
                 fh.write(chunk)
         saved.append((display_path(path), target))
     return saved
+
+
+def _listed(files: Sequence[Path], most: int = 20) -> str:
+    return ", ".join(map(str, files[:most])) + (f" and {len(files) - most} more" if len(files) > most else "")
 
 
 def _reset(
@@ -2968,40 +3001,149 @@ def _give_back(
     base = state.h0 if state.mode is DestMode.UPDATE else state.out_state.worktree_tree  # type: ignore[union-attr]
     assert base is not None  # noqa: S101 - as in ``commit``
     item, where, root = _applied(received, state), _step_dir(git, repo, state), os.fsencode(repo)
-    changes = _step(git, [], base, item, cwd=repo, spec=spec, env=alt)
-    for name in ("new", "gone", "base"):
+    look = {"cwd": repo, "spec": spec, "env": alt}
+    changes = _step(git, [], base, item, **look)
+    for name in ("new", "base"):
         shutil.rmtree(where / name, ignore_errors=True)
+    old = os.fsencode(where / "old")
+    strange = (_held(where / "old") | _held(where / "gone")) - changes.keys()  # as the other machine has them
+    near = _near(git, repo, base, sorted(changes), strange, **look)
+    changes = {**changes, **{p: _Change(b"M", entry, entry) for p, entry in near.items()}}
+    recalled = _recall(git, repo, where, changes, spec, state)
     kept = _held(where / "old") & changes.keys()
-    away = {p: os.path.join(os.fsencode(where / "old"), p) for p in kept}
+    away = {p: os.path.join(old, p) for p in kept}
     group = companions.groups(repo, changes, away)
+    exchange.tidy(exchange.Part(p, os.path.join(root, p), os.path.join(old, p)) for p in changes)
+    twice = {p for p in kept if exchange.same(os.path.join(root, p), away[p])}  # at its place still, or again
+    for p in {p for p in twice if companions.order(p)}:  # there a program finds it
+        os.unlink(away.pop(p))
+        kept.discard(p)
+        twice.discard(p)
     known = companions.stamps(repo, sorted(changes))
     opened = {p for p in _opened(git, repo, state, received, spec, alt) if group[p] not in late}
+    opened |= {p for p in changes if group[p] in {group[path] for path in recalled}}
     names = _movable(repo, changes, group) | kept
+    names = {p for p in names if group[p] in {group[x] for x in names if x not in near or x in kept}}
     was = {p: companions.stamp(os.path.join(root, p)) for p in names}
     asked = {p: _Change(b"M", changes[p].new, changes[p].new) for p in names if changes[p].status != b"D"}
-    changed = set(_private_changes(git, repo, asked, env=alt, scratch=state.tmp))
+    changed = set(_private_changes(git, repo, asked, env=alt, scratch=state.tmp)) - twice
     tree = item.worktree_tree  # a large file, or one git had not written to the end, is for git
     names -= {p for p in changed if _is_part_of(git, repo, tree, p, spec, alt, lfs=True)}
-    stay = {group[p] for p in opened | (changed & names)}
-    stay |= {group[p] for p in names - asked.keys() if _lstat(os.path.join(root, p))}
+    # nor can anything be put into a folder that is a file now
+    names -= {p for p in names if group[p] in {group[x] for x in names if not _folder_or_none(root, x)}}
+    # a program goes on with the version from before and has begun a log of its own: the other log stays where it is
+    lent = {p for p in names & kept if group[p] in late and not companions.order(p) and was[p] and p not in twice}
+    names -= lent
+    stay = {group[p] for p in opened | ((changed - lent) & names)}
+    stay |= {group[p] for p in names - asked.keys() - twice if was[p]}
     opened |= {p for p in names if group[p] in stay}
     names -= opened
-    lacking = {p: changes[p].old for p in names - kept if changes[p].status != b"A"}
+    lacking = {p: changes[p].old for p in names - kept - near.keys() if changes[p].status != b"A"}
     if lacking:
         _write_out(git, repo, where / "base", lacking, spec, state)
     while names:
-        source = {p: where / ("old" if p in kept else "base") for p in names if changes[p].status != b"A"}
+        source = {
+            p: where / ("old" if p in kept else "gone" if p in near else "base")
+            for p in names
+            if changes[p].status != b"A"
+        }
         going = {p for p in names if group[p] in late}
-        done = _exchange(repo, {p: was[p] for p in names}, where / "gone", source, known, going)
-        if done is None:
-            break
-        since = done[0]
+        since = _exchange(repo, {p: was[p] for p in names}, where / "gone", source, known, group, going)
         if not since:
-            return opened, {p: changes[p].old for p in names}
+            return opened | lent, {p: changes[p].old for p in names}
         stay = {group[p] for p in since}
         opened |= {p for p in names if group[p] in stay}
         names -= opened
-    return opened, {}
+    return opened | lent, {}
+
+
+def _near(
+    git: Git,
+    repo: Path,
+    base: str,
+    paths: Sequence[bytes],
+    more: Collection[bytes],
+    *,
+    cwd: Path,
+    spec: GitEnvSpec,
+    env: dict | None,
+) -> dict[bytes, _Entry]:
+    """What belongs to one of ``paths`` (``companions``) and is the same on both sides, with its entry in ``base``, and
+    those of ``more``: the step takes them away with the rest of their database."""
+    found = {p for _, partners in companions.beside(repo, paths) for p in partners} | set(more)
+    found -= set(paths)
+    there = _tree_entries(git, [], base, cwd=cwd, spec=spec, env=env) if found else {}
+    return {p: there[p] for p in found if p in there and there[p][0] in _PLAIN}
+
+
+def _folder_or_none(root: bytes, path: bytes) -> bool:
+    """Is there a real folder for ``path`` below ``root``, or none at all yet?"""
+    at = root
+    for part in path.split(b"/")[:-1]:
+        at = os.path.join(at, part)
+        found = _lstat(at)
+        if found is None:
+            return True
+        if not stat.S_ISDIR(found.st_mode):
+            return False
+    return True
+
+
+def _recall(
+    git: Git, repo: Path, where: Path, changes: Mapping[bytes, _Change], spec: GitEnvSpec, state: GitApplyState
+) -> set[bytes]:
+    """An inverse that died had taken files away (``gone``). Drops those that are what arrived, or what was here
+    before; one a program has written to since, or has open, goes back to its place with all of its database. Returns
+    these. When their places are taken they stay where they are (``ConflictError``)."""
+    gone, root = os.fsencode(where / "gone"), os.fsencode(repo)
+    left = _held(where / "gone")
+    if not left:
+        shutil.rmtree(where / "gone", ignore_errors=True)
+        return set()
+    group = companions.groups(repo, left, {p: os.path.join(gone, p) for p in left})
+    known: dict[str, set[bytes]] = {}
+    for side in ("old", "new"):
+        entries = {p: getattr(changes[p], side) for p in left & changes.keys()}
+        entries = {p: entry for p, entry in entries.items() if entry[0] in _PLAIN}
+        _write_out(git, repo, where / "told", entries, spec, state)
+        told = os.fsencode(where / "told")
+        known[side] = {p for p in entries if _alike(os.path.join(gone, p), os.path.join(told, p))}
+        shutil.rmtree(where / "told", ignore_errors=True)
+    back: set[bytes] = set()
+    for one in {group[p] for p in left}:
+        paths = {p for p in left if group[p] == one}
+        mine = paths <= known["old"] | known["new"]
+        log = any(not companions.order(p) for p in paths)
+        parts = [exchange.Part(p, os.path.join(root, p), os.path.join(gone, p)) for p in sorted(paths)]
+        first = [p for p in parts if companions.order(p.path)]
+        if mine and not any(companions.in_hand(p.path, p.place, p.slot, log) for p in first):
+            for p in parts:  # what is the same on both sides is needed again
+                if p.path in known["old"] and not os.path.lexists(where / "old" / os.fsdecode(p.path)):
+                    keep = os.path.join(os.fsencode(where / "old"), p.path)
+                    os.makedirs(os.path.dirname(keep), mode=0o700, exist_ok=True)
+                    os.rename(p.slot, keep)
+            continue
+        try:
+            exchange.put(parts)
+        except FileExistsError:
+            files = ", ".join(os.fsdecode(p.slot) for p in parts)
+            raise ConflictError(
+                f"a program wrote to {display_path(parts[0].path)} in {repo} while a return was taken back; what it "
+                f"wrote is in {files}, and another version is at its place",
+                kind="changed_since_handover",
+                needs_attention=True,
+                path=str(repo),
+            ) from None
+        back |= paths
+    shutil.rmtree(where / "gone", ignore_errors=True)
+    return back
+
+
+def _alike(a: bytes, b: bytes) -> bool:
+    try:
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
 
 
 def rollback(
@@ -3111,9 +3253,12 @@ def rollback(
     if saved:
         name, where = saved[0]
         more = f" and {len(saved) - 1} more" if saved[1:] else ""
+        files = (
+            f"file from before is {where}" if not more else f"files from before are {_listed([at for _, at in saved])}"
+        )
         raise ConflictError(
             f"{name}{more} in {repo} was changed after the handover was interrupted; it stays, everything else is as "
-            f"it was, and the file from before is {where}",
+            f"it was, and the {files}",
             kind="changed_since_handover",
             needs_attention=True,
             path=str(repo),

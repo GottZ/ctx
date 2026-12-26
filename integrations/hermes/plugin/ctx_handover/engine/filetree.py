@@ -33,7 +33,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import companions
+from . import companions, exchange
 from .contracts import BlockSink, BlockSource
 from .errors import BadRequest, BlockCorrupt, ConflictError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
@@ -113,6 +113,9 @@ class TreeApplyState:
     warnings: tuple[str, ...] = ()
     partners: tuple[tuple[Path, int, int, int], ...] = ()
     """As ``expect``, for files that stay as they are and belong to one that is replaced or removed (``companions``)."""
+    held: tuple[tuple[Path, Path, Path], ...] = ()
+    """Where each of ``partners`` waits while the rest of its database is replaced: nobody may find a part of one. Then
+    its place among the backups, when they do not go back."""
     proven: bool = True
     """``removed`` holds only what the sender deleted. False: a snapshot of a version before 0.1.9, which took every
     file the pack did not hold for deleted."""
@@ -941,6 +944,27 @@ def _staged_name(final: Path, tag: str) -> Path:
     return final.parent / f".{final.name}.ctxh-{tag}"
 
 
+def _waiting_name(final: Path, tag: str) -> Path:
+    """Not one that ``is_own_staged`` knows: the file that waits there is the one of this machine."""
+    return final.parent / f".{final.name}.ctxh-{tag}.held"
+
+
+def _slot_names(rels: Sequence[bytes], group: Mapping[bytes, companions.Group]) -> dict[bytes, str]:
+    """A name in the backup folder for each of ``rels``. The files of one database get names that belong together too
+    (``b0000001`` and ``b0000001-wal``, a LevelDB a folder): whoever opens the first one finds the others."""
+    number: dict[companions.Group, int] = {}
+    names: dict[bytes, str] = {}
+    for rel in rels:
+        one = group[rel]
+        base = f"b{number.setdefault(one, len(number) + 1):07d}"
+        end = os.fsdecode(companions.ending(rel))
+        name = f"{base}/{os.path.basename(os.fsdecode(rel))}" if not one[1] else base + end
+        if name in names.values():  # two names that differ in upper and lower case only
+            name = f"b{len(rels) + len(names) + 1:07d}{end}"
+        names[rel] = name
+    return names
+
+
 def prepare_update(
     store: BlockSource,
     manifest_id: str,
@@ -1085,11 +1109,17 @@ def prepare_update(
     expect: list[tuple[Path, int, int, int]] = []
     created: list[Path] = []
     own_staged = {_join(dest, rel) for rel in leftover}
+    group = companions.groups(dest, {*replaced, *(partner for _, partner in pairs)})
+    slots = _slot_names(sorted(rel for rel in group if os.path.lexists(_join(dest, rel))), group)
+    held = {final: (_waiting_name(final, tag), staging / slots[_rel_in(dest, final)]) for final, *_ in partners}
 
-    def goes(final: Path) -> None:
-        """``final`` is replaced or removed at commit: only as it was when it was compared with ``fingerprint``."""
+    def goes(rel: bytes) -> None:
+        """``rel`` is replaced or removed at commit: only as it was when it was compared with ``fingerprint``."""
+        final = _join(dest, rel)
         stamp = looked_at(final)
-        backups.append((final, staging / f"b{len(backups) + 1:07d}"))
+        slot = staging / slots[rel]
+        slot.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backups.append((final, slot))
         expect.append((final, *stamp))
 
     try:
@@ -1123,11 +1153,11 @@ def prepare_update(
                 staged_meta.append((os.lstat(temp).st_ino, 0, 0, c.entry["target"]))
             staged.append((temp, final))
             if os.path.lexists(final):
-                goes(final)
+                goes(c.rel)
         for rel in gone:
             final = _join(dest, rel)
             if os.path.lexists(final):
-                goes(final)
+                goes(rel)
                 removed.append(final)
     except BaseException:
         for temp, _ in staged:
@@ -1155,6 +1185,7 @@ def prepare_update(
         created_dirs=tuple(created),
         staged_meta=tuple(staged_meta),
         partners=tuple(partners),
+        held=tuple((final, *names) for final, names in held.items()),
         warnings=(*refused_warnings(dest, skipped), *kept_warnings(dest, kept)),
     )
 
@@ -1284,17 +1315,29 @@ def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
     return {_join(state.dest, rel): _join(state.dest, partner) for rel, partner in found.items()}
 
 
+def _rel_in(dest: Path, final: Path) -> bytes:
+    """Inverse of ``_join(dest, …)``"""
+    return os.fsencode(final)[len(os.path.join(os.fsencode(dest), b"")) :]
+
+
 def _rel(state: TreeApplyState, final: Path) -> bytes:
-    """Inverse of ``_join(state.dest, …)``"""
-    return os.fsencode(final)[len(os.path.join(os.fsencode(state.dest), b"")) :]
+    return _rel_in(state.dest, final)
 
 
 def _finals(state: TreeApplyState) -> set[Path]:
     return {final for _, final in state.staged} | {final for final, _ in state.backups}
 
 
+def _held(state: TreeApplyState) -> dict[Path, Path]:
+    return {final: parked if os.path.lexists(parked) else waits for final, waits, parked in state.held}
+
+
+def _slots(state: TreeApplyState) -> dict[Path, Path]:
+    return {**dict(state.backups), **_held(state)}
+
+
 def _away(state: TreeApplyState) -> dict[bytes, Path]:
-    return {_rel(state, final): backup for final, backup in state.backups if os.path.lexists(backup)}
+    return {_rel(state, final): slot for final, slot in _slots(state).items() if os.path.lexists(slot)}
 
 
 def _groups(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, companions.Group]:
@@ -1302,8 +1345,24 @@ def _groups(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, compani
     return {rels[rel]: group for rel, group in companions.groups(state.dest, rels, _away(state)).items()}
 
 
-def _in_order(state: TreeApplyState, finals: Iterable[Path]) -> list[Path]:
-    return sorted(finals, key=lambda final: companions.order(_rel(state, final)))
+def _part(state: TreeApplyState, final: Path, slot: Path, was: companions.Stamp | None = None) -> exchange.Part:
+    return exchange.Part(_rel(state, final), os.fsencode(final), os.fsencode(slot), was)
+
+
+def _databases(state: TreeApplyState) -> list[list[Path]]:
+    """The files of this step that make up a database, those of each one together. Every other file is on its own."""
+    slots = _slots(state)
+    staged = {final: temp for temp, final in state.staged}
+    sets: dict[companions.Group, list[Path]] = {}
+    for final, one in _groups(state, slots.keys() | staged.keys()).items():
+        sets.setdefault(one, []).append(final)
+    return [
+        sorted(finals)
+        for finals in sets.values()
+        if len(finals) > 1
+        or companions.ending(_rel(state, finals[0]))
+        or any(companions.is_database(p) for p in (finals[0], slots.get(finals[0]), staged.get(finals[0])) if p)
+    ]
 
 
 def _still_open(state: TreeApplyState) -> set[Path]:
@@ -1334,6 +1393,19 @@ def _of_before(state: TreeApplyState, opened: Mapping[Path, Path], still: Collec
     # not a log on its own
     there = {one for path, one in group.items() if companions.order(_rel(state, path)) and os.path.lexists(path)}
     return used | {f: partner for f, partner in opened.items() if group[f] not in there}
+
+
+def _let_go(state: TreeApplyState) -> None:
+    """A run that died had put a database in its place and not yet removed the second names of its files: a program may
+    have worked with it since."""
+    temps = {final: temp for temp, final in state.staged}
+    names = {**_held(state), **temps}
+    for finals in _databases(state):
+        first = [f for f in finals if f in names and companions.order(_rel(state, f)) and os.path.lexists(f)]
+        there = [_same_file(names[f], f) or (f in temps and not os.path.lexists(temps[f])) for f in first]
+        if there and all(there):
+            for f in names.keys() & set(finals):
+                names[f].unlink(missing_ok=True)
 
 
 def _refuse_opened(state: TreeApplyState, opened: Mapping[Path, Path]) -> None:
@@ -1388,6 +1460,8 @@ def commit(state: TreeApplyState) -> dict:
         _undo_update(state)
         raise prepared_by_older(state.dest)
     expected = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
+    exchange.tidy(_part(state, final, slot) for final, slot in _slots(state).items())
+    _let_go(state)
     pending = [(final, backup) for final, backup in state.backups if not os.path.lexists(backup)]
     backed, waiting = dict(state.backups), {final for final, _ in pending}
     still: set[Path] = set()
@@ -1412,17 +1486,35 @@ def commit(state: TreeApplyState) -> dict:
         _refuse_opened(state, _opened(state, goes))
         for rel in companions.at_work(state.dest, {_rel(state, final) for final in goes}):
             raise companions.refusal(rel, rel, state.dest, kind="foreign")
-        for final in _in_order(state, waiting):
-            _move(final, backed[final], expected[final])
-        for final, backup in state.backups:  # a cross-device move that stopped after the copy left the original
-            if os.path.lexists(backup) and os.path.lexists(final) and _stamp(final) == expected.get(final):
-                os.unlink(final)
-        still = _still_open(state)
-        _refuse_of_before(state, still)  # written while the files were moved
         temps = {final: temp for temp, final in state.staged}
-        for final in _in_order(state, temps):  # free at PREPARE or moved to its backup: filled only while free (H10)
+        databases = _databases(state)
+        apart = {final for finals in databases for final in finals}
+        for final in sorted(waiting - apart):
+            _move(final, backed[final], expected[final])
+        for final in backed.keys() - apart:  # a cross-device move that stopped after the copy left the original
+            if os.path.lexists(final) and _stamp(final) == expected.get(final):
+                os.unlink(final)
+        for final in sorted(temps.keys() - apart):  # free at PREPARE or moved to its backup: filled only while free
             if os.path.lexists(temps[final]):
                 _swap_in(temps[final], final)
+        # The databases come last, one step after the other: while one is away a program finds none, and may make one
+        held, slots = _held(state), _slots(state)
+        expected |= {final: (size, mtime, ino) for final, size, mtime, ino in state.partners}
+        waits = waiting | {f for f, name in (*temps.items(), *held.items()) if os.path.lexists(name)}
+        waits |= {f for f, slot in slots.items() if exchange.same(f, slot)}  # a run that died was about to remove it
+        databases = [finals for finals in databases if not waits.isdisjoint(finals)]
+        for finals in databases:
+            busy = exchange.take([_part(state, f, slots[f], expected.get(f)) for f in finals if f in slots])
+            if busy is not None:
+                raise companions.refusal(busy, busy, state.dest, kind="foreign")
+        still = _still_open(state)
+        _refuse_of_before(state, still)  # written while the files were moved
+        for finals in databases:
+            source = {f: {**held, **temps}[f] for f in finals if f in held or f in temps}
+            try:
+                exchange.put([_part(state, f, name) for f, name in source.items()])
+            except FileExistsError as exc:
+                raise _appeared(Path(os.fsdecode(exc.filename2 or exc.filename or b""))) from None
         _refuse_of_before(state, still)  # begun by a program that has had the old version open all along
     except Exception as exc:
         try:
@@ -1452,60 +1544,128 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     (``discard`` drops them). A backup does not return over a file somebody changed since the step, nor over or beside
     a database a program has written to since (``_opened``), and no part of that database goes: a log is only ever left
     beside the version it was written for (``_of_before``; ``still`` as there). The rest returns, then ``ConflictError``
-    (``needs_attention``) names what stays and its backup. An empty file in the place of a database is not one: a
+    (``needs_attention``) names what stays and its backups. An empty file in the place of a database is not one: a
     program made it that found none."""
     metas: list[tuple[int, int, int, str] | None] = list(state.staged_meta)
     if len(metas) != len(state.staged):
         metas = [None] * len(state.staged)
-    originals = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
+    meta = {final: m for (_, final), m in zip(state.staged, metas, strict=True)}
+    temps = {final: temp for temp, final in state.staged}
+    held, slots = _held(state), _slots(state)
+    originals = {p: (size, mtime, ino) for p, size, mtime, ino in (*state.expect, *state.partners)}
+    exchange.tidy(_part(state, final, slot) for some in (slots, temps) for final, slot in some.items())
     written: set[Path] = set()  # what is there now is this step's file
-    for (temp, final), meta in zip(state.staged, metas, strict=True):
+    for final, temp in temps.items():
         # a staged name still there next to it: linked in and not yet removed (X11)
-        linked = not os.path.lexists(temp) or _same_file(temp, final)
-        if linked and os.path.lexists(final) and _ours(final, meta):
+        linked = not os.path.lexists(temp) or exchange.same(temp, final)
+        if linked and os.path.lexists(final) and _ours(final, meta[final]):
             written.add(final)
-    back = {final: backup for final, backup in state.backups if os.path.lexists(backup)}
+    back = {final: slot for final, slot in slots.items() if os.path.lexists(slot)}
+    group = _groups(state, {*temps, *slots})
+    # its backup is a second name or a copy only, the file itself is at its place still, or again
+    twice = {final for final in back.keys() - written if exchange.same(final, back[final])}
+    for final in {final for final in twice if companions.order(_rel(state, final))}:  # a program finds it there
+        twice.discard(final)
+        back.pop(final).unlink()
+    begun = {group[final] for final in written | (back.keys() - twice)}
+    for final in {final for final in twice if group[final] not in begun}:  # nothing of that database was moved yet
+        twice.discard(final)
+        back.pop(final).unlink()
     opened = _opened(state, written | back.keys())
-    there = {final: _stamp(final) for final in back.keys() - written if os.path.lexists(final)}
+    before = _of_before(state, opened, still)
+    there = {final: _stamp(final) for final in back.keys() - written - twice if os.path.lexists(final)}
     stays = {f for f, now in there.items() if now != originals.get(f)}
-    stays -= {f for f in stays if there[f][0] == 0 and companions.is_database(back[f])}
-    stays |= opened.keys() - _of_before(state, opened, still).keys()  # a program has written to that database
-
-    group = _groups(state, written | back.keys())
+    made = {f for f in stays if there[f][0] == 0 and companions.is_database(back[f]) and not companions.still_open(f)}
+    stays -= made
+    stays |= opened.keys() - before.keys()  # a program has written to that database
+    # a database that never left its place while its log did (0.1.12 took the log first): it has to be the same still
+    for final, one in group.items():
+        first = companions.order(_rel(state, final)) and final in originals and final not in back
+        logs = {f for f in back if f != final and group[f] == one and f not in twice}
+        if first and logs and final not in written:
+            rel, place = _rel(state, final), os.fsencode(final)
+            same = os.path.lexists(final) and _stamp(final) == originals[final]
+            if not same or companions.in_hand(rel, place, place, True):
+                stays |= logs
 
     def whole(some: Iterable[Path]) -> set[Path]:
         groups = {group[final] for final in some}
         return {final for final, one in group.items() if one in groups}
 
-    away: dict[Path, tuple[Path, tuple[int, int, int, str] | None]] = {}
-    for (temp, final), meta in zip(state.staged, metas, strict=True):
-        if final in written - stays:
-            away[final] = temp, meta
-    for final in _in_order(state, away):
-        with contextlib.suppress(FileNotFoundError):  # a log goes when its program closes the database
-            if os.path.lexists(away[final][0]):  # one file under two names (X11)
-                os.unlink(final)
-            else:
-                os.rename(final, away[final][0])
+    lent = {group[final] for final in before}  # a program goes on with the version from before: that one comes back
+    stays = whole(f for f in stays if group[f] not in lent)
+    sets: dict[companions.Group, list[Path]] = {}
+    for final in sorted(written | back.keys()):
+        sets.setdefault(group[final], []).append(final)
+    aside: dict[companions.Group, list[exchange.Part]] = {}
+    for one, finals in sets.items():
+        mine = [f for f in finals if f in written]
+        if not stays.isdisjoint(finals):
+            # a database somebody made in the place of one that was away: no log that lies there now is for it
+            anew = [f for f in finals if f not in mine and companions.order(_rel(state, f)) and os.path.lexists(f)]
+            away = {f for f in anew if (os.path.lexists(temps[f]) if f in temps else f in back)}
+            if any(f not in temps or not exchange.same(f, temps[f]) for f in away):
+                for f in finals:
+                    if f in mine and not os.path.lexists(temps[f]):
+                        os.rename(f, temps[f])
+                    elif f in mine or f in twice:
+                        exchange.leave(os.fsencode(f), os.fsencode(temps[f] if f in mine else back[f]))
+            continue
+        also = [f for f in held if group[f] == one and f not in back and os.path.lexists(f)]
+        parts = [_part(state, f, temps[f], _stamp(f)) for f in mine]
+        parts += [_part(state, f, held[f], originals[f]) for f in also]
+        if exchange.take(parts) is not None:  # a program has it open
+            stays |= whole(finals)
+        else:
+            aside[one] = parts
+            back |= {f: held[f] for f in also}
+            finals += [f for f in also if f not in finals]
     # nothing is there now: a log that was not there before belongs to what has just gone, and so does an edit
-    edited = {final for final, (temp, meta) in away.items() if not _ours(temp, meta)}
+    away = {f for one in aside for f in sets[one] if f in written}
+    edited = {final for final in away if not _ours(temps[final], meta[final])}
     since = whole((_opened(state, away).keys() - opened.keys()) | edited)
-    for final in _in_order(state, since & away.keys()):
-        if os.path.lexists(away[final][0]):
-            _swap_in(away[final][0], final)
+    for one in {group[f] for f in since} & aside.keys():
+        with contextlib.suppress(FileExistsError):
+            exchange.put(aside[one])
+            back = {f: slot for f, slot in back.items() if os.path.lexists(slot)}
     stays |= since
-    for final in _in_order(state, back.keys() - stays):
-        _move(back[final], final)
-    changed = sorted(((f, back[f]) for f in back.keys() & stays), key=lambda c: (not os.path.lexists(c[0]), c))
+    for one, finals in sets.items():
+        if not stays.isdisjoint(finals):
+            continue
+        for f in made & set(finals):
+            f.unlink(missing_ok=True)
+        parts = [_part(state, f, back[f]) for f in finals if f in back and f not in twice]
+        try:
+            exchange.put(parts)
+        except FileExistsError:
+            stays |= set(finals)
+            if one in lent:  # its program has begun another log: the one from before stays with a copy of its database
+                exchange.keep(p for p in parts if companions.order(p.path) and not os.path.lexists(p.place))
+        else:
+            for f in twice & set(finals):
+                back[f].unlink(missing_ok=True)
+    for final, waits, parked in state.held:  # with the rest of its database, under a name that goes with them
+        if final in stays and os.path.lexists(waits):
+            parked.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _move(waits, parked)
+            back[final] = parked
+    changed = sorted((f for f in back if f in stays), key=lambda f: (not os.path.lexists(f), f))
     if changed:
-        final, backup = changed[0]
+        final = changed[0]
+        parts = [back[f] for f in changed if group[f] == group[final]]
         raise ConflictError(
-            f"{final} was changed after the handover had put it there; it stays, and the file from before is {backup}",
+            f"{final} was changed after the handover had put it there; it stays, and {_from_before(parts)}",
             kind="foreign",
             needs_attention=True,
             path=str(final)[:300],
             count=len(changed),
         )
+
+
+def _from_before(files: Sequence[Path]) -> str:
+    if len(files) == 1:
+        return f"the file from before is {files[0]}"
+    return f"the files from before, which are one database, are {', '.join(map(str, files))}"
 
 
 def drop_staged(dest: Path, tag: str) -> list[Path]:
@@ -1530,7 +1690,7 @@ def discard(state: TreeApplyState) -> None:
         if state.partial is not None and state.partial.exists():
             shutil.rmtree(state.partial, ignore_errors=True)
         return
-    if any(os.path.lexists(backup) for _, backup in state.backups):
+    if any(os.path.lexists(slot) for slot in _slots(state).values()):
         _undo_update(state)
     for temp, _ in state.staged:
         with contextlib.suppress(OSError):
@@ -1605,6 +1765,7 @@ def state_to_dict(s: TreeApplyState) -> dict:
         "fallback": _ps(s.fallback),
         "staged_meta": [list(m) for m in s.staged_meta],
         "partners": [[_ps(p), size, mtime, ino] for p, size, mtime, ino in s.partners],
+        "held": [[_ps(p) for p in names] for names in s.held],
         "proven": s.proven,
     }
 
@@ -1625,5 +1786,6 @@ def state_from_dict(d: dict) -> TreeApplyState:
         fallback=_pl(d.get("fallback")),
         staged_meta=tuple((int(a), int(b), int(c), str(t)) for a, b, c, t in d.get("staged_meta") or ()),
         partners=tuple((_pl(p), int(a), int(b), int(c)) for p, a, b, c in d.get("partners") or ()),  # type: ignore[misc]
+        held=tuple((_pl(a), _pl(b), _pl(c)) for a, b, c in d.get("held") or ()),  # type: ignore[misc]
         proven=d.get("proven") is True,
     )

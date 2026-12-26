@@ -32,7 +32,7 @@ LAYERS: dict[str, int] = {
     **dict.fromkeys(("model", "errors"), 0),
     **dict.fromkeys(("contracts", "jsonutil", "ids", "paths", "ignore", "settings"), 1),
     **dict.fromkeys(("policy", "session_hash", "blocks", "ledger", "crypto", "hostcompat", "companions"), 2),
-    **dict.fromkeys(("gitops", "hermes_files", "ops", "continuation", "ctxrecords"), 3),
+    **dict.fromkeys(("gitops", "hermes_files", "ops", "continuation", "ctxrecords", "exchange"), 3),
     **dict.fromkeys(
         (
             "gitpack",
@@ -461,17 +461,17 @@ def test_checker_plugin_root_may_import_any_engine_module(tmp_path):
 
 def test_layer_table_covers_interfaces_modules():
     """The table holds exactly the 45 engine modules of INTERFACES §1 plus ``settings`` (contract V22) and
-    ``companions`` (0.1.12), by cluster (guards typos)."""
+    ``companions`` (0.1.12), ``exchange`` (0.1.13), by cluster (guards typos)."""
     by_cluster = {
         "K0": {"model", "errors", "contracts", "jsonutil", "ids", "paths", "ignore", "policy", "hostcompat"}
         | {"settings"},
         "B": {"session_hash", "session_export", "session_import", "lock", "hermes_files"},
         "D": {"collector", "refine", "plan", "pathmap", "envfacts", "note"},
-        "E": {"gitops", "gitpack", "gitapply", "filetree", "materialize", "companions"},
+        "E": {"gitops", "gitpack", "gitapply", "filetree", "materialize", "companions", "exchange"},
         "C": {"blocks", "crypto", "pairing", "wire", "server", "remote", "bundle"},
         "A": {"ledger", "ops", "local_source", "local_target", "participant", "conductor", "jobs"},
         "F": {"commands", "surfaces", "progress", "agent_tool", "ctxrecords", "continuation"},
     }
     expected = set().union(*by_cluster.values())
     assert set(LAYERS) == expected
-    assert len(expected) == 47
+    assert len(expected) == 48

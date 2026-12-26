@@ -237,15 +237,14 @@ def at_work(root: str | os.PathLike, paths: Collection[bytes]) -> Iterator[bytes
     """Those of ``paths`` a program holds a lock on with which it writes, whether a file beside them shows it or not:
     SQLite in a transaction, and between two of them with ``locking_mode=exclusive`` (sqlite.org/lockingv3.html), DuckDB
     as long as it is open, LevelDB and RocksDB on the ``LOCK`` of their folder. Such a program goes on with the file it
-    has open, whatever takes its place, and is not told. Also a database that only lies open, when its log is one of
-    ``paths`` too: SQLite looks for the log by its name, and would find that of the other version, or none."""
+    has open, whatever takes its place, and is not told. Also a database that only lies open (``in_hand``)."""
     base, stores = os.fsencode(root), dict[bytes, bool]()
     for path in sorted(paths):
         folder, _, name = path.rpartition(b"/")
         if _STORE_FILE.fullmatch(name) and folder not in stores:
             stores[folder] = locked(os.path.join(base, folder, b"LOCK"))
         full, log = os.path.join(base, path), any(path + end in paths for end in _ALL_ENDINGS)
-        if (_STORE_FILE.fullmatch(name) and stores[folder]) or locked(full) or (log and still_open(full)):
+        if (_STORE_FILE.fullmatch(name) and stores[folder]) or in_hand(path, full, full, log):
             yield path
 
 
@@ -311,12 +310,30 @@ def groups(root: str | os.PathLike, paths: Iterable[bytes], away: Away = _NOTHIN
 
 
 def order(path: bytes) -> int:
-    """1 for the file a program opens first (the database; ``CURRENT``), 0 for what belongs to it. In this order the
-    files of a database are moved: one that opens it in between finds it whole or not at all."""
+    """1 for the file a program opens first (the database; ``CURRENT``), 0 for what belongs to it. ``exchange`` moves
+    them so that a program that opens the database in between finds it whole or not at all."""
     name = path.rpartition(b"/")[2]
     if name == b"CURRENT" or _STORE_MARK.fullmatch(name):
         return 1
     return 0 if _ends(name, _BESIDE) or _STORE_FILE.fullmatch(name) else 1
+
+
+def ending(path: bytes) -> bytes:
+    """What the name of a file adds to the one of its database. A copy that keeps it can be opened with its database."""
+    name = path.rpartition(b"/")[2]
+    return max((name[-len(e) :] for e in _BESIDE if _ends(name, (e,)) and len(name) > len(e)), key=len, default=b"")
+
+
+def in_hand(path: bytes, place: bytes, now: bytes, log: bool) -> bool:
+    """Does a program have the database ``path`` open, whose place is ``place`` and that is at ``now`` at the moment?
+    One that only lies open counts too: SQLite looks for the log by its name when it reads for the first time, and that
+    may be after the return, beside another version. ``log``: it has one, so it is a database whatever its first bytes
+    are."""
+    name = path.rpartition(b"/")[2]
+    store = name == b"CURRENT" or _STORE_MARK.fullmatch(name)
+    if locked(now) or (store and locked(os.path.join(os.path.dirname(place), b"LOCK"))):
+        return True
+    return still_open(now) and (log or is_database(now))
 
 
 def _half_copied(wal: bytes) -> bool:
