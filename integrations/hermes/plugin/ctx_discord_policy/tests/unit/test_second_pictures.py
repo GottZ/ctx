@@ -238,8 +238,9 @@ def test_the_members_own_stop_makes_no_picture_suspect(tmp_path):
     assert hermes.ask("text") == "fine" and [urls(request) for request in hermes.sent] == [[A], [A]]
 
 
-def test_one_that_was_cleared_is_so_although_the_turn_went_on_until_its_limit(tmp_path):
-    answers = [Refused(503)] * 3 + [Refused(503), Stopped()]            # three with the picture, one without, and one more
+@pytest.mark.parametrize("status", [503, None])
+def test_one_that_was_cleared_is_so_although_the_turn_went_on_until_its_limit(tmp_path, status):
+    answers = [Refused(status)] * 4 + [Stopped()]                       # three with the picture, one without, and one more
 
     def provider(request):
         raise answers.pop(0)
@@ -281,7 +282,8 @@ def test_hermes_gives_up_as_often_as_it_is_told_to(tmp_path):
 
 
 def test_one_that_hermes_made_smaller_is_not_out(tmp_path):
-    hermes = Hermes(tmp_path, None)
+    hermes = Hermes(tmp_path, refusing(status=503))
+    assert hermes.ask("look", A).endswith(pictures.for_now(1)) and hermes.plugin._known         # there is a doubt from before
     turn = {"turn_id": "t", "session_id": "s", "provider": "p", "base_url": "u", "model": "m", "api_call_count": 1}
 
     def fails(request):
@@ -532,6 +534,10 @@ def test_new_ones_that_hermes_takes_out_by_itself_are_not_lost_in_silence(tmp_pa
     assert here.answer(response_text="fine", turn_id="2").endswith(pictures.told(1))
     said_["pictures"] = 0
     assert here.request(request={"messages": [user("text")]}, turn_id="3", session_id="s") is None
+    # Where another model describes them to this one, there is none in the request either, and all is well.
+    other = pictures.Pictures(tmp_path / "other", lambda: {"pictures": 1})
+    assert other.request(request={"messages": [user("look")]}, turn_id="1", session_id="s") is None
+    assert other.answer(response_text="fine", turn_id="1") is None
 
 
 def test_one_there_was_no_room_for_the_second_time_is_not_to_blame(tmp_path):
@@ -657,6 +663,15 @@ def test_hermes_has_the_plugin_ask_for_the_room_of_this_very_turn(second):  # no
     (second.run / "hermes" / "large").write_bytes(b"x" * (2 << 20))
     second.turn(marked("look", id="m2", key=second.running.key))
     assert pictures.NO_ROOM in left[1]["request"]["messages"][0]["content"][0]["text"]
+
+
+def test_a_picture_is_known_for_the_conversation_the_turn_is_in(second):  # noqa: F811
+    asked = {"request": {"messages": [user("look", A)]}, "session_id": "whatever Hermes calls it"}
+    for number, session in enumerate(("s1", "s2", "s1")):
+        with second.in_hermes(session), pytest.raises(Stopped):
+            second.hooks["llm_request"](**asked, turn_id=str(number))
+            second.hooks["llm_execution"](**asked, turn_id=str(number), next_call=stopped)
+    assert len(json.loads((second.run / "hermes").joinpath(*pictures.PLACE).read_text(encoding="utf-8"))["on_the_way"]) == 2
 
 
 # ── what turns leave ─────────────────────────────────────────────────────────────────────────────────

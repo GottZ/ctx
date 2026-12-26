@@ -90,8 +90,7 @@ class Turn:
         self.failures = 0                       # in a row
         self.remedies: set[str] = set()         # reasons for which Hermes has tried what it knows
         self.omitted = 0                        # pictures there was no room for
-        self.asked = False                      # it goes without pictures as this plugin has said so
-        self.passing = False                    # after something that may have passed
+        self.passing = False                    # it goes without pictures after something that may have passed
 
 
 class Pictures:
@@ -107,7 +106,7 @@ class Pictures:
         self._lock = threading.Lock()
         self._turns: dict[str, Turn] = {}
         self._suspect: set[str] = set()         # conversations: see Turn.suspect
-        self._blind: set[str] = set()           # models and conversations for which Hermes takes pictures out by itself
+        self._blind: set[str] = set()           # models and conversations for which Hermes may take pictures out by itself
         self._asked: list[Any] = []             # failures Hermes is being asked about
         self._carried = 0                       # bytes of pictures on their way to a provider
         self._known: dict[str, tuple[str, bool]] = {}       # see DOUBT, and whether somebody was told that it is out
@@ -203,7 +202,7 @@ class Pictures:
                     return None
                 if len(turn.failed_at) <= self.others:
                     return None                 # another model is asked, and may take them
-            turn.asked, turn.passing, number = True, passing, len(turn.failed)
+            turn.passing, number = passing, len(turn.failed)
         logger.info("ctx_discord_policy: a request with %d pictures failed (%s); it is sent once more without them", number,
                     status_code or type(error).__name__)
         return {"reason": "image_corrupt"}
@@ -294,7 +293,7 @@ class Pictures:
         turn.failed_at.add(where)
 
     def _answered(self, turn: Turn, keys: list[str], answer: Any, where: str) -> None:
-        fewer, failed, asked, passing = self._fewer(turn, keys), set(turn.failed), turn.asked, turn.passing
+        fewer, failed, passing = self._fewer(turn, keys), set(turn.failed), turn.passing
         turn.again()
         if ends := _is_none(answer):
             self._came_to_nothing(turn, set(keys), ends in DECLINED)
@@ -307,8 +306,7 @@ class Pictures:
             return
         gone = failed - set(keys)
         gone = gone & turn.new or gone
-        if not asked:
-            self._blind.add(where)
+        self._blind.add(where)                  # it may have been Hermes that took them out, and then it goes on doing so
         if passing and not all(self._known.get(key, ("",))[0] == DOUBT for key in gone):
             self._known.update(dict.fromkeys(gone, (DOUBT, False)))
             turn.spared = len(gone)
