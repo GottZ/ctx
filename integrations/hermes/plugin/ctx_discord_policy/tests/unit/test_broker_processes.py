@@ -111,17 +111,16 @@ def test_a_slow_answer_is_stopped_and_the_process_kept(world):
 
 
 def test_an_answer_that_does_not_stop(make):
-    """Its own refusal comes in time. The process answers and works, so it ends only after as long again: an answer that another
-    conversation waits for then is interrupted, and both go on in the next one with what they knew."""
+    """Its own refusal comes in time; the other conversation's answer in the same process is interrupted, and both go
+    on in the next one with what they knew."""
     world = make({"member_turn_seconds": 8})
     world.broker.start()
     before = world.until("up", 20)
     world.ask("one", "hang")
     hanging = world.ask_meanwhile("HANG", "hang")
-    first = hanging.answer(12)
     time.sleep(7)                                       # its own time limit is later than the other's end
     beside = world.ask_meanwhile("SLOW 60", "beside")
-    second = beside.answer(10)
+    first, second = hanging.answer(10), beside.answer(10)
     assert "took too long" in first["text"] and first["seconds"] < 9.5
     assert "interrupted" in second["text"] and second["done"]
     assert world.until("up", 10, starts=2)["pid"] != before["pid"]
@@ -161,7 +160,7 @@ def test_a_silent_process_that_works_has_the_whole_time_limit(make):
     world.until("up", 20)
     said = world.ask("SPIN")
     assert "took too long" in said["text"] and 12 <= said["seconds"] < 14
-    world.until("up", 20, starts=2)
+    world.until("up", 14, starts=2)                     # it answers nobody: not as long again, as one that does would have
     assert world.ask("next")["text"] == "heard 2"
 
 

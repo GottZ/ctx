@@ -1541,7 +1541,7 @@ What there is on your machine then:
 - **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
   and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
   answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members
-  who waited for an answer from it are asked to try again. That is after 30 seconds more, or, while its process works and answers,
+  who waited for an answer from it are asked to try again. That is after 30 seconds more, or, while its process computes and answers,
   as when Hermes makes pictures smaller, after as long again as an answer may take. `dsp/broker/settings.py` has all of the settings, with what
   most of them were measured on.
 

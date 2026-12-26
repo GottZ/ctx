@@ -232,7 +232,7 @@ class Turns:
         """After a run nobody waits for any more: stop it, however far it had come. Where it goes on although it was
         asked to stop, the second Hermes goes with it: at once where that answers and does nothing (a thread of it waits
         for something that does not come), else after ``member_silence_seconds`` more. That is time for a machine under
-        load to get to it, and for the other answers in it to end. One that answers and works, as Hermes does while it makes
+        load to get to it, and for the other answers in it to end. One that answers and computes, as Hermes does while it makes
         pictures smaller, holds up nobody else: it has as long again as an answer may take, and by then every other that runs now
         has ended.
 
@@ -262,7 +262,7 @@ class Turns:
                 for seconds in (settings.member_silence_seconds, settings.member_turn_seconds):
                     if await self._stop(life, run_id, seconds, asked) is not None:
                         return second.runs.settled(key)
-                    if life.watch.since is not None or not asked.enough():
+                    if life.watch.since is not None or not asked.computes():
                         break
             return second.end(life, "an answer went on after its time limit and did not stop when asked", hard=True)
         except Ended:

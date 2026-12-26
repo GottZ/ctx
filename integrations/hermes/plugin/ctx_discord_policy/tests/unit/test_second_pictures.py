@@ -1844,10 +1844,10 @@ PASS = part(0xda) + b"\x01\xff\x00\xff\xd0\x02"
 def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_does():
     """Not one in a table or a remark, nor what a phone puts behind the picture."""
     start, end, remark = b"\xff\xd8", b"\xff\xd9", part(0xfe, b"\xff\xda\xff\xd9\xff\xc0")
-    assert takes(start + remark + frame(0xc0) + remark + PASS + end + PASS * 500 + frame(0xc2)) == (5000, memory.OTHER)
+    assert takes(start + remark + frame(0xc0) + remark + PASS + end + b"\0\2" + PASS * 500 + frame(0xc2)) == (5000, memory.OTHER)
     assert takes(start + frame(0xc0) + PASS + remark + PASS + end) == (5000, memory.IN_PASSES)
     assert takes(start + frame(0xc2) + PASS + end)[1] == takes(start + frame(0xca) + PASS)[1] == memory.IN_PASSES
-    assert takes(start + frame(0xc1, 3, 3) + frame(0xc0, 200, 200) + PASS) == (40_000, memory.OTHER)
+    assert takes(start + frame(0xc1, 3, 3) + frame(0xc0, 200, 200) + frame(0xc0, 5, 5) + PASS) == (40_000, memory.OTHER)
     assert takes(start + frame(0xc2) + PASS * memory.PASSES + end)[1] == memory.IN_PASSES
     assert memory.unpacks(start + frame(0xc2) + PASS * (memory.PASSES + 1) + end) == float("inf")
 

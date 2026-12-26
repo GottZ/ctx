@@ -398,6 +398,12 @@ class Work:
             return None
         return used - self._first + self._wanted >= AT_WORK * (self._clock() - self.began)
 
+    def computes(self) -> bool:
+        """Whether it has used a processor for more than half of that time, as while Hermes makes a picture smaller, which takes one
+        all the time. One that only waits, and is asked how it is, does not come near that."""
+        used = self._used(self.pid)
+        return used is not None and self._first is not None and used - self._first > (self._clock() - self.began) / 2
+
 
 class Watch:
     """Whether the second Hermes still lives, from the questions put to it and the work it does.
