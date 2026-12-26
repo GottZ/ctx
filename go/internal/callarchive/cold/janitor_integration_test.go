@@ -186,8 +186,12 @@ func TestADayStaysOwed(t *testing.T) {
 			if _, err := Pack(ctx, f.options(h), packDay); err == nil {
 				t.Fatal("the run did not stop")
 			}
+			owed := []string{"archive p1 g0 packing rows=?"}
 			if _, err := Pack(ctx, f.options(fails(at)), packDay); err == nil {
 				t.Fatal("the run did not fail")
+			}
+			if got := f.catalog(t); !slices.Equal(got, owed) {
+				t.Errorf("a run that failed over it: catalog %q", got)
 			}
 			f.child(t, at).kill()
 			until(t, "the dead run's lock is free", func() bool { return f.runLockFree(t) })
@@ -198,7 +202,7 @@ func TestADayStaysOwed(t *testing.T) {
 					}
 				}
 			}
-			if got := f.catalog(t); !slices.Equal(got, []string{"archive p1 g0 packing rows=?"}) || len(f.files(t)) != 0 {
+			if got := f.catalog(t); !slices.Equal(got, owed) || len(f.files(t)) != 0 {
 				t.Errorf("catalog %q, files %q", got, f.files(t))
 			}
 			f.throughAFile(t, due(t)["by age"], ids)
