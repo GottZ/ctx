@@ -412,7 +412,7 @@ func TestRecordConsumerWithoutTenantScopeFollowsItsTenant(t *testing.T) {
 	if s := f.rec.Stats(); s.SkippedTenant != 1 {
 		t.Errorf("stats %+v, want one skipped_tenant (a tenant without a scope)", s)
 	}
-	if n, err := store.ClearCallArchive(context.Background(), f.pool, []string{"cons-w2"}); err != nil || n != 2 {
-		t.Errorf("a clear of one of the tenant's scopes took %d rows (err %v), want 2", n, err)
+	if n, err := store.ClearCallArchive(context.Background(), f.pool, store.ArchiveClear{Scopes: []string{"cons-w2"}}); err != nil || n.Rows != 2 {
+		t.Errorf("a clear of one of the tenant's scopes took %d rows (err %v), want 2", n.Rows, err)
 	}
 }

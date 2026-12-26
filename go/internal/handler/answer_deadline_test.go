@@ -421,10 +421,11 @@ func TestMCPBatchKeepsAReadWithItsAnswer(t *testing.T) {
 // readsActions are the actions of /api/manage that end with their answer, by
 // name. Whoever marks another says here that no shape of its request writes,
 // books, locks or calls a model on the request's context: a cut leaves
-// nothing half done.
+// nothing half done. call-archive-report holds a lock, shared, for its one read
+// transaction, and a cut ends both.
 var readsActions = []string{
 	"api-key-list", "backend-list", "block-grant-list", "blocks-audit-status", "blocks-classify-status",
-	"blocks-dates-status", "disable-profile-list", "dream-review", "dream-stats", "embed-migration-failures",
+	"blocks-dates-status", "call-archive-report", "disable-profile-list", "dream-review", "dream-stats", "embed-migration-failures",
 	"embed-migration-models", "forge-conflict-list", "forge-sync-status", "get", "guard-list", "guard-stats",
 	"issue-get", "issue-list", "list-categories", "list-meta", "mcp-client-list", "model-alias-list",
 	"model-alias-preview", "model-consumer-get", "model-consumer-list", "model-key-history",
