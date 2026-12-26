@@ -377,6 +377,23 @@ def test_git_a_database_and_its_log_travel_together_or_not_at_all(trip, tmp_path
         assert there not in BOTH or named.keys() | {marked} == {"app.db", "app.db-wal"}
 
 
+def test_git_one_of_the_two_that_is_held_back_only_at_the_second_look(trip, tmp_path, monkeypatch):  # noqa: F811
+    """git has read both by then. What it read of them is left out again, of both."""
+    t, before = _tracked(trip, tmp_path)
+    _left_by_a_crash(t.a / "app.db", "now")
+    compute = gitpack.compute_state
+
+    def then_somebody_marks_it(*args, **kw):
+        state = compute(*args, **kw)
+        t.ra.run("update-index", "--skip-worktree", "app.db")
+        return state
+
+    monkeypatch.setattr(gitpack, "compute_state", then_somebody_marks_it)
+    out = t.go()
+    assert _rows(t.b / "app.db", tmp_path) == before
+    assert {e["path"]: e["why"] for e in out.doc["skipped"]} == {"app.db": "unwatched", "app.db-wal": "partner"}
+
+
 def test_git_a_new_copy_gets_no_mixture_either(trip, tmp_path):  # noqa: F811
     t, before = _tracked(trip, tmp_path)
     t.ra.run("update-index", "--assume-unchanged", "app.db")

@@ -872,10 +872,12 @@ def pack_repo(
     # leaves what git read; nothing is read once more, so this ends however many more such files appear
     again = _scan_all(git, r, cfg, include, cancelled)
     came_in = {path: why for path, why in again.withheld.items() if path not in scan.withheld}
+    late = again.names.keys() - scan.names.keys() - came_in.keys()  # one of them, and the rest of its database
+    came_in |= {path: again.names[path] for path in late if again.names[path] in {"unwatched", "partner"}}
     if came_in:
         sw = leave_out(git, r, sw, [encode_pathspec(p) for p in came_in], objects, scratch, cancelled=cancelled)
         for path, why in came_in.items():
-            scan.withhold(path, why)
+            (scan.withhold if path in again.withheld else scan.skip)(path, why)
         scan.warnings = list(dict.fromkeys([*scan.warnings, *again.warnings]))
     state = GitState(
         head=sw.head or "",

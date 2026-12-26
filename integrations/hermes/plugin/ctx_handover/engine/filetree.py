@@ -1412,10 +1412,12 @@ def _of_before(state: TreeApplyState, opened: Mapping[Path, Path], still: Collec
 
 
 def _no_folder(dest: Path, final: Path) -> Path | None:
-    """What has the place of a folder between ``dest`` and ``final``: a file, or a link that leads to none."""
-    for folder in final.parents[: len(final.parts) - len(dest.parts)]:
+    """What has the place of a folder between ``dest`` and ``final``: a file, or a link that leads to none, or to one in
+    which the next folder is missing: nothing is made anew outside of ``dest``."""
+    above = final.parents[: len(final.parts) - len(dest.parts)]
+    for folder in above:
         if os.path.isdir(folder):
-            break
+            return next((f for f in above[:-1] if f.is_symlink()), None) if folder != final.parent else None
         if os.path.lexists(folder):
             return folder
     return None
@@ -1429,9 +1431,8 @@ def _let_go(state: TreeApplyState) -> None:
     for finals in _databases(state):
         first = [f for f in finals if f in names and companions.order(_rel(state, f))]
         there = [_same_file(names[f], f) or (f in temps and not os.path.lexists(temps[f])) for f in first]
-        mine = names.keys() & set(finals)
-        if there and all(there) and all(os.path.lexists(f) for f in mine):
-            for f in mine:
+        if there and all(there) and all(os.path.lexists(f) for f in first):
+            for f in names.keys() & set(finals):
                 names[f].unlink(missing_ok=True)
 
 

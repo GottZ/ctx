@@ -15,7 +15,7 @@ import pytest
 from ctx_handover.engine import exchange
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
 from ctx_handover.tests.unit.E.test_companion_files import _left_by_a_crash, _rows
-from ctx_handover.tests.unit.E.test_database_moves import FOLDER, REPO, _Case, _Dies, _outcome
+from ctx_handover.tests.unit.E.test_database_moves import FOLDER, REPO, _Case, _Dies, _outcome, _write
 from ctx_handover.tests.unit.E.test_programs_that_stay import EVERY, _dies
 from ctx_handover.tests.unit.E.test_return_keeps import Trip, _resumed, trip  # noqa: F401 (fixture)
 
@@ -276,3 +276,51 @@ def test_folder_a_folder_somebody_put_in_the_place_of_a_log(trip, tmp_path):  # 
     for _ in range(2):
         assert "from before" in (_outcome(inverse) or "")
         assert (t.a / "data/app.db-wal/mine").read_text() == "mine\n"
+
+
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+def test_folder_nothing_is_made_anew_behind_a_link(trip, tmp_path, monkeypatch, then):  # noqa: F811
+    """Somebody has put a link in the place of a folder above, and what it leads to has no such folder in it."""
+    way = _Kinds(trip, tmp_path, FOLDER, False, {"up/data/app.db": "db, log"}, {"up/data/app.db": "db, log"})
+    t = way.ready(1)
+    txn = t.prepare_back()
+    snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+
+    def dies(parts) -> None:
+        raise _Dies
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(exchange, "put", dies)
+        forward()
+    elsewhere = t.tmp / "elsewhere"
+    elsewhere.mkdir()
+    shutil.rmtree(t.a / "up")
+    (t.a / "up").symlink_to(elsewhere)
+    ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    for step in (forward if then == "goes on" else inverse, inverse):
+        assert "move it away" in (_outcome(step) or "") and not list(elsewhere.iterdir())
+    (t.a / "up").unlink()
+    assert _outcome(inverse) is None and tree_digest(t.a) == way.before
+
+
+def test_folder_a_program_closed_what_had_arrived_before_the_step_goes_on(trip, tmp_path, monkeypatch):  # noqa: F811
+    """The step died with everything in its place, before the second name of the log went. The program has copied the
+    log into the database and removed it. The step does not go on over that, and does not put the log back either."""
+    case = _Case(trip, FOLDER, tmp_path, "both")
+    t = case.ready()
+    txn = t.prepare_back()
+    snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+    unlink = os.unlink
+
+    def dies(name, **kw) -> None:
+        if os.fsdecode(name).endswith("-wal.ctxh-000002"):
+            raise _Dies
+        unlink(name, **kw)
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(os, "unlink", dies)
+        forward()
+    assert case.db.exists() and _write(case.db, 7000, "rw", "a row") and not Path(f"{case.db}-wal").exists()
+    ((_, forward, _),) = _resumed(t, snap, txn.staging).commit_steps()
+    case.holds(t, txn, _outcome(forward) or "", {7000}, "a program wrote")
+    assert _rows(case.db, tmp_path) == case.theirs | {(7000, "typed")} and not Path(f"{case.db}-wal").exists()
