@@ -108,6 +108,15 @@ def hermes(tmp_path_factory) -> HermesCheckout:
     return checkout
 
 
+def forget_the_plugin() -> None:
+    """Its modules go, and the timers they started with them: one that goes on imports the plugin again at its next check."""
+    withdraw = sys.modules.get("dsp.managed.withdraw")
+    for root in list(getattr(withdraw, "_TIMERS", ())):
+        withdraw.stop(Path(root))
+    for name in [name for name in sys.modules if name == "dsp" or name.startswith("dsp.")]:
+        sys.modules.pop(name, None)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _the_plugins_modules_come_back():
     """The tests here forget the plugin's modules and import them again; a test module collected before (the unit suite, in a
@@ -117,8 +126,7 @@ def _the_plugins_modules_come_back():
 
     before = ours()
     yield
-    for name in ours():
-        sys.modules.pop(name, None)
+    forget_the_plugin()
     sys.modules.update(before)
     for name, module in before.items():         # a package keeps what was imported of it since: that would be a second copy
         for attribute, value in list(vars(module).items()):

@@ -88,8 +88,9 @@ def install_in(home: Path) -> None:
 
 
 def _forget_plugin_modules() -> None:
-    for key in [k for k in sys.modules if k == "dsp" or k.startswith("dsp.")]:
-        sys.modules.pop(key, None)
+    from contract.conftest import forget_the_plugin
+
+    forget_the_plugin()
 
 
 def _write(path: Path, text: str) -> None:

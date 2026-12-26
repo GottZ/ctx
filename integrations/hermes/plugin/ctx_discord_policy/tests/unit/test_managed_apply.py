@@ -376,7 +376,7 @@ def test_second_operator_gets_routes_everywhere(world):
     assert set(world.read("default")["discord"]["group_allow_admin_from"]) == {OP, OP2}
 
 
-def test_release_profiles_waits_until_no_route_can_be_in_force(world):
+def test_release_profiles_waits_until_no_route_can_be_in_force(world, monkeypatch):
     world.make_profile("fresh", {"model": {"default": "m"}}, plugin=True)
     original = world.read("fresh")
     run(world, desired(server(member_profile="fresh")))
@@ -385,6 +385,10 @@ def test_release_profiles_waits_until_no_route_can_be_in_force(world):
         release_profiles(root=world.root, now=world.now)
     run(world, desired())
     with pytest.raises(Refused, match="may still be in force"):
+        release_profiles(root=world.root, now=world.now)
+    world.pid = None                                                # Hermes names no gateway, and one holds its lock
+    monkeypatch.setattr(hermes_api, "gateway_lock", lambda home: (True, 7))
+    with pytest.raises(Refused, match="may still be in force.*gateway.lock"):
         release_profiles(root=world.root, now=world.now)
     world.restart()
     release_profiles(root=world.root, now=world.now)

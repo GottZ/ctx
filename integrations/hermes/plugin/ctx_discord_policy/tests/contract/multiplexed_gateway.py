@@ -2,14 +2,18 @@
 
 Hermes' configuration loaded as a starting gateway loads it (``gateway.run.load_gateway_config_for_runner``): with a member
 profile there it multiplexes, and from then on Hermes refuses to read a credential or an allowlist from the environment
-outside a profile's scope (``agent.secret_scope.UnscopedSecretError``). The Discord adapter's gates are taken in the bot
-profile's scope, as ``connect()`` does. A process of its own, because Hermes keeps that mode, and the environment it froze
-for it, as long as the process lives. Prints one line of JSON."""
+outside a profile's scope (``agent.secret_scope.UnscopedSecretError``). The gateway connects its bot without such a scope as
+it starts (``GatewayRunner.start``), and every event of the bot runs like its connection: in :data:`CONNECTION`. With
+``CONNECTED_AGAIN_WITH`` set the bot is connected anew in the scope of its profile, while ``.env`` says that. A process of its own, because Hermes keeps that mode, and the environment it froze
+for it, as long as the process lives. With ``ALONE`` set it serves the bot's profile only, as where another profile has a
+gateway of its own. Prints one line of JSON."""
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -21,10 +25,12 @@ sys.path[:0] = [os.environ["HERMES_SRC"], str(PLUGIN_ROOT), str(PLUGIN_ROOT / "t
 
 from agent.secret_scope import is_multiplex_active  # noqa: E402
 from contract.test_without_plugin import _hermes_objects, admit, message  # noqa: E402
+from fakes.hermes_homes import edit_config  # noqa: E402
 from gateway.run import _profile_runtime_scope, load_gateway_config_for_runner  # noqa: E402
+from hermes_cli import gateway_multiplex_mode  # noqa: E402
 
 from dsp import cli, hermes_api, manage  # noqa: E402
-from dsp.managed import ledger, withdraw  # noqa: E402
+from dsp.managed import ledger, running, withdraw  # noqa: E402
 from dsp.managed.apply import Refused  # noqa: E402
 from dsp.managed.liveness import GatewayStart  # noqa: E402
 from dsp.store import ops  # noqa: E402
@@ -63,26 +69,63 @@ def roles() -> list:
     return (hermes_api.read_config_raw(ROOT).get("discord") or {}).get("allowed_roles") or []
 
 
+CONNECTION = contextvars.copy_context()        # where the bot is connected, and each of its events runs
+
+
+def connected_again(world) -> None:
+    """After trouble on the line, or by Hermes' own watch over its adapters. The scope stays as long as the connection."""
+    global CONNECTION
+    (ROOT / ".env").write_text(os.environ["CONNECTED_AGAIN_WITH"], encoding="utf-8")
+    CONNECTION = contextvars.copy_context()
+    CONNECTION.run(_profile_runtime_scope(ROOT).__enter__)
+    CONNECTION.run(world.adapter._derive_connect_gates)
+
+
+def who_comes_in(world, number: int) -> dict:
+    """``stranger``: someone on no list and without a role, in a server the plugin does not manage."""
+    out = {}
+    for name, who, channel in (("member", world.d.member, world.d.channel), ("operator", world.d.operator, world.d.channel),
+                               ("stranger", world.d.stranger, world.d.other_channel)):
+        number += 1
+        out[name] = CONNECTION.run(admit, world, message(world, who, channel, number, "hi"))[0]
+    return out
+
+
+def since_the_start() -> None:
+    """What the test has written once the gateway runs: ``.env``, which Hermes reads again as it runs, and config.yaml, whose
+    top-level values only the next gateway takes into its environment."""
+    if "WRITTEN_SINCE_THE_START" in os.environ:
+        (ROOT / ".env").write_text(os.environ["WRITTEN_SINCE_THE_START"], encoding="utf-8")
+    if "PUT_BACK_SINCE_THE_START" in os.environ:                    # a copy of another day, with its time
+        copy = ROOT / "copy-of-another-day"
+        copy.write_text(os.environ["PUT_BACK_SINCE_THE_START"], encoding="utf-8")
+        os.utime(copy, (time.time() - 86400,) * 2)
+        os.replace(copy, ROOT / ".env")
+    if "ADMINISTRATOR_SINCE_THE_START" in os.environ:
+        (Path(os.environ["HERMES_MANAGED_DIR"]) / "config.yaml").write_text(os.environ["ADMINISTRATOR_SINCE_THE_START"], "utf-8")
+    if "CONFIG_SINCE_THE_START" in os.environ:
+        edit_config(ROOT, lambda doc: [doc["discord"].update(value) if key == "discord" else doc.update({key: value})
+                                       for key, value in json.loads(os.environ["CONFIG_SINCE_THE_START"]).items()] and None)
+
+
 def lost(world) -> dict:
     """The member profile's config.yaml goes while the bot profile's timer runs, on its own thread."""
     told: list = []
     withdraw.set_messenger(ROOT, told.append)
-
-    def member(number: int) -> bool:
-        with _profile_runtime_scope(ROOT):                          # as every event of the connected adapter
-            return admit(world, message(world, world.d.member, world.d.channel, number, "hi"))[0]
-
-    before = member(320)
+    if "CONNECTED_AGAIN_WITH" in os.environ:
+        connected_again(world)
+    before = who_comes_in(world, 320)
+    since_the_start()
     (MEMBERS / "config.yaml").unlink()
-    withdraw.start(ROOT, interval=0.1)
-    until = time.monotonic() + 20
+    CONNECTION.run(withdraw.start, ROOT, interval=0.1)
+    until = time.monotonic() + 90                                   # up to four processes that load Hermes, one after the other
     while time.monotonic() < until and not told:
         time.sleep(0.05)
     withdraw.stop(ROOT)
-    with _profile_runtime_scope(ROOT):
-        operator = admit(world, message(world, world.d.operator, world.d.channel, 322, "hi"))[0]
+    after = who_comes_in(world, 330)
     led = ledger.load(hermes_api.plugin_data_dir(ROOT))
-    return {"before": before, "after": member(321), "operator": operator, "told": told,
+    return {"before": before["member"], "after": after["member"], "operator": after["operator"], "told": told,
+            "stranger before": before["stranger"], "stranger after": after["stranger"],
             "roles": roles(),
             "withdrawn": sorted(ledger.withdrawn(led)), "let_in": sorted(ledger.let_in(led)),
             "status": cli._withdrawal_lines(ROOT)}
@@ -119,13 +162,66 @@ def paused(_world) -> dict:
     return {"said": said, "roles": roles()}
 
 
+# The command line beside the gateway: Hermes' record of a running gateway is this one's, or it names none (pid 0).
+PAUSE = """
+import sys
+sys.path[:0] = %r
+from pathlib import Path
+from dsp import hermes_api, manage
+from dsp.managed import apply, liveness
+pid = %d
+if pid:
+    start = liveness.GatewayStart(pid, hermes_api.process_started_at(pid), ("default", "members"))
+    liveness.gateway_start = manage.gateway_start = apply.gateway_start = lambda root: start
+try:
+    print("paused", manage.pause(%r, %r, by="cli", root=Path(%r)).written)
+except apply.Refused as exc:
+    print("refused:", str(exc).replace(chr(10), " "))
+"""
+
+
+def on_the_command_line(pid: int) -> str:
+    import psutil
+
+    done = subprocess.run([sys.executable, "-c", PAUSE % (sys.path[:3], pid, BOT, GUILD, str(ROOT))], capture_output=True,
+                          text=True, timeout=150, env=psutil.Process(os.getpid()).environ())
+    return done.stdout.strip() or done.stderr[-2000:]
+
+
+def paused_outside(world) -> dict:
+    """The operator pauses the only server on the command line, once the timer has run in the gateway. ``NOT_NAMED``: this
+    process holds the gateway's lock, and Hermes, which finds no gateway by its command line, names none."""
+    before = who_comes_in(world, 340)
+    if "NOT_NAMED" in os.environ:
+        from gateway.status import acquire_gateway_runtime_lock
+
+        assert acquire_gateway_runtime_lock() and hermes_api.live_gateway_pid(ROOT) is None
+    CONNECTION.run(withdraw.start, ROOT, interval=0.1)
+    record = hermes_api.plugin_data_dir(ROOT) / running.FILENAME
+    until = time.monotonic() + 20
+    while time.monotonic() < until and not record.exists():
+        time.sleep(0.05)
+    withdraw.stop(ROOT)
+    if "NO_RECORD" in os.environ:
+        record.unlink()
+    since_the_start()
+    said = on_the_command_line(0 if "NOT_NAMED" in os.environ else os.getpid())
+    return {"said": said, "before": before, "after": who_comes_in(world, 350), "roles": roles()}
+
+
+def once_it_is_over(_world) -> dict:
+    """The command line beside what the gateway of ``paused_outside`` left; this process is none, and holds no lock."""
+    return {"said": on_the_command_line(0), "roles": roles()}
+
+
 def main() -> None:
+    if "ALONE" in os.environ:
+        gateway_multiplex_mode.implicit_multiplex_blocker = lambda *_, **__: "a profile has a gateway of its own"
     config = load_gateway_config_for_runner()
-    with _profile_runtime_scope(ROOT):
-        world = _hermes_objects(ROOT, config)
+    world = CONNECTION.run(_hermes_objects, ROOT, config)
     out = {"multiplexes": bool(config.multiplex_profiles) and is_multiplex_active(),
            **{"lost": lost, "reads": reads, "started_with": started_with, "applies": applies,
-              "paused": paused}[sys.argv[2]](world)}
+              "paused": paused, "paused_outside": paused_outside, "once_it_is_over": once_it_is_over}[sys.argv[2]](world)}
     print("\n" + json.dumps(out), flush=True)
     os._exit(0)
 
