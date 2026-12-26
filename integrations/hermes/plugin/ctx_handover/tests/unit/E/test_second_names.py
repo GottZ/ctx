@@ -19,7 +19,7 @@ from ctx_handover.engine import filetree, gitpack, hermes_files, materialize, po
 from ctx_handover.engine.errors import PolicyDenied
 from ctx_handover.engine.model import HermesPaths, Include, ItemKind, ItemRole, Origin, PlanItem
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
-from ctx_handover.tests.unit.E._support import make_cfg
+from ctx_handover.tests.unit.E._support import make_cfg, windows_listings
 
 SECRET = b"SECOND-NAME-SECRET\n"
 FOLDERS = {
@@ -391,36 +391,11 @@ def test_what_is_left_out_for_its_size_comes_before_what_is_ignored(pack, user_h
 
 def test_windows_listings_carry_no_identity(place, pack, store, user_home, monkeypatch):
     """There ``DirEntry.stat`` answers 0 for the device, the file and its names: the walk asks the file itself."""
-    real = os.scandir
-
-    class Entry:
-        def __init__(self, entry):
-            self._entry, self.name, self.path = entry, entry.name, entry.path
-            self.is_dir, self.is_file, self.inode = entry.is_dir, entry.is_file, entry.inode
-
-        def stat(self, *, follow_symlinks=True):
-            st = list(self._entry.stat(follow_symlinks=follow_symlinks))
-            st[1:4] = 0, 0, 0
-            return os.stat_result(st)
-
-    class Listing:
-        def __init__(self, path):
-            self._it = real(path)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            self._it.close()
-
-        def __iter__(self):
-            return map(Entry, self._it)
-
     root = user_home / "proj"
     names = {"~/.aws/credentials": "secret", "~/.netrc": "secret", "mcp-tokens/x.json": "hermes"}
     for i, name in enumerate(names):
         _link(place(name), root / f"{i}.txt")
-    monkeypatch.setattr(policy.os, "scandir", Listing)
+    windows_listings(monkeypatch)
     packed = pack(ItemKind.FILE_TREE, root)
     assert {n.path: n.why for n in packed.excluded} == {f"{i}.txt": why for i, why in enumerate(names.values())}
     assert SECRET not in _stored(store)

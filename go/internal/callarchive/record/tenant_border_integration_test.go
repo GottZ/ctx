@@ -239,8 +239,8 @@ func TestBorderEvictionByStoredBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer quiet.Close()
-		if n, err := store.ClearCallArchive(ctx, quiet, []string{"bd-a1"}); err != nil || n != 5 {
-			t.Fatalf("clear of A: %d rows, %v", n, err)
+		if n, err := store.ClearCallArchive(ctx, quiet, store.ArchiveClear{Scopes: []string{"bd-a1"}}); err != nil || n.Rows != 5 {
+			t.Fatalf("clear of A: %d rows, %v", n.Rows, err)
 		}
 		f.setPolicy(func(p *record.Policy) { p.MaxBytes = 3000 })
 		janitor(t, f)

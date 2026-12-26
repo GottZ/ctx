@@ -17,7 +17,7 @@ from fakes.managed_world import World, member_profile_config
 
 from dsp import hermes_api, manage
 from dsp.managed import ledger as ledger_mod
-from dsp.managed import restricted, workspace
+from dsp.managed import admission, restricted, workspace
 from dsp.managed.apply import Refused, apply, release_profiles
 from dsp.managed.desired import Desired, Server
 from dsp.capabilities import Capabilities
@@ -147,7 +147,7 @@ def test_the_copy_counts_as_hermes_loads_the_profile(world, monkeypatch):
     loader reads the merged configuration); where Hermes can say how it loads the file, that counts too."""
     home, doc = world.home("members"), world.read("members")
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, "plugins": {"enabled": []}})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, "plugins": {"enabled": []}})
     problems = restricted.second_line_problems(home, doc)
     assert problems and all("as Hermes loads it" in p for p in problems), problems
     monkeypatch.setattr(hermes_api, "effective_config",
@@ -155,12 +155,12 @@ def test_the_copy_counts_as_hermes_loads_the_profile(world, monkeypatch):
     assert any("plugins.disabled names the plugin as Hermes loads it" in p
                for p in restricted.second_line_problems(home, doc))
     # negative: the same as written, or Hermes cannot say (effective_findings names that), adds nothing
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     assert restricted.second_line_problems(home, doc) == []
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: None)
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: None)
     assert restricted.second_line_problems(home, doc) == []
     # negative: where the file as written lacks it, that is the finding, with the file's remedy, once
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, "plugins": {"enabled": []}})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, "plugins": {"enabled": []}})
     problems = restricted.second_line_problems(home, {**doc, "plugins": {"enabled": []}})
     assert len(problems) == 1 and "as Hermes loads it" not in problems[0] and "plugins enable" in problems[0], problems
 
@@ -976,9 +976,9 @@ def test_the_skill_check_reads_skills_disabled_as_hermes_loads_it_too(world, ski
     world.write("members", cfg)
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: config)              # no overlay
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: config)              # no overlay
     assert not [p for p in check(world).problems if "skill" in p], check(world).problems
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, "skills": {"disabled": ["deploy"]}})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, "skills": {"disabled": ["deploy"]}})
     found = [p for p in check(world).problems if "skill" in p]
     assert found == ["skill notes is not disabled in skills.disabled as Hermes loads it (the administrator's managed "
                      "overlay replaces the list): a member could load it by typing /<skill> or a bundle's /<name>; "
@@ -1024,7 +1024,7 @@ def _hermes(monkeypatch, *, known=("terminal", "web", "x_search"), plugin=("oper
     state = {"known": set(known), "plugin": set(plugin), "names_known": True}
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     monkeypatch.setattr(hermes_api, "toolset_names",
                         lambda: frozenset(state["known"] | state["plugin"]) if state["names_known"] else None)
 
@@ -1125,6 +1125,7 @@ def test_a_list_written_as_text_is_not_added_to_and_keeps_members_out(world, mon
 
 def test_where_hermes_cannot_name_its_toolsets_the_check_fails_and_apply_keeps_its_entries(world, monkeypatch):
     state = _hermes(monkeypatch)
+    monkeypatch.setattr(admission, "ask", admission._by_rule)          # a stand-in for Hermes names toolsets, not who gets in
     _admit(world)
     state["names_known"] = False
     assert any("cannot be known" in p for p in check(world).problems), check(world).problems
@@ -1311,14 +1312,14 @@ def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, mo
     assert found["terminal.cwd"].kind == "required" and found["mcp_servers.files.command"].kind == "unclassified"
     assert not any("/srv/secret-place" in p for p in result.problems)
     assert all("as Hermes loads it" in found[k].text for k in ("terminal.cwd", "mcp_servers.files.command"))
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     assert check(world).ok, check(world).problems
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: None)
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: None)
     assert any("cannot say how it loads" in p for p in check(world).problems)
 
 
 def test_without_hermes_only_the_file_as_written_is_read(world, monkeypatch):
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {"hooks": {"x": [{"command": "y"}]}})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {"hooks": {"x": [{"command": "y"}]}})
     assert check(world).ok                                               # hermes_available() is False here
 
 
@@ -2258,7 +2259,7 @@ def providers(world, monkeypatch):
                                           frozenset(), False)]
         monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
         monkeypatch.setattr(hermes_api, "left_core_providers", lambda home: rows)
-        monkeypatch.setattr(hermes_api, "effective_config", lambda config: config)
+        monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: config)
         monkeypatch.setattr(hermes_api, "names_own_endpoint", lambda name, config: name in own)
         monkeypatch.setattr(hermes_api, "fallback_providers", lambda config: list(chain))
         monkeypatch.setattr(hermes_api, "env_classification", lambda: (

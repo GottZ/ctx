@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import companions
 from .contracts import BlockSink
 from .errors import CapabilityMissing, ConflictError, PolicyDenied
 from .gitops import (
@@ -874,6 +875,7 @@ def pack_repo(
     warnings += name_warnings
     names = {**stashed, **_ignored(git, r, cancelled), **again.names, **scan.names}
     add_unsent(r, {os.fsencode(p) for p in paths}, names, cancelled)
+    companions.mark_unfinished(r, names)
     return GitPackResult(
         state=state,
         index_commit=index_commit,

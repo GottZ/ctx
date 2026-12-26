@@ -56,23 +56,52 @@ const (
 // archivePass runs the pass sql (archiveDrainHead, a condition over args,
 // archiveDrainTail) to its end and returns how many rows it deleted; 0 on a
 // schema before migration 204, which has no archive. first, nil for nothing, is
-// the first step of every batch's transaction.
-func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Context, pgx.Tx) error, sql string, args ...any) (total int64, err error) {
-	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
+// the first step of every transaction of it, the erase lock the second.
+//
+// order, nil for a pass that writes none, is its erasure order
+// (call_archive_erasure.go): opened in the transaction that reads the condition,
+// complete in one after the last batch. Every one of them names the files that
+// are there: a pass that stops leaves its order open, and a file that was packed
+// between two batches holds the rows of the later ones. No scope of the order is
+// the tenant's any more: the pass ends without a batch.
+func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Context, pgx.Tx) error, order *archiveOrder, sql string, args ...any) (total int64, err error) {
+	have, err := pruneExisting(ctx, pool, []string{"context_call_archive", "context_call_archive_erasures"})
 	if err != nil {
 		return 0, err
 	}
 	if !have["context_call_archive"] {
 		return 0, nil
 	}
+	if !have["context_call_archive_erasures"] {
+		order = nil
+	}
+	// step is one transaction of the pass.
+	step := func(conn *pgxpool.Conn, s pgxdb.Stages, fn func(pgx.Tx) error) error {
+		return pgxdb.Write(ctx, conn, s, func(tx pgx.Tx) error {
+			if first != nil {
+				if err := first(ctx, tx); err != nil {
+					return err
+				}
+			}
+			if err := holdEraseLock(ctx, tx); err != nil {
+				return err
+			}
+			if err := fn(tx); err != nil || order == nil || order.id == "" {
+				return err
+			}
+			return order.name(ctx, tx)
+		})
+	}
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer conn.Release()
-	if err := pgxdb.Write(ctx, conn, pgxdb.At("store: call archive pass"), func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, sql, args...)
-		return err
+	if err := step(conn, pgxdb.At("store: call archive pass"), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, sql, args...); err != nil || order == nil {
+			return err
+		}
+		return order.open(ctx, tx)
 	}); err != nil {
 		return 0, err
 	}
@@ -85,6 +114,9 @@ func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Con
 			_ = conn.Conn().Close(cctx)
 		}
 	}()
+	if order != nil && order.id == "" {
+		return 0, nil
+	}
 	type key struct {
 		ID string
 		At time.Time
@@ -95,8 +127,14 @@ func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Con
 			return total, err
 		}
 		keys, err := pgx.CollectRows(rows, pgx.RowToStructByPos[key])
-		if err != nil || len(keys) == 0 {
+		if err != nil {
 			return total, err
+		}
+		if len(keys) == 0 {
+			if order == nil {
+				return total, nil
+			}
+			return total, step(conn, pgxdb.At("store: call archive pass: complete"), func(tx pgx.Tx) error { return order.complete(ctx, tx) })
 		}
 		ids, ats := make([]string, len(keys)), make([]time.Time, len(keys))
 		for i, k := range keys {
@@ -106,12 +144,7 @@ func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Con
 		// the batch's span, and a plan kept for every value (PostgreSQL's
 		// after five runs of a prepared statement) reads all of them.
 		var n int64
-		if err := pgxdb.Write(ctx, conn, pgxdb.Stages{}, func(tx pgx.Tx) error {
-			if first != nil {
-				if err := first(ctx, tx); err != nil {
-					return err
-				}
-			}
+		if err := step(conn, pgxdb.Stages{}, func(tx pgx.Tx) error {
 			tag, err := tx.Exec(ctx, archiveBatchSQL, pgx.QueryExecModeCacheDescribe, ids, ats, ats[0], ats[len(ats)-1])
 			n = tag.RowsAffected()
 			return err
@@ -136,8 +169,9 @@ const pruneCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]
 // its holders by then (awaitRunTenantWrites), so nothing arrives after this
 // pass; the closing rounds sweep it once more
 // anyway (pruneScopeSweeps).
-func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
-	if _, err := archivePass(ctx, pool, takePruneTurn, pruneCallArchiveSQL, scopes, tenantID); err != nil {
+func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, d archiveDeletion, scopes []string) error {
+	order := &archiveOrder{archiveDeletion: d, covers: "scopes", scopes: scopes}
+	if _, err := archivePass(ctx, pool, takePruneTurn, order, pruneCallArchiveSQL, scopes, d.tenantID); err != nil {
 		return fmt.Errorf("store: prune context_call_archive: %w", err)
 	}
 	return nil
@@ -183,11 +217,35 @@ const purgeCallArchiveSQL = archiveDrainHead + `a.scopes @> ARRAY[$1::text]
 // writer reads the purge's audit row under the scope's gate
 // (HoldArchiveScopes), which the purge took exclusively before this pass
 // (waitArchiveScope).
-func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time, unfiltered bool) (int64, error) {
-	return archivePass(ctx, pool, nil, purgeCallArchiveSQL, scope, asOf, unfiltered)
+//
+// The erasure order of an unfiltered purge covers the rows without block ids.
+// The rows of the blocks have theirs from their batch, and those the pass finds
+// by a block that is gone have none (call_archive_erasure.go).
+func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, d archiveDeletion, scope string, asOf time.Time, unfiltered bool) (int64, error) {
+	var order *archiveOrder
+	if unfiltered {
+		order = &archiveOrder{archiveDeletion: d, covers: "scopes_without_blocks", scopes: []string{scope}, asOf: &asOf}
+	}
+	return archivePass(ctx, pool, nil, order, purgeCallArchiveSQL, scope, asOf, unfiltered)
 }
 
-// ClearCallArchive deletes every call archive row that names one of scopes
+// ArchiveClear is one clear of the call archive.
+type ArchiveClear struct {
+	// TenantID is the tenant whose scopes Scopes are. Empty: the clear names a
+	// scope and not whose it is, which a server admin alone may.
+	TenantID string
+	Scopes   []string
+	Stamp    AuditStamp
+}
+
+// ArchiveCleared is what a clear deleted, and the files that hold more of it
+// (nil: they could not be counted).
+type ArchiveCleared struct {
+	Rows         int64
+	ColdArchives *ColdArchives
+}
+
+// ClearCallArchive deletes every call archive row that names one of c.Scopes
 // and returns how many — the explicit way to empty a tenant's or a scope's
 // recorded calls (ctx-callarchive clear). An opt-out (archive.opt_out) only
 // stops new rows; this removes the old ones. It does not stop recording: a
@@ -203,21 +261,25 @@ func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asO
 // (callarchive/record, park) holds no gate, and the clear does not wait for
 // it: it reads the opt-out when it is tried again, and without one it is
 // written after the clear like any later row.
-func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) (int64, error) {
-	if len(scopes) == 0 {
-		return 0, nil
+func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, c ArchiveClear) (res ArchiveCleared, err error) {
+	res.ColdArchives = &ColdArchives{}
+	if len(c.Scopes) == 0 {
+		return res, nil
 	}
 	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	if !have["context_call_archive"] {
-		return 0, nil
+		return res, nil
 	}
-	if err := waitArchiveTenants(ctx, pool, scopes); err != nil {
-		return 0, err
+	if err := waitArchiveTenants(ctx, pool, c.Scopes); err != nil {
+		return res, err
 	}
-	return archivePass(ctx, pool, nil, clearCallArchiveSQL, scopes)
+	order := &archiveOrder{archiveDeletion: newArchiveDeletion("clear", c.TenantID, c.Stamp), covers: "scopes", scopes: c.Scopes}
+	res.Rows, err = archivePass(ctx, pool, nil, order, clearCallArchiveSQL, c.Scopes, c.TenantID)
+	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, order.archiveDeletion.id)
+	return res, err
 }
 
 // The archive gate of a tenant (#751 point 2): an advisory lock per tenant
@@ -269,8 +331,11 @@ func waitArchiveTenants(ctx context.Context, pool *pgxpool.Pool, scopes []string
 	return waitLockHolders(ctx, pool, "store: clear archive gate: inserts", archiveTenantHoldersSQL, scopes)
 }
 
-// clearCallArchiveSQL deletes the rows that name one of the scopes $1.
-const clearCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]` + archiveDrainTail
+// clearCallArchiveSQL deletes the rows that name one of the scopes $1 which
+// the tenant $2 still owns, as its erasure order does; with $2 empty the names
+// count, whoever owns them.
+const clearCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]
+    AND ($2 = '' OR a.scopes && ARRAY(SELECT ts.scope::text FROM context_tenant_scopes ts WHERE ts.tenant_id = NULLIF($2, '')::uuid AND ts.scope = ANY($1::text[])))` + archiveDrainTail
 
 // archiveOfBlocksSQL deletes every call archive row that shows one of the
 // blocks $1 — whichever scopes the row names: a block recorded in one scope
@@ -287,20 +352,32 @@ const archiveOfBlocksSQL = `DELETE FROM context_call_archive WHERE block_ids && 
 // after it in the same READ COMMITTED transaction; a row after it finds a
 // block gone and is not written. A schema before migration 204 has no
 // archive. It returns the rows deleted.
-func deleteArchiveOfBlocks(ctx context.Context, tx pgx.Tx, ids []string) (int64, error) {
+//
+// It writes the erasure order of ids for the deletion d itself
+// (call_archive_erasure.go), so no caller can leave it out, and takes the erase
+// lock itself. A caller that holds a lock on a block takes it before that one.
+func deleteArchiveOfBlocks(ctx context.Context, tx pgx.Tx, d archiveDeletion, ids []string) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	have, err := pruneExisting(ctx, tx, []string{"context_call_archive"})
+	have, err := pruneExisting(ctx, tx, []string{"context_call_archive", "context_call_archive_erasures"})
 	if err != nil {
 		return 0, err
 	}
 	if !have["context_call_archive"] {
 		return 0, nil
 	}
+	if err := holdEraseLock(ctx, tx); err != nil {
+		return 0, err
+	}
 	tag, err := tx.Exec(ctx, archiveOfBlocksSQL, ids)
 	if err != nil {
 		return 0, fmt.Errorf("store: delete the call archive rows of deleted blocks: %w", err)
+	}
+	if have["context_call_archive_erasures"] {
+		if err := d.orderBlocks(ctx, tx, ids); err != nil {
+			return 0, err
+		}
 	}
 	return tag.RowsAffected(), nil
 }
@@ -312,7 +389,9 @@ const countArchiveWithoutBlocksSQL = `SELECT count(*) FROM context_call_archive 
  WHERE a.scopes @> ARRAY[$1::text] AND a.block_ids IS NULL AND ` + archiveCallStart + ` <= $2`
 
 // countCallArchiveWithoutBlocks is the dry run's count of the rows above
-// (PurgeCounts.CallArchive); 0 on a schema before migration 204.
+// (PurgeCounts.CallArchive); 0 on a schema before migration 204. It looks for
+// rows to delete, so it holds the erase lock as the run does: beside a day that
+// is being dropped it would wait for a chunk that is gone afterwards.
 func countCallArchiveWithoutBlocks(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time) (int64, error) {
 	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
 	if err != nil {
@@ -322,10 +401,16 @@ func countCallArchiveWithoutBlocks(ctx context.Context, pool *pgxpool.Pool, scop
 		return 0, nil
 	}
 	var n int64
-	if err := pool.QueryRow(ctx, countArchiveWithoutBlocksSQL, scope, asOf).Scan(&n); err != nil {
-		return 0, fmt.Errorf("store: purge count call archive: %w", err)
-	}
-	return n, nil
+	err = pgxdb.Read(ctx, pool, pgxdb.At("store: purge count call archive"), func(tx pgx.Tx) error {
+		if err := holdEraseLock(ctx, tx); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, countArchiveWithoutBlocksSQL, scope, asOf).Scan(&n); err != nil {
+			return fmt.Errorf("store: purge count call archive: %w", err)
+		}
+		return nil
+	})
+	return n, err
 }
 
 // The archive gate of a scope (#716): an advisory lock per scope name that

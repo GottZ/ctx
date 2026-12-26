@@ -107,7 +107,7 @@ are clamped, unknown values fall back to the default.
 |-----|---------|-------------|
 | `ctx_base_url` | — | REST transport only: CTX server base URL (also `CTX_BASE_URL`, or `rest_base_url` in the section) |
 | `sensitivity_default` | `personal` | Sensitivity of plugin writes — automatic, `ctx_store` default, CLI (`credentials`/`personal`/`internal`/`public`) |
-| `prefetch_mode` | `query` | `query` (semantic, search fallback) or `search` (lightweight only) |
+| `prefetch_mode` | `query` | `query` (semantic, search fallback) or `search` (lightweight only). Only `search` recalls blocks of type `insight`, which ctx's query never ranks: where ctx leaves them out of a search that names no type (`search.leave_out_never_ranked`), a second search names them, for the places the first one left |
 | `max_prefetch_results` | `5` | Max blocks of the recall's query injected per turn (1–10); `prefetch_session_digest_results` can add up to its own value on top |
 | `prefetch_session_digest_results` | `3` | After the recall's query, a second one that sees only blocks of type `session-digest` adds up to this many of them that the first did not answer, behind the others (0–5; `0` = off). Sent only to a server that took a digest or fact write naming the type in this process, and not with `prefetch_untrusted: drop` or the type in `prefetch_types_exclude` |
 | `auto_recall` | `true` | Inject recalled context before each turn |
@@ -218,6 +218,12 @@ that names no type, `--all-types` included.
   it. Everything that shows the rows reads that (`client.of_session`) and notes it otherwise. Over MCP the argument is
   sent only where the registered schema declares it, so an older ctx gets no call it would refuse; one set back under a
   running Hermes refuses it once per client, and the search is repeated without it. The root `unknown` is not sent.
+- With `search.leave_out_never_ranked` on, ctx leaves the types its query never ranks (`checkpoint`, `insight`,
+  `system-meta`, `catalog`) out of a search that names no type, and says so: over REST in `filters.types_left_out`
+  (5.103.85 on), over MCP in the text of the answer, which is then an object with the rows in `results` (after
+  5.103.105). Both clients return it as `filters.types_left_out` (`client.types_left_out`), and `ctx_search` puts
+  `types_left_out` and a `types_note` in front of the rows (0.21.6, GottZ/ctx#342): the types ctx left out and those of
+  `prefetch_types_exclude` the tool sent without being asked. An answer of ctx that lists none is passed on as before.
 - `search` sends `types` (0.16.0, GottZ/ctx#342), over MCP too: a ctx server with #342 takes
   every registered type there. An older one refuses a type that retrieval never ranks
   (`block type "checkpoint" is not retrieval-visible`, or before ctx v5.8.0 the argument

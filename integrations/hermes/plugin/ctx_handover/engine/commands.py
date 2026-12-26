@@ -723,7 +723,7 @@ class Plugin:
         holder["job_id"] = job_id
         call.data["job_id"] = job_id
         if final is None or options.dry_run:
-            summary = state.summary or (surfaces.plan_summary(final) if final is not None else None)
+            summary = state.summary or (backend.presend_summary(final, job_id=job_id) if final is not None else None)
             if options.dry_run and summary is not None:
                 call.say(surfaces.render_plan(summary))
                 call.say("Dry run (--dry-run): nothing was locked or sent.")

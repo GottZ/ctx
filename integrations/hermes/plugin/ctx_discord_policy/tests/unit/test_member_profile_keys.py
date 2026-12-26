@@ -239,7 +239,7 @@ def _hermes_loads(monkeypatch, overlay) -> None:
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, **overlay})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, **overlay})
 
 
 READERS = {

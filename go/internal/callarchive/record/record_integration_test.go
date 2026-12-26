@@ -584,9 +584,9 @@ func TestRecordClearOfATenant(t *testing.T) {
 	if n := f.rows(t, `scopes = ARRAY['arch-cl1']`); n != 1 {
 		t.Fatalf("after the opt-out %d rows of the tenant, want its one old row (the opt-out deletes nothing)", n)
 	}
-	n, err := store.ClearCallArchive(context.Background(), f.pool, []string{"arch-cl1"})
-	if err != nil || n != 1 || f.rows(t, `true`) != 1 || f.rows(t, `scopes = ARRAY['arch-cl2']`) != 1 {
-		t.Errorf("clear: %d (err %v), %d rows left, want 1 deleted and B's row kept", n, err, f.rows(t, `true`))
+	n, err := store.ClearCallArchive(context.Background(), f.pool, store.ArchiveClear{Scopes: []string{"arch-cl1"}})
+	if err != nil || n.Rows != 1 || f.rows(t, `true`) != 1 || f.rows(t, `scopes = ARRAY['arch-cl2']`) != 1 {
+		t.Errorf("clear: %d (err %v), %d rows left, want 1 deleted and B's row kept", n.Rows, err, f.rows(t, `true`))
 	}
 }
 
@@ -652,7 +652,7 @@ func TestJanitorReadsYoungAndChangedChunks(t *testing.T) {
 
 	// A clear in the oldest chunk moves its counters: a later run reads it
 	// again and the sum follows.
-	if _, err := store.ClearCallArchive(ctx, f.pool, []string{"arch-jc-old"}); err != nil {
+	if _, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{"arch-jc-old"}}); err != nil {
 		t.Fatal(err)
 	}
 	want := total - 50*1000

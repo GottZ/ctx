@@ -79,7 +79,7 @@ func TestClearCallArchiveWaitsForItsOwnDatabaseOnly(t *testing.T) {
 		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		start := time.Now()
-		if _, err := store.ClearCallArchive(cctx, pool, scopes); err != nil {
+		if _, err := store.ClearCallArchive(cctx, pool, store.ArchiveClear{TenantID: tn.ID, Scopes: scopes}); err != nil {
 			t.Errorf("clear beside the gate of its tenant held in another database: %v after %s; want no wait for that database",
 				err, time.Since(start).Round(time.Millisecond))
 		}
@@ -90,7 +90,7 @@ func TestClearCallArchiveWaitsForItsOwnDatabaseOnly(t *testing.T) {
 		defer release()
 		cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
-		if _, err := store.ClearCallArchive(cctx, pool, scopes); err == nil {
+		if _, err := store.ClearCallArchive(cctx, pool, store.ArchiveClear{TenantID: tn.ID, Scopes: scopes}); err == nil {
 			t.Error("premise: a clear beside the gate of its tenant held in its own database returned without waiting for it")
 		}
 	})

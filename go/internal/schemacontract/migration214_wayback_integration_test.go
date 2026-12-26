@@ -46,8 +46,11 @@ func TestMigration214WayBack(t *testing.T) {
 	if taken, err := store.TakeArmTurn(ctx, pool, "six-hour janitor", store.ArmRun{}); err != nil || !taken {
 		t.Fatalf("a turn at 214: %t, %v", taken, err)
 	}
+	if _, err := pool.Exec(ctx, wayBack216(t)); err != nil {
+		t.Fatalf("way back of 216, which comes first: %v", err)
+	}
 	if _, err := pool.Exec(ctx, wayBack215(t)); err != nil {
-		t.Fatalf("way back of 215, which comes first: %v", err)
+		t.Fatalf("way back of 215, which comes next: %v", err)
 	}
 	for range 2 { // a second run of it finds nothing to do
 		if _, err := pool.Exec(ctx, wayBack); err != nil {

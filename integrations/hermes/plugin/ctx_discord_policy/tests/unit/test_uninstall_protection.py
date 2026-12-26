@@ -12,7 +12,7 @@ import json
 import pytest
 from unit.test_manage import BOT, OP, admitted, guild, world  # noqa: F401  (fixture)
 
-from dsp import manage
+from dsp import hermes_api, manage
 from dsp.managed.apply import Refused
 
 CATCH_ALL = "ctx_discord_policy:catch-all"
@@ -36,6 +36,13 @@ def closed(world):
 def test_with_only_the_operator_let_in_and_pairing_ruled_out_uninstall_goes_through(closed):
     manage.uninstall(BOT, by=OP, root=closed.root)
     assert CATCH_ALL not in _own(closed) and guild(closed)["state"] == "unbound"
+
+
+def test_approvals_that_cannot_be_read_count_as_somebody(closed):
+    """Also where Python calls them no file: 3.14 does for whatever it may not look at. Red on 4.2.15."""
+    (closed.root / "platforms" / "pairing" / "discord-approved.json").mkdir(parents=True)
+    with pytest.raises(Refused, match="pairing approvals .* cannot be read"):
+        manage.uninstall(BOT, by=OP, root=closed.root)
 
 
 def test_a_user_approved_by_pairing_keeps_uninstall_from_taking_the_catch_all_route(closed):
@@ -90,6 +97,18 @@ def test_a_role_left_in_the_allowlist_keeps_allow_all_users_from_counting(closed
     report = manage.uninstall(BOT, by=OP, root=closed.root, dry_run=True)
     assert any("role" in p and "does not manage" in p for p in report.problems), report.problems
     assert not any("allow_all_users" in p for p in report.problems), report.problems
+
+
+def test_an_allow_all_only_the_administrator_sets_counts(closed, monkeypatch):
+    """Hermes lays the administrator's managed configuration over the file (``hermes_api.as_loaded``)."""
+    cfg = closed.read("default")
+    cfg["discord"].pop("allow_from")
+    closed.write("default", cfg)
+    assert not any("allow_all_users" in p for p in manage.uninstall(BOT, by=OP, root=closed.root, dry_run=True).problems)
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, "allow_all_users": True})
+    with pytest.raises(Refused) as refused:
+        manage.uninstall(BOT, by=OP, root=closed.root)
+    assert any("everyone: allow_all_users" in p for p in refused.value.problems), refused.value.problems
 
 
 def test_allow_all_users_at_the_root_and_allowed_users_count(closed):

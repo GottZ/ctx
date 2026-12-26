@@ -59,7 +59,8 @@ func PutOAuthCode(ctx context.Context, pool *pgxpool.Pool, codeHash string, c OA
 //
 // grant decides on the taken row (nil: unknown or already taken). Its error is
 // returned unchanged and the code stays taken: a wrong verifier must not leave
-// the code for another try.
+// the code for another try, nor when its client leaves before the COMMIT
+// (refusalContext). A grant whose client leaves before the COMMIT is undone.
 func RedeemOAuthCode(ctx context.Context, pool *pgxpool.Pool, codeHash string, withRefresh bool, accessTTL, refreshTTL time.Duration, grant func(*OAuthCode) (OAuthToken, error)) (*TokenPair, error) {
 	var pair *TokenPair
 	var refused error
@@ -71,15 +72,20 @@ func RedeemOAuthCode(ctx context.Context, pool *pgxpool.Pool, codeHash string, w
 		tok, err := grant(code)
 		if err != nil {
 			refused = err
-			return nil //nolint:nilerr // the refusal is committed: it spends the code
+			rctx, cancel := refusalContext(ctx)
+			defer cancel()
+			if cerr := tx.Commit(rctx); cerr != nil {
+				return fmt.Errorf("oauth codes: redeem: commit refusal: %w", cerr)
+			}
+			return errTxCommitted
 		}
 		if withRefresh {
-			pair, err = mintTokenPair(ctx, tx, tok, accessTTL, refreshTTL)
+			pair, err = mintTokenPair(ctx, tx, tok, accessTTL, refreshTTL, nil)
 		} else {
 			pair, err = mintAccessToken(ctx, tx, tok, accessTTL)
 		}
 		return err
-	}); err != nil {
+	}); err != nil && !errors.Is(err, errTxCommitted) {
 		return nil, err
 	}
 	return pair, refused

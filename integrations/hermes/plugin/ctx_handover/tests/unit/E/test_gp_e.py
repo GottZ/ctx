@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import contracts, filetree, gitapply, gitops, gitpack, materialize
+from ctx_handover.engine import contracts, exchange, filetree, gitapply, gitops, gitpack, materialize
 from ctx_handover.engine.errors import BlockCorrupt, Cancelled, ConflictError
 from ctx_handover.engine.gitops import GitCommandError
 from ctx_handover.engine.ignore import IgnoreMatcher
@@ -459,23 +459,23 @@ def test_tree_update_whose_undo_fails_needs_attention(user_home, cfg, store, han
     (a backup cannot be moved back), the step must report ``needs_attention`` — not re-raise the first error as if
     the destination were untouched (the orchestration would then roll back the other steps and call it undone)."""
     _dest, state = _tree_update(user_home, cfg, store, handover_root, tmp_path)
-    real_link, real_move = os.link, filetree._move
+    real_link, real_place = os.link, exchange.place
     swaps = {"n": 0}
 
     def link(src, dst, *a, **kw):
-        if ".ctxh-gpe001" in os.fspath(src):
+        if ".ctxh-gpe001" in os.fsdecode(src):
             swaps["n"] += 1
             if swaps["n"] == 2:
                 raise OSError(errno.ENOSPC, "No space left on device")
         return real_link(src, dst, *a, **kw)
 
-    def move(src, dst, *expected):
-        if Path(src).parent == tmp_path / "backup":
+    def place(src, dst):
+        if Path(os.fsdecode(src)).parent == tmp_path / "backup":
             raise OSError(errno.EIO, "Input/output error")
-        return real_move(src, dst, *expected)
+        return real_place(src, dst)
 
     monkeypatch.setattr(os, "link", link)
-    monkeypatch.setattr(filetree, "_move", move)
+    monkeypatch.setattr(exchange, "place", place)
     with pytest.raises(ConflictError) as got:
         filetree.commit(state)
     monkeypatch.undo()

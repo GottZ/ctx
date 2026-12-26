@@ -185,12 +185,19 @@ def _serve(header: dict[str, Any], orders: queue.Queue, say: Any, memory: "_OutO
     plugin_log.propagate = False
     say({"stage": "loading Hermes"})
     from .. import hermes_api
-    from . import examine, seen
+    from . import admission, examine, seen
 
     leave_out = _code_folders(header)
     while True:
         order = json.loads(orders.get())
         _alarm(float(order["seconds"]))
+        if "admission" in order:
+            say({"stage": "asking Hermes who gets in"})
+            told = admission.answer(order)
+            memory.look()
+            say({"answer": told})
+            _alarm(0)
+            continue
         hermes_api.registered_toolsets(order.get("toolsets"))
         with seen.noting(leave_out) as notes:
             answer = examine.examine(order, lambda text: say({"stage": text}))

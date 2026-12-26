@@ -1027,6 +1027,23 @@ def context_unknown_text(entry: Mapping) -> str:
     return f"context window of {entry.get('model') or 'the model'} there unknown"
 
 
+def older_plugin_entry(value: Any) -> dict | None:
+    """D's ``presend_summary["older_plugin"]`` when it has its form — a non-empty ``version`` (``name`` optional) — else
+    None."""
+    if not isinstance(value, Mapping) or not (isinstance(value.get("version"), str) and value.get("version")):
+        return None
+    name = value.get("name")
+    return {"name": name if isinstance(name, str) and name else None, "version": value["version"]}
+
+
+def older_plugin_text(entry: Mapping) -> str:
+    name = entry.get("name") or "the other machine"
+    return (
+        f"{name} has ctx_handover {entry['version']}: before 0.1.9 a project that goes back to its folder can lose "
+        f"files there (update {name} first, or leave the folders out: --no-workspace, no --include of a folder)"
+    )
+
+
 def suspected_secrets(info: Mapping | None) -> list[str]:
     """Proposals the policy flagged as suspected secrets (R25): plan items with ``include == proposed`` whose
     ``reasons`` contain the exact element ``SUSPECTED_SECRET`` (X05, W126), plus the conductor's
@@ -1124,6 +1141,7 @@ def plan_summary(final: Any, presend: Mapping | None = None, *, instruction_file
         "context_unknown": context_unknown_entry(pre.get("context_unknown")),
         "include_refused": include_refused_entries(pre.get("include_refused")),
         "include_refused_more": _count(pre.get("include_refused_more")),
+        "older_plugin": older_plugin_entry(pre.get("older_plugin")),
         "item_list": item_list,
         "proposed": int(full.get("proposed") or 0),
         "conflicts": int(full.get("conflicts") or 0),
@@ -1173,6 +1191,9 @@ def confirm_question(summary: Mapping, peer: str | None) -> str:
     if refused:
         listed = _more(", ".join(_refused(e) for e in refused), _count(summary.get("include_refused_more")))
         folder += f"Named with --include but left out: {listed}. "
+    older = older_plugin_entry(summary.get("older_plugin"))
+    if older:
+        folder += f"Careful: {older_plugin_text(older)}. "
     return (
         f"Hand over to {peer or 'a handover file'}: {summary.get('items_count', 0)} items, "
         f"{human_bytes(summary.get('total_bytes', 0))}, {summary.get('proposed', 0)} proposed, "
@@ -1254,6 +1275,9 @@ def render_plan(summary: dict) -> str:
         lines += _bullets("Named with --include but left out:", [_refused(e) for e in refused], limit=len(refused))
         if _count(s.get("include_refused_more")):
             lines.append(f"  - … and {s['include_refused_more']} more")
+    older = older_plugin_entry(s.get("older_plugin"))
+    if older:
+        lines.append(f"Careful: {older_plugin_text(older)}.")
     lines += _bullets(
         "Proposed files that look like secrets (they stay here unless named with --include-secret <path>):",
         s.get("suspected_secrets") or (),
@@ -1303,6 +1327,9 @@ def render_presend(summary: dict, peer: str | None, mode: Mode | str) -> str:
     refused = include_refused_entries(s.get("include_refused"))
     if refused:
         extras.append(include_refused_text(refused, _count(s.get("include_refused_more"))))
+    older = older_plugin_entry(s.get("older_plugin"))
+    if older:
+        extras.append(older_plugin_text(older))
     return head + ("; " + "; ".join(extras) if extras else "") + "."
 
 
