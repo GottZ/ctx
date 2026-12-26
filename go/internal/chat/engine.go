@@ -298,6 +298,9 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 				// staged is the D-W6b ConfirmCard payload (nil → null for every
 				// read tool; the SPA treats null as "no card").
 				"staged": outcome.Staged,
+				// The session's level with this result: the card of a write
+				// staged before it shows the level its confirm stores at (#750).
+				"max_sensitivity": hwm,
 			}); serr != nil {
 				return serr
 			}

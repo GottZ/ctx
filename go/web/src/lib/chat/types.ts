@@ -158,6 +158,7 @@ export interface ToolResultEvent {
   summary: string
   blocks: ToolResultBlock[] | null
   staged?: StagedWriteInfo | null
+  max_sensitivity?: Sensitivity // the session's level with this result
 }
 
 // Source: POST /api/confirm (handler/confirm.go, D-W6b; op since D-W6c).

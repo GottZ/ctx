@@ -15,7 +15,7 @@
   let { store }: { store: ChatStore } = $props()
 
   const items = $derived(buildRenderItems(store.messages))
-  const conversation = $derived(conversationLevel(store.messages))
+  const conversation = $derived(conversationLevel(store))
   const live = $derived(store.streaming || store.liveAssistant !== '' || store.liveTools.length > 0)
 
   let scroller = $state<HTMLElement | null>(null)

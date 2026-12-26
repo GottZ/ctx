@@ -12,6 +12,7 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -775,11 +776,12 @@ var updateToolDef = llm.ToolDef{Type: "function", Function: llm.ToolDefFunction{
 // as a normal OK=false tool outcome (the model self-corrects, §3.7). On
 // success the outcome content tells the model the write awaits the USER's
 // confirmation, and Staged carries the card payload for the UI. The outcome
-// is as sensitive as the text the model wrote, which the assistant message
-// before it holds already, and what the card adds (TargetSensitivity). The
-// level the block will have is not its measure: the default for new blocks
-// says nothing about this text, and would raise the conversation, and with it
-// every later write of it, to that default (issue #750).
+// is as sensitive as the text the model wrote (StageLevel.Floor), which the
+// assistant message before it holds already, and what the card adds
+// (TargetSensitivity). The level the block will have is not its measure: the
+// default for new blocks says nothing about this text, and would raise the
+// conversation, and with it every later write of it, to that default (issue
+// #750).
 func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutcome {
 	if ex.stage == nil {
 		return errOutcome("ctx_store is not available")
@@ -811,7 +813,7 @@ func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutco
 			"staged": staged,
 			"note":   "Write staged, NOT saved yet. The user must confirm the card shown in the UI. Tell the user to confirm or dismiss it; do not call ctx_store again for this content.",
 		}),
-		Sensitivity: backends.MaxSensitivity(ex.level, backends.Sensitivity(staged.TargetSensitivity)),
+		Sensitivity: backends.MaxSensitivity(level.Floor(), backends.Sensitivity(staged.TargetSensitivity)),
 		OK:          true,
 		Summary:     "staged — awaiting user confirmation",
 		Staged:      staged,
@@ -825,7 +827,8 @@ func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutco
 // an unknown one), raised to its scope's floor (issue #750): the staged card
 // carries the target's category, title and scope for every field the update
 // leaves alone, and the engine writes this content with this sensitivity
-// into history and the turn maximum (§9h).
+// into history and the turn maximum (§9h). A higher level the model named says
+// what its text is, and counts as it does for a store.
 func (ex *Executor) runUpdate(ctx context.Context, raw json.RawMessage) ToolOutcome {
 	if ex.stage == nil {
 		return errOutcome("ctx_update is not available")
@@ -861,7 +864,7 @@ func (ex *Executor) runUpdate(ctx context.Context, raw json.RawMessage) ToolOutc
 			"staged": staged,
 			"note":   "Update staged, NOT applied yet. The user must confirm the card shown in the UI. Tell the user to confirm or dismiss it; do not call ctx_update again for this change.",
 		}),
-		Sensitivity: ex.floored(ctx, backends.MaxSensitivity(backends.SensPublic, backends.Sensitivity(staged.TargetSensitivity)), staged.Scope),
+		Sensitivity: ex.floored(ctx, backends.MaxSensitivity(cmp.Or(level.Named, backends.SensPublic), backends.Sensitivity(staged.TargetSensitivity)), staged.Scope),
 		OK:          true,
 		Summary:     "staged update — awaiting user confirmation",
 		Staged:      staged,

@@ -136,14 +136,27 @@ func TestStagedWritesCarryTheLevelOfTheConversation(t *testing.T) {
 			t.Errorf("floor of a conversation at %q with %q named = %s, want %s", c.conversation, c.named, got, c.floor)
 		}
 	}
-	for _, c := range []struct{ conversation, shown, want string }{
-		{"internal", "public", "internal"}, {"internal", "credentials", "credentials"}, {"public", "", "credentials"},
+	// The model that names a level says what its text is: the next model call,
+	// which is sent that text, is routed at it.
+	for _, c := range []struct{ tool, conversation, shown, named, want string }{
+		{"ctx_store", "internal", "public", "", "internal"},
+		{"ctx_store", "internal", "credentials", "", "credentials"},
+		{"ctx_store", "public", "", "", "credentials"},
+		{"ctx_store", "internal", "public", "credentials", "credentials"},
+		{"ctx_store", "internal", "public", "public", "internal"},
+		{"ctx_update", "internal", "public", "", "public"},
+		{"ctx_update", "internal", "public", "credentials", "credentials"},
+		{"ctx_update", "internal", "personal", "public", "personal"},
 	} {
+		args := ""
+		if c.named != "" {
+			args = `,"sensitivity":"` + c.named + `"`
+		}
 		fs := &fakeStage{staged: &StagedWrite{Sensitivity: "credentials", TargetSensitivity: c.shown}}
 		out := NewExecutor(nil, &unitFakeQuery{}, 0).WithStage(fs).At(backends.Sensitivity(c.conversation), "s1").
-			Run(context.Background(), "", nil, "key1", storeCall(`{"category":"c","title":"t","content":"x"}`))
+			Run(context.Background(), "", nil, "key1", calls[c.tool](args))
 		if string(out.Sensitivity) != c.want {
-			t.Errorf("a store of a conversation at %s whose card shows %q: outcome %s, want %s", c.conversation, c.shown, out.Sensitivity, c.want)
+			t.Errorf("%s of a conversation at %s, card %q, named %q: outcome %s, want %s", c.tool, c.conversation, c.shown, c.named, out.Sensitivity, c.want)
 		}
 	}
 }

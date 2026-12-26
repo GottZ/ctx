@@ -286,13 +286,31 @@ func TestWebChatWritesTakeTheLevelOfTheirConversation(t *testing.T) {
 		defer f.setFloor(t, f.admin, map[string]string{}, tfrHome)
 		f.want(t, one(t, cwlGet(low), cwlStore(f.title("floored"), nil)), personal, "derived", internal)
 	})
+	t.Run("a_named_level_routes_the_next_call", func(t *testing.T) {
+		// The text is sent to the model again with the result of its store: a row
+		// that takes no credentials got the first call and gets no second one.
+		h := wcsHandler(t, f.tfrFixture, f.cs, wcsRow("low", cwlModel(t, cwlStore(f.title("named"), map[string]any{"sensitivity": "credentials"})), backends.TrustNoCredentials, 1))
+		body := wcsTurn(t, h, f.key, "")
+		if len(wcsEvents(t, body, "tool_result")) != 1 || len(wcsEvents(t, body, "backend")) != 1 || !strings.Contains(body, `"code":"no_eligible_backend"`) {
+			t.Errorf("want one model call, one result and no eligible backend after it:\n%s", body)
+		}
+	})
 	t.Run("written_beside_the_read", func(t *testing.T) {
 		// One answer that reads the credentials block and stores: the text was
 		// written without it, and the card says so. The conversation has it by
 		// the time of the confirm, and the higher of the two holds.
-		card := one(t, append(cwlStore(f.title("beside"), nil), cwlGet(secret)...))
+		h := wcsHandler(t, f.tfrFixture, f.cs, wcsRow("f", cwlModel(t, append(cwlStore(f.title("beside"), nil), cwlGet(secret)...)), backends.TrustFull, 1))
+		results := wcsEvents(t, wcsTurn(t, h, f.key, ""), "tool_result")
+		if len(results) != 2 {
+			t.Fatalf("premise: results %v, want 2", results)
+		}
+		card := results[0]["staged"].(map[string]any)
 		if card["sensitivity"] != string(internal) {
 			t.Errorf("the card says %v, want internal", card["sensitivity"])
+		}
+		// The web UI raises the card by the level each result names.
+		if a, b := results[0]["max_sensitivity"], results[1]["max_sensitivity"]; a != string(public) || b != string(credentials) {
+			t.Errorf("the results put the conversation at %v and %v, want public and credentials", a, b)
 		}
 		if b := f.confirm(t, card); b["sensitivity"] != string(credentials) {
 			t.Errorf("confirmed at %v, want credentials", b["sensitivity"])
@@ -467,8 +485,9 @@ func TestWritesOutsideTheWebChatKeepTheirLevels(t *testing.T) {
 	for name, uctx := range map[string]context.Context{"mcp": plain, "mcp_staged": confirming} {
 		t.Run("update_"+name, func(t *testing.T) {
 			id, title := f.put(t, backends.SensPublic)
-			if _, _, err := mcpUpdateHandler(cfg)(uctx, nil, updateInput{ID: id, Content: &text}); err != nil {
-				t.Fatal(err)
+			// A staged update answers as an error by design (mcpStageUpdate).
+			if res, _, err := mcpUpdateHandler(cfg)(uctx, nil, updateInput{ID: id, Content: &text}); err != nil || res.IsError != (name == "mcp_staged") {
+				t.Fatalf("update: %v %+v", err, res)
 			}
 			if name == "mcp_staged" {
 				confirmLast(t)
@@ -478,4 +497,17 @@ func TestWritesOutsideTheWebChatKeepTheirLevels(t *testing.T) {
 			}
 		})
 	}
+	t.Run("update_rest", func(t *testing.T) {
+		id, title := f.put(t, backends.SensPublic)
+		raw, _ := json.Marshal(map[string]any{"action": "update", "id": id, "data": map[string]any{"content": text}})
+		req := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(string(raw))).WithContext(plain)
+		w := httptest.NewRecorder()
+		NewManageHandler(f.pool, nil, nil, backends.NewPool(f.pool, nil), nil, nil, nil, f.reg).HandleManage(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("update: %d %s", w.Code, w.Body.String())
+		}
+		if l, s := levelOf(t, title); l != "public" || s != "manual" {
+			t.Errorf("an updated block is at %s by %s, want public by manual", l, s)
+		}
+	})
 }

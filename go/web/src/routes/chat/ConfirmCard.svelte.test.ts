@@ -3,8 +3,14 @@
 // (refused, expired, executed). The click itself is out of reach of a server
 // render, so the rule is a function (see VaultForm.svelte.test.ts).
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+
+// The thread's messages are not under test, and their sanitizer needs a DOM.
+vi.mock('../../lib/markdown/markdown', () => ({ renderMarkdown: (s: string) => s }))
+
 import { render } from 'svelte/server'
+import { ChatStore } from '../../lib/chat/store.svelte'
+import MessageList from './MessageList.svelte'
 import ConfirmCard, { phaseAfterFailure } from './ConfirmCard.svelte'
 
 describe('phaseAfterFailure', () => {
@@ -47,5 +53,27 @@ describe('the level on the card', () => {
     const t = text(sensitivity, without, conversation)
     expect(t).toContain('sensitivity credentials')
     expect(t).toContain('The level of this conversation; without it the block would be at internal.')
+  })
+
+  it('the thread hands every card the level of its conversation, stored or in view', () => {
+    const staged = {
+      payload_hash: '0123456789abcdef', op: 'store', scope: 's', category: 'c', title: 't', content_preview: '', content_chars: 0,
+      expires_at: null, sensitivity: 'internal',
+    }
+    const thread = (store: ChatStore): string => render(MessageList, { props: { store } }).body.replace(/<[^>]*>/g, '')
+    const stored = new ChatStore(() => null)
+    stored.messages = [
+      { seq: 1, role: 'assistant', content: '', sensitivity: 'public', created_at: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ctx_store', arguments: '{}' } }] },
+      { seq: 2, role: 'tool', content: JSON.stringify({ staged }), sensitivity: 'public', tool_call_id: 'c1', tool_name: 'ctx_store', created_at: '' },
+      { seq: 3, role: 'user', content: 'q', sensitivity: 'credentials', created_at: '' },
+    ]
+    expect(thread(stored)).toContain('sensitivity credentials')
+    const live = new ChatStore(() => null)
+    const result = { iteration: 1, ok: true, duration_ms: 1, chars: 1, truncated: false, summary: '', blocks: [] }
+    live.liveTools = [
+      { iteration: 1, id: 'c1', name: 'ctx_store', result: { ...result, id: 'c1', name: 'ctx_store', staged } },
+      { iteration: 1, id: 'c2', name: 'ctx_get', result: { ...result, id: 'c2', name: 'ctx_get', max_sensitivity: 'credentials' } },
+    ]
+    expect(thread(live)).toContain('sensitivity credentials')
   })
 })

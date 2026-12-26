@@ -21,10 +21,9 @@ import (
 //   - Metadata map keys are sorted by encoding/json itself (maps marshal in
 //     sorted key order, recursively) — no hand-rolled walker needed.
 //   - The hash BINDS the resolved post-gate sensitivity (value + manual +
-//     detector, and the floor of a web-chat write): a confirm can never
-//     execute under a lower classification than the card promised, and only a
-//     web-chat write whose conversation rose since under a higher one
-//     (SensitivityFloor).
+//     detector, and the floor of a web-chat write): a confirm executes this
+//     classification and no other, but for the floor, which it can raise and
+//     never lower (SensitivityFloor).
 //
 // JSONB lesson (D-W1, pending_write_integration_test.go): the hash is formed
 // over THIS client-side canonical serialization, NEVER over bytes read back

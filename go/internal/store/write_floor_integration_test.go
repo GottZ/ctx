@@ -106,6 +106,14 @@ func TestWriteFloor(t *testing.T) {
 			_, l, s := upsert(t, title, "new text", sens)
 			check(t, l, s)
 		})
+		t.Run("conflict_"+c.name, func(t *testing.T) { // the block came to be after the upsert looked for it
+			_, title := at(t, c.had, c.hadSource)
+			b, err := store.UpsertOnConflictForTest(ctx, pool, "wf", title, "new text", nil, nil, "private", false, sens, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, b.Sensitivity, b.SensitivitySource)
+		})
 		t.Run("update_"+c.name, func(t *testing.T) {
 			id, _ := at(t, c.had, c.hadSource)
 			b, _, err := store.UpdateBlock(ctx, pool, id, store.UpdateBlockData{Tags: []string{"new"}, SensitivityFloor: backends.Sensitivity(c.floor)}, []string{"private"})
