@@ -954,14 +954,16 @@ def _slot_names(rels: Sequence[bytes], group: Mapping[bytes, companions.Group]) 
     (``b0000001`` and ``b0000001-wal``, a LevelDB a folder): whoever opens the first one finds the others."""
     number: dict[companions.Group, int] = {}
     names: dict[bytes, str] = {}
+    taken: set[str] = set()
     for rel in rels:
         one = group[rel]
         base = f"b{number.setdefault(one, len(number) + 1):07d}"
         end = os.fsdecode(companions.ending(rel))
         name = f"{base}/{os.path.basename(os.fsdecode(rel))}" if not one[1] else base + end
-        if name in names.values():  # two names that differ in upper and lower case only
+        if name in taken:  # two names that differ in upper and lower case only
             name = f"b{len(rels) + len(names) + 1:07d}{end}"
         names[rel] = name
+        taken.add(name)
     return names
 
 
@@ -1349,6 +1351,11 @@ def _part(state: TreeApplyState, final: Path, slot: Path, was: companions.Stamp 
     return exchange.Part(_rel(state, final), os.fsencode(final), os.fsencode(slot), was)
 
 
+def _tidy(state: TreeApplyState) -> None:
+    names = (_slots(state), {final: temp for temp, final in state.staged})
+    exchange.tidy(_part(state, final, slot) for some in names for final, slot in some.items())
+
+
 def _databases(state: TreeApplyState) -> list[list[Path]]:
     """The files of this step that make up a database, those of each one together. Every other file is on its own."""
     slots = _slots(state)
@@ -1464,7 +1471,7 @@ def commit(state: TreeApplyState) -> dict:
         _undo_update(state)
         raise prepared_by_older(state.dest)
     expected = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
-    exchange.tidy(_part(state, final, slot) for final, slot in _slots(state).items())
+    _tidy(state)
     _let_go(state)
     pending = [(final, backup) for final, backup in state.backups if not os.path.lexists(backup)]
     backed, waiting = dict(state.backups), {final for final, _ in pending}
@@ -1561,7 +1568,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     temps = {final: temp for temp, final in state.staged}
     held, slots = _held(state), _slots(state)
     originals = {p: (size, mtime, ino) for p, size, mtime, ino in (*state.expect, *state.partners)}
-    exchange.tidy(_part(state, final, slot) for some in (slots, temps) for final, slot in some.items())
+    _tidy(state)
     written: set[Path] = set()  # what is there now is this step's file
     for final, temp in temps.items():
         # a staged name still there next to it: linked in and not yet removed (X11)

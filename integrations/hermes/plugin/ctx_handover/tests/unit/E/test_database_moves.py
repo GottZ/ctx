@@ -93,14 +93,23 @@ def _numbers(path: Path, tmp: Path) -> set[int]:
 
 
 def _read(path: Path, tmp: Path) -> set | None:
-    return _rows(path, tmp) if path.exists() else None
+    if not path.exists():
+        return None
+    try:
+        return _rows(path, tmp)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):  # a program has just made it
+            return set()
+        raise
 
 
 class _Case:
-    """One return of a project with a database, made anew for every point."""
+    """One return of a project with a database, made anew for every point. ``tracked``: git knows the database, and it
+    is as in the last commit."""
 
-    def __init__(self, make, kind: ItemKind, tmp: Path, parts: str):
+    def __init__(self, make, kind: ItemKind, tmp: Path, parts: str, tracked: bool = False):
         self.base, self.kind, self.tmp, self.parts, self.made = make(kind), kind, tmp, parts, 0
+        self.tracked = tracked
 
     def ready(self) -> Trip:
         self.made += 1
@@ -121,6 +130,8 @@ class _Case:
             con.close()
         else:
             _left_by_a_crash(self.db)
+        if self.tracked:
+            RepoBuilder(t.a).commit_all("two")
         t.go()
         there = t.b / "data/app.db"
         if self.parts == "only the log":
@@ -156,7 +167,7 @@ class _Case:
         if ours in (self.before, edited):
             return
         found = [Path(p) for p in re.findall(r"/[^\s,)]+", told.partition("from before")[2])]
-        copies = [_rows(p, self.here) for p in found if p.exists() and p.read_bytes()[:6] == b"SQLite"]
+        copies = [_rows(p, self.here) for p in found if p.is_file() and p.read_bytes()[:6] == b"SQLite"]
         assert self.before in copies, f"{where}: the version from before is not where the message says ({told})"
 
 
@@ -243,6 +254,8 @@ def test_the_plugin_dies_between_any_two_moves(trip, tmp_path, monkeypatch, kind
         if then != "goes on" and told is None:
             told = ""
         case.holds(t, again, told, saved, f"died before move {at}")
+        if since == "nobody":  # there is nothing to tell
+            assert not told, f"died before move {at}: {told}"
         shutil.rmtree(case.here)
     assert at > 3
 

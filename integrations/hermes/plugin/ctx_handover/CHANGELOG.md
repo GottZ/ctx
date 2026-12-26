@@ -1,9 +1,31 @@
 # Changelog
 
+## 0.1.14
+
+- **A stop in the middle of a return never takes the log away from a database that is in use.** 0.1.13 gives the log a
+  second name before the database leaves. When Hermes was stopped right there (a few microseconds, in a repository), the
+  next start took the second name for a sign that the database had gone, and removed the log from its place. A program
+  that had opened the database in the meantime and kept it open went on with files that were no longer there: what it had
+  saved was gone, without a message. Now only the database itself says whether it has left its place.
+- Two more stops had the same mistake. In a folder without git, while a return was being taken back: the log of the
+  version that had arrived came back beside a database a program had made there since, and that one could not be read any
+  more. In a repository, at the same moment: a database that was copied there got the log from before.
+- **A program that made an empty database and still has it open** keeps it, also when the return is taken back twice
+  (repositories, databases git tracks). git leaves an empty file too when it is killed, and the plugin took one for the
+  other.
+- **The message names the version from before of a database also when it is in the last commit.** The return was taken
+  back without a word, and what lay at the place was the version of the program.
+- When the project and the Hermes folder are on different disks: a stop while a database was being copied ended the next
+  start with `KeyError`.
+- Taking a return back right after a stop no longer ends with git's "Entry … not uptodate" and a second attempt.
+- Preparing a return with tens of thousands of replaced files in a folder without git took time that grew with their
+  square: 30 000 files 24 s, now 2 s.
+
 ## 0.1.13
 
-- **A program never finds a database here without its log**, whatever moment of a return it opens it in, also after the
-  plugin was stopped in the middle. 0.1.12 took the log out of its place before the database. A program that opened the
+- **A program never finds a database here without its log**, whatever moment of a return it opens it in. (After the
+  plugin was stopped in the middle this holds from 0.1.14 on: at three points 0.1.13 drew the wrong conclusion from what
+  it found.) 0.1.12 took the log out of its place before the database. A program that opened the
   database in between saw it without what was written last. When it wrote to it then, the return stopped and the log came
   back beside a database that had changed: what the program had saved was gone, or the database could not be read any
   more. That took a write-ahead log that had travelled too, and a program in a moment that is very short in a repository

@@ -11,6 +11,10 @@ So the order is one in which everybody finds the whole database or none, at ever
   program that has it looks for the log by its name, now or later: the database goes back, its log has never been away.
 * There (``put``): the log first, with a second name until the database has followed.
 
+After a crash the names tell what had happened, so they say it at every moment: **a database is in its slot when it has
+left its place, and only then**. Another disk needs a copy, and that has a name of its own until the database has gone
+(``tidy``). A log in a slot says nothing: it may be the second name of one that is at its place beside its database.
+
 ``filetree`` (folders without git) and ``gitapply`` (repositories) move databases with this only; ``companions`` says
 what belongs to one."""
 
@@ -23,7 +27,7 @@ import os
 import shutil
 import stat
 import sys
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 
 from . import companions
@@ -52,6 +56,35 @@ def _copied(name: bytes) -> bytes:
     return os.path.join(folder, b"." + base + b".ctxh-copy")
 
 
+def _kept(name: bytes) -> bytes:
+    """The same for the copy ``keep`` leaves in a slot."""
+    folder, base = os.path.split(name)
+    return os.path.join(folder, b"." + base + b".ctxh-kept")
+
+
+def _half(name: bytes) -> bytes:
+    """The same for a copy that is not complete."""
+    folder, base = os.path.split(name)
+    return os.path.join(folder, b"." + base + b".ctxh-part")
+
+
+_NAMES = (b".ctxh-moved", b".ctxh-copy", b".ctxh-copy.part", b".ctxh-kept", b".ctxh-part")
+
+
+def meant(name: bytes) -> bytes:
+    """The file for which one of the names above stands, ``name`` itself when it is none of them."""
+    folder, base = os.path.split(name)
+    while base.startswith(b".") and base.endswith(_NAMES):
+        base = base[1 : base.rindex(b".ctxh-")]
+    return os.path.join(folder, base)
+
+
+def _drop(*names: bytes) -> None:
+    for name in names:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
+
+
 def _inode(name: bytes) -> tuple[int, int]:
     st = os.lstat(name)
     return st.st_dev, st.st_ino
@@ -73,9 +106,8 @@ def same(a: bytes | os.PathLike, b: bytes | os.PathLike) -> bool:
 
 def _copy(src: bytes, dst: bytes) -> None:
     """``dst`` is there when it is complete."""
-    part = dst + b".part"
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(part)
+    part = _half(dst)
+    _drop(part)
     if os.path.islink(src):
         os.symlink(os.readlink(src), part)
         os.utime(part, ns=(os.lstat(src).st_mtime_ns,) * 2, follow_symlinks=False)
@@ -111,8 +143,24 @@ def place(src: bytes, dst: bytes) -> None:
                 raise
         else:
             return
-        _place_copy(src, dst)
+        _place_across(src, dst)
+        return
     os.unlink(src)
+
+
+def _place_across(src: bytes, dst: bytes) -> None:
+    """``place`` from another disk. ``src`` has lost its name when ``dst`` appears: a program may write to that one at
+    once, and then nothing but the names says that it is the same file."""
+    copy, gone = _copied(dst), _near(src)
+    _copy(src, copy)
+    os.rename(src, gone)
+    try:
+        place(copy, dst)
+    except FileExistsError:
+        os.rename(gone, src)
+        os.unlink(copy)
+        raise
+    os.unlink(gone)
 
 
 def _place_copy(src: bytes, dst: bytes) -> None:
@@ -141,20 +189,44 @@ def leave(name: bytes, other: bytes) -> None:
 
 def tidy(parts: Iterable[Part]) -> None:
     """Finish what a run that died had in its hands, before anybody looks at the places: a file between its two names,
-    or a database half way to another disk."""
+    or a database half way to another disk. After that a database is in its slot when it has left its place, and only
+    then. ``parts``: with every slot a file may have."""
+    slots: dict[bytes, list[bytes]] = {}
     for p in parts:
-        near = _near(p.place)
-        for name in (_copied(p.place), _copied(p.place) + b".part"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(name)
-        if not os.path.lexists(near):
-            continue
-        free = not os.path.lexists(p.place)
-        safe = any(same(near, name) for name in (p.slot, p.place))
-        if free and (not safe or companions.still_open(near)):  # a program goes on with the file itself
-            os.rename(near, p.place)
-        elif safe:
-            os.unlink(near)
+        slots.setdefault(p.place, []).append(p.slot)
+    left = set(_unfinished({os.path.dirname(name) for there, some in slots.items() for name in (there, *some)}))
+    for there, some in slots.items() if left else ():
+        copy, near = _copied(there), _near(there)
+        for slot in some:
+            gone, kept = _near(slot), _kept(slot)
+            if gone in left:  # ``_place_across``: it has arrived when its copy has lost the other name
+                arrived = os.path.lexists(there) and (copy not in left or _inode(copy) == _inode(there))
+                os.unlink(gone) if arrived else os.rename(gone, slot)
+            if kept in left:  # ``keep``
+                os.unlink(kept) if os.path.lexists(slot) else os.rename(kept, slot)
+        if near in left:
+            free, known = not os.path.lexists(there), [name for name in (*some, there) if same(near, name)]
+            twice = any(_inode(near) == _inode(name) for name in known)
+            half = [slot for slot in some if _copied(slot) in left]  # it was leaving for this one
+            # a program goes on with the file itself, and that may be this one
+            if free and not twice and (not known or companions.still_open(near)):
+                os.rename(near, there)
+            elif known:
+                os.unlink(near)
+            elif half:  # its place is taken: it has left
+                _copy(near, half[0])
+                os.unlink(near)
+        for name in (there, *some):
+            for spare in (_copied(name), _half(name), _half(_copied(name)), _copied(name) + b".part"):  # (0.1.13)
+                if spare in left:
+                    os.unlink(spare)
+
+
+def _unfinished(folders: Iterable[bytes]) -> Iterator[bytes]:
+    """What lies in ``folders`` under one of the names of this module."""
+    for folder in folders:
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            yield from (os.path.join(folder, n) for n in os.listdir(folder or b".") if meant(n) != n)
 
 
 def clear(p: Part) -> bool:
@@ -186,8 +258,8 @@ def _in_two(parts: Iterable[Part]) -> tuple[list[Part], list[Part]]:
 
 
 def _aside(p: Part) -> bytes:
-    """Take the database from its place. Returns where it is now: in its slot, or, when that is on another disk and has
-    a copy, beside its place."""
+    """Take the database from its place. Returns where it is now: in its slot, or, when that is on another disk, beside
+    its place. The copy gets the name of the slot later (``take``): the database can still go back."""
     if _twice(p):
         os.unlink(p.place)  # two names of one file: a rename would leave both
         return p.slot
@@ -197,7 +269,7 @@ def _aside(p: Part) -> bytes:
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
-    _copy(p.place, p.slot)
+    _copy(p.place, _copied(p.slot))
     os.rename(p.place, _near(p.place))
     return _near(p.place)
 
@@ -247,17 +319,20 @@ def take(parts: Collection[Part]) -> bytes | None:
         _back(ways)
         raise
     if stop is not None and _back(ways):  # and its log has never been away, whatever became of it
+        _drop(*(_copied(p.slot) for p, _ in ways))
         for p in logs:
             if p.slot not in before:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(p.slot)
         return stop
+    across = [(p, way) for p, way in ways if way != p.slot]
+    for p, _ in across:
+        os.replace(_copied(p.slot), p.slot)
     for p in logs:
         if os.path.lexists(p.place) and same(p.place, p.slot):
             leave(p.place, p.slot)
-    for p, way in ways:
-        if way != p.slot:
-            os.unlink(way)
+    for _, way in across:
+        os.unlink(way)
     return stop
 
 
@@ -302,7 +377,7 @@ def put(parts: Collection[Part]) -> None:
             done.append(p)
     except FileExistsError:
         for p in done:
-            os.rename(p.place, p.slot)
+            place(p.place, p.slot)
         for p in begun:
             if os.path.lexists(p.place) and same(p.place, p.slot):
                 leave(p.place, p.slot)
@@ -316,7 +391,7 @@ def keep(parts: Iterable[Part]) -> None:
     """Move databases from their slots to their places, for the program that goes on with them there, and leave a copy
     in the slots: beside a log that has to stay there it is what lay here before."""
     for p in parts:
-        spare = p.slot + b".kept"
+        spare = _kept(p.slot)
         _copy(p.slot, spare)
         try:
             place(p.slot, p.place)
