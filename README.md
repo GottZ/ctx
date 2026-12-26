@@ -99,7 +99,7 @@ There are four ways in:
   bge-reranker-v2-m3 reranker. None of them is required.
 - **For the CLI:** Linux or macOS on amd64 or arm64, or Windows on amd64. To check the download, the GitHub CLI
   (`gh`), signed in with `gh auth login`, or the provenance file of the release (below). Building from source
-  needs Go 1.27.
+  needs Go 1.27.2 or later.
 
 What does not work, or only partly:
 
@@ -375,8 +375,11 @@ Three plugins for [Hermes](https://github.com/NousResearch/hermes-agent) live in
   and rerank calls (the texts of the blocks they embed and the vectors), and, for a `/v1` consumer whose requests are
   recorded (`record_bodies`), of every call ctx makes to a backend for it (what ctx sent and what the backend
   answered, vectors included), byte for byte and backend keys included, for 30 days (`archive.retention_days`);
-  deleting a web chat session leaves its calls there
-  ([operations](docs/operations.md#the-call-archive-context_call_archive-and-ctx-callarchive)).
+  deleting a web chat session leaves its calls there; on a server admin's command a day of it is
+  packed into a file, in a directory you name (`CTX_ARCHIVE_COLD_DIR`; unset, there is none), and on a second command
+  taken out of the table; such a file stays until you delete it, and a deletion reaches it on a further command
+  ([operations](docs/operations.md#the-call-archive-context_call_archive-and-ctx-callarchive)). Of every purge, archive
+  clear and tenant delete, the ids of the deleted blocks and the names of the scopes, kept as the record of the deletion.
 - **Background work, server:** embeddings and duplicate checks for new blocks; on days with new activity, a daily
   report at 03:00 per tenant, written by the chat model and saved as a block; Dream Mode, on a new installation from
   the start, on an upgraded one as it was.

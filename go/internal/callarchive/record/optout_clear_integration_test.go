@@ -61,8 +61,8 @@ func TestOptOutAndClearBesideAWaitingRow(t *testing.T) {
 	}
 	done := make(chan cleared, 1)
 	go func() {
-		n, err := store.ClearCallArchive(ctx, f.pool, scopes)
-		done <- cleared{n, err}
+		n, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: scopes})
+		done <- cleared{n.Rows, err}
 	}()
 	// A row of the same tenant that comes while the clear waits reads the
 	// opt-out and is not written — without waiting for the clear (a clear

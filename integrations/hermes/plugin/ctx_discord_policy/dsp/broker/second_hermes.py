@@ -45,7 +45,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, NamedTuple, Opti
 
 from . import confine
 from .inside import ORDERS
-from .keeper import TOO_DEEP, WEIGH, _free, adopt_orphans, end_strays, nearly_full, regain, weigh
+from .keeper import TOO_DEEP, WEIGH, _free, adopt_orphans, end_strays, given_out, nearly_full, regain, weigh
 from .runs import Runs
 from .settings import GIB, Settings
 
@@ -63,6 +63,7 @@ MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOT
 PROCESSES = 71          # of one with ten answers at once (settings.py)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
 TRY_AGAIN = 75          # how Hermes ends itself where its event loop got nowhere for long: "restart me" (EX_TEMPFAIL)
+NO_MEMORY = 71          # how the plugin in it ends it where it can answer nobody any more for want of memory (dsp/second/memory.py)
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
 
@@ -252,43 +253,83 @@ class Port:
     neither for a connection nor for a program that asks for any, and lets in beside it who asks for this one and sets
     ``SO_REUSEADDR``, as Hermes does. Another second Hermes that did the same is stopped by Landlock and the filter
     (``confine.py``), and any other program would have to mean it. Where one is there all the same, the next start gets
-    another port. (Elsewhere none can be kept like that, and each start gets one of its own.)"""
+    another port: the one that is kept beside the first for that (``spare``). Those that run were shut out from both when
+    they started (:meth:`all`), and nothing can be added to that later. (Elsewhere none can be kept like that, and each
+    start gets one of its own.)"""
 
     def __init__(self) -> None:
         self.number, self._kept = 0, None               # type: int, Optional[socket.socket]
+        self.spare, self._spare = 0, None               # type: int, Optional[socket.socket]
 
     def take(self) -> int:
         """Raises ``OSError`` where the machine has none left."""
+        if self._spare is None or self.lost(self.spare):
+            _close(self._spare)
+            self.spare, self._spare = 0, None
         if self._kept is None or self.lost():
-            self.let_go()
-            kept = socket.socket()
-            try:
-                if os.name == "posix":
-                    kept.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                kept.bind(("127.0.0.1", 0))
-                self.number = int(kept.getsockname()[1])
-            finally:
-                if sys.platform.startswith("linux") and self.number:
-                    self._kept = kept
-                else:
-                    kept.close()
+            _close(self._kept)
+            self.number, self._kept, self.spare, self._spare = self.spare, self._spare, 0, None
+            if self._kept is None:
+                self.number, self._kept = _a_port()
+        if self._kept is not None and self._spare is None:
+            with suppress(OSError):                     # looked for again before the next start
+                self.spare, self._spare = _a_port()
         return self.number
 
-    def lost(self) -> bool:
+    def all(self) -> list[int]:
+        """Where its second Hermes is, or will be."""
+        return [number for number in (self.number, self.spare) if number]
+
+    def lost(self, number: int = 0) -> bool:
         """While no second Hermes has it: whether somebody else does, who listens there or is connected from there."""
         try:
             with socket.socket() as sock:
                 if os.name == "posix":
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind(("127.0.0.1", self.number))
+                sock.bind(("127.0.0.1", number or self.number))
         except OSError as exc:                          # another error is this process' own trouble, and says nothing
             return exc.errno == errno.EADDRINUSE
         return False
 
     def let_go(self) -> None:
-        if self._kept is not None:
-            self._kept.close()
-        self.number, self._kept = 0, None
+        for kept in (self._kept, self._spare):
+            _close(kept)
+        self.number, self._kept, self.spare, self._spare = 0, None, 0, None
+
+
+def _a_port() -> tuple[int, Optional[socket.socket]]:
+    """One that nobody has, and the socket that keeps it; None where none can."""
+    kept, number = socket.socket(), 0
+    try:
+        if os.name == "posix":
+            kept.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        kept.bind(("127.0.0.1", 0))
+        number = int(kept.getsockname()[1])
+    finally:
+        if not (number and sys.platform.startswith("linux")):
+            kept.close()
+    return number, kept if sys.platform.startswith("linux") else None
+
+
+def _close(kept: Optional[socket.socket]) -> None:
+    if kept is not None:
+        kept.close()
+
+
+def share_of_ports(which: int, members: int, given: str) -> Optional[tuple[int, int]]:
+    """The first and the last port of those that the system may give to the sockets of member profile number ``which``: of
+    those it gives out (``given``: ``keeper.given_out``) all together a quarter, shared between the member profiles, as
+    with the disk. The rest is out of their reach, whatever they do (``confine.ask_for_sockets``), and so is each other's
+    part. None: the system does not say (it is not Linux). Raises ``OSError`` where that is not one for each."""
+    try:
+        first, last = map(int, given.split())
+    except ValueError:
+        return None
+    each = (last - first + 1) // (4 * max(members, 1))
+    if not each:
+        raise OSError(errno.EADDRNOTAVAIL, f"the system gives out {last - first + 1} (ip_local_port_range), and a quarter of "
+                                           f"those is not one for each of {members} member profiles")
+    return first + which * each, first + (which + 1) * each - 1
 
 
 def processes_left(mine: str = "/proc/self/cgroup", groups: str = "/sys/fs/cgroup") -> float:
@@ -417,7 +458,8 @@ class Life:
                   seconds: float = 0, with_key: bool = True) -> tuple[int, dict[str, Any]]:
         """One question to its API: ``(status, answer)``. Raises :class:`NoAnswer`, or :class:`Ended`. Waits
         ``seconds``, where given and less than it would by itself. Nothing is sent to another process that has its
-        port (:func:`_only_to`)."""
+        port (:func:`_only_to`), nor where it says that the answer is (a redirect): this process may connect to where the
+        second Hermes may not."""
         import aiohttp
 
         if self.ended.is_set():
@@ -431,7 +473,8 @@ class Life:
         timeout = aiohttp.ClientTimeout(total=max(0.05, min(seconds, usual)) if seconds else usual)
         most, asked_at = self.settings.member_answer_bytes, time.monotonic()
         try:
-            async with self._http.request(method, path, json=body, headers=headers, timeout=timeout) as answer:
+            async with self._http.request(method, path, json=body, headers=headers, timeout=timeout,
+                                          allow_redirects=False) as answer:
                 raw = b""
                 async for part in answer.content.iter_any():
                     raw += part
@@ -455,8 +498,8 @@ class Life:
     def killed(self) -> bool:
         """Whether it went by a signal from outside, or its keeper did (then nobody has said how it went), or because it
         got too little of a processor: it wanted to work to the last. One that something in its folder holds up ends the
-        same way, but wants none."""
-        return self.exit is None or self.exit in FROM_OUTSIDE or self.exit == TRY_AGAIN and self.watch.works
+        same way, but wants none. One that has used up its memory has not got too much in its folder, either."""
+        return self.exit is None or self.exit in (*FROM_OUTSIDE, NO_MEMORY) or self.exit == TRY_AGAIN and self.watch.works
 
     async def pause(self, seconds: float) -> None:
         """Wait, or until it is ended."""
@@ -510,10 +553,10 @@ class SecondHermes:
     def __init__(self, member: Member, settings: Settings, changed: Callable[[], None] = lambda: None,
                  on_up: Callable[[Life], Awaitable[None]] = _nothing, members: int = 1,
                  top: Optional[Path] = None, reserve: Optional[Reserve] = None,
-                 shut: Callable[[], Iterable[int]] = tuple) -> None:
+                 shut: Callable[[], Iterable[int]] = tuple, which: int = 0) -> None:
         """``top``: the plugin's folder for all of them, where the member's lies in it. ``shut``: the ports of the broker and
-        of all of them, asked for before each start."""
-        self.shut, self._short = shut, ""               # _short: what was seen to be missing while it started
+        of all of them, asked for before each start. ``which``: its number among the ``members``, from 0."""
+        self.shut, self.which, self._short = shut, which, ""        # _short: what was seen to be missing while it started
         self.reserve = reserve or Reserve(None, settings.disk_free())
         self.port = Port()
         self.member, self.settings, self.changed, self.on_up, self.members = member, settings, changed, on_up, members
@@ -670,7 +713,8 @@ class SecondHermes:
     async def _begin(self, room: Space) -> Life:
         self.starts, self._short = self.starts + 1, ""
         try:
-            port, member, settings = self.port.take(), self.member, self.settings
+            port, member, settings, given = self.port.take(), self.member, self.settings, given_out()
+            ports = share_of_ports(self.which, self.members, given)
         except OSError as exc:
             raise StartFailed(f"this machine has no port left for it: {exc}", of_the_folder=False) from exc
         (has, files), (most, most_files) = room.has, room.may
@@ -682,7 +726,7 @@ class SecondHermes:
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
             "log_bytes": int(settings.member_log_mb * (1 << 20)), "places": [str(self.run)], "way": self.way, "folder_bytes": most,
             "folder_entries": most_files, "folder_has": [has, files], "processes": settings.member_processes,
-            "open_files": settings.member_open_files, "disk_free": list(settings.disk_free()),
+            "open_files": settings.member_open_files, "disk_free": list(settings.disk_free()), "given_out": given,
             "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
                              if p and os.path.isabs(p)],
@@ -697,6 +741,7 @@ class SecondHermes:
                                                                  *member.code])],
                 "writes": [*confine.SYSTEM_WRITES, str(self.run)], "port": port, "keep_out": list(member.keep_out),
                 "shut": sorted({number for number in self.shut() if number not in (0, port)}),
+                "ports": ports,
                 "python": {"cwd": str(self.run / "home"), "path": list(member.code), "environ": {
                     "PYTHONPATH": os.pathsep.join(member.code), "PYTHONUNBUFFERED": "1",
                     "PYTHONPYCACHEPREFIX": str(self.run / "pycache")}},
@@ -825,7 +870,8 @@ class SecondHermes:
         """Nobody here ended it, and it, or its keeper, is gone: a turn that waits for it hears of it now."""
         if life.ended.is_set():
             return
-        life.why = f"it ended by itself (exit {life.exit})"
+        life.why = f"it ended by itself (exit {life.exit})" if life.exit != NO_MEMORY else \
+            "it had used up the memory it may have (member_memory_mb)"
         life.ended.set()
         if self.life is life:
             self.why = life.why

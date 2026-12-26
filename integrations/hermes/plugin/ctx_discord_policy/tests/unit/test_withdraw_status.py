@@ -15,7 +15,7 @@ import os
 import dsp
 from unit.test_manage import BOT, GUILD, OP, ROLE, activate, roles, world  # noqa: F401  (fixture)
 
-from dsp import cli, manage
+from dsp import cli, hermes_api, manage
 from dsp.managed import withdraw
 
 
@@ -107,6 +107,149 @@ def test_the_gateway_log_says_once_that_the_check_stands_still_after_an_update_w
         withdraw._check(world.root)
         withdraw._check(world.root)
     assert len(told()) == 2 and "9.9.10" in told()[1], told()
+
+
+def _lose(world) -> None:
+    (world.home("members") / "config.yaml").unlink()
+
+
+def test_a_check_that_fails_is_named_by_status_and_told_once_until_one_gets_through(world, monkeypatch, caplog):
+    """Red before: up to 4.2.13 the timer logged a failed check every 30 seconds and ``status`` said "on" all the while."""
+    import logging
+
+    _let_in(world)
+    _lose(world)
+    told: list[str] = []
+    withdraw.set_messenger(world.root, told.append)
+    monkeypatch.setattr(withdraw, "_FAILING", {})
+    caplog.set_level(logging.WARNING, logger="ctx_discord_policy")
+
+    numbers = iter(range(1, 9))
+
+    def unreadable(home, keys):                            # the text differs each time, as with a temporary file's name
+        raise RuntimeError(f"no profile scope ({next(numbers)})")
+
+    def logged(part: str) -> int:
+        return sum(part in r.getMessage() for r in caplog.records)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(hermes_api, "env_values", unreadable)
+        for _ in range(3):
+            withdraw._check(world.root)
+    assert ROLE in roles(world)                            # they are still let in: that is what has to be said
+    state = _state(world)
+    assert "NOT WORKING" in state and "RuntimeError: no profile scope (1)" in state and "keep their access" in state, state
+    assert "checks every 30 s and" not in state, state
+    assert len(told) == 1 and "no profile scope" in told[0] and "discord.allowed_roles" in told[0], told
+    assert logged("lost the second line failed") == 1
+    world.restart()                                        # what the gateway before it met says nothing about this one
+    assert "NOT WORKING" not in _state(world) and "after the next gateway restart" in _state(world), _state(world)
+    world.pid = os.getpid()
+    withdraw._check(world.root)
+    assert ROLE not in roles(world)
+    assert "checks every" in _state(world) and "NOT WORKING" not in _state(world), _state(world)
+    assert len(told) == 2 and "I took the members" in told[1], told
+    assert logged("works again") == 1
+    withdraw.set_messenger(world.root, None)
+
+
+def test_status_names_a_server_whose_members_could_not_be_taken_out(world):
+    _let_in(world)
+    _lose(world)
+    world.env["DISCORD_ALLOWED_ROLES"] = ROLE              # an entry the plugin did not write
+    withdraw._check(world.root)
+    lines = cli._withdrawal_lines(world.root)
+    assert "checks every" in lines[0], lines
+    assert [line for line in lines[1:] if line.startswith(f"  server {GUILD}: NOT taken out") and "stays in Hermes'" in line]
+    del world.env["DISCORD_ALLOWED_ROLES"]
+    withdraw._check(world.root)
+    lines = cli._withdrawal_lines(world.root)
+    assert not any("NOT taken out" in line for line in lines), lines
+
+
+def test_status_says_that_nobody_is_taken_out_while_the_plugins_record_cannot_be_read(world):
+    from dsp.managed import ledger
+
+    _let_in(world)
+    (hermes_api.plugin_data_dir(world.root) / ledger.FILENAME).write_text("{", encoding="utf-8")
+    withdraw._check(world.root)                            # says so in the log, and does not raise
+    state = _state(world)
+    assert "NOT WORKING" in state and "managed.json cannot be read" in state, state
+
+
+def test_status_says_so_while_the_gateway_cannot_record_its_checks(world, monkeypatch):
+    """A full disk: the record keeps what the last good check left there, and ``status`` said "on". Red on 4.2.14."""
+    from dsp.managed import ledger
+
+    _let_in(world)
+    withdraw._check(world.root)
+    assert "checks every" in _state(world)
+    _lose(world)
+
+    def full(directory, data):
+        raise ledger.LedgerNotSaved("managed.json cannot be saved", reason="cannot be saved (No space left on device)")
+    with monkeypatch.context() as disk:
+        disk.setattr(ledger, "save", full)
+        withdraw._check(world.root)
+    state = _state(world)
+    assert "NOT KNOWN" in state and "managed.json" in state and "keep their access" in state and "checks every" not in state
+    withdraw._check(world.root)
+    assert "checks every" in _state(world) and ROLE not in roles(world)
+
+
+def test_what_an_earlier_check_met_is_not_said_of_one_that_could_not_be_recorded(world, monkeypatch):
+    """Red on 4.2.15: ``status`` went on naming the reason of the check before, as if it were the last one's."""
+    from dsp.managed import ledger
+
+    _let_in(world)
+    _lose(world)
+    folder = hermes_api.plugin_data_dir(world.root)
+    monkeypatch.setattr(withdraw, "_FAILING", {})
+
+    def fails(home, keys):
+        raise RuntimeError("the reason of an earlier check")
+    with monkeypatch.context() as broken:
+        broken.setattr(hermes_api, "env_values", fails)
+        withdraw._check(world.root)
+    assert "NOT WORKING" in _state(world)
+    ledger.checked(folder, False)                          # the next check met something else, and could not write it down
+    state = _state(world)
+    assert "NOT KNOWN" in state and "NOT WORKING" not in state, state
+    assert "The last one recorded failed (RuntimeError: the reason of an earlier check)" in state, state
+
+    world.env["DISCORD_ALLOWED_ROLES"] = ROLE              # an entry the plugin did not write
+    withdraw._check(world.root)
+    line, = [line for line in cli._withdrawal_lines(world.root) if f"server {GUILD}" in line]
+    assert "NOT taken out" in line, line
+    ledger.checked(folder, False)
+    line, = [line for line in cli._withdrawal_lines(world.root) if f"server {GUILD}" in line]
+    assert "not taken out at the last check recorded" in line and "still let in" not in line, line
+
+
+def test_a_check_not_recorded_counts_as_none_where_the_folder_keeps_the_mark_of_the_last(world, monkeypatch):
+    from dsp.managed import ledger
+
+    folder = hermes_api.plugin_data_dir(world.root)
+    ledger.checked(folder, True)
+    assert ledger.record_holds(folder, 120)
+
+    def kept(self, missing_ok=False):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(type(folder), "unlink", kept)
+    ledger.checked(folder, False)
+    assert (folder / ledger.CHECKED).exists() and not ledger.record_holds(folder, 120)
+
+
+def test_status_says_so_when_no_check_has_run_for_a_while(world):
+    """The folder is read-only, or the timer is gone: nothing can say so but the time of the last check."""
+    from dsp.managed import ledger
+
+    _let_in(world)
+    withdraw._check(world.root)
+    mark = hermes_api.plugin_data_dir(world.root) / ledger.CHECKED
+    old = mark.stat().st_mtime - 5 * withdraw.INTERVAL
+    os.utime(mark, (old, old))
+    assert "NOT KNOWN" in _state(world) and "none ran for 120 s" in _state(world), _state(world)
 
 
 # The review bot's major point on README.md:645 at 118a66f9 (PR #714): an apply from /policy in a gateway that loaded

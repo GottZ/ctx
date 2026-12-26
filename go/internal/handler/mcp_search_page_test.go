@@ -80,21 +80,72 @@ func TestRenderMCPSearchForms(t *testing.T) {
 		}
 	})
 
-	t.Run("an_answer_without_rows_names_the_types_left_out", func(t *testing.T) {
+	// #342: the text is all a model is sure to see, so a search that left types
+	// out says so there, with hits and without. The text is then the page object:
+	// a second text block would leave no JSON to a client that joins the blocks.
+	t.Run("the_text_says_which_types_were_not_searched", func(t *testing.T) {
 		leftOut := []string{"checkpoint", "insight"}
-		// The text of the array form stays the empty array; the names ride beside it.
-		res, _ := renderMCPSearch(searchInput{Query: "q"}, searchPage{Rows: []store.BlockPreview{}, Limit: 10, TypesLeftOut: leftOut})
-		if sig, ok := res.Meta[mcpSearchPageMetaKey].(mcpSearchSignals); mcpTextOf(res) != "[]" || !ok || !reflect.DeepEqual(sig.TypesLeftOut, leftOut) {
-			t.Errorf("empty array answer = %q, meta %#v; want [] and the types left out in _meta", mcpTextOf(res), res.Meta)
+		for name, tc := range map[string]struct {
+			in   searchInput
+			rows []store.BlockPreview
+			meta bool // the names also ride in _meta, as since v5.103.85
+		}{
+			"no hit":               {searchInput{Query: "q"}, []store.BlockPreview{}, true},
+			"no hit, nil rows":     {searchInput{Query: "q"}, nil, true},
+			"hits":                 {searchInput{Query: "q"}, rows, false},
+			"no hit, with content": {searchInput{Query: "q", IncludeContent: true}, []store.BlockPreview{}, false},
+			"hits, with content":   {searchInput{Query: "q", IncludeContent: true}, rows[:1], false},
+		} {
+			res, answered := renderMCPSearch(tc.in, searchPage{Rows: tc.rows, Limit: 10, TypesLeftOut: leftOut})
+			var got struct {
+				Limit        int                  `json:"limit"`
+				TypesLeftOut []string             `json:"types_left_out"`
+				Note         string               `json:"note"`
+				Results      []store.BlockPreview `json:"results"`
+			}
+			if err := json.Unmarshal([]byte(mcpTextOf(res)), &got); err != nil || len(res.Content) != 1 {
+				t.Errorf("%s: %d text blocks, %v: %.80s; want one JSON object", name, len(res.Content), err, mcpTextOf(res))
+				continue
+			}
+			if !reflect.DeepEqual(got.TypesLeftOut, leftOut) || got.Note != mcpSearchLeftOutNote || got.Limit != 10 {
+				t.Errorf("%s: types_left_out %v, note %q, limit %d", name, got.TypesLeftOut, got.Note, got.Limit)
+			}
+			// null would not be a list of rows to a client (ctx_checkpoint refuses it).
+			if got.Results == nil || len(got.Results) != len(tc.rows) || len(answered) != len(tc.rows) {
+				t.Errorf("%s: results %v, answered %d; want the %d rows, never null", name, got.Results, len(answered), len(tc.rows))
+			}
+			// Before the rows: a client that cuts a long answer keeps it.
+			if text := mcpTextOf(res); strings.Index(text, `"note"`) > strings.Index(text, `"results"`) {
+				t.Errorf("%s: the note stands behind the rows", name)
+			}
+			sig, ok := res.Meta[mcpSearchPageMetaKey].(mcpSearchSignals)
+			if ok != tc.meta || (ok && !reflect.DeepEqual(sig.TypesLeftOut, leftOut)) {
+				t.Errorf("%s: _meta %#v, want the names there: %t", name, res.Meta, tc.meta)
+			}
 		}
-		res, _ = renderMCPSearch(searchInput{Query: "q", IncludeContent: true}, searchPage{Rows: []store.BlockPreview{}, Limit: 10, TypesLeftOut: leftOut})
+	})
+
+	// A lowered limit still rides in _meta next to hits, where it did before.
+	t.Run("a_lowered_limit_stays_in_meta", func(t *testing.T) {
+		res, _ := renderMCPSearch(searchInput{Query: "q", Limit: 200}, searchPage{Rows: rows, Limit: 50, TypesLeftOut: []string{"insight"}})
 		var got mcpSearchAnswer
-		if err := json.Unmarshal([]byte(mcpTextOf(res)), &got); err != nil || !reflect.DeepEqual(got.TypesLeftOut, leftOut) {
-			t.Errorf("empty page object = %s (%v), want types_left_out", mcpTextOf(res), err)
+		if err := json.Unmarshal([]byte(mcpTextOf(res)), &got); err != nil || got.RequestedLimit != 200 {
+			t.Errorf("text: %v, requested_limit %d, want 200", err, got.RequestedLimit)
 		}
-		// With rows the answer is the one before.
-		if res, _ = renderMCPSearch(searchInput{Query: "q"}, searchPage{Rows: rows, Limit: 10, TypesLeftOut: leftOut}); res.Meta != nil {
-			t.Errorf("an answer with rows carries meta %#v", res.Meta)
+		if sig, ok := res.Meta[mcpSearchPageMetaKey].(mcpSearchSignals); !ok || sig.Limit != 50 || sig.RequestedLimit != 200 {
+			t.Errorf("_meta = %#v, want limit 50 and requested_limit 200", res.Meta)
+		}
+	})
+
+	// Nothing left out: the array of before, byte for byte, and no note.
+	t.Run("nothing_left_out_says_nothing", func(t *testing.T) {
+		res, _ := renderMCPSearch(searchInput{Query: "q"}, searchPage{Rows: []store.BlockPreview{}, Limit: 10})
+		if mcpTextOf(res) != "[]" || res.Meta != nil {
+			t.Errorf("empty array answer = %q, meta %#v; want [] alone", mcpTextOf(res), res.Meta)
+		}
+		res, _ = renderMCPSearch(searchInput{Query: "q", IncludeContent: true}, searchPage{Rows: rows[:1], Limit: 10})
+		if strings.Contains(mcpTextOf(res), `"note"`) || strings.Contains(mcpTextOf(res), "types_left_out") {
+			t.Errorf("page object with nothing left out: %.120s", mcpTextOf(res))
 		}
 	})
 

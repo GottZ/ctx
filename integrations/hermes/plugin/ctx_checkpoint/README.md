@@ -200,7 +200,7 @@ The connection test names the tools when the entry name is rewritten.
 | Feature | What it does | Switch |
 |---|---|---|
 | Recall | before each turn the most relevant blocks are injected as `<ctx-context>` (untrusted text labelled, a block re-typed out of an untrusted type named with an `untrusted_origin:` line); the host's indicator shows `🧠 CTX — recalled N memories` | `auto_recall`, `max_prefetch_results`, `prefetch_session_digest_results`, `prefetch_types_exclude`, `prefetch_untrusted` |
-| Agent tools | `ctx_query(text, synthesize?, types_exclude?)`, `ctx_store(category, title, content, …)`, `ctx_search(query, category?, tags?, …)`, `ctx_get(block_id)` | — |
+| Agent tools | `ctx_query(text, synthesize?, types_exclude?)`, `ctx_store(category, title, content, …)`, `ctx_search(query, category?, tags?, …)`, `ctx_get(block_id)`. An answer of `ctx_search` with `types_left_out` names the block types that were not searched; the agent names one in `types` to search it | — |
 | Memory mirror | Hermes' curated `MEMORY.md`/`USER.md` writes become `agent-briefing` / `reference` blocks | `auto_memory_mirror` |
 | Fact extraction | up to 5 salient closing statements of the compacted turns become `learnings` blocks of type `session-digest`, deduplicated across compactions | `auto_compress_extract`, `facts_from_user`, `facts_reject_cjk_codeswitch` |
 | Session digests | one intent → outcome digest per segment (after a compaction, rolling, after idle, at session end), type `session-digest` | `auto_session_digest`, `digest_*`, `idle_digest_minutes` |

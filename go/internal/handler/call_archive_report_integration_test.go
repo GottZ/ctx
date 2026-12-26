@@ -1,0 +1,160 @@
+//go:build integration
+
+// `manage call-archive-report` (#698) through the dispatch table: who may ask,
+// what a question may look like, and the answer's shape; and the field
+// cold_archives in the answers of the deletions.
+//
+//	go test -tags=integration ./internal/handler/ -run TestCallArchiveReport -count=1 -v
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+func TestCallArchiveReport(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	h := NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil)
+	tn, err := store.CreateTenant(ctx, pool, "car", "car")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AssignTenantScope(ctx, pool, tn.ID, "car-a", nil); err != nil {
+		t.Fatal(err)
+	}
+	block, err := store.UpsertBlock(ctx, pool, "learnings", "car block", "content", nil, nil, "car-a", true, store.SensitivityWrite{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"}
+	tenantAdmin := &auth.AuthResult{IsValid: true, ApiKeyID: "00000000-0000-0000-0000-00000000c0a1", HomeScope: "car-a", TenantID: tn.ID, TenantRole: auth.RoleAdmin}
+	call := func(ar *auth.AuthResult, action, id string, data any) (int, map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"action": action, "id": id, "data": data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/manage", bytes.NewReader(raw))
+		r = r.WithContext(context.WithValue(r.Context(), authResultKey, ar))
+		rec := httptest.NewRecorder()
+		h.HandleManage(rec, r)
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: %v: %s", action, err, rec.Body.String())
+		}
+		return rec.Code, body
+	}
+	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	file := testdb.PutColdFile(t, pool, testdb.ColdFile{Day: day, State: "cold", Scopes: map[string]map[string]int64{"car-a": {tn.ID: 3}},
+		Blocks: []string{block.ID}, WithoutBlocks: 1, WithoutLog: 3})
+
+	// A tenant admin does not get it, not even for its own tenant.
+	if code, body := call(tenantAdmin, "call-archive-report", "", map[string]any{"tenant_id": tn.ID}); code != http.StatusForbidden || body["report"] != nil {
+		t.Errorf("a tenant admin: %d %v, want 403", code, body)
+	}
+	for _, data := range []any{nil, map[string]any{}, map[string]any{"tenant": tn.ID}, map[string]any{"tenant_id": "car"}, map[string]any{"scope": ""},
+		map[string]any{"scope": []any{"car-a", nil}}, map[string]any{"block_id": []string{}}, map[string]any{"scope": 3},
+		map[string]any{"since": "2026-12-10T00:00:00Z", "until": "2026-12-10T00:00:00Z"}} {
+		if code, body := call(server, "call-archive-report", "", data); code != http.StatusBadRequest || body["error"] != callArchiveReportHelp {
+			t.Errorf("%v: %d %v, want 400 with the help", data, code, body)
+		}
+	}
+	// One value or a list of them, ids in any spelling PostgreSQL reads.
+	for _, data := range []any{map[string]any{"scope": "car-a"}, map[string]any{"scope": []string{"car-x", "car-a"}, "api_key_id": nil},
+		map[string]any{"tenant_id": strings.ToUpper(tn.ID)}, map[string]any{"block_id": block.ID}, map[string]any{"since": "2026-12-10T12:00:00+01:00"}} {
+		code, body := call(server, "call-archive-report", "", data)
+		report, _ := body["report"].(map[string]any)
+		files, _ := report["files"].([]any)
+		if code != http.StatusOK || len(files) != 1 || files[0].(map[string]any)["id"] != file || report["files_for_access"] != 1.0 {
+			t.Errorf("%v: %d %v, want the file", data, code, body)
+		}
+	}
+	code, body := call(server, "call-archive-report", "", map[string]any{"api_key_id": tenantAdmin.ApiKeyID})
+	report, _ := body["report"].(map[string]any)
+	if out, _ := report["not_excluded"].([]any); code != http.StatusOK || len(out) != 1 || len(report["files"].([]any)) != 0 {
+		t.Errorf("a key the file does not know: %d %v, want it among those not excluded", code, body)
+	}
+
+	// The deletions say how many files they reach.
+	want := func(what string, body map[string]any, matched, pending float64) {
+		t.Helper()
+		cold, _ := body["cold_archives"].(map[string]any)
+		if cold["matched"] != matched || cold["pending"] != pending {
+			t.Errorf("%s: cold_archives %v, want %v matched and %v pending (%v)", what, body["cold_archives"], matched, pending, body)
+		}
+	}
+	_, body = call(tenantAdmin, "purge", "", map[string]any{"scope": "car-a", "category": "learnings"})
+	want("the dry run of a purge", body, 1, 0)
+	_, body = call(tenantAdmin, "call-archive-clear", "", map[string]any{"scope": "car-a"})
+	want("a clear", body, 1, 1)
+	_, body = call(tenantAdmin, "purge", "", map[string]any{"scope": "car-a", "category": "learnings", "confirm_blocks": 1})
+	want("a purge", body, 1, 1)
+	_, body = call(server, "tenant-delete", tn.ID, nil)
+	want("the delete of the tenant", body, 1, 1)
+
+	var actors int
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_call_archive_erasures WHERE actor_key_id = $1::uuid AND reason IN ('clear', 'purge')`, tenantAdmin.ApiKeyID).Scan(&actors); err != nil || actors != 2 {
+		t.Errorf("%d orders name who asked (%v), want the clear's and the purge's", actors, err)
+	}
+}
+
+// TestCallArchiveOffline: a file that an operator has put away is reported with
+// the note, unreachable, with its orders open.
+func TestCallArchiveOffline(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	h := NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil)
+	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	id := testdb.PutColdFile(t, pool, testdb.ColdFile{Day: day, State: "cold", Scopes: map[string]map[string]int64{"car-a": {"": 3}}})
+	testdb.PutColdFile(t, pool, testdb.ColdFile{Day: day.AddDate(0, 0, 1), State: "empty"})
+	if _, err := pool.Exec(ctx, `WITH s AS (INSERT INTO context_call_archive_stores (id, place) VALUES (gen_random_uuid(), '/mnt/x') RETURNING id)
+	  INSERT INTO context_call_archive_copies (archive_id, generation, store_id, file_name, file_bytes, file_sha256, state) SELECT c.id, c.generation, s.id, c.range_start::text, 1, sha256(''), 'present' FROM s, context_call_archive_cold c`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClearCallArchive(ctx, pool, store.ArchiveClear{Scopes: []string{"car-a"}, Stamp: store.APIStamp("", "r")}); err != nil {
+		t.Fatal(err)
+	}
+	call := func(data string) (int, map[string]any) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"call-archive-offline","data":`+data+`}`))
+		rec := httptest.NewRecorder()
+		h.HandleManage(rec, r.WithContext(context.WithValue(r.Context(), authResultKey, &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%v: %s", err, rec.Body)
+		}
+		return rec.Code, body
+	}
+	if code, body := call(`{"day":"2026-12-11","note":"tape 3"}`); code != http.StatusConflict {
+		t.Errorf("a day without a file: %d %v", code, body)
+	}
+	for _, data := range []string{`{"day":"2026-12-10","note":"tape 2"}`, `{"archive_id":"` + id + `","note":" tape 3 "}`} {
+		code, body := call(data)
+		files, _ := body["files"].([]any)
+		if code != http.StatusOK || body["success"] != true || len(files) != 1 || files[0].(map[string]any)["id"] != id || files[0].(map[string]any)["orders_open"] != 1.0 {
+			t.Errorf("%s: %d %v", data, code, body)
+		}
+	}
+	report, err := store.ReportCallArchive(ctx, pool, store.ArchiveQuestion{Scopes: []string{"car-a"}})
+	if err != nil || len(report.Files) != 1 || report.Erasure != 1 {
+		t.Fatalf("%+v %v", report, err)
+	}
+	if f := report.Files[0]; f.Reachable || f.Copies[0].State != "offline" || *f.Copies[0].Note != "tape 3" || len(f.Erasures) != 1 {
+		t.Errorf("the report: %+v", f)
+	}
+	var others int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_copies WHERE state = 'present'`).Scan(&others); err != nil || others != 1 {
+		t.Errorf("%d other files are as they were (%v), want 1", others, err)
+	}
+}

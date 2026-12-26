@@ -58,21 +58,34 @@ import (
 // backend was invisible to it (§C2). TenantID stays empty on purpose: in the
 // query handler it only switches on block grants (and the per-tenant dispatch
 // cap), and every other chat tool reads scope-only without grants — a set
-// TenantID would make ctx_query see more than ctx_search/ctx_get.
+// TenantID would make ctx_query see more than ctx_search/ctx_get. The floor
+// rows of the key's tenant bind the query all the same: they are asked of the
+// key itself, which stays in the context beside the injected one (askingKey).
+//
+// The query goes out at the level of its text (chat.QueryRunner), and at no
+// less than pool.default_query_sensitivity, the level of a question that names
+// none: a sensitivity in the body replaces that default, up or down.
 type chatQueryRunner struct {
 	handler http.Handler // queryHandler.HandleQuery, scheduler-wrapped
+	cfg     ConfigStore  // the default level of a question; nil (unit tests): none
 }
 
-func (q *chatQueryRunner) RunQuery(ctx context.Context, scope string, readScopes []string, query string, limit int) (chat.QueryResult, error) {
+func (q *chatQueryRunner) RunQuery(ctx context.Context, scope string, readScopes []string, level backends.Sensitivity, query string, limit int) (chat.QueryResult, error) {
 	apiKeyID := ""
-	if ar := AuthResultFromContext(ctx); ar != nil {
+	if ar := askingKey(ctx); ar != nil {
 		apiKeyID = ar.ApiKeyID
+		ctx = context.WithValue(ctx, askingKeyKey, ar)
 	}
 	injected := &auth.AuthResult{ApiKeyID: apiKeyID, HomeScope: scope, ReadScopes: readScopes, IsValid: true}
 	ctx = context.WithValue(ctx, authResultKey, injected)
 
+	levels := []backends.Sensitivity{level}
+	if q.cfg != nil {
+		levels = append(levels, q.cfg.SnapshotForRequest(ctx).Pool.DefaultQuerySensitivity)
+	}
 	body, _ := json.Marshal(map[string]any{
 		"query": query, "limit": limit, "synthesize": false, "include_content": true,
+		"sensitivity": backends.MaxSensitivity(levels...),
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/api/query", io.NopCloser(bytes.NewReader(body)))
 	if err != nil {
@@ -164,7 +177,7 @@ func NewChatHandler(pool *pgxpool.Pool, cfg ConfigStore, backendPool *backends.P
 		pool:        pool,
 		cfg:         cfg,
 		provider:    provider,
-		queryRunner: &chatQueryRunner{handler: queryHandler},
+		queryRunner: &chatQueryRunner{handler: queryHandler, cfg: cfg},
 		blocktypes:  blocktypes,
 		admitter:    admitter,
 		inflight:    map[string]int{},

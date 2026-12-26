@@ -7,7 +7,7 @@ import http.client
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 
@@ -37,6 +37,9 @@ class FakeBroker:
         fake = self
         self.asked: list[dict[str, Any]] = []
         self.answer, self.up, self.breaks = "", True, False
+        # What happens while a turn is worked on: before the first sign of life, and after it.
+        self.first: Optional[Callable[[], Any]] = None
+        self.meanwhile: Optional[Callable[[], Any]] = None
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args: Any) -> None:
@@ -57,7 +60,12 @@ class FakeBroker:
                                    "user": said["user"], "key": self.headers["Authorization"].removeprefix("Bearer ")})
                 self.send_response(200)
                 self.end_headers()
+                if fake.first is not None:
+                    fake.first()
                 self.wfile.write(b": the second Hermes is at it\n\n")
+                self.wfile.flush()
+                if fake.meanwhile is not None:
+                    fake.meanwhile()
                 text = fake.answer or f"heard: {said['user']}"
                 self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": text}}]}).encode() + b"\n\n")
                 if not fake.breaks:

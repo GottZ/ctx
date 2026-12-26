@@ -208,7 +208,7 @@ def test_inbound_on_answers_an_unsigned_hello_with_a_key_alone_and_the_docs_say_
         {"code": "CTXH-ABCDEF-0123456789ABCDEF"},
         listener_instance_id=on.identity.instance_id,
         self_name="laptop",
-        plugin_version="0.1.11",
+        plugin_version="0.1.15",
     )
     redeem = Request("POST", "pair/redeem", {"content-type": "application/json"}, json.dumps(body).encode(), None)
     refused = on.handle(redeem)  # a well-formed body with a code nobody made here

@@ -52,7 +52,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from . import filetree, gitapply, gitpack, pathmap
+from . import companions, filetree, gitapply, gitpack, pathmap
 from .contracts import BlockSink
 from .errors import BadRequest, ConflictError, HandoverError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
@@ -349,6 +349,12 @@ def assess(
     if item.kind in (ItemKind.EXTRA_FILE, ItemKind.EXTRA_DIR) and not (recorded or local_choice):
         return conflict("remote_extra", "extras land at their path only through a local map or the return trip")
     if not os.path.lexists(d):
+        # the folder is this machine's own: a log beside a database that is not the one it was written for destroys it
+        names = [os.fsencode(d.name)] if item.kind is ItemKind.EXTRA_FILE else []
+        partner = next((p for _, near in companions.beside(d.parent, names) for p in near), None)
+        if partner is not None:
+            what = f"{os.fsdecode(partner)[:200]!r} lies beside the destination and makes one database with the file"
+            return conflict("exists_file", what)
         return Assessment(DestMode.FRESH, None, (), need, tuple(warnings))
     st = os.lstat(d)
     if stat.S_ISLNK(st.st_mode):
@@ -400,7 +406,7 @@ def assess(
         return conflict("not_ours", "the destination holds content the plugin did not write")
     if doubt:
         return conflict("foreign", doubt)
-    same, why = filetree.matches_fingerprint(d, dict(fp.get("files") or {}))
+    same, why = filetree.matches_fingerprint(d, dict(fp.get("files") or {}), held=filetree.held_back(fp))
     if not same:
         return conflict("foreign", f"the destination changed since the plugin wrote it ({why})")
     return Assessment(mode, None, (), need, tuple(warnings))
@@ -997,6 +1003,7 @@ class WorkspaceTxn:
         if decision.mode in (DestMode.UPDATE, DestMode.RETURN) and decision.conflict is None:
             dest = Path(decision.dest)
             fp = tree_fingerprint_of(out_row.state) if out_row is not None else None
+            again = False
             try:
                 if fp is None:
                     raise ConflictError(
@@ -1006,6 +1013,7 @@ class WorkspaceTxn:
                 if _doubt(out_row):
                     raise ConflictError(str(_doubt(out_row)), kind="foreign")
                 staged = "staged:" + enc_path(str(dest))
+                again = self._steps.get(staged) is not None
                 self._steps.put(staged, {"dest": enc_path(str(dest)), "tag": self.job6, "item": item.item_id})
                 state = filetree.prepare_update(
                     self.store,
@@ -1024,7 +1032,10 @@ class WorkspaceTxn:
                 self.skipped.extend(state.skipped)
                 return _Prepared(item.item_id, "tree", decision.mode, dest, pack_item, state)
             except ConflictError as exc:
-                self._steps.drop("staged:" + enc_path(str(dest)))  # prepare_update removed what it staged
+                if again:  # prepare_update removed what it staged, not what a run that died before it had staged
+                    with contextlib.suppress(OSError):
+                        filetree.drop_staged(dest, self.job6)
+                self._steps.drop("staged:" + enc_path(str(dest)))
                 fb = self._fallback(dest)
                 self.warnings.append(f"{dest}: {exc.message}; the copy went to a new folder instead: {fb}")
                 self.journal("info", f"prepare:{item.item_id}", {"fallback": str(fb), "why": exc.details.get("kind")})
@@ -1172,8 +1183,8 @@ class WorkspaceTxn:
                     else:
                         filetree.rollback(replace(p.state, dest=final))
             elif p.kind == "git":
-                # a rollback that was itself interrupted resets (partial); a first one merges and so refuses to
-                # overwrite what someone changed in the repository since the forward step
+                # a rollback that was itself interrupted resets (partial); a first one merges, and resets what git
+                # refuses to merge. Neither overwrites what someone changed in the repository since the forward step
                 marker = f"c1:{p.item_id}:inverse"
                 interrupted = self._steps.get(marker) is not None
                 self._steps.put(marker, {})
@@ -1580,6 +1591,7 @@ def pack_plan_item(
             entries = [e for e in entries if not (e.type == "file" and e.path in gone)]
             left = [*left, *dropped]
         add_unsent(root, {filetree.entry_rel_bytes(e) for e in entries if e.type != "dir"}, names, cancelled)
+        companions.mark_unfinished(root, names)
         pairs, invalid, warnings = name_report(os.fsdecode(filetree.entry_rel_bytes(e)) for e in entries)
         excluded = tuple(n for n in left if n.why in _LEFT_BEHIND)
         # what the project ignores comes last: the list is cut at ``DOC_LIST_CAP``, and that is no loss
@@ -1597,7 +1609,10 @@ def pack_plan_item(
             "ntfs_invalid": invalid,
             **copies,
         }
-        state = map_state_of({"v": filetree.FP_VERSION, "files": packed, "packed": True})
+        fingerprint = {"v": filetree.FP_VERSION, "files": packed, "packed": True}
+        if doc["left"] is not None:  # else too many names for a list: a state without one, as before 0.1.11
+            fingerprint["held"] = filetree.held_keys(names)
+        state = map_state_of(fingerprint)
         return PackedItem(doc, state, excluded, skipped, tuple(warnings))
     if item.kind is ItemKind.EXTRA_FILE:
         path, cache = Path(item.source_path), cache or SourceCheckCache()

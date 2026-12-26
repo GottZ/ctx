@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.11
+## 0.1.15
 
 **Update the machine that hands a project back.** It is the one that has to name the file:
 
@@ -12,6 +12,114 @@
   there a missing one is no change.
 - **A link in place of a folder** above such a file, or above a tracked `.env`, ended the handover ("beyond a symbolic
   link"). When git ignores the link, or it is held back, the file is named and stays here as it is.
+
+## 0.1.14
+
+- **After a stop in the middle of a return, a database that had not left its place keeps its log**, also when a program
+  has opened it since and is still at work with it. 0.1.13 gives the log a second name before the database leaves. When
+  Hermes was stopped right there (a few microseconds, in a repository), the next start took the second name for a sign
+  that the database had gone, and removed the log from its place. A program that had opened the database in the meantime
+  and kept it open went on with files that were no longer there: what it had saved was gone, without a message. Now only
+  the database itself says whether it has left its place. [Limits](docs/limits.md) says what is not covered.
+- The same when the other machine had changed only the permissions of a database: the return that went on after such a
+  stop (in a repository) took its log away for a moment and wrote the database anew, and the program that had it open
+  lost what it had saved with its next checkpoint. The message spoke of a changed repository only.
+- More stops had the same mistake. In a folder without git, while a return was being taken back: the log of the
+  version that had arrived came back beside a database a program had made there since, and that one could not be read any
+  more. In a repository, at the same moment: a database that was copied there got the log from before.
+- **A program that made an empty database and still has it open** keeps it, also when the return is taken back twice
+  (repositories, databases git tracks). git leaves an empty file too when it is killed, and the plugin took one for the
+  other.
+- **The message names the version from before of a database also when it is in the last commit.** The return was taken
+  back without a word, and what lay at the place was the version of the program.
+- When the project and the Hermes folder are on different disks: a stop while a database was being copied ended the next
+  start with `KeyError`. A copy gets its name in the backup only when the database has left its place.
+- A repository in which a return was being taken back when Hermes was stopped: a program that wrote to the version from
+  before, already back in its place, ended every further attempt with a message about the other version.
+- When a program is at work with the version that had arrived while another one made a new database in its place, the
+  message names the files of that version too (folders without git).
+- A database waits beside its place until the plugin knows that no program has it open. A stop before that moves nothing:
+  0.1.13 forgot a version that had arrived and was in use, and a rollback journal that was over took back what a program
+  had saved.
+- A program with an open transaction, or one that had written to the log only: git wrote its database anew when only the
+  index said that it differs.
+- **Something you put in the place of a folder the other machine had deleted** is not removed when the return is taken
+  back; the message asks you to move it away. That ended with `NotADirectoryError`, and a link was removed.
+- Taking a return back right after a stop no longer ends with git's "Entry … not uptodate" and a second attempt.
+- Preparing a return with tens of thousands of replaced files in a folder without git took time that grew with their
+  square: 30 000 files 24 s, now 5 s.
+
+## 0.1.13
+
+- **A program never finds a database here without its log**, whatever moment of a return it opens it in. (After the
+  plugin was stopped in the middle this holds from 0.1.14 on: at several points 0.1.13 drew the wrong conclusion from
+  what it found.) 0.1.12 took the log out of its place before the database. A program that opened the
+  database in between saw it without what was written last. When it wrote to it then, the return stopped and the log came
+  back beside a database that had changed: what the program had saved was gone, or the database could not be read any
+  more. That took a write-ahead log that had travelled too, and a program in a moment that is very short in a repository
+  and longer in a large folder. The database leaves first now and comes back last, and its log has a second name while it
+  is on the way.
+- **A database a program has open is left alone, in every journal mode** (Linux): the project goes to a new folder. Until
+  now one that had a SQLite database open and had not read from it yet was no reason. When it read for the first time
+  after the return, it put its log beside the version that had arrived, and that one could not be read any more. A program
+  that had only read from a database without a write-ahead log went on with the old version until it was restarted, and
+  could not write.
+- When a program made a new database, or wrote to the old one, in that moment, nothing of the version from before goes
+  back beside it. The message names **all files of the version from before**, and in a folder without git they lie side by
+  side under names that belong together: open the first one and the program finds the others.
+- **What a program wrote to a version while a return was being taken back** is not deleted with that version when the
+  plugin was stopped there (repositories).
+- A repository in which git is told not to look at a database (`skip-worktree`, `assume-unchanged`): after a stop in the
+  middle, the next start finishes the return. It ended with a message about a program that was not there.
+- A folder the other machine deleted together with the database in it does not stay behind empty (repositories).
+
+## 0.1.12
+
+- **A database is left alone when its log lies here and did not come back with it.** SQLite, DuckDB, LevelDB, RocksDB and
+  Pebble keep what was written last in a file of its own (`app.db-wal`), which most projects ignore: it stays here when the
+  project is handed over. When the other machine changed or deleted the database, the project goes to a new folder now,
+  and the final message names both files. Repositories and folders without git follow the same rule. It looks at the
+  disk, so a log that was written after the handover counts too, and it looks again at the last step.
+- The same when a program here has a SQLite database open in WAL mode or is in the middle of a transaction, also when all
+  files of the database travelled. And when the other machine sent a SQLite database that cannot be read without the log
+  it kept (in the middle of a transaction, or with a part of the log copied back). What lies here can be read. Both
+  machines need this version for the last one.
+- On Linux the plugin also asks for the locks of other programs. That shows one that keeps a SQLite database to itself
+  between two transactions (`locking_mode=exclusive`) and one that has a DuckDB, LevelDB or RocksDB database open. The
+  project goes to a new folder then too.
+- **A log is only ever left beside the version of its database it was written for.** A program that opens the database
+  that has just come back, while the last files are still on their way, works with that one, and the return goes on. One
+  that wrote to the old version until then keeps that version.
+- **Taking a return back** after a later step failed leaves a database alone that a program has written to since, and says
+  where the version from before is.
+- **A file the other machine never had is not replaced** (folders without git). Of `Foo.txt` and `foo.txt` a machine
+  without upper and lower case in names takes only one. When that one came back under the name of the other, it replaced
+  the file that had not travelled. The project goes to a new folder now.
+- **A replaced file keeps its permissions**, and its owner when Hermes runs as root. A file only you could read (`0600`)
+  could be read by everybody after a return that changed it. They are set on the file the plugin opened, never through a
+  link that took its place.
+- **A tracked file outside of a sparse checkout** that lies on the disk stays there. A return took it away.
+
+## 0.1.11
+
+- **A folder without git comes back to its place when something in it had been held back.** One `.env`, `node_modules`,
+  `build` or file over the size limit was enough to send every return to a new folder, because the plugin took it for a
+  file made since (#888). The names of what is held back are recorded with the handover now, and what lies under them is
+  no change, whatever became of it. A project that 0.1.10 or older handed over, and that has such an entry, goes to a
+  new folder once more.
+- **Nothing that arrives takes the place of such an entry**, or goes into it: then the project goes to a new folder. That
+  holds for the same name in other letters where the disk makes no difference, for a folder in the place of a file and
+  the reverse. The same when one part of a SQLite database was held back (`app.db-wal`) and the other machine changed
+  the other part.
+- **A file saved here while the copy is written is not replaced.** The plugin compared the folder first and then took
+  whatever lay there when a file's turn came for the version it had compared. In a large folder that was enough time to
+  lose an edit.
+- **Two folders of one handover, one in the other** (`~/data` and `~/data/raw`), no longer both go back to their place.
+  The second one took the staged files of the first for its own leftovers and removed them: the old version and the new
+  one were gone. A staged file that is missing at the last step stops the handover now.
+- **The final message says why a project went to a new folder** also when the plan had decided it already, and names the
+  file: "new file notes.txt", not only that the folder changed.
+- `docs/limits.md` says that the order of two handover files goes by the clock of the machine that wrote them.
 
 ## 0.1.10
 
