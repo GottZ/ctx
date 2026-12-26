@@ -428,15 +428,17 @@ class Watch:
         self.missed = 0
         self.works = False                              # while it is silent, at the last look
         self.replaced = False                           # another process has its port
-        self.since: Optional[float] = None              # of the first question it owes an answer to
+        self.since: Optional[float] = None              # of the first question it owes an answer to, or since it was last seen to work
+        self.owes: Optional[float] = None               # and of the first one, whatever it has done since
         self._work: Optional[Work] = None
 
     def heard(self) -> None:
-        self.since, self._work, self.missed, self.works = None, None, 0, False
+        self.since, self.owes, self._work, self.missed, self.works = None, None, None, 0, False
 
     def not_heard(self, asked_at: float) -> None:
         if self.since is None or self._work is None:
             self.since, self._work, self.missed = asked_at, self._new_work(self.pid), 0
+        self.owes = asked_at if self.owes is None else self.owes
         self._work.look()
         if (works := self._work.enough()) is not None:  # it may be gone already, and that not be said yet
             self.works = works
@@ -444,7 +446,7 @@ class Watch:
 
     def silent(self) -> bool:
         """Whether it has answered nothing for so long, whatever it does. One question alone says nothing."""
-        return self.since is not None and self._clock() - self.since >= self.silence
+        return self.owes is not None and self._clock() - self.owes >= self.silence
 
     def hung(self) -> bool:
         if self.replaced:
