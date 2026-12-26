@@ -745,7 +745,7 @@ def test_what_config_yaml_sets_for_a_line_of_a_dotenv_is_there_only_later(gatewa
     (gateway.root / "config.yaml").write_bytes(text if where == "config.yaml" else b"{}\n")
     beside = [] if where == "config.yaml" else [("/etc/hermes/config.yaml", text)]
     (gateway.root / ".env").write_text(f"{GATE}=${{A}}\n", encoding="utf-8")
-    with pytest.raises(hermes_api.HermesUnavailable, match="config.yaml sets A at its top level.*set it in .env, above that line"):
+    with pytest.raises(hermes_api.HermesUnavailable, match="config.yaml sets A at its top level.*write the value itself into that line"):
         hermes_api.named_on_the_way(gateway.root, (), beside)
     (gateway.root / ".env").write_text(f"A=no\n{GATE}=${{A}}\n", encoding="utf-8")
     assert hermes_api.named_on_the_way(gateway.root, (), beside) == {}
@@ -758,6 +758,17 @@ def test_the_dotenv_in_hermes_own_folder_only_fills_in_what_is_not_set(gateway, 
     text = f"A=no\n{GATE}=${{A}}\n".encode()
     assert hermes_api.named_on_the_way(gateway.root, (), [(str(tmp_path / "hermes" / ".env"), text)]) == {"A": True}
     assert hermes_api.named_on_the_way(gateway.root, (), [("/etc/hermes/.env", text)]) == {}
+
+
+@pytest.mark.parametrize("fills", [False, True])
+def test_a_long_dotenv_whose_lines_hang_on_one_another_takes_no_time(gateway, monkeypatch, tmp_path, fills):
+    """30 000 lines, each of which takes the one above and one of the environment: what each hangs on is not written out."""
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path / "hermes")
+    (gateway.root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    text = "A0=x\n" + "".join(f"A{n}=${{A{n - 1}}}${{B{n}}}\n" for n in range(1, 30_000)) + f"{GATE}=${{A29999}}\n"
+    began = time.process_time()
+    way = hermes_api.named_on_the_way(gateway.root, (), [(str(tmp_path / ("hermes" if fills else "etc") / ".env"), text.encode())])
+    assert len(way) == (59_999 if fills else 29_999) and all(way.values()) and time.process_time() - began < 10
 
 
 def test_what_the_administrators_top_level_names_counts(gateway):

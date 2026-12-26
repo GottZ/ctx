@@ -38,16 +38,16 @@ until the profile passes, restart the gateway, then apply.
 
 - No message says any more that `running-gateway.json` can be deleted: what the gateway was started with stands nowhere else. A
   refused run names what leads out of it: to start the gateway, to run the command where the gateway runs, to set a variable here as
-  there, or to look at what the service sets and take the role out by hand.
+  there, or to look at each place that lets people in and take the role out by hand.
 - With the gateway stopped and no record of 4.2.17, the last member role stays also where `discord.allow_from` names a user: what the
   next gateway is started with can take a user off the list.
 - Beside a gateway of the dashboard, a stopped bot no longer has to be started first where nothing lets everyone in.
 - A gateway that was stopped counts as stopped also after the machine was started anew.
 - Where this process sets a variable otherwise than the gateway, and `.env` names it where it lets people in, no role goes, also
-  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there. The same holds for a
-  command that runs in another profile than the default one.
+  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there. The same holds
+  for a command that runs in another profile than the default one.
 - Where a line of `.env` that lets people in takes a variable `config.yaml` sets at its top level, no role goes: Hermes has that value
-  only once it has read the line, and takes it when it reads `.env` again. Set the variable in `.env`, above that line.
+  only once it has read the line, and takes it when it reads `.env` again. Write the value itself into that line.
 
 ### Corrected
 

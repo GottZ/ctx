@@ -821,9 +821,10 @@ def profile_files(home: os.PathLike | str) -> dict[str, str]:
 
 
 # the way out that is left where it cannot be known what a gateway is started with
-BY_HAND = ("Where that is not possible or does not help, look at what the gateway's service or container sets: DISCORD_ALLOW..., "
-           "GATEWAY_ALLOW..., what config.yaml or .env names, and HERMES_MANAGED_DIR. If nobody gets in by that, take the role "
-           "out of discord.allowed_roles in config.yaml by hand; this command goes on then")
+BY_HAND = ("Where that is not possible or does not help, look at what lets people in, at each place that sets it: allow_all_users and the "
+           "allowed channels in config.yaml, DISCORD_ALLOW... and GATEWAY_ALLOW... in .env, in a secret source and in the gateway's "
+           "service or container, what these name, and HERMES_MANAGED_DIR. If nobody gets in by that once no role is left, take the "
+           "role out of discord.allowed_roles in config.yaml by hand; this command goes on then")
 
 
 def names_in_dotenvs(home: os.PathLike | str) -> set[str]:
@@ -934,25 +935,25 @@ def named_on_the_way(home: os.PathLike | str, names: Iterable[str], beside: Iter
     Raises ``HermesUnavailable`` where it is not known what one of these files says, or what such a line takes."""
     files = [*_as_read([Path(home) / ".env"]), *((name, content) for name, content in beside if name.endswith(".env"))]
     own = project_root()
-    lines = [taken_outside(reading, fills=own is not None and Path(name) == own / ".env")
+    lines = [_Lines(reading, fills=own is not None and Path(name) == own / ".env")
              for name, content in files for reading in dotenv_readings(name, content)]
     tops = [yaml_mapping(content) or {} for name, content in beside if name.endswith("config.yaml") and content]
     with contextlib.suppress(Exception):                    # of a file that is no block, every name counts already
         tops.append({str(name): value for name, value in read_config_raw(home).items()})
     names = set(names)
-    left, seen, found = {*names, *(name for taken in lines for name in taken if is_gate(name))}, set[str](), dict[str, bool]()
+    left, seen, found = {*names, *(name for each in lines for name in each.names if is_gate(name))}, set[str](), dict[str, bool]()
     while left:
         name = left.pop()
         seen.add(name)
-        outside = set[str]().union(*(taken.get(name, ()) for taken in lines))
+        outside, at_the_top = set[str]().union(*(each.outside(name) for each in lines)), named_in([top.get(name) for top in tops])
         found.update(dict.fromkeys(outside, True))
-        for other in named_in([top.get(name) for top in tops]):
+        for other in at_the_top:
             found.setdefault(other, False)
-        left |= found.keys() - seen
+        left |= (outside | at_the_top) - seen
     late = sorted(name for name, outside in found.items() if outside and any(name in top for top in tops))
     if late:                                                # and at each turn it reads .env again
         raise HermesUnavailable(f"config.yaml sets {', '.join(late)} at its top level, and a line of .env takes that where it lets people "
-                                "in: Hermes has it there only once it has read that line: set it in .env, above that line")
+                                "in: Hermes has it there only once it has read that line: write the value itself into that line")
     return {name: outside for name, outside in found.items() if outside or not is_gate(name) and name not in names}
 
 
@@ -1011,16 +1012,33 @@ def dotenv_readings(name: str, content: Optional[bytes]) -> list[list[tuple[str,
         raise HermesUnavailable(f"Hermes' reader does not say what {name} sets ({type(exc).__name__})") from exc
 
 
-def taken_outside(reading: Iterable[tuple[str, str]], *, fills: bool = False) -> dict[str, set[str]]:
-    """For each name a ``.env`` sets (``reading``, :func:`dotenv_readings`) the variables its value takes as ``${NAME}`` from the
-    environment, not from a line above, as Hermes fills them in (``hermes_cli/env_loader.py``: ``_resolve_dotenv_assignments``).
-    ``fills``: the one of Hermes' own folder, which only fills in what is not set: there the environment goes before a line above."""
-    out: dict[str, set[str]] = {}
-    for name, value in reading:
-        takes = _ENV_NAMED.findall(value)
-        above = set().union(*(out.get(other, {other}) for other in takes))
-        out[name] = {*above, *takes, *out.get(name, ())} if fills else above
-    return out
+class _Lines:
+    """The lines of a ``.env`` (``reading``, :func:`dotenv_readings`), asked for what the value a name ends up with takes as ``${NAME}``
+    from the environment, not from a line above, as Hermes fills them in (``hermes_cli/env_loader.py``:
+    ``_resolve_dotenv_assignments``). ``fills``: the one of Hermes' own folder, which only fills in what is not set: there the
+    environment goes before a line above."""
+
+    def __init__(self, reading: Iterable[tuple[str, str]], *, fills: bool) -> None:
+        self.names: dict[str, int] = {}                      # name -> its last line
+        self._lines: list[tuple[set[int], set[str]]] = []    # what each takes: lines above, variables of the environment
+        self._told: set[int] = set()
+        for number, (name, value) in enumerate(reading):
+            takes = set(_ENV_NAMED.findall(value))
+            above = {self.names[other] for other in (takes | {name} if fills else takes) if other in self.names}
+            self._lines.append((above, takes if fills else {other for other in takes if other not in self.names}))
+            self.names[name] = number
+
+    def outside(self, name: str) -> set[str]:
+        """Those of ``name``. What a line takes is told once, whichever name leads there."""
+        out: set[str] = set()
+        left = {self.names[name]} if name in self.names else set[int]()
+        while left:
+            number = left.pop()
+            self._told.add(number)
+            above, outside = self._lines[number]
+            out |= outside
+            left |= above - self._told
+        return out
 
 
 def gate_lines(values: Mapping[str, str]) -> bytes:

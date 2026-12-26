@@ -389,11 +389,13 @@ where `config.yaml` or `.env` names a variable since it stopped that it did not 
 otherwise than there, where a secret source gives something else here, and where the administrator's folder is not the same here,
 is there only by now, or cannot be looked at. The run says which it is. No role goes at all where Hermes would read a line of `.env`
 that lets people in otherwise once it has written the file anew (save it as UTF-8), or where such a line takes a variable that
-`config.yaml` sets at its top level (set it in `.env`, above that line).
+`config.yaml` sets at its top level (write the value itself into that line).
 Start the gateway: once its bot is connected, it is known, also after the gateway has stopped again. Where only the command line
-differs, set the variable there as well and run the command in the default profile, or run it where the gateway runs. Where the gateway cannot be started, look at
-what its service or container sets, and if nobody gets in by that, take the role out of `discord.allowed_roles` by hand; then
-the run goes on.
+differs, set the variable there as well and run the command in the default profile, or run it where the gateway runs. Where the
+gateway cannot be started, look at what lets people in, at each place that sets it: `allow_all_users` and the allowed channels in
+`config.yaml`, `DISCORD_ALLOW...` and `GATEWAY_ALLOW...` in `.env`, in a secret source and in the gateway's service or container, and
+the administrator's files. With no role and no user left on the list, each of these lets everyone in. Only if none does, take the role
+out of `discord.allowed_roles` by hand; then the run goes on.
 
 The same holds where a file that decides who gets in cannot be read, the administrator's among them, and where Hermes gives no
 answer: the role stays, and the run says why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is
