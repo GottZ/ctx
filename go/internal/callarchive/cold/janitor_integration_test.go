@@ -1,0 +1,223 @@
+//go:build integration
+
+package cold
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/callarchive/record"
+)
+
+// janitor is one run of the archive's janitor as ctxd has it: with a directory it
+// clears what stopped runs left, and then it drops what is due under p.
+func (f *packFixture) janitor(t *testing.T, directory bool, p record.Policy) record.Stats {
+	t.Helper()
+	o := record.Options{Pool: f.pool, Policy: func() record.Policy { return p }, JanitorEvery: time.Hour}
+	if directory {
+		o.Tidy = func(ctx context.Context) error { return Tidy(ctx, f.options(testHooks{})) }
+		o.DropPacked = func(ctx context.Context, day time.Time) error {
+			_, err := Drop(ctx, f.options(testHooks{}), day)
+			return err
+		}
+	}
+	rec := record.New(o)
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); rec.Run(ctx) }()
+	until(t, "the janitor has run", func() bool { return rec.Stats().LastJanitor != nil })
+	stop()
+	<-done
+	s := rec.Stats()
+	if s.JanitorError != "" {
+		t.Errorf("the janitor: %s", s.JanitorError)
+	}
+	return s
+}
+
+// due are the settings under which packDay has to leave the table.
+func due(t *testing.T) map[string]record.Policy {
+	t.Helper()
+	days := int(time.Since(packDay)/(24*time.Hour)) - 2
+	if days < 1 {
+		t.Skip("the day is too young for a retention")
+	}
+	return map[string]record.Policy{"by age": {RetentionDays: days}, "by size": {MaxBytes: 1}}
+}
+
+// throughAFile packs the day again and lets the janitor drop it: its rows ids are in
+// a file that the catalog knows then, and in the table no more.
+func (f *packFixture) throughAFile(t *testing.T, p record.Policy, ids []string) {
+	t.Helper()
+	if res := f.pack(t, testHooks{}); res.Rows != int64(len(ids)) || res.AlreadyPacked {
+		t.Errorf("packed again: %+v", res)
+	}
+	f.janitor(t, true, p)
+	if got := f.catalog(t); len(got) != 2 || !strings.HasPrefix(got[0], "archive p1 g1 cold") || len(f.dayIDs(t)) != 0 {
+		t.Errorf("after the drop: catalog %q, %d rows in the table", got, len(f.dayIDs(t)))
+	}
+	f.once(t, ids)
+}
+
+// TestAFullDumpLosesNoDay (F1 of the review of #922): a dump that has the archive's
+// rows, taken while a day was packed, is restored when the day has long been in its
+// file alone. The table then has every row of the day, so the file is a leftover, and
+// the day is due. One of the two stays, in this run of the janitor and in any later
+// one, until the day is in a file again that the catalog knows.
+func TestAFullDumpLosesNoDay(t *testing.T) {
+	limits := due(t)
+	limits["not due"] = record.Policy{}
+	for name, p := range limits {
+		for _, first := range []bool{true, false} { // whether ctxd starts with the directory
+			t.Run(fmt.Sprintf("%s, at once with the directory %v", name, first), func(t *testing.T) {
+				f := newPackFixture(t)
+				ids := f.seed(t, 12)
+				f.row(t, packDay.AddDate(0, 0, 10), 1)
+				var dump string
+				f.pack(t, testHooks{after: func(n int, _ attempt) error {
+					if n == 2 {
+						dump = f.dumpDatabase(t, true)
+					}
+					return nil
+				}})
+				f.drop(t, testHooks{})
+				restores["into an empty schema"](t, f, dump)
+				pool, err := pgxpool.New(context.Background(), f.dsn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Close()
+				f.pool = pool
+				if got := f.catalog(t); len(f.dayIDs(t)) != 12 || len(got) != 1 || !strings.HasPrefix(got[0], "archive p1 g0 packing attempt") {
+					t.Fatalf("restored: %d rows of the day, catalog %q: not the case of this test", len(f.dayIDs(t)), got)
+				}
+				for i, directory := range []bool{first, true, true} {
+					s := f.janitor(t, directory, p)
+					if got := f.dayIDs(t); !slices.Equal(got, ids) {
+						t.Fatalf("run %d: %d of 12 rows are in the table, files %q", i+1, len(got), f.files(t))
+					}
+					if want := map[bool]int{true: 1}[name != "not due"]; s.DaysKept != want {
+						t.Errorf("run %d: %d days kept, want %d", i+1, s.DaysKept, want)
+					}
+				}
+				if got := f.files(t); len(got) != 0 {
+					t.Errorf("the table has every row of the files %q", got)
+				}
+				// It gets due later.
+				for how, p := range due(t) {
+					if s := f.janitor(t, true, p); len(f.dayIDs(t)) != 12 || s.DaysKept != 1 {
+						t.Fatalf("due later %s: %d of 12 rows are in the table, %+v", how, len(f.dayIDs(t)), s)
+					}
+				}
+				f.throughAFile(t, due(t)["by age"], ids)
+			})
+		}
+	}
+}
+
+// TestADayWithAFileThatStays (F4 of the review of #922): the finished file of a
+// stopped run stays, because a row of it is nowhere else. The day has rows that the
+// file has not, so it stays in the table as well, whether ctxd has the directory or
+// not. Once somebody has removed the file, the day is one to pack again.
+func TestADayWithAFileThatStays(t *testing.T) {
+	for name, p := range due(t) {
+		t.Run(name, func(t *testing.T) {
+			f := newPackFixture(t)
+			f.seed(t, 12)
+			f.row(t, packDay.AddDate(0, 0, 10), 1)
+			h := testHooks{after: func(n int, _ attempt) error { return map[bool]error{true: errDisk}[n == 5] }, disk: func(d disk) disk { return keeping{d} }}
+			if _, err := Pack(context.Background(), f.options(h), packDay); err == nil {
+				t.Fatal("the run did not stop")
+			}
+			f.exec(t, `DELETE FROM context_call_archive WHERE id = $1::uuid`, f.dayIDs(t)[0])
+			f.row(t, packDay.Add(23*time.Hour), 1)
+			ids, files := f.dayIDs(t), f.files(t)
+			for i, directory := range []bool{true, false, true} {
+				s := f.janitor(t, directory, p)
+				if got := f.dayIDs(t); !slices.Equal(got, ids) || !slices.Equal(f.files(t), files) || s.DaysKept != 1 {
+					t.Fatalf("run %d: %d of %d rows are in the table, files %q of %q, %+v", i+1, len(got), len(ids), f.files(t), files, s)
+				}
+			}
+			for _, name := range files {
+				if err := os.Remove(filepath.Join(f.dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.janitor(t, true, p)
+			if got := f.dayIDs(t); !slices.Equal(got, ids) {
+				t.Fatalf("after the file was removed: %d of %d rows are in the table", len(got), len(ids))
+			}
+			f.throughAFile(t, p, ids)
+		})
+	}
+}
+
+// TestADayStaysOwed: a day whose packing was stopped is owed a file until it has one.
+// A run that takes it up again and fails, or is stopped in its turn, changes nothing
+// about that, and one that fails with a day nobody had begun leaves no trace.
+func TestADayStaysOwed(t *testing.T) {
+	ctx := context.Background()
+	fails := func(at int) testHooks {
+		return testHooks{after: func(n int, _ attempt) error { return map[bool]error{true: errDisk}[n == at] }}
+	}
+	for at := range 6 {
+		t.Run(fmt.Sprintf("step %d", at), func(t *testing.T) {
+			f := newPackFixture(t)
+			ids := f.seed(t, 12)
+			f.row(t, packDay.AddDate(0, 0, 10), 1)
+			if _, err := Pack(ctx, f.options(fails(at)), packDay); err == nil {
+				t.Fatal("the run did not fail")
+			}
+			f.nothingPacked(t)
+
+			h := fails(1)
+			h.disk = func(d disk) disk { return keeping{d} }
+			if _, err := Pack(ctx, f.options(h), packDay); err == nil {
+				t.Fatal("the run did not stop")
+			}
+			if _, err := Pack(ctx, f.options(fails(at)), packDay); err == nil {
+				t.Fatal("the run did not fail")
+			}
+			f.child(t, at).kill()
+			until(t, "the dead run's lock is free", func() bool { return f.runLockFree(t) })
+			for how, p := range due(t) {
+				for _, directory := range []bool{false, true} {
+					if s := f.janitor(t, directory, p); s.DaysKept != 1 || !slices.Equal(f.dayIDs(t), ids) {
+						t.Fatalf("%s, with the directory %v: %d of 12 rows are in the table, %+v", how, directory, len(f.dayIDs(t)), s)
+					}
+				}
+			}
+			if got := f.catalog(t); !slices.Equal(got, []string{"archive p1 g0 packing rows=?"}) || len(f.files(t)) != 0 {
+				t.Errorf("catalog %q, files %q", got, f.files(t))
+			}
+			f.throughAFile(t, due(t)["by age"], ids)
+		})
+	}
+}
+
+// TestAnOwedDayThatIsDeleted: when deletions have taken every row of it, nothing is
+// owed any more, and the day goes with its entry.
+func TestAnOwedDayThatIsDeleted(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	f.row(t, packDay.AddDate(0, 0, 10), 1)
+	f.child(t, 3).kill()
+	until(t, "the dead run's lock is free", func() bool { return f.runLockFree(t) })
+	for _, scope := range []string{"pk-a", "pk-b", "pk-gone"} {
+		f.clear(t, scope)
+	}
+	f.row(t, packDay.AddDate(0, 0, 11), 1)
+	p := due(t)["by age"]
+	if s := f.janitor(t, true, p); s.DaysKept != 0 {
+		t.Errorf("%+v", s)
+	}
+	f.nothingPacked(t)
+}

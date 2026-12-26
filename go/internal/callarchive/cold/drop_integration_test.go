@@ -790,6 +790,7 @@ func TestDeletionsNameAStoppedAttempt(t *testing.T) {
 	if err := Tidy(ctx, f.options(testHooks{})); err != nil {
 		t.Fatal(err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 	if got := *f.clear(t, "pk-b").ColdArchives; got != (store.ColdArchives{}) {
 		t.Errorf("afterwards: %+v", got)

@@ -392,8 +392,7 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 		}
 	}()
 
-	if _, err := r.Pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state, attempt)
-	  VALUES ($1::uuid, $2, $3, $4, 'packing', $5::uuid)`, a.archive, r.start, r.end, a.part, a.id); err != nil {
+	if err := r.enter(ctx, &a); err != nil {
 		return stats, fmt.Errorf("call archive: enter the attempt: %w", err)
 	}
 	if err := r.test.step(1, a); err != nil {
@@ -453,6 +452,21 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 	}
 	stats.LockMS = held.Milliseconds()
 	return stats, r.test.step(6, a)
+}
+
+// enter puts a into the catalog, in the place of the entry that a stopped one has left
+// there for the day (discard).
+func (r *run) enter(ctx context.Context, a *attempt) error {
+	return pgxdb.Write(ctx, r.Pool, pgxdb.At("call archive: enter an attempt"), func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = $3 AND state = 'packing' AND attempt IS NULL`, r.start, r.end, a.part)
+		if err != nil {
+			return err
+		}
+		a.owed = tag.RowsAffected() > 0
+		_, err = tx.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state, attempt)
+		  VALUES ($1::uuid, $2, $3, $4, 'packing', $5::uuid)`, a.archive, r.start, r.end, a.part, a.id)
+		return err
+	})
 }
 
 func newID() string { return uuid.Must(uuid.NewV7()).String() }

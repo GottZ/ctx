@@ -283,6 +283,7 @@ func TestRestoredBesideRowsOfTheDay(t *testing.T) {
 			if err := Tidy(ctx, f.options(testHooks{})); err != nil {
 				t.Error(err)
 			}
+			f.takeOwed(t, 1)
 			f.nothingPacked(t)
 		})
 	}
@@ -441,6 +442,7 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 						t.Error(err)
 					}
 				}
+				f.takeOwed(t, 1)
 				f.nothingPacked(t)
 			})
 		}

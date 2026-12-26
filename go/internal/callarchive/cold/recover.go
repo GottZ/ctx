@@ -29,6 +29,9 @@ type attempt struct {
 	start       time.Time // of the range, a UTC day
 	part        int
 	generation  int
+	// owed: a packing of the day was stopped, this one or one before it, so the day
+	// has to be packed again when this one ends without a file (discard).
+	owed bool
 }
 
 // The names of an attempt's files: while they are written, and for good.
@@ -50,6 +53,13 @@ func (a attempt) names() []string {
 // answer was lost may have gone through. The row is locked first, so a
 // publishing transaction of a that is still under way ends before this one
 // looks, or finds nothing to publish after it.
+//
+// Of a day that is owed a file an entry without an attempt stays in the catalog, as
+// of rows that came late: the janitor leaves such a day in the table until it is
+// packed (record, fileOwed). A stopped attempt can be one of a restored dump, whose
+// day was in a file for good, and the file that goes here the last trace of that.
+// Without the entry the day would be one that nobody packed, and the first run that
+// finds it due would drop the only copy that is left.
 func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (published bool, err error) {
 	err = pgxdb.Write(ctx, pool, pgxdb.At("call archive: discard an attempt"), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_call_archive_cold WHERE id = $1::uuid FOR UPDATE`, a.archive); err != nil {
@@ -67,7 +77,8 @@ func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (publis
 		if err := d.Sync(); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing'`, a.archive, a.id)
+		_, err := tx.Exec(ctx, `WITH gone AS (DELETE FROM context_call_archive_cold WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing' RETURNING range_start, range_end, part)
+		  INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state) SELECT $3::uuid, range_start, range_end, part, 'packing' FROM gone WHERE $4`, a.archive, a.id, newID(), a.owed)
 		return err
 	})
 	if err != nil {
@@ -137,6 +148,7 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 		elsewhere string     // the place its files are in, when that is another one
 	}
 	stopped, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (l left, err error) {
+		l.owed = true
 		err = row.Scan(&l.archive, &l.id, &l.start, &l.part, &l.generation, &l.read, &l.elsewhere)
 		return l, err
 	})

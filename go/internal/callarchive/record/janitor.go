@@ -138,7 +138,8 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		}
 		// The oldest day but the newest, and none whose rows came after its file:
 		// they are few, in no file, and nothing packs them yet. A packed day that
-		// has to stay ends the run: the next one in turn may be in no file.
+		// has to stay ends the run, and one that is owed a file: the next one in turn
+		// may be in no file.
 		i := slices.IndexFunc(days, func(d archiveDay) bool { return d.file != fileLate })
 		if i < 0 || i >= len(days)-1 {
 			i = len(days) - 1

@@ -181,7 +181,8 @@ type Stats struct {
 	LastDropSkipped *time.Time `json:"last_drop_skipped,omitempty"`
 	// DaysKept: days that were due at the janitor's last run and stay in the
 	// table, because the archive has a file of them that did not pass its check
-	// or cannot be read by this instance, or because their rows came after it
+	// or cannot be read by this instance, because their rows came after it, or
+	// because they were to be packed and no file that the catalog knows has them
 	// (the log says which).
 	DaysKept int `json:"days_kept"`
 }

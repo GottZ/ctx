@@ -101,14 +101,6 @@ func TestJanitorAndFiles(t *testing.T) {
 			t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
 		}
 	})
-	t.Run("a day being packed has no file yet", func(t *testing.T) {
-		f := newCatalogFixture(t, true, 40, 3)
-		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), State: "packing"})
-		f.setPolicy(age)
-		if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{3}) || s.DaysKept != 0 {
-			t.Errorf("left %v, %+v", left, s)
-		}
-	})
 	t.Run("the file was given up", func(t *testing.T) {
 		f := newCatalogFixture(t, true, 40, 3)
 		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), State: "expired", Rows: 1})
@@ -167,6 +159,39 @@ func TestJanitorAndFiles(t *testing.T) {
 			}
 		})
 	}
+	// F1 and F4 of the review of #922. The packing has not come to a file: it is at
+	// work, or was stopped. By size the day behind it stays as well.
+	for name, limit := range map[string]func(*record.Policy){"by age": age, "by size": size} {
+		for _, with := range []bool{true, false} {
+			t.Run(fmt.Sprintf("owed a file, %s, with a directory %v", name, with), func(t *testing.T) {
+				f := newCatalogFixture(t, with, 60, 40, 3)
+				testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "packing"})
+				f.setPolicy(limit)
+				want := map[string][]int{"by age": {60, 3}, "by size": {60, 40, 3}}[name]
+				for range 2 {
+					if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, want) || len(f.asked) != 0 || s.DaysKept != 1 || s.DropsSkipped != 0 {
+						t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
+					}
+				}
+				// Packed at last, it goes in the next run: the runs before have not put it off.
+				if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive_cold SET state = 'packed', generation = 1`); err != nil {
+					t.Fatal(err)
+				}
+				if s, left := f.janitor(t), f.ages(t); with && (len(f.asked) != 1 || slices.Contains(left, 60) || s.DaysKept != 0) {
+					t.Errorf("packed: left %v, asked %v, %+v", left, f.asked, s)
+				}
+			})
+		}
+	}
+	t.Run("the file was given up, with a note of late rows", func(t *testing.T) {
+		f := newCatalogFixture(t, true, 40, 3)
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), State: "expired", Rows: 1})
+		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), Part: 2, State: "packing", Rows: 1})
+		f.setPolicy(age)
+		if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{3}) || s.DaysKept != 0 {
+			t.Errorf("left %v, %+v", left, s)
+		}
+	})
 	t.Run("no row in the table and none in the file", func(t *testing.T) {
 		f := newCatalogFixture(t, true, 60, 3)
 		testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "empty"})
@@ -234,8 +259,8 @@ func TestJanitorAndFiles(t *testing.T) {
 }
 
 // TestJanitorLooksAgainUnderTheLock: what the janitor saw before it had the lock
-// can have changed. The packer publishes a day that had no file, and a row comes
-// into a day that had none left: both stay.
+// can have changed. The packer publishes a day that had no file, or begins with one,
+// and a row comes into a day that had none left: all of them stay.
 func TestJanitorLooksAgainUnderTheLock(t *testing.T) {
 	ctx := context.Background()
 	for name, c := range map[string]struct {
@@ -243,6 +268,9 @@ func TestJanitorLooksAgainUnderTheLock(t *testing.T) {
 	}{
 		"a file": {func(*testing.T, *catalogFixture) {}, func(t *testing.T, f *catalogFixture) {
 			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1})
+		}},
+		"a packing run": {func(*testing.T, *catalogFixture) {}, func(t *testing.T, f *catalogFixture) {
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "packing"})
 		}},
 		"a late row": {func(t *testing.T, f *catalogFixture) {
 			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), Rows: 1, State: "cold"})
