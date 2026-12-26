@@ -130,7 +130,7 @@ class _Case:
             con = _connect(self.db, "delete")
             con.executemany("insert into t values(?, ?)", [(n, "here") for n in range(600)])
             con.close()
-        else:
+        elif self.parts != "new":
             _left_by_a_crash(self.db)
         if self.tracked:
             RepoBuilder(t.a).commit_all("two")
@@ -143,13 +143,14 @@ class _Case:
             shutil.rmtree(there.parent)
         elif self.parts == "only the mode":
             there.chmod(0o755)
-        elif self.parts == "both":
+        elif self.parts in ("both", "new"):
+            there.parent.mkdir(exist_ok=True)
             _left_by_a_crash(there, "there")
         else:
             there.with_name(f"{self.NAME}-wal").unlink(missing_ok=True)
             _anew(there)
         (t.b / "w.txt").write_text("two\n")
-        self.before, self.theirs = _rows(self.db, self.here), _read(there, self.here)
+        self.before, self.theirs = _read(self.db, self.here) or set(), _read(there, self.here)
         return t
 
     def holds(self, t: Trip, txn, told: str | None, saved: set[int], where: str) -> None:

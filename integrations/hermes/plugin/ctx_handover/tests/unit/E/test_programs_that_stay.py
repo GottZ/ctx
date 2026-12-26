@@ -454,10 +454,11 @@ def test_git_a_database_in_use_is_not_written_anew(trip, tmp_path, monkeypatch):
     case.holds(t, txn, told, {7000, 7001}, "a program writes")
 
 
-def test_a_version_that_had_arrived_and_is_in_use_is_named(trip, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("parts", ["both", "new"])
+def test_a_version_that_had_arrived_and_is_in_use_is_named(trip, tmp_path, monkeypatch, parts):  # noqa: F811
     """The inverse died with it in its hands, before it could ask who has it open, and another program made a database
-    in its place."""
-    case = _Stays(trip, FOLDER, tmp_path, "both")
+    in its place. ``new``: there was none here before, so there is no version from before to name."""
+    case = _Stays(trip, FOLDER, tmp_path, parts)
     t = case.ready()
     txn = t.prepare_back()
     ((_, forward, inverse),) = txn.commit_steps()
