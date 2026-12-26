@@ -83,7 +83,7 @@ class State(NamedTuple):
 
 def rests(failed: int) -> int:
     """How many answers a picture is left out of, after that which came to nothing with it: none the first time, then 1, 3, 7:
-    as many as there have been since the first. So one that is not the reason is back soon, and one that is costs less and less."""
+    as many as there have been since the first. One that is not the reason is back soon, and one that is costs less and less."""
     return 2 ** (failed - 1) - 1
 
 

@@ -255,7 +255,7 @@ if __name__ == "__main__":
     os.environ.update(HERMES_HOME=str(whole.ROOT), HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS="0", DISCORD_BOT_TOKEN="",
                       HOME=str(whole.FOLDER / "home"), HERMES_DISABLE_LAZY_INSTALLS="1")
     (whole.FOLDER / "home").mkdir(exist_ok=True)
-    edit_config(whole.ROOT, lambda doc: doc["discord"]["group_user_allowed_commands"].append("stop"))
+    edit_config(whole.ROOT, lambda doc: doc["discord"]["group_user_allowed_commands"].append("stop"))       # a member may
     edit_config(whole.ROOT, lambda doc: doc["plugins"]["entries"]["ctx_discord_policy"]["settings"].update(
         member_folder_mb=int(os.environ.get("FOLDER_MB") or 1000), member_turn_seconds=30))
     logging.basicConfig(level=logging.INFO, filename=str(whole.FOLDER / "gateway.log"))

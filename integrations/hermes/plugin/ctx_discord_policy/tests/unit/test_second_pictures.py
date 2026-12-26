@@ -652,7 +652,8 @@ ONLY = {
     "thought": good(None), "white space": good(" \n"), "Anthropic's, empty": SimpleNamespace(stop_reason="end_turn", content=[]),
     "Anthropic's, thought": SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="thinking", thinking="hm")]),
     "Bedrock's": {"stopReason": "end_turn", "output": {"message": {"content": []}}},
-    "a response": SimpleNamespace(status="incomplete", incomplete_details=None, output=[SimpleNamespace(type="reasoning")])}
+    "a response": SimpleNamespace(status="incomplete", incomplete_details=None, output=[SimpleNamespace(
+        type="reasoning", content=[SimpleNamespace(type="reasoning_text", text="hm")])])}
 ONLY["thought"].choices[0].message.reasoning_content = "hm"
 SAYS = {
     "Anthropic's": SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text="yes")]),
@@ -680,6 +681,11 @@ def test_an_answer_nobody_can_read_shows_no_picture_to_be_taken(tmp_path, what):
 @pytest.mark.parametrize("what", SAYS)
 def test_and_one_somebody_can_does(what):
     assert pictures._is_none(SAYS[what]) == ""
+
+
+def test_the_filter_of_a_response_is_one():
+    answer = SimpleNamespace(status="incomplete", incomplete_details=SimpleNamespace(reason="content_filter"), output=[])
+    assert pictures._is_none(answer) == "content_filter"
 
 
 @pytest.mark.parametrize("reason", ["context_overflow", "payload_too_large"])
@@ -711,6 +717,7 @@ def test_one_that_is_made_smaller_is_the_same_picture(tmp_path):
     came = 1
     turn("1", (A,), fails=False)
     turn("2", (A, B), (A[:90], B[:90]), (), fails=True)                 # Ben's, and nothing of it is taken
+    assert sorted(state.taken for state in here._known.values()) == [False, False, True, True]
     came = 0
     assert turn("3", (A[:90],), (), fails=True)[1].endswith(pictures.for_now(1))
     assert turn("4", (A[:90],), fails=False)[0] == [A[:90]]
@@ -722,6 +729,30 @@ def test_one_message_counts_once_however_many_requests_it_takes(tmp_path):
     assert hermes.ask("Ben", calls=4) == f"fine\n\n{pictures.for_now(1)}"
     assert [len(urls(request)) for request in hermes.sent] == [1, 0, 0, 0, 0]
     assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+    answers = [good("")]
+
+    def provider(request):
+        if answers:
+            return answers.pop()
+        return refusing()(request)
+    hermes.provider = provider
+    assert hermes.ask("Ben", calls=2) == f"fine\n\n{pictures.for_now(1)}"
+    assert [len(urls(request)) for request in hermes.sent] == [1, 1, 0]
+    hermes.provider = lambda request: good()
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+def test_a_new_one_is_new_until_somebody_knows(tmp_path):
+    """The model kept silent with it, and then without it as well: it is tried again, once."""
+    hermes = Hermes(tmp_path, stopped)
+    sent = []
+    for message in (("look", A), ("text",), ("text",)):
+        with pytest.raises(Stopped):
+            hermes.ask(*message)
+        sent.append(urls(hermes.sent[0]))
+        hermes.said = {"unanswered": True}
+    hermes.provider = lambda request: good()
+    assert sent == [[A], [], [A]] and hermes.ask("text").endswith(pictures.told(1))
 
 
 def test_one_that_no_model_takes_is_out_for_all_of_them(tmp_path):
@@ -744,6 +775,7 @@ def test_one_that_no_model_takes_is_out_for_all_of_them(tmp_path):
     turn("1", ("one", (A,), False))
     said_ = turn("2", ("one", (A, B), True), ("two", (A, B), True), ("two", (), False))[1]
     assert said_ == f"fine\n\n{pictures.told(1)}\n\n{pictures.for_now(1)}"
+    assert sum(state.taken for state in here._known.values()) == 1      # what the one takes says nothing of the other
     came = 0
     assert turn("3", ("one", (A, B), False))[0] == [A] == turn("4", ("two", (A, B), False))[0]
 
