@@ -19,8 +19,8 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``tui_gateway.launch_profile_policy.owner_secret_scope`` (:func:`env_values`: a profile's own environment) and
 ``gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX`` with ``gateway.bridged_env.bridged_env_digest``
 (:func:`exported_from_config`: which of it Hermes wrote there from config.yaml),
-``hermes_cli.managed_scope.get_managed_dir`` and ``_DEFAULT_MANAGED_DIR`` (:func:`managed_folder`: where the administrator's
-files are), ``gateway.run_sessions_only.running_gateway_is_sessions_only`` (:func:`serves_no_bot`),
+``hermes_cli.managed_scope.get_managed_dir`` and ``hermes_cli.managed_scope._DEFAULT_MANAGED_DIR`` (:func:`managed_folder`:
+where the administrator's files are), ``gateway.run_sessions_only.running_gateway_is_sessions_only`` (:func:`serves_no_bot`),
 ``gateway.run.load_gateway_config_for_runner``, ``gateway.run._profile_runtime_scope`` and
 ``plugins.platforms.discord.adapter.DiscordAdapter`` (:func:`who_gets_in`, in a process of its own: whom Hermes lets in by a
 configuration that is not written yet), ``tui_gateway.launch_profile_policy.capture_launch_env``,
@@ -759,6 +759,12 @@ def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], 
         raise HermesUnavailable("its .env (or .op.env) cannot be read")
     if any(map(is_gate, beside)):
         raise HermesUnavailable("its .op.env sets who gets in, which Hermes reads only at times: move that to .env")
+    scope = {} if (read := dotenv_values(home)) is None else read
+    apart = sorted(name for name in {*loaded, *scope} if is_gate(name) and (loaded.get(name) or scope.get(name) or "").strip()
+                   and (name in loaded) is not (name in scope))
+    if apart and hermes_available():         # 0.23.2: a name in quotes, or a tab after "export"
+        raise HermesUnavailable(f"its .env sets {', '.join(apart)} so that Hermes reads it at one place and not at another: write it "
+                                "as NAME=value")
     # one the file sets to nothing is none to the profile's scope, and stays one to Hermes' loader
     written = {name: value for name, value in {**{k: "" for k, v in loaded.items() if not v.strip()}, **files}.items()
                if is_gate(name)}
@@ -810,6 +816,12 @@ def profile_files(home: os.PathLike | str) -> dict[str, str]:
 BY_HAND = ("Where that is not possible or does not help, look at what the gateway's service or container sets: DISCORD_ALLOW..., "
            "GATEWAY_ALLOW..., what config.yaml or .env names, and HERMES_MANAGED_DIR. If nobody gets in by that, take the role "
            "out of discord.allowed_roles in config.yaml by hand; this command goes on then")
+
+
+def names_in_dotenvs(home: os.PathLike | str) -> set[str]:
+    """The names the ``.env`` files of ``home`` set, its own and the administrator's: what :func:`profile_files` has beside them is a
+    secret source's."""
+    return {name for values in (dotenv_values(home), dotenv_loaded_values(home), managed_env_values()) for name in values or ()}
 
 
 def started_with(pid: int) -> dict[str, str]:
@@ -937,11 +949,13 @@ def managed_folder(named: Optional[str] = None) -> Optional[Path]:
     was), None where there is none. Raises ``HermesUnavailable`` where that cannot be told: ``get_managed_dir`` calls a folder
     it may not look at none, and the gateway may look at it, as another user."""
     try:
-        from hermes_cli import managed_scope
-    except ImportError:
+        from hermes_cli.managed_scope import _DEFAULT_MANAGED_DIR as usual
+    except ModuleNotFoundError:
         return None
+    except ImportError:
+        usual = Path("/etc/hermes")
     named = (os.environ.get(MANAGED_DIR, "") if named is None else named).strip()
-    folder = named or getattr(managed_scope, "_DEFAULT_MANAGED_DIR", "/etc/hermes")
+    folder = named or usual
     if folder is None or not named and "PYTEST_CURRENT_TEST" in os.environ:                  # as Hermes has it
         return None
     try:
@@ -953,12 +967,12 @@ def managed_folder(named: Optional[str] = None) -> Optional[Path]:
                                 "may go by it: do this as the gateway's user, or in /policy") from exc
 
 
-def managed_mark(folder: Optional[Path]) -> Optional[dict[str, Any]]:
+def managed_mark(folder: Optional[Path]) -> Optional[list[int]]:
     """Which folder ``folder`` is: another container can have another one of that name. None without one."""
     if folder is None:
         return None
     info = os.stat(folder)
-    return {"folder": str(folder), "is": [info.st_dev, info.st_ino]}
+    return [info.st_dev, info.st_ino]
 
 
 def files_beside_config(home: os.PathLike | str, folders: Iterable[Path]) -> list[tuple[str, Optional[bytes]]]:
@@ -2873,6 +2887,30 @@ def last_state(home: os.PathLike | str) -> tuple[Optional[tuple[Any, Any]], Opti
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None, ended
     return process, ended or stopped and absent(Path(home) / "gateway.pid")
+
+
+def ended_itself(home: os.PathLike | str) -> Optional[tuple[Any, Any]]:
+    """The process that wrote into ``home``'s :data:`STATE_FILE` that it stopped (as :func:`last_state` names it), where the file is
+    as it left it and ``gateway.pid`` is gone, too; None otherwise. That holds however long ago it was, and after the machine was
+    started anew."""
+    path = Path(home) / STATE_FILE
+    try:
+        said = json.loads(read_small(path).decode("utf-8-sig"))
+        if said["gateway_state"] == "stopped" and absent(Path(home) / "gateway.pid") and \
+                abs(datetime.fromisoformat(said["updated_at"]).timestamp() - max(_file_times(path)) / 1e9) < MARGIN:
+            return said["pid"], said.get("start_time")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def supplied(home: os.PathLike | str) -> dict[str, str]:
+    """In a gateway: what a secret source gave it, which another process may not reach."""
+    try:
+        from hermes_cli.env_loader import get_secret_source_values
+    except ImportError:
+        return {}
+    return {str(name): str(value) for name, value in get_secret_source_values(Path(home)).items()}
 
 
 def absent(path: os.PathLike | str) -> bool:

@@ -179,7 +179,12 @@ def _question(root: Path, after: Any) -> _Question:
             files[hermes_api.LEGACY_CONFIG] = content
     settings = [*files.values(), *(content for name, content in beside if not name.endswith(".env"))]
     names = frozenset(hermes_api.named_by_gates(settings) - _HOMES)
-    has = running.known(root, start, names, hermes_api.named_on_the_way(root, names, beside) - _HOMES)
+    on_the_way = hermes_api.named_on_the_way(root, names, beside) - _HOMES
+    laid_over = sorted((names | on_the_way) & set(hermes_api.dotenv_values(root, ".op.env") or ()))
+    if laid_over:
+        raise hermes_api.HermesUnavailable(f"its .op.env sets {', '.join(laid_over)}, which config.yaml or .env names where it lets "
+                                           "people in, and Hermes reads that file only at times: move it to .env")
+    has = running.known(root, start, names, on_the_way)
     if has is None:
         # what .env and config.yaml said when that gateway started is still in its environment
         if hermes_api.environment_written_since(root, start.started_at, folders):

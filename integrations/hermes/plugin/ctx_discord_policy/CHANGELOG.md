@@ -20,7 +20,11 @@ what it finds and run it again until the profile passes, restart the gateway, th
 - **A `${NAME}` in `.env` counts as one in `config.yaml` does,** also where it is named by way of another variable.
 - **What only the shell of the command line sets no longer counts for the gateway its service starts,** as a user it lets in.
 - **The administrator's folder is the one the gateway goes by.** Where only its service names it, where it is another one here, or
-  where this user may not look at it, 4.2.16 went on as if there were none.
+  where this user may not look at it, 4.2.16 went on as if there were none. A role that only such a folder of the command line sets
+  is no other role that stays.
+- **What a secret source or `.op.env` gives is not taken for granted.** Where a source gives the gateway or this process alone
+  something that lets people in, and where `.op.env` sets a variable that `config.yaml` or `.env` names there, no role goes.
+- **On Hermes 0.23.2, a line of `.env` that one of its two readers finds and the other does not** is named, and no role goes.
 - **Files that are no files hold nothing up:** the record, Hermes' `gateway_state.json` and its pairing approvals are read without
   waiting for what a pipe in their place would bring.
 
@@ -32,6 +36,9 @@ what it finds and run it again until the profile passes, restart the gateway, th
 - With the gateway stopped and no record of 4.2.17, the last member role stays also where `discord.allow_from` names a user: what the
   next gateway is started with can take a user off the list.
 - Beside a gateway of the dashboard, a stopped bot no longer has to be started first where nothing lets everyone in.
+- A gateway that was stopped counts as stopped also after the machine was started anew.
+- Where this process sets a variable otherwise than the gateway, and `.env` names it where it lets people in, no role goes, also
+  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there.
 
 ### Corrected
 
@@ -42,9 +49,10 @@ what it finds and run it again until the profile passes, restart the gateway, th
 ### Not covered
 
 - A file changed in the moment between Hermes' answer and the write, or after it; two gateways with a bot that run on one folder at
-  once.
-- What was changed in the environment of a service or container, or in an administrator's folder the command line does not see, since
-  its gateway last had the bot connected.
+  once; one that is started in two ways in turn (by its service and from a shell): the record is the last one's.
+- What was changed in the environment of a service or container, in an administrator's folder the command line does not see, or in a
+  secret source, since its gateway last had the bot connected.
+- A command that runs another installation of Hermes than the gateway, where a `.env` stands beside one of them.
 - A file that decides who gets in, which the user of the command may read and the gateway's may not.
 
 ## 4.2.16

@@ -78,6 +78,8 @@ def test_the_last_role_goes_only_where_the_next_start_is_known_to_let_nobody_in(
     for dashboard in (False, True):
         other = another_gateway.start(root, "--sessions-only") if dashboard else None
         for says, change in SAYS.items():
+            if dashboard and says in ("null", "nothing"):   # read in the same way as without one
+                continue
             told = json.loads(json.dumps(record))
             if change is None:
                 (root / RECORD).unlink()

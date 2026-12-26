@@ -35,7 +35,8 @@ def gateway_ended(home: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / running.FILENAME).write_text(json.dumps({
         "pid": 2 ** 22 + 1, "started_at": 1.0, "mark": 1, "system": hermes_api.system_start(), "salt": "", "first": None, "last": {},
-        "lock": (home / "gateway.lock").stat().st_ino, "held": [], "given": {"gates": {}, "named": {}, "managed": None}}), "utf-8")
+        "lock": (home / "gateway.lock").stat().st_ino, "held": [], "given": {"gates": {}, "named": {},
+        "managed": {"named": "", "is": None}, "sources": {}}}), "utf-8")
     (home / "gateway_state.json").write_text(json.dumps({
         "pid": 1, "start_time": 1, "gateway_state": "stopped", "updated_at": datetime.now(timezone.utc).isoformat()}), "utf-8")
 
