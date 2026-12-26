@@ -327,7 +327,7 @@ func (w *rewrite) write(ctx context.Context, a attempt) (to *arcfile.Index, err 
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				if n == len(w.rows) || w.rows[n].line != sha256.Sum256(row.Line()) {
+				if n == len(w.rows) || w.rows[n].id.String() != row.ID() { // the rest follows from its checksum
 					return false, errOther
 				}
 				goes := w.rows[n].goes

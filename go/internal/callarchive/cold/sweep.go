@@ -119,18 +119,26 @@ func Apply(ctx context.Context, o Options, q ApplyRequest) (*Applied, error) {
 	return done, nil
 }
 
+// target reads the file id as the catalog has it.
+func (r *run) target(ctx context.Context, id string) (t target, err error) {
+	found, err := r.Pool.Query(ctx, targetSQL, id, r.place.id)
+	if err == nil {
+		t, err = pgx.CollectExactlyOneRow(found, pgx.RowToStructByPos[target])
+	}
+	if err != nil {
+		return t, fmt.Errorf("call archive: the file %s: %w", id, err)
+	}
+	t.Start, t.End = t.Start.UTC(), t.End.UTC()
+	return t, nil
+}
+
 // applyTo applies the open orders of the file id.
 func (r *run) applyTo(ctx context.Context, lock *runLock, id string) (*AppliedFile, error) {
 	began := time.Now()
-	found, err := r.Pool.Query(ctx, targetSQL, id, r.place.id)
+	t, err := r.target(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("call archive: the file %s: %w", id, err)
+		return nil, err
 	}
-	t, err := pgx.CollectExactlyOneRow(found, pgx.RowToStructByPos[target])
-	if err != nil {
-		return nil, fmt.Errorf("call archive: the file %s: %w", id, err)
-	}
-	t.Start, t.End = t.Start.UTC(), t.End.UTC()
 	res := &AppliedFile{ID: t.ID, RangeStart: t.Start, RangeEnd: t.End, Part: t.Part, State: t.State, Generation: t.Generation, File: t.File, SHA256: t.SHA256, FileBytes: t.FileBytes,
 		RowsBefore: t.Rows, OrdersOpen: t.Open}
 	if t.Open == 0 {

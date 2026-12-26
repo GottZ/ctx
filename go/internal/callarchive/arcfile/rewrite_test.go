@@ -17,13 +17,13 @@ import (
 
 // rewriteSource is a file of three tenant groups in five frames, written with a
 // window of 1 MiB: a frame that is encoded anew has another header than one that
-// is copied.
+// is copied, if it is longer than a block (128 KiB); a shorter one names no window.
 func rewriteSource(t *testing.T) ([]byte, *Index) {
 	t.Helper()
 	at := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	end := at.AddDate(0, 0, 1)
 	var b bytes.Buffer
-	w, err := NewWriter(&b, Header{Archive: &Archive{ID: uuid.NewString(), RangeStart: &at, RangeEnd: &end, Part: 1, Generation: 1}, CtxVersion: "old", Migration: 216}, WriterOptions{WindowBytes: 1 << 20, FrameBytes: 4000})
+	w, err := NewWriter(&b, Header{Archive: &Archive{ID: uuid.NewString(), RangeStart: &at, RangeEnd: &end, Part: 1, Generation: 1}, CtxVersion: "old", Migration: 216}, WriterOptions{WindowBytes: 1 << 20, FrameBytes: 200_000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func rewriteSource(t *testing.T) ([]byte, *Index) {
 	for g, owner := range owners {
 		for i := range []int{4, 1, 12}[g] {
 			r := &Row{Columns: json.RawMessage(fmt.Sprintf(`{"id": %q, "created_at": %q, "scopes": ["s%d"], "block_ids": [%q], "zz": {"b": 1.50}, "esc": "\/\u00e4"}`, uuid.NewString(), at.Add(time.Duration(i)*time.Minute).Format(time.RFC3339Nano), g, uuid.NewString())),
-				Request: fmt.Appendf(nil, "request %d of %d %s", i, g, strings.Repeat("wort ", 100)), Response: []byte{0xff, byte(i)}, ScopeTenants: []string{owner}, Log: &Log{}}
+				Request: fmt.Appendf(nil, "request %d of %d %s", i, g, strings.Repeat("wort ", 11_000)), Response: []byte{0xff, byte(i)}, ScopeTenants: []string{owner}, Log: &Log{}}
 			if err := w.Write(r); err != nil {
 				t.Fatal(err)
 			}

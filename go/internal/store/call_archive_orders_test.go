@@ -43,7 +43,7 @@ func TestOrdersTaking(t *testing.T) {
 	}
 	// Every order that takes a row is named, each once.
 	o := ArchiveOrders{List: []ArchiveOrder{{Covers: "blocks"}, {Covers: "blocks"}, {Covers: "scopes", Scopes: []string{"x"}, AsOf: at}, {Covers: "blocks"}},
-		byBlock: map[uuid.UUID][]int{x: {0, 1}, y: {1}, z: {3}}}
+		byBlock: map[uuid.UUID][]int{x: {0, 1}, y: {0}, z: {3}}}
 	got := o.Taking(shows)
 	slices.Sort(got)
 	if fmt.Sprint(got) != "[0 1 2]" {

@@ -721,6 +721,7 @@ func TestApplyPublishesNoUncheckedFile(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			f.wrongOnPurpose(t, packed.ID, change, name == "it has another header")
 			res, err := Apply(context.Background(), f.options(testHooks{disk: func(d disk) disk { return changing{d, change} }}), ApplyRequest{})
 			if err != nil || len(res.Files) != 1 || !strings.Contains(res.Files[0].Refused, "the file just written") {
 				t.Errorf("%+v %v", res, err)
@@ -733,12 +734,58 @@ func TestApplyPublishesNoUncheckedFile(t *testing.T) {
 	f.apply(t, testHooks{})
 }
 
+// wrongOnPurpose takes a rewrite of the file up to its check, with what change
+// makes of the new file taken for what was written: the check has to find it by
+// the rows alone. harmless: it is no other file by its rows.
+func (f *packFixture) wrongOnPurpose(t *testing.T, id string, change func(name string), harmless bool) {
+	t.Helper()
+	ctx := context.Background()
+	r := &run{Options: f.options(testHooks{})}
+	defer r.close()
+	if err := r.open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	file, err := r.target(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &rewrite{run: r, t: file}
+	if w.orders, err = store.OpenArchiveOrders(ctx, f.pool, id, file.Blocks); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.judge(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a := attempt{archive: id, id: newID(), start: file.Start, part: file.Part, generation: file.Generation + 1}
+	defer func() {
+		for _, name := range a.names() {
+			_ = r.place.Remove(name)
+		}
+	}()
+	if _, err := w.write(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.place.Publish(a.tmp(), a.file()); err != nil {
+		t.Fatal(err)
+	}
+	change(a.file())
+	b := must(os.ReadFile(filepath.Join(f.dir, a.file())))
+	written, err := arcfile.Read(bytes.NewReader(b), arcfile.ReaderOptions{}, nil)
+	if err != nil {
+		return // not whole: no rows to tell it by
+	}
+	if _, err := w.check(ctx, a, written); (err == nil) != harmless {
+		t.Errorf("the check of the file as written: %v", err)
+	}
+}
+
 // TestApplyExchangedMeanwhile: the file is read twice. What the second reading
 // finds has to be what the orders were asked about.
 func TestApplyExchangedMeanwhile(t *testing.T) {
 	for name, change := range map[string]func(r *arcfile.Row) bool{
-		"without a row":  func(r *arcfile.Row) bool { return r == nil || !strings.Contains(string(r.Request), `"n":11,`) },
-		"another header": func(*arcfile.Row) bool { return true },
+		"without the last row":   func(r *arcfile.Row) bool { return r == nil || !strings.Contains(string(r.Request), `"n":11,`) },
+		"without the first ones": func(r *arcfile.Row) bool { return r == nil || !strings.Contains(string(r.Columns), "pk-a") },
+		"another header":         func(*arcfile.Row) bool { return true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newPackFixture(t)
@@ -770,6 +817,8 @@ func TestApplyExchangedMeanwhile(t *testing.T) {
 func TestApplyCopiesFrames(t *testing.T) {
 	f := newPackFixture(t)
 	f.seed(t, 12)
+	// A frame names its window when it is longer than a block, 128 KiB.
+	f.exec(t, `UPDATE context_call_archive SET request_z = $1 WHERE created_at < $2`, f.enc.EncodeAll(bytes.Repeat([]byte("wort "), 40_000), nil), packDay.Add(6*time.Hour))
 	packed := f.pack(t, testHooks{})
 	f.rewrite(t, attempt{archive: packed.ID, id: strings.Split(packed.File, ".")[3], start: packDay, part: 1, generation: 1}, func(*arcfile.Header, *arcfile.Row) bool { return true })
 	src := must(os.ReadFile(filepath.Join(f.dir, packed.File)))
@@ -981,6 +1030,27 @@ func TestAppliedAndTheAnswerLost(t *testing.T) {
 				t.Errorf("files %q", f.files(t))
 			}
 		})
+	}
+}
+
+// TestDiscardLeavesAPublishedFile: whoever takes back what a rewrite left asks the
+// catalog first. The COMMIT can have gone through and nobody have learnt of it.
+func TestDiscardLeavesAPublishedFile(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	f.pack(t, testHooks{})
+	f.clear(t, "pk-b")
+	res := f.one(t, testHooks{})
+	d, err := openDirectory(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.root.Close() }()
+	if err := discardRewrite(context.Background(), f.pool, d, attempt{archive: res.ID, id: strings.Split(res.File, ".")[3], start: packDay, part: 1, generation: 2}); err != nil {
+		t.Error(err)
+	}
+	if name, _ := f.current(t); name != res.File {
+		t.Errorf("the file is %s", name)
 	}
 }
 
