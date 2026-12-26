@@ -11,7 +11,7 @@ vi.mock('../../lib/markdown/markdown', () => ({ renderMarkdown: (s: string) => s
 import { render } from 'svelte/server'
 import { ChatStore } from '../../lib/chat/store.svelte'
 import MessageList from './MessageList.svelte'
-import ConfirmCard, { phaseAfterFailure } from './ConfirmCard.svelte'
+import ConfirmCard, { phaseAfterFailure, storedAt } from './ConfirmCard.svelte'
 
 describe('phaseAfterFailure', () => {
   it.each([
@@ -53,6 +53,14 @@ describe('the level on the card', () => {
     const t = text(sensitivity, without, conversation)
     expect(t).toContain('sensitivity credentials')
     expect(t).toContain('The level of this conversation; without it the block would be at internal.')
+  })
+
+  it('keeps the level the confirm answered when the conversation rises later', () => {
+    storedAt['0123456789abcdef'] = 'internal'
+    const t = text('internal', undefined, 'credentials')
+    delete storedAt['0123456789abcdef']
+    expect(t).toContain('sensitivity internal')
+    expect(t).not.toContain('conversation')
   })
 
   it('the thread hands every card the level of its conversation, stored or in view', () => {

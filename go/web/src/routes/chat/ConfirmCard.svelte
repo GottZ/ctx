@@ -7,6 +7,13 @@
   export function phaseAfterFailure(status: number): 'open' | 'failed' {
     return status === 0 || status >= 500 ? 'open' : 'failed'
   }
+
+  /**
+   * The level a confirm answered, by payload hash: what the block is stored at,
+   * whatever the conversation does later (issue #750). Outside the card,
+   * because the stored turn brings a new one in the place of the live one.
+   */
+  export const storedAt = $state<Record<string, string>>({})
 </script>
 
 <script lang="ts">
@@ -33,11 +40,9 @@
   // a staged field-level update (op 'update', with the hash-bound field list).
   const isUpdate = $derived(staged.op === 'update')
 
-  // The level the block is stored at (issue #750); the server's answer names it
-  // once the write is confirmed.
-  let storedAt = $state('')
+  // The level the block is stored at (issue #750).
   const at = $derived(cardLevel(staged, conversation))
-  const level = $derived(storedAt || at.level)
+  const level = $derived(storedAt[staged.payload_hash] ?? at.level)
 
   const expiry = $derived.by(() => {
     if (!staged.expires_at) return 'never expires'
@@ -51,7 +56,7 @@
     try {
       const res = await confirmWrite(staged.payload_hash)
       resultText = `${isUpdate ? 'updated' : 'saved'}: ${res.block.title} (${res.block.id.slice(0, 8)}…)`
-      storedAt = res.block.sensitivity ?? ''
+      if (res.block.sensitivity) storedAt[staged.payload_hash] = res.block.sensitivity
       phase = 'confirmed'
     } catch (err) {
       const e = toApiError(err)
