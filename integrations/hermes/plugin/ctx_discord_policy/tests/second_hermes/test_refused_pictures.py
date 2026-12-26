@@ -56,9 +56,10 @@ def run(source):
         turn["grew"] = turn["size"] - before["size"]
         print(turn["scenario"], turn["turn"], turn["grew"], turn["requests"], turn["seconds"], turn["said"][:60])
     unasked = [turn for turn in turns if not turn["requests"]]          # that has nothing to do with pictures
-    log = (folder / "gateway.log").read_text(encoding="utf-8", errors="replace").splitlines()
-    log = [line for line in log if not line.startswith("INFO:")]
-    assert not unasked, "\n".join([*map(str, unasked[:3]), *log[-60:]])[:20_000]
+    logs = [f"== {log}\n" + "\n".join([line[:400] for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+                                       if "INFO" not in line[:60]][-25:])
+            for log in ([*folder.rglob("*.log*")] if unasked else [])]
+    assert not unasked, "\n".join([*map(str, unasked[:3]), *logs])
     yield {scenario: [turn for turn in turns if turn["scenario"] == scenario] for scenario in SCENARIOS}
     shutil.rmtree(folder, ignore_errors=True)
 
