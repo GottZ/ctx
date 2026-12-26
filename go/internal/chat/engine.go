@@ -27,6 +27,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -244,29 +245,11 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 		}
 		res := so.result
 		budgetLeft -= res.CompletionTokens + so.spent
-		if serr := sink.Event("usage", map[string]any{
-			"iteration": iter, "prompt_tokens": res.PromptTokens,
-			"completion_tokens": res.CompletionTokens, "draft_accept": res.DraftAccept,
-			"duration_ms": so.durationMs,
-		}); serr != nil {
-			return serr
-		}
-
 		if res.FinishReason != "tool_calls" {
-			arow, _, perr := store.AppendMessage(ctx, e.pool, sess.ID, store.NewMessage{
-				Role: "assistant", Content: res.Content, Sensitivity: turnMax,
-				Backend: so.backend.Name, Model: so.model,
-				PromptTokens: intPtr(res.PromptTokens), CompletionTokens: intPtr(res.CompletionTokens),
-				DurationMs: intPtr(int(so.durationMs)), Metadata: windowMeta(so.backend),
-			})
-			if perr != nil {
-				return fmt.Errorf("chat: persist assistant: %w", perr)
-			}
-			return sink.Event("done", map[string]any{
-				"finish_reason": doneReason(res.FinishReason),
-				"assistant_seq": arow.Seq, "iterations": iter,
-				"total_ms": e.now().Sub(start).Milliseconds(),
-			})
+			return e.finishServed(ctx, sess, so, turnMax, start, iter, iter, doneReason(res.FinishReason), sink)
+		}
+		if serr := sink.Event("usage", usageEvent(iter, so)); serr != nil {
+			return serr
 		}
 
 		// tool_calls: persist the assistant call, run each tool, append results.
@@ -803,9 +786,59 @@ func (e *Engine) toolsFor(b *backends.Backend, toolsEnabled, closing bool) (tool
 	return tools, active, choiceNone
 }
 
+// answerGrace is how long an answer may still take to be stored once its client
+// has left (storeAnswer), inside the HTTP drain of a shutdown. A COMMIT that is
+// on its way when it ends gets up to 5 s more (pgxdb.WithAwaitedCommit, on every
+// request). A package var so tests can shrink it.
+var answerGrace = 10 * time.Second
+
+// storeAnswer appends m, the answer a turn ends with. The client may be gone by
+// now, and the request's context with it: the answer is stored all the same,
+// for at most answerGrace after that context ended, and the wait for a COMMIT
+// already sent. While the client is there the store has no bound of its own.
+func (e *Engine) storeAnswer(ctx context.Context, sessID string, m store.NewMessage) (*store.ChatMessage, error) {
+	sctx, stop := pgxdb.Outlive(ctx, answerGrace)
+	defer stop()
+	row, _, err := store.AppendMessage(sctx, e.pool, sessID, m)
+	return row, err
+}
+
+// finishServed ends the turn with the answer of its n-th model call. It is
+// stored before the usage and done events, and also when its client left
+// meanwhile (storeAnswer): the answer is whole and paid for, and those events
+// are for a client that is still there. iterations and reason are the done
+// event's.
+func (e *Engine) finishServed(ctx context.Context, sess *store.ChatSession, so streamOutcome, turnMax backends.Sensitivity, start time.Time, n, iterations int, reason string, sink Sink) error {
+	arow, err := e.storeAnswer(ctx, sess.ID, store.NewMessage{
+		Role: "assistant", Content: so.result.Content, Sensitivity: turnMax,
+		Backend: so.backend.Name, Model: so.model,
+		PromptTokens: intPtr(so.result.PromptTokens), CompletionTokens: intPtr(so.result.CompletionTokens),
+		DurationMs: intPtr(int(so.durationMs)), Metadata: windowMeta(so.backend),
+	})
+	if err != nil {
+		return fmt.Errorf("chat: persist assistant: %w", err)
+	}
+	if err := sink.Event("usage", usageEvent(n, so)); err != nil {
+		return err
+	}
+	return sink.Event("done", map[string]any{
+		"finish_reason": reason, "assistant_seq": arow.Seq,
+		"iterations": iterations, "total_ms": e.now().Sub(start).Milliseconds(),
+	})
+}
+
+// usageEvent is the usage event of the turn's n-th model call.
+func usageEvent(n int, so streamOutcome) map[string]any {
+	return map[string]any{
+		"iteration": n, "prompt_tokens": so.result.PromptTokens,
+		"completion_tokens": so.result.CompletionTokens, "draft_accept": so.result.DraftAccept,
+		"duration_ms": so.durationMs,
+	}
+}
+
 // finishUnserved handles an iteration that produced no usable result: a client
-// cancel persists the partial answer with a canceled marker (over a cancel-immune
-// context) and ends with a canceled done; any other error is laundered into an
+// cancel persists the partial answer with a canceled marker (storeAnswer) and
+// ends with a canceled done; any other error is laundered into an
 // error event (class + backend name only — never the raw URL-bearing error).
 func (e *Engine) finishUnserved(ctx context.Context, sess *store.ChatSession, so streamOutcome, turnMax backends.Sensitivity, start time.Time, iter int, sink Sink) error {
 	if llm.IsAdmissionError(so.err) && !so.canceled {
@@ -825,9 +858,7 @@ func (e *Engine) finishUnserved(ctx context.Context, sess *store.ChatSession, so
 		return sink.Event("error", map[string]any{"code": "empty_answer", "backend": so.backend.Name, "retryable": true})
 	}
 	if so.canceled {
-		rc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		arow, _, perr := store.AppendMessage(rc, e.pool, sess.ID, store.NewMessage{
+		arow, perr := e.storeAnswer(ctx, sess.ID, store.NewMessage{
 			Role: "assistant", Content: so.partial, Sensitivity: turnMax,
 			Backend: so.backend.Name, Model: so.model,
 			Metadata: map[string]any{"canceled": true, "iteration": iter},
@@ -866,26 +897,7 @@ func (e *Engine) finalCall(ctx context.Context, sess *store.ChatSession, msgs []
 	if !so.served {
 		return e.finishUnserved(ctx, sess, so, turnMax, start, e.cfg.MaxIterations, sink)
 	}
-	if serr := sink.Event("usage", map[string]any{
-		"iteration": e.cfg.MaxIterations + 1, "prompt_tokens": so.result.PromptTokens,
-		"completion_tokens": so.result.CompletionTokens, "draft_accept": so.result.DraftAccept,
-		"duration_ms": so.durationMs,
-	}); serr != nil {
-		return serr
-	}
-	arow, _, perr := store.AppendMessage(ctx, e.pool, sess.ID, store.NewMessage{
-		Role: "assistant", Content: so.result.Content, Sensitivity: turnMax,
-		Backend: so.backend.Name, Model: so.model,
-		PromptTokens: intPtr(so.result.PromptTokens), CompletionTokens: intPtr(so.result.CompletionTokens),
-		DurationMs: intPtr(int(so.durationMs)), Metadata: windowMeta(so.backend),
-	})
-	if perr != nil {
-		return fmt.Errorf("chat: persist final assistant: %w", perr)
-	}
-	return sink.Event("done", map[string]any{
-		"finish_reason": reason, "assistant_seq": arow.Seq,
-		"iterations": e.cfg.MaxIterations, "total_ms": e.now().Sub(start).Milliseconds(),
-	})
+	return e.finishServed(ctx, sess, so, turnMax, start, e.cfg.MaxIterations+1, e.cfg.MaxIterations, reason, sink)
 }
 
 // emitChainError ends a turn whose chain did not resolve. A tenant over its
