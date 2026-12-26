@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -158,7 +159,7 @@ func TestBeginAdmission(t *testing.T) {
 	if a := r.Begin(callarchive.WithCall(ctx, testCall("s1")), httpx.WireOpenAIChat, "/", []byte("{}")); a != nil {
 		t.Error("recording off admitted a call")
 	}
-	if r.Stats() != before {
+	if !reflect.DeepEqual(r.Stats(), before) {
 		t.Error("recording off counted something")
 	}
 }

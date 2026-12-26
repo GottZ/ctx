@@ -158,7 +158,7 @@ func (s strata) drop(d archiveDay) (lost int64) {
 // those that have to stay in kept. Behind something that holds the archive it
 // stops (held): the days after would wait for the same, and the next run is not
 // far.
-func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog bool, cutoff time.Time, kept map[time.Time]bool) (held bool, err error) {
+func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog bool, cutoff time.Time, kept map[time.Time]string) (held bool, err error) {
 	days, err := archiveDays(ctx, pool, catalog)
 	if err != nil {
 		return false, err
@@ -191,12 +191,12 @@ func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog boo
 // kept: they stay until a release packs them. So does a day whose packing has not
 // come to a file (fileOwed), until it has: nothing but a file that has been checked
 // takes a day out of the table that somebody wanted in one.
-func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool, d archiveDay, lost strata, kept map[time.Time]bool) (dropped, held bool, err error) {
+func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool, d archiveDay, lost strata, kept map[time.Time]string) (dropped, held bool, err error) {
 	switch d.file {
 	case fileLate, fileOwed:
 		// Nothing is left of them, for one after a deletion: then the chunk goes.
 		if dropped, err = r.dropEmpty(ctx, pool, d); err == nil && !dropped {
-			why := "its rows came after the file of the day was read, and nothing packs them yet"
+			why := lateRows
 			if d.file == fileOwed {
 				why = "a packing run has it open, or was stopped and has left the day without a file that the catalog knows: pack it again (manage call-archive-offload), then it is dropped"
 			}
@@ -205,7 +205,7 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 		}
 	case filePacked:
 		if k := r.kept[d.start]; time.Now().Before(k.until) {
-			kept[d.start] = true
+			kept[d.start] = k.why
 			return false, false, nil
 		}
 		err = errors.New("this instance has no archive.cold_dir to check its file in")
@@ -219,7 +219,7 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 				return false, false, fmt.Errorf("call archive: janitor: late rows: %w", err)
 			}
 			if late {
-				kept[d.start] = true
+				kept[d.start] = lateRows
 			}
 		}
 	default:
@@ -253,17 +253,20 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 	return true, false, nil
 }
 
+// lateRows is why a day stays whose file does not have what the table has of it.
+const lateRows = "its rows came after the file of the day was read, and nothing packs them yet"
+
 // keptDay is a day the janitor had to leave.
 type keptDay struct {
-	file  string        // of the archiveDay
+	file  string // of the archiveDay
+	why   string
 	until time.Time     // no further try before
 	wait  time.Duration // what the last one was put off by
 }
 
 // keep enters a day that has to stay. To find that out again takes reading a whole
 // file when it is packed, so each try puts the next one off for twice as long.
-func (r *Recorder) keep(ctx context.Context, d archiveDay, why error, kept map[time.Time]bool) {
-	kept[d.start] = true
+func (r *Recorder) keep(ctx context.Context, d archiveDay, why error, kept map[time.Time]string) {
 	k, level := r.kept[d.start], slog.LevelWarn
 	switch d.file {
 	case filePacked:
@@ -272,8 +275,8 @@ func (r *Recorder) keep(ctx context.Context, d archiveDay, why error, kept map[t
 	case k.file:
 		level = slog.LevelDebug // nothing changes about it
 	}
-	k.file = d.file
-	r.kept[d.start] = k
+	k.file, k.why = d.file, why.Error()
+	r.kept[d.start], kept[d.start] = k, k.why
 	slog.Log(ctx, level, "call archive: a day is due to be dropped and stays in the table", "day", d.start, "reason", why)
 }
 

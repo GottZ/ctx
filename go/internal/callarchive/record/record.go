@@ -186,6 +186,14 @@ type Stats struct {
 	// because they were to be packed and no file that the catalog knows has them
 	// (the log says which).
 	DaysKept int `json:"days_kept"`
+	// KeptDays are these days, oldest first, each with why it stays.
+	KeptDays []KeptDay `json:"kept_days,omitempty"`
+}
+
+// KeptDay is a day that is due and stays in the table.
+type KeptDay struct {
+	Day    time.Time `json:"day"`
+	Reason string    `json:"reason"`
 }
 
 type counters struct {
@@ -353,7 +361,8 @@ func (r *Recorder) Stats() Stats {
 		Chunks:             j.chunks,
 		ChunksRead:         j.chunksRead,
 		DropsSkipped:       r.cnt.dropsSkipped.Load(),
-		DaysKept:           j.daysKept,
+		DaysKept:           len(j.keptDays),
+		KeptDays:           j.keptDays,
 	}
 	if !j.skipped.IsZero() {
 		k := j.skipped

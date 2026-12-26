@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"sync/atomic"
@@ -26,8 +27,8 @@ type janitorStats struct {
 	// and how many of them it read (the young and the changed ones).
 	chunks, chunksRead int
 	skipped            time.Time // the last drop that gave up behind a lock
-	daysKept           int
-	keptFiles          map[string]callarchive.KeptFile // never changed in place
+	keptDays           []KeptDay // never changed in place, as the next
+	keptFiles          map[string]callarchive.KeptFile
 }
 
 // Run is the janitor loop: once at the start, then every JanitorEvery until
@@ -113,11 +114,15 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	if !present {
 		return nil
 	}
-	held := false // something holds the archive: no more drops in this run
-	kept := map[time.Time]bool{}
+	held := false                  // something holds the archive: no more drops in this run
+	kept := map[time.Time]string{} // why
 	defer func() {
+		var days []KeptDay
+		for _, day := range slices.SortedFunc(maps.Keys(kept), time.Time.Compare) {
+			days = append(days, KeptDay{Day: day.UTC(), Reason: kept[day]})
+		}
 		r.jmu.Lock()
-		r.jstats.daysKept = len(kept)
+		r.jstats.keptDays = days
 		r.jmu.Unlock()
 	}()
 	if days := r.policy().RetentionDays; days > 0 {
@@ -154,7 +159,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 			i = len(days) - 1
 		}
 		for _, d := range days[:max(i, 0)] {
-			kept[d.start] = true
+			kept[d.start] = lateRows
 		}
 		if i == len(days)-1 {
 			break
