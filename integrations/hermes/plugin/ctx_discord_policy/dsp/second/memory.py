@@ -259,7 +259,9 @@ def _webp(data: bytes) -> Head:
 
 
 def _jpeg(data: bytes) -> Head:
-    """Part by part to its first pass, and the passes to its end: what follows that is another one, as phones put it there."""
+    """Part by part to its first pass, and the passes to its end: what follows that is another one, as phones put it there. Between
+    two passes, too, nothing is skipped that is not understood: a sign that means nothing has no length to the decoder, which looks
+    for the next one right behind it, and what seems to belong to such a sign can be passes without end."""
     at, parts, kind, sizes, in_passes = 2, 0, 0, [], False
     while kind != 0xda:
         begins = _PART.match(data, at)
@@ -278,9 +280,10 @@ def _jpeg(data: bytes) -> Head:
     ((width, height),) = sizes                          # it says so once
     passes = 1
     while (found := _MARKER.search(data, at)) and data[found.end() - 1] != 0xd9:
-        passes, at = passes + (data[found.end() - 1] == 0xda), found.end()
-        at += int.from_bytes(data[at:at + 2], "big")
-        _expect(passes <= PASSES)
+        kind, at = data[found.end() - 1], found.end()
+        length, passes = int.from_bytes(data[at:at + 2], "big"), passes + (kind == 0xda)
+        _expect(kind in _OTHERS and length >= 2 and passes <= PASSES)
+        at += length
     return Head(width, height, IN_PASSES if in_passes or passes > 1 else OTHER)
 
 

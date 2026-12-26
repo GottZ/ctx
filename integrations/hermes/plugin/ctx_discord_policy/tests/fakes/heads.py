@@ -114,28 +114,63 @@ def hidden() -> dict[str, bytes]:
         "gif that is a text": b"GIF89a, 1234:\n" + words}
 
 
+def passes(jpeg: bytes) -> "list[int]":
+    """How many colours each pass of a JPEG has that its decoder goes through, as libjpeg finds one part after the other
+    (``jdmarker.c:next_marker``, ``jpeg_resync_to_restart``): a sign that means nothing to it has no length to it either."""
+    at, found = 2, []
+    while (at := jpeg.find(b"\xff", at) + 1) and at < len(jpeg):
+        kind = jpeg[at]
+        if kind == 0xd9:
+            break
+        if kind == 0xff or kind < 0xc0 or 0xd0 <= kind <= 0xd8:
+            at += kind != 0xff
+            continue
+        if kind == 0xda:
+            found.append(jpeg[at + 3])
+        at += 1 + int.from_bytes(jpeg[at + 1:at + 3], "big")
+    return found
+
+
+def of_passes(number: int, behind: int = 0, size: "tuple[int, int]" = SMALL, kind: str = "RGB") -> bytes:
+    """A JPEG that is written in so many passes. ``behind``: and so many more, in what would belong to a sign that means nothing if that had
+    a length; its decoder looks for the next sign right behind it, and goes through the whole picture for each of these."""
+    jpeg = made(kind, "JPEG", progressive=True, size=size)
+    at = jpeg.index(b"\xff\xda")
+    one = b"\xff\xda\0\x08\1" + jpeg[at + 5:at + 6] + b"\0\0\0\0" + b"\0"
+    inside = (one + b"\xff\x02") * behind
+    out = b"".join(b"\xff\x02" + struct.pack(">H", 2 + len(part)) + part for part in (
+        inside[at_:at_ + len(one + b"__") * 5000] for at_ in range(0, len(inside), len(one + b"__") * 5000)))
+    return jpeg[:at] + b"\xff\xdd\0\4\0\1" + one * number + out + b"\xff\xd9"
+
+
 class Seen(NamedTuple):
     opened: "collections.Counter[str]"          # how many Pillow took for a picture, by kind
     measured: "collections.Counter[str]"        # and of how many of them the plugin says how large they are
     short: list                                 # and those it says less of than there is: the kind, that size, what it said, the file
+    light: list                                 # and the same of what each pixel takes
 
 
-def opened(data: bytes) -> "Optional[tuple[str, tuple[int, int]]]":
-    """What Pillow says it is, and how large, before it unpacks it. None: it takes it for no picture, and unpacks nothing."""
+def opened(data: bytes) -> "Optional[tuple[str, tuple[int, int], int]]":
+    """What Pillow says it is, and how large, before it unpacks it, and what each pixel takes of what can be told by then. None: it takes
+    it for no picture, and unpacks nothing."""
     try:
         with Image.open(io.BytesIO(data)) as picture:
-            return str(picture.format), picture.size
+            kind = str(picture.format).replace("MPO", "JPEG")
+            each = {"PNG": memory.WITH_ALPHA if "A" in picture.mode else memory.PNG, "WEBP": memory.WEBP}.get(kind, memory.OTHER)
+            if kind == "JPEG" and (picture.info.get("progression") or len(found := passes(data)) != 1 or found[0] < picture.layers):
+                each = memory.IN_PASSES         # all of it is kept until the last one of them
+            return str(picture.format), picture.size, each
     except Exception:  # noqa: BLE001 -- whatever it is, this one does no harm
         return None
 
 
-def says(data: bytes) -> "tuple[float, tuple[float, float]]":
-    """What the plugin says of it: how much it takes, and how large it is."""
+def says(data: bytes) -> "tuple[float, tuple[float, float], float]":
+    """What the plugin says of it: how much it takes, how large it is, and what each pixel takes."""
     said = memory.unpacks(data)
     try:
-        return said, (math.inf, math.inf) if said == math.inf else memory._beginning(data)[:2]
+        return (said, (math.inf, math.inf), math.inf) if said == math.inf else (said, (head := memory._beginning(data))[:2], head.each)
     except Exception:  # noqa: BLE001 -- so it says how much, and of what it does not know
-        return said, (0, 0)
+        return said, (0, 0), 0
 
 
 JUNK = (b"\0", b"\x21", b"\x21\x01\0", b"\x21\xfe\0", b"\x21\xff\x0bNETSCAPE2.0\0", b"\x2c", b"\x3b", b"\xff", b"\xff\xd9", b"\xff\xd8", b"\xff\x01", b"\xff\xd0",
@@ -180,11 +215,27 @@ def spoiled(number: int, seed: int) -> Iterator[bytes]:
         yield mended(bytes(data)) if data[:4] == b"\x89PNG" and chance.random() < 0.8 else bytes(data)
 
 
+def spoiled_passes(number: int, seed: int = 1) -> Iterator[bytes]:
+    """JPEGs with something else between their passes or within them: a part, a pass, or a sign, whether that has a length or not."""
+    chance = random.Random(seed)
+    plain = [of_passes(2), made("RGB", "JPEG", progressive=True), made("RGB", "JPEG", restart_marker_rows=1), made("RGB", "JPEG")]
+    one = of_passes(1)[-13:-2]
+    for _ in range(number):
+        data = bytearray(chance.choice(plain))
+        for _ in range(chance.randrange(1, 5)):
+            begins = data.index(b"\xff\xda") + 10
+            ends = [at for at in range(begins, len(data)) if data[at] == 0xff] if chance.random() < 0.7 else [chance.randrange(begins, len(data))]
+            sign = bytes((0xff, chance.choice((2, 0xbf, 0xc8, 0xd0, 0xd8, 0xdc, 0xde, 0xdf, 0xf0, 0xfd, 0xfe, 0xe5, chance.randrange(256)))))
+            inside = one * chance.randrange(12) + bytes(chance.randrange(9))
+            data[(at := chance.choice(ends)):at] = chance.choice((sign, one, sign + struct.pack(">H", 2 + len(inside)) + inside))
+        yield bytes(data)
+
+
 def compare(number: int, seed: int = 1) -> Seen:
-    seen = Seen(collections.Counter(), collections.Counter(), [])
+    seen = Seen(collections.Counter(), collections.Counter(), [], [])
     with pillow():
         for data in spoiled(number, seed):
-            said, (wide, high) = says(data)             # first, as in the second Hermes
+            said, (wide, high), each = says(data)       # first, as in the second Hermes
             there = opened(data)
             if there is None:
                 continue
@@ -192,4 +243,6 @@ def compare(number: int, seed: int = 1) -> Seen:
             seen.measured[there[0]] += said != math.inf
             if wide < there[1][0] or high < there[1][1]:
                 seen.short.append((*there, said, data[:60].hex()))
+            if each < there[2]:
+                seen.light.append((*there, each, data[:60].hex()))
     return seen
