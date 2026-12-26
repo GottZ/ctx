@@ -138,6 +138,7 @@ class Broker:
             life = second.life
             members[name] = {
                 "state": second.state, "why": second.why, "since": _when(second.since), "starts": second.starts,
+                "out_of_memory": second.ran_out,
                 "failures": second.failures, "folder": str(second.run), "set_aside": second.laid_aside(),
                 "turns_running": second.at_work, "pid": life.pid if life else None,
                 "answered": life.answered if life else 0,

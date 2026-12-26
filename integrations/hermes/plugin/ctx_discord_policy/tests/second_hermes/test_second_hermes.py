@@ -10,6 +10,7 @@ real gateway cannot be in reach all the same: with one in the same process names
 
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -356,6 +357,7 @@ def test_nothing_is_left_of_a_killed_gateway(source, model, make, world, tmp_pat
                               files=json.dumps(files(model)), src=str(source))
         process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
         there = World(folder, settings)
+        assert select.select([process.stdout], [], [], 60)[0], f"it said nothing for 60 s\n{there.log()}"
         there.port, there.pid = json.loads(process.stdout.readline())
         there.broker.running = lambda: process.poll() is None
         return process, there
