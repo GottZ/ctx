@@ -63,10 +63,10 @@ def _clear(run: Path, parts: tuple[str, ...], names: re.Pattern[str]) -> None:
 def _folder(run: Path, parts: tuple[str, ...]) -> "int | Path":
     """The folder, opened from ``run`` down; ``OSError`` where a link is in the way. Nothing is made that is not there."""
     if os.name != "posix":
-        place = run
+        place, junction = run, getattr(os.path, "isjunction", os.path.islink)       # since Python 3.12
         for part in ("", *parts):
             place = place / part
-            if place.is_symlink() or place.is_junction():
+            if place.is_symlink() or junction(place):
                 raise NotADirectoryError(f"{place} is a link")
         return place
     how = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC

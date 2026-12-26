@@ -154,7 +154,7 @@ if __name__ == "__main__":
                       HOME=str(whole.FOLDER / "home"), HERMES_DISABLE_LAZY_INSTALLS="1")
     (whole.FOLDER / "home").mkdir(exist_ok=True)
     edit_config(whole.ROOT, lambda doc: doc["plugins"]["entries"]["ctx_discord_policy"]["settings"].update(
-        member_folder_mb=int(os.environ.get("FOLDER_MB") or 600), member_turn_seconds=60))
+        member_folder_mb=int(os.environ.get("FOLDER_MB") or 600), member_turn_seconds=30))
     edit_config(whole.ROOT, lambda doc: (doc["discord"].update(group_user_allowed_commands=["new"]),
                                          doc.update(approvals={"destructive_slash_confirm": False})))
     logging.basicConfig(level=logging.INFO, filename=str(whole.FOLDER / "gateway.log"))

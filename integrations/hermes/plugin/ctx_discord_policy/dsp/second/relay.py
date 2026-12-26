@@ -236,6 +236,7 @@ class Relay:
         from ..broker.launch import _listen             # for this process alone, on Windows too
 
         self._loop, self._over = asyncio.get_running_loop(), asyncio.Event()
+        self._clearing, self._at_work = {}, collections.Counter()               # of a loop before this one nothing goes on
         record = profiles.load(self.root)
         app = web.Application(client_max_size=0)        # only the gateway gets this far
         app.router.add_post("/v1/chat/completions", self._chat)
