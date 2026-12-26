@@ -187,6 +187,8 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 	manageH.SetAdmitter(dispatcher)
 	// overview-rebuild-start (A2): manual kick of the cluster-overview rebuild.
 	manageH.SetOverviewController(scheduler)
+	// call-archive-offload (#698): off without archive.cold_dir.
+	wireCallArchivePacker(ctx, manageH, cfgStore)
 	// model-alias-* (W02-04): the registry the scheduler's listener keeps hot
 	// (Trigger after each committed write) and the same ceiling getter the
 	// registry clamps with.

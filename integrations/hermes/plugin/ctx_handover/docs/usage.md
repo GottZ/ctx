@@ -76,7 +76,8 @@ in section 1.
 
 A project that came from this laptop goes back into its old folder when nothing changed there meanwhile. What had stayed
 on the laptop (a `.env`, `node_modules`, a file over the size limit) stays as it is and is no change, also when you
-edited it. Otherwise the project lands in a fresh folder, and the final message names it and says why; the session works
+edited it. Only a database that changed on the server does not go beside a log of its own on the laptop
+([Limits](limits.md)). Otherwise the project lands in a fresh folder, and the final message names it and says why; the session works
 in the fresh folder, and your old folder stays as it is. Other projects arrive under `~/hermes-handover` — the folder `hermes-handover` in your home folder
 (setting `workspace_root`; with Hermes' official Docker image it is another folder, and `/handover setup` shows the one
 in use).

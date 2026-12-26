@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/rows"
 )
 
 // ErrNoOwners reports a tenant filter on a row whose file does not say who
@@ -67,7 +68,7 @@ func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arc
 			return fmt.Errorf("call archive show: row %s: %d bytes of columns, %d times that is %w of %d bytes", r.ID(), n, columnsFactor, arcfile.ErrMemory, ro.Memory)
 		}
 		var m fileMeta
-		if err := exact(r.Columns, &m); err != nil {
+		if err := rows.Exact(r.Columns, &m); err != nil {
 			return fmt.Errorf("call archive show: row %s: columns: %w", r.ID(), err)
 		}
 		if in, err := opts.window(r, &m); err != nil || !in {
@@ -80,8 +81,8 @@ func ShowFile(src io.Reader, w io.Writer, opts Options, view ShowOptions, ro arc
 		if !opts.IncludeCredentials && c.hold(m.Sensitivity, held) {
 			return nil
 		}
-		row := &Row{CreatedAt: r.CreatedAt(), ID: r.ID(), Sensitivity: m.Sensitivity, Meta: r.Columns,
-			Request: r.Request, Response: r.Response, Inputs: r.Inputs, CredentialHeaders: held}
+		row := &Row{Row: rows.Row{CreatedAt: r.CreatedAt(), ID: r.ID(), Sensitivity: m.Sensitivity, Meta: r.Columns,
+			Request: r.Request, Response: r.Response, Inputs: r.Inputs}, CredentialHeaders: held}
 		if err := showRow(bw, row, view); err != nil {
 			return err
 		}

@@ -16,9 +16,12 @@
 //	pipeline-owning packages from the `Pipeline:` literals in the tree.
 //
 //	TestProductionExecCallSitesAreEnumerated — the module-wide budget: exactly
-//	the two legitimate call sites (internal/cli/project.go, git detection reads;
-//	internal/events/overview_worker.go, boot-wired re-exec of the own binary).
-//	A THIRD one anywhere goes red and has to be argued for explicitly.
+//	the three legitimate call sites (internal/cli/project.go, git detection
+//	reads; internal/events/overview_worker.go and
+//	internal/callarchive/cold/worker.go, boot-wired re-execs of the own binary:
+//	the second packs a day of the call archive on a server admin's command, and
+//	the day goes over stdin, never into argv).
+//	A FOURTH one anywhere goes red and has to be argued for explicitly.
 //
 // AST-based, not textual: a comment or a string mentioning exec.Command must
 // not produce a finding (§2.5-a counted 7 grep lines for 2 real call sites).
@@ -55,12 +58,13 @@ var promptPathPackages = []string{
 	"internal/rrf",
 }
 
-// knownExecCallSites are the two argued exec call sites of the whole module,
+// knownExecCallSites are the three argued exec call sites of the whole module,
 // with the number of calls each is allowed to carry. Files, not line numbers:
 // a line anchor would go red on every unrelated edit above the call.
 var knownExecCallSites = map[string]int{
-	"internal/cli/project.go":            1,
-	"internal/events/overview_worker.go": 1,
+	"internal/callarchive/cold/worker.go": 1,
+	"internal/cli/project.go":             1,
+	"internal/events/overview_worker.go":  1,
 }
 
 // moduleRoot resolves the go/ directory (this package sits at internal/llm).

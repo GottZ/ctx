@@ -68,7 +68,6 @@ package export
 import (
 	"context"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -79,16 +78,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/klauspost/compress/zstd"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/rows"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/provenance"
 )
-
-// maxDecoded caps what one compressed column may decompress to. A frame that
-// claims more is an error, not an allocation.
-const maxDecoded = 256 << 20
 
 // admittedSensitivities are the levels a row may carry to be shown or
 // exported without IncludeCredentials (internal/backends, ranks 0 to 2). A
@@ -135,9 +130,6 @@ var ErrTenantID = errors.New("call archive export: -tenant is not a tenant id (u
 
 // ErrFilterBreach reports a row the SQL filter should have held back.
 var ErrFilterBreach = errors.New("call archive export: a credentials row passed the filter")
-
-// ErrCodec reports a row whose codec this package cannot read.
-var ErrCodec = errors.New("call archive export: unknown codec")
 
 // Filters is the window a walk read, as the header and the summary state it.
 type Filters struct {
@@ -219,29 +211,10 @@ func MarshalSummary(s Summary) []byte {
 
 // Row is one archive row as the walk hands it on.
 type Row struct {
-	CreatedAt   time.Time
-	ID          string
-	Sensitivity *string
-	// Meta is the row as to_jsonb renders it, without the three compressed
-	// columns.
-	Meta json.RawMessage
-	// Request, Response and Inputs are the decompressed columns; nil where
-	// the column is NULL.
-	Request, Response, Inputs []byte
+	rows.Row
 	// CredentialHeaders: the row's headers carry a credential (Options.
 	// IncludeCredentials let it through).
 	CredentialHeaders bool
-}
-
-// rawRow is a row as one page read it, before decompression: the page's
-// transaction ends before any row is decoded or written.
-type rawRow struct {
-	createdAt        time.Time
-	id               string
-	codec            string
-	sensitivity      *string
-	meta             []byte
-	reqZ, respZ, inZ []byte
 }
 
 // walker is one walk over the window: run's keyset walk, newest first, or
@@ -253,7 +226,7 @@ type walker struct {
 	args    []any
 	filters Filters
 	counts  Counts
-	dec     *zstd.Decoder
+	dec     *rows.Decoder
 	// scopes are the scopes of the rows handed on, for Counts.Tenants.
 	scopes map[string]bool
 }
@@ -304,9 +277,9 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, order string) (
 		window += " AND " + admittedSQL + " AND NOT " + credentialHeadersSQL
 	}
 	w.where, w.args = window, args
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecoded))
+	dec, err := rows.NewDecoder()
 	if err != nil {
-		return nil, fmt.Errorf("call archive export: zstd decoder: %w", err)
+		return nil, err
 	}
 	w.dec = dec
 	return w, nil
@@ -316,7 +289,7 @@ func (w *walker) close() { w.dec.Close() }
 
 // noteScopes remembers the scopes of a row handed on.
 func (w *walker) noteScopes(meta json.RawMessage) {
-	scopes, err := rowScopes(meta)
+	scopes, err := rows.Scopes(meta)
 	if err != nil {
 		return
 	}
@@ -378,12 +351,6 @@ func windowClauses(opts Options, until time.Time) (string, []any) {
 	return strings.Join(clauses, " AND "), args
 }
 
-const pageSelect = `SELECT t.created_at, t.id::text, t.codec, t.sensitivity,
-       to_jsonb(t) - 'request_z' - 'response_z' - 'inputs_z',
-       t.request_z, t.response_z, t.inputs_z
-FROM context_call_archive t
-WHERE `
-
 // pageSQL is the page query, newest first. The cursor repeats the plain
 // created_at bound next to the row comparison: the plain bound is the form
 // the planner uses for the time index and the chunk exclusion of the
@@ -397,7 +364,7 @@ func (w *walker) pageSQL(cursor bool, lastTS time.Time, lastID string, limit int
 			len(args)-1, len(args)-1, len(args))
 	}
 	args = append(args, limit)
-	return pageSelect + where + fmt.Sprintf(" ORDER BY t.created_at DESC, t.id DESC LIMIT $%d", len(args)), args
+	return where + fmt.Sprintf(" ORDER BY t.created_at DESC, t.id DESC LIMIT $%d", len(args)), args
 }
 
 // run walks the window page by page, newest first, and hands every row to
@@ -418,7 +385,7 @@ func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
 			want = int(min(int64(want), left))
 		}
 		q, args := w.pageSQL(cursor, lastTS, lastID, want)
-		page, err := w.readPage(ctx, q, args)
+		page, err := rows.Page(ctx, w.pool, q, args)
 		if err != nil {
 			return err
 		}
@@ -426,7 +393,7 @@ func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
 			if err := w.hand(&page[i], emit); err != nil {
 				return err
 			}
-			lastTS, lastID = page[i].createdAt, page[i].id
+			lastTS, lastID = page[i].CreatedAt, page[i].ID
 		}
 		cursor = true
 		if len(page) < want {
@@ -436,7 +403,7 @@ func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
 }
 
 // hand decodes a row, hands it to emit and counts it once emit has it.
-func (w *walker) hand(r *rawRow, emit func(*Row) error) error {
+func (w *walker) hand(r *rows.Raw, emit func(*Row) error) error {
 	row, err := w.decode(r)
 	if err != nil {
 		return err
@@ -460,64 +427,24 @@ func (c *Counts) add(row *Row) {
 	}
 }
 
-func (w *walker) readPage(ctx context.Context, q string, args []any) ([]rawRow, error) {
-	var page []rawRow
-	err := pgxdb.Read(ctx, w.pool, pgxdb.Stages{Begin: "call archive export: page: begin"}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, q, args...)
-		if err != nil {
-			return fmt.Errorf("call archive export: page: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var r rawRow
-			if err := rows.Scan(&r.createdAt, &r.id, &r.codec, &r.sensitivity, &r.meta, &r.reqZ, &r.respZ, &r.inZ); err != nil {
-				return fmt.Errorf("call archive export: scan: %w", err)
-			}
-			page = append(page, r)
-		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("call archive export: rows: %w", err)
-		}
-		return nil
-	})
-	return page, err
-}
-
 // decode checks the row against the sensitivity rule once more and
 // decompresses its three columns.
-func (w *walker) decode(r *rawRow) (*Row, error) {
-	if !admitted(r.sensitivity) && !w.opts.IncludeCredentials {
-		return nil, fmt.Errorf("%w: row %s", ErrFilterBreach, r.id)
+func (w *walker) decode(r *rows.Raw) (*Row, error) {
+	if !admitted(r.Sensitivity) && !w.opts.IncludeCredentials {
+		return nil, fmt.Errorf("%w: row %s", ErrFilterBreach, r.ID)
 	}
-	held, err := credentialHeaders(r.meta)
+	held, err := credentialHeaders(r.Meta)
 	if err != nil {
-		return nil, fmt.Errorf("call archive export: row %s: header columns: %w", r.id, err)
+		return nil, fmt.Errorf("call archive export: row %s: header columns: %w", r.ID, err)
 	}
 	if held && !w.opts.IncludeCredentials {
-		return nil, fmt.Errorf("%w: row %s (credential-carrying headers)", ErrFilterBreach, r.id)
+		return nil, fmt.Errorf("%w: row %s (credential-carrying headers)", ErrFilterBreach, r.ID)
 	}
-	if r.codec != "zstd" {
-		return nil, fmt.Errorf("%w %q: row %s", ErrCodec, r.codec, r.id)
+	row, err := w.dec.Row(r)
+	if err != nil {
+		return nil, err
 	}
-	out := &Row{CreatedAt: r.createdAt, ID: r.id, Sensitivity: r.sensitivity, Meta: r.meta, CredentialHeaders: held}
-	if out.Request, err = w.unz(r.reqZ); err != nil {
-		return nil, fmt.Errorf("call archive export: row %s: request: %w", r.id, err)
-	}
-	if out.Response, err = w.unz(r.respZ); err != nil {
-		return nil, fmt.Errorf("call archive export: row %s: response: %w", r.id, err)
-	}
-	if out.Inputs, err = w.unz(r.inZ); err != nil {
-		return nil, fmt.Errorf("call archive export: row %s: inputs: %w", r.id, err)
-	}
-	return out, nil
-}
-
-// unz decompresses one column; nil stays nil (the column is NULL).
-func (w *walker) unz(z []byte) ([]byte, error) {
-	if z == nil {
-		return nil, nil
-	}
-	return w.dec.DecodeAll(z, make([]byte, 0, min(len(z)*4, maxDecoded)))
+	return &Row{Row: *row, CredentialHeaders: held}, nil
 }
 
 // credentialHeaders is the Go reading of credentialHeadersSQL over the row's
@@ -530,7 +457,7 @@ func credentialHeaders(meta []byte) (bool, error) {
 		Headers           json.RawMessage `json:"headers"`
 		RequestHeaders    json.RawMessage `json:"request_headers"`
 	}
-	if err := exact(meta, &m); err != nil {
+	if err := rows.Exact(meta, &m); err != nil {
 		return false, err
 	}
 	present := func(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
@@ -559,7 +486,7 @@ func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) 
 	}
 	defer wk.close()
 	sum.Filters = wk.filters
-	order, err := wk.plan(ctx)
+	order, err := rows.List(ctx, pool, wk.where, wk.args, wk.opts.Limit)
 	if err != nil {
 		return sum, err
 	}
@@ -573,20 +500,22 @@ func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) 
 	if err != nil {
 		return sum, fmt.Errorf("call archive export: %w", err)
 	}
-	if err := wk.follow(ctx, order, func(r *Row) error {
-		row := arcfile.Row{Columns: r.Meta, Request: r.Request, Response: r.Response, Inputs: r.Inputs}
-		scopes, err := rowScopes(r.Meta)
-		if err != nil {
-			return fmt.Errorf("call archive export: row %s: scopes: %w", r.ID, err)
-		}
-		row.ScopeTenants = order.owners(scopes)
-		return aw.Write(&row)
+	// A row that is gone by the time of its page is not handed on.
+	if err := order.Read(ctx, pool, wk.where, wk.args, wk.opts.BatchSize, func(r *rows.Raw) error {
+		return wk.hand(r, func(r *Row) error {
+			line, err := order.Line(&r.Row)
+			if err != nil {
+				return err
+			}
+			return aw.Write(line)
+		})
 	}); err != nil {
 		return sum, err
 	}
+	wk.counts.LimitReached = wk.opts.Limit > 0 && order.Rows >= wk.opts.Limit
 	tenants := map[string]bool{}
 	for s := range wk.scopes {
-		if t, owned := order.owner[s]; owned {
+		if t := order.Owner(s); t != "" {
 			tenants[t] = true
 		} else {
 			wk.counts.ScopesWithoutTenant++
@@ -649,21 +578,4 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
-}
-
-// rowScopes are the scopes of a row; nil for an entry that is NULL.
-func rowScopes(meta json.RawMessage) ([]*string, error) {
-	var m struct {
-		Scopes []*string `json:"scopes"`
-	}
-	err := exact(meta, &m)
-	return m.Scopes, err
-}
-
-// exact reads a row's columns by their names as they are spelled.
-// encoding/json would take "Scopes" for "scopes" as well, and a row of a file
-// somebody else wrote could then show one value here and another in the
-// file's index.
-func exact(meta []byte, into any) error {
-	return jsonv2.Unmarshal(meta, into, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false))
 }

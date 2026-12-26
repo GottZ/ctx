@@ -1,0 +1,147 @@
+package cold
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/GottZ/ctx/internal/perimeter"
+)
+
+// disk is everything a run does to its directory. Names are of files in it,
+// never paths.
+type disk interface {
+	// Create makes a new file, 0600, and fails when there is one of that name.
+	Create(name string) (outFile, error)
+	// Publish gives a file its final name and fails when there is a file of
+	// that name already.
+	Publish(from, to string) error
+	// Sync makes the names of the directory last.
+	Sync() error
+	// Open opens a file to be read back from the disk, not from the memory it
+	// was written in.
+	Open(name string) (io.ReadCloser, error)
+	// Size is the size of a file.
+	Size(name string) (int64, error)
+	// Remove removes a file; one that is not there is no error.
+	Remove(name string) error
+	// Free is the space a file may still take; known is false where the system
+	// does not say.
+	Free() (bytes uint64, known bool, err error)
+}
+
+type outFile interface {
+	io.Writer
+	Sync() error
+	Close() error
+}
+
+// directory is the real disk. It works on the directory that was opened, so
+// neither a link in it nor another file system mounted over its path takes a
+// name of a run anywhere else.
+type directory struct{ root *os.Root }
+
+// openDirectory opens dir after it has passed the perimeter of the call
+// archive's files: it exists, is nobody else's to read, and lies neither under a
+// shared temp root nor in a git working tree.
+func openDirectory(dir string) (directory, error) {
+	if !filepath.IsAbs(dir) {
+		return directory{}, refuse("archive.cold_dir: %q is not an absolute path", dir)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return directory{}, refuse("archive.cold_dir: %v", err)
+	}
+	if root := perimeter.SharedTempRoot(real); root != "" {
+		return directory{}, refuse("archive.cold_dir: %s lies under %s, which every process of the host can read", real, root)
+	}
+	if tree, err := perimeter.GitTreeRoot(real); err != nil {
+		return directory{}, refuse("archive.cold_dir: is %s in a git working tree? %v", real, err)
+	} else if tree != "" {
+		return directory{}, refuse("archive.cold_dir: %s lies in a git working tree (.git in %s)", real, tree)
+	}
+	root, err := os.OpenRoot(real)
+	if err != nil {
+		return directory{}, refuse("archive.cold_dir: %v", err)
+	}
+	st, err := root.Stat(".")
+	if err == nil && st.Mode().Perm()&0o077 != 0 {
+		err = fmt.Errorf("%s has mode %04o: the files hold real prompts and answers, so it has to be 0700 and belong to the user ctxd runs as (uid %d)", real, st.Mode().Perm(), os.Getuid())
+	}
+	if err != nil {
+		_ = root.Close()
+		return directory{}, refuse("archive.cold_dir: %v", err)
+	}
+	return directory{root}, nil
+}
+
+func (d directory) Create(name string) (outFile, error) {
+	return d.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
+// Publish links and unlinks: a rename would take the name from a file that has
+// it. A crash between the two leaves both names, both the attempt's own.
+func (d directory) Publish(from, to string) error {
+	if err := d.root.Link(from, to); err != nil {
+		return err
+	}
+	return d.root.Remove(from)
+}
+
+func (d directory) Sync() error {
+	f, err := d.root.Open(".")
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
+func (d directory) Open(name string) (io.ReadCloser, error) {
+	f, err := d.root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	dropCache(f)
+	return f, nil
+}
+
+func (d directory) Size(name string) (int64, error) {
+	st, err := d.root.Stat(name)
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
+}
+
+func (d directory) Remove(name string) error {
+	if err := d.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (d directory) Free() (uint64, bool, error) {
+	f, err := d.root.Open(".")
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = f.Close() }()
+	return freeSpace(f)
+}
+
+// write creates name, fills it and makes its content last. What fails leaves a
+// file behind that the attempt's names cover.
+func write(d disk, name string, fill func(io.Writer) error) error {
+	f, err := d.Create(name)
+	if err != nil {
+		return err
+	}
+	if err := fill(f); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
