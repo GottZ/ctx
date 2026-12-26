@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import importlib.util
 import io
 import json
@@ -115,7 +116,10 @@ async def main(scenarios: list[str]) -> None:
         scenario, _, number = what.partition(":")
         texts = int(number or 3)
         Model.answer, Model.always, Model.bad = None, None, b""
-        await tell(scenario, "/new", ann)
+        place = copy.copy(gateway.d.channel)            # its own conversation
+        place.id += 1
+        gateway.d.guild._add_channel(place)
+        gateway.d.channel = place
         if scenario in DOWN:
             await tell(scenario, "look at this", ann, os.urandom(SIZE))
             Model.always = DOWN[scenario]
@@ -155,8 +159,6 @@ if __name__ == "__main__":
     (whole.FOLDER / "home").mkdir(exist_ok=True)
     edit_config(whole.ROOT, lambda doc: doc["plugins"]["entries"]["ctx_discord_policy"]["settings"].update(
         member_folder_mb=int(os.environ.get("FOLDER_MB") or 600), member_turn_seconds=30))
-    edit_config(whole.ROOT, lambda doc: (doc["discord"].update(group_user_allowed_commands=["new"]),
-                                         doc.update(approvals={"destructive_slash_confirm": False})))
     logging.basicConfig(level=logging.INFO, filename=str(whole.FOLDER / "gateway.log"))
     server = standin_model._Server(("127.0.0.1", int(sys.argv[3])), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()

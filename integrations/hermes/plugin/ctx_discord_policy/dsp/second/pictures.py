@@ -33,7 +33,6 @@ logger = logging.getLogger("ctx_discord_policy")
 
 PLACE = ("plugin-data", "ctx_discord_policy", "pictures.json")          # below Hermes' home
 ATTEMPTS = 3                        # how often Hermes sends a request unless it is told otherwise (agent.api_max_retries)
-ACCOUNT = (401, 402)                # a wrong key, no credit left: said of whoever asks, not of what is asked
 PASSING = (408, 409, 425, 429)      # and, with every 5xx and with no status at all, what may be over with the next attempt
 DECLINED = ("content_filter", "refusal", "content_filtered", "guardrail_intervened")   # how an answer ends that is none
 
@@ -164,10 +163,6 @@ class Pictures:
         with self._lock:
             turn = next((t for t in self._turns.values() if t.error == id(error)), None)
             if turn is None or not turn.failed or id(error) in self._asked:
-                return None
-            if status_code in ACCOUNT:
-                self._not_the_pictures(turn)
-                turn.failed = []
                 return None
             passing = not isinstance(status_code, int) or status_code >= 500 or status_code in PASSING
             again = passing and turn.failures < self.attempts and not turn.suspect

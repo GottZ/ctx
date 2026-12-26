@@ -73,7 +73,7 @@ def test_the_profile_is_never_held(run):
 def test_whoever_wrote_is_told_once_and_everybody_goes_on(run, scenario):
     """The answer to the message at which it came out is one, and it says what became of the picture; the two members are
     answered after that as if there had been none."""
-    said = [turn["said"] for turn in run[scenario] if turn["turn"] != "/new"]
+    said = [turn["said"] for turn in run[scenario]]
     assert all("heard" in answer for answer in said) and sum(LEFT_OUT in answer for answer in said) == 1
     first = next(turn for turn in run[scenario] if LEFT_OUT in turn["said"])
     assert first["requests"][-1] == 0 and "You are asked without them" in first["last"]

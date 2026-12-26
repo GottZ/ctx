@@ -123,13 +123,13 @@ def refusing(*bad, status=400):
 
 # ── a picture that is refused ────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("status", [400, 403, 404, 413, 415, 422, 500, 503, 429, None])
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 413, 415, 422, 500, 503, 429, None])
 def test_a_refused_picture_costs_one_answer_nothing_and_no_other_anything(tmp_path, status):
     hermes = Hermes(tmp_path, refusing(status=status))
     answer = hermes.ask("look", A)
     assert answer == f"fine\n\n{pictures.told(1)}" and urls(hermes.sent[-1]) == []
     assert pictures.WITHOUT in words(hermes.sent[-1]) and "look" in words(hermes.sent[-1])
-    assert len(hermes.sent) == (2 if status in (400, 403, 404, 413, 415, 422) else 4)       # not before Hermes would give up
+    assert len(hermes.sent) == (2 if status and status < 429 else 4)       # not before Hermes would give up
     for number in range(3):
         assert hermes.ask(f"text {number}") == "fine" and len(hermes.sent) == 1 and urls(hermes.sent[0]) == []
         assert words(hermes.sent[0]).count(pictures.OUT) == 1 and "look" in words(hermes.sent[0])
@@ -182,8 +182,7 @@ def test_a_provider_that_refuses_everything_refuses_no_picture(tmp_path, status)
         raise Refused(status)
     hermes = Hermes(tmp_path, down)
     assert hermes.ask("look", A) is None and hermes.ask("text") is None
-    # What Hermes writes down of it is no larger than the message, but for what no request without a picture would tell.
-    assert bool(urls(hermes.dumped)) is (status in (401, 402))
+    assert urls(hermes.dumped) == []            # what Hermes writes down of it is no larger than the text
     hermes.restart()
     hermes.provider = lambda request: good()
     assert hermes.ask("and now") == "fine" and urls(hermes.sent[0]) == [A]
@@ -200,14 +199,11 @@ def once(error):
     return provider
 
 
-@pytest.mark.parametrize("before", [Refused(401), InterruptedError()])
-def test_a_wrong_key_or_the_members_own_stop_makes_no_picture_suspect(tmp_path, before):
-    """After a turn that failed for good with a picture the first failure is enough. Not after one of these."""
-    hermes = Hermes(tmp_path, once(before))
-    try:
-        assert hermes.ask("look", A) is None
-    except InterruptedError:
-        pass
+def test_the_members_own_stop_makes_no_picture_suspect(tmp_path):
+    """After a turn that failed for good with a picture the first failure is enough. Not after this."""
+    hermes = Hermes(tmp_path, once(InterruptedError()))
+    with pytest.raises(InterruptedError):
+        hermes.ask("look", A)
     hermes.provider = once(Refused(503))
     assert hermes.ask("text") == "fine" and [urls(request) for request in hermes.sent] == [[A], [A]]
 
