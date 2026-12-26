@@ -444,9 +444,9 @@ func TestPackedDayAsked(t *testing.T) {
 }
 
 // TestStoppedAttemptGoesFirst: the next command clears what a stopped attempt
-// left, whatever it answers: also when the day has no rows any more, and when
-// it asks for a day that is packed. A packed day is answered even when the
-// clearing fails.
+// left, whatever it answers: also when a row is all the day has left, and when it
+// asks for a day that is packed. A packed day is answered even when the clearing
+// fails. (A day without any row: TestAStoppedAttemptWithoutRows.)
 func TestStoppedAttemptGoesFirst(t *testing.T) {
 	f := newPackFixture(t)
 	f.seed(t, 4)
@@ -462,11 +462,11 @@ func TestStoppedAttemptGoesFirst(t *testing.T) {
 		}
 	}
 	stop(packDay)
-	for _, scope := range []string{"pk-a", "pk-b", "pk-gone"} {
+	for _, scope := range []string{"pk-a", "pk-gone"} {
 		f.clear(t, scope)
 	}
-	if _, err := Pack(context.Background(), f.options(testHooks{}), packDay); err == nil || !strings.Contains(err.Error(), "no rows of 2026-12-10") {
-		t.Errorf("the day without its rows: %v", err)
+	if _, err := Pack(context.Background(), f.options(testHooks{}), packDay.AddDate(0, 0, 5)); err == nil || !strings.Contains(err.Error(), "no rows of 2026-12-15") {
+		t.Errorf("a day without rows: %v", err)
 	}
 	f.nothingPacked(t)
 

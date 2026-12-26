@@ -929,10 +929,15 @@ func TestKilledWhileApplying(t *testing.T) {
 	})
 }
 
-// keeping is a disk that removes nothing.
+// keeping is a disk that removes no file of the archive.
 type keeping struct{ disk }
 
-func (keeping) Remove(string) error { return errDisk }
+func (k keeping) Remove(name string) error {
+	if kind(name) == "marker" {
+		return k.disk.Remove(name)
+	}
+	return errDisk
+}
 
 // TestApplyDiskFailures: a directory that fails at any call leaves one valid
 // generation. If it fails when the old file is to go, the answer says so, and the

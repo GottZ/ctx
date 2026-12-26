@@ -112,6 +112,9 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := noDump(ctx, r.Pool, "would have this packing in it and not the file, which nobody who restores it would know of"); err != nil {
+		return nil, err
+	}
 	if err := r.open(ctx); err != nil {
 		return nil, err
 	}

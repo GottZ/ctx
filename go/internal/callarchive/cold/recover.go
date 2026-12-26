@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"time"
 
@@ -115,6 +116,9 @@ func Tidy(ctx context.Context, o Options) error {
 // more, they cannot be removed from here: a warning names them, and the attempt
 // stays in the catalog, where deletions and the report find it. Only a run that
 // packs the same day, which begins at day, takes its place there.
+//
+// An attempt whose finished file can be the only copy of its day (onlyCopy) stays as
+// it is, with a warning, until somebody has looked at it.
 func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place, day time.Time) error {
 	rows, err := pool.Query(ctx, `SELECT c.id::text, c.attempt::text, c.range_start, c.part, c.generation + 1,
 	    coalesce((SELECT CASE WHEN s.id <> $1::uuid THEN s.place END FROM context_call_archive_stores s WHERE s.created_at <= c.created_at ORDER BY s.created_at DESC LIMIT 1), '')
@@ -140,6 +144,16 @@ func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place, day time.Ti
 				continue
 			}
 		}
+		only, e := onlyCopy(ctx, pool, p, a.attempt, a.elsewhere != "")
+		if e != nil {
+			err = errors.Join(err, e)
+			continue
+		}
+		if only {
+			slog.Warn("call archive: the file of a stopped packing attempt stays: the table has no row of its day, so it can be the only copy. Was the database restored from a dump? If the rows were deleted, remove the files by hand",
+				"day", a.start.UTC().Format(time.DateOnly), "file", a.file(), "files", a.names(), "id", a.archive)
+			continue
+		}
 		published, e := discard(ctx, pool, p, a.attempt)
 		err = errors.Join(err, e)
 		if e == nil {
@@ -147,4 +161,25 @@ func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place, day time.Ti
 		}
 	}
 	return err
+}
+
+// onlyCopy says whether a has a finished file, here or elsewhere, and the table no
+// row of its day. The catalog has a as stopped, and need not be right: a database
+// that was restored from a dump, taken while a packed the day, has a as open and
+// not that it published the file, nor that the day left the table since; and
+// backup.sh leaves the rows of the archive out of the dump. That every row was
+// deleted looks the same, so whoever sees it decides, not this run.
+func onlyCopy(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, elsewhere bool) (bool, error) {
+	if !elsewhere {
+		if _, err := d.Stat(a.file()); errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		} else if err != nil {
+			return false, fmt.Errorf("call archive: the file of attempt %s: %w", a.id, err)
+		}
+	}
+	var some bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, a.start, a.start.AddDate(0, 0, 1)).Scan(&some); err != nil {
+		return false, fmt.Errorf("call archive: the rows of attempt %s: %w", a.id, err)
+	}
+	return !some, nil
 }

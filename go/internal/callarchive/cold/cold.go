@@ -28,7 +28,8 @@
 // and the catalog without a published file. The names of what it left in the
 // directory follow from the attempt's catalog row, and exactly those files are
 // removed by the next run before it begins, or by Tidy, which ctxd calls at its
-// start and before each run of the archive's janitor. Until then the file of
+// start and before each run of the archive's janitor; except that a finished file
+// stays when the table has no row of its day (onlyCopy). Until then the file of
 // step 3 can be read and holds rows that are deleted meanwhile, so deletions
 // and the report say that it is there (internal/store).
 //

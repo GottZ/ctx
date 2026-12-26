@@ -112,7 +112,7 @@ func (r *run) dropRound(ctx context.Context, have *Result) (stats *DropStats, er
 	if err != nil {
 		return stats, err
 	}
-	if err := noDump(ctx, r.Pool); err != nil {
+	if err := noDump(ctx, r.Pool, dumpFails); err != nil {
 		return stats, err
 	}
 	began := time.Now()
@@ -159,18 +159,22 @@ func (r *run) dropRound(ctx context.Context, have *Result) (stats *DropStats, er
 	return stats, err
 }
 
-// noDump refuses while a pg_dump of this database runs: it has read the list of
-// the chunks and fails when one of them is gone before it gets there.
-func noDump(ctx context.Context, q pgxdb.Rower) error {
+// noDump refuses while a pg_dump of this database runs; why says what it would do
+// to that.
+func noDump(ctx context.Context, q pgxdb.Rower, why string) error {
 	var dumps bool
 	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'pg_dump')`).Scan(&dumps); err != nil {
 		return fmt.Errorf("call archive: is a dump running: %w", err)
 	}
 	if dumps {
-		return busy("a pg_dump of this database is running and would fail over a day that leaves the table; ask again when it is done")
+		return busy("a pg_dump of this database is running and %s; ask again when it is done", why)
 	}
 	return nil
 }
+
+// dumpFails: a dump has read the list of the chunks, and fails when one of them is
+// gone before it gets there.
+const dumpFails = "would fail over a day that leaves the table"
 
 // readFile is step 1: it reads the day's file whole and returns its rows, and
 // of those that the table does not have what an order would go by. What is
@@ -416,7 +420,7 @@ func lockDay(ctx context.Context, locks *record.Locks, have *Result, c chunk) er
 // takeOut drops the chunk, with every lock held, puts back what no file has and
 // enters the state.
 func (r *run) takeOut(ctx context.Context, tx pgx.Tx, locks *record.Locks, have *Result, c chunk, inFile map[uuid.UUID]fileRow, same int, stats *DropStats) error {
-	if err := noDump(ctx, tx); err != nil {
+	if err := noDump(ctx, tx, dumpFails); err != nil {
 		return err
 	}
 	late, ids, missing, err := r.lateIn(ctx, tx, inFile, same)
