@@ -516,15 +516,18 @@ def test_git_an_inverse_with_nothing_left_to_do_touches_no_database(trip, tmp_pa
     assert _rows(case.db, tmp_path) == case.before | {(7001, "typed")}
 
 
+@pytest.mark.parametrize("disk", ["one disk", "two disks"])
 @pytest.mark.parametrize("name", ["app.db", "App.db"])
-def test_a_database_that_appears_in_the_very_moment(tmp_path, monkeypatch, name):
+def test_a_database_that_appears_in_the_very_moment(tmp_path, monkeypatch, name, disk):
     """After the last look and before the move: it stays, and what was to go there stays where it was."""
-    folder = tmp_path / "f"
-    (folder / "new").mkdir(parents=True)
+    folder, new = tmp_path / "f", tmp_path / ("ctxh-step" if disk == "two disks" else "new")
+    for one in (folder, new):
+        one.mkdir()
+    DISKS.get(disk, lambda patch: None)(monkeypatch)
     names = ["app.db", "App.db", "app.db-wal"]
     for one in names:
-        (folder / "new" / one).write_text(f"{one} that arrived\n")
-    parts = [exchange.Part(n.encode(), os.fsencode(folder / n), os.fsencode(folder / "new" / n)) for n in names]
+        (new / one).write_text(f"{one} that arrived\n")
+    parts = [exchange.Part(n.encode(), os.fsencode(folder / n), os.fsencode(new / n)) for n in names]
     link = exchange._link
 
     def appears(src: bytes, dst: bytes) -> bool:
@@ -535,8 +538,8 @@ def test_a_database_that_appears_in_the_very_moment(tmp_path, monkeypatch, name)
     monkeypatch.setattr(exchange, "_link", appears)
     with pytest.raises(FileExistsError):
         exchange.put(parts)
-    assert (folder / name).read_text() == "made here\n" and len(list(folder.iterdir())) == 2
-    assert {p.name: p.read_text() for p in (folder / "new").iterdir()} == {n: f"{n} that arrived\n" for n in names}
+    assert (folder / name).read_text() == "made here\n" and len(list(folder.iterdir())) == 1
+    assert {p.name: p.read_text() for p in new.iterdir()} == {n: f"{n} that arrived\n" for n in names}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
@@ -661,8 +664,8 @@ def test_git_a_step_that_died_with_a_database_git_does_not_look_at(trip, tmp_pat
     assert (t.a / "w.txt").read_text() == "two\n" and not list(t.a.glob(".git/ctxh-*"))
 
 
-@pytest.mark.parametrize("left", ["old", "new"])
-def test_git_what_a_step_left_behind_is_not_thrown_away(trip, tmp_path, left):  # noqa: F811
+@pytest.mark.parametrize(("left", "name"), [("old", "app.db"), ("old", ".app.db.ctxh-moved"), ("new", "app.db")])
+def test_git_what_a_step_left_behind_is_not_thrown_away(trip, tmp_path, left, name):  # noqa: F811
     """``old`` holds files of this machine, and nothing says any more what became of them. The rest is a copy."""
     case, t = _repo(trip, tmp_path, "both")
     txn = t.prepare_back()
@@ -670,11 +673,11 @@ def test_git_what_a_step_left_behind_is_not_thrown_away(trip, tmp_path, left):  
     step = gitapply._step_dir(t.git, t.a, txn.items[0].state)
     assert step.parent == git_dir
     (step / left).mkdir(parents=True)
-    (step / left / "app.db").write_text("mine\n")
+    (step / left / name).write_text("mine\n")
     if left == "old":
         with pytest.raises(ConflictError) as stopped:
             t.commit(txn)
-        assert stopped.value.details["needs_attention"] and (step / left / "app.db").read_text() == "mine\n"
+        assert stopped.value.details["needs_attention"] and (step / left / name).read_text() == "mine\n"
         assert _rows(case.db, tmp_path) == case.before
     else:
         t.commit(txn)

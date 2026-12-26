@@ -1352,8 +1352,10 @@ def _part(state: TreeApplyState, final: Path, slot: Path, was: companions.Stamp 
 
 
 def _tidy(state: TreeApplyState) -> None:
-    names = (_slots(state), {final: temp for temp, final in state.staged})
-    exchange.tidy(_part(state, final, slot) for some in names for final, slot in some.items())
+    """``exchange.tidy``, before anybody looks at the slots."""
+    names = [*state.backups, *((final, temp) for temp, final in state.staged)]
+    names += [(final, name) for final, *both in state.held for name in both]
+    exchange.tidy(_part(state, final, slot) for final, slot in names)
 
 
 def _databases(state: TreeApplyState) -> list[list[Path]]:
@@ -1566,9 +1568,9 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
         metas = [None] * len(state.staged)
     meta = {final: m for (_, final), m in zip(state.staged, metas, strict=True)}
     temps = {final: temp for temp, final in state.staged}
+    _tidy(state)
     held, slots = _held(state), _slots(state)
     originals = {p: (size, mtime, ino) for p, size, mtime, ino in (*state.expect, *state.partners)}
-    _tidy(state)
     written: set[Path] = set()  # what is there now is this step's file
     for final, temp in temps.items():
         # a staged name still there next to it: linked in and not yet removed (X11)
@@ -1669,11 +1671,17 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
             _move(waits, parked)
             back[final] = parked
     changed = sorted((f for f in back if f in stays), key=lambda f: (not os.path.lexists(f), f))
-    if changed:
-        final = changed[0]
-        parts = [back[f] for f in changed]
+    # another program made a database while one was at work with the version that had arrived, and that was away
+    away = {f: temp for f, temp in temps.items() if os.path.lexists(temp) and os.path.lexists(f)}
+    away = {f: temp for f, temp in away.items() if companions.still_open(temp) or not _ours(temp, meta[f])}
+    more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
+    if changed or more:
+        final, parts = (changed or sorted(away))[0], [back[f] for f in changed]
+        told = [f"{final} was changed after the handover had put it there; it stays"]
+        told += [_from_before(parts)] if parts else []
+        told += [f"what a program wrote to the version that had arrived is in {', '.join(more)}"] if more else []
         raise ConflictError(
-            f"{final} was changed after the handover had put it there; it stays, and {_from_before(parts)}",
+            ", and ".join(told),
             kind="foreign",
             needs_attention=True,
             path=str(final)[:300],
@@ -1712,6 +1720,7 @@ def discard(state: TreeApplyState) -> None:
         if state.partial is not None and state.partial.exists():
             shutil.rmtree(state.partial, ignore_errors=True)
         return
+    _tidy(state)
     if any(os.path.lexists(slot) for slot in _slots(state).values()):
         _undo_update(state)
     for temp, _ in state.staged:

@@ -2515,7 +2515,7 @@ def commit(
     repo = state.dest
     scratch = Path(tmp or state.tmp or (Path(state.qdir).parent if state.qdir is not None else repo.parent))
     where = _step_dir(git, repo, state)
-    if not resume and _held(where / "old"):  # only a step that stopped leaves something there: it is all there is
+    if not resume and _names(where / "old"):  # only a step that stopped leaves something there: it is all there is
         raise half_done(state)
     if resume:
         try:
@@ -2539,7 +2539,7 @@ def commit(
                 raise
             untouched = False
             with contextlib.suppress(Exception):  # it died before it changed anything, and git is busy here now
-                untouched = not _held(where / "old") and _pre_state(git, state, repo, scratch / "resume")
+                untouched = not _names(where / "old") and _pre_state(git, state, repo, scratch / "resume")
             if untouched:
                 raise
             raise half_done(state, exc) from exc
@@ -2618,7 +2618,7 @@ def commit(
             _write_out(git, repo, where / "new", arrives, spec, state)
             source = {**dict.fromkeys(arrives, where / "new"), **dict.fromkeys(near & was.keys(), where / "old")}
             for rel, partner in _exchange(repo, was, where / "old", source, known, group).items():
-                untouched = not _held(where / "old")  # it is all back
+                untouched = not _names(where / "old")  # it is all back
                 if partner:
                     raise companions.refusal(rel, partner, repo, kind="dirty")
                 raise ConflictError(
@@ -2730,6 +2730,7 @@ def _step_back(
     """Undo what a forward step that stopped somewhere did. One that only read a tree into the index left the prepared
     state, except for what is staged outside the handover (``GitApplyState.staged``)."""
     where = _step_dir(git, repo, state)
+    _tidy(repo, where)
     # git does not see everything (``skip-worktree``, ``assume-unchanged``): what the step took away tells more
     root, old = os.fsencode(repo), os.fsencode(where / "old")
     away = any(not exchange.same(os.path.join(old, p), os.path.join(root, p)) for p in _held(where / "old"))
@@ -2858,9 +2859,11 @@ def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[byt
     changes = _changes(git, args, cwd=repo, spec=spec, env=alt)
     own = companions.groups(repo, foreign)
     stay = {own[path] for path in companions.databases(repo, own)}
-    there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay else {}
+    now = {path: _lstat(os.path.join(os.fsencode(repo), path)) for path in foreign}
+    empty = {path for path, at in now.items() if at is not None and not at.st_size} - changes.keys()  # one, or none
+    there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay or empty else {}
     for path, one in companions.groups(repo, there).items():
-        if one in stay:
+        if one in stay or path in empty:
             changes.setdefault(path, _Change(b"M", there[path], there[path]))
     group = companions.groups(repo, changes)
     parts = companions.databases(repo, group)  # of a database all files, one without the others is worth nothing
@@ -2881,6 +2884,9 @@ def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[byt
         with open(target, "wb") as fh:
             for chunk in blob:
                 fh.write(chunk)
+        if path in empty and group[path] not in stay and not companions.is_database(target):
+            target.unlink()
+            continue
         saved.append((display_path(path), target))
     return saved
 
@@ -3181,6 +3187,8 @@ def _recall(
     these. When their places are taken they stay where they are (``ConflictError``)."""
     gone, root = os.fsencode(where / "gone"), os.fsencode(repo)
     left = _held(where / "gone") & changes.keys()  # nothing else is of the step
+    # a log with a second name is at its place: whoever writes to it works with the database that lies there
+    left -= {p for p in left if not companions.order(p) and _one_file(os.path.join(gone, p), os.path.join(root, p))}
     if not left:
         shutil.rmtree(where / "gone", ignore_errors=True)
         return set()
@@ -3235,6 +3243,11 @@ def _has(root: bytes, path: bytes) -> bool:
     with contextlib.suppress(OSError):
         return any(fold_key(os.fsdecode(n), rules) == os.fsdecode(name) for n in os.listdir(folder))
     return False
+
+
+def _one_file(a: bytes, b: bytes) -> bool:
+    one, two = _lstat(a), _lstat(b)
+    return one is not None and two is not None and (one.st_dev, one.st_ino) == (two.st_dev, two.st_ino)
 
 
 def _alike(a: bytes, b: bytes) -> bool:

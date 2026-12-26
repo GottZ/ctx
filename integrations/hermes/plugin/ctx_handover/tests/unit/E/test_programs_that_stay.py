@@ -12,16 +12,21 @@ import shutil
 import sqlite3
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from ctx_handover.engine import companions, exchange, filetree, gitapply
+from ctx_handover.engine.model import DestMode
 from ctx_handover.tests.unit.E.test_companion_files import KINDS, _connect, _prepare_update, _Program, _rows
-from ctx_handover.tests.unit.E.test_database_moves import DISKS, FOLDER, REPO, _Case, _outcome, _read
+from ctx_handover.tests.unit.E.test_database_moves import DISKS, FOLDER, PARTS, REPO, _Case, _outcome, _read
 from ctx_handover.tests.unit.E.test_return_keeps import Trip, _resumed, trip  # noqa: F401 (fixture)
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
+pytestmark = [
+    pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open"),
+    pytest.mark.filterwarnings("ignore:.*use of fork:DeprecationWarning"),  # the other threads wait for work
+]
 
 EVERY = bool(os.environ.get("CTXH_ALL_MOVES"))
 MOVES = ("rename", "replace", "link", "unlink", "rmdir")
@@ -93,13 +98,13 @@ SINCE = {
 CASES = [(FOLDER, False), (REPO, False), (REPO, True)]
 
 
-@pytest.mark.parametrize("parts", ["both", "deleted"] if EVERY else ["both"])
+@pytest.mark.parametrize("parts", PARTS if EVERY else ["both"])
 @pytest.mark.parametrize("since", SINCE)
 @pytest.mark.parametrize("then", ["goes on", "is taken back", "had been taken back"])
 @pytest.mark.parametrize("disk", ["one disk", *DISKS])
 @pytest.mark.parametrize(("kind", "tracked"), CASES, ids=["folder", "repo", "repo-tracked"])
 def test_a_program_that_stays(trip, tmp_path, monkeypatch, kind, tracked, disk, then, since, parts):  # noqa: F811
-    if not EVERY and kind is REPO and (disk != "one disk" or (tracked, since) == (True, "reads")):
+    if not EVERY and kind is REPO and (disk != "one disk" or since == "reads"):
         pytest.skip("the same code as in a folder: CTXH_ALL_MOVES")
     """``had been taken back``: it dies in the inverse of a step that had come to its end."""
     case, at = _Stays(trip, kind, tmp_path, parts, tracked), 0
@@ -143,6 +148,7 @@ def test_a_program_that_stays(trip, tmp_path, monkeypatch, kind, tracked, disk, 
         finally:
             program.ends()
         done = then == "goes on" and told[0] is None
+        assert not list(t.a.rglob("*.ctxh-[cmkp]*")), f"{where}: a file with a name of the plugin"
         assert not any("git read-tree" in (text or "") for text in told), f"{where}: {told}"
         case.holds(t, txn, None if done else " from before ".join(text or "" for text in ("", *told)), saved, where)
         shutil.rmtree(case.here)
@@ -152,8 +158,9 @@ def test_a_program_that_stays(trip, tmp_path, monkeypatch, kind, tracked, disk, 
 # -- one place each ---------------------------------------------------------------------------------------------------
 
 
-def _crashed(case, t: Trip, monkeypatch, *, inverse: bool = False, prepare=Trip.prepare_back):
-    """The step (or, after it, its ``inverse``) dies with everything in place but the database."""
+def _crashed(case, t: Trip, monkeypatch, *, inverse: bool = False, prepare=Trip.prepare_back, disk: str = ""):
+    """The step (or, after it, its ``inverse``) dies with everything in place but the database. From another ``disk``:
+    with the copy beside the place."""
     txn = prepare(t)
     ((_, forward, back),) = txn.commit_steps()
     if inverse:
@@ -162,12 +169,19 @@ def _crashed(case, t: Trip, monkeypatch, *, inverse: bool = False, prepare=Trip.
     child = os.fork()
     if not child:
         with monkeypatch.context() as patch:
-            at = os.fsencode(case.db)
-            patch.setattr(exchange, "place", lambda src, dst: os._exit(9) if dst == at else place(src, dst))
+            at, near = os.fsencode(case.db), b".ctxh-copy" if disk else b""
+            DISKS.get(disk, lambda patch: None)(patch)
+
+            def dies(src: bytes, dst: bytes) -> None:
+                if dst == at and src.endswith(near):
+                    os._exit(9)
+                place(src, dst)
+
+            patch.setattr(exchange, "place", dies)
             _outcome(back if inverse else forward)
             os._exit(0)
     assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
-    assert Path(f"{case.db}-wal").exists() and not case.db.exists()
+    assert Path(f"{case.db}-wal").exists() == (case.parts != "no log") and not case.db.exists()
     return _resumed(t, snap, txn.staging)
 
 
@@ -201,6 +215,44 @@ def test_git_a_copy_to_another_disk_that_was_not_complete(trip, tmp_path):  # no
     assert _rows(case.db, tmp_path) == case.before and not step.exists() and not list(t.a.rglob("*part*"))
 
 
+@pytest.mark.parametrize("parts", ["both", "no log"])
+@KINDS
+def test_a_version_on_its_way_from_another_disk(trip, tmp_path, monkeypatch, kind, parts):  # noqa: F811
+    """The only complete file of the version from before has a name that no slot has. Whoever comes next finds it, also
+    when all that is left to do is to clean up."""
+    case = _Stays(trip, kind, tmp_path, parts)
+    t = case.ready()
+    txn = _crashed(case, t, monkeypatch, inverse=True, disk="two disks")
+    ((_, _, inverse),) = txn.commit_steps()
+    filetree.discard(txn.items[0].state) if kind is FOLDER else inverse()
+    assert _rows(case.db, tmp_path) == case.before and not list(t.a.rglob("*.ctxh-[cm]*"))
+
+
+def _half_way(final: Path, slot: Path) -> filetree.TreeApplyState:
+    """``slot`` is on another disk, and the step died just before its copy got the place."""
+    slot.parent.mkdir()
+    for name in (exchange._copied(os.fsencode(final)), exchange._near(os.fsencode(slot))):
+        Path(os.fsdecode(name)).write_text("here")
+    parts = {"staged": (), "backups": ((final, slot),), "removed": (), "skipped": (), "fingerprint": {}}
+    return filetree.TreeApplyState(dest=final.parent, mode=DestMode.UPDATE, partial=None, **parts)
+
+
+def test_cleaning_up_brings_back_the_only_file(tmp_path):
+    final, slot = tmp_path / "app.db", tmp_path / "backup/b0000001"
+    filetree.discard(_half_way(final, slot))
+    assert final.read_text() == "here" and not list(slot.parent.iterdir()) and not list(tmp_path.glob(".app*"))
+
+
+def test_a_version_that_was_on_its_way_from_where_the_message_said(tmp_path):
+    """A part that is the same on both sides waits beside its place, or with the rest of its database when that is what
+    the message names (``held``)."""
+    final, waits, parked = (tmp_path / n for n in ("app.db", ".app.db.ctxh-1.held", "backup/b0000001"))
+    state = _half_way(final, parked)
+    filetree._tidy(replace(state, backups=(), held=((final, waits, parked),)))
+    assert parked.read_text() == "here" and len(list(parked.parent.iterdir())) == 1
+    assert not final.exists() and not list(tmp_path.glob(".app*"))
+
+
 @pytest.mark.parametrize("times", [1, 2])
 def test_git_an_empty_database_that_stays_open_beside_a_tracked_one(trip, tmp_path, monkeypatch, times):  # noqa: F811
     """The program found none and is about to fill it. git leaves an empty file too when it is killed, but nobody has
@@ -217,6 +269,73 @@ def test_git_an_empty_database_that_stays_open_beside_a_tracked_one(trip, tmp_pa
     finally:
         program.ends()
     assert _rows(case.db, tmp_path) == {(7000, "typed")}
+
+
+@pytest.mark.parametrize("content", ["a database", "a text"])
+def test_git_an_empty_file_of_a_program_in_the_place_of_a_tracked_one(trip, tmp_path, content):  # noqa: F811
+    """What it is about to become only the version from before can tell. A database is named, a text that somebody
+    emptied is in the last commit."""
+    case = _Stays(trip, REPO, tmp_path, "no log", tracked=True)
+    t = case.ready()
+    name = "data/app.db" if content == "a database" else "w.txt"
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    (t.a / name).unlink()
+    with open(t.a / name, "ab"):
+        told = _outcome(inverse) or ""
+    assert not (t.a / name).stat().st_size and ("before/data/app.db" in told) == (content == "a database")
+
+
+def test_git_a_log_with_a_second_name_belongs_to_what_lies_there(trip, tmp_path, monkeypatch):  # noqa: F811
+    """The inverse has put the version from before in its place and dies before the second name of the log goes. What a
+    program writes then is in the log, under both names, and what had arrived is in nobody's hands."""
+    case = _Stays(trip, REPO, tmp_path, "only the mode")
+    t = case.ready()
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    snap, at = txn.snapshot(), 0
+    while at < 40 and not (case.db.exists() and list(t.a.glob(".git/ctxh-step-*/gone/data/app.db"))):
+        at += 1
+        ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+        with monkeypatch.context() as patch:
+            _dies(patch, "one disk", inverse, at)
+    program = _Program(case.db, *SINCE["writes"])
+    try:
+        ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+        told = _outcome(inverse) or ""
+        assert "what it wrote is in" not in told
+    finally:
+        program.ends()
+    case.holds(t, txn, told, {7000}, "a program wrote")
+    assert not list(t.a.glob(".git/ctxh-*"))
+
+
+def test_a_version_that_had_arrived_and_is_in_use_is_named(trip, tmp_path, monkeypatch):  # noqa: F811
+    """The inverse died with it in its hands, before it could ask who has it open, and another program made a database
+    in its place."""
+    case = _Stays(trip, FOLDER, tmp_path, "both")
+    t = case.ready()
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    snap, program, child = txn.snapshot(), _Program(case.db), os.fork()
+    if not child:
+        with monkeypatch.context() as patch:
+            patch.setattr(companions, "in_hand", lambda *a: os._exit(9))
+            _outcome(inverse)
+            os._exit(0)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9 and not case.db.exists()
+    try:
+        _Program(case.db, *SINCE["writes"]).ends()
+        ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+        told = _outcome(inverse) or ""
+    finally:
+        program.ends()
+    case.holds(t, txn, told, {7000}, "a program made another one")
+    arrived = list(case.db.parent.glob(".app.db*.ctxh-*"))
+    assert len(arrived) == 2 and all(str(p) in told for p in arrived)
 
 
 def test_git_what_an_update_had_replaced_is_named_too(trip, tmp_path, monkeypatch):  # noqa: F811
@@ -249,9 +368,60 @@ def test_a_database_half_way_to_another_disk(tmp_path, stays):
         assert (7000, "typed") in _rows(place, tmp_path)
 
 
+@pytest.mark.parametrize("disk", ["one disk", *DISKS])
+@pytest.mark.parametrize("way", ["take", "put"])
+def test_a_database_is_in_its_slot_or_at_its_place(tmp_path, monkeypatch, disk, way):
+    """After a stop before any move, and whatever a program wrote to the database at the place since (or it has both
+    names for a moment: then it is one file). Where it is, its log is as well."""
+    at, names, before = 0, ("app.db", "app.db-wal"), "as it was"
+    while True:
+        at += 1
+        place, slot = (tmp_path / f"{folder}{at}" for folder in ("proj", "ctxh-step"))
+        for folder in (place, slot):
+            folder.mkdir()
+        for name in names:
+            ((place if way == "take" else slot) / name).write_text(before)
+        parts = [exchange.Part(n.encode(), os.fsencode(place / n), os.fsencode(slot / n)) for n in names]
+        with monkeypatch.context() as patch:
+            if not _dies(patch, disk, lambda parts=parts: getattr(exchange, way)(parts), at):
+                break
+        saved = [name for name in names if (place / "app.db").exists()]
+        for name in saved:
+            with open(place / name, "a") as fh:
+                fh.write(", and written to")
+        exchange.tidy(parts)
+        both = [folder / "app.db" for folder in (place, slot) if (folder / "app.db").exists()]
+        if len(both) == 2 and both[0].samefile(both[1]):
+            both.pop().unlink()
+        there, away = ({p.name: p.read_text() for p in folder.iterdir()} for folder in (place, slot))
+        assert ("app.db" in there) != ("app.db" in away), f"stopped before move {at}: {there}, {away}"
+        has = there if "app.db" in there else away
+        assert has is there or not saved
+        assert "app.db" in has and has["app.db-wal"] == has["app.db"], f"stopped before move {at}: {there}, {away}"
+        assert not [n for n in (*there, *away) if n not in names]
+    assert at > 3
+
+
+def test_a_log_that_is_in_one_of_its_slots_does_not_come_back(tmp_path):
+    """It had lost its name at the place when the step died, and it was the log of the version that had arrived. What a
+    program has put there since is another database, also when somebody still has the log open."""
+    for folder in ("proj", "before", "arrived"):
+        (tmp_path / folder).mkdir()
+    place, before, arrived = (tmp_path / folder / "app.db-wal" for folder in ("proj", "before", "arrived"))
+    (place.parent / "app.db").write_text("made since")
+    before.write_text("another log")
+    arrived.write_text("the log")
+    os.link(arrived, place.with_name(".app.db-wal.ctxh-moved"))
+    with open(arrived, "ab") as still:
+        exchange.tidy(exchange.Part(b"app.db-wal", os.fsencode(place), os.fsencode(n)) for n in (before, arrived))
+        still.write(b" goes on")
+    assert [p.name for p in place.parent.iterdir()] == ["app.db"] and arrived.read_text() == "the log goes on"
+
+
 LEAVING, GONE, KEPT = ".app.db.ctxh-copy", ".app.db.ctxh-moved", ".app.db.ctxh-kept"
 
 
+@pytest.mark.parametrize("like_it", [False, True])
 @pytest.mark.parametrize(
     ("place", "slot", "then"),
     [
@@ -261,6 +431,7 @@ LEAVING, GONE, KEPT = ".app.db.ctxh-copy", ".app.db.ctxh-moved", ".app.db.ctxh-k
         ({"app.db": "2"}, {GONE: "1"}, ("2", None)),
         ({LEAVING: "1"}, {GONE: "1"}, (None, "1")),
         ({LEAVING: "1", "app.db": "2"}, {GONE: "1"}, ("2", "1")),
+        ({GONE: "", "app.db": "2"}, {"app.db": "1"}, ("2", "1")),
         ({"app.db": "2"}, {KEPT: "1"}, ("2", "1")),
         ({}, {KEPT: "1", "app.db": "1"}, (None, "1")),
         ({LEAVING: "1", ".app.db.ctxh-part": "1"}, {"app.db": "1"}, (None, "1")),
@@ -272,22 +443,110 @@ LEAVING, GONE, KEPT = ".app.db.ctxh-copy", ".app.db.ctxh-moved", ".app.db.ctxh-k
         "arrived, a program wrote to it",
         "about to arrive",
         "about to arrive, its place is taken",
+        "an empty one was looked at",
         "one for the program, one for the message",
         "about to be kept",
         "a copy that was not needed",
     ],
 )
-def test_on_the_way_between_two_disks(tmp_path, place, slot, then):
+def test_on_the_way_between_two_disks(tmp_path, place, slot, then, like_it):
     """A database is in its slot when it has left its place, and only then: whoever goes on after a crash can tell what
-    lies at the place, also when a program has written to it since."""
+    lies at the place, also when a program has written to it since. ``like_it``: only its permissions have changed on
+    the other machine, so what arrives has the same bytes and the same time; that one is thrown away when the return is
+    taken back."""
     for folder, files in (("place", place), ("slot", slot)):
         (tmp_path / folder).mkdir()
         for name, text in files.items():
             (tmp_path / folder / name).write_text(text)
-    names = [os.fsencode(tmp_path / folder / "app.db") for folder in ("place", "slot")]
-    exchange.tidy([exchange.Part(b"app.db", *names)])
+            os.utime(tmp_path / folder / name, (1, 1))
+    at, *slots = (os.fsencode(tmp_path / folder / "app.db") for folder in ("place", "slot", "arrives"))
+    (tmp_path / "arrives").mkdir()
+    if like_it:
+        (tmp_path / "arrives/app.db").write_text("1")
+        os.utime(tmp_path / "arrives/app.db", (1, 1))
+    exchange.tidy(exchange.Part(b"app.db", at, one) for one in slots)
     found = [{p.name: p.read_text() for p in (tmp_path / folder).iterdir()} for folder in ("place", "slot")]
     assert found == [{} if text is None else {"app.db": text} for text in then]
+
+
+M, NEW, DELETED, SAME = b"M", b"A", b"D", b"same"
+
+
+@pytest.mark.parametrize(
+    ("change", "slots", "linked", "stays"),
+    [
+        (M, {"old": ["wal"], "new": ["", "wal"]}, "old", True),
+        (M, {"old": ["", "wal"], "new": ["", "wal"]}, "new", False),
+        (M, {"old": ["", "wal"], "new": ["wal"]}, "new", True),
+        (M, {"old": ["", "wal"], "gone": ["wal"]}, "gone", True),
+        (M, {"old": ["", "wal"], "gone": ["", "wal"]}, "old", False),
+        (M, {"base": ["", "wal"], "gone": ["", "wal"]}, "base", False),
+        (M, {"base": ["wal"], "gone": ["", "wal"]}, "base", True),
+        (DELETED, {"old": ["", "wal"]}, "old", False),
+        (DELETED, {"old": ["wal"]}, "old", True),
+        (NEW, {"new": ["", "wal"]}, "new", False),
+        (NEW, {"new": ["wal"]}, "new", True),
+        (SAME, {"old": ["wal"], "new": ["wal"]}, "old", True),
+        (SAME, {"old": ["", "wal"], "new": ["wal"]}, "new", False),
+        (SAME, {"gone": ["", "wal"], "old": ["wal"]}, "old", False),
+    ],
+)
+def test_git_whose_database_lies_there(tmp_path, change, slots, linked, stays):
+    """Every state a step, or its inverse, can die in with a log at the place, and a database there that is none of its
+    files as they are now: written to since, or made by somebody. ``linked``: the folder where the log has its second
+    name. It goes only when the database of the step is away."""
+    repo, where = tmp_path / "proj", tmp_path / "step"
+    repo.mkdir()
+    (repo / "app.db").write_text("what lies there")
+    for folder, ends in slots.items():
+        (where / folder).mkdir(parents=True)
+        for end in ends:
+            (where / folder / f"app.db{end and '-' + end}").write_text(f"{folder} {end}")
+    os.link(where / linked / "app.db-wal", repo / "app.db-wal")
+    changes = {n: gitapply._Change(change, (b"100644", b"1"), (b"100644", b"2")) for n in (b"app.db", b"app.db-wal")}
+    near = {b"app.db"} if change == SAME else set()
+    gitapply._part_from(repo, where, {n: c for n, c in changes.items() if n not in near}, near)
+    assert (repo / "app.db-wal").exists() == stays and (repo / "app.db").read_text() == "what lies there"
+
+
+@pytest.mark.parametrize("reads", [True, False])
+def test_git_a_program_reads_a_database_that_0_1_13_had_copied(tmp_path, reads):
+    """On two disks 0.1.13 gave the copy its name in the slot while the database was still at its place. A program that
+    has it open in WAL mode is at work with the log beside it."""
+    repo, old, new = tmp_path / "proj", tmp_path / "step/old", tmp_path / "step/new"
+    con = _connect(repo / "app.db", "wal")
+    con.execute("insert into t values(1, 'here')")
+    program = _Program(repo / "app.db", "select count(*) from t") if reads else None
+    for folder in (old, new):
+        folder.mkdir(parents=True)
+        shutil.copy2(repo / "app.db", folder)
+    os.link(repo / "app.db-wal", old / "app.db-wal")
+    if not reads:
+        os.rename(repo / "app.db-wal", tmp_path / "wal")
+        con.close()
+        os.rename(tmp_path / "wal", repo / "app.db-wal")
+    os.utime(repo / "app.db", (1, 1))  # written to since
+    changes = {n: gitapply._Change(M, (b"100644", b"1"), (b"100644", b"2")) for n in (b"app.db", b"app.db-wal")}
+    gitapply._part_from(repo, tmp_path / "step", changes, set())
+    assert (repo / "app.db-wal").exists() == reads
+    if program is not None:
+        program.ends()
+        con.close()
+
+
+def test_a_database_in_use_leaves_no_copy_on_the_other_disk(tmp_path, monkeypatch):
+    place, slot = tmp_path / "proj", tmp_path / "ctxh-step"
+    for folder in (place, slot):
+        folder.mkdir()
+    for name in ("app.db", "app.db-wal"):
+        (place / name).write_text(name)
+    parts = [exchange.Part(n.encode(), os.fsencode(place / n), os.fsencode(slot / n)) for n in ("app.db", "app.db-wal")]
+    DISKS["two disks"](monkeypatch)
+    monkeypatch.setattr(companions, "in_hand", lambda *a: True)
+    assert exchange.take(parts) == b"app.db"
+    assert not list(slot.iterdir()) and {p.name: p.read_text() for p in place.iterdir()} == {
+        n: n for n in ("app.db", "app.db-wal")
+    }
 
 
 def test_git_a_store_whose_log_only_has_a_second_name(trip, tmp_path):  # noqa: F811
@@ -326,6 +585,19 @@ def test_an_empty_database_made_and_closed_while_the_log_arrives(tmp_path, monke
     exchange.put(parts)
     assert [(tmp_path / n).read_bytes()[16:] for n in names] == [n.encode() for n in names]
     assert not list((tmp_path / "new").iterdir())
+
+
+@pytest.mark.parametrize("stays", [True, False])
+def test_an_empty_database_a_program_has_open_is_not_moved(tmp_path, monkeypatch, stays):
+    """Not for a moment either: the step could die in it, and then the program has a file nobody finds."""
+    place, slot = tmp_path / "app.db", tmp_path / "slot.db"
+    slot.write_bytes(b"SQLite format 3\0")
+    place.touch()
+    moved, rename = [], os.rename
+    monkeypatch.setattr(os, "rename", lambda *a: (moved.append(a), rename(*a)))
+    with open(place, "ab") if stays else open(slot, "rb"):
+        part = exchange.Part(b"app.db", os.fsencode(place), os.fsencode(slot))
+        assert exchange.clear(part) != stays and place.exists() == stays and bool(moved) != stays
 
 
 def test_the_names_of_many_backups(tmp_path):

@@ -205,16 +205,17 @@ def tidy(parts: Iterable[Part]) -> None:
             if kept in left:  # ``keep``
                 os.unlink(kept) if os.path.lexists(slot) else os.rename(kept, slot)
         if near in left:
-            free, known = not os.path.lexists(there), [name for name in (*some, there) if same(near, name)]
-            twice = any(_inode(near) == _inode(name) for name in known)
-            half = [slot for slot in some if _copied(slot) in left]  # it was leaving for this one
-            # a program goes on with the file itself, and that may be this one
-            if free and not twice and (not known or companions.still_open(near)):
-                os.rename(near, there)
-            elif known:
+            free, names = not os.path.lexists(there), [name for name in (*some, there) if os.path.lexists(name)]
+            half = [slot for slot in some if _copied(slot) in left]
+            if any(_inode(near) == _inode(name) for name in names):  # it has another name
                 os.unlink(near)
-            elif half:  # its place is taken: it has left
+            elif half and not free:  # it was leaving for this slot, and its place is taken: it has left
                 _copy(near, half[0])
+                os.unlink(near)
+            # a program goes on with the file itself, not with a copy. What is like it may be the one that arrives
+            elif free and (half or companions.still_open(near) or not any(same(near, name) for name in names)):
+                os.rename(near, there)
+            elif any(same(near, name) for name in names) or (_empty(near) and not companions.still_open(near)):
                 os.unlink(near)
         for name in (there, *some):
             for spare in (_copied(name), _half(name), _half(_copied(name)), _copied(name) + b".part"):  # (0.1.13)
@@ -234,7 +235,7 @@ def clear(p: Part) -> bool:
     it has the file open it may delete a log by its name, so where the system does not say that, the file stays."""
     if not companions.order(p.path) or not companions.is_database(p.slot) or not _empty(p.place):
         return False
-    if sys.platform != "linux":
+    if sys.platform != "linux" or companions.still_open(p.place):
         return False
     near = _near(p.place)
     os.rename(p.place, near)
