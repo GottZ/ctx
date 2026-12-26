@@ -29,10 +29,12 @@ import contextlib
 import copy
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
 
+from .. import hermes_api
 from ..store.file import _write_atomic
 
 SCHEMA = 1
@@ -78,11 +80,11 @@ def empty() -> dict[str, Any]:
 
 def load(directory: Path) -> dict[str, Any]:
     path = Path(directory) / FILENAME
-    if not path.is_file():
-        return empty()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        data = json.loads(hermes_api.read_small(path, limit=sys.maxsize))
+    except (FileNotFoundError, NotADirectoryError):
+        return empty()
+    except (OSError, ValueError) as exc:             # also what Python 3.14 calls no file: one this user may not look at
         raise LedgerError(f"{path} cannot be read ({exc}); nothing is changed until it is restored (from a backup, "
                           "or by repairing its JSON). Do not delete it: without it the plugin no longer owns what it "
                           "wrote, and cannot take its member roles out of Hermes' allowlist",

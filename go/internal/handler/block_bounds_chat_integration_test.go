@@ -38,10 +38,10 @@ func TestChatStageHoldsTheBlockBounds(t *testing.T) {
 	} {
 		for tool, stage := range map[string]func() (*chat.StagedWrite, string, error){
 			"ctx_store": func() (*chat.StagedWrite, string, error) {
-				return runner.StageWrite(ctx, "learnings", "bounds chat "+c.name, "x", c.tags, c.metadata)
+				return runner.StageWrite(ctx, chat.StageLevel{}, "learnings", "bounds chat "+c.name, "x", c.tags, c.metadata)
 			},
 			"ctx_update": func() (*chat.StagedWrite, string, error) {
-				return runner.StageUpdate(ctx, id, nil, nil, nil, c.tags, c.metadata)
+				return runner.StageUpdate(ctx, chat.StageLevel{}, id, nil, nil, nil, c.tags, c.metadata)
 			},
 		} {
 			staged, reject, err := stage()

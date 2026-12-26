@@ -13,11 +13,11 @@ import (
 // floorStage stages every update as staged.
 type floorStage struct{ staged StagedWrite }
 
-func (s floorStage) StageWrite(context.Context, string, string, string, []string, map[string]any) (*StagedWrite, string, error) {
+func (s floorStage) StageWrite(context.Context, StageLevel, string, string, string, []string, map[string]any) (*StagedWrite, string, error) {
 	return nil, "not here", nil
 }
 
-func (s floorStage) StageUpdate(context.Context, string, *string, *string, *string, []string, map[string]any) (*StagedWrite, string, error) {
+func (s floorStage) StageUpdate(context.Context, StageLevel, string, *string, *string, *string, []string, map[string]any) (*StagedWrite, string, error) {
 	w := s.staged
 	return &w, "", nil
 }

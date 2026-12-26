@@ -306,7 +306,7 @@ def _run(base: Path, now: Callable[[], float]) -> WithdrawReport:
         if result.get("opens"):
             for guild_id, profile, why, _server in found:
                 report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but its member role is not taken out: "
-                                            f"{result['opens']}. {admission.REMEDY}")
+                                            f"{result['opens']}")
             ledger.save(data_dir, led)
             return report
         removed: dict[str, set[str]] = {}

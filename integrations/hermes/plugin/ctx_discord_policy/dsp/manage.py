@@ -69,7 +69,7 @@ def record_bot(application_id: str, root: Optional[Path] = None) -> None:
 def known_bot(root: Optional[Path] = None) -> Optional[str]:
     path = hermes_api.plugin_data_dir(root) / BOT_FILE
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(hermes_api.read_small(path))
     except (OSError, ValueError):
         return None
     value = str(data.get("application_id") or "") if isinstance(data, dict) else ""
@@ -691,7 +691,7 @@ def _pairing(root: Path, doc: Any) -> Optional[str]:
     for parts in _PAIRING_APPROVED:
         path = Path(root).joinpath(*parts)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(hermes_api.read_small(path))
         except (FileNotFoundError, NotADirectoryError):
             continue
         except (OSError, ValueError):

@@ -309,10 +309,10 @@ func wbSurfaces(t *testing.T, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.Auth
 			return mcpBlobStoreHandler(mcfg)(ctx, nil, blobStoreInput{Category: "wb", Title: title, Filename: "b.txt", MimeType: "text/plain", Text: "b"})
 		})},
 		{"the chat's ctx_store", "write", chatTool(func(ctx context.Context, title string) (*chat.StagedWrite, string, error) {
-			return runner.StageWrite(ctx, "learnings", title, "c "+title, nil, nil)
+			return runner.StageWrite(ctx, chat.StageLevel{}, "learnings", title, "c "+title, nil, nil)
 		})},
 		{"the chat's ctx_update", "write", chatTool(func(ctx context.Context, title string) (*chat.StagedWrite, string, error) {
-			return runner.StageUpdate(ctx, block, nil, &title, nil, nil, nil)
+			return runner.StageUpdate(ctx, chat.StageLevel{}, block, nil, &title, nil, nil, nil)
 		})},
 	}
 }

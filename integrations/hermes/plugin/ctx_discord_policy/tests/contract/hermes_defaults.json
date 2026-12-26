@@ -528,6 +528,7 @@
   "display.vim_mode": [false],
   "doctor.live_probe_timeout": [10],
   "fallback.min_switch_reset_seconds": [0],
+  "fallback.on_usage_window": [false],
   "fallback_providers": [[]],
   "file_read_max_chars": [100000],
   "gateway.allow_all_users": [false],

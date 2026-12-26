@@ -361,24 +361,54 @@ next one only. Restart the gateway after such a change. The gateway knows what i
 page it writes that down (`running-gateway.json`, when the bot connects and every 30 seconds where it changed). Without that (an
 older version of the plugin runs in the gateway, and in `/policy` with it) a role goes there only where `.env` and
 `config.yaml`, yours and the administrator's, were neither written nor replaced since the gateway started: else restart the gateway
-first. Hermes names the running gateway to a command line that can see its process. Where it names none, one may run all the same, and
+first.
+
+Hermes names the running gateway to a command line that can see its process. Where it names none, one may run all the same, and
 that one of its files is not there says nothing. None counts as running only where no process holds `gateway.lock` and the last
 gateway is over by what it left: by its record (`running-gateway.json`), or without one by Hermes' own `gateway_state.json`, which
 says "stopped", or has not changed for two minutes (a gateway that runs writes it about every minute, and anew where it is gone).
 Nor does the one Hermes names count as the only one while another has left its record and is not known to have ended: Hermes'
-dashboard can start a gateway of its own, without the bot, in a second container. Else no role is taken out, `status` says `gateway: NOT KNOWN`, and the run says why and what to do: run the command where the gateway
-runs (with `docker exec` in its container, not in a second one on the same folder), or use `/policy`. After the machine went down
-without stopping the gateway, start it, or delete its record. A gateway that has stopped is started again with the environment its
-service or container gives it, which the command line does not have: what lets people in there is in its record, and Hermes is
-asked with that, too. Where a gateway was ended from outside, as `docker stop` does, and
-left no record (an older version of the plugin ran in it, or its bot had not connected), do it again after two minutes; where a
-service starts it again and again, stop that first. The same
-holds where a file that decides who gets in cannot be read, the administrator's among them, and where Hermes gives no answer: the
-role stays, and the run says why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is taken again for the write, and what
-changed meanwhile is asked anew. Not covered: a file changed in the moment between that and the write, or after it; two
-gateways with a bot that run on one folder at once, or one that left no record beside one without a bot; a gateway without a record
-whose lock was taken away or replaced by hand while its housekeeping hangs, or takes longer than those two minutes; and, for a
-gateway that has stopped and left no record, what only the environment of its service or container sets.
+dashboard can start a gateway of its own, without the bot, in a second container. Else no role is taken out, `status` says
+`gateway: NOT KNOWN`, and the run says why and what to do: run the command where the gateway runs (with `docker exec` in its
+container, not in a second one on the same folder), or use `/policy`. Where a gateway was ended from outside, as `docker stop`
+does, and left no record, do it again after two minutes; where a service starts it again and again, stop that first. After the
+machine went down without stopping the gateway, start it. **Do not delete `running-gateway.json`:** what it says is known by
+nothing else.
+
+A gateway that has stopped is started again with the environment its service or container gives it, which the command line does
+not have. What lets people in there is in the record of the last one that had the bot connected: the variables themselves, whether
+what `config.yaml` or `.env` names as `${NAME}` was set, which administrator's folder it went by (`HERMES_MANAGED_DIR`), and
+whether a secret source gave it something of that. `.env` is read for this by the parser of Hermes' own loader. A line there that takes
+`${NAME}` takes it from the environment unless a line above sets it: what the file sets it to below, or by the same line
+(`NAME=${NAME:-no}`), changes nothing of that.
+Hermes is asked with that, also while a gateway of the dashboard runs, which has no bot. **What the record does not say is not
+known, and then the last member role stays**; another one goes, as the one that is left keeps everybody else out (unless what
+`.env` or a secret source gives is another here than there: then none goes). That is so where
+there is no record, where a version of the plugin before 4.2.17 wrote it, where the gateway could not read its own environment,
+where `config.yaml` or `.env` names a variable since it stopped that it did not name before, where one of them is set here
+otherwise than there, where a secret source gives something else here, and where the administrator's folder is not the same here,
+is there only by now, or cannot be looked at. The run says which it is. No role goes at all where Hermes would read a line of `.env`
+that lets people in otherwise once it has written the file anew (save it as UTF-8), or where such a line takes a variable that
+`config.yaml` sets at its top level, or one in the administrator's `.env` a variable that is set only after it (write the value itself
+into that line). Nor does one where the command runs in another profile than the default one and `NAME` is set for it: what Hermes
+gives that line there is not known.
+Start the gateway: once its bot is connected, it is known, also after the gateway has stopped again. Where only the command line
+differs, set the variable there as well and run the command in the default profile, or run it where the gateway runs. Where the
+gateway cannot be started, look at what lets people in, at each place that sets it: `allow_all_users` and the allowed channels in
+`config.yaml`, `DISCORD_ALLOW...` and `GATEWAY_ALLOW...` in `.env`, in a secret source and in the gateway's service or container, and
+the administrator's files. With no role and no user left on the list, each of these lets everyone in. Only if none does, take the role
+out of `discord.allowed_roles` by hand; then the run goes on.
+
+The same holds where a file that decides who gets in cannot be read, the administrator's among them, and where Hermes gives no
+answer: the role stays, and the run says why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is
+taken again for the write, and what changed meanwhile is asked anew. Not covered: a file changed in the moment between that and
+the write, or after it; two gateways with a bot that run on one folder at once; one that is started in two ways in turn (by its
+service and from a shell), as the record is the last one's; a line of `.env` that is no proper one and that Hermes takes otherwise than
+the plugin (on 0.23.2 a variable set to nothing that stands there again without `=`, or within a value of several lines; a byte order
+mark behind a space at the start of the file); what was changed in the environment of a service or container, in an
+administrator's folder the command line does not see, or in a secret source, since its gateway started; a
+command that runs another installation of Hermes than the gateway, where a `.env` stands beside one of them; and a file the
+command's user may read and the gateway's may not.
 
 **When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable (one beyond a
 bound of the check's look counts as unreadable: larger than 1 MiB, nested more than 100 deep, more than 100 000 values
@@ -795,6 +825,13 @@ applies it (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 configuration (a server's state, member role, channels, wake names) it shows read-only, and its import leaves the
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
+
+## Upgrading from 4.2.16
+
+As from 4.2.14 (below). A member profile that passed `check-profile` under 4.2.16 passes; no setting changed. A member role is taken
+out in fewer cases than before (CHANGELOG, "Changed"). The restart of the gateway is what makes known what it
+is started with: until one has run with 4.2.17 and its bot connected, the command line takes the last member role out only beside
+the running gateway, not once it has stopped. To take it out before, do it while the gateway runs, or in `/policy`.
 
 ## Upgrading from 4.2.15
 
@@ -1689,7 +1726,9 @@ Tested on Linux only.
     profiles froze), `gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX` with `gateway.bridged_env.bridged_env_digest` and
     `gateway.config_loader.bridged_allow_all_users` (what Hermes wrote there from `config.yaml`),
     `hermes_cli.env_loader.has_nonblank_dotenv_value` and `hermes_cli.env_loader.get_secret_source_values` (what came from
-    `.env` or a secret source), and `hermes_cli.managed_scope.get_managed_dir` (where the administrator's files are);
+    `.env` or a secret source), and `hermes_cli.managed_scope.get_managed_dir` with
+    `hermes_cli.managed_scope._DEFAULT_MANAGED_DIR` (where the administrator's files are);
+  - which gateway serves no bot: `gateway.run_sessions_only.running_gateway_is_sessions_only`;
   - `hermes_cli.plugins._resolve_hook_callback_timeout` (how long Hermes waits for a hook), and
     `hermes_cli.plugins.discover_plugins` with `hermes_cli.plugins.get_plugin_manager` (a member profile's plugins, loaded in
     the checker's process with the call Hermes' gateway makes);
@@ -1717,7 +1756,7 @@ Tested on Linux only.
   that on, and the version and process of the gateway whose timer runs the check) and its lock file, `withdraw-checked`
   (empty; its time is that of the timer's last check), `running-gateway.json` (readable by you alone: the variables of the
   running gateway that let people in, as `DISCORD_ALLOWED_USERS`, those of the environment it was started with, and of others that
-  `config.yaml` names in such a setting a salted hash; which process it is, by its number, its start, the id Linux gives this start of the machine and the number of the
+  `config.yaml` or `.env` names in such a setting a salted hash; how its environment names the administrator's folder, and a salted hash of what a secret source gave of it; which process it is, by its number, its start, the id Linux gives this start of the machine and the number of the
   file it holds as `gateway.lock`; for the command line and the settings page),
   `checker-bytecode/` (Hermes' modules as Python compiled them, about 26 MB; only where the gateway runs with
   `PYTHONDONTWRITEBYTECODE`, as Hermes' container images do, where every process would compile Hermes anew; it can be removed
