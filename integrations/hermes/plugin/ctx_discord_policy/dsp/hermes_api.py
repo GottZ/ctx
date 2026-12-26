@@ -999,8 +999,11 @@ def dotenv_readings(name: str, content: Optional[bytes]) -> list[list[tuple[str,
     try:
         from hermes_cli.env_loader import _parse_dotenv_file
     except ImportError as exc:
-        if hasattr(sys.modules.get("hermes_cli"), "__path__"):         # not the plugin's unit tests, which run without Hermes
-            raise HermesUnavailable(f"Hermes' reader of {name} is not where it was ({exc})") from exc
+        with contextlib.suppress(ImportError):
+            import hermes_cli
+
+            if hasattr(hermes_cli, "__path__"):              # not the plugin's unit tests, which run without Hermes
+                raise HermesUnavailable(f"Hermes' reader of {name} is not where it was ({exc})") from exc
         return [[(key, value or "") for key, value in _as_people_write(_env_text(content))]]
     try:
         return [[(str(k), str(v)) for k, v in _parse_dotenv_file(_Content(text)) if v is not None] for text in dict.fromkeys(texts)]
