@@ -192,6 +192,20 @@ func TestAdoptOneDay(t *testing.T) {
 			},
 			q: word, want: "whether they were deleted cannot be told", after: []string{},
 		},
+		"two packings of the day": {
+			lost: func(t *testing.T, f *packFixture, _ *Result) { f.forget(t); f.pack(t, testHooks{}); f.forget(t) },
+			q:    word, want: "files of two packings", after: []string{},
+		},
+		"two files of one generation": {
+			lost: func(t *testing.T, f *packFixture, res *Result) {
+				f.forget(t)
+				b := must(os.ReadFile(filepath.Join(f.dir, res.File)))
+				if err := os.WriteFile(filepath.Join(f.dir, strings.Replace(res.File, strings.Split(res.File, ".")[3], newID(), 1)), b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			q: word, want: "two files of the highest generation", after: []string{},
+		},
 		"rows that came later": {
 			lost: func(t *testing.T, f *packFixture, _ *Result) { f.forget(t); f.exec(t, noRows); f.row(t, packDay, 3) },
 			q:    word, want: "cold", after: []string{"2026-12-10 p1 g1 cold", "2026-12-10 p2 g0 packing"},

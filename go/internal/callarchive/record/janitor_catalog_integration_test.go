@@ -376,7 +376,10 @@ func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
 					t.Errorf("an instance without a directory: %v", says)
 				}
 				// What it says does what it says: the day goes like one nobody packed.
-				_, statement, _ := strings.Cut(says[60], "left anywhere: ")
+				first, statement, _ := strings.Cut(says[60], "DELETE ")
+				if statement = "DELETE " + statement; !strings.Contains(first, "ctx-callarchive adopt") {
+					t.Errorf("the day is given up before a forgotten file was looked for: %s", first)
+				}
 				if tag, err := f.pool.Exec(ctx, statement); err != nil || tag.RowsAffected() != 1 {
 					t.Fatalf("%q: %v, %v", statement, tag, err)
 				}
@@ -390,7 +393,7 @@ func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
 			if _, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), $1, $2, 'packing', gen_random_uuid())`, day(10), day(9)); err != nil {
 				t.Fatal(err)
 			}
-			if says = f.owed(t, f.janitor(t)); !strings.Contains(says[10], "The table has no row of the day, so what the run left can be the only copy") || strings.Contains(says[10], "nothing is left to pack") || strings.Contains(says[10], "call-archive-offload") {
+			if says = f.owed(t, f.janitor(t)); !strings.Contains(says[10], "The table has no row of the day, so what the run left can be the only copy") || strings.Contains(says[10], "nothing is left to pack") != with || strings.Contains(says[10], "call-archive-offload") {
 				t.Errorf("a day without a row: %v", says)
 			}
 			if _, err := f.pool.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE range_start = $1`, day(10)); err != nil {
