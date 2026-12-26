@@ -400,7 +400,7 @@ class Work:
 
     def computes(self) -> bool:
         """Whether it has used a processor for more than half of that time, as while Hermes makes a picture smaller, which takes one
-        all the time. One that only waits, and is asked how it is, does not come near that."""
+        all the time. What it wanted does not count: one that only waits is seen at work whenever it has just been asked how it is."""
         used = self._used(self.pid)
         return used is not None and self._first is not None and used - self._first > (self._clock() - self.began) / 2
 
@@ -430,6 +430,10 @@ class Watch:
         if (works := self._work.enough()) is not None:  # it may be gone already, and that not be said yet
             self.works = works
         self.missed += 1
+
+    def silent(self) -> bool:
+        """Whether it has answered nothing for so long, whatever it does. One question alone says nothing."""
+        return self.since is not None and self._clock() - self.since >= self.silence
 
     def hung(self) -> bool:
         if self.replaced:

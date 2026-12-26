@@ -263,7 +263,7 @@ class Turns:
                 while (left_ := until - time.monotonic()) > 0:
                     if await self._stop(life, run_id, min(settings.member_silence_seconds, left_), asked) is not None:
                         return second.runs.settled(key)
-                    if life.watch.since is not None or not asked.computes():
+                    if life.watch.silent() or not asked.computes():
                         break
                     asked = Work(life.pid)              # and does it still, the next time it is looked
             return second.end(life, "an answer went on after its time limit and did not stop when asked", hard=True)
