@@ -123,7 +123,7 @@ class Memory(logging.Handler):
         self.largest = MOST                             # or a request that was larger: a conversation is longer than a message
         self.short = False                              # it ran out, and nobody has looked since
         self.at_work = 0                                # requests on their way
-        self._count = threading.Lock()
+        self._count = threading.RLock()                 # what is done last can come by here again
 
     def begins(self) -> None:
         with self._count:
@@ -154,11 +154,14 @@ class Memory(logging.Handler):
                 return
         except MemoryError:
             pass
-        try:
-            self.last()
-        except Exception:  # noqa: BLE001 -- it ends either way
-            pass
-        try:
-            os.write(2, LAST_WORDS)
-        finally:
-            self.end(NO_MEMORY)
+        with self._count:                               # none begins from here on
+            if self.at_work:                            # one has since, and may be what took it: that one looks
+                return
+            try:
+                self.last()
+            except Exception:  # noqa: BLE001 -- it ends either way
+                pass
+            try:
+                os.write(2, LAST_WORDS)
+            finally:
+                self.end(NO_MEMORY)

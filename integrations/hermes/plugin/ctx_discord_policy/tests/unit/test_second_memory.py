@@ -271,6 +271,36 @@ def test_it_is_looked_when_nobody_else_can_have_it(full):
     assert full.done and full.largest == memory.MOST + 1
 
 
+def test_it_does_not_end_while_a_request_is_on_its_way_that_began_meanwhile(full, monkeypatch):
+    """It began while it was tried whether there is room, and took it."""
+    monkeypatch.setattr(memory, "room_for", lambda size: full.begins())
+    full.look(MemoryError())
+    assert not full.done and full.short
+    monkeypatch.setattr(memory, "room_for", lambda size: False)
+    full.ends(None, 1)
+    assert full.done == ["last", memory.NO_MEMORY]
+
+
+def test_what_is_done_last_can_say_something_in_the_log(full):
+    full.last = lambda: full.look(MemoryError())
+    full.end = lambda code: full.done.append(code) or setattr(full, "last", lambda: None)
+    done = threading.Thread(target=full.look, args=(MemoryError(),), daemon=True)
+    done.start()
+    done.join(10)
+    assert not done.is_alive() and memory.NO_MEMORY in full.done
+
+
+def test_a_request_is_over_although_there_is_no_memory_to_look_with(tmp_path, monkeypatch):
+    here, seen = pictures.Pictures(tmp_path), []
+
+    def fails():
+        raise MemoryError
+    monkeypatch.setattr(pictures, "tidy", fails)
+    monkeypatch.setattr(here.memory, "look", lambda error: seen.append((here.memory.at_work, type(error))))
+    assert chain(here.execution, request(), good).choices
+    assert seen == [(0, MemoryError)]
+
+
 @pytest.mark.parametrize("says", [
     lambda log: log.warning("a run failed: %s", MemoryError()),
     lambda log: log.warning("a run failed: %s", caused(ValueError(), RuntimeError(memory.NO_THREAD))),

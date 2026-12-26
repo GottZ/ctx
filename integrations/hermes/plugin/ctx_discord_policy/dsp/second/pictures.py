@@ -254,7 +254,10 @@ class Pictures:
             failed = ran_out(exc)
             raise
         finally:
-            tidy()
+            try:
+                tidy()
+            except MemoryError as exc:
+                failed = failed or exc
             self.memory.ends(failed, size)
             del failed                          # it can hold this very call
 

@@ -409,8 +409,9 @@ class Relay:
         if member is None:
             return TURN_REFUSED
         # Who wrote what the model is asked now, each under a name that is of use to nobody.
-        authors = self._joined.setdefault(session, set())
-        authors.update(hmac.new(member.encode(), b"who wrote " + m.user.encode(), hashlib.sha256).hexdigest()[:16] for m in marks)
+        before = self._joined.get(session, set())
+        authors = before | {hmac.new(member.encode(), b"who wrote " + m.user.encode(), hashlib.sha256).hexdigest()[:16]
+                            for m in marks}
         by = " ".join(sorted(authors))
         # A conversation the broker has to begin anew gets a longer name.
         beside = {"session_id": f"{session}~{'0' * 8}", "instructions": looked.instructions}
@@ -421,6 +422,7 @@ class Relay:
         try:
             await asyncio.to_thread(snapshot.begin)
             await asyncio.to_thread(snapshot.write)
+            self._joined[session] = authors
             self._unanswered[session] = by              # whether a word came until then is known there (.pictures)
             answer = await self._ask(self.hold.broker.port, member, session, looked.instructions, said, response,
                                      snapshot.write)
@@ -429,6 +431,8 @@ class Relay:
             if answer not in REFUSALS.values():
                 self._joined.pop(session, None)
                 self._failed.pop(session, None)
+            elif answer == REFUSALS["not_ready"]:       # then Hermes has not got it, and puts nothing to the next (turns.py)
+                self._joined[session] = before
             else:
                 self._failed.setdefault(session, []).append(by)
         except (GivenUp, asyncio.CancelledError):       # by whoever asked: that says nothing about the model

@@ -1635,6 +1635,10 @@ def test_the_plugin_there_hears_who_wrote_what_the_model_is_asked(second):  # no
     both = turn(ANN, REFUSALS["too_long"])
     assert both == " ".join(sorted((ann, ben))) and turn(BEN) == both == told[-1]["unanswered"]
     assert told[-1]["along"] == [ben, both]
+    turn(ANN)
+    assert turn(BEN, REFUSALS["not_ready"]) == ben and turn(ANN) == ann         # that one never reached Hermes
+    assert told[-1]["along"] == [] and turn(BEN, REFUSALS["failed"]) == ben and turn(ANN, REFUSALS["not_ready"]) == both
+    assert turn("970000000000000123").count(" ") == 1 and told[-1]["along"] == [ben]        # and that one leaves what was
     assert (turn(ANN), turn(BEN)) == (ann, ben) and told[-1]["unanswered"] == "" and told[-1]["along"] == []
 
 
