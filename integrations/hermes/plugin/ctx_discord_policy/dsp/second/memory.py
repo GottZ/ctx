@@ -55,6 +55,7 @@ MOST = 10_000_000                   # bytes of a message Hermes takes (its MAX_R
 # twice, half as wide, and half as high as well; a WebP twice in its decoder besides, and as what comes from that; a JPEG written
 # in several passes has its coefficients beside it.
 WITH_ALPHA, WEBP, IN_PASSES, OTHER = 12, 17, 14, 9
+LEAST = 64                          # pixels: narrower than that it makes none, so it makes a thin one larger before it gives up
 WRITTEN = 16                        # and for each byte of its file: what Hermes writes of it, in all the forms it has that in
 PASSES = 100                        # of a JPEG. Encoders make 10 to 20; each goes through the whole picture, also one of 200 bytes
 BLOCK = 64 << 20                    # as Pillow gets its memory. In pieces above 32 MiB the C library gives each back by itself
@@ -148,7 +149,7 @@ def unpacks(picture: bytes) -> float:
         if data[:5] == b"data:" or data[:4] not in (b"\x89PNG", b"GIF8", b"RIFF") and data[:3] != b"\xff\xd8\xff":
             data = base64.b64decode(data.partition(b",")[2] if data[:5] == b"data:" else data)
         if data[:4] == b"RIFF" and data[8:12] == b"WEBP":           # Pillow asks for its decoder's memory before it says how
-            return _canvas(data) * WEBP + len(data) * WRITTEN       # large one is
+            return _pixels(*_canvas(data)) * WEBP + len(data) * WRITTEN         # large one is
         from PIL import Image
 
         with contextlib.suppress(AttributeError, ValueError):
@@ -161,11 +162,16 @@ def unpacks(picture: bytes) -> float:
         if data[:2] == b"\xff\xd8":
             passes = _passes(data, file.tell())
             each = IN_PASSES if passes > 1 or found.info.get("progressive") else OTHER
-        return math.inf if passes > PASSES else found.width * found.height * each + len(data) * WRITTEN
+        return math.inf if passes > PASSES else _pixels(found.width, found.height) * each + len(data) * WRITTEN
     except MemoryError:
         return math.inf
     except Exception:                                   # noqa: BLE001 -- no Pillow, no picture, or one with more than Pillow opens
         return 0
+
+
+def _pixels(width: int, height: int) -> float:
+    """How many there are, or come to be."""
+    return width * height * max(1.0, LEAST / max(1, min(width, height))) ** 2
 
 
 def _passes(jpeg: bytes, at: int) -> int:
@@ -180,14 +186,14 @@ def _passes(jpeg: bytes, at: int) -> int:
     return passes
 
 
-def _canvas(webp: bytes) -> int:
-    """How many pixels a WebP has, as it says at its beginning."""
+def _canvas(webp: bytes) -> tuple[int, int]:
+    """How wide and how high a WebP is, as it says at its beginning."""
     kind, at = webp[12:16], int.from_bytes(webp[21:25], "little")
     if kind == b"VP8X":
-        return (int.from_bytes(webp[24:27], "little") + 1) * (int.from_bytes(webp[27:30], "little") + 1)
+        return int.from_bytes(webp[24:27], "little") + 1, int.from_bytes(webp[27:30], "little") + 1
     if kind == b"VP8L":
-        return ((at & 0x3fff) + 1) * ((at >> 14 & 0x3fff) + 1)
-    return (int.from_bytes(webp[26:28], "little") & 0x3fff) * (int.from_bytes(webp[28:30], "little") & 0x3fff)
+        return (at & 0x3fff) + 1, (at >> 14 & 0x3fff) + 1
+    return int.from_bytes(webp[26:28], "little") & 0x3fff, int.from_bytes(webp[28:30], "little") & 0x3fff
 
 
 def _is_so(still: Callable[[], bool]) -> bool:

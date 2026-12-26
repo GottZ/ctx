@@ -1321,6 +1321,15 @@ What happens then:
   messages holds no pictures. A refusal that reads as if the model took no pictures at all reaches Hermes without its text where
   the model has taken one before or somebody wrote those words: Hermes would send none any more. What the provider said is in the
   log.
+- **A picture of very many pixels ends the second Hermes for nobody.** Hermes makes a picture smaller where the provider refuses
+  it as too large, and unpacks it for that, whatever its file takes. So how large it is is read from its beginning before that, and
+  Hermes gets to do it only where that fits into the memory its process has left, with what others are unpacking at that moment
+  and with room for a message. There is no number of pixels in the settings: with more memory (`member_memory_mb`) larger ones
+  fit. All the pictures of one request count together, as Hermes unpacks one after the other and nobody can stop it meanwhile. Whoever sent
+  pictures that do not fit reads so below the answer, which comes without them; sent one at a time, or with fewer pixels, they may
+  do. One that did not fit only because of others is there again with the next message. A profile whose model takes no pictures
+  has them described by another one (`auxiliary.vision`); what Hermes does for that is not measured, it only unpacks no more
+  than one at a time there.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the
@@ -1519,8 +1528,8 @@ What there is on your machine then:
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One that has used up what it may have itself, so that it can start no thread or hold no message any more, ends once no
-  request to the model is on its way in it: whoever still waits for an answer is asked to try again, the log of the plugin's
-  process says so, and the next one is started. What a request leaves in memory is taken away after it, so many pictures alone
+  other answer is being worked on in it: whoever still waits for one is asked to try again, the log of the plugin's process says
+  so, and how often that was (`out_of_memory` in its `broker.json`), and the next one is started. What a request leaves in memory is taken away after it, so many pictures alone
   do not bring that about.
   One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are

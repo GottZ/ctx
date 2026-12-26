@@ -38,6 +38,7 @@ SCENARIOS.update(dict.fromkeys(BENS, FEW))
 EVIL = ("he writes on and on", "a filter ends his answers")
 SCENARIOS.update(dict.fromkeys(EVIL, 4))
 FULL = "no memory left"
+PIXELS = "too many pixels"
 # What a message and its answer take in Hermes' database, however it writes it (pages of 4 KiB, a journal beside it). Measured
 # at the four Hermes this runs with: 0.02 MB, now and then 0.5; a picture takes 4, and 5.3 as text in a request.
 A_MESSAGE = 1_000_000
@@ -64,12 +65,12 @@ def turns(source):
             pytest.fail(f"{script} ended with {done.returncode}:\n{done.stdout[-3000:]}\n{done.stderr[-60_000:]}", pytrace=False)
         return done.stdout
     python("gateway.py", "build", port)
-    said = python("refusing.py", "run", port, *(f"{scenario}:{SCENARIOS[scenario]}" for scenario in SCENARIOS), FULL)
+    said = python("refusing.py", "run", port, *(f"{scenario}:{SCENARIOS[scenario]}" for scenario in SCENARIOS), PIXELS, FULL)
     turns = [json.loads(line) for line in said.splitlines() if line[:1] == "{"]
     for before, turn in zip(turns, turns[1:]):
         turn["grew"] = turn["size"] - before["size"]
         print(turn["scenario"], turn["turn"], turn["grew"], turn["requests"], turn["seconds"], turn["memory"], turn["said"][:60])
-    unasked = [turn for turn in turns if not turn["requests"] and turn["scenario"] != FULL]     # nothing to do with pictures
+    unasked = [turn for turn in turns if not turn["requests"] and turn["scenario"] not in (FULL, PIXELS)]     # nothing to do with pictures
     logs = [f"== {log}\n" + "\n".join([line[:400] for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
                                        if "INFO" not in line[:60]][-25:])
             for log in ([*folder.rglob("*.log*")] if unasked else [])]
@@ -97,12 +98,41 @@ def test_no_turn_leaves_anything_that_nobody_reads(run, scenario):
 def test_its_memory_does_not_grow_with_the_messages(turns):
     """One second Hermes for all of them. It may have a quarter of the machine's memory, but no less than 2 GB: after a request it
     is where it was before that, however many went before. Without that one of Hermes 0.23 was at 4 GB with these."""
-    of_one = [turn for turn in turns if turn["scenario"] != FULL]
+    of_one = [turn for turn in turns if turn["scenario"] not in (FULL, PIXELS)]
     assert {turn["starts"] for turn in of_one} == {1}
     sizes = [turn["memory"][0] for turn in of_one if turn["memory"]]
     assert len(sizes) == len(of_one)
     first, last = sizes[:len(sizes) // 3], sizes[-len(sizes) // 3:]
     assert max(last) < 1.5 * max(first), [size >> 20 for size in sizes]
+
+
+def test_nobodys_pictures_end_it_for_everybody(turns):
+    """Small files with so many pixels that Hermes, to make them smaller, would take all the memory there is: four in a message, in
+    three conversations at once. Each is answered without them and says so; one alone Hermes makes smaller. It is the same
+    second Hermes all the time, and Ann, who writes meanwhile, has her answers."""
+    said = [turn for turn in turns if turn["scenario"] == PIXELS]
+    assert len({turn["starts"] for turn in said}) == 1 and {turn["state"] for turn in said} == {"up"}, said
+    assert all(turn["said"].startswith("heard") for turn in said), said
+    bens = [turn["said"] for turn in said if turn["turn"].startswith("Ben")]
+    assert len(bens) == 9 and all("too large for the model" in answer for answer in bens), bens
+    alone = [turn for turn in said if turn["turn"].startswith(("one", "and later"))]
+    assert len(alone) == 6 and not [turn for turn in alone if "(" in turn["said"]], alone
+    assert all(turn["requests"] == [1, 1] for turn in alone if turn["turn"].startswith("one")), alone
+
+
+@pytest.mark.parametrize("kind", ["png, transparent", "png", "gif", "jpeg", "jpeg, four colours", "jpeg, in passes", "webp",
+                                  "webp, transparent", "thin"])
+def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(source, tmp_path, kind):
+    """As its own function does it, with the Pillow it comes with, and the worst picture of each kind."""
+    def run(*what, **more):
+        done = subprocess.run([sys.executable, str(HERE / "unpacking.py"), kind, *what], capture_output=True, timeout=300, cwd=source, env={
+            **os.environ, "HERMES_SRC": str(source), "HERMES_HOME": str(tmp_path / "home")}, **more)
+        assert done.returncode == 0, done.stderr.decode(errors="replace")[-3000:]
+        return done.stdout
+    run(str(tmp_path / "picture"))
+    seen = json.loads(run(input=(tmp_path / "picture").read_bytes()).splitlines()[-1])
+    print(kind, {name: value >> 20 for name, value in seen.items() if name != "done"})
+    assert seen["done"] is (kind != "thin") and seen["took"] <= seen["said"] < 4 * seen["took"], seen
 
 
 def test_one_that_is_full_is_started_anew(turns):
@@ -268,5 +298,10 @@ def test_what_the_plugin_knows_of_hermes_is_so(source):
     assert '"on_stream_delta"' in text("hermes_cli/plugins.py")
     assert int(re.search(r"^MAX_REQUEST_BYTES = ([\d_]+)", text("gateway/platforms/api_server.py"), re.MULTILINE)[1]) == memory.MOST
     assert "def _looks_like_image_content_rejection(error_body: str)" in text("agent/message_sanitization.py")
+    # Where it unpacks pictures to make them smaller: at these two failures, and nowhere else on the way of a member's message.
+    recovers = (text("agent/turn_recovery.py") + (text("agent/turn_overflow.py") if "shrink" in text("agent/turn_overflow.py") else ""))
+    assert "FailoverReason.image_too_large and not _retry.image_shrink_retry_attempted" in recovers
+    assert recovers.count("shrink_image_parts_in_messages(") + recovers.count("shrink_and_cache_image_parts(") <= 2
+    assert pictures.SMALLER == {"image_too_large", "payload_too_large"} <= reasons
     assert pictures.TOO_LONG <= pictures.GIVES_UP and not pictures.TOO_LONG & pictures.ABOUT_IT
     assert '"plugins", "stream_reasoning_deltas"' in text("agent/plugin_stream_hooks.py")

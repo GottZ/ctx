@@ -33,6 +33,7 @@ SIZE = 4_000_000                # of a picture
 # Below the second Hermes' folder: where only turns leave something that nobody reads.
 LEFT = re.compile(r"^hermes/(sessions|cache/images|image_cache|cache/vision)/[^/]*$|/\.capture-|^tmp/(hermes_shrink|anthropic_image)_")
 PNG = whole.PICTURE
+TOO_LARGE = (400, "messages.0.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 8000 pixels")
 
 # What the provider answers to a request with pictures: a status and a text, or what an answer with 200 ends with.
 WITH_PICTURES = {
@@ -107,6 +108,14 @@ def _begin(home=__import__("pathlib").Path(__import__("os").environ["HERMES_HOME
 
 _begin()
 '''
+
+
+def blank(mode: str, kind: str, side: int) -> bytes:
+    """A picture of many pixels in a small file."""
+    from PIL import Image
+
+    Image.new(mode, (side, side)).save(out := io.BytesIO(), kind)
+    return out.getvalue()
 
 
 class Model(standin_model.Model):
@@ -213,6 +222,13 @@ async def main(scenarios: list[str]) -> None:
         while [task for task in list(gateway.adapter._background_tasks) if not task.done()]:
             await asyncio.sleep(0.2)
 
+    def elsewhere() -> None:
+        """What comes next is in a conversation of its own."""
+        place = copy.copy(gateway.d.channel)
+        place.id += 1
+        gateway.d.guild._add_channel(place)
+        gateway.d.channel = place
+
     async def tell(scenario: str, text: str, author, *pictures: bytes, real: bool = False, stop: bool = False) -> str:
         gateway.attached = ([cache_image_from_bytes(p if real else PNG + p, ".png") for p in pictures], ["image/png"] * len(pictures),
                             [False] * len(pictures), None) if pictures else ()
@@ -237,11 +253,30 @@ async def main(scenarios: list[str]) -> None:
         scenario, _, number = what.partition(":")
         texts = int(number or 3)
         Model.answer, Model.always, Model.bens, Model.bad, Model.takes = None, None, None, b"", 0
-        place = copy.copy(gateway.d.channel)            # its own conversation
-        place.id += 1
-        gateway.d.guild._add_channel(place)
-        gateway.d.channel = place
-        if scenario == "no memory left":                # the last one: this one's files are not the others'
+        elsewhere()
+        if scenario == "too many pixels":
+            # So large that there is room to make one smaller and not four of them, and that three at once would be too many
+            has, may = memory(broker().status()["members"]["members"]["pid"])
+            side = max(8100, int(((may - has) / 2 / 12) ** 0.5))
+            for mode, kind in (("RGBA", "PNG"), ("I;16", "PNG"), ("L", "GIF")):
+                large = blank(mode, kind, side)
+                Model.answer, Model.bad, hers = TOO_LARGE, base64.b64encode(large)[:120], gateway.d.channel
+                bens = []
+                for n in range(3):                      # beside each other, and Ann writes in hers meanwhile
+                    elsewhere()
+                    bens.append(asyncio.create_task(tell(scenario, f"Ben {kind} {n}", ben, *[large] * 4, real=True)))
+                    await asyncio.sleep(0.3)
+                gateway.d.channel, last, n = hers, gateway.d.channel, 0
+                while not n or not all(task.done() for task in bens):
+                    await tell(scenario, f"SLOW 2 {kind} {n}", ann)
+                    n += 1
+                await asyncio.gather(*bens)
+                gateway.d.channel = last
+                elsewhere()
+                await tell(scenario, f"one {kind}", ben, large, real=True)
+                await tell(scenario, f"and later {kind}", ann)
+                elsewhere()
+        elif scenario == "no memory left":                # the last one: this one's files are not the others'
             files = gateway.module("second.history").plugin_files()
             name = next(name for name in files if name.endswith("__init__.py"))
             files[name] += TAKES_IT_ALL

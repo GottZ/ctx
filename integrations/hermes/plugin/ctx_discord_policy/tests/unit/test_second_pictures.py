@@ -1791,6 +1791,12 @@ def test_a_webp_is_measured_without_its_decoder(webp, pixels):
     assert memory.unpacks(text) == memory.unpacks(base64.b64encode(webp)) == memory.unpacks(webp)
 
 
+def test_a_thin_picture_counts_as_what_hermes_makes_of_it():
+    """It halves both sides, and none below 64: so it makes a column of pixels wider, and as much higher."""
+    assert memory._pixels(1, 1000) == 64 * 64_000 and memory._pixels(1000, 32) == 64 * 2000
+    assert memory._pixels(64, 1000) == 64_000 and memory._pixels(8000, 8000) == 64_000_000 and memory._pixels(0, 0) == 0
+
+
 def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_does():
     """Not one in a table or a remark, nor what a phone puts behind the picture."""
     def pass_(data=b"\x01\xff\x00\xff\xd0\x02"):

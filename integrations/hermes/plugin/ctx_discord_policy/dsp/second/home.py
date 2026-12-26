@@ -40,6 +40,9 @@ SET: dict[tuple[str, ...], Any] = {
     ("curator", "enabled"): False,
     ("kanban", "dispatch_in_gateway"): False,
 }
+# Where the profile's model takes no pictures, Hermes has another one describe them, and unpacks those that one refuses as too
+# large: on threads of its own, one for each processor. The plugin is asked about none of that (.pictures).
+ONE_AT_A_TIME = {"HERMES_VISION_MAX_CONCURRENCY": "1"}
 _SECRET = re.compile(r"(?i)(?:^|[_-])(?:api_?keys?|keys?|tokens?|secrets?|passwords?|credentials?|authorization|cookies?)$")
 _HEADERS = re.compile(r"(?i)headers?$")
 _IN_AN_ADDRESS = re.compile(r"(?i)://[^/\s@]*:[^/\s@]+@|[?&](?:api_?key|key|token|secret|password)=")
@@ -75,6 +78,7 @@ def make(home: Path) -> dict[str, Any]:
         pass
     except (OSError, ValueError) as exc:
         return {"why": f"its SOUL.md cannot be read ({hermes_api.shown(exc)})"}
+    env.update(ONE_AT_A_TIME)
     if _login(home):
         return {"why": "it uses a login (auth.json), which cannot be taken along yet: give it an API key in its .env"}
     return {"files": files, "env": env}
