@@ -5,7 +5,8 @@ the plugin, and Hermes only inside of functions.
 
 In the second Hermes the tool reads one file, below Hermes' own home: the snapshot the relay put there for the turn that runs
 in this conversation, and took away when it ended. That is all it can reach. Which channel, whose rights and how far back were
-decided in the gateway before anything was written; nothing is asked for, no port is connected to, and no login is there."""
+decided in the gateway before anything was written; nothing is asked for, no port is connected to, and no login is there. What
+that file says beside the history is for :mod:`.pictures`, which comes with it."""
 
 from __future__ import annotations
 
@@ -93,16 +94,34 @@ def file_name(session: str) -> str:
     return hashlib.sha256(session.encode()).hexdigest() + ".json"
 
 
-def _snapshot(home: Path, session: str) -> Any:
-    """What lies there for the conversation; None without one, or once it is too old."""
+def _said(home: Path, session: str) -> dict[str, Any]:
+    """What lies there for the conversation."""
     for name in dict.fromkeys((session, _ANEW.sub("", session))):
         try:
             said = json.loads(home.joinpath(*PLACE, file_name(name)).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(said, dict) and isinstance(said.get("until"), (int, float)) and time.time() <= said["until"]:
+        if isinstance(said, dict):
             return said
-    return None
+    return {}
+
+
+def _snapshot(home: Path, session: str) -> Any:
+    """The history that lies there for the conversation; None without one, or once it is too old."""
+    said = _said(home, session)
+    return said if isinstance(said.get("until"), (int, float)) and time.time() <= said["until"] else None
+
+
+def of_this_turn() -> dict[str, Any]:
+    """What the gateway says of the turn that asks, but for the history. Never raises."""
+    try:
+        from gateway.session_context import get_session_env
+        from hermes_constants import get_hermes_home
+
+        return _said(Path(get_hermes_home()), str(get_session_env("HERMES_SESSION_CHAT_ID", "") or ""))
+    except Exception:
+        logger.exception("ctx_discord_policy: what the gateway says of a turn cannot be read")
+        return {}
 
 
 def answer_here(args: Any) -> str:
@@ -129,5 +148,10 @@ def answer_here(args: Any) -> str:
 
 def register(ctx: Any) -> None:
     """Called by Hermes in the second Hermes, where this file is the plugin's ``__init__.py``."""
+    from hermes_constants import get_hermes_home
+
+    from . import pictures
+
     ctx.register_tool(name=HISTORY_TOOL, toolset=TOOLSET, schema=SCHEMA, description=SCHEMA["description"],
                       handler=lambda args=None, **_: answer_here(args))
+    pictures.register(ctx, Path(get_hermes_home()), of_this_turn)

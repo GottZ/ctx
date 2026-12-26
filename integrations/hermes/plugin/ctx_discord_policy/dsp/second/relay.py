@@ -38,7 +38,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 from .. import config, hermes_api, manage
 from ..managed import withdraw
 from ..turn import answer as answer_filter
-from . import attachments, front, history, mark, needs, profiles
+from . import attachments, front, history, leftovers, mark, needs, profiles
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -201,6 +201,9 @@ class Relay:
         self._told: dict[str, Any] = {}
         self._full: set[str] = set()                    # profiles whose pictures are left out, and the operators know it
         self._lines: dict[str, Line] = {}
+        self._at_work: collections.Counter[str] = collections.Counter()         # turns with the second Hermes, by profile
+        self._clearing: dict[str, asyncio.Lock] = {}    # no turn begins while what turns leave is taken away
+        self._silent: set[str] = set()                  # conversations whose last turn ended without a word from the model
         self._turns = itertools.count(1)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._over: Optional[asyncio.Event] = None
@@ -245,12 +248,14 @@ class Relay:
             self._up.set()
             if self._ended.is_set():                    # told to end while it began
                 return
+            await self._clear()                         # before it is weighed: that may be what holds it
             await asyncio.to_thread(self._warm)
             while not self._over.is_set():
                 try:
                     await asyncio.wait_for(self._over.wait(), withdraw.INTERVAL)
                 except asyncio.TimeoutError:
                     await asyncio.to_thread(front.mend, self.root)
+                    await self._clear()
                     await asyncio.to_thread(self._tell_held)
         finally:
             await runner.cleanup()
@@ -262,6 +267,18 @@ class Relay:
         except Exception:  # health: allow BLE001 -- asked again with the first message
             logger.exception("ctx_discord_policy: the second Hermes for members could not be started; the next message tries "
                              "again")
+
+    async def _clear(self) -> None:
+        """What a turn left that nobody waited for any more, or a gateway that was killed."""
+        for name in profiles.chosen(self.root):
+            await self._tidy(name)
+
+    async def _tidy(self, name: str, begins: int = 0) -> None:
+        """What turns left in the folder of the second Hermes of ``name`` is taken away: before a turn begins (``begins``: 1),
+        after one, and now and then. One that Hermes gave up counts no more, and may go on for a moment."""
+        async with self._clearing.setdefault(name, asyncio.Lock()):
+            await asyncio.to_thread(leftovers.clear, profiles.member_folder(self.root, name) / "run", not self._at_work[name])
+            self._at_work[name] += begins
 
     def _tell_held(self) -> None:
         """A profile nothing is started for until the operator has made room: said once for each time it comes to that."""
@@ -355,20 +372,30 @@ class Relay:
         files = [file for m in marks for file in m.files]
         size = attachments.carried(files)
         if not size:
-            return await self._run_turn(name, session, text, marks, files, number, response)
+            return await self._tidy_turn(name, session, text, marks, files, number, response)
         line = self._lines.setdefault(name, Line())
         await line.enter(size, functools.partial(_beat, response))
         try:
-            return await self._run_turn(name, session, text, marks, files, number, response)
+            return await self._tidy_turn(name, session, text, marks, files, number, response)
         finally:
             line.leave(size)
 
+    async def _tidy_turn(self, name: str, *turn: Any) -> str:
+        await self._tidy(name, 1)
+        try:
+            return await self._run_turn(name, *turn)
+        finally:
+            self._at_work[name] -= 1
+            await self._tidy(name)
+
     async def _run_turn(self, name: str, session: str, text: str, marks: list[mark.Mark], files: list[attachments.File],
                         number: int, response: Any) -> str:
+        from ..broker.turns import REFUSALS
         from ..policy.hooks import TURN_REFUSED
 
         run = profiles.member_folder(self.root, name) / "run"
-        attached = await asyncio.to_thread(self._attached, name, run, files) if files else []
+        space = await asyncio.to_thread(attachments.space, run)
+        attached = await asyncio.to_thread(self._attached, name, run, files, space) if files else []
         looked = await asyncio.to_thread(self._look, name, attachments.longest(text, attached), marks)
         if looked.refused is not None:
             logger.info("ctx_discord_policy: a member's turn for the second Hermes of %r was ended", name)
@@ -379,12 +406,20 @@ class Relay:
         # A conversation the broker has to begin anew gets a longer name.
         beside = {"session_id": f"{session}~{'0' * 8}", "instructions": looked.instructions}
         said = await asyncio.to_thread(attachments.content, text, attached, beside)
-        snapshot = history.Snapshot(run, session, looked.history, looked.until, number)
+        snapshot = history.Snapshot(run, session, looked.history, looked.until, number, {
+            "room": None if space is None else space.spare, "silent": session in self._silent,
+            "pictures": attachments.pictures_in(said)})
         try:
             await asyncio.to_thread(snapshot.begin)
             await asyncio.to_thread(snapshot.write)
+            self._silent.add(session)
             answer = await self._ask(self.hold.broker.port, member, session, looked.instructions, said, response,
                                      snapshot.write)
+            if answer not in (REFUSALS["too_long"], REFUSALS["ended"]):
+                self._silent.discard(session)
+        except (GivenUp, asyncio.CancelledError):       # by whoever asked: that says nothing about the model
+            self._silent.discard(session)
+            raise
         finally:
             await asyncio.to_thread(snapshot.end)
         for folder in {f"{run}{os.sep}", f"{os.path.realpath(run)}{os.sep}"}:       # Hermes tells the model where it keeps
@@ -395,8 +430,9 @@ class Relay:
             logger.exception("ctx_discord_policy: a member's answer could not be filtered; it is withheld")
             return WITHHELD
 
-    def _attached(self, name: str, run: Path, files: list[attachments.File]) -> list[attachments.Taken]:
-        room = attachments.room(run) if any(file.picture for file in files) else None
+    def _attached(self, name: str, run: Path, files: list[attachments.File],
+                  space: Optional[attachments.Space]) -> list[attachments.Taken]:
+        room = space.room if space is not None and any(file.picture for file in files) else None
         attached = attachments.taken(files, front.homes_of_pictures(name, self.root), room)
         if not any(one.why == attachments.NO_ROOM for one in attached):
             if room:

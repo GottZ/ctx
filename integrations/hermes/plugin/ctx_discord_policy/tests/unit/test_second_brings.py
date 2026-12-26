@@ -51,18 +51,14 @@ def marked(text, user=ANN, id="m1", key=KEY, channel=CHAN, files=()):
 # ── the tool in the second Hermes ────────────────────────────────────────────────────────────────────
 
 @pytest.fixture
-def second(running, monkeypatch):  # noqa: F811
-    """The tool as the second Hermes runs it: its file alone, called while the broker is asked. ``session`` is what Hermes
+def second(running, monkeypatch, tmp_path):  # noqa: F811
+    """The tool as the second Hermes runs it: its files alone, called while the broker is asked. ``session`` is what Hermes
     knows the conversation by; the relay's is ``s1``."""
     there = profiles.member_folder(running.world.root, "members") / "run"
     there.mkdir(parents=True)
-    alone, handlers = {"__name__": "the_plugin"}, []
-    exec(compile(history.plugin_files()[f"plugins/{history.NAME}/__init__.py"], "__init__.py", "exec"), alone)
-    alone["register"](SimpleNamespace(register_tool=lambda **kw: handlers.append(kw)))
-    (tool,) = handlers
-    answers = []
 
-    def ask(session="s1", args=None, platform="api_server"):
+    @contextlib.contextmanager
+    def in_hermes(session="s1", platform="api_server"):
         env = {"HERMES_SESSION_CHAT_ID": session, "HERMES_SESSION_PLATFORM": platform}
         context, constants = ModuleType("gateway.session_context"), ModuleType("hermes_constants")
         context.get_session_env = lambda name, default="": env.get(name, default)
@@ -71,9 +67,30 @@ def second(running, monkeypatch):  # noqa: F811
             for name, module in {"gateway": ModuleType("gateway"), "gateway.session_context": context,
                                  "hermes_constants": constants}.items():
                 hermes.setitem(sys.modules, name, module)
+            yield
+
+    handlers, hooks = [], {}
+    package = ModuleType("the_plugin")
+    package.__path__ = [str(tmp_path / "the_plugin")]
+    for name, text in history.plugin_files().items():
+        file = tmp_path / "the_plugin" / Path(name).name
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "the_plugin", package)
+    monkeypatch.delitem(sys.modules, "the_plugin.pictures", raising=False)
+    exec(compile((tmp_path / "the_plugin" / "__init__.py").read_text(encoding="utf-8"), "__init__.py", "exec"), package.__dict__)
+    with in_hermes():
+        package.register(SimpleNamespace(register_tool=lambda **kw: handlers.append(kw), register_middleware=hooks.__setitem__,
+                                         register_hook=hooks.__setitem__))
+    (tool,) = handlers
+    answers = []
+
+    def ask(session="s1", args=None, platform="api_server"):
+        with in_hermes(session, platform):
             answers.append(json.loads(tool["handler"]({} if args is None else args, task_id="t")))
     running.broker.meanwhile = ask
     return SimpleNamespace(running=running, ask=ask, answers=answers, run=there, tool=tool, facts=running.world.facts,
+                           in_hermes=in_hermes, hooks=hooks,
                            place=there.joinpath("hermes", *history_tool.PLACE),
                            turn=lambda text, session="s1": said(running, text, session=session))
 
@@ -330,18 +347,22 @@ def test_a_link_in_the_second_hermes_folder_leads_the_gateway_nowhere(second, tm
     assert (outside / history_tool.file_name("s1")).read_text(encoding="utf-8") == "the operator's"
 
 
-def test_the_plugin_in_the_second_hermes_is_one_file_that_needs_nothing_of_this_one(world):  # noqa: F811
+def test_the_plugin_in_the_second_hermes_is_two_files_that_need_nothing_of_this_one(world):  # noqa: F811
     files = {**home.make(world.home("members"))["files"], **history.plugin_files()}
-    source = files[f"plugins/{history.NAME}/__init__.py"]
     assert f"name: {history.NAME}\n" in files[f"plugins/{history.NAME}/plugin.yaml"]
     ours = json.loads(files["config.yaml"])
     assert ours["plugins"]["enabled"] == [history.NAME] and history_tool.TOOLSET in ours["platform_toolsets"]["api_server"]
-    tree = ast.parse(source)
-    taken = {(node.module if isinstance(node, ast.ImportFrom) else alias.name).split(".")[0]
-             for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
-    assert taken - set(sys.stdlib_module_names) == {"gateway", "hermes_constants"}
-    assert not taken & {"socket", "subprocess", "urllib", "http", "ctypes", "os", "shutil"}         # it reads, and no more
-    assert not [node for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level]
+    assert {Path(name).name for name in history.plugin_files()} == {"plugin.yaml", "__init__.py", "pictures.py"}
+    # What each takes from elsewhere: the one reads, and no more, the other keeps a file of its own beside that. No connection.
+    for name, hermes, beside in (("__init__.py", {"gateway", "hermes_constants"}, {"pictures"}), ("pictures.py", {"agent"}, set())):
+        nodes = [node for node in ast.walk(ast.parse(files[f"plugins/{history.NAME}/{name}"]))
+                 if isinstance(node, (ast.Import, ast.ImportFrom))]
+        here = [node for node in nodes if isinstance(node, ast.ImportFrom) and node.level]
+        assert {alias.name for node in here for alias in node.names} == beside and all(node.level == 1 for node in here)
+        taken = {(node.module if isinstance(node, ast.ImportFrom) else alias.name).split(".")[0]
+                 for node in nodes if node not in here for alias in node.names}
+        assert taken - set(sys.stdlib_module_names) == hermes
+        assert not taken & {"socket", "subprocess", "urllib", "http", "ctypes", "shutil", *(() if name == "pictures.py" else ("os",))}
     # And the process that makes the configuration has nothing of this package but the one file.
     made_by = ast.parse(Path(home.__file__).read_text(encoding="utf-8"))
     assert {node.level for node in ast.walk(made_by) if isinstance(node, ast.ImportFrom) and node.level} == {2}

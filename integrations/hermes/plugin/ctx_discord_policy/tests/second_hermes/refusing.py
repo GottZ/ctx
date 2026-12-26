@@ -1,0 +1,165 @@
+"""The gateway of ``gateway.py`` beside this file, with a model whose provider does not take pictures: ``python refusing.py
+<folder> run <port> <scenario>...``. Every scenario is a conversation of its own, of two members; of every turn one line of
+JSON is printed: ``scenario``, ``turn``, ``said`` (what the member read), ``requests`` (how many pictures were in each request
+the model got), ``last`` (the text of the user in the last of them), ``size`` (bytes in the second Hermes' folder after it),
+``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``state``."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import importlib.util
+import io
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+# Not by its name, which is that of Hermes' own package.
+_there = importlib.util.spec_from_file_location("whole_gateway", Path(__file__).with_name("gateway.py"))
+whole = importlib.util.module_from_spec(_there)
+_there.loader.exec_module(whole)                        # it puts Hermes and the plugin into the path
+
+from fakes import standin_model  # noqa: E402
+from fakes.hermes_homes import edit_config  # noqa: E402
+
+SIZE = 4_000_000                # of a picture
+PNG = whole.PICTURE
+
+# What the provider answers to a request with pictures: a status and a text, or what an answer with 200 ends with.
+WITH_PICTURES = {
+    "refused": (400, "Could not process image"),
+    "too long": (400, "This model's maximum context length is 131072 tokens. However, your messages resulted in 900000 tokens."),
+    "moderated": (403, "Your input was flagged"),
+    "an error of its own": (500, "internal error"),
+    "filtered": (200, "content_filter"),
+    "one of two": (400, "Could not process image"),
+    "good": None,
+}
+# And to every request, for as long as it lasts.
+DOWN = {"down": (503, "overloaded"), "a wrong key": (401, "Invalid API key")}
+
+
+class Model(standin_model.Model):
+    answer: "tuple[int, str] | None" = None             # to those with pictures
+    always: "tuple[int, str] | None" = None
+    bad = b""                                           # only those with this in it, where it is set
+    requests: list = []
+    last = ""
+
+    def do_POST(self):  # noqa: N802
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        users = [m for m in json.loads(body or b"{}").get("messages") or [] if m.get("role") == "user"]
+        type(self).last = standin_model._text(users[-1]) if users else ""
+        number = body.count(b"data:image/")
+        self.requests.append(number)
+        said = self.always or (self.answer if number and self.bad in body else None)
+        if said is not None and said[0] != 200:
+            return self._json({"error": {"message": said[1], "type": "invalid_request_error", "code": None}}, said[0])
+        if said is not None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for delta, end in (({"role": "assistant", "content": ""}, None), ({}, said[1])):
+                self.wfile.write(b"data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 1,
+                                                         "model": "test-model", "choices": [
+                                                             {"index": 0, "delta": delta, "finish_reason": end}]}).encode() + b"\n\n")
+            self.wfile.write(b"data: [DONE]\n\n")
+            return None
+        self.rfile = io.BytesIO(body)
+        return super().do_POST()
+
+
+def in_folder() -> tuple[int, list[str], int]:
+    size, left, pictures = 0, [], 0
+    for top, _folders, names in os.walk(whole.RUN):
+        for name in names:
+            path = os.path.join(top, name)
+            try:
+                size += os.lstat(path).st_blocks * 512
+            except FileNotFoundError:
+                continue
+            pictures += "/native-inputs/" in path and name.startswith("api_")
+            if re.search(r"/(sessions|cache/images|image_cache|cache/vision)/[^/]*$|/\.capture-|/tmp/.*(shrink|_image_)", path):
+                left.append(os.path.relpath(path, whole.RUN))
+    return size, left, pictures
+
+
+async def main(scenarios: list[str]) -> None:
+    from gateway.platforms.base import MessageType, cache_image_from_bytes
+
+    gateway = await whole.Gateway.start()
+    ann, ben = gateway.d.member, gateway.d.role_holder
+    broker = lambda: gateway.module("second.relay")._RELAYS[str(whole.ROOT)].hold.broker  # noqa: E731
+
+    async def tell(scenario: str, text: str, author, *pictures: bytes) -> str:
+        gateway.attached = ([cache_image_from_bytes(PNG + p, ".png") for p in pictures], ["image/png"] * len(pictures),
+                            [False] * len(pictures), None) if pictures else ()
+        event = await gateway.event(text, author)
+        gateway.attached = ()
+        if pictures:
+            event.message_type = MessageType.PHOTO
+        Model.requests, sent, began = [], len(gateway.sent), time.monotonic()
+        answer = await asyncio.wait_for(gateway.adapter._message_handler(event), 400)
+        size, left, kept = in_folder()
+        said = "\n".join([str(answer)] if answer is not None else gateway.sent[sent:])
+        print(json.dumps({"scenario": scenario, "turn": text, "said": said, "requests": Model.requests, "last": Model.last,
+                          "size": size, "left": left, "pictures": kept, "seconds": round(time.monotonic() - began, 1),
+                          "state": broker().status()["members"]["members"]["state"]}), flush=True)
+        return said
+
+    await tell("start", "hello", ann)
+    for what in scenarios:
+        scenario, _, number = what.partition(":")
+        texts = int(number or 3)
+        Model.answer, Model.always, Model.bad = None, None, b""
+        await tell(scenario, "/new", ann)
+        if scenario in DOWN:
+            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            Model.always = DOWN[scenario]
+            await tell(scenario, "another", ben, os.urandom(SIZE))
+            for n in range(texts):
+                await tell(scenario, f"text {n}", (ann, ben)[n % 2])
+            Model.always = None
+            await tell(scenario, "and now", ann)
+        elif scenario == "one of two":                  # the first is taken, the second is not
+            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            second = os.urandom(SIZE)
+            Model.answer, Model.bad = WITH_PICTURES[scenario], base64.b64encode(PNG + second)[300:900]
+            await tell(scenario, "and at this", ben, second)
+            for n in range(texts):
+                await tell(scenario, f"text {n}", (ann, ben)[n % 2])
+        else:
+            Model.answer = WITH_PICTURES[scenario.removesuffix(", five")]
+            if scenario.endswith(", five"):             # five by the time anybody finds out that they are not taken
+                Model.answer, later = None, Model.answer
+                for n in range(5):
+                    await tell(scenario, f"picture {n}", (ann, ben)[n % 2], os.urandom(SIZE))
+                Model.answer = later
+            else:
+                await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            for n in range(texts):
+                await tell(scenario, f"text {n}", (ben, ann)[n % 2])
+    gateway.module("second.relay").stop(whole.ROOT)
+    await asyncio.sleep(3)
+
+
+if __name__ == "__main__":
+    import logging
+    import threading
+
+    os.environ.update(HERMES_HOME=str(whole.ROOT), HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS="0", DISCORD_BOT_TOKEN="",
+                      HOME=str(whole.FOLDER / "home"), HERMES_DISABLE_LAZY_INSTALLS="1")
+    (whole.FOLDER / "home").mkdir(exist_ok=True)
+    edit_config(whole.ROOT, lambda doc: doc["plugins"]["entries"]["ctx_discord_policy"]["settings"].update(
+        member_folder_mb=int(os.environ.get("FOLDER_MB") or 600), member_turn_seconds=60))
+    edit_config(whole.ROOT, lambda doc: (doc["discord"].update(group_user_allowed_commands=["new"]),
+                                         doc.update(approvals={"destructive_slash_confirm": False})))
+    logging.basicConfig(level=logging.INFO, filename=str(whole.FOLDER / "gateway.log"))
+    server = standin_model._Server(("127.0.0.1", int(sys.argv[3])), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    asyncio.run(main(sys.argv[4:]))
+    sys.stdout.flush()
+    os._exit(0)

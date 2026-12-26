@@ -10,7 +10,8 @@ What reaches the model is what would in the gateway: pictures, and the text of a
 message by then. Of anything else it is told that it is there.
 
 A picture is a thousand times as large as an answer, and Hermes keeps it. So pictures get no more than half of what the second
-Hermes' folder may hold (:func:`room`): with more in it than it may, nobody of the profile would get an answer."""
+Hermes' folder may hold (:class:`Space`): with more in it than it may, nobody of the profile would get an answer. What becomes of
+one that the model does not take is said in :mod:`.pictures`."""
 
 from __future__ import annotations
 
@@ -41,7 +42,8 @@ PICTURES = 10
 # Discord says of it count for nothing.
 _BEGINS = (("image/png", re.compile(rb"\x89PNG\r\n\x1a\n")), ("image/jpeg", re.compile(rb"\xff\xd8\xff")),
            ("image/gif", re.compile(rb"GIF8[79]a")), ("image/webp", re.compile(rb"RIFF....WEBP", re.DOTALL)))
-KEPT = 3                            # times its size a picture takes of the second Hermes' folder. Measured: two to three
+KEPT = 3                            # times its size a picture takes of the second Hermes' folder while its turn runs. Measured:
+                                    # two to three, and once (Hermes 0.23, 1.0) or twice (since 1.1) from then on
 _CACHED_AS = re.compile(r"\Adoc_[0-9a-f]{12}_")        # Hermes puts it before a document's name
 
 GONE = "The sender attached a picture that is not there any more"
@@ -138,21 +140,37 @@ class Taken:
         return self.file.note(self.why) if self.why else ""
 
 
-def room(run: Path) -> Optional[int]:
-    """How many bytes of pictures there is room for in the second Hermes' folder ``run``: until it is half as full as it may
-    get, the other half is the conversations'. None before its first start, when nobody has said yet how much that is."""
+@dataclass(frozen=True)
+class Space:
+    """What the second Hermes' folder may hold, and what it has, in bytes."""
+    most: int
+    has: int
+
+    @property
+    def room(self) -> int:
+        """How many bytes of new pictures there is room for: until it is half as full as it may get, the other half is the
+        conversations'."""
+        return max(0, self.most // 2 - self.has) // KEPT
+
+    @property
+    def spare(self) -> int:
+        """And how many of those that are in conversations already may be on their way to the model at a time: Hermes 0.23 and
+        1.0 write a request that fails for good into that folder as it is."""
+        return max(0, self.most - self.has)
+
+
+def space(run: Path) -> Optional[Space]:
+    """Of the second Hermes' folder ``run``. None before its first start, when nobody has said yet how much it may hold."""
     from ..broker.keeper import weigh
 
     try:
         most, files = json.loads(run.with_name(run.name + ".limit.json").read_text(encoding="utf-8"))
-        half = int(most) // 2
-        has, _ = weigh([str(run)], half, files)
-        return max(0, half - has) // KEPT
+        return Space(int(most), weigh([str(run)], int(most), files)[0])
     except FileNotFoundError:
         return None
     except (OSError, ValueError, TypeError, OverflowError):
         logger.warning("ctx_discord_policy: how full %s is cannot be said; pictures are left out", run, exc_info=True)
-        return 0
+        return Space(0, 0)
 
 
 def carried(files: Iterable[File]) -> int:
@@ -249,6 +267,11 @@ def content(text: str, attached: list[Taken], beside: Mapping[str, Any]) -> Any:
             parts.append(part)
     known = text_of(text, said)
     return [_message([_words(known), *parts])] if parts else known
+
+
+def pictures_in(said: Any) -> int:
+    """How many :func:`content` has put into it."""
+    return sum(part["type"] == "image_url" for message in said for part in message["content"]) if isinstance(said, list) else 0
 
 
 def _words(text: str) -> dict[str, str]:

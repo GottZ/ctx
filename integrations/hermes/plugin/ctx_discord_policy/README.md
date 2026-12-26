@@ -1238,16 +1238,24 @@ What happens then:
   pictures gets a description, if `auxiliary.vision` in your member profile names one that does. Hermes takes 10 pictures and
   10 MB for one request, which is about 7 MB of pictures; what is over that is left out, and the model is told. Turns
   with pictures wait for each other where together they would carry more than one request may; a message without one waits
-  for none of them. Hermes keeps each picture with the conversation, in the second Hermes' folder, where it takes two to
-  three times its size. Pictures get half of
+  for none of them. Hermes keeps each picture with the conversation, in the second Hermes' folder, where it takes up to
+  three times its size while its turn runs, and once or twice after that. Pictures get half of
   what it may hold (`member_folder_mb`): once it is that full, pictures are left out, the model is told, the text is
   answered as before, and the operators get a direct message. (Of the least it may be set to, 256 MB, Hermes' own files take
-  nearly half: then there are no pictures.) That half counts the pictures of turns that are answered. It does not count
-  what Hermes writes down when the model's provider refuses a request: on Hermes before v1.1.1 a conversation that holds a
-  refused picture grows the folder with every later message, text too, until the profile is held and nobody in it is
-  answered; and on every version such a conversation gets no further answer. Both are open, and one reason more to leave
-  the switch off. Of a text file the model reads what Hermes quotes in the message (up to 100 KB); of any other
-  file it is told name and type.
+  nearly half: then there are no pictures.) Nothing takes old pictures away yet: they stay as long as their conversation,
+  so members can use that half up, and then there are no pictures for anybody until you make room. Of a text file the model
+  reads what Hermes quotes in the message (up to 100 KB); of any other file it is told name and type.
+- **A picture the model's provider does not take ends no conversation.** Hermes sends a picture along with the messages after it,
+  so one that is refused would make each of them fail. In the second Hermes such a request is sent once more without
+  pictures. If that is answered, they were the reason: they are left out of this conversation from then on, for this model, and
+  whoever wrote reads that below the answer; everybody else in the conversation goes on. Which of several new pictures in one
+  message was refused is not found out: all of them are left out. A picture whose turn ran into the time limit without a word
+  from the provider is left out as well, until somebody sends it again. A provider that refuses everything, or is down, costs no
+  picture.
+- **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
+  starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
+  on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the
+  folder has room for, as a request that fails would be written there.
 - **Anything missing means no answer, not a turn in the gateway**: no process, no port, a changed front, a wrong key, a
   front in which the plugin is not loaded. The member is told to try again later. When the bot connects, the gateway
   writes the front again where it has to and loads the plugin in it, before it takes a message; from then on the plugin
