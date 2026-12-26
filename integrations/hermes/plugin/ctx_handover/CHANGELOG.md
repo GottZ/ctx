@@ -21,6 +21,13 @@
   before, already back in its place, ended every further attempt with a message about the other version.
 - When a program is at work with the version that had arrived while another one made a new database in its place, the
   message names the files of that version too (folders without git).
+- A database waits beside its place until the plugin knows that no program has it open. A stop before that moves nothing:
+  0.1.13 forgot a version that had arrived and was in use, and a rollback journal that was over took back what a program
+  had saved.
+- A program with an open transaction, or one that had written to the log only: git wrote its database anew when only the
+  index said that it differs.
+- **Something you put in the place of a folder the other machine had deleted** is not removed when the return is taken
+  back; the message asks you to move it away. That ended with `NotADirectoryError`, and a link was removed.
 - Taking a return back right after a stop no longer ends with git's "Entry … not uptodate" and a second attempt.
 - Preparing a return with tens of thousands of replaced files in a folder without git took time that grew with their
   square: 30 000 files 24 s, now 2 s.

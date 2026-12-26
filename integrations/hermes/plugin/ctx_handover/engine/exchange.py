@@ -11,8 +11,9 @@ So the order is one in which everybody finds the whole database or none, at ever
   program that has it looks for the log by its name, now or later: the database goes back, its log has never been away.
 * There (``put``): the log first, with a second name until the database has followed.
 
-After a crash the names tell what had happened, so they say it at every moment: **a database is in its slot when it has
-left its place, and only then**. Another disk needs a copy, and that has a name of its own until the database has gone
+After a crash the names tell what had happened, so they say it at every moment: **a database is in its slot when it
+has left its place and nobody had it open, and only then**. Until that is known it waits beside its place, and what is
+in the slot already has a name of its own: a second one, or the one of a copy when the slot is on another disk
 (``tidy``). A log in a slot says nothing: it may be the second name of one that is at its place beside its database.
 
 ``filetree`` (folders without git) and ``gitapply`` (repositories) move databases with this only; ``companions`` says
@@ -210,8 +211,13 @@ def tidy(parts: Iterable[Part]) -> None:
             if any(_inode(near) == _inode(name) for name in names):  # it has another name
                 os.unlink(near)
             elif half and not free:  # it was leaving for this slot, and its place is taken: it has left
-                _copy(near, half[0])
-                os.unlink(near)
+                try:
+                    os.replace(near, half[0])  # the file itself: a program may have it open
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    _copy(near, half[0])
+                    os.unlink(near)
             # a program goes on with the file itself, not with a copy. What is like it may be the one that arrives
             elif free and (half or companions.still_open(near) or not any(same(near, name) for name in names)):
                 os.rename(near, there)
@@ -259,20 +265,22 @@ def _in_two(parts: Iterable[Part]) -> tuple[list[Part], list[Part]]:
 
 
 def _aside(p: Part) -> bytes:
-    """Take the database from its place. Returns where it is now: in its slot, or, when that is on another disk, beside
-    its place. The copy gets the name of the slot later (``take``): the database can still go back."""
+    """Take the database from its place. Returns where it is now: beside it. It gets the name of the slot when nobody
+    has it open (``take``): a run that dies before it could ask has moved nothing."""
     if _twice(p):
         os.unlink(p.place)  # two names of one file: a rename would leave both
         return p.slot
+    way, spare = _near(p.place), _copied(p.slot)
+    _drop(spare)
     try:
-        os.rename(p.place, p.slot)
-        return p.slot
+        os.link(p.place, spare, follow_symlinks=False)
     except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
-    _copy(p.place, _copied(p.slot))
-    os.rename(p.place, _near(p.place))
-    return _near(p.place)
+        if exc.errno == errno.EXDEV:
+            _copy(p.place, spare)  # before it leaves: that can take a while
+    except NotImplementedError:
+        pass
+    os.rename(p.place, way)
+    return way
 
 
 def _twice(p: Part) -> bool:
@@ -327,13 +335,12 @@ def take(parts: Collection[Part]) -> bytes | None:
                     os.unlink(p.slot)
         return stop
     across = [(p, way) for p, way in ways if way != p.slot]
-    for p, _ in across:
-        os.replace(_copied(p.slot), p.slot)
+    for p, way in across:
+        os.replace(_copied(p.slot) if os.path.lexists(_copied(p.slot)) else way, p.slot)
     for p in logs:
         if os.path.lexists(p.place) and same(p.place, p.slot):
             leave(p.place, p.slot)
-    for _, way in across:
-        os.unlink(way)
+    _drop(*(way for _, way in across))
     return stop
 
 

@@ -2845,10 +2845,12 @@ def _foreign(
     return foreign | {p for some, partners in beside if not foreign.isdisjoint(partners) for p in some}
 
 
-def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[bytes]) -> list[tuple[str, Path]]:
+def _save_originals(
+    git: Git, repo: Path, state: GitApplyState, foreign: set[bytes], item: _Item
+) -> list[tuple[str, Path]]:
     """Files somebody changed since the step stay. What they were before is written beside the step's objects as plain
-    files when it was not committed, or when it belongs to a database: nobody sees there that it is the work of a
-    program. ``(name, where)`` of each."""
+    files when it was not committed, or when it belongs to a database of the step (from the last commit to ``item``):
+    nobody sees there that it is the work of a program. ``(name, where)`` of each."""
     base = state.out_state.worktree_tree if state.out_state is not None else state.h0
     if not foreign or base is None or state.tmp is None:
         return []
@@ -2858,8 +2860,10 @@ def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[byt
     held = {pathspec_path(s) for s in state.out_state.exclude_pathspecs} if state.out_state is not None else set()
     changes = _changes(git, args, cwd=repo, spec=spec, env=alt)
     own = companions.groups(repo, foreign)
+    step = companions.groups(repo, _step(git, [], base, item, cwd=repo, spec=spec, env=alt))
+    own = {path: one for path, one in own.items() if one in step.values()}  # not one this machine keeps for itself
     stay = {own[path] for path in companions.databases(repo, own)}
-    now = {path: _lstat(os.path.join(os.fsencode(repo), path)) for path in foreign}
+    now = {path: _lstat(os.path.join(os.fsencode(repo), path)) for path in own}
     empty = {path for path, at in now.items() if at is not None and not at.st_size} - changes.keys()  # one, or none
     there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay or empty else {}
     for path, one in companions.groups(repo, there).items():
@@ -3039,6 +3043,7 @@ def _give_back(
     item, where, root = _applied(received, state), _step_dir(git, repo, state), os.fsencode(repo)
     look = {"cwd": repo, "spec": spec, "env": alt}
     changes = _step(git, [], base, item, **look)
+    _refuse_blocked(git, repo, state, changes, alt)
     _tidy(repo, where)
     old = os.fsencode(where / "old")
     strange = (_held(where / "old") | _held(where / "gone")) - changes.keys()  # as the other machine has them
@@ -3168,15 +3173,40 @@ def _near(
 
 def _folder_or_none(root: bytes, path: bytes) -> bool:
     """Is there a real folder for ``path`` below ``root``, or none at all yet?"""
-    at = root
+    return _in_the_way(root, path) is None
+
+
+def _in_the_way(root: bytes, path: bytes) -> bytes | None:
+    """What lies where ``path`` needs a folder, by its name in the project."""
+    at = b""
     for part in path.split(b"/")[:-1]:
         at = os.path.join(at, part)
-        found = _lstat(at)
+        found = _lstat(os.path.join(root, at))
         if found is None:
-            return True
+            return None
         if not stat.S_ISDIR(found.st_mode):
-            return False
-    return True
+            return at
+    return None
+
+
+def _refuse_blocked(
+    git: Git, repo: Path, state: GitApplyState, changes: Mapping[bytes, _Change], alt: dict | None
+) -> None:
+    """``ConflictError`` when something somebody made has the place of a folder that comes back: git deletes it without
+    a word. Not what the step has put there itself."""
+    root = os.fsencode(repo)
+    found = {_in_the_way(root, path) for path, change in changes.items() if change.status != b"A"} - {None}
+    came = {p: _Change(b"M", changes[p].new, changes[p].new) for p in found if p in changes}
+    came = {p: change for p, change in came.items() if change.new[0] != b"000000"}
+    since = found - (came.keys() - set(_private_changes(git, repo, came, env=alt, scratch=state.tmp)))
+    for path in sorted(since):
+        raise ConflictError(
+            f"{display_path(path)} in {repo} has the place of a folder the other machine had deleted, and the plugin "
+            "does not remove it: move it away, then try again",
+            kind="changed_since_handover",
+            needs_attention=True,
+            path=str(repo),
+        )
 
 
 def _recall(
@@ -3187,8 +3217,8 @@ def _recall(
     these. When their places are taken they stay where they are (``ConflictError``)."""
     gone, root = os.fsencode(where / "gone"), os.fsencode(repo)
     left = _held(where / "gone") & changes.keys()  # nothing else is of the step
-    # a log with a second name is at its place: whoever writes to it works with the database that lies there
-    left -= {p for p in left if not companions.order(p) and _one_file(os.path.join(gone, p), os.path.join(root, p))}
+    # a file with a second name is at its place: whoever writes to it works with what lies there
+    left -= {p for p in left if _one_file(os.path.join(gone, p), os.path.join(root, p))}
     if not left:
         shutil.rmtree(where / "gone", ignore_errors=True)
         return set()
@@ -3300,15 +3330,18 @@ def rollback(
     mine = back.keys()
     if state.mode is DestMode.RETURN and not (partial or opened):
         partial = not _merge_back(git, repo, state, item, back, spec, alt)
-    # ``opened`` as a whole is not for git: it writes a file anew when only the index says that it differs
+    # with all its parts not for git, which writes a file anew when only the index says that it differs
+    own = companions.groups(repo, opened)
+    there = {one for p, one in own.items() if companions.order(p) and _lstat(os.path.join(os.fsencode(repo), p))}
+    in_use = {p for p, one in own.items() if one in there}
     if state.mode is DestMode.RETURN and (partial or opened) and item is not None:
         out = state.out_state
         assert out is not None  # noqa: S101 - return states carry it
         foreign = _foreign(git, repo, state, item, out.worktree_tree, opened, spec, alt) - mine
-        saved = _save_originals(git, repo, state, foreign)
+        saved = _save_originals(git, repo, state, foreign, item)
         kept = _keep_changed(git, repo, state.added_paths, opened, spec, alt)
         _release_added(git, repo, state, kept, spec, alt)
-        _reset(git, repo, state, out.worktree_tree, foreign | mine | opened, spec, alt)
+        _reset(git, repo, state, out.worktree_tree, foreign | mine | in_use, spec, alt)
         _store_tree(git, repo, out.index_tree, spec, alt, state.tmp)
         git.run(["read-tree", "--end-of-options", out.index_tree], cwd=repo, spec=spec, env_extra=alt)
         _restage(git, repo, state, spec, alt)
@@ -3318,10 +3351,10 @@ def rollback(
         kept: set[bytes] = set()
         if item is not None:
             foreign = _foreign(git, repo, state, item, state.h0, opened, spec, alt) - mine
-            saved = _save_originals(git, repo, state, foreign)
+            saved = _save_originals(git, repo, state, foreign, item)
             kept = _keep_changed(git, repo, state.added_paths, opened, spec, alt)
         _release_added(git, repo, state, kept, spec, alt, base=state.h0)
-        _reset(git, repo, state, state.h0, foreign | mine | opened, spec, alt)
+        _reset(git, repo, state, state.h0, foreign | mine | in_use, spec, alt)
     _set_modes(git, repo, state, after=False, but=foreign)
     shutil.rmtree(_step_dir(git, repo, state), ignore_errors=True)
     cmds = []

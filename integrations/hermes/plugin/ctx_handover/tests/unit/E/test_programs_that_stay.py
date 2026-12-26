@@ -19,6 +19,7 @@ import pytest
 
 from ctx_handover.engine import companions, exchange, filetree, gitapply
 from ctx_handover.engine.model import DestMode
+from ctx_handover.tests.fakes.repo_builder import RepoBuilder
 from ctx_handover.tests.unit.E.test_companion_files import KINDS, _connect, _prepare_update, _Program, _rows
 from ctx_handover.tests.unit.E.test_database_moves import DISKS, FOLDER, PARTS, REPO, _Case, _outcome, _read
 from ctx_handover.tests.unit.E.test_return_keeps import Trip, _resumed, trip  # noqa: F401 (fixture)
@@ -312,6 +313,79 @@ def test_git_a_log_with_a_second_name_belongs_to_what_lies_there(trip, tmp_path,
         program.ends()
     case.holds(t, txn, told, {7000}, "a program wrote")
     assert not list(t.a.glob(".git/ctxh-*"))
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+@pytest.mark.parametrize("what", ["a file", "a link", "what had arrived"])
+def test_git_what_took_the_place_of_a_folder_is_not_deleted(trip, what, ignored):  # noqa: F811
+    """The other machine had deleted the folder. git takes away what lies there now when the folder comes back."""
+    t = trip(REPO)
+    (t.a / "dir").mkdir(parents=True)
+    (t.a / "dir/a.txt").write_text("one\n")
+    (t.a / ".gitignore").write_text("dir\n" if ignored else "nothing\n")
+    r = RepoBuilder.init(t.a)
+    r.run("add", "-f", "dir/a.txt", ".gitignore")
+    r.commit("one")
+    t.go()
+    shutil.rmtree(t.b / "dir")
+    if what == "what had arrived":
+        (t.b / "dir").write_text("arrived\n")
+        RepoBuilder(t.b).run("add", "-f", "dir")
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    forward()
+    if what == "a file":
+        (t.a / "dir").write_text("mine\n")
+    elif what == "a link":
+        (t.a / "dir").symlink_to(t.root)
+    told = _outcome(inverse)
+    if what == "what had arrived":
+        assert told is None and (t.a / "dir/a.txt").read_text() == "one\n"
+        return
+    assert "move it away" in told and ((t.a / "dir").is_symlink() or (t.a / "dir").read_text() == "mine\n")
+    (t.a / "dir").unlink()
+    assert _outcome(inverse) is None and (t.a / "dir/a.txt").read_text() == "one\n"
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_git_an_update_does_not_speak_of_a_database_it_leaves_alone(trip, tmp_path, flag):  # noqa: F811
+    """git is told not to look at it, and it has changes of its own. Nothing of the step is about it."""
+    case = _Stays(trip, REPO, tmp_path, "no log", tracked=True)
+    t = case.ready()
+    shutil.copy2(case.db, t.b / "data/app.db")
+    RepoBuilder(t.a).run("update-index", flag, "data/app.db")
+    _Program(case.db, *SINCE["writes"]).ends()
+    ((_, forward, inverse),) = _prepare_update(t).commit_steps()
+    forward()
+    assert _outcome(inverse) is None and (7000, "typed") in _rows(case.db, tmp_path)
+
+
+def test_a_database_that_left_before_anybody_asked_comes_back(tmp_path, monkeypatch):
+    """The step died between the move and the question. A program had written to it, and had taken its journal away: the
+    second name of that one is worth nothing any more, and would take back what was saved."""
+    place, slot = tmp_path / "proj", tmp_path / "slot"
+    for folder in (place, slot):
+        folder.mkdir()
+    for name in ("app.db", "app.db-journal"):
+        (place / name).write_text("as it was")
+    names = ("app.db", "app.db-journal")
+    parts = [exchange.Part(n.encode(), os.fsencode(place / n), os.fsencode(slot / n)) for n in names]
+    aside = exchange._aside
+
+    def writes(p: exchange.Part) -> bytes:
+        (place / "app.db").write_text("written to")
+        (place / "app.db-journal").unlink()
+        return aside(p)
+
+    monkeypatch.setattr(exchange, "_aside", writes)
+    monkeypatch.setattr(companions, "in_hand", lambda *a: os._exit(9))
+    child = os.fork()
+    if not child:
+        exchange.take(parts)
+        os._exit(0)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+    exchange.tidy(parts)
+    assert {p.name: p.read_text() for p in place.iterdir()} == {"app.db": "written to"}
+    assert not (slot / "app.db").exists()
 
 
 def test_git_a_database_in_use_is_not_written_anew(trip, tmp_path, monkeypatch):  # noqa: F811
