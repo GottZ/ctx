@@ -1,9 +1,12 @@
 package cold
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"time"
@@ -44,7 +47,8 @@ type AppliedFile struct {
 	RowsBefore  int64 `json:"rows_before"`
 	RowsRemoved int64 `json:"rows_removed"`
 	// OrdersOpen wait for the file still: all of them when it was refused, else
-	// those that came while it was written.
+	// those that came while it was written. When no row is left, those are applied
+	// with the others.
 	OrdersApplied int64 `json:"orders_applied"`
 	OrdersOpen    int64 `json:"orders_open"`
 	// Replaced is the file of the generation before, when there is a new one, or a
@@ -221,7 +225,7 @@ func clearRewrites(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 			slog.Warn("call archive: a rewrite stopped in a place that is retired; remove these files there, if they exist, and then attempt from its row in context_call_archive_cold", "files", a.names(), "id", a.archive)
 			continue
 		}
-		e := discardRewrite(ctx, pool, p, a.attempt, true)
+		e := discardRewrite(ctx, pool, p, a.attempt, "")
 		if err = errors.Join(err, e); e == nil {
 			slog.Info("call archive: a stopped rewrite was cleared", "day", a.start.UTC().Format(time.DateOnly), "attempt", a.id)
 		}
@@ -240,29 +244,32 @@ func clearRewrites(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 // One that was restored from a dump, taken while a was at work, has a as open and
 // the generation before as current; but a's file was published, and that one is
 // gone. So of an attempt that was found in the catalog, and is not the caller's
-// own, the files go only beside the file that the catalog has as current. The
-// caller of its own has read that one a moment ago: only a finished new file has
-// to look for it (errKept), and an operator who entered it as offline since has it.
-func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, found bool) error {
+// own, the files go only beside the file that the catalog has as current; was is ""
+// then. The caller of its own has read that one a moment ago, when the catalog had it
+// as was: only a finished new file has to look for it (errKept), and an operator who
+// entered it as offline since has it. One that was offline before had come back, and
+// nobody has put it away again.
+func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, was string) error {
 	var published bool
 	var current string // "": it is none of a file any more
 	var offline bool
-	var bytes int64
+	var valid fileSum
 	err := pgxdb.Write(ctx, pool, pgxdb.At("call archive: a stopped rewrite"), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_call_archive_cold WHERE id = $1::uuid FOR NO KEY UPDATE`, a.archive); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.file_name = $2), coalesce(p.file_name, ''), coalesce(p.state = 'offline', false), c.file_bytes
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.file_name = $2), coalesce(p.file_name, ''), coalesce(p.state = 'offline', false), c.file_bytes, c.file_sha256
 		  FROM context_call_archive_cold c LEFT JOIN LATERAL (SELECT x.file_name, x.state FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.generation = c.generation ORDER BY x.state <> 'present', x.created_at LIMIT 1) p ON true
-		 WHERE c.id = $1::uuid`, a.archive, a.file()).Scan(&published, &current, &offline, &bytes)
+		 WHERE c.id = $1::uuid`, a.archive, a.file()).Scan(&published, &current, &offline, &valid.bytes, &valid.sha256)
 	})
 	switch {
 	case err != nil || published:
-	case found:
-		err = beside(d, a.file(), current, bytes)
-	case !offline:
+	case was == "":
+		err = beside(ctx, d, a.file(), current, valid)
+	case !offline || was == copyOffline:
 		if _, its := d.Stat(a.file()); !errors.Is(its, fs.ErrNotExist) {
-			if gone := beside(d, a.file(), current, bytes); gone != nil {
+			// This run has read it whole; its content is not asked for again.
+			if gone := beside(ctx, d, a.file(), current, fileSum{bytes: valid.bytes}); gone != nil {
 				err = fmt.Errorf("%w: %w", errKept, gone)
 			}
 		}
@@ -285,15 +292,52 @@ func discardRewrite(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, 
 // as it was read.
 var errKept = errors.New("the new file of the rewrite stays")
 
+// fileSum is what the catalog knows of the content of a file; without sha256 its
+// size is all that is asked.
+type fileSum struct {
+	bytes  int64
+	sha256 []byte
+}
+
 // beside refuses to let name go when the file current, which the catalog has as
-// the valid one, is not there with its size: name can be all that is left of the
+// the valid one, is not there, byte for byte: name can be all that is left of the
 // rows. current is "" when the catalog has none.
-func beside(d disk, name, current string, bytes int64) error {
+func beside(ctx context.Context, d disk, name, current string, want fileSum) error {
 	if current == "" {
 		return nil
 	}
-	if st, err := d.Stat(current); err != nil || st.Size() != bytes {
-		return fmt.Errorf("%s, which the catalog has as the valid file, is not there as it should be, so %s stays: was the database restored from a dump? (%v)", current, name, err) //nolint:errorlint // it stays, whatever the reason
+	if err := want.of(ctx, d, current); err != nil {
+		return fmt.Errorf("%s, which the catalog has as the valid file, is not there as it should be, so %s stays: was the database restored from a dump? (%w)", current, name, err)
+	}
+	return nil
+}
+
+func (want fileSum) of(ctx context.Context, d disk, name string) error {
+	st, err := d.Stat(name)
+	if err != nil {
+		return err
+	}
+	if st.Size() != want.bytes {
+		return fmt.Errorf("it has %d bytes, not %d", st.Size(), want.bytes)
+	}
+	if want.sha256 == nil {
+		return nil
+	}
+	f, err := d.Open(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	for { // piece by piece: a run that is told to stop does not read it to its end
+		if _, err := io.CopyN(h, f, 1<<20); errors.Is(err, io.EOF) {
+			break
+		} else if err = errors.Join(err, ctx.Err()); err != nil {
+			return err
+		}
+	}
+	if !bytes.Equal(h.Sum(nil), want.sha256) {
+		return errors.New("its content is another")
 	}
 	return nil
 }
@@ -306,8 +350,9 @@ func removeReplaced(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 	type old struct {
 		Name, Current string
 		Bytes         int64
+		SHA256        []byte
 	}
-	found, err := pool.Query(ctx, `SELECT p.file_name, CASE WHEN v.state = 'offline' THEN '' ELSE coalesce(v.file_name, '') END, c.file_bytes
+	found, err := pool.Query(ctx, `SELECT p.file_name, CASE WHEN v.state = 'offline' THEN '' ELSE coalesce(v.file_name, '') END, c.file_bytes, c.file_sha256
 	  FROM context_call_archive_copies p JOIN context_call_archive_cold c ON c.id = p.archive_id
 	  LEFT JOIN LATERAL (SELECT x.state, x.file_name FROM context_call_archive_copies x WHERE x.archive_id = c.id AND x.generation = c.generation ORDER BY x.state <> 'present', x.created_at LIMIT 1) v ON true
 	 WHERE p.state = 'replaced' AND p.store_id = $1::uuid AND p.generation < c.generation ORDER BY 1`, p.id)
@@ -319,7 +364,7 @@ func removeReplaced(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 		return fmt.Errorf("call archive: the replaced files: %w", err)
 	}
 	for _, f := range files {
-		e := beside(p, f.Name, f.Current, f.Bytes)
+		e := beside(ctx, p, f.Name, f.Current, fileSum{f.Bytes, f.SHA256})
 		if e == nil {
 			e = errors.Join(p.Remove(f.Name), p.Remove(indexName(f.Name)), p.Sync())
 		}

@@ -32,11 +32,11 @@ import (
 // at most, and has half of LockWait left of its own time.
 const dropWithin = record.LockWait + record.LockWait/2
 
-// fileRow is what Drop keeps of a row of the file.
+// fileRow is what is kept of a row of a file that is held against the table.
 type fileRow struct {
 	content [sha256.Size]byte // sumOf
-	inTable bool
-	version uint32 // xmin, of a row in the table
+	inTable bool              // with this content
+	version uint32            // xmin, of a row in the table
 }
 
 // Drop takes the packed UTC day that begins at day out of the table (package
@@ -127,7 +127,7 @@ func (r *run) dropRound(ctx context.Context, have *Result) (stats *DropStats, er
 	}
 
 	began = time.Now()
-	same, err := r.compare(ctx, inFile)
+	same, err := r.compare(ctx, inFile, r.changed)
 	if err != nil {
 		return stats, err
 	}
@@ -176,26 +176,57 @@ func noDump(ctx context.Context, q pgxdb.Rower, why string) error {
 // gone before it gets there.
 const dumpFails = "would fail over a day that leaves the table"
 
-// readFile is step 1: it reads the day's file whole and returns its rows, and
-// of those that the table does not have what an order would go by. What is
-// wrong with the file goes into the catalog.
+// readFile is step 1: it reads the day's file whole (rowsOf). What is wrong with
+// the file goes into the catalog.
 func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow, map[uuid.UUID]store.ArchiveRow, error) {
+	inTable, err := r.idsInTable(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("call archive: %w", err)
+	}
+	idx, inFile, lost, err := r.rowsOf(ctx, have.File, inTable)
+	var path *fs.PathError
+	switch {
+	case ctx.Err() != nil:
+		return nil, nil, ctx.Err()
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, nil, r.unfit(ctx, have, "missing", err)
+	case errors.Is(err, arcfile.ErrMemory), errors.As(err, &path): // the memory or the disk, and not what is on it
+		return nil, nil, r.actionable(err)
+	case err != nil && !errors.Is(err, arcfile.ErrDamaged) && !errors.Is(err, arcfile.ErrFormat):
+		return nil, nil, fmt.Errorf("call archive: %s: %w", have.File, err)
+	case err == nil && (idx.File.SHA256 != have.SHA256 || idx.File.Bytes != have.FileBytes || idx.Rows != have.Rows):
+		err = fmt.Errorf("it is whole, and not the file that was packed (%d rows, sha256 %s; the catalog has %d, %s)", idx.Rows, idx.File.SHA256, have.Rows, have.SHA256)
+	case err == nil:
+		err = checkDay(idx, &arcfile.Archive{ID: have.ID, RangeStart: &r.start, RangeEnd: &r.end, Part: have.Part, Generation: have.Generation})
+	}
+	if err != nil {
+		return nil, nil, r.unfit(ctx, have, "damaged", err)
+	}
+	return inFile, lost, nil
+}
+
+// idsInTable are the ids of the day's rows in the table.
+func (r *run) idsInTable(ctx context.Context) (map[uuid.UUID]bool, error) {
 	inTable := map[uuid.UUID]bool{}
 	ids, err := r.Pool.Query(ctx, `SELECT t.id FROM context_call_archive t WHERE `+inRange, r.start, r.end)
 	if err != nil {
-		return nil, nil, fmt.Errorf("call archive: the rows of the day: %w", err)
+		return nil, fmt.Errorf("the rows of the day: %w", err)
 	}
 	var id uuid.UUID
 	if _, err := pgx.ForEachRow(ids, []any{&id}, func() error { inTable[id] = true; return nil }); err != nil {
-		return nil, nil, fmt.Errorf("call archive: the rows of the day: %w", err)
+		return nil, fmt.Errorf("the rows of the day: %w", err)
 	}
+	return inTable, nil
+}
 
-	f, err := r.place.Open(have.File)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, r.unfit(ctx, have, "missing", err)
-	}
+// rowsOf reads the file name of the day whole and returns its index, its rows, and
+// of those that are not inTable what an order would go by. The rows of the table that
+// the file has are still to be held against it (compare). The errors are those of the
+// file.
+func (r *run) rowsOf(ctx context.Context, name string, inTable map[uuid.UUID]bool) (*arcfile.Index, map[uuid.UUID]fileRow, map[uuid.UUID]store.ArchiveRow, error) {
+	f, err := r.place.Open(name)
 	if err != nil {
-		return nil, nil, refuse("%s: %v", r.place.dir, err)
+		return nil, nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
 	inFile, lost := map[uuid.UUID]fileRow{}, map[uuid.UUID]store.ArchiveRow{}
@@ -218,23 +249,7 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 		}
 		return nil
 	})
-	var path *fs.PathError
-	switch {
-	case ctx.Err() != nil:
-		return nil, nil, ctx.Err()
-	case errors.Is(err, arcfile.ErrMemory), errors.As(err, &path): // the memory or the disk, and not what is on it
-		return nil, nil, r.actionable(err)
-	case err != nil && !errors.Is(err, arcfile.ErrDamaged) && !errors.Is(err, arcfile.ErrFormat):
-		return nil, nil, fmt.Errorf("call archive: %s: %w", have.File, err)
-	case err == nil && (idx.File.SHA256 != have.SHA256 || idx.File.Bytes != have.FileBytes || idx.Rows != have.Rows):
-		err = fmt.Errorf("it is whole, and not the file that was packed (%d rows, sha256 %s; the catalog has %d, %s)", idx.Rows, idx.File.SHA256, have.Rows, have.SHA256)
-	case err == nil:
-		err = checkDay(idx, &arcfile.Archive{ID: have.ID, RangeStart: &r.start, RangeEnd: &r.end, Part: have.Part, Generation: have.Generation})
-	}
-	if err != nil {
-		return nil, nil, r.unfit(ctx, have, "damaged", err)
-	}
-	return inFile, lost, nil
+	return idx, inFile, lost, err
 }
 
 // unfit enters in the catalog that the file of the day is state, and refuses.
@@ -286,8 +301,9 @@ func sumOf(named map[string]bool, columns json.RawMessage, bodies ...[]byte) (su
 
 // compare is step 2: it reads the rows of the day from the table and holds each
 // that the file has against it. It notes their versions in inFile and returns
-// how many there are.
-func (r *run) compare(ctx context.Context, inFile map[uuid.UUID]fileRow) (same int, err error) {
+// how many there are. Of one that has another content differs is told, with the
+// columns of the table's (sumOf); it is none of them.
+func (r *run) compare(ctx context.Context, inFile map[uuid.UUID]fileRow, differs func(id uuid.UUID, named map[string]bool) error) (same int, err error) {
 	args := []any{r.start, r.end}
 	plan, err := rows.List(ctx, r.Pool, inRange, args, 0)
 	if err != nil {
@@ -317,12 +333,7 @@ func (r *run) compare(ctx context.Context, inFile map[uuid.UUID]fileRow) (same i
 			return fmt.Errorf("call archive: row %s: %w", id, err)
 		}
 		if sum != f.content {
-			for name, value := range named {
-				if _, known := r.columns[name]; value && !known {
-					return refuse("the table has a column %q that no row of the file has: a release added it after %s was packed, and it would be lost with the day, which stays in the table", name, r.start.Format(time.DateOnly))
-				}
-			}
-			return refuse("row %s has another content in the table than in the file: it was changed after %s was packed, and the day stays in the table", id, r.start.Format(time.DateOnly))
+			return differs(id, named)
 		}
 		f.inTable, f.version = true, raw.Version
 		inFile[id] = f
@@ -330,6 +341,17 @@ func (r *run) compare(ctx context.Context, inFile map[uuid.UUID]fileRow) (same i
 		return nil
 	})
 	return same, err
+}
+
+// changed refuses to drop a day with a row that is not in the table as the file has
+// it.
+func (r *run) changed(id uuid.UUID, named map[string]bool) error {
+	for name, value := range named {
+		if _, known := r.columns[name]; value && !known {
+			return refuse("the table has a column %q that no row of the file has: a release added it after %s was packed, and it would be lost with the day, which stays in the table", name, r.start.Format(time.DateOnly))
+		}
+	}
+	return refuse("row %s has another content in the table than in the file: it was changed after %s was packed, and the day stays in the table", id, r.start.Format(time.DateOnly))
 }
 
 // named is step 3: every row of lost has to be one that an open order for the
@@ -342,17 +364,21 @@ func (r *run) named(ctx context.Context, have *Result, lost map[uuid.UUID]store.
 	if err != nil {
 		return err
 	}
-	unnamed, example := 0, uuid.UUID{}
-	for id, g := range lost {
-		if len(orders.Taking(g)) == 0 {
-			unnamed, example = unnamed+1, id
-		}
-	}
-	if unnamed > 0 {
+	if n, example := unnamed(orders, lost); n > 0 {
 		return refuse("the table lacks %d of the %d rows of %s, and no erasure order says why (row %s for one): in the table they are deleted, and the file would bring them back. The day stays in the table",
-			unnamed, have.Rows, have.File, example)
+			n, have.Rows, have.File, example)
 	}
 	return nil
+}
+
+// unnamed counts the rows of lost that none of the orders takes.
+func unnamed(orders *store.ArchiveOrders, lost map[uuid.UUID]store.ArchiveRow) (n int, example uuid.UUID) {
+	for id, g := range lost {
+		if len(orders.Taking(g)) == 0 {
+			n, example = n+1, id
+		}
+	}
+	return n, example
 }
 
 // dropOnce is step 4.

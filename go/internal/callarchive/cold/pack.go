@@ -67,6 +67,7 @@ type run struct {
 	columns    map[string]bool // Drop: those that the rows of the file have
 	closePlace func()
 	leftover   error                // of a rewrite, that could not be cleared
+	kept       map[time.Time]string // the finished files of stopped attempts that stay, by day
 	sums       map[uuid.UUID]rowSum // of the last attempt
 }
 
@@ -118,6 +119,9 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 	if err := r.open(ctx); err != nil {
 		return nil, err
 	}
+	if file, kept := r.kept[r.start]; kept {
+		return nil, refuse("an earlier packing run of %s has left the file %s, which can be the only copy of rows of that day (the log says how many) and stays until they are in the table again or somebody has removed it", r.start.Format(time.DateOnly), file)
+	}
 	if err := r.roomFor(size); err != nil {
 		return nil, err
 	}
@@ -158,7 +162,7 @@ func (r *run) open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := clearStopped(ctx, r.Pool, p, r.start); err != nil {
+	if err := r.clearStopped(ctx, p); err != nil {
 		closePlace()
 		return err
 	}
@@ -402,6 +406,13 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 		return stats, r.actionable(err)
 	}
 	if err := r.test.step(2, a); err != nil {
+		return stats, err
+	}
+	// Before there is a finished file: a deletion from here on takes rows that it has
+	// (onlyHere). The publication sets the time anew.
+	if tag, err := r.Pool.Exec(ctx, `UPDATE context_call_archive_cold SET packed_at = clock_timestamp() WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing'`, a.archive, a.id); err != nil {
+		return stats, fmt.Errorf("call archive: the time of the reading: %w", err)
+	} else if err := stillMine(tag); err != nil {
 		return stats, err
 	}
 	if err := errors.Join(r.place.Publish(a.tmp(), a.file()), r.place.Sync()); err != nil {

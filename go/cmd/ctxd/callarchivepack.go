@@ -43,10 +43,11 @@ func wireCallArchivePacker(ctx context.Context, h *handler.ManageHandler, cfg *c
 
 // coldOptions gives the archive's janitor its two uses of the directory: it
 // clears what a stopped packing run left, the first time at the start, and it
-// drops a packed day that is due only through the check of its file.
+// drops a packed day that is due only through the check of its file. Both read
+// files whole, and that is the child's work.
 func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) record.Options {
-	if w, dir := callArchiveWorker(ctx, cfg); w != nil {
-		o.Tidy = func(ctx context.Context) error { return cold.Tidy(ctx, cold.Options{Pool: o.Pool, Dir: dir}) }
+	if w, _ := callArchiveWorker(ctx, cfg); w != nil {
+		o.Tidy = func(ctx context.Context) error { return w.Tidy(ctx, o.Pool) }
 		o.DropPacked = func(ctx context.Context, day time.Time) error {
 			_, err := w.Drop(ctx, day)
 			return err
@@ -56,7 +57,8 @@ func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) recor
 }
 
 // callArchivePackMode is the process entry of `ctxd call-archive-pack-worker`,
-// the child that packs or drops one day (internal/callarchive/cold). It steps behind the
+// the child that packs or drops one day, writes files anew or clears what stopped
+// runs left (internal/callarchive/cold). It steps behind the
 // server as the overview worker does (overviewworker.go): lowest priority, the
 // first to die when the container's memory is out, and then a memory limit of
 // its own. The order of the last two matters: should the container run out while
