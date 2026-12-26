@@ -107,11 +107,12 @@ class _Kinds:
 
 
 @no_fork
-@pytest.mark.parametrize("stopped", ["on the way", "at the end", "taking it back"])
+@pytest.mark.parametrize("stopped", ["on the way", "at the end", "taking it back", "taking it back, in git"])
 @pytest.mark.parametrize("case", KINDS)
 def test_a_return_can_always_be_taken_back(trip, tmp_path, monkeypatch, case, stopped):  # noqa: F811
-    """Twice: what the first attempt leaves has to be as good a start."""
-    if not EVERY and case in LIKE_THE_FIRST and stopped != "at the end":
+    """Twice: what the first attempt leaves has to be as good a start. ``in git``: nothing had changed yet, but the next
+    attempt cannot know it."""
+    if not EVERY and case in LIKE_THE_FIRST and stopped in ("on the way", "taking it back"):
         pytest.skip("CTXH_ALL_MOVES")
     way, at = _Kinds(trip, tmp_path, *KINDS[case]), 0
     while True:
@@ -124,17 +125,39 @@ def test_a_return_can_always_be_taken_back(trip, tmp_path, monkeypatch, case, st
             step()
             assert (t.a / "w.txt").read_text() == "two\n"
             step, snap = inverse, txn.snapshot()
-        if stopped != "at the end":
+        if stopped in ("on the way", "taking it back"):
             with monkeypatch.context() as patch:
                 if not _dies(patch, "one disk", step, at):
                     break
+        elif stopped != "at the end":
+            txn._steps.put("c1:w0:inverse", {})
         for _ in range(2):
             ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
             assert _outcome(inverse) is None, f"stopped before move {at}"
             assert tree_digest(t.a) == way.before, f"stopped before move {at}"
         shutil.rmtree(t.tmp)
-        if stopped == "at the end":
+        if stopped in ("at the end", "taking it back, in git"):
             break
+
+
+@pytest.mark.parametrize("since", ["edited", "added", "added below"])
+@pytest.mark.parametrize("attempt", ["the first", "after one that died"])
+def test_git_what_somebody_put_into_a_folder_that_had_arrived(trip, tmp_path, since, attempt):  # noqa: F811
+    """The folder has the place of a file, and only what the step has put into it goes with it."""
+    way = _Kinds(
+        trip, tmp_path, REPO, False, {"notes": "here\n"}, {"notes": "", "notes/x": "there\n", "notes/y/z": "z\n"}
+    )
+    t = way.ready(1)
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    mine = t.a / {"edited": "notes/x", "added": "notes/mine", "added below": "notes/y/mine"}[since]
+    mine.write_text("mine\n")
+    if attempt != "the first":
+        txn._steps.put("c1:w0:inverse", {})
+    told = _outcome(inverse) or ""
+    assert mine.read_text() == "mine\n" and (t.a / "w.txt").read_text() == "one\n"
+    assert "notes" in told and next(t.tmp.rglob("before/notes")).read_text() == "here\n", told
 
 
 @no_fork
