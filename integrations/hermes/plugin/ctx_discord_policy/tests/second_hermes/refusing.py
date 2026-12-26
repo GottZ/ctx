@@ -3,7 +3,8 @@
 JSON is printed: ``scenario``, ``turn``, ``said`` (what the member read), ``requests`` (how many pictures were in each request
 the model got), ``last`` (the text of the user in the last of them), ``size`` (bytes in the second Hermes' folder after it),
 ``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``waits`` (of how
-many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``memory`` (the address
+many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``ran_out`` (how many
+of these ended for want of memory), ``memory`` (the address
 space this one has, and the most it may have, in bytes)."""
 
 from __future__ import annotations
@@ -26,13 +27,14 @@ _there = importlib.util.spec_from_file_location("whole_gateway", Path(__file__).
 whole = importlib.util.module_from_spec(_there)
 _there.loader.exec_module(whole)                        # it puts Hermes and the plugin into the path
 
-from fakes import standin_model  # noqa: E402
+from fakes import stacks, standin_model  # noqa: E402
 from fakes.hermes_homes import edit_config  # noqa: E402
 
 SIZE = 4_000_000                # of a picture
 # Below the second Hermes' folder: where only turns leave something that nobody reads.
 LEFT = re.compile(r"^hermes/(sessions|cache/images|image_cache|cache/vision)/[^/]*$|/\.capture-|^tmp/(hermes_shrink|anthropic_image)_")
 PNG = whole.PICTURE
+TOO_LARGE = (400, "messages.0.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 8000 pixels")
 
 # What the provider answers to a request with pictures: a status and a text, or what an answer with 200 ends with.
 WITH_PICTURES = {
@@ -71,35 +73,50 @@ BENS = {
 # Ben writes as often as he can what the provider refuses with a picture: the picture is all there is to it.
 EVIL = {"he writes on and on": (400, "Invalid request"),
         "a filter ends his answers": (200, "content_filter")}
-# In the plugin's file in the second Hermes: it takes all the memory that process may have, once somebody asks for it.
+# In the plugin's file in the second Hermes: once somebody asks for it, it takes all the memory that process may have, and again
+# whatever that gives back, so that it is full until it ends.
 TAKES_IT_ALL = '''
-def _takes_it_all(asked, took):
-    import mmap, threading, time
-    kept, size = [], 1 << 30
+def _takes_it_all(home):
+    import _thread, mmap, os, time
+    asked, kept = home / "take-it-all", []
     while not asked.exists():
         time.sleep(0.1)
     asked.unlink()
-    while size >= 1 << 20:
+    took = os.open(home / "took-it-all", os.O_WRONLY | os.O_CREAT, 0o600)       # with no memory left it cannot be opened
+    while True:
         try:
-            kept.append(mmap.mmap(-1, size))
-        except (OSError, MemoryError):
-            size //= 2
-    while True:                                         # and every thread that is left in what Hermes has already
-        try:
-            threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()
-        except (RuntimeError, MemoryError):
-            break
-    took.touch()
-    time.sleep(3600)
+            size = 1 << 30
+            while size >= 1 << 20:
+                try:
+                    kept.append(mmap.mmap(-1, size))
+                except (OSError, MemoryError):
+                    size //= 2
+            while True:                                     # and every thread that is left in what Hermes has already.
+                try:                                        # Thread.start() would wait for one that has no memory to say
+                    _thread.start_new_thread(time.sleep, (3600,))                               # that it is there
+                except (RuntimeError, MemoryError):
+                    break
+        except MemoryError:                                 # wherever else it met it
+            pass
+        os.write(took, b"x")
+        time.sleep(0.05)
 
 
 def _begin(home=__import__("pathlib").Path(__import__("os").environ["HERMES_HOME"])):
     import threading
-    threading.Thread(target=_takes_it_all, args=(home / "take-it-all", home / "took-it-all"), daemon=True).start()
+    threading.Thread(target=_takes_it_all, args=(home,), daemon=True).start()
 
 
 _begin()
 '''
+
+
+def blank(mode: str, kind: str, side: int) -> bytes:
+    """A picture of many pixels in a small file."""
+    from PIL import Image
+
+    Image.new(mode, (side, side)).save(out := io.BytesIO(), kind)
+    return out.getvalue()
 
 
 class Model(standin_model.Model):
@@ -206,6 +223,13 @@ async def main(scenarios: list[str]) -> None:
         while [task for task in list(gateway.adapter._background_tasks) if not task.done()]:
             await asyncio.sleep(0.2)
 
+    def elsewhere() -> None:
+        """What comes next is in a conversation of its own."""
+        place = copy.copy(gateway.d.channel)
+        place.id += 1
+        gateway.d.guild._add_channel(place)
+        gateway.d.channel = place
+
     async def tell(scenario: str, text: str, author, *pictures: bytes, real: bool = False, stop: bool = False) -> str:
         gateway.attached = ([cache_image_from_bytes(p if real else PNG + p, ".png") for p in pictures], ["image/png"] * len(pictures),
                             [False] * len(pictures), None) if pictures else ()
@@ -214,14 +238,15 @@ async def main(scenarios: list[str]) -> None:
         if pictures:
             event.message_type = MessageType.PHOTO
         Model.requests, sent, began = [], len(gateway.sent), time.monotonic()
-        answer = await asyncio.wait_for(stopped(event, author) if stop else gateway.adapter._message_handler(event), 400)
+        answer = await stacks.within(400, stopped(event, author) if stop else gateway.adapter._message_handler(event),
+                                     f"{scenario}, {text}", whole.ROOT)
         size, left, kept = in_folder()
         said = "\n".join([str(answer)] if answer is not None else gateway.sent[sent:])
         second = broker().status()["members"]["members"]
         print(json.dumps({"scenario": scenario, "turn": text, "said": said, "requests": Model.requests, "last": Model.last,
                           "size": size, "left": left, "pictures": kept, "waits": waits(),
                           "seconds": round(time.monotonic() - began, 1),
-                          "state": second["state"], "starts": second["starts"], "memory": memory(second["pid"])}), flush=True)
+                          "state": second["state"], "starts": second["starts"], "ran_out": second["out_of_memory"], "memory": memory(second["pid"])}), flush=True)
         return said
 
     await tell("start", "hello", ann)
@@ -229,11 +254,30 @@ async def main(scenarios: list[str]) -> None:
         scenario, _, number = what.partition(":")
         texts = int(number or 3)
         Model.answer, Model.always, Model.bens, Model.bad, Model.takes = None, None, None, b"", 0
-        place = copy.copy(gateway.d.channel)            # its own conversation
-        place.id += 1
-        gateway.d.guild._add_channel(place)
-        gateway.d.channel = place
-        if scenario == "no memory left":                # the last one: this one's files are not the others'
+        elsewhere()
+        if scenario == "too many pixels":
+            # So large that there is room to make one smaller and not four of them, and that three at once would be too many
+            has, may = memory(broker().status()["members"]["members"]["pid"])
+            side = max(8100, int(((may - has) / 2 / 12) ** 0.5))
+            for mode, kind in (("RGBA", "PNG"), ("I;16", "PNG"), ("L", "GIF")):
+                large = blank(mode, kind, side)
+                Model.answer, Model.bad, hers = TOO_LARGE, base64.b64encode(large)[:120], gateway.d.channel
+                bens = []
+                for n in range(3):                      # beside each other, and Ann writes in hers meanwhile
+                    elsewhere()
+                    bens.append(asyncio.create_task(tell(scenario, f"Ben {kind} {n}", ben, *[large] * 4, real=True)))
+                    await asyncio.sleep(0.3)
+                gateway.d.channel, last, n = hers, gateway.d.channel, 0
+                while not n or not all(task.done() for task in bens):
+                    await tell(scenario, f"SLOW 2 {kind} {n}", ann)
+                    n += 1
+                await asyncio.gather(*bens)
+                gateway.d.channel = last
+                elsewhere()
+                await tell(scenario, f"one {kind}", ben, large, real=True)
+                await tell(scenario, f"and later {kind}", ann)
+                elsewhere()
+        elif scenario == "no memory left":                # the last one: this one's files are not the others'
             files = gateway.module("second.history").plugin_files()
             name = next(name for name in files if name.endswith("__init__.py"))
             files[name] += TAKES_IT_ALL
@@ -242,8 +286,11 @@ async def main(scenarios: list[str]) -> None:
                 await tell(scenario, "before", ann)
                 pid = broker().status()["members"]["members"]["pid"]
                 (home / "take-it-all").touch()
-                while not (home / "took-it-all").exists() and memory(pid):      # or it has seen by itself that it is full
-                    await asyncio.sleep(0.1)
+
+                async def is_full(took=home / "took-it-all"):
+                    while memory(pid) and not (took.exists() and took.stat().st_size):      # or it has seen that by itself
+                        await asyncio.sleep(0.1)
+                await stacks.within(120, is_full(), "it was to take all its memory", whole.ROOT)
                 for left in ("take-it-all", "took-it-all"):     # nothing for the one after it
                     (home / left).unlink(missing_ok=True)
                 await tell(scenario, "with a picture" if picture else "with none", ben, *picture)
@@ -320,6 +367,7 @@ if __name__ == "__main__":
     import logging
     import threading
 
+    stacks.of_this_one()
     os.environ.update(HERMES_HOME=str(whole.ROOT), HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS="0", DISCORD_BOT_TOKEN="",
                       HOME=str(whole.FOLDER / "home"), HERMES_DISABLE_LAZY_INSTALLS="1")
     (whole.FOLDER / "home").mkdir(exist_ok=True)

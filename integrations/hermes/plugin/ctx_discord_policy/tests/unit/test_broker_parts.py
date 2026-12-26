@@ -2382,3 +2382,17 @@ def test_the_folder_is_free_when_the_last_process_in_it_is_gone(tmp_path):
                 time.sleep(0.05)
         else:
             pytest.fail("the lock outlived the last process")
+
+
+def test_one_question_without_an_answer_is_no_silence():
+    """A busy machine misses one; what counts is that nothing was answered for as long as one that hangs has."""
+    now = [0.0]
+    watch = second_hermes.Watch(1, 5, clock=lambda: now[0], work=lambda _pid: SimpleNamespace(look=lambda: None, enough=lambda: True))
+    assert not watch.silent()
+    watch.not_heard(0)
+    now[0] = 4.9
+    assert not watch.silent()
+    now[0] = 5
+    assert watch.silent()
+    watch.heard()
+    assert not watch.silent()

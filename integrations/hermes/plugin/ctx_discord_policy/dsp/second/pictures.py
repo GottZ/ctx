@@ -40,12 +40,13 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optional
 
-from .memory import Memory, cut, ran_out, tidy, weight
+from .memory import Memory, cut, ran_out, tidy, unpacks, weight
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -62,6 +63,7 @@ GIVES_UP = frozenset((
     "guardrail_blocked", "data_policy_denied", "provider_policy_blocked", "upstream_blocked", "region_blocked", "auth",
     "auth_permanent", "billing", "model_not_found", "model_entitlement"))
 TOO_LONG = frozenset(("context_overflow", "payload_too_large"))         # and it asks no other model about these
+SMALLER = frozenset(("image_too_large", "payload_too_large"))           # and for these it unpacks the pictures (.memory)
 # What can be about a picture, of all it calls a failure. What is not among them is about something else.
 ABOUT_IT = frozenset((
     "format_error", "unknown", "image_corrupt", "image_too_large", "multimodal_tool_content_unsupported",
@@ -120,6 +122,14 @@ def told(number: int) -> str:
             f"sends {them} again. Everything else goes on as before.)")
 
 
+def too_large(number: int) -> str:
+    """The same where the model takes them smaller, and there is no room to make them so."""
+    which, they, again = ("A picture in this conversation is", "it is", "it again with fewer pixels") if number == 1 else (
+        f"{number} pictures in this conversation are", "they are", "them again with fewer pixels, or one at a time")
+    return (f"({which} too large for the model, and there is no room here to make a picture of so many pixels smaller, so {they} left "
+            f"out from now on. You can send {again}. Everything else goes on as before.)")
+
+
 def for_now(number: int, more: int = 0) -> str:
     """The same where they are there again without that. ``more``: after how many answers besides this one."""
     which = "a picture" if number == 1 else f"{number} pictures"
@@ -150,6 +160,9 @@ class Turn:
         self.without: set[str] = set()          # it got an answer only without these, and is not sent them again
         self.sent: list[str] = []               # the pictures of its last request, in their order
         self.sent_to = ""                       # and where that went
+        self.unpacks: dict[str, float] = {}     # what each takes to be made smaller
+        self.too_large: set[str] = set()        # those there was no room for
+        self.crowded = False                    # there was none for them beside what others were at, which says nothing about them
         self.also: dict[str, set[str]] = {}     # what one of them was called before: at another model, or before it was smaller
         self.answered = False                   # the last request has an answer
         self.failed_at: set[str] = set()        # the models a request failed with for good
@@ -199,10 +212,14 @@ class Pictures:
         with self._lock:
             turn = self._turn(turn_id, session_id)
             begins = turn.said is None
+        self.memory.gives_back(turn)            # Hermes has done what it knows about the pictures, and sends them
         if begins:
             turn.said = self.said()
+            still = turn.said.get("still")
+            self.memory.begins(turn, still if callable(still) else lambda: True)
         where = _where(route, turn.said)
         found = list(_pictures(request, where))
+        turn.unpacks.update({picture.key: unpacks(picture.data) for picture in found if picture.key not in turn.unpacks})
         with self._lock:
             before = self._now()
             if begins:
@@ -247,9 +264,11 @@ class Pictures:
 
     def execution(self, request: Any = None, next_call: Any = None, **asked: Any) -> Any:
         failed, size = None, weight(request)
-        self.memory.begins()
+        with self._lock:
+            turn = self._turn(str(asked.get("turn_id") or ""), str(asked.get("session_id") or ""))
+        self.memory.begins(turn)
         try:
-            return self._execution(request, next_call, **asked)
+            return self._execution(turn, request, next_call, **asked)
         except Exception as exc:
             failed = ran_out(exc)
             raise
@@ -258,13 +277,10 @@ class Pictures:
                 tidy()
             except MemoryError as exc:
                 failed = failed or exc
-            self.memory.ends(failed, size)
+            self.memory.sent(turn, failed, size)
             del failed                          # it can hold this very call
 
-    def _execution(self, request: Any, next_call: Any, turn_id: str = "", session_id: str = "", api_call_count: Any = None,
-                   **route: Any) -> Any:
-        with self._lock:
-            turn = self._turn(turn_id, session_id)
+    def _execution(self, turn: Turn, request: Any, next_call: Any, api_call_count: Any = None, **route: Any) -> Any:
         where = _where(route, turn.said or {})
         carried = [(picture.key, len(picture.data)) for picture in _pictures(request, where)]       # and no copy of them
         keys, size = [key for key, _ in carried], sum(length for _, length in carried)
@@ -326,19 +342,34 @@ class Pictures:
             a_word = isinstance(status_code, int)
             passing = retryable and (not a_word or status_code >= 500 or status_code in PASSING)
             turn.about_it, turn.heard_of_it, turn.asked = not passing and reason in ABOUT_IT, a_word or not passing, True
-            if not turn.stuck:
-                doubted = turn.hasty or any(self._state(key).count(turn.whose).failed for key in turn.failed)
-                if passing and turn.failures < self.attempts and not doubted:
-                    return None
-                if not passing and reason not in GIVES_UP and reason not in turn.remedies and not doubted:
-                    turn.remedies.add(reason)
-                    return None
-                if len(turn.failed_at) <= self.others and reason not in TOO_LONG:
-                    return None                 # another model is asked, and may take them
+            if self._knows(turn, reason, passing) and (reason not in SMALLER or self._fits(turn)):
+                return None
             number = len(turn.failed)
         logger.info("ctx_discord_policy: a request with %d pictures failed (%s); it is sent once more without them", number,
                     status_code or type(error).__name__)
         return {"reason": "image_corrupt"}
+
+    def _knows(self, turn: Turn, reason: str, passing: bool) -> bool:
+        """Whether Hermes gets to do what it knows about a failure."""
+        if turn.stuck:
+            return False
+        doubted = turn.hasty or any(self._state(key).count(turn.whose).failed for key in turn.failed)
+        if passing and turn.failures < self.attempts and not doubted:
+            return True
+        if not passing and reason not in GIVES_UP and reason not in turn.remedies and not doubted:
+            turn.remedies.add(reason)
+            return True
+        return len(turn.failed_at) <= self.others and reason not in TOO_LONG        # another model is asked, and may take them
+
+    def _fits(self, turn: Turn) -> bool:
+        """Whether there is room for Hermes to unpack the pictures of the last request. Where others are at the same, it may be
+        there for the next message; else they are too large for here."""
+        fits = self.memory.takes(turn, sum(turn.unpacks.get(key, math.inf) for key in turn.failed))
+        if fits is None:
+            turn.crowded = True
+        elif not fits:
+            turn.too_large |= set(turn.failed)
+        return bool(fits)
 
     def answer(self, response_text: Any = None, turn_id: str = "", **_: Any) -> Optional[str]:
         with self._lock:
@@ -351,16 +382,20 @@ class Pictures:
             counts = [self._state(key).count(turn.whose) for key in turn.missing]
             for key in turn.missing:
                 self._each(key, turn.whose, lambda one: one._replace(told=True))
-            number = sum(count.rests == UNTIL_SENT for count in counts)
+            large = sum(count.rests == UNTIL_SENT for key, count in zip(turn.missing, counts) if key in turn.too_large)
+            number = sum(count.rests == UNTIL_SENT for count in counts) - large
             others = [count.rests for count in counts if count.rests != UNTIL_SENT] + [0] * turn.unseen
             turn.missing, turn.out, turn.unseen = set(), set(), 0
             self._keep(before)
-        said = [told(number)] * bool(number) + [for_now(others.count(more), more) for more in sorted(set(others))]
+        said = [told(number)] * bool(number) + [too_large(large)] * bool(large) + [for_now(others.count(more), more) for more in sorted(set(others))]
         return "\n\n".join([response_text, *said]) if said else None
 
     def end(self, turn_id: str = "", **_: Any) -> None:
         with self._lock:
-            self._over(self._turns.pop(turn_id, None))
+            turn = self._turns.pop(turn_id, None)
+            self._over(turn)
+        if turn is not None:
+            self.memory.ends(turn)
 
     def lost(self) -> None:
         """This Hermes ends in the middle of what it is at, for want of memory. What is on its way did not bring that about by
@@ -394,7 +429,8 @@ class Pictures:
     def _turn(self, turn_id: str, session: str) -> Turn:
         if turn_id not in self._turns:          # one of the conversation before it is over, whether Hermes has said so or not
             for name in [name for name, turn in self._turns.items() if turn.session == session]:
-                self._over(self._turns.pop(name))
+                self._over(before := self._turns.pop(name))
+                self.memory.forget(before)
             self._turns[turn_id] = Turn(session)
         return self._turns[turn_id]
 
@@ -422,7 +458,7 @@ class Pictures:
         if turn is None:
             return
         whose = turn.session, turn.by
-        (self._hasty.add if turn.without else self._hasty.discard)(whose)
+        (self._hasty.add if turn.without and not turn.crowded else self._hasty.discard)(whose)
         self._stuck.pop(whose, None)
         if turn.failed:                         # Hermes has given up, with these in its last request
             before, against = self._now(), self._against(turn, self._blamed(turn, turn.failed) - turn.against)
@@ -553,6 +589,8 @@ class Pictures:
         self._blind.add(where)                  # it may have been Hermes that took them out, and then it goes on doing so
         blamed = {also for key in blamed for also in turn.also.get(key, set()) | {key}} - turn.against
         turn.without |= gone
+        if turn.crowded:
+            return
         if heard_of_it and not about_it:
             blamed = {key for key in blamed if not self._state(key).taken}
         self._hold_against(self._against(turn, blamed), turn.whose, blamed & turn.new if about_it else ())

@@ -3,17 +3,23 @@ ends. With a real one: ``tests/second_hermes``."""
 
 from __future__ import annotations
 
+import _thread
+import asyncio
 import errno
 import gc
+import json
 import logging
+import os
+import sys
 import threading
+import time
 import weakref
 from types import SimpleNamespace
 
 import pytest
 
 from dsp.broker import second_hermes
-from dsp.second import attachments, memory, pictures
+from dsp.second import attachments, history, memory, pictures
 
 TURN = {"turn_id": "t", "session_id": "s", "provider": "p", "base_url": "u", "model": "m", "api_call_count": 1}
 
@@ -73,7 +79,7 @@ def request():
 def test_hermes_own_function_does_not_hold_the_request(tmp_path, monkeypatch, provider):
     monkeypatch.setattr(pictures, "tidy", lambda: None)
     here, asked = pictures.Pictures(tmp_path), request()
-    here.memory.look = lambda error: None
+    here.memory.look = lambda *_: None
     gone = weakref.ref(asked)
     try:
         chain(here.execution, asked, provider)
@@ -84,9 +90,10 @@ def test_hermes_own_function_does_not_hold_the_request(tmp_path, monkeypatch, pr
 
 
 @pytest.mark.parametrize("provider", [good, bad])
-def test_what_holds_itself_after_a_request_is_gone_with_it(tmp_path, provider):
+def test_what_holds_itself_after_a_request_is_gone_with_it(tmp_path, monkeypatch, provider):
     """As each answer and its stream do in httpx. Of one that failed that is with the next, whoever's that is: it is still on its
-    way to Hermes."""
+    way to Hermes. (A look through everything sets that aside until the next such look, and when that is goes by the clock.)"""
+    monkeypatch.setattr(memory, "_took", 1e9)
     here, left = pictures.Pictures(tmp_path), []
 
     def with_a_stream(asked):
@@ -251,34 +258,66 @@ def test_a_failure_that_only_says_so_ends_nothing(full):
 
 
 def test_it_is_looked_when_nobody_else_can_have_it(full):
-    """Large requests at once can take all there is, and give it back: nobody's answer is lost for that."""
-    full.begins()
-    full.begins()
+    """Several turns at once can take all there is, and give it back, also between two of their requests: nobody's answer is lost
+    for that."""
+    full.begins("a")
+    full.begins("b")
     full.look(MemoryError())                            # a message that could not be taken in, say
-    full.begins()
-    full.ends(MemoryError(), 5)
-    full.ends(None, 6)
+    full.sent("a", MemoryError(), 5)
+    full.sent("b", None, 6)
+    full.ends("a")
+    full.look(None)
     assert not full.done and full.short
     full.room = True
-    full.ends(None, 7)
+    full.ends("b")
     assert not full.done and not full.short
-    full.begins()
+    full.begins("c")
     full.room = False
-    full.ends(None, 8)
+    full.ends("c")
     assert not full.done                                # nobody has said anything since
-    full.begins()
-    full.ends(MemoryError(), memory.MOST + 1)
+    full.begins("d")
+    full.sent("d", MemoryError(), memory.MOST + 1)      # it is the only one, and nothing of its own is on its way
     assert full.done and full.largest == memory.MOST + 1
 
 
-def test_it_does_not_end_while_a_request_is_on_its_way_that_began_meanwhile(full, monkeypatch):
+def test_it_does_not_end_while_a_turn_is_at_work_that_began_meanwhile(full, monkeypatch):
     """It began while it was tried whether there is room, and took it."""
-    monkeypatch.setattr(memory, "room_for", lambda size: full.begins())
+    monkeypatch.setattr(memory, "room_for", lambda size: full.begins("a"))
     full.look(MemoryError())
     assert not full.done and full.short
     monkeypatch.setattr(memory, "room_for", lambda size: False)
-    full.ends(None, 1)
+    full.ends("a")
     assert full.done == ["last", memory.NO_MEMORY]
+
+
+def no_memory():
+    raise MemoryError
+
+
+@pytest.mark.parametrize("still", [lambda: False, no_memory])
+def test_a_turn_that_nobody_waits_for_keeps_nothing_from_ending(full, still):
+    """Hermes before 1.0 does not say of a turn that failed on the way that it is over."""
+    full.begins("a", still)
+    full.look(MemoryError())
+    assert full.done == ["last", memory.NO_MEMORY]
+
+
+def test_the_turns_of_a_conversation_are_at_work_until_their_end(tmp_path):
+    here, there = pictures.Pictures(tmp_path, lambda: {"still": lambda: there[0]}), [True]
+    here.request(request=request(), **TURN)
+    chain(here.execution, request(), good)
+    assert here.memory.at_work() == 1                   # Hermes does its own work now
+    here.request(request=request(), **{**TURN, "turn_id": "t2"})
+    assert here.memory.at_work() == 1                   # the first is over, whether Hermes says so or not
+    here.request(request=request(), **{**TURN, "turn_id": "u", "session_id": "another"})
+    assert here.memory.at_work() == 2 and here.memory.at_work(but=here._turns["u"]) == 1
+    there[0] = False
+    assert here.memory.at_work() == 0
+    there[0] = True
+    here.end(turn_id="t2")
+    here.end(turn_id="u")
+    here.end(turn_id="u")
+    assert here.memory.at_work() == 0
 
 
 def test_what_is_done_last_can_say_something_in_the_log(full):
@@ -287,7 +326,7 @@ def test_what_is_done_last_can_say_something_in_the_log(full):
     done = threading.Thread(target=full.look, args=(MemoryError(),), daemon=True)
     done.start()
     done.join(10)
-    assert not done.is_alive() and memory.NO_MEMORY in full.done
+    assert not done.is_alive() and full.done == [memory.NO_MEMORY]
 
 
 def test_a_request_is_over_although_there_is_no_memory_to_look_with(tmp_path, monkeypatch):
@@ -296,7 +335,7 @@ def test_a_request_is_over_although_there_is_no_memory_to_look_with(tmp_path, mo
     def fails():
         raise MemoryError
     monkeypatch.setattr(pictures, "tidy", fails)
-    monkeypatch.setattr(here.memory, "look", lambda error: seen.append((here.memory.at_work, type(error))))
+    monkeypatch.setattr(here.memory, "look", lambda error, turn: seen.append((here.memory.at_work(but=turn), type(error))))
     assert chain(here.execution, request(), good).choices
     assert seen == [(0, MemoryError)]
 
@@ -328,36 +367,88 @@ def test_it_ends_whatever_goes_wrong_meanwhile(full, monkeypatch):
 
 
 @pytest.mark.parametrize("error", [None, RuntimeError(memory.NO_THREAD), Failure()])
-def test_a_request_is_on_its_way_until_what_it_leaves_is_gone(tmp_path, monkeypatch, error):
+def test_what_a_request_leaves_is_gone_before_anybody_looks(tmp_path, monkeypatch, error):
     here, seen = pictures.Pictures(tmp_path), []
-    monkeypatch.setattr(pictures, "tidy", lambda: seen.append(here.memory.at_work))
-    monkeypatch.setattr(here.memory, "look", lambda error: seen.append((here.memory.at_work, error)))
+    monkeypatch.setattr(pictures, "tidy", lambda: seen.append("tidy"))
+    monkeypatch.setattr(here.memory, "look", lambda error, turn: seen.append((here.memory.at_work(but=turn), error)))
     here.memory.largest = 0
 
     def provider(asked):
-        seen.append(here.memory.at_work)
+        seen.append(here.memory.at_work())
         if error is not None:
             raise error
         return good(asked)
     try:
         chain(here.execution, request(), provider)
-    except type(error):
+    except (RuntimeError, Failure):
         pass
-    assert seen == [1, 1, (0, error if isinstance(error, RuntimeError) else None)]
+    assert seen == [1, "tidy", (0, error if isinstance(error, RuntimeError) else None)]
     assert here.memory.largest == len("userimage_urldata:image/png;base64,A")
+
+
+def try_shrink_image_parts_in_messages(until):
+    """As Hermes calls what makes pictures smaller. (That it does, at each of them: ``tests/second_hermes/unpacking.py``.)"""
+    until.wait(10)
+
+
+def test_a_turn_that_is_over_holds_no_room_and_one_that_was_stopped_does_until_hermes_is_done(monkeypatch):
+    """Hermes before 1.0 does not say of each that it is over. And where its member stopped one, nobody waits for it, and Hermes goes
+    on unpacking all the same."""
+    monkeypatch.setattr(memory, "room_for", lambda size, beside=0: beside <= 10)
+    here, waits, done = memory.Memory(), {"a": True, "b": True}, threading.Event()
+    for turn in waits:
+        here.begins(turn, lambda turn=turn: waits[turn])
+    assert here.takes("a", 6) is True and here.takes("b", 6) is None
+    waits["a"] = False
+    assert here.takes("b", 6) is True and here.takes("c", 6) is None
+    waits["b"] = False
+
+    def makes_smaller():
+        assert here.takes("d", 6) is True
+        came.set()
+        try_shrink_image_parts_in_messages(done)
+    came = threading.Event()
+    here.begins("d", lambda: False)                     # stopped by now
+    thread = threading.Thread(target=makes_smaller)
+    thread.start()
+    assert came.wait(10)
+    until = time.monotonic() + 10
+    while not memory._makes_smaller(thread.ident) and time.monotonic() < until:
+        time.sleep(0.01)
+    assert here.takes("c", 6) is None
+    done.set()
+    thread.join()
+    assert here.takes("c", 6) is True
 
 
 def test_it_is_tried_whether_there_is_room(monkeypatch):
     assert memory.Memory().largest == attachments.REQUEST_BYTES         # what may come next
     assert memory.room_for(0) and memory.room_for(1000)
 
-    class NoThread(memory.threading.Thread):
-        def start(self):
-            raise RuntimeError(memory.NO_THREAD)
-    monkeypatch.setattr(memory, "threading", SimpleNamespace(Thread=NoThread))
+    def none(*_args):
+        raise RuntimeError(memory.NO_THREAD)
+    monkeypatch.setattr(memory, "_thread", SimpleNamespace(start_new_thread=none))
     assert not memory.room_for(0)
     monkeypatch.undo()
-    assert not memory.room_for(1 << 60)
+    assert not memory.room_for(1 << 60) and not memory.room_for(0, beside=1 << 62) and not memory.room_for(0, beside=1 << 70)
+    assert memory.room_for(1000, beside=1 << 30)        # asked for, and not touched
+
+
+def test_the_look_whether_there_is_room_waits_for_no_thread(monkeypatch):
+    """One that is begun with no memory left never gets as far as to say that it is there, and ``Thread.start`` waits for that.
+    Here every new thread is like that."""
+    monkeypatch.setattr(threading.Thread, "_bootstrap_inner", lambda self: None)
+    came = []
+    _thread.start_new_thread(lambda: came.append(memory.room_for(10)), ())
+    until = time.monotonic() + 10
+    while not came and time.monotonic() < until:
+        time.sleep(0.01)
+    assert came == [True]
+
+
+def test_no_file_of_the_plugin_waits_for_a_thread_in_the_second_hermes():
+    """``Thread.start`` waits, ``_thread.start_new_thread`` does not."""
+    assert not [name for name, text in history.plugin_files().items() if "Thread(" in text]
 
 
 @pytest.mark.parametrize("begun", [False, True])
@@ -393,10 +484,79 @@ def test_the_log_is_heard_of(tmp_path):
 def test_the_broker_knows_what_that_exit_means(tmp_path):
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
     after = []
+    second.starts, second.ran_out = 3, 1
     second._after = lambda life, outside: after.append((life.why, outside))
     for code in (second_hermes.NO_MEMORY, 1):
         life = SimpleNamespace(ended=SimpleNamespace(is_set=lambda: False, set=lambda: None), exit=code, why="", watch=None)
         life.killed = lambda life=life: second_hermes.Life.killed(life)
         second.life = life
         second._ended_by_itself(life)
-    assert after == [("it had used up the memory it may have (member_memory_mb)", True), ("it ended by itself (exit 1)", False)]
+    assert after == [("it had used up the memory it may have (member_memory_mb), 1 of 3 did", True),
+                     ("it ended by itself (exit 1)", False)]
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_each_end_for_want_of_memory_is_counted_once(tmp_path, ended):
+    """Also of one that the broker was ending just then, for something else."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
+    second._after = lambda life, outside: None
+
+    async def lives(code):
+        lines = [json.dumps({"exit": code}).encode() + b"\n", b""]
+
+        async def line():
+            return lines.pop(0)
+
+        async def nothing():
+            return 0
+        life = SimpleNamespace(ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=0, full=False, close=nothing,
+                               process=SimpleNamespace(stdout=SimpleNamespace(readline=line), wait=nothing, pid=0))
+        life.killed = lambda: second_hermes.Life.killed(life)
+        if ended:
+            life.ended.set()
+        await second._listen(life)
+    for code in (second_hermes.NO_MEMORY, 1, second_hermes.NO_MEMORY):
+        asyncio.run(lives(code))
+    assert second.ran_out == 2
+
+
+def of_this_process():
+    with open("/proc/self/status", encoding="ascii") as said:
+        return next(int(line.split()[1]) << 10 for line in said if line.startswith("VmPeak:"))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="how much a process has, as Linux says it")
+@pytest.mark.parametrize("left, how, counts", [
+    (memory.MOST, {}, True), (100 * memory.MOST, {}, False), (None, {}, False), (memory.MOST, {"hard": False}, False),
+    (memory.MOST, {"from_outside": True}, False)])
+def test_one_that_is_ended_for_its_silence_with_its_memory_full_is_counted_as_well(tmp_path, monkeypatch, left, how, counts):
+    """That is how most of them end then: Hermes waits for a thread of its own that never comes to be, and can end itself no more.
+    Full is one that had less left than :mod:`dsp.second.memory` asks for before it says that there is room."""
+    assert second_hermes.A_MESSAGE == memory.MOST == attachments.REQUEST_BYTES
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
+    second._after = lambda life, outside=False: None
+    monkeypatch.setattr(second, "_insist", lambda life, hard: asyncio.sleep(0))
+    written = []
+
+    async def lives():
+        said, lines = asyncio.Event(), [json.dumps({"exit": -9}).encode() + b"\n", b""]
+
+        async def line():
+            await said.wait()
+            return lines.pop(0)
+
+        async def nothing():
+            return 0
+        life = SimpleNamespace(ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=os.getpid(), full=False,
+                               limits={} if left is None else {"memory_bytes": of_this_process() + left}, close=nothing,
+                               process=SimpleNamespace(stdout=SimpleNamespace(readline=line), stdin=SimpleNamespace(write=written.append),
+                                                       wait=nothing, pid=0))
+        listens = asyncio.ensure_future(second._listen(life))
+        second.end(life, "it neither answered nor worked for 30 s", **{"hard": True, **how})
+        second.end(life, "again", hard=True)            # said once is enough
+        said.set()
+        await listens
+        return life.why
+    why = asyncio.run(lives())
+    assert second.ran_out == counts and why.startswith("it neither answered nor worked for 30 s") and len(written) == 1
+    assert ("member_memory_mb" in why) is counts

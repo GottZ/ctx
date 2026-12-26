@@ -27,7 +27,7 @@ sys.path[:0] = [os.environ["HERMES_SRC"], str(PLUGIN_ROOT), str(PLUGIN_ROOT / "t
 os.chdir(os.environ["HERMES_SRC"])
 
 from contract.test_without_plugin import BOT, GUILD, MEMBER, OP, ROLE_HOLDER, _discord_objects, install_in, message  # noqa: E402
-from fakes import standin_model  # noqa: E402
+from fakes import stacks, standin_model  # noqa: E402
 from fakes.hermes_homes import edit_config, install_plugin, load_in  # noqa: E402
 
 FOLDER = Path(sys.argv[1])
@@ -35,6 +35,7 @@ ROOT = FOLDER / "root"
 FRONT = ROOT / "profiles" / "members-front"
 RUN = ROOT / "plugin-data" / "ctx_discord_policy" / "members" / "members" / "run"
 KEY = "sk-of-the-member-profile"
+LIMIT = 120                     # seconds for what comes of one message
 PICTURE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 
@@ -202,7 +203,7 @@ class Gateway:
                 quiet = 0 if [t for t in list(self.adapter._background_tasks) if not t.done()] else quiet + 1
                 await asyncio.sleep(0.2)
             return None
-        await self._told(name, events, [all_of_them()])
+        await self._told(name, events, [stacks.within(LIMIT * len(events), all_of_them(), name, ROOT)])
 
     @staticmethod
     def fetched(what: str) -> tuple:
@@ -217,7 +218,7 @@ class Gateway:
         pictures = [PICTURE, PICTURE + b"another"][:2 if what == "two pictures" else 1]
         return [cache_image_from_bytes(p, ".png") for p in pictures], ["image/png"] * len(pictures), [False] * len(pictures), None
 
-    async def tell(self, name: str, *messages, limit: float = 120, attached: str = "", joined: bool = False) -> None:
+    async def tell(self, name: str, *messages, limit: float = LIMIT, attached: str = "", joined: bool = False) -> None:
         """``attached``: what :meth:`fetched` knows. ``joined``: by Hermes, before anybody has seen one of them."""
         from gateway.platforms.base import MessageType, merge_pending_message_event
 
@@ -234,7 +235,8 @@ class Gateway:
             for event in events:
                 merge_pending_message_event(slot, "", event)
             events = list(slot.values())
-        await self._told(name, events, [asyncio.wait_for(self.adapter._message_handler(event), limit) for event in events])
+        await self._told(name, events, [
+            stacks.within(limit, self.adapter._message_handler(event), name, ROOT) for event in events])
 
     async def _told(self, name: str, events: list, turns: list) -> None:
         asked, begun, sent, answered = len(self.asked), len(self.begun), len(self.sent), len(self.answers)
@@ -384,7 +386,7 @@ async def main() -> None:
           flush=True)
     broker = relay._RELAYS[str(ROOT)].hold.broker.process
     relay.stop(ROOT)
-    await asyncio.to_thread(broker.wait, 60)            # it ends after its second Hermes
+    await stacks.within(60, asyncio.to_thread(broker.wait), "the broker's end, after that of its second Hermes", ROOT)
 
 
 class Model(standin_model.Model):
@@ -411,6 +413,7 @@ if __name__ == "__main__":
     os.environ.update(HERMES_HOME=str(ROOT), HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS="0", DISCORD_BOT_TOKEN="",
                       HOME=str(FOLDER / "home"), HERMES_DISABLE_LAZY_INSTALLS="1")
     (FOLDER / "home").mkdir(exist_ok=True)
+    stacks.of_this_one()
     if sys.argv[2] == "build":
         build(int(sys.argv[3]))
     else:

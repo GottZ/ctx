@@ -1,0 +1,142 @@
+"""How large the plugin says a picture is before Hermes unpacks it (``dsp.second.memory.unpacks``), against Pillow, which does that in
+the second Hermes: never smaller, whatever a member made of the file. With the Pillow of each Hermes: ``tests/second_hermes``."""
+
+from __future__ import annotations
+
+import base64
+import math
+import os
+import struct
+import zlib
+
+import pytest
+
+if not os.environ.get("DSP_REQUIRE_PILLOW"):            # it is there in CI, and these do not skip there
+    pytest.importorskip("PIL")
+
+from fakes import heads
+
+from dsp.second import attachments, memory
+
+HEADS = 40_000                  # in 5 seconds; of the reader before this one, 200 of these were said to be smaller than they are
+
+
+@pytest.fixture(autouse=True)
+def pillow():
+    with heads.pillow():
+        yield
+
+
+def test_no_spoiled_picture_is_said_to_be_smaller_than_pillow_opens_it():
+    """Any of them may be said to be one that nobody can measure. And it is really looked: Pillow opens many of each kind, and the
+    plugin measures many of these."""
+    seen = heads.compare(HEADS)
+    assert seen.short == []
+    assert min(seen.opened[kind] for kind in memory.FORMATS) > 1000 and min(seen.measured[kind] for kind in memory.FORMATS) > 500, seen
+
+
+def test_the_heads_find_a_reader_that_believes_what_is_not_so(monkeypatch):
+    """One for each kind that takes the first size it comes across, as they stand in an ordinary file."""
+    def first(sign, form, at, turned=False):
+        def reads(data):
+            wide, high = struct.unpack_from(form, data, data.index(sign) + at)
+            return memory.Head(*((high, wide) if turned else (wide, high)), memory.OTHER)
+        return reads
+    monkeypatch.setattr(memory, "_gif", first(b"GIF", "<HH", 6))
+    monkeypatch.setattr(memory, "_jpeg", first(b"\xff\xc0", ">HH", 5, turned=True))
+    monkeypatch.setattr(memory, "_png", first(b"IHDR", ">II", 4))
+    found = {kind for kind, *_ in heads.compare(HEADS).short}
+    assert {"GIF", "JPEG", "PNG"} <= found
+
+
+@pytest.mark.parametrize("name", heads.ordinary())
+def test_an_ordinary_picture_is_measured_exactly(name):
+    data = heads.ordinary()[name]
+    said, size = heads.says(data)
+    assert size == heads.opened(data)[1] == heads.SMALL
+    assert 200 * 200 * memory.OTHER <= said - len(data) * memory.WRITTEN <= 200 * 200 * memory.WITH_ALPHA + 4 * memory.TEXT
+
+
+@pytest.mark.parametrize("name", ["jpeg", "jpeg, in passes", "gif", "webp, transparent", "png", "png, transparent"])
+def test_a_picture_that_is_called_a_png_counts_as_one(name):
+    """Hermes writes the smaller one as what the request calls it, whatever it is, and a PNG takes more than any other to write."""
+    data = heads.ordinary()[name]
+    text = base64.b64encode(data)
+    said = memory.unpacks(b"data:image/png;base64," + text)
+    assert said - len(data) * memory.WRITTEN == 200 * 200 * (memory.PNG if name == "png" else memory.WITH_ALPHA)
+    assert memory.unpacks(b"data:image/jpeg;base64," + text) == memory.unpacks(text) == memory.unpacks(data) <= said
+
+
+@pytest.mark.parametrize("name", heads.hidden())
+def test_a_large_picture_that_a_file_hides_is_not_measured(name):
+    """That it is not there for nothing: Pillow, as it comes, opens each of them as the large one."""
+    data = heads.hidden()[name]
+    assert heads.opened(data)[1] == heads.LARGE
+    assert memory.unpacks(data) == math.inf
+
+
+def test_pillow_takes_a_file_for_nothing_but_what_can_come_here():
+    """What is spoiled as a JPEG can be a picture to one of the forty others that Pillow knows, as large as it likes. All that comes
+    here begins as one of four."""
+    files = [data for name, data in heads.hidden().items() if "that is" in name]
+    assert len(files) == 4 and all(heads.opened(data) for data in files)
+    memory.unpacks(b"")
+    assert not any(heads.opened(data) for data in files)
+    assert all(heads.opened(data) for data in heads.ordinary().values())
+    assert set(memory.FORMATS) == {kind.partition("/")[2].upper() for kind, _ in attachments._BEGINS}
+
+
+@pytest.mark.parametrize("name", heads.ordinary())
+def test_a_file_that_ends_too_early_is_not_measured(name):
+    data = heads.ordinary()[name]
+    ends = {b"\x89PNG": len(data) - 9, b"\xff\xd8\xff\xe0": data.find(b"\xff\xda") + 2}.get(data[:4], 20)
+    for end in {*range(0, min(ends, 700), 7), ends}:
+        assert memory.unpacks(data[:end]) == math.inf, end
+
+
+def packed(kind, text, number):
+    parts = b"".join(heads.chunk(kind, b"k%d" % n + {b"zTXt": b"\0\0", b"iCCP": b"\0\0", b"iTXt": b"\0\1\0\0\0"}[kind] + zlib.compress(text))
+                     for n in range(number))
+    return parts
+
+
+@pytest.mark.parametrize("behind", [False, True])
+@pytest.mark.parametrize("kind", [b"zTXt", b"iTXt", b"iCCP"])
+def test_what_is_packed_in_a_png_beside_the_picture_counts(kind, behind):
+    """A thousand bytes each, and a mebibyte once Pillow has unpacked it, also behind the pixels."""
+    plain, more = heads.made("RGB", "PNG"), packed(kind, b"a" * (1 << 20), 9)
+    at = plain.index(b"IEND" if behind else b"IDAT") - 4
+    data = plain[:at] + more + plain[at:]
+    assert memory.unpacks(data) - memory.unpacks(plain) == 9 * memory.TEXT + len(more) * memory.WRITTEN
+
+
+def test_a_file_of_very_many_parts_is_not_measured():
+    """Pillow keeps each of them, and that is more than there is of it in the file."""
+    plain, small = heads.made("RGB", "PNG"), heads.chunk(b"teXt", b"")
+    at = plain.index(b"IDAT") - 4
+    assert memory.unpacks(plain[:at] + small * (memory.PARTS - 1) + plain[at:]) < math.inf
+    assert memory.unpacks(plain[:at] + small * memory.PARTS + plain[at:]) == math.inf
+    pixels = heads.chunk(b"IDAT", b"")                  # those there can be many of
+    assert memory.unpacks(plain[:at] + pixels * 5000 + plain[at:]) < math.inf
+    gif, jpeg = heads.made("P", "GIF"), heads.made("RGB", "JPEG")
+    at = gif.index(b"\x2c")
+    words = b"\x21\xfe" + b"\1a" * 5000 + b"\0"
+    assert memory.unpacks(gif[:at] + words + gif[at:]) - memory.unpacks(gif) == 5000 * memory.PIECE + len(words) * memory.WRITTEN
+    assert memory.unpacks(jpeg[:2] + b"\xff" * 900 + jpeg[2:]) < math.inf       # what may stand between two parts, and takes Pillow long
+    assert memory.unpacks(jpeg[:2] + b"\xff" * memory.PARTS + jpeg[2:]) == math.inf
+
+
+@pytest.mark.parametrize("webp", [b"VP8 \0\0\0\0\0\0\0\x9d\x01\x2b", b"VP8L\0\0\0\0\x2e", b"VP8X\x09\0\0\0", b"ALPH\0\0\0\0\0\0\0\x9d\x01\x2a"])
+def test_a_webp_with_another_sign_than_it_should_have_is_not_measured(webp):
+    assert memory.unpacks(b"RIFF\0\0\0\0WEBP" + webp + b"\1" * 40) == math.inf
+
+
+def test_a_jpeg_whose_size_is_not_as_its_decoder_reads_it_is_not_measured():
+    jpeg = heads.made("RGB", "JPEG")
+    at = jpeg.index(b"\xff\xc0")
+    for frame in (b"\xff\xc0\0\x0b\x0c\0\x08\0\x08\1\1\x11\0", b"\xff\xc0\0\x0e\x08\0\x08\0\x08\2\1\x11\0\2\x11\0",
+                  b"\xff\xc0\0\x0c\x08\0\x08\0\x08\1\1\x11\0\0", b"\xff\xc3\0\x0b\x08\0\x08\0\x08\1\1\x11\0"):
+        assert memory.unpacks(jpeg[:at] + frame + jpeg[at + 19:]) == math.inf
+    good = b"\xff\xc0\0\x0b\x08\0\x08\0\x08\1\1\x11\0"
+    assert memory.unpacks(jpeg[:at] + good + jpeg[at + 19:]) < math.inf
+    assert memory.unpacks(jpeg[:at] + struct.pack(">BB", 0xff, 0xe5) + b"\0\1" + jpeg[at:]) == math.inf        # a length shorter than itself

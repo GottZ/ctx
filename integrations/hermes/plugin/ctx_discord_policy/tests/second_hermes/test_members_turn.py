@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from fakes import stacks
 
 HERE = Path(__file__).resolve().parent
 PICTURE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
@@ -24,8 +25,8 @@ LATER = "This server's members are answered in their own profile, and this messa
 
 def _python(source: Path, folder: Path, *what: str) -> subprocess.CompletedProcess:
     env = {name: os.environ[name] for name in ("PATH", "LANG", "PYTHONPATH", "TMPDIR") if name in os.environ}
-    return subprocess.run([sys.executable, str(HERE / "gateway.py"), str(folder), *what], capture_output=True, text=True,
-                          timeout=900, env={**env, "HERMES_SRC": str(source), "PYTHONDONTWRITEBYTECODE": "1"})
+    return stacks.run([sys.executable, str(HERE / "gateway.py"), str(folder), *what], 900, {
+        **env, "HERMES_SRC": str(source), "PYTHONDONTWRITEBYTECODE": "1"}, folder / "root")
 
 
 @pytest.fixture(scope="module")
@@ -39,7 +40,7 @@ def run(source):
     ran = _python(source, folder, "run", port)
     steps = {step["name"]: step for step in map(json.loads, (line for line in ran.stdout.splitlines() if line[:1] == "{"))}
     log = folder / "gateway.log"
-    print(ran.stdout[-2000:], ran.stderr[-3000:], log.read_text(encoding="utf-8")[-6000:] if log.exists() else "")
+    print(ran.stdout[-2000:], ran.stderr[-3000 if not ran.returncode else -60_000:], log.read_text(encoding="utf-8")[-6000:] if log.exists() else "")
     assert ran.returncode == 0 and "status" in steps, "the gateway did not get to the end of its messages"
     yield steps
     shutil.rmtree(folder, ignore_errors=True)
