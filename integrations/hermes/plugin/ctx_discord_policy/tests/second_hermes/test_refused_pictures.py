@@ -20,10 +20,17 @@ HERE = Path(__file__).resolve().parent
 TEXTS = 20                      # after one picture, and after five
 FEW = 2
 LEFT_OUT = "left out from now on"
-FOR_NOW = "just now, so this answer is without"
-SCENARIOS = {"refused": TEXTS, "refused, five": TEXTS, "one of two": FEW, "too long": FEW, "moderated": FEW,
-             "an error of its own": FEW, "filtered": FEW, "filtered later": 4, "broken off": FEW, "too large": FEW,
+FOR_NOW = "This answer is without"
+SCENARIOS = {"refused": TEXTS, "refused, five": TEXTS, "one of two": FEW, "too long": 4, "moderated": FEW,
+             "an error of its own": 4, "filtered": FEW, "filtered later": 4, "broken off": FEW, "too large": FEW,
              "an outage": 0, "down": FEW, "a wrong key": FEW}
+# What a member can do with a text to a conversation that has another one's picture in it, and what can befall the provider
+# meanwhile: how many requests that turn takes, and whether it is answered (without the picture).
+BENS = {"it writes until the limit": False, "it thinks until the limit": False, "it calls a tool until the limit": False,
+        "he stops it": False, "his text is too long": True, "his text is too large": True, "a filter refuses his text": False,
+        "a filter ends the answer": False, "nothing until the limit, twice": False, "too many requests, twice": True,
+        "a wrong key, once": True, "no answer five times": True}
+SCENARIOS.update(dict.fromkeys(BENS, FEW))
 # What a message and its answer take in Hermes' database, however it writes it (pages of 4 KiB, a journal beside it). Measured
 # at the four Hermes this runs with: 0.02 MB, now and then 0.5; a picture takes 4, and 5.3 as text in a request.
 A_MESSAGE = 1_000_000
@@ -72,24 +79,55 @@ def test_the_profile_is_never_held(run):
     assert {turn["state"] for turns in run.values() for turn in turns} == {"up"}
 
 
-@pytest.mark.parametrize("scenario", ["refused", "refused, five", "one of two", "too long", "moderated", "an error of its own",
-                                      "broken off"])
+@pytest.mark.parametrize("scenario", ["refused", "one of two", "moderated"])
 def test_whoever_wrote_is_told_once_and_everybody_goes_on(run, scenario):
     """The answer to the message at which it came out is one, and it says what became of the picture; the two members are
     answered after that as if there had been none."""
     said = [turn["said"] for turn in run[scenario]]
     assert all("heard" in answer for answer in said) and sum(LEFT_OUT in answer for answer in said) == 1
     first = next(turn for turn in run[scenario] if LEFT_OUT in turn["said"])
-    assert first["requests"][-1] == 0
-    if scenario != "broken off":                # there Hermes asks the model to go on, in words of its own
-        assert "You are asked without them" in first["last"]
+    assert first["requests"][-1] == 0 and "You are asked without them" in first["last"]
     after = run[scenario][run[scenario].index(first) + 1:]
     assert after and all(turn["requests"] == [int(scenario == "one of two")] for turn in after)
 
 
-def test_five_that_were_taken_until_then_are_left_out_together(run):
-    first = texts(run, "refused, five")[0]
-    assert first["requests"] == [5, 0] and first["said"].startswith("heard") and "5 pictures" in first["said"]
+@pytest.mark.parametrize("scenario", ["refused, five", "too long", "an error of its own", "broken off"])
+def test_what_may_be_another_time_is_tried_again_less_and_less_often(run, scenario):
+    """Five that were taken until then; and one never was, but what the provider says is not about it. Everybody is answered."""
+    assert all("heard" in turn["said"] and LEFT_OUT not in turn["said"] for turn in run[scenario])
+    tried = [number for number, turn in enumerate(texts(run, scenario)) if turn["requests"][0]]
+    # One comes at once and one after it; the first of another picture came with the message it was sent with.
+    assert tried == [number for number in (0, 1, 3, 7, 15) if number < SCENARIOS[scenario]] if scenario == "refused, five" \
+        else [number for number in (0, 2, 6) if number < SCENARIOS[scenario]]
+    for number, turn in enumerate(texts(run, scenario)):
+        assert (FOR_NOW in turn["said"]) == (number in tried) and turn["requests"][-1] == 0
+    if scenario == "refused, five":
+        first = texts(run, scenario)[0]
+        assert first["requests"] == [5, 0] and "5 pictures" in first["said"] and "You are asked without them" in first["last"]
+
+
+@pytest.mark.parametrize("scenario", BENS)
+def test_what_one_member_writes_costs_the_other_no_picture(run, scenario):
+    """Ann's was taken. Whatever comes of Ben's message, hers is in the next request again, and nobody is told that it is out."""
+    first, *bens, text, last = run[scenario]
+    answered, twice = BENS[scenario], scenario == "nothing until the limit, twice"
+    assert first["requests"] == [1] and all(turn["said"].startswith("heard") == answered for turn in bens)
+    if answered:                                # and without it: he reads so, and the model too
+        assert all(FOR_NOW in turn["said"] and turn["requests"][-1] == 0 and "asked without them" in turn["last"] for turn in bens)
+    new = scenario == "a wrong key, once"       # with one of his own
+    if twice:                                   # that can be the picture: one answer without, and it is there again
+        assert text["requests"] == [0] and FOR_NOW in text["said"]
+    else:
+        assert text["requests"] == [1 + new] and FOR_NOW not in text["said"]
+    assert last["requests"] == [1 + new] and FOR_NOW not in last["said"]
+    assert text["said"].startswith("heard") and last["said"].startswith("heard")
+    assert not [turn for turn in run[scenario] if LEFT_OUT in turn["said"]]
+
+
+@pytest.mark.parametrize("scenario, waits", [("it writes until the limit", 0), ("it thinks until the limit", 0),
+                                             ("nothing until the limit, twice", 1)])
+def test_a_model_at_work_is_heard(run, scenario, waits):
+    assert run[scenario][1]["waits"] == waits
 
 
 def test_one_that_the_providers_filter_answers_is_said_to_be_the_reason(run):
@@ -99,10 +137,10 @@ def test_one_that_the_providers_filter_answers_is_said_to_be_the_reason(run):
                for turn in texts(run, "filtered"))
 
 
-def test_one_that_was_taken_before_is_left_out_after_two_answers_that_were_none(run):
+def test_one_that_was_taken_before_is_left_out_of_an_answer_after_two_that_were_none(run):
     said = [turn["said"] for turn in texts(run, "filtered later")]
-    assert [answer.startswith("heard") for answer in said] == [False, False, True, True]
-    assert [LEFT_OUT in answer for answer in said] == [False, False, True, False]
+    assert [answer.startswith("heard") for answer in said] == [False, False, True, False]
+    assert [FOR_NOW in answer for answer in said] == [False, False, True, False] and LEFT_OUT not in "".join(said)
 
 
 def test_one_that_is_too_large_is_made_smaller_as_hermes_does(run):
@@ -133,4 +171,6 @@ def test_what_the_plugin_knows_of_hermes_is_so(source):
     assert int(re.search(r'"api_max_retries": (\d+)', text("hermes_cli/config_defaults.py"))[1]) == pictures.ATTEMPTS
     assert f'PARTIAL_STREAM_STUB_ID = "{pictures.CUT_OFF}"' in text("hermes_constants.py")
     reasons = set(re.findall(r'^    (\w+) = "\1"', text("agent/error_classifier.py"), re.MULTILINE))
-    assert pictures.GIVES_UP - reasons <= {"region_blocked"}            # which there is since 1.1
+    assert (pictures.GIVES_UP | pictures.ABOUT_IT) - reasons <= {"region_blocked"}              # which there is since 1.1
+    assert '"on_stream_delta"' in text("hermes_cli/plugins.py")
+    assert '"plugins", "stream_reasoning_deltas"' in text("agent/plugin_stream_hooks.py")

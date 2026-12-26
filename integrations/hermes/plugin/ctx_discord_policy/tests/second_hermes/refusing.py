@@ -2,7 +2,8 @@
 <folder> run <port> <scenario>...``. Every scenario is a conversation of its own, of two members; of every turn one line of
 JSON is printed: ``scenario``, ``turn``, ``said`` (what the member read), ``requests`` (how many pictures were in each request
 the model got), ``last`` (the text of the user in the last of them), ``size`` (bytes in the second Hermes' folder after it),
-``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``state``."""
+``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``waits`` (of how
+many the plugin there still waits to hear something), ``state``."""
 
 from __future__ import annotations
 
@@ -46,11 +47,31 @@ WITH_PICTURES = {
 }
 # And to every request, for as long as it lasts.
 DOWN = {"down": (503, "overloaded"), "a wrong key": (401, "Invalid API key")}
+# What comes of one message of Ben's in a conversation with a picture of Ann's in it that was taken before: how the provider
+# answers a request with ``n`` pictures then, the ``k``-th of the turn. ``STREAM``: with these pieces, until nobody listens.
+STREAM, QUIET = "stream", "quiet"
+TOO_LONG = WITH_PICTURES["too long"]
+CALL = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "policy_channel_history", "arguments": " "}}
+BENS = {
+    "it writes until the limit": lambda n, k: (STREAM, {"content": "word "}),
+    "it thinks until the limit": lambda n, k: (STREAM, {"reasoning_content": "hm "}),
+    "it calls a tool until the limit": lambda n, k: (STREAM, {"tool_calls": [CALL]}),
+    "nothing until the limit, twice": lambda n, k: (QUIET, None),
+    "he stops it": lambda n, k: (QUIET, None),
+    "his text is too long": lambda n, k: TOO_LONG if n else None,
+    "his text is too large": lambda n, k: (413, "Request Entity Too Large") if n else None,
+    "a filter refuses his text": lambda n, k: (400, "Your request was rejected as a result of our safety system."),
+    "a filter ends the answer": lambda n, k: (200, "content_filter"),
+    "too many requests, twice": lambda n, k: (429, "Rate limit reached: tokens per minute") if n else None,
+    "a wrong key, once": lambda n, k: (401, "Invalid API key") if k == 1 else None,
+    "no answer five times": lambda n, k: (503, "overloaded") if k <= 5 else None,
+}
 
 
 class Model(standin_model.Model):
     answer: "tuple[int, str] | None" = None             # to those with pictures
     always: "tuple[int, str] | None" = None
+    bens = None                                         # one of those in ``BENS``, while it lasts
     bad = b""                                           # only those with this in it, where it is set
     takes = 0                                           # and none that is no longer than this
     requests: list = []
@@ -63,6 +84,9 @@ class Model(standin_model.Model):
         number = body.count(b"data:image/")
         self.requests.append(number)
         said = self.always or (self.answer if number and self.bad in body and len(body) > self.takes else None)
+        said = type(self).bens(number, len(self.requests)) if type(self).bens else said
+        if said is not None and said[0] in (STREAM, QUIET):
+            return self.until_nobody_listens(said[1])
         if said is not None and said[0] != 200:
             return self._json({"error": {"message": said[1], "type": "invalid_request_error", "code": None}}, said[0])
         if said is not None:
@@ -80,6 +104,30 @@ class Model(standin_model.Model):
             return None
         self.rfile = io.BytesIO(body)
         return super().do_POST()
+
+    def until_nobody_listens(self, piece) -> None:
+        until = time.monotonic() + 60
+        if piece is not None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+        while time.monotonic() < until:
+            time.sleep(0.2)
+            if piece is not None:
+                try:
+                    self.wfile.write(b"data: " + json.dumps({
+                        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "test-model",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", **piece}, "finish_reason": None}]}).encode() + b"\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    return
+
+
+def waits() -> int:
+    try:
+        return len(json.loads((whole.RUN / "hermes/plugin-data/ctx_discord_policy/pictures.json").read_text())["on_the_way"])
+    except FileNotFoundError:
+        return 0
 
 
 def in_folder() -> tuple[int, list[str], int]:
@@ -99,13 +147,22 @@ def in_folder() -> tuple[int, list[str], int]:
 
 
 async def main(scenarios: list[str]) -> None:
-    from gateway.platforms.base import MessageType, cache_image_from_bytes
+    from gateway.platforms.base import BasePlatformAdapter, MessageType, cache_image_from_bytes
 
     gateway = await whole.Gateway.start()
     ann, ben = gateway.d.member, gateway.d.role_holder
     broker = lambda: gateway.module("second.relay")._RELAYS[str(whole.ROOT)].hold.broker  # noqa: E731
 
-    async def tell(scenario: str, text: str, author, *pictures: bytes, real: bool = False) -> str:
+    async def stopped(event, author) -> None:
+        """Through the adapter's own entry: only there does a command reach a turn that runs."""
+        await BasePlatformAdapter.handle_message(gateway.adapter, event)
+        while not Model.requests:
+            await asyncio.sleep(0.2)
+        await BasePlatformAdapter.handle_message(gateway.adapter, await gateway.event("/stop", author))
+        while [task for task in list(gateway.adapter._background_tasks) if not task.done()]:
+            await asyncio.sleep(0.2)
+
+    async def tell(scenario: str, text: str, author, *pictures: bytes, real: bool = False, stop: bool = False) -> str:
         gateway.attached = ([cache_image_from_bytes(p if real else PNG + p, ".png") for p in pictures], ["image/png"] * len(pictures),
                             [False] * len(pictures), None) if pictures else ()
         event = await gateway.event(text, author)
@@ -113,11 +170,12 @@ async def main(scenarios: list[str]) -> None:
         if pictures:
             event.message_type = MessageType.PHOTO
         Model.requests, sent, began = [], len(gateway.sent), time.monotonic()
-        answer = await asyncio.wait_for(gateway.adapter._message_handler(event), 400)
+        answer = await asyncio.wait_for(stopped(event, author) if stop else gateway.adapter._message_handler(event), 400)
         size, left, kept = in_folder()
         said = "\n".join([str(answer)] if answer is not None else gateway.sent[sent:])
         print(json.dumps({"scenario": scenario, "turn": text, "said": said, "requests": Model.requests, "last": Model.last,
-                          "size": size, "left": left, "pictures": kept, "seconds": round(time.monotonic() - began, 1),
+                          "size": size, "left": left, "pictures": kept, "waits": waits(),
+                          "seconds": round(time.monotonic() - began, 1),
                           "state": broker().status()["members"]["members"]["state"]}), flush=True)
         return said
 
@@ -125,12 +183,21 @@ async def main(scenarios: list[str]) -> None:
     for what in scenarios:
         scenario, _, number = what.partition(":")
         texts = int(number or 3)
-        Model.answer, Model.always, Model.bad, Model.takes = None, None, b"", 0
+        Model.answer, Model.always, Model.bens, Model.bad, Model.takes = None, None, None, b"", 0
         place = copy.copy(gateway.d.channel)            # its own conversation
         place.id += 1
         gateway.d.guild._add_channel(place)
         gateway.d.channel = place
-        if scenario in DOWN:
+        if scenario in BENS:
+            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            Model.bens = BENS[scenario]
+            for n in range(2 if scenario.endswith("twice") else 1):
+                await tell(scenario, f"Ben {n}", ben, *[os.urandom(SIZE)] * (scenario == "a wrong key, once"),
+                           stop=scenario == "he stops it")
+            Model.bens = None
+            for n in range(texts):
+                await tell(scenario, f"text {n}", ann)
+        elif scenario in DOWN:
             await tell(scenario, "look at this", ann, os.urandom(SIZE))
             Model.always = DOWN[scenario]
             await tell(scenario, "another", ben, os.urandom(SIZE))
