@@ -2,14 +2,14 @@
   "profile": [
     "test_member_home_bounds.py",
     "test_member_profile.py",
-    "test_member_profile_copy.py"
+    "test_member_profile_copy.py",
+    "test_withdraw_never_opens.py"
   ],
   "check": [
     "test_checker_contract.py",
     "test_look_costs.py",
     "test_member_profile_reach.py",
-    "test_reader_parity.py",
-    "test_withdraw_never_opens.py"
+    "test_reader_parity.py"
   ],
   "plugin": [
     "test_config_contract.py",
