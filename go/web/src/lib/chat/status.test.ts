@@ -2,9 +2,9 @@
 // history, a live turn and a floor check.
 
 import { describe, expect, it } from 'vitest'
-import { floorKey, floorText, lastTurn, statusLine, usageText } from './status'
+import { cardLevel, conversationLevel, floorKey, floorText, lastTurn, statusLine, usageText } from './status'
 import { ChatStore } from './store.svelte'
-import type { ChatMessage, FloorCheck } from './types'
+import type { ChatMessage, FloorCheck, StagedWriteInfo } from './types'
 
 const at = '2026-12-21T20:00:00Z'
 const user = (seq: number): ChatMessage => ({ seq, role: 'user', content: 'q', sensitivity: 'public', created_at: at })
@@ -18,6 +18,29 @@ const answer = (seq: number, p: number, c: number, ms: number, window?: number):
   duration_ms: ms,
   metadata: window ? { window } : undefined,
   created_at: at,
+})
+
+describe('the level of a staged write', () => {
+  it('a conversation is at its highest stored message; the one being sent does not count', () => {
+    expect(conversationLevel([])).toBe('public')
+    expect(conversationLevel([user(1), { ...answer(2, 1, 1, 1), sensitivity: 'credentials' }, { ...user(3), sensitivity: 'internal' }])).toBe('credentials')
+    expect(conversationLevel([user(1), { ...user(-1), sensitivity: 'personal' }])).toBe('public')
+  })
+
+  const card = (sensitivity: string, sensitivity_without?: string): StagedWriteInfo => ({
+    payload_hash: 'h', op: 'store', scope: 's', category: 'c', title: 't', content_preview: '', content_chars: 0, expires_at: null,
+    sensitivity, sensitivity_without,
+  })
+  it.each([
+    // the card, the conversation now, the level it is stored at, the one without the conversation
+    ['its own level', card('internal'), 'public', 'internal', ''],
+    ['raised at the stage', card('credentials', 'internal'), 'credentials', 'credentials', 'internal'],
+    ['raised since the stage', card('internal'), 'credentials', 'credentials', 'internal'],
+    ['raised at the stage and since', card('personal', 'internal'), 'credentials', 'credentials', 'internal'],
+    ['an update card of an older release', card(''), 'credentials', '', ''],
+  ])('%s', (_name, staged, conversation, level, without) => {
+    expect(cardLevel(staged, conversation)).toEqual({ level, without })
+  })
 })
 
 describe('lastTurn', () => {

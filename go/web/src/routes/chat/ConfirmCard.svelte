@@ -19,9 +19,11 @@
   // (confirm_ttl) and the retention ticker evicts it — no discard endpoint.
   import { toApiError } from '../../lib/api'
   import { confirmWrite } from '../../lib/chat/api'
+  import { cardLevel } from '../../lib/chat/status'
   import type { StagedWriteInfo } from '../../lib/chat/types'
 
-  let { staged }: { staged: StagedWriteInfo } = $props()
+  // conversation is the level the chat has reached (conversationLevel).
+  let { staged, conversation }: { staged: StagedWriteInfo; conversation: string } = $props()
 
   type Phase = 'open' | 'confirming' | 'confirmed' | 'dismissed' | 'failed'
   let phase = $state<Phase>('open')
@@ -30,6 +32,12 @@
   // D-W6c: the card carries both forms — a staged NEW block (op 'store') and
   // a staged field-level update (op 'update', with the hash-bound field list).
   const isUpdate = $derived(staged.op === 'update')
+
+  // The level the block is stored at (issue #750); the server's answer names it
+  // once the write is confirmed.
+  let storedAt = $state('')
+  const at = $derived(cardLevel(staged, conversation))
+  const level = $derived(storedAt || at.level)
 
   const expiry = $derived.by(() => {
     if (!staged.expires_at) return 'never expires'
@@ -43,6 +51,7 @@
     try {
       const res = await confirmWrite(staged.payload_hash)
       resultText = `${isUpdate ? 'updated' : 'saved'}: ${res.block.title} (${res.block.id.slice(0, 8)}…)`
+      storedAt = res.block.sensitivity ?? ''
       phase = 'confirmed'
     } catch (err) {
       const e = toApiError(err)
@@ -64,13 +73,16 @@
   </div>
   <div class="meta">
     <span>scope <b>{staged.scope}</b></span>
-    {#if staged.sensitivity}<span>sensitivity <b>{staged.sensitivity}</b></span>{/if}
+    {#if level}<span>sensitivity <b>{level}</b></span>{/if}
     {#if isUpdate && staged.update_fields?.length}
       <span>changes <b>{staged.update_fields.join(', ')}</b></span>
     {/if}
     {#if staged.content_chars > 0}<span>{staged.content_chars} chars</span>{/if}
     <span class="hash" title={staged.payload_hash}>{staged.payload_hash.slice(0, 12)}…</span>
   </div>
+  {#if at.without && level !== at.without}
+    <div class="raised">The level of this conversation; without it the block would be at <b>{at.without}</b>.</div>
+  {/if}
   {#if staged.content_preview}
     <pre class="preview">{staged.content_preview}</pre>
   {/if}
@@ -144,6 +156,9 @@
   .meta b {
     color: var(--text-dim);
     font-weight: var(--fw-semibold);
+  }
+  .raised {
+    color: var(--text-dim);
   }
   .hash {
     margin-left: auto;
