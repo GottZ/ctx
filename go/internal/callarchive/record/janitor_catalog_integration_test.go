@@ -22,6 +22,7 @@ type catalogFixture struct {
 	*fixture
 	asked  []time.Time // DropPacked was asked for
 	answer error
+	beside func(ctx context.Context) error // runs while DropPacked does
 }
 
 func day(ago int) time.Time {
@@ -42,6 +43,11 @@ func newCatalogFixtureEvery(t *testing.T, every time.Duration, withDirectory boo
 			f.asked = append(f.asked, d)
 			if f.answer != nil {
 				return f.answer
+			}
+			if f.beside != nil {
+				if err := f.beside(ctx); err != nil {
+					return err
+				}
 			}
 			// What the drop of a packed day does to the table (cold.Drop).
 			if _, err := f.pool.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'cold', cold_at = now() WHERE range_start = $1 AND state = 'packed'`, d); err != nil {
@@ -322,6 +328,22 @@ func TestJanitorDropsOneDayAtATime(t *testing.T) {
 		t.Errorf("the longest a deletion waited is %s, want about %s", waited, record.LockWait*9/10)
 	}
 	if left := f.ages(t); !slices.Equal(left, []int{3}) || s.ChunksDropped != 3 {
+		t.Errorf("left %v, %+v", left, s)
+	}
+}
+
+// TestJanitorGoesOnBehindADayThatIsGone: a day that somebody else dropped after
+// the janitor listed it is nothing to wait for, so the days behind it go in the
+// same run.
+func TestJanitorGoesOnBehindADayThatIsGone(t *testing.T) {
+	f := newCatalogFixture(t, true, 60, 50, 40, 3)
+	testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60)})
+	f.beside = func(ctx context.Context) error {
+		_, err := f.pool.Exec(ctx, `SELECT drop_chunks('context_call_archive', newer_than => $1::timestamptz, older_than => $1::timestamptz + interval '1 day')`, day(50))
+		return err
+	}
+	f.setPolicy(func(p *record.Policy) { p.RetentionDays = 30 })
+	if s, left := f.janitor(t), f.ages(t); !slices.Equal(left, []int{3}) || s.ChunksDropped != 2 || s.DropsSkipped != 0 || s.DaysKept != 0 {
 		t.Errorf("left %v, %+v", left, s)
 	}
 }

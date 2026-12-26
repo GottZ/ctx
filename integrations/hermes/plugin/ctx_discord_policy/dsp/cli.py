@@ -180,6 +180,8 @@ def _withdrawal_lines(root: Path) -> list[str]:
     start = gateway_start(root)
     running = ledger.running_check(led, __version__, start.pid, start.started_at)
     trouble = ledger.check_trouble(led) if running else {}
+    # what the record says of the last check is of an earlier one where that could not be recorded, or none ran
+    outdated = running and not ledger.record_holds(hermes_api.plugin_data_dir(root), 4 * withdraw.INTERVAL)
     restart = "after the next gateway restart" if start.pid is not None else "once the gateway starts"
     if not config.setting(root, withdraw.SETTING):
         state = f"off ({withdraw.SETTING})"
@@ -187,13 +189,14 @@ def _withdrawal_lines(root: Path) -> list[str]:
         state = f"NOT WORKING: the plugin's record {ledger.FILENAME} {unreadable}; {keep}"
     elif start.unnamed:
         state = f"NOT KNOWN: {start.unnamed}"
+    elif outdated:
+        before = f". The last one recorded failed ({trouble['failed']})" if "failed" in trouble else ""
+        state = (f"NOT KNOWN: the gateway's last check could not be recorded in {ledger.FILENAME} (is the disk full, or the "
+                 f"plugin's folder not the gateway's to write?), or none ran for {4 * withdraw.INTERVAL:.0f} s; {keep}. The "
+                 f"gateway's log has the reason{before}")
     elif "failed" in trouble:
         state = (f"NOT WORKING: the gateway's last check failed ({trouble['failed']}); {keep}. It checks every "
                  f"{withdraw.INTERVAL:.0f} s, and its log has the details")
-    elif running and not ledger.record_holds(hermes_api.plugin_data_dir(root), 4 * withdraw.INTERVAL):
-        state = (f"NOT KNOWN: the gateway's last check could not be recorded in {ledger.FILENAME} (is the disk full, or the "
-                 f"plugin's folder not the gateway's to write?), or none ran for {4 * withdraw.INTERVAL:.0f} s; {keep}. The "
-                 "gateway's log has the reason")
     elif ledger.armed(led, __version__) and running:
         state = (f"on (the gateway checks every {withdraw.INTERVAL:.0f} s and after members' messages; not under "
                  "plugins.isolation: host)")
@@ -204,7 +207,8 @@ def _withdrawal_lines(root: Path) -> list[str]:
     else:
         state = f"on from the next apply of this version, {restart}"
     lines = [says + state]
-    lines += [f"  server {guild_id}: NOT taken out, its members are still let in: {why}"
+    left = "not taken out at the last check recorded" if outdated else "NOT taken out, its members are still let in"
+    lines += [f"  server {guild_id}: {left}: {why}"
               for guild_id, why in sorted(trouble.get("left", {}).items())]
     for guild_id, record in sorted(ledger.withdrawn(led).items()):
         if guild_id in ledger.let_in(led):

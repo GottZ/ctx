@@ -71,7 +71,9 @@ import stat
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Mapping, Optional
 
 from .plain import plain_key
@@ -740,11 +742,13 @@ class View:
                      sorted((k, v) for k, v in self.environment.items() if is_gate(k) or k in named)))
 
 
-def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], settled: bool, names: Iterable[str]) -> list[View]:
+def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], settled: bool, names: Iterable[str],
+          given: Mapping[str, str] = MappingProxyType({})) -> list[View]:
     """Every :class:`View` the bot profile at ``home`` can be decided by: the ones of the gateway that runs (``running``; none
     without one), by what it holds and, where it reads ``.env`` again, with the file as it is now; and the next gateway's,
     with the environment that one (``pid``; None: this process) was started with, or with the one it has, which it hands to a
-    gateway it starts itself. ``settled``: no ``.env`` has changed since the running one started. ``names``: what else in an
+    gateway it starts itself. ``given``: the gates of the environment the last one was started with, where none runs: the next
+    is started with them, too. ``settled``: no ``.env`` has changed since the running one started. ``names``: what else in an
     environment counts, being named in a file as ``${NAME}``; of two views that differ in nothing that counts one is left.
     Raises ``HermesUnavailable`` where one cannot be told."""
     files = profile_files(home)
@@ -778,7 +782,8 @@ def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], 
             out.append(View(later, {**has.dotenv, **written}, has.how, settled))
     # what config.yaml said once, handed on by the gateway that started this one: Hermes replaces or drops it by the file
     left = {name for name in started if _is_marker(name) or exported_from_config(name, started)}
-    out.append(View({**{name: value for name, value in started.items() if name not in left}, **files}, own, None))
+    next_one = {name: value for name, value in started.items() if name not in left}
+    out += [View({**next_one, **more, **files}, own, None) for more in ({}, given)]
     different: dict[str, View] = {}
     for view in out:
         environment = {k: v for k, v in view.environment.items() if k and "=" not in k and "\0" not in f"{k}{v}"}
@@ -812,6 +817,11 @@ def started_with(pid: int) -> dict[str, str]:
 
 
 _GATES = ("DISCORD_ALLOW", "GATEWAY_ALLOW")          # the start of the names Hermes lets people in by
+
+
+def given_gates(started: Mapping[str, str]) -> dict[str, str]:
+    """What lets people in of the environment ``started`` of a gateway, without what one before it handed on from config.yaml."""
+    return {name: value for name, value in started.items() if is_gate(name) and not exported_from_config(name, started)}
 
 
 def is_gate(name: str) -> bool:
@@ -2708,7 +2718,9 @@ def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
 
 def gateway_lock(home: os.PathLike | str) -> tuple[Optional[bool], Optional[int]]:
     """``home``'s ``gateway.lock``, which a gateway holds as long as it runs: whether a process does (``gateway.status``; a lock
-    answers across containers, where a process id says nothing), None where that cannot be told; and the number of the file."""
+    answers across containers, where a process id says nothing), None where that cannot be told; and the number of the file.
+    That nobody holds the file that is there, or that there is none, does not say that none runs: the one it holds may have
+    been taken away (:func:`last_state`)."""
     path = Path(home) / "gateway.lock"
     try:
         number = path.stat().st_ino
@@ -2739,6 +2751,58 @@ def own_gateway_lock(home: os.PathLike | str) -> Optional[int]:
     except (ImportError, OSError):
         pass
     return None
+
+
+STATE_FILE = "gateway_state.json"
+GATEWAY_FILES = ("gateway.lock", "gateway.pid", STATE_FILE)          # what a gateway leaves in its home
+
+
+def last_state(home: os.PathLike | str) -> tuple[Optional[tuple[Any, Any]], Optional[bool]]:
+    """Of the gateway that wrote ``home``'s :data:`STATE_FILE` last: the process it names (its number, and its start as Hermes
+    writes it: :func:`process_mark`), None where none can be read; and whether it has ended, None where that cannot be told.
+
+    It has where nobody wrote the file for longer than Hermes grants one that runs (``runtime_status_is_stale``): a gateway
+    writes it with each round of its housekeeping, once a minute, and anew where it is gone. The time is the file's own, not the one written in it, which a copy put
+    back keeps; for a file that is not there, that of its folder (:func:`_file_times`). It has at once where the file says
+    "stopped", is as that gateway left it, and ``gateway.pid`` is gone, too. A process seen or not seen here says nothing: it
+    can be one of another container."""
+    path = Path(home) / STATE_FILE
+    try:
+        from gateway.status import runtime_status_is_stale
+
+        changed = max(_file_times(path)) / 1e9
+        ended = bool(runtime_status_is_stale({"updated_at": datetime.fromtimestamp(changed, timezone.utc).isoformat()}))
+    except (ImportError, OSError, ValueError):
+        return None, None
+    try:
+        said = json.loads(path.read_text(encoding="utf-8-sig"))
+        process = said["pid"], said.get("start_time")
+        stopped = said.get("gateway_state") == "stopped" and \
+            abs(datetime.fromisoformat(said["updated_at"]).timestamp() - changed) < MARGIN
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, ended
+    return process, ended or stopped and absent(Path(home) / "gateway.pid")
+
+
+def absent(path: os.PathLike | str) -> bool:
+    """Whether nothing is there; False also where that cannot be told, which ``Path.exists`` answers like a missing file."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def process_mark(pid: int) -> Any:
+    """When process ``pid`` started, as Hermes writes it into a gateway's files; None where it does not say."""
+    try:
+        from gateway.status import get_process_start_time
+
+        return get_process_start_time(int(pid))
+    except Exception:
+        return None
 
 
 def system_start() -> Optional[str]:
