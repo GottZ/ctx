@@ -18,8 +18,10 @@
   back at all when a link had the place of a database and Hermes was stopped at that moment.
 - A database that comes back where a file or a link is here (repositories): the project goes to a new folder. Hermes
   stopped the return with an error before, and through a link the database went into the folder the link leads to.
-- When somebody put a folder in the place of a database after a stop, the message names the version from before with its
-  log (repositories, databases that are in the last commit).
+- When somebody put something else in the place of a database after a stop (a folder, a link, a text), the message names
+  the version from before with its log (repositories, databases that are in the last commit).
+- What a link that arrived leads to is left alone when the return is taken back. An empty file, or an old copy of the
+  log, could be removed there.
 - A LevelDB or RocksDB database that is new here arrives with its `CURRENT` last, and goes on arriving after a stop
   (folders without git).
 - A folder that cannot be read, in a sparse checkout on the other machine, was taken for files git had taken away. What
