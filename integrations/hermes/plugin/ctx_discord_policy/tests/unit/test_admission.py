@@ -1307,9 +1307,12 @@ def test_what_a_secret_source_gives_one_of_them_alone_is_not_known(gateway, monk
     assert (_known(gateway, start=NONE).unsure is None) is ("this process" in source or "both" in source)
 
 
-def test_what_an_op_env_gives_a_variable_that_counts_is_not_known(world, asked, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("reader", ["dotenv_values", "dotenv_loaded_values"])
+def test_what_an_op_env_gives_a_variable_that_counts_is_not_known(world, asked, monkeypatch, reader):  # noqa: F811
+    """By one of Hermes' two readers alone, too: on 0.23.2 only one of them takes the quotes off a name."""
     world.write("default", {**world.read("default"), "allow_all_users": "${A}"})
-    monkeypatch.setattr(hermes_api, "dotenv_values", lambda home, name=".env": {"A": "true"} if name == ".op.env" else {})
+    for name in ("dotenv_values", "dotenv_loaded_values"):
+        monkeypatch.setattr(hermes_api, name, lambda home, file=".env", sets=name == reader: {"A": "true"} if sets and file == ".op.env" else {})
     assert ".op.env sets A" in admission.ask(world.root, {}).unknown and not asked
 
 
