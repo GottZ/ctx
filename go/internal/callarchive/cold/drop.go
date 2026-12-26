@@ -334,7 +334,7 @@ func (r *run) named(ctx context.Context, have *Result, lost map[uuid.UUID]store.
 	if len(lost) == 0 {
 		return nil
 	}
-	orders, err := store.OpenArchiveOrders(ctx, r.Pool, have.ID)
+	orders, err := store.OpenArchiveOrders(ctx, r.Pool, have.ID, have.Generation)
 	if err != nil {
 		return err
 	}

@@ -76,7 +76,7 @@ type coldRow struct {
 // when the error is nil. Rows of a file that is Lost are not handed on; if there
 // is one, that is the error.
 func (w *walker) readCold(ctx context.Context, f coldfile.File, count bool, visit func(coldRow) error) (*coldfile.Whole, error) {
-	orders, err := w.orders(ctx, f.ID)
+	orders, err := w.orders(ctx, &f)
 	if err != nil {
 		return nil, err
 	}
@@ -134,9 +134,11 @@ func (w *walker) owns(scopes []*string) bool {
 	return w.opts.TenantID == "" || !slices.ContainsFunc(scopes, func(s *string) bool { return s == nil || w.owner[*s] != w.opts.TenantID })
 }
 
-func (w *walker) orders(ctx context.Context, id string) (o *store.ArchiveOrders, err error) {
+// orders are the orders for f, which can have been applied since f was listed: then
+// it is not the current generation any more, and its rows are deleted all the same.
+func (w *walker) orders(ctx context.Context, f *coldfile.File) (o *store.ArchiveOrders, err error) {
 	err = pgxdb.Read(ctx, w.pool, pgxdb.At("call archive export: orders"), func(tx pgx.Tx) error {
-		o, err = store.OpenArchiveOrders(ctx, tx, id)
+		o, err = store.OpenArchiveOrders(ctx, tx, f.ID, f.Generation)
 		return err
 	})
 	return o, err
@@ -247,7 +249,7 @@ var errEnough = errors.New("no more rows are asked for")
 func (s *source) Rows(ctx context.Context, frames []int) iter.Seq2[*rows.Raw, error] {
 	return func(yield func(*rows.Raw, error) bool) {
 		err := func() error {
-			orders, err := s.w.orders(ctx, s.whole.ID)
+			orders, err := s.w.orders(ctx, &s.whole.File)
 			if err != nil {
 				return err
 			}

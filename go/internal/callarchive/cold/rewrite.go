@@ -81,7 +81,7 @@ func (w *rewrite) apply(ctx context.Context, res *AppliedFile) error {
 		return err
 	}
 	var err error
-	if w.orders, err = store.OpenArchiveOrders(ctx, w.Pool, w.t.ID); err != nil {
+	if w.orders, err = store.OpenArchiveOrders(ctx, w.Pool, w.t.ID, w.t.Generation); err != nil {
 		return err
 	}
 	if err := w.judge(ctx); err != nil {

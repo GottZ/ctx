@@ -5,6 +5,8 @@ package cold
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -184,5 +186,159 @@ func TestAReaderHoldsNoLockWhileItReadsAFile(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// atQuestion runs fn when a session asks for the erasure orders of a file for the
+// n-th time, or within that question: before the statement that reads the blocks
+// of the orders found. What its reader knows of the catalog is older then.
+type atQuestion struct {
+	n      int
+	within bool
+	fn     func()
+}
+
+func (q *atQuestion) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, "JOIN context_call_archive_erasures e") {
+		blocks := strings.Contains(d.SQL, "covers = 'blocks'")
+		if !blocks {
+			q.n--
+		}
+		if q.n == 0 && blocks == q.within {
+			q.n = -1
+			q.fn()
+		}
+	}
+	return ctx
+}
+
+func (*atQuestion) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestReadersOfAFileThatIsReplaced (L1 of the review of #916): the orders are
+// applied while a reader has the old file, which is still to be read: it was not
+// removed yet, or the reader has a copy of the directory. No row comes out from
+// then on that an applied order names, and every other one does. It is tried at
+// each moment at which the reader asks for orders, for deletions from before it
+// began and for later ones. An export asks once for each group of rows, here a
+// scope, and what is written by then is written.
+func TestReadersOfAFileThatIsReplaced(t *testing.T) {
+	ctx := context.Background()
+	readers := map[string]func(pool *pgxpool.Pool, out *bytes.Buffer, o export.Options) ([]string, error){
+		"export": func(pool *pgxpool.Pool, out *bytes.Buffer, o export.Options) ([]string, error) {
+			if _, err := export.Export(ctx, pool, out, o); err != nil {
+				return nil, err
+			}
+			return exported(t, out.Bytes()), nil
+		},
+		"show": func(pool *pgxpool.Pool, out *bytes.Buffer, o export.Options) ([]string, error) {
+			_, err := export.Show(ctx, pool, out, o, export.ShowOptions{})
+			return listed(out.String()), err
+		},
+	}
+	// Per run of Apply, the scopes that are deleted for it.
+	for what, runs := range map[string][][]string{
+		"some rows":      {{"pk-a", "pk-b"}},
+		"every row":      {{"pk-a", "pk-b", "pk-gone"}},
+		"in two applies": {{"pk-a"}, {"pk-b"}},
+	} {
+		for name, read := range readers {
+			for _, when := range []string{"before", "within", "after"} {
+				before := when != "after"
+				if when == "within" && len(runs) > 1 {
+					continue // a deletion that comes within a question comes behind it
+				}
+				fired := true
+				for n := 1; fired; n++ {
+					t.Run(fmt.Sprintf("%s, %s, deleted %s, question %d", what, name, when, n), func(t *testing.T) {
+						f := newPackFixture(t)
+						ids := f.seed(t, 12) // of pk-a, pk-b, pk-gone, and so on
+						f.showable(t)
+						f.pack(t, testHooks{})
+						packed := f.drop(t, testHooks{})
+						o := export.Options{Since: packDay, Until: packDay.AddDate(0, 0, 1), IncludeCredentials: true, BatchSize: 2, ColdDir: f.dir}
+						o.File.FrameBytes = 1 // a row is out when it is written
+						if len(runs) > 1 {    // the second one removes what the first one left
+							o.ColdDir = t.TempDir()
+							if err := os.CopyFS(o.ColdDir, os.DirFS(f.dir)); err != nil {
+								t.Fatal(err)
+							}
+						}
+						// expected: false for a deleted row.
+						expected := map[string]bool{}
+						for _, id := range ids {
+							expected[id] = true
+						}
+						deletion := func(scopes []string) {
+							for _, scope := range scopes {
+								if scope == "pk-a" { // its rows show a block
+									f.purge(t, scope)
+								} else {
+									f.clear(t, scope)
+								}
+								for i := slices.Index([]string{"pk-a", "pk-b", "pk-gone"}, scope); i < len(ids); i += 3 {
+									expected[ids[i]] = false
+								}
+							}
+						}
+						if before {
+							deletion(runs[0])
+						}
+						var out bytes.Buffer
+						written := map[int]bool{} // scopes
+						fired = false
+						cfg := f.pool.Config()
+						cfg.ConnConfig.Tracer = &atQuestion{n: n, within: when == "within", fn: func() {
+							fired = true
+							_, _ = arcfile.Read(bytes.NewReader(out.Bytes()), arcfile.ReaderOptions{}, func(r *arcfile.Row) error {
+								if i := slices.Index(ids, r.ID()); expected[r.ID()] {
+									written[i%3] = true
+								}
+								return nil
+							})
+							for i, scopes := range runs {
+								if i > 0 || !before {
+									deletion(scopes)
+								}
+								stop := errors.New("stopped behind the COMMIT")
+								if _, err := Apply(ctx, f.options(testHooks{applied: func(step int, _ pgx.Tx) error {
+									if step == 8 && len(runs) == 1 {
+										return stop
+									}
+									return nil
+								}}), ApplyRequest{}); err != nil && !errors.Is(err, stop) {
+									t.Error(err)
+								}
+							}
+							if open := f.openOrders(t); open != 0 {
+								t.Errorf("%d orders are open", open)
+							}
+							if _, err := os.Stat(filepath.Join(o.ColdDir, packed.File)); err != nil {
+								t.Error(err)
+							}
+						}}
+						pool, err := pgxpool.NewWithConfig(ctx, cfg)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer pool.Close()
+						got, err := read(pool, &out, o)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var want []string
+						for i, id := range ids {
+							if expected[id] || written[i%3] {
+								want = append(want, id)
+							}
+						}
+						slices.Sort(got)
+						slices.Sort(want)
+						if !slices.Equal(got, want) {
+							t.Errorf("%d rows came out, not %d; those of %d scopes were written before", len(got), len(want), len(written))
+						}
+					})
+				}
+			}
+		}
 	}
 }

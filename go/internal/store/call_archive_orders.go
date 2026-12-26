@@ -110,17 +110,32 @@ func (o *ArchiveOrders) Taking(r ArchiveRow) []int {
 	return taking
 }
 
-// openOrders are the orders that wait for the file $1.
-const openOrders = ` FROM context_call_archive_erasure_targets g JOIN context_call_archive_erasures e ON e.id = g.erasure_id`
+// openOrders are the orders for generation $2 of the file $1: those that wait, and
+// those that a later generation was written for, which are in that one and not in
+// this. The first ones have an index of their own. For the others the table is asked
+// only when the catalog has a later generation, which one statement sees together
+// with the orders that made it.
+const openOrders = ` FROM (
+    SELECT erasure_id, false AS applied FROM context_call_archive_erasure_targets WHERE archive_id = $1::uuid AND applied_at IS NULL
+    UNION ALL
+    SELECT erasure_id, true FROM context_call_archive_erasure_targets WHERE archive_id = $1::uuid AND applied_generation > $2
+       AND (SELECT c.generation FROM context_call_archive_cold c WHERE c.id = $1::uuid) > $2
+  ) g JOIN context_call_archive_erasures e ON e.id = g.erasure_id`
 
-// OpenArchiveOrders reads the orders that wait for the file archive. An order can
-// name many more blocks than the file shows: of those the file's catalog row does
-// not list nothing is read. Orders and their targets are never taken back or
-// changed, so what they name now they name for good.
-func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string) (*ArchiveOrders, error) {
+// OpenArchiveOrders reads the orders for the file that is this generation of the
+// archive: every row of it that is deleted is one that they take. Who works on
+// the current generation gets the orders that wait. Who still has an older one, or
+// a copy of it, gets those applied since as well: its rows are still in there.
+//
+// An order can name many more blocks than the file shows. Of those that wait only
+// the blocks are read that the catalog lists for the file. That list is the one of
+// the current generation, and has no block any more that went with an applied order;
+// of those orders every block is read. Orders and their targets are never taken
+// back or changed, so what they name now they name for good.
+func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, generation int) (*ArchiveOrders, error) {
 	o := &ArchiveOrders{byBlock: map[uuid.UUID][]int{}}
 	found, err := q.Query(ctx, `SELECT e.id::text, e.covers, coalesce(e.scopes, '{}'), coalesce(e.tenant_id::text, ''), e.as_of`+openOrders+`
-	  WHERE g.archive_id = $1::uuid AND g.applied_at IS NULL ORDER BY e.id`, archive)
+	 ORDER BY e.id`, archive, generation)
 	if err != nil {
 		return nil, fmt.Errorf("store: the orders of a file: %w", err)
 	}
@@ -138,8 +153,7 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string) (*A
 		return o, nil
 	}
 	if found, err = q.Query(ctx, `SELECT e.id::text, u.id`+openOrders+` CROSS JOIN LATERAL (SELECT DISTINCT b.id FROM unnest(e.block_ids) AS b(id)) u
-	  WHERE g.archive_id = $1::uuid AND g.applied_at IS NULL AND e.covers = 'blocks'
-	    AND u.id IN (SELECT unnest(c.block_ids) FROM context_call_archive_cold c WHERE c.id = $1::uuid)`, archive); err != nil {
+	 WHERE e.covers = 'blocks' AND (g.applied OR u.id IN (SELECT unnest(c.block_ids) FROM context_call_archive_cold c WHERE c.id = $1::uuid))`, archive, generation); err != nil {
 		return nil, fmt.Errorf("store: the blocks of a file's orders: %w", err)
 	}
 	var id string

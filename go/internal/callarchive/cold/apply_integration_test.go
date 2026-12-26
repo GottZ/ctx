@@ -758,7 +758,7 @@ func (f *packFixture) wrongOnPurpose(t *testing.T, id string, spoil func(w *rewr
 		t.Fatal(err)
 	}
 	w := &rewrite{run: r, t: file}
-	if w.orders, err = store.OpenArchiveOrders(ctx, f.pool, id); err != nil {
+	if w.orders, err = store.OpenArchiveOrders(ctx, f.pool, id, file.Generation); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.judge(ctx); err != nil {
