@@ -1261,7 +1261,8 @@ What happens then:
 - **The model has one tool, the channel's recent messages** (`policy_channel_history`), under the same rules as in the
   gateway: only where the server allows it, only what the sender and everyone who sees the answer may read, and only of the
   channel the message was written in. The second Hermes does not load this plugin for it, nor any of yours. The tool is one
-  file, which is written into the second Hermes' own folder with its configuration; for as long as an answer is worked on,
+  file, which is written into the second Hermes' own folder with its configuration (beside two that look after the pictures and
+  the memory); for as long as an answer is worked on,
   the plugin lays the snapshot of that message beside it, under the name of the conversation, and takes it away when the
   answer is there. So nothing of your Hermes folder is opened to the second Hermes, it gets no login of the bot, and it
   connects to nothing for it. Where a turn joins messages of several people, the tool says that there is no history.
@@ -1285,10 +1286,15 @@ What happens then:
     provider refused the request with it and answered the one without it, nothing was heard until the time limit, or the
     provider's filter ended the answer. Whoever wrote reads that below the answer, once. Which of several new pictures in one
     message it was is not found out: all of them are left out. After any other failure it is tried again, less and less often:
-    it is left out of the next answer, then of the next 3, of 7 and so on.
-  - *One it has taken* stays, as the reason can be what somebody else wrote. Only the answer that was not to be had with it is
-    without it. Where one message after the other fails with it, it is left out of more and more answers in the same way, and
-    is then tried again by itself, or sooner if somebody sends it again.
+    from the second in a row on it is left out of the next answer, then of the next 3, of 7 and so on.
+  - *One it has taken* stays, as the reason can be what somebody wrote. Only the answer that was not to be had with it is
+    without it. Where one message after the other of the same person fails with it, it is left out of more and more of the
+    answers to that person in the same way, and is then tried again by itself, or sooner if somebody sends it again. Nobody
+    else's answers are without it for that: whoever writes what comes to nothing goes without the pictures, not the others. (A
+    message that got no answer goes along with the next one, so what comes of that counts for both who wrote.) The same holds
+    for a picture that was never taken, for all messages but the one it came with. Only where the provider refuses every
+    request that has somebody's older message and the pictures in it is each answer without them, for as long as Hermes
+    sends that message along.
   - *What says nothing about a picture* (too many requests, a provider that is overloaded or down, a wrong key, no credit, a
     message or a conversation that is too long for the model) does not even do that to one that was taken before; nor does a
     model that is still writing or thinking at the time limit. (A long call of a tool counts as silence, as Hermes does not
@@ -1297,7 +1303,8 @@ What happens then:
   An answer that is without a picture for one of these reasons, or because the folder has no room for it, says so below, or
   the one before said for how many answers; and the model is told as well. Where a conversation is too long with the pictures,
   the answer comes without them, and Hermes shortens the conversation where it is too long without them too; its summary of the older
-  messages holds no pictures.
+  messages holds no pictures. A refusal that reads as if the model took no pictures at all, although it has taken one in this
+  conversation, reaches Hermes without its text, as it would send none any more; what the provider said is in the log.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the
@@ -1495,7 +1502,10 @@ What there is on your machine then:
   that is not certain (above).
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
-  first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
+  first. One that has used up what it may have itself, so that it can start no thread or hold no message any more, ends: whoever
+  waits for an answer from it is asked to try again, the state says so (`why`), and the next one is started at once. What a
+  request to the model leaves in memory is taken away after each request, so many pictures alone do not bring that about.
+  One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are
   counted twice a second, and until then it can use up what a container allows the gateway to start (measured with
   room for 400: up to half a second in which the gateway could start nothing). The number is for each member profile:
