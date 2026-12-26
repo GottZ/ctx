@@ -3,9 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -159,6 +161,9 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 		}
 		cfg := archiveConfig(t, nil)
 		workerEnv(t, dsn) // archiveConfig has set another database's
+		var log bytes.Buffer
+		before := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
 		var rec *record.Recorder
 		func() {
 			run, stop := context.WithCancel(ctx)
@@ -169,6 +174,12 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 			for end := time.Now().Add(60 * time.Second); rec.Stats().LastJanitor == nil && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 			}
 		}()
+		slog.SetDefault(before)
+		// The file is read by the child, not in the server.
+		child, named := strings.Index(log.String(), "the packing process"), strings.Index(log.String(), attempt)
+		if c.setting == "" && named >= 0 || c.setting != "" && (child < 0 || named < child) {
+			t.Errorf("CTX_ARCHIVE_COLD_DIR=%q: the log:\n%s", c.setting, log.String())
+		}
 		var attempts int
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_cold`).Scan(&attempts); err != nil {
 			t.Fatal(err)

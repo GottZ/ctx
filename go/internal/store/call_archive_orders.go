@@ -138,9 +138,10 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, gen
 
 // ArchiveOrdersSince reads the orders that were given after since, for rows of a
 // file that no order can name because the catalog never had it as published. The file
-// was read from the table by since, so such an order has deleted the rows it takes.
-// An older one says nothing of them, whatever its words are: they were in the table
-// after it. blocks are those that the rows show.
+// was read from the table by since, so the rows that such an order takes were there for
+// it to delete. An older one says nothing of them, whatever its words are: they were in
+// the table after it, or it ran while they were read. blocks are those that the rows
+// show.
 func ArchiveOrdersSince(ctx context.Context, q pgxdb.Querier, since time.Time, blocks []uuid.UUID) (*ArchiveOrders, error) {
 	return readArchiveOrders(ctx, q, `(SELECT * FROM context_call_archive_erasures WHERE created_at > $1 AND (covers <> 'blocks' OR block_ids && $2::uuid[])) e`, `u.id = ANY($2::uuid[])`, since, blocks)
 }

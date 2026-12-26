@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -16,9 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/GottZ/ctx/internal/testtree"
@@ -285,6 +288,17 @@ func TestRestoredBesideRowsOfTheDay(t *testing.T) {
 	}
 }
 
+// opening is a disk that says when a file is opened to be read.
+type opening struct {
+	disk
+	now func()
+}
+
+func (o opening) Open(name string) (io.ReadCloser, error) {
+	o.now()
+	return o.disk.Open(name)
+}
+
 // TestWhatAStoppedAttemptLeaves: the finished file of an attempt that a crash has
 // stopped goes when the table has every row of it, or an erasure order that was
 // given since the file was read has taken what it lacks. In every other case, and
@@ -293,55 +307,78 @@ func TestRestoredBesideRowsOfTheDay(t *testing.T) {
 func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 	ctx := context.Background()
 	const every = `DELETE FROM context_call_archive WHERE created_at >= '2026-12-10Z' AND created_at < '2026-12-11Z'`
-	first := func(f *packFixture, name string) string { return filepath.Join(f.dir, name) }
+	path := func(f *packFixture, a attempt) string { return filepath.Join(f.dir, a.file()) }
 	for _, c := range []struct {
 		name          string
-		before, since func(t *testing.T, f *packFixture, file string)
+		before, since func(t *testing.T, f *packFixture, a attempt)
 		says          string // "": the file goes
 		tight         bool
+		reading       func(t *testing.T, f *packFixture) // behind the last row that is read
+		opening       func(t *testing.T, f *packFixture) // when the clearing opens the file
 	}{
 		{name: "nothing"},
-		{name: "a row that came later", since: func(t *testing.T, f *packFixture, _ string) { f.row(t, packDay.Add(time.Hour), 1) }},
-		{name: "an order for some rows", since: func(t *testing.T, f *packFixture, _ string) { f.clear(t, "pk-b") }},
-		{name: "an order over a block", since: func(t *testing.T, f *packFixture, _ string) { f.purge(t, "pk-a") }},
-		{name: "orders for every row", since: func(t *testing.T, f *packFixture, _ string) {
+		{name: "a row that came later", since: func(t *testing.T, f *packFixture, _ attempt) { f.row(t, packDay.Add(time.Hour), 1) }},
+		{name: "an order for some rows", since: func(t *testing.T, f *packFixture, _ attempt) { f.clear(t, "pk-b") }},
+		{name: "an order over a block", since: func(t *testing.T, f *packFixture, _ attempt) { f.purge(t, "pk-a") }},
+		{name: "orders for every row", since: func(t *testing.T, f *packFixture, _ attempt) {
 			for _, scope := range []string{"pk-a", "pk-b", "pk-gone"} {
 				f.clear(t, scope)
 			}
 		}},
 		{name: "every row went without an order", says: "rows_only_here=12 rows=12",
-			since: func(t *testing.T, f *packFixture, _ string) { f.exec(t, every) }},
-		{name: "one row went without an order, beside an order", says: "rows_only_here=1 rows=12", since: func(t *testing.T, f *packFixture, _ string) {
+			since: func(t *testing.T, f *packFixture, _ attempt) { f.exec(t, every) }},
+		{name: "one row went without an order, beside an order", says: "rows_only_here=1 rows=12", since: func(t *testing.T, f *packFixture, _ attempt) {
 			f.clear(t, "pk-b")
 			f.exec(t, `DELETE FROM context_call_archive WHERE id = (SELECT id FROM context_call_archive WHERE scopes = '{pk-a}' AND created_at >= '2026-12-10Z' AND created_at < '2026-12-11Z' LIMIT 1)`)
 		}},
-		{name: "one row was changed", says: "rows_only_here=1 rows=12", since: func(t *testing.T, f *packFixture, _ string) {
+		{name: "one row was changed", says: "rows_only_here=1 rows=12", since: func(t *testing.T, f *packFixture, _ attempt) {
 			f.exec(t, `UPDATE context_call_archive SET sensitivity = 'public' WHERE id = $1::uuid`, f.dayIDs(t)[3])
 		}},
 		// The order would take them by its words. But they came after it, and it has
 		// deleted none of them.
 		{name: "rows went without an order that an older one names", says: "rows_only_here=5 rows=13",
-			before: func(t *testing.T, f *packFixture, _ string) {
+			before: func(t *testing.T, f *packFixture, _ attempt) {
 				f.clear(t, "pk-b")
 				for i := range 5 {
 					f.row(t, packDay.Add(time.Duration(i)*time.Hour), 1)
 				}
 			},
-			since: func(t *testing.T, f *packFixture, _ string) {
+			since: func(t *testing.T, f *packFixture, _ attempt) {
 				f.exec(t, `DELETE FROM context_call_archive WHERE scopes = '{pk-b}'`)
 			}},
-		{name: "a byte of the file is another", says: "cannot be", since: func(t *testing.T, f *packFixture, file string) {
-			b := must(os.ReadFile(first(f, file)))
+		{name: "a byte of the file is another", says: "cannot be", since: func(t *testing.T, f *packFixture, a attempt) {
+			b := must(os.ReadFile(path(f, a)))
 			b[len(b)/2] ^= 1
-			if err := os.WriteFile(first(f, file), b, 0o600); err != nil {
+			if err := os.WriteFile(path(f, a), b, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{name: "the file is cut", says: "cannot be", since: func(t *testing.T, f *packFixture, file string) {
-			if err := os.Truncate(first(f, file), 100); err != nil {
+		{name: "the file is cut", says: "cannot be", since: func(t *testing.T, f *packFixture, a attempt) {
+			if err := os.Truncate(path(f, a), 100); err != nil {
 				t.Fatal(err)
 			}
 		}},
+		{name: "the file is another archive's", says: "cannot be", since: func(t *testing.T, f *packFixture, a attempt) {
+			f.rewrite(t, a, func(h *arcfile.Header, _ *arcfile.Row) bool {
+				if h != nil {
+					h.Archive.ID = uuid.NewString()
+				}
+				return true
+			})
+		}},
+		// Such an order can name a row that came behind it, and that it left.
+		{name: "a deletion came before the file was finished", says: "rows_only_here=4 rows=12",
+			reading: func(t *testing.T, f *packFixture) { f.clear(t, "pk-b") }},
+		// The table has the one again, nothing the other.
+		{name: "a row that an order took comes back while the file is read, another is gone", says: "rows_only_here=1 rows=12",
+			since: func(t *testing.T, f *packFixture, _ attempt) {
+				f.exec(t, `CREATE TABLE kept AS SELECT * FROM context_call_archive WHERE scopes = '{pk-b}' AND created_at >= '2026-12-10Z' AND created_at < '2026-12-11Z' LIMIT 1`)
+				f.clear(t, "pk-b")
+				f.exec(t, `DELETE FROM context_call_archive WHERE id = $1::uuid`, f.dayIDs(t)[0])
+			},
+			opening: func(t *testing.T, f *packFixture) {
+				f.exec(t, `INSERT INTO context_call_archive SELECT * FROM kept ON CONFLICT DO NOTHING`)
+			}},
 		{name: "there is no memory to read it", says: "cannot be", tight: true},
 	} {
 		for _, at := range []int{3, 5} { // the file has its name; the index is in the catalog
@@ -349,22 +386,30 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 				f := newPackFixture(t)
 				f.seed(t, 12)
 				if c.before != nil {
-					c.before(t, f, "")
+					c.before(t, f, attempt{})
 				}
 				var stopped attempt
-				h := testHooks{after: func(n int, a attempt) error { stopped = a; return map[bool]error{true: errDisk}[n == at] },
-					disk: func(d disk) disk { return keeping{d} }}
+				h := testHooks{after: func(n int, a attempt) error {
+					if n == 2 && c.reading != nil {
+						c.reading(t, f)
+					}
+					stopped = a
+					return map[bool]error{true: errDisk}[n == at]
+				}, disk: func(d disk) disk { return keeping{d} }}
 				if _, err := Pack(ctx, f.options(h), packDay); err == nil {
 					t.Fatal("the run did not stop")
 				}
 				if c.since != nil {
-					c.since(t, f, stopped.file())
+					c.since(t, f, stopped)
 				}
 				files, catalog := f.files(t), f.catalog(t)
 				if !slices.Contains(files, stopped.file()) {
 					t.Fatalf("no finished file: %q", files)
 				}
 				o := f.options(testHooks{})
+				if c.opening != nil {
+					o.test.disk = func(d disk) disk { return opening{d, func() { c.opening(t, f) }} }
+				}
 				if c.tight {
 					o.Memory = -1
 				}
@@ -417,6 +462,28 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 		}
 		if got := f.catalog(t); len(got) != 1 {
 			t.Errorf("the catalog has lost the attempt: %q", got)
+		}
+	})
+	t.Run("in a place that is retired, and its files were moved to the new one", func(t *testing.T) {
+		f := newPackFixture(t)
+		f.seed(t, 4)
+		var stopped attempt
+		h := testHooks{after: func(n int, a attempt) error { stopped = a; return map[bool]error{true: errDisk}[n == 5] }, disk: func(d disk) disk { return keeping{d} }}
+		if _, err := Pack(ctx, f.options(h), packDay); err == nil {
+			t.Fatal("the run did not stop")
+		}
+		f.exec(t, `UPDATE context_call_archive_stores SET retired_at = now()`)
+		f.exec(t, `DELETE FROM context_call_archive WHERE id = ANY($1::uuid[])`, f.dayIDs(t)[1:])
+		old := f.dir
+		f.dir = testtree.Scratch(t)
+		if err := os.Rename(filepath.Join(old, stopped.file()), filepath.Join(f.dir, stopped.file())); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Pack(ctx, f.options(testHooks{}), packDay); err == nil || !strings.Contains(err.Error(), stopped.file()) {
+			t.Errorf("%v", err)
+		}
+		if got := f.files(t); !slices.Equal(got, []string{stopped.file()}) || len(f.catalog(t)) != 1 {
+			t.Errorf("three of four rows were in the file alone: files %q, catalog %q", got, f.catalog(t))
 		}
 	})
 }

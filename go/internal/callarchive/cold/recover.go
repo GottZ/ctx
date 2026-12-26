@@ -144,10 +144,16 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 		return fmt.Errorf("call archive: stopped attempts: %w", err)
 	}
 	for _, a := range stopped {
+		if stays, e := r.stays(ctx, p, a.attempt, a.read); e != nil {
+			return errors.Join(err, e)
+		} else if stays {
+			continue
+		}
 		if a.elsewhere != "" {
 			slog.Warn("call archive: a packing attempt stopped in a place that is retired; these files there, if they exist, can be the only copy of rows of that day: when the table has them, remove the files, and then its row in context_call_archive_cold", "place", a.elsewhere, "files", a.names(), "id", a.archive)
-			// Nothing removes a file there. A day without a row is not packed, so
-			// nothing takes the attempt's place either.
+			// Nothing removes a file there; one that was brought here since has been
+			// asked for. A day without a row is not packed, so nothing takes the
+			// attempt's place either.
 			var some bool
 			if a.start.Equal(r.start) {
 				if e := r.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, r.start, r.end).Scan(&some); e != nil {
@@ -157,10 +163,6 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 			if !some {
 				continue
 			}
-		} else if stays, e := r.stays(ctx, p, a.attempt, a.read); e != nil {
-			return errors.Join(err, e)
-		} else if stays {
-			continue
 		}
 		published, e := discard(ctx, r.Pool, p, a.attempt)
 		err = errors.Join(err, e)
@@ -191,7 +193,7 @@ func (r *run) stays(ctx context.Context, p *place, a attempt, read *time.Time) (
 	case err != nil:
 		slog.Warn("call archive: the finished file of a stopped packing attempt stays: what it holds cannot be told, so it can be the only copy of its day", append(about, "error", err)...)
 	case only > 0:
-		slog.Warn("call archive: the finished file of a stopped packing attempt stays: it has rows that the table does not have as they are in the file and that no later erasure order names, so it can be the only copy of them. Was the database restored from a dump? If they are to go, remove the files by hand",
+		slog.Warn("call archive: the finished file of a stopped packing attempt stays: it has rows that the table does not have as they are in the file and that no later erasure order names, so it can be the only copy of them. Was the database restored from a dump? If not, they were deleted while the day was packed, or without an order: remove the files by hand",
 			append(about, "rows_only_here", only, "rows", all)...)
 	default:
 		return false, nil
@@ -212,7 +214,11 @@ func (r *run) onlyHere(ctx context.Context, a attempt, read *time.Time) (only, a
 	if r.Memory < 0 {
 		return 0, 0, errors.New("the container leaves less memory beside the server (its limit less GOMEMLIMIT) than reading a file takes")
 	}
-	idx, inFile, lost, err := r.rowsOf(ctx, a.file())
+	inTable, err := r.idsInTable(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	idx, inFile, lost, err := r.rowsOf(ctx, a.file(), inTable)
 	if err != nil {
 		return 0, 0, err
 	}

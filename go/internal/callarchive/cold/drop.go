@@ -179,7 +179,11 @@ const dumpFails = "would fail over a day that leaves the table"
 // readFile is step 1: it reads the day's file whole (rowsOf). What is wrong with
 // the file goes into the catalog.
 func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow, map[uuid.UUID]store.ArchiveRow, error) {
-	idx, inFile, lost, err := r.rowsOf(ctx, have.File)
+	inTable, err := r.idsInTable(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("call archive: %w", err)
+	}
+	idx, inFile, lost, err := r.rowsOf(ctx, have.File, inTable)
 	var path *fs.PathError
 	switch {
 	case ctx.Err() != nil:
@@ -201,20 +205,25 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 	return inFile, lost, nil
 }
 
-// rowsOf reads the file name of the day whole and returns its index, its rows, and
-// of those that the table does not have what an order would go by. The rows of the
-// table that the file has are still to be held against it (compare).
-func (r *run) rowsOf(ctx context.Context, name string) (*arcfile.Index, map[uuid.UUID]fileRow, map[uuid.UUID]store.ArchiveRow, error) {
+// idsInTable are the ids of the day's rows in the table.
+func (r *run) idsInTable(ctx context.Context) (map[uuid.UUID]bool, error) {
 	inTable := map[uuid.UUID]bool{}
 	ids, err := r.Pool.Query(ctx, `SELECT t.id FROM context_call_archive t WHERE `+inRange, r.start, r.end)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("the rows of the day: %w", err)
+		return nil, fmt.Errorf("the rows of the day: %w", err)
 	}
 	var id uuid.UUID
 	if _, err := pgx.ForEachRow(ids, []any{&id}, func() error { inTable[id] = true; return nil }); err != nil {
-		return nil, nil, nil, fmt.Errorf("the rows of the day: %w", err)
+		return nil, fmt.Errorf("the rows of the day: %w", err)
 	}
+	return inTable, nil
+}
 
+// rowsOf reads the file name of the day whole and returns its index, its rows, and
+// of those that are not inTable what an order would go by. The rows of the table that
+// the file has are still to be held against it (compare). The errors are those of the
+// file.
+func (r *run) rowsOf(ctx context.Context, name string, inTable map[uuid.UUID]bool) (*arcfile.Index, map[uuid.UUID]fileRow, map[uuid.UUID]store.ArchiveRow, error) {
 	f, err := r.place.Open(name)
 	if err != nil {
 		return nil, nil, nil, err
