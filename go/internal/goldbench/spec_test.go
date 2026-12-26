@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/backends"
 )
 
 // TestSpecConfigParse pinnt die strikte Dekodierung: unbekannte Felder,
@@ -96,7 +98,7 @@ func TestResolveDrafterSHA(t *testing.T) {
 func TestEnvStampSpec(t *testing.T) {
 	srv := fakeChatServer(t)
 	defer srv.Close()
-	base := Config{DataDir: testDataDir(t), Endpoint: srv.URL, Model: "fake-model", N: 1, Concurrency: 3, Seed: 1, TimeoutSec: 30, TempOverride: -1}
+	base := Config{DataDir: testDataDir(t), Endpoint: srv.URL, Trust: backends.TrustFull, Model: "fake-model", N: 1, Concurrency: 3, Seed: 1, TimeoutSec: 30, TempOverride: -1}
 
 	// ROT-Referenz: ohne Flag keine Felder.
 	rep, err := Run(context.Background(), base)

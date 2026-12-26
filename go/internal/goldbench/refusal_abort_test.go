@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/clientkey"
 	"github.com/GottZ/ctx/internal/llm"
 )
@@ -66,7 +67,7 @@ func TestGoldbenchRunStopsOnARefusedRedirect(t *testing.T) {
 			}))
 			t.Cleanup(home.Close)
 
-			cfg := Config{Endpoint: home.URL, Model: "m", APIKey: key, Concurrency: 1, Seed: 1, TimeoutSec: 5, TempOverride: -1}
+			cfg := Config{Endpoint: home.URL, Trust: backends.TrustFull, Model: "m", APIKey: key, Concurrency: 1, Seed: 1, TimeoutSec: 5, TempOverride: -1}
 			jobs, runs := refusalJobs(5, false, 0)
 			err := executeJobs(context.Background(), cfg, jobs, runs, nil)
 
@@ -105,7 +106,7 @@ func TestGoldbenchRunStopsOnARefusedRedirectWithWorkers(t *testing.T) {
 	t.Cleanup(home.Close)
 
 	const cases = 200
-	cfg := Config{Endpoint: home.URL, Model: "m", Concurrency: 4, Seed: 1, TimeoutSec: 5, TempOverride: -1}
+	cfg := Config{Endpoint: home.URL, Trust: backends.TrustFull, Model: "m", Concurrency: 4, Seed: 1, TimeoutSec: 5, TempOverride: -1}
 	jobs, runs := refusalJobs(cases, false, 0)
 	err := executeJobs(context.Background(), cfg, jobs, runs, nil)
 
@@ -147,7 +148,7 @@ func TestGoldbenchRunStopsOnARefusedRedirectOfALaterSample(t *testing.T) {
 	}))
 	t.Cleanup(home.Close)
 
-	cfg := Config{Endpoint: home.URL, Model: "m", APIKey: "0f1e2d3c4b5a69788796a5b4c3d2e1f0", Concurrency: 1,
+	cfg := Config{Endpoint: home.URL, Trust: backends.TrustFull, Model: "m", APIKey: "0f1e2d3c4b5a69788796a5b4c3d2e1f0", Concurrency: 1,
 		Seed: seed, Samples: 2, TimeoutSec: 5, TempOverride: -1}
 	jobs, runs := refusalJobs(3, true, 0.7)
 	err := executeJobs(context.Background(), cfg, jobs, runs, nil)

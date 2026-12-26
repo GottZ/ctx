@@ -17,10 +17,11 @@ Export-Shims (`bench_exports.go` in `internal/dream`, `internal/llm`,
 # Voller Lauf gegen ein Modell
 go run ./cmd/ctx-goldbench \
   -endpoint https://api.example.com -model my-model \
+  -trust public -sensitivity public \
   -axes all -concurrency 8 -out report.json -md report.md
 
 # Schneller Teil-Lauf: 25 Fälle pro Achse, zwei Achsen
-go run ./cmd/ctx-goldbench -endpoint http://127.0.0.1:8080 -model qwen3.5:9b \
+go run ./cmd/ctx-goldbench -endpoint http://127.0.0.1:8080 -model qwen3.5:9b -trust full-trust \
   -axes rerank,synthesis -n 25
 
 # Datenvalidierungs-Smoke ohne HTTP
@@ -32,6 +33,8 @@ go run ./cmd/ctx-goldbench -dry-run -axes all
 | `-data` | `bench/goldbench/data` (Repo-Root) | Verzeichnis der Gold-Dateien (`<achse>.jsonl`) |
 | `-endpoint` | — | OpenAI-kompatible Basis-URL oder volle `/v1/chat/completions`-URL |
 | `-model` | — | Modellname im Request-Body |
+| `-trust` | — | Vertrauen des Endpoints wie bei einer Zeile des Backend-Pools (`full-trust`, `no-credentials`, `non-personal`, `public`); Pflicht außer bei `-dry-run`. Liegt ein Fall über der Stufe, die es zulässt, endet der Lauf vor dem ersten Call und sendet nichts |
+| `-sensitivity` | `credentials` | Stufe der Fälle, die kein eigenes Feld `sensitivity` tragen. Der Bench kennt weder Block noch Scope eines Falls, also sagt der Betreiber, was der Datensatz ist: der anonymisierte aus ctx-bench ist `public`, einer aus eigenen Blöcken nicht |
 | `-api-key` | env `GOLDBENCH_API_KEY` | Bearer-Token (optional) |
 | `-axes` | `all` | CSV-Achsenliste oder `all` |
 | `-n` | `0` | Limit pro Achse (0 = alle; Sampling deterministisch per Seed) |

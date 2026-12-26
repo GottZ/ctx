@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/clientkey"
 )
 
@@ -47,9 +48,13 @@ var chatNames = clientkey.Names{Client: "ctx-goldset", BaseURL: "the base_url of
 // separate from internal/llm: this tool must not be able to pick up a runtime
 // backend switch and silently send private block content somewhere else.
 // For the same reason Ask follows a redirect only within the origin of URL.
+//
+// Trust is the backend row's: Ask sends nothing above the level it admits
+// (level.go), and a client assembled without one admits nothing.
 type ChatClient struct {
 	URL       string
 	Model     string
+	Trust     backends.Trust
 	ExtraBody map[string]json.RawMessage
 	HTTP      *http.Client
 }
@@ -76,6 +81,7 @@ func NewChatClient(b Backend, model string, timeout time.Duration) (*ChatClient,
 	return &ChatClient{
 		URL:       strings.TrimSuffix(b.BaseURL, "/") + chatPath,
 		Model:     model,
+		Trust:     backends.Trust(b.Trust),
 		ExtraBody: extra,
 		HTTP:      &http.Client{Timeout: timeout},
 	}, nil
@@ -86,8 +92,13 @@ type chatMessage struct {
 	Content string `json:"content"`
 }
 
-// Ask sends one completion and returns the trimmed first choice.
-func (c *ChatClient) Ask(ctx context.Context, system, user string, maxTokens int, temperature float64) (string, error) {
+// Ask sends one completion and returns the trimmed first choice. level is the
+// highest effective level of what user shows (Levels.Of); above the backend's
+// trust nothing is sent (ErrAboveTrust).
+func (c *ChatClient) Ask(ctx context.Context, level backends.Sensitivity, system, user string, maxTokens int, temperature float64) (string, error) {
+	if err := admit(c.Trust, level); err != nil {
+		return "", err
+	}
 	body := map[string]any{
 		"model":       c.Model,
 		"messages":    []chatMessage{{Role: "system", Content: system}, {Role: "user", Content: user}},

@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/jsonl"
 )
@@ -55,6 +56,9 @@ type Case struct {
 	LabelQuality string          `json:"label_quality"`
 	Source       string          `json:"source"`
 	License      string          `json:"license"`
+	// Sensitivity ist die Stufe des Falltexts (public | internal | personal |
+	// credentials); leer gilt Config.Sensitivity.
+	Sensitivity backends.Sensitivity `json:"sensitivity,omitempty"`
 }
 
 // Config steuert einen Benchmark-Lauf. Die Felder spiegeln die CLI-Flags von
@@ -130,6 +134,14 @@ type Config struct {
 	// Body-ID → Fassung, dasselbe Objekt wie prompts eines model_map-Eintrags.
 	// nil = jede Achse sendet den Body, kein Stempel im Report.
 	PromptVariants map[string]string
+	// Trust ist das Vertrauen des Endpoints und Sensitivity die Stufe der
+	// Fälle, die keine eigene tragen (leer = credentials, wie ein Block ohne
+	// Einstufung). Der Endpoint ist keine Zeile des Backend-Pools und die Fälle
+	// sind keine Blöcke der Datenbank, also nennt beides der Betreiber; die
+	// Regel ist die jedes anderen Aufrufs (backends.Trust.Allows): liegt ein
+	// Fall darüber, endet der Lauf vor dem ersten Call (ErrAboveTrust).
+	Trust       backends.Trust
+	Sensitivity backends.Sensitivity
 }
 
 // GenStamp ist der Engine-Stempel eines Dump-Records (design/02 §3.3 `gen`).
