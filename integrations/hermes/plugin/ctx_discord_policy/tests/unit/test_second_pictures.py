@@ -4,9 +4,11 @@ the places it does; with a real one: ``tests/second_hermes/test_refused_pictures
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -17,10 +19,21 @@ from unit.test_second_brings import ANN, BEN, facts, marked, second  # noqa: F40
 from unit.test_second_hermes import running, said, world  # noqa: F401  (fixtures)
 
 from dsp.broker.turns import REFUSALS
-from dsp.second import attachments, history_tool, leftovers, pictures, profiles, relay
+from dsp.second import attachments, history_tool, leftovers, memory, pictures, profiles, relay
 
 posix = pytest.mark.skipif(os.name != "posix", reason="links as POSIX has them")
-A, B, C = ("data:image/png;base64," + letter * 400 for letter in "ABC")
+
+
+def chunk(kind, data):
+    return len(data).to_bytes(4, "big") + kind + data + b"crc!"
+
+
+def png(*sizes, colours=2, more=b""):
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunk(b"IHDR", struct.pack(">IIBBBBB", *size, 8, colours, 0, 0, 0)) for size in sizes) + chunk(
+        b"tEXt", b"IDAT" + more) + chunk(b"IDAT", b"") + chunk(b"IEND", b"")
+
+
+A, B, C = ("data:image/png;base64," + base64.b64encode(png((9, 9), more=letter * 215)).decode() for letter in (b"A", b"B", b"C"))
 
 
 class Refused(Exception):
@@ -1667,3 +1680,201 @@ def test_half_for_new_pictures_and_all_for_those_on_their_way(tmp_path):
     assert space.room == (50_000_000 - space.has) // attachments.KEPT
     run.with_name("run.limit.json").write_text("spoiled", encoding="utf-8")
     assert (attachments.space(run).room, attachments.space(run).spare) == (0, 0)
+
+
+# ── a picture that Hermes would have to unpack, to make it smaller ───────────────────────────────────
+
+ALPHA = 12_000                      # what every picture below takes for that, unless a test says otherwise
+
+
+@pytest.fixture
+def unpacking(monkeypatch, called):
+    """A provider that refuses pictures as too large. ``room``: how much there is left in this process. ``takes``: a picture."""
+    called.reason, called.retryable = "image_too_large", False
+    there = SimpleNamespace(room=4 * ALPHA, takes={}, asked=[])
+
+    def room_for(size, beside=0):
+        there.asked.append(beside)
+        return beside <= there.room
+    monkeypatch.setattr(pictures, "unpacks", lambda data: there.takes.get(data.decode(), ALPHA))
+    monkeypatch.setattr(memory, "room_for", room_for)
+    return there
+
+
+def test_what_does_not_fit_is_not_unpacked_and_whoever_sent_it_reads_so(tmp_path, unpacking):
+    """All of a request together: Hermes unpacks one after the other, and nobody can stop it."""
+    hermes = Hermes(tmp_path, refusing())
+    unpacking.room = 3 * ALPHA - 1
+    answer = hermes.ask("look", A, B, C)
+    assert answer.startswith("fine") and "3 pictures in this conversation are too large for the model" in answer
+    assert "one at a time" in answer and unpacking.asked == [3 * ALPHA]
+    assert [len(urls(sent)) for sent in hermes.sent] == [3, 0] and "You are asked without them" in words(hermes.sent[-1])
+    assert hermes.ask("and now") == "fine" and urls(hermes.sent[0]) == [] and len(unpacking.asked) == 1
+    hermes.ask("again", A)                              # it is there twice then, and that does: Hermes gets to do it
+    assert unpacking.asked[1:] == [2 * ALPHA]
+
+
+def test_the_same_picture_twice_is_unpacked_twice(tmp_path, unpacking):
+    unpacking.room = 2 * ALPHA - 1
+    answer = Hermes(tmp_path, refusing()).ask("look", A, A)
+    assert "A picture in this conversation is too large for the model" in answer and "it again with fewer pixels" in answer
+
+
+@pytest.mark.parametrize("why", ["it is not known", "it never ends"])
+def test_one_of_which_nobody_can_say_how_much_it_takes_does_not_fit(tmp_path, unpacking, monkeypatch, why):
+    hermes = Hermes(tmp_path, refusing())
+    unpacking.room = float("inf")
+    monkeypatch.setattr(pictures, "unpacks", lambda data: float("inf"))
+    if why == "it is not known":
+        monkeypatch.setattr(pictures.Turn, "unpacks", property(lambda self: {}, lambda self, value: None), raising=False)
+    assert "too large for the model" in hermes.ask("look", A) and not unpacking.asked
+
+
+@pytest.mark.parametrize("reason, asks", [("image_too_large", True), ("payload_too_large", True), ("rate_limit", False),
+                                          ("multimodal_tool_content_unsupported", False)])
+def test_it_is_only_asked_where_hermes_would_unpack_them(tmp_path, unpacking, called, reason, asks):
+    called.reason, called.retryable = reason, reason == "payload_too_large"
+    unpacking.room = 0
+    Hermes(tmp_path, refusing(status=None if reason == "payload_too_large" else 400)).ask("look", A)
+    assert bool(unpacking.asked) is asks
+
+
+def refused(plugin, conversation, turn_id, *pictures_):
+    """A request with pictures that the provider refuses, up to what Hermes hears of it: None where it unpacks them."""
+    turn = {"session_id": conversation, "turn_id": turn_id, "provider": "p", "base_url": "u", "model": "m"}
+    asked, error = {"messages": [user("look", *pictures_)]}, Refused(400)
+
+    def fails(_request):
+        raise error
+    plugin.request(request=asked, api_call_count=1, **turn)
+    with pytest.raises(Refused):
+        plugin.execution(request=asked, next_call=fails, api_call_count=1, **turn)
+    return plugin.classify(error=error, status_code=400), asked, turn
+
+
+def test_what_others_are_unpacking_counts_until_they_are_done(tmp_path, unpacking):
+    """And a picture for which there is no room beside that is left out of this one answer: it may be there with the next."""
+    plugin = pictures.Pictures(tmp_path, lambda: {"pictures": 1})
+    unpacking.room = 2 * ALPHA - 1
+    first, asked, turn = refused(plugin, "one", "t1", A)
+    assert first is None
+    second, other, its = refused(plugin, "two", "t2", B)
+    assert second == {"reason": "image_corrupt"} and unpacking.asked == [ALPHA, 2 * ALPHA]
+    other["messages"][0]["content"].pop()
+    plugin.request(request=other, api_call_count=1, **its)
+    plugin.execution(request=other, next_call=lambda _: good(), api_call_count=1, **its)
+    said_ = plugin.answer(response_text="fine", turn_id="t2")
+    assert "just now" in said_ and "too large" not in said_
+    plugin.end(turn_id="t2")
+    plugin.request(request=asked, api_call_count=1, **turn)         # the first one is done, and Hermes sends what came of it
+    assert refused(plugin, "two", "t3", B)[0] is None
+
+
+@pytest.mark.parametrize("ends", [lambda plugin: plugin.end(turn_id="t1"),
+                                  lambda plugin: plugin.request(request={"messages": [user("x")]}, session_id="one", turn_id="t9")])
+def test_a_turn_that_is_over_holds_no_room(tmp_path, unpacking, ends):
+    plugin = pictures.Pictures(tmp_path, lambda: {"pictures": 1})
+    unpacking.room = ALPHA
+    assert refused(plugin, "one", "t1", A)[0] is None
+    ends(plugin)
+    assert refused(plugin, "two", "t2", B)[0] is None
+
+
+def test_a_picture_that_was_taken_before_is_not_out_for_good(tmp_path, unpacking):
+    """Another model may say so of one that the first one took, or the same one of all together."""
+    hermes = Hermes(tmp_path, lambda request: good())
+    hermes.ask("look", A)
+    unpacking.room, hermes.provider = 0, refusing()
+    answer = hermes.ask("and this")
+    assert "just now" in answer and "from now on" not in answer
+    hermes.provider = lambda request: good()
+    assert hermes.ask("again") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+@pytest.mark.parametrize("webp, pixels", [
+    (b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0" + (16382).to_bytes(3, "little") + (99).to_bytes(3, "little"), 16383 * 100),
+    (b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f" + (16382 | 99 << 14 | 1 << 28).to_bytes(4, "little") + b"\0" * 5, 16383 * 100),
+    (b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a" + (16383 | 1 << 14).to_bytes(2, "little") + (100).to_bytes(2, "little"),
+     16383 * 100)])
+def test_a_webp_is_measured_without_its_decoder(webp, pixels):
+    """That takes eight bytes for each pixel to say how many there are."""
+    assert memory.unpacks(webp) == pixels * memory.WEBP + len(webp) * memory.WRITTEN == pixels * 17 + 480
+    text = b"data:image/webp;base64," + base64.b64encode(webp)
+    assert memory.unpacks(text) == memory.unpacks(base64.b64encode(webp)) == memory.unpacks(webp)
+
+
+def test_one_that_cannot_even_be_read_for_want_of_memory_does_not_fit(monkeypatch):
+    def none(_text):
+        raise MemoryError
+    monkeypatch.setattr(memory.base64, "b64decode", none)
+    assert memory.unpacks(A.encode()) == float("inf")
+
+
+def takes(data):
+    """What each pixel takes, and how many there are, of what the plugin says."""
+    head = memory._beginning(data)
+    return head.width * head.height, head.each
+
+
+def test_a_thin_picture_counts_as_what_hermes_makes_of_it():
+    """It halves both sides, and none below 64: so it makes a column of pixels wider, and as much higher."""
+    each = memory.PNG + memory.WRITTEN
+    for size, there in (((1, 1000), 64 * 64_000 * each), ((1000, 32), 64 * 2000 * each), ((64, 1000), 64_000 * memory.PNG),
+                        ((8000, 8000), 64_000_000 * memory.PNG)):
+        data = png(size)
+        assert memory.unpacks(data) == there + len(data) * memory.WRITTEN, size
+        assert isinstance(memory.unpacks(data), int)
+
+
+def test_a_file_that_says_its_size_twice_or_not_is_not_measured():
+    """Which of them counts is up to whoever reads it."""
+    for sizes in ((5, 5), (9000, 9000)), ((9000, 9000), (5, 5)), (), ((0, 5),), ((5, 0),):
+        assert memory.unpacks(png(*sizes)) == float("inf"), sizes
+    small, large = frame(0xc0, 10, 10), frame(0xc0, 9000, 9000)
+    for frames in small + large, large + small, small + small, b"", frame(0xc0, 0, 10), frame(0xc0, 10, 0):
+        assert memory.unpacks(b"\xff\xd8" + frames + PASS) == float("inf"), frames
+
+
+def test_how_transparent_a_png_is_and_how_large_the_first_picture_of_a_gif():
+    assert takes(png((100, 100), colours=6)) == (10_000, memory.WITH_ALPHA) == takes(png((100, 100), colours=4))
+    assert takes(png((100, 100), colours=0)) == takes(png((100, 100), colours=3)) == (10_000, memory.PNG)
+    assert memory.unpacks(png((100, 100), colours=5)) == float("inf")
+    gif = b"GIF89a" + struct.pack("<HHBBB", 10, 20, 0x80, 0, 0) + b"\1" * 6 + b"\x21\xfe\x02ab\x01c\0" + b"\x21\xf9\x04abcd\0" + b"\x2c"
+    assert takes(gif + struct.pack("<HHHHB", 5, 6, 7000, 8000, 0)) == (7005 * 8006, memory.OTHER)
+    assert takes(gif + struct.pack("<HHHHB", 0, 0, 1, 1, 0)) == (200, memory.OTHER)
+
+
+def part(kind, data=b"ab"):
+    return bytes([0xff, kind]) + (len(data) + 2).to_bytes(2, "big") + data
+
+
+def frame(kind, wide=100, high=50):
+    return part(kind, struct.pack(">BHHB", 8, high, wide, 3) + b"\1\x11\0" * 3)
+
+
+PASS = part(0xda) + b"\x01\xff\x00\xff\xd0\x02"
+
+
+def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_does():
+    """Not one in a table or a remark, nor what a phone puts behind the picture."""
+    start, end, remark = b"\xff\xd8", b"\xff\xd9", part(0xfe, b"\xff\xda\xff\xd9\xff\xc0")
+    assert takes(start + remark + frame(0xc0) + remark + PASS + end + b"\0\2" + PASS * 500 + frame(0xc2)) == (5000, memory.OTHER)
+    assert takes(start + frame(0xc0) + PASS + remark + PASS + end) == (5000, memory.IN_PASSES)
+    assert takes(start + frame(0xc2) + PASS + end)[1] == takes(start + frame(0xca) + PASS)[1] == memory.IN_PASSES
+    assert takes(start + frame(0xc1, 200, 200) + PASS) == takes(start + frame(0xc9, 200, 200) + PASS) == (40_000, memory.OTHER)
+    assert takes(start + frame(0xc2) + PASS * memory.PASSES + end)[1] == memory.IN_PASSES
+    assert memory.unpacks(start + frame(0xc2) + PASS * (memory.PASSES + 1) + end) == float("inf")
+
+
+def test_a_jpeg_full_of_small_parts_is_measured_at_once_and_not_unpacked():
+    """Pillow puts those together one by one, and took 25 seconds for each such file, in which nobody could stop it."""
+    began = time.monotonic()
+    full = b"\xff\xd8" + part(0xe1, b"Exif\0\0" + b"\0" * 10) * 365_000 + frame(0xc0, 16, 16) + PASS
+    assert memory.unpacks(full) == float("inf") and time.monotonic() - began < 5
+    assert memory.unpacks(b"\xff\xd8" + part(0xe2, b"x" * 60_000) * 100 + frame(0xc0, 16, 16) + PASS) < 1 << 30
+
+
+@pytest.mark.parametrize("none", [b"https://example.org/a.png", b"data:image/png;base64,AAAA", b"data:image/png;base64,A", b"", b"\x89PNG", b"GIF89a", b"\xff\xd8\xff\xe0"])
+def test_what_is_not_understood_does_not_fit(none):
+    """However little of a picture there seems to be in it: what is said to take nothing is unpacked."""
+    assert memory.unpacks(none) == float("inf")

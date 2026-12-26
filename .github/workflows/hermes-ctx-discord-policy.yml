@@ -90,13 +90,14 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Install test dependencies
-        run: python -m pip install pytest==9.1.1 pytest-asyncio==1.4.0 PyYAML==6.0.3 discord.py==2.7.1
+        run: python -m pip install pytest==9.1.1 pytest-asyncio==1.4.0 PyYAML==6.0.3 discord.py==2.7.1 pillow==13.0.0
 
       # Contract tests skip themselves here (no HERMES_SRC); they run in the contract job. Temporary files
       # stay outside the work tree (a test copies the plugin directory).
       - name: Unit, replay and docs tests
         env:
           DSP_REQUIRE_DISCORD: "1"
+          DSP_REQUIRE_PILLOW: "1"
         run: python -m pytest -q -rfEs --durations=20 --basetemp="$RUNNER_TEMP/pytest-unit" ${{ matrix.part.tests }}
 
   contract:
