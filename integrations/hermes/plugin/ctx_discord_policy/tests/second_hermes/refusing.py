@@ -28,6 +28,8 @@ from fakes import standin_model  # noqa: E402
 from fakes.hermes_homes import edit_config  # noqa: E402
 
 SIZE = 4_000_000                # of a picture
+# Below the second Hermes' folder: where only turns leave something that nobody reads.
+LEFT = re.compile(r"^hermes/(sessions|cache/images|image_cache|cache/vision)/[^/]*$|/\.capture-|^tmp/(hermes_shrink|anthropic_image)_")
 PNG = whole.PICTURE
 
 # What the provider answers to a request with pictures: a status and a text, or what an answer with 200 ends with.
@@ -89,9 +91,10 @@ def in_folder() -> tuple[int, list[str], int]:
                 size += os.lstat(path).st_blocks * 512
             except FileNotFoundError:
                 continue
-            pictures += "/native-inputs/" in path and name.startswith("api_")
-            if re.search(r"/(sessions|cache/images|image_cache|cache/vision)/[^/]*$|/\.capture-|/tmp/.*(shrink|_image_)", path):
-                left.append(os.path.relpath(path, whole.RUN))
+            place = os.path.relpath(path, whole.RUN)
+            pictures += "/native-inputs/" in place and name.startswith("api_")
+            if LEFT.search(place):
+                left.append(place)
     return size, left, pictures
 
 
