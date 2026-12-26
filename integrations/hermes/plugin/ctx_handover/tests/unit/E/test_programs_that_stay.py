@@ -99,13 +99,13 @@ SINCE = {
 CASES = [(FOLDER, False), (REPO, False), (REPO, True)]
 
 
-@pytest.mark.parametrize("parts", PARTS if EVERY else ["both"])
+@pytest.mark.parametrize("parts", PARTS if EVERY else ["both", "only the mode"])
 @pytest.mark.parametrize("since", SINCE)
 @pytest.mark.parametrize("then", ["goes on", "is taken back", "had been taken back"])
 @pytest.mark.parametrize("disk", ["one disk", *DISKS])
 @pytest.mark.parametrize(("kind", "tracked"), CASES, ids=["folder", "repo", "repo-tracked"])
 def test_a_program_that_stays(trip, tmp_path, monkeypatch, kind, tracked, disk, then, since, parts):  # noqa: F811
-    if not EVERY and kind is REPO and (disk != "one disk" or since == "reads"):
+    if not EVERY and kind is REPO and (disk != "one disk" or since == "reads" or parts != "both"):
         pytest.skip("the same code as in a folder: CTXH_ALL_MOVES")
     """``had been taken back``: it dies in the inverse of a step that had come to its end."""
     case, at = _Stays(trip, kind, tmp_path, parts, tracked), 0

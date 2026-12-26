@@ -1576,7 +1576,9 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     for final, temp in temps.items():
         # a staged name still there next to it: linked in and not yet removed (X11)
         linked = not os.path.lexists(temp) or exchange.same(temp, final)
-        ours = _ours(final, meta[final]) or _ours(temp, meta[final], copy=True)
+        # where no file has a second name the log at the place is a copy; the file from here can be just like it
+        copied = not companions.order(_rel(state, final)) and companions.stamp(final) != originals.get(final)
+        ours = _ours(final, meta[final]) or (copied and _ours(temp, meta[final], copy=True))
         if linked and os.path.lexists(final) and ours:
             written.add(final)
     back = {final: slot for final, slot in slots.items() if os.path.lexists(slot)}
