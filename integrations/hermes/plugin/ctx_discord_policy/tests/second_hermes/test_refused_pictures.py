@@ -22,7 +22,7 @@ FEW = 2
 LEFT_OUT = "left out from now on"
 FOR_NOW = "This answer is without"
 SCENARIOS = {"refused": TEXTS, "refused, five": TEXTS, "one of two": FEW, "too long": 4, "moderated": FEW,
-             "an error of its own": 4, "filtered": FEW, "filtered later": 4, "broken off": FEW, "too large": FEW,
+             "an error of its own": FEW, "filtered": FEW, "filtered later": 4, "broken off": FEW, "too large": FEW,
              "an outage": 0, "down": FEW, "a wrong key": FEW}
 # What a member can do with a text to a conversation that has another one's picture in it, and what can befall the provider
 # meanwhile: how many requests that turn takes, and whether it is answered (without the picture).
@@ -79,7 +79,7 @@ def test_the_profile_is_never_held(run):
     assert {turn["state"] for turns in run.values() for turn in turns} == {"up"}
 
 
-@pytest.mark.parametrize("scenario", ["refused", "one of two", "moderated"])
+@pytest.mark.parametrize("scenario", ["refused", "one of two", "an error of its own"])
 def test_whoever_wrote_is_told_once_and_everybody_goes_on(run, scenario):
     """The answer to the message at which it came out is one, and it says what became of the picture; the two members are
     answered after that as if there had been none."""
@@ -91,14 +91,14 @@ def test_whoever_wrote_is_told_once_and_everybody_goes_on(run, scenario):
     assert after and all(turn["requests"] == [int(scenario == "one of two")] for turn in after)
 
 
-@pytest.mark.parametrize("scenario", ["refused, five", "too long", "an error of its own", "broken off"])
-def test_what_may_be_another_time_is_tried_again_less_and_less_often(run, scenario):
-    """Five that were taken until then; and one never was, but what the provider says is not about it. Everybody is answered."""
+@pytest.mark.parametrize("scenario, tries", [
+    ("refused, five", (0, 1, 3, 7, 15)),        # taken until then
+    ("too long", (0, 2)), ("moderated", (0,)),  # never taken, and what the provider says is about the text, or the key
+    ("broken off", (1,))])                      # twice with the first message, as Hermes asks again by itself
+def test_what_may_be_another_time_is_tried_again_less_and_less_often(run, scenario, tries):
     assert all("heard" in turn["said"] and LEFT_OUT not in turn["said"] for turn in run[scenario])
-    tried = [number for number, turn in enumerate(texts(run, scenario)) if turn["requests"][0]]
-    # One comes at once and one after it; the first of another picture came with the message it was sent with.
-    assert tried == [number for number in (0, 1, 3, 7, 15) if number < SCENARIOS[scenario]] if scenario == "refused, five" \
-        else [number for number in (0, 2, 6) if number < SCENARIOS[scenario]]
+    tried = tuple(number for number, turn in enumerate(texts(run, scenario)) if turn["requests"][0])
+    assert tried == tries
     for number, turn in enumerate(texts(run, scenario)):
         assert (FOR_NOW in turn["said"]) == (number in tried) and turn["requests"][-1] == 0
     if scenario == "refused, five":

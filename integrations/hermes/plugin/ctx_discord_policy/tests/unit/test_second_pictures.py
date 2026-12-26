@@ -210,12 +210,13 @@ def test_two_in_one_message_are_out_together(tmp_path):
     assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == []
 
 
-def test_those_that_were_taken_before_are_tried_again_less_and_less_often(tmp_path):
-    """A provider that took them and takes them no more, or no more of them together."""
+@pytest.mark.parametrize("status", [400, None])
+def test_those_that_were_taken_before_are_tried_again_less_and_less_often(tmp_path, status):
+    """A provider that took them and takes them no more, or no more of them together; or that says nothing to them any more."""
     hermes = Hermes(tmp_path, lambda request: good())
     hermes.ask("look", A)
     hermes.ask("and at this", B)
-    hermes.provider = refusing()
+    hermes.provider = refusing(status=status)
     said_ = [hermes.ask("text") for _ in range(8)]
     assert said_ == [f"fine\n\n{pictures.for_now(2, more)}" if more is not None else "fine" for more in (0, 1, None, 3, *[None] * 3, 7)]
     hermes.provider = lambda request: good()
@@ -536,6 +537,18 @@ def test_what_says_nothing_about_a_picture_does_not_however_often_it_comes(tmp_p
     assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
 
 
+@pytest.mark.parametrize("reason", ["context_overflow", "payload_too_large"])
+def test_a_text_that_is_too_long_gets_an_answer(tmp_path, called, reason):
+    """Hermes would shorten the conversation, and end the turn where that is no shorter."""
+    called.reason = reason
+    hermes = Hermes(tmp_path, while_there_is("Ben", refusing()))
+    hermes.ask("look", A)
+    assert hermes.ask("Ben") == f"fine\n\n{pictures.for_now(1)}" and [urls(request) for request in hermes.sent] == [[A], []]
+    hermes.provider = refusing(status=400)
+    called.reason = reason
+    assert hermes.ask("text", B).endswith(pictures.for_now(2)) and hermes.ask("text").endswith(pictures.for_now(1, 1))
+
+
 NONE = {"empty": good(""), "broken off": good("half of", id=pictures.CUT_OFF), "the filter's": SimpleNamespace(choices=[
     SimpleNamespace(finish_reason="content_filter", message=SimpleNamespace(content=None))])}
 
@@ -578,6 +591,7 @@ def test_a_model_that_writes_until_the_limit_kept_no_silence(tmp_path):
     for message in (("Ben",), ("Ben",), ("and at this", B), ("Ben",)):
         with pytest.raises(Stopped):
             hermes.ask(*message)
+        assert urls(hermes.sent[0])[0] == A
         hermes.said = {"unanswered": True}
     hermes.restart()                                                    # it is written down
     hermes.provider = lambda request: good()
@@ -605,8 +619,17 @@ def test_one_there_was_no_answer_to_is_no_reason_where_a_text_is_met_with_silenc
     hermes.provider = stopped
     with pytest.raises(Stopped):
         hermes.ask("Ben")
-    hermes.provider, hermes.said = lambda request: good(), {"unanswered": True}
-    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+    hermes.provider, hermes.said = lambda request: copy.deepcopy(NONE["the filter's"]), {"unanswered": True}
+    hermes.ask("Ben")                           # nor is what a filter says to it
+    assert urls(hermes.sent[0]) == [A]
+    hermes.provider, hermes.said = lambda request: good(), {}
+    assert hermes.ask("text").endswith(pictures.for_now(1)) and hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+def test_the_second_hermes_is_told_to_let_the_plugin_hear_that_the_model_thinks():
+    from dsp.second import home
+
+    assert home.SET["plugins", "stream_reasoning_deltas"] is True and home.HISTORY_PLUGIN in home.SET["plugins", "enabled"]
 
 
 def test_a_provider_that_fails_until_the_limit_keeps_no_conversation_waiting_for_good(tmp_path):
