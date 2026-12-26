@@ -1073,6 +1073,8 @@ def prepare_update(
             raise companions.refusal(rel, partner, dest, kind="foreign")
         if partner not in replaced:  # as the other machine has it, and it has to be that at commit too
             partners.append((_join(dest, partner), *looked_at(_join(dest, partner))))
+    for rel in companions.at_work(dest, replaced):
+        raise companions.refusal(rel, rel, dest, kind="foreign")
     check_room(_file_bytes(checked), dest, max_bytes=max_bytes, write_bytes=_file_bytes(todo), what="folder", room=room)
     staging = Path(staging)
     staging.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1273,38 +1275,74 @@ def _ours(final: Path, meta: tuple[int, int, int, str] | None) -> bool:
     return (st.st_size, st.st_mtime_ns) == (size, mtime_ns) or (st.st_size == size and sha256_file(final) == digest)
 
 
-def _beside(state: TreeApplyState, finals: Iterable[Path]) -> Iterator[tuple[list[Path], list[Path]]]:
-    """``companions.beside`` for files of ``state.dest``."""
-    rels = sorted(os.fsencode(final.relative_to(state.dest)) for final in finals)
-    for some, partners in companions.beside(state.dest, rels):
-        yield [_join(state.dest, rel) for rel in some], [_join(state.dest, rel) for rel in partners]
-
-
-def _seen(partner: Path) -> tuple[int, int, int] | None:
-    """``_stamp``; None when it is gone by now: a program has just ended its transaction."""
-    try:
-        return _stamp(partner)
-    except FileNotFoundError:
-        return None
-
-
 def _opened(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, Path]:
     """Those of ``finals`` with a partner beside them that PREPARE did not see like that and this step did not put
     there: a program has written to that database since."""
     known = {(size, mtime, ino) for _, size, mtime, ino in (*state.expect, *state.partners)}
     known |= {(size, mtime, ino) for ino, size, mtime, _ in state.staged_meta}
-    found: dict[Path, Path] = {}
-    for some, partners in _beside(state, finals):
-        since = next((partner for partner in partners if _seen(partner) not in known), None)
-        if since is not None:
-            found = dict.fromkeys(some, since) | found
-    return found
+    found = companions.strangers(state.dest, (_rel(state, final) for final in finals), known, _away(state))
+    return {_join(state.dest, rel): _join(state.dest, partner) for rel, partner in found.items()}
+
+
+def _rel(state: TreeApplyState, final: Path) -> bytes:
+    """Inverse of ``_join(state.dest, …)``"""
+    return os.fsencode(final)[len(os.path.join(os.fsencode(state.dest), b"")) :]
+
+
+def _finals(state: TreeApplyState) -> set[Path]:
+    return {final for _, final in state.staged} | {final for final, _ in state.backups}
+
+
+def _away(state: TreeApplyState) -> dict[bytes, Path]:
+    return {_rel(state, final): backup for final, backup in state.backups if os.path.lexists(backup)}
+
+
+def _groups(state: TreeApplyState, finals: Iterable[Path]) -> dict[Path, companions.Group]:
+    rels = {_rel(state, final): final for final in finals}
+    return {rels[rel]: group for rel, group in companions.groups(state.dest, rels, _away(state)).items()}
+
+
+def _in_order(state: TreeApplyState, finals: Iterable[Path]) -> list[Path]:
+    return sorted(finals, key=lambda final: companions.order(_rel(state, final)))
+
+
+def _still_open(state: TreeApplyState) -> set[Path]:
+    """The files whose version from before a program has open after they went to their backups."""
+    return {final for final, backup in state.backups if companions.still_open(backup)}
+
+
+def _of_before(state: TreeApplyState, opened: Mapping[Path, Path], still: Collection[Path] = ()) -> dict[Path, Path]:
+    """The files of this step whose version from before a program is at work with, and the partner that shows it (the
+    file itself when none does). A log that a program began (``opened``) belongs to the version that lay at the place
+    when it was opened. That is the one from before as long as nothing has taken its place: the step looks when the old
+    files are gone and the new ones are not there yet. Later it is the new one, except when a program had the old one
+    open by then (``still``: ``_still_open``) and none has the new one open: SQLite looks for the log by its name only
+    when it reads for the first time. And a program that writes to the old one, or holds a lock on it to write, is at
+    work with it in any case."""
+    originals = {final: (size, mtime, ino) for final, size, mtime, ino in state.expect}
+    used: dict[Path, Path] = {}
+    for final, backup in state.backups:
+        now, was = companions.stamp(backup), originals.get(final)
+        if now is not None and was is not None:
+            written = now[2] == was[2] and now[:2] != was[:2]  # a copy on another file system is a file of its own
+            late = final in opened and final in still and not companions.locked(final, reading=True)
+            if written or late or companions.locked(backup):
+                used[final] = opened.get(final, final)
+    if not opened:
+        return used
+    group = _groups(state, {*_finals(state), *(partner for partner, *_ in state.partners)})
+    # not a log on its own
+    there = {one for path, one in group.items() if companions.order(_rel(state, path)) and os.path.lexists(path)}
+    return used | {f: partner for f, partner in opened.items() if group[f] not in there}
 
 
 def _refuse_opened(state: TreeApplyState, opened: Mapping[Path, Path]) -> None:
     for final, partner in opened.items():
-        rel, other = (os.fsencode(path.relative_to(state.dest)) for path in (final, partner))
-        raise companions.refusal(rel, other, state.dest, kind="foreign")
+        raise companions.refusal(_rel(state, final), _rel(state, partner), state.dest, kind="foreign")
+
+
+def _refuse_of_before(state: TreeApplyState, still: Collection[Path]) -> None:
+    _refuse_opened(state, _of_before(state, _opened(state, _finals(state)), still))
 
 
 def commit(state: TreeApplyState) -> dict:
@@ -1352,7 +1390,7 @@ def commit(state: TreeApplyState) -> dict:
     expected = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
     pending = [(final, backup) for final, backup in state.backups if not os.path.lexists(backup)]
     backed, waiting = dict(state.backups), {final for final, _ in pending}
-    late: dict[Path, Path] = {}
+    still: set[Path] = set()
     try:  # from here on every refusal undoes what an earlier run of this step did: only the backups hold those files
         for final, _ in pending:
             try:
@@ -1372,19 +1410,23 @@ def commit(state: TreeApplyState) -> dict:
                 raise _changed(temp)
         goes = {final for temp, final in state.staged if os.path.lexists(temp)} | waiting
         _refuse_opened(state, _opened(state, goes))
-        for final, backup in pending:
-            _move(final, backup, expected[final])
+        for rel in companions.at_work(state.dest, {_rel(state, final) for final in goes}):
+            raise companions.refusal(rel, rel, state.dest, kind="foreign")
+        for final in _in_order(state, waiting):
+            _move(final, backed[final], expected[final])
         for final, backup in state.backups:  # a cross-device move that stopped after the copy left the original
             if os.path.lexists(backup) and os.path.lexists(final) and _stamp(final) == expected.get(final):
                 os.unlink(final)
-        for temp, final in state.staged:  # free at PREPARE or moved to its backup: filled only while free (H10)
-            if os.path.lexists(temp):
-                _swap_in(temp, final)
-        late = _opened(state, goes)  # written while the files were moved: it belongs to what lay here
-        _refuse_opened(state, late)
+        still = _still_open(state)
+        _refuse_of_before(state, still)  # written while the files were moved
+        temps = {final: temp for temp, final in state.staged}
+        for final in _in_order(state, temps):  # free at PREPARE or moved to its backup: filled only while free (H10)
+            if os.path.lexists(temps[final]):
+                _swap_in(temps[final], final)
+        _refuse_of_before(state, still)  # begun by a program that has had the old version open all along
     except Exception as exc:
         try:
-            _undo_update(state, late)
+            _undo_update(state, still)
         except Exception as undo:  # the destination is half-swapped: report it, never as untouched
             raise undo_failed(exc, undo, path=state.dest) from exc
         raise
@@ -1403,13 +1445,15 @@ def rollback(state: TreeApplyState) -> None:
     discard(state)
 
 
-def _undo_update(state: TreeApplyState, late: Collection[Path] = ()) -> None:
+def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     """Put an update-mode destination back as PREPARE found it, from wherever the forward step stopped:
-    swapped-in new files go — only while they are the file this step put there (inode and content, ``_ours``; a
-    file replaced or edited since stays, H10) — and every backup returns. The staged files stay (``discard`` drops
-    them). A backup does not return over a file somebody changed since the step, nor over or beside a database a program
-    has written to since (``_opened``): that file stays, the rest returns, then ``ConflictError`` (``needs_attention``)
-    names both. ``late``: databases with a log that was written while the step ran: it belongs to what comes back."""
+    swapped-in new files go back to their staged names — only while they are the file this step put there (inode and
+    content, ``_ours``; a file replaced or edited since stays, H10) — and every backup returns. The staged files stay
+    (``discard`` drops them). A backup does not return over a file somebody changed since the step, nor over or beside
+    a database a program has written to since (``_opened``), and no part of that database goes: a log is only ever left
+    beside the version it was written for (``_of_before``; ``still`` as there). The rest returns, then ``ConflictError``
+    (``needs_attention``) names what stays and its backup. An empty file in the place of a database is not one: a
+    program made it that found none."""
     metas: list[tuple[int, int, int, str] | None] = list(state.staged_meta)
     if len(metas) != len(state.staged):
         metas = [None] * len(state.staged)
@@ -1421,14 +1465,38 @@ def _undo_update(state: TreeApplyState, late: Collection[Path] = ()) -> None:
         if linked and os.path.lexists(final) and _ours(final, meta):
             written.add(final)
     back = {final: backup for final, backup in state.backups if os.path.lexists(backup)}
-    opened = _opened(state, written | back.keys()).keys() - set(late)  # a program has written to that database
-    for final in written - dict(state.backups).keys() - opened:
-        os.unlink(final)
-    stays = {f for f in back if os.path.lexists(f) and f not in written and _stamp(f) != originals.get(f)} | opened
-    for final, backup in back.items():
-        if final not in stays:
-            _move(backup, final)
-    changed = [(final, backup) for final, backup in back.items() if final in stays]
+    opened = _opened(state, written | back.keys())
+    there = {final: _stamp(final) for final in back.keys() - written if os.path.lexists(final)}
+    stays = {f for f, now in there.items() if now != originals.get(f)}
+    stays -= {f for f in stays if there[f][0] == 0 and companions.is_database(back[f])}
+    stays |= opened.keys() - _of_before(state, opened, still).keys()  # a program has written to that database
+
+    group = _groups(state, written | back.keys())
+
+    def whole(some: Iterable[Path]) -> set[Path]:
+        groups = {group[final] for final in some}
+        return {final for final, one in group.items() if one in groups}
+
+    away: dict[Path, tuple[Path, tuple[int, int, int, str] | None]] = {}
+    for (temp, final), meta in zip(state.staged, metas, strict=True):
+        if final in written - stays:
+            away[final] = temp, meta
+    for final in _in_order(state, away):
+        with contextlib.suppress(FileNotFoundError):  # a log goes when its program closes the database
+            if os.path.lexists(away[final][0]):  # one file under two names (X11)
+                os.unlink(final)
+            else:
+                os.rename(final, away[final][0])
+    # nothing is there now: a log that was not there before belongs to what has just gone, and so does an edit
+    edited = {final for final, (temp, meta) in away.items() if not _ours(temp, meta)}
+    since = whole((_opened(state, away).keys() - opened.keys()) | edited)
+    for final in _in_order(state, since & away.keys()):
+        if os.path.lexists(away[final][0]):
+            _swap_in(away[final][0], final)
+    stays |= since
+    for final in _in_order(state, back.keys() - stays):
+        _move(back[final], final)
+    changed = sorted(((f, back[f]) for f in back.keys() & stays), key=lambda c: (not os.path.lexists(c[0]), c))
     if changed:
         final, backup = changed[0]
         raise ConflictError(

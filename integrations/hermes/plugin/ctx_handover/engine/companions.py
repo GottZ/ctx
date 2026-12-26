@@ -13,14 +13,21 @@ that did not come from the other machine (``refusal``). ``filetree`` (folders wi
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
+import signal
 import stat
+import struct
 import sys
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 
 from .errors import ConflictError
 from .paths import PlatformRules, fold_key
+
+if sys.platform == "linux":
+    import fcntl
 
 ENDINGS: tuple[tuple[bytes, ...], ...] = (
     # SQLite: "if the journal file does exist, it must be kept together with the database to avoid corruption"
@@ -48,6 +55,9 @@ UNFINISHED = "unfinished"
 """The reason ``mark_unfinished`` gives."""
 
 _ALL_ENDINGS = tuple(end for endings in ENDINGS for end in endings)
+_BESIDE = (*_ALL_ENDINGS, _SHARED)
+Group = tuple[bytes, str]
+"""What makes one database: ``groups``."""
 _NO_CASE = PlatformRules(windows=False, case_insensitive=True)
 
 
@@ -63,12 +73,19 @@ def _ends(name: bytes, endings: tuple[bytes, ...]) -> bool:
     return name.lower().endswith(endings)
 
 
+def _plain(path: str | bytes | os.PathLike, flags: int) -> int:
+    """``opener`` for a file of a project: no link leads out of it, and a pipe with such a name keeps nobody waiting."""
+    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    raise OSError(errno.EINVAL, "not a regular file")
+
+
 def _begins(path: bytes, n: int) -> bytes | None:
     """The first ``n`` bytes of a regular file; None when there is none or it cannot be read."""
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
-            return None
-        with open(path, "rb") as fh:
+        with open(path, "rb", opener=_plain) as fh:
             return fh.read(n)
     except OSError:
         return None
@@ -89,11 +106,18 @@ def _idle(path: bytes) -> bool:
     return head is not None and not head.strip(b"\0")
 
 
-def beside(root: str | os.PathLike, paths: Iterable[bytes]) -> Iterator[tuple[Sequence[bytes], Sequence[bytes]]]:
+Away = Mapping[bytes, str | bytes | os.PathLike]
+_NOTHING: Away = MappingProxyType({})
+
+
+def beside(
+    root: str | os.PathLike, paths: Iterable[bytes], away: Away = _NOTHING
+) -> Iterator[tuple[Sequence[bytes], Sequence[bytes]]]:
     """What belongs together: some of ``paths`` (raw, relative to ``root``, there or not) and all their partners on the
     disk. The caller knows which ones came from the other machine as well. Upper and lower case and the Unicode form
     make no difference: not every disk without them is known as one. In the folder of a LevelDB each file belongs to all
-    of them. A file a program here is at work with (``in_use``) is its own partner."""
+    of them. A file a program here is at work with (``in_use``) is its own partner. ``away``: where those of ``paths``
+    are that have been taken out of the folder."""
     base = os.fsencode(root)
     folders: dict[bytes, list[bytes]] = {}
     for path in paths:
@@ -109,13 +133,20 @@ def beside(root: str | os.PathLike, paths: Iterable[bytes]) -> Iterator[tuple[Se
                 if (partner != name or in_use(name)) and not _idle(os.path.join(where, partner)):
                     yield (up + name,), (up + partner,)
         store = [up + n for n in names if _STORE_FILE.fullmatch(n)]
-        current = os.path.join(where, b"CURRENT")
-        if store and (
-            _begins(current, 9) == b"MANIFEST-"
-            or _unreadable(current)
-            or any(_STORE_MARK.fullmatch(n) for n in here or ())
-        ):
+        if store and _is_store(where, up, here or (), away):
             yield store, [up + n for n in sorted(here or ()) if _STORE_FILE.fullmatch(n)]
+
+
+def _is_store(where: bytes, up: bytes, here: Iterable[bytes], away: Away) -> bool:
+    """Is the folder ``where`` (``up``: its name in the project, with a slash) a LevelDB? ``here``: the files in it."""
+    current = os.path.join(where, b"CURRENT")
+    if not os.path.lexists(current):
+        current = os.fsencode(away.get(up + b"CURRENT", current))
+    if _begins(current, 9) == b"MANIFEST-" or _unreadable(current):
+        return True
+    return any(_STORE_MARK.fullmatch(n) for n in here) or any(
+        path.startswith(up) and _STORE_MARK.fullmatch(path[len(up) :]) for path in away
+    )
 
 
 def _named_after(where: bytes, names: Iterable[bytes], here: Iterable[bytes] | None) -> Iterator[tuple[bytes, bytes]]:
@@ -124,8 +155,8 @@ def _named_after(where: bytes, names: Iterable[bytes], here: Iterable[bytes] | N
     for n in here or ():
         alike.setdefault(fold_key(os.fsdecode(n), _NO_CASE), []).append(n)
     for name in names:
-        needs = name[: -len(_SHARED)] + b"-wal" if name.endswith(_SHARED) else name
-        if in_use(name) and all(os.path.lexists(os.path.join(where, n)) for n in (name, needs)):
+        needs = name[: -len(_SHARED)] + b"-wal" if name.endswith(_SHARED) else name[: -len(b"-journal")]
+        if in_use(name) and all(os.path.isfile(os.path.join(where, n)) for n in (name, needs)):
             yield name, name
         for partner in _partners(name):
             full = os.path.join(where, partner)
@@ -149,6 +180,145 @@ def in_use(partner: bytes) -> bool:
     return partner.endswith(_SHARED) or _ends(partner, (b"-journal",))
 
 
+Stamp = tuple[int, int, int]
+
+
+def stamp(path: str | bytes | os.PathLike) -> Stamp | None:
+    """Size, time and inode of a file; None when it is gone by now: a program has just ended its transaction."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns, st.st_ino
+
+
+def stamps(root: str | os.PathLike, paths: Iterable[bytes]) -> set[Stamp | None]:
+    """Of everything that lies beside ``paths`` now: what ``strangers`` takes for known afterwards."""
+    base = os.fsencode(root)
+    return {stamp(os.path.join(base, p)) for _, partners in beside(root, paths) for p in partners} - {None}
+
+
+def strangers(
+    root: str | os.PathLike,
+    paths: Iterable[bytes],
+    known: Collection[Stamp | None],
+    away: Away = _NOTHING,
+) -> dict[bytes, bytes]:
+    """Those of ``paths`` with a partner that is not one of ``known``, and that partner: a program has written to that
+    database since. ``away`` as in ``beside``."""
+    base, found = os.fsencode(root), dict[bytes, bytes]()
+    for some, partners in beside(root, sorted(paths), away):
+        since = next((p for p in partners if stamp(os.path.join(base, p)) not in known), None)
+        if since is not None:
+            found = dict.fromkeys(some, since) | found
+    return found
+
+
+def is_database(path: str | bytes | os.PathLike) -> bool:
+    """By its first bytes: SQLite, or DuckDB (duckdb.org/docs/stable/internals/storage). One that is encrypted cannot
+    be told from other files."""
+    head = _begins(os.fsencode(path), 16) or b""
+    return head == b"SQLite format 3\0" or head[8:12] == b"DUCK"
+
+
+def databases(root: str | os.PathLike, group: Mapping[bytes, Group]) -> set[bytes]:
+    """Those of the paths of ``group`` (``groups``) that belong to a database here, by their name or because one of them
+    is one."""
+    base, found = os.fsencode(root), set[Group]()
+    for path, one in group.items():
+        full = os.path.join(base, path)
+        part = os.path.lexists(full) and (not one[1] or _ends(path, _BESIDE))
+        if part or is_database(full):
+            found.add(one)
+    return {path for path, one in group.items() if one in found}
+
+
+def at_work(root: str | os.PathLike, paths: Collection[bytes]) -> Iterator[bytes]:
+    """Those of ``paths`` a program holds a lock on with which it writes, whether a file beside them shows it or not:
+    SQLite in a transaction, and between two of them with ``locking_mode=exclusive`` (sqlite.org/lockingv3.html), DuckDB
+    as long as it is open, LevelDB and RocksDB on the ``LOCK`` of their folder. Such a program goes on with the file it
+    has open, whatever takes its place, and is not told. Also a database that only lies open, when its log is one of
+    ``paths`` too: SQLite looks for the log by its name, and would find that of the other version, or none."""
+    base, stores = os.fsencode(root), dict[bytes, bool]()
+    for path in sorted(paths):
+        folder, _, name = path.rpartition(b"/")
+        if _STORE_FILE.fullmatch(name) and folder not in stores:
+            stores[folder] = locked(os.path.join(base, folder, b"LOCK"))
+        full, log = os.path.join(base, path), any(path + end in paths for end in _ALL_ENDINGS)
+        if (_STORE_FILE.fullmatch(name) and stores[folder]) or locked(full) or (log and still_open(full)):
+            yield path
+
+
+_FLOCK = "hhqqi4x"
+"""``struct flock`` of 64-bit Linux: type, whence, start, length, process."""
+_OFD_GETLK = 36
+"""``F_OFD_GETLK`` (``linux/fcntl.h``). A Python built with older headers does not have it by name."""
+
+
+def locked(path: str | bytes | os.PathLike, *, reading: bool = False) -> bool:
+    """Does a program hold a lock to write on this file, or with ``reading`` any lock? One that has a SQLite database
+    open in WAL mode keeps one to read. The question takes no lock (``F_OFD_GETLK``). Only 64-bit Linux answers;
+    everywhere else, and where the file cannot be opened, this is False."""
+    if sys.platform != "linux" or sys.maxsize < 2**32:
+        return False
+    ask = struct.pack(_FLOCK, fcntl.F_WRLCK if reading else fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
+    try:
+        with open(path, "rb", buffering=0, opener=_plain) as fh:
+            said = fcntl.fcntl(fh, _OFD_GETLK, ask)
+    except OSError:
+        return False
+    return struct.unpack(_FLOCK, said)[0] != fcntl.F_UNLCK
+
+
+_SETLEASE, _SETSIG = 1024, 10
+"""``F_SETLEASE``, ``F_SETSIG`` (``linux/fcntl.h``, ``asm-generic/fcntl.h``)"""
+
+
+def still_open(path: str | bytes | os.PathLike) -> bool:
+    """Does a program have this file open to write, whether it locks it or not? A lease that lets nobody else write
+    (``F_SETLEASE``) is only given when nobody has. It is handed back at once; a program that opens the file in that
+    moment waits for it, and the signal that tells the plugin so is one that does nothing. False where the system does
+    not say (not Linux, a file of somebody else)."""
+    if sys.platform != "linux":
+        return False
+    try:
+        with open(path, "rb", buffering=0, opener=_plain) as fh:
+            fcntl.fcntl(fh, _SETSIG, signal.SIGURG)
+            fcntl.fcntl(fh, _SETLEASE, fcntl.F_RDLCK)
+            fcntl.fcntl(fh, _SETLEASE, fcntl.F_UNLCK)
+    except OSError as exc:
+        return exc.errno == errno.EAGAIN
+    return False
+
+
+def groups(root: str | os.PathLike, paths: Iterable[bytes], away: Away = _NOTHING) -> dict[bytes, Group]:
+    """What each of ``paths`` is one thing with: its folder and the name of the database in it (none for LevelDB: there
+    it is the folder). For any other file that is the file itself. ``away`` as in ``beside``."""
+    base, stores, found = os.fsencode(root), dict[bytes, bool](), dict[bytes, Group]()
+    for path in paths:
+        folder, _, name = path.rpartition(b"/")
+        if _STORE_FILE.fullmatch(name):
+            if folder not in stores:
+                where = os.path.join(base, folder)
+                here = os.listdir(where) if os.path.isdir(where) else ()
+                stores[folder] = _is_store(where, folder + b"/" if folder else b"", here, away)
+            if stores[folder]:
+                found[path] = folder, ""
+                continue
+        end = max((e for e in _BESIDE if _ends(name, (e,)) and len(name) > len(e)), key=len, default=b"")
+        found[path] = folder, fold_key(os.fsdecode(name[: len(name) - len(end)]), _NO_CASE)
+    return found
+
+
+def order(path: bytes) -> int:
+    """1 for the file a program opens first (the database; ``CURRENT``), 0 for what belongs to it. In this order the
+    files of a database are moved: one that opens it in between finds it whole or not at all."""
+    name = path.rpartition(b"/")[2]
+    if name == b"CURRENT" or _STORE_MARK.fullmatch(name):
+        return 1
+    return 0 if _ends(name, _BESIDE) or _STORE_FILE.fullmatch(name) else 1
+
+
 def _half_copied(wal: bytes) -> bool:
     """Is a part of this write-ahead log in its database already, and another one not? Then the database alone cannot be
     read. The index beside the log says how far a checkpoint came (sqlite.org/walformat.html, 2.1: ``mxFrame``,
@@ -158,7 +328,7 @@ def _half_copied(wal: bytes) -> bool:
         return _unreadable(wal)
     said = []
     try:
-        with open(wal[: -len(b"-wal")] + _SHARED, "rb", buffering=0) as fh:
+        with open(wal[: -len(b"-wal")] + _SHARED, "rb", buffering=0, opener=_plain) as fh:
             for at in (12, 16, 96, 128):  # not in one go: Windows locks what lies between
                 fh.seek(at)
                 said.append(fh.read(4))

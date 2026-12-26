@@ -215,15 +215,28 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     `PERSIST` leave one: empty, or with zeros where its header was).
     The same holds while a program here is at work with a SQLite database, also when all of its files travelled: it has
     the database open in WAL mode (`app.db-shm` lies beside `app.db-wal`), or it is in the middle of a transaction that
-    has changed something (`app.db-journal`). What a crash left behind looks the same. And it holds when the other
-    machine sent a SQLite database that cannot be read without the log it kept: in the middle of a transaction that had
-    reached the database, or with a part of the log copied back, or when nothing there says how much of it was. That
-    last one needs 0.1.12 on both machines, the others on the one the project comes back to.
-    What the plugin cannot see: a program that has a database open and keeps no such file beside it at that moment; a
-    program that has a DuckDB or LevelDB database open, or a SQLite database in WAL mode with `locking_mode=exclusive`,
-    when all of its files travelled; and other programs whose files belong together (Berkeley DB, HSQLDB, the data
-    folder of a database server) when only a part of them travels. And a database whose log stayed behind arrives
-    without what is only in the log. So close the program that uses a database before you hand over, on either machine.
+    has changed something (`app.db-journal`). What a crash left behind looks the same. On Linux the plugin also asks
+    which locks other programs hold. That shows a SQLite database with `locking_mode=exclusive`, in every
+    `journal_mode`, and a DuckDB, LevelDB or RocksDB database that is open. It also sees a SQLite database that only lies
+    open, and leaves it alone when its log would be replaced or removed with it. Other systems do not say: there the
+    journal of a program with `locking_mode=exclusive` looks like one of a transaction that is over, and says nothing.
+    And it holds when the other machine sent a SQLite database that cannot be read without the log it kept: in the
+    middle of a transaction that had reached the database, or with a part of the log copied back, or when nothing there
+    says how much of it was. That last one needs 0.1.12 on both machines, the others on the one the project comes back
+    to.
+    The plugin looks once more at the last step, when the old files have gone from their place and the new ones are not
+    there yet, also when Hermes was stopped in between. A program that wrote to the database until then keeps the old
+    version: the handover stops, everything here is as it was, and you start it again. A program that opens the database
+    once the new version is there works with that one, and the return goes on. When a later step fails and the return is
+    taken back, such a database stays with its log as the program left it, and the message says where the version from
+    before is. Only Linux tells a program that opened the old version but read it for the first time after the change:
+    elsewhere its log ends up beside the new version.
+    What the plugin cannot see: a program that has a database open and keeps neither such a file beside it nor a lock at
+    that moment; on Windows and macOS a program that has a DuckDB or LevelDB database open, or a SQLite database with
+    `locking_mode=exclusive`, when all of its files travelled; and other programs whose files belong together (Berkeley
+    DB, HSQLDB, the data folder of a database server) when only a part of them travels. And a database whose log stayed
+    behind arrives without what is only in the log. So close the program that uses a database before you hand over, on
+    either machine.
   - *Two folders of one handover, one in the other* (the conversation used `~/data` and `~/data/raw`): only one of them
     goes back to its place, the other one into a new folder. A repository goes first, then the folder the plan names
     first.
