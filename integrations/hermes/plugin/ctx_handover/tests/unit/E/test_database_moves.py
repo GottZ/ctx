@@ -93,14 +93,25 @@ def _numbers(path: Path, tmp: Path) -> set[int]:
 
 
 def _read(path: Path, tmp: Path) -> set | None:
-    return _rows(path, tmp) if path.exists() else None
+    if not path.exists():
+        return None
+    try:
+        return _rows(path, tmp)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):  # a program has just made it
+            return set()
+        raise
 
 
 class _Case:
-    """One return of a project with a database, made anew for every point."""
+    """One return of a project with a database, made anew for every point. ``tracked``: git knows the database, and it
+    is as in the last commit."""
 
-    def __init__(self, make, kind: ItemKind, tmp: Path, parts: str):
+    NAME = "app.db"
+
+    def __init__(self, make, kind: ItemKind, tmp: Path, parts: str, tracked: bool = False):
         self.base, self.kind, self.tmp, self.parts, self.made = make(kind), kind, tmp, parts, 0
+        self.tracked = tracked
 
     def ready(self) -> Trip:
         self.made += 1
@@ -112,31 +123,34 @@ class _Case:
         (t.a / "data").mkdir(parents=True)
         (t.a / ".gitignore").write_text("*-shm\n")
         (t.a / "w.txt").write_text("one\n")
-        self.db = t.a / "data/app.db"
+        self.db = t.a / "data" / self.NAME
         if self.kind is ItemKind.GIT_REPO:
             RepoBuilder.init(t.a).commit_all("one")
         if self.parts == "no log":
             con = _connect(self.db, "delete")
             con.executemany("insert into t values(?, ?)", [(n, "here") for n in range(600)])
             con.close()
-        else:
+        elif self.parts != "new":
             _left_by_a_crash(self.db)
+        if self.tracked:
+            RepoBuilder(t.a).commit_all("two")
         t.go()
-        there = t.b / "data/app.db"
+        there = t.b / "data" / self.NAME
         if self.parts == "only the log":
-            log = there.with_name("app.db-wal")
+            log = there.with_name(f"{self.NAME}-wal")
             log.write_bytes(log.read_bytes() + b"\0" * 100)
         elif self.parts == "deleted":
             shutil.rmtree(there.parent)
         elif self.parts == "only the mode":
             there.chmod(0o755)
-        elif self.parts == "both":
+        elif self.parts in ("both", "new"):
+            there.parent.mkdir(exist_ok=True)
             _left_by_a_crash(there, "there")
         else:
-            there.with_name("app.db-wal").unlink(missing_ok=True)
+            there.with_name(f"{self.NAME}-wal").unlink(missing_ok=True)
             _anew(there)
         (t.b / "w.txt").write_text("two\n")
-        self.before, self.theirs = _rows(self.db, self.here), _read(there, self.here)
+        self.before, self.theirs = _read(self.db, self.here) or set(), _read(there, self.here)
         return t
 
     def holds(self, t: Trip, txn, told: str | None, saved: set[int], where: str) -> None:
@@ -156,7 +170,7 @@ class _Case:
         if ours in (self.before, edited):
             return
         found = [Path(p) for p in re.findall(r"/[^\s,)]+", told.partition("from before")[2])]
-        copies = [_rows(p, self.here) for p in found if p.exists() and p.read_bytes()[:6] == b"SQLite"]
+        copies = [_rows(p, self.here) for p in found if p.is_file() and p.read_bytes()[:6] == b"SQLite"]
         assert self.before in copies, f"{where}: the version from before is not where the message says ({told})"
 
 
@@ -243,6 +257,8 @@ def test_the_plugin_dies_between_any_two_moves(trip, tmp_path, monkeypatch, kind
         if then != "goes on" and told is None:
             told = ""
         case.holds(t, again, told, saved, f"died before move {at}")
+        if since == "nobody":  # there is nothing to tell
+            assert not told, f"died before move {at}: {told}"
         shutil.rmtree(case.here)
     assert at > 3
 
@@ -503,15 +519,18 @@ def test_git_an_inverse_with_nothing_left_to_do_touches_no_database(trip, tmp_pa
     assert _rows(case.db, tmp_path) == case.before | {(7001, "typed")}
 
 
+@pytest.mark.parametrize("disk", ["one disk", "two disks"])
 @pytest.mark.parametrize("name", ["app.db", "App.db"])
-def test_a_database_that_appears_in_the_very_moment(tmp_path, monkeypatch, name):
+def test_a_database_that_appears_in_the_very_moment(tmp_path, monkeypatch, name, disk):
     """After the last look and before the move: it stays, and what was to go there stays where it was."""
-    folder = tmp_path / "f"
-    (folder / "new").mkdir(parents=True)
+    folder, new = tmp_path / "f", tmp_path / ("ctxh-step" if disk == "two disks" else "new")
+    for one in (folder, new):
+        one.mkdir()
+    DISKS.get(disk, lambda patch: None)(monkeypatch)
     names = ["app.db", "App.db", "app.db-wal"]
     for one in names:
-        (folder / "new" / one).write_text(f"{one} that arrived\n")
-    parts = [exchange.Part(n.encode(), os.fsencode(folder / n), os.fsencode(folder / "new" / n)) for n in names]
+        (new / one).write_text(f"{one} that arrived\n")
+    parts = [exchange.Part(n.encode(), os.fsencode(folder / n), os.fsencode(new / n)) for n in names]
     link = exchange._link
 
     def appears(src: bytes, dst: bytes) -> bool:
@@ -522,8 +541,8 @@ def test_a_database_that_appears_in_the_very_moment(tmp_path, monkeypatch, name)
     monkeypatch.setattr(exchange, "_link", appears)
     with pytest.raises(FileExistsError):
         exchange.put(parts)
-    assert (folder / name).read_text() == "made here\n" and len(list(folder.iterdir())) == 2
-    assert {p.name: p.read_text() for p in (folder / "new").iterdir()} == {n: f"{n} that arrived\n" for n in names}
+    assert (folder / name).read_text() == "made here\n" and len(list(folder.iterdir())) == 1
+    assert {p.name: p.read_text() for p in new.iterdir()} == {n: f"{n} that arrived\n" for n in names}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
@@ -648,8 +667,8 @@ def test_git_a_step_that_died_with_a_database_git_does_not_look_at(trip, tmp_pat
     assert (t.a / "w.txt").read_text() == "two\n" and not list(t.a.glob(".git/ctxh-*"))
 
 
-@pytest.mark.parametrize("left", ["old", "new"])
-def test_git_what_a_step_left_behind_is_not_thrown_away(trip, tmp_path, left):  # noqa: F811
+@pytest.mark.parametrize(("left", "name"), [("old", "app.db"), ("old", ".app.db.ctxh-moved"), ("new", "app.db")])
+def test_git_what_a_step_left_behind_is_not_thrown_away(trip, tmp_path, left, name):  # noqa: F811
     """``old`` holds files of this machine, and nothing says any more what became of them. The rest is a copy."""
     case, t = _repo(trip, tmp_path, "both")
     txn = t.prepare_back()
@@ -657,11 +676,11 @@ def test_git_what_a_step_left_behind_is_not_thrown_away(trip, tmp_path, left):  
     step = gitapply._step_dir(t.git, t.a, txn.items[0].state)
     assert step.parent == git_dir
     (step / left).mkdir(parents=True)
-    (step / left / "app.db").write_text("mine\n")
+    (step / left / name).write_text("mine\n")
     if left == "old":
         with pytest.raises(ConflictError) as stopped:
             t.commit(txn)
-        assert stopped.value.details["needs_attention"] and (step / left / "app.db").read_text() == "mine\n"
+        assert stopped.value.details["needs_attention"] and (step / left / name).read_text() == "mine\n"
         assert _rows(case.db, tmp_path) == case.before
     else:
         t.commit(txn)

@@ -1183,8 +1183,8 @@ class WorkspaceTxn:
                     else:
                         filetree.rollback(replace(p.state, dest=final))
             elif p.kind == "git":
-                # a rollback that was itself interrupted resets (partial); a first one merges and so refuses to
-                # overwrite what someone changed in the repository since the forward step
+                # a rollback that was itself interrupted resets (partial); a first one merges, and resets what git
+                # refuses to merge. Neither overwrites what someone changed in the repository since the forward step
                 marker = f"c1:{p.item_id}:inverse"
                 interrupted = self._steps.get(marker) is not None
                 self._steps.put(marker, {})
