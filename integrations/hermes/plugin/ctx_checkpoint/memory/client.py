@@ -465,6 +465,18 @@ def of_session(data: dict[str, Any], root_session: str) -> bool:
     return bool(root_session) and _echoes(data, "root_session", root_session)
 
 
+TYPES_NOTE = "Not searched: the block types in types_left_out. To search one of them, name it in types."
+"""What an answer says next to the types it did not search (:func:`types_left_out`)."""
+
+
+def types_left_out(data: Mapping[str, Any]) -> list[str]:
+    """The types a search answer says ctx did not search on its own account (``filters.types_left_out``, GottZ/ctx#342):
+    with ``search.leave_out_never_ranked`` on, those ``query`` never ranks, unless the search names types."""
+    filters = data.get("filters")
+    names = filters.get("types_left_out") if isinstance(filters, Mapping) else None
+    return [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
+
+
 def store_block_id(resp: dict[str, Any]) -> str:
     if not isinstance(resp, dict):
         return ""

@@ -12,11 +12,12 @@ import dataclasses
 import errno
 import os
 import shutil
+import time
 from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import gitops, materialize
+from ctx_handover.engine import filetree, gitapply, gitops, materialize
 from ctx_handover.engine.gitops import GitProbe
 from ctx_handover.engine.model import (
     DestMode,
@@ -366,6 +367,143 @@ def test_git_one_file_for_two_names_does_not_replace_either(trip):
     assert tree_digest(t.a) == before
 
 
+SENT_BACK = {
+    "renamed": lambda b: (b / "Foo.txt").rename(b / "foo.txt"),
+    "renamed and edited": lambda b: ((b / "Foo.txt").unlink(), (b / "foo.txt").write_text("edited there\n")),
+    "a file for the folder": lambda b: (shutil.rmtree(b / "Pack"), (b / "pack").write_text("edited there\n")),
+}
+
+
+@pytest.mark.parametrize("act", SENT_BACK)
+def test_folder_a_file_the_other_machine_had_no_place_for_is_not_replaced(trip, act):
+    """There one file has the place of ``Foo.txt`` and ``foo.txt``, and only one of them arrived. What comes back under
+    the name of the other one is no newer version of it."""
+    t = trip(ItemKind.FILE_TREE)
+    (t.a / "Pack").mkdir(parents=True)
+    names = {"Foo.txt": "arrived\n", "Pack/x.txt": "arrived\n", "foo.txt": MINE, "pack": MINE}
+    for rel, text in names.items():
+        (t.a / rel).write_text(text)
+    t.go(rules=PlatformRules(windows=False, case_insensitive=True))
+    assert sorted(p.relative_to(t.b).as_posix() for p in t.b.rglob("*.txt")) == ["Foo.txt", "Pack/x.txt"]
+    SENT_BACK[act](t.b)
+    before = tree_digest(t.a, exclude=())
+    assert t.back() != t.a
+    assert tree_digest(t.a, exclude=()) == before
+    assert any("new folder instead" in w and "upper and lower case" in w for w in t.warnings), t.warnings
+
+
+@pytest.mark.parametrize("other", ["came back", "edited as well", "too large there"])
+def test_folder_two_names_that_both_are_there_are_two_files(trip, other):
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir()
+    for rel in ("Foo.txt", "foo.txt"):
+        (t.a / rel).write_text(MINE)
+    t.go()
+    (t.b / "foo.txt").write_text("edited there\n")
+    if other == "edited as well":
+        (t.b / "Foo.txt").write_text(MINE + "\n")
+    if other == "too large there":
+        (t.b / "Foo.txt").write_text("x" * 20_000)
+        t.cfg = make_cfg(t.home, t.hermes_home, max_file_bytes=10_000)
+    assert t.back() == t.a, t.warnings
+    assert (t.a / "foo.txt").read_text() == "edited there\n"
+    assert (t.a / "Foo.txt").read_text() == (MINE + "\n" if other == "edited as well" else MINE)
+
+
+def test_folder_a_link_that_did_not_arrive_with_its_target_is_not_replaced(trip):
+    """``b`` leads through ``Link``, which had no place there: both links were left out."""
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir()
+    (t.a / "LINK").write_text("arrived\n")
+    (t.a / "Link").symlink_to("w.txt")
+    (t.a / "b").symlink_to("Link")
+    (t.a / "w.txt").write_text(MINE)
+    t.go(rules=PlatformRules(windows=False, case_insensitive=True))
+    assert not os.path.lexists(t.b / "b") and not os.path.lexists(t.b / "Link")
+    (t.b / "b").write_text("made there\n")
+    assert t.back() != t.a and os.readlink(t.a / "b") == "Link"
+
+
+MODES = {
+    # here before, executable there now -> here after
+    "private": (0o600, None, 0o600),
+    "private, made executable": (0o600, 0o755, 0o700),
+    "private, not executable any more": (0o700, 0o644, 0o600),
+    "for the group": (0o664, None, 0o664),
+    "for the group, made executable": (0o640, 0o755, 0o750),
+    "read only": (0o444, None, 0o444),
+    "ordinary": (0o644, None, 0o644),
+    "ordinary, made executable": (0o644, 0o755, 0o755),
+}
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+@pytest.mark.parametrize("name", MODES)
+@pytest.mark.parametrize("kind", [ItemKind.FILE_TREE, ItemKind.GIT_REPO], ids=["folder", "repo"])
+def test_a_replaced_file_keeps_its_permissions(trip, kind, name, tracked):
+    """A pack says of a file only whether it can be executed; a private file became readable for everybody."""
+    if tracked and kind is ItemKind.FILE_TREE:
+        pytest.skip("nothing tracked")
+    here, there, after = MODES[name]
+    t = trip(kind)
+    t.a.mkdir()
+    for rel in ("w.txt", "gone.txt", "same.txt"):
+        (t.a / rel).write_text(MINE)
+    if kind is ItemKind.GIT_REPO:
+        r = RepoBuilder.init(t.a)
+        if tracked:
+            r.add_all()
+        r.commit("one", allow_empty=True)
+    for rel in ("w.txt", "gone.txt", "same.txt"):
+        (t.a / rel).chmod(here)
+    t.go()
+    (t.b / "w.txt").chmod(0o644)
+    (t.b / "w.txt").write_text("edited there\n")
+    (t.b / "w.txt").chmod(there or (0o755 if here & 0o100 else 0o644))
+    (t.b / "gone.txt").unlink()
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    assert txn.dests()[0][1] == str(t.a), txn.warnings
+    assert (t.a / "w.txt").read_text() == "edited there\n" and not (t.a / "gone.txt").exists()
+    assert oct((t.a / "w.txt").stat().st_mode & 0o7777) == oct(after)
+    assert (t.a / "same.txt").stat().st_mode & 0o777 == here
+    inverse()
+    for rel in ("w.txt", "gone.txt", "same.txt"):
+        assert (t.a / rel).read_text() == MINE and (t.a / rel).stat().st_mode & 0o777 == here, rel
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="only root gives files away")
+@pytest.mark.parametrize("kind", ["folder", "repo"])
+def test_a_replaced_file_keeps_its_owner(kind, request):
+    """Hermes runs as root and the file is a service's: private and root's, the service could not read it any more."""
+    t = request.getfixturevalue(kind)
+    for rel in ("u.txt", "gone.txt"):
+        os.chown(t.a / rel, 33, 34)
+        (t.a / rel).chmod(0o600)
+    (t.b / "u.txt").write_text("edited there\n")
+    (t.b / "gone.txt").unlink()
+    txn = t.prepare_back()
+    txn = _resumed(t, txn.snapshot(), txn.staging)  # the step runs in another process
+    ((_, forward, inverse),) = txn.commit_steps()
+    for step, text in ((forward, "edited there\n"), (inverse, MINE)):
+        step()
+        st = (t.a / "u.txt").stat()
+        assert (t.a / "u.txt").read_text() == text
+        assert (st.st_uid, st.st_gid, st.st_mode & 0o777) == (33, 34, 0o600)
+    st = (t.a / "gone.txt").stat()
+    assert (st.st_uid, st.st_gid, st.st_mode & 0o777) == (33, 34, 0o600)
+
+
+def test_folder_no_set_uid_bit_goes_over_to_content_from_elsewhere(folder):
+    (folder.a / "w.txt").chmod(0o4755)
+    shutil.rmtree(folder.b)
+    folder.go()
+    (folder.b / "w.txt").write_text("edited there\n")
+    assert folder.back() == folder.a
+    assert (folder.a / "w.txt").stat().st_mode & 0o7777 == 0o755
+
+
 def _assess(t: Trip, state: dict | None, came: dict | None = None) -> materialize.Assessment:
     """The decision before anything moves: ``state`` of the ``out`` row, ``came`` of the ``in`` row."""
     info = GitProbe(t.git).info(str(t.a), t.cfg) if t.kind is ItemKind.GIT_REPO else None
@@ -395,6 +533,33 @@ def test_a_base_nobody_is_sure_of_is_named_before_anything_moves(kind, request):
     if kind == "folder":
         assert _assess(t, None, t.row.state).mode is DestMode.UPDATE
         assert _assess(t, None, {**t.row.state, "unsure": "why"}).conflict.detail == "why"
+
+
+@pytest.mark.parametrize("sure", [True, False])
+def test_git_an_update_replaces_only_the_copy_it_belongs_to(trip, sure):
+    """A repository that came from the other machine and is clean here takes the next handover in place, but not that of
+    another clone that has the place of the first one there by now: what that one lacks was not deleted in this one."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for name in ("w.txt", "gone.txt"):
+        t.ra.write(name, "committed\n")
+    t.ra.commit_all("one")
+    t.go()
+    (t.b / "gone.txt").unlink()
+    (t.b / "w.txt").write_text("edited there\n")
+    os.utime(t.a / "w.txt", (1, 1))  # touched here, not changed: that ended the handover ("not uptodate")
+    came = {**t.row.state} if sure else {**t.row.state, "unsure": "why"}
+    planned = _assess(t, None, came)
+    assert planned.mode is (DestMode.UPDATE if sure else DestMode.FRESH)
+    assert sure or planned.conflict.detail == "why"
+    out, txn = t.pack(t.b, basis=t.basis(t.a)), t.txn()
+    row = MapRow(str(t.a), "peer", str(t.b), "in", state=came)
+    decision = TargetDecision("w0", str(t.a), DestMode.UPDATE, "map")
+    txn.prepare_item(_item(t.kind, t.b), decision, out.doc, out_row=row, in_row=row)
+    t.commit(txn)
+    assert (txn.dests()[0][1] == str(t.a)) is sure and (t.a / "gone.txt").exists() is not sure
+    assert (t.a / "w.txt").read_text() == ("edited there\n" if sure else "committed\n")
+    assert sure or any("why; the copy went to a new folder" in w for w in txn.warnings)
 
 
 def test_git_a_repository_never_checked_out_there_is_not_updated_in_place(trip):
@@ -574,6 +739,66 @@ def test_folder_an_older_version_did_not_see_what_was_saved_while_it_packed(fold
     before = tree_digest(folder.a)
     folder.row = dataclasses.replace(folder.row, state={**folder.row.state, **older(saved - 60)})
     assert folder.back() != folder.a and tree_digest(folder.a) == before
+
+
+def test_folder_a_name_that_reads_like_an_encoded_one_is_a_name(folder):
+    """``b64:`` stands for a name that is no UTF-8 text in a fingerprint. A file can be called so: that ended the
+    handover, or named another file (``b64:bi50eHQ=`` is ``n.txt``)."""
+    raw = os.fsdecode(b"caf\xe9.txt")
+    names = ["b64:notes", "b64:bi50eHQ=", "b64:gIA=", raw]
+    keys = [filetree.fp_key(os.fsencode(n)) for n in names]
+    assert keys[:3] == names[:3] and keys[3].startswith("b64:")
+    assert [filetree._key_bytes(k) for k in (*keys[:2], keys[3])] == [os.fsencode(n) for n in (*names[:2], raw)]
+    for name in (*names, "n.txt"):
+        (folder.a / name).write_text(MINE)
+        assert filetree.touched_ns(folder.a, filetree.fp_key(os.fsencode(name))) == (folder.a / name).stat().st_ctime_ns
+    row = dataclasses.replace(folder.row, state={"tree": {"v": 1, "files": {k: ["file", 1, 0, "x"] for k in keys}}})
+    row = dataclasses.replace(row, local_path=str(folder.a))
+    now = time.time()
+    assert materialize.older_out_state(row, None, now + 60) == {}
+    assert materialize.older_out_state(row, None, now - 60) == {"unsure": materialize._SAVED_WHILE_PACKED}
+
+
+def test_folder_a_missing_name_that_reads_like_an_encoded_one_is_kept_and_named(trip):
+    """Windows takes no colon: such a file may never have arrived. The way back failed on it."""
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir()
+    names = ["b64:bi50eHQ=", "b64:notes", "n.txt", "w.txt"]
+    for name in names:
+        (t.a / name).write_text(MINE)
+    t.go()
+    for name in names[:2]:
+        (t.b / name).unlink()
+    assert t.back() == t.a
+    assert sorted(p.name for p in t.a.iterdir()) == names and t.named(names[0]) and t.named(names[1])
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["it was checked out", "nobody knows"])
+@pytest.mark.parametrize("files", ["deleted", "kept"])
+def test_git_everything_taken_out_of_the_index_there_is_somebodys_work(trip, files, known):
+    """An empty index beside a commit with files is what a repository looks like that was never checked out, unless the
+    other machine said that it was."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for name in ("w.txt", "x.txt"):
+        t.ra.write(name, MINE)
+    t.ra.commit_all("one")
+    t.go()
+    rb = RepoBuilder(t.b)
+    rb.run("rm", "-q", "-r", "--cached", ".")
+    if files == "deleted":
+        for name in ("w.txt", "x.txt"):
+            (t.b / name).unlink()
+    assert "checked_out" not in t.row.state
+    if not known:
+        assert t.back() != t.a and {p.name for p in t.a.iterdir()} == {".git", "w.txt", "x.txt"}
+        return
+    t.row = dataclasses.replace(t.row, state={**t.row.state, "checked_out": True})
+    assert t.back() == t.a
+    assert sorted(p.name for p in t.a.iterdir() if p.name != ".git") == (
+        [] if files == "deleted" else ["w.txt", "x.txt"]
+    )
+    assert RepoBuilder(t.a).run("ls-files").stdout == b""
 
 
 @pytest.mark.parametrize("by", ["file", "link", "files", "gone"])
@@ -1209,6 +1434,25 @@ def test_git_return_that_died_anywhere_is_repeated_and_loses_nothing(repo, monke
     ((_, _forward, inverse),) = again.commit_steps()
     inverse()
     assert _view(repo.ra) == before
+
+
+def test_git_a_step_that_died_at_its_end_gives_the_permissions_back(repo, monkeypatch):
+    """Everything was done but the permissions; the next run finds the repository as the step leaves it."""
+    (repo.a / "u.txt").chmod(0o600)
+    (repo.b / "u.txt").write_text("edited there\n")
+    txn = repo.prepare_back()
+    snap = txn.snapshot()
+
+    def dies(*args, **kw):
+        raise _Dies
+
+    with monkeypatch.context() as m:
+        m.setattr(gitapply, "_set_modes", dies)
+        with pytest.raises(_Dies):
+            repo.commit(txn)
+    assert (repo.a / "u.txt").read_text() == "edited there\n"
+    repo.commit(_resumed(repo, snap, txn.staging))
+    assert (repo.a / "u.txt").stat().st_mode & 0o777 == 0o600
 
 
 def test_git_the_last_step_of_that_table_is_the_last_one(repo, monkeypatch):

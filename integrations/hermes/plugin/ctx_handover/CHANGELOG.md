@@ -1,5 +1,112 @@
 # Changelog
 
+## 0.1.13
+
+- **A program never finds a database here without its log**, whatever moment of a return it opens it in, also after the
+  plugin was stopped in the middle. 0.1.12 took the log out of its place before the database. A program that opened the
+  database in between saw it without what was written last. When it wrote to it then, the return stopped and the log came
+  back beside a database that had changed: what the program had saved was gone, or the database could not be read any
+  more. That took a write-ahead log that had travelled too, and a program in a moment that is very short in a repository
+  and longer in a large folder. The database leaves first now and comes back last, and its log has a second name while it
+  is on the way.
+- **A database a program has open is left alone, in every journal mode** (Linux): the project goes to a new folder. Until
+  now one that had a SQLite database open and had not read from it yet was no reason. When it read for the first time
+  after the return, it put its log beside the version that had arrived, and that one could not be read any more. A program
+  that had only read from a database without a write-ahead log went on with the old version until it was restarted, and
+  could not write.
+- When a program made a new database, or wrote to the old one, in that moment, nothing of the version from before goes
+  back beside it. The message names **all files of the version from before**, and in a folder without git they lie side by
+  side under names that belong together: open the first one and the program finds the others.
+- **What a program wrote to a version while a return was being taken back** is not deleted with that version when the
+  plugin was stopped there (repositories).
+- A repository in which git is told not to look at a database (`skip-worktree`, `assume-unchanged`): after a stop in the
+  middle, the next start finishes the return. It ended with a message about a program that was not there.
+- A folder the other machine deleted together with the database in it does not stay behind empty (repositories).
+
+## 0.1.12
+
+- **A database is left alone when its log lies here and did not come back with it.** SQLite, DuckDB, LevelDB, RocksDB and
+  Pebble keep what was written last in a file of its own (`app.db-wal`), which most projects ignore: it stays here when the
+  project is handed over. When the other machine changed or deleted the database, the project goes to a new folder now,
+  and the final message names both files. Repositories and folders without git follow the same rule. It looks at the
+  disk, so a log that was written after the handover counts too, and it looks again at the last step.
+- The same when a program here has a SQLite database open in WAL mode or is in the middle of a transaction, also when all
+  files of the database travelled. And when the other machine sent a SQLite database that cannot be read without the log
+  it kept (in the middle of a transaction, or with a part of the log copied back). What lies here can be read. Both
+  machines need this version for the last one.
+- On Linux the plugin also asks for the locks of other programs. That shows one that keeps a SQLite database to itself
+  between two transactions (`locking_mode=exclusive`) and one that has a DuckDB, LevelDB or RocksDB database open. The
+  project goes to a new folder then too.
+- **A log is only ever left beside the version of its database it was written for.** A program that opens the database
+  that has just come back, while the last files are still on their way, works with that one, and the return goes on. One
+  that wrote to the old version until then keeps that version.
+- **Taking a return back** after a later step failed leaves a database alone that a program has written to since, and says
+  where the version from before is.
+- **A file the other machine never had is not replaced** (folders without git). Of `Foo.txt` and `foo.txt` a machine
+  without upper and lower case in names takes only one. When that one came back under the name of the other, it replaced
+  the file that had not travelled. The project goes to a new folder now.
+- **A replaced file keeps its permissions**, and its owner when Hermes runs as root. A file only you could read (`0600`)
+  could be read by everybody after a return that changed it. They are set on the file the plugin opened, never through a
+  link that took its place.
+- **A tracked file outside of a sparse checkout** that lies on the disk stays there. A return took it away.
+
+## 0.1.11
+
+- **A folder without git comes back to its place when something in it had been held back.** One `.env`, `node_modules`,
+  `build` or file over the size limit was enough to send every return to a new folder, because the plugin took it for a
+  file made since (#888). The names of what is held back are recorded with the handover now, and what lies under them is
+  no change, whatever became of it. A project that 0.1.10 or older handed over, and that has such an entry, goes to a
+  new folder once more.
+- **Nothing that arrives takes the place of such an entry**, or goes into it: then the project goes to a new folder. That
+  holds for the same name in other letters where the disk makes no difference, for a folder in the place of a file and
+  the reverse. The same when one part of a SQLite database was held back (`app.db-wal`) and the other machine changed
+  the other part.
+- **A file saved here while the copy is written is not replaced.** The plugin compared the folder first and then took
+  whatever lay there when a file's turn came for the version it had compared. In a large folder that was enough time to
+  lose an edit.
+- **Two folders of one handover, one in the other** (`~/data` and `~/data/raw`), no longer both go back to their place.
+  The second one took the staged files of the first for its own leftovers and removed them: the old version and the new
+  one were gone. A staged file that is missing at the last step stops the handover now.
+- **The final message says why a project went to a new folder** also when the plan had decided it already, and names the
+  file: "new file notes.txt", not only that the folder changed.
+- `docs/limits.md` says that the order of two handover files goes by the clock of the machine that wrote them.
+
+## 0.1.10
+
+**After the update each project that was handed over before comes back into a new folder once.** The rows older versions
+wrote do not say which folder they are about, or not on which file system it lies. The message says so.
+
+- **A folder nobody can vouch for goes to a new folder.** 0.1.9 put a project beside the one here when another copy, or a
+  new clone, had taken the place of its folder on the other machine. It still updated the folder here, and deleted what
+  the new one lacked, when the row there was from 0.1.8 or older or was lost (a ledger from a backup). Now the other
+  machine names only the handovers its folder is known to have taken part in, and everything else goes to a new folder.
+  A sender with 0.1.8 or older does not say anything about its folder and is still taken at its word: update it before it
+  hands a project back.
+- **An update of a repository** that came here earlier has the same guard. It took a tracked file out of the folder here
+  when another clone without it had the place of the first one there.
+- **Handover files name their folder.** The second file of a machine that is not paired updated the folder here even when
+  another folder had taken the place of the first there, and took the missing files for deleted. A file that was made
+  before one that is here already goes to a new folder; it put the older state back.
+- **Two folders that went over together** (a project and an older copy of it, sent along with `--include`) no longer stand
+  in for each other when one takes the place of the other there. And when another clone took the place of the folder here
+  before the other machine's answer arrived, it is not taken for the one that was handed over.
+- **A folder is known by its file system too.** The top folders of two disks can have the same number (on ext4 they
+  always do), and a tmpfs starts to count anew: another disk mounted in the place of the folder was taken for it. A
+  restart does not change what a file
+  system calls itself. Where the file system has no generations (a container without a volume), the time the folder was
+  made tells it from a later one with its number.
+- **A repository that was never checked out** counts as checked out only when this machine handed it over before and has
+  nothing about it coming in. Without any row it was taken for one that was made here, and its missing files for deleted.
+- **`/handover resume` right after a crash** could end the handover with "the session is not locked for this step
+  (released)": the clean-up after the dead process took the lock away again. Nothing was lost. The resume waits for it now.
+- **The plan and the first message name a machine with a version before 0.1.9**: a project that goes back to its folder
+  can lose files there. The first message says all that the question says now, also when nothing was asked (`--yes`).
+- An update of a repository no longer fails with "not uptodate" when a file here was touched without a change.
+- Everything taken out of the index there (`git rm -r --cached .`) comes back in place when the files had been there.
+- A file whose name begins with `b64:` no longer ends the way back of a folder that 0.1.8 or older handed over.
+- `/handover gc --job <id> --force` says which of the files it holds the only copy of it could not delete, and keeps the
+  handover. It called them deleted.
+
 ## 0.1.9
 
 **Update the machine that gets a project back first.** Up to 0.1.8 a project that returned to its folder could lose files

@@ -56,7 +56,7 @@ from typing import Any, Optional
 from .. import config, hermes_api, manage
 from ..instance import Instance
 from ..managed import checker
-from ..second import front, mark, relay
+from ..second import attachments, front, mark, relay
 from ..second import profiles as second
 from ..turn import answer, identity
 
@@ -81,7 +81,6 @@ HOST_CONTENT_REFUSED = ("This message was not passed on: references that start w
 # What of Hermes' own commands a member may use where their turns run in a second Hermes: these ask no model. Others may,
 # in the gateway, which is what the second Hermes is there against; so no command counts that is not named here.
 FRONT_COMMANDS = frozenset({"new", "reset", "stop", "help", "commands", "whoami"})
-ATTACHED = "[The sender attached {} file(s). What the message does not quote of them cannot be read here.]"
 _REFERENCE_LIKE = re.compile(r"(?<![\w/])(?=(@[A-Za-z][A-Za-z0-9_-]*:\S|@(?:diff|staged)\b))")
 DECLINE_WINDOW = 60.0     # seconds after a short reply before the same member gets another one in the same chat
 DECLINE_KEEP = 1024       # replies remembered for that window, per process
@@ -204,16 +203,18 @@ def is_front(profile: str, root: Any) -> bool:
 def elsewhere(instance: Instance, turn: Any) -> bool:
     """Whether a turn that got here belongs into the second Hermes: every one of a front, whoever's it is and wherever it
     comes from, and every Discord turn of the member profile behind it. A front counts while its files are there, also
-    after its profile was switched off. Where nobody can say, a front's turn does."""
+    after its profile was switched off. Where nobody can say, a front's turn does, and so does a Discord turn of every profile
+    but one that surely has no members. Never raises: Hermes goes on with a turn whose ``pre_llm_call`` failed."""
     if instance.is_bot_profile:
         return False
-    if instance.profile.endswith(second.SUFFIX):
-        try:
+    try:
+        if instance.profile.endswith(second.SUFFIX):
             return is_front(instance.profile, instance.root)
-        except Exception:
-            logger.warning("ctx_discord_policy: whether profile %r is a front cannot be read", instance.profile, exc_info=True)
-            return True
-    return turn.is_discord and second.switched_on(instance.profile, instance.root)
+        return turn.is_discord and second.switched_on(instance.profile, instance.root)
+    except Exception:
+        logger.warning("ctx_discord_policy: whether turns of profile %r belong into a second Hermes cannot be read",
+                       instance.profile, exc_info=True)
+        return instance.profile.endswith(second.SUFFIX) or instance.is_member_profile() is not False
 
 
 def _slug(name: str) -> str:
@@ -504,21 +505,25 @@ def _is_operator(root: Any, user_id: Any) -> bool:
 
 def _onward(instance: Instance, event: Any, source: Any) -> Optional[dict]:
     """What a message that may go on needs on its way: nothing in the gateway's own turn; to a front's relay, the mark that
-    says whose it is (:mod:`dsp.second.mark`). A command keeps its words: Hermes answers it itself. Attachments do not go
-    along yet, and are taken off the message: Hermes would have a model describe a picture, or write down what is said in a
-    recording, before it hands the text on."""
+    says whose it is (:mod:`dsp.second.mark`). A command keeps its words: Hermes answers it itself. Attachments are taken off
+    the message and noted in the mark (:mod:`dsp.second.attachments`): Hermes would have a model describe a picture, or write
+    down what is said in a recording, before it hands the text on."""
     behind = second.behind(str(getattr(source, "profile", None) or ""), instance.root)
     if behind is None or command(event):
         return None
-    text, attached = str(getattr(event, "text", None) or ""), len(getattr(event, "media_urls", None) or ())
-    for name in ("media_urls", "media_types", "media_filenames"):
-        if isinstance(there := getattr(event, name, None), list):
+    # Hermes' word for "one input of several people" is an empty name beside the first one's in the source: then neither the
+    # sender nor the message is told, as what one of them replied to is not the others'.
+    sender = getattr(event, "user_id", None)
+    if sender is None:
+        sender = getattr(source, "user_id", None)
+    files = attachments.noted(event, front.homes_of_pictures(behind, instance.root))
+    # All that is kept beside media_urls, one entry for each: Hermes refuses a message in which two of them differ in length.
+    for name, there in list(vars(event).items()):
+        if name.startswith("media_") and isinstance(there, list):
             there.clear()
-    if attached:
-        text = f"{text}\n\n{ATTACHED.format(attached)}".strip()
     return {"action": "rewrite", "text": mark.add(
-        text, second.load(instance.root).keys[behind],
-        message=getattr(event, "message_id", None), user=getattr(source, "user_id", None),
+        str(getattr(event, "text", None) or ""), second.load(instance.root).keys[behind], files=files,
+        message=getattr(event, "message_id", None) if sender else None, user=sender,
         guild=getattr(source, "scope_id", None) or getattr(source, "guild_id", None),
         channel=getattr(source, "parent_chat_id", None) or getattr(source, "chat_id", None))}
 
@@ -756,3 +761,5 @@ def register(ctx: Any, instance: Instance) -> None:
     ctx.register_hook("transform_llm_output", make_transform_llm_output(instance),
                       hold_stream=holds_stream(instance))
     ctx.register_hook("pre_gateway_dispatch", make_pre_gateway_dispatch(instance))
+    if not instance.is_bot_profile and instance.profile.endswith(second.SUFFIX) and callable(getattr(ctx, "on_unload", None)):
+        ctx.on_unload(lambda: front.last_look(instance.profile, instance.root))

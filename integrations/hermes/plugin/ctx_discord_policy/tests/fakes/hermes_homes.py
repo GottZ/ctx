@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -19,6 +21,13 @@ def install_plugin(target: Path) -> Path:
             shutil.copytree(REPO / folder, target / folder, ignore=shutil.ignore_patterns("__pycache__"),
                             dirs_exist_ok=True)
     return target
+
+
+def gateway_ended(home: Path) -> None:
+    """What Hermes' gateway leaves in ``home`` as it ends by itself. A test that lets members in says that one ran, and has none:
+    without a word of it, one may run all the same (``dsp.managed.running.unnamed``)."""
+    (home / "gateway_state.json").write_text(json.dumps({
+        "pid": 1, "start_time": 1, "gateway_state": "stopped", "updated_at": datetime.now(timezone.utc).isoformat()}), "utf-8")
 
 
 def link_plugin(home: Path, plugin_dir: Path) -> None:

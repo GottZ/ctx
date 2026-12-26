@@ -195,7 +195,9 @@ def test_r4_a_h1_a_lock_inside_the_release_of_no_hold_is_released_too(mk, clock,
     def lock_first(job_id, role, expect, to, event, **kw):
         if to == "released" and not raced:
             raced.append(True)
+            env.source._running = lambda job, op_id: False  # it looked for a release before this one began
             env.source.lock(job, env.ref, plan.revision)  # the late conductor's whole lock, before this write
+            del env.source._running
         return real_transition(job_id, role, expect, to, event, **kw)
 
     env.ledger.transition = lock_first

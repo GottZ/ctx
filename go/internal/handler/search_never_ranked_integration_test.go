@@ -21,8 +21,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/auth"
@@ -157,6 +159,15 @@ func i342cEcho(t *testing.T, raw []byte) string {
 
 func i342cMCPTypes(t *testing.T, text string) map[string]int {
 	t.Helper()
+	if strings.HasPrefix(text, "{") { // a search that left types out (#342)
+		var page struct {
+			Results []i342Row `json:"results"`
+		}
+		if err := json.Unmarshal([]byte(text), &page); err != nil {
+			t.Fatalf("decode MCP page: %v (%s)", err, text)
+		}
+		return i342TypesOf(page.Results)
+	}
 	var rows []i342Row
 	if err := json.Unmarshal([]byte(text), &rows); err != nil {
 		t.Fatalf("decode MCP: %v (%s)", err, text)
@@ -409,11 +420,11 @@ func TestSearchLeaveOutNeverRankedTenantRegistry_Integration(t *testing.T) {
 	}
 }
 
-// TestSearchLeaveOutNeverRankedIsSaid: a full-text search that finds nothing
-// names the types it did not search, on every surface, and only those: not with
-// the key off, not when the call names a type, not next to a hit (REST echoes
-// its filters either way), and never a type the caller does not see on
-// GET /api/types. Tenant B's own excluded type is said to B and not to A.
+// TestSearchLeaveOutNeverRankedIsSaid: a full-text search names the types it did
+// not search, on every surface, with hits and without, and only those: not with
+// the key off, not when the call names a type, and never a type the caller does
+// not see on GET /api/types. Tenant B's own excluded type is said to B and not
+// to A. The MCP tool says it in its text, the part a model reads.
 func TestSearchLeaveOutNeverRankedIsSaid_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -453,8 +464,12 @@ func TestSearchLeaveOutNeverRankedIsSaid_Integration(t *testing.T) {
 		if err != nil || res.IsError {
 			t.Fatalf("MCP %s: %v %s", body, err, mcpTextOf(res))
 		}
-		if sig, ok := res.Meta[mcpSearchPageMetaKey].(mcpSearchSignals); ok {
-			tool = sig.TypesLeftOut
+		if text := mcpTextOf(res); strings.HasPrefix(text, "{") {
+			a = answer{}
+			if err := json.Unmarshal([]byte(text), &a); err != nil {
+				t.Fatalf("MCP: %v", err)
+			}
+			tool = a.LeftOut
 		}
 		in.IncludeContent = true
 		if res, _, err = mcpSearchHandler(s.mcp)(s.ctx(), nil, in); err != nil || res.IsError {
@@ -520,9 +535,70 @@ func TestSearchLeaveOutNeverRankedIsSaid_Integration(t *testing.T) {
 				t.Errorf("%s: %s says %v / %v / %v / %v, want nothing", tc.scope, body, rest, tool, page, chatTool)
 			}
 		}
-		// Next to a hit REST echoes the filter that ran, the tools say nothing.
-		if rest, tool, page, chatTool := said(t, on, `{"query":"`+i342cTerm+`"}`); !reflect.DeepEqual(rest, tc.want) || len(tool)+len(page)+len(chatTool) != 0 {
-			t.Errorf("%s: with a hit: REST %v, MCP %v / %v, chat %v", tc.scope, rest, tool, page, chatTool)
+		// Next to a hit as well: the caller of a search that found something does
+		// not see from the hits that part of the store was not looked at.
+		rest, tool, page, chatTool = said(t, on, `{"query":"`+i342cTerm+`"}`)
+		for surface, got := range map[string][]string{"REST": rest, "MCP array": tool, "MCP page": page, "chat": chatTool} {
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s, %s: a search with a hit says %v, want %v", tc.scope, surface, got, tc.want)
+			}
+		}
+		// Without the key the MCP text is the array it was.
+		if text := off.mcpRaw(t, `{"query":"`+i342cTerm+`"}`); !strings.HasPrefix(text, "[") {
+			t.Errorf("%s: key off: MCP text %.60s, want the array", tc.scope, text)
+		}
+	}
+}
+
+// i342cStatements counts the statements a pool sends.
+type i342cStatements struct{ n atomic.Int64 }
+
+func (c *i342cStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.n.Add(1)
+	return ctx
+}
+
+func (*i342cStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestSearchLeaveOutNeverRankedIsSaidForFree: what the answer says comes from
+// the registry snapshot, without a statement. The number is the one of the same
+// search whose caller excludes these types itself, which has nothing to say.
+func TestSearchLeaveOutNeverRankedIsSaidForFree_Integration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	const scope = "i342c-free"
+	i342cSeed(t, pool, scope, "checkpoint", "knowledge")
+	reg := vw6Cfg(t, pool).Blocktypes
+
+	count := &i342cStatements{}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = count
+	traced, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("traced pool: %v", err)
+	}
+	t.Cleanup(traced.Close)
+	ar := &auth.AuthResult{IsValid: true, TenantRole: auth.RoleMember, HomeScope: scope, ReadScopes: []string{scope}}
+	s := i342cWire(t, traced, reg, ar, true)
+	for surface, run := range map[string]func(string) string{
+		"REST": func(body string) string { return string(s.restRaw(t, body)) },
+		"MCP":  func(body string) string { return s.mcpRaw(t, body) },
+	} {
+		for _, term := range []string{i342cTerm, "gibtesnicht"} {
+			sent := func(body string, says bool) int64 {
+				before := count.n.Load()
+				if text := run(body); strings.Contains(text, "types_left_out") != says {
+					t.Errorf("%s %s: says what it left out: %t, want %t", surface, body, !says, says)
+				}
+				return count.n.Load() - before
+			}
+			bare := `{"query":"` + term + `"}`
+			named := `{"query":"` + term + `","types_exclude":["catalog","checkpoint","insight","system-meta"]}`
+			if a, b := sent(named, false), sent(bare, true); a == 0 || a != b {
+				t.Errorf("%s %s: %d statements, %d for the search that has nothing to say", surface, bare, b, a)
+			}
 		}
 	}
 }
