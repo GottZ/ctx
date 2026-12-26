@@ -169,7 +169,7 @@ def _crashed(case, t: Trip, monkeypatch, *, inverse: bool = False, prepare=Trip.
     child = os.fork()
     if not child:
         with monkeypatch.context() as patch:
-            at, near = os.fsencode(case.db), b".ctxh-copy" if disk else b""
+            at, near = os.fsencode(case.db), b".ctxh-copy" if disk == "two disks" else b""
             DISKS.get(disk, lambda patch: None)(patch)
 
             def dies(src: bytes, dst: bytes) -> None:
@@ -185,12 +185,14 @@ def _crashed(case, t: Trip, monkeypatch, *, inverse: bool = False, prepare=Trip.
     return _resumed(t, snap, txn.staging)
 
 
+@pytest.mark.parametrize("disk", ["one disk", "no second names"])
+@pytest.mark.parametrize("step", ["forward", "inverse"])
 @KINDS
-def test_a_database_somebody_put_there_while_an_inverse_was_dead(trip, tmp_path, monkeypatch, kind):  # noqa: F811
-    """What had arrived is away then, and the log from before is in its place. A database that is copied there is not
-    the one that had arrived."""
+def test_a_database_somebody_put_beside_a_log_that_waits(trip, tmp_path, monkeypatch, kind, step, disk):  # noqa: F811
+    """What was there is away, and the log of what comes is in its place already. A database that is copied there is not
+    the one that had arrived, nor the one from before."""
     case = _Stays(trip, kind, tmp_path, "both")
-    txn = _crashed(case, case.ready(), monkeypatch, inverse=True)
+    txn = _crashed(case, case.ready(), monkeypatch, inverse=step == "inverse", disk=disk)
     con = _connect(tmp_path / "other.db", "delete")
     con.execute("insert into t values(1, 'mine')")
     con.close()
@@ -310,6 +312,32 @@ def test_git_a_log_with_a_second_name_belongs_to_what_lies_there(trip, tmp_path,
         program.ends()
     case.holds(t, txn, told, {7000}, "a program wrote")
     assert not list(t.a.glob(".git/ctxh-*"))
+
+
+def test_git_a_database_in_use_is_not_written_anew(trip, tmp_path, monkeypatch):  # noqa: F811
+    """Only its permissions had changed there, and the step died before it moved anything. What lies there is as it was,
+    but for the log a program writes to: git, which has read the other tree by then, would make a new file of it."""
+    case = _Stays(trip, REPO, tmp_path, "only the mode", tracked=True)
+    t = case.ready()
+    txn = t.prepare_back()
+    ((_, forward, _),) = txn.commit_steps()
+    snap, child = txn.snapshot(), os.fork()
+    if not child:
+        with monkeypatch.context() as patch:
+            DISKS["two disks"](patch)
+            patch.setattr(exchange, "_aside", lambda *a: os._exit(9))
+            _outcome(forward)
+            os._exit(0)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+    program, inode = _Program(case.db, *SINCE["writes"]), case.db.stat().st_ino
+    try:
+        ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+        told = _outcome(inverse) or ""
+        assert case.db.stat().st_ino == inode
+        assert program.says("insert into t values(7001, 'typed')") == "done"
+    finally:
+        program.ends()
+    case.holds(t, txn, told, {7000, 7001}, "a program writes")
 
 
 def test_a_version_that_had_arrived_and_is_in_use_is_named(trip, tmp_path, monkeypatch):  # noqa: F811

@@ -232,16 +232,18 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     and starts again while the program is still at work). A program that has the old version open, or wrote to it until
     then, keeps it: the handover stops, everything here is as it was, and you start it again. A program that opens the
     database once the new version is there works with that one, and the return goes on. A program that makes a new
-    database when it finds none may do that in this moment. The new one stays then, and so it does when a later step
-    fails, the return is taken back and a program has worked with the version that had arrived. The message names all
-    files of the version from before: they are one database, keep them together. Where the system does not say who has a
-    file open (see above), a program that opened the old version but reads it for the first time after the change puts
-    its log beside the new one. What the plugin cannot see: where the system does not say who has a file open, a program
-    that has a database open and keeps neither such a file beside it nor a lock at that moment; on Windows and macOS a
-    program that has a DuckDB or LevelDB database open, or a SQLite database with `locking_mode=exclusive`, when all of
-    its files travelled; and other programs whose files belong together (Berkeley DB, HSQLDB, the data folder of a
-    database server) when only a part of them travels. And a database whose log stayed behind arrives without what is
-    only in the log. So close the program that uses a database before you hand over, on either machine.
+    database when it finds none may do that in this moment. (One you copy there by hand is not safe until Hermes has
+    started again: when Hermes was stopped in that very moment, a log can lie there alone, and the first program that
+    opens your copy reads it.) The new one stays then, and so it does when a later step fails, the return is taken back
+    and a program has worked with the version that had arrived. The message names all files of the version from before:
+    they are one database, keep them together. Where the system does not say who has a file open (see above), a program
+    that opened the old version but reads it for the first time after the change puts its log beside the new one. What
+    the plugin cannot see: where the system does not say who has a file open, a program that has a database open and
+    keeps neither such a file beside it nor a lock at that moment; on Windows and macOS a program that has a DuckDB or
+    LevelDB database open, or a SQLite database with `locking_mode=exclusive`, when all of its files travelled; and
+    other programs whose files belong together (Berkeley DB, HSQLDB, the data folder of a database server) when only a
+    part of them travels. And a database whose log stayed behind arrives without what is only in the log. So close the
+    program that uses a database before you hand over, on either machine.
   - *Two folders of one handover, one in the other* (the conversation used `~/data` and `~/data/raw`): only one of them
     goes back to its place, the other one into a new folder. A repository goes first, then the folder the plan names
     first.

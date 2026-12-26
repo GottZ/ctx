@@ -3300,6 +3300,7 @@ def rollback(
     mine = back.keys()
     if state.mode is DestMode.RETURN and not (partial or opened):
         partial = not _merge_back(git, repo, state, item, back, spec, alt)
+    # ``opened`` as a whole is not for git: it writes a file anew when only the index says that it differs
     if state.mode is DestMode.RETURN and (partial or opened) and item is not None:
         out = state.out_state
         assert out is not None  # noqa: S101 - return states carry it
@@ -3307,7 +3308,7 @@ def rollback(
         saved = _save_originals(git, repo, state, foreign)
         kept = _keep_changed(git, repo, state.added_paths, opened, spec, alt)
         _release_added(git, repo, state, kept, spec, alt)
-        _reset(git, repo, state, out.worktree_tree, foreign | mine, spec, alt)
+        _reset(git, repo, state, out.worktree_tree, foreign | mine | opened, spec, alt)
         _store_tree(git, repo, out.index_tree, spec, alt, state.tmp)
         git.run(["read-tree", "--end-of-options", out.index_tree], cwd=repo, spec=spec, env_extra=alt)
         _restage(git, repo, state, spec, alt)
@@ -3320,7 +3321,7 @@ def rollback(
             saved = _save_originals(git, repo, state, foreign)
             kept = _keep_changed(git, repo, state.added_paths, opened, spec, alt)
         _release_added(git, repo, state, kept, spec, alt, base=state.h0)
-        _reset(git, repo, state, state.h0, foreign | mine, spec, alt)
+        _reset(git, repo, state, state.h0, foreign | mine | opened, spec, alt)
     _set_modes(git, repo, state, after=False, but=foreign)
     shutil.rmtree(_step_dir(git, repo, state), ignore_errors=True)
     cmds = []

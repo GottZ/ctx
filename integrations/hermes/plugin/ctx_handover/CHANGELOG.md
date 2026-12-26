@@ -16,7 +16,11 @@
 - **The message names the version from before of a database also when it is in the last commit.** The return was taken
   back without a word, and what lay at the place was the version of the program.
 - When the project and the Hermes folder are on different disks: a stop while a database was being copied ended the next
-  start with `KeyError`.
+  start with `KeyError`. A copy gets its name in the backup only when the database has left its place.
+- A repository in which a return was being taken back when Hermes was stopped: a program that wrote to the version from
+  before, already back in its place, ended every further attempt with a message about the other version.
+- When a program is at work with the version that had arrived while another one made a new database in its place, the
+  message names the files of that version too (folders without git).
 - Taking a return back right after a stop no longer ends with git's "Entry … not uptodate" and a second attempt.
 - Preparing a return with tens of thousands of replaced files in a folder without git took time that grew with their
   square: 30 000 files 24 s, now 2 s.

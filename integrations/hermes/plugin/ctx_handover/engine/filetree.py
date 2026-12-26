@@ -1289,9 +1289,10 @@ def _swap_in(temp: Path, final: Path) -> None:
     os.unlink(temp)
 
 
-def _ours(final: Path, meta: tuple[int, int, int, str] | None) -> bool:
+def _ours(final: Path, meta: tuple[int, int, int, str] | None, *, copy: bool = False) -> bool:
     """Does ``final`` still hold the file this step swapped in (same inode; for a file also its content)? A state
-    without ``staged_meta`` (older snapshot) cannot tell and answers True."""
+    without ``staged_meta`` (older snapshot) cannot tell and answers True. ``copy``: a log is moved as a copy where no
+    file can have a second name (``exchange``)."""
     if meta is None:
         return True
     ino, size, mtime_ns, digest = meta
@@ -1299,7 +1300,7 @@ def _ours(final: Path, meta: tuple[int, int, int, str] | None) -> bool:
         st = os.lstat(final)
     except OSError:
         return False
-    if st.st_ino != ino:
+    if st.st_ino != ino and not copy:
         return False
     if stat.S_ISLNK(st.st_mode):
         return True
@@ -1575,7 +1576,8 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     for final, temp in temps.items():
         # a staged name still there next to it: linked in and not yet removed (X11)
         linked = not os.path.lexists(temp) or exchange.same(temp, final)
-        if linked and os.path.lexists(final) and _ours(final, meta[final]):
+        ours = _ours(final, meta[final]) or _ours(temp, meta[final], copy=True)
+        if linked and os.path.lexists(final) and ours:
             written.add(final)
     back = {final: slot for final, slot in slots.items() if os.path.lexists(slot)}
     group = _groups(state, {*temps, *slots})
@@ -1645,7 +1647,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
             finals += [f for f in also if f not in finals]
     # nothing is there now: a log that was not there before belongs to what has just gone, and so does an edit
     away = {f for one in aside for f in sets[one] if f in written}
-    edited = {final for final in away if not _ours(temps[final], meta[final])}
+    edited = {final for final in away if not _ours(temps[final], meta[final], copy=True)}
     since = whole((_opened(state, away).keys() - opened.keys()) | edited)
     for one in {group[f] for f in since} & aside.keys():
         with contextlib.suppress(FileExistsError):
@@ -1673,7 +1675,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     changed = sorted((f for f in back if f in stays), key=lambda f: (not os.path.lexists(f), f))
     # another program made a database while one was at work with the version that had arrived, and that was away
     away = {f: temp for f, temp in temps.items() if os.path.lexists(temp) and os.path.lexists(f)}
-    away = {f: temp for f, temp in away.items() if companions.still_open(temp) or not _ours(temp, meta[f])}
+    away = {f: temp for f, temp in away.items() if companions.still_open(temp) or not _ours(temp, meta[f], copy=True)}
     more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
     if changed or more:
         final, parts = (changed or sorted(away))[0], [back[f] for f in changed]
