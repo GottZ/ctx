@@ -1,8 +1,8 @@
 // Package main is ctx-callarchive, the operator's reader of the call archive
 // (context_call_archive, migration 204, issue #677) and of the files it is
 // exported to (issue #698). It reads the table over the DSN of the env
-// config, in READ ONLY transactions, and sends nothing anywhere but to the
-// database.
+// config, in READ ONLY transactions, and the files of the days that left it,
+// and sends nothing anywhere but to the database.
 //
 //	set -a; . .env; set +a
 //	CONTEXT_DB_HOST=<db-ip> ctx-callarchive show -pipeline guard-verdict -limit 20
@@ -39,8 +39,15 @@
 // keeps the rows whose every scope the tenant owns, -scope the rows whose
 // every scope is listed; the summary names how many tenants the rows span.
 //
-// Exit codes: 0 = done · 1 = anything else (usage, perimeter, config, DB,
-// I/O, a file that is damaged or none). The summary of show and export goes
+// A day of the archive can be in a file alone (cold, `manage
+// call-archive-offload` with drop). show and export read it from there, in
+// -cold-dir or CTX_ARCHIVE_COLD_DIR, as if it stood in the table, without the
+// rows an erasure order names. A day whose file is not there or damaged ends
+// them; with -partial they go on without it and say so.
+//
+// Exit codes: 0 = done · 2 = done, and days are missing (-partial) · 1 =
+// anything else (usage, perimeter, config, DB, I/O, a file that is damaged or
+// none). The summary of show and export goes
 // to stderr as one JSON line once the database or the file was reached.
 //
 // Part of ctx by GottZ and Damien Moon — The memory your LLM pretends to have.
@@ -48,6 +55,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,11 +83,12 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-const usage = `usage: ctx-callarchive show   [filters] [-content] [-content-max N] [-file <file.ctxarc> [-memory-mib N]]
-       ctx-callarchive export [filters] -out <file.ctxarc> [-into-git-tree] [-window-mib N] [-frame-mib N] [-memory-mib N]
+const usage = `usage: ctx-callarchive show   [filters] [-content] [-content-max N] [cold days | -file <file.ctxarc>] [-memory-mib N]
+       ctx-callarchive export [filters] -out <file.ctxarc> [cold days] [-into-git-tree] [-window-mib N] [-frame-mib N] [-memory-mib N]
        ctx-callarchive verify [-memory-mib N] <file.ctxarc>
        ctx-callarchive index  [-memory-mib N] [-out <file.ctxidx> [-into-git-tree]] <file.ctxarc>
-filters: -pipeline a,b  -since RFC3339  -until RFC3339  -call <uuid>  -tenant <uuid>  -scope a,b  -limit N  -include-credentials`
+filters: -pipeline a,b  -since RFC3339  -until RFC3339  -call <uuid>  -tenant <uuid>  -scope a,b  -limit N  -include-credentials
+cold days: -cold-dir <dir>  -partial`
 
 // run carries the whole CLI behind its own flag sets, so that the exit code
 // contract is testable without a database: every check that needs none
@@ -111,6 +120,8 @@ type filterFlags struct {
 	pipelines, since, until, call, tenant, scopes *string
 	limit                                         *int
 	includeCredentials                            *bool
+	coldDir                                       *string
+	partial                                       *bool
 }
 
 func addFilters(fs *flag.FlagSet, defaultLimit int) filterFlags {
@@ -123,6 +134,8 @@ func addFilters(fs *flag.FlagSet, defaultLimit int) filterFlags {
 		scopes:             fs.String("scope", "", "CSV of scopes: only rows whose every scope is one of them (empty: all)"),
 		limit:              fs.Int("limit", defaultLimit, "rows to show or export (0: all)"),
 		includeCredentials: fs.Bool("include-credentials", false, "also rows at sensitivity 'credentials', NULL or unknown, and rows whose headers carry a credential (left out and counted by default)"),
+		coldDir:            fs.String("cold-dir", "", "directory with the files of the days that are in no table any more (empty: archive.cold_dir, CTX_ARCHIVE_COLD_DIR); a copy of it will do"),
+		partial:            fs.Bool("partial", false, "go on without the days whose file cannot be read: the summary and an exported file name them, and the exit code is 2"),
 	}
 }
 
@@ -162,6 +175,7 @@ func (f filterFlags) options() (export.Options, error) {
 		return opts, err
 	}
 	opts.IncludeCredentials = *f.includeCredentials
+	opts.ColdDir, opts.Partial = *f.coldDir, *f.partial
 	return opts, nil
 }
 
@@ -214,20 +228,30 @@ func runShow(args []string, stdout, stderr io.Writer, say func(...any)) int {
 	}
 	view := export.ShowOptions{Content: *content, ContentMax: *contentMax}
 	if *file != "" {
+		if opts.ColdDir != "" || opts.Partial {
+			say(name + ": show: -file reads one file: it takes neither -cold-dir nor -partial")
+			return 1
+		}
+		say(name + ": show: a file is shown as it is: which of its rows were deleted since it was written, the database alone knows (erasure orders), and show without -file leaves those out")
 		return withFile("show", *file, *memory, say, func(f *os.File, ro arcfile.ReaderOptions) error {
 			sum, err := export.ShowFile(f, stdout, opts, view, ro)
 			say(string(export.MarshalSummary(sum)))
 			return err
 		})
 	}
+	if opts.Memory, err = mebibytes("-memory-mib", *memory); err != nil {
+		say(name+": show:", err)
+		return 1
+	}
 	return withSession(say, func(ctx context.Context, sess *toolboot.Session) int {
+		opts.ColdDir = cmp.Or(opts.ColdDir, sess.Cfg.Archive.ColdDir)
 		sum, err := export.Show(ctx, sess.Pool, stdout, opts, view)
 		say(string(export.MarshalSummary(sum)))
 		if err != nil {
-			say(name+": show:", err)
+			sayError("show", err, say)
 			return 1
 		}
-		return 0
+		return whole("show", sum, say)
 	})
 }
 
@@ -263,7 +287,8 @@ func runExport(args []string, stderr io.Writer, say func(...any)) int {
 	opts.File.WindowBytes = *window << 20
 	var frameErr, memoryErr error
 	opts.File.FrameBytes, frameErr = mebibytes("-frame-mib", *frame)
-	opts.File.Memory, memoryErr = mebibytes("-memory-mib", *memory)
+	opts.Memory, memoryErr = mebibytes("-memory-mib", *memory)
+	opts.File.Memory = opts.Memory
 	if err := errors.Join(frameErr, memoryErr); err != nil {
 		say(name+": export:", err)
 		return 1
@@ -281,20 +306,40 @@ func runExport(args []string, stderr io.Writer, say func(...any)) int {
 			say(name+": export: out:", err)
 			return 1
 		}
+		opts.ColdDir = cmp.Or(opts.ColdDir, sess.Cfg.Archive.ColdDir)
 		sum, exportErr := export.Export(ctx, sess.Pool, f, opts)
 		syncErr := f.Sync()
 		closeErr := f.Close()
 		say(string(export.MarshalSummary(sum)))
 		if err := errors.Join(exportErr, syncErr, closeErr); err != nil {
-			say(name+": export:", err)
+			sayError("export", err, say)
 			// A file without its trailer is not whole, and it holds
 			// prompts: it does not stay behind.
 			discard("export", f, say)
-			sayLimit("export", err, say)
 			return 1
 		}
-		return 0
+		return whole("export", sum, say)
 	})
+}
+
+// whole is the exit code of a command that ran to its end.
+func whole(cmd string, sum export.Summary, say func(...any)) int {
+	for _, d := range sum.Missing {
+		say(fmt.Sprintf("%s: %s: %s is missing: %d rows in %s: %s", name, cmd, d.Day, d.Rows, d.File, export.EscapeTerminal([]byte(d.Reason))))
+	}
+	if len(sum.Missing) > 0 {
+		return 2
+	}
+	return 0
+}
+
+// sayError says what ended a command that reads the database. What an error
+// quotes can come from a cold file and is escaped.
+func sayError(cmd string, err error, say func(...any)) {
+	for line := range strings.Lines(err.Error()) {
+		say(name+": "+cmd+":", export.EscapeTerminal([]byte(strings.TrimSuffix(line, "\n"))))
+	}
+	sayLimit(cmd, err, say)
 }
 
 // discard removes a file that is not whole.

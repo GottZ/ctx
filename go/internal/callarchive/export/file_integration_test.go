@@ -22,6 +22,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/coldfile"
 	"github.com/GottZ/ctx/internal/callarchive/export"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
@@ -287,6 +288,18 @@ func TestExportWithoutTheRightToMigrations(t *testing.T) {
 	}
 	if _, err := export.Show(ctx, reader, &out, export.Options{}, export.ShowOptions{}); err != nil {
 		t.Error(err)
+	}
+	// Once there is a file it has to know which days are cold, or say that it
+	// cannot.
+	testdb.PutColdFile(t, pool, testdb.ColdFile{State: "cold", Day: time.Now().AddDate(0, 0, -9)})
+	if _, err := export.Show(ctx, reader, &out, export.Options{}, export.ShowOptions{}); !errors.Is(err, coldfile.ErrNoRight) {
+		t.Errorf("without a right to the catalog: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `GRANT SELECT ON context_call_archive_cold, context_call_archive_copies, context_call_archive_erasures, context_call_archive_erasure_targets TO arch_reader`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := export.Show(ctx, reader, &out, export.Options{}, export.ShowOptions{}); !errors.Is(err, export.ErrMissing) {
+		t.Errorf("with it: %v", err)
 	}
 }
 
