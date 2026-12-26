@@ -141,6 +141,11 @@ func TestWorkerChild(t *testing.T) {
 			t.Fatalf("stdin %s", in)
 		}
 		_, _ = os.Stdout.WriteString(`{"applied":{"files":[{"file":"g","rows_removed":2}]}}`)
+	case "tidy":
+		if string(in) != `{"day":"0001-01-01T00:00:00Z","drop":false,"tidy":true}` {
+			t.Fatalf("stdin %s", in)
+		}
+		_, _ = os.Stdout.WriteString(`{"tidied":true}`)
 	case "something else":
 		_, _ = os.Stdout.WriteString(`{"result":{}}`)
 	case "of a rewrite": // whatever was asked

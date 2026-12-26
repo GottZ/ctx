@@ -421,6 +421,34 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 	})
 }
 
+// TestWorkerTidies: the server starts a child to clear up only when something is
+// left, and takes nothing but its word for it.
+func TestWorkerTidies(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	none := &Worker{Argv: []string{filepath.Join(f.dir, "nope")}, Life: ctx}
+	if err := none.Tidy(ctx, f.pool); err != nil {
+		t.Errorf("with nothing left: %v", err)
+	}
+	f.exec(t, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), '2026-12-10Z', '2026-12-11Z', 'packing', gen_random_uuid())`)
+	if err := none.Tidy(ctx, f.pool); err == nil {
+		t.Error("a child that cannot be started")
+	}
+	w := &Worker{Argv: []string{os.Args[0], "-test.run=^TestWorkerChild$"}, Life: ctx}
+	var no *Refusal
+	for mode, right := range map[string]func(error) bool{
+		"tidy":           func(err error) bool { return err == nil },
+		"something else": func(err error) bool { return errors.Is(err, errNoAnswer) },
+		"refuse":         func(err error) bool { return errors.As(err, &no) && no.Reason == "not today" },
+		"fail":           func(err error) bool { return err != nil && strings.Contains(err.Error(), "the reason") },
+	} {
+		t.Setenv("WORKER_CHILD", mode)
+		if err := w.Tidy(ctx, f.pool); !right(err) {
+			t.Errorf("%s: %v", mode, err)
+		}
+	}
+}
+
 // TestNoFileUnderADump: a day is not packed while a pg_dump runs, which would have
 // the attempt and not the file.
 func TestNoFileUnderADump(t *testing.T) {
