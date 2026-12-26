@@ -1024,7 +1024,7 @@ class _Lines:
         self._told: set[int] = set()
         for number, (name, value) in enumerate(reading):
             takes = set(_ENV_NAMED.findall(value))
-            above = {self.names[other] for other in (takes | {name} if fills else takes) if other in self.names}
+            above = {self.names[other] for other in takes if other in self.names}
             self._lines.append((above, takes if fills else {other for other in takes if other not in self.names}))
             self.names[name] = number
 
