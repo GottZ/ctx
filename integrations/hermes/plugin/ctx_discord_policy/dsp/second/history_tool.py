@@ -95,15 +95,25 @@ def file_name(session: str) -> str:
 
 
 def _said(home: Path, session: str) -> dict[str, Any]:
-    """What lies there for the conversation."""
+    """What lies there for the conversation, and ``still``: whether it does, which it does for as long as the turn runs."""
     for name in dict.fromkeys((session, _ANEW.sub("", session))):
+        file = home.joinpath(*PLACE, file_name(name))
         try:
-            said = json.loads(home.joinpath(*PLACE, file_name(name)).read_text(encoding="utf-8"))
+            which, said = _which(file), json.loads(file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if isinstance(said, dict):
-            return said
+            return {**said, "still": lambda file=file, which=which: _which(file) == which}
     return {}
+
+
+def _which(file: Path) -> Any:
+    """Tells this file from the one of the next turn; None where there is none."""
+    try:
+        info = file.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns
 
 
 def _snapshot(home: Path, session: str) -> Any:

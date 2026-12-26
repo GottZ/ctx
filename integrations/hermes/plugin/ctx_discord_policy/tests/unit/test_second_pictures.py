@@ -4,6 +4,7 @@ the places it does; with a real one: ``tests/second_hermes/test_refused_pictures
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import os
@@ -17,7 +18,7 @@ from unit.test_second_brings import ANN, BEN, facts, marked, second  # noqa: F40
 from unit.test_second_hermes import running, said, world  # noqa: F401  (fixtures)
 
 from dsp.broker.turns import REFUSALS
-from dsp.second import attachments, history_tool, leftovers, pictures, profiles, relay
+from dsp.second import attachments, history_tool, leftovers, memory, pictures, profiles, relay
 
 posix = pytest.mark.skipif(os.name != "posix", reason="links as POSIX has them")
 A, B, C = ("data:image/png;base64," + letter * 400 for letter in "ABC")
@@ -1667,3 +1668,138 @@ def test_half_for_new_pictures_and_all_for_those_on_their_way(tmp_path):
     assert space.room == (50_000_000 - space.has) // attachments.KEPT
     run.with_name("run.limit.json").write_text("spoiled", encoding="utf-8")
     assert (attachments.space(run).room, attachments.space(run).spare) == (0, 0)
+
+
+# ── a picture that Hermes would have to unpack, to make it smaller ───────────────────────────────────
+
+ALPHA = 12_000                      # what every picture below takes for that, unless a test says otherwise
+
+
+@pytest.fixture
+def unpacking(monkeypatch, called):
+    """A provider that refuses pictures as too large. ``room``: how much there is left in this process. ``takes``: a picture."""
+    called.reason, called.retryable = "image_too_large", False
+    there = SimpleNamespace(room=4 * ALPHA, takes={}, asked=[])
+
+    def room_for(size, beside=0):
+        there.asked.append(beside)
+        return beside <= there.room
+    monkeypatch.setattr(pictures, "unpacks", lambda data: there.takes.get(data.decode(), ALPHA))
+    monkeypatch.setattr(memory, "room_for", room_for)
+    return there
+
+
+def test_what_does_not_fit_is_not_unpacked_and_whoever_sent_it_reads_so(tmp_path, unpacking):
+    """All of a request together: Hermes unpacks one after the other, and nobody can stop it."""
+    hermes = Hermes(tmp_path, refusing())
+    unpacking.room = 3 * ALPHA - 1
+    answer = hermes.ask("look", A, B, C)
+    assert answer.startswith("fine") and "3 pictures in this conversation are too large for the model" in answer
+    assert "one at a time" in answer and unpacking.asked == [3 * ALPHA]
+    assert [len(urls(sent)) for sent in hermes.sent] == [3, 0] and "You are asked without them" in words(hermes.sent[-1])
+    assert hermes.ask("and now") == "fine" and urls(hermes.sent[0]) == [] and len(unpacking.asked) == 1
+    hermes.ask("again", A)                              # it is there twice then, and that does: Hermes gets to do it
+    assert unpacking.asked[1:] == [2 * ALPHA]
+
+
+def test_the_same_picture_twice_is_unpacked_twice(tmp_path, unpacking):
+    unpacking.room = 2 * ALPHA - 1
+    answer = Hermes(tmp_path, refusing()).ask("look", A, A)
+    assert "A picture in this conversation is too large for the model" in answer and "it again with fewer pixels" in answer
+
+
+@pytest.mark.parametrize("why", ["it is not known", "it never ends"])
+def test_one_of_which_nobody_can_say_how_much_it_takes_does_not_fit(tmp_path, unpacking, monkeypatch, why):
+    hermes = Hermes(tmp_path, refusing())
+    unpacking.room = float("inf")
+    monkeypatch.setattr(pictures, "unpacks", lambda data: float("inf"))
+    if why == "it is not known":
+        monkeypatch.setattr(pictures.Turn, "unpacks", property(lambda self: {}, lambda self, value: None), raising=False)
+    assert "too large for the model" in hermes.ask("look", A) and not unpacking.asked
+
+
+@pytest.mark.parametrize("reason, asks", [("image_too_large", True), ("payload_too_large", True), ("rate_limit", False),
+                                          ("multimodal_tool_content_unsupported", False)])
+def test_it_is_only_asked_where_hermes_would_unpack_them(tmp_path, unpacking, called, reason, asks):
+    called.reason, called.retryable = reason, reason == "payload_too_large"
+    unpacking.room = 0
+    Hermes(tmp_path, refusing(status=None if reason == "payload_too_large" else 400)).ask("look", A)
+    assert bool(unpacking.asked) is asks
+
+
+def refused(plugin, conversation, turn_id, *pictures_):
+    """A request with pictures that the provider refuses, up to what Hermes hears of it: None where it unpacks them."""
+    turn = {"session_id": conversation, "turn_id": turn_id, "provider": "p", "base_url": "u", "model": "m"}
+    asked, error = {"messages": [user("look", *pictures_)]}, Refused(400)
+
+    def fails(_request):
+        raise error
+    plugin.request(request=asked, api_call_count=1, **turn)
+    with pytest.raises(Refused):
+        plugin.execution(request=asked, next_call=fails, api_call_count=1, **turn)
+    return plugin.classify(error=error, status_code=400), asked, turn
+
+
+def test_what_others_are_unpacking_counts_until_they_are_done(tmp_path, unpacking):
+    """And a picture for which there is no room beside that is left out of this one answer: it may be there with the next."""
+    plugin = pictures.Pictures(tmp_path, lambda: {"pictures": 1})
+    unpacking.room = 2 * ALPHA - 1
+    first, asked, turn = refused(plugin, "one", "t1", A)
+    assert first is None
+    second, other, its = refused(plugin, "two", "t2", B)
+    assert second == {"reason": "image_corrupt"} and unpacking.asked == [ALPHA, 2 * ALPHA]
+    other["messages"][0]["content"].pop()
+    plugin.request(request=other, api_call_count=1, **its)
+    plugin.execution(request=other, next_call=lambda _: good(), api_call_count=1, **its)
+    said_ = plugin.answer(response_text="fine", turn_id="t2")
+    assert "just now" in said_ and "too large" not in said_
+    plugin.end(turn_id="t2")
+    plugin.request(request=asked, api_call_count=1, **turn)         # the first one is done, and Hermes sends what came of it
+    assert refused(plugin, "two", "t3", B)[0] is None
+
+
+@pytest.mark.parametrize("ends", [lambda plugin: plugin.end(turn_id="t1"),
+                                  lambda plugin: plugin.request(request={"messages": [user("x")]}, session_id="one", turn_id="t9")])
+def test_a_turn_that_is_over_holds_no_room(tmp_path, unpacking, ends):
+    plugin = pictures.Pictures(tmp_path, lambda: {"pictures": 1})
+    unpacking.room = ALPHA
+    assert refused(plugin, "one", "t1", A)[0] is None
+    ends(plugin)
+    assert refused(plugin, "two", "t2", B)[0] is None
+
+
+def test_a_picture_that_was_taken_before_is_not_out_for_good(tmp_path, unpacking):
+    """Another model may say so of one that the first one took, or the same one of all together."""
+    hermes = Hermes(tmp_path, lambda request: good())
+    hermes.ask("look", A)
+    unpacking.room, hermes.provider = 0, refusing()
+    answer = hermes.ask("and this")
+    assert "just now" in answer and "from now on" not in answer
+    hermes.provider = lambda request: good()
+    assert hermes.ask("again") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+@pytest.mark.parametrize("webp, pixels", [
+    (b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0" + (16382).to_bytes(3, "little") + (99).to_bytes(3, "little"), 16383 * 100),
+    (b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f" + (16382 | 99 << 14 | 1 << 28).to_bytes(4, "little") + b"\0" * 5, 16383 * 100),
+    (b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a" + (16383 | 1 << 14).to_bytes(2, "little") + (100).to_bytes(2, "little"),
+     16383 * 100)])
+def test_a_webp_is_measured_without_its_decoder(webp, pixels):
+    """That takes eight bytes for each pixel to say how many there are."""
+    assert memory.unpacks(webp) == pixels * memory.WEBP + len(webp) * memory.WRITTEN
+    text = b"data:image/webp;base64," + base64.b64encode(webp)
+    assert memory.unpacks(text) == memory.unpacks(base64.b64encode(webp)) == memory.unpacks(webp)
+
+
+def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_does():
+    """Not one in a table or a remark, nor what a phone puts behind the picture."""
+    def pass_(data=b"\x01\xff\x00\xff\xd0\x02"):
+        return b"\xff\xda\x00\x04ab" + data
+    remark = b"\xff\xfe\x00\x08\xff\xda\xff\xd9ab"
+    jpeg = b"\xff\xd8" + remark + pass_() + remark + pass_() * 3 + b"\xff\xd9" + pass_() * 5
+    assert memory._passes(jpeg, jpeg.index(pass_()) + 2) == 4
+
+
+@pytest.mark.parametrize("none", [b"https://example.org/a.png", b"data:image/png;base64,AAAA", b"data:image/png;base64,A", b""])
+def test_what_is_no_picture_is_unpacked_by_nobody(none):
+    assert memory.unpacks(none) == 0

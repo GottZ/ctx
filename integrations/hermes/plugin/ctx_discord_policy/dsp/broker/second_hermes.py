@@ -572,7 +572,7 @@ class SecondHermes:
         self.state = "down"                             # down, starting, up, paused, held, asleep, closed
         self.since = time.time()                        # when it came to that
         self.why = ""                                   # the last end or failure, in words
-        self.starts = 0
+        self.starts = self.ran_out = 0                  # and how many of them ended for want of memory
         self.failures = 0                               # in a row: starts that failed, ones that answered nobody
         self.fruitless = 0                              # those of them its folder may be the reason of
         with suppress(OSError, Held):                   # done again before each start, which says what is wrong
@@ -870,8 +870,9 @@ class SecondHermes:
         """Nobody here ended it, and it, or its keeper, is gone: a turn that waits for it hears of it now."""
         if life.ended.is_set():
             return
+        self.ran_out += life.exit == NO_MEMORY
         life.why = f"it ended by itself (exit {life.exit})" if life.exit != NO_MEMORY else \
-            "it had used up the memory it may have (member_memory_mb)"
+            f"it had used up the memory it may have (member_memory_mb), {self.ran_out} of {self.starts} did"
         life.ended.set()
         if self.life is life:
             self.why = life.why

@@ -356,8 +356,8 @@ def test_the_plugin_in_the_second_hermes_is_three_files_that_need_nothing_of_thi
     # What each takes from elsewhere: the first reads, and no more, the second keeps a file of its own beside that, the third
     # can end the process. No connection.
     for name, hermes, beside in (("__init__.py", {"gateway", "hermes_constants"}, {"pictures"}),
-                                 ("pictures.py", {"agent"}, {"Memory", "cut", "ran_out", "tidy", "weight"}),
-                                 ("memory.py", set(), set())):
+                                 ("pictures.py", {"agent"}, {"Memory", "cut", "ran_out", "tidy", "unpacks", "weight"}),
+                                 ("memory.py", {"PIL"}, set())):
         nodes = [node for node in ast.walk(ast.parse(files[f"plugins/{history.NAME}/{name}"]))
                  if isinstance(node, (ast.Import, ast.ImportFrom))]
         here = [node for node in nodes if isinstance(node, ast.ImportFrom) and node.level]
