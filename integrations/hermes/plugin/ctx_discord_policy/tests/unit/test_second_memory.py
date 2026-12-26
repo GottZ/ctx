@@ -95,6 +95,22 @@ def test_what_holds_itself_after_a_request_is_gone_with_it(tmp_path, provider):
     assert [one() for one in left] == [None] * 3
 
 
+def test_where_the_plugin_itself_fails_hermes_can_still_go_on_without_it(tmp_path, monkeypatch):
+    """Then it asks what comes after the plugin by itself, and that is what would have been taken apart."""
+    def fails(*_args):
+        raise ValueError
+    monkeypatch.setattr(pictures, "_pictures", fails)
+
+    def holds_itself(asked):
+        return holds_itself, asked
+
+    def used(asked):
+        return holds_itself(asked)
+    with pytest.raises(ValueError):
+        pictures.Pictures(tmp_path).execution(request=request(), next_call=used, **TURN)
+    assert used(1)[1] == 1
+
+
 def test_a_turn_that_goes_on_does_not_hold_what_failed_in_it(tmp_path):
     """A failure holds where it came up, and that is the whole request. It is known again all the same."""
     here, failure = pictures.Pictures(tmp_path), Failure()

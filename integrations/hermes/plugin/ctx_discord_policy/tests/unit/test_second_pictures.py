@@ -235,7 +235,7 @@ def test_in_a_turn_of_several_requests_it_is_refused_once(tmp_path):
 def ask(hermes, by, text, *new):
     """What ``by`` reads, as the gateway tells the plugin of it; None where there was no answer."""
     before = hermes.said.get("silent", "")
-    hermes.said = {"by": by, "unanswered": before}
+    hermes.said = {"by": by, "unanswered": before, "several": "+" in by}
     try:
         return hermes.ask(f"{by}: {text}", *new)
     except Stopped:
@@ -316,6 +316,16 @@ def test_one_whose_turn_was_stopped_is_not_out_for_what_somebody_else_writes(tmp
     hermes.provider = refusing()                                        # and now it is said to be the picture
     assert ask(hermes, "Ann", "text").endswith((pictures.told(1), pictures.told(2))) and urls(hermes.sent[0])[0] == A
     assert ask(hermes, "Ben", "text") == "fine" and urls(hermes.sent[0]) == []
+
+
+@pytest.mark.parametrize("what", EVIL)
+def test_a_picture_in_a_message_of_several_is_not_out_for_what_the_other_wrote(tmp_path, what):
+    """Hermes makes one message of those that came while a turn ran, and puts one that got no answer to the next one."""
+    hermes = Hermes(tmp_path, with_a_picture(EVIL[what]))
+    ask(hermes, "Ann+Ben", "evil", A)
+    assert urls(hermes.sent[0]) == [A]
+    ask(hermes, "Cid", "text")
+    assert urls(hermes.sent[0]) == [A] and ask(hermes, "Ann", "text") == "fine" and urls(hermes.sent[0]) == [A]
 
 
 def test_what_failed_for_one_makes_no_other_impatient(tmp_path):
@@ -1433,9 +1443,10 @@ def test_the_plugin_there_hears_who_wrote_what_the_model_is_asked(second):  # no
     assert ann and ben and ann != ben and (turn(ANN), turn(BEN)) == (ann, ben)
     assert not any(user_ in json.dumps(told) for user_ in (ANN, BEN))
     assert turn(BEN, REFUSALS["failed"]) == ben
+    assert not any(said_["several"] for said_ in told)
     both = turn(ANN, REFUSALS["too_long"])
-    assert both not in (ann, ben) and turn(BEN) == both and told[-1]["unanswered"] == both
-    assert (turn(ANN), turn(BEN)) == (ann, ben) and told[-1]["unanswered"] == ""
+    assert both not in (ann, ben) and turn(BEN) == both and told[-1]["unanswered"] == both and told[-1]["several"]
+    assert (turn(ANN), turn(BEN)) == (ann, ben) and told[-1]["unanswered"] == "" and not told[-1]["several"]
 
 
 def test_it_hears_how_many_pictures_came_with_the_message(second, monkeypatch):  # noqa: F811

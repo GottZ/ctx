@@ -172,8 +172,9 @@ class Pictures:
     def __init__(self, home: Path, said: Callable[[], Mapping[str, Any]] = dict) -> None:
         """``said``: what the gateway says of the turn that asks. ``conversation``: its name there. ``room``: how many bytes of
         pictures all requests together may carry (None: nobody knows), as one that fails for good may be written down as it is.
-        ``by``: who wrote the message of this turn, by a name that says nothing. ``unanswered``: the turn before this one ended at
-        its time limit, or with this Hermes: who wrote that one's. ``pictures``: how many came with the message of this turn."""
+        ``by``: who wrote the message of this turn, by a name that says nothing; ``several``: more than one did. ``unanswered``: the
+        turn before this one ended at its time limit, or with this Hermes: who wrote that one's. ``pictures``: how many came with
+        the message of this turn."""
         self.home, self.said, self.file = Path(home), said, Path(home).joinpath(*PLACE)
         self.attempts, self.others = _of_the_configuration(self.home)
         self._lock = threading.Lock()
@@ -205,7 +206,9 @@ class Pictures:
             self._called(turn, [picture.key for picture in found], where)
             came = self._new(turn, found) - turn.came           # another model, or made smaller: under another name
             turn.came |= came
-            turn.new |= {key for key in came if self._on_the_way.get(NEW + key, turn.by) == turn.by}    # else see _begin
+            # Not one whose sender has not heard of it yet (_begin), and none in a message of several: it may be another's text.
+            if not turn.said.get("several"):
+                turn.new |= {key for key in came if self._on_the_way.get(NEW + key, turn.by) == turn.by}
             for key in came:                                    # somebody sends it again: it is tried again
                 if key in self._known and any(one.rests for one in (self._known[key], *self._known[key].of.values())):
                     self._clear(key)
@@ -247,7 +250,6 @@ class Pictures:
             self.memory.look(exc)
             raise
         finally:
-            cut(next_call)
             tidy()
 
     def _execution(self, request: Any, next_call: Any, turn_id: str = "", session_id: str = "", api_call_count: Any = None,
@@ -280,6 +282,7 @@ class Pictures:
             del error                           # it holds this very call, and with that the request
             raise
         finally:
+            cut(next_call)                      # and not where it was not used: then Hermes goes on by itself
             with self._lock:
                 self._carried -= size
         with self._lock:
@@ -463,7 +466,7 @@ class Pictures:
 
     def _against(self, turn: Turn, keys: Iterable[str]) -> dict[str, str]:
         """For whose messages a turn is held against each of these. One that came with it and was never taken before: for
-        everybody's, as that is about the picture. Any other: for those of whoever wrote this one."""
+        everybody's, as whoever sent it wrote the text as well. Any other: for those of whoever wrote this one."""
         return {key: "" if key in turn.new and not self._state(key).taken else turn.by for key in keys}
 
     def _called(self, turn: Turn, keys: list[str], where: str) -> None:

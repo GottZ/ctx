@@ -413,8 +413,8 @@ class Relay:
         beside = {"session_id": f"{session}~{'0' * 8}", "instructions": looked.instructions}
         said = await asyncio.to_thread(attachments.content, text, attached, beside)
         snapshot = history.Snapshot(run, session, looked.history, looked.until, number, {
-            "room": None if space is None else space.spare, "by": by, "unanswered": self._unanswered.get(session, ""),
-            "pictures": attachments.pictures_in(said)})
+            "room": None if space is None else space.spare, "by": by, "several": len(authors) > 1,
+            "unanswered": self._unanswered.get(session, ""), "pictures": attachments.pictures_in(said)})
         try:
             await asyncio.to_thread(snapshot.begin)
             await asyncio.to_thread(snapshot.write)
