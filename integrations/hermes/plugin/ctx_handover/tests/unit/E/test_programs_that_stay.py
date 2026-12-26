@@ -31,6 +31,7 @@ pytestmark = [
 
 EVERY = bool(os.environ.get("CTXH_ALL_MOVES"))
 MOVES = ("rename", "replace", "link", "unlink", "rmdir")
+CHECKPOINT = "pragma wal_checkpoint(truncate)"
 
 
 def _before_every_move(patch, act, disk: str) -> None:
@@ -97,6 +98,7 @@ SINCE = {
     "only opens": [],
 }
 CASES = [(FOLDER, False), (REPO, False), (REPO, True)]
+QUICK = [("both", "writes"), ("both", "only opens"), ("only the mode", "writes")]  # in a repository
 
 
 @pytest.mark.parametrize("parts", PARTS if EVERY else ["both", "only the mode"])
@@ -105,9 +107,11 @@ CASES = [(FOLDER, False), (REPO, False), (REPO, True)]
 @pytest.mark.parametrize("disk", ["one disk", *DISKS])
 @pytest.mark.parametrize(("kind", "tracked"), CASES, ids=["folder", "repo", "repo-tracked"])
 def test_a_program_that_stays(trip, tmp_path, monkeypatch, kind, tracked, disk, then, since, parts):  # noqa: F811
-    if not EVERY and kind is REPO and (disk != "one disk" or since == "reads" or parts != "both"):
+    """``had been taken back``: it dies in the inverse of a step that had come to its end. At the end the program copies
+    its log into the database: before that what it reads is whole even when the plugin has replaced the file it has
+    open, and its rows are in the log only."""
+    if not EVERY and kind is REPO and (disk != "one disk" or (parts, since) not in QUICK):
         pytest.skip("the same code as in a folder: CTXH_ALL_MOVES")
-    """``had been taken back``: it dies in the inverse of a step that had come to its end."""
     case, at = _Stays(trip, kind, tmp_path, parts, tracked), 0
     while True:
         at += 1
@@ -146,6 +150,7 @@ def test_a_program_that_stays(trip, tmp_path, monkeypatch, kind, tracked, disk, 
                 program.says(SINCE["writes"][0])
             if program.says("insert into t values(7001, 'typed')") == "done":
                 saved.add(7001)
+            program.says(CHECKPOINT)
         finally:
             program.ends()
         done = then == "goes on" and told[0] is None
@@ -201,6 +206,41 @@ def test_a_database_somebody_put_beside_a_log_that_waits(trip, tmp_path, monkeyp
     ((_, _, inverse),) = txn.commit_steps()
     assert "from before" in (_outcome(inverse) or "")
     assert _rows(case.db, tmp_path) == {(1, "mine")} and not Path(f"{case.db}-wal").exists()
+
+
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+@pytest.mark.parametrize("second", ["the log", "both (0.1.13)"])
+@pytest.mark.parametrize("name", ["app.db", "App.DB"])
+def test_git_a_second_name_takes_nothing_from_a_database_that_stayed(trip, tmp_path, monkeypatch, name, second, then):  # noqa: F811
+    """The step died before the database left. What it had in its folder by then is a second name, and says nothing
+    about the version a program is at work with: that one lies at its place, whatever the letters of its name."""
+    case = _Stays(trip, REPO, tmp_path, "only the mode")
+    case.NAME = name
+    t = case.ready()
+    txn = t.prepare_back()
+    snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+    child = os.fork()
+    if not child:
+        monkeypatch.setattr(exchange, "_aside", lambda part: os._exit(9))
+        _outcome(forward)
+        os._exit(0)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+    old = gitapply._step_dir(t.git, t.a, txn.items[0].state) / "old/data"
+    assert [p.name for p in old.iterdir()] == [f"{name}-wal"]
+    if second != "the log":
+        os.link(case.db, old / name)
+    program = _Program(case.db, *SINCE["writes"])
+    files = [case.db, Path(f"{case.db}-wal")]
+    was = [p.stat().st_ino for p in files]
+    try:
+        for _ in range(2):
+            ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+            told = _outcome(forward if then == "goes on" else inverse)
+            assert told and [p.stat().st_ino for p in files] == was, told
+        assert program.says("insert into t values(7001, 'typed')") == program.says(CHECKPOINT) == "done"
+    finally:
+        program.ends()
+    assert _rows(case.db, tmp_path) == case.before | {(7000, "typed"), (7001, "typed")}
 
 
 def test_git_a_copy_to_another_disk_that_was_not_complete(trip, tmp_path):  # noqa: F811

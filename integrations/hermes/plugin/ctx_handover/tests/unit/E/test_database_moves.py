@@ -107,6 +107,8 @@ class _Case:
     """One return of a project with a database, made anew for every point. ``tracked``: git knows the database, and it
     is as in the last commit."""
 
+    NAME = "app.db"
+
     def __init__(self, make, kind: ItemKind, tmp: Path, parts: str, tracked: bool = False):
         self.base, self.kind, self.tmp, self.parts, self.made = make(kind), kind, tmp, parts, 0
         self.tracked = tracked
@@ -121,7 +123,7 @@ class _Case:
         (t.a / "data").mkdir(parents=True)
         (t.a / ".gitignore").write_text("*-shm\n")
         (t.a / "w.txt").write_text("one\n")
-        self.db = t.a / "data/app.db"
+        self.db = t.a / "data" / self.NAME
         if self.kind is ItemKind.GIT_REPO:
             RepoBuilder.init(t.a).commit_all("one")
         if self.parts == "no log":
@@ -133,9 +135,9 @@ class _Case:
         if self.tracked:
             RepoBuilder(t.a).commit_all("two")
         t.go()
-        there = t.b / "data/app.db"
+        there = t.b / "data" / self.NAME
         if self.parts == "only the log":
-            log = there.with_name("app.db-wal")
+            log = there.with_name(f"{self.NAME}-wal")
             log.write_bytes(log.read_bytes() + b"\0" * 100)
         elif self.parts == "deleted":
             shutil.rmtree(there.parent)
@@ -144,7 +146,7 @@ class _Case:
         elif self.parts == "both":
             _left_by_a_crash(there, "there")
         else:
-            there.with_name("app.db-wal").unlink(missing_ok=True)
+            there.with_name(f"{self.NAME}-wal").unlink(missing_ok=True)
             _anew(there)
         (t.b / "w.txt").write_text("two\n")
         self.before, self.theirs = _rows(self.db, self.here), _read(there, self.here)
