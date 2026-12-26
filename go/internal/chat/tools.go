@@ -249,10 +249,11 @@ type Executor struct {
 	// floor is the sensitivity floor of the scopes of a result's blocks
 	// (WithFloor, issue #750); nil applies none (an unwired executor).
 	floor FloorFunc
-	// level is the sensitivity of the tool calls' arguments, session the
-	// conversation they were written in (At).
-	level   backends.Sensitivity
-	session string
+	// level is the sensitivity of the tool calls' arguments, held what the
+	// conversation holds them at, session the conversation they were written in
+	// (At).
+	level, held backends.Sensitivity
+	session     string
 }
 
 // FloorFunc resolves the sensitivity floor of scopes, the scopes of the
@@ -312,9 +313,14 @@ func (ex *Executor) WithFloor(f FloorFunc) *Executor {
 // the store (ctx_store, ctx_update) is stored at no less (issue #750). Without
 // At the level is empty and counts as credentials, like every level nobody
 // declared.
-func (ex *Executor) At(level backends.Sensitivity, session string) *Executor {
+//
+// held is the level without what the turn adds for itself: a floor it could not
+// read routes its calls at credentials (Engine.historyFloor) and says nothing of
+// the conversation, so what is stored in the conversation of a text the model
+// wrote counts at held (runStore).
+func (ex *Executor) At(level, held backends.Sensitivity, session string) *Executor {
 	at := *ex
-	at.level, at.session = level, session
+	at.level, at.held, at.session = level, held, session
 	return &at
 }
 
@@ -785,9 +791,11 @@ var updateToolDef = llm.ToolDef{Type: "function", Function: llm.ToolDefFunction{
 // as a normal OK=false tool outcome (the model self-corrects, §3.7). On
 // success the outcome content tells the model the write awaits the USER's
 // confirmation, and Staged carries the card payload for the UI. The outcome
-// is as sensitive as the text the model wrote (StageLevel.Floor), which the
-// assistant message before it holds already, and what the card adds
-// (TargetSensitivity). The level the block will have is not its measure: the
+// is as sensitive as the text the model wrote, which the assistant message
+// before it holds already, and what the card adds (TargetSensitivity). The
+// text counts at the level the conversation holds (At): a turn that ran at
+// credentials because a floor could not be read stages at credentials, and does
+// not leave the conversation there for good. The level the block will have is not its measure: the
 // default for new blocks says nothing about this text, and would raise the
 // conversation, and with it every later write of it, to that default (issue
 // #750).
@@ -817,16 +825,16 @@ func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutco
 	if reject != "" {
 		return level.counted(errOutcome("ctx_store rejected: " + reject))
 	}
-	return ToolOutcome{
+	return level.counted(ToolOutcome{
 		Content: mustJSON(map[string]any{
 			"staged": staged,
 			"note":   "Write staged, NOT saved yet. The user must confirm the card shown in the UI. Tell the user to confirm or dismiss it; do not call ctx_store again for this content.",
 		}),
-		Sensitivity: backends.MaxSensitivity(level.Floor(), backends.Sensitivity(staged.TargetSensitivity)),
+		Sensitivity: backends.MaxSensitivity(ex.held, backends.Sensitivity(staged.TargetSensitivity)),
 		OK:          true,
 		Summary:     "staged — awaiting user confirmation",
 		Staged:      staged,
-	}
+	})
 }
 
 // runUpdate stages a chat block update (D-W6c) — like runStore it NEVER

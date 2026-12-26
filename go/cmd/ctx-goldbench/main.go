@@ -4,7 +4,7 @@
 // beliebiges OpenAI-kompatibles Modell ab, parst mit den ctx-treuen Parsern
 // und scored gegen die Gold-Daten aus dem ctx-bench-Repo (github.com/GottZ/ctx-bench).
 //
-//	go run ./cmd/ctx-goldbench -endpoint http://host:8080 -model qwen3.5:9b -axes all
+//	go run ./cmd/ctx-goldbench -endpoint http://host:8080 -model qwen3.5:9b -trust full-trust -axes all
 //	go run ./cmd/ctx-goldbench -data /path/to/ctx-bench/data -dry-run -axes all
 //
 // Part of ctx by GottZ and Damien Moon — The memory your LLM pretends to have.
@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/goldbench"
 	"github.com/GottZ/ctx/internal/provenance"
 )
@@ -45,6 +46,8 @@ func run() error {
 		dataDir     = flag.String("data", "", "Verzeichnis der Gold-Daten (ctx-bench-Repo, Pflicht)")
 		endpoint    = flag.String("endpoint", "", "OpenAI-kompatibler Endpoint (Basis-URL oder volle /v1/chat/completions-URL)")
 		model       = flag.String("model", "", "Modellname für den Request-Body")
+		trust       = flag.String("trust", "", "Vertrauen des Endpoints wie bei einer Zeile des Backend-Pools: full-trust | no-credentials | non-personal | public (Pflicht außer bei -dry-run); ein Fall über der Stufe, die es zulässt, beendet den Lauf vor dem ersten Call")
+		sensitivity = flag.String("sensitivity", string(backends.SensCredentials), "Stufe der Fälle, die kein eigenes sensitivity tragen: public | internal | personal | credentials")
 		apiKey      = flag.String("api-key", "", "API-Key (optional; sonst env GOLDBENCH_API_KEY)")
 		axesFlag    = flag.String("axes", "all", "Achsen als CSV oder 'all'")
 		n           = flag.Int("n", 0, "Limit pro Achse (0 = alle Fälle)")
@@ -81,6 +84,12 @@ func run() error {
 		if *model == "" {
 			return fmt.Errorf("-model fehlt (oder -dry-run nutzen)")
 		}
+		if !backends.ValidTrust(backends.Trust(*trust)) {
+			return fmt.Errorf("-trust %q: full-trust | no-credentials | non-personal | public nennen (oder -dry-run nutzen)", *trust)
+		}
+	}
+	if !backends.ValidSensitivity(backends.Sensitivity(*sensitivity)) {
+		return fmt.Errorf("-sensitivity %q: public | internal | personal | credentials nennen", *sensitivity)
 	}
 
 	key := resolveAPIKey(*apiKey)
@@ -124,6 +133,8 @@ func run() error {
 		Endpoint:      *endpoint,
 		Model:         *model,
 		APIKey:        key,
+		Trust:         backends.Trust(*trust),
+		Sensitivity:   backends.Sensitivity(*sensitivity),
 		Axes:          axes,
 		N:             *n,
 		Concurrency:   *concurrency,

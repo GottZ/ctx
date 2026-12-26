@@ -148,23 +148,23 @@ func swsAPI(f *tfrFixture, cs *config.Store) *tenantAPI {
 	return api
 }
 
-// TestStartWithoutSettingsNamesNoRow (#750, after #766): a start whose
-// settings read failed holds the two default sensitivities at credentials
-// without any row. A PUT below that answered 422 with "a settings row on the
-// key does not take effect", and with the confirm flag warned "lowered
-// credentials → personal" as if a row had set credentials. Both say now that
-// the settings were not read at start.
+// TestStartWithoutSettingsGuardsWithTheRows (#750): a start whose settings read
+// failed holds the two default sensitivities at credentials without any row.
+// The downgrade guard compared a PUT with that placeholder, so writing exactly
+// the value the rows hold needed the confirm flag. It compares with the rows
+// the request reads: the value they hold passes without the flag and without a
+// warning, one below it is refused and names the value they hold.
 //
 // Beside it, a pin of what docs/operations.md says of such a start: a key
 // whose home scope holds a settings row of its own gets a configuration built
 // from the rows, the _global rows among them, and holds what they set; the
 // base holds credentials.
 //
-// RED before the change (origin/root c47afc33): the 422 text and the
-// warning. The pin passes before and after.
+// RED before the change (origin/root cc1effc9): the PUT of the stored value
+// (422) and the level the refusal names. The pin passes before and after.
 //
-//	go test -tags=integration ./internal/handler/ -run TestStartWithoutSettingsNamesNoRow -count=1 -v
-func TestStartWithoutSettingsNamesNoRow(t *testing.T) {
+//	go test -tags=integration ./internal/handler/ -run TestStartWithoutSettingsGuardsWithTheRows -count=1 -v
+func TestStartWithoutSettingsGuardsWithTheRows(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
@@ -187,22 +187,19 @@ func TestStartWithoutSettingsNamesNoRow(t *testing.T) {
 	}
 
 	api := swsAPI(f, cs)
-	rec := api.as(operatorAR()).do(t, http.MethodPut, "/api/settings/"+gvBlockKey, `{"value":"personal"}`)
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("premise: a PUT below the credentials of a start without settings needs the confirm flag: status %d, body %s", rec.Code, rec.Body.String())
+	rec := api.as(operatorAR()).do(t, http.MethodPut, "/api/settings/"+gvBlockKey, `{"value":"internal"}`)
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "lowering personal → internal") {
+		t.Errorf("PUT below the stored value: status %d, body %s; want 422 naming personal", rec.Code, rec.Body.String())
 	}
-	if body := rec.Body.String(); strings.Contains(body, "settings row") || !strings.Contains(body, "the settings were not read at start") {
-		t.Errorf("422 of a PUT in a start without settings: %s; want it to say the settings were not read, not name a row", body)
-	}
-
-	rec = api.as(operatorAR()).do(t, http.MethodPut, "/api/settings/"+gvBlockKey, `{"value":"personal","confirm_sensitivity_downgrade":true}`)
+	rec = api.as(operatorAR()).do(t, http.MethodPut, "/api/settings/"+gvBlockKey, `{"value":"personal"}`)
 	var put struct {
+		Value    string   `json:"value"`
 		Warnings []string `json:"warnings"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &put); err != nil || rec.Code != http.StatusOK {
-		t.Fatalf("PUT with confirm: status %d, body %s (%v)", rec.Code, rec.Body.String(), err)
+		t.Fatalf("PUT of the stored value: status %d, body %s (%v); want 200 without the confirm flag", rec.Code, rec.Body.String(), err)
 	}
-	if !slicesContainsSubstring(put.Warnings, "the settings were not read at start") {
-		t.Errorf("warnings %q of the confirmed PUT; want credentials named as what a start without settings holds, not a row's value", put.Warnings)
+	if put.Value != "personal" || slicesContainsSubstring(put.Warnings, "lowered") {
+		t.Errorf("PUT of the stored value: value %q, warnings %q; want personal and nothing lowered", put.Value, put.Warnings)
 	}
 }

@@ -208,6 +208,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 	if err != nil {
 		return fmt.Errorf("chat: load history: %w", err)
 	}
+	asked := reqSens
 	ctx, reqSens = e.historyFloor(ctx, sess, history, apiKeyID, reqSens, sessHWM)
 	clock := e.now()
 	staged := e.exec.HasStage()
@@ -278,7 +279,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 			}); serr != nil {
 				return serr
 			}
-			outcome := e.exec.At(required, sess.ID).Run(ctx, sess.Scope, sess.ReadScopes, apiKeyID, call)
+			outcome := e.exec.At(required, backends.MaxSensitivity(asked, sessHWM), sess.ID).Run(ctx, sess.Scope, sess.ReadScopes, apiKeyID, call)
 			toolRow, hwm, perr := store.AppendMessage(ctx, e.pool, sess.ID, store.NewMessage{
 				Role: "tool", Content: outcome.Content, Sensitivity: outcome.Sensitivity,
 				ToolCallID: call.ID, ToolName: call.Function.Name,

@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -342,6 +343,65 @@ func TestWebChatWritesTakeTheLevelOfTheirConversation(t *testing.T) {
 		if got := wcsGet(t, h, f.key, sid, "").Session.MaxSensitivity; got != string(credentials) {
 			t.Errorf("after a staged secret the conversation is at %s, want credentials", got)
 		}
+		// A store over a block names that block's level on its card: the
+		// conversation then holds it.
+		_, high := f.put(t, personal)
+		sid, cards = f.turn(t, "", cwlStore(high, nil))
+		if len(cards) != 1 || cards[0]["sensitivity"] != string(personal) {
+			t.Fatalf("premise: cards %v, want one at personal", cards)
+		}
+		if got := wcsGet(t, h, f.key, sid, "").Session.MaxSensitivity; got != string(personal) {
+			t.Errorf("after a store over a personal block the conversation is at %s, want personal", got)
+		}
+	})
+	t.Run("a_confirmed_card_keeps_the_level_it_was_stored_at", func(t *testing.T) {
+		low, _ := f.put(t, public)
+		beside := f.title("beside")
+		sid, cards := f.turn(t, "", cwlUpdate(low, map[string]any{"content": "x"}), cwlStore(beside, nil))
+		if len(cards) != 2 {
+			t.Fatalf("premise: %d cards, want 2", len(cards))
+		}
+		f.turn(t, sid, cwlStore("names "+cards[1]["payload_hash"].(string), nil)) // a card that shows another one's hash, never confirmed
+		f.confirm(t, cards[0])
+		f.confirm(t, cards[1])
+		// The same store is staged again (the same hash), the conversation
+		// rises, and the second card is confirmed at its new level.
+		_, repeat := f.turn(t, sid, cwlStore(beside, nil))
+		if len(repeat) != 1 || repeat[0]["payload_hash"] != cards[1]["payload_hash"] {
+			t.Fatalf("premise: cards %v of the repeated store, want one with the hash of the first", repeat)
+		}
+		f.turn(t, sid, cwlGet(secret))
+		f.confirm(t, repeat[0])
+		noted := map[string]any{}
+		for _, m := range wcsGet(t, wcsHandler(t, f.tfrFixture, f.cs), f.key, sid, "").Messages {
+			if v, ok := m.Metadata["stored_sensitivity"]; ok {
+				noted[fmt.Sprint(m.Seq)] = v
+			}
+		}
+		if len(noted) != 3 || noted["3"] != string(public) || noted["5"] != string(internal) || noted["13"] != string(credentials) {
+			t.Errorf("stored levels by message %v; want public on the update (3), internal on the store (5), credentials on its repeat (13) and none on the open card", noted)
+		}
+	})
+	t.Run("a_floor_that_could_not_be_read", func(t *testing.T) {
+		// The turn runs at credentials and what it stages is stored there; the
+		// conversation itself holds nothing of that level.
+		block, _ := f.put(t, public)
+		sid, _ := f.turn(t, "", cwlGet(block))
+		readable := f.cs
+		defer func() { f.cs = readable }()
+		var builds atomic.Int64
+		f.setFloor(t, f.admin, map[string]string{tfrOnly: string(internal)}, tfrHome)
+		f.cs = f.wcsStore(public, 0, &builds)
+		f.cs.Snapshot().Pool.DefaultBlockSensitivity = internal
+		_, cards := f.turn(t, sid, cwlStore(f.title("unread"), nil))
+		f.cs = readable
+		if builds.Load() == 0 || len(cards) != 1 {
+			t.Fatalf("premise: %d builds of tfr:m, %d cards; want the floor asked for and one card", builds.Load(), len(cards))
+		}
+		if got := wcsGet(t, wcsHandler(t, f.tfrFixture, f.cs), f.key, sid, "").Session.MaxSensitivity; got != string(public) {
+			t.Errorf("the conversation is at %s after a turn whose floor could not be read, want public", got)
+		}
+		f.want(t, cards[0], credentials, "derived", internal)
 	})
 }
 

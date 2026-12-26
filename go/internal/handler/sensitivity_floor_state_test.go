@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // TestFoldSensitivityFloorStatus: "unreadable" makes ok and degraded
@@ -34,17 +35,29 @@ func TestSensitivityFloorStateOfTheBase(t *testing.T) {
 	// generation without rows refuses nothing); the refused ones are marked
 	// by the caller, as a start without settings and toOverrides mark them.
 	readable, _ := config.Build(nil, nil)
-	if sensitivityFloorHealthValue(readable) != sensitivityFloorOK || buildSensitivityFloorStatus(readable) != nil {
-		t.Errorf("readable base: %s, %+v; want ok and no section", sensitivityFloorHealthValue(readable), buildSensitivityFloorStatus(readable))
+	if sensitivityFloorHealthValue(readable, tenantFloorRows{}) != sensitivityFloorOK || buildSensitivityFloorStatus(readable, tenantFloorRows{}) != nil {
+		t.Errorf("readable base: %s, %+v; want ok and no section", sensitivityFloorHealthValue(readable, tenantFloorRows{}), buildSensitivityFloorStatus(readable, tenantFloorRows{}))
 	}
 	other, _ := config.Build([]config.Override{{Key: "rerank.blend_weight", Refused: true}}, nil)
-	if sensitivityFloorHealthValue(other) != sensitivityFloorOK || buildSensitivityFloorStatus(other) != nil {
+	if sensitivityFloorHealthValue(other, tenantFloorRows{}) != sensitivityFloorOK || buildSensitivityFloorStatus(other, tenantFloorRows{}) != nil {
 		t.Errorf("a refused key that bounds no sensitivity counts")
 	}
 	refused, _ := config.Build([]config.Override{{Key: "pool.llm_audit_min_sensitivity", Refused: true}}, nil)
-	st := buildSensitivityFloorStatus(refused)
-	if sensitivityFloorHealthValue(refused) != sensitivityFloorUnreadable || st == nil || len(st.Refused) != 1 ||
+	st := buildSensitivityFloorStatus(refused, tenantFloorRows{})
+	if sensitivityFloorHealthValue(refused, tenantFloorRows{}) != sensitivityFloorUnreadable || st == nil || len(st.Refused) != 1 ||
 		st.Refused[0] != (refusedRow{Key: "pool.llm_audit_min_sensitivity", Scope: "_global"}) || st.SettingsUnread {
-		t.Errorf("refused base: %s, %+v; want unreadable and the audit key at _global", sensitivityFloorHealthValue(refused), st)
+		t.Errorf("refused base: %s, %+v; want unreadable and the audit key at _global", sensitivityFloorHealthValue(refused, tenantFloorRows{}), st)
+	}
+	// The tenants' rows: one that cannot be read is named with its scope, and
+	// a read of them that failed is not taken for rows that took effect.
+	tenant := tenantFloorRows{refused: []store.SettingRowRef{{Key: "pool.scope_sensitivity_floor", Scope: "acme:x"}}}
+	st = buildSensitivityFloorStatus(readable, tenant)
+	if sensitivityFloorHealthValue(readable, tenant) != sensitivityFloorUnreadable || st == nil || len(st.Refused) != 1 ||
+		st.Refused[0] != (refusedRow{Key: "pool.scope_sensitivity_floor", Scope: "acme:x"}) || st.RowsUnread {
+		t.Errorf("a refused tenant row: %+v; want unreadable and the row named", st)
+	}
+	st = buildSensitivityFloorStatus(readable, tenantFloorRows{unread: true})
+	if sensitivityFloorHealthValue(readable, tenantFloorRows{unread: true}) != sensitivityFloorUnreadable || st == nil || !st.RowsUnread {
+		t.Errorf("unread tenant rows: %+v; want unreadable and rows_unread", st)
 	}
 }

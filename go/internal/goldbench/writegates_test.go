@@ -116,7 +116,7 @@ func TestRunDecideAxesScoreAtTheConfiguredGates(t *testing.T) {
 	run := func(gates *dream.WriteGates) *Report {
 		t.Helper()
 		report, err := Run(context.Background(), Config{
-			DataDir: dir, Endpoint: srv.URL, Model: "fake-model", Axes: []string{"recurrence-decide"},
+			DataDir: dir, Endpoint: srv.URL, Trust: backends.TrustFull, Model: "fake-model", Axes: []string{"recurrence-decide"},
 			Concurrency: 1, Seed: 20260812, TimeoutSec: 30, WriteGates: gates,
 		})
 		if err != nil {

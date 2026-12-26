@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/clientkey"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/llm"
@@ -58,6 +59,7 @@ type Report struct {
 type EnvStamp struct {
 	Model         string         `json:"model"`
 	Endpoint      string         `json:"endpoint"`
+	Trust         backends.Trust `json:"trust,omitempty"` // -trust: was der Endpoint bekommen durfte
 	DatasetSHA256 string         `json:"dataset_sha256"`
 	GitRev        string         `json:"git_rev,omitempty"`
 	Timestamp     string         `json:"timestamp"`
@@ -232,6 +234,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			Endpoint:      cfg.Endpoint,
 			DatasetSHA256: hash,
 			GitRev:        cfg.GitRev,
+			Trust:         cfg.Trust,
 			Timestamp:     time.Now().UTC().Format(time.RFC3339),
 			Seed:          cfg.Seed,
 			DryRun:        cfg.DryRun,
@@ -496,6 +499,9 @@ func (c *caller) runCase(ctx context.Context, run *caseRun, reqs []ChatRequest) 
 // Endpoint als Modell mit Score 0 aus. Der Lauf endet mit ihr, wie bei
 // ctx-armsweep (#446).
 func executeJobs(parent context.Context, cfg Config, jobs []job, axisRuns map[string][]caseRun, sink *dumpAppender) error {
+	if err := admit(cfg, jobs, axisRuns); err != nil {
+		return err
+	}
 	// Eigener Cancel-Scope: ein Schreibfehler des Append-Sinks (ENOSPC, EIO)
 	// stoppt den Lauf sofort — weiter gegen die GPU zu fahren, ohne zu
 	// persistieren, wäre verbrannte Zeit (Review KW3 F5).
