@@ -1187,7 +1187,8 @@ class WorkspaceTxn:
                 gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item, partial=interrupted)
                 self._steps.drop(self._half_done(p))
             elif p.kind == "tree":
-                filetree.rollback(replace(p.state, dest=final))
+                told = filetree.rollback(replace(p.state, dest=final))
+                self.warnings.extend([told] if told else [])
             else:
                 temp: Path = p.state
                 ours = _same(final, p.ident) if p.ident is not None else self._ours_by_content(p, final)

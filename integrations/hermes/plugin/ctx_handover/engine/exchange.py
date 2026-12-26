@@ -224,6 +224,10 @@ def tidy(parts: Iterable[Part]) -> None:
                 os.rename(near, there)
             elif any(same(near, name) for name in names) or (_empty(near) and not companions.still_open(near)):
                 os.unlink(near)
+        elif not os.path.lexists(there):  # somebody has removed it while it was leaving: its other name is all there is
+            for slot in some:
+                if _copied(slot) in left and not os.path.lexists(slot):
+                    os.rename(_copied(slot), slot)
         for name in (there, *some):
             for spare in (_copied(name), _half(name), _half(_copied(name)), _copied(name) + b".part"):  # (0.1.13)
                 if spare in left:

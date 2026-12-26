@@ -1355,10 +1355,11 @@ def _part(state: TreeApplyState, final: Path, slot: Path, was: companions.Stamp 
 
 
 def _tidy(state: TreeApplyState) -> None:
-    """``exchange.tidy``, before anybody looks at the slots."""
+    """``exchange.tidy``, before anybody looks at the slots. Not where nothing of ``dest`` can lie (``_taken``)."""
+    taken = _taken(state)
     names = [*state.backups, *((final, temp) for temp, final in state.staged)]
     names += [(final, name) for final, *both in state.held for name in both]
-    exchange.tidy(_part(state, final, slot) for final, slot in names)
+    exchange.tidy(_part(state, final, slot) for final, slot in names if final not in taken)
 
 
 def _databases(state: TreeApplyState) -> list[list[Path]]:
@@ -1412,15 +1413,52 @@ def _of_before(state: TreeApplyState, opened: Mapping[Path, Path], still: Collec
 
 
 def _no_folder(dest: Path, final: Path) -> Path | None:
-    """What has the place of a folder between ``dest`` and ``final``: a file, or a link that leads to none, or to one in
-    which the next folder is missing: nothing is made anew outside of ``dest``."""
-    above = final.parents[: len(final.parts) - len(dest.parts)]
-    for folder in above:
-        if os.path.isdir(folder):
-            return next((f for f in above[:-1] if f.is_symlink()), None) if folder != final.parent else None
-        if os.path.lexists(folder):
+    """What has the place of ``dest`` or of a folder between it and ``final``: a file, or a link wherever it leads. No
+    link was there at PREPARE (``_parents_real``) and no step puts one there: what is behind it is not in ``dest``."""
+    for folder in reversed(final.parents[: len(final.parts) - len(dest.parts)]):
+        try:
+            st = os.lstat(folder)
+        except OSError:
+            return None  # gone
+        if not stat.S_ISDIR(st.st_mode):
             return folder
     return None
+
+
+def _taken(state: TreeApplyState) -> dict[Path, Path]:
+    """The files of this step at whose place none of ``dest`` can lie, and what is in the way (``_no_folder``)."""
+    finals = _finals(state) | _slots(state).keys()
+    return {final: at for final in finals if (at := _no_folder(state.dest, final)) is not None}
+
+
+def _in_backup(state: TreeApplyState) -> list[Path]:
+    """What a run of this step has moved to the backups, or was about to."""
+    found: list[Path] = []
+    for folder in sorted({slot.parent for slot in (*dict(state.backups).values(), *(at for *_, at in state.held))}):
+        with contextlib.suppress(FileNotFoundError):
+            found += (path for path in sorted(folder.iterdir()) if path.is_symlink() or not path.is_dir())
+    return found
+
+
+def _refuse_moved(state: TreeApplyState) -> None:
+    """The folder itself is gone. Somebody has moved it, and nothing of this step belongs where it was."""
+    if os.path.lexists(state.dest):
+        return
+    left = _in_backup(state)
+    told = f"{state.dest} is gone (if it was moved or renamed, move it back, then try again)"
+    raise ConflictError(
+        f"{told}, and {_from_before(left)}" if left else told,
+        kind="foreign",
+        path=str(state.dest)[:300],
+        **({"needs_attention": True} if left else {}),
+    )
+
+
+def _made_anew(anew: Collection[Path]) -> str:
+    return (
+        f"made anew for the files from before, because it was gone: {', '.join(map(str, sorted(anew)))} (if it was "
+        "moved or renamed, what else was in it is there)"
+    )
 
 
 def _let_go(state: TreeApplyState) -> None:
@@ -1484,16 +1522,22 @@ def commit(state: TreeApplyState) -> dict:
                 ) from exc2
             final = state.fallback
         return {"dest": str(final), "fingerprint": state.fingerprint}
+    if _finals(state):
+        _refuse_moved(state)
     if state.removed and not state.proven:
         _undo_update(state)
         raise prepared_by_older(state.dest)
     expected = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
+    taken = _taken(state)
     _tidy(state)
-    _let_go(state)
+    if not taken:
+        _let_go(state)
     pending = [(final, backup) for final, backup in state.backups if not os.path.lexists(backup)]
     backed, waiting = dict(state.backups), {final for final, _ in pending}
     still: set[Path] = set()
     try:  # from here on every refusal undoes what an earlier run of this step did: only the backups hold those files
+        for at in sorted({*taken.values()}):
+            raise ConflictError(f"{at} has the place of a folder", kind="foreign", path=str(at)[:300])
         for final, _ in pending:
             now = companions.stamp(final)
             if now is None:
@@ -1549,35 +1593,41 @@ def commit(state: TreeApplyState) -> dict:
         _refuse_of_before(state, still)  # begun by a program that has had the old version open all along
     except Exception as exc:
         try:
-            _undo_update(state, still)
+            anew = _undo_update(state, still)
         except Exception as undo:  # the destination is half-swapped: report it, never as untouched
             raise undo_failed(exc, undo, path=state.dest) from exc
+        if anew and isinstance(exc, ConflictError):
+            raise ConflictError(f"{exc.message}; {_made_anew(anew)}", details=exc.details) from exc
         raise
     return {"dest": str(state.dest), "fingerprint": state.fingerprint}
 
 
-def rollback(state: TreeApplyState) -> None:
+def rollback(state: TreeApplyState) -> str | None:
     """Inverse of ``commit`` (idempotent): fresh ⇒ rename back into the partial; update ⇒ remove swapped-in new
-    files, restore every backup, remove directories the prepare created."""
+    files, restore every backup, remove directories the prepare created. Returns what the user has to know."""
     if state.mode is DestMode.FRESH:
         if state.partial is not None and not state.partial.exists() and state.dest.is_dir():
             os.rename(state.dest, state.partial)
             os.chmod(state.partial, 0o700)
-        return
-    _undo_update(state)
+        return None
+    anew = _undo_update(state)
     discard(state)
+    return _made_anew(anew) if anew else None
 
 
-def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
+def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> list[Path]:
     """Put an update-mode destination back as PREPARE found it, from wherever the forward step stopped:
     swapped-in new files go back to their staged names — only while they are the file this step put there (inode and
     content, ``_ours``; a file replaced or edited since stays, H10) — and every backup returns. The staged files stay
     (``discard`` drops them). A backup does not return over a file somebody changed since the step, nor over or beside
     a database a program has written to since (``_opened``), and no part of that database goes: a log is only ever left
-    beside the version it was written for (``_of_before``; ``still`` as there). Nor into a folder that is a file by now
-    (``_no_folder``); one that is gone is made anew. The rest returns, then ``ConflictError``
-    (``needs_attention``) names what stays and its backups. An empty file in the place of a database is not one
-    (``exchange.clear``)."""
+    beside the version it was written for (``_of_before``; ``still`` as there). Nor into a folder that is a file or a
+    link by now (``_taken``): nothing behind it is touched. One that is gone is made anew, and those are returned; when
+    it is ``dest`` itself nothing is (``_refuse_moved``). The rest returns, then ``ConflictError`` (``needs_attention``)
+    names what stays and its backups. An empty file in the place of a database is not one (``exchange.clear``)."""
+    if _in_backup(state):
+        _refuse_moved(state)
+    taken = _taken(state)
     metas: list[tuple[int, int, int, str] | None] = list(state.staged_meta)
     if len(metas) != len(state.staged):
         metas = [None] * len(state.staged)
@@ -1587,6 +1637,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     held, slots = _held(state), _slots(state)
     originals = {p: (size, mtime, ino) for p, size, mtime, ino in (*state.expect, *state.partners)}
     written: set[Path] = set()  # what is there now is this step's file
+    beyond: set[Path] = set()  # the same, and it is not in ``dest`` any more
     for final, temp in temps.items():
         # a staged name still there next to it: linked in and not yet removed (X11)
         linked = not os.path.lexists(temp) or exchange.same(temp, final)
@@ -1594,11 +1645,11 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
         copied = not companions.order(_rel(state, final)) and companions.stamp(final) != originals.get(final)
         ours = _ours(final, meta[final]) or (copied and _ours(temp, meta[final], copy=True))
         if linked and os.path.lexists(final) and ours:
-            written.add(final)
+            (beyond if final in taken else written).add(final)
     back = {final: slot for final, slot in slots.items() if os.path.lexists(slot)}
     group = _groups(state, {*temps, *slots})
     # its backup is a second name or a copy only, the file itself is at its place still, or again
-    twice = {final for final in back.keys() - written if exchange.same(final, back[final])}
+    twice = {final for final in back.keys() - written - taken.keys() if exchange.same(final, back[final])}
     for final in {final for final in twice if companions.order(_rel(state, final))}:  # a program finds it there
         twice.discard(final)
         back.pop(final).unlink()
@@ -1606,7 +1657,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     for final in {final for final in twice if group[final] not in begun}:  # nothing of that database was moved yet
         twice.discard(final)
         back.pop(final).unlink()
-    for final in back.keys() - written - twice:
+    for final in back.keys() - written - twice - taken.keys():
         exchange.clear(_part(state, final, back[final]))
     opened = _opened(state, written | back.keys())
     before = _of_before(state, opened, still)
@@ -1632,11 +1683,11 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
 
     lent = {group[final] for final in before}  # a program goes on with the version from before: that one comes back
     stays = whole(f for f in stays if group[f] not in lent)
-    taken = {final: at for final in back if (at := _no_folder(state.dest, final)) is not None}
     stays |= whole(taken)
     sets: dict[companions.Group, list[Path]] = {}
     for final in sorted(written | back.keys()):
         sets.setdefault(group[final], []).append(final)
+    remade: list[Path] = []  # folders
     aside: dict[companions.Group, list[exchange.Part]] = {}
     with_it: dict[companions.Group, list[Path]] = {}
     for final in held:
@@ -1678,7 +1729,9 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
         parts = [_part(state, f, back[f]) for f in finals if f in back and f not in twice]
         try:
             for p in parts:
-                os.makedirs(os.path.dirname(p.place), exist_ok=True)
+                place = Path(os.fsdecode(p.place))
+                remade += [folder for folder in place.parents if not os.path.lexists(folder)][-1:]
+                os.makedirs(place.parent, exist_ok=True)
             exchange.put(parts)
         except FileExistsError:
             stays |= set(finals)
@@ -1688,7 +1741,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
             for f in twice & set(finals):
                 back[f].unlink(missing_ok=True)
     for final, waits, parked in state.held:  # with the rest of its database, under a name that goes with them
-        if final in stays and os.path.lexists(waits):
+        if final in stays and final not in taken and os.path.lexists(waits):
             parked.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _move(waits, parked)
             back[final] = parked
@@ -1698,12 +1751,14 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     away = {f: temp for f, temp in away.items() if not _same_file(temp, f)}
     away = {f: temp for f, temp in away.items() if companions.still_open(temp) or not _ours(temp, meta[f], copy=True)}
     more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
-    if changed or more:
-        final, parts = (changed or sorted(away))[0], [back[f] for f in changed]
+    rest = _in_backup(state) if taken and not changed else []  # on its way there when the step died
+    if changed or more or rest or beyond:
+        final, parts = (changed or sorted(away) or sorted(taken))[0], [back[f] for f in changed] or rest
         told = [f"{final} was changed after the handover had put it there; it stays"] if final not in taken else []
         told += [f"{at} has the place of a folder (move it away, then try again)" for at in sorted({*taken.values()})]
         told += [_from_before(parts)] if parts else []
         told += [f"what a program wrote to the version that had arrived is in {', '.join(more)}"] if more else []
+        told += [_made_anew(remade)] if remade else []
         raise ConflictError(
             ", and ".join(told),
             kind="foreign",
@@ -1711,6 +1766,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
             path=str(final)[:300],
             count=len(changed),
         )
+    return remade
 
 
 def _from_before(files: Sequence[Path], most: int = 20) -> str:
@@ -1752,7 +1808,8 @@ def discard(state: TreeApplyState) -> None:
             os.unlink(temp)
     for d in sorted(state.created_dirs, key=lambda p: -len(p.parts)):
         with contextlib.suppress(OSError):
-            d.rmdir()
+            if _no_folder(state.dest, d) is None:  # not an empty one of somebody, behind a link
+                d.rmdir()
 
 
 def manifest_sha256(store: BlockSource, object_id: str) -> str:

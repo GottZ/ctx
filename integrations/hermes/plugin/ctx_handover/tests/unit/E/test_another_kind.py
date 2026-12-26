@@ -7,13 +7,16 @@ be taken back all the same, from wherever it stopped, and says what it could not
 from __future__ import annotations
 
 import os
+import re
 import shutil
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from ctx_handover.engine import exchange
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
+from ctx_handover.tests.unit.E import test_programs_that_stay
 from ctx_handover.tests.unit.E.test_companion_files import _left_by_a_crash, _rows
 from ctx_handover.tests.unit.E.test_database_moves import FOLDER, REPO, _Case, _Dies, _outcome, _write
 from ctx_handover.tests.unit.E.test_programs_that_stay import EVERY, _dies
@@ -47,6 +50,7 @@ def _put(root: Path, what: dict[str, str]) -> None:
 
 
 DB, ALONE = {"data/app.db": "db, log"}, {"data/app.db": "db"}
+DEEP = {"up/data/app.db": "db, log", "up/k": "k\n"}
 KINDS = {  # how the project travels, does git know what is in it, what lies here, what comes back
     "a file for the folder": (REPO, False, DB, {"data": "there\n"}),
     "a file for the folder of a tracked one": (REPO, True, DB, {"data": "there\n"}),
@@ -81,6 +85,19 @@ KINDS = {  # how the project travels, does git know what is in it, what lies her
 LIKE_THE_FIRST = [
     name for name in KINDS if name.startswith(("a file for the folder of", "a file for a", "a link to itself"))
 ]
+
+
+def _saved(t: Trip) -> dict[str, bytes]:
+    """What lies in the backups of the job."""
+    return {str(p): p.read_bytes() for p in t.tmp.rglob("tree-backup/*/**/*") if not p.is_dir()}
+
+
+def _but_ours(folder: Path) -> dict:
+    """Without what the job has staged beside the files: it may go from wherever it is."""
+    return {name: what for name, what in tree_digest(folder).items() if not name.endswith(b".ctxh-000002")}
+
+
+LEFT = re.compile(r"b\d+|\.b\d+\.ctxh-copy")  # a database that has left its place, or was about to
 
 
 class _Kinds:
@@ -301,6 +318,136 @@ def test_folder_nothing_is_made_anew_behind_a_link(trip, tmp_path, monkeypatch, 
         assert "move it away" in (_outcome(step) or "") and not list(elsewhere.iterdir())
     (t.a / "up").unlink()
     assert _outcome(inverse) is None and tree_digest(t.a) == way.before
+
+
+def _stops(trip, tmp_path, monkeypatch, here, there):  # noqa: F811
+    """A return into a folder without git, stopped before every move: ``(trip, before, resume)``."""
+    way, at = _Kinds(trip, tmp_path, FOLDER, False, here, there), 0
+    while True:
+        at += 1
+        t = way.ready(at)
+        txn = t.prepare_back()
+        assert txn.dests()[0][1] == str(t.a), txn.warnings
+        snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+        with monkeypatch.context() as patch:
+            patch.setattr(test_programs_that_stay, "EVERY", True)  # the other files too
+            if not _dies(patch, "one disk", forward, at):
+                break
+        yield t, way.before, partial(_resumed, t, snap, txn.staging)
+        shutil.rmtree(t.tmp)
+    assert at > 4
+
+
+@no_fork
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+@pytest.mark.parametrize("since", ["nothing", "a file", "a link to where it is"])
+def test_folder_the_project_was_moved(trip, tmp_path, monkeypatch, since, then):  # noqa: F811
+    """Nothing is made anew where the project was. What is in the backup stays there, the message says where it is and
+    what to do, and when the project lies there again everything comes back."""
+    named = 0
+    for t, before, resume in _stops(trip, tmp_path, monkeypatch, DEEP, DEEP):
+        moved = t.tmp / "moved"
+        t.a.rename(moved)
+        if since != "nothing":
+            _put(t.a.parent, {t.a.name: "mine\n" if since == "a file" else f"-> {moved}"})
+        ((_, forward, inverse),) = resume().commit_steps()
+        lies, saved = _but_ours(moved), _saved(t)
+        for step in (forward if then == "goes on" else inverse, inverse):
+            told = _outcome(step) or ""
+            assert ("from before" in told and str(t.a) in told) if saved else step is inverse or told, told
+            assert since == "nothing" or not saved or "move it away" in told, told
+            assert _but_ours(moved) == lies and _saved(t) == saved
+            assert not t.a.is_dir() or t.a.is_symlink()
+        named += bool(saved)
+        t.a.unlink(missing_ok=True)
+        moved.rename(t.a)
+        assert _outcome(inverse) is None and tree_digest(t.a) == before and not _saved(t)
+    assert named > 5
+
+
+@no_fork
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+@pytest.mark.parametrize("since", ["an empty file", "a folder", "a folder above", "it was moved there"])
+@pytest.mark.parametrize("log", ["comes too", "is none", "stays"])
+def test_folder_nothing_goes_through_a_link(trip, tmp_path, monkeypatch, log, since, then):  # noqa: F811
+    """Somebody has put a link to a folder that is there in the place of one. What is behind it stays as it is."""
+    here = {**DEEP, "up/data/app.db": "db"} if log == "is none" else DEEP
+    there = {**here, "up/data/app.db": "-> ../k"} if log == "stays" else here
+    for t, before, resume in _stops(trip, tmp_path, monkeypatch, here, there):
+        elsewhere, name = t.tmp / "elsewhere", "up" if since == "a folder above" else "up/data"
+        if since == "it was moved there":
+            (t.a / name).rename(elsewhere)
+        else:
+            shutil.rmtree(t.a / name)
+            below = "data/" if name == "up" else ""
+            _put(elsewhere, {f"{below}app.db": "" if since == "an empty file" else "theirs\n", f"{below}k": "k\n"})
+        (t.a / name).symlink_to(elsewhere)
+        ((_, forward, inverse),) = resume().commit_steps()
+        theirs, saved = _but_ours(elsewhere), _saved(t)
+        for step in (forward if then == "goes on" else inverse, inverse):
+            told = _outcome(step) or ""
+            assert _but_ours(elsewhere) == theirs, told
+            assert ("move it away" in told and "from before" in told) or not _saved(t), told
+        (t.a / name).unlink()
+        if since == "it was moved there":
+            elsewhere.rename(t.a / name)
+            assert _outcome(inverse) is None and tree_digest(t.a) == before
+        elif any(LEFT.fullmatch(os.path.basename(path)) and what[:6] == b"SQLite" for path, what in saved.items()):
+            assert _outcome(inverse) is None and before[b"up/data/app.db"] == tree_digest(t.a)[b"up/data/app.db"]
+
+
+@no_fork
+def test_folder_what_arrived_in_a_folder_that_was_moved(trip, tmp_path, monkeypatch):  # noqa: F811
+    """No version from before is missing, but a file of the other machine lies in the folder, behind a link now."""
+    named = 0
+    for t, before, resume in _stops(trip, tmp_path, monkeypatch, {"up/k": "k\n"}, {"up/new": "new\n"}):
+        elsewhere = t.tmp / "elsewhere"
+        (t.a / "up").rename(elsewhere)
+        (t.a / "up").symlink_to(elsewhere)
+        ((_, _, inverse),) = resume().commit_steps()
+        came, told = (elsewhere / "new").exists(), _outcome(inverse) or ""
+        assert (elsewhere / "new").exists() == came == ("move it away" in told), told
+        named += came
+        (t.a / "up").unlink()
+        elsewhere.rename(t.a / "up")
+        assert _outcome(inverse) is None and tree_digest(t.a) == before
+    assert named
+
+
+@pytest.mark.parametrize("then", ["goes on", "is taken back"])
+def test_folder_a_folder_in_it_was_moved(trip, tmp_path, monkeypatch, then):  # noqa: F811
+    """It is made anew for the files from before, and somebody is told where."""
+    way = _Kinds(trip, tmp_path, FOLDER, False, DEEP, DEEP)
+    t = way.ready(1)
+    txn = t.prepare_back()
+    snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+
+    def dies(parts) -> None:
+        raise _Dies
+
+    with monkeypatch.context() as patch, pytest.raises(_Dies):
+        patch.setattr(exchange, "put", dies)
+        forward()
+    (t.a / "up").rename(t.a / "moved")
+    txn = _resumed(t, snap, txn.staging)
+    ((_, forward, inverse),) = txn.commit_steps()
+    told = _outcome(forward) if then == "goes on" else _outcome(inverse) or " ".join(txn.warnings)
+    assert f"made anew for the files from before, because it was gone: {t.a / 'up'} (" in told, told
+    assert "failed too" not in told and way.before[b"up/data/app.db"] == tree_digest(t.a)[b"up/data/app.db"]
+
+
+def test_folder_an_empty_folder_behind_a_link_stays(trip, tmp_path):  # noqa: F811
+    """The step had made one of that name, with nothing in it. Somebody has put a link in the place of the folder."""
+    way = _Kinds(trip, tmp_path, FOLDER, False, {"up/k": "k\n"}, {})
+    t = way.ready(1)
+    (t.b / "up/none").mkdir()
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    forward()
+    assert (t.a / "up/none").is_dir()
+    shutil.rmtree(t.a / "up")
+    (t.tmp / "elsewhere/none").mkdir(parents=True)
+    (t.a / "up").symlink_to(t.tmp / "elsewhere")
+    assert _outcome(inverse) is None and (t.tmp / "elsewhere/none").is_dir()
 
 
 def test_folder_a_program_closed_what_had_arrived_before_the_step_goes_on(trip, tmp_path, monkeypatch):  # noqa: F811
