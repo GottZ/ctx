@@ -89,7 +89,7 @@ def asked(world, monkeypatch):  # noqa: F811
         asked.append(question)
         return world.answer() if callable(world.answer) else world.answer
 
-    def views(home, pid, held, settled, names, given) -> list:
+    def views(home, pid, held, settled, names, given, on_the_way) -> list:
         asked.has, asked.given = held, given
         return [hermes_api.View(dict(world.env_now), {}, None)]
 
@@ -377,6 +377,7 @@ def gateway(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(hermes_api, "started_with", lambda pid: dict(world.started))
     monkeypatch.setattr(hermes_api, "profile_files", lambda home: dict(world.files))
     monkeypatch.setattr(hermes_api, "process_started_at", lambda pid: 100.0)
+    monkeypatch.setattr(hermes_api, "runs_in", lambda home: True)
     monkeypatch.setattr(running, "_inside", lambda root, start: start.pid in (None, os.getpid()) and not world.outside)
     (world.root / "config.yaml").write_text("discord: {allow_from: '${OPS}', token: '${T0KEN}'}\n", encoding="utf-8")
     running.record(world.root)
@@ -647,10 +648,10 @@ def test_a_variable_on_the_way_to_what_lets_people_in_counts(gateway, monkeypatc
     """``.env`` sets a gate by ``${NAME}``, or what config.yaml names. What it stands for here is in what was read of the files."""
     if place == "a .env":
         (gateway.root / ".env").write_text("DISCORD_ALLOW_ALL_USERS=${A}\nexport A='${EVERY}'\nOTHER=${MORE}\n", encoding="utf-8")
-        names, way = set(), {"A", "EVERY"}
+        names, way = set(), {"A": True, "EVERY": True}
     else:
         (gateway.root / "config.yaml").write_text("discord: {allow_all_users: '${A}'}\nA: ${EVERY}\nB: ${MORE}\n", encoding="utf-8")
-        names, way = {"A"}, {"EVERY"}
+        names, way = {"A"}, {"EVERY": False}
     assert hermes_api.named_on_the_way(gateway.root, names, []) == way
     gateway.files = {"A": "x"} if place == "a .env" else {}
     unsure = running.known(gateway.root, NONE, names, way).unsure            # it stands for nothing here
@@ -677,14 +678,136 @@ def test_a_configuration_that_is_no_block_leaves_the_gateway_its_record(gateway)
     assert set(json.loads(path.read_text(encoding="utf-8"))["given"]["named"]) == {"EVERY"}
 
 
-@pytest.mark.parametrize("line", ["exportA=${EVERY}", "export exportA=${EVERY}", "export\t'exportA'='${EVERY}'", 'exportA="\n${EVERY}"'])
+@pytest.mark.parametrize("line", ["exportA=${EVERY}", "export exportA=${EVERY}", "export\texportA='${EVERY}'", 'exportA="\n${EVERY}"'])
 def test_a_line_of_a_dotenv_is_found_by_its_name(tmp_path, line):
     """``export`` is a word of its own there, and a name can begin so."""
     (tmp_path / "config.yaml").write_text("{}\n", encoding="utf-8")
     (tmp_path / ".env").write_text(f"{line}\nDISCORD_ALLOW_ALL_USERS=${{exportA}}\n", encoding="utf-8")
-    assert hermes_api.named_on_the_way(tmp_path, (), []) == {"exportA", "EVERY"}
+    assert hermes_api.named_on_the_way(tmp_path, (), []) == {"EVERY": True}
     (tmp_path / ".env").write_text(f"DISCORD_ALLOW_ALL_USERS=${{exportA}}\n{line}\n" + "# a note\n" * 100_000, encoding="utf-8")
-    assert hermes_api.named_on_the_way(tmp_path, (), []) == {"exportA", "EVERY"}
+    assert hermes_api.named_on_the_way(tmp_path, (), []) == {"exportA": True, "EVERY": True}
+
+
+GATE = "DISCORD_ALLOW_ALL_USERS"
+LINES = {                                 # a .env, what config.yaml names, and what of it the environment gives
+    "a line above sets it": (f"A=no\n{GATE}=${{A}}\n", (), {}),
+    "a line below sets it": (f"{GATE}=${{A}}\nA=no\n", (), {"A": True}),
+    "its own line sets it": (f"A=${{A:-no}}\n{GATE}=${{A}}\n", (), {"A": True}),
+    "its own line sets what config.yaml names": ("A=${A:-no}\n", ("A",), {"A": True}),
+    "a line above sets what config.yaml names": ("A=no\nB=${EVERY}\n", ("A",), {}),
+    "it is named like a gate": (f"{GATE}=${{DISCORD_ALLOW_EVERYBODY}}\n", (), {"DISCORD_ALLOW_EVERYBODY": True}),
+    "what it is before another line sets it counts": (f"A=${{EVERY}}\n{GATE}=${{A}}\nA=no\n", (), {"EVERY": True}),
+}
+
+
+@pytest.mark.parametrize("form", list(LINES))
+def test_what_a_line_of_a_dotenv_takes_from_the_environment_counts_whatever_the_file_sets_it_to(gateway, monkeypatch, form):
+    """Hermes fills ``${NAME}`` in from the lines above, and else from the environment, which the gateway's service sets."""
+    text, names, way = LINES[form]
+    (gateway.root / "config.yaml").write_text(f"discord: {{allow_from: '{''.join(f'${{{name}}}' for name in names)}'}}\n", encoding="utf-8")
+    (gateway.root / ".env").write_text(text, encoding="utf-8")
+    assert hermes_api.named_on_the_way(gateway.root, names, []) == way
+    gateway.files = {"A": "no", GATE: ""}
+    monkeypatch.setattr(hermes_api, "names_in_dotenvs", lambda home: {"A", GATE})
+    monkeypatch.setenv("A", "no")                                           # Hermes took it from the file into this process
+    gateway.started = {"PATH": "/bin"}
+    running.record(gateway.root)
+    assert running.known(gateway.root, NONE, names, way).unsure is None     # given to neither of them
+    for name in way:
+        gateway.started = {name: "true"}
+        running.record(gateway.root)
+        gateway.started = {"PATH": "/bin"}
+        known = running.known(gateway.root, NONE, names, way)
+        assert f"was started with {name}, which" in known.unsure and "Set it here as there" in known.unsure
+    for name in way:                                                        # in another profile it is given to no line of this file
+        gateway.started = {name: "true"}
+        monkeypatch.setenv(name, "true")
+        running.record(gateway.root)
+        monkeypatch.setattr(hermes_api, "runs_in", lambda home: False)
+        assert "run this in the default profile" in running.known(gateway.root, NONE, names, way).unsure
+        monkeypatch.setattr(hermes_api, "runs_in", lambda home: True)
+        assert running.known(gateway.root, NONE, names, way).unsure is None
+    gateway.started = {"PATH": "/bin"}
+    monkeypatch.setattr(hermes_api, "names_in_dotenvs", lambda home: set())
+    monkeypatch.setattr(hermes_api, "dotenv_loaded_values", lambda home, name=".env": {})
+    monkeypatch.setattr(hermes_api, "dotenv_values", lambda home, name=".env": {})
+    hermes_api.views(gateway.root, None, (), False, names, None, {name: False for name in way})
+    for name in way:                                                        # taken in here since this process started
+        monkeypatch.setenv(name, "true")
+        with pytest.raises(hermes_api.HermesUnavailable, match=f"takes .*{name}.* from the environment.*write the value into .env"):
+            hermes_api.views(gateway.root, None, (), False, names, None, way)
+
+
+@pytest.mark.parametrize("where", ["config.yaml", "the administrator's config.yaml"])
+def test_what_config_yaml_sets_for_a_line_of_a_dotenv_is_there_only_later(gateway, where):
+    """Hermes reads ``.env``, then takes config.yaml's top level into the environment, and reads ``.env`` again at a turn."""
+    text = b"A: 'true'\n"
+    (gateway.root / "config.yaml").write_bytes(text if where == "config.yaml" else b"{}\n")
+    beside = [] if where == "config.yaml" else [("/etc/hermes/config.yaml", text)]
+    (gateway.root / ".env").write_text(f"{GATE}=${{A}}\n", encoding="utf-8")
+    with pytest.raises(hermes_api.HermesUnavailable, match="config.yaml sets A at its top level.*set it in .env, above that line"):
+        hermes_api.named_on_the_way(gateway.root, (), beside)
+    (gateway.root / ".env").write_text(f"A=no\n{GATE}=${{A}}\n", encoding="utf-8")
+    assert hermes_api.named_on_the_way(gateway.root, (), beside) == {}
+
+
+def test_what_the_administrators_top_level_names_counts(gateway):
+    (gateway.root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    assert hermes_api.named_on_the_way(gateway.root, ("A",), [("/etc/hermes/config.yaml", b"A: ${EVERY}\n")]) == {"EVERY": False}
+
+
+@pytest.fixture
+def reader(monkeypatch):
+    """Hermes' own reader of a ``.env``, which gives back the text it was asked for."""
+    module = ModuleType("hermes_cli.env_loader")
+    module._parse_dotenv_file = lambda path: [("TEXT", path.read_bytes().decode("latin-1")), ("NOTHING", None)]
+    package = ModuleType("hermes_cli")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, "hermes_cli", package)
+    monkeypatch.setitem(sys.modules, "hermes_cli.env_loader", module)
+    return module
+
+
+MARK = b"\xef\xbb\xbf"
+
+
+@pytest.mark.parametrize("data, texts", [(b"A=1\n", ["A=1\n"]), (MARK + b"A=1", ["\xef\xbb\xbfA=1", "A=1"]), (b"A=\0", ["A=\0", "A="]),
+                                         (b"\xff\xfeA\0", ["\xff\xfeA\0", "A"]), (b"\xff\xfeA", ["\xff\xfeA"]),
+                                         (b"\xfc", ["\xfc", "\xef\xbf\xbd"])])
+def test_a_dotenv_is_read_by_hermes_as_it_stands_and_as_its_start_leaves_it(reader, data, texts):
+    assert hermes_api.dotenv_readings(".env", data) == [[("TEXT", text)] for text in texts]
+
+
+@pytest.mark.parametrize("what", ["is not there", "fails", "cannot open the file"])
+def test_where_hermes_does_not_say_what_a_dotenv_names_that_is_not_known(gateway, reader, monkeypatch, what):
+    """Not known is no file that names nothing: no role goes, and the record of a gateway says that it could not tell."""
+    (gateway.root / ".env").write_text("A=1\n", encoding="utf-8")
+    if what == "is not there":
+        del reader._parse_dotenv_file
+    elif what == "fails":
+        reader._parse_dotenv_file = lambda path: 1 / 0
+    else:
+        (gateway.root / ".env").unlink()
+        os.mkfifo(gateway.root / ".env")
+    with pytest.raises(hermes_api.HermesUnavailable):
+        hermes_api.named_on_the_way(gateway.root, (), [])
+    running.record(gateway.root)
+    told = json.loads((hermes_api.plugin_data_dir(gateway.root) / running.FILENAME).read_text(encoding="utf-8"))
+    assert told["given"] is None and told["held"]
+    with pytest.raises(hermes_api.HermesUnavailable, match="somewhere/.env cannot be read"):
+        hermes_api.named_on_the_way(gateway.root / "nowhere", (), [("somewhere/.env", None)])
+
+
+def test_a_gate_that_reads_otherwise_once_the_file_is_written_anew_is_not_guessed(gateway, reader, monkeypatch):
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "dotenv_loaded_values", lambda home, name=".env": {})
+    monkeypatch.setattr(hermes_api, "dotenv_values", lambda home, name=".env": {})
+    reader._parse_dotenv_file = lambda path: [(GATE, "true")] if b"\0" not in path.read_bytes() else []
+    (gateway.root / ".env").write_bytes(f"{GATE}=true\n".encode("utf-16"))
+    with pytest.raises(hermes_api.HermesUnavailable, match=f"sets {GATE} so that.*in a file saved as UTF-8"):
+        hermes_api.views(gateway.root, None, (), False, ())
+    (gateway.root / ".env").write_bytes(f"{GATE}=true\n".encode())
+    assert hermes_api.views(gateway.root, None, (), False, ())
 
 
 @pytest.fixture
@@ -780,7 +903,7 @@ def test_what_is_not_known_of_the_next_gateway_reaches_the_answer(world, asked, 
     known = running.known
     monkeypatch.setattr(running, "known", lambda root, start, *names: told.append(names) or known(root, start, *names))
     admission.ask(world.root, {})
-    assert told == [(frozenset(), {"EVERY"})] and asked[0].unsure == "it is not known"
+    assert told == [(frozenset(), {"EVERY": True})] and asked[0].unsure == "it is not known"
 
 
 def test_a_gateway_without_a_bot_is_known_by_its_command_line(world, monkeypatch):  # noqa: F811

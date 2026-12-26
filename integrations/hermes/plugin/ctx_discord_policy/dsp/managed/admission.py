@@ -179,8 +179,8 @@ def _question(root: Path, after: Any) -> _Question:
             files[hermes_api.LEGACY_CONFIG] = content
     settings = [*files.values(), *(content for name, content in beside if not name.endswith(".env"))]
     names = frozenset(hermes_api.named_by_gates(settings) - _HOMES)
-    on_the_way = hermes_api.named_on_the_way(root, names, beside) - _HOMES
-    laid_over = sorted((names | on_the_way) & set(hermes_api.dotenv_values(root, ".op.env") or ()))
+    on_the_way = {name: outside for name, outside in hermes_api.named_on_the_way(root, names, beside).items() if name not in _HOMES}
+    laid_over = sorted((names | set(on_the_way)) & (hermes_api.names_in_op_env(root) or set()))
     if laid_over:
         raise hermes_api.HermesUnavailable(f"its .op.env sets {', '.join(laid_over)}, which config.yaml or .env names where it lets "
                                            "people in, and Hermes reads that file only at times: move it to .env")
@@ -191,7 +191,7 @@ def _question(root: Path, after: Any) -> _Question:
             raise hermes_api.HermesUnavailable(".env or config.yaml was changed since the gateway started, and it has not said "
                                                "what it goes by: restart the gateway first")
         has = running.Known()
-    views = hermes_api.views(root, start.pid, has.held, has.settled, names, has.given)
+    views = hermes_api.views(root, start.pid, has.held, has.settled, names, has.given, on_the_way)
     parts = files, beside, start.pid, start.started_at, [view.key(names) for view in views], has.unsure
     return _Question(files, names, views, hashlib.sha256(repr(parts).encode()).hexdigest(), has.unsure)
 

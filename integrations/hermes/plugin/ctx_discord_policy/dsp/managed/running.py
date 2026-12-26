@@ -25,7 +25,7 @@ import os
 import secrets
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from .. import hermes_api
 from ..store.file import _write_atomic
@@ -76,7 +76,9 @@ def record(root: Path) -> None:
         beside = hermes_api.files_beside_config(root, [folder] if folder else [])
         files = [content or b"" for name, content in beside if not name.endswith(".env")]
         names = hermes_api.named_by_gates([*files, hermes_api.read_small(config, limit=sys.maxsize) if config.is_file() else b""])
-        given = _given(root, salt, {*names, *hermes_api.named_on_the_way(root, names, beside)}, folder)
+        given = None
+        with contextlib.suppress(hermes_api.HermesUnavailable):
+            given = _given(root, salt, {*names, *hermes_api.named_on_the_way(root, names, beside)}, folder)
         told = {"pid": pid, "started_at": started, "mark": hermes_api.process_mark(pid), "system": hermes_api.system_start(),
                 "lock": hermes_api.own_gateway_lock(root), "given": given, "salt": salt, "first": first,
                 "last": looks, "held": [
@@ -225,7 +227,7 @@ def without_bot(root: Path, start: GatewayStart) -> bool:
     return start.pid not in (None, os.getpid()) and hermes_api.serves_no_bot(root, int(start.pid or 0))
 
 
-def known(root: Path, start: GatewayStart, names: Iterable[str], on_the_way: Iterable[str] = ()) -> Optional[Known]:
+def known(root: Path, start: GatewayStart, names: Iterable[str], on_the_way: Mapping[str, bool] = {}) -> Optional[Known]:
     """What the gateway that runs goes by: in it, what it has; outside, what it wrote down. Where none runs with the bot, what the
     last was started with. None where one runs that left no record (an older version of the plugin runs there, or its bot has not
     connected). ``names``: the variables config.yaml lets people in by, ``on_the_way``: those that count beside them
@@ -235,7 +237,7 @@ def known(root: Path, start: GatewayStart, names: Iterable[str], on_the_way: Ite
     if not inside and (start.pid is None or without_bot(root, start)):
         if start.unnamed:
             raise hermes_api.HermesUnavailable(start.unnamed)
-        return _next(root, set(names), set(on_the_way))
+        return _next(root, set(names), on_the_way)
     told = _of(root, start if start.pid is not None else GatewayStart(os.getpid(), hermes_api.process_started_at(os.getpid())))
     looks = hermes_api.dotenv_looks(root)
     settled = bool(told) and told["first"] == looks
@@ -267,14 +269,11 @@ def known(root: Path, start: GatewayStart, names: Iterable[str], on_the_way: Ite
     return Known(tuple(held), settled)
 
 
-def _given(root: Path, salt: str, names: set[str], folder: Optional[Path]) -> Optional[dict[str, Any]]:
+def _given(root: Path, salt: str, names: set[str], folder: Optional[Path]) -> dict[str, Any]:
     """In the gateway: what lets people in of the environment it was started with, a digest of the variables ``names``, how that
-    names the administrator's folder and which one the gateway goes by, and a digest of what counts of its secret sources. None
-    where it cannot read that environment."""
-    try:
-        started = hermes_api.started_with(os.getpid())
-    except hermes_api.HermesUnavailable:
-        return None
+    names the administrator's folder and which one the gateway goes by, and a digest of what counts of its secret sources. Raises
+    ``HermesUnavailable`` where it cannot read that environment."""
+    started = hermes_api.started_with(os.getpid())
     return {"gates": hermes_api.given_gates(started),
             "named": {name: _digest(salt, name, started.get(name)) for name in sorted(names)},
             "managed": {"named": started.get(hermes_api.MANAGED_DIR, ""), "is": hermes_api.managed_mark(folder)},
@@ -313,7 +312,7 @@ def _folder_of_the_last(last: dict[str, Any]) -> Optional[Path]:
     return folder
 
 
-def _next(root: Path, names: set[str], on_the_way: set[str]) -> Known:
+def _next(root: Path, names: set[str], on_the_way: Mapping[str, bool]) -> Known:
     """What the gateway that starts next is started with, by the record of the last one with the bot."""
     nowhere = str(Path(root) / "no-managed-folder")          # is not there: a role an administrator's folder has here is no other
     given: dict[str, Optional[str]] = {**dict.fromkeys(names), hermes_api.MANAGED_DIR: nowhere}
@@ -329,10 +328,11 @@ def _next(root: Path, names: set[str], on_the_way: set[str]) -> Known:
         ways += [start_it] if last is None else ["Do this where the gateway runs, as its user", start_it]
     known = last or {"named": {}, "sources": {}, "salt": ""}
     named, files = known["named"], hermes_api.profile_files(root)
-    for name in sorted(names | on_the_way):
-        if hermes_api.is_gate(name) or name in files:                      # written out, or read from the file again
+    for name in sorted(names | set(on_the_way)):
+        outside = on_the_way.get(name, False)
+        if not outside and (hermes_api.is_gate(name) or name in files):    # written out, or read from the file again
             continue
-        here = os.environ.get(name)
+        here = hermes_api.for_dotenv(root, name) if outside else os.environ.get(name)
         if name in named and named[name] in (None, _digest(known["salt"], name, here)):
             given[name] = None if named[name] is None else here
             if name not in on_the_way or given[name] == here:
@@ -341,13 +341,13 @@ def _next(root: Path, names: set[str], on_the_way: set[str]) -> Known:
         if name in named:
             whys.append(f"the gateway that ran last was started with {name}, which config.yaml or .env names, otherwise than this "
                         "process")
-            ways.append("Set it here as there, or start the gateway and do this in /policy")
+            ways.append("Set it here as there and run this in the default profile, or start the gateway and do this in /policy")
         elif last is not None:
             whys.append(f"whether the gateway is started with {name}, which config.yaml or .env names, is not known: it was named "
                         "since that ran last")
             ways.append(start_it)
     # what a secret source gives here and gave there: one of them may not reach it
-    here = {name for name in files if hermes_api.is_gate(name) or name in names | on_the_way} - hermes_api.names_in_dotenvs(root)
+    here = {name for name in files if hermes_api.is_gate(name) or name in names or name in on_the_way} - hermes_api.names_in_dotenvs(root)
     apart = sorted(name for name in here | set(known["sources"])
                    if known["sources"].get(name) != _digest(known["salt"], name, files.get(name)))
     if apart:

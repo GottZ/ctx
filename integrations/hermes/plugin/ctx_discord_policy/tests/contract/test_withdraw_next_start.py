@@ -28,6 +28,9 @@ FORMS = {
     "a ${NAME} of the service": (dict(allow_all_users="${EVERYBODY}"), "", EVERYBODY, None),
     "a ${NAME} of the service, named since": ({}, "", EVERYBODY, dict(allow_all_users="${EVERYBODY}")),
     "a ${NAME} of the service in .env": ({}, "DISCORD_ALLOW_ALL_USERS=${EVERYBODY}\n", EVERYBODY, None),
+    "a ${NAME} of the service in .env, saved with a byte order mark": ({}, "\ufeffDISCORD_ALLOW_ALL_USERS=${EVERYBODY}\n", EVERYBODY, None),
+    "a ${NAME} of the service in .env, which sets it for who has it not": (
+        {}, "EVERYBODY=${EVERYBODY:-no}\nDISCORD_ALLOW_ALL_USERS=${EVERYBODY}\n", EVERYBODY, None),
     "nowhere": ({}, "", {}, None),
 }
 SAYS = {"as it was written": lambda told: None, "null": lambda told: told.update(given=None), "nothing": lambda told: told.pop("given"),
@@ -65,7 +68,7 @@ def _ran(root: Path, environment: dict) -> None:  # noqa: F811
 
 
 @pytest.mark.parametrize("form", list(FORMS))
-def test_the_last_role_goes_only_where_the_next_start_is_known_to_let_nobody_in(root, monkeypatch, form):  # noqa: F811
+def test_the_last_role_goes_only_where_the_next_start_is_known_to_let_nobody_in(root, form):  # noqa: F811
     keys, dotenv, environment, since = FORMS[form]
     _discord(root, **keys)
     (root / ".env").write_text(dotenv, encoding="utf-8")
@@ -107,8 +110,7 @@ def test_the_last_role_goes_only_where_the_next_start_is_known_to_let_nobody_in(
     _ran(root, environment)                                 # the way out each of them names: from then on it is known
     assert (here in _asked(root)) if opens else _asked(root) == ""
     if "NAME" in form:                                      # and the one of this
-        monkeypatch.setenv("EVERYBODY", "true")
-        assert BY_WHOM in _asked(root)
+        assert BY_WHOM in gateway(root, "once_it_is_over", **environment)["said"]
 
 
 @pytest.mark.parametrize("folder", ["of its service", "of its service, and nobody gets in by it", "that is another one here",

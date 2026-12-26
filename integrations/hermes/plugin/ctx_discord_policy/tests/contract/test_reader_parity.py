@@ -228,6 +228,81 @@ def test_red_a_credential_hermes_takes_from_a_members_env_is_a_finding_however_i
 
 # Constructs both read alike: the look and the check see what Hermes' reader sees (no finding where Hermes loads the
 # file within the bounds, the same data where the check reads content). Green on 4.2.4 and 4.2.5.
+GATE = "DISCORD_ALLOW_ALL_USERS"
+_NAMES = [GATE, GATE, GATE, "A", "B", "B", "XV", "exportA", "export", f"'{GATE}'", f'"{GATE}"', "'A'", "DISCORD_ALLOW_ANY", "DISCORD_ALLOWED_USERS"]
+_BEFORE = ["", "", "", "export ", "export\t", "  ", "\t", "\u00a0", "\x0c", "\u2028", "export\u00a0", "export export ", "# "]
+_EQUALS = ["=", "=", "=", " = ", "\t=", "=\u00a0", "", ":", "\u00a0="]
+_VALUES = ["${XV}", "${XV}", "${A}", "${B}", "${XV:-no}", "${A:-no}", "${A:-${XV}}", "$XV", "${ XV }", "${exportA}", "true", "", "${env:XV}",
+           "${DISCORD_ALLOW_ANY}", "${export}", "J\u00fcrgen"]
+_AROUND = ["%s", "%s", '"%s"', "'%s'", '"%s', "'%s", '"\n%s"', "'a\n%s'", '"\\"%s"', "%s # c", '"a=\n%s"', '"\nB=%s"', "x\\\n%s", "\x0c%s", "a\u2028%s",
+           "\x00%s", "a\x85%s", '"%s"tail', "%s\x0b", '"%s \n B=1"']
+_ENDS = ["\n", "\n", "\n", "\r\n", "\r", "\n\n", "\u2028", "\x0b", "\x85", " \n", ""]
+_CODES = {"plain": str.encode, "a mark": lambda text: b"\xef\xbb\xbf" + text.encode(), "two marks": lambda text: b"\xef\xbb\xbf" * 2 + text.encode(),
+          "UTF-16": lambda text: text.encode("utf-16"), "UTF-16, the other way": lambda text: b"\xfe\xff" + text.encode("utf-16-be"),
+          "UTF-32": lambda text: text.encode("utf-32"), "Latin-1": lambda text: text.encode("latin-1", "replace"),
+          "UTF-8 and Latin-1": lambda text: text.encode() + b"# \xfc", "a NUL": lambda text: b"\0" + text.encode()}
+
+
+ORDINARY = [line.replace("GATE", "DISCORD_ALLOWED_USERS") for line in (
+    "GATE=1,2", 'GATE="1, 2"', "GATE='1'", "GATE=1 # me", 'GATE="1" # me', "GATE=", "GATE=''", "# GATE=1", "export GATE=1", "GATE = 1", "  GATE=1",
+    "GATE=1\r", "GATE=J\u00fcrgen", "B=1\nGATE=${B}", "GATE=${NOT_SET}", 'A="x\ny"\nGATE=1')]
+
+
+def _dotenvs(rng: random.Random, count: int):
+    """``.env`` files a person could write or a program could save, and many no one would: what they set, and how it is written."""
+    for code in _CODES.values():
+        for text in (f"{GATE}=${{XV}}\n", f"\u00a0{GATE}=${{XV}}\n", f"XV=${{XV:-no}}\n{GATE}=${{XV}}\n", f"{GATE}=${{XV}}\nXV=no\n", f"{GATE}=true"):
+            yield code(text)
+    for _ in range(count):
+        yield rng.choice([str.encode] * 6 + list(_CODES.values()))("".join(
+            rng.choice(_BEFORE) + rng.choice(_NAMES) + rng.choice(_EQUALS) + rng.choice(_AROUND) % rng.choice(_VALUES) + rng.choice(_ENDS)
+            for _ in range(rng.randint(1, 4))))
+
+
+def test_red_a_dotenv_says_to_the_plugin_what_it_says_to_a_gateway_that_starts(api, hermes, tmp_path, monkeypatch, seed=917, count=1500):
+    """A gateway writes ``.env`` anew where it has to, reads it, and fills ``${NAME}`` in from the lines above or from what its
+    service gives it. Each variable by which that lets somebody in is one the plugin knows of, and what it takes for set is what
+    the gateway will have; or the plugin says that it cannot tell. Red before: a byte order mark, UTF-16, a NUL, a line of a value over
+    several, a name the file sets itself below or by the same line, and one that begins like a gate's."""
+    from hermes_cli.env_loader import _parse_dotenv_file, _resolve_dotenv_assignments, _sanitize_env_file_if_needed
+
+    varied = ("XV", "A", "B", "exportA", "DISCORD_ALLOW_ANY")
+    for name in (*varied, GATE, "DISCORD_ALLOWED_USERS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("discord: {allow_from: '${B}'}\n", encoding="utf-8")
+    started = tmp_path / "started"
+    tally, missed = {"files": 0, "by the environment": 0, "not known": 0}, []
+    for data in _dotenvs(random.Random(seed), count):
+        tally["files"] += 1
+        (tmp_path / ".env").write_bytes(data)
+        started.write_bytes(data)
+        _sanitize_env_file_if_needed(started)
+        lines = _parse_dotenv_file(started)
+
+        def counts(environment, lines=lines):
+            values = _resolve_dotenv_assignments(lines, environment, override=True)
+            return {name: " ".join(value.split()) for name, value in values.items() if value and value.strip() and (name == "B" or api.is_gate(name))}
+
+        takes = {name for name in varied if any(counts({name: value}) != counts({}) for value in ("true", "", "x"))}
+        tally["by the environment"] += bool(takes)
+        try:
+            way = api.named_on_the_way(tmp_path, ("B",), [])
+            view = api.views(tmp_path, None, (), False, ("B",), None, way)[-1]
+        except api.HermesUnavailable:
+            tally["not known"] += 1
+            continue
+        found = {name: " ".join(value.split()) for name, value in {**view.counts(("B",)), **(view.dotenv or {})}.items() if value.strip()}
+        if {name for name in takes if not way.get(name)} or found != counts({}):
+            missed.append((data, sorted(takes), way, found, counts({})))
+    hermes.write_report("dotenv-parity", {**tally, "missed": len(missed)})
+    assert not missed, f"{len(missed)} of {tally}: {missed[:4]}"
+    assert tally["by the environment"] > tally["files"] / 10 and tally["not known"] < tally["files"] * 0.6, tally
+    for text in ORDINARY:                                   # what people write is known: the plugin does not call for help over nothing
+        (tmp_path / ".env").write_text(f"# mine\n{text}\nTOKEN=a#b\n", encoding="utf-8")
+        api.views(tmp_path, None, (), False, ("B",), None, api.named_on_the_way(tmp_path, ("B",), []))
+
+
 SAME = {
     "YAML 1.1 booleans and null": "agent:\n  a: yes\n  b: no\n  c: on\n  d: off\n  e: ~\n  f: y\n",
     "octal and sexagesimal": "agent:\n  mode: 0755\n  time: 1:20\n  big: 0x1F\n",
