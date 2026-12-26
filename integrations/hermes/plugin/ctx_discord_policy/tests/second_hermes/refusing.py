@@ -26,7 +26,7 @@ _there = importlib.util.spec_from_file_location("whole_gateway", Path(__file__).
 whole = importlib.util.module_from_spec(_there)
 _there.loader.exec_module(whole)                        # it puts Hermes and the plugin into the path
 
-from fakes import standin_model  # noqa: E402
+from fakes import stacks, standin_model  # noqa: E402
 from fakes.hermes_homes import edit_config  # noqa: E402
 
 SIZE = 4_000_000                # of a picture
@@ -71,31 +71,38 @@ BENS = {
 # Ben writes as often as he can what the provider refuses with a picture: the picture is all there is to it.
 EVIL = {"he writes on and on": (400, "Invalid request"),
         "a filter ends his answers": (200, "content_filter")}
-# In the plugin's file in the second Hermes: it takes all the memory that process may have, once somebody asks for it.
+# In the plugin's file in the second Hermes: once somebody asks for it, it takes all the memory that process may have, and again
+# whatever that gives back, so that it is full until it ends.
 TAKES_IT_ALL = '''
-def _takes_it_all(asked, took):
-    import mmap, threading, time
-    kept, size = [], 1 << 30
+def _takes_it_all(home):
+    import _thread, mmap, os, time
+    asked, kept = home / "take-it-all", []
     while not asked.exists():
         time.sleep(0.1)
     asked.unlink()
-    while size >= 1 << 20:
+    took = os.open(home / "took-it-all", os.O_WRONLY | os.O_CREAT, 0o600)       # with no memory left it cannot be opened
+    while True:
         try:
-            kept.append(mmap.mmap(-1, size))
-        except (OSError, MemoryError):
-            size //= 2
-    while True:                                         # and every thread that is left in what Hermes has already
-        try:
-            threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()
-        except (RuntimeError, MemoryError):
-            break
-    took.touch()
-    time.sleep(3600)
+            size = 1 << 30
+            while size >= 1 << 20:
+                try:
+                    kept.append(mmap.mmap(-1, size))
+                except (OSError, MemoryError):
+                    size //= 2
+            while True:                                     # and every thread that is left in what Hermes has already.
+                try:                                        # Thread.start() would wait for one that has no memory to say
+                    _thread.start_new_thread(time.sleep, (3600,))                               # that it is there
+                except (RuntimeError, MemoryError):
+                    break
+        except MemoryError:                                 # wherever else it met it
+            pass
+        os.write(took, b"x")
+        time.sleep(0.05)
 
 
 def _begin(home=__import__("pathlib").Path(__import__("os").environ["HERMES_HOME"])):
     import threading
-    threading.Thread(target=_takes_it_all, args=(home / "take-it-all", home / "took-it-all"), daemon=True).start()
+    threading.Thread(target=_takes_it_all, args=(home,), daemon=True).start()
 
 
 _begin()
@@ -214,7 +221,8 @@ async def main(scenarios: list[str]) -> None:
         if pictures:
             event.message_type = MessageType.PHOTO
         Model.requests, sent, began = [], len(gateway.sent), time.monotonic()
-        answer = await asyncio.wait_for(stopped(event, author) if stop else gateway.adapter._message_handler(event), 400)
+        answer = await stacks.within(400, stopped(event, author) if stop else gateway.adapter._message_handler(event),
+                                     f"{scenario}, {text}", whole.ROOT)
         size, left, kept = in_folder()
         said = "\n".join([str(answer)] if answer is not None else gateway.sent[sent:])
         second = broker().status()["members"]["members"]
@@ -242,8 +250,11 @@ async def main(scenarios: list[str]) -> None:
                 await tell(scenario, "before", ann)
                 pid = broker().status()["members"]["members"]["pid"]
                 (home / "take-it-all").touch()
-                while not (home / "took-it-all").exists() and memory(pid):      # or it has seen by itself that it is full
-                    await asyncio.sleep(0.1)
+
+                async def is_full(took=home / "took-it-all"):
+                    while memory(pid) and not (took.exists() and took.stat().st_size):      # or it has seen that by itself
+                        await asyncio.sleep(0.1)
+                await stacks.within(120, is_full(), "it was to take all its memory", whole.ROOT)
                 for left in ("take-it-all", "took-it-all"):     # nothing for the one after it
                     (home / left).unlink(missing_ok=True)
                 await tell(scenario, "with a picture" if picture else "with none", ben, *picture)
@@ -320,6 +331,7 @@ if __name__ == "__main__":
     import logging
     import threading
 
+    stacks.of_this_one()
     os.environ.update(HERMES_HOME=str(whole.ROOT), HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS="0", DISCORD_BOT_TOKEN="",
                       HOME=str(whole.FOLDER / "home"), HERMES_DISABLE_LAZY_INSTALLS="1")
     (whole.FOLDER / "home").mkdir(exist_ok=True)

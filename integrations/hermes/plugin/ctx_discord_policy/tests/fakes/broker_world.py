@@ -13,6 +13,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import stacks
+
 KEY = "the-gateways-key-for-members-0123456789"
 
 
@@ -121,10 +123,11 @@ class World:
         for path in (self.folder / "broker.log", self.member.folder / "second.log"):
             if path.exists():
                 text += f"--- {path.name}\n{path.read_text(errors='replace')[-6000:]}\n"
-        return text
+        return text + stacks.of(self.home, self.status().get("pid"))
 
     def ask(self, text: str, session: str = "s1", *, key: "str | None" = None, give_up_after: float = 0) -> dict:
-        """One message as Hermes' proxy mode sends it: ``{"status", "text", "done", "seconds"}``."""
+        """One message as Hermes' proxy mode sends it: ``{"status", "text", "done", "seconds"}``. The broker says something each
+        second for as long as it is at it, so there is an end here as well."""
         began = time.monotonic()
         link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=give_up_after or 600)
         body = {"model": "hermes-agent", "stream": True, "messages": [
@@ -137,6 +140,7 @@ class World:
             for line in answer:
                 if give_up_after and time.monotonic() - began > give_up_after:
                     break
+                assert time.monotonic() - began < 600, f"no answer to {text!r} after 600 s\n{self.log()}"
                 if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
                     said += json.loads(line[6:])["choices"][0]["delta"].get("content", "")
                 done = done or line.strip() == b"data: [DONE]"

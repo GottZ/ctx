@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from dsp.broker.turns import REFUSALS
+from fakes import stacks
 
 HERE = Path(__file__).resolve().parent
 TEXTS = 20                      # after one picture, and after five
@@ -57,14 +58,10 @@ def turns(source):
     env = {name: os.environ[name] for name in ("PATH", "LANG", "PYTHONPATH", "TMPDIR") if name in os.environ}
 
     def python(script: str, *what: str) -> str:
-        try:
-            done = subprocess.run([sys.executable, str(HERE / script), str(folder), *what], capture_output=True, text=True,
-                                  timeout=1200, env={**env, "HERMES_SRC": str(source), "PYTHONDONTWRITEBYTECODE": "1"})
-        except subprocess.TimeoutExpired as exc:            # how far it came, and what the broker said of it
-            log = folder / "root/plugin-data/ctx_discord_policy/broker/broker.log"
-            pytest.fail(f"{script} did not end:\n{(exc.stdout or b'').decode(errors='replace')[-3000:]}\n"
-                        + (log.read_text(encoding="utf-8", errors="replace")[-3000:] if log.exists() else "no log"), pytrace=False)
-        assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+        done = stacks.run([sys.executable, str(HERE / script), str(folder), *what], 1200, {
+            **env, "HERMES_SRC": str(source), "PYTHONDONTWRITEBYTECODE": "1"}, folder / "root")
+        if done.returncode:                             # how far it came, and where it stood then
+            pytest.fail(f"{script} ended with {done.returncode}:\n{done.stdout[-3000:]}\n{done.stderr[-60_000:]}", pytrace=False)
         return done.stdout
     python("gateway.py", "build", port)
     said = python("refusing.py", "run", port, *(f"{scenario}:{SCENARIOS[scenario]}" for scenario in SCENARIOS), FULL)
