@@ -568,6 +568,25 @@ func TestColdFileThatCannotBeRead(t *testing.T) {
 	}
 }
 
+// TestColdFileThatChangesWhileItIsRead: an export checks a file and reads its
+// rows after that; one that was replaced in between, even by its copy, ends it.
+func TestColdFileThatChangesWhileItIsRead(t *testing.T) {
+	f := newColdFixture(t)
+	f.seed(t, 1, 12)
+	file := filepath.Join(f.dir, f.pack(t, 0).File)
+	f.drop(t, 0)
+	data, err := os.ReadFile(file) //nolint:gosec // G304: the test's own
+	check(t, err)
+	out := &dropAt{n: 1, drop: func() {
+		check(t, os.WriteFile(file+".copy", data, 0o600))
+		check(t, os.Rename(file+".copy", file))
+	}}
+	_, err = export.Export(context.Background(), f.pool, out, export.Options{Until: coldDay.AddDate(0, 0, 3), IncludeCredentials: true, ColdDir: f.dir})
+	if err == nil || !strings.Contains(err.Error(), "2026-12-10 (12 rows in ") || !strings.Contains(err.Error(), "changed while it was read") {
+		t.Errorf("the export ends with %v", err)
+	}
+}
+
 func check(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
