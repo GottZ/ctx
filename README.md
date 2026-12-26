@@ -99,7 +99,7 @@ There are four ways in:
   bge-reranker-v2-m3 reranker. None of them is required.
 - **For the CLI:** Linux or macOS on amd64 or arm64, or Windows on amd64. To check the download, the GitHub CLI
   (`gh`), signed in with `gh auth login`, or the provenance file of the release (below). Building from source
-  needs Go 1.27.
+  needs Go 1.27.2 or later.
 
 What does not work, or only partly:
 
