@@ -56,7 +56,7 @@ class Hermes:
 
     def __init__(self, home, provider, said=None):
         self.home, self.provider, self.said, self.model = home, provider, dict(said or {}), "m"
-        self.gives_up = 3
+        self.gives_up, self.waits = 3, lambda: None
         self.history, self.number = [], 0
         self.restart()
 
@@ -108,7 +108,8 @@ class Hermes:
                         message["content"] = [part for part in message["content"] if part["type"] == "text"]
                 continue
             failures += 1
-            if failures == self.gives_up or error.status_code and error.status_code < 500 and error.status_code != 429:
+            self.waits()
+            if failures == self.gives_up or error.status_code and error.status_code < 500 and error.status_code not in (408, 429):
                 self.dumped = request
                 return None
 
@@ -123,16 +124,37 @@ def refusing(*bad, status=400):
 
 # ── a picture that is refused ────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 413, 415, 422, 500, 503, 429, None])
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 413, 415, 422])
 def test_a_refused_picture_costs_one_answer_nothing_and_no_other_anything(tmp_path, status):
     hermes = Hermes(tmp_path, refusing(status=status))
     answer = hermes.ask("look", A)
     assert answer == f"fine\n\n{pictures.told(1)}" and urls(hermes.sent[-1]) == []
     assert pictures.WITHOUT in words(hermes.sent[-1]) and "look" in words(hermes.sent[-1])
-    assert len(hermes.sent) == (2 if status and status < 429 else 4)       # not before Hermes would give up
+    assert len(hermes.sent) == 2
     for number in range(3):
         assert hermes.ask(f"text {number}") == "fine" and len(hermes.sent) == 1 and urls(hermes.sent[0]) == []
         assert words(hermes.sent[0]).count(pictures.OUT) == 1 and "look" in words(hermes.sent[0])
+
+
+@pytest.mark.parametrize("status", [500, 503, 529, 429, 408, None])
+def test_trouble_that_may_pass_has_to_come_twice(tmp_path, status):
+    """An outage of a few seconds can look the same. So this answer is without it, and the next message has it again."""
+    hermes = Hermes(tmp_path, refusing(status=status))
+    assert hermes.ask("look", A) == f"fine\n\n{pictures.for_now(1)}"
+    assert [len(urls(request)) for request in hermes.sent] == [1, 1, 1, 0]                  # as often as Hermes would try
+    assert hermes.ask("text") == f"fine\n\n{pictures.told(1)}" and len(hermes.sent) == 4
+    assert hermes.ask("text") == "fine" and [len(urls(request)) for request in hermes.sent] == [0]
+
+
+def test_after_an_outage_everything_is_there_again(tmp_path):
+    hermes = Hermes(tmp_path, lambda request: good())
+    hermes.ask("look", A)
+    hermes.provider = refusing(status=503)
+    assert hermes.ask("and at this", B).endswith(pictures.for_now(1))
+    hermes.provider = lambda request: good()
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A, B]
+    hermes.provider = refusing(status=503)                              # months later: it does not count as the second time
+    assert hermes.ask("text").endswith(pictures.for_now(2))
 
 
 def test_it_stays_out_after_a_restart_and_whoever_sends_it_again_is_told_again(tmp_path):
@@ -199,6 +221,14 @@ def once(error):
     return provider
 
 
+def test_a_failure_is_known_by_itself_and_not_by_where_it_lay(tmp_path):
+    here = pictures.Pictures(tmp_path)
+    with pytest.raises(Downstream):
+        here.execution(request={"messages": [user("look", A)]}, next_call=lambda _: (_ for _ in ()).throw(Downstream()),
+                       turn_id="1", session_id="s")
+    assert here.classify(error=Refused(400), status_code=400) is None and here.classify(error=None, status_code=400) is None
+
+
 def test_the_members_own_stop_makes_no_picture_suspect(tmp_path):
     """After a turn that failed for good with a picture the first failure is enough. Not after this."""
     hermes = Hermes(tmp_path, once(InterruptedError()))
@@ -247,7 +277,7 @@ def test_trouble_that_passes_is_waited_for(tmp_path):
 def test_hermes_gives_up_as_often_as_it_is_told_to(tmp_path):
     (tmp_path / "config.yaml").write_text(json.dumps({"agent": {"api_max_retries": 1}}), encoding="utf-8")
     hermes = Hermes(tmp_path, refusing(status=503))
-    assert hermes.ask("look", A).endswith(pictures.told(1)) and len(hermes.sent) == 2
+    assert hermes.ask("look", A).endswith(pictures.for_now(1)) and len(hermes.sent) == 2
 
 
 def test_one_that_hermes_made_smaller_is_not_out(tmp_path):
@@ -263,7 +293,8 @@ def test_one_that_hermes_made_smaller_is_not_out(tmp_path):
             hermes.plugin.execution(request=request, next_call=next_call, **turn)
         except Downstream:
             pass
-    assert hermes.plugin.answer(response_text="fine", turn_id="t") is None and hermes.plugin._known == {}
+    assert hermes.plugin.answer(response_text="fine", turn_id="t") is None
+    assert hermes.plugin._known == {} and not hermes.plugin._on_the_way
 
 
 # ── nothing was heard ────────────────────────────────────────────────────────────────────────────────
@@ -286,8 +317,48 @@ def test_one_about_which_nothing_was_heard_is_out_with_the_next_message(tmp_path
     assert hermes.ask("text").endswith(pictures.told(1)) and urls(hermes.sent[0]) == []
     hermes.said = {}
     assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == []
-    assert hermes.ask("look again", A) == "fine" and urls(hermes.sent[0]) == [A]        # which was not said to be bad
+    assert hermes.ask("look again", A) == "fine" and urls(hermes.sent[0]) == [A, A]     # which was not said to be bad
     assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A, A]
+
+
+def test_where_it_is_as_silent_without_it_the_picture_was_not_the_reason(tmp_path):
+    hermes = Hermes(tmp_path, stopped)
+    for message, silent, sent in ((("look", A), False, [A]), (("text",), True, []), (("text",), True, [A])):
+        hermes.said = {"silent": silent}
+        with pytest.raises(Stopped):
+            hermes.ask(*message)
+        assert urls(hermes.sent[0]) == sent
+    hermes.provider, hermes.said = lambda request: good(), {}
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
+
+
+def test_those_that_were_there_before_are_out_after_silence_where_no_new_one_was(tmp_path):
+    hermes = Hermes(tmp_path, lambda request: good())
+    hermes.ask("look", A)
+    hermes.provider = stopped
+    with pytest.raises(Stopped):
+        hermes.ask("and at this", B)
+    hermes.provider, hermes.said = stopped, {"silent": True}
+    with pytest.raises(Stopped):
+        hermes.ask("text")
+    assert urls(hermes.sent[0]) == [A]
+    hermes.provider = lambda request: good()
+    assert hermes.ask("text").endswith(pictures.told(2)) and urls(hermes.sent[0]) == []
+
+
+def test_waiting_for_a_provider_that_said_when_to_come_back_is_no_silence(tmp_path):
+    answers = [Refused(429)]
+
+    def provider(request):
+        if answers:
+            raise answers.pop()
+        assert False
+    hermes = Hermes(tmp_path, provider)
+    hermes.waits = lambda: (_ for _ in ()).throw(Stopped)              # until the time limit
+    with pytest.raises(Stopped):
+        hermes.ask("look", A)
+    hermes.provider, hermes.waits, hermes.said = lambda request: good(), lambda: None, {"silent": True}
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [A]
 
 
 def test_nobody_is_told_of_one_that_is_sent_again_and_taken(tmp_path):
@@ -295,7 +366,7 @@ def test_nobody_is_told_of_one_that_is_sent_again_and_taken(tmp_path):
     with pytest.raises(Stopped):
         hermes.ask("look", A)
     hermes.provider, hermes.said = lambda request: good(), {"silent": True}
-    assert hermes.ask("look again", A) == "fine" and urls(hermes.sent[0]) == [A]
+    assert hermes.ask("look again", A) == "fine" and urls(hermes.sent[0]) == [A, A]
 
 
 def test_one_whose_turn_the_member_stopped_is_not(tmp_path):
@@ -308,13 +379,36 @@ def test_one_whose_turn_the_member_stopped_is_not(tmp_path):
 
 @pytest.mark.parametrize("answer", [
     SimpleNamespace(choices=[SimpleNamespace(finish_reason="content_filter", message=SimpleNamespace(content="no"))]),
-    good(""), good(None), SimpleNamespace(stop_reason="refusal", content=[]), {"stopReason": "guardrail_intervened"}])
+    SimpleNamespace(stop_reason="refusal", content=[]), {"stopReason": "guardrail_intervened"}])
 def test_an_answer_that_is_none_is_not_one(tmp_path, answer):
     (tmp_path / "config.yaml").write_text(json.dumps({"fallback_model": {"model": "another"}}), encoding="utf-8")
     hermes = Hermes(tmp_path, lambda request: copy.deepcopy(answer) if urls(request) else good())
     assert hermes.ask("look", A) == "fine"
     assert hermes.ask("text").endswith(pictures.told(1)) and urls(hermes.sent[0]) == []
     assert hermes.ask("text") == "fine"
+
+
+@pytest.mark.parametrize("answer", [good(""), good(None), good("half of i", id=pictures.CUT_OFF)])
+def test_an_empty_answer_or_one_that_broke_off_has_to_come_twice(tmp_path, answer):
+    hermes = Hermes(tmp_path, lambda request: copy.deepcopy(answer) if urls(request) else good())
+    hermes.ask("look", A)
+    hermes.ask("text")
+    assert urls(hermes.sent[0]) == [A]
+    assert hermes.ask("text").endswith(pictures.told(1)) and urls(hermes.sent[0]) == []
+    hermes.provider = lambda request: copy.deepcopy(answer) if len(hermes.sent) == 1 else good()
+    hermes.ask("look", B, calls=2)                                      # Hermes asks once more by itself, and there it is
+    assert hermes.ask("text") == "fine" and urls(hermes.sent[0]) == [B]
+
+
+def test_an_old_picture_the_filter_stops_at_is_out_with_the_second_message_after(tmp_path):
+    hermes = Hermes(tmp_path, lambda request: good())
+    hermes.ask("look", A)
+    hermes.provider = lambda request: SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason="content_filter", message=SimpleNamespace(content=None))]) if urls(request) else good()
+    hermes.ask("something bad", calls=3)                                # that may have been the text
+    hermes.ask("text")
+    assert [urls(request) for request in hermes.sent] == [[A]]
+    assert hermes.ask("text").endswith(pictures.told(1)) and urls(hermes.sent[0]) == []
 
 
 def test_where_nobody_else_is_asked_the_member_reads_it_in_the_place_of_that_answer(tmp_path):
@@ -344,8 +438,7 @@ def test_the_turn_after_one_that_failed_for_good_with_a_picture_goes_without(tmp
     monkeypatch.setattr(pictures.Pictures, "classify", lambda self, **_: None)
     assert hermes.ask("look", A) is None
     monkeypatch.setattr(pictures.Pictures, "classify", verdict)
-    assert hermes.ask("text").endswith(pictures.told(1)) and [len(urls(request)) for request in hermes.sent] == [1, 0]
-    assert hermes.ask("text") == "fine" and len(hermes.sent) == 1
+    assert hermes.ask("text").endswith(pictures.for_now(1)) and [len(urls(request)) for request in hermes.sent] == [1, 0]
 
 
 @pytest.mark.parametrize("retryable, requests", [(False, 2), (True, 4), (None, 4)])
@@ -358,13 +451,105 @@ def test_hermes_is_asked_whether_it_would_try_again(tmp_path, monkeypatch, retry
     def classify_api_error(error, *, provider="", model="", **_):
         seen.append(error)
         assert hermes.plugin.classify(error=error, status_code=500) is None         # it asks the plugins as well
-        return SimpleNamespace(retryable=retryable)
+        return SimpleNamespace(reason=SimpleNamespace(value="format_error"), retryable=retryable)
     if retryable is not None:                   # None: a Hermes that has no such function
         module.classify_api_error = classify_api_error
     monkeypatch.setitem(sys.modules, "agent", package)
     monkeypatch.setitem(sys.modules, "agent.error_classifier", module)
-    assert hermes.ask("look", A).endswith(pictures.told(1)) and len(hermes.sent) == requests
-    assert len(seen) == {False: 1, True: 2, None: 0}[retryable]                         # the third is the last in any case
+    assert hermes.ask("look", A).endswith((pictures.for_now if retryable is not False else pictures.told)(1))
+    assert len(hermes.sent) == requests and len(seen) == {False: 1, True: 3, None: 0}[retryable]
+
+
+@pytest.fixture
+def says(monkeypatch):
+    """What Hermes calls a failure, by its status."""
+    reasons: dict = {}
+    module = ModuleType("agent.error_classifier")
+    module.classify_api_error = lambda error, **_: SimpleNamespace(reason=SimpleNamespace(value=reasons[error.status_code]),
+                                                                   retryable=error.status_code >= 429)
+    monkeypatch.setitem(sys.modules, "agent", ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.error_classifier", module)
+    return reasons
+
+
+def test_what_hermes_has_a_remedy_for_it_may_try_once(tmp_path, says):
+    """It makes the picture smaller, or leaves out something else the provider does not know."""
+    says.update({400: "image_too_large", 422: "reasoning_mandatory", 403: "auth"})
+    hermes = Hermes(tmp_path, None)
+    turn = {"turn_id": "t", "session_id": "s", "provider": "p", "base_url": "u", "model": "m", "api_call_count": 1}
+    verdicts = []
+    for status in (400, 422, 400, 403):
+        request, error = {"messages": [user("look", A)]}, Refused(status)
+
+        def fails(asked, error=error):
+            raise Downstream() from error
+        hermes.plugin.request(request=request, **turn)
+        with pytest.raises(Downstream):
+            hermes.plugin.execution(request=request, next_call=fails, **turn)
+        verdicts.append(hermes.plugin.classify(error=error, status_code=status))
+    assert verdicts == [None, None, {"reason": "image_corrupt"}, {"reason": "image_corrupt"}]
+
+
+def test_another_model_is_asked_before_the_picture_goes(tmp_path, says):
+    says.update({400: "format_error"})
+    (tmp_path / "config.yaml").write_text(json.dumps({"fallback_providers": [{"model": "two"}]}), encoding="utf-8")
+    here, verdicts = pictures.Pictures(tmp_path), []
+    for model in ("one", "two"):
+        request, error = {"messages": [user("look", A)]}, Refused(400)
+
+        def fails(asked, error=error):
+            raise Downstream() from error
+        with pytest.raises(Downstream):
+            here.execution(request=request, next_call=fails, turn_id="t", session_id="s", model=model, api_call_count=model)
+        verdicts.append(here.classify(error=error, status_code=400))
+    assert verdicts == [None, {"reason": "image_corrupt"}]
+
+
+# ── whose it is ──────────────────────────────────────────────────────────────────────────────────────
+
+def test_what_was_refused_in_one_conversation_is_found_out_and_said_in_another(tmp_path):
+    hermes = Hermes(tmp_path, refusing(), {"conversation": "one"})
+    hermes.ask("look", A)
+    other = Hermes(tmp_path, refusing(), {"conversation": "two"})
+    other.plugin = hermes.plugin
+    other.plugin.said = lambda: other.said
+    other.number = 50
+    assert other.ask("look", A).endswith(pictures.told(1)) and len(other.sent) == 2
+
+
+def test_new_ones_that_hermes_takes_out_by_itself_are_not_lost_in_silence(tmp_path):
+    """Once a provider said that the model sees no pictures at all, Hermes takes them out before anybody is asked."""
+    here, said_ = pictures.Pictures(tmp_path), {"pictures": 1}
+    here.said = lambda: said_
+    with pytest.raises(Downstream):
+        here.execution(request={"messages": [user("look", A)]}, next_call=lambda _: (_ for _ in ()).throw(Downstream()),
+                       turn_id="1", session_id="s")
+    here.execution(request={"messages": [user("look")]}, next_call=lambda _: good(), turn_id="1", session_id="s")
+    here._turns["1"].new, _ = {"x"}, here.answer(response_text="fine", turn_id="1")
+    changed = here.request(request={"messages": [user("and at this")]}, turn_id="2", session_id="s")
+    assert pictures.WITHOUT in words(changed["request"])
+    here.execution(request={"messages": [user("look")]}, next_call=lambda _: good(), turn_id="2", session_id="s")
+    assert here.answer(response_text="fine", turn_id="2").endswith(pictures.told(1))
+    said_["pictures"] = 0
+    assert here.request(request={"messages": [user("text")]}, turn_id="3", session_id="s") is None
+
+
+def test_one_there_was_no_room_for_the_second_time_is_not_to_blame(tmp_path):
+    room = {"room": 2 * len(A), "pictures": 0}
+    here = pictures.Pictures(tmp_path, lambda: room)
+    turn = {"turn_id": "t", "session_id": "s"}
+
+    def fails(request):
+        raise Downstream() from Refused(503)
+    request = {"messages": [user("look", A, B)]}
+    assert here.request(request=request, **turn) is None
+    with pytest.raises(Downstream):
+        here.execution(request=request, next_call=fails, **turn)
+    here._carried = len(A)                                              # another conversation's
+    changed = here.request(request=request, **turn)["request"]
+    assert len(urls(changed)) == 1
+    here.execution(request=changed, next_call=lambda _: good(), **turn)
+    assert here.answer(response_text="fine", turn_id="t") is None and here._known == {}
 
 
 # ── room ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -465,7 +650,7 @@ def test_hermes_has_the_plugin_ask_for_the_room_of_this_very_turn(second):  # no
     def ask():
         request = {"messages": [user("look", "data:image/png;base64," + "x" * (99 << 20))]}
         with second.in_hermes():
-            left.append(second.hooks["llm_request"](request=request, turn_id="1", session_id="a name of its own"))
+            left.append(second.hooks["llm_request"](request=request, turn_id=str(len(left)), session_id="its own"))
     second.running.broker.meanwhile = ask
     second.turn(marked("look", key=second.running.key))
     assert left == [None]

@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,8 @@ WITH_PICTURES = {
     "moderated": (403, "Your input was flagged"),
     "an error of its own": (500, "internal error"),
     "filtered": (200, "content_filter"),
+    "broken off": (200, "broken off"),
+    "too large": (400, "messages.0.content.1.image.source.base64: image exceeds 5 MB maximum: 5333333 bytes > 5242880 bytes"),
     "one of two": (400, "Could not process image"),
     "good": None,
 }
@@ -47,6 +50,7 @@ class Model(standin_model.Model):
     answer: "tuple[int, str] | None" = None             # to those with pictures
     always: "tuple[int, str] | None" = None
     bad = b""                                           # only those with this in it, where it is set
+    takes = 0                                           # and none that is no longer than this
     requests: list = []
     last = ""
 
@@ -56,14 +60,17 @@ class Model(standin_model.Model):
         type(self).last = standin_model._text(users[-1]) if users else ""
         number = body.count(b"data:image/")
         self.requests.append(number)
-        said = self.always or (self.answer if number and self.bad in body else None)
+        said = self.always or (self.answer if number and self.bad in body and len(body) > self.takes else None)
         if said is not None and said[0] != 200:
             return self._json({"error": {"message": said[1], "type": "invalid_request_error", "code": None}}, said[0])
         if said is not None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for delta, end in (({"role": "assistant", "content": ""}, None), ({}, said[1])):
+            for delta, end in (({"role": "assistant", "content": "half of" if said[1] == "broken off" else ""}, None), ({}, said[1])):
+                if end == "broken off":                 # in the middle of a word
+                    self.close_connection = True
+                    return self.connection.shutdown(socket.SHUT_RDWR)
                 self.wfile.write(b"data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 1,
                                                          "model": "test-model", "choices": [
                                                              {"index": 0, "delta": delta, "finish_reason": end}]}).encode() + b"\n\n")
@@ -95,8 +102,8 @@ async def main(scenarios: list[str]) -> None:
     ann, ben = gateway.d.member, gateway.d.role_holder
     broker = lambda: gateway.module("second.relay")._RELAYS[str(whole.ROOT)].hold.broker  # noqa: E731
 
-    async def tell(scenario: str, text: str, author, *pictures: bytes) -> str:
-        gateway.attached = ([cache_image_from_bytes(PNG + p, ".png") for p in pictures], ["image/png"] * len(pictures),
+    async def tell(scenario: str, text: str, author, *pictures: bytes, real: bool = False) -> str:
+        gateway.attached = ([cache_image_from_bytes(p if real else PNG + p, ".png") for p in pictures], ["image/png"] * len(pictures),
                             [False] * len(pictures), None) if pictures else ()
         event = await gateway.event(text, author)
         gateway.attached = ()
@@ -115,7 +122,7 @@ async def main(scenarios: list[str]) -> None:
     for what in scenarios:
         scenario, _, number = what.partition(":")
         texts = int(number or 3)
-        Model.answer, Model.always, Model.bad = None, None, b""
+        Model.answer, Model.always, Model.bad, Model.takes = None, None, b"", 0
         place = copy.copy(gateway.d.channel)            # its own conversation
         place.id += 1
         gateway.d.guild._add_channel(place)
@@ -128,6 +135,26 @@ async def main(scenarios: list[str]) -> None:
                 await tell(scenario, f"text {n}", (ann, ben)[n % 2])
             Model.always = None
             await tell(scenario, "and now", ann)
+        elif scenario == "an outage":                   # of a few seconds: as long as Hermes tries it with the pictures
+            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            Model.answer = (503, "overloaded")
+            await tell(scenario, "another", ben, os.urandom(SIZE))
+            Model.answer = None
+            await tell(scenario, "and now", ann)
+        elif scenario == "filtered later":
+            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            Model.answer = WITH_PICTURES["filtered"]
+            for n in range(texts):
+                await tell(scenario, f"text {n}", (ann, ben)[n % 2])
+        elif scenario == "too large":                   # a real one: Hermes makes it smaller
+            from PIL import Image
+
+            large = io.BytesIO()
+            Image.frombytes("RGB", (1400, 1400), os.urandom(3 * 1400 * 1400)).save(large, "PNG")
+            Model.answer, Model.takes = WITH_PICTURES[scenario], 5_000_000
+            await tell(scenario, "look at this", ann, large.getvalue(), real=True)
+            for n in range(texts):
+                await tell(scenario, f"text {n}", (ann, ben)[n % 2])
         elif scenario == "one of two":                  # the first is taken, the second is not
             await tell(scenario, "look at this", ann, os.urandom(SIZE))
             second = os.urandom(SIZE)

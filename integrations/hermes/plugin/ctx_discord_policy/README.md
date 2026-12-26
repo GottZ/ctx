@@ -1247,11 +1247,13 @@ What happens then:
   reads what Hermes quotes in the message (up to 100 KB); of any other file it is told name and type.
 - **A picture the model's provider does not take ends no conversation.** Hermes sends a picture along with the messages after it,
   so one that is refused would make each of them fail. In the second Hermes such a request is sent once more without
-  pictures. If that is answered, they were the reason: they are left out of this conversation from then on, for this model, and
-  whoever wrote reads that below the answer; everybody else in the conversation goes on. Which of several new pictures in one
-  message was refused is not found out: all of them are left out. A picture whose turn ran into the time limit without a word
-  from the provider is left out as well, until somebody sends it again. A provider that refuses everything, or is down, costs no
-  picture.
+  pictures, after what Hermes itself does about a failure: make a picture smaller, try again, ask your fallback model. If
+  that is answered, they were the reason: they are left out of this conversation from then on, for this model, and whoever
+  wrote reads that below the answer; everybody else in the conversation goes on. Where it may have been trouble that
+  passes (the provider is overloaded, say), only this answer is without them, and it says so; the second time they are out.
+  Which of several new pictures in one message was refused is not found out: all of them are left out. A picture is left out
+  as well where the provider kept silent until the time limit, or its filter ended the answer, until somebody sends it
+  again. A provider that refuses everything, or is down, costs no picture.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the

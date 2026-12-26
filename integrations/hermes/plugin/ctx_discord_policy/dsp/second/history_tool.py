@@ -118,7 +118,8 @@ def of_this_turn() -> dict[str, Any]:
         from gateway.session_context import get_session_env
         from hermes_constants import get_hermes_home
 
-        return _said(Path(get_hermes_home()), str(get_session_env("HERMES_SESSION_CHAT_ID", "") or ""))
+        session = str(get_session_env("HERMES_SESSION_CHAT_ID", "") or "")
+        return {**_said(Path(get_hermes_home()), session), "conversation": session}
     except Exception:
         logger.exception("ctx_discord_policy: what the gateway says of a turn cannot be read")
         return {}

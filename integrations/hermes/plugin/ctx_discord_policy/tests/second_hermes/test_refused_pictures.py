@@ -19,10 +19,12 @@ HERE = Path(__file__).resolve().parent
 TEXTS = 20                      # after one picture, and after five
 FEW = 2
 LEFT_OUT = "left out from now on"
+FOR_NOW = "just now, so this answer is without"
 SCENARIOS = {"refused": TEXTS, "refused, five": TEXTS, "one of two": FEW, "too long": FEW, "moderated": FEW,
-             "an error of its own": FEW, "filtered": FEW, "down": FEW, "a wrong key": FEW}
+             "an error of its own": FEW, "filtered": FEW, "filtered later": 4, "broken off": FEW, "too large": FEW,
+             "an outage": 0, "down": FEW, "a wrong key": FEW}
 # What a message and its answer take in Hermes' database, however it writes it (pages of 4 KiB, a journal beside it). Measured
-# at the four Hermes this runs with: at most 0.1 MB; a picture takes 4, and 5.3 as text in a request.
+# at the four Hermes this runs with: 0.02 MB, now and then 0.5; a picture takes 4, and 5.3 as text in a request.
 A_MESSAGE = 1_000_000
 
 
@@ -69,7 +71,8 @@ def test_the_profile_is_never_held(run):
     assert {turn["state"] for turns in run.values() for turn in turns} == {"up"}
 
 
-@pytest.mark.parametrize("scenario", ["refused", "refused, five", "one of two", "too long", "moderated", "an error of its own"])
+@pytest.mark.parametrize("scenario", ["refused", "refused, five", "one of two", "too long", "moderated", "an error of its own",
+                                      "broken off"])
 def test_whoever_wrote_is_told_once_and_everybody_goes_on(run, scenario):
     """The answer to the message at which it came out is one, and it says what became of the picture; the two members are
     answered after that as if there had been none."""
@@ -91,6 +94,23 @@ def test_one_that_the_providers_filter_answers_is_said_to_be_the_reason(run):
     assert first["said"].startswith("(A picture") and LEFT_OUT in first["said"] and first["requests"] == [1]
     assert all(turn["said"].startswith("heard") and turn["requests"] == [0] and LEFT_OUT not in turn["said"]
                for turn in texts(run, "filtered"))
+
+
+def test_one_that_was_taken_before_is_left_out_after_two_answers_that_were_none(run):
+    said = [turn["said"] for turn in texts(run, "filtered later")]
+    assert [answer.startswith("heard") for answer in said] == [False, False, True, True]
+    assert [LEFT_OUT in answer for answer in said] == [False, False, True, False]
+
+
+def test_one_that_is_too_large_is_made_smaller_as_hermes_does(run):
+    assert all(turn["said"].startswith("heard") and turn["requests"] == [1, 1] and LEFT_OUT not in turn["said"]
+               for turn in run["too large"])
+
+
+def test_an_outage_of_a_few_seconds_costs_one_answer_its_pictures_and_no_more(run):
+    _first, second, after = run["an outage"]
+    assert second["said"].startswith("heard") and FOR_NOW in second["said"] and second["requests"][-1] == 0
+    assert after["requests"] == [2] and FOR_NOW not in after["said"] and LEFT_OUT not in after["said"]
 
 
 @pytest.mark.parametrize("scenario", ["down", "a wrong key"])
