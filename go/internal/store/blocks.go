@@ -656,6 +656,9 @@ func identicalContentCompare(content, scope, category, title string,
 		sensEqual = fmt.Sprintf(
 			`NOT (%s %s %s AND (sensitivity IS DISTINCT FROM $%d::text OR sensitivity_source IS DISTINCT FROM $%d::text))`,
 			sensRankSQL(fmt.Sprintf("$%d::text", v)), op, sensRankSQL("sensitivity"), v, s)
+		if floor := sensFloor(sens.Floor); floor != "" {
+			sensEqual += " AND NOT " + floorDecidesSQL(floor)
+		}
 	}
 	typeEqual := "true"
 	if typeName != "" {
@@ -1156,7 +1159,7 @@ func upsertOverRow(sent func(column string) string, scopeExplicit bool, sens Sen
 		upgrades := fmt.Sprintf("%s %s %s", sensRankSQL(sent("sensitivity")), op, sensRankSQL("context_blocks.sensitivity"))
 		set = append(set,
 			fmt.Sprintf("sensitivity = CASE WHEN %s THEN %s ELSE context_blocks.sensitivity END", upgrades, sent("sensitivity")),
-			fmt.Sprintf("sensitivity_source = CASE WHEN %s THEN '%s' ELSE context_blocks.sensitivity_source END", upgrades, source))
+			fmt.Sprintf("sensitivity_source = CASE WHEN %s THEN '%s' %sELSE context_blocks.sensitivity_source END", upgrades, source, sens.heldSQL()))
 	}
 	if typeName != "" {
 		set = append(set, "type_name = "+sent("type_name"), "type_source = 'manual'")

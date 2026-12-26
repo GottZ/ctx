@@ -8,6 +8,7 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,16 @@ func TestStagedWritesCarryTheLevelOfTheConversation(t *testing.T) {
 		fs = &fakeStage{staged: &StagedWrite{}}
 		if out := run(NewExecutor(nil, &unitFakeQuery{}, 0).At(backends.SensInternal, "s1"), fs, `,"sensitivity":"secret"`); out.OK || fs.calls != 0 || !strings.Contains(out.Content, badLevelMsg) {
 			t.Errorf("%s: a level that is none: ok=%v, %d stages, %s", tool, out.OK, fs.calls, out.Content)
+		}
+	}
+	for tool, call := range calls { // a refused write was written all the same
+		for name, fs := range map[string]*fakeStage{"rejected": {reject: "no"}, "failed": {err: errors.New("down")}} {
+			ex := NewExecutor(nil, &unitFakeQuery{}, 0).WithStage(fs).At(backends.SensInternal, "s1")
+			for args, want := range map[string]backends.Sensitivity{`,"sensitivity":"credentials"`: backends.SensCredentials, "": backends.SensPublic} {
+				if out := ex.Run(context.Background(), "", nil, "key1", call(args)); out.OK || out.Sensitivity != want {
+					t.Errorf("%s %s with %q: ok=%v at %s, want an error at %s", tool, name, args, out.OK, out.Sensitivity, want)
+				}
+			}
 		}
 	}
 	for _, c := range []struct{ conversation, named, floor backends.Sensitivity }{

@@ -66,15 +66,24 @@ func (sens SensitivityWrite) inserted() (value backends.Sensitivity, source stri
 	return sens.Value, source
 }
 
-// floorOver is Floor where it decides the write over a block that is there,
-// "" where Value does: a Value that applies there (sensConflict) and is no
-// lower.
+// floorOver is Floor where it decides the level of a block that is there, ""
+// where Value does: a Value that applies there (sensConflict) and is no lower.
 func (sens SensitivityWrite) floorOver() backends.Sensitivity {
 	floor := sensFloor(sens.Floor)
 	if applies, _, _ := sensConflict(sens); applies && floor != "" && floor.Rank() <= sens.Value.Rank() {
 		return ""
 	}
 	return floor
+}
+
+// heldSQL is the arm of the source's CASE for a row whose level the write's own
+// intent leaves as it is: Floor holds a level that stands by default only. ""
+// without a Floor.
+func (sens SensitivityWrite) heldSQL() string {
+	if floor := sensFloor(sens.Floor); floor != "" {
+		return fmt.Sprintf("WHEN %s THEN 'derived' ", floorDecidesSQL(floor))
+	}
+	return ""
 }
 
 // OwnLevel is the level an upsert with sens leaves the block at without

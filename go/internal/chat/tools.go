@@ -12,7 +12,6 @@
 package chat
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -135,6 +134,16 @@ func (l StageLevel) Floor() backends.Sensitivity {
 		return backends.MaxSensitivity(l.Conversation)
 	}
 	return backends.MaxSensitivity(l.Conversation, l.Named)
+}
+
+// counted is out, the outcome of the write, at no less than the level the model
+// named: it says what the text it wrote is, and the next model call is sent
+// that text again, whether the write was staged or refused.
+func (l StageLevel) counted(out ToolOutcome) ToolOutcome {
+	if l.Named != "" {
+		out.Sensitivity = backends.MaxSensitivity(out.Sensitivity, l.Named)
+	}
+	return out
 }
 
 // StageRunner stages a chat-initiated write (F6-C6 D-W6b). The chat surface is
@@ -803,10 +812,10 @@ func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutco
 	}
 	staged, reject, err := ex.stage.StageWrite(ctx, level, a.Category, a.Title, a.Content, a.Tags, a.Metadata)
 	if err != nil {
-		return errOutcome("ctx_store: staging failed")
+		return level.counted(errOutcome("ctx_store: staging failed"))
 	}
 	if reject != "" {
-		return errOutcome("ctx_store rejected: " + reject)
+		return level.counted(errOutcome("ctx_store rejected: " + reject))
 	}
 	return ToolOutcome{
 		Content: mustJSON(map[string]any{
@@ -827,8 +836,8 @@ func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutco
 // an unknown one), raised to its scope's floor (issue #750): the staged card
 // carries the target's category, title and scope for every field the update
 // leaves alone, and the engine writes this content with this sensitivity
-// into history and the turn maximum (§9h). A higher level the model named says
-// what its text is, and counts as it does for a store.
+// into history and the turn maximum (§9h). A higher level the model named
+// counts (StageLevel.counted).
 func (ex *Executor) runUpdate(ctx context.Context, raw json.RawMessage) ToolOutcome {
 	if ex.stage == nil {
 		return errOutcome("ctx_update is not available")
@@ -850,23 +859,23 @@ func (ex *Executor) runUpdate(ctx context.Context, raw json.RawMessage) ToolOutc
 		return errOutcome("ctx_update: " + badLevelMsg)
 	}
 	if a.ID == "" {
-		return errOutcome("ctx_update: id is required")
+		return level.counted(errOutcome("ctx_update: id is required"))
 	}
 	staged, reject, err := ex.stage.StageUpdate(ctx, level, a.ID, a.Category, a.Title, a.Content, a.Tags, a.Metadata)
 	if err != nil {
-		return errOutcome("ctx_update: staging failed")
+		return level.counted(errOutcome("ctx_update: staging failed"))
 	}
 	if reject != "" {
-		return errOutcome("ctx_update rejected: " + reject)
+		return level.counted(errOutcome("ctx_update rejected: " + reject))
 	}
-	return ToolOutcome{
+	return level.counted(ToolOutcome{
 		Content: mustJSON(map[string]any{
 			"staged": staged,
 			"note":   "Update staged, NOT applied yet. The user must confirm the card shown in the UI. Tell the user to confirm or dismiss it; do not call ctx_update again for this change.",
 		}),
-		Sensitivity: ex.floored(ctx, backends.MaxSensitivity(cmp.Or(level.Named, backends.SensPublic), backends.Sensitivity(staged.TargetSensitivity)), staged.Scope),
+		Sensitivity: ex.floored(ctx, backends.MaxSensitivity(backends.SensPublic, backends.Sensitivity(staged.TargetSensitivity)), staged.Scope),
 		OK:          true,
 		Summary:     "staged update — awaiting user confirmation",
 		Staged:      staged,
-	}
+	})
 }

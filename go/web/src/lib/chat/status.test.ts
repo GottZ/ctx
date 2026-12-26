@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { cardLevel, conversationLevel, floorKey, floorText, lastTurn, statusLine, usageText } from './status'
-import { ChatStore, type LiveTool } from './store.svelte'
+import { ChatStore } from './store.svelte'
 import type { ChatMessage, FloorCheck, StagedWriteInfo } from './types'
 
 const at = '2026-12-21T20:00:00Z'
@@ -22,14 +22,24 @@ const answer = (seq: number, p: number, c: number, ms: number, window?: number):
 
 describe('the level of a staged write', () => {
   it('a conversation is at its highest stored message; the one being sent does not count', () => {
-    const level = (messages: ChatMessage[], liveTools: LiveTool[] = []): string => conversationLevel({ messages, liveTools })
+    const level = (messages: ChatMessage[], liveLevel = 'public'): string => conversationLevel({ messages, liveLevel })
     expect(level([])).toBe('public')
     expect(level([user(1), { ...answer(2, 1, 1, 1), sensitivity: 'credentials' }, { ...user(3), sensitivity: 'internal' }])).toBe('credentials')
     expect(level([user(1), { ...user(-1), sensitivity: 'personal' }])).toBe('public')
-    // The turn in view: a call without a result yet, and one that raised it.
-    const call: LiveTool = { iteration: 1, id: 'c1', name: 'ctx_get' }
-    const result = { iteration: 1, id: 'c2', name: 'ctx_get', ok: true, duration_ms: 1, chars: 1, truncated: false, summary: '', blocks: [] }
-    expect(level([user(1)], [call, { ...call, result: { ...result, max_sensitivity: 'personal' } }, { ...call, result }])).toBe('personal')
+    expect(level([user(1)], 'personal')).toBe('personal')
+  })
+
+  it('the turn in view raises it with its message and with each result, until the stored one is read', () => {
+    const s = new ChatStore(() => null)
+    const result = { iteration: 1, id: 'c1', name: 'ctx_get', ok: true, duration_ms: 1, chars: 1, truncated: false, summary: '', blocks: [] }
+    s.applyEvent('session', { session_id: 's1', user_seq: 1, max_sensitivity: 'internal' })
+    expect(conversationLevel(s)).toBe('internal')
+    s.applyEvent('tool_result', { ...result, max_sensitivity: 'credentials' })
+    expect(conversationLevel(s)).toBe('credentials')
+    s.applyEvent('tool_result', result) // a server that does not name it
+    expect(conversationLevel(s)).toBe('credentials')
+    s.newSession()
+    expect(conversationLevel(s)).toBe('public')
   })
 
   const card = (sensitivity: string, sensitivity_without?: string): StagedWriteInfo => ({

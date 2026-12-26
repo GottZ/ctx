@@ -61,13 +61,9 @@ export function floorText(f: FloorCheck | null): string | null {
 const LEVELS = ['public', 'internal', 'personal', 'credentials']
 const higher = (a: string, b: string): string => (LEVELS.indexOf(b) > LEVELS.indexOf(a) ? b : a)
 
-/**
- * The level of a conversation, as the server keeps it: the highest of its
- * stored messages, and what the results of the turn in view raised it to.
- */
-export function conversationLevel(s: Pick<ChatStore, 'messages' | 'liveTools'>): string {
-  const stored = s.messages.reduce((level, m) => (m.seq > 0 ? higher(level, m.sensitivity) : level), 'public')
-  return s.liveTools.reduce((level, t) => higher(level, t.result?.max_sensitivity ?? ''), stored)
+/** The level of a conversation, as the server keeps it: the highest of its stored messages and the turn in view. */
+export function conversationLevel(s: Pick<ChatStore, 'messages' | 'liveLevel'>): string {
+  return s.messages.reduce((level, m) => (m.seq > 0 ? higher(level, m.sensitivity) : level), s.liveLevel)
 }
 
 /**

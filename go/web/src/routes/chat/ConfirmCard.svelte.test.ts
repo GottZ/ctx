@@ -70,10 +70,8 @@ describe('the level on the card', () => {
     expect(thread(stored)).toContain('sensitivity credentials')
     const live = new ChatStore(() => null)
     const result = { iteration: 1, ok: true, duration_ms: 1, chars: 1, truncated: false, summary: '', blocks: [] }
-    live.liveTools = [
-      { iteration: 1, id: 'c1', name: 'ctx_store', result: { ...result, id: 'c1', name: 'ctx_store', staged } },
-      { iteration: 1, id: 'c2', name: 'ctx_get', result: { ...result, id: 'c2', name: 'ctx_get', max_sensitivity: 'credentials' } },
-    ]
+    live.liveTools = [{ iteration: 1, id: 'c1', name: 'ctx_store', result: { ...result, id: 'c1', name: 'ctx_store', staged } }]
+    live.liveLevel = 'credentials'
     expect(thread(live)).toContain('sensitivity credentials')
   })
 })

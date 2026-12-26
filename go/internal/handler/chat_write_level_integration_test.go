@@ -300,7 +300,8 @@ func TestWebChatWritesTakeTheLevelOfTheirConversation(t *testing.T) {
 		// written without it, and the card says so. The conversation has it by
 		// the time of the confirm, and the higher of the two holds.
 		h := wcsHandler(t, f.tfrFixture, f.cs, wcsRow("f", cwlModel(t, append(cwlStore(f.title("beside"), nil), cwlGet(secret)...)), backends.TrustFull, 1))
-		results := wcsEvents(t, wcsTurn(t, h, f.key, ""), "tool_result")
+		body := wcsTurn(t, h, f.key, "")
+		results := wcsEvents(t, body, "tool_result")
 		if len(results) != 2 {
 			t.Fatalf("premise: results %v, want 2", results)
 		}
@@ -308,9 +309,9 @@ func TestWebChatWritesTakeTheLevelOfTheirConversation(t *testing.T) {
 		if card["sensitivity"] != string(internal) {
 			t.Errorf("the card says %v, want internal", card["sensitivity"])
 		}
-		// The web UI raises the card by the level each result names.
-		if a, b := results[0]["max_sensitivity"], results[1]["max_sensitivity"]; a != string(public) || b != string(credentials) {
-			t.Errorf("the results put the conversation at %v and %v, want public and credentials", a, b)
+		// The web UI raises the card by the level the events name.
+		if s, a, b := wcsEvents(t, body, "session")[0]["max_sensitivity"], results[0]["max_sensitivity"], results[1]["max_sensitivity"]; s != string(public) || a != string(public) || b != string(credentials) {
+			t.Errorf("the events put the conversation at %v, %v and %v, want public, public and credentials", s, a, b)
 		}
 		if b := f.confirm(t, card); b["sensitivity"] != string(credentials) {
 			t.Errorf("confirmed at %v, want credentials", b["sensitivity"])

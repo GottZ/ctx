@@ -124,6 +124,27 @@ func TestWriteFloor(t *testing.T) {
 		})
 	}
 
+	// A secret in the text, stored over a block at credentials: the detector
+	// raises nothing there, and the floor holds what stands by default only.
+	for _, c := range []struct{ had, hadSource, source string }{
+		{"internal", "default", "pattern"}, {"credentials", "default", "derived"}, {"credentials", "manual", "manual"},
+	} {
+		t.Run("a_secret_over_"+c.had+"_by_"+c.hadSource, func(t *testing.T) {
+			secret := "key AKIA" + "IOSFODNN7EXAMPLX"
+			sens := store.SensitivityWrite{Value: "internal", Floor: "credentials"}
+			id, title := at(t, c.had, c.hadSource)
+			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET content = $2 WHERE id = $1::uuid`, id, secret); err != nil {
+				t.Fatal(err)
+			}
+			same, err := store.IdenticalContentMatch(ctx, pool, secret, "private", "wf", title, nil, nil, sens, "")
+			if want := c.had == "credentials" && c.hadSource == c.source; err != nil || same.SensitivityEqual != want {
+				t.Errorf("the comparison says equal=%v (%v), the write says %v", same.SensitivityEqual, err, want)
+			}
+			if _, l, s := upsert(t, title, secret, sens); l != "credentials" || s != c.source {
+				t.Errorf("stored at %s by %s, want credentials by %s", l, s, c.source)
+			}
+		})
+	}
 	t.Run("not_beside_a_sensitivity", func(t *testing.T) {
 		id, _ := at(t, "internal", "manual")
 		level := "personal"
