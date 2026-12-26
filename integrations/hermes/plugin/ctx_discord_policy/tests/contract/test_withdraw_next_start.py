@@ -31,6 +31,8 @@ FORMS = {
     "a ${NAME} of the service in .env, saved with a byte order mark": ({}, "\ufeffDISCORD_ALLOW_ALL_USERS=${EVERYBODY}\n", EVERYBODY, None),
     "a ${NAME} of the service in .env, which sets it for who has it not": (
         {}, "EVERYBODY=${EVERYBODY:-no}\nDISCORD_ALLOW_ALL_USERS=${EVERYBODY}\n", EVERYBODY, None),
+    "a ${NAME} of the service in .env, by a name it sets twice": (
+        {}, "A=${EVERYBODY}\nDISCORD_ALLOW_ALL_USERS=${A}\nA=no\n", EVERYBODY, None),
     "nowhere": ({}, "", {}, None),
 }
 SAYS = {"as it was written": lambda told: None, "null": lambda told: told.update(given=None), "nothing": lambda told: told.pop("given"),

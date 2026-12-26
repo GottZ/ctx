@@ -870,6 +870,13 @@ def test_where_hermes_does_not_say_what_a_dotenv_names_that_is_not_known(gateway
         hermes_api.named_on_the_way(gateway.root / "nowhere", (), [("somewhere/.env", None)])
 
 
+def test_every_line_of_a_dotenv_counts_not_what_a_name_is_in_the_end(gateway, reader):
+    reader._parse_dotenv_file = lambda path: [("A", "${EVERY}"), (GATE, "${A}"), ("A", "no")]
+    (gateway.root / ".env").write_text("as the reader says\n", encoding="utf-8")
+    (gateway.root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    assert hermes_api.named_on_the_way(gateway.root, (), []) == {"EVERY": True}
+
+
 def test_a_gate_that_reads_otherwise_once_the_file_is_written_anew_is_not_guessed(gateway, reader, monkeypatch):
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hermes_api, "dotenv_loaded_values", lambda home, name=".env": {})

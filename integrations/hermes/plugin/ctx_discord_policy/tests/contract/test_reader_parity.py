@@ -310,6 +310,20 @@ def test_red_a_dotenv_says_to_the_plugin_what_it_says_to_a_gateway_that_starts(
         api.views(tmp_path, None, (), False, ("B",), None, api.named_on_the_way(tmp_path, ("B",), []))
 
 
+def test_a_name_a_dotenv_sets_twice_is_what_it_was_at_the_line_that_takes_it(api, tmp_path, monkeypatch):
+    """The random files above hold too few of these: with only the last line of each name read, all of them passed."""
+    from hermes_cli.env_loader import _parse_dotenv_file, _resolve_dotenv_assignments
+
+    for name in ("XV", "A", GATE):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("{}\n", encoding="utf-8")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(f"A=${{XV}}\n{GATE}=${{A}}\nA=no\n", encoding="utf-8")
+    assert _resolve_dotenv_assignments(_parse_dotenv_file(dotenv), {"XV": "true"}, override=True)[GATE] == "true"
+    assert api.named_on_the_way(tmp_path, (), []) == {"XV": True}
+
+
 SAME = {
     "YAML 1.1 booleans and null": "agent:\n  a: yes\n  b: no\n  c: on\n  d: off\n  e: ~\n  f: y\n",
     "octal and sexagesimal": "agent:\n  mode: 0755\n  time: 1:20\n  big: 0x1F\n",
