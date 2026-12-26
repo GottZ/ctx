@@ -4,7 +4,6 @@
 // scopes. No dialog, no block: sending stays possible, and a warning the user
 // sent past stays, muted, while it is unchanged.
 
-import { sensitivityRank } from '../blocks/edit'
 import type { ChatStore } from './store.svelte'
 import type { ChatMessage, FloorCheck, StagedWriteInfo } from './types'
 
@@ -57,11 +56,14 @@ export function floorText(f: FloorCheck | null): string | null {
   return `${f.results} earlier tool result${one ? '' : 's'} from ${f.scopes?.join(', ')} ${one ? 'is' : 'are'} below today's floor (${f.floor}); this chat sends ${one ? 'it' : 'them'} at ${f.route}.`
 }
 
+// The higher of two levels. Not blocks/edit's sensitivityRank: importing it cuts
+// that module out of its page as a chunk of its own, for these four words.
+const LEVELS = ['public', 'internal', 'personal', 'credentials']
+const higher = (a: string, b: string): string => (LEVELS.indexOf(b) > LEVELS.indexOf(a) ? b : a)
+
 /** The level of a conversation: the highest of its stored messages, as the server keeps it. */
 export function conversationLevel(messages: ChatMessage[]): string {
-  let level = 'public'
-  for (const m of messages) if (m.seq > 0 && sensitivityRank(m.sensitivity) > sensitivityRank(level)) level = m.sensitivity
-  return level
+  return messages.reduce((level, m) => (m.seq > 0 ? higher(level, m.sensitivity) : level), 'public')
 }
 
 /**
@@ -73,7 +75,7 @@ export function conversationLevel(messages: ChatMessage[]): string {
 export function cardLevel(staged: StagedWriteInfo, conversation: string): { level: string; without: string } {
   if (!staged.sensitivity) return { level: '', without: '' }
   const own = staged.sensitivity_without || staged.sensitivity
-  const level = sensitivityRank(conversation) > sensitivityRank(staged.sensitivity) ? conversation : staged.sensitivity
+  const level = higher(staged.sensitivity, conversation)
   return { level, without: level === own ? '' : own }
 }
 
