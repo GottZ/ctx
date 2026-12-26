@@ -136,16 +136,21 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 				Refused *osRefused `json:"refused"`
 			} `json:"settings"`
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
-			t.Fatal(err)
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/settings: status %d, body %s (%v)", rec.Code, rec.Body.String(), err)
 		}
+		listed := false
 		for _, s := range list.Settings {
+			listed = listed || s.Key == floorKey
 			if s.Key == floorKey && s.Refused == nil {
 				t.Errorf("GET /api/settings: %s carries no refused field", floorKey)
 			}
 			if s.Key != floorKey && s.Refused != nil {
 				t.Errorf("GET /api/settings: %s carries refused %+v without a refused row", s.Key, s.Refused)
 			}
+		}
+		if !listed {
+			t.Errorf("GET /api/settings: no %s in a list of %d", floorKey, len(list.Settings))
 		}
 
 		// A valid tenant write beside it: 200, and a warning that names the
