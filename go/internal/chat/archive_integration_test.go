@@ -540,11 +540,11 @@ type updateStage struct {
 	scope string
 }
 
-func (s updateStage) StageWrite(context.Context, string, string, string, []string, map[string]any) (*chat.StagedWrite, string, error) {
+func (s updateStage) StageWrite(context.Context, chat.StageLevel, string, string, string, []string, map[string]any) (*chat.StagedWrite, string, error) {
 	return nil, "not part of this test", nil
 }
 
-func (s updateStage) StageUpdate(ctx context.Context, id string, _, title, _ *string, _ []string, _ map[string]any) (*chat.StagedWrite, string, error) {
+func (s updateStage) StageUpdate(ctx context.Context, _ chat.StageLevel, id string, _, title, _ *string, _ []string, _ map[string]any) (*chat.StagedWrite, string, error) {
 	resolved, _, err := store.ResolveBlockID(ctx, s.pool, id, []string{s.scope}, nil)
 	if err != nil {
 		return nil, "", err

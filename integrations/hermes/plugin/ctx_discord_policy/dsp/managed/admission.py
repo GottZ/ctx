@@ -11,7 +11,8 @@ the gateway that runs, by what it has (:func:`.running.known`), and of the one t
 nobody gets in anew by any of them.
 
 Where Hermes gives no answer (:attr:`Answer.unknown`), or it is not known what the running gateway goes by, nothing is taken
-out, and whoever asked says so.
+out, and whoever asked says so. The same for the last role where it is not known what the next one is started with
+(:attr:`.running.Known.unsure`).
 
 A question takes seconds, and one Hermes hangs on as long as a check of a member profile may (``member_check_seconds``).
 Whoever holds the configuration lock therefore does not wait for it (:func:`unlocked`): it lets the lock go, asks, and starts
@@ -45,17 +46,17 @@ class Answer:
 
     @property
     def opens(self) -> Optional[str]:
-        """Why the change must not be written, as the end of a sentence; None where it lets nobody in anew."""
+        """Why the change must not be written, and what to do, as the end of a text; None where it lets nobody in anew."""
         if self.unknown is not None:
             return f"it cannot be said whether Hermes would then let everyone in: {self.unknown}"
         if self.anew is not None:
             return ("it would leave Hermes' Discord allowlist without users and roles, and Hermes would then let everyone in "
-                    f"by {self.anew}")
+                    f"by {self.anew}. {REMEDY}")
         return None
 
 
 REMEDY = ("Name at least one user by id in discord.allow_from (in DISCORD_ALLOWED_USERS where .env sets that: it goes first; a "
-          "name counts only while Discord knows it), or remove what lets everyone in")
+          "name counts only while Discord knows it), or remove what lets everyone in, and do it again")
 
 
 def ask(root: Path, after: Any) -> Answer:
@@ -152,6 +153,10 @@ class _Question:
     names: frozenset[str]                       # the variables they let people in by, as ${NAME}
     views: list[hermes_api.View]
     digest: str
+    unsure: Optional[str] = None                # what is not known of the gateway that starts next (:class:`.running.Known`)
+
+
+_HOMES = frozenset({"HOME", "LOCALAPPDATA", "HERMES_HOME"})          # the folder of the question's there
 
 
 def _question(root: Path, after: Any) -> _Question:
@@ -164,25 +169,31 @@ def _question(root: Path, after: Any) -> _Question:
     except FileNotFoundError:
         now = b""
     files = {hermes_api.NOW: now, hermes_api.THEN: hermes_api.config_as_written(root, after)}
-    beside = hermes_api.files_beside_config(root)
+    start = gateway_start(root)
+    folders = running.folders(root, start)
+    beside = hermes_api.files_beside_config(root, folders)
     for name, content in beside:
         if content is None:             # the gateway may read it, as another user: what stands there may let people in
-            raise hermes_api.HermesUnavailable(f"{name} cannot be read")
+            raise hermes_api.HermesUnavailable(f"{name} cannot be read here: do this as the gateway's user, or in /policy")
         if Path(name) == root / hermes_api.LEGACY_CONFIG:
             files[hermes_api.LEGACY_CONFIG] = content
     settings = [*files.values(), *(content for name, content in beside if not name.endswith(".env"))]
-    names = frozenset(hermes_api.named_by_gates(settings) - {"HOME", "LOCALAPPDATA", "HERMES_HOME"})    # the folder's there
-    start = gateway_start(root)
-    has = running.known(root, start, names)
+    names = frozenset(hermes_api.named_by_gates(settings) - _HOMES)
+    on_the_way = {name: outside for name, outside in hermes_api.named_on_the_way(root, names, beside).items() if name not in _HOMES}
+    laid_over = sorted((names | set(on_the_way)) & (hermes_api.names_in_op_env(root) or set()))
+    if laid_over:
+        raise hermes_api.HermesUnavailable(f"its .op.env sets {', '.join(laid_over)}, which config.yaml or .env names where it lets "
+                                           "people in, and Hermes reads that file only at times: move it to .env")
+    has = running.known(root, start, names, on_the_way)
     if has is None:
         # what .env and config.yaml said when that gateway started is still in its environment
-        if hermes_api.environment_written_since(root, start.started_at):
+        if hermes_api.environment_written_since(root, start.started_at, folders):
             raise hermes_api.HermesUnavailable(".env or config.yaml was changed since the gateway started, and it has not said "
                                                "what it goes by: restart the gateway first")
         has = running.Known()
-    views = hermes_api.views(root, start.pid, has.held, has.settled, names, has.given)
-    parts = files, beside, start.pid, start.started_at, [view.key(names) for view in views]
-    return _Question(files, names, views, hashlib.sha256(repr(parts).encode()).hexdigest())
+    views = hermes_api.views(root, start.pid, has.held, has.settled, names, has.given, on_the_way)
+    parts = files, beside, start.pid, start.started_at, [view.key(names) for view in views], has.unsure
+    return _Question(files, names, views, hashlib.sha256(repr(parts).encode()).hexdigest(), has.unsure)
 
 
 def _ask(root: Path, after: Any) -> Answer:
@@ -238,11 +249,14 @@ def _answers(root: Path, question: _Question) -> Answer:
             finally:
                 process.end()
             if told.answer is None:
-                return Answer(unknown=str(told.why).replace(str(home), "its folder"))
+                why = str(told.why).replace(str(home), "its folder")
+                return Answer(unknown=f"{why}. Do it again. {hermes_api.BY_HAND}")
             states.append(told.answer["after"])
             anew = told.answer["after"]["everyone"]
             if anew and not (view.as_connected and told.answer["before"]["everyone"]):
                 return Answer(anew, anew)
+            if question.unsure and not told.answer["after"]["roles"]:
+                return Answer(unknown=question.unsure)
     return Answer(None, next((s["everyone"] for s in states if s["everyone"]), None),
                   frozenset(str(role) for s in states for role in s["roles"]))
 

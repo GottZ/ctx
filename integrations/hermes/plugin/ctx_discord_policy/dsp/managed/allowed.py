@@ -478,6 +478,8 @@ RULES += _rules(ALLOWED, "bedrock vertex nous openrouter prompt_caching credenti
                          "model_overrides models_dev fallback",
                 f"{_N}: provider access, model metadata, cost",
                 "agent/bedrock_adapter.py:438; agent/models_dev.py:668-732")
+# fallback.on_usage_window (main 0ff372f69): when a turn goes to a provider of fallback_providers, never to which
+# (agent/turn_recovery.py:605-614,1937): those entries are looked at below, whatever sends a turn there.
 RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_read_max_chars lsp vault web x_search "
                          "checkpoints proxy",
                 f"{_N}: only with a tool the member's turn does not have",

@@ -133,7 +133,11 @@ export interface StagedWriteInfo {
   scope: string
   category: string
   title: string
+  // The level the confirm leaves the block at, as of the stage;
+  // sensitivity_without is the level it would have without the conversation,
+  // absent when that raised nothing (issue #750).
   sensitivity: string
+  sensitivity_without?: string
   content_preview: string
   content_chars: number
   expires_at: string | null
@@ -154,13 +158,14 @@ export interface ToolResultEvent {
   summary: string
   blocks: ToolResultBlock[] | null
   staged?: StagedWriteInfo | null
+  max_sensitivity?: Sensitivity // the session's level with this result
 }
 
 // Source: POST /api/confirm (handler/confirm.go, D-W6b; op since D-W6c).
 export interface ConfirmResponse {
   success: true
   op?: string // 'store' | 'update'
-  block: { id: string; title: string; category: string; scope: string }
+  block: { id: string; title: string; category: string; scope: string; sensitivity?: string }
 }
 export interface UsageEvent {
   iteration: number

@@ -8,6 +8,7 @@ not rule pairing out. ``uninstall`` counts approvals it finds, and counts new pa
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 from unit.test_manage import BOT, OP, admitted, guild, world  # noqa: F401  (fixture)
@@ -38,9 +39,12 @@ def test_with_only_the_operator_let_in_and_pairing_ruled_out_uninstall_goes_thro
     assert CATCH_ALL not in _own(closed) and guild(closed)["state"] == "unbound"
 
 
-def test_approvals_that_cannot_be_read_count_as_somebody(closed):
-    """Also where Python calls them no file: 3.14 does for whatever it may not look at. Red on 4.2.15."""
-    (closed.root / "platforms" / "pairing" / "discord-approved.json").mkdir(parents=True)
+@pytest.mark.parametrize("there", [os.mkdir, os.mkfifo])
+def test_approvals_that_cannot_be_read_count_as_somebody(closed, there):
+    """Also where Python calls them no file: 3.14 does for whatever it may not look at. Red on 4.2.15. A pipe holds nobody up."""
+    path = closed.root / "platforms" / "pairing" / "discord-approved.json"
+    path.parent.mkdir(parents=True)
+    there(path)
     with pytest.raises(Refused, match="pairing approvals .* cannot be read"):
         manage.uninstall(BOT, by=OP, root=closed.root)
 

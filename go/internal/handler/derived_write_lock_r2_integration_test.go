@@ -43,6 +43,7 @@ import (
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/store"
@@ -245,7 +246,7 @@ func TestDerivedWriteLockR2(t *testing.T) {
 
 		runner := &chatStageRunner{pool: pool, cfg: cfg, blocktypes: reg}
 		cat := "catalog"
-		staged, reject, err := runner.StageUpdate(keyCtx, id, &cat, nil, nil, nil, nil)
+		staged, reject, err := runner.StageUpdate(keyCtx, chat.StageLevel{}, id, &cat, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("chat StageUpdate: infrastructural error %v", err)
 		}
@@ -283,7 +284,7 @@ func TestDerivedWriteLockR2(t *testing.T) {
 
 		runner := &chatStageRunner{pool: pool, cfg: cfg, blocktypes: reg}
 		cat := "reference"
-		staged, reject, err := runner.StageUpdate(keyCtx, id, &cat, nil, nil, nil, nil)
+		staged, reject, err := runner.StageUpdate(keyCtx, chat.StageLevel{}, id, &cat, nil, nil, nil, nil)
 		if err != nil || reject != "" {
 			t.Fatalf("legal category move refused: reject=%q err=%v", reject, err)
 		}

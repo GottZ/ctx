@@ -175,6 +175,21 @@ func GetSession(ctx context.Context, pool *pgxpool.Pool, id string, callerReadSc
 	return s, nil
 }
 
+// SessionLevel is the level a session has reached (its high-water mark). For a
+// session that is gone it is credentials: what it had reached cannot be read.
+// The caller names a session it staged a write from; its scopes are not asked.
+func SessionLevel(ctx context.Context, q pgxdb.Rower, id string) (backends.Sensitivity, error) {
+	var level backends.Sensitivity
+	err := q.QueryRow(ctx, `SELECT max_sensitivity FROM context_chat_sessions WHERE id = $1::uuid`, id).Scan(&level)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return backends.SensCredentials, nil
+	case err != nil:
+		return "", fmt.Errorf("store: session level: %w", err)
+	}
+	return level, nil
+}
+
 // ListSessions returns the home-scope's non-archived sessions, newest first
 // (metadata only — no messages). Scope-owned, NOT read-scope filtered (06
 // §3.1): a key with allowed_scopes=[shared] must not see the shared tenant's
