@@ -527,8 +527,7 @@ func (r *run) lateIn(ctx context.Context, tx pgx.Tx, inFile map[uuid.UUID]fileRo
 // date or, when none of them is left, goes.
 func (r *run) putBack(ctx context.Context, tx pgx.Tx, have *Result, late lateRows) error {
 	if late.n == 0 {
-		_, err := tx.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = $3 AND state = 'packing' AND attempt IS NULL`, r.start, r.end, have.Part+1)
-		return err
+		return r.enterLate(ctx, tx, have.Part+1, late)
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO context_call_archive SELECT * FROM ctx_archive_late`)
 	if err != nil {
@@ -537,9 +536,20 @@ func (r *run) putBack(ctx context.Context, tx pgx.Tx, have *Result, late lateRow
 	if tag.RowsAffected() != late.n {
 		return fmt.Errorf("%d of %d late rows were put back", tag.RowsAffected(), late.n)
 	}
-	if tag, err = tx.Exec(ctx, `INSERT INTO context_call_archive_cold AS c (id, range_start, range_end, part, state, rows, first_row, last_row) VALUES ($1::uuid, $2, $3, $4, 'packing', $5, $6, $7)
+	return r.enterLate(ctx, tx, have.Part+1, late)
+}
+
+// enterLate brings the entry of the rows that no file of the day has, its next part, up
+// to date.
+func (r *run) enterLate(ctx context.Context, tx pgx.Tx, part int, late lateRows) error {
+	if late.n == 0 {
+		_, err := tx.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = $3 AND state = 'packing' AND attempt IS NULL`, r.start, r.end, part)
+		return err
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO context_call_archive_cold AS c (id, range_start, range_end, part, state, rows, first_row, last_row) VALUES ($1::uuid, $2, $3, $4, 'packing', $5, $6, $7)
 	  ON CONFLICT (range_start, range_end, part) DO UPDATE SET rows = excluded.rows, first_row = excluded.first_row, last_row = excluded.last_row WHERE c.state = 'packing' AND c.attempt IS NULL`,
-		newID(), r.start, r.end, have.Part+1, late.n, late.first, late.last); err != nil {
+		newID(), r.start, r.end, part, late.n, late.first, late.last)
+	if err != nil {
 		return fmt.Errorf("enter the late rows: %w", err)
 	}
 	if tag.RowsAffected() != 1 {

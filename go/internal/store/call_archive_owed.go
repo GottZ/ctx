@@ -77,6 +77,10 @@ func PackCommand(day time.Time) string {
 	return fmt.Sprintf(`ctx manage call-archive-offload '' '{"day":"%s","drop":false}'`, day.UTC().Format(time.DateOnly))
 }
 
+// adoptCommand says what a directory has that the catalog does not know, and with -apply
+// enters it there (cold.Adopt).
+const adoptCommand = `ctx-callarchive adopt -cold-dir <its directory>`
+
 // Explain writes d.Reason for an instance that has archive.cold_dir, or has not. kept
 // are the finished files of stopped attempts that it knows to stay, by attempt.
 func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.KeptFile) {
@@ -92,6 +96,8 @@ func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.Kep
 	switch file := kept[attempt]; {
 	case file.File != "" && !d.inTable:
 		d.Reason = fmt.Sprintf("its packing was stopped and has left the file %s, which stays: %s. %s: look at it before you remove it. When its rows are in the table again, pack the day again (%s)", file.File, file.Reason, stays, PackCommand(d.Day))
+	case file.Retired != "":
+		d.Reason = fmt.Sprintf("its packing was stopped, and its file %s can be in %s, a place that is retired. That holds up no packing: if the table has every row of the day, %s, now. If it has not, the file there can be the only copy of the rest: look at it first. %s", file.File, file.Retired, then, stays)
 	case file.File != "":
 		d.Reason = fmt.Sprintf("its packing was stopped and has left the file %s, which stays: %s. When these rows are in the table again, or somebody has looked at the file and removed it, %s. %s", file.File, file.Reason, then, stays)
 	case d.Working:
@@ -100,9 +106,11 @@ func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.Kep
 		d.Reason = fmt.Sprintf("its packing was stopped, and what that left, the files of attempt %s, is not cleared: the log says why. Once it is, %s. %s", attempt, then, stays)
 	case directory:
 		d.Reason = fmt.Sprintf("its packing was stopped, and no file that the catalog knows has it: %s. %s", then, stays)
+	case attempt != "" && !d.inTable:
+		d.Reason = fmt.Sprintf("its packing was stopped, and this instance has no archive.cold_dir, so it cannot say what that left. %s, and nothing removes such a file. If attempt %s has left one, enter it in the catalog (%s)", stays, attempt, adoptCommand)
 	case attempt != "":
 		d.Reason = fmt.Sprintf("its packing was stopped, and this instance has no archive.cold_dir, so it can neither clear what that left nor pack the day. The files of attempt %s can be the only copy of rows: set CTX_ARCHIVE_COLD_DIR to their directory, here or at another instance; once they are cleared, %s. %s", attempt, then, stays)
 	default:
-		d.Reason = fmt.Sprintf("its packing was stopped, no file that the catalog knows has it, and this instance has no archive.cold_dir to pack it in: set CTX_ARCHIVE_COLD_DIR, here or at another instance, and %s there. %s. To give the day up, so that it goes for its age or size and NO copy of it is left anywhere: DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND part = 1 AND range_start = '%sZ'", then, stays, d.Day.UTC().Format(time.DateOnly))
+		d.Reason = fmt.Sprintf("its packing was stopped, no file that the catalog knows has it, and this instance has no archive.cold_dir to pack it in: set CTX_ARCHIVE_COLD_DIR, here or at another instance, and %s there. %s. If this database was restored from a dump, a file that the catalog does not know can have the day: first look for it (%s). To give the day up, so that it goes for its age or size and NO copy of it is left that the catalog knows: DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND part = 1 AND range_start = '%sZ'", then, stays, adoptCommand, d.Day.UTC().Format(time.DateOnly))
 	}
 }

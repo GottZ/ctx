@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"slices"
 	"time"
@@ -81,20 +80,17 @@ func writeMarker(out disk, m marker) (err error) {
 			_ = out.Remove(tmp)
 		}
 	}()
-	if err := write(out, tmp, func(w io.Writer) error {
-		enc := json.NewEncoder(w)
-		enc.SetIndent("", "  ")
-		return enc.Encode(m)
-	}); err != nil {
+	if err := write(out, tmp, m.encode); err != nil {
 		return err
 	}
 	return errors.Join(out.Publish(tmp, markerName), out.Sync())
 }
 
-func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk, dir string) (string, error) {
-	want := marker{Format: markerFormat, Version: markerVersion, About: markerAbout, CreatedAt: time.Now().UTC()}
-	var known []string // the ids of the places that are not retired
-	var at *string     // where the first of them is
+// thisDatabase is the marker of a directory that belongs to this database, without an
+// id, and the ids of the places that the catalog knows and has not retired; at is where
+// the first of them is.
+func thisDatabase(ctx context.Context, pool *pgxpool.Pool) (want marker, known []string, at *string, err error) {
+	want = marker{Format: markerFormat, Version: markerVersion, About: markerAbout, CreatedAt: time.Now().UTC()}
 	if err := pgxdb.Read(ctx, pool, pgxdb.At("call archive: place"), func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `SELECT (SELECT system_identifier::text FROM pg_control_system()), oid::bigint, datname
 		  FROM pg_database WHERE datname = current_database()`).Scan(&want.Cluster, &want.Database, &want.Name); err != nil {
@@ -103,7 +99,39 @@ func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk
 		return tx.QueryRow(ctx, `SELECT coalesce(array_agg(id::text ORDER BY created_at, id), '{}'), (array_agg(place ORDER BY created_at, id))[1]
 		  FROM context_call_archive_stores WHERE retired_at IS NULL`).Scan(&known, &at)
 	}); err != nil {
-		return "", fmt.Errorf("call archive: place: %w", err)
+		return want, nil, nil, fmt.Errorf("call archive: place: %w", err)
+	}
+	return want, known, at, nil
+}
+
+// readMarker reads the marker b of dir.
+func readMarker(b []byte, dir string) (m marker, err error) {
+	if err := json.Unmarshal(b, &m); err != nil || m.Format != markerFormat || m.Version != markerVersion || uuid.Validate(m.ID) != nil {
+		return m, refuse("%s in %s is no marker this release reads. Nothing was written", markerName, dir)
+	}
+	return m, nil
+}
+
+// enterPlace enters the directory dir with the marker id in the catalog, unless it is
+// there.
+func enterPlace(ctx context.Context, pool *pgxpool.Pool, id, dir string) error {
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive_stores (id, place) VALUES ($1::uuid, $2) ON CONFLICT DO NOTHING`, id, dir); err != nil {
+		return fmt.Errorf("call archive: enter the place: %w", err)
+	}
+	var retired bool
+	if err := pool.QueryRow(ctx, `SELECT retired_at IS NOT NULL FROM context_call_archive_stores WHERE id = $1::uuid`, id).Scan(&retired); err != nil {
+		return fmt.Errorf("call archive: enter the place: %w", err)
+	}
+	if retired {
+		return refuse("the catalog has retired %s", dir)
+	}
+	return nil
+}
+
+func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk, dir string) (string, error) {
+	want, known, at, err := thisDatabase(ctx, pool)
+	if err != nil {
+		return "", err
 	}
 
 	b, err := d.root.ReadFile(markerName)
@@ -118,9 +146,9 @@ func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk
 	case err != nil:
 		return "", refuse("%s cannot be read: %v", markerName, err)
 	default:
-		var m marker
-		if err := json.Unmarshal(b, &m); err != nil || m.Format != markerFormat || m.Version != markerVersion || uuid.Validate(m.ID) != nil {
-			return "", refuse("%s in %s is no marker this release reads. Nothing was written", markerName, dir)
+		m, err := readMarker(b, dir)
+		if err != nil {
+			return "", err
 		}
 		if m.Cluster != want.Cluster || m.Database != want.Database {
 			return "", refuse("%s belongs to another database (%q, cluster %s, oid %d; this one is %q, cluster %s, oid %d). Nothing was written", dir, m.Name, m.Cluster, m.Database, want.Name, want.Cluster, want.Database)
@@ -133,12 +161,5 @@ func settleMarker(ctx context.Context, pool *pgxpool.Pool, d directory, out disk
 		}
 		want.ID = m.ID // written by a run that stopped before the next statement
 	}
-	tag, err := pool.Exec(ctx, `INSERT INTO context_call_archive_stores (id, place) VALUES ($1::uuid, $2) ON CONFLICT DO NOTHING`, want.ID, dir)
-	if err != nil {
-		return "", fmt.Errorf("call archive: enter the place: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return "", refuse("the catalog has retired %s", dir)
-	}
-	return want.ID, nil
+	return want.ID, enterPlace(ctx, pool, want.ID, dir)
 }

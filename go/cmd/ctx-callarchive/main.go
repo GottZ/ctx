@@ -45,7 +45,15 @@
 // rows an erasure order names. A day whose file is not there or damaged ends
 // them; with -partial they go on without it and say so.
 //
-// Exit codes: 0 = done · 2 = done, and days are missing (-partial) · 1 =
+// adopt is for a database that was restored from a dump, and the one command that
+// writes to it: it enters the files of a directory in the catalog that the dump does
+// not know (cold.Adopt). Without -apply it says what it would do. It removes no file.
+//
+//	ctx-callarchive adopt -cold-dir <dir>
+//	ctx-callarchive adopt -cold-dir <dir> -apply -store <id> -deletions-repeated
+//
+// Exit codes: 0 = done · 2 = done, and days are missing (-partial), or files stay
+// out (adopt) · 1 =
 // anything else (usage, perimeter, config, DB, I/O, a file that is damaged or
 // none). The summary of show and export goes
 // to stderr as one JSON line once the database or the file was reached.
@@ -72,6 +80,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/cold"
 	"github.com/GottZ/ctx/internal/callarchive/export"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/toolboot"
@@ -87,6 +96,7 @@ const usage = `usage: ctx-callarchive show   [filters] [-content] [-content-max 
        ctx-callarchive export [filters] -out <file.ctxarc> [cold days] [-into-git-tree] [-window-mib N] [-frame-mib N] [-memory-mib N]
        ctx-callarchive verify [-memory-mib N] <file.ctxarc>
        ctx-callarchive index  [-memory-mib N] [-out <file.ctxidx> [-into-git-tree]] <file.ctxarc>
+       ctx-callarchive adopt  [-cold-dir <dir>] [-apply] [-store <id>] [-deletions-repeated] [-memory-mib N]
 filters: -pipeline a,b  -since RFC3339  -until RFC3339  -call <uuid>  -tenant <uuid>  -scope a,b  -limit N  -include-credentials
 cold days: -cold-dir <dir>  -partial`
 
@@ -108,6 +118,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runVerify(args[1:], stdout, stderr, say)
 	case "index":
 		return runIndex(args[1:], stdout, stderr, say)
+	case "adopt":
+		return runAdopt(args[1:], stdout, stderr, say)
 	default:
 		say(name+": unknown command", fmt.Sprintf("%q", args[0]))
 		say(usage)
@@ -492,4 +504,57 @@ func withSession(say func(...any), fn func(context.Context, *toolboot.Session) i
 	}
 	defer sess.Stop()
 	return fn(ctx, sess)
+}
+
+// runAdopt enters files of the archive in the catalog of a restored database. It is a
+// command of this program and no action of the server, because it belongs between the
+// restore and the server's start: from then on the archive's janitor drops days.
+func runAdopt(args []string, stdout, stderr io.Writer, say func(...any)) int {
+	fs := flag.NewFlagSet(name+" adopt", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("cold-dir", "", "directory of the archive's files (default: CTX_ARCHIVE_COLD_DIR)")
+	var q cold.AdoptRequest
+	fs.BoolVar(&q.Apply, "apply", false, "enter the files in the catalog; without it only say what would be entered, and why the rest would not")
+	fs.StringVar(&q.Store, "store", "", "the id in the directory's marker: take the directory over from the database it names. That one must not use it any more")
+	fs.BoolVar(&q.DeletionsRepeated, "deletions-repeated", false, "every deletion of archive rows (purge, clear, tenant delete) that was run after the dump was taken has been run again on this database, or there was none")
+	memory := memoryFlag(fs)
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	if fs.NArg() > 0 {
+		say(name+": adopt: unexpected arguments:", strings.Join(fs.Args(), " "))
+		return 1
+	}
+	bytes, err := mebibytes("-memory-mib", *memory)
+	if err == nil && q.Store != "" {
+		err = uuid.Validate(q.Store)
+	}
+	if err != nil {
+		say(name+": adopt:", err)
+		return 1
+	}
+	return withSession(say, func(ctx context.Context, sess *toolboot.Session) int {
+		at := cmp.Or(*dir, sess.Cfg.Archive.ColdDir)
+		if at == "" {
+			say(name + ": adopt: no directory of the archive's files is given (CTX_ARCHIVE_COLD_DIR, or -cold-dir)")
+			return 1
+		}
+		res, err := cold.Adopt(ctx, cold.Options{Pool: sess.Pool, Dir: at, Memory: bytes}, q)
+		if err != nil {
+			say(name+": adopt:", err)
+			return 1
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(res); err != nil {
+			say(name+": adopt:", err)
+			return 1
+		}
+		for _, f := range res.Files {
+			if f.State == "" {
+				return 2
+			}
+		}
+		return 0
+	})
 }

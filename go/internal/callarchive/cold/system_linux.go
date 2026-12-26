@@ -1,9 +1,11 @@
 package cold
 
 import (
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -21,6 +23,14 @@ func freeSpace(dir *os.File) (uint64, bool, error) {
 		return 0, false, err
 	}
 	return st.Bavail * uint64(st.Bsize), true, nil //nolint:gosec // G115: a block size is positive
+}
+
+// ownerOf is the user that st belongs to.
+func ownerOf(st fs.FileInfo) (uid int, known bool) {
+	if s, ok := st.Sys().(*syscall.Stat_t); ok {
+		return int(s.Uid), true
+	}
+	return 0, false
 }
 
 // containerMemory is the memory limit of the container the process runs in, 0

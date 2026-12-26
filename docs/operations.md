@@ -780,7 +780,7 @@ The backend side of `/v1` (#680 layer 4), through the chat route against a local
 
 **The server log.** A PostgreSQL that logs statements with their parameters (`log_min_duration_statement` or `log_statement`, with `log_parameter_max_length` at its default) would write the compressed bodies of a slow insert into its log, where the log's readers and rotation apply and not the archive's. The insert's transaction turns the parameters off for itself (`log_parameter_max_length` and `log_parameter_max_length_on_error` to 0; the statement and its duration are logged as before) when ctxd's role may set them. A role that is no superuser may not, unless a superuser allows it once: `GRANT SET ON PARAMETER log_parameter_max_length, log_parameter_max_length_on_error TO context_user`. Without the grant the rows are written all the same and the server's setting applies.
 
-**Reading.** Only an operator on the host, over the database DSN, read-only: `ctx-callarchive`. It reads the table and the files of [cold days](#reading-cold-days), so it does not matter to `show` and `export` where a day is.
+**Reading.** Only an operator on the host, over the database DSN, read-only but for [`adopt`](#taking-the-files-into-the-catalog-ctx-callarchive-adopt): `ctx-callarchive`. It reads the table and the files of [cold days](#reading-cold-days), so it does not matter to `show` and `export` where a day is.
 
 ```bash
 cd go && go build ./cmd/ctx-callarchive
@@ -981,14 +981,43 @@ SELECT p.file_name, encode(p.file_sha256, 'hex') AS sha256, p.state, c.range_sta
 SELECT range_start::date AS day, attempt FROM context_call_archive_cold WHERE attempt IS NOT NULL;   -- stopped, or finished after the dump began
 ```
 
-A file of the directory that the first question does not name is one the dump does not know. Make a second copy of it outside of the directory, check it with `ctx-callarchive verify` (`show -file` reads it), and only then set the directory again. What ctxd does with it then:
+A file of the directory that the first question does not name is one the dump does not know, and [`adopt`](#taking-the-files-into-the-catalog-ctx-callarchive-adopt) enters it. Make a second copy of it outside of the directory, check it with `ctx-callarchive verify` (`show -file` reads it), and only then set the directory again. What ctxd does with it then:
 
 - **The day is in the second answer, and the file is that attempt's:** it stays for as long as it has a row that nothing else has ([a run that was stopped](#packing-a-day-into-a-file-manage-call-archive-offload)), whatever other rows of the day the table has: one that came late and was put back when the day was dropped, one that comes after the restore, or all but one from a dump that had the archive's rows. From such a dump the table can have all of them as well: then the file goes, and the day stays in the table until you have packed it again. (v5.103.118 and v5.103.119 removed it as soon as the table had one row of the day, versions before as soon as the directory was set.) If the rows were deleted and are to go, remove the file and its index by hand; the next run clears the attempt.
 - **Any other file the dump does not know** is never touched: those of days packed after the dump began, and later ones of a day it has as being packed (a file that `call-archive-apply` wrote anew, or the one of a second attempt). In that last case the stopped attempt goes, and nothing names the file any more.
 
 **A dump that has the archive's rows brings back every day it has, also one that is long past `archive.retention_days`.** Of these the janitor leaves the ones in the table that the second question names: once the table has every row of such a file, whether the dump brought them or you loaded them by a way of your own, the file goes at the next run and the day is [owed a file](#packing-a-day-into-a-file-manage-call-archive-offload), which one `call-archive-offload` gives it. A day that was packed after the dump *began* is not in that catalog, so ctxd takes it for one that nobody packed: past its age, or in a table above `archive.max_bytes`, it leaves the table at the first start, and only the file that no question names is left of it. To keep such days in the table as well, set both to `0` before that start.
 
-No release enters such a file in the catalog again yet, so `show`, `export` and deletions do not know it: the report has the attempt's under `unpublished_files`, and a deletion counts it in `cold_archives.unpublished`. **A deletion that came after the dump is not in the restored database,** so a file can hold rows that were deleted since: before you load rows from one, look at what was deleted meanwhile.
+Until such a file is adopted, `show`, `export` and deletions do not know it: the report has a stopped attempt's under `unpublished_files`, and a deletion counts it in `cold_archives.unpublished`.
+
+##### Taking the files into the catalog: `ctx-callarchive adopt`
+
+`adopt` enters the files of the directory in the catalog that the dump does not know. It is a command of `ctx-callarchive`, and the only one that writes to the database, because it belongs between the restore and ctxd's start: from then on the archive's janitor drops days. **It never removes a file.** What it does not take stays where it is, with a reason.
+
+1. Restore the dump. Leave ctxd stopped, or start it without `CTX_ARCHIVE_COLD_DIR` and with `archive.retention_days` and `archive.max_bytes` at `0` (a schema older than this release has to be migrated by one start).
+2. **Repeat the deletions.** The orders of a purge, a clear or a tenant delete that ran after the dump began are in no dump and nowhere else, and a file can hold the rows that they took. Run each of them again on the restored database. A block that was created *and* purged after the dump cannot be named there any more: if there was one, look for its id with `ctx-callarchive index`, and keep that file out (move it to another directory).
+3. Look at what would happen. Without `-apply` nothing is written:
+
+```bash
+CONTEXT_DB_HOST=<db> ./ctx-callarchive adopt -cold-dir /mnt/archive/ctx
+```
+
+4. Take the files, as the user that owns the directory (another one is refused, because ctxd could not read the marker that it writes):
+
+```bash
+CONTEXT_DB_HOST=<db> ./ctx-callarchive adopt -cold-dir /mnt/archive/ctx -apply -store <store of the answer> -deletions-repeated
+```
+
+5. Set `CTX_ARCHIVE_COLD_DIR`, start ctxd, run `ctx manage call-archive-apply` for the rows that the repeated deletions took, and put the two settings back.
+
+- **`-store`** is needed when the marker of the directory names another database, which it does after every restore into a new one (`other_database` in the answer). Nothing can tell a restored database from a test copy of one that still runs, so you say it. From then on the directory belongs to this database, and the other one is refused there. A directory without a marker is refused, and so is one that is not the place the catalog knows.
+- **`-deletions-repeated`** is your word that step 2 is done, or that there was nothing to repeat. ctx cannot check it. Without it a file whose rows are in the file alone stays out: better a day that nobody can read yet than a deleted row that everybody can. A file whose rows the table all has needs no such word, it makes nothing readable.
+- **What a file becomes.** `packed` when the table has all of its rows, `cold` when it has none of them (a chunk that is there and empty has none). Some of the rows in the table and others nowhere else is neither, and the file stays out. A day the catalog had as `packed` and whose rows the dump did not bring becomes `cold` by the same rules.
+- **Which file of a day.** The highest generation, and never one below it: an older one holds rows that were deleted on command since. If the highest does not pass its check, none of that day is taken. Two packings of one day, or two files of one generation, stay out as well: nothing in them says which one counted.
+- **Orders.** Every order in the database that was given since the file was begun and takes a row of it names the file from the same transaction on, so no reader shows such a row.
+- **An owed day** whose file is taken owes nothing any more. One whose file does not pass stays owed.
+
+The exit code is `0` when nothing is left out, `2` when a file is, and `1` when nothing was done. It takes the same run lock as packing, so the two never run at once, and it can be run again at any time.
 
 A dump that begins while a day is packed is the one case that `call-archive-offload` cannot prevent; one that runs already keeps it from beginning. Restored into a new database, the directory belongs to the old one, and ctxd refuses it.
 
