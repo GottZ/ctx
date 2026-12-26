@@ -1145,11 +1145,7 @@ class WorkspaceTxn:
     def _ours_by_content(self, p: _Prepared, path: Path) -> bool:
         """A snapshot of format 1 carries no file identity: a file at ``path`` counts as this step's only when it is
         a regular file holding the packed content (never just because something exists there)."""
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            return False
-        if not stat.S_ISREG(st.st_mode):
+        if os.path.islink(path) or not os.path.isfile(path):
             return False
         return sha256_file(path) == object_manifest(self.store, p.pack_item.get("object")).sha256
 
@@ -1191,7 +1187,8 @@ class WorkspaceTxn:
                 gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item, partial=interrupted)
                 self._steps.drop(self._half_done(p))
             elif p.kind == "tree":
-                filetree.rollback(replace(p.state, dest=final))
+                told = filetree.rollback(replace(p.state, dest=final))
+                self.warnings.extend([told] if told else [])
             else:
                 temp: Path = p.state
                 ours = _same(final, p.ident) if p.ident is not None else self._ours_by_content(p, final)

@@ -2209,6 +2209,7 @@ _WHY_LEFT = {
     "missing": "changed while it was read",
     "changed": "changed while it was read",
     "unwatched": "git there is told not to look at its changes",
+    "partner": "one database with a file that was held back",
     "stash": "in a stash entry that was held back",
     "name": "its name may not have been accepted there",
     "refused": "not accepted here",
