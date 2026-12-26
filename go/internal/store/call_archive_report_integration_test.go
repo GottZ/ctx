@@ -202,6 +202,45 @@ func TestArchiveReportNamesWhatIsOpen(t *testing.T) {
 	}
 }
 
+// TestArchiveReportNamesAFileThatWaitsForTheAsker: a file can wait for an order
+// of a tenant that its index does not know: its rows name another's scope alone
+// and show a block of the tenant. Asked for the tenant after its delete, the
+// report names the file; the ids of the blocks are nowhere else by then.
+func TestArchiveReportNamesAFileThatWaitsForTheAsker(t *testing.T) {
+	ctx := context.Background()
+	f := newReportFixture(t)
+	file := testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: erasureDay.AddDate(0, 0, 9), State: "cold", Scopes: owned("er-c", f.next, 2), Blocks: []string{f.block}})
+	since := erasureDay.AddDate(0, 0, 9)
+	ofTenant := store.ArchiveQuestion{TenantIDs: []string{f.tenant}, Since: &since}
+	if r := f.report(t, ofTenant); len(r.Files) != 0 {
+		t.Fatalf("before the deletion: %+v", r.Files)
+	}
+	if _, err := f.purge(ctx, store.PurgeQuery{Scope: f.scope, Filter: store.PurgeFilter{Category: "learnings"}}); err != nil {
+		t.Fatal(err)
+	}
+	r := f.report(t, ofTenant)
+	if got := reportIDs(r.Files); !slices.Equal(got, []string{file}) || r.Erasure != 1 || r.Access != 0 || len(r.Files[0].Erasures) != 1 || *r.Files[0].Erasures[0].TenantID != f.tenant {
+		t.Errorf("asked for the tenant: files %v, %d for erasure, %d for access, want %s for erasure alone", got, r.Erasure, r.Access, file)
+	}
+	if r := f.report(t, store.ArchiveQuestion{TenantIDs: []string{"0195a000-0000-7000-8000-00000000dead"}, Since: &since}); len(r.Files) != 0 {
+		t.Errorf("asked for another tenant: %+v", r.Files)
+	}
+	// An order over scopes names them itself.
+	if _, err := f.pool.Exec(ctx, `WITH o AS (INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of, completed_at) VALUES (uuidv7(), 'clear', 'scopes', '{er-gone,er-c}', now(), now()) RETURNING id)
+	  INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id) SELECT id, $1::uuid FROM o`, file); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.report(t, store.ArchiveQuestion{Scopes: []string{"er-gone"}, Since: &since}); r.Erasure != 1 || r.Access != 0 {
+		t.Errorf("asked for a scope of the order: %+v", r)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE context_call_archive_erasure_targets SET applied_at = now(), applied_generation = 2, rows_removed = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.report(t, ofTenant); len(r.Files) != 0 {
+		t.Errorf("once the order is applied: %+v", r.Files)
+	}
+}
+
 // TestArchiveReportWaitsForADayBeingDropped: the report reads the catalog and
 // the table on one side of a drop, so it waits for one that runs.
 func TestArchiveReportWaitsForADayBeingDropped(t *testing.T) {

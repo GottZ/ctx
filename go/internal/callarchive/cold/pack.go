@@ -55,6 +55,7 @@ type run struct {
 	place *place
 	start time.Time
 	end   time.Time
+	read  int // rows the last attempt read
 }
 
 // Pack packs the UTC day that begins at day (package comment) and returns the
@@ -86,12 +87,15 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 	if have, err := r.published(ctx); err != nil || have != nil {
 		return have, err
 	}
-	// Another round needs a deletion that took a row of this file, and a day
-	// that is over has a finite number of them; or a scope that got another
-	// owner within this minute.
-	for n := 1; ; n++ {
+	// A deletion that runs beside this takes rows, so every round reads fewer
+	// than the one before. One that does not has another cause, and that could go
+	// on for ever.
+	for n, before := 1, 0; ; n, before = n+1, r.read {
 		stats, err := r.attempt(ctx)
 		if errors.Is(err, errChanged) && ctx.Err() == nil {
+			if n > 1 && r.read >= before {
+				return nil, refuse("the rows of %s keep changing while they are packed", r.start.Format(time.DateOnly))
+			}
 			continue
 		}
 		if err != nil {
@@ -269,7 +273,7 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 	if err := errors.Join(r.place.Publish(a.tmp(), a.file()), r.place.Sync()); err != nil {
 		return nil, r.actionable(err)
 	}
-	stats.PackMS = time.Since(began).Milliseconds()
+	r.read, stats.PackMS = len(sums), time.Since(began).Milliseconds()
 	if err := r.test.step(3, a); err != nil {
 		return nil, err
 	}
@@ -593,14 +597,11 @@ func stillMine(tag pgconn.CommandTag) error {
 	return nil
 }
 
-// lockWait bounds the wait for the erase lock. While an exclusive request waits,
-// deletions queue behind it. It is half of what an insert into the archive may
-// take, so the wait and the work under the lock together stay below it.
-const lockWait = record.DefaultInsertTimeout / 2
-
-// publish is step 6. A deletion that runs for longer than lockWait lets it
-// step aside and ask again. What it would throw away is the work of this
-// attempt, so it goes on asking for as long as that took.
+// publish is step 6. While it waits for the erase lock, deletions queue behind
+// it. So behind one that runs for longer than record.LockWait, or a report that
+// reads the whole table under the same lock, it steps aside and asks again. What
+// it would throw away is the work of this attempt, so it goes on asking for as
+// long as that took.
 func (r *run) publish(ctx context.Context, a attempt, idx *arcfile.Index, sums map[uuid.UUID]rowSum, worked time.Duration) (held time.Duration, err error) {
 	for until := time.Now().Add(worked); ; {
 		held, err = r.publishOnce(ctx, a, idx, sums)
@@ -617,7 +618,7 @@ func (r *run) publish(ctx context.Context, a attempt, idx *arcfile.Index, sums m
 func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, sums map[uuid.UUID]rowSum) (held time.Duration, err error) {
 	var since time.Time
 	err = pgxdb.Write(ctx, r.Pool, pgxdb.At("call archive: publish"), func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, lockWait.Milliseconds())); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, record.LockWait.Milliseconds())); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, eraseLockSQL); err != nil {

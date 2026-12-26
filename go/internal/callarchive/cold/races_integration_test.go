@@ -22,6 +22,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 	"github.com/GottZ/ctx/internal/callarchive/export"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -246,6 +247,12 @@ func TestFileIsNotTheDay(t *testing.T) {
 	}{
 		{"a row is missing", "11 rows, 12 were read", row(func(*arcfile.Row) bool { return false })},
 		{"a body is empty", "another content", row(func(r *arcfile.Row) bool { r.Request = nil; return true })},
+		{"NULL in place of an empty body", "another content", func(_ *arcfile.Header, r *arcfile.Row) bool {
+			if r != nil && r.ID() == ids[2] {
+				r.Response = nil
+			}
+			return true
+		}},
 		{"a column is another", "another content", row(func(r *arcfile.Row) bool {
 			r.Columns = bytes.Replace(r.Columns, []byte(`"pipeline":"pk"`), []byte(`"pipeline":"pc"`), 1)
 			return true
@@ -380,6 +387,27 @@ func TestChangedWhilePacked(t *testing.T) {
 	}
 }
 
+// TestKeepsChanging: a day that is another one after every reading is given up,
+// not read for ever.
+func TestKeepsChanging(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 12)
+	rounds := 0
+	_, err := Pack(context.Background(), f.options(testHooks{after: func(n int, _ attempt) error {
+		if n != 4 {
+			return nil
+		}
+		rounds++
+		_, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive SET pipeline = pipeline || 'x' WHERE created_at = $1`, packDay)
+		return err
+	}}), packDay)
+	var no *Refusal
+	if !errors.As(err, &no) || !strings.Contains(no.Reason, "keep changing") || rounds != 2 {
+		t.Errorf("after %d rounds: %v", rounds, err)
+	}
+	f.nothingPacked(t)
+}
+
 // TestScopeMovesWhilePacked: a deletion goes by the owner a file gives a scope.
 // One that gets another owner while the day is packed has the new one in the
 // file.
@@ -485,6 +513,45 @@ func TestDeletionNamesThePackedFile(t *testing.T) {
 	}
 }
 
+// TestEveryDeletionNamesThePackedFile: by a tenant, by a name nobody owns, and
+// with the tenant itself, the owners are found in the form the packer writes
+// them.
+func TestEveryDeletionNamesThePackedFile(t *testing.T) {
+	stamp := store.APIStamp(uuid.NewString(), "pk")
+	for name, run := range map[string]func(ctx context.Context, f *packFixture) (*store.ColdArchives, store.ArchiveQuestion, error){
+		"a clear of a tenant": func(ctx context.Context, f *packFixture) (*store.ColdArchives, store.ArchiveQuestion, error) {
+			res, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{TenantID: f.b, Scopes: []string{"pk-b"}, Stamp: stamp})
+			return res.ColdArchives, store.ArchiveQuestion{TenantIDs: []string{f.b}}, err
+		},
+		"a clear of a scope nobody owns": func(ctx context.Context, f *packFixture) (*store.ColdArchives, store.ArchiveQuestion, error) {
+			res, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{"pk-gone"}, Stamp: stamp})
+			return res.ColdArchives, store.ArchiveQuestion{Scopes: []string{"pk-gone"}}, err
+		},
+		"the delete of a tenant": func(ctx context.Context, f *packFixture) (*store.ColdArchives, store.ArchiveQuestion, error) {
+			err := store.PruneTenant(ctx, f.pool, f.a, stamp)
+			return store.TenantColdArchives(ctx, f.pool, f.a), store.ArchiveQuestion{TenantIDs: []string{f.a}}, err
+		},
+	} {
+		f := newPackFixture(t)
+		f.seed(t, 12)
+		res := f.pack(t, testHooks{})
+		reached, q, err := run(context.Background(), f)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if reached == nil || reached.Matched != 1 || reached.Pending != 1 {
+			t.Errorf("%s names %+v, want the one file", name, reached)
+		}
+		report, err := store.ReportCallArchive(context.Background(), f.pool, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Files) != 1 || report.Files[0].ID != res.ID || report.Erasure != 1 {
+			t.Errorf("%s: report %+v", name, report)
+		}
+	}
+}
+
 // The two locks.
 
 // TestPublicationWaitsForADeletion: a deletion that has looked for its rows
@@ -554,7 +621,7 @@ func TestDeletionWaitsForThePublication(t *testing.T) {
 	go func() { cleared <- f.clear(t, "pk-b") }()
 	until(t, "the deletion waits", func() bool { return testdb.EraseLockWaiters(t, f.pool) == 1 })
 	// An insert into the day does not.
-	insert, cancel := context.WithTimeout(ctx, lockWait)
+	insert, cancel := context.WithTimeout(ctx, record.LockWait)
 	defer cancel()
 	if _, err := f.pool.Exec(insert, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES ($1, 'late', '{pk-a}')`, packDay.Add(time.Hour)); err != nil {
 		t.Errorf("an insert beside the publication: %v", err)
@@ -604,7 +671,7 @@ func TestPublicationStepsAside(t *testing.T) {
 	until(t, "the publication waits", func() bool { return testdb.EraseLockWaiters(t, f.pool) == 1 })
 	began := time.Now()
 	f.clear(t, "pk-b") // queued behind it
-	if waited := time.Since(began); waited > 2*lockWait {
+	if waited := time.Since(began); waited > 2*record.LockWait {
 		t.Errorf("a deletion waited %s behind the publication", waited)
 	}
 	var no *Refusal
@@ -714,10 +781,17 @@ func storeID(t testing.TB, pool *pgxpool.Pool) (id string) {
 // TestAttemptIsAskedFor: an archive whose catalog row names another attempt is
 // that one's to publish.
 func TestAttemptIsAskedFor(t *testing.T) {
+	// After step 4 the index is not in the catalog row yet, after step 5 it is.
+	for at, rows := range map[int]string{4: "?", 5: "12"} {
+		testAttemptIsAskedFor(t, at, rows)
+	}
+}
+
+func testAttemptIsAskedFor(t *testing.T, at int, rows string) {
 	f := newPackFixture(t)
 	f.seed(t, 12)
 	_, err := Pack(context.Background(), f.options(testHooks{after: func(n int, a attempt) error {
-		if n != 5 {
+		if n != at {
 			return nil
 		}
 		_, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive_cold SET attempt = gen_random_uuid() WHERE id = $1::uuid`, a.archive)
@@ -726,8 +800,8 @@ func TestAttemptIsAskedFor(t *testing.T) {
 	if !errors.Is(err, errSuperseded) {
 		t.Errorf("%v", err)
 	}
-	if got := f.catalog(t); !slices.Equal(got, []string{"archive p1 g0 packing attempt rows=12"}) {
-		t.Errorf("the other attempt's row: %q", got)
+	if got := f.catalog(t); !slices.Equal(got, []string{"archive p1 g0 packing attempt rows=" + rows}) {
+		t.Errorf("the other attempt's row after step %d: %q", at, got)
 	}
 	if got := f.files(t); len(got) > 0 {
 		t.Errorf("its own files stayed: %q", got)

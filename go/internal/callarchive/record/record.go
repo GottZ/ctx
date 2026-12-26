@@ -107,7 +107,7 @@ type Options struct {
 	AccountBytes  int64         // the memory account (defaultAccountBytes)
 	MaxQueue      int           // rows waiting for an insert slot (defaultMaxQueue)
 	Slots         int           // concurrent inserts (defaultSlots)
-	InsertTimeout time.Duration // per insert (DefaultInsertTimeout)
+	InsertTimeout time.Duration // per insert (defaultInsertTimeout)
 	JanitorEvery  time.Duration // janitor interval (defaultJanitorEvery)
 }
 
@@ -125,9 +125,14 @@ const (
 	// (llmlog takes four, the gateway's recordings four).
 	defaultSlots = 2
 	// DefaultInsertTimeout bounds one insert, gate included; a COMMIT whose
-	// answer it cuts off is asked about afterwards (committed). What else locks
-	// the archive waits for less than this (internal/callarchive/cold).
-	DefaultInsertTimeout = 5 * time.Second
+	// answer it cuts off is asked about afterwards (committed).
+	defaultInsertTimeout = 5 * time.Second
+	// LockWait bounds the wait of what locks the archive against deletions and
+	// inserts, the janitor's drop and the packer's publication
+	// (internal/callarchive/cold): who asks for the lock behind it waits as long.
+	// It is half of what an insert may take, so the wait and the work under the
+	// lock together stay below it.
+	LockWait = defaultInsertTimeout / 2
 	// defaultJanitorEvery is the janitor's interval.
 	defaultJanitorEvery = 10 * time.Minute
 	// lossWarnInterval throttles the loss WARN, process-wide.
@@ -235,7 +240,7 @@ func New(opts Options) *Recorder {
 		opts.Slots = defaultSlots
 	}
 	if opts.InsertTimeout <= 0 {
-		opts.InsertTimeout = DefaultInsertTimeout
+		opts.InsertTimeout = defaultInsertTimeout
 	}
 	if opts.JanitorEvery <= 0 {
 		opts.JanitorEvery = defaultJanitorEvery
