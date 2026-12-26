@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // Dropping days of the archive (janitor.go), one chunk in a transaction.
@@ -65,6 +66,9 @@ type archiveDay struct {
 	chunk      string // the table of the day, quoted
 	file       string // "", filePacked, fileLate or fileOwed
 }
+
+// is: o is the day.
+func (d archiveDay) is(o store.OwedArchiveDay) bool { return o.Day.Equal(d.start) }
 
 const (
 	// filePacked: a file holds the day, and so does the table.
@@ -198,7 +202,10 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 		if dropped, err = r.dropEmpty(ctx, pool, d); err == nil && !dropped {
 			why := lateRows
 			if d.file == fileOwed {
-				why = "a packing run has it open, or was stopped and has left the day without a file that the catalog knows: pack it again (manage call-archive-offload), then it is dropped"
+				why = "a packing run has taken it up a moment ago" // since findOwed
+				if i := slices.IndexFunc(r.owed, d.is); i >= 0 {
+					why = r.owed[i].Reason
+				}
 			}
 			r.keep(ctx, d, errors.New(why), kept)
 			return false, false, nil
@@ -243,6 +250,7 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 		return false, false, fmt.Errorf("call archive: janitor: drop chunks: %w", err)
 	}
 	delete(r.kept, d.start)
+	r.owed = slices.DeleteFunc(r.owed, d.is)
 	r.cnt.chunksDropped.Add(1)
 	var n int64
 	if d.file == "" { // what a file holds is not lost

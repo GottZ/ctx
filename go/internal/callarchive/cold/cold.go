@@ -132,13 +132,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/record"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // The run lock (package comment). The erase lock is record.EraseLockSQL; the
 // shared side of it is eraseLockSQL of internal/store.
 const (
-	tryRunLockSQL     = `SELECT pg_try_advisory_lock(hashtext('ctx:archive-cold-run'), 0)`
-	releaseRunLockSQL = `SELECT pg_advisory_unlock(hashtext('ctx:archive-cold-run'), 0)`
+	tryRunLockSQL     = `SELECT pg_try_advisory_lock(` + store.ArchiveRunLock + `)`
+	releaseRunLockSQL = `SELECT pg_advisory_unlock(` + store.ArchiveRunLock + `)`
 )
 
 // Options are what a run works with.

@@ -5,6 +5,7 @@ package record_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -196,10 +197,12 @@ func TestJanitorAndFiles(t *testing.T) {
 					if !slices.Equal(left, want) || len(f.asked) != 0 || s.DaysKept != 1 || s.DropsSkipped != 0 {
 						t.Errorf("left %v, asked %v, %+v", left, f.asked, s)
 					}
-					f.because(t, s, "pack it again")
+					f.because(t, s, map[bool]string{true: "pack it again", false: "NO copy of it is left"}[with])
 				}
-				if n := strings.Count(log.String(), "level=WARN"); n != 1 {
-					t.Errorf("%d warnings in two runs, want one:\n%s", n, log.String())
+				for _, says := range []string{"waits to be packed again", "is due to be dropped and stays"} {
+					if n := strings.Count(log.String(), says); n != 1 {
+						t.Errorf("%d warnings in two runs that a day %s, want one:\n%s", n, says, log.String())
+					}
 				}
 				// Packed at last, it goes in the next run: the runs before have not put it off.
 				if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive_cold SET state = 'packed', generation = 1`); err != nil {
@@ -284,6 +287,121 @@ func TestJanitorAndFiles(t *testing.T) {
 			t.Errorf("the next run: %+v", s)
 		}
 	})
+}
+
+// owed are the days that the status names as waiting for their packing, in days ago,
+// with what it says of each.
+func (f *catalogFixture) owed(t *testing.T, s record.Stats) (says map[int]string) {
+	t.Helper()
+	var status struct {
+		Owed []struct {
+			Day    time.Time `json:"day"`
+			Since  time.Time `json:"since"`
+			Reason string    `json:"reason"`
+		} `json:"owed_days"`
+	}
+	raw, err := json.Marshal(s)
+	if err == nil {
+		err = json.Unmarshal(raw, &status)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	says = map[int]string{}
+	for _, d := range status.Owed {
+		if time.Since(d.Since) > time.Hour {
+			t.Errorf("%s waits since %s", d.Day, d.Since)
+		}
+		says[int(day(0).Sub(d.Day)/(24*time.Hour))] = d.Reason
+	}
+	return says
+}
+
+// TestAnOwedDayIsNamedAtOnce (M2 of the review of #924): a day whose packing was stopped
+// stays for good, and takes the room of new rows in the end. No setting makes it due
+// here, and the status and the log name it, with what to do about it at an instance that
+// has the directory, and at one that has not.
+func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
+	ctx := context.Background()
+	const runLock = `(hashtext('ctx:archive-cold-run'), 0)`
+	for _, with := range []bool{true, false} {
+		t.Run(fmt.Sprintf("with a directory %v", with), func(t *testing.T) {
+			f := newCatalogFixture(t, with, 60, 40, 20, 3)
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "packing"})
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), Rows: 1})
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(40), Part: 2, State: "packing", Rows: 1}) // late rows
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(30), State: "packing"})                   // it has no row
+			if _, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), $1, $2, 'packing', '00000000-0000-4000-8000-00000000abcd')`, day(20), day(19)); err != nil {
+				t.Fatal(err)
+			}
+			var log bytes.Buffer
+			before := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+			defer slog.SetDefault(before)
+
+			// A run is at work: it can be the packing of the day that has an attempt.
+			run, err := f.pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer run.Release()
+			if _, err := run.Exec(ctx, `SELECT pg_advisory_lock`+runLock); err != nil {
+				t.Fatal(err)
+			}
+			says := f.owed(t, f.janitor(t))
+			if len(says) != 2 || !strings.Contains(says[20], "a packing run has it open") || strings.Count(log.String(), "waits to be packed again") != 1 {
+				t.Errorf("while a run is at work: %v\n%s", says, log.String())
+			}
+			if _, err := run.Exec(ctx, `SELECT pg_advisory_unlock`+runLock); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				says = f.owed(t, f.janitor(t))
+			}
+			command := fmt.Sprintf(`ctx manage call-archive-offload '' '{"day":"%s","drop":false}'`, day(60).Format(time.DateOnly))
+			if len(says) != 2 || !strings.Contains(says[60], command) || !strings.Contains(says[60], "archive.max_bytes") {
+				t.Errorf("%v", says)
+			}
+			if n := strings.Count(log.String(), "level=WARN"); n != 2 || !strings.Contains(log.String(), "call-archive-offload") {
+				t.Errorf("%d warnings in three runs, want one a day:\n%s", n, log.String())
+			}
+			if with {
+				if strings.Contains(says[60]+says[20], "no archive.cold_dir") {
+					t.Errorf("an instance that has the directory: %v", says)
+				}
+			} else {
+				if !strings.Contains(says[60], "this instance has no archive.cold_dir") || !strings.Contains(says[20], "attempt 00000000-0000-4000-8000-00000000abcd can be the only copy") || strings.Contains(says[20], "DELETE") {
+					t.Errorf("an instance without a directory: %v", says)
+				}
+				// What it says does what it says: the day goes like one nobody packed.
+				_, statement, _ := strings.Cut(says[60], "left anywhere: ")
+				if tag, err := f.pool.Exec(ctx, statement); err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("%q: %v, %v", statement, tag, err)
+				}
+				f.setPolicy(func(p *record.Policy) { p.RetentionDays = 50 })
+				if says = f.owed(t, f.janitor(t)); len(says) != 1 || !slices.Equal(f.ages(t), []int{40, 20, 3}) {
+					t.Errorf("given up: %v, left %v", says, f.ages(t))
+				}
+				return
+			}
+			// Packed, it waits no more; and one that loses its last row goes.
+			if _, err := f.pool.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'packed', generation = 1 WHERE range_start = $1`, day(60)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.pool.Exec(ctx, `UPDATE context_call_archive_cold SET attempt = NULL WHERE range_start = $1`, day(20)); err != nil {
+				t.Fatal(err)
+			}
+			if says = f.owed(t, f.janitor(t)); len(says) != 1 || says[20] == "" {
+				t.Errorf("one is packed: %v", says)
+			}
+			if _, err := f.pool.Exec(ctx, `DELETE FROM context_call_archive WHERE created_at >= $1 AND created_at < $2`, day(20), day(19)); err != nil {
+				t.Fatal(err)
+			}
+			if says = f.owed(t, f.janitor(t)); len(says) != 0 {
+				t.Errorf("nothing is left of the other: %v", says)
+			}
+		})
+	}
 }
 
 // TestJanitorLooksAgainUnderTheLock: what the janitor saw before it had the lock

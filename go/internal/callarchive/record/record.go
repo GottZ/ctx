@@ -68,6 +68,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // Policy is the live configuration of the archive (the archive.* settings),
@@ -188,6 +189,9 @@ type Stats struct {
 	DaysKept int `json:"days_kept"`
 	// KeptDays are these days, oldest first, each with why it stays.
 	KeptDays []KeptDay `json:"kept_days,omitempty"`
+	// OwedDays are the days, due or not, whose packing was begun and had not come to a
+	// file at the janitor's last run, oldest first: they stay until they are packed.
+	OwedDays []store.OwedArchiveDay `json:"owed_days,omitempty"`
 }
 
 // KeptDay is a day that is due and stays in the table.
@@ -253,7 +257,11 @@ type Recorder struct {
 	// writer waited for one in vain and waits no more.
 	janitorRun sync.Mutex
 	// kept are the days the janitor had to leave in the table, under janitorRun.
-	kept       map[time.Time]keptDay
+	kept map[time.Time]keptDay
+	// owed are the days that wait for their packing, as its last run found them, and
+	// owedNamed those of them that the log has named; under janitorRun.
+	owed       []store.OwedArchiveDay
+	owedNamed  map[time.Time]bool
 	measureRun chan struct{}
 	chunkCache map[string]chunkSums
 	measured   atomic.Bool
@@ -363,6 +371,7 @@ func (r *Recorder) Stats() Stats {
 		DropsSkipped:       r.cnt.dropsSkipped.Load(),
 		DaysKept:           len(j.keptDays),
 		KeptDays:           j.keptDays,
+		OwedDays:           j.owedDays,
 	}
 	if !j.skipped.IsZero() {
 		k := j.skipped

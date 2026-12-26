@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // janitorStats is the janitor's last run.
@@ -27,7 +28,8 @@ type janitorStats struct {
 	// and how many of them it read (the young and the changed ones).
 	chunks, chunksRead int
 	skipped            time.Time // the last drop that gave up behind a lock
-	keptDays           []KeptDay // never changed in place, as the next
+	keptDays           []KeptDay // never changed in place, as the next two
+	owedDays           []store.OwedArchiveDay
 	keptFiles          map[string]callarchive.KeptFile
 }
 
@@ -114,6 +116,9 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	if !present {
 		return nil
 	}
+	if err := r.findOwed(ctx, pool, catalog); err != nil {
+		return err
+	}
 	held := false                  // something holds the archive: no more drops in this run
 	kept := map[time.Time]string{} // why
 	defer func() {
@@ -122,7 +127,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 			days = append(days, KeptDay{Day: day.UTC(), Reason: kept[day]})
 		}
 		r.jmu.Lock()
-		r.jstats.keptDays = days
+		r.jstats.keptDays, r.jstats.owedDays = days, r.owed
 		r.jmu.Unlock()
 	}()
 	if days := r.policy().RetentionDays; days > 0 {
@@ -187,6 +192,33 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		r.jstats.oldest = *oldest
 	}
 	r.jmu.Unlock()
+	return nil
+}
+
+// findOwed reads the days whose packing was begun and has no file (r.owed). Each is
+// named in the log when this instance sees it for the first time, long before it is
+// due: until it is packed it takes the room of new rows. Not while a run is at work,
+// which can be its packing.
+func (r *Recorder) findOwed(ctx context.Context, pool *pgxpool.Pool, catalog bool) error {
+	if !catalog {
+		return nil
+	}
+	days, err := store.OwedArchiveDays(ctx, pool, nil, nil)
+	if err != nil {
+		return fmt.Errorf("call archive: janitor: %w", err)
+	}
+	r.jmu.Lock()
+	files := r.jstats.keptFiles
+	r.jmu.Unlock()
+	named := map[time.Time]bool{}
+	for i := range days {
+		d := &days[i]
+		d.Explain(r.opts.DropPacked != nil, files)
+		if named[d.Day] = r.owedNamed[d.Day] || !d.Working; named[d.Day] && !r.owedNamed[d.Day] {
+			slog.Warn("call archive: a day waits to be packed again", "day", d.Day, "since", d.Since, "reason", d.Reason)
+		}
+	}
+	r.owed, r.owedNamed = days, named
 	return nil
 }
 

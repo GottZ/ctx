@@ -1,6 +1,7 @@
 package cold
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,8 @@ type attempt struct {
 	// owed: a packing of the day was stopped, this one or one before it, so the day
 	// has to be packed again when this one ends without a file (discard).
 	owed bool
+	// entry is the id of the row that says so when this one is gone; "": any.
+	entry string
 }
 
 // The names of an attempt's files: while they are written, and for good.
@@ -79,7 +82,7 @@ func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (publis
 			return err
 		}
 		_, err := tx.Exec(ctx, `WITH gone AS (DELETE FROM context_call_archive_cold WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing' RETURNING range_start, range_end, part)
-		  INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state) SELECT $3::uuid, range_start, range_end, part, 'packing' FROM gone WHERE $4`, a.archive, a.id, newID(), a.owed)
+		  INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state) SELECT $3::uuid, range_start, range_end, part, 'packing' FROM gone WHERE $4`, a.archive, a.id, cmp.Or(a.entry, newID()), a.owed)
 		return err
 	})
 	if err != nil {
@@ -195,10 +198,23 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 		published, e := discard(ctx, r.Pool, p, a.attempt)
 		err = errors.Join(err, e)
 		if e == nil {
-			slog.Info("call archive: a stopped packing attempt was cleared", "day", a.start.UTC().Format(time.DateOnly), "attempt", a.id, "published", published)
+			r.cleared(ctx, a.attempt, published)
 		}
 	}
 	return err
+}
+
+// cleared says that the stopped attempt a is cleared, and what follows from it: nothing
+// packs the day again by itself. A run that is to pack that very day does so next, and
+// a day without a row is owed nothing.
+func (r *run) cleared(ctx context.Context, a attempt, published bool) {
+	about := []any{"day", a.start.UTC().Format(time.DateOnly), "attempt", a.id, "published", published}
+	next := a.start.AddDate(0, 0, 1)
+	if owed, err := store.OwedArchiveDays(ctx, r.Pool, &a.start, &next); published || a.start.Equal(r.start) || err == nil && len(owed) == 0 {
+		slog.Info("call archive: a stopped packing attempt was cleared", about...)
+		return
+	}
+	slog.Warn("call archive: a stopped packing attempt was cleared, and its day has no file: it stays in the table, whatever its age and archive.max_bytes, until it is packed again", append(about, "pack_it_again", store.PackCommand(a.start))...)
 }
 
 // stays says whether the finished file of the stopped attempt a, whose rows were read
