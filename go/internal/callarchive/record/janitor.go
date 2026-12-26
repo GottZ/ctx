@@ -63,7 +63,7 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 				r.jstats.keptFiles = kept
 				r.jmu.Unlock()
 			}
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrSilent) { // that has been said when it fell silent
 				slog.Warn("call archive: what a stopped packing run left is still there, the next run tries again", "error", err)
 			}
 		}
@@ -198,7 +198,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 // findOwed reads the days whose packing was begun and has no file (r.owed). Each is
 // named in the log when this instance sees it for the first time, long before it is
 // due: until it is packed it takes the room of new rows. Not one with an attempt while a
-// run is at work, which can be its packing.
+// run is at work, which can be its packing, unless that run is silent.
 func (r *Recorder) findOwed(ctx context.Context, pool *pgxpool.Pool, catalog bool) error {
 	if !catalog {
 		return nil
@@ -210,16 +210,27 @@ func (r *Recorder) findOwed(ctx context.Context, pool *pgxpool.Pool, catalog boo
 	r.jmu.Lock()
 	files := r.jstats.keptFiles
 	r.jmu.Unlock()
-	named := map[time.Time]bool{}
+	named, silent := map[time.Time]bool{}, r.silent()
 	for i := range days {
 		d := &days[i]
 		d.Explain(r.opts.DropPacked != nil, files)
-		if named[d.Day] = r.owedNamed[d.Day] || !d.Working; named[d.Day] && !r.owedNamed[d.Day] {
+		if d.Working && silent != nil {
+			d.Reason = fmt.Sprintf("the run at work has been silent since %s (%s %s), so nothing packs the day or clears what a stopped run left of it until the directory answers. Of the day itself: %s", silent.Since.UTC().Format(time.RFC3339), silent.Doing, silent.File, d.Reason)
+		}
+		if named[d.Day] = r.owedNamed[d.Day] || !d.Working || silent != nil; named[d.Day] && !r.owedNamed[d.Day] {
 			slog.Warn("call archive: a day waits to be packed again", "day", d.Day, "since", d.Since, "reason", d.Reason)
 		}
 	}
 	r.owed, r.owedNamed = days, named
 	return nil
+}
+
+// silent is the run over the archive's files that is silent now; nil: none is.
+func (r *Recorder) silent() *callarchive.SilentRun {
+	if r.opts.Silent == nil {
+		return nil
+	}
+	return r.opts.Silent()
 }
 
 // durationDays is how many whole days a time.Duration holds (about 292

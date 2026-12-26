@@ -7,11 +7,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -191,5 +194,125 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 	}
 	if again, err := cold.Pack(ctx, cold.Options{Pool: pool, Dir: dir}, day); err != nil || again.Rows != 3 {
 		t.Errorf("the day is packed anew: %+v %v", again, err)
+	}
+}
+
+// TestADirectoryThatHangs (L2 of the reviews of #913 and #927): the file of a packed day
+// that is due cannot be opened, the call does not come back (a pipe that nobody writes
+// to). The janitor leaves the child to itself and does what needs no file: the day that
+// nobody packed goes, the archive is measured, a day that is owed a file is named. The
+// status says since when and at which file. The run after it starts no second child, and
+// when the directory answers nothing has gone: neither the day nor the file.
+func TestADirectoryThatHangs(t *testing.T) {
+	ctx := context.Background()
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	dir := testtree.Scratch(t)
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	day := func(back int) time.Time { return today.AddDate(0, 0, -back) }
+	for _, back := range []int{40, 39, 38, 0} { // packed, not packed, owed a file, young
+		if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) SELECT $1::timestamptz + make_interval(secs => i), 'pk', '{private}' FROM generate_series(1, 3) i`, day(back)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	packed, err := cold.Pack(ctx, cold.Options{Pool: pool, Dir: dir}, day(40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state) VALUES (gen_random_uuid(), $1, $2, 1, 'packing')`, day(38), day(37)); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, packed.File)
+	if err := os.Rename(file, file+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	left := func() (days []int) {
+		t.Helper()
+		for _, back := range []int{40, 39, 38, 0} {
+			var rows int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive WHERE created_at >= $1 AND created_at < $2`, day(back), day(back-1)).Scan(&rows); err != nil {
+				t.Fatal(err)
+			}
+			if rows == 3 {
+				days = append(days, back)
+			} else if rows != 0 {
+				t.Errorf("%d rows are left of the day %d days ago", rows, back)
+			}
+		}
+		return days
+	}
+
+	t.Setenv("CTX_ARCHIVE_COLD_DIR", dir)
+	cfg := archiveConfig(t, nil)
+	workerEnv(t, dsn) // archiveConfig has set another database's
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	rec := record.New(coldOptions(run, record.Options{Pool: pool, Policy: func() record.Policy { return record.Policy{RetentionDays: 10} }, JanitorEvery: time.Second}, config.NewStore(cfg)))
+	done := make(chan struct{})
+	go func() { defer close(done); rec.Run(run) }()
+	wait := func(what string, is func(s record.Stats) bool) record.Stats {
+		t.Helper()
+		for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if s := rec.Stats(); is(s) {
+				return s
+			}
+		}
+		t.Fatalf("%s: not in a minute; the status: %+v", what, rec.Stats())
+		return record.Stats{}
+	}
+
+	// A child that takes a second to begin is silent as well, for as long as that.
+	s := wait("the janitor ends its run", func(s record.Stats) bool {
+		return s.LastJanitor != nil && s.SilentRun != nil && s.SilentRun.File != ""
+	})
+	if got := left(); !slices.Equal(got, []int{40, 38, 0}) {
+		t.Errorf("the days %v are left: the one that nobody packed goes, no other", got)
+	}
+	if r := s.SilentRun; r == nil || r.Doing != "open" || r.File != packed.File || time.Since(r.Since) > time.Minute {
+		t.Errorf("the status about the run: %+v", r)
+	}
+	if s.JanitorError != "" || s.Chunks != 3 || len(s.OwedDays) != 1 || len(s.KeptDays) != 2 || !strings.Contains(s.KeptDays[0].Reason, "silent since") {
+		t.Errorf("the rest of the status: %+v", s)
+	}
+	children := func() int {
+		n := 0
+		all, err := os.ReadDir("/proc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range all {
+			if line, err := os.ReadFile(filepath.Join("/proc", p.Name(), "stat")); err == nil && strings.Contains(string(line), fmt.Sprintf(") S %d ", os.Getpid())) {
+				n++
+			}
+		}
+		return n
+	}
+	one := children()
+	for range 3 {
+		last := *s.LastJanitor
+		s = wait("the next run ends", func(s record.Stats) bool { return s.LastJanitor.After(last) })
+	}
+	if n := children(); n != one || s.SilentRun == nil || !slices.Equal(left(), []int{40, 38, 0}) {
+		t.Errorf("three runs later: %d children, before %d; silent: %+v; days %v", n, one, s.SilentRun, left())
+	}
+
+	// The directory answers: the file that is read then is none. It is put back.
+	w, err := os.OpenFile(file, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	wait("the run moves again", func(s record.Stats) bool { return s.SilentRun == nil })
+	stop()
+	<-done
+	if got := left(); !slices.Equal(got, []int{40, 38, 0}) {
+		t.Errorf("when the directory answers, the days %v are left", got)
+	}
+	for _, name := range []string{file, file + ".away"} {
+		if _, err := os.Lstat(name); err != nil {
+			t.Error(err)
+		}
 	}
 }

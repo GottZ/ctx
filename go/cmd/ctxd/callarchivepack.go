@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -18,6 +19,10 @@ import (
 	"github.com/GottZ/ctx/internal/toolboot"
 )
 
+// archiveWatch has the run over the call archive's files that is silent: the command and
+// the janitor each have a Worker, and both work in the one directory of the process.
+var archiveWatch cold.Watch
+
 // callArchiveWorker is what packs days of the call archive and drops packed
 // ones, and the directory it does it in (archive.cold_dir); nil: the operator
 // set none. Without a directory nothing is written or read, and a packed day
@@ -31,7 +36,7 @@ func callArchiveWorker(ctx context.Context, cfg *config.Store) (w *cold.Worker, 
 		slog.Warn("call archive: packing is off, the own executable cannot be found", "error", err)
 		return nil, ""
 	}
-	return &cold.Worker{Argv: []string{exe, cold.WorkerCommand}, Life: ctx}, dir
+	return &cold.Worker{Argv: []string{exe, cold.WorkerCommand}, Life: ctx, Every: record.DefaultJanitorEvery, Watch: &archiveWatch}, dir
 }
 
 // wireCallArchivePacker gives `manage call-archive-offload` its packer.
@@ -48,11 +53,13 @@ func wireCallArchivePacker(ctx context.Context, h *handler.ManageHandler, cfg *c
 // files whole, and that is the child's work.
 func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) record.Options {
 	if w, _ := callArchiveWorker(ctx, cfg); w != nil {
+		w.Every = cmp.Or(o.JanitorEvery, w.Every)
 		o.Tidy = func(ctx context.Context) (map[string]callarchive.KeptFile, error) { return w.Tidy(ctx, o.Pool) }
 		o.DropPacked = func(ctx context.Context, day time.Time) error {
 			_, err := w.Drop(ctx, day)
 			return err
 		}
+		o.Silent = archiveWatch.Silent
 	}
 	return o
 }
@@ -66,6 +73,9 @@ func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) recor
 // the limit is set, the kill already finds the child.
 func callArchivePackMode() int {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	// A server that is gone does not read the pulses: that is no reason to end in the
+	// middle of the work.
+	signal.Ignore(syscall.SIGPIPE)
 	if niceErr, ioErr := deprioritizeSelf(); niceErr != nil || ioErr != nil {
 		slog.Warn("call archive: packing at the server's priority", "nice_error", niceErr, "ioprio_error", ioErr)
 	}

@@ -109,17 +109,19 @@ type Options struct {
 	MaxQueue      int           // rows waiting for an insert slot (defaultMaxQueue)
 	Slots         int           // concurrent inserts (defaultSlots)
 	InsertTimeout time.Duration // per insert (defaultInsertTimeout)
-	JanitorEvery  time.Duration // janitor interval (defaultJanitorEvery)
+	JanitorEvery  time.Duration // janitor interval (DefaultJanitorEvery)
 
 	// Tidy runs before each run of the janitor, the first one at the start:
 	// what a packing run that was stopped has left, and it returns the files that
 	// stay, by attempt; nil when it did not look (cold.Tidy). DropPacked
 	// takes the packed day that begins at day out of the table once its file
 	// is checked (cold.Worker.Drop); its error says why the day stays, ErrBusy
-	// for as long as something holds the archive. Both nil: this instance has
+	// for as long as something holds the archive, ErrSilent while their directory does
+	// not answer, which Silent has the account of. All nil: this instance has
 	// no directory for the archive's files.
 	Tidy       func(ctx context.Context) (map[string]callarchive.KeptFile, error)
 	DropPacked func(ctx context.Context, day time.Time) error
+	Silent     func() *callarchive.SilentRun
 }
 
 const (
@@ -145,8 +147,8 @@ const (
 	// It is half of what an insert may take, so the wait and the work under the
 	// locks together stay below it.
 	LockWait = defaultInsertTimeout / 2
-	// defaultJanitorEvery is the janitor's interval.
-	defaultJanitorEvery = 10 * time.Minute
+	// DefaultJanitorEvery is the janitor's interval.
+	DefaultJanitorEvery = 10 * time.Minute
 	// lossWarnInterval throttles the loss WARN, process-wide.
 	lossWarnInterval = time.Minute
 )
@@ -192,6 +194,10 @@ type Stats struct {
 	// OwedDays are the days, due or not, whose packing was begun and had not come to a
 	// file at the janitor's last run, oldest first: they stay until they are packed.
 	OwedDays []store.OwedArchiveDay `json:"owed_days,omitempty"`
+	// SilentRun is the run over the archive's files whose process does not come back from
+	// their directory, now. Until it does no packed day is dropped, and what needs no
+	// file goes on.
+	SilentRun *callarchive.SilentRun `json:"silent_run,omitempty"`
 }
 
 // KeptDay is a day that is due and stays in the table.
@@ -284,7 +290,7 @@ func New(opts Options) *Recorder {
 		opts.InsertTimeout = defaultInsertTimeout
 	}
 	if opts.JanitorEvery <= 0 {
-		opts.JanitorEvery = defaultJanitorEvery
+		opts.JanitorEvery = DefaultJanitorEvery
 	}
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
 	if err != nil {
@@ -372,6 +378,7 @@ func (r *Recorder) Stats() Stats {
 		DaysKept:           len(j.keptDays),
 		KeptDays:           j.keptDays,
 		OwedDays:           j.owedDays,
+		SilentRun:          r.silent(),
 	}
 	if !j.skipped.IsZero() {
 		k := j.skipped

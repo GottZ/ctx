@@ -12,10 +12,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/testtree"
 )
@@ -172,6 +174,33 @@ func TestWorkerChild(t *testing.T) {
 	case "fail":
 		_, _ = os.Stderr.WriteString("the reason")
 		os.Exit(1)
+	case "hang":
+		// A call of the directory that comes back when the file is gone, once the child has
+		// worked for a while.
+		q, err := ReadRequest(bytes.NewReader(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gone := func() (int, error) {
+			for _, err := os.Stat(os.Getenv("WORKER_CHILD_FILE")); err == nil; _, err = os.Stat(os.Getenv("WORKER_CHILD_FILE")) {
+				time.Sleep(time.Millisecond)
+			}
+			return 7, nil
+		}
+		o := &life{}
+		still := o.tell(os.Stdout, q.Pulse)
+		for i := range 50 { // longer than Every together, none of them alone
+			_, _ = o.during("read", fmt.Sprint(i), func() (int, error) { time.Sleep(q.Pulse / 10); return 1, nil })
+		}
+		_, _ = o.during("read", "f", gone)
+		time.Sleep(3 * q.Pulse)
+		still()
+		_, _ = os.Stdout.WriteString(`{"result":{"file":"f"}}`)
+	case "mute": // no pulse at all
+		for _, err := os.Stat(os.Getenv("WORKER_CHILD_FILE")); err == nil; _, err = os.Stat(os.Getenv("WORKER_CHILD_FILE")) {
+			time.Sleep(time.Millisecond)
+		}
+		_, _ = os.Stdout.WriteString(`{"refusal":"not today"}`)
 	case "stop":
 		// Told to stop, it cleans up and ends.
 		stop := make(chan os.Signal, 1)
@@ -274,6 +303,124 @@ func TestWorkerPassesTheLogOn(t *testing.T) {
 	if !strings.HasSuffix(lines[100], `level=INFO msg=done by="the packing process"`) || !strings.Contains(lines[101], "no record") || !strings.Contains(lines[101], "WARN") {
 		t.Errorf("the end: %q", lines[100:])
 	}
+}
+
+// TestASilentChild (L2 of the reviews of #913 and #927): a child that does not come back
+// from a call of the directory is not waited for once the call has taken longer than all
+// before it and than a run of the janitor is away. Until then, and for one that moves, it is.
+// While it is silent no other is started; when it moves again, or ends, the next one is.
+func TestASilentChild(t *testing.T) {
+	const every = 400 * time.Millisecond
+	var log syncBuffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(before)
+	for mode, want := range map[string]callarchive.SilentRun{"hang": {Doing: "read", File: "f", Bytes: 50}, "mute": {}} {
+		t.Run(mode, func(t *testing.T) {
+			hold := filepath.Join(t.TempDir(), "hold")
+			if err := os.WriteFile(hold, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("WORKER_CHILD_FILE", hold)
+			t.Setenv("WORKER_CHILD", mode)
+			w := &Worker{Argv: []string{os.Args[0], "-test.run=^TestWorkerChild$"}, Life: context.Background(), Every: every, Watch: &Watch{}}
+			began := time.Now()
+			_, err := w.Pack(context.Background(), time.Now())
+			took := time.Since(began)
+			var no *Refusal
+			if !errors.Is(err, record.ErrSilent) || errors.Is(err, record.ErrBusy) || !errors.As(err, &no) || !strings.Contains(no.Reason, "silent since") {
+				t.Fatalf("%v", err)
+			}
+			s := w.Watch.Silent()
+			if s == nil || s.Doing != want.Doing || s.File != want.File || s.Bytes != want.Bytes || s.Since.Before(began) {
+				t.Fatalf("silent: %+v", s)
+			}
+			// 50 calls of a twentieth of every have gone before: the one that hangs has to
+			// be longer than these together.
+			if worked := s.Since.Sub(began); mode == "hang" && (worked < 2*every || took < 2*worked) {
+				t.Errorf("silent after %s, of which %s in calls that came back", took, worked)
+			}
+			other := &Worker{Argv: []string{"/nope"}, Life: context.Background(), Every: every, Watch: w.Watch}
+			if _, err := other.Drop(context.Background(), time.Now()); !errors.Is(err, record.ErrSilent) {
+				t.Errorf("another was started beside it: %v", err)
+			}
+			if err := os.Remove(hold); err != nil {
+				t.Fatal(err)
+			}
+			for end := time.Now().Add(30 * time.Second); w.Watch.Silent() != nil && time.Now().Before(end); time.Sleep(time.Millisecond) {
+			}
+			if _, err := other.Drop(context.Background(), time.Now()); err == nil || errors.Is(err, record.ErrSilent) {
+				t.Errorf("when it is not silent any more: %v", err)
+			}
+			for end := time.Now().Add(30 * time.Second); !strings.Contains(log.String(), "that was silent has ended") && time.Now().Before(end); time.Sleep(time.Millisecond) {
+			}
+			says := []string{`level=WARN msg="call archive: the packing process is silent`, "that was silent has ended"}
+			if mode == "hang" {
+				says = append(says, "doing=read file=f bytes=50", "moves again")
+			} else {
+				says = append(says, `error="not today"`)
+			}
+			for _, part := range says {
+				if strings.Count(log.String(), part) != 1 {
+					t.Errorf("not once %q in the log:\n%s", part, log.String())
+				}
+			}
+			log.Reset()
+		})
+	}
+}
+
+// TestALateCallIsNoSilence: the two times a call is held against, each alone.
+func TestALateCallIsNoSilence(t *testing.T) {
+	for _, c := range []struct {
+		doing          string
+		worked, lasts  time.Duration // before the call, and in it
+		every          time.Duration
+		silent, waited bool
+	}{
+		{"sync", 20 * time.Minute, 19 * time.Minute, 10 * time.Minute, false, true}, // it writes what 20 minutes have written
+		{"sync", 20 * time.Minute, 21 * time.Minute, 10 * time.Minute, true, false},
+		{"open", time.Second, 9 * time.Minute, 10 * time.Minute, false, true}, // a disk that wakes up
+		{"open", time.Second, 10 * time.Minute, 10 * time.Minute, true, false},
+		{"", time.Hour, 5 * time.Hour, 10 * time.Minute, false, true}, // it waits for something else
+		{"open", time.Second, time.Hour, 0, false, true},
+	} {
+		w := &Watch{}
+		f := follow(context.Background(), w, c.every)
+		now := f.began.Add(c.worked + c.lasts)
+		f.pulse(Pulse{Doing: c.doing, Lasts: c.lasts}, now)
+		if s := w.Silent(); (s != nil) != c.silent || (len(f.quiet) == 0) != c.waited || s != nil && !s.Since.Equal(f.began.Add(c.worked)) {
+			t.Errorf("%+v: silent %+v", c, s)
+		}
+		f.end(nil)
+		if w.Silent() != nil {
+			t.Errorf("%+v: silent after its end", c)
+		}
+	}
+}
+
+// syncBuffer is a buffer that more than one goroutine writes to.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.b.Reset()
 }
 
 func TestReadRequest(t *testing.T) {
