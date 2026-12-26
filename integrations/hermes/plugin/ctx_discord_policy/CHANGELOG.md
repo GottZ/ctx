@@ -2,6 +2,76 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.17
+
+What is not known of the gateway that starts next no longer counts as a sign that nobody would get in. No setting changed, and a member
+profile that passed `check-profile` under 4.2.16 passes; a member role is taken out in fewer cases than before ("Changed", below). As
+after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again
+until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **The last role stays where it is not known what the next gateway is started with.** With the gateway stopped, only the record of
+  the last one (`running-gateway.json`) says what its service or container gives it. 4.2.16 asked Hermes with that, and took what the
+  record did not say for "not set": where there was none, or an older one, where the gateway could not read its own environment, and
+  for a variable `config.yaml` named only since. Now the last member role stays then, and the run says why and what to do. A role goes
+  as before where another one stays on the list, which keeps everybody else out.
+- **What the last gateway was started with counts also beside a gateway without a bot.** Where Hermes' dashboard ran one for its
+  sessions, 4.2.16 asked with the environment of that one alone.
+- **A `${NAME}` in `.env` counts as one in `config.yaml` does,** also where it is named by way of another variable, and also where the
+  file sets that name itself below, or by the same line (`NAME=${NAME:-no}`): there Hermes takes what the environment gives. `.env` is
+  read for this by the parser of Hermes' own loader, as it stands and as a gateway that starts leaves it, so a byte order mark or
+  another encoding hides no line. Where the two differ in what lets people in, or where that parser gives no answer, no role goes.
+- **`.op.env` is read by both of Hermes' readers,** which differ on Hermes 0.23.2, and what the administrator's `config.yaml` sets at its
+  top level counts like what the profile's own does.
+- **Hermes' answer no longer hangs on how old `config.yaml` is while it is asked.** Hermes read its lists again in the middle of the
+  question where the file grew two seconds old just then, and a name on the users' list that Discord does not know counted once more:
+  the answer was that nobody gets in, and the last role could go. This is so since 4.2.15.
+- **What only the shell of the command line sets no longer counts for the gateway its service starts,** as a user it lets in.
+- **The administrator's folder is the one the gateway goes by.** Where only its service names it, where it is another one here, or
+  where this user may not look at it, 4.2.16 went on as if there were none. A role that only such a folder of the command line sets
+  is no other role that stays.
+- **What a secret source or `.op.env` gives is not taken for granted.** Where a source gives the gateway or this process alone
+  something that lets people in, and where `.op.env` sets a variable that `config.yaml` or `.env` names there, no role goes.
+- **On Hermes 0.23.2, a line of `.env` that one of its two readers finds and the other does not** is named, and no role goes.
+- **Files that are no files hold nothing up:** the record, Hermes' `gateway_state.json` and its pairing approvals are read without
+  waiting for what a pipe in their place would bring.
+
+### Changed
+
+- No message says any more that `running-gateway.json` can be deleted: what the gateway was started with stands nowhere else. A
+  refused run names what leads out of it: to start the gateway, to run the command where the gateway runs, to set a variable here as
+  there, or to look at each place that lets people in and take the role out by hand.
+- With the gateway stopped and no record of 4.2.17, the last member role stays also where `discord.allow_from` names a user: what the
+  next gateway is started with can take a user off the list.
+- Beside a gateway of the dashboard, a stopped bot no longer has to be started first where nothing lets everyone in.
+- A gateway that was stopped counts as stopped also after the machine was started anew.
+- Where this process sets a variable otherwise than the gateway, and `.env` names it where it lets people in, no role goes, also
+  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there. A command that
+  runs in another profile than the default one takes no role out as soon as that variable is set for it or for the gateway, be it by
+  the `.env` of that profile: what Hermes gives such a line there is not known. Run it in the default profile.
+- Where a line of `.env` that lets people in takes a variable `config.yaml` sets at its top level, no role goes: Hermes has that value
+  only once it has read the line, and takes it when it reads `.env` again. Write the value itself into that line. The same holds where
+  such a line of the administrator's `.env`, or of the one in Hermes' own folder, takes a variable that is set only after it.
+
+### Corrected
+
+- 4.2.16 said more than it did. "The next gateway is asked with what the last one was started with" held only with a record of 4.2.16,
+  without a gateway of the dashboard, and for variables `config.yaml` named by then; "where the administrator's `config.yaml` cannot be
+  read, the last role stays" only where the folder itself was known here and could be looked at.
+
+### Not covered
+
+- A file changed in the moment between Hermes' answer and the write, or after it; two gateways with a bot that run on one folder at
+  once; one that is started in two ways in turn (by its service and from a shell): the record is the last one's.
+- What was changed in the environment of a service or container, in an administrator's folder the command line does not see, or in a
+  secret source, since its gateway started.
+- A command that runs another installation of Hermes than the gateway, where a `.env` stands beside one of them.
+- A file that decides who gets in, which the user of the command may read and the gateway's may not.
+- Lines of `.env` that are no proper ones and that Hermes and the plugin take differently: on Hermes 0.23.2, a variable that is set to
+  nothing and stands there again without `=`, or that is set to nothing within a value of several lines; on every version, a byte order
+  mark behind a space at the start of a file written since the gateway started.
+
 ## 4.2.16
 
 That a file of the gateway is missing no longer counts as a sign that none runs. No setting changed, and what passed under 4.2.15
