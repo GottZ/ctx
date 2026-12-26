@@ -335,6 +335,7 @@ func envelopeInventory() map[string]inventoryEntry {
 		"secrets rotate": skip("same stdin-only contract as `secrets set`"),
 		"backends seed":  skip("multi-step provisioning; seals a secret and writes pool rows"),
 		"project detect": skip("purely local (git/.ctx-project), never reaches a server"),
+		"pack verify":    skip("purely local: verifies a pack directory on disk and never reaches a server; own exit scale 0/1/2 pinned by pack_verify_test.go"),
 		"statusline":     skip("reads the Claude Code JSON from stdin and must never fail a prompt"),
 		"contract":       skip("own exit scale 0/1/2/3 (contract.go:119-131); pinned by contract_test.go"),
 		"init":           skip("first-run wizard: builds its own client and probes api.github.com"),

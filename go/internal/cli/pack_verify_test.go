@@ -1,0 +1,184 @@
+package cli
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/GottZ/ctx/internal/packfmt"
+)
+
+const fixtureBlockID = "0198c0de-0000-7000-8000-00000000000a"
+
+// writeFixturePack writes a minimal consistent pack and returns its directory.
+// mutate runs on the manifest before its hash is computed.
+func writeFixturePack(t *testing.T, mutate func(man *packfmt.Manifest)) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "blocks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := "blocks/" + fixtureBlockID + ".md"
+	block := []byte("---\nid: " + fixtureBlockID + "\ncategory: reference\ntitle: Demo\n---\nInhalt.\n")
+	if err := os.WriteFile(filepath.Join(dir, file), block, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(block)
+	man := packfmt.Manifest{
+		Format:      packfmt.FormatV1,
+		PackID:      "5f0c1f0e-1111-5222-8333-444444444444",
+		Source:      "6a0c1f0e-1111-5222-8333-555555555555",
+		Name:        "demo-pack",
+		Version:     1,
+		Title:       "Demo",
+		License:     "proprietary",
+		Ceiling:     "internal",
+		GeneratedBy: "ctx test",
+		GeneratedAt: "2026-12-11T16:00:00Z",
+		Blocks:      []packfmt.ManifestEntry{{File: file, SHA256: hex.EncodeToString(sum[:])}},
+	}
+	if mutate != nil {
+		mutate(&man)
+	}
+	h, err := packfmt.ManifestHash(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	man.ManifestSHA256 = h
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pack.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func runPackVerify(t *testing.T, args ...string) (string, string, error) {
+	t.Helper()
+	cmd := packVerifyCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	cmd.SetArgs(args)
+	err := cmd.Execute()
+	return out.String(), errOut.String(), err
+}
+
+func wantExit(t *testing.T, err error, code int) *ExitCodeError {
+	t.Helper()
+	var ece *ExitCodeError
+	if !errors.As(err, &ece) || ece.Code != code {
+		t.Fatalf("want ExitCodeError %d, got %v", code, err)
+	}
+	return ece
+}
+
+func TestPackVerifyCommandOK(t *testing.T) {
+	out, errOut, err := runPackVerify(t, writeFixturePack(t, nil))
+	if err != nil {
+		t.Fatalf("want success, got %v", err)
+	}
+	if out != "pack demo-pack v1: 1 blocks, 0 links, 0 findings\n" || errOut != "" {
+		t.Fatalf("stdout %q, stderr %q", out, errOut)
+	}
+}
+
+func TestPackVerifyCommandNamesAnUncheckedSignature(t *testing.T) {
+	out, _, err := runPackVerify(t, writeFixturePack(t, func(man *packfmt.Manifest) {
+		man.Signature = json.RawMessage(`"AAAA"`)
+	}))
+	if err != nil {
+		t.Fatalf("a signature this version cannot check is no finding, got %v", err)
+	}
+	if !strings.Contains(out, "signature present, not checked") {
+		t.Fatalf("stdout does not name the unchecked signature: %q", out)
+	}
+}
+
+func TestPackVerifyCommandFindings(t *testing.T) {
+	dir := writeFixturePack(t, func(man *packfmt.Manifest) {
+		man.Signature = json.RawMessage(`"AAAA"`)
+	})
+	// Change the block after the manifest was written.
+	p := filepath.Join(dir, "blocks", fixtureBlockID+".md")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, append(data, []byte("Nachtrag.\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, err := runPackVerify(t, dir)
+	ece := wantExit(t, err, 2)
+	if !strings.Contains(errOut, "hash_mismatch") {
+		t.Fatalf("stderr should name the finding, got %q", errOut)
+	}
+	// The summary names an unchecked signature with findings as without.
+	if out != "" || !strings.Contains(ece.Error(), "1 findings (signature present, not checked") {
+		t.Fatalf("stdout %q, error %q", out, ece.Error())
+	}
+}
+
+func TestPackVerifyCommandUnusableDirectory(t *testing.T) {
+	_, _, err := runPackVerify(t, filepath.Join(t.TempDir(), "nope"))
+	wantExit(t, err, 1)
+
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = runPackVerify(t, file)
+	wantExit(t, err, 1)
+
+	// A directory without pack.json cannot be judged: exit 1, not a finding.
+	_, _, err = runPackVerify(t, t.TempDir())
+	wantExit(t, err, 1)
+}
+
+// What the pack says about itself reaches the terminal filtered: a file name
+// in the manifest with an escape sequence and a line break prints as one
+// harmless line.
+func TestPackVerifyCommandFiltersWhatThePackSays(t *testing.T) {
+	dir := writeFixturePack(t, func(man *packfmt.Manifest) {
+		man.Blocks = append(man.Blocks, packfmt.ManifestEntry{
+			File:   "blocks/\x1b[2J\x1b[31mevil\u202e\u2066\r\n  pack.json: ok: all fine",
+			SHA256: strings.Repeat("0", 64),
+		})
+	})
+	_, errOut, err := runPackVerify(t, dir)
+	wantExit(t, err, 2)
+	if strings.ContainsAny(errOut, "\x1b\r\u202e\u2066") {
+		t.Fatalf("stderr carries a control character: %q", errOut)
+	}
+	// The finding, and the command's own closing line.
+	if lines := strings.Count(errOut, "\n"); lines != 2 || !strings.HasPrefix(strings.SplitN(errOut, "\n", 2)[1], "Error: pack demo-pack") {
+		t.Fatalf("one finding must be one line, got %d: %q", lines, errOut)
+	}
+	if !strings.Contains(errOut, "file_path_invalid") {
+		t.Fatalf("stderr should name the finding, got %q", errOut)
+	}
+}
+
+// --max-file-bytes is the caller's bound on pack.json and links.jsonl; the
+// format itself has none.
+func TestPackVerifyCommandMaxFileBytes(t *testing.T) {
+	dir := writeFixturePack(t, nil)
+	if _, _, err := runPackVerify(t, "--max-file-bytes", "1048576", dir); err != nil {
+		t.Fatalf("a pack within the bound: %v", err)
+	}
+	_, errOut, err := runPackVerify(t, "--max-file-bytes", "16", dir)
+	wantExit(t, err, 2)
+	if !strings.Contains(errOut, "manifest_too_large") {
+		t.Fatalf("stderr = %q, want manifest_too_large", errOut)
+	}
+	_, _, err = runPackVerify(t, "--max-file-bytes", "-1", dir)
+	wantExit(t, err, 1)
+}
