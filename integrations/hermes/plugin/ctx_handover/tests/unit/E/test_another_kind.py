@@ -208,7 +208,8 @@ def test_folder_what_somebody_put_in_the_place_of_one(trip, tmp_path, monkeypatc
     assert tree_digest(t.a / "data") == before and (t.a / "w.txt").read_text() == "one\n"
 
 
-def test_git_a_folder_somebody_put_in_the_place_of_a_tracked_database(trip, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("what", ["a folder", "a link", "a text"])
+def test_git_what_somebody_put_in_the_place_of_a_tracked_database(trip, tmp_path, what):  # noqa: F811
     """It stays, and nobody sees from it that a database was there. The message names the version from before, with its
     log."""
     case = _Case(trip, REPO, tmp_path, "both", tracked=True)
@@ -216,8 +217,24 @@ def test_git_a_folder_somebody_put_in_the_place_of_a_tracked_database(trip, tmp_
     ((_, forward, inverse),) = t.prepare_back().commit_steps()
     forward()
     case.db.unlink()
-    _put(t.a, {"data/app.db/mine": "mine\n"})
+    Path(f"{case.db}-wal").unlink()
+    mine = {"a folder": {"data/app.db/mine": "mine\n"}, "a link": {"data/app.db": "-> ../w.txt"}}
+    _put(t.a, mine.get(what, {"data/app.db": "mine\n"}))
+    kept = {k: v for k, v in tree_digest(t.a / "data").items() if k.startswith(b"app.db")}
     told = _outcome(inverse) or ""
     assert "before/data/app.db" in told and "before/data/app.db-wal" in told, told
     (saved,) = (p for p in case.here.rglob("before/data/app.db"))
-    assert _rows(saved, tmp_path) == case.before and (case.db / "mine").read_text() == "mine\n"
+    assert _rows(saved, tmp_path) == case.before and kept.items() <= tree_digest(t.a / "data").items()
+
+
+def test_folder_a_folder_somebody_put_in_the_place_of_a_log(trip, tmp_path):  # noqa: F811
+    """The log is the same on both sides, so the step has nothing to do with it but to take it along."""
+    way = _Kinds(trip, tmp_path, FOLDER, False, DB, {"data/app.db": "-> ../w.txt"})
+    t = way.ready(1)
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    forward()
+    (t.a / "data/app.db-wal").unlink()
+    _put(t.a, {"data/app.db-wal/mine": "mine\n"})
+    for _ in range(2):
+        assert "from before" in (_outcome(inverse) or "")
+        assert (t.a / "data/app.db-wal/mine").read_text() == "mine\n"

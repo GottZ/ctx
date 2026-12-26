@@ -313,7 +313,9 @@ def take(parts: Collection[Part]) -> bytes | None:
     try:
         for p in logs:
             if stop is None and not os.path.lexists(p.slot):
-                stop = p.path  # unless it is there: its program has just closed the database
+                stop = p.path  # unless it is there, the same: its program has just closed the database, or wrote to it
+                if _changed(p.place, p.was):
+                    continue
                 with companions.gone():
                     if not _link(p.place, p.slot):
                         _copy(p.place, p.slot)

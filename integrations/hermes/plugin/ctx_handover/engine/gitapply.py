@@ -2908,7 +2908,6 @@ def _save_originals(
     step = companions.groups(repo, _step(git, [], base, item, cwd=repo, spec=spec, env=alt))
     own = {path: one for path, one in own.items() if one in step.values()}  # not one this machine keeps for itself
     stay = {own[path] for path in companions.databases(repo, own)}
-    now = {path: _lstat(os.path.join(os.fsencode(repo), path)) for path in own}
 
     def write(path: bytes, oid: bytes) -> Path:
         target = Path(state.tmp) / "before" / os.fsdecode(path)
@@ -2919,10 +2918,10 @@ def _save_originals(
                 fh.write(chunk)
         return target
 
-    # an empty file or a folder does not say it: only the version from before does
-    unsure = {path for path, at in now.items() if at is not None and (not at.st_size or stat.S_ISDIR(at.st_mode))}
-    there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay or unsure - changes.keys() else {}
-    for path in sorted(path for path in unsure - changes.keys() if there.get(path, (b"",))[0] in _PLAIN):
+    # what lies there now may be a database that is about to be made, or anything else: the version from before says it
+    unsure = {path for path, one in own.items() if one not in stay} - changes.keys()
+    there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay or unsure else {}
+    for path in sorted(path for path in unsure if there.get(path, (b"",))[0] in _PLAIN):
         target = write(path, there[path][1])
         if companions.is_database(target):
             stay.add(own[path])
