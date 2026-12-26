@@ -20,12 +20,13 @@ import (
 func TestShowHeadersInTheirForms(t *testing.T) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
-	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (pipeline, scopes, sensitivity, header_level, headers_withheld, stored_bytes, request_headers, headers)
-	  VALUES ('guard-verdict', ARRAY['private'], 'internal', 'no-credentials', ARRAY['Set-Cookie'], 0,
+	const id = "00000000-0000-4000-8000-085caf053700" // has "caf", which is a value below
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (id, pipeline, scopes, sensitivity, header_level, headers_withheld, stored_bytes, request_headers, headers)
+	  VALUES ($1, 'guard-verdict', ARRAY['private'], 'internal', 'no-credentials', ARRAY['Set-Cookie'], 0,
 	    '[{"method":"POST","target":"/old","headers":[["X-Raw",{"base64":"Y2Fm6Q=="}]],
 	       "answer":{"status":307,"headers":{"Location":["/new"],"Set-Cookie":null}}},
 	      {"method":"POST","target":"/new","headers":[["Host","h:1"]],"head_cut":true}]'::jsonb,
-	    '{"X-Mixed":[{"base64":"YQBi"},"plain"]}'::jsonb)`); err != nil {
+	    '{"X-Mixed":[{"base64":"YQBi"},"plain"]}'::jsonb)`, id); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -40,7 +41,8 @@ func TestShowHeadersInTheirForms(t *testing.T) {
 			t.Errorf("show misses %q:\n%s", part, out.String())
 		}
 	}
-	if strings.Contains(out.String(), "plain") || strings.Contains(out.String(), "caf") {
+	// Anywhere in the line but in the row's id.
+	if rest := strings.ReplaceAll(out.String(), id, ""); rest == out.String() || strings.Contains(rest, "plain") || strings.Contains(rest, "caf") {
 		t.Errorf("show without -content prints a header value:\n%s", out.String())
 	}
 	out.Reset()
