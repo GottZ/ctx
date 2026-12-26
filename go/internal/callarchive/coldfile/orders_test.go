@@ -1,34 +1,55 @@
 package coldfile
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 )
 
-// TestOrderTakes: what an order does not take, by the time, by the owner, by
-// the block.
-func TestOrderTakes(t *testing.T) {
+// TestArchiveRow: what an order goes by, read out of a row of a file as the
+// deletions read it out of the table.
+func TestArchiveRow(t *testing.T) {
 	at := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
-	g := Deletable{at: at, callStart: at.Add(-time.Minute), scopes: []string{"x", "y"}, owners: []string{"t1", ""}, noBlocks: true}
-	for _, c := range []struct {
-		o    scopeOrder
-		want bool
+	started := time.Date(2026, 12, 10, 0, 59, 59, 123456000, time.UTC)
+	for name, c := range map[string]struct {
+		columns  string
+		start    time.Time
+		noBlocks bool
 	}{
-		{scopeOrder{"scopes", []string{"x"}, "", at}, true},
-		{scopeOrder{"scopes", []string{"x"}, "", at.Add(-time.Second)}, false},
-		{scopeOrder{"scopes", []string{"x"}, "t1", at}, true},
-		{scopeOrder{"scopes", []string{"x"}, "t2", at}, false},
-		{scopeOrder{"scopes", []string{"y"}, "t2", at}, true},
-		{scopeOrder{"scopes", []string{"z"}, "", at}, false},
-		{scopeOrder{"scopes_without_blocks", []string{"x"}, "", at.Add(-time.Second)}, true},
-		{scopeOrder{"scopes_without_blocks", []string{"x"}, "", at.Add(-time.Hour)}, false},
+		"no block":                {`"block_ids": null, "decode": null`, at, true},
+		"no such column":          {`"pipeline": "pk"`, at, true},
+		"an empty list":           {`"block_ids": [], "decode": null`, at, false},
+		"a block":                 {`"block_ids": ["01a2b067-06d4-72f3-a7fc-1097ee4cfff9"]`, at, false},
+		"no start":                {`"block_ids": null, "decode": {"a": 1}`, at, true},
+		"a start of null":         {`"block_ids": null, "decode": {"call_started_at": null}`, at, true},
+		"a start":                 {`"block_ids": null, "decode": {"call_started_at": "2026-12-10T00:59:59.123456Z"}`, started, true},
+		"nanoseconds, rounded":    {`"block_ids": null, "decode": {"call_started_at": "2026-12-10T01:59:59.123456499+01:00"}`, started, true},
+		"nanoseconds, to above":   {`"block_ids": null, "decode": {"call_started_at": "2026-12-10T00:59:59.123455501Z"}`, started, true},
+		"a start nobody can read": {`"block_ids": null, "decode": {"call_started_at": "soon"}`, time.Time{}, false},
 	} {
-		if got := c.o.takes(&g); got != c.want {
-			t.Errorf("%+v takes %+v: %v", c.o, g, got)
+		var b bytes.Buffer
+		w, err := arcfile.NewWriter(&b, arcfile.Header{}, arcfile.WriterOptions{WindowBytes: 1 << 20})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	g.noBlocks = false
-	if (&scopeOrder{"scopes_without_blocks", []string{"x"}, "", at}).takes(&g) {
-		t.Error("an order for rows without a block takes one that shows some")
+		if err := w.Write(&arcfile.Row{Columns: json.RawMessage(`{"id": "` + uuid.NewString() + `", "created_at": "2026-12-10T01:00:00+00:00", "scopes": ["x"], ` + c.columns + `}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Close(nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := arcfile.Read(&b, arcfile.ReaderOptions{}, func(r *arcfile.Row) error {
+			if a := ArchiveRow(r); a.NoBlocks != c.noBlocks || !c.start.IsZero() && !a.CallStart.Equal(c.start) || !a.At.Equal(at) {
+				t.Errorf("%s: %+v", name, a)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -28,6 +28,10 @@ func (f packerFunc) Drop(_ context.Context, day time.Time) (*cold.Result, error)
 	return f(day, true)
 }
 
+func (packerFunc) Apply(context.Context, cold.ApplyRequest) (*cold.Applied, error) {
+	return nil, errors.New("not asked for")
+}
+
 func TestCallArchiveOffload(t *testing.T) {
 	h := NewManageHandler(nil, nil, nil, nil, nil, nil, nil, nil)
 	h.ownsHome = func(http.ResponseWriter, *http.Request) bool { return true }

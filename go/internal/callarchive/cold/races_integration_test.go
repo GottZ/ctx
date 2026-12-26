@@ -66,6 +66,16 @@ func TestPackChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop, _ := strconv.Atoi(os.Getenv("PACK_CHILD_STEP"))
+	if stop >= applying+inSettle {
+		res, err := Apply(context.Background(), Options{Pool: pool, Dir: os.Getenv("PACK_CHILD_DIR"), Memory: 64 << 20, test: testHooks{applied: func(n int, _ pgx.Tx) error {
+			if n == stop-applying {
+				fmt.Printf("\nat step %d\n", stop)
+				select {}
+			}
+			return nil
+		}}}, ApplyRequest{})
+		t.Fatalf("the child was not killed: %+v %v", res, err)
+	}
 	if stop > dropping {
 		res, err := Drop(context.Background(), Options{Pool: pool, Dir: os.Getenv("PACK_CHILD_DIR"), Memory: 64 << 20, test: testHooks{dropped: func(n int, _ pgx.Tx) error {
 			if n == stop-dropping {
@@ -96,6 +106,9 @@ const inPublish = -1
 
 // dropping and a step of Drop is what a child stops at that drops the day.
 const dropping = 100
+
+// applying and a step of a rewrite is what a child stops at that applies orders.
+const applying = 200
 
 type child struct {
 	cmd *exec.Cmd

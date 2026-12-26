@@ -661,24 +661,31 @@ func TestDroppedAndTheAnswerLost(t *testing.T) {
 	}
 }
 
-func testDroppedAndTheAnswerLost(t *testing.T, late time.Duration) {
-	f := newPackFixture(t)
-	ids := f.seed(t, 12)
-	f.pack(t, testHooks{})
-	var armed atomic.Bool
+// cutPool is a pool of cutConns.
+func (f *packFixture) cutPool(t *testing.T, armed *atomic.Bool) *pgxpool.Pool {
+	t.Helper()
 	cfg, err := pgxpool.ParseConfig(f.dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-		return &cutConn{Conn: c, armed: &armed}, err
+		return &cutConn{Conn: c, armed: armed}, err
 	}
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func testDroppedAndTheAnswerLost(t *testing.T, late time.Duration) {
+	f := newPackFixture(t)
+	ids := f.seed(t, 12)
+	f.pack(t, testHooks{})
+	var armed atomic.Bool
+	pool := f.cutPool(t, &armed)
 	o := f.options(testHooks{dropped: func(n int, _ pgx.Tx) error {
 		if n == 6 {
 			time.Sleep(late)

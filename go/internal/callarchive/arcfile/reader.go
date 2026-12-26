@@ -37,6 +37,9 @@ type reader struct {
 	rows   rowParser
 	visit  func(*Row) error
 	idx    *indexer
+	// begin runs before the first byte of a frame that is not the seal is read,
+	// end behind the last of a frame of rows; nil but in Rewrite.
+	begin, end func() error
 
 	version int // 0: the header is still to come
 	lineMax int64
@@ -64,6 +67,11 @@ func Read(src io.Reader, o ReaderOptions, visit func(*Row) error) (*Index, error
 		return nil, err
 	}
 	defer free()
+	return r.whole(src)
+}
+
+// whole reads src from its first byte to its last.
+func (r *reader) whole(src io.Reader) (*Index, error) {
 	r.src, r.idx = newFrameSource(src, r.window), newIndexer(r.limit)
 	if err := r.run(); err != nil {
 		return nil, readError(err, r.frameNo, r.src.off, r.lineNo)
@@ -105,7 +113,7 @@ func (r *reader) run() error {
 		sealed, err := r.src.next()
 		switch {
 		case errors.Is(err, io.EOF):
-			return r.end()
+			return r.atEnd()
 		case err != nil && r.version == 0:
 			return fmt.Errorf("%w: %w", ErrFormat, err)
 		case r.sealed:
@@ -127,8 +135,8 @@ func (r *reader) run() error {
 	}
 }
 
-// end judges a stream that ends at the boundary of a frame.
-func (r *reader) end() error {
+// atEnd judges a stream that ends at the boundary of a frame.
+func (r *reader) atEnd() error {
 	switch {
 	case r.version == 0:
 		return fmt.Errorf("%w: empty", ErrFormat)
@@ -155,6 +163,11 @@ func (r *reader) frame() error {
 	}
 	if r.version == 1 {
 		return errors.New("a second frame in a version 1 file")
+	}
+	if r.begin != nil {
+		if err := r.begin(); err != nil {
+			return err
+		}
 	}
 	f := Frame{Offset: r.src.off}
 	if err := r.dec.Reset(r.src); err != nil {
@@ -195,7 +208,10 @@ func (r *reader) frame() error {
 		return nil
 	}
 	f.Bytes = r.src.off - f.Offset
-	return r.idx.frame(f)
+	if err := r.idx.frame(f); err != nil || r.end == nil {
+		return err
+	}
+	return r.end()
 }
 
 // readLine returns the next line of the frame with its newline, valid until
@@ -250,6 +266,7 @@ func (r *reader) line(line []byte, f *Frame) (isRow bool, err error) {
 		return true, err
 	}
 	if r.visit != nil {
+		row.line = line
 		if err := r.visit(row); err != nil {
 			return true, visitError{err}
 		}

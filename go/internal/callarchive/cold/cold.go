@@ -4,7 +4,8 @@
 // catalog (migration 216) as "packed"; every row stays in the table. Drop reads
 // that file whole once more and takes the day out of the table; its rows are in
 // the file alone from then on, and the catalog says "cold". So a row is at any
-// time in the table, or in a file that is cold.
+// time in the table, or in a file that is cold. A third step reaches the rows that
+// were deleted since: Apply takes them out of the files, on command alone.
 //
 // # Packing
 //
@@ -27,7 +28,8 @@
 // and the catalog without a published file. The names of what it left in the
 // directory follow from the attempt's catalog row, and exactly those files are
 // removed by the next run before it begins, or by Tidy, which ctxd calls at its
-// start and before each run of the archive's janitor. Until then the file of
+// start and before each run of the archive's janitor; except that a finished file
+// stays when the table has no row of its day (onlyCopy). Until then the file of
 // step 3 can be read and holds rows that are deleted meanwhile, so deletions
 // and the report say that it is there (internal/store).
 //
@@ -51,16 +53,49 @@
 // between steps 1 and 4 starts Drop anew. A file found damaged or gone is
 // entered as that, and its day stays in the table.
 //
+// # Applying erasure orders
+//
+// A deletion does not reach a file. It leaves an order that names the file
+// (internal/store/call_archive_erasure.go), and Apply writes the file anew
+// without the rows that its open orders take: the next generation, under a name of
+// its own. The file is the only source, never the table, which is empty after a
+// restore. A packed file is written anew as a cold one is: it holds the deleted
+// rows as well, and afterwards it holds what the table has again, so a drop finds
+// nothing missing that an order would have to explain.
+//
+//  1. the file is read whole and held against the catalog, and the orders that
+//     are open now are asked about every row. No row goes: the orders are applied,
+//     the file stays. Every row goes: there will be no file, and the state becomes
+//     empty
+//  2. the attempt's id goes into the file's catalog row; the state stays
+//  3. the file is read again and written to a temporary name: a frame without a row
+//     that goes is copied as it stands, of any other the lines that stay are
+//     compressed anew, not one of them changed
+//  4. fsync, the final name, fsync of the directory
+//  5. the new file is read back from the disk: every row that stays is there, in its
+//     place and byte for byte, no order takes any, and there is no other
+//  6. the index goes beside the file
+//  7. the transaction: the erase lock, then the file's catalog row; the row gets the
+//     new generation and its index, the old file becomes replaced, and exactly the
+//     orders of step 1 are applied. One that came since stays open
+//  8. the old file is removed, after the COMMIT
+//
+// So the catalog has one valid generation at any time. What a stopped run left, a
+// new file before the COMMIT or the old one after it, is removed as the files of a
+// stopped packing are. The transaction runs on the session that holds the run
+// lock: once another run has that lock, no COMMIT of this one can come any more.
+//
 // # Two locks
 //
 // The run lock ("ctx:archive-cold-run") belongs to the session of a
-// connection and lasts for the run: one instance packs or drops at a time. If the
-// connection ends, the lock is free, and the run it belonged to stops. Should it
+// connection and lasts for the run: one instance packs, drops or applies orders at
+// a time. If the connection ends, the lock is free, and the run it belonged to stops. Should it
 // go on for a moment, it does so under its own attempt id, which is in the names
 // of its files and which step 6 looks for in the catalog.
 //
-// The erase lock ("ctx:archive-erase") belongs to the publishing and to the
-// dropping transaction, exclusively. Every deletion of archive rows holds it, shared, from before
+// The erase lock ("ctx:archive-erase") belongs to the publishing, to the
+// dropping and to the applying transaction, exclusively. Every deletion of archive
+// rows holds it, shared, from before
 // its first look at the rows to its commit
 // (internal/store/call_archive_erasure.go). So a deletion lies wholly before the
 // publication, and then the file has rows the table has not and is written
@@ -117,6 +152,10 @@ type testHooks struct {
 	// set: 4 under the erase lock and the chunk's, 5 when the chunk is dropped, 6
 	// with everything done but the COMMIT; 7 comes after it.
 	dropped func(n int, tx pgx.Tx) error
+	// applied runs when step n of a rewrite has ended (rewrite.next); within its
+	// transaction, tx is set: inSettle under the erase lock and the row's, 7 with
+	// everything done but the COMMIT; 8 comes after it.
+	applied func(n int, tx pgx.Tx) error
 	// disk wraps what the run does to its directory.
 	disk func(disk) disk
 }
@@ -134,6 +173,16 @@ func (h testHooks) dropStep(n int, tx pgx.Tx) error {
 	}
 	return h.dropped(n, tx)
 }
+
+func (h testHooks) applyStep(n int, tx pgx.Tx) error {
+	if h.applied == nil {
+		return nil
+	}
+	return h.applied(n, tx)
+}
+
+// inSettle is the step within the transaction of a rewrite, before it writes.
+const inSettle = -1
 
 // Refusal is a run that was not begun, or not ended, for a reason an operator
 // can act on. The table is as it was.

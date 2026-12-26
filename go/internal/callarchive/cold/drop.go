@@ -24,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/callarchive/rows"
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // dropWithin is what the dropping transaction may take up to its COMMIT, the
@@ -111,7 +112,7 @@ func (r *run) dropRound(ctx context.Context, have *Result) (stats *DropStats, er
 	if err != nil {
 		return stats, err
 	}
-	if err := noDump(ctx, r.Pool); err != nil {
+	if err := noDump(ctx, r.Pool, dumpFails); err != nil {
 		return stats, err
 	}
 	began := time.Now()
@@ -158,23 +159,27 @@ func (r *run) dropRound(ctx context.Context, have *Result) (stats *DropStats, er
 	return stats, err
 }
 
-// noDump refuses while a pg_dump of this database runs: it has read the list of
-// the chunks and fails when one of them is gone before it gets there.
-func noDump(ctx context.Context, q pgxdb.Rower) error {
+// noDump refuses while a pg_dump of this database runs; why says what it would do
+// to that.
+func noDump(ctx context.Context, q pgxdb.Rower, why string) error {
 	var dumps bool
 	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'pg_dump')`).Scan(&dumps); err != nil {
 		return fmt.Errorf("call archive: is a dump running: %w", err)
 	}
 	if dumps {
-		return busy("a pg_dump of this database is running and would fail over a day that leaves the table; ask again when it is done")
+		return busy("a pg_dump of this database is running and %s; ask again when it is done", why)
 	}
 	return nil
 }
 
+// dumpFails: a dump has read the list of the chunks, and fails when one of them is
+// gone before it gets there.
+const dumpFails = "would fail over a day that leaves the table"
+
 // readFile is step 1: it reads the day's file whole and returns its rows, and
 // of those that the table does not have what an order would go by. What is
 // wrong with the file goes into the catalog.
-func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow, map[uuid.UUID]coldfile.Deletable, error) {
+func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow, map[uuid.UUID]store.ArchiveRow, error) {
 	inTable := map[uuid.UUID]bool{}
 	ids, err := r.Pool.Query(ctx, `SELECT t.id FROM context_call_archive t WHERE `+inRange, r.start, r.end)
 	if err != nil {
@@ -193,7 +198,7 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 		return nil, nil, refuse("%s: %v", r.place.dir, err)
 	}
 	defer func() { _ = f.Close() }()
-	inFile, lost := map[uuid.UUID]fileRow{}, map[uuid.UUID]coldfile.Deletable{}
+	inFile, lost := map[uuid.UUID]fileRow{}, map[uuid.UUID]store.ArchiveRow{}
 	r.columns = map[string]bool{}
 	idx, err := arcfile.Read(f, arcfile.ReaderOptions{Memory: r.Memory}, func(row *arcfile.Row) error {
 		if err := ctx.Err(); err != nil {
@@ -209,7 +214,7 @@ func (r *run) readFile(ctx context.Context, have *Result) (map[uuid.UUID]fileRow
 		}
 		inFile[id] = fileRow{content: sum}
 		if !inTable[id] {
-			lost[id] = coldfile.DeletableOf(row)
+			lost[id] = coldfile.ArchiveRow(row)
 		}
 		return nil
 	})
@@ -328,23 +333,18 @@ func (r *run) compare(ctx context.Context, inFile map[uuid.UUID]fileRow) (same i
 }
 
 // named is step 3: every row of lost has to be one that an open order for the
-// file takes, by the words of the deletion that wrote it (migration 216, "THE
-// ORDERS"). Orders and their targets are never taken back, so what is named now
-// is named for good.
-func (r *run) named(ctx context.Context, have *Result, lost map[uuid.UUID]coldfile.Deletable) error {
+// file takes, by the words of the deletion that wrote it (store.ArchiveOrders).
+func (r *run) named(ctx context.Context, have *Result, lost map[uuid.UUID]store.ArchiveRow) error {
 	if len(lost) == 0 {
 		return nil
 	}
-	var orders *coldfile.Orders
-	if err := pgxdb.Read(ctx, r.Pool, pgxdb.At("call archive: orders"), func(tx pgx.Tx) (err error) {
-		orders, err = coldfile.OrdersOf(ctx, tx, have.ID)
-		return err
-	}); err != nil {
+	orders, err := store.OpenArchiveOrders(ctx, r.Pool, have.ID, have.Generation)
+	if err != nil {
 		return err
 	}
 	unnamed, example := 0, uuid.UUID{}
 	for id, g := range lost {
-		if !orders.Names(g) {
+		if len(orders.Taking(g)) == 0 {
 			unnamed, example = unnamed+1, id
 		}
 	}
@@ -420,7 +420,7 @@ func lockDay(ctx context.Context, locks *record.Locks, have *Result, c chunk) er
 // takeOut drops the chunk, with every lock held, puts back what no file has and
 // enters the state.
 func (r *run) takeOut(ctx context.Context, tx pgx.Tx, locks *record.Locks, have *Result, c chunk, inFile map[uuid.UUID]fileRow, same int, stats *DropStats) error {
-	if err := noDump(ctx, tx); err != nil {
+	if err := noDump(ctx, tx, dumpFails); err != nil {
 		return err
 	}
 	late, ids, missing, err := r.lateIn(ctx, tx, inFile, same)

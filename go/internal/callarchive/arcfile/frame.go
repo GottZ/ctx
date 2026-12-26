@@ -41,6 +41,8 @@ type frameSource struct {
 	br  *bufio.Reader
 	sum hash.Hash // over every byte handed out
 	off int64
+	// tee gets every byte handed out as well; nil: nobody.
+	tee io.Writer
 
 	maxWindow uint64
 	window    uint64 // of the current frame
@@ -108,6 +110,11 @@ func (s *frameSource) Read(p []byte) (int, error) {
 	n, err := s.br.Read(p[:min(len(p), s.left)])
 	s.took(p[:n])
 	s.left -= n
+	if s.tee != nil {
+		if _, terr := s.tee.Write(p[:n]); terr != nil {
+			return 0, visitError{terr} // the target's, and nothing is wrong with the file
+		}
+	}
 	return n, noEOF(err)
 }
 

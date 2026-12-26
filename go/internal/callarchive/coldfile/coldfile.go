@@ -2,7 +2,7 @@
 // that are in no table any more and in a .ctxarc file alone
 // (internal/callarchive/cold takes them there). It says which there are (List),
 // reads one whole and checks it (Dir.Read), and says which of its rows are
-// deleted (Orders). It writes nothing.
+// deleted (Deleted, by the orders of internal/store). It writes nothing.
 //
 // # Which copy counts
 //

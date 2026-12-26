@@ -92,7 +92,7 @@ type ManageHandler struct {
 	// overview feeds overview-rebuild-start (A2-Gate der Scharfschaltung).
 	// Wired via SetOverviewController (server.go); nil ⇒ the action answers 503.
 	overview OverviewController
-	// archivePacker feeds call-archive-offload (#698). Wired via
+	// archivePacker feeds call-archive-offload and -apply (#698). Wired via
 	// SetCallArchivePacker when archive.cold_dir is set; nil ⇒ 503.
 	archivePacker CallArchivePacker
 	// modelAliases / aliasCeilings feed the model-alias-* actions (W02-04):

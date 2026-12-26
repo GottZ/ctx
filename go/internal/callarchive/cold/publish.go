@@ -22,6 +22,12 @@ import (
 // ids is what costs, and here it costs no deletion its time: the publishing
 // transaction then changes no indexed column.
 func enterIndex(ctx context.Context, pool *pgxpool.Pool, a attempt, idx *arcfile.Index) error {
+	return setIndex(ctx, pool, a, idx, ` WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing'`)
+}
+
+// setIndex writes the index of the file that a wrote. tail is what else the
+// statement sets, and its condition: exactly the row of a.
+func setIndex(ctx context.Context, db pgxdb.Execer, a attempt, idx *arcfile.Index, tail string) error {
 	scopes := map[string]map[string]int64{}
 	for _, s := range idx.Scopes {
 		if scopes[s.Scope] == nil {
@@ -37,13 +43,12 @@ func enterIndex(ctx context.Context, pool *pgxpool.Pool, a attempt, idx *arcfile
 	if err != nil {
 		return fmt.Errorf("call archive: checksum: %w", err)
 	}
-	tag, err := pool.Exec(ctx, `UPDATE context_call_archive_cold SET
+	tag, err := db.Exec(ctx, `UPDATE context_call_archive_cold SET
 	   format_version = $3, ctx_version = NULLIF($4, ''), migration = $5, file_sha256 = $6, file_bytes = $7, plain_bytes = $8,
 	   rows = $9, first_row = $10, last_row = $11,
 	   scopes = $12, tenants = $13, pipelines = $14, sensitivities = $15, api_keys = $16, consumers = $17, block_ids = $18,
 	   rows_without_scope = $19, rows_without_tenant = $20, rows_without_pipeline = $21, rows_without_sensitivity = $22,
-	   rows_without_block_ids = $23, rows_without_log = $24, rows_without_caller = $25
-	 WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing'`,
+	   rows_without_block_ids = $23, rows_without_log = $24, rows_without_caller = $25`+tail,
 		a.archive, a.id, idx.File.Version, idx.CtxVersion, idx.Migration, sum, idx.File.Bytes, idx.File.PlainBytes,
 		idx.Rows, idx.FirstRow, idx.LastRow,
 		scopes, idx.Tenants, idx.Pipelines, idx.Sensitivities, idx.APIKeys, idx.Consumers, idx.BlockIDs,

@@ -55,10 +55,13 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"blocks-classify-status", "", tierServerAdmin, "handleBlocksClassifyStatus"},
 	{"blocks-dates-start", "", tierServerAdmin, "handleBlocksDatesStart"},
 	{"blocks-dates-status", "", tierServerAdmin, "handleBlocksDatesStatus"},
+	// call-archive-apply (#698): it rewrites files that hold every tenant's calls.
+	{"call-archive-apply", "", tierServerAdmin, "handleCallArchiveApply"},
 	// call-archive-clear (#677): own tenant or owned scope, by the purge's
 	// reader rule; a server-admin any.
 	{"call-archive-clear", "", tierTenantAdmin, "handleCallArchiveClear"},
-	// call-archive-offload (#698): a file holds every tenant's calls.
+	// call-archive-offload and -offline (#698): a file holds every tenant's calls.
+	{"call-archive-offline", "", tierServerAdmin, "handleCallArchiveOffline"},
 	{"call-archive-offload", "", tierServerAdmin, "handleCallArchiveOffload"},
 	// call-archive-report (#698): the files name every tenant in them.
 	{"call-archive-report", "", tierServerAdmin, "handleCallArchiveReport"},
@@ -203,8 +206,9 @@ var manageActionFixture = []manageActionFixtureRow{
 // keyset-provision of Achse 02 C-3, the three embed model register actions of
 // harrier wave 1, embed-migration-calibrate of migration 202,
 // embed-migration-serving of #669, call-archive-clear of #677, the two date
-// pass actions of #451 and call-archive-report and call-archive-offload of #698; three actions carry two rows for their two
-// data shapes).
+// pass actions of #451 and call-archive-report, call-archive-offload,
+// call-archive-apply and call-archive-offline of #698; three actions carry two
+// rows for their two data shapes).
 func fixtureActionNames() map[string]struct{} {
 	names := make(map[string]struct{}, len(manageActionFixture))
 	for _, row := range manageActionFixture {
@@ -213,14 +217,14 @@ func fixtureActionNames() map[string]struct{} {
 	return names
 }
 
-// TestManageActionFixture_Shape guards the fixture itself: 127 distinct actions
-// in 130 rows, alphabetically ordered so a merge conflict is a real conflict.
+// TestManageActionFixture_Shape guards the fixture itself: 129 distinct actions
+// in 132 rows, alphabetically ordered so a merge conflict is a real conflict.
 func TestManageActionFixture_Shape(t *testing.T) {
-	if got := len(manageActionFixture); got != 130 {
-		t.Fatalf("fixture rows = %d, want 130 (127 actions, three of them twice)", got)
+	if got := len(manageActionFixture); got != 132 {
+		t.Fatalf("fixture rows = %d, want 132 (129 actions, three of them twice)", got)
 	}
-	if got := len(fixtureActionNames()); got != 127 {
-		t.Fatalf("fixture actions = %d, want 127", got)
+	if got := len(fixtureActionNames()); got != 129 {
+		t.Fatalf("fixture actions = %d, want 129", got)
 	}
 	for i := 1; i < len(manageActionFixture); i++ {
 		if manageActionFixture[i-1].action > manageActionFixture[i].action {

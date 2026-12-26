@@ -67,8 +67,9 @@ const publishedFile = `c.state IN ('packed', 'cold')`
 // names it. While the run goes on, that is right: before it publishes the file it
 // finds the deleted rows missing in the table and writes it anew. When it was
 // stopped, its file can be whole, readable and full of deleted rows until it is
-// removed (internal/callarchive/cold, Tidy). The catalog cannot tell the two
-// apart, so a deletion and the report say of either that it is there.
+// removed (internal/callarchive/cold, Tidy; by an operator, when the table has no
+// row of its day any more). The catalog cannot tell the two apart, so a deletion
+// and the report say of either that it is there.
 const openAttempt = `c.state = 'packing' AND c.attempt IS NOT NULL`
 
 // archiveDeletion is one deletion as its orders name it: a purge, a clear or a
