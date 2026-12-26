@@ -67,7 +67,8 @@ type run struct {
 	columns    map[string]bool // Drop: those that the rows of the file have
 	closePlace func()
 	leftover   error                // of a rewrite, that could not be cleared
-	kept       map[time.Time]string // the finished files of stopped attempts that stay, by day
+	kept       []keptFile           // the finished files of stopped attempts that stay; nil: not all were looked at
+	owed       *bool                // the day was owed a file before the first attempt; nil: there was none yet
 	sums       map[uuid.UUID]rowSum // of the last attempt
 }
 
@@ -119,8 +120,10 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 	if err := r.open(ctx); err != nil {
 		return nil, err
 	}
-	if file, kept := r.kept[r.start]; kept {
-		return nil, refuse("an earlier packing run of %s has left the file %s, which can be the only copy of rows of that day (the log says how many) and stays until they are in the table again or somebody has removed it", r.start.Format(time.DateOnly), file)
+	for _, k := range r.kept {
+		if k.start.Equal(r.start) {
+			return nil, refuse("an earlier packing run of %s has left the file %s, which stays: %s. The day is not packed until these rows are in the table again or somebody has removed the file", r.start.Format(time.DateOnly), k.File, k.Reason)
+		}
 	}
 	if err := r.roomFor(size); err != nil {
 		return nil, err
@@ -133,6 +136,7 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		stats, err := r.attempt(ctx)
 		if errors.Is(err, errChanged) && ctx.Err() == nil {
 			if n > 1 && !missesSome(before, r.sums) {
+				r.forget(ctx)
 				return nil, refuse("the rows of %s keep changing while they are packed (%v)", r.start.Format(time.DateOnly), err)
 			}
 			continue
@@ -381,6 +385,9 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 		if err == nil {
 			return
 		}
+		// The next attempt follows at once (Pack), and the janitor must not find the day
+		// between the two as one that nobody packs.
+		a.owed = a.owed || errors.Is(err, errChanged) && ctx.Err() == nil
 		dctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
 		defer stop()
 		published, derr := discard(dctx, r.Pool, r.place, a)
@@ -392,8 +399,7 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 		}
 	}()
 
-	if _, err := r.Pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state, attempt)
-	  VALUES ($1::uuid, $2, $3, $4, 'packing', $5::uuid)`, a.archive, r.start, r.end, a.part, a.id); err != nil {
+	if err := r.enter(ctx, &a); err != nil {
 		return stats, fmt.Errorf("call archive: enter the attempt: %w", err)
 	}
 	if err := r.test.step(1, a); err != nil {
@@ -453,6 +459,39 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 	}
 	stats.LockMS = held.Milliseconds()
 	return stats, r.test.step(6, a)
+}
+
+// owedSQL takes away the entry of a day that is owed a file (discard).
+const owedSQL = `DELETE FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = 1 AND state = 'packing' AND attempt IS NULL`
+
+// forget takes the entry back that an attempt has left for the next one of its run,
+// when there is none and the day was owed nothing before. If that fails, the day stays
+// in the table until it is packed.
+func (r *run) forget(ctx context.Context) {
+	if *r.owed {
+		return
+	}
+	if _, err := r.Pool.Exec(ctx, owedSQL, r.start, r.end); err != nil {
+		slog.Warn("call archive: a day that could not be packed counts as one that is still to be", "day", r.start.Format(time.DateOnly), "error", err)
+	}
+}
+
+// enter puts a into the catalog, in the place of the entry that another one has left
+// there for the day (discard).
+func (r *run) enter(ctx context.Context, a *attempt) error {
+	return pgxdb.Write(ctx, r.Pool, pgxdb.At("call archive: enter an attempt"), func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, owedSQL, r.start, r.end)
+		if err != nil {
+			return err
+		}
+		if owed := tag.RowsAffected() > 0; r.owed == nil {
+			r.owed = &owed
+		}
+		a.owed = *r.owed
+		_, err = tx.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state, attempt)
+		  VALUES ($1::uuid, $2, $3, $4, 'packing', $5::uuid)`, a.archive, r.start, r.end, a.part, a.id)
+		return err
+	})
 }
 
 func newID() string { return uuid.Must(uuid.NewV7()).String() }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"sync/atomic"
@@ -13,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/callarchive"
 )
 
 // janitorStats is the janitor's last run.
@@ -24,7 +27,8 @@ type janitorStats struct {
 	// and how many of them it read (the young and the changed ones).
 	chunks, chunksRead int
 	skipped            time.Time // the last drop that gave up behind a lock
-	daysKept           int
+	keptDays           []KeptDay // never changed in place, as the next
+	keptFiles          map[string]callarchive.KeptFile
 }
 
 // Run is the janitor loop: once at the start, then every JanitorEvery until
@@ -51,7 +55,13 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 			}
 		}()
 		if r.opts.Tidy != nil {
-			if err := r.opts.Tidy(ctx); err != nil {
+			kept, err := r.opts.Tidy(ctx)
+			if kept != nil {
+				r.jmu.Lock()
+				r.jstats.keptFiles = kept
+				r.jmu.Unlock()
+			}
+			if err != nil {
 				slog.Warn("call archive: what a stopped packing run left is still there, the next run tries again", "error", err)
 			}
 		}
@@ -104,11 +114,15 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	if !present {
 		return nil
 	}
-	held := false // something holds the archive: no more drops in this run
-	kept := map[time.Time]bool{}
+	held := false                  // something holds the archive: no more drops in this run
+	kept := map[time.Time]string{} // why
 	defer func() {
+		var days []KeptDay
+		for _, day := range slices.SortedFunc(maps.Keys(kept), time.Time.Compare) {
+			days = append(days, KeptDay{Day: day.UTC(), Reason: kept[day]})
+		}
 		r.jmu.Lock()
-		r.jstats.daysKept = len(kept)
+		r.jstats.keptDays = days
 		r.jmu.Unlock()
 	}()
 	if days := r.policy().RetentionDays; days > 0 {
@@ -138,13 +152,14 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		}
 		// The oldest day but the newest, and none whose rows came after its file:
 		// they are few, in no file, and nothing packs them yet. A packed day that
-		// has to stay ends the run: the next one in turn may be in no file.
+		// has to stay ends the run, and one that is owed a file: the next one in turn
+		// may be in no file.
 		i := slices.IndexFunc(days, func(d archiveDay) bool { return d.file != fileLate })
 		if i < 0 || i >= len(days)-1 {
 			i = len(days) - 1
 		}
 		for _, d := range days[:max(i, 0)] {
-			kept[d.start] = true
+			kept[d.start] = lateRows
 		}
 		if i == len(days)-1 {
 			break

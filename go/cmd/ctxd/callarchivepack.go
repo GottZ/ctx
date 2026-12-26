@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/cold"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/config"
@@ -47,7 +48,7 @@ func wireCallArchivePacker(ctx context.Context, h *handler.ManageHandler, cfg *c
 // files whole, and that is the child's work.
 func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) record.Options {
 	if w, _ := callArchiveWorker(ctx, cfg); w != nil {
-		o.Tidy = func(ctx context.Context) error { return w.Tidy(ctx, o.Pool) }
+		o.Tidy = func(ctx context.Context) (map[string]callarchive.KeptFile, error) { return w.Tidy(ctx, o.Pool) }
 		o.DropPacked = func(ctx context.Context, day time.Time) error {
 			_, err := w.Drop(ctx, day)
 			return err

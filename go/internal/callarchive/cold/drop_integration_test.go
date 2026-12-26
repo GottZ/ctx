@@ -787,9 +787,10 @@ func TestDeletionsNameAStoppedAttempt(t *testing.T) {
 		t.Errorf("a question about other days: %+v %v", report, err)
 	}
 
-	if err := Tidy(ctx, f.options(testHooks{})); err != nil {
+	if _, err := Tidy(ctx, f.options(testHooks{})); err != nil {
 		t.Fatal(err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 	if got := *f.clear(t, "pk-b").ColdArchives; got != (store.ColdArchives{}) {
 		t.Errorf("afterwards: %+v", got)
@@ -806,8 +807,17 @@ func TestTidyKeepsWhatItCannotRemove(t *testing.T) {
 	f.exec(t, `UPDATE context_call_archive_stores SET retired_at = now()`)
 	old := f.dir
 	f.dir = testtree.Scratch(t)
-	if err := Tidy(context.Background(), f.options(testHooks{})); err != nil {
+	kept, err := Tidy(context.Background(), f.options(testHooks{}))
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, k := range kept {
+		if !strings.Contains(k.Reason, old) || k.Rows != nil || !slices.ContainsFunc(must(os.ReadDir(old)), func(e os.DirEntry) bool { return e.Name() == k.File }) {
+			t.Errorf("%+v", k)
+		}
+	}
+	if len(kept) != 1 {
+		t.Errorf("the files that stay: %v", kept)
 	}
 	if got := *f.clear(t, "pk-b").ColdArchives; got != (store.ColdArchives{Unpublished: 1}) {
 		t.Errorf("%+v, and the files are still in %s", got, old)
@@ -823,15 +833,19 @@ func TestTidyKeepsWhatItCannotRemove(t *testing.T) {
 func TestTidyLeavesARun(t *testing.T) {
 	f := newPackFixture(t)
 	f.seed(t, 12)
-	if err := Tidy(context.Background(), f.options(testHooks{})); err != nil {
-		t.Fatal(err)
+	if kept, err := Tidy(context.Background(), f.options(testHooks{})); err != nil || kept == nil {
+		t.Fatal(kept, err)
 	}
 	if _, err := os.Stat(filepath.Join(f.dir, markerName)); !os.IsNotExist(err) {
 		t.Errorf("Tidy used the directory: %v", err)
 	}
 	res := f.pack(t, testHooks{after: func(n int, _ attempt) error {
 		if n == 3 {
-			return Tidy(context.Background(), f.options(testHooks{}))
+			kept, err := Tidy(context.Background(), f.options(testHooks{}))
+			if kept != nil {
+				t.Errorf("it has not looked at the run's file, and says %v", kept)
+			}
+			return err
 		}
 		return nil
 	}})

@@ -2,6 +2,7 @@ package record
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -158,7 +159,7 @@ func TestBeginCountsARefusalUnderItsReason(t *testing.T) {
 	pol.Record = false
 	before := r.Stats()
 	r.Begin(callarchive.WithRefusal(ctx, callarchive.RefusedTenant), httpx.WireOpenAIEmbed, "/", []byte("{}"))
-	if r.Stats() != before {
+	if !reflect.DeepEqual(r.Stats(), before) {
 		t.Error("recording off counted a refusal")
 	}
 }

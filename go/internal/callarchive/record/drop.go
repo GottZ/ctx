@@ -63,7 +63,7 @@ func Waited(err error) bool {
 type archiveDay struct {
 	start, end time.Time
 	chunk      string // the table of the day, quoted
-	file       string // "", filePacked or fileLate
+	file       string // "", filePacked, fileLate or fileOwed
 }
 
 const (
@@ -72,22 +72,28 @@ const (
 	// fileLate: a file holds the day, or orders took every row of it, and what the
 	// table has came after it.
 	fileLate = "late"
+	// fileOwed: a packing of the day is at work, or was stopped, and no file that the
+	// catalog knows has the day. The table is what is left of it, or nearly: a file
+	// that a stopped run has finished can be there, with rows that the table has not,
+	// and without some that it has. A day can come here from a file as well, by way of
+	// a dump that was taken while it was packed (cold, onlyHere).
+	fileOwed = "owed"
 
-	// publishedOfSQL is what the files of the range [$1, $2) are. An expired one was
+	// filesOfSQL is what the catalog has of the range [$1, $2). An expired file was
 	// given up, and its day counts as one without. An empty one has no file either,
-	// but the rows that came after it are in none, as before its last row went.
-	publishedOfSQL = `SELECT CASE WHEN bool_or(f.state = 'packed') THEN 'packed' ELSE 'late' END
-  FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND f.state IN ('packed', 'cold', 'empty') HAVING count(*) > 0`
+	// but the rows that came after it are in none, as before its last row went. Of the
+	// parts behind the first a packing entry is only a note of late rows.
+	filesOfSQL = `SELECT CASE WHEN bool_or(f.state = 'packed') THEN 'packed' WHEN bool_or(f.state <> 'packing') THEN 'late' ELSE 'owed' END
+  FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND (f.state IN ('packed', 'cold', 'empty') OR f.state = 'packing' AND f.part = 1) HAVING count(*) > 0`
 	daysSQL = `SELECT c.range_start, c.range_end, format('%%I.%%I', c.chunk_schema, c.chunk_name), coalesce((%s), '') FROM timescaledb_information.chunks c
  WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' ORDER BY c.range_end`
 )
 
-// archiveDays lists the archive's chunks, oldest first. A day the packer works
-// on has no file yet: it counts as one without.
+// archiveDays lists the archive's chunks, oldest first.
 func archiveDays(ctx context.Context, pool *pgxpool.Pool, catalog bool) ([]archiveDay, error) {
 	file := `NULL::text`
 	if catalog {
-		file = fmt.Sprintf(publishedOfSQL, "c.range_start", "c.range_end")
+		file = fmt.Sprintf(filesOfSQL, "c.range_start", "c.range_end")
 	}
 	rows, err := pool.Query(ctx, fmt.Sprintf(daysSQL, file))
 	if err != nil {
@@ -152,7 +158,7 @@ func (s strata) drop(d archiveDay) (lost int64) {
 // those that have to stay in kept. Behind something that holds the archive it
 // stops (held): the days after would wait for the same, and the next run is not
 // far.
-func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog bool, cutoff time.Time, kept map[time.Time]bool) (held bool, err error) {
+func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog bool, cutoff time.Time, kept map[time.Time]string) (held bool, err error) {
 	days, err := archiveDays(ctx, pool, catalog)
 	if err != nil {
 		return false, err
@@ -178,22 +184,28 @@ func (r *Recorder) dropAged(ctx context.Context, pool *pgxpool.Pool, catalog boo
 // days were listed (none of the three: nothing is wrong and nothing is waited
 // for).
 //
-// A day no file has goes as it is: that is what a retention and a limit mean.
+// A day nobody packed goes as it is: that is what a retention and a limit mean.
 // A packed day goes when its file has been read and found whole and holds every
 // row that goes (DropPacked), so nothing of it is lost. Rows that came after
 // the file of their day was read are in no file, and somebody wanted that day
-// kept: they stay until a release packs them.
-func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool, d archiveDay, lost strata, kept map[time.Time]bool) (dropped, held bool, err error) {
+// kept: they stay until a release packs them. So does a day whose packing has not
+// come to a file (fileOwed), until it has: nothing but a file that has been checked
+// takes a day out of the table that somebody wanted in one.
+func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool, d archiveDay, lost strata, kept map[time.Time]string) (dropped, held bool, err error) {
 	switch d.file {
-	case fileLate:
+	case fileLate, fileOwed:
 		// Nothing is left of them, for one after a deletion: then the chunk goes.
 		if dropped, err = r.dropEmpty(ctx, pool, d); err == nil && !dropped {
-			r.keep(ctx, d, errors.New("its rows came after the file of the day was read, and nothing packs them yet"), kept)
+			why := lateRows
+			if d.file == fileOwed {
+				why = "a packing run has it open, or was stopped and has left the day without a file that the catalog knows: pack it again (manage call-archive-offload), then it is dropped"
+			}
+			r.keep(ctx, d, errors.New(why), kept)
 			return false, false, nil
 		}
 	case filePacked:
 		if k := r.kept[d.start]; time.Now().Before(k.until) {
-			kept[d.start] = true
+			kept[d.start] = k.why
 			return false, false, nil
 		}
 		err = errors.New("this instance has no archive.cold_dir to check its file in")
@@ -207,7 +219,7 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 				return false, false, fmt.Errorf("call archive: janitor: late rows: %w", err)
 			}
 			if late {
-				kept[d.start] = true
+				kept[d.start] = lateRows
 			}
 		}
 	default:
@@ -241,24 +253,30 @@ func (r *Recorder) dropDay(ctx context.Context, pool *pgxpool.Pool, catalog bool
 	return true, false, nil
 }
 
+// lateRows is why a day stays whose file does not have what the table has of it.
+const lateRows = "its rows came after the file of the day was read, and nothing packs them yet"
+
 // keptDay is a day the janitor had to leave.
 type keptDay struct {
+	file  string // of the archiveDay
+	why   string
 	until time.Time     // no further try before
 	wait  time.Duration // what the last one was put off by
 }
 
-// keep enters a day that has to stay. To find that out again can take reading
-// a whole file, so each try puts the next one off for twice as long.
-func (r *Recorder) keep(ctx context.Context, d archiveDay, why error, kept map[time.Time]bool) {
-	kept[d.start] = true
-	k, again := r.kept[d.start]
-	k.wait = max(2*k.wait, r.opts.JanitorEvery)
-	k.until = time.Now().Add(k.wait)
-	r.kept[d.start] = k
-	level := slog.LevelWarn
-	if again && d.file == fileLate {
+// keep enters a day that has to stay. To find that out again takes reading a whole
+// file when it is packed, so each try puts the next one off for twice as long.
+func (r *Recorder) keep(ctx context.Context, d archiveDay, why error, kept map[time.Time]string) {
+	k, level := r.kept[d.start], slog.LevelWarn
+	switch d.file {
+	case filePacked:
+		k.wait = max(2*k.wait, r.opts.JanitorEvery)
+		k.until = time.Now().Add(k.wait)
+	case k.file:
 		level = slog.LevelDebug // nothing changes about it
 	}
+	k.file, k.why = d.file, why.Error()
+	r.kept[d.start], kept[d.start] = k, k.why
 	slog.Log(ctx, level, "call archive: a day is due to be dropped and stays in the table", "day", d.start, "reason", why)
 }
 
@@ -266,7 +284,8 @@ func (r *Recorder) keep(ctx context.Context, d archiveDay, why error, kept map[t
 const rowsOfSQL = `SELECT EXISTS (SELECT 1 FROM context_call_archive WHERE created_at >= $1 AND created_at < $2)`
 
 // dropEmpty drops the chunk of a day whose rows are in a file or deleted, if it
-// has none, and the catalog's entry for the rows that had come late.
+// has none, and the catalog's entry for the rows that had come late, or for a day
+// that was owed a file.
 func (r *Recorder) dropEmpty(ctx context.Context, pool *pgxpool.Pool, d archiveDay) (dropped bool, err error) {
 	var rows bool
 	if err := pool.QueryRow(ctx, rowsOfSQL, d.start, d.end).Scan(&rows); err != nil || rows {
@@ -314,7 +333,7 @@ const dropSQL = `SELECT count(*)::bigint FROM drop_chunks('context_call_archive'
 // dropUnpacked drops a day no file has, in a transaction of its own. With a
 // catalog of files it takes the erase lock first, as everything does that moves
 // a day: no deletion or report runs beside it, and the catalog is asked once
-// more, since the packer may have published the day meanwhile.
+// more, since a packer may have begun with the day meanwhile, or published it.
 func (r *Recorder) dropUnpacked(ctx context.Context, pool *pgxpool.Pool, catalog bool, d archiveDay) error {
 	return asBusy(pgxdb.Write(ctx, pool, pgxdb.At("call archive: janitor: drop"), func(tx pgx.Tx) error {
 		locks := NewLocks(tx)
@@ -322,12 +341,12 @@ func (r *Recorder) dropUnpacked(ctx context.Context, pool *pgxpool.Pool, catalog
 			if _, err := locks.Take(ctx, EraseLockSQL); err != nil {
 				return err
 			}
-			var published bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (`+fmt.Sprintf(publishedOfSQL, "$1", "$2")+`)`, d.start, d.end).Scan(&published); err != nil {
+			var wanted bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (`+fmt.Sprintf(filesOfSQL, "$1", "$2")+`)`, d.start, d.end).Scan(&wanted); err != nil {
 				return err
 			}
-			if published {
-				return fmt.Errorf("%w: the day was packed a moment ago", ErrBusy)
+			if wanted {
+				return fmt.Errorf("%w: a packing run has taken the day up a moment ago", ErrBusy)
 			}
 		}
 		if err := locks.Limit(ctx); err != nil {

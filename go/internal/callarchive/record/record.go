@@ -111,12 +111,13 @@ type Options struct {
 	JanitorEvery  time.Duration // janitor interval (defaultJanitorEvery)
 
 	// Tidy runs before each run of the janitor, the first one at the start:
-	// what a packing run that was stopped has left (cold.Tidy). DropPacked
+	// what a packing run that was stopped has left, and it returns the files that
+	// stay, by attempt; nil when it did not look (cold.Tidy). DropPacked
 	// takes the packed day that begins at day out of the table once its file
 	// is checked (cold.Worker.Drop); its error says why the day stays, ErrBusy
 	// for as long as something holds the archive. Both nil: this instance has
 	// no directory for the archive's files.
-	Tidy       func(ctx context.Context) error
+	Tidy       func(ctx context.Context) (map[string]callarchive.KeptFile, error)
 	DropPacked func(ctx context.Context, day time.Time) error
 }
 
@@ -181,9 +182,18 @@ type Stats struct {
 	LastDropSkipped *time.Time `json:"last_drop_skipped,omitempty"`
 	// DaysKept: days that were due at the janitor's last run and stay in the
 	// table, because the archive has a file of them that did not pass its check
-	// or cannot be read by this instance, or because their rows came after it
+	// or cannot be read by this instance, because their rows came after it, or
+	// because they were to be packed and no file that the catalog knows has them
 	// (the log says which).
 	DaysKept int `json:"days_kept"`
+	// KeptDays are these days, oldest first, each with why it stays.
+	KeptDays []KeptDay `json:"kept_days,omitempty"`
+}
+
+// KeptDay is a day that is due and stays in the table.
+type KeptDay struct {
+	Day    time.Time `json:"day"`
+	Reason string    `json:"reason"`
 }
 
 type counters struct {
@@ -314,6 +324,18 @@ func CurrentStats() (Stats, bool) {
 	return r.Stats(), true
 }
 
+// KeptFiles are the finished files of stopped packing runs that the installed
+// recorder's janitor left where they are when it last looked, by attempt.
+func KeptFiles() map[string]callarchive.KeptFile {
+	r := current.Load()
+	if r == nil {
+		return nil
+	}
+	r.jmu.Lock()
+	defer r.jmu.Unlock()
+	return r.jstats.keptFiles
+}
+
 // Stats returns the counters and the janitor's last measurement.
 func (r *Recorder) Stats() Stats {
 	r.jmu.Lock()
@@ -339,7 +361,8 @@ func (r *Recorder) Stats() Stats {
 		Chunks:             j.chunks,
 		ChunksRead:         j.chunksRead,
 		DropsSkipped:       r.cnt.dropsSkipped.Load(),
-		DaysKept:           j.daysKept,
+		DaysKept:           len(j.keptDays),
+		KeptDays:           j.keptDays,
 	}
 	if !j.skipped.IsZero() {
 		k := j.skipped

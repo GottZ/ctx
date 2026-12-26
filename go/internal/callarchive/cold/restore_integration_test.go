@@ -146,7 +146,7 @@ func TestRestoredFromADumpOfAPacking(t *testing.T) {
 				}
 				log := logged(t)
 				for range 2 {
-					err := Tidy(ctx, Options{Pool: pool, Dir: f.dir, Memory: 64 << 20})
+					_, err := Tidy(ctx, Options{Pool: pool, Dir: f.dir, Memory: 64 << 20})
 					// The marker of the directory names the database it belongs to.
 					if (err != nil) != (how == "into a new database") {
 						t.Errorf("tidy: %v", err)
@@ -258,7 +258,7 @@ func TestRestoredBesideRowsOfTheDay(t *testing.T) {
 			}
 			log := logged(t)
 			for range 2 {
-				if err := Tidy(ctx, f.options(testHooks{})); err != nil {
+				if _, err := Tidy(ctx, f.options(testHooks{})); err != nil {
 					t.Error(err)
 				}
 				stays("after a tidy")
@@ -274,15 +274,16 @@ func TestRestoredBesideRowsOfTheDay(t *testing.T) {
 			}
 			// A command for the day itself does not take the attempt's place.
 			var no *Refusal
-			if _, err := Pack(ctx, f.options(testHooks{}), packDay); !errors.As(err, &no) || !strings.Contains(no.Reason, res.File) {
+			if _, err := Pack(ctx, f.options(testHooks{}), packDay); !errors.As(err, &no) || !strings.Contains(no.Reason, res.File) || !strings.Contains(no.Reason, fmt.Sprintf("%d of its %d rows", c.only, c.of)) {
 				t.Errorf("packing the day: %v", err)
 			}
 			stays("after a command for the day")
 
 			f.exec(t, `INSERT INTO context_call_archive SELECT * FROM kept.day ON CONFLICT DO NOTHING`)
-			if err := Tidy(ctx, f.options(testHooks{})); err != nil {
+			if _, err := Tidy(ctx, f.options(testHooks{})); err != nil {
 				t.Error(err)
 			}
+			f.takeOwed(t, 1)
 			f.nothingPacked(t)
 		})
 	}
@@ -414,8 +415,15 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 					o.Memory = -1
 				}
 				log := logged(t)
-				if err := Tidy(ctx, o); err != nil {
+				kept, err := Tidy(ctx, o)
+				if err != nil {
 					t.Error(err)
+				}
+				// What the report shows of it.
+				k, stays := kept[stopped.id]
+				if numbers := k.Rows != nil && k.RowsOnlyHere != nil; stays != (c.says != "") || len(kept) > 1 || stays && (k.File != stopped.file() || k.Reason == "" || k.CheckedAt.IsZero() ||
+					numbers == (c.says == "cannot be") || numbers && fmt.Sprintf("rows_only_here=%d rows=%d", *k.RowsOnlyHere, *k.Rows) != c.says) {
+					t.Errorf("the files that stay: %+v", kept)
 				}
 				if c.says != "" {
 					if got := f.files(t); !slices.Equal(got, files) || !slices.Equal(f.catalog(t), catalog) {
@@ -437,10 +445,11 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					if err := Tidy(ctx, o); err != nil {
+					if _, err := Tidy(ctx, o); err != nil {
 						t.Error(err)
 					}
 				}
+				f.takeOwed(t, 1)
 				f.nothingPacked(t)
 			})
 		}
@@ -494,24 +503,30 @@ func TestWorkerTidies(t *testing.T) {
 	ctx := context.Background()
 	f := newPackFixture(t)
 	none := &Worker{Argv: []string{filepath.Join(f.dir, "nope")}, Life: ctx}
-	if err := none.Tidy(ctx, f.pool); err != nil {
-		t.Errorf("with nothing left: %v", err)
+	if kept, err := none.Tidy(ctx, f.pool); err != nil || kept == nil || len(kept) != 0 {
+		t.Errorf("with nothing left: %v %v", kept, err)
 	}
 	f.exec(t, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), '2026-12-10Z', '2026-12-11Z', 'packing', gen_random_uuid())`)
-	if err := none.Tidy(ctx, f.pool); err == nil {
+	if _, err := none.Tidy(ctx, f.pool); err == nil {
 		t.Error("a child that cannot be started")
 	}
 	w := &Worker{Argv: []string{os.Args[0], "-test.run=^TestWorkerChild$"}, Life: ctx}
 	var no *Refusal
-	for mode, right := range map[string]func(error) bool{
-		"tidy":           func(err error) bool { return err == nil },
-		"something else": func(err error) bool { return errors.Is(err, errNoAnswer) },
-		"refuse":         func(err error) bool { return errors.As(err, &no) && no.Reason == "not today" },
-		"fail":           func(err error) bool { return err != nil && strings.Contains(err.Error(), "the reason") },
+	for mode, c := range map[string]struct {
+		right func(error) bool
+		kept  int // -1: it is not known
+	}{
+		"tidy":              {func(err error) bool { return err == nil }, 1},
+		"tidy beside a run": {func(err error) bool { return err == nil }, -1},
+		"tidy in part":      {func(err error) bool { return err != nil && err.Error() == "a rewrite is stuck" }, 1},
+		"something else":    {func(err error) bool { return errors.Is(err, errNoAnswer) }, -1},
+		"refuse":            {func(err error) bool { return errors.As(err, &no) && no.Reason == "not today" }, -1},
+		"fail":              {func(err error) bool { return err != nil && strings.Contains(err.Error(), "the reason") }, -1},
 	} {
 		t.Setenv("WORKER_CHILD", mode)
-		if err := w.Tidy(ctx, f.pool); !right(err) {
-			t.Errorf("%s: %v", mode, err)
+		kept, err := w.Tidy(ctx, f.pool)
+		if !c.right(err) || (kept == nil) != (c.kept < 0) || kept != nil && len(kept) != c.kept || c.kept > 0 && kept["a"].File != "f" {
+			t.Errorf("%s: %v %v", mode, kept, err)
 		}
 	}
 }
