@@ -5,7 +5,7 @@
 // sent past stays, muted, while it is unchanged.
 
 import type { ChatStore } from './store.svelte'
-import type { ChatMessage, FloorCheck } from './types'
+import type { ChatMessage, FloorCheck, StagedWriteInfo } from './types'
 
 /** One model call of a turn: a usage event, or a stored answer. */
 export interface Call {
@@ -54,6 +54,29 @@ export function floorText(f: FloorCheck | null): string | null {
     return 'Sensitivity floors unreadable: this chat goes only to backends that take credentials.'
   const one = f.results === 1
   return `${f.results} earlier tool result${one ? '' : 's'} from ${f.scopes?.join(', ')} ${one ? 'is' : 'are'} below today's floor (${f.floor}); this chat sends ${one ? 'it' : 'them'} at ${f.route}.`
+}
+
+// The higher of two levels. Not blocks/edit's sensitivityRank: importing it cuts
+// that module out of its page as a chunk of its own, for these four words.
+const LEVELS = ['public', 'internal', 'personal', 'credentials']
+const higher = (a: string, b: string): string => (LEVELS.indexOf(b) > LEVELS.indexOf(a) ? b : a)
+
+/** The level of a conversation, as the server keeps it: the highest of its stored messages and the turn in view. */
+export function conversationLevel(s: Pick<ChatStore, 'messages' | 'liveLevel'>): string {
+  return s.messages.reduce((level, m) => (m.seq > 0 ? higher(level, m.sensitivity) : level), s.liveLevel)
+}
+
+/**
+ * The level the confirm of a card stores its block at, and the level it would
+ * have without the conversation, '' when that raised nothing. The confirm reads
+ * the conversation's level again, so one that rose since the stage counts.
+ * Both are '' for a card that names no level (an update of an older release).
+ */
+export function cardLevel(staged: StagedWriteInfo, conversation: string): { level: string; without: string } {
+  if (!staged.sensitivity) return { level: '', without: '' }
+  const own = staged.sensitivity_without || staged.sensitivity
+  const level = higher(staged.sensitivity, conversation)
+  return { level, without: level === own ? '' : own }
 }
 
 /** What makes a warning the same one: the session and the check's facts. */

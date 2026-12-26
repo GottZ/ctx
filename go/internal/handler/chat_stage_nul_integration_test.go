@@ -54,23 +54,23 @@ func TestChatStageRefusesNUL(t *testing.T) {
 		field string
 	}{
 		{"store content", func() (string, error) {
-			_, rej, err := runner.StageWrite(actx, "learnings", "t", nul, nil, nil)
+			_, rej, err := runner.StageWrite(actx, chat.StageLevel{}, "learnings", "t", nul, nil, nil)
 			return rej, err
 		}, "content"},
 		{"store tag", func() (string, error) {
-			_, rej, err := runner.StageWrite(actx, "learnings", "t", "c", []string{nul}, nil)
+			_, rej, err := runner.StageWrite(actx, chat.StageLevel{}, "learnings", "t", "c", []string{nul}, nil)
 			return rej, err
 		}, "tags"},
 		{"store metadata", func() (string, error) {
-			_, rej, err := runner.StageWrite(actx, "learnings", "t", "c", nil, map[string]any{"source": nul})
+			_, rej, err := runner.StageWrite(actx, chat.StageLevel{}, "learnings", "t", "c", nil, map[string]any{"source": nul})
 			return rej, err
 		}, "metadata"},
 		{"update id", func() (string, error) {
-			_, rej, err := runner.StageUpdate(actx, "01a20000"+nul, nil, s("t"), nil, nil, nil)
+			_, rej, err := runner.StageUpdate(actx, chat.StageLevel{}, "01a20000"+nul, nil, s("t"), nil, nil, nil)
 			return rej, err
 		}, "id"},
 		{"update title", func() (string, error) {
-			_, rej, err := runner.StageUpdate(actx, "01a20000", nil, s(nul), nil, nil, nil)
+			_, rej, err := runner.StageUpdate(actx, chat.StageLevel{}, "01a20000", nil, s(nul), nil, nil, nil)
 			return rej, err
 		}, "title"},
 	}
@@ -125,10 +125,10 @@ func TestChatStageBooksIntent(t *testing.T) {
 		stage func(actx context.Context, i int) (*chat.StagedWrite, string, error)
 	}{
 		{"update", func(actx context.Context, i int) (*chat.StagedWrite, string, error) {
-			return runner.StageUpdate(actx, b.ID, nil, title(fmt.Sprintf("n519 chat budget %d", i)), nil, nil, nil)
+			return runner.StageUpdate(actx, chat.StageLevel{}, b.ID, nil, title(fmt.Sprintf("n519 chat budget %d", i)), nil, nil, nil)
 		}},
 		{"store", func(actx context.Context, i int) (*chat.StagedWrite, string, error) {
-			return runner.StageWrite(actx, "learnings", fmt.Sprintf("n519 chat store %d", i), "body", nil, nil)
+			return runner.StageWrite(actx, chat.StageLevel{}, "learnings", fmt.Sprintf("n519 chat store %d", i), "body", nil, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -381,6 +381,13 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 		return confirmDrifted(ctx, pool, pw, *out)
 	}
 
+	// The level of a web-chat write, read here for both of its ops (issue #750).
+	floor, err := stagedFloor(ctx, pool, pw, cw)
+	if err != nil {
+		return confirmOutcome{Kind: confirmInfraErr, Op: cw.Op, Err: err}
+	}
+	cw.SensitivityFloor = string(floor)
+
 	card := stagedCard{PendingWrite: pw, scopes: []string{pw.Scope}}
 	for _, it := range cw.Items {
 		card.scopes = append(card.scopes, it.Scope)
@@ -425,6 +432,7 @@ func executeConfirmedUpdate(ctx context.Context, pool *pgxpool.Pool, blocktypes 
 		return confirmOutcome{Kind: confirmUnreadable, Op: cw.Op}
 	}
 	data.ExpectUpdatedAt = &base
+	data.SensitivityFloor = backends.Sensitivity(cw.SensitivityFloor)
 	block, _, err := store.UpdateBlock(card.spend(ctx), pool, cw.ID, data, writableBlockScopes(ar))
 	if out := confirmNotOpen(err, cw.Op); out != nil {
 		return *out
@@ -469,6 +477,7 @@ func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *
 		Value:    backends.Sensitivity(cw.Sensitivity),
 		Manual:   cw.SensitivityManual,
 		Detector: cw.SensitivityDetect,
+		Floor:    backends.Sensitivity(cw.SensitivityFloor),
 	}
 	var classifySet *blocktype.Set
 	if blocktypes != nil {
