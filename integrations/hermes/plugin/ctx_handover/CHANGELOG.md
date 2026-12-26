@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.12
+
+- **A database is left alone when its log lies here and did not come back with it.** SQLite, DuckDB, LevelDB, RocksDB and
+  Pebble keep what was written last in a file of its own (`app.db-wal`), which most projects ignore: it stays here when the
+  project is handed over. When the other machine changed or deleted the database, the project goes to a new folder now,
+  and the final message names both files. Repositories and folders without git follow the same rule. It looks at the
+  disk, so a log that was written after the handover counts too, and it looks again at the last step.
+- The same when a program here has a SQLite database open in WAL mode or is in the middle of a transaction, also when all
+  files of the database travelled. And when the other machine sent a SQLite database that cannot be read without the log
+  it kept (in the middle of a transaction, or with a part of the log copied back). What lies here can be read. Both
+  machines need this version for the last one.
+- On Linux the plugin also asks for the locks of other programs. That shows one that keeps a SQLite database to itself
+  between two transactions (`locking_mode=exclusive`) and one that has a DuckDB, LevelDB or RocksDB database open. The
+  project goes to a new folder then too.
+- **A log is only ever left beside the version of its database it was written for.** A program that opens the database
+  that has just come back, while the last files are still on their way, works with that one, and the return goes on. One
+  that wrote to the old version until then keeps that version.
+- **Taking a return back** after a later step failed leaves a database alone that a program has written to since, and says
+  where the version from before is.
+- **A file the other machine never had is not replaced** (folders without git). Of `Foo.txt` and `foo.txt` a machine
+  without upper and lower case in names takes only one. When that one came back under the name of the other, it replaced
+  the file that had not travelled. The project goes to a new folder now.
+- **A replaced file keeps its permissions**, and its owner when Hermes runs as root. A file only you could read (`0600`)
+  could be read by everybody after a return that changed it. They are set on the file the plugin opened, never through a
+  link that took its place.
+- **A tracked file outside of a sparse checkout** that lies on the disk stays there. A return took it away.
+
 ## 0.1.11
 
 - **A folder without git comes back to its place when something in it had been held back.** One `.env`, `node_modules`,

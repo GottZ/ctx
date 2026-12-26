@@ -4,12 +4,15 @@ new folder, the final message names the entry and says why."""
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from ctx_handover.engine.model import Mode, SessionRef
+from ctx_handover.tests.fakes.repo_builder import RepoBuilder
 from ctx_handover.tests.integration._int3_helpers import arrival, run_job, session_in
 from ctx_handover.tests.integration.conftest import builder
 
@@ -109,6 +112,37 @@ def test_int_a_new_folder_is_explained(online, change, says):
     assert (origin / "w.txt").read_text() == (origin / ".env").read_text() == MINE
     assert (origin / "big.bin").stat().st_size == 2_000_000
     assert says in warnings and str(origin) in warnings and str(aside) in warnings, warnings
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["repo", "folder"])
+def test_int_a_database_whose_log_stayed_on_the_laptop(online, git):
+    """The program on the laptop has the database open; what it wrote last is in a log that git ignores (0.1.12)."""
+    server, laptop, _listener, peer = online
+    origin = laptop.home / "proj"
+    origin.mkdir()
+    (origin / ".gitignore").write_text("*-wal\n*-shm\n")
+    if git:
+        RepoBuilder.init(origin).commit_all("one")
+    program = sqlite3.connect(origin / "app.db", isolation_level=None)
+    for line in (
+        "pragma journal_mode=wal",
+        "create table t(v)",
+        "pragma wal_checkpoint",
+        "insert into t values('late')",
+    ):
+        program.execute(line).fetchall()
+    there = _push(laptop, peer, session_in(laptop, origin, "Database"))
+    dest = server.home / "hermes-handover" / "proj"
+    assert (dest / "app.db").exists() and not (dest / "app.db-wal").exists()
+    with contextlib.closing(sqlite3.connect(dest / "app.db", isolation_level=None)) as other:
+        other.execute("insert into t values('there')")
+    warnings = _pull(laptop, peer, arrival(server, there.job_id)["session_id"])[1]
+    (aside,) = _aside(laptop)
+    assert f"{origin}: 'app.db-wal' of this machine lies beside 'app.db'" in warnings and str(aside) in warnings
+    for where, value in ((origin, "late"), (aside, "there")):
+        with contextlib.closing(sqlite3.connect(where / "app.db")) as con:
+            assert con.execute("select v from t").fetchall() == [(value,)]
+    program.close()
 
 
 def _searched(*folders):

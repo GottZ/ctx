@@ -158,8 +158,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     really deleted there. So does a link that leads through such a link, and a file whose name comes back in another
     Unicode form (then both are here).
   - *Upper and lower case.* Of two names that differ only in case, or a file `build` and a folder `Build`, the other
-    machine may have had only one: a repository in which one of them changed or is missing goes to a new folder; without
-    git both stay. Without git, two such folders become one there; their files come back in that one and stay here in the
+    machine may have had only one: a repository in which one of them changed or is missing goes to a new folder. Without
+    git both stay when one is missing, and the project goes to a new folder when one of them changed and the other did
+    not come back. Without git, two such folders become one there; their files come back in that one and stay here in the
     other too.
   - *One folder handed over more than once.* When its copy there has changes, the next one lands beside it. Each copy is
     compared with what went into it. The one that does not fit what lies here now goes to a new folder. The other machine
@@ -202,15 +203,46 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     something lies here that was not there at the last handover, also of that kind (the first `.env`, `node_modules`
     after the first install; in a copy that arrived here all of it is new until the copy is handed back once); when the
     other machine sends something that has the place of such an entry or belongs into it, also with the same content (a
-    `.env` released with `--include-secret`); when one part of a database was held back (`app.db-wal` or
-    `app.db-journal` of SQLite, `x.duckdb.wal` of DuckDB) and the other machine changed or deleted the other part; and
-    when 0.1.10 or older handed the folder over from here and held something back. Other databases are not known as one:
-    when an ignore rule holds back some files of a LevelDB or RocksDB (`*.log` beside `CURRENT`), the rest is replaced;
-    ignore the whole folder of such a database. In a repository a database and its log are not looked at together: close
-    the program that uses the database before you hand over.
+    `.env` released with `--include-secret`); and when 0.1.10 or older handed the folder over from here and held
+    something back.
+  - *A database and its log.* Some programs keep what they wrote last in a file beside the database: SQLite
+    (`app.db-wal`, `app.db-journal`), DuckDB (`sales.duckdb.wal`), LevelDB, RocksDB and Pebble (`000003.log` in the
+    folder that is the database). Most projects ignore these files, so they stay behind. When such a file lies here that
+    the other machine does not have like that, also one that was written after the handover, and what comes back changes
+    or deletes its database (or the reverse), the project goes to a new folder. The final message names both files, and
+    the folder here stays as it is. An empty log or one that cannot be read counts too, because a program can be at work
+    beside it. Only the journal of a SQLite transaction that is over changes nothing (`journal_mode` `TRUNCATE` and
+    `PERSIST` leave one: empty, or with zeros where its header was).
+    The same holds while a program here is at work with a SQLite database, also when all of its files travelled: it has
+    the database open in WAL mode (`app.db-shm` lies beside `app.db-wal`), or it is in the middle of a transaction that
+    has changed something (`app.db-journal`). What a crash left behind looks the same. On Linux the plugin also asks
+    which locks other programs hold. That shows a SQLite database with `locking_mode=exclusive`, in every
+    `journal_mode`, and a DuckDB, LevelDB or RocksDB database that is open. It also sees a SQLite database that only lies
+    open, and leaves it alone when its log would be replaced or removed with it. Other systems do not say: there the
+    journal of a program with `locking_mode=exclusive` looks like one of a transaction that is over, and says nothing.
+    And it holds when the other machine sent a SQLite database that cannot be read without the log it kept: in the
+    middle of a transaction that had reached the database, or with a part of the log copied back, or when nothing there
+    says how much of it was. That last one needs 0.1.12 on both machines, the others on the one the project comes back
+    to.
+    The plugin looks once more at the last step, when the old files have gone from their place and the new ones are not
+    there yet, also when Hermes was stopped in between. A program that wrote to the database until then keeps the old
+    version: the handover stops, everything here is as it was, and you start it again. A program that opens the database
+    once the new version is there works with that one, and the return goes on. When a later step fails and the return is
+    taken back, such a database stays with its log as the program left it, and the message says where the version from
+    before is. Only Linux tells a program that opened the old version but read it for the first time after the change:
+    elsewhere its log ends up beside the new version.
+    What the plugin cannot see: a program that has a database open and keeps neither such a file beside it nor a lock at
+    that moment; on Windows and macOS a program that has a DuckDB or LevelDB database open, or a SQLite database with
+    `locking_mode=exclusive`, when all of its files travelled; and other programs whose files belong together (Berkeley
+    DB, HSQLDB, the data folder of a database server) when only a part of them travels. And a database whose log stayed
+    behind arrives without what is only in the log. So close the program that uses a database before you hand over, on
+    either machine.
   - *Two folders of one handover, one in the other* (the conversation used `~/data` and `~/data/raw`): only one of them
     goes back to its place, the other one into a new folder. A repository goes first, then the folder the plan names
     first.
+  - *Permissions.* A file that is replaced keeps the permissions it has here, and its owner when Hermes runs as root
+    (not on Windows). Of those on the other machine only one thing travels: whether the file can be executed. A file
+    that is new here gets the usual ones, also when only you could read it there.
   - *What counts as a change.* Without git a file counts as unchanged when its size and its modification time are. A
     program that keeps both while it changes the content (some tag editors) goes unnoticed, and the file is replaced.
   - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
