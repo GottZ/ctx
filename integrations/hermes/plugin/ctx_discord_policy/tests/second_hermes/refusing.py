@@ -240,12 +240,15 @@ async def main(scenarios: list[str]) -> None:
             home = whole.RUN / "hermes"
             for picture in ((), (os.urandom(SIZE),)):
                 await tell(scenario, "before", ann)
+                pid = broker().status()["members"]["members"]["pid"]
                 (home / "take-it-all").touch()
-                while not (home / "took-it-all").exists():
+                while not (home / "took-it-all").exists() and memory(pid):      # or it has seen by itself that it is full
                     await asyncio.sleep(0.1)
-                (home / "took-it-all").unlink()
+                for left in ("take-it-all", "took-it-all"):     # nothing for the one after it
+                    (home / left).unlink(missing_ok=True)
                 await tell(scenario, "with a picture" if picture else "with none", ben, *picture)
                 await tell(scenario, "after", ann)
+                await tell(scenario, "and later", ann)
         elif scenario in EVIL:
             await tell(scenario, "look at this", ann, os.urandom(SIZE))
             for n in range(texts):                      # two in a row that come to nothing, and then one of hers
