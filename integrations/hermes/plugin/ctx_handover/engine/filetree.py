@@ -1486,6 +1486,10 @@ def commit(state: TreeApplyState) -> dict:
                 raise _appeared(final)
             if not os.path.lexists(temp) and (final in waiting or not os.path.lexists(final)):  # not swapped in either
                 raise _changed(temp)
+        for final in backed.keys() - waiting:  # its copy is on another disk, the file itself had not gone yet
+            now, was = companions.stamp(final), expected.get(final)
+            if now is not None and was is not None and now[2] == was[2] and now != was:
+                raise _changed(final)
         goes = {final for temp, final in state.staged if os.path.lexists(temp)} | waiting
         _refuse_opened(state, _opened(state, goes))
         for rel in companions.at_work(state.dest, {_rel(state, final) for final in goes}):
