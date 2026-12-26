@@ -24,7 +24,15 @@ from ctx_handover.engine import companions, exchange, gitapply
 from ctx_handover.engine.errors import ConflictError, HandoverError
 from ctx_handover.engine.model import ItemKind
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
-from ctx_handover.tests.unit.E.test_companion_files import KINDS, _anew, _connect, _left_by_a_crash, _Program, _rows
+from ctx_handover.tests.unit.E.test_companion_files import (
+    KINDS,
+    _anew,
+    _connect,
+    _left_by_a_crash,
+    _Program,
+    _rows,
+    _when,
+)
 from ctx_handover.tests.unit.E.test_return_keeps import Trip, _resumed, trip  # noqa: F401 (fixture)
 
 _WRITER = """
@@ -120,6 +128,8 @@ class _Case:
             log.write_bytes(log.read_bytes() + b"\0" * 100)
         elif self.parts == "deleted":
             shutil.rmtree(there.parent)
+        elif self.parts == "only the mode":
+            there.chmod(0o755)
         elif self.parts == "both":
             _left_by_a_crash(there, "there")
         else:
@@ -138,7 +148,8 @@ class _Case:
         edited = {row for row in self.before if row[0] % 3}  # the program's own work: ``much``
         w = (t.a / "w.txt").read_text()
         if told is None:
-            assert w == "two\n", where
+            theirs = self.theirs or set()
+            assert w == "two\n" and ours in (theirs, {row for row in theirs if row[0] % 3}), where
             return
         assert w == "one\n", where
         if ours in (self.before, edited):
@@ -156,7 +167,7 @@ def _outcome(run) -> str | None:
     return None
 
 
-PARTS = ["both", "only the log", "log dropped", "deleted", "no log"]
+PARTS = ["both", "only the log", "log dropped", "deleted", "no log", "only the mode"]
 FOLDER, REPO = ItemKind.FILE_TREE, ItemKind.GIT_REPO
 
 
@@ -201,7 +212,7 @@ def test_a_program_between_any_two_moves(trip, tmp_path, monkeypatch, kind, step
     assert (met or parts == "deleted") and at > 2  # no folder, no database
 
 
-@_cases("since", ["nobody", "a row", "much"])
+@_cases("since", ["nobody", "a row", "twice", "much"])
 @pytest.mark.parametrize("then", ["goes on", "is taken back"])
 def test_the_plugin_dies_between_any_two_moves(trip, tmp_path, monkeypatch, kind, then, since, parts):  # noqa: F811
     case, at = _Case(trip, kind, tmp_path, parts), 0
@@ -223,6 +234,8 @@ def test_the_plugin_dies_between_any_two_moves(trip, tmp_path, monkeypatch, kind
             except _Dies:
                 pass
         saved = {7000} if since != "nobody" and _write(case.db, 7000, "rwc", since) else set()
+        if since == "twice":  # the second time without the log the step knows
+            saved |= {7001} if _write(case.db, 7001, "rwc", since) else set()
         again = _resumed(t, snap, txn.staging)
         ((_, forward, inverse),) = again.commit_steps()
         told = _outcome(forward if then == "goes on" else inverse)
@@ -442,9 +455,97 @@ def test_an_empty_database_made_after_the_step_had_died(trip, tmp_path, monkeypa
         patch.setattr(exchange, "put", dies)
         t.commit(txn)
     case.db.touch()
-    ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    ((_, forward, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    if kind is REPO:  # takes back what it had done, and starts again
+        forward()
+        assert _rows(case.db, tmp_path) == case.theirs and not list(t.a.glob(".git/ctxh-*"))
+        return
     inverse()
     assert _rows(case.db, tmp_path) == case.before and (t.a / "w.txt").read_text() == "one\n"
+
+
+def test_git_an_inverse_that_dies_twice(trip, tmp_path, monkeypatch):  # noqa: F811
+    """The second time while it looks at what the first one had in its hands."""
+    case, t = _repo(trip, tmp_path, "both")
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    snap, take = txn.snapshot(), exchange.take
+
+    def dies(*args) -> None:
+        take(*args) if len(args[0]) > 1 else None
+        raise _Dies
+
+    for where, name in ((exchange, "take"), (gitapply, "_alike")):
+        with monkeypatch.context() as patch, pytest.raises(_Dies):
+            patch.setattr(where, name, dies if name == "take" else lambda *a: dies([]))
+            inverse()
+        ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    inverse()
+    assert _rows(case.db, tmp_path) == case.before and (t.a / "w.txt").read_text() == "one\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
+def test_git_an_inverse_with_nothing_left_to_do_touches_no_database(trip, tmp_path):  # noqa: F811
+    """It had been over when the process died, and a program has opened the database since."""
+    case, t = _repo(trip, tmp_path, "log dropped")
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    snap = txn.snapshot()
+    inverse()
+    program = _Program(case.db)
+    ((_, _, inverse),) = _resumed(t, snap, txn.staging).commit_steps()
+    _outcome(inverse)
+    assert program.says("insert into t values(7001, 'typed')") == "done"
+    program.ends()
+    assert _rows(case.db, tmp_path) == case.before | {(7001, "typed")}
+
+
+@pytest.mark.parametrize("name", ["app.db", "App.db"])
+def test_a_database_that_appears_in_the_very_moment(tmp_path, monkeypatch, name):
+    """After the last look and before the move: it stays, and what was to go there stays where it was."""
+    folder = tmp_path / "f"
+    (folder / "new").mkdir(parents=True)
+    names = ["app.db", "App.db", "app.db-wal"]
+    for one in names:
+        (folder / "new" / one).write_text(f"{one} that arrived\n")
+    parts = [exchange.Part(n.encode(), os.fsencode(folder / n), os.fsencode(folder / "new" / n)) for n in names]
+    link = exchange._link
+
+    def appears(src: bytes, dst: bytes) -> bool:
+        if dst == os.fsencode(folder / name):
+            (folder / name).write_text("made here\n")
+        return link(src, dst)
+
+    monkeypatch.setattr(exchange, "_link", appears)
+    with pytest.raises(FileExistsError):
+        exchange.put(parts)
+    assert (folder / name).read_text() == "made here\n" and len(list(folder.iterdir())) == 2
+    assert {p.name: p.read_text() for p in (folder / "new").iterdir()} == {n: f"{n} that arrived\n" for n in names}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux says who has a file open")
+@KINDS
+def test_an_empty_file_a_program_is_about_to_fill(trip, tmp_path, monkeypatch, kind):  # noqa: F811
+    """It is no database yet, and has no log. What arrives in its place has one."""
+    t = trip(kind)
+    t.a.mkdir()
+    (t.a / ".gitignore").write_text("*-shm\n")
+    (t.a / "app.db").touch()
+    if kind is REPO:
+        RepoBuilder.init(t.a).commit_all("one")
+    t.go()
+    (t.b / "app.db").unlink()
+    _left_by_a_crash(t.b / "app.db", "there")
+    txn, opened = t.prepare_back(), []
+    _when(monkeypatch, t, "looked", lambda: opened.append(_Program(t.a / "app.db")))
+    with pytest.raises(ConflictError, match="at work with it"):
+        t.commit(txn)
+    monkeypatch.undo()
+    assert opened[0].says("create table t(id, text)") == "done"
+    opened[0].ends()
+    assert _rows(t.a / "app.db", tmp_path) == set()
 
 
 @KINDS

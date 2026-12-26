@@ -1380,16 +1380,19 @@ def _of_before(state: TreeApplyState, opened: Mapping[Path, Path], still: Collec
     work with it in any case."""
     originals = {final: (size, mtime, ino) for final, size, mtime, ino in state.expect}
     used: dict[Path, Path] = {}
+    group = _groups(state, {*_finals(state), *(partner for partner, *_ in state.partners)})
+    first = {f for f in group if companions.order(_rel(state, f)) and (f in originals or f in _held(state))}
+    away = {group[f] for f in first if os.path.lexists(_slots(state)[f])}
+    here = {group[f] for f in first} - away  # never left its place: whoever works with it works with what lies there
     for final, backup in state.backups:
         now, was = companions.stamp(backup), originals.get(final)
-        if now is not None and was is not None:
+        if now is not None and was is not None and group[final] not in here:
             written = now[2] == was[2] and now[:2] != was[:2]  # a copy on another file system is a file of its own
             late = final in opened and final in still and not companions.locked(final, reading=True)
             if written or late or companions.locked(backup):
                 used[final] = opened.get(final, final)
     if not opened:
         return used
-    group = _groups(state, {*_finals(state), *(partner for partner, *_ in state.partners)})
     # not a log on its own
     there = {one for path, one in group.items() if companions.order(_rel(state, path)) and os.path.lexists(path)}
     return used | {f: partner for f, partner in opened.items() if group[f] not in there}
@@ -1401,9 +1404,9 @@ def _let_go(state: TreeApplyState) -> None:
     temps = {final: temp for temp, final in state.staged}
     names = {**_held(state), **temps}
     for finals in _databases(state):
-        first = [f for f in finals if f in names and companions.order(_rel(state, f)) and os.path.lexists(f)]
+        first = [f for f in finals if f in names and companions.order(_rel(state, f))]
         there = [_same_file(names[f], f) or (f in temps and not os.path.lexists(temps[f])) for f in first]
-        if there and all(there):
+        if there and all(there) and all(os.path.lexists(f) for f in first):
             for f in names.keys() & set(finals):
                 names[f].unlink(missing_ok=True)
 
@@ -1501,7 +1504,7 @@ def commit(state: TreeApplyState) -> dict:
         held, slots = _held(state), _slots(state)
         expected |= {final: (size, mtime, ino) for final, size, mtime, ino in state.partners}
         waits = waiting | {f for f, name in (*temps.items(), *held.items()) if os.path.lexists(name)}
-        waits |= {f for f, slot in slots.items() if exchange.same(f, slot)}  # a run that died was about to remove it
+        waits |= {f for f, slot in slots.items() if os.path.lexists(slot) and companions.stamp(f) == expected.get(f)}
         databases = [finals for finals in databases if not waits.isdisjoint(finals)]
         for finals in databases:
             busy = exchange.take([_part(state, f, slots[f], expected.get(f)) for f in finals if f in slots])
@@ -1579,9 +1582,12 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     stays = {f for f, now in there.items() if now != originals.get(f)}
     stays |= opened.keys() - before.keys()  # a program has written to that database
     # a database that never left its place while its log did (0.1.12 took the log first): it has to be the same still
+    behind: dict[companions.Group, set[Path]] = {}
+    for final in back.keys() - twice:
+        behind.setdefault(group[final], set()).add(final)
     for final, one in group.items():
         first = companions.order(_rel(state, final)) and final in originals and final not in back
-        logs = {f for f in back if f != final and group[f] == one and f not in twice}
+        logs = behind.get(one, set()) - {final}
         if first and logs and final not in written:
             rel, place = _rel(state, final), os.fsencode(final)
             same = os.path.lexists(final) and _stamp(final) == originals[final]
@@ -1598,6 +1604,9 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     for final in sorted(written | back.keys()):
         sets.setdefault(group[final], []).append(final)
     aside: dict[companions.Group, list[exchange.Part]] = {}
+    with_it: dict[companions.Group, list[Path]] = {}
+    for final in held:
+        with_it.setdefault(group[final], []).append(final)
     for one, finals in sets.items():
         mine = [f for f in finals if f in written]
         if not stays.isdisjoint(finals):
@@ -1611,7 +1620,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
                     elif f in mine or f in twice:
                         exchange.leave(os.fsencode(f), os.fsencode(temps[f] if f in mine else back[f]))
             continue
-        also = [f for f in held if group[f] == one and f not in back and os.path.lexists(f)]
+        also = [f for f in with_it.get(one, ()) if f not in back and os.path.lexists(f)]
         parts = [_part(state, f, temps[f], _stamp(f)) for f in mine]
         parts += [_part(state, f, held[f], originals[f]) for f in also]
         if exchange.take(parts) is not None:  # a program has it open
@@ -1650,7 +1659,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
     changed = sorted((f for f in back if f in stays), key=lambda f: (not os.path.lexists(f), f))
     if changed:
         final = changed[0]
-        parts = [back[f] for f in changed if group[f] == group[final]]
+        parts = [back[f] for f in changed]
         raise ConflictError(
             f"{final} was changed after the handover had put it there; it stays, and {_from_before(parts)}",
             kind="foreign",
@@ -1660,10 +1669,13 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> None:
         )
 
 
-def _from_before(files: Sequence[Path]) -> str:
+def _from_before(files: Sequence[Path], most: int = 20) -> str:
     if len(files) == 1:
         return f"the file from before is {files[0]}"
-    return f"the files from before, which are one database, are {', '.join(map(str, files))}"
+    more = f" and {len(files) - most} more beside them" if len(files) > most else ""
+    return (
+        f"the files from before are {', '.join(map(str, files[:most]))}{more} (keep the parts of a database together)"
+    )
 
 
 def drop_staged(dest: Path, tag: str) -> list[Path]:

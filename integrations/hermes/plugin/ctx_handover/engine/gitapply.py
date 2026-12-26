@@ -2457,8 +2457,13 @@ def _still_used(
     """The databases a program is at work with in their version from before (``old``): it wrote to it since (``was``:
     ``companions.stamp`` of each when it went there), holds a lock on it to write, or began a log beside the new one
     (``began``: those it had open by then) that no program has open."""
-    used = set()
-    for path in _held(old) & group.keys():
+    used, held = set(), _held(old) & group.keys()
+    away = {group[path] for path in held if companions.order(path)}
+    # a database that never left its place: whoever works with it works with what lies there
+    here = {
+        one for path, one in group.items() if companions.order(path) and os.path.lexists(repo / os.fsdecode(path))
+    } - away
+    for path in (path for path in held if group[path] not in here):
         full, now = (os.path.join(os.fsencode(root), path) for root in (old, repo))
         written = bool(was.get(path)) and companions.stamp(full)[:2] != was[path][:2]  # an inode is not kept by a copy
         if written or companions.locked(full) or (path in began and not companions.locked(now, reading=True)):
@@ -3004,7 +3009,7 @@ def _give_back(
     look = {"cwd": repo, "spec": spec, "env": alt}
     changes = _step(git, [], base, item, **look)
     _part_from(repo, where, changes)
-    for name in ("new", "base"):
+    for name in ("new", "base", "told"):
         shutil.rmtree(where / name, ignore_errors=True)
     old = os.fsencode(where / "old")
     strange = (_held(where / "old") | _held(where / "gone")) - changes.keys()  # as the other machine has them
@@ -3026,6 +3031,11 @@ def _give_back(
     opened = {p for p in _opened(git, repo, state, received, spec, alt) if group[p] not in late}
     opened |= {p for p in changes if group[p] in {group[path] for path in recalled}}
     names = _movable(repo, changes, group) | kept
+    done = _back_already(git, repo, changes, {p: group[p] for p in names}, env=alt, scratch=state.tmp)
+    kept -= done.keys()
+    twice -= done.keys()
+    names -= {p for p in names if group[p] in {group[path] for path in done}}
+    opened -= {p for p in opened if group[p] in {group[path] for path in done}}
     names = {p for p in names if group[p] in {group[x] for x in names if x not in near or x in kept}}
     was = {p: companions.stamp(os.path.join(root, p)) for p in names}
     asked = {p: _Change(b"M", changes[p].new, changes[p].new) for p in names if changes[p].status != b"D"}
@@ -3053,11 +3063,31 @@ def _give_back(
         going = {p for p in names if group[p] in late}
         since = _exchange(repo, {p: was[p] for p in names}, where / "gone", source, known, group, going)
         if not since:
-            return opened | lent, {p: changes[p].old for p in names}
+            return opened | lent, {**done, **{p: changes[p].old for p in names}}
         stay = {group[p] for p in since}
         opened |= {p for p in names if group[p] in stay}
         names -= opened
-    return opened | lent, {}
+    return opened | lent, done
+
+
+def _back_already(
+    git: Git,
+    repo: Path,
+    changes: Mapping[bytes, _Change],
+    group: Mapping[bytes, companions.Group],
+    *,
+    env: dict | None,
+    scratch: Path | None,
+) -> dict[bytes, _Entry]:
+    """The databases that lie here as they were before the step, with their entries: the step never came to them, or an
+    earlier run of the inverse did. A program may have them open by now, so nobody touches them again."""
+    parts = {p: change for p, change in changes.items() if group.get(p)}
+    root = os.fsencode(repo)
+    there = {p for p in parts if os.path.lexists(os.path.join(root, p))}
+    asked = {p: _Change(b"M", parts[p].old, parts[p].old) for p in there if parts[p].status != b"A"}
+    same = asked.keys() - set(_private_changes(git, repo, asked, env=env, scratch=scratch))
+    other = {group[p] for p in parts if (p in there if parts[p].status == b"A" else p not in same)}
+    return {p: parts[p].old for p in same if group[p] not in other}
 
 
 def _part_from(repo: Path, where: Path, changes: Mapping[bytes, _Change]) -> None:
@@ -3131,6 +3161,9 @@ def _recall(
     back: set[bytes] = set()
     for one in {group[p] for p in left}:
         paths = {p for p in left if group[p] == one}
+        main = os.path.join(one[0], os.fsencode(one[1] or "CURRENT"))
+        if not any(companions.order(p) for p in paths) and _has(root, main):
+            continue  # that database never left its place, and what lies there is whole: this is a second name
         mine = paths <= known["old"] | known["new"]
         log = any(not companions.order(p) for p in paths)
         parts = [exchange.Part(p, os.path.join(root, p), os.path.join(gone, p)) for p in sorted(paths)]
@@ -3156,6 +3189,17 @@ def _recall(
         back |= paths
     shutil.rmtree(where / "gone", ignore_errors=True)
     return back
+
+
+def _has(root: bytes, path: bytes) -> bool:
+    """Is there a file of that name, in whatever letters (``companions.groups``)?"""
+    folder, name = os.path.split(os.path.join(root, path))
+    if os.path.lexists(os.path.join(folder, name)):
+        return True
+    rules = PlatformRules(windows=False, case_insensitive=True)
+    with contextlib.suppress(OSError):
+        return any(fold_key(os.fsdecode(n), rules) == os.fsdecode(name) for n in os.listdir(folder))
+    return False
 
 
 def _alike(a: bytes, b: bytes) -> bool:

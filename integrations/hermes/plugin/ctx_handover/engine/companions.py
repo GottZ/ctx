@@ -222,12 +222,13 @@ def is_database(path: str | bytes | os.PathLike) -> bool:
 
 
 def databases(root: str | os.PathLike, group: Mapping[bytes, Group]) -> set[bytes]:
-    """Those of the paths of ``group`` (``groups``) that belong to a database here, by their name or because one of them
-    is one."""
+    """Those of the paths of ``group`` (``groups``) that belong to a database, by their names (a file and its log, here
+    or on the way) or because one of them is one."""
     base, found = os.fsencode(root), set[Group]()
+    first = {one for path, one in group.items() if order(path)}
     for path, one in group.items():
         full = os.path.join(base, path)
-        part = os.path.lexists(full) and (not one[1] or _ends(path, _BESIDE))
+        part = (os.path.lexists(full) or one in first) and (not one[1] or _ends(path, _BESIDE))
         if part or is_database(full):
             found.add(one)
     return {path for path, one in group.items() if one in found}
@@ -328,12 +329,12 @@ def in_hand(path: bytes, place: bytes, now: bytes, log: bool) -> bool:
     """Does a program have the database ``path`` open, whose place is ``place`` and that is at ``now`` at the moment?
     One that only lies open counts too: SQLite looks for the log by its name when it reads for the first time, and that
     may be after the return, beside another version. ``log``: it has one, so it is a database whatever its first bytes
-    are."""
+    are. And an empty file is one that is about to be made."""
     name = path.rpartition(b"/")[2]
     store = name == b"CURRENT" or _STORE_MARK.fullmatch(name)
     if locked(now) or (store and locked(os.path.join(os.path.dirname(place), b"LOCK"))):
         return True
-    return still_open(now) and (log or is_database(now))
+    return still_open(now) and (log or is_database(now) or _begins(now, 1) == b"")
 
 
 def _half_copied(wal: bytes) -> bool:

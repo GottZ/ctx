@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import filecmp
 import os
 import shutil
 import stat
@@ -57,9 +58,17 @@ def _inode(name: bytes) -> tuple[int, int]:
 
 
 def same(a: bytes | os.PathLike, b: bytes | os.PathLike) -> bool:
-    """One file under two names, or a copy of it that was made for a move to another disk or without a second name."""
-    one, two = (companions.stamp(os.fsencode(name)) for name in (a, b))
-    return one is not None and two is not None and one[:2] == two[:2]
+    """One file under two names, or a copy of it that was made for a move to another disk or without a second name.
+    Size and time alone do not say that: what comes back from the other machine can have both."""
+    one, two = os.fsencode(a), os.fsencode(b)
+    first, second = companions.stamp(one), companions.stamp(two)
+    if first is None or second is None or first[:2] != second[:2]:
+        return False
+    if _inode(one) == _inode(two):
+        return True
+    if os.path.islink(one) or os.path.islink(two):
+        return os.path.islink(one) and os.path.islink(two) and os.readlink(one) == os.readlink(two)
+    return os.path.isfile(one) and os.path.isfile(two) and filecmp.cmp(one, two, shallow=False)
 
 
 def _copy(src: bytes, dst: bytes) -> None:
@@ -225,7 +234,7 @@ def take(parts: Collection[Part]) -> bytes | None:
             there, away = os.path.lexists(p.place), os.path.lexists(p.slot)
             if not there and not away:
                 stop = p.path
-            elif there and (not away or same(p.place, p.slot)):
+            elif there and (not away or _twice(p) or (p.was is not None and companions.stamp(p.place) == p.was)):
                 ways.append((p, _aside(p)))
             elif away:
                 ways.append((p, p.slot))
@@ -284,10 +293,12 @@ def put(parts: Collection[Part]) -> None:
                 _place_copy(p.slot, p.place)
         look(first)  # a program that has made a database there since would take this log for its own
         for p in first:
-            if os.path.lexists(p.place):
-                os.unlink(p.slot)
-            else:
+            try:
                 place(p.slot, p.place)
+            except FileExistsError:
+                if not same(p.place, p.slot):
+                    raise
+                os.unlink(p.slot)
             done.append(p)
     except FileExistsError:
         for p in done:
