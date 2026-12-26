@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/backends"
 )
 
 // testDataDir ist das echte Gold-Daten-Verzeichnis relativ zum Paket.
@@ -119,6 +121,7 @@ func TestRunEndToEnd(t *testing.T) {
 	cfg := Config{
 		DataDir:     testDataDir(t),
 		Endpoint:    srv.URL,
+		Trust:       backends.TrustFull,
 		Model:       "fake-model",
 		N:           2,
 		Concurrency: 4,

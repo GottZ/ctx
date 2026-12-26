@@ -594,13 +594,10 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 
 	// Guarded sensitivity defaults (F3 §3.5): LOWERING needs an explicit
 	// confirm (downgradeGuard), from what the rows of the written level set, as
-	// for a DELETE (removalGuard). The generation can be from before one of
-	// them was written.
-	was := base
-	if settings.SettingsUnread(own) {
-		was = own
-	}
-	if refusal := downgradeGuard(r, info, raw, was, body.ConfirmSensitivityDowngrade); refusal != "" {
+	// for a DELETE (removalGuard): the rows this request read, not a generation
+	// from before one of them was written, nor the credentials a start that did
+	// not read the settings holds in their place (issue #750).
+	if refusal := downgradeGuard(r, info, raw, base, body.ConfirmSensitivityDowngrade); refusal != "" {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal + confirmCommand("set "+key+" "+raw, lv)})
 		return
 	}
@@ -629,7 +626,7 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := v.Config
-	effect, err := h.effectWarnings(r, reader, info, raw, lv, was, candidate, v)
+	effect, err := h.effectWarnings(r, reader, info, raw, lv, base, candidate, v)
 	if err != nil {
 		internalError(w, r.Context(), "settings: persisted but the scopes of the caller's tenant could not be read", err)
 		return
@@ -668,10 +665,7 @@ func displacedWarning(key string, displaced *store.DisplacedSetting) []string {
 // comparison is sound; raising stays free. With the flag the write is logged,
 // and downgradeWarning names what takes effect. On a settings.TenantWide key
 // own is the level's value and not the one the tenant's other rows hold: the
-// guard is about what this row protects. In a start that did not read the
-// settings (settings.SettingsUnread) own holds credentials in place of the
-// value the rows set, and the refusal and the warning say so without naming a
-// row.
+// guard is about what this row protects.
 func downgradeGuard(r *http.Request, info config.KeyInfo, raw string, own *config.Config, confirmed bool) (refusal string) {
 	key := info.Key
 	curSens, newSens, lowers := lowersSensitivity(info, raw, own)
@@ -683,25 +677,27 @@ func downgradeGuard(r *http.Request, info config.KeyInfo, raw string, own *confi
 			"key", key, "from", string(curSens), "to", string(newSens),
 			"request_id", RequestIDFromContext(r.Context()))
 		return ""
-	case own.RowRefused(key) && settings.SettingsUnread(own):
-		// A start that did not read the settings (issue #750): the
-		// generation holds credentials in place of whatever the rows set,
-		// which may be credentials as well (the block default's default,
-		// an operator's row); it does not know which.
-		return fmt.Sprintf(
-			"validation: %s: the current value is %s: the settings were not read at start, and this generation holds %s in place of the value the rows set; writing %s can mark new unclassified content as eligible for lower-trust backends once a reload reads the settings — repeat with \"confirm_sensitivity_downgrade\": true",
-			key, curSens, curSens, newSens)
 	case own.RowRefused(key):
 		// The current value is credentials because a settings row on the
 		// key does not take effect (config.MergeMax, issue #750), not
 		// because anyone set it.
 		return fmt.Sprintf(
-			"validation: %s: the current value is %s because a settings row on the key does not take effect; writing %s marks new unclassified content as eligible for lower-trust backends once that row is fixed — repeat with \"confirm_sensitivity_downgrade\": true",
-			key, curSens, newSens)
+			"validation: %s: the current value is %s because a settings row on the key does not take effect; writing %s %s once that row is fixed — repeat with \"confirm_sensitivity_downgrade\": true",
+			key, curSens, newSens, loweringMeans(key))
 	}
 	return fmt.Sprintf(
-		"validation: %s: lowering %s → %s marks new unclassified content as eligible for lower-trust backends — repeat with \"confirm_sensitivity_downgrade\": true",
-		key, curSens, newSens)
+		"validation: %s: lowering %s → %s %s — repeat with \"confirm_sensitivity_downgrade\": true",
+		key, curSens, newSens, loweringMeans(key))
+}
+
+// loweringMeans is what a lower value of a guarded key does: the two defaults
+// are the level of what states none, the audit floor the lowest level a verdict
+// can give a block.
+func loweringMeans(key string) string {
+	if key == settings.AuditMinKey {
+		return "lets an audit classify blocks lower and so make them eligible for lower-trust backends"
+	}
+	return "marks new unclassified content as eligible for lower-trust backends"
 }
 
 // confirmCommand names the command that confirms the write a guard refused, as
@@ -805,11 +801,7 @@ func downgradeWarning(info config.KeyInfo, raw string, own, took *config.Config)
 	if !lowers || effSens.Rank() >= curSens.Rank() {
 		return nil
 	}
-	if own.RowRefused(info.Key) && settings.SettingsUnread(own) {
-		return []string{fmt.Sprintf("sensitivity default lowered %s → %s (confirmed); %s was held in place of the value the rows set, since the settings were not read at start",
-			curSens, effSens, curSens)}
-	}
-	return []string{fmt.Sprintf("sensitivity default lowered %s → %s (confirmed)", curSens, effSens)}
+	return []string{fmt.Sprintf("%s lowered %s → %s (confirmed)", info.Key, curSens, effSens)}
 }
 
 // effectWarnings names what a write of raw at lv changed in effect, and what

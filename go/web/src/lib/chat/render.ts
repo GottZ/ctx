@@ -86,7 +86,8 @@ function resultOf(toolMsg?: ChatMessage): ToolResultEvent | undefined {
       truncated: false,
       summary: 'staged — awaiting user confirmation',
       blocks: [],
-      staged,
+      // stored: what its confirm stored the block at (issue #750).
+      staged: { ...staged, stored: toolMsg.metadata?.stored_sensitivity as string },
     }
   }
   const blocks: ToolResultBlock[] = Array.isArray(parsed.blocks)

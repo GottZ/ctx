@@ -34,6 +34,8 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
@@ -163,6 +165,18 @@ func (f *tfrFixture) wcsMarks(t *testing.T, sid, state, floor string) (marked, u
 	return marked, unmarked
 }
 
+// messageReads counts the statements that list a session's messages.
+type messageReads struct{ n atomic.Int64 }
+
+func (m *messageReads) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "FROM context_chat_messages") {
+		m.n.Add(1)
+	}
+	return ctx
+}
+
+func (m *messageReads) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
 func TestWebChatStatusLineSignals(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -214,6 +228,27 @@ func TestWebChatStatusLineSignals(t *testing.T) {
 	if fc := wcsGet(t, h, reader, sid, "").FloorCheck; fc.State != chat.FloorOK {
 		t.Fatalf("premise: before the floor the check is %+v, want ok", fc)
 	}
+	// The reads of the messages one page costs, without a floor above the
+	// session's level and with one.
+	reads := &messageReads{}
+	traced := f.pool.Config()
+	traced.ConnConfig.Tracer = reads
+	tracedPool, err := pgxpool.NewWithConfig(context.Background(), traced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracedPool.Close)
+	onTraced := *f
+	onTraced.pool = tracedPool
+	page := func(want int64) {
+		t.Helper()
+		reads.n.Store(0)
+		wcsGet(t, wcsHandler(t, &onTraced, cs, wcsRow("p", llm, backends.TrustPublic, 2)), reader, sid, "?limit=1")
+		if got := reads.n.Load(); got != want {
+			t.Errorf("a page of one message read the messages %d times, want %d", got, want)
+		}
+	}
+	page(1)
 	f.setFloor(t, f.admin, map[string]string{tfrFirst: string(backends.SensInternal)}, tfrHome)
 
 	want := chat.FloorCheck{State: chat.FloorBelow, Results: 1, Floor: backends.SensInternal, Route: backends.SensPublic, Scopes: []string{tfrFirst}}
@@ -223,6 +258,7 @@ func TestWebChatStatusLineSignals(t *testing.T) {
 			t.Errorf("floor check after the floor row (query %q) %+v, want %+v", q, *got, want)
 		}
 	}
+	page(2) // the page, and the history that can hold a result below the floor
 	// A web UI turn at internal by default sends nothing below the floor.
 	if got := wcsGet(t, wcsHandler(t, f, f.wcsStore(backends.SensInternal, 0, nil)), reader, sid, "").FloorCheck; got.State != chat.FloorOK ||
 		got.Route != backends.SensInternal {
@@ -271,6 +307,9 @@ func TestWebChatStatusLineSignals(t *testing.T) {
 		}
 		if fc.State != chat.FloorUnreadable {
 			t.Errorf("floor check with tfr's floor unreadable %+v, want unreadable", *fc)
+		}
+		if fc := wcsGet(t, fh, reader, sid, "?limit=1").FloorCheck; fc.State != chat.FloorUnreadable {
+			t.Errorf("floor check of a page with tfr's floor unreadable %+v, want unreadable", *fc)
 		}
 
 		// In doubt nothing goes below the floor: no row here takes credentials.

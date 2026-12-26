@@ -33,7 +33,9 @@
   let { staged, conversation }: { staged: StagedWriteInfo; conversation: string } = $props()
 
   type Phase = 'open' | 'confirming' | 'confirmed' | 'dismissed' | 'failed'
-  let phase = $state<Phase>('open')
+  let acted = $state<Phase>('open')
+  // A card the server kept the stored level of was confirmed (issue #750).
+  const phase = $derived(acted === 'open' && staged.stored ? 'confirmed' : acted)
   let resultText = $state('')
 
   // D-W6c: the card carries both forms — a staged NEW block (op 'store') and
@@ -42,7 +44,7 @@
 
   // The level the block is stored at (issue #750).
   const at = $derived(cardLevel(staged, conversation))
-  const level = $derived(storedAt[staged.payload_hash] ?? at.level)
+  const level = $derived(storedAt[staged.payload_hash] ?? staged.stored ?? at.level)
 
   const expiry = $derived.by(() => {
     if (!staged.expires_at) return 'never expires'
@@ -51,22 +53,22 @@
   })
 
   async function confirm(): Promise<void> {
-    phase = 'confirming'
+    acted = 'confirming'
     resultText = ''
     try {
       const res = await confirmWrite(staged.payload_hash)
       resultText = `${isUpdate ? 'updated' : 'saved'}: ${res.block.title} (${res.block.id.slice(0, 8)}…)`
       if (res.block.sensitivity) storedAt[staged.payload_hash] = res.block.sensitivity
-      phase = 'confirmed'
+      acted = 'confirmed'
     } catch (err) {
       const e = toApiError(err)
       resultText = e.message
-      phase = phaseAfterFailure(e.status)
+      acted = phaseAfterFailure(e.status)
     }
   }
 
   function dismiss(): void {
-    phase = 'dismissed'
+    acted = 'dismissed'
   }
 </script>
 
@@ -102,7 +104,7 @@
     </div>
     {#if resultText}<div class="result err-text" role="alert">✗ {resultText}</div>{/if}
   {:else if phase === 'confirmed'}
-    <div class="result ok-text" role="status">✓ {resultText}</div>
+    <div class="result ok-text" role="status">✓ {resultText || 'saved'}</div>
   {:else if phase === 'dismissed'}
     <div class="result dim" role="status">dismissed — the stage {expiry === 'never expires' ? 'stays pending' : expiry}</div>
   {:else}

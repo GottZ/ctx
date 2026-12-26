@@ -710,9 +710,17 @@ not in them.
 ```bash
 cd go && go build ./cmd/ctx-goldbench
 ./ctx-goldbench -data ../bench/goldbench/data \
-  -endpoint http://localhost:11434/v1 -model <model> -axes all \
+  -endpoint http://localhost:11434/v1 -trust full-trust -model <model> -axes all \
   -out report.json -md report.md      # -dry-run validates the dataset without HTTP
 ```
+
+A case goes only to an endpoint whose trust admits its level, by the rule of every other
+call of ctx. The endpoint is no backend row and a case no block, so the operator names
+both: `-trust` (`full-trust`, `no-credentials`, `non-personal` or `public`; required
+except with `-dry-run`) and `-sensitivity`, the level of the cases that carry no
+`sensitivity` of their own (default `credentials`, what an unclassified block counts as;
+the anonymized ctx-bench dataset is `public`). One case above it ends the run before the
+first call. Up to 5.103.123 every case went to any endpoint.
 
 A chat call goes only to the origin of `-endpoint` (scheme, host and port), by the
 rule the ctx CLI holds `CTX_BASE_URL` to ([CLI reference](cli.md#cli-reference)) and
@@ -977,7 +985,13 @@ prompt digest reach the stamp. Every chat call of the tool — the G-Q generator
 generators of the multi-gold slices and the judge — follows a redirect only within the
 origin (scheme, host and port) of the backend's `base_url` and refuses one anywhere else
 before it is sent (`internal/clientkey`), so a redirect cannot carry block content past
-the on-prem check; before, a 307 or 308 to any host was followed with the body. A proxy
+the on-prem check; before, a 307 or 308 to any host was followed with the body. A block
+goes out on its effective level: its sensitivity raised by the floor of its scope
+(`pool.scope_sensitivity_floor` of the operator and of the scope's owner), read with the
+server's own functions from the database the tool draws from, and a question under
+judgement at `pool.default_query_sensitivity`. A prompt whose level is above the `trust`
+of the `-backend` row ends the run before the first call, and so does a floor that cannot
+be read; up to 5.103.123 a block of any level went to any on-prem row. A proxy
 the environment names is the exception, as for `ctx-goldbench` above: with
 `HTTP_PROXY` set and an `http://` `base_url` that is not loopback, the call goes to it.
 

@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/backends"
 )
 
 // v1DumpReader ist der Bestands-Leser (label-thinking.py / Bias-Audit-
@@ -68,7 +70,7 @@ func TestDumpV2RoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		DataDir: testDataDir(t), Endpoint: srv.URL, Model: "fake-model",
+		DataDir: testDataDir(t), Endpoint: srv.URL, Trust: backends.TrustFull, Model: "fake-model",
 		N: 1, Concurrency: 2, Seed: 20260812, TimeoutSec: 30,
 		DumpOutputs: dump, GenStamp: gen, MaxTokensMult: 2, TempOverride: -1,
 	}
@@ -278,7 +280,7 @@ func TestDumpAppendResume(t *testing.T) {
 	dir := t.TempDir()
 	gen := &GenStamp{Engine: "fake", EngineVersion: "0", Image: "img@sha256:0", TemplateSHA256: "t"}
 	base := Config{
-		DataDir: testDataDir(t), Endpoint: srv.URL, Model: "fake-model",
+		DataDir: testDataDir(t), Endpoint: srv.URL, Trust: backends.TrustFull, Model: "fake-model",
 		N: 1, Concurrency: 4, Seed: 20260812, TimeoutSec: 30, GenStamp: gen, TempOverride: -1,
 	}
 	run := func(ctx context.Context, dump string, appendMode bool) (*Report, error) {
@@ -487,7 +489,7 @@ func TestDumpAppendLoaderGates(t *testing.T) {
 	}
 	id := SampleCases(cases, 1, 20260812)[0].ID
 	p = write("slots.jsonl", line("sensitivity", id, []string{"only-one-slot"}, nil))
-	cfg := Config{DataDir: testDataDir(t), Endpoint: srv.URL, Model: "fake-model", Axes: []string{"sensitivity"},
+	cfg := Config{DataDir: testDataDir(t), Endpoint: srv.URL, Trust: backends.TrustFull, Model: "fake-model", Axes: []string{"sensitivity"},
 		N: 1, Concurrency: 1, Seed: 20260812, TimeoutSec: 30, GenStamp: gen, TempOverride: -1, DumpOutputs: p, DumpAppend: true}
 	if _, err := Run(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "Output-Slots") {
 		t.Fatalf("slot mismatch must be refused, got %v", err)
@@ -507,7 +509,7 @@ func TestDumpAppendSinkErrorCancels(t *testing.T) {
 	}))
 	defer cnt.Close()
 	gen := &GenStamp{Engine: "fake"}
-	cfg := Config{DataDir: testDataDir(t), Endpoint: cnt.URL, Model: "fake-model",
+	cfg := Config{DataDir: testDataDir(t), Endpoint: cnt.URL, Trust: backends.TrustFull, Model: "fake-model",
 		N: 1, Concurrency: 2, Seed: 20260812, TimeoutSec: 30, GenStamp: gen, TempOverride: -1}
 	axes, _ := resolveAxes(nil, axisRegistry())
 	axisRuns, jobs, _, _, err := buildRuns(cfg, axes, axisRegistry(), nil)
@@ -586,7 +588,7 @@ func TestSamplesSeedAndMatrix(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	base := Config{DataDir: testDataDir(t), Endpoint: srv.URL, Model: "fake-model",
+	base := Config{DataDir: testDataDir(t), Endpoint: srv.URL, Trust: backends.TrustFull, Model: "fake-model",
 		N: 1, Concurrency: 3, Seed: 20260812, TimeoutSec: 30, TempOverride: -1,
 		GenStamp: &GenStamp{Engine: "fake"}}
 	one := base
@@ -730,7 +732,7 @@ func TestSamplesAppendGates(t *testing.T) {
 	defer srv.Close()
 	gen := &GenStamp{Engine: "fake"}
 	dump := filepath.Join(t.TempDir(), "k.jsonl")
-	cfg := Config{DataDir: testDataDir(t), Endpoint: srv.URL, Model: "fake-model", Axes: []string{"keywords", "title"},
+	cfg := Config{DataDir: testDataDir(t), Endpoint: srv.URL, Trust: backends.TrustFull, Model: "fake-model", Axes: []string{"keywords", "title"},
 		N: 1, Concurrency: 2, Seed: 20260812, TimeoutSec: 30, GenStamp: gen, TempOverride: -1,
 		DumpOutputs: dump, DumpAppend: true, Samples: 3}
 	// (a) Sample 2 (seed+2) scheitert ⇒ Fälle mit temp>0 werden NICHT geschrieben, Report zählt sample_errors.

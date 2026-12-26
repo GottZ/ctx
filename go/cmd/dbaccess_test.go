@@ -153,12 +153,12 @@ var directDBAccess = map[string]string{
 	"internal/goldset/db.go:145":     goldsetReadOnlyConnReason,
 	"internal/goldset/db.go:164":     goldsetReadOnlyConnReason,
 	"internal/goldset/db.go:178":     goldsetReadOnlyConnReason,
-	"internal/goldset/slices.go:120": goldsetReadOnlyConnReason,
-	"internal/goldset/slices.go:151": goldsetReadOnlyConnReason,
-	"internal/goldset/slices.go:249": goldsetReadOnlyConnReason,
-	"internal/goldset/slices.go:303": goldsetReadOnlyConnReason,
-	"internal/goldset/slices.go:340": goldsetReadOnlyConnReason,
-	"internal/goldset/slices.go:377": goldsetReadOnlyConnReason,
+	"internal/goldset/slices.go:121": goldsetReadOnlyConnReason,
+	"internal/goldset/slices.go:152": goldsetReadOnlyConnReason,
+	"internal/goldset/slices.go:250": goldsetReadOnlyConnReason,
+	"internal/goldset/slices.go:308": goldsetReadOnlyConnReason,
+	"internal/goldset/slices.go:346": goldsetReadOnlyConnReason,
+	"internal/goldset/slices.go:384": goldsetReadOnlyConnReason,
 }
 
 // theWritingSite is the one entry of directDBAccess whose SQL is write-shaped.

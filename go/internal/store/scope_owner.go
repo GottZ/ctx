@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -23,9 +24,10 @@ type ScopeOwnerConfig struct {
 	// context_settings row of their own on the key, in scope order: the
 	// configuration scope among them when it has one, and every other scope
 	// a key of the tenant wrote the key at (a tenant admin's write lands at
-	// its key's home scope). One slice per tenant, shared by its scopes;
-	// read-only.
+	// its key's home scope). Values are the rows' values, one per RowScopes
+	// entry. One slice each per tenant, shared by its scopes; read-only.
 	RowScopes []string
+	Values    []json.RawMessage
 }
 
 // scopeOwnerConfigsSQL is ScopeOwnerConfigs' statement: $1 the scopes asked
@@ -34,7 +36,7 @@ const scopeOwnerConfigsSQL = `SELECT t.scopes,
 		        CASE WHEN t.tenant_id = $2::uuid THEN $3
 		             ELSE (SELECT min(o.scope) FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id)
 		        END,
-		        ARRAY(SELECT r.scope
+		        ARRAY(SELECT jsonb_build_object('scope', r.scope, 'value', r.value)
 		                FROM context_settings r
 		               WHERE r.key = $4
 		                 AND r.scope = ANY (ARRAY(SELECT o.scope FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id))
@@ -47,7 +49,8 @@ const scopeOwnerConfigsSQL = `SELECT t.scopes,
 // ScopeOwnerConfigs maps each of scopes that a tenant owns
 // (context_tenant_scopes, one scope = one tenant) to the configuration of
 // that tenant: the scope its configuration resolves under in the background
-// pipeline and the scopes of the tenant that hold a row of their own on key.
+// pipeline and the scopes of the tenant that hold a row of their own on key,
+// with the rows' values.
 // The configuration scope is the rule of events.backgroundTenantFor (the
 // scheduler's owned[0] of TenantScopes, ORDER BY scope; min() reads the same
 // collation); a change to one has to follow in the other, and
@@ -83,8 +86,15 @@ func ScopeOwnerConfigs(ctx context.Context, db pgxdb.Querier, key string, scopes
 	for rows.Next() {
 		var owned []string
 		var c ScopeOwnerConfig
-		if err := rows.Scan(&owned, &c.ConfigScope, &c.RowScopes); err != nil {
+		var held []struct {
+			Scope string          `json:"scope"`
+			Value json.RawMessage `json:"value"`
+		}
+		if err := rows.Scan(&owned, &c.ConfigScope, &held); err != nil {
 			return nil, fmt.Errorf("store: scope owner configs scan: %w", err)
+		}
+		for _, row := range held {
+			c.RowScopes, c.Values = append(c.RowScopes, row.Scope), append(c.Values, row.Value)
 		}
 		for _, s := range owned {
 			out[s] = c

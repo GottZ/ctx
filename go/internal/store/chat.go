@@ -363,6 +363,24 @@ func AppendMessage(ctx context.Context, pool *pgxpool.Pool, sessionID string, m 
 	return msg, newHWM, nil
 }
 
+// NoteStagedStored records on the tool results of session sessionID that carry
+// the staged write payloadHash the level its confirm stored the block at
+// (metadata.stored_sensitivity, issue #750): the card is written before it and
+// the conversation can rise after it, so neither says it. The content stays
+// what the model was sent. The card is found by its JSON member, which a text
+// inside the content cannot be (its quotes are escaped), and a card that has
+// its level keeps it when the same write is staged and confirmed again.
+func NoteStagedStored(ctx context.Context, pool *pgxpool.Pool, sessionID, payloadHash string, level backends.Sensitivity) error {
+	return pgxdb.Write(ctx, pool, pgxdb.At("chat: note stored card"), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE context_chat_messages
+			   SET metadata = COALESCE(metadata, '{}') || jsonb_build_object('stored_sensitivity', $3::text)
+			 WHERE session_id = $1::uuid AND role = 'tool' AND position($2 IN content) > 0
+			   AND NOT COALESCE(metadata, '{}') ? 'stored_sensitivity'`,
+			sessionID, `"payload_hash":"`+payloadHash+`"`, string(level))
+		return err
+	})
+}
+
 // ListMessages returns a session's messages with seq > afterSeq, ordered by seq
 // (the UNIQUE index serves this read). afterSeq 0 = from the start; limit <= 0
 // = all. The caller MUST have gated the session via GetSession first — this is

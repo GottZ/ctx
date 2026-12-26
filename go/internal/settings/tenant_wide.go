@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -157,8 +158,8 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	return v, nil
 }
 
-// rowValue is the value of a row on one of the two floors; ok is false when it
-// is none this binary reads.
+// rowValue is the value of a row on key; ok is false when it is none this binary
+// reads.
 func rowValue(key string, row store.SettingOverride) (value any, ok bool) {
 	raw, err := ScalarValue(row.Value)
 	if err != nil {
@@ -172,6 +173,51 @@ func rowValue(key string, row store.SettingOverride) (value any, ok bool) {
 	}
 	return value, true
 }
+
+// RefusedTenantRows names the rows beside _global on the sensitivity bound keys
+// (config.MergeMaxKeys) whose value this binary cannot read: on the two floors
+// such a row stops the sends of its tenant and every pass over all scopes
+// (RefusedRow), a default sensitivity holds credentials at its scope. Each
+// row's value alone decides, as in ReadTenantView; no generation is built for
+// it, so a tenant whose rows are withdrawn as a whole (a validation error) is
+// not found here.
+//
+// The anonymous /health asks it, so the values are read and parsed only after a
+// write to one of the rows (store.ScopedSettingRowsVersion): any other call is
+// one statement over the rows' versions.
+func RefusedTenantRows(ctx context.Context, pool *pgxpool.Pool) ([]store.SettingRowRef, error) {
+	version, err := store.ScopedSettingRowsVersion(ctx, pool, config.MergeMaxKeys())
+	if err != nil {
+		return nil, err
+	}
+	if seen := refusedSeen.Load(); seen != nil && seen.pool == pool && seen.version == version {
+		return seen.rows, nil
+	}
+	rows, err := store.ScopedSettingRows(ctx, pool, config.MergeMaxKeys())
+	if err != nil {
+		return nil, err
+	}
+	var out []store.SettingRowRef
+	for _, row := range rows {
+		if _, ok := rowValue(row.Key, row); !ok {
+			out = append(out, store.SettingRowRef{Key: row.Key, Scope: row.Scope})
+		}
+	}
+	// A write between the two reads leaves the older version here, so the next
+	// call reads the values again.
+	refusedSeen.Store(&refusedRows{pool: pool, version: version, rows: out})
+	return out, nil
+}
+
+// refusedRows is what RefusedTenantRows found at a version of the rows;
+// read-only.
+type refusedRows struct {
+	pool    *pgxpool.Pool
+	version string
+	rows    []store.SettingRowRef
+}
+
+var refusedSeen atomic.Pointer[refusedRows]
 
 // optOutView is ReadTenantView of OptOutKey over rows, by the rule of the
 // call archive's writer (optedOutSQL): the JSON true at _global or at one

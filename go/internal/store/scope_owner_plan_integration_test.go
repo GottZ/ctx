@@ -135,15 +135,10 @@ func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 				}
 				return out
 			}
-			got, want := answer(store.ScopeOwnerConfigsSQLForTest), answer(scopeOwnerConfigsJoinSQL)
-			call, err := store.ScopeOwnerConfigs(ctx, pool, key, c.scopes)
+			want := answer(scopeOwnerConfigsJoinSQL)
+			got, err := store.ScopeOwnerConfigs(ctx, pool, key, c.scopes)
 			if err != nil {
 				t.Fatal(err)
-			}
-			for s, g := range got {
-				if call[s].ConfigScope != g.ConfigScope || !slices.Equal(call[s].RowScopes, g.RowScopes) {
-					t.Fatalf("%s: ScopeOwnerConfigs answers %+v, its statement %+v", s, call[s], g)
-				}
 			}
 			if len(got) != len(c.scopes) || len(got) != len(want) {
 				t.Fatalf("answers %d scopes, the join %d, asked %d", len(got), len(want), len(c.scopes))
@@ -152,6 +147,11 @@ func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 				g := got[s]
 				if g.ConfigScope != w.ConfigScope || !slices.Equal(g.RowScopes, w.RowScopes) || len(g.RowScopes) != 5 {
 					t.Fatalf("%s: %+v, the join %+v (five row scopes each)", s, g, w)
+				}
+				for i, rowScope := range g.RowScopes {
+					if want := fmt.Sprintf(`"{\"%s\" : \"internal\"}"`, rowScope); len(g.Values) != 5 || string(g.Values[i]) != want {
+						t.Fatalf("%s: values %s; want %s for %s", s, g.Values, want, rowScope)
+					}
 				}
 			}
 			cost := testdb.ExplainGeneric(t, pool, store.ScopeOwnerConfigsSQLForTest, args...)
