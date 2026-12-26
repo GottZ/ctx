@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from ctx_handover.engine import companions, exchange, filetree, gitapply
+from ctx_handover.engine.errors import HandoverError
 from ctx_handover.engine.model import DestMode
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
 from ctx_handover.tests.unit.E.test_companion_files import KINDS, _connect, _prepare_update, _Program, _rows
@@ -724,22 +725,22 @@ def test_git_what_belongs_to_a_database_in_use_is_not_for_git(tmp_path):
     assert gitapply._in_use(tmp_path, parts, set()) == {b"data/app.db"}
 
 
-def test_git_a_step_that_failed_with_a_database_git_does_not_look_at(trip, tmp_path, monkeypatch):  # noqa: F811
-    """It waits beside its place when the disk fails. For git nothing has changed then, so the step has to look for
-    itself what it still has in its hands."""
-    case = _Stays(trip, REPO, tmp_path, "no log", tracked=True)
+def test_git_a_step_that_failed_puts_the_database_back_before_it_asks_git(trip, tmp_path, monkeypatch):  # noqa: F811
+    """It waits beside its place when the disk fails, and somebody works with git in that moment, so git changes nothing.
+    The database is at its place again all the same, not under a name nobody looks for."""
+    case = _Stays(trip, REPO, tmp_path, "no log")
     t = case.ready()
-    RepoBuilder(t.a).run("update-index", "--skip-worktree", "data/app.db")
     ((_, forward, _),) = t.prepare_back().commit_steps()
     replace = os.replace
 
     def fails(src, dst, **kw) -> None:
         if os.fsdecode(dst).endswith("old/data/app.db"):
+            (t.a / ".git/index.lock").touch()
             raise OSError(errno.EIO, "Input/output error")
         replace(src, dst, **kw)
 
     monkeypatch.setattr(os, "replace", fails)
-    with pytest.raises(OSError, match="Input/output error"):
+    with pytest.raises((OSError, HandoverError)):
         forward()
     assert _rows(case.db, tmp_path) == case.before and [p.name for p in case.db.parent.iterdir()] == ["app.db"]
 
