@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"runtime/debug"
 	"time"
@@ -61,10 +62,10 @@ func read(sums map[uuid.UUID]rowSum) (n int) {
 // run is one Pack.
 type run struct {
 	Options
-	place *place
-	start time.Time
-	end   time.Time
-	read  int // rows the last attempt read
+	start, end time.Time
+	place      *place // nil: not opened yet
+	closePlace func()
+	sums       map[uuid.UUID]rowSum // of the last attempt
 }
 
 // Pack packs the UTC day that begins at day (package comment) and returns the
@@ -81,36 +82,48 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		return nil, err
 	}
 	defer unlock()
-	// What the catalog and the table say comes first: a day that is packed is
-	// answered whatever became of its rows or of the directory, and a refused one
-	// leaves no trace in either.
 	r := &run{Options: o, start: day.UTC(), end: day.UTC().AddDate(0, 0, 1)}
+	defer r.close()
+	// What a stopped attempt left goes first, whatever day is asked for: its file
+	// can hold rows that are deleted by now, and no order names it.
+	left, err := stoppedAttempts(ctx, o.Pool)
+	if err != nil {
+		return nil, err
+	}
+	var leftErr error
+	if left {
+		leftErr = r.open(ctx)
+	}
+	// Then what the catalog and the table say: a packed day is answered whatever
+	// became of its rows or of the directory, and a refused one leaves no trace in
+	// either.
 	if have, err := r.published(ctx); err != nil || have != nil {
+		if leftErr != nil {
+			slog.Warn("call archive: what a stopped packing attempt left is still there", "error", leftErr)
+		}
 		return have, err
+	}
+	if leftErr != nil {
+		return nil, leftErr
 	}
 	size, err := r.chunk(ctx)
 	if err != nil {
 		return nil, err
 	}
-	p, closePlace, err := openPlace(ctx, o)
-	if err != nil {
-		return nil, err
-	}
-	defer closePlace()
-	r.place = p
-	if err := clearStopped(ctx, o.Pool, p); err != nil {
+	if err := r.open(ctx); err != nil {
 		return nil, err
 	}
 	if err := r.roomFor(size); err != nil {
 		return nil, err
 	}
-	// A deletion that runs beside this takes rows, so every round reads fewer
-	// than the one before. One that does not has another cause, and that could go
-	// on for ever.
-	for n, before := 1, 0; ; n, before = n+1, r.read {
+	// A deletion that runs beside this takes rows, so every round misses some
+	// that the one before has read. One that misses none has another cause, and
+	// that could go on for ever.
+	var before map[uuid.UUID]rowSum
+	for n := 1; ; n, before = n+1, r.sums {
 		stats, err := r.attempt(ctx)
 		if errors.Is(err, errChanged) && ctx.Err() == nil {
-			if n > 1 && r.read >= before {
+			if n > 1 && !missesSome(before, r.sums) {
 				return nil, refuse("the rows of %s keep changing while they are packed (%v)", r.start.Format(time.DateOnly), err)
 			}
 			continue
@@ -129,6 +142,39 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		res.AlreadyPacked, res.Run = false, stats
 		return res, nil
 	}
+}
+
+// open opens the directory, once, and clears what stopped attempts left in it.
+func (r *run) open(ctx context.Context) error {
+	if r.place != nil {
+		return nil
+	}
+	p, closePlace, err := openPlace(ctx, r.Options)
+	if err != nil {
+		return err
+	}
+	if err := clearStopped(ctx, r.Pool, p); err != nil {
+		closePlace()
+		return err
+	}
+	r.place, r.closePlace = p, closePlace
+	return nil
+}
+
+func (r *run) close() {
+	if r.closePlace != nil {
+		r.closePlace()
+	}
+}
+
+// missesSome: now has not read a row that before has.
+func missesSome(before, now map[uuid.UUID]rowSum) bool {
+	for id, s := range before {
+		if t := now[id]; !s.unread && (t == (rowSum{}) || t.unread) {
+			return true
+		}
+	}
+	return false
 }
 
 // withCause adds why ctx ended to an error that came of it.
@@ -292,7 +338,7 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 	if err := errors.Join(r.place.Publish(a.tmp(), a.file()), r.place.Sync()); err != nil {
 		return stats, r.actionable(err)
 	}
-	r.read, stats.PackMS = read(sums), time.Since(began).Milliseconds()
+	r.sums, stats.PackMS = sums, time.Since(began).Milliseconds()
 	if err := r.test.step(3, a); err != nil {
 		return stats, err
 	}

@@ -398,6 +398,28 @@ func TestKeepsChanging(t *testing.T) {
 	f.nothingPacked(t)
 }
 
+// TestDeletionsBesideLateRows: rows that come in as fast as a deletion takes
+// others do not look like a day that changes for ever.
+func TestDeletionsBesideLateRows(t *testing.T) {
+	f := newPackFixture(t)
+	ids := f.seed(t, 12)
+	rounds := 0
+	res := f.pack(t, testHooks{after: func(n int, _ attempt) error {
+		if n != 4 || rounds == 4 {
+			return nil
+		}
+		_, err := f.pool.Exec(context.Background(), `DELETE FROM context_call_archive WHERE id = $1::uuid`, ids[rounds])
+		rounds++
+		f.row(t, packDay.Add(time.Hour), 2)
+		f.row(t, packDay.Add(time.Hour), 2)
+		return err
+	}})
+	f.packed(t, res, nil)
+	if res.Run.Attempts != 5 || res.Rows != 16 {
+		t.Errorf("%+v, %d attempts", res, res.Run.Attempts)
+	}
+}
+
 // TestListedAndNotRead: a row that was not there when its page was read counts
 // as deleted. Should it be there at the publication all the same, it is neither
 // gone nor late, and the day is read again.

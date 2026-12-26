@@ -90,8 +90,10 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, record.LockWait.Milliseconds())); err != nil {
 			return err
 		}
-		// The attempt's own row before the erase lock, which nothing else takes in
-		// the other order: whoever clears an attempt locks its row before it
+		// The attempt's own row before the erase lock. Nothing takes the two in the
+		// other order while the row is one of an attempt; of a published file every
+		// deletion does (the key its orders refer to), so whoever writes one of those
+		// anew has to take the erase lock first. The row, because whoever clears an attempt locks its row before it
 		// removes a file, so the file that is there now stays until this
 		// transaction ends. One that removed it and did not get to the end of its
 		// own transaction has left the row. Looking for the file is the directory's
@@ -119,13 +121,8 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 		if r.test.publishing != nil {
 			r.test.publishing()
 		}
-		tag, err = tx.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'packed', generation = $3, attempt = NULL, packed_at = statement_timestamp()
-		  WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing'`, a.archive, a.id, a.generation)
-		if err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'packed', generation = $2, attempt = NULL, packed_at = statement_timestamp() WHERE id = $1::uuid`, a.archive, a.generation); err != nil {
 			return fmt.Errorf("call archive: publish: %w", err)
-		}
-		if err := stillMine(tag); err != nil {
-			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO context_call_archive_copies (archive_id, generation, store_id, file_name, file_bytes, file_sha256, state, checked_at)
 		  SELECT id, generation, $2::uuid, $3, file_bytes, file_sha256, 'present', statement_timestamp() FROM context_call_archive_cold WHERE id = $1::uuid`, a.archive, r.place.id, a.file()); err != nil {

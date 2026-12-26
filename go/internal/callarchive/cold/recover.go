@@ -70,15 +70,24 @@ func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (publis
 	return published, err
 }
 
+// stoppedAttempts: the catalog has attempts whose run has not ended them.
+func stoppedAttempts(ctx context.Context, pool *pgxpool.Pool) (some bool, err error) {
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NOT NULL)`).Scan(&some); err != nil {
+		return false, fmt.Errorf("call archive: stopped attempts: %w", err)
+	}
+	return some, nil
+}
+
 // clearStopped discards every attempt that a run left open. The run lock is
 // held, so none of them has a run any more, or one that has lost the lock and
 // cannot publish once its row is gone.
 //
-// Its files are in the place that was in use when it began. If that has been
-// retired since, they cannot be removed from here, and a warning names them.
+// Its files are in the place that was in use when it began, the last one that
+// had been entered by then: places follow one another. If that is not p any
+// more, they cannot be removed from here, and a warning names them.
 func clearStopped(ctx context.Context, pool *pgxpool.Pool, p *place) error {
 	rows, err := pool.Query(ctx, `SELECT c.id::text, c.attempt::text, c.range_start, c.part, c.generation + 1,
-	    coalesce((SELECT s.place FROM context_call_archive_stores s WHERE s.id <> $1::uuid AND s.created_at <= c.created_at AND s.retired_at > c.created_at ORDER BY s.created_at DESC LIMIT 1), '')
+	    coalesce((SELECT CASE WHEN s.id <> $1::uuid THEN s.place END FROM context_call_archive_stores s WHERE s.created_at <= c.created_at ORDER BY s.created_at DESC LIMIT 1), '')
 	   FROM context_call_archive_cold c WHERE c.state = 'packing' AND c.attempt IS NOT NULL ORDER BY c.range_start, c.part`, p.id)
 	if err != nil {
 		return fmt.Errorf("call archive: stopped attempts: %w", err)

@@ -95,7 +95,11 @@ func (w *Worker) Pack(ctx context.Context, day time.Time) (*Result, error) {
 		return nil, fmt.Errorf("call archive: the packing process: %w (its log: %s)", err, tail)
 	}
 	if len(tail) > 0 {
-		slog.InfoContext(ctx, "call archive: the packing process", "log", string(tail))
+		level := slog.LevelInfo
+		if bytes.Contains(tail, []byte(`"level":"WARN"`)) {
+			level = slog.LevelWarn
+		}
+		slog.Log(ctx, level, "call archive: the packing process", "log", string(tail))
 	}
 	var a Answer
 	if err := json.Unmarshal(out.Bytes(), &a); err != nil || (a.Result == nil) == (a.Refusal == "") {

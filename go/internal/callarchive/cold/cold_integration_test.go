@@ -443,6 +443,47 @@ func TestPackedDayAsked(t *testing.T) {
 	}
 }
 
+// TestStoppedAttemptGoesFirst: the next command clears what a stopped attempt
+// left, whatever it answers: also when the day has no rows any more, and when
+// it asks for a day that is packed. A packed day is answered even when the
+// clearing fails.
+func TestStoppedAttemptGoesFirst(t *testing.T) {
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	stop := func(day time.Time) {
+		t.Helper()
+		h := testHooks{after: func(n int, _ attempt) error { return map[bool]error{true: errDisk}[n == 5] },
+			disk: func(d disk) disk { return brokenDisk{d, "remove file", new([]string)} }}
+		if _, err := Pack(context.Background(), f.options(h), day); err == nil {
+			t.Fatal("the run did not stop")
+		}
+		if got := f.files(t); len(got) == 0 {
+			t.Fatal("the stopped run left nothing")
+		}
+	}
+	stop(packDay)
+	for _, scope := range []string{"pk-a", "pk-b", "pk-gone"} {
+		f.clear(t, scope)
+	}
+	if _, err := Pack(context.Background(), f.options(testHooks{}), packDay); err == nil || !strings.Contains(err.Error(), "no rows of 2026-12-10") {
+		t.Errorf("the day without its rows: %v", err)
+	}
+	f.nothingPacked(t)
+
+	f.seed(t, 4)
+	res := f.pack(t, testHooks{})
+	next := packDay.AddDate(0, 0, 1)
+	stop(next)
+	broken := testHooks{disk: func(d disk) disk { return brokenDisk{d, "remove file", new([]string)} }}
+	if again := f.pack(t, broken); !again.AlreadyPacked {
+		t.Errorf("a packed day beside what cannot be cleared: %+v", again)
+	}
+	if again := f.pack(t, testHooks{}); !again.AlreadyPacked {
+		t.Errorf("a packed day: %+v", again)
+	}
+	f.packed(t, res, nil)
+}
+
 // TestStoppedElsewhere: an attempt that stopped in a place that is retired
 // since does not hold up the next run, and that names the files it leaves.
 func TestStoppedElsewhere(t *testing.T) {
@@ -457,7 +498,8 @@ func TestStoppedElsewhere(t *testing.T) {
 	if _, err := Pack(context.Background(), f.options(h), packDay); err == nil {
 		t.Fatal("the first run did not stop")
 	}
-	if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive_stores SET retired_at = now()`); err != nil {
+	// Retired as of a day before, as an operator may write it.
+	if _, err := f.pool.Exec(context.Background(), `UPDATE context_call_archive_stores SET retired_at = now() - interval '1 day'`); err != nil {
 		t.Fatal(err)
 	}
 	old := f.dir
@@ -493,7 +535,7 @@ func TestPlace(t *testing.T) {
 	refused := func(name, dir, want string) {
 		t.Helper()
 		list := func() (names []string) {
-			_ = filepath.WalkDir(dir, func(p string, _ fs.DirEntry, _ error) error { names = append(names, p); return nil })
+			_ = testtree.WalkDir(dir, func(p string, _ fs.DirEntry, _ error) error { names = append(names, p); return nil })
 			return names
 		}
 		before := list()
@@ -768,8 +810,8 @@ func TestDiskFailures(t *testing.T) {
 			t.Errorf("%s fails: catalog %q", fails, got)
 		}
 		// And a next run that cannot remove it either packs nothing.
-		if _, err := Pack(context.Background(), f.options(testHooks{disk: func(d disk) disk { return brokenDisk{d, "remove file", new([]string)} }}), packDay); err == nil {
-			t.Errorf("%s fails: the next run took no notice", fails)
+		if _, err := Pack(context.Background(), f.options(testHooks{disk: func(d disk) disk { return brokenDisk{d, "remove file", new([]string)} }}), packDay); err == nil || strings.Contains(err.Error(), "enter the attempt") {
+			t.Errorf("%s fails: the next run took no notice: %v", fails, err)
 		}
 		f.packed(t, f.pack(t, testHooks{}), nil)
 		reset()
