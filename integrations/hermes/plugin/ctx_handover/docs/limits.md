@@ -217,22 +217,26 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     the database open in WAL mode (`app.db-shm` lies beside `app.db-wal`), or it is in the middle of a transaction that
     has changed something (`app.db-journal`). What a crash left behind looks the same. On Linux the plugin also asks
     which locks other programs hold. That shows a SQLite database with `locking_mode=exclusive`, in every
-    `journal_mode`, and a DuckDB, LevelDB or RocksDB database that is open. It also sees a SQLite database that only lies
-    open, and leaves it alone when its log would be replaced or removed with it. Other systems do not say: there the
-    journal of a program with `locking_mode=exclusive` looks like one of a transaction that is over, and says nothing.
+    `journal_mode`, and a DuckDB, LevelDB or RocksDB database that is open. It also sees a database that only lies open,
+    also when the program has not read from it yet. In a container without the capability `LEASE` (Docker does not give
+    it) the system answers that last question only for files of the user Hermes runs as, and for nobody else's. Other
+    systems do not say either: there the journal of a program with `locking_mode=exclusive` looks like one of a
+    transaction that is over, and says nothing.
     And it holds when the other machine sent a SQLite database that cannot be read without the log it kept: in the
     middle of a transaction that had reached the database, or with a part of the log copied back, or when nothing there
     says how much of it was. That last one needs 0.1.12 on both machines, the others on the one the project comes back
     to.
     The plugin looks once more at the last step, when the old files have gone from their place and the new ones are not
-    there yet, also when Hermes was stopped in between. A program that wrote to the database until then keeps the old
-    version: the handover stops, everything here is as it was, and you start it again. A program that opens the database
-    once the new version is there works with that one, and the return goes on. When a later step fails and the return is
-    taken back, such a database stays with its log as the program left it, and the message says where the version from
-    before is. Only Linux tells a program that opened the old version but read it for the first time after the change:
-    elsewhere its log ends up beside the new version.
-    What the plugin cannot see: a program that has a database open and keeps neither such a file beside it nor a lock at
-    that moment; on Windows and macOS a program that has a DuckDB or LevelDB database open, or a SQLite database with
+    there yet, also when Hermes was stopped in between. The database goes first and comes last, so a program that opens it
+    in that moment finds all of it or nothing. A program that has the old version open, or wrote to it until then, keeps
+    it: the handover stops, everything here is as it was, and you start it again. A program that opens the database once
+    the new version is there works with that one, and the return goes on. A program that makes a new database when it finds
+    none may do that in this moment. The new one stays then, and so it does when a later step fails, the return is taken
+    back and a program has worked with the version that had arrived. The message names all files of the version from
+    before: they are one database, keep them together. Where the system does not say who has a file open (see above), a
+    program that opened the old version but reads it for the first time after the change puts its log beside the new one.
+    What the plugin cannot see: where the system does not say who has a file open, a program that has a database open and
+    keeps neither such a file beside it nor a lock at that moment; on Windows and macOS a program that has a DuckDB or LevelDB database open, or a SQLite database with
     `locking_mode=exclusive`, when all of its files travelled; and other programs whose files belong together (Berkeley
     DB, HSQLDB, the data folder of a database server) when only a part of them travels. And a database whose log stayed
     behind arrives without what is only in the log. So close the program that uses a database before you hand over, on
