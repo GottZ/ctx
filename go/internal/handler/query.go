@@ -1064,8 +1064,8 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 
 	// Step 4: Embed the search query with query prefix. Cached by (hash(prefix||text), model) —
 	// repeated queries (debug sessions, recurring lookups) serve from cache in a single UPDATE.
-	// The chain resolves with the query sensitivity; empty/exhausted chain
-	// keeps today's semantics: query 500, embed is health-mandatory.
+	// The chain resolves with the query sensitivity; an empty chain is the
+	// no_eligible_backend of the synthesis step, an exhausted one stays a 500.
 	//
 	// The tenant quota gates this chain like synthesis and chat (GHSA
 	// 2026-10-31 §4): an exhausted call budget or a cost budget under block is
@@ -1073,7 +1073,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// before the synthesis path's commit, so it is a real 429 — unless a
 	// keepalive:true request already got its first keepalive byte, #220); an
 	// external_off degrade that
-	// empties the chain is the no-eligible 500 below. The gate runs before the
+	// empties the chain is the no-eligible 503 below. The gate runs before the
 	// embed cache, so a budget-exhausted tenant gets no cached vector either —
 	// the call budget is a coarse foreground limit, not a wire-call meter.
 	embChain, err := h.backendPool.Chain(backends.RoleEmbed, querySens, ar.HomeScope)
@@ -1090,6 +1090,11 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		slog.Error("embedding failed: no eligible backend", "error", err, "request_id", requestID)
+		var noElig *backends.ErrNoEligibleBackend
+		if errors.As(err, &noElig) {
+			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, req.Sensitivity))
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "embedding failed"})
 		return
 	}
@@ -1731,15 +1736,9 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusTooManyRequests, rejectionBody())
 			return
 		}
-		// Empty chain: generic client error — role + required sensitivity are
-		// tenant-own information, the per-backend exclusion reasons (trust,
-		// gaming, disabled) are topology disclosure and stay in slog/admin.
 		var noElig *backends.ErrNoEligibleBackend
 		if errors.As(err, &noElig) {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"success": false, "error_code": "no_eligible_backend",
-				"role": noElig.Role, "required_sensitivity": string(noElig.Required),
-			})
+			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, req.Sensitivity))
 			return
 		}
 		// A question the synthesis prompt cannot hold beside the rest of it
