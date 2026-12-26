@@ -158,21 +158,33 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     really deleted there. So does a link that leads through such a link, and a file whose name comes back in another
     Unicode form (then both are here).
   - *Upper and lower case.* Of two names that differ only in case, or a file `build` and a folder `Build`, the other
-    machine may have had only one: a repository in which one of them changed or is missing goes to a new folder; without
-    git both stay. Without git, two such folders become one there; their files come back in that one and stay here in the
+    machine may have had only one: a repository in which one of them changed or is missing goes to a new folder. Without
+    git both stay when one is missing, and the project goes to a new folder when one of them changed and the other did
+    not come back. Without git, two such folders become one there; their files come back in that one and stay here in the
     other too.
   - *One folder handed over more than once.* When its copy there has changes, the next one lands beside it. Each copy is
     compared with what went into it. The one that does not fit what lies here now goes to a new folder. The other machine
-    also says whether the folder is still the one that got the project: when somebody put another copy or a new clone in
-    its place, the project goes to a new folder (also after the folder was restored from a backup, or on a file system
-    that gives a folder a new number now and then). It goes by the number of the folder (its inode, with its generation or
-    the time it was made). A file system that gives a new folder the number of a deleted one and has neither hides the
-    change; then what the new folder lacks counts as deleted. A handover file does not say it to a machine that is not paired: when the exporter replaced
-    the folder between two files, the second import takes the missing files away. 0.1.8 and older do not say it either.
+    also says whether its folder is the one that got the project, or that it came from. When somebody put another copy or
+    a new clone in its place, the project goes to a new folder, and the final message says why. The same when it cannot
+    say: after its ledger came back from a backup or its folder was made anew from one, after a handover of the same
+    folder by another way (a handover file between two online ones), and once for each project that 0.1.9 or older handed
+    over there before the update. A folder whose files were put back in place, from a backup or with git, is still the
+    same one: what is missing in it then counts as deleted. It goes by the number of the folder: its file system, its inode, and the generation of
+    that inode or the time the folder was made. A file system that does not tell an id of its own (some network and
+    FUSE file systems, xfs before Linux 6.9, macOS) counts by its device number: when a new mount or a restart changes
+    it, the next handover goes to a new folder. A file
+    system that has neither a generation nor that time and gives a new folder the number of a deleted one hides the
+    change; then what the new folder lacks counts as deleted. A handover file names its folder too, also from a machine
+    that is not paired, and one that was packed before what is here already goes to a new folder. Which of two files is
+    the earlier one says the clock of the machine that wrote them: when it was set back between the two and the later
+    file is imported first, the earlier one puts its older state in place. A repository that lies
+    at the destination without any record of a handover, has the same history and no uncommitted changes is updated in
+    place: what goes there is in its last commit. 0.1.8 and older say nothing of this: what comes from there is taken for the copy that went there.
     Before anything moves only the path is known, so a later copy with other content is always enough for a new folder.
   - *Names count, not contents.* A file renamed there is deleted here under its old name. When the new name does not
     travel (`.env`, an ignored folder), nothing arrives for it.
-  - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has. From a folder without git its
+  - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has; the plan names a machine with
+    such a version ("has ctx_handover 0.1.8: …"). From a folder without git its
     lists of files not sent stand in, unless one is full (1000 names). In a repository only git's own record counts: an
     untracked file that was really deleted there stays here and is named ("… and did not say that it deleted it");
     delete it yourself. A file a commit there took out of the repository goes when it has no changes here, also when
@@ -185,6 +197,58 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     place of a folder or the reverse; the other machine sends
     a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
     replace changes here that were not handed over; the branch checked out there has other commits here.
+  - *Held back in a folder without git.* What stayed here when the folder was packed (a `.env`, `node_modules`, a file
+    over `max_file_mb`) is no change, whatever became of it since. It goes by the name, and the name of a folder stands
+    for everything in it. The project still goes to a new folder, and the final message names the entry, when
+    something lies here that was not there at the last handover, also of that kind (the first `.env`, `node_modules`
+    after the first install; in a copy that arrived here all of it is new until the copy is handed back once); when the
+    other machine sends something that has the place of such an entry or belongs into it, also with the same content (a
+    `.env` released with `--include-secret`); and when 0.1.10 or older handed the folder over from here and held
+    something back.
+  - *A database and its log.* Some programs keep what they wrote last in a file beside the database: SQLite
+    (`app.db-wal`, `app.db-journal`), DuckDB (`sales.duckdb.wal`), LevelDB, RocksDB and Pebble (`000003.log` in the
+    folder that is the database). Most projects ignore these files, so they stay behind. When such a file lies here that
+    the other machine does not have like that, also one that was written after the handover, and what comes back changes
+    or deletes its database (or the reverse), the project goes to a new folder. The final message names both files, and
+    the folder here stays as it is. An empty log or one that cannot be read counts too, because a program can be at work
+    beside it. Only the journal of a SQLite transaction that is over changes nothing (`journal_mode` `TRUNCATE` and
+    `PERSIST` leave one: empty, or with zeros where its header was).
+    The same holds while a program here is at work with a SQLite database, also when all of its files travelled: it has
+    the database open in WAL mode (`app.db-shm` lies beside `app.db-wal`), or it is in the middle of a transaction that
+    has changed something (`app.db-journal`). What a crash left behind looks the same. On Linux the plugin also asks
+    which locks other programs hold. That shows a SQLite database with `locking_mode=exclusive`, in every
+    `journal_mode`, and a DuckDB, LevelDB or RocksDB database that is open. It also sees a database that only lies open,
+    also when the program has not read from it yet. In a container without the capability `LEASE` (Docker does not give
+    it) the system answers that last question only for files of the user Hermes runs as, and for nobody else's. Other
+    systems do not say either: there the journal of a program with `locking_mode=exclusive` looks like one of a
+    transaction that is over, and says nothing.
+    And it holds when the other machine sent a SQLite database that cannot be read without the log it kept: in the
+    middle of a transaction that had reached the database, or with a part of the log copied back, or when nothing there
+    says how much of it was. That last one needs 0.1.12 on both machines, the others on the one the project comes back
+    to.
+    The plugin looks once more at the last step, when the old files have gone from their place and the new ones are not
+    there yet, also when Hermes was stopped in between. The database goes first and comes last, so a program that opens it
+    in that moment finds all of it or nothing. A program that has the old version open, or wrote to it until then, keeps
+    it: the handover stops, everything here is as it was, and you start it again. A program that opens the database once
+    the new version is there works with that one, and the return goes on. A program that makes a new database when it finds
+    none may do that in this moment. The new one stays then, and so it does when a later step fails, the return is taken
+    back and a program has worked with the version that had arrived. The message names all files of the version from
+    before: they are one database, keep them together. Where the system does not say who has a file open (see above), a
+    program that opened the old version but reads it for the first time after the change puts its log beside the new one.
+    What the plugin cannot see: where the system does not say who has a file open, a program that has a database open and
+    keeps neither such a file beside it nor a lock at that moment; on Windows and macOS a program that has a DuckDB or LevelDB database open, or a SQLite database with
+    `locking_mode=exclusive`, when all of its files travelled; and other programs whose files belong together (Berkeley
+    DB, HSQLDB, the data folder of a database server) when only a part of them travels. And a database whose log stayed
+    behind arrives without what is only in the log. So close the program that uses a database before you hand over, on
+    either machine.
+  - *Two folders of one handover, one in the other* (the conversation used `~/data` and `~/data/raw`): only one of them
+    goes back to its place, the other one into a new folder. A repository goes first, then the folder the plan names
+    first.
+  - *Permissions.* A file that is replaced keeps the permissions it has here, and its owner when Hermes runs as root
+    (not on Windows). Of those on the other machine only one thing travels: whether the file can be executed. A file
+    that is new here gets the usual ones, also when only you could read it there.
+  - *What counts as a change.* Without git a file counts as unchanged when its size and its modification time are. A
+    program that keeps both while it changes the content (some tag editors) goes unnoticed, and the file is replaced.
   - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
     and the other machine still has the one from before ("kept here as this machine has it"). In a folder without git,
     and when both changed the file, the project goes to a new folder.
@@ -198,7 +262,7 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   nothing is changed, when you committed, checked out another branch or started a merge in the meantime. The staging
   folder of such a handover stays. `/handover gc --all` passes over it and names the files (the first 20; `--json` has all
   of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover gc --job <id> --force` deletes
-  them.
+  them, or says which it could not delete.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel; the
   final message names the file. The marks themselves do not survive a return on the machine that gets the project back.
 - **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)

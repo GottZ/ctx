@@ -198,7 +198,7 @@ def test_the_second_hermes_reaches_nothing_outside_of_its_folder(world):
     assert not names & {"HERMES_SRC", "CONTRACT_OUT", "DISCORD_BOT_TOKEN"}, "more of the gateway's than it was given"
     if not landlock_abi():
         pytest.fail("this kernel has no Landlock; the test needs one that has it")
-    assert status["confined"] == (landlock_abi() >= 9), status
+    assert status["confined"] == (landlock_abi() >= 10), status
     for what in ("read the root's file", "list the root", "write into the root", "a FIFO in the root",
                  "the gateway's environment", "a limit for the gateway"):
         assert seen[what] == "PermissionError", (what, seen)
@@ -290,8 +290,9 @@ def test_memory_ends_where_the_limit_is(make, world):
 
 
 def test_one_that_does_not_start_gets_a_new_folder(make, world):
-    """T12: a FIFO where Hermes reads its identity file. Members are told at once; the old folder is kept."""
-    stuck = make({"member_start_seconds": 8, "member_lives_before_new_folder": 2})
+    """T12: a FIFO where Hermes reads its identity file. Members are told at once; the old folder is kept. That is where the
+    operator allowed it: else it goes on in the old one (``tests/unit``)."""
+    stuck = make({"member_start_seconds": 8, "member_lives_before_new_folder": 2, "member_new_folders": 1})
     stuck.home.mkdir(parents=True)
     os.mkfifo(stuck.home / "SOUL.md")
     stuck.broker.start()

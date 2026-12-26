@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -65,11 +66,10 @@ const scopeOwnerConfigsSQL = `SELECT t.scopes,
 // tenant's scopes capped by its max_scopes). An empty scopes list reads
 // nothing.
 //
-// The rows of an owner are read with one array search on the unique index
-// of context_settings (key, scope) over the owner's scope list, not with a
-// probe of that index per scope of the owner (issue #750: a third of the
-// buffers for a reader of scopes of many tenants, at the same answer;
-// TestScopeOwnerConfigsReadsTheRowsByOneArraySearch).
+// The rows of an owner are read with one array search on an index of
+// context_settings over the owner's scope list, not with a probe per scope of
+// the owner nor with a pass over the rows of every tenant on the key (issue
+// #750; TestScopeOwnerConfigsReadsTheRowsByOneArraySearch).
 func ScopeOwnerConfigs(ctx context.Context, db pgxdb.Querier, key string, scopes []string) (map[string]ScopeOwnerConfig, error) {
 	out := make(map[string]ScopeOwnerConfig, len(scopes))
 	if len(scopes) == 0 {
@@ -175,27 +175,27 @@ func TenantScopesOf(ctx context.Context, db pgxdb.Querier, scopes []string) (map
 }
 
 // tenantSettingRowsSQL is TenantSettingRows' statement: $1 the key, $2 the
-// tenant (NULL for none), $3 the scope, $4 the _global scope. The scopes are
-// one array search on the unique index of context_settings (key, scope), as in
-// scopeOwnerConfigsSQL.
+// tenant (NULL for none), $3 the other scopes, _global among them. The scopes
+// are one array search on the unique index of context_settings (key, scope), as
+// in scopeOwnerConfigsSQL.
 const tenantSettingRowsSQL = `SELECT r.key, r.scope, r.value
 	   FROM context_settings r
 	  WHERE r.key = $1
 	    AND r.scope = ANY (ARRAY(SELECT o.scope FROM context_tenant_scopes o
 	                              WHERE o.tenant_id = $2::uuid
-	                             UNION ALL VALUES ($3::varchar), ($4::varchar)))
+	                             UNION ALL SELECT unnest($3::varchar[])))
 	  ORDER BY r.scope`
 
 // TenantSettingRows returns the context_settings rows on key at the scopes
-// tenant tenantID owns, at scope (whoever owns it) and at _global, each once,
-// in scope order. A tenantID that is none ("" for a key bound to no tenant)
-// adds no scope. Key, scope and value are filled.
-func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID, scope string) ([]SettingOverride, error) {
+// tenant tenantID owns, at each of scopes (whoever owns it) and at _global,
+// each once, in scope order. A tenantID that is none ("" for a key bound to no
+// tenant) adds no scope. Key, scope and value are filled.
+func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID string, scopes ...string) ([]SettingOverride, error) {
 	var tenant *string
 	if uuid.Validate(tenantID) == nil {
 		tenant = &tenantID
 	}
-	rows, err := db.Query(ctx, tenantSettingRowsSQL, key, tenant, scope, GlobalScope)
+	rows, err := db.Query(ctx, tenantSettingRowsSQL, key, tenant, append(slices.Clone(scopes), GlobalScope))
 	if err != nil {
 		return nil, fmt.Errorf("store: tenant setting rows: %w", err)
 	}
@@ -220,8 +220,9 @@ func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID, sco
 // rounds wait for the holders of the tenant's gate, this write among them,
 // and one after the mark writes nothing (issue #555). The scope's ownership row is share-locked, so a move of
 // the scope to another tenant (an UPDATE in SQL) waits for this write, and a
-// write after it writes nothing. ErrTenantOffboarding when the delete has
-// begun or the tenant does not own scope any more.
+// write after it writes nothing. ErrTenantOffboarding when the tenant's delete
+// has begun or is through, ErrScopeLeftTenant when the tenant stays and does
+// not own scope any more.
 func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) error {
 	if err := holdRequestKey(ctx, tx, scope); err != nil {
 		return err
@@ -236,7 +237,15 @@ func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) err
 		    FOR SHARE OF ts`,
 		scope, tenantID, tenantStatusOffboarding).Scan(&open)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrTenantOffboarding
+		// Which of the two it was is the tenant's own row, read after the wait.
+		err = tx.QueryRow(ctx, `SELECT status <> $2 FROM context_tenants WHERE id = $1::uuid`,
+			tenantID, tenantStatusOffboarding).Scan(&open)
+		switch {
+		case err == nil && open:
+			return ErrScopeLeftTenant
+		case err == nil || errors.Is(err, pgx.ErrNoRows):
+			return ErrTenantOffboarding
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("store: scope tenant gate: %w", err)
@@ -244,29 +253,6 @@ func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) err
 	return nil
 }
 
-// SettingScopesWithRow reports which of scopes hold a context_settings row
-// of their own on key (unique index on key, scope). An empty scopes list
-// reads nothing.
-func SettingScopesWithRow(ctx context.Context, db pgxdb.Querier, key string, scopes []string) (map[string]bool, error) {
-	out := make(map[string]bool, len(scopes))
-	if len(scopes) == 0 {
-		return out, nil
-	}
-	rows, err := db.Query(ctx,
-		`SELECT scope FROM context_settings WHERE key = $1 AND scope = ANY($2::text[])`, key, scopes)
-	if err != nil {
-		return nil, fmt.Errorf("store: setting scopes with row: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			return nil, fmt.Errorf("store: setting scopes with row scan: %w", err)
-		}
-		out[s] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: setting scopes with row rows: %w", err)
-	}
-	return out, nil
-}
+// ErrScopeLeftTenant: the scope a write was for stopped belonging to its
+// tenant while the write waited (HoldScopeTenant). Nothing was written.
+var ErrScopeLeftTenant = errors.New("store: the scope no longer belongs to the tenant; nothing was written")

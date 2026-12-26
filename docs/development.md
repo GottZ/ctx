@@ -67,7 +67,7 @@ The mono is **JetBrains Mono v2.304** (SIL Open Font License 1.1; the licence sh
   **Pluggable renderers (RV1):** the ego view can render through four engines over the SAME graphology instance, switched live from a meta-row select (choice persists in localStorage; default stays sigma). Each renderer is a lazily imported Svelte component behind a shared contract (`src/lib/graph/renderers.ts`: props + `resetCamera()`/`refresh()`, capability flags `labels`/`ownsLayout`/`threeD`); the buffer renderers consume `src/lib/graph/render-buffers.ts` (graphology → typed arrays with baked colors, filter visibility incl. the hidden-endpoint rule, and `hop`/`createdAt` as semantic z sources) and track FA2 layout motion through graphology attribute events (rAF-throttled). The engines: **sigma** (default, sigma 4 — WebGL labels, theme-fixed hover/highlight backdrops and curved structural arrows as declarative styles, the e2e semantics hook), **cosmos** (`@cosmos.gl/graph`, GPU force layout + rendering; it owns the layout, so the page pauses the FA2 worker while active and positions never write back to graphology), **deck** (deck.gl Orthographic 2D with an optional Orbit 3D toggle — z is semantic: hop rings step downwards), and **three** (three.js 2.5D — instanced spheres + line segments, an in-canvas `z:` select maps depth to hop distance, created-at time, or flat). Non-sigma renderers show labels only as hover tooltips (the `labels` toggle disables itself via the capability flag). Purpose: an in-product shootout of the 2026-08 graph-viz research shortlist on real corpora before committing to a successor stack; the renderer chunks load only when selected (the first-load budget is untouched).
 - **Blocks** — corpus browser: full-text search + category/tag/type/scope facets + a sensitivity-badged, keyset-paginated newest-first list over the scope-gated `/api/search`, a detail panel, and create/edit/delete over `/api/store` + `manage update`/`delete` (sensitivity-downgrade + delete confirms). The type facet lists the registry (`GET /api/types`) and sends the picked names as `types`; none picked leaves the choice to the server, and an empty text search names the types the answer reports as left out (`filters.types_exclude`) and offers them. Everything but the scope chip travels in the URL (`?q=&category=&tag=&type=`): a reload keeps it, a link carries it. The chip narrows only the rows that are loaded. A new search aborts the one it overtakes, also on the server.
 - **Status** dashboard + SSE live stream — health, disable-profile quick-toggles, dream queue, backend pool, dispatch and LLM telemetry. The dream tile carries the **re-dream back-off histogram** (the `ctx dream stats` view: policy line + one bar per occupied `dream_eval_count` level with its effective cooldown), fetched from the `dream-stats` manage action and refetched only when `last_cycle_at` moves (throttled — the distribution is an O(n) GROUP BY server-side).
-- **Chat** (`/chat`) — streams a turn from [`POST /api/chat/stream`](api.md#web-chat-sessions) over fetch + `eventsource-parser` (no reconnect — a turn is one-shot). The thread shows the user message, collapsible tool-call cards, the streamed assistant answer and a backend badge. Assistant markdown goes through **markdown-it `html:false` + DOMPurify**, with `[title](ctx:<id>)` citations rewritten to `/graph?focus=<id>` BEFORE sanitizing (raw HTML in a quoted block is escaped, never parsed; `markdown.ts` carries the XSS suite). A turn is abortable and aborts on navigate-away/`beforeunload` (frees the single llama.cpp slot). A status line at the input shows the last turn's token use against the row's window and its tokens per second, and warns when the open chat would send stored tool results below today's floor of their scopes (issue #750: no dialog, no block; a warning sent past stays muted while it is unchanged).
+- **Chat** (`/chat`) — streams a turn from [`POST /api/chat/stream`](api.md#web-chat-sessions) over fetch + `eventsource-parser` (no reconnect — a turn is one-shot). The thread shows the user message, collapsible tool-call cards, the streamed assistant answer and a backend badge; the streamed turn stays in view until the stored one was read, a failed turn's partial included. Assistant markdown goes through **markdown-it `html:false` + DOMPurify**, with `[title](ctx:<id>)` citations rewritten to `/graph?focus=<id>` BEFORE sanitizing (raw HTML in a quoted block is escaped, never parsed; `markdown.ts` carries the XSS suite). A turn is abortable and aborts on navigate-away/`beforeunload` (frees the single llama.cpp slot). A status line at the input shows the last turn's token use against the row's window and its tokens per second, and warns when the open chat would send stored tool results below today's floor of their scopes (issue #750: no dialog, no block; a warning sent past stays muted while it is unchanged).
 - **Admin / tenant areas** — the server-admin **tenant register** (`/admin`), tenant detail pages with per-scope quota forms plus a **cross-tenant read-grants** panel (list/create/revoke the scope grants where the tenant is the grantee), and the tenant-admin **keys** area (`/tenant`) that lists/creates/revokes keys (show-once plaintext reveal, self-revoke guard) with a quota card and scope self-provisioning. Server-admins also drive a guided **project-provisioning wizard** from `/admin` that sequences the existing compound over three steps — the atomic `tenant-create` (tenant + main scope + owner key), a repo `scope-create`, and a K12 **agent-key** mint (home = the repo scope, `allowed_scopes=[]`, `write_scopes=[]`) — with an alternative entry that adds a repo scope + agent key to an existing tenant (two calls); each key is revealed once and the flow resumes mid-way after an abort (the repo scope already exists). The tenant-admin **backend pool** (`/tenant/backends`, inherits the `/tenant` tenant-admin guard) reuses the settings backend-pool editor in a tenant-scoped variant (pool only; the secrets vault stays server-admin). See [multi-tenancy](multi-tenancy.md#self-service-onboarding-v411). Server-admins also manage the **block-type registry** (`/admin/types`, inherits the `/admin` server-admin guard) — a declarative form over each type's classification policy (retrieval/guard/dream/structural-parent) built on the shared table + modal primitives; builtin `_global` types are delete-protected (control disabled UI-side, server 409 is the gate) and a server-side 422 keeps the form open with the input intact (draft-preserving field errors).
 - **Workflow** (`/issues`, `/issues/:id`, `/board`) — the project issue surface, **GA since v4.3.0** (the `Workflow` rail section and the `/home` tile show once `whoami.capabilities.workflow` is true — statically true today; a later per-tenant gate changes only the value, not the read site). `/issues` is a **virtualized** issue list (hand-rolled fixed-height DOM windowing over the shared Table primitive, <200 live rows at the 50k keyset cap) with a filter bar (workflow-status / labels / full-text `q`), a 0/1/N project picker and **lossless URL state** (filters survive reload and deep-link); browse mode keyset-appends while search shows a Top-N with the load-more affordance structurally suppressed. It is read-only — every write lives in the detail. `/issues/:id` is the full issue: the markdown body and every comment render through the shared sanitized markdown path (markdown-it `html:false` + DOMPurify, the same single sink as chat), a comment composer, a status-transition confirm dialog (a `422` stays visible and keeps the selection), and title edit — all gated by a **fail-closed** writable derivation (a read-only banner when the scope is not writable); plus a sync-state badge (5 known verdicts + an unknown fallback) and a uniform `404` → empty state (no redirect loop). `/board` is a **read-only kanban** over the same `…/board` wire the CLI [`ctx kanban`](cli.md#board) eats: the status columns come straight from the wire in wire order (== the type-config status order, never hardcoded), each with its wire count; the open/closed/unmapped verdict is joined from the registry (`GET /api/types` → `config.workflow.terminal` — the board wire carries no category), so terminal columns start **collapsed** (count visible, expandable) and a status the registry does not know renders as a read-only `unmapped` column instead of being dropped. Each column keyset-windows its own cards (per-column resume cursor; the count is the wire aggregate, so a column shows "30 of 10 000" with a bounded DOM). A **writable** board (fail-closed: the caller may write the project scope) turns each card into a drag source and each column into a drop target — a drop is an **optimistic** status transition (the card moves at once, then a `PATCH /api/project/{id}/issues/{block_id}` confirms; a `409`/`422` rolls the card back and re-reads the board wire so it reflects the registry truth), with a full mouse-free path (a per-card Move dialog that picks the target column). A read-only board keeps the U07 render (no drop targets, no Move affordance). The shell runs `/board` in a `board` layout mode (full-bleed + horizontal scroll) and reserves the `/webhooks` server prefix for the forge-sync receiver (W13). **Live updates** ride the member SSE domain-event stream ([`GET /api/project/events`](api.md), Achse-03-W9 — ids-only frames, scope-filtered per key) through a `LiveSource` (`go/web/src/lib/workflow/live.ts`) that debounces a frame burst into one refetch (a targeted-id frame reloads the affected list head / the viewed issue; an `issues-bulk` or `resync` frame reloads once, never count-many); the 10 s visibility-paused **poll stays the permanent fallback** whenever the stream is not open (429 cap / abort / revoke). SSE reuses the Bearer-capable `SseClient` (fetch + `eventsource-parser`), not a native `EventSource` (which cannot carry the `Authorization` header). On mobile (< SM) the detail renders as a full-bleed G6 sheet and the board becomes a single-column pager (U09); on desktop a board card opens the issue in a floating window (shared `lib/windows`).
 
@@ -153,7 +153,10 @@ every test binary that links `internal/testdb` or the Testcontainers postgres
 module under `-tags=integration`, computed at run time, so a new package joins
 by itself. The shard table, the `rest` shard (every such package no other shard
 names) and the timeouts are in `.github/scripts/production-image.sh`; the job
-reads its matrix from there. Three commands of that script keep a run from
+reads its matrix from there. `store`, `handler`, `guard` and `events` run in
+parts ("A package in parts" below), and
+`integration-production-image-complete` checks that the parts ran every test
+once. Three commands of that script keep a run from
 passing on the wrong image: `probe` starts the built image once, writes its
 version, `pg_jit_available()`, `random_page_cost`, `work_mem`,
 `effective_cache_size` and collation to the log and the job summary, and fails
@@ -161,7 +164,8 @@ without JIT; `containers` fails unless every container the tests started (the
 Testcontainers reaper aside) came from `CTX_TEST_PG_IMAGE` (`testdb` would
 start the CI image if the variable were empty); `jit-tests` fails when a test
 skipped for want of JIT, or when one of the three JIT tests named below did not
-run in the shard of `internal/store`. Each command runs locally as in the job:
+run in the shard of `internal/store` (of its parts, `complete` checks that one
+ran it). Each command runs locally as in the job:
 
 ```bash
 CTX_TEST_PG_IMAGE=pgvector-timescaledb:pg18 bash .github/scripts/production-image.sh probe
@@ -404,13 +408,18 @@ cd go && go test -tags=integration -list . ./internal/handler/... > /var/tmp/han
 go test -tags=integration -p 1 -count=1 "$(bash ../.github/scripts/test-parts.sh flags handler-1 /var/tmp/handler.log)" ./internal/handler/...
 ```
 
-The last step of every job of `integration-tests`, "The time against the package
-budget", says how much of its budget a package took. Past half of it that is an
-annotation of the run which names the tests that are slower than recorded, and
-the nightly run is red, so the issue of the red nightly opens. Half, because the
-same tests take up to 1.5 times as long from one runner to the next. (The nightly
-jobs on the production image have budgets of their own and no such step.) In this
-order:
+The nightly jobs on the production image run in parts by the same script, with
+numbers and rows of their own (`production-store` and so on), because tests that
+skip on the CI image take minutes there. Its shards are in
+`.github/scripts/production-image.sh`, which makes the matrix from both.
+
+The last step of every integration job, on either image, "The time against the
+package budget", says how much of its budget a package took. Past half of it that
+is an annotation of the run which names the tests that are slower than recorded,
+and the nightly run is red, so the issue of the red nightly opens. Half, because
+the same tests take up to 1.5 times as long from one runner to the next, and in
+the nightly run on the production image up to 1.8 times (three nights of December
+2026). In this order:
 
 1. A test that got much slower than its record has a cause, in the test or in what
    it tests. Find that first.
@@ -423,9 +432,15 @@ order:
      xargs -I{} gh run download {} --pattern 'integration-tests-*' --dir "$runs/{}"
    bash .github/scripts/test-parts.sh record "$runs"/*
    ```
+
+   For the rows of the production image take `--event schedule` without
+   `--status success`, and `--pattern 'integration-tests-production-*'`: a night
+   that is red for its time alone has the seconds that are needed, and `record`
+   leaves out a run in which a part has none.
 3. All parts take about as long: one more part. That is a number in
    `test-parts.sh` plus a row (`part: true`) in the matrix of `integration-tests`;
-   `.github/scripts/test-parts.test.sh` (lint job) fails when the two differ.
+   `.github/scripts/test-parts.test.sh` (lint job) fails when the two differ. For
+   the production image it is the number alone.
 
 #### Integration packages side by side
 

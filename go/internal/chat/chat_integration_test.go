@@ -126,12 +126,14 @@ func (p trustProvider) ChatChain(_ context.Context, required backends.Sensitivit
 type fakeQuery struct {
 	gotScope  string
 	gotScopes []string
+	gotLevels []backends.Sensitivity // one per call
 	result    chat.QueryResult
 }
 
-func (q *fakeQuery) RunQuery(_ context.Context, scope string, readScopes []string, _ string, _ int) (chat.QueryResult, error) {
+func (q *fakeQuery) RunQuery(_ context.Context, scope string, readScopes []string, level backends.Sensitivity, _ string, _ int) (chat.QueryResult, error) {
 	q.gotScope = scope
 	q.gotScopes = readScopes
+	q.gotLevels = append(q.gotLevels, level)
 	return q.result, nil
 }
 

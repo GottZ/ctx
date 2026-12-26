@@ -118,6 +118,8 @@ CATEGORY_DIGEST = "agent-briefing"  # session-end digests
 # recall and marked untrusted, so every read surface frames their transcript text. A server without
 # it refuses the write (``unknown_type``); the plugin then stores without the type (store_typed).
 SESSION_DIGEST_TYPE = "session-digest"
+# What ctx's distiller draws from saved turns: marked untrusted, never ranked by ctx's query.
+INSIGHT_TYPE = "insight"
 
 # Saliency heuristic thresholds (on_pre_compress)
 SALIENT_MIN_LEN = 60

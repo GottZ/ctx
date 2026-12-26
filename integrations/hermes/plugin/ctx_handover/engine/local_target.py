@@ -36,7 +36,7 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,7 +94,7 @@ from .model import (
     TargetDecision,
 )
 from .ops import OpRunner, error_dict
-from .paths import expand_handover_root
+from .paths import expand_handover_root, under_any
 from .policy import HERMES_FILE_KINDS, PolicyConfig, check_target_dest
 
 HOOK_KIND = "hook_outputs"
@@ -427,23 +427,25 @@ class LocalTarget:
         peer_id = self._peer_key()
         return lambda remote_path, direction: self.ledger.map_find(peer_id, remote_path, direction)
 
-    def _map_rows(self, dest: str, item: PlanItem, copy_of: object = None) -> tuple[MapRow | None, MapRow | None]:
+    def _map_rows(self, dest: str, item: PlanItem, pack: dict | None = None) -> tuple[MapRow | None, MapRow | None]:
         """What this host's ``out`` and ``in`` rows say about ``dest`` and the folder ``item`` comes from: the state a
         return or an update starts from. Another folder of the peer that went to or came from ``dest`` is no base.
 
         A row that a plugin before 0.1.9 wrote does not say everything a return has to know; the ledger does
         (``materialize.older_out_state``): the answer of the peer is kept with the source's hold.
 
-        The peer's folder may have changed places with another copy since. ``copy_of`` (the pack item's: the handovers
-        the folder there took part in) tells. Until the pack is here, or without it, a later row of another folder there
-        with another content is reason enough to put the copy elsewhere (``unsure``)."""
+        The peer's folder may have changed places with another copy since. ``pack`` (the pack item) tells: it names the
+        handovers the folder there took part in (``copy_of``), and the folder (``folder``, kept in the ``in`` row as
+        ``from``: the job of an import is this host's own, the exporter does not know its id). What it does not vouch
+        for goes elsewhere (``unsure``); a plugin before 0.1.9 vouches for nothing and is taken at its word. Until the
+        pack is here, a later row of another folder there with another content is reason enough."""
         ws, peer_id = self.ports.materialize, self._peer_key()
         out_row = self.ledger.map_out(dest, peer_id, item.source_path)
         in_row = self.ledger.map_in(dest, peer_id, item.source_path)
         base = out_row or in_row
-        if base is None or not isinstance(base.state, dict):
+        if base is None:
             return out_row, in_row
-        said: dict = {}
+        state, said = base.state if isinstance(base.state, dict) else {}, {}
         if out_row is not None:
             hold = self.ledger.source_state(out_row.last_job_id) or {}
             said = ws.older_out_state(out_row, hold.get("ack"), hold.get("at"))
@@ -452,19 +454,22 @@ class LocalTarget:
             for r in self.ledger.map_by_local(dest)
             if r.peer_id == peer_id and r.remote_path != item.source_path and (r.at or 0) >= (base.at or 0)
         ]
-        other = isinstance(copy_of, list) and base.last_job_id not in copy_of and not self._came_in_a_file(base)
+        other = False
+        if pack is not None and "left" in pack:
+            jobs = pack.get("copy_of")
+            came = state.get("from") if base.direction == "in" else None
+            other = not (isinstance(jobs, list) and base.last_job_id in jobs) and (
+                came is None or came != pack.get("folder")
+            )
         if other or not all(ws.same_state(r, base) for r in later):
             said["unsure"] = ws.ANOTHER_COPY
-        base = dataclasses.replace(base, state={**base.state, **said})
+        elif pack is not None and in_row is not None and "packed_at" in (in_row.state or {}):
+            at = pack.get("packed_at")  # two handover files can come in the wrong order, and an interrupted job late
+            if not isinstance(at, (int, float)) or at < in_row.state["packed_at"]:
+                said["unsure"] = ws.AN_OLDER_ONE
+        if said:
+            base = dataclasses.replace(base, state={**state, **said})
         return (base, in_row) if out_row is not None else (None, base)
-
-    def _came_in_a_file(self, row: MapRow) -> bool:
-        """The job of an import is this host's own: the exporter does not know its id. The row says it, or the job while
-        ``gc`` has not taken it."""
-        if row.direction != "in":
-            return False
-        job = self.ledger.job(row.last_job_id, Role.TARGET)
-        return (row.state or {}).get("file") is True or (job is not None and job["mode"] == str(Mode.IMPORT))
 
     def _fallback_for(self, job: JobContext, item: PlanItem, sf: EnvFacts | None, tf: EnvFacts | None, now):
         """``assess``'s fallback for one item: extras go to ``<workspace_root>/_handover/<job6>/<home-relative>``
@@ -546,6 +551,7 @@ class LocalTarget:
                     warnings=tuple(a.warnings),
                 )
             )
+        self._keep_apart(items, decisions, lambda i, d: self._fallback_for(job, i, sf, tf, now)(d))
         self._check_total(job, plan, decisions)
         need, free, short = self._disk_check(decisions, plan)
         if short is not None:
@@ -575,6 +581,26 @@ class LocalTarget:
         if row["state"] in ("open", "negotiated"):
             self._go(job, ("open", "negotiated"), "negotiated")
         return final
+
+    def _keep_apart(
+        self, items: Sequence[PlanItem], decisions: list[TargetDecision], fallback: Callable[[PlanItem, str], str]
+    ) -> None:
+        """Two items never update in place where one folder lies in the other (two folders the conversation searched, or
+        one with a repository in it): each would take what the other puts there for a change, or for its own. The
+        repository keeps its place, of two folders the first; ``decisions`` is changed."""
+        kept: list[Path] = []
+        ci = self.policy.case_insensitive
+        for n in sorted(range(len(items)), key=lambda n: items[n].kind is not ItemKind.GIT_REPO):
+            d, dest = decisions[n], Path(decisions[n].dest)
+            if d.mode not in (DestMode.UPDATE, DestMode.RETURN):
+                continue
+            around = [k for k in kept if under_any(k, [dest], case_insensitive=ci)]
+            if items[n].kind is ItemKind.GIT_REPO or not (around or under_any(dest, kept, case_insensitive=ci)):
+                kept.append(dest)
+                continue
+            why = "another folder of this handover, in it or around it, goes back to its place"
+            alt = fallback(items[n], d.dest)
+            decisions[n] = dataclasses.replace(d, dest=alt, mode=DestMode.FRESH, conflict=Conflict("overlap", why, alt))
 
     def _check_total(self, job: JobContext, plan: ResourcePlan, decisions) -> None:
         """``max_total_gb`` per handover, checked at negotiation (DESIGN §9.4, §10.2; review R6-B), together with
@@ -784,7 +810,7 @@ class LocalTarget:
         if prior_pack is not None and prior_pack != req.pack.pack_id:
             self._txn(job, restore=True).discard()  # a re-pack prepares the work trees again from scratch
             self._remember(job, ws_snapshot=None, prepared_pack=None)
-        hermes_files = []
+        hermes_files, planned = [], []
         if prior_pack != req.pack.pack_id:
             txn = self._txn(job, restore=False)
             for pack_item in pack_doc.get("items") or []:
@@ -801,11 +827,15 @@ class LocalTarget:
                 if item.kind is ItemKind.HERMES_FILE:
                     hermes_files.append(pack_item)
                     continue
-                out_row, in_row = self._map_rows(decision.dest, item, pack_item.get("copy_of"))
+                out_row, in_row = self._map_rows(decision.dest, item, pack_item)
                 txn.prepare_item(item, decision, pack_item, out_row=out_row or in_row, in_row=in_row)
+                before = self._folder_before(item, decision.dest) if decision.conflict is not None else None
+                if before is not None:  # decided by the plan; what PREPARE itself finds, the transaction says
+                    why = " ".join(decision.conflict.detail.split())[:300]
+                    planned.append(f"{before}: {why}; the copy went to a new folder instead: {decision.dest}")
             dests = [list(d) for d in txn.dests()]
             # what the workspace fell back to (a conflict ⇒ fresh directory, no git-lfs …) is told at the end
-            ws_warnings = [str(w) for w in getattr(txn, "warnings", ()) or ()]
+            ws_warnings = [*planned, *(str(w) for w in getattr(txn, "warnings", ()) or ())]
             self._remember(job, ws_snapshot=txn.snapshot(), ws_warnings=ws_warnings)
         else:
             dests = ctx.get("dests") or []
@@ -1054,12 +1084,18 @@ class LocalTarget:
             fresh = decision.mode if decision.mode is DestMode.NO_CHECKOUT else DestMode.FRESH
             decision = dataclasses.replace(decision, dest=landed, mode=fresh, conflict=conflict)
         if decision.conflict is not None:
-            lookup = self._lookup()
-            before = lookup(item.source_path, "out") or lookup(item.source_path, "in")
-            if before is not None and before.local_path != landed and os.path.isdir(before.local_path):
-                stays = f"what was here before is untouched in {before.local_path}"
+            before = self._folder_before(item, landed)
+            if before is not None:
+                stays = f"what was here before is untouched in {before}"
                 decision = dataclasses.replace(decision, warnings=(*decision.warnings, stays))
         return decision
+
+    def _folder_before(self, item: PlanItem, landed: str) -> str | None:
+        """The folder here that ``item`` went out from or came to before, when it did not land in it."""
+        lookup = self._lookup()
+        before = lookup(item.source_path, "out") or lookup(item.source_path, "in")
+        there = before is not None and before.local_path != landed and os.path.isdir(before.local_path)
+        return before.local_path if there else None
 
     def start_apply_delta(self, job: JobContext, delta: DeltaInfo) -> OpStatus:
         def fn(report) -> dict:
@@ -1366,7 +1402,7 @@ class LocalTarget:
                 continue
             state = states.get(item_id)
             if state is not None:
-                state = {**state, "inode": folder_number(dest), "file": job.mode is Mode.IMPORT}
+                state = {**state, "inode": folder_number(dest)}
             self.ledger.map_put(
                 MapRow(
                     local_path=dest,

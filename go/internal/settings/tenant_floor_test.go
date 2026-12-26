@@ -44,14 +44,16 @@ func TestRefusedRowNamesNoRowInAStartWithoutSettings(t *testing.T) {
 	}
 }
 
-// TestTenantFloorKeysAreTheRegistryKeys pins the two keys the owner fold reads
-// to the registry and to their tenancy: the fold reads the rows on each key,
-// and only a tenant-overridable key has rows outside _global.
+// TestTenantFloorKeysAreTheRegistryKeys pins the keys of which a row holds for
+// the whole tenant (TenantWideKeys) to the registry and to their tenancy: the
+// readers count the rows at the tenant's scopes, and only a tenant-overridable
+// key has rows outside _global.
 func TestTenantFloorKeysAreTheRegistryKeys(t *testing.T) {
 	for _, c := range []struct{ key, typ string }{
 		{ScopeFloorKey, "scope_floor"},
 		{AuditMinKey, "sensitivity"},
 		{WriteBudgetKey, "int"},
+		{OptOutKey, "bool"},
 	} {
 		k, ok := config.KeyByName(c.key)
 		if !ok {

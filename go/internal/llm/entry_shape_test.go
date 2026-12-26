@@ -26,6 +26,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // TestNewChainEntryFieldSet pins exactly which columns the shared constructor
@@ -79,8 +80,7 @@ func TestEmbedWireEntryWritesNoChainOnAnEmptyWalk(t *testing.T) {
 // written and what the server answered, each row for itself, and the persisted
 // chain keeps its keys.
 func TestChatWalkTellsWhatEachRowGot(t *testing.T) {
-	gone := httptest.NewServer(http.NotFoundHandler())
-	gone.Close()
+	gone := testrefused.URL(t) // no server below is given its port
 	answers := func(status int) string {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
@@ -101,7 +101,7 @@ func TestChatWalkTellsWhatEachRowGot(t *testing.T) {
 	t.Cleanup(crash.Close)
 	var chain []backends.Backend
 	for name, host := range map[string]string{
-		"a": answers(http.StatusServiceUnavailable), "b": gone.URL, "c": crash.URL, "d": answers(http.StatusOK),
+		"a": answers(http.StatusServiceUnavailable), "b": gone, "c": crash.URL, "d": answers(http.StatusOK),
 	} {
 		chain = append(chain, backends.Backend{
 			ID: name, Name: name, Host: host, Protocol: backends.ProtocolOpenAI,
