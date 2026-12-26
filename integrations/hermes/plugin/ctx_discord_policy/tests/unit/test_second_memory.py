@@ -61,18 +61,23 @@ def bad(_request):
     raise Failure
 
 
+def no_thread(_request):
+    raise RuntimeError(memory.NO_THREAD)
+
+
 def request():
     return Text(messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,A"}}]}])
 
 
-@pytest.mark.parametrize("provider", [good, bad])
+@pytest.mark.parametrize("provider", [good, bad, no_thread])
 def test_hermes_own_function_does_not_hold_the_request(tmp_path, monkeypatch, provider):
     monkeypatch.setattr(pictures, "tidy", lambda: None)
     here, asked = pictures.Pictures(tmp_path), request()
+    here.memory.look = lambda error: None
     gone = weakref.ref(asked)
     try:
         chain(here.execution, asked, provider)
-    except Failure:
+    except (Failure, RuntimeError):
         pass
     del asked
     assert gone() is None and here._turns
@@ -112,6 +117,16 @@ def test_where_the_plugin_itself_fails_hermes_can_still_go_on_without_it(tmp_pat
     with pytest.raises(ValueError):
         pictures.Pictures(tmp_path).execution(request=request(), next_call=used, **TURN)
     assert used(1)[1] == 1
+
+
+def test_there_is_no_second_copy_of_the_pictures_while_a_request_is_on_its_way(tmp_path):
+    here, copies = pictures.Pictures(tmp_path), []
+
+    def provider(asked):
+        copies.append([one for one in gc.get_objects() if isinstance(one, pictures._Picture)])
+        return good(asked)
+    chain(here.execution, request(), provider)
+    assert copies == [[]]
 
 
 def test_a_turn_that_goes_on_does_not_hold_what_failed_in_it(tmp_path):

@@ -14,9 +14,9 @@ What the conversations add makes it longer again: the next look goes through eve
 that together. So there is no more than twice the work, however many conversations there are, and nothing is set aside for good.
 
 **None left.** The process goes on then, answers whoever asks how it is, and fails with every message: "can't start new
-thread", ``MemoryError``. :class:`Memory` sees these where they come up, in a request or in what Hermes writes into its log. They say
-no more than that it is time to look: a picture with a million columns brings a ``MemoryError`` about with gigabytes to spare, and
-several large requests at once can take it all and give it back. So once no other request is on its way, it is tried whether
+thread", ``MemoryError``. :class:`Memory` sees these where they come up, in a request or in what Hermes writes into its log. They
+say no more than that it is time to look: a picture with a million columns brings a ``MemoryError`` about with gigabytes to spare,
+and several large requests at once can take it all and give it back. So once no other request is on its way, it is tried whether
 what a message needs is to be had. Only where it is not, this process ends itself. Its broker knows the exit
 (``dsp/broker/second_hermes.py:NO_MEMORY``), says to whoever waits that the answer was interrupted, and starts the next one."""
 

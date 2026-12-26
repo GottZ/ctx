@@ -386,6 +386,7 @@ def test_one_that_did_not_go_with_its_own_message_is_left_out_for_the_next_who_f
     hermes = Hermes(tmp_path, refusing(status=503))
     assert ask(hermes, "Ann", "look", A).endswith(pictures.for_now(1))
     assert ask(hermes, "Ben", "text").endswith(pictures.for_now(1, 1)) and ask(hermes, "Cid", "text").endswith(pictures.for_now(1, 1))
+    assert ask(hermes, "Cid", "text") == "fine" and ask(hermes, "Cid", "text").endswith(pictures.for_now(1, 3))
     hermes.provider = lambda request: good()
     assert ask(hermes, "Ben", "text") == "fine" and urls(hermes.sent[0]) == []
     assert ask(hermes, "Ann", "text") == "fine" and urls(hermes.sent[0]) == [A]
@@ -397,7 +398,9 @@ def test_the_same_picture_from_somebody_else_makes_no_other_impatient(tmp_path, 
     hermes = Hermes(tmp_path, with_a_picture(EVIL[what]))
     ask(hermes, "Ann", "look", A)
     ask(hermes, "Ben", "evil", A)
-    ask(hermes, "Cid", "text")                          # what had no answer went along with that
+    if what == "silence":                               # what had no answer goes along with the next
+        hermes.provider = with_a_picture(EVIL["refused"])
+        assert "without" in ask(hermes, "Cid", "evil")
     hermes.provider = once(Refused(503))
     assert ask(hermes, "Ann", "text") == "fine" and [len(urls(request)) for request in hermes.sent] == [2, 2]
 
@@ -413,6 +416,21 @@ def test_one_that_cannot_be_made_smaller_costs_one_message_and_nobody_a_second(t
     hermes = Hermes(tmp_path, refuses)
     said_ = [ask(hermes, by, "text", *[A] * (number == 0)) for number, by in enumerate(("Ben", "Ann", "Cid", "Ben", "Ann", "Ann"))]
     assert [answer is None for answer in said_] == [True, False, False, False, False, False]
+
+
+def test_one_message_counts_once_where_hermes_gives_up_after_an_answer_that_was_none(tmp_path, called):
+    called.reason, called.retryable = "image_too_large", False
+    here = pictures.Pictures(tmp_path, lambda: {"by": "Ben", "pictures": 0})
+    turn = {"turn_id": "t", "session_id": "s", "api_call_count": 0}
+    request = {"messages": [user("look", A), user("text")]}
+    here.request(request=request, **turn)
+    here.execution(request=request, next_call=lambda _: good(""), **turn)
+    with pytest.raises(Downstream) as failed:
+        here.execution(request=request, next_call=lambda _: (_ for _ in ()).throw(Downstream()), **turn)
+    here.classify(error=failed.value, status_code=400)
+    here.end(turn_id="t")
+    (state,) = here._known.values()
+    assert state.of["Ben"].failed == 1
 
 
 def test_what_failed_for_one_makes_no_other_impatient(tmp_path):
@@ -890,6 +908,18 @@ def test_nor_with_one_of_his_own_while_the_others_rest(tmp_path, blindness):
     hermes.provider = refuses
     ask(hermes, "Ben", "what of", B)
     assert urls(hermes.sent[0]) == [B] and "not support images" not in str(said_[0].body)
+
+
+def test_nor_with_a_request_that_has_no_picture(tmp_path, blindness):
+    """Hermes looks at what it keeps, where there are some the plugin has left out of the request."""
+    hermes = Hermes(tmp_path, lambda request: said_.append(Refused(400)) or refuses(said_[-1]))
+    said_ = []
+
+    def refuses(error):
+        error.body = {"message": "Invalid content: it does not support images"}
+        raise error
+    ask(hermes, "Ben", "text")
+    assert "not support images" not in str(said_[0].body)
 
 
 def test_a_model_that_takes_none_is_known_as_such(tmp_path, blindness):
