@@ -180,7 +180,7 @@ def _question(root: Path, after: Any) -> _Question:
             raise hermes_api.HermesUnavailable(".env or config.yaml was changed since the gateway started, and it has not said "
                                                "what it goes by: restart the gateway first")
         has = running.Known()
-    views = hermes_api.views(root, start.pid, has.held, has.settled, names)
+    views = hermes_api.views(root, start.pid, has.held, has.settled, names, has.given)
     parts = files, beside, start.pid, start.started_at, [view.key(names) for view in views]
     return _Question(files, names, views, hashlib.sha256(repr(parts).encode()).hexdigest())
 

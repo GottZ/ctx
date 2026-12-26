@@ -364,16 +364,21 @@ older version of the plugin runs in the gateway, and in `/policy` with it) a rol
 first. Hermes names the running gateway to a command line that can see its process. Where it names none, one may run all the same, and
 that one of its files is not there says nothing. None counts as running only where no process holds `gateway.lock` and the last
 gateway is over by what it left: by its record (`running-gateway.json`), or without one by Hermes' own `gateway_state.json`, which
-says "stopped", or has not changed for two minutes (a gateway that runs writes it every minute, and anew where it is gone). Else
-no role is taken out, `status` says `gateway: NOT KNOWN`, and the run says why and what to do: run the command where the gateway
+says "stopped", or has not changed for two minutes (a gateway that runs writes it about every minute, and anew where it is gone).
+Nor does the one Hermes names count as the only one while another has left its record and is not known to have ended: Hermes'
+dashboard can start a gateway of its own, without the bot, in a second container. Else no role is taken out, `status` says `gateway: NOT KNOWN`, and the run says why and what to do: run the command where the gateway
 runs (with `docker exec` in its container, not in a second one on the same folder), or use `/policy`. After the machine went down
-without stopping the gateway, start it, or delete its record. Where a gateway was ended from outside, as `docker stop` does, and
-left no record (an older version of the plugin ran in it, or its bot had not connected), do it again after two minutes. The same
+without stopping the gateway, start it, or delete its record. A gateway that has stopped is started again with the environment its
+service or container gives it, which the command line does not have: what lets people in there is in its record, and Hermes is
+asked with that, too. Where a gateway was ended from outside, as `docker stop` does, and
+left no record (an older version of the plugin ran in it, or its bot had not connected), do it again after two minutes; where a
+service starts it again and again, stop that first. The same
 holds where a file that decides who gets in cannot be read, the administrator's among them, and where Hermes gives no answer: the
 role stays, and the run says why. While Hermes is asked, nothing else of the plugin waits: the configuration lock is taken again for the write, and what
 changed meanwhile is asked anew. Not covered: a file changed in the moment between that and the write, or after it; two
-gateways that run on one folder at once; and a gateway whose files were taken away or replaced by hand while it hangs, so that it
-writes none of them again.
+gateways with a bot that run on one folder at once, or one that left no record beside one without a bot; a gateway without a record
+whose lock was taken away or replaced by hand while its housekeeping hangs, or takes longer than those two minutes; and, for a
+gateway that has stopped and left no record, what only the environment of its service or container sets.
 
 **When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable (one beyond a
 bound of the check's look counts as unreadable: larger than 1 MiB, nested more than 100 deep, more than 100 000 values
@@ -1677,8 +1682,8 @@ Tested on Linux only.
   itself, the member roles and conversation channels an apply wrote for each server, the version whose apply turned
   that on, and the version and process of the gateway whose timer runs the check) and its lock file, `withdraw-checked`
   (empty; its time is that of the timer's last check), `running-gateway.json` (readable by you alone: the variables of the
-  running gateway that let people in, as `DISCORD_ALLOWED_USERS`, and of others that `config.yaml` names in such a setting a
-  salted hash; which process it is, by its number, its start, the id Linux gives this start of the machine and the number of the
+  running gateway that let people in, as `DISCORD_ALLOWED_USERS`, those of the environment it was started with, and of others that
+  `config.yaml` names in such a setting a salted hash; which process it is, by its number, its start, the id Linux gives this start of the machine and the number of the
   file it holds as `gateway.lock`; for the command line and the settings page),
   `checker-bytecode/` (Hermes' modules as Python compiled them, about 26 MB; only where the gateway runs with
   `PYTHONDONTWRITEBYTECODE`, as Hermes' container images do, where every process would compile Hermes anew; it can be removed

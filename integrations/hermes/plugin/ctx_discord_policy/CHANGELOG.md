@@ -15,8 +15,15 @@ run it again until the profile passes, restart the gateway, then apply.
   in place of the lock, 4.2.15 took it for stopped, said so in `status`, and asked Hermes only for the gateway that starts next: a
   role could go that alone kept the running one from letting everyone in. It takes a folder two containers share and files removed or
   put back by hand while the gateway runs. Now none counts as running only where something says so: the record the last one left,
-  Hermes' `gateway_state.json` with "stopped" in it, or that file unchanged for two minutes, which a running gateway writes every
-  minute. Else the role stays, and `status` and the run say `NOT KNOWN` and why.
+  Hermes' `gateway_state.json` with "stopped" in it, or that file unchanged for two minutes, which a running gateway writes about
+  every minute. Else the role stays, and `status` and the run say `NOT KNOWN` and why.
+- **A gateway without a bot does not hide the bot's.** Where nobody held the lock that is there, Hermes' dashboard in another container
+  starts a gateway for its own sessions, and Hermes names that one. The plugin then asked for that one alone. Now it is not known
+  which run while another has left its record and nothing says that it has ended.
+- **The next gateway is asked with what the last one was started with.** A service or a container can set `DISCORD_ALLOW_ALL_USERS` or
+  `GATEWAY_ALLOW_ALL_USERS`, and the command line does not have it. With the gateway stopped, a pause there took the last role out, and
+  the next start let everyone in. The gateway now records what lets people in of the environment it was started with, and Hermes is
+  asked with that as well.
 - **A file that cannot be read is no empty one.** Where the administrator's `config.yaml` or `.env`, or Hermes' own `.env`, cannot
   be read on the command line, the last role stays, too: the gateway may read it, as another user. Hermes' pairing approvals
   count as somebody approved then, also on Python 3.14, where they were passed over.
@@ -24,8 +31,8 @@ run it again until the profile passes, restart the gateway, then apply.
 ### Changed
 
 - After a gateway was ended from outside (`docker stop`) and left no record, because an older version of the plugin ran in it or its
-  bot had not connected, a run that takes the last role out is refused for two minutes; the message says to do it again then. With
-  a record, or after `hermes gateway stop`, it goes on at once as before.
+  bot had not connected, a run that takes the last role out is refused for two minutes; the message says to do it again then, and to
+  stop a service that keeps starting it first. With a record, or after `hermes gateway stop`, it goes on at once as before.
 - Where the command line cannot read the environment of the running gateway (it runs as another user), an apply says that it names
   nothing of what is set only there. Before, it was silent about it.
 - On a Hermes that takes changed routes over without a restart (none released does), a server is let in only by a gateway that is
@@ -41,8 +48,11 @@ run it again until the profile passes, restart the gateway, then apply.
 
 ### Not covered
 
-- A file changed in the moment between Hermes' answer and the write, or after it; two gateways that run on one folder at once.
-- A gateway whose files were taken away or replaced by hand while it hangs, so that it writes none of them again.
+- A file changed in the moment between Hermes' answer and the write, or after it; two gateways with a bot that run on one folder at
+  once, or one that left no record beside one without a bot.
+- A gateway without a record whose lock was taken away or replaced by hand while its housekeeping hangs, or takes longer than two
+  minutes.
+- What only the environment of a service or container sets, for a gateway that has stopped and left no record, or one of 4.2.15.
 - Where the gateway may neither write its record of the checks nor change the mark of the last one, `status` says so only two minutes
   after that one.
 

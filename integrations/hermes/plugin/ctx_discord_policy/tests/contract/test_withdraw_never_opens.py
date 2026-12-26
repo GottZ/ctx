@@ -213,6 +213,26 @@ def test_without_a_record_the_gateway_is_over_once_its_state_says_so_or_stays_as
     assert ended or "in a few minutes" in out["said"], out
 
 
+@pytest.mark.parametrize("beside", ["nobody", "a user"])
+def test_what_the_last_gateway_was_started_with_counts_for_the_next(root, beside):  # noqa: F811
+    """Its service or container sets it, and the shell of the command line does not."""
+    _discord(root)
+    assert GUILD in gateway(root, "paused_outside", NOT_NAMED="1", DISCORD_ALLOW_ALL_USERS="true")["roles"]
+    _discord(root, allow_from=[OP] if beside == "a user" else None)
+    out = gateway(root, "once_it_is_over")
+    assert (out["roles"] == []) is (beside == "a user") and out["said"].startswith("paused" if beside == "a user" else "refused:"), out
+    assert beside == "a user" or "everyone in by allow_all_users" in out["said"], out
+
+
+def test_a_gateway_for_the_dashboards_sessions_does_not_hide_the_bots(root):  # noqa: F811
+    """Somebody took the lock away; Hermes' dashboard finds none, and starts a gateway of its own, without the bot."""
+    keys, environment, written = HAS["a user at the top of config.yaml"]
+    _discord(root, **keys)
+    out = gateway(root, "paused_outside", NOT_NAMED="1", TAKEN_AWAY=LOCK, WITHOUT_A_BOT="1", **environment, **_since(written))
+    assert out["before"]["stranger"] is False and out["after"]["stranger"] is False, out
+    assert GUILD in out["roles"] and "beside the one Hermes names" in out["said"], out
+
+
 def test_once_the_gateway_is_over_the_command_line_goes_on(root):  # noqa: F811
     """It leaves its record and the file of its lock."""
     _discord(root, allow_all_users=True)

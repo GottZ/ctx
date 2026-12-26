@@ -33,7 +33,8 @@ class GatewayStart:
     started_at: Optional[float]
     served_profiles: Optional[tuple[str, ...]] = None   # from the gateway's own record; None = not published
     standalone_reason: Optional[str] = None             # why a gateway asked to multiplex runs standalone
-    unnamed: Optional[str] = None                       # without a pid: why one may run all the same (``running.unnamed``)
+    # without a pid: why one may run all the same, or why the one Hermes names is not all that may (``running.unnamed``, ``beside``)
+    unnamed: Optional[str] = None
 
     @property
     def known(self) -> bool:
@@ -54,11 +55,12 @@ class GatewayStart:
 
 
 def gateway_start(root: Path) -> GatewayStart:
-    pid = hermes_api.live_gateway_pid(root)
-    if not pid:
-        from .running import unnamed
+    from .running import beside, unnamed
 
-        return GatewayStart(None, None, unnamed=unnamed(root))
+    pid = hermes_api.live_gateway_pid(root)
+    unsure = beside(root, pid) if pid else unnamed(root)
+    if unsure or not pid:
+        return GatewayStart(None, None, unnamed=unsure)
     record = hermes_api.gateway_record(root)
     served = None
     reason = None

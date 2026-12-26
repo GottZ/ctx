@@ -73,6 +73,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Mapping, Optional
 
 from .plain import plain_key
@@ -741,11 +742,13 @@ class View:
                      sorted((k, v) for k, v in self.environment.items() if is_gate(k) or k in named)))
 
 
-def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], settled: bool, names: Iterable[str]) -> list[View]:
+def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], settled: bool, names: Iterable[str],
+          given: Mapping[str, str] = MappingProxyType({})) -> list[View]:
     """Every :class:`View` the bot profile at ``home`` can be decided by: the ones of the gateway that runs (``running``; none
     without one), by what it holds and, where it reads ``.env`` again, with the file as it is now; and the next gateway's,
     with the environment that one (``pid``; None: this process) was started with, or with the one it has, which it hands to a
-    gateway it starts itself. ``settled``: no ``.env`` has changed since the running one started. ``names``: what else in an
+    gateway it starts itself. ``given``: the gates of the environment the last one was started with, where none runs: the next
+    is started with them, too. ``settled``: no ``.env`` has changed since the running one started. ``names``: what else in an
     environment counts, being named in a file as ``${NAME}``; of two views that differ in nothing that counts one is left.
     Raises ``HermesUnavailable`` where one cannot be told."""
     files = profile_files(home)
@@ -779,7 +782,8 @@ def views(home: os.PathLike | str, pid: Optional[int], running: Iterable[Held], 
             out.append(View(later, {**has.dotenv, **written}, has.how, settled))
     # what config.yaml said once, handed on by the gateway that started this one: Hermes replaces or drops it by the file
     left = {name for name in started if _is_marker(name) or exported_from_config(name, started)}
-    out.append(View({**{name: value for name, value in started.items() if name not in left}, **files}, own, None))
+    next_one = {name: value for name, value in started.items() if name not in left}
+    out += [View({**next_one, **more, **files}, own, None) for more in ({}, given)]
     different: dict[str, View] = {}
     for view in out:
         environment = {k: v for k, v in view.environment.items() if k and "=" not in k and "\0" not in f"{k}{v}"}
@@ -813,6 +817,11 @@ def started_with(pid: int) -> dict[str, str]:
 
 
 _GATES = ("DISCORD_ALLOW", "GATEWAY_ALLOW")          # the start of the names Hermes lets people in by
+
+
+def given_gates(started: Mapping[str, str]) -> dict[str, str]:
+    """What lets people in of the environment ``started`` of a gateway, without what one before it handed on from config.yaml."""
+    return {name: value for name, value in started.items() if is_gate(name) and not exported_from_config(name, started)}
 
 
 def is_gate(name: str) -> bool:
