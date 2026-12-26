@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -84,6 +86,35 @@ func TestCallArchiveReport(t *testing.T) {
 	report, _ := body["report"].(map[string]any)
 	if out, _ := report["not_excluded"].([]any); code != http.StatusOK || len(out) != 1 || len(report["files"].([]any)) != 0 {
 		t.Errorf("a key the file does not know: %d %v, want it among those not excluded", code, body)
+	}
+
+	// A stopped run's file, with what the janitor of this instance knows of it, and one
+	// that it has not looked at.
+	const known, unknown = "00000000-0000-0000-0000-0000000000a1", "00000000-0000-0000-0000-0000000000a2"
+	for i, attempt := range []string{known, unknown} {
+		if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (uuidv7(), $1, $1::timestamptz + interval '1 day', 'packing', $2::uuid)`, day.AddDate(0, 0, i+1), attempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, only := 12, 5
+	run, stop := context.WithCancel(ctx)
+	janitor := record.New(record.Options{Tidy: func(context.Context) (map[string]callarchive.KeptFile, error) {
+		return map[string]callarchive.KeptFile{known: {File: "f.ctxarc", Reason: "5 of its 12 rows are nowhere else", Rows: &rows, RowsOnlyHere: &only, CheckedAt: day}}, nil
+	}})
+	record.Install(janitor)
+	defer record.Install(nil)
+	go func() {
+		for janitor.Stats().LastJanitor == nil {
+			time.Sleep(time.Millisecond)
+		}
+		stop()
+	}()
+	janitor.Run(run)
+	_, body = call(server, "call-archive-report", "", map[string]any{"scope": "car-a"})
+	report, _ = body["report"].(map[string]any)
+	if got, err := json.Marshal(report["unpublished_files"]); err != nil || strings.Count(string(got), `"attempt"`) != 2 || strings.Count(string(got), `"kept"`) != 1 ||
+		!strings.Contains(string(got), `"attempt":"`+known+`","kept":{"checked_at":"2026-12-10T00:00:00Z","file":"f.ctxarc","reason":"5 of its 12 rows are nowhere else","rows":12,"rows_only_here":5}`) {
+		t.Errorf("unpublished_files %s", got)
 	}
 
 	// The deletions say how many files they reach.

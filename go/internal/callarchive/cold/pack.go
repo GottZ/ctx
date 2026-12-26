@@ -67,7 +67,7 @@ type run struct {
 	columns    map[string]bool // Drop: those that the rows of the file have
 	closePlace func()
 	leftover   error                // of a rewrite, that could not be cleared
-	kept       map[time.Time]string // the finished files of stopped attempts that stay, by day
+	kept       []keptFile           // the finished files of stopped attempts that stay
 	sums       map[uuid.UUID]rowSum // of the last attempt
 }
 
@@ -119,8 +119,10 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 	if err := r.open(ctx); err != nil {
 		return nil, err
 	}
-	if file, kept := r.kept[r.start]; kept {
-		return nil, refuse("an earlier packing run of %s has left the file %s, which can be the only copy of rows of that day (the log says how many) and stays until they are in the table again or somebody has removed it", r.start.Format(time.DateOnly), file)
+	for _, k := range r.kept {
+		if k.start.Equal(r.start) {
+			return nil, refuse("an earlier packing run of %s has left the file %s, which stays: %s. The day is not packed until these rows are in the table again or somebody has removed the file", r.start.Format(time.DateOnly), k.File, k.Reason)
+		}
 	}
 	if err := r.roomFor(size); err != nil {
 		return nil, err

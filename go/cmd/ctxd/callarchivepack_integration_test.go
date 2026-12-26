@@ -181,7 +181,7 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 			t.Errorf("CTX_ARCHIVE_COLD_DIR=%q: the log:\n%s", c.setting, log.String())
 		}
 		var attempts int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_cold`).Scan(&attempts); err != nil {
+		if err := pool.QueryRow(ctx, `SELECT count(attempt) FROM context_call_archive_cold`).Scan(&attempts); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(left); rec.Stats().LastJanitor == nil || os.IsNotExist(err) != c.gone || (attempts == 0) != c.gone {

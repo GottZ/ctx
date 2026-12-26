@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -475,9 +476,9 @@ func TestJanitorBehindADeletion(t *testing.T) {
 // and whatever that comes to, the janitor does its work.
 func TestJanitorTidiesFirst(t *testing.T) {
 	var tidied atomic.Int64
-	f := newFixture(t, record.Options{Tidy: func(context.Context) error {
+	f := newFixture(t, record.Options{Tidy: func(context.Context) (map[string]callarchive.KeptFile, error) {
 		tidied.Add(1)
-		return errors.New("the disk is not there")
+		return nil, errors.New("the disk is not there")
 	}})
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan struct{})

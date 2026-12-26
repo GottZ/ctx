@@ -111,12 +111,13 @@ type Options struct {
 	JanitorEvery  time.Duration // janitor interval (defaultJanitorEvery)
 
 	// Tidy runs before each run of the janitor, the first one at the start:
-	// what a packing run that was stopped has left (cold.Tidy). DropPacked
+	// what a packing run that was stopped has left, and it returns the files that
+	// stay, by attempt; nil when it did not look (cold.Tidy). DropPacked
 	// takes the packed day that begins at day out of the table once its file
 	// is checked (cold.Worker.Drop); its error says why the day stays, ErrBusy
 	// for as long as something holds the archive. Both nil: this instance has
 	// no directory for the archive's files.
-	Tidy       func(ctx context.Context) error
+	Tidy       func(ctx context.Context) (map[string]callarchive.KeptFile, error)
 	DropPacked func(ctx context.Context, day time.Time) error
 }
 
@@ -313,6 +314,18 @@ func CurrentStats() (Stats, bool) {
 		return Stats{}, false
 	}
 	return r.Stats(), true
+}
+
+// KeptFiles are the finished files of stopped packing runs that the installed
+// recorder's janitor left where they are when it last looked, by attempt.
+func KeptFiles() map[string]callarchive.KeptFile {
+	r := current.Load()
+	if r == nil {
+		return nil
+	}
+	r.jmu.Lock()
+	defer r.jmu.Unlock()
+	return r.jstats.keptFiles
 }
 
 // Stats returns the counters and the janitor's last measurement.

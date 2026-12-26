@@ -335,7 +335,7 @@ func TestTheOldFileVanishes(t *testing.T) {
 		}}), ApplyRequest{}); err == nil {
 			t.Fatal("the run did not end")
 		}
-		if err := Tidy(context.Background(), f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), packed.File) {
+		if _, err := Tidy(context.Background(), f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), packed.File) {
 			t.Errorf("tidy: %v", err)
 		}
 		found := false
@@ -410,7 +410,7 @@ func TestARefusedFileHoldsUpNoOther(t *testing.T) {
 		}); kept == offline {
 			t.Errorf("offline %v: the new file is there: %v; %q", offline, kept, names)
 		}
-		if err := Tidy(ctx, f.options(testHooks{})); (err == nil) != offline {
+		if _, err := Tidy(ctx, f.options(testHooks{})); (err == nil) != offline {
 			t.Errorf("offline %v: tidy: %v", offline, err)
 		}
 	}
@@ -1060,7 +1060,7 @@ func TestKilledWhileApplying(t *testing.T) {
 					t.Errorf("files %q, want both generations", f.files(t))
 				}
 				// ctxd's start clears up what the dead run left, and applies nothing.
-				if err := Tidy(context.Background(), Options{Pool: f.pool, Dir: f.dir}); err != nil {
+				if _, err := Tidy(context.Background(), Options{Pool: f.pool, Dir: f.dir}); err != nil {
 					t.Fatal(err)
 				}
 				if name, _ := f.current(t); name != valid {
@@ -1122,7 +1122,7 @@ func TestApplyDiskFailures(t *testing.T) {
 		// It says so as long as that is so, and stands in the way of nothing else.
 		stuck := f.options(testHooks{disk: func(d disk) disk { return keeping{d} }})
 		var no *Refusal
-		if err := Tidy(context.Background(), stuck); err == nil {
+		if _, err := Tidy(context.Background(), stuck); err == nil {
 			t.Error("the clearing says that all is well")
 		}
 		if _, err := Apply(context.Background(), stuck, ApplyRequest{}); !errors.As(err, &no) || !strings.Contains(no.Reason, packed.File) {
@@ -1135,7 +1135,7 @@ func TestApplyDiskFailures(t *testing.T) {
 		if res, err := Drop(context.Background(), stuck, packDay); err != nil || res.State != "cold" {
 			t.Errorf("the drop beside it: %+v %v", res, err)
 		}
-		if err := Tidy(context.Background(), f.options(testHooks{})); err != nil {
+		if _, err := Tidy(context.Background(), f.options(testHooks{})); err != nil {
 			t.Error(err)
 		}
 		f.current(t)
@@ -1194,7 +1194,8 @@ func TestApplyLosesTheLock(t *testing.T) {
 					f.loseTheLock(t)
 					switch between {
 					case "Tidy":
-						return Tidy(context.Background(), f.options(testHooks{}))
+						_, err := Tidy(context.Background(), f.options(testHooks{}))
+						return err
 					case "Apply":
 						other = f.one(t, testHooks{})
 					}
@@ -1239,7 +1240,7 @@ func TestClearingKeepsTheOnlyFile(t *testing.T) {
 	for _, table := range tables {
 		f.exec(t, `INSERT INTO context_call_archive_`+table+` SELECT * FROM dump_`+table)
 	}
-	if err := Tidy(ctx, f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), res.File) {
+	if _, err := Tidy(ctx, f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), res.File) {
 		t.Errorf("the clearing: %v, want it to name %s", err, res.File)
 	}
 	if _, err := Pack(ctx, f.options(testHooks{}), packDay.AddDate(0, 0, 1)); err != nil {
@@ -1259,7 +1260,7 @@ func TestClearingKeepsTheOnlyFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.dir, packed.File), bad, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Tidy(ctx, f.options(testHooks{})); err == nil || !slices.Contains(f.files(t), res.File) {
+	if _, err := Tidy(ctx, f.options(testHooks{})); err == nil || !slices.Contains(f.files(t), res.File) {
 		t.Fatalf("beside a damaged file: %v, files %q", err, f.files(t))
 	}
 	// With the right one in its place, all goes on.
@@ -1290,12 +1291,12 @@ func TestReplacedFileStaysWithoutTheNewOne(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(f.dir, res.File), content, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := Tidy(context.Background(), f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), packed.File+" stays") || !slices.Contains(f.files(t), packed.File) {
+		if _, err := Tidy(context.Background(), f.options(testHooks{})); err == nil || !strings.Contains(err.Error(), packed.File+" stays") || !slices.Contains(f.files(t), packed.File) {
 			t.Fatalf("%v, files %q", err, f.files(t))
 		}
 	}
 	f.exec(t, `UPDATE context_call_archive_copies SET state = 'offline' WHERE state = 'present'`)
-	if err := Tidy(context.Background(), f.options(testHooks{})); err != nil || slices.Contains(f.files(t), packed.File) {
+	if _, err := Tidy(context.Background(), f.options(testHooks{})); err != nil || slices.Contains(f.files(t), packed.File) {
 		t.Errorf("with the new one put away: %v, files %q", err, f.files(t))
 	}
 	f.exec(t, `UPDATE context_call_archive_copies SET state = 'present' WHERE state = 'offline'`)

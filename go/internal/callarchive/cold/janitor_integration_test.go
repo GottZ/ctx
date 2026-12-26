@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 )
 
@@ -23,7 +24,9 @@ func (f *packFixture) janitor(t *testing.T, directory bool, p record.Policy) rec
 	t.Helper()
 	o := record.Options{Pool: f.pool, Policy: func() record.Policy { return p }, JanitorEvery: time.Hour}
 	if directory {
-		o.Tidy = func(ctx context.Context) error { return Tidy(ctx, f.options(testHooks{})) }
+		o.Tidy = func(ctx context.Context) (map[string]callarchive.KeptFile, error) {
+			return Tidy(ctx, f.options(testHooks{}))
+		}
 		o.DropPacked = func(ctx context.Context, day time.Time) error {
 			_, err := Drop(ctx, f.options(testHooks{}), day)
 			return err

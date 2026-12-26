@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/callarchive"
 )
 
 // janitorStats is the janitor's last run.
@@ -25,6 +27,7 @@ type janitorStats struct {
 	chunks, chunksRead int
 	skipped            time.Time // the last drop that gave up behind a lock
 	daysKept           int
+	keptFiles          map[string]callarchive.KeptFile // never changed in place
 }
 
 // Run is the janitor loop: once at the start, then every JanitorEvery until
@@ -51,7 +54,13 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 			}
 		}()
 		if r.opts.Tidy != nil {
-			if err := r.opts.Tidy(ctx); err != nil {
+			kept, err := r.opts.Tidy(ctx)
+			if kept != nil {
+				r.jmu.Lock()
+				r.jstats.keptFiles = kept
+				r.jmu.Unlock()
+			}
+			if err != nil {
 				slog.Warn("call archive: what a stopped packing run left is still there, the next run tries again", "error", err)
 			}
 		}
