@@ -208,9 +208,10 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 // packs the day again by itself. A run that is to pack that very day does so next, and
 // a day without a row is owed nothing.
 func (r *run) cleared(ctx context.Context, a attempt, published bool) {
-	about := []any{"day", a.start.UTC().Format(time.DateOnly), "attempt", a.id, "published", published}
-	next := a.start.AddDate(0, 0, 1)
-	if owed, err := store.OwedArchiveDays(ctx, r.Pool, &a.start, &next); published || a.start.Equal(r.start) || err == nil && len(owed) == 0 {
+	start := a.start.UTC() // the day has 24 hours, that of the server's zone not always
+	next := start.AddDate(0, 0, 1)
+	about := []any{"day", start.Format(time.DateOnly), "attempt", a.id, "published", published}
+	if owed, err := store.OwedArchiveDays(ctx, r.Pool, &start, &next); published || a.start.Equal(r.start) || err == nil && len(owed) == 0 {
 		slog.Info("call archive: a stopped packing attempt was cleared", about...)
 		return
 	}

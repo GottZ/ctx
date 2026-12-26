@@ -455,6 +455,24 @@ func TestClearingSaysWhatIsLeftToDo(t *testing.T) {
 	}
 }
 
+// TestClearingLooksAtTheDayAlone: the day after a cleared one is owed a file, the cleared
+// one has no row. Where the clocks go back the day of the server's zone has 25 hours.
+func TestClearingLooksAtTheDayAlone(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Skip(err)
+	}
+	f := newPackFixture(t)
+	day := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)
+	f.exec(t, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state) VALUES (gen_random_uuid(), $1, $2, 'packing')`, day.AddDate(0, 0, 1), day.AddDate(0, 0, 2))
+	f.row(t, day.AddDate(0, 0, 1), 1)
+	log := logged(t)
+	(&run{Options: f.options(testHooks{})}).cleared(context.Background(), attempt{id: newID(), start: day.In(berlin), part: 1}, false)
+	if strings.Contains(log.String(), "level=WARN") || !strings.Contains(log.String(), "day=2026-10-25") {
+		t.Errorf("%s", log.String())
+	}
+}
+
 // waits is a disk whose first look for room waits: a run has asked the table for the
 // day then, and has not entered it.
 type waits struct {

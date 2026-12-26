@@ -139,7 +139,8 @@ func TestCallArchiveReport(t *testing.T) {
 			t.Fatalf("owed_days %v, want three", report["owed_days"])
 		}
 		first, last := days[0].(map[string]any), days[2].(map[string]any)
-		if why, _ := first["reason"].(string); first["attempt"] != known || !strings.Contains(why, "f.ctxarc") || !strings.Contains(why, "5 of its 12 rows") {
+		if why, _ := first["reason"].(string); first["attempt"] != known || !strings.Contains(why, "f.ctxarc") || !strings.Contains(why, "5 of its 12 rows") ||
+			!strings.Contains(why, "can be the only copy: look at it") || !strings.Contains(why, "in the table again, pack the day again") || strings.Contains(why, "nothing is left") {
 			t.Errorf("the day of the file that stays: %v", first)
 		}
 		if why, _ := last["reason"].(string); last["day"] != "2026-12-15T00:00:00Z" || last["attempt"] != nil || !strings.Contains(why, command) || strings.Contains(why, cannot) == directory {

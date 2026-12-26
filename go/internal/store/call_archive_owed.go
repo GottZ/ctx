@@ -90,6 +90,8 @@ func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.Kep
 		attempt = *d.Attempt
 	}
 	switch file := kept[attempt]; {
+	case file.File != "" && !d.inTable:
+		d.Reason = fmt.Sprintf("its packing was stopped and has left the file %s, which stays: %s. %s: look at it before you remove it. When its rows are in the table again, pack the day again (%s)", file.File, file.Reason, stays, PackCommand(d.Day))
 	case file.File != "":
 		d.Reason = fmt.Sprintf("its packing was stopped and has left the file %s, which stays: %s. When these rows are in the table again, or somebody has looked at the file and removed it, %s. %s", file.File, file.Reason, then, stays)
 	case d.Working:
