@@ -57,6 +57,8 @@ describe('the level on the card', () => {
 
   it('shows the level the server kept of the confirm when the conversation is loaded again', () => {
     const t = text('internal', undefined, 'credentials', 'internal')
+    expect(t).toContain('✓ saved')
+    expect(t).not.toContain('Confirm &')
     expect(t).toContain('sensitivity internal')
     expect(t).not.toContain('conversation')
   })

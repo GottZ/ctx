@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -43,9 +44,10 @@ func (c *common) levels(ctx context.Context, ids []string) (levels goldset.Level
 	defer pool.Close()
 
 	// The configuration build refuses every settings row in an environment
-	// without the database password; with -dsn the DSN carries it.
+	// without a database password. With -dsn the DSN connects, with a password
+	// or without one (peer authentication), and the build only wants a value.
 	if os.Getenv("CONTEXT_DB_PASSWORD") == "" {
-		if err := os.Setenv("CONTEXT_DB_PASSWORD", pcfg.ConnConfig.Password); err != nil {
+		if err := os.Setenv("CONTEXT_DB_PASSWORD", cmp.Or(pcfg.ConnConfig.Password, "not in the DSN")); err != nil {
 			return nil, "", err
 		}
 	}
