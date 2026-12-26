@@ -382,6 +382,7 @@ func TestWebChatWritesTakeTheLevelOfTheirConversation(t *testing.T) {
 		var builds atomic.Int64
 		f.setFloor(t, f.admin, map[string]string{tfrOnly: string(internal)}, tfrHome)
 		f.cs = f.wcsStore(public, 0, &builds)
+		f.cs.Snapshot().Pool.DefaultBlockSensitivity = internal
 		_, cards := f.turn(t, sid, cwlStore(f.title("unread"), nil))
 		f.cs = readable
 		if builds.Load() == 0 || len(cards) != 1 {
@@ -390,9 +391,7 @@ func TestWebChatWritesTakeTheLevelOfTheirConversation(t *testing.T) {
 		if got := wcsGet(t, wcsHandler(t, f.tfrFixture, f.cs), f.key, sid, "").Session.MaxSensitivity; got != string(public) {
 			t.Errorf("the conversation is at %s after a turn whose floor could not be read, want public", got)
 		}
-		if b := f.confirm(t, cards[0]); b["sensitivity"] != string(credentials) {
-			t.Errorf("the block of that turn is stored at %v, want credentials", b["sensitivity"])
-		}
+		f.want(t, cards[0], credentials, "derived", internal)
 	})
 }
 

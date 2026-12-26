@@ -149,6 +149,17 @@ func TestNothingGoesOutAboveTheBackendsTrust(t *testing.T) {
 	})
 	exec(`DELETE FROM context_settings WHERE key = $1 AND scope = $2`, settings.ScopeFloorKey, other)
 
+	// One block above it among others ends the run before the first call.
+	exec(`UPDATE context_blocks SET sensitivity = 'credentials' WHERE id = $1`, ids[3])
+	t.Run("one_block_above", func(t *testing.T) {
+		for _, i := range []int{0, len(runs) - 1} {
+			calls.Store(0)
+			if err := runs[i].run(&common{dir: t.TempDir(), allowOutside: true, dsn: dsn, seed: 1}); !errors.Is(err, goldset.ErrAboveTrust) || calls.Load() != 0 {
+				t.Errorf("%s: err %v after %d calls, want ErrAboveTrust and none", runs[i].name, err, calls.Load())
+			}
+		}
+	})
+
 	// The level of the blocks themselves.
 	exec(`UPDATE context_blocks SET sensitivity = 'credentials' WHERE scope = $1`, scope)
 	all(t, "the_blocks_level", true)

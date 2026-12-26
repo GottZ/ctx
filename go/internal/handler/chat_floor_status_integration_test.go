@@ -308,6 +308,9 @@ func TestWebChatStatusLineSignals(t *testing.T) {
 		if fc.State != chat.FloorUnreadable {
 			t.Errorf("floor check with tfr's floor unreadable %+v, want unreadable", *fc)
 		}
+		if fc := wcsGet(t, fh, reader, sid, "?limit=1").FloorCheck; fc.State != chat.FloorUnreadable {
+			t.Errorf("floor check of a page with tfr's floor unreadable %+v, want unreadable", *fc)
+		}
 
 		// In doubt nothing goes below the floor: no row here takes credentials.
 		calls := llm.calls()
