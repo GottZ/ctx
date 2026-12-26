@@ -191,7 +191,7 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 				}
 			}
 			if !some {
-				r.keep(a.attempt, callarchive.KeptFile{Reason: "it is in " + a.elsewhere + ", a place that is retired: whether it exists cannot be seen from here"})
+				r.keep(a.attempt, callarchive.KeptFile{Retired: a.elsewhere, Reason: "it is in " + a.elsewhere + ", a place that is retired: whether it exists cannot be seen from here"})
 				continue
 			}
 		}
