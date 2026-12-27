@@ -376,13 +376,27 @@ class Pictures:
             return True
         return len(turn.failed_at) <= self.others and reason not in TOO_LONG        # another model is asked, and may take them
 
-    def smaller(self, api_messages: list[Any], **how: Any) -> bool:
-        """In the place of Hermes' own function (:meth:`.smaller.Apart.take_over`): the pictures of the request that was just refused,
-        each made smaller by itself. One that cannot be is not in the next request, nor in any other of this turn. Whether there is
-        anything to be sent now: a picture that looks different, or one less. Where all are as they should be and refused all the
-        same, none is, unless there is another model to be asked."""
+    def smaller(self, *asked: Any, **how: Any) -> bool:
+        """In the place of Hermes' own function (:meth:`.smaller.Apart.take_over`). Whether there is anything to be sent now: a picture
+        that looks different, or one less. Whatever goes wrong here ends no turn, as where Hermes asks in another way than the plugin
+        knows: the next request is without the pictures that are still as they were."""
         with self._lock:
             turn = next((turn for turn in self._turns.values() if turn.failed and turn.thread == threading.get_ident()), None)
+        try:
+            return self._smaller(turn, *asked, **how)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("ctx_discord_policy: pictures could not be made smaller; the request goes without them", exc_info=True)
+            if turn:
+                with self._lock:
+                    turn.without |= set(turn.failed)
+                    (turn.crowded if ran_out(exc) else turn.too_large).update(turn.failed)
+            return bool(turn)
+
+    def _smaller(self, turn: Optional[Turn], api_messages: list[Any], **how: Any) -> bool:
+        """The pictures of the request that was just refused, each made smaller by itself. One that cannot be is not in the next request,
+        nor in any other of this turn. Where all are as they should be and refused all the same, none is, unless there is another
+        model to be asked."""
+        with self._lock:
             sent, asked = (turn.sent, set(turn.failed)) if turn else ([], set())
         found = list(_pictures({"messages": api_messages}, ""))
         known = len(sent) == len(found)                 # which of them is which
@@ -412,10 +426,14 @@ class Pictures:
             turn.without |= asked
         return changed or bool(turn and not self.others)
 
-    def as_png(self, picture: bytes) -> Optional[bytes]:
-        """The same for one that Hermes writes as a PNG on its way in, before there is a request."""
-        over, until = self._half_of_the_time(self.said(), time.monotonic())
-        return self.apart.as_png(picture, over, until - time.monotonic())
+    def as_png(self, *asked: Any, **how: Any) -> Optional[bytes]:
+        """The same for one that Hermes writes as a PNG on its way in, before there is a request. None: it does not go along."""
+        try:
+            over, until = self._half_of_the_time(self.said(), time.monotonic())
+            return self.apart.as_png(*asked, over, until - time.monotonic(), **how)
+        except Exception:  # noqa: BLE001
+            logger.error("ctx_discord_policy: a picture could not be made a PNG; it does not go along", exc_info=True)
+            return None
 
     @staticmethod
     def _half_of_the_time(said: Mapping[str, Any], began: float) -> tuple[Callable[[], bool], float]:

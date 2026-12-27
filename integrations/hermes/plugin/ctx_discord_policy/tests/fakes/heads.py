@@ -23,15 +23,15 @@ LARGE = 8128, 4096              # and what is hidden in one
 
 @contextlib.contextmanager
 def pillow() -> Iterator[None]:
-    """As it was, afterwards: the plugin tells it which kinds there are."""
+    """With each kind it knows, and so again afterwards: the plugin tells it which there are, also in the tests that ran before."""
     Image.init()
-    known = list(Image.ID)
+    Image.ID[:] = Image.OPEN
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
             yield
         finally:
-            Image.ID[:] = known
+            Image.ID[:] = Image.OPEN
 
 
 def chunk(kind: bytes, data: bytes) -> bytes:

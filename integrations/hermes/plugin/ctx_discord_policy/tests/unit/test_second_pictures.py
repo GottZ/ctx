@@ -1789,6 +1789,11 @@ def test_where_all_are_as_they_should_be_hermes_does_what_it_does_then(shrinks):
     assert shrinks.ask("look", B) == f"fine\n\n{pictures.told(1)}" and urls(shrinks.sent[-1]) == []
 
 
+def test_where_all_are_as_they_should_be_they_are_not_sent_once_more_as_they_are(shrinks):
+    shrinks.plugin.apart.comes = {A: "fine"}
+    assert shrinks.ask("look", A) == f"fine\n\n{pictures.told(1)}" and [urls(sent) for sent in shrinks.sent] == [[A], []]
+
+
 def test_pictures_have_half_of_what_is_left_of_the_turn_and_each_its_part(shrinks, monkeypatch):
     """What one does not need goes to those after it, and what they all take is never all there is: an answer is to be written after
     that."""
@@ -1854,6 +1859,41 @@ def test_a_hermes_that_does_it_in_another_way_does_not_get_to_do_it(shrinks):
     shrinks.plugin.apart.there = False
     assert shrinks.ask("look", A) == f"fine\n\n{pictures.too_large(1)}"
     assert [len(urls(sent)) for sent in shrinks.sent] == [1, 0] and not shrinks.plugin.apart.asked
+
+
+@pytest.mark.parametrize("asks", [
+    lambda smaller_, messages: smaller_(messages, {"max_dimension": 8000}),             # as it does not know them
+    lambda smaller_, messages: smaller_(max_dimension=8000),
+    lambda smaller_, messages: smaller_(messages, max_dimension=8000, notify=print)])   # nothing that can be handed on
+def test_a_hermes_that_asks_for_it_in_another_way_gets_an_answer_without_the_pictures(shrinks, monkeypatch, asks, caplog):
+    """And no failure of the plugin's, which would be all that whoever wrote gets. What it was is in the log."""
+    smaller_, shrinks.plugin.apart = shrinks.plugin.smaller, smaller.Apart(memory.Memory(), lambda picture: 1)
+    shrinks.plugin.apart.there = True
+    monkeypatch.setattr(smaller.subprocess, "Popen", None)
+    shrinks.plugin.smaller = lambda messages, **how: asks(smaller_, messages)
+    assert shrinks.ask("look", A, B) == f"fine\n\n{pictures.too_large(2)}"
+    assert [len(urls(sent)) for sent in shrinks.sent] == [2, 0] and "Error" in caplog.text
+    assert shrinks.ask("and now") == "fine" and [len(urls(sent)) for sent in shrinks.sent] == [0]
+
+
+def test_what_goes_wrong_with_one_costs_none_that_is_smaller_already(shrinks):
+    shrinks.plugin.apart.comes = type("", (dict,), {"get": lambda self, url, other: other if url == A else 1 / 0})()
+    assert shrinks.ask("look", A, B, C) == f"fine\n\n{pictures.too_large(2)}"
+    assert [urls(sent) for sent in shrinks.sent] == [[A, B, C], [A + "smaller"]]
+
+
+@pytest.mark.parametrize("error", [(MemoryError,), (RuntimeError, "can't start new thread")])
+def test_where_there_is_no_memory_left_that_is_not_the_pictures_fault(shrinks, error):
+    def then():
+        raise error[0](*error[1:])                      # a new one each time, as it holds the pictures for as long as it is there
+    shrinks.plugin.apart.then = then
+    assert shrinks.ask("look", A) == f"fine\n\n{pictures.for_now(1)}"
+    shrinks.plugin.apart.then = lambda: None
+    assert shrinks.ask("and now") == "fine" and urls(shrinks.sent[-1]) == [A + "smaller"]
+
+
+def test_without_a_turn_that_is_no_use_either(shrinks):
+    assert shrinks.plugin.smaller("nothing", 1) is False
 
 
 @pytest.mark.parametrize("webp, pixels", [

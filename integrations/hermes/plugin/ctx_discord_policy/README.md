@@ -1358,21 +1358,21 @@ What happens then:
   messages holds no pictures. A refusal that reads as if the model took no pictures at all reaches Hermes without its text where
   the model has taken one before or somebody wrote those words: Hermes would send none any more. What the provider said is in the
   log.
-- **A picture is made smaller in a process of its own.** Hermes does that where the provider refuses one as too large, and unpacks it
-  for it, whatever its file takes: a file of a megabyte can take gigabytes, or compute without end. The plugin has Hermes' own
-  function do it with one picture at a time in another process, so what a picture takes too much of is about that picture and about
-  nobody's answer. How much memory it takes is read from its beginning; the process is started where that fits into what the second
-  Hermes itself has left, with what others are unpacking at that moment and with room for a message, and gets no more than that. There
-  is no number of pixels in the settings: with more memory (`member_memory_mb`) larger ones fit. A file whose beginning is not
+- **A picture is made smaller in a process of its own.** Where the provider refuses one as too large, the plugin has Hermes' own
+  function make it smaller in another process, one picture at a time. So what a picture takes too much of is about that picture and
+  about nobody's answer. How much memory it takes is read from its beginning; the process is started where that fits into what the
+  second Hermes itself has left, with what others are unpacking at that moment and with room for a message, and gets no more than that.
+  There is no number of pixels in the settings: with more memory (`member_memory_mb`) larger ones fit. A file whose beginning is not
   understood to the last byte does not fit, however small the picture seems to be. All pictures of a request together have half of the
   time that is left of the turn (`member_turn_seconds`), the other half is for the answer; where the turn is over or stopped, so is
   the process. One that cannot be made smaller is left out, whoever sent it reads so below the answer, and the others are there. One
-  that others left no room for, for as long as it could wait, is there again with the next message. Each picture costs the start of
+  that others left no room for, for as long as it could wait, is there again with the next message. Where the plugin cannot do it with
+  the Hermes that runs, none is made smaller, and the answer comes without them. Each picture costs the start of
   Python and of what Hermes needs for that: measured, half a second to one more with Hermes 0.23.2, and one to two and a half with 1.1.1.
-- **What this does not cover:** a profile whose model takes no pictures has them described by another one (`auxiliary.vision`), and
-  what Hermes does for that it does in the one process all answers of the profile come from. It is not measured; it only unpacks no
-  more than one at a time there. And pictures that take all of their time keep their room for as long: large pictures of others can be
-  missing in an answer then. Messages and answers do not wait for that.
+- **What this does not cover:** pictures that Hermes gives to another model to be described (`auxiliary.vision`) do not go through the
+  plugin's own process. That is one of the parts that are missing: until it is there, leave `member_second_hermes` empty. And pictures
+  that take all of their time keep their room for as long: large pictures of others can be missing in an answer then. Messages and
+  answers do not wait for that.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the
@@ -1620,7 +1620,8 @@ Tested on Linux only.
   and listens on nothing of Hermes', with one exception, which is never in your gateway: in a second Hermes
   (`member_second_hermes`, off by default) the files that the plugin puts there stand, for as long as it runs, in the place of
   two of Hermes' functions, `_try_shrink_image_parts_in_messages` of its agent and `agent.image_routing._transcode_to_png`, so that
-  a picture is unpacked in a process of its own. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
+  a picture is made smaller in a process of its own. Should a later Hermes no longer call these two, the plugin's test suite fails,
+  but a second Hermes that runs does not say so yet. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
   `pre_llm_call`, `pre_tool_call` and `transform_llm_output` (each profile's copy all four; Hermes asks the plugins
   of the profile a message is routed to), the tool `policy_channel_history`
   (on Hermes 0.23.2 and 0.23.5, whose `register_tool` has no `default_platforms`, only in a profile whose Discord

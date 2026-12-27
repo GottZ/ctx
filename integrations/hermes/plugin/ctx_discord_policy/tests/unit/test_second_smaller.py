@@ -28,7 +28,7 @@ class Mixin:
     _try_shrink_image_parts_in_messages = forward("agent.somewhere", "try_shrink_image_parts_in_messages")
 """,
     "agent/somewhere.py": """
-import os, resource, signal, sys, time
+import atexit, os, resource, signal, sys, time
 def _shrink_data_url(url, *, max_dimension):
     print("a word that is no answer")
     what = url.partition(",")[2]
@@ -40,6 +40,7 @@ def _shrink_data_url(url, *, max_dimension):
     if what == "too much":
         kept = bytearray(1 << 40)
     if what == "dies": os.kill(os.getpid(), signal.SIGSEGV)
+    if what == "dies at its end": atexit.register(os._exit, 3)
     if what == "how": return f"{max_dimension} {os.nice(0)} {resource.getrlimit(resource.RLIMIT_AS)[0] - has} {sorted(os.environ)}", False
     return what + ", smaller", False
 def try_shrink_image_parts_in_messages(messages, *, max_dimension=8000):
@@ -108,7 +109,7 @@ def test_the_process_has_what_the_picture_takes_and_the_lowest_priority_and_no_k
     assert 10_000_000 < apart.memory.beside < 200_000_000       # and what it has before that counts from the next one on
 
 
-@pytest.mark.parametrize("what", ["too much", "dies"])
+@pytest.mark.parametrize("what", ["too much", "dies", "dies at its end"])
 def test_one_that_brings_its_process_down_is_one_that_cannot_be_made_smaller(apart, what, caplog):
     assert do(apart, what) == (None, True, False)
     assert "could not be made smaller (exit" in caplog.text and apart.memory._unpacking == {} and childless()
@@ -189,6 +190,16 @@ def test_a_hermes_that_has_it_elsewhere_is_said_to(apart, monkeypatch, missing, 
     assert not apart.there and "makes pictures smaller in another way" in caplog.text
 
 
+@pytest.mark.parametrize("says", ["(False, 0)", "None", "messages[0]"])
+def test_a_hermes_that_wants_another_answer_is_another_one_as_well(apart, monkeypatch, says, caplog):
+    """What the plugin says in the place of Hermes' function is what that says. It is asked where there is nothing to be done."""
+    monkeypatch.setattr(importlib.import_module("agent.vision_message_prep").Mixin, smaller.METHOD,
+                        staticmethod(eval(f"lambda messages, **how: {says}")))
+    with caplog.at_level(logging.ERROR):
+        apart.take_over(lambda *_: True, lambda raw: raw)
+    assert not apart.there and "makes pictures smaller in another way" in caplog.text
+
+
 def test_a_picture_becomes_a_png_there_as_well(apart):
     assert apart.as_png(b"\x00webp", lambda: False, 60.0) == b"png of \x00webp"
     assert apart.as_png(b"none", lambda: False, 60.0) is None and apart.as_png(b"x", lambda: True, 60.0) is None
@@ -200,3 +211,5 @@ def test_the_plugin_asks_for_that_before_there_is_a_turn(tmp_path):
     here, asked = pictures.Pictures(tmp_path, lambda: {"seconds": 100, "still": lambda: False}), []
     here.apart = SimpleNamespace(as_png=lambda picture, over, seconds: asked.append((picture, over(), round(seconds))) or b"png")
     assert here.as_png(b"webp") == b"png" and asked == [(b"webp", True, 50)]
+    here.apart.as_png = None                            # and where that goes wrong, or is asked for in another way, there is none
+    assert here.as_png(b"webp") is None and here.as_png(b"webp", "image/webp", quality=1) is None

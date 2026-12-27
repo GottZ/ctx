@@ -1,10 +1,9 @@
 """Hermes makes a picture smaller in a process of its own, each picture in another one, inside of the second Hermes.
 
-Where the provider refuses a picture as too large, Hermes unpacks it and writes it anew, in the one process that all answers of a
-profile come from. How much memory that takes and how long is up to whoever made the file: one of a megabyte can take gigabytes, or
-compute without end, and nobody can stop it. So this is put in the place of Hermes' function (:meth:`Apart.take_over`), by the one
-name everything in Hermes calls it by, and each picture goes to a process that has Hermes' own function do it with that one. What it
-takes too much of, and how it ends, is about this picture and no other, and about nobody else's answer.
+How much memory a picture takes for that and how long is up to whoever made the file. So this is put in the place of Hermes' function
+(:meth:`Apart.take_over`), by the one name everything in Hermes calls it by, and each picture goes to a process that has Hermes' own
+function do it with that one. What it takes too much of, and how it ends, is about this picture and no other, and about nobody else's
+answer.
 
 * **Memory:** it gets what :func:`.memory.unpacks` says that the picture takes, and is only begun where this process has as much left
   itself, beside all the others (:meth:`.memory.Memory.takes`): together they stay within what the operator gave the profile. A picture
@@ -59,6 +58,8 @@ class Apart:
             cls, (module, name) = _of_hermes(), AS_PNG
             routing = importlib.import_module(module)
             getattr(routing, name)
+            if getattr(cls, METHOD)([]) is not False:   # as :meth:`.pictures.Pictures.smaller` is to say it as well
+                raise TypeError(f"{METHOD} says something else than whether there is anything to be sent now")
             setattr(cls, METHOD, staticmethod(smaller))
             setattr(routing, name, as_png)
             self.there = True
