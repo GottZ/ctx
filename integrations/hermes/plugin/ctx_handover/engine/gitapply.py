@@ -333,15 +333,6 @@ def _umask() -> int:
     return current
 
 
-def _fsync_dir(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
 # ---------------------------------------------------------------------------------------------------------
 # Quarantine (§9.5 steps 1–3)
 # ---------------------------------------------------------------------------------------------------------
@@ -516,7 +507,7 @@ def transfer_pack(qdir: Path, dest_gitdir: Path) -> None:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
                 raise
-    _fsync_dir(dst)
+    exchange.fsync_dir(dst)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -2249,7 +2240,7 @@ def commit_fresh(state: GitApplyState) -> Path:
     os.chmod(state.partial, 0o777 & ~_umask())
     try:
         _rename_dir(state.partial, state.dest)
-        _fsync_dir(state.dest.parent)
+        exchange.fsync_dir(state.dest.parent)
         return state.dest
     except OSError as exc:
         if exc.errno not in _APPEARED or state.fallback is None:
@@ -2266,7 +2257,7 @@ def commit_fresh(state: GitApplyState) -> Path:
         raise ConflictError(
             "the alternative folder for the copy exists too", kind="dest_appeared", path=str(state.fallback)
         ) from exc
-    _fsync_dir(state.fallback.parent)
+    exchange.fsync_dir(state.fallback.parent)
     return state.fallback
 
 
@@ -2392,14 +2383,10 @@ def _record(where: Path) -> bytes:
 
 def _claim(repo: Path, where: Path, paths: Collection[bytes], arrives: Collection[bytes] = (), **details) -> None:
     """Nothing moves while a file has a name the step itself needs beside one of ``paths`` (``exchange.claim``)."""
-    name = exchange.claim(_record(where), os.fsencode(repo), paths, arrives)
+    root = os.fsencode(repo)
+    name = exchange.claim(_record(where), root, paths, arrives)
     if name is not None:
-        raise ConflictError(
-            f"{os.fsdecode(name)} has a name the handover needs while it moves "
-            f"{display_path(os.path.basename(exchange.meant(name)))}: move it away, then try again",
-            path=str(repo),
-            **details,
-        )
+        raise ConflictError(exchange.in_the_way(name, root, arrives), path=str(repo), **details)
 
 
 def _release(repo: Path, where: Path) -> None:
@@ -2411,6 +2398,24 @@ def _release(repo: Path, where: Path) -> None:
 def left_elsewhere(git: Git, state: GitApplyState) -> str | None:
     """What the user has to know when the step has ended (``exchange.elsewhere``)."""
     return exchange.elsewhere(_record(_step_dir(git, state.dest, state)), os.fsencode(state.dest))
+
+
+@contextlib.contextmanager
+def _says_where(state: GitApplyState, where: Path) -> Iterator[None]:
+    """An undo that stops before git has put anything back says where all that is from before lies, and what
+    ``left_elsewhere`` says."""
+    try:
+        yield
+    except ConflictError as exc:
+        old = [where / "old" / os.fsdecode(path) for path in sorted(_held(where / "old"))]
+        more = [f"the {'files from before are' if old[1:] else 'file from before is'} {_listed(old)}"] if old else []
+        if state.out_state is not None and state.tmp is not None:
+            more.append(f"the files as they were before are in the git objects in {_out_objects(state.tmp)}")
+        elif state.h0 is not None:
+            more.append(f"the files as they were before are those of commit {state.h0}")
+        more.append(exchange.elsewhere(_record(where), os.fsencode(state.dest)) or "")
+        more = [text for text in more if text and text not in exc.message]
+        raise ConflictError("; ".join([exc.message, *more]), details=exc.details) from exc
 
 
 def _clear(where: Path) -> None:
@@ -2636,7 +2641,8 @@ def commit(
             refuse_orphaned_lock(git, repo)
             _open_existing(git, repo)
             peer = _peer_filters(git, state, item, repo)
-            _tidy(repo, where)
+            with _says_where(state, where):
+                _tidy(repo, where)
             left = {path: os.path.join(os.fsencode(where / "old"), path) for path in _held(where / "old")}
             still = {path for path, full in left.items() if companions.still_open(full)}
             used = _still_used(repo, where / "old", still, {}, companions.groups(repo, left, left))
@@ -2849,7 +2855,8 @@ def _step_back(
     """Undo what a forward step that stopped somewhere did. One that only read a tree into the index left the prepared
     state, except for what is staged outside the handover (``GitApplyState.staged``)."""
     where = _step_dir(git, repo, state)
-    _tidy(repo, where)
+    with _says_where(state, where):
+        _tidy(repo, where)
     # git does not see everything (``skip-worktree``, ``assume-unchanged``): what the step took away tells more
     root, old = os.fsencode(repo), os.fsencode(where / "old")
     away = any(not exchange.same(os.path.join(old, p), os.path.join(root, p)) for p in _held(where / "old"))
@@ -3240,7 +3247,7 @@ def _give_back(
     stay |= {group[p] for p in names - asked.keys() - twice if was[p]}
     opened |= {p for p in names if group[p] in stay}
     names -= opened
-    _claim(repo, where, names, [p for p in names if changes[p].status != b"A"], **attention)
+    _claim(repo, where, names, **attention)
     lacking = {p: changes[p].old for p in names - kept - near.keys() if changes[p].status != b"A"}
     if lacking:
         _write_out(git, repo, where / "base", lacking, spec, state)
@@ -3489,7 +3496,8 @@ def rollback(
     opened: set[bytes] = set()
     back: dict[bytes, _Entry] = {}
     if item is not None:
-        opened, back = _give_back(git, repo, state, parse_item(item_pack), late, spec, alt)
+        with _says_where(state, _step_dir(git, repo, state)):
+            opened, back = _give_back(git, repo, state, parse_item(item_pack), late, spec, alt)
     mine = back.keys()
     if state.mode is DestMode.RETURN and not (partial or opened):
         partial = not _merge_back(git, repo, state, item, back, spec, alt)
@@ -3544,7 +3552,7 @@ def rollback(
         )
         raise ConflictError(
             f"{name}{more} in {repo} was changed after the handover was interrupted; it stays, everything else is as "
-            f"it was, and the {files}",
+            f"it was, and the {files}" + (f"; {told}" if told else ""),
             kind="changed_since_handover",
             needs_attention=True,
             path=str(repo),

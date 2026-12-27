@@ -513,15 +513,6 @@ def _drop_path(path: Path) -> None:
         os.unlink(path)
 
 
-def _fsync_dir(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
 class _StepLog:
     """Durable records of the transaction under ``staging/ws-steps/`` (0700 directory, 0600 files, fsynced): a
     marker per git update/return step written before its first change, one record per session file before it is
@@ -544,7 +535,7 @@ class _StepLog:
         finally:
             os.close(fd)
         os.replace(tmp, path)
-        _fsync_dir(self.root)
+        exchange.fsync_dir(self.root)
 
     def _read(self, path: Path) -> dict | None:
         """The record at ``path``; None only when it does not exist. A record that exists but cannot be read is no

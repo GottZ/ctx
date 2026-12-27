@@ -67,7 +67,7 @@ def test_one_that_arrives_stops_it_too(trip, tmp_path, monkeypatch, kind, tracke
     ((_, forward, inverse),) = t.prepare_back().commit_steps()
     ready = tree_digest(t.a)
     told = _run(monkeypatch, "one disk", forward) or ""
-    assert str(t.a / name) in told and "move it away" in told and tree_digest(t.a) == ready, told
+    assert f"{name} on the other machine" in told and str(t.a / name) not in told and tree_digest(t.a) == ready, told
     assert _run(monkeypatch, "one disk", inverse) is None and tree_digest(t.a) == before
 
 
@@ -172,7 +172,7 @@ def test_nothing_is_left_when_the_folder_is_back(trip, tmp_path, monkeypatch, ki
         if told:  # a whole copy of which nobody can say any more where it belongs: the user has to look at it
             copies = _second(t.a)
             assert disk == "two disks" and [str(path) in told for path in copies] == [True], told
-            assert copies[0].name.endswith("-copy") and "move it away, then try again" in told
+            assert "ctxh-copy" in copies[0].name and "move it away, then try again" in told
             copies[0].rename(t.tmp / "away")
             told, warned = _again(monkeypatch, disk, resume, "is taken back")
         assert not told and not warned and not _names(t.a), told
@@ -390,6 +390,7 @@ def test_tidy_leaves_alone_what_nobody_wrote_down(tmp_path):
     (tmp_path / "place/app.db").write_text("1")
     part = exchange.Part(b"app.db", os.fsencode(tmp_path / "place/app.db"), os.fsencode(tmp_path / "slot/app.db"))
     mine = [tmp_path / f"place/.app.db.ctxh-{end}" for end in ("moved", "copy", "kept", "part", "copy.part")]
+    mine.append(tmp_path / "place/..app.db.ctxh-moved.ctxh-part")
     for path in mine:
         shutil.copy2(tmp_path / "place/app.db", path)
     assert exchange.tidy([part], [b"other"]) == [] and all(path.read_text() == "1" for path in mine)
