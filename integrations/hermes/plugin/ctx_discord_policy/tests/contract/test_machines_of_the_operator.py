@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from fakes.hermes_homes import gateway_says
 
 from contract.test_member_profile import _fake_llm, _member_source, _session_agent, _session_store, _test_home, _turn_tools
 from contract.test_member_profile_reach import _home, _member_agent
@@ -55,6 +56,7 @@ def _asked(w, home, srv, *, text="which machines do you know?", rounds=None, mem
     else:
         store, kwargs = _session_store(home, create=True)
         agent = _session_agent(home, srv, kwargs)
+    gateway_says(w.runner)                                               # (the plugin was loaded anew for the turn's tools)
     agent.ephemeral_system_prompt = context
     if rounds:
         agent.max_iterations = rounds

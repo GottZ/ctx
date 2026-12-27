@@ -22,19 +22,21 @@ NAMES = (PHONE["chat_id"], PHONE["name"], DEN["chat_id"], DEN["name"], "telegram
 
 
 def _world(hermes, tmp_path, monkeypatch, *, homes=True):
-    """The loaded world with two home channels in the default profile's ``config.yaml``, as ``/sethome`` writes them."""
+    """The loaded world with a connected bot, and with two home channels in the default profile's ``config.yaml``, as
+    ``/sethome`` writes them."""
     from dsp import hermes_api
 
     w = _loaded(hermes, tmp_path, monkeypatch)
+    document = hermes_api.read_config_raw(w.root)
+    platforms = document.setdefault("platforms", {})
+    platforms.setdefault("discord", {}).update(token="x.y.z")
     if homes:
-        document = hermes_api.read_config_raw(w.root)
-        platforms = document.setdefault("platforms", {})
-        platforms.setdefault("discord", {}).update(token="x.y.z", home_channel=DEN)
-        platforms["telegram"] = {"enabled": True, "token": "1:x", "home_channel": PHONE}
-        (w.root / "config.yaml").write_text(json.dumps(document), encoding="utf-8")
-        fresh = _hermes_objects(w.root)
-        for key in ("config", "runner", "adapter", "d", "captured"):
-            setattr(w, key, getattr(fresh, key))
+        platforms["discord"]["home_channel"] = DEN
+        platforms["telegram"] = {"enabled": True, "token": "123456:not-a-token", "home_channel": PHONE}
+    (w.root / "config.yaml").write_text(json.dumps(document), encoding="utf-8")
+    fresh = _hermes_objects(w.root)
+    for key in ("config", "runner", "adapter", "d", "captured"):
+        setattr(w, key, getattr(fresh, key))
     return w
 
 
@@ -126,6 +128,7 @@ def test_a_member_turn_without_home_channels_and_the_operators_own_are_what_they
     _dispatch(w, event_for(w, message(w, w.d.member, w.d.channel, 498, "hello")), monkeypatch)
     assert _knows(w) == []
     context = _context(w, w.d.member, 499)
+    assert "discord: Connected ✓" in context
     with _fake_llm(hermes, monkeypatch).FakeLLMServer() as srv:
         said, prompt, bodies = _asked(w, _home(w), srv, context=context)
     assert said == "ok" and bodies[0]["messages"][0]["content"] == f"{prompt}\n\n{context}"

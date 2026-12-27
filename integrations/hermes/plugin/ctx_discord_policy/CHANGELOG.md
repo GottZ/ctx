@@ -4,33 +4,30 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 ## 4.2.20
 
-What a member's turn is not told now also holds when Hermes changes, and the bot's home channels are part of it. No setting
-changed, and what passed under 4.2.19 passes. As after every update: update the plugin in each profile, run `check-profile` for each
-member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+A member's turn is not told the gateway's home channels, and an answer goes out only if every request of its turn was in the
+plugin's hands. No setting changed, and what passed under 4.2.19 passes. As after every update: update the plugin in each profile,
+run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
 
 ### Security
 
-- **The bot's home channels stay out of members' turns.** Hermes lists them in every turn, with name and chat id (on some platforms
-  a telephone number), beside the platforms the gateway is connected to and where scheduled tasks can deliver. The loaded plugin
-  now takes the three lists out of every request a member's turn sends to the model. Where the member writes (server, channel,
-  topic, name) stays. README, "Safety in short". Your own turns are what they were.
-- **An answer goes out only if every request of its turn was in the plugin's hands.** 4.2.19 withheld an answer that came from a
-  request Hermes sends past plugins, but could not tell when Hermes stopped asking the plugin at all. Now such a turn gets no
-  answer, and the log says why. This holds while a machine is opened to the agent or the bot has a home channel.
-- What names a machine opened to the agent goes wherever it stands in the prompt, also beside a section Hermes writes with empty
-  lines in it.
+- **A member's turn is not told the gateway's home channels.** Where the member writes (server, channel, topic, name) stays. README,
+  "Safety in short". Your own turns are what they were.
+- **An answer goes out only if every request of its turn was in the plugin's hands.** Otherwise the member gets a note to try again,
+  and the log says why. This holds while a machine is opened to the agent or the gateway has a home channel.
+- What names a machine opened to the agent goes wherever it stands in the prompt.
 
 ### Changed
 
-- With a home channel set, a member now gets the note to try again where 4.2.19 gave it only beside an opened machine: instead of the
+- With a home channel set, a member gets the note to try again where 4.2.19 gave it only beside an opened machine: instead of the
   summary of a turn that used up its rounds (`agent.max_turns`), an answer cut off several times over, and Hermes' messages about a
   failed provider or an empty answer. A member profile whose model is a mixture of agents gives no answers then.
-- An answer whose text Hermes cleans first (an unclosed thought, a tool call written as text) is no longer withheld.
+- A text that is cleaned before it is sent (an unclosed thought, a tool call written as text) no longer holds the answer back.
 - Short or ordinary names of a machine (`home`, `dev`) no longer take other paragraphs along: a name counts as a word of its own, and
   two spellings of one name count once.
-- While no machine is opened, a paragraph of the profile's `SOUL.md` under one of Hermes' two headings stays.
-- `check-profile` says when `display.show_reasoning` shows members the model's thoughts past the plugin, when a model of the profile
-  is a mixture of agents, and when a text in the gateway's environment goes into every profile's turns. None of it is a finding.
+- While no machine is opened, a paragraph of the profile's own `SOUL.md` stays, whatever its heading is.
+- `check-profile` prints notes about `display.show_reasoning`, a mixture of agents, and prompt texts set in the gateway's
+  environment. None of them is a finding.
 - The plugin registers the hook `pre_api_request`, in every profile but the default one.
 
 ## 4.2.19

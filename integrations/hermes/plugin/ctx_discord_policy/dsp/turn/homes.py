@@ -1,10 +1,8 @@
-"""What a member's turn is not told: where the operator is reached on the bot's platforms.
+"""What a member's turn is not told: the gateway's home channels, its other platforms and the targets of scheduled tasks.
 
-Hermes tells every turn, whatever profile it runs in, which platforms the gateway is connected to, their home channels with
-name and chat id, and where scheduled tasks can deliver (``gateway/session.py:build_session_context_prompt``, on every Hermes
-the plugin runs on). A chat id can be a telephone number (Signal, WhatsApp). A member's turn has no tool that could deliver
-anywhere, and where it answers stands above these lists, so they go: in the system text of each request, like the machines
-(``dsp.turn.machines``). They stay where they say nothing: no home channel, no platform but Discord.
+A member's turn has no tool that could deliver anywhere, and where it answers stands above these lists. So they go from the
+system text of each request, at the same place as the machines (``dsp.turn.machines``); without a home channel and with no
+platform but Discord they say nothing and stay.
 
 Which home channels there are, the running gateway says: Hermes hands it to ``pre_gateway_dispatch`` with every message
 (:func:`note`). With them a line that names one is found under any label, and an answer to a request the plugin did not have
