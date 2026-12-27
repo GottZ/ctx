@@ -2,7 +2,7 @@
 // temporal fallback (Vorhaben A, wave W2, mechanism D-B).
 // Part of ctx by GottZ and Damien Moon — The memory your LLM pretends to have.
 //
-// The LLM fallback (NormalizeTemporal) resolves {dates} only — it is
+// The LLM fallback (NormalizeTemporal) resolves {dates, query} only — it is
 // NEVER asked for weights (design 01 §4 D-B: no Qwen number risk, ethos
 // 019d39be). The weights are derived HERE, deterministically, from the same
 // detectors the rules parser uses (ruleTokenize / hasRecurrence / findWeekday

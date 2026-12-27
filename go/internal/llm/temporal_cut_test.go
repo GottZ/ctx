@@ -1,0 +1,155 @@
+package llm
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/GottZ/ctx/internal/backends"
+)
+
+// cutAnswer is an answer in the shape the temporal prompt asks for, with what
+// a reader of its beginning can trip over: brackets, quotes and escapes in the
+// strings, and text beyond ASCII.
+const cutAnswer = `{"dates":[{"ref":"a]b}\"],\"query\":\"","date":"2026-03-01","end":"2026-03-31","dir":"past"},` +
+	`{"ref":"\u00fcberm\\orgen {[","date":"2026-12-28","end":null,"dir":"future"},` +
+	`{"ref":"Übermut 🕰","date":"2026-05-07","end":null,"dir":"past"}],"query":"im \"März\" ]} 🕰 {\"dates\":[]}"}`
+
+var cutAnswerDates = func() []TemporalDate {
+	end := "2026-03-31"
+	return []TemporalDate{{Ref: `a]b}"],"query":"`, Date: "2026-03-01", End: &end, Dir: "past"},
+		{Ref: `überm\orgen {[`, Date: "2026-12-28", Dir: "future"}, {Ref: "Übermut 🕰", Date: "2026-05-07", Dir: "past"}}
+}()
+
+// TestParseTemporalResponseCutAnywhere: whatever byte the provider cuts the
+// answer behind, the parser yields all of its dates or an error, never some of
+// them, and yields them from the byte on that closes the field. The dates come
+// first, and the question behind them, which nothing reads, is what fills the
+// output cap (issue #950).
+func TestParseTemporalResponseCutAnywhere(t *testing.T) {
+	closed := strings.Index(cutAnswer, `}],"query"`) + 2
+	for _, tt := range []struct {
+		name, before string
+	}{
+		{name: "bare"},
+		{name: "in a fence", before: "```json\n"},
+		{name: "in a fence without a language", before: "```\n"},
+	} {
+		for n := range len(cutAnswer) + 1 {
+			got, err := parseTemporalResponse(tt.before+cutAnswer[:n], "q")
+			if n < closed {
+				if err == nil {
+					t.Errorf("%s, cut behind byte %d, inside the dates: result %+v and no error", tt.name, n, got)
+				}
+				continue
+			}
+			if err != nil || got == nil || !reflect.DeepEqual(got.Dates, cutAnswerDates) {
+				t.Errorf("%s, cut behind byte %d, after the dates: err %v, result %+v", tt.name, n, err, got)
+			}
+		}
+	}
+}
+
+// TestParseTemporalResponseThatIsNoWholeJSON: the dates of such an answer
+// count when their field is closed at the top of its object and stands there
+// once; what else the model wrote does not make dates.
+func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
+	const (
+		day    = `{"ref":"gestern","date":"2026-12-26","end":null,"dir":"past"}`
+		dates  = `"dates":[` + day + `]`
+		other  = `"dates":[{"ref":"morgen","date":"2026-12-28","end":null,"dir":"future"}]`
+		unread = "error"
+		none   = "no reference"
+	)
+	for _, tt := range []struct {
+		name, raw, want string
+	}{
+		{name: "the question first, then the dates", raw: `{"query":"was war gestern",` + dates + `,"note":"cut he`, want: "2026-12-26"},
+		{name: "the question first, cut in it", raw: `{"query":"was war gestern \"dates\":[` + day, want: unread},
+		{name: "the question first, cut in the dates", raw: `{"query":"was war gestern","dates":[` + day, want: unread},
+		{name: "cut in the second entry", raw: `{"dates":[` + day + `,{"ref":"morgen","date":"2026-12-28"`, want: unread},
+		{name: "cut between two entries", raw: `{"dates":[` + day + `,`, want: unread},
+		{name: "cut behind the last entry", raw: `{"dates":[` + day, want: unread},
+
+		{name: "no dates, cut in the question", raw: `{"dates":[],"query":"Bitte prüfe`, want: none},
+		{name: "null for the dates, cut in the question", raw: `{"dates":null,"query":"Bitte prüfe`, want: none},
+		{name: "an entry without a day, cut in the question", raw: `{"dates":[{"ref":"neulich","date":null}],"query":"Bitte prüfe`, want: none},
+
+		{name: "the dates twice, cut behind both", raw: `{` + dates + `,` + other + `,"query":"was`, want: unread},
+		{name: "the dates twice, cut in the second", raw: `{` + dates + `,"dates":[{"ref":"mor`, want: unread},
+		{name: "the dates twice, the second in capitals", raw: `{` + dates + `,"Dates":[{"ref":"mor`, want: unread},
+		{name: "dates of an object inside", raw: `{"result":{` + dates + `},"query":"was`, want: unread},
+		{name: "no list", raw: `{"dates":"2026-12-26","query":"was`, want: unread},
+		{name: "a number for a day", raw: `{"dates":[{"ref":"gestern","date":20261226}],"query":"was`, want: unread},
+		{name: "a list for the object", raw: `[{` + dates + `},{"query":"was`, want: unread},
+		{name: "prose before the JSON", raw: `The question names a day. {` + dates + `,"query":"was`, want: unread},
+		{name: "nothing", raw: ``, want: unread},
+
+		// What json.Unmarshal takes is read as before: of two fields the last.
+		{name: "whole, the dates twice", raw: `{` + dates + `,` + other + `,"query":"was"}`, want: "2026-12-28"},
+		{name: "whole, a number for the question", raw: `{` + dates + `,"query":5}`, want: "2026-12-26"},
+
+		{name: "an escape JSON does not have, in the question", raw: `{` + dates + `,"query":"siehe C:\Daten"}`, want: "2026-12-26"},
+		{name: "a comment behind the JSON", raw: `{` + dates + `,"query":"was"} The question names a day.`, want: "2026-12-26"},
+		{name: "a fenced object in the question", raw: "{" + dates + ",\"query\":\"was tut ```{\\\"a\\\":1}``` seit", want: "2026-12-26"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseTemporalResponse(tt.raw, "q")
+			is := unread
+			switch {
+			case err == nil && got == nil:
+				is = none
+			case err == nil && len(got.Dates) == 1:
+				is = got.Dates[0].Date
+			case err == nil:
+				is = "several"
+			}
+			if is != tt.want {
+				t.Errorf("%s, want %s (result %+v, err %v)", is, tt.want, got, err)
+			}
+		})
+	}
+}
+
+// TestNormalizeTemporalReadsTheDatesOfACutAnswer: on every wire, one call
+// brings the dates of a question whose repetition runs into the output cap,
+// and an answer cut inside its dates brings none and no second call.
+func TestNormalizeTemporalReadsTheDatesOfACutAnswer(t *testing.T) {
+	question, err := json.Marshal(checkpointQuestion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const dates = `{"dates":[{"ref":"beim Umzug Anfang Mai 2026","date":"2026-05-01","end":"2026-05-10","dir":"past"},{"ref":"gestern","date":"2026-12-26","end":null,"dir":"past"}]`
+	for _, wire := range []struct {
+		protocol backends.Protocol
+		stop     string
+	}{
+		{backends.ProtocolOllama, "length"}, {backends.ProtocolOpenAI, "length"}, {backends.ProtocolAnthropic, "max_tokens"}, {backends.ProtocolOpenAI, ""},
+	} {
+		for _, tt := range []struct {
+			name, content string
+			dates         int
+		}{
+			{name: "cut in the question", content: dates + `,"query":` + string(question[:900]), dates: 2},
+			{name: "cut in the dates", content: dates[:len(dates)-1]},
+		} {
+			t.Run(string(wire.protocol)+" "+wire.stop+", "+tt.name, func(t *testing.T) {
+				row, calls := countedRow(t, answeringRow(t, wire.protocol, tt.content, wire.stop, 300))
+				got, err := normalizeOver(t, row, checkpointQuestion)
+				if n := calls.Load(); n != 1 {
+					t.Errorf("%d calls, want 1", n)
+				}
+				if tt.dates == 0 {
+					if err == nil || got != nil || !strings.Contains(err.Error(), "cut at its output cap (300 tokens, cap ") {
+						t.Errorf("result %+v, err %v", got, err)
+					}
+					return
+				}
+				if err != nil || got == nil || len(got.Dates) != tt.dates || got.Dates[0].Date != "2026-05-01" {
+					t.Errorf("result %+v, err %v", got, err)
+				}
+			})
+		}
+	}
+}

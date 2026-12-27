@@ -28,7 +28,7 @@ func TestActivatedDimWeights(t *testing.T) {
 		},
 		{
 			name: "empty dates — LLM found nothing, field omitted",
-			tr:   &llm.TemporalResult{},
+			tr:   &llm.TemporalResult{Query: "no dates"},
 			want: nil,
 		},
 		{

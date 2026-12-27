@@ -7,7 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,6 +62,24 @@ func answeringRow(t *testing.T, protocol backends.Protocol, content, stop string
 	}
 	row.Protocol, row.Roles = protocol, []string{backends.RoleTranslate}
 	return row
+}
+
+// countedRow is row behind a server that counts its calls.
+func countedRow(t *testing.T, row backends.Backend) (backends.Backend, *atomic.Int32) {
+	t.Helper()
+	to, err := url.Parse(row.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	proxy := httputil.NewSingleHostReverseProxy(to)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	row.Host = srv.URL
+	return row, &calls
 }
 
 func translateOver(t *testing.T, row backends.Backend, question string) (string, error) {
@@ -122,8 +143,8 @@ func TestTranslateQueryKeepsTheQuestionWhenTheAnswerIsCut(t *testing.T) {
 }
 
 // repeatingModel answers the temporal prompt the way a model does that keeps
-// to it: one date, and the question again if the prompt's JSON line asks for
-// it. It writes four bytes a token and stops at the request's cap.
+// to it: one date, and the question again behind it if the prompt's JSON line
+// asks for it. It writes four bytes a token and stops at the request's cap.
 func repeatingModel(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -160,9 +181,9 @@ func normalizeOver(t *testing.T, row backends.Backend, question string) (*Tempor
 		question, time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC), "", 0, testAdmission(t, dispatch.ClassInteractive))
 }
 
-// TestNormalizeTemporalAnswersALongQuestion: the answer the temporal prompt
-// asks for does not grow with the question, so a long question gets its dates
-// within the output cap (issue #950, point 2).
+// TestNormalizeTemporalAnswersALongQuestion: a long question gets its dates
+// from a model that keeps to the prompt, although the repetition the prompt
+// asks for runs into the output cap (issue #950, point 2).
 func TestNormalizeTemporalAnswersALongQuestion(t *testing.T) {
 	row := budgetBackend(repeatingModel(t).URL, 65536)
 	row.Roles = []string{backends.RoleTranslate}
@@ -172,9 +193,9 @@ func TestNormalizeTemporalAnswersALongQuestion(t *testing.T) {
 	}
 }
 
-// TestNormalizeTemporalNamesTheCut: an answer that does not parse because the
-// provider ended it says so in its error; one the model ended itself does
-// not, and a cut behind the closed JSON takes nothing from it.
+// TestNormalizeTemporalNamesTheCut: an answer the provider ended inside its
+// dates says so in its error; one the model ended itself does not, and a cut
+// behind the closed JSON takes nothing from it.
 func TestNormalizeTemporalNamesTheCut(t *testing.T) {
 	const date = `{"dates":[{"ref":"gestern","date":"2026-12-26","end":null,"dir":"past"}]}`
 	for _, tt := range []struct {
