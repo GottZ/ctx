@@ -2,6 +2,7 @@
 <folder> run <port> <scenario>...``. Every scenario is a conversation of its own, of two members; of every turn one line of
 JSON is printed: ``scenario``, ``turn``, ``said`` (what the member read), ``requests`` (how many pictures were in each request
 the model got), ``last`` (the text of the user in the last of them), ``size`` (bytes in the second Hermes' folder after it),
+``own`` (of the file there that has nothing to do with what is said to it, and is not in ``size``),
 ``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``waits`` (of how
 many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``ran_out`` (how many
 of these ended for want of memory), ``memory`` (the address
@@ -33,6 +34,8 @@ from fakes.hermes_homes import edit_config  # noqa: E402
 SIZE = 4_000_000                # of a picture
 # Below the second Hermes' folder: where only turns leave something that nobody reads.
 LEFT = re.compile(r"^hermes/(sessions|cache/images|image_cache|cache/vision)/[^/]*$|/\.capture-|^tmp/(hermes_shrink|anthropic_image)_")
+# And what is about its own installation: one file, and that file while it is written.
+OWN = re.compile(r"^hermes/cache/\.?plugin-catalog-parsed\.json(\.tmp-[^/]*)?$")
 PNG = whole.PICTURE
 TOO_LARGE = (400, "messages.0.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 8000 pixels")
 
@@ -191,20 +194,24 @@ def memory(pid) -> "list[int] | None":
         return None
 
 
-def in_folder() -> tuple[int, list[str], int]:
-    size, left, pictures = 0, [], 0
+def in_folder() -> tuple[int, int, list[str], int]:
+    size, own, left, pictures = 0, 0, [], 0
     for top, _folders, names in os.walk(whole.RUN):
         for name in names:
             path = os.path.join(top, name)
             try:
-                size += os.lstat(path).st_blocks * 512
+                file = os.lstat(path)
             except FileNotFoundError:
                 continue
             place = os.path.relpath(path, whole.RUN)
+            if OWN.search(place):
+                own += file.st_size
+                continue
+            size += file.st_blocks * 512
             pictures += "/native-inputs/" in place and name.startswith("api_")
             if LEFT.search(place):
                 left.append(place)
-    return size, left, pictures
+    return size, own, left, pictures
 
 
 async def main(scenarios: list[str]) -> None:
@@ -240,11 +247,11 @@ async def main(scenarios: list[str]) -> None:
         Model.requests, sent, began = [], len(gateway.sent), time.monotonic()
         answer = await stacks.within(400, stopped(event, author) if stop else gateway.adapter._message_handler(event),
                                      f"{scenario}, {text}", whole.ROOT)
-        size, left, kept = in_folder()
+        size, own, left, kept = in_folder()
         said = "\n".join([str(answer)] if answer is not None else gateway.sent[sent:])
         second = broker().status()["members"]["members"]
         print(json.dumps({"scenario": scenario, "turn": text, "said": said, "requests": Model.requests, "last": Model.last,
-                          "size": size, "left": left, "pictures": kept, "waits": waits(),
+                          "size": size, "own": own, "left": left, "pictures": kept, "waits": waits(),
                           "seconds": round(time.monotonic() - began, 1),
                           "state": second["state"], "starts": second["starts"], "ran_out": second["out_of_memory"], "memory": memory(second["pid"])}), flush=True)
         return said
