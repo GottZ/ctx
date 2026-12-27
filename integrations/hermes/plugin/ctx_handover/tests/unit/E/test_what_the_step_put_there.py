@@ -116,6 +116,31 @@ def test_the_undo_asks_only_for_what_is_in_its_way(trip, tmp_path, monkeypatch):
     assert _run(monkeypatch, ONE, inverse) is None and db.exists() and new.exists()
 
 
+@no_fork
+def test_a_log_that_a_program_began_gets_the_database_from_before_back(trip, tmp_path, monkeypatch):  # noqa: F811
+    """Stopped when the database from before was away and nothing of the other one had come. A program that has the old
+    one open begins a log at its place: that one is not like the log that comes, and its database returns to it."""
+    monkeypatch.setattr(test_programs_that_stay, "EVERY", True)
+    way, at, ended, found = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db"}, {DB: "db, log"}), 0, False, 0
+    while not ended:
+        at += 1
+        t = way.ready(at)
+        was = (t.a / DB).read_bytes()
+        txn = t.prepare_back()
+        ((_, forward, _),) = txn.commit_steps()
+        with monkeypatch.context() as patch:
+            ended = not _dies(patch, ONE, forward, at)
+        snap = txn.snapshot()
+        (state,) = [item["state"] for item in snap["items"]]
+        if os.path.exists(dict(state["backups"])[str(t.a / DB)]) and not list((t.a / "d").glob("app.db*")):
+            (t.a / LOG).write_text("a program")
+            assert _again(monkeypatch, ONE, t, snap, txn.staging) is None, at
+            assert (t.a / DB).read_bytes() == was and (t.a / LOG).read_text() == "a program"
+            found += 1
+        shutil.rmtree(t.tmp)
+    assert found
+
+
 @pytest.mark.parametrize("way", ["mirror", "the folder", "the project"])
 @pytest.mark.parametrize("disk", [ONE, NONE])
 def test_the_files_the_user_brought_here_instead_stay(trip, tmp_path, monkeypatch, way, disk):  # noqa: F811
