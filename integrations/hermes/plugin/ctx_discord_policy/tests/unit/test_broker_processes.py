@@ -128,6 +128,20 @@ def test_an_answer_that_does_not_stop(make):
     assert world.ask("two", "beside")["text"] == "heard 2"
 
 
+def test_an_answer_that_works_on_and_holds_up_nobody_is_let_come_to_its_end(make):
+    """As while Hermes makes pictures smaller, in which it cannot be stopped: the others have their answers meanwhile, and it is the
+    same process all the time. Its own refusal comes in time."""
+    world = make({"member_turn_seconds": 12})
+    world.broker.start()
+    before = world.until("up", 20)
+    working = world.ask_meanwhile("WORK 22", "work")
+    time.sleep(12 + 0.5 + 5 - 3)                        # until shortly before it was the end of all of them
+    beside = world.ask_meanwhile("SLOW 6", "beside")
+    assert "took too long" in working.answer(10)["text"] and beside.answer(20)["text"].startswith("heard")
+    time.sleep(3)
+    assert world.status()["pid"] == before["pid"] and world.ask("next", "work")["text"].startswith("heard")
+
+
 @pytest.mark.parametrize("settings,at_least,at_most", [({"member_turn_seconds": 60}, 5, 12), ({}, 5, 6.5)])
 def test_a_process_that_falls_silent(make, settings, at_least, at_most):
     """After the silence, not after the time limit; the refusal within the time limit all the same."""
@@ -146,7 +160,7 @@ def test_a_silent_process_that_works_has_the_whole_time_limit(make):
     world.until("up", 20)
     said = world.ask("SPIN")
     assert "took too long" in said["text"] and 12 <= said["seconds"] < 14
-    world.until("up", 20, starts=2)
+    world.until("up", 14, starts=2)                     # it answers nobody: not as long again, as one that does would have
     assert world.ask("next")["text"] == "heard 2"
 
 

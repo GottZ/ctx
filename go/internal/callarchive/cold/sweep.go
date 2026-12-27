@@ -312,13 +312,18 @@ func beside(ctx context.Context, d disk, name, current string, want fileSum) err
 	return nil
 }
 
+// errNotIt: the file was read, and it is not the one of the catalog.
+var errNotIt = errors.New("its content is another")
+
+// of holds the file name against want: fs.ErrNotExist when it is not there, errNotIt when
+// it is another one, and any other error when the disk did not give it.
 func (want fileSum) of(ctx context.Context, d disk, name string) error {
 	st, err := d.Stat(name)
 	if err != nil {
 		return err
 	}
 	if st.Size() != want.bytes {
-		return fmt.Errorf("it has %d bytes, not %d", st.Size(), want.bytes)
+		return fmt.Errorf("%w: it has %d bytes, not %d", errNotIt, st.Size(), want.bytes)
 	}
 	if want.sha256 == nil {
 		return nil
@@ -337,7 +342,7 @@ func (want fileSum) of(ctx context.Context, d disk, name string) error {
 		}
 	}
 	if !bytes.Equal(h.Sum(nil), want.sha256) {
-		return errors.New("its content is another")
+		return fmt.Errorf("%w: its SHA-256 is %x, not %x", errNotIt, h.Sum(nil), want.sha256)
 	}
 	return nil
 }

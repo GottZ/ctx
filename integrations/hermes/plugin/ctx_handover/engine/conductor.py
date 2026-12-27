@@ -152,6 +152,7 @@ _LOST = {
     "special": "special file",
     "unreadable": "unreadable",
     "unwatched": "git is told not to look at its changes",
+    "partner": "one database with a file that was held back",
 }
 """Reasons of a pack item's ``skipped`` list that name a file the user has and the copy lacks, in the words of the plan.
 The others are no loss: ignored by the project's rules, or gone while the folder was read."""

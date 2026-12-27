@@ -15,9 +15,11 @@ The red half of each test shows the gap on Hermes; the check then reports it, wh
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -1228,13 +1230,15 @@ def _without_the_two_lists(doc: dict) -> None:
     doc["platform_toolsets"].pop("discord")
 
 
-def _keys_read(monkeypatch, name: str) -> set[str]:
-    """The keys of the profile's block ``name`` that are asked for from now on (``get``, ``[]``, ``in``), in the two
-    configurations a reader in a turn takes it from: the user's own (``load_user_config_effective``: ``browser_section``,
-    ``hermes_cli/browser_connect.py`` for the choice of the profile) and that one laid over Hermes' defaults
-    (``load_config_readonly``: Hermes' ``delegation`` settings)."""
-    from hermes_cli import config, config_effective
+# Hermes' loaders of a profile's configuration: the file as it stands, the user's own settings, and those over Hermes' defaults.
+LOADERS = {"hermes_cli.config": ("load_config", "load_config_readonly", "read_raw_config", "read_raw_config_readonly",
+                                 "read_user_config_raw"),
+           "hermes_cli.config_effective": ("load_user_config_effective", "load_user_config_raw_last_good")}
 
+
+def _keys_read(monkeypatch, name: str) -> set[str]:
+    """The keys of the profile's block ``name`` that are asked for from now on (``get``, ``[]``, ``in``) in what one of
+    ``LOADERS`` gives, also where a module took the loader by name as it was imported."""
     read: set[str] = set()
 
     class Block(dict):
@@ -1253,12 +1257,20 @@ def _keys_read(monkeypatch, name: str) -> set[str]:
     def watched(real):
         def load(*args, **kwargs):
             loaded = real(*args, **kwargs)
-            block = loaded.get(name)
+            block = loaded.get(name) if isinstance(loaded, dict) else None
             return {**loaded, name: Block(block)} if isinstance(block, dict) else loaded
         return load
 
-    monkeypatch.setattr(config_effective, "load_user_config_effective", watched(config_effective.load_user_config_effective))
-    monkeypatch.setattr(config, "load_config_readonly", watched(config.load_config_readonly))
+    for module in map(importlib.import_module, LOADERS):
+        for loader in LOADERS[module.__name__]:
+            real = getattr(module, loader, None)
+            if real is None:                                             # 0.23.2 has not all of them
+                continue
+            watching = watched(real)
+            for holder in list(sys.modules.values()):
+                if getattr(holder, "__dict__", {}).get(loader) is real:
+                    monkeypatch.setattr(holder, loader, watching)
+            assert getattr(module, loader) is watching, loader
     return read
 
 
@@ -1303,6 +1315,48 @@ def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_member
         given = {t["function"]["name"] for r in srv.requests for t in r["body"].get("tools") or []}
     assert not given & names, given
     assert not read & set(REAL_PROFILE), read
+
+
+# ── the server of the dashboard, the Desktop app and the terminal client ────────────────────────────────────
+# dashboard.* is allowed as a whole because only that server and those clients ask for it: here a whole turn asks for none of
+# it, also where the profile sets keys of the block, and what the gateway took from its own profile as it started stands.
+# Red here: read in Hermes what is asked for now; if it counts for a member, the block is to be read key by key.
+
+def test_no_dashboard_setting_of_a_member_profile_counts_for_a_members_turn(hermes, tmp_path, monkeypatch):
+    """``dashboard.replay_coalesce_deltas`` is new on Hermes main after 1.1.1: one setting for the whole process, taken as the
+    server is built. A server built in the member profile (the operator's ``hermes -p members gateway run``) takes the
+    profile's: the red half, by which the reading is seen."""
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.config import DEFAULT_CONFIG
+    from hermes_cli.web_server_lifecycle import build_listener_server
+    from tui_gateway import event_replay
+
+    async def app(scope, receive, send):                                 # what the server would serve: never asked
+        raise AssertionError(scope)
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _check(w).ok, _check(w).problems                              # a profile without the key: as before
+    _edit_member_config(w, lambda doc: doc.setdefault("dashboard", {}).update(
+        {"replay_coalesce_deltas": False, "ws_ping_interval": 7}))
+    assert _check(w).ok, _check(w).problems
+    home, source = _home(w), _member_source(w, 463)
+    monkeypatch.setattr(event_replay, "_coalesce_deltas", "as the gateway took it", raising=False)
+    _turn_tools(w, source)       # Hermes loads the profile's plugins, as the gateway does when it starts: those for the login of
+    #                              the dashboard ask for theirs there, and Hermes takes none from a profile it only serves
+    read = _keys_read(monkeypatch, "dashboard")
+    with _fake_llm(hermes, monkeypatch).FakeLLMServer() as srv:
+        store, agent = _member_agent(w, source, srv, home)
+        _session_turn(home, srv, agent, "what did I miss?", [])
+        agent.close()
+        store.close()
+    assert not read, read
+    assert event_replay._coalesce_deltas == "as the gateway took it"
+    with _profile_runtime_scope(home):
+        config, _server = build_listener_server(app, "192.0.2.1", 0, auth_required=False)    # (no socket is opened)
+    assert "ws_ping_interval" in read and config.ws_ping_interval == 7
+    known = "replay_coalesce_deltas" in DEFAULT_CONFIG["dashboard"]      # 1.1.1 and older have no such key
+    assert event_replay._coalesce_deltas is False if known else "replay_coalesce_deltas" not in read
 
 
 # ── what a member's turn may cost: subagents ────────────────────────────────────────────────────────────────

@@ -1358,6 +1358,17 @@ What happens then:
   messages holds no pictures. A refusal that reads as if the model took no pictures at all reaches Hermes without its text where
   the model has taken one before or somebody wrote those words: Hermes would send none any more. What the provider said is in the
   log.
+- **A picture of very many pixels is not unpacked where there is no room for it.** Hermes makes a picture smaller where the provider
+  refuses it as too large, and unpacks it for that, whatever its file takes. So the plugin reads its size from its beginning before that,
+  and Hermes gets to do it only where that fits into the memory its process has left, with what others are unpacking at that moment
+  and with room for a message. A file whose beginning is not understood to the last byte does not fit, however small the picture seems
+  to be: Pillow, which unpacks it, could find a larger one in it. There is no number of pixels in the settings: with more memory
+  (`member_memory_mb`) larger ones fit. It is about the memory a picture takes, not about the time: one that fits is made smaller in the
+  one process that all answers of the profile come from. All the pictures of one request count together, as Hermes unpacks one after
+  the other and nobody can stop it meanwhile. Whoever sent pictures that do not fit reads so below the answer, which comes without them; sent one at a time, or with fewer pixels, they may
+  do. One that did not fit only because of others is there again with the next message. A profile whose model takes no pictures
+  has them described by another one (`auxiliary.vision`); what Hermes does for that is not measured, it only unpacks no more
+  than one at a time there.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the
@@ -1556,8 +1567,11 @@ What there is on your machine then:
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One that has used up what it may have itself, so that it can start no thread or hold no message any more, ends once no
-  request to the model is on its way in it: whoever still waits for an answer is asked to try again, the log of the plugin's
-  process says so, and the next one is started. What a request leaves in memory is taken away after it, so many pictures alone
+  other answer is being worked on in it: whoever still waits for one is asked to try again, and the next one is started. One that has
+  so little left that it cannot even do that may stand still, also for everybody else in it, until the plugin's process ends it
+  (`member_silence_seconds`). The log of that process says so in both cases, and `out_of_memory` in its `broker.json` counts both: how
+  many ended themselves for want of memory, and how many were ended, for their silence or for an answer that did not stop, after
+  they had had less left than a message takes. (The second is counted on Linux only.) What a request leaves in memory is taken away after it, so many pictures alone
   do not bring that about.
   One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are
@@ -1569,7 +1583,8 @@ What there is on your machine then:
 - **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
   and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
   answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members
-  who waited for an answer from it are asked to try again. `dsp/broker/settings.py` has all of the settings, with what
+  who waited for an answer from it are asked to try again. That is after 30 seconds more, or, while its process computes and answers,
+  as when Hermes makes pictures smaller, after as long again as an answer may take. `dsp/broker/settings.py` has all of the settings, with what
   most of them were measured on.
 
 Tested on Linux only.

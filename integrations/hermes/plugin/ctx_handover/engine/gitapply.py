@@ -1667,6 +1667,23 @@ def _refuse_companions(
     if left is not None:
         mine = sorted(path for path, change in changes.items() if change.status != b"A")
         companions.refuse_unfinished(mine, left.names, repo, kind="dirty")
+    if received.held:  # by 0.1.15 or older: 0.1.16 holds back the rest too
+        base = received.head_commit or git.out(
+            [*where, "hash-object", "-t", "tree", "--stdin"], cwd=cwd, spec=spec, input=b""
+        )
+        since = _step(git, where, base, received, cwd=cwd, spec=spec, env=env).keys() - received.held
+        group = companions.groups(repo, {*received.held, *since, *changes})
+        both = {group[p] for p in received.held} & {group[p] for p in changes}
+        sent = sorted(p for p in since if group[p] in both)
+        # what git does not track there and stays does not arrive in another version, but not at all
+        old = _tree_entries(git, where, received.worktree_tree, cwd=cwd, spec=spec, env=env) if sent else {}
+        for path, stayed in ((p, h) for p in sent for h in sorted(received.held & old.keys()) if group[p] == group[h]):
+            raise ConflictError(
+                f"the other machine held back changes to {display_path(stayed)!r} and sent those to "
+                f"{display_path(path)!r}, and the two make one database",
+                kind="dirty",
+                path=str(repo),
+            )
     rules = PlatformRules(windows=False, case_insensitive=case_insensitive)
     beside = companions.beside(repo, sorted(changes))
     pairs = [(some[0], p) for some, partners in beside for p in partners if p not in changes or companions.in_use(p)]
@@ -1687,7 +1704,16 @@ def _refuse_companions(
         raise companions.refusal(rel, rel, repo, kind="dirty")
     group = companions.groups(repo, changes)
     near = {rel for rel, _ in pairs}
-    for rel in sorted(companions.databases(repo, group) - _movable(repo, changes, group)):
+    databases = companions.databases(repo, group)
+    for rel in sorted(rel for rel in databases if changes[rel].status == b"A"):
+        taken = _in_the_way(os.fsencode(repo), rel)
+        if taken is not None:  # git takes that away later than the plugin puts a database in its place
+            raise ConflictError(
+                f"{display_path(taken)!r} is a file or link here and the folder of a database on the other machine",
+                kind="dirty",
+                path=str(repo),
+            )
+    for rel in sorted(databases - _movable(repo, changes, group)):
         if rel in near or not companions.order(rel):  # git replaces it, and one file after the other
             raise ConflictError(
                 f"{display_path(rel)!r} is a part of a database here and no plain file on the other machine",
@@ -2302,11 +2328,9 @@ def _added_on_disk(repo: Path, added: Sequence[str]) -> bool:
     (``obstructions``, B2), so one that holds something was written since — whatever ignore rule hides it."""
     root = os.fsencode(repo)
     for rel in added:
-        try:
+        with companions.gone():
             if not stat.S_ISDIR(os.lstat(os.path.join(root, os.fsencode(rel))).st_mode):
                 return True
-        except (FileNotFoundError, NotADirectoryError):
-            continue
     return False
 
 
@@ -2807,7 +2831,7 @@ def _opened(
     item = _applied(received, state)
     changes = _step(git, [], base, item, cwd=repo, spec=spec, env=alt)
     trees = (base, item.worktree_tree, received.worktree_tree)
-    groups = list(companions.beside(repo, sorted(changes)))
+    groups = list(companions.beside(repo, sorted(_placed(os.fsencode(repo), changes))))
     strange = {p for _, partners in groups for p in partners}
     for tree in trees if strange else ():
         there = _tree_entries(git, [], tree, cwd=repo, spec=spec, env=alt)
@@ -2845,7 +2869,8 @@ def _foreign(
     opened = found & opened
     if found - after:  # as the step writes them, or deleted by it: then what is there now came later
         args = ["ls-files", "-z", "--cached"]
-        found &= after | (found - {p for p in git.iter_z(args, cwd=repo, spec=spec, env_extra=alt)})
+        came = {p for p in git.iter_z(args, cwd=repo, spec=spec, env_extra=alt)}
+        found &= after | {p for p in found - came if not _made_of(root, p, came - after)}
     # a large file as it was here before the step is not in the way: the step left it alone, and so does the inverse
     trees = ((item.worktree_tree, True), (base, False))
     foreign = {p for p in found if not any(_is_part_of(git, repo, t, p, spec, alt, lfs=lfs) for t, lfs in trees)}
@@ -2853,6 +2878,18 @@ def _foreign(
     # nor does the log from before come back beside a database that stays as it is now
     beside = companions.beside(repo, sorted(before))
     return foreign | {p for some, partners in beside if not foreign.isdisjoint(partners) for p in some}
+
+
+def _made_of(root: bytes, path: bytes, files: Collection[bytes]) -> bool:
+    """Does nothing lie at ``path`` but ``files``: a folder with some of them in it, or what one of them leads to, a
+    link in the place of a folder above it?"""
+    above = _in_the_way(root, path)
+    if above is not None:
+        return above in files
+    full = os.path.join(root, path)
+    if os.path.islink(full) or not os.path.isdir(full):
+        return False
+    return all(os.path.join(path, name) in files for name in _entries_below(full))
 
 
 def _save_originals(
@@ -2873,11 +2910,27 @@ def _save_originals(
     step = companions.groups(repo, _step(git, [], base, item, cwd=repo, spec=spec, env=alt))
     own = {path: one for path, one in own.items() if one in step.values()}  # not one this machine keeps for itself
     stay = {own[path] for path in companions.databases(repo, own)}
-    now = {path: _lstat(os.path.join(os.fsencode(repo), path)) for path in own}
-    empty = {path for path, at in now.items() if at is not None and not at.st_size} - changes.keys()  # one, or none
-    there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay or empty else {}
+
+    def write(path: bytes, oid: bytes) -> Path:
+        target = Path(state.tmp) / "before" / os.fsdecode(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        blob = git.iter_z(["cat-file", "blob", "--end-of-options", oid], cwd=repo, spec=spec, sep=None, env_extra=alt)
+        with open(target, "wb") as fh:
+            for chunk in blob:
+                fh.write(chunk)
+        return target
+
+    # what lies there now may be a database that is about to be made, or anything else: the version from before says it
+    unsure = {path for path, one in own.items() if one not in stay} - changes.keys()
+    there = _tree_entries(git, [], base, cwd=repo, spec=spec, env=alt) if stay or unsure else {}
+    for path in sorted(path for path in unsure if there.get(path, (b"",))[0] in _PLAIN):
+        target = write(path, there[path][1])
+        if companions.is_database(target):
+            stay.add(own[path])
+        else:
+            target.unlink()
     for path, one in companions.groups(repo, there).items():
-        if one in stay or path in empty:
+        if one in stay:
             changes.setdefault(path, _Change(b"M", there[path], there[path]))
     group = companions.groups(repo, changes)
     parts = companions.databases(repo, group)  # of a database all files, one without the others is worth nothing
@@ -2890,18 +2943,7 @@ def _save_originals(
             or change.new[0] not in (*_PLAIN, _LINK_MODE)
         ):
             continue
-        target = Path(state.tmp) / "before" / os.fsdecode(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        blob = git.iter_z(
-            ["cat-file", "blob", "--end-of-options", change.new[1]], cwd=repo, spec=spec, sep=None, env_extra=alt
-        )
-        with open(target, "wb") as fh:
-            for chunk in blob:
-                fh.write(chunk)
-        if path in empty and group[path] not in stay and not companions.is_database(target):
-            target.unlink()
-            continue
-        saved.append((display_path(path), target))
+        saved.append((display_path(path), write(path, change.new[1])))
     return saved
 
 
@@ -3004,7 +3046,7 @@ def _release_added(
         if raw in kept:
             continue
         path = os.path.join(root, raw)
-        with contextlib.suppress(FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        with companions.gone(), contextlib.suppress(IsADirectoryError):
             if not stat.S_ISDIR(os.lstat(path).st_mode):
                 os.unlink(path)
     if state.new_dirs is None:
@@ -3071,7 +3113,7 @@ def _give_back(
         os.unlink(away.pop(p))
         kept.discard(p)
         twice.discard(p)
-    for p in kept - twice:
+    for p in _placed(root, kept - twice):
         exchange.clear(exchange.Part(p, os.path.join(root, p), away[p]))
     known = companions.stamps(repo, sorted(changes))
     opened = {p for p in _opened(git, repo, state, received, spec, alt) if group[p] not in late}
@@ -3088,8 +3130,9 @@ def _give_back(
     changed = set(_private_changes(git, repo, asked, env=alt, scratch=state.tmp)) - twice
     tree = item.worktree_tree  # a large file, or one git had not written to the end, is for git
     names -= {p for p in changed - kept if _is_part_of(git, repo, tree, p, spec, alt, lfs=True)}
-    # nor can anything be put into a folder that is a file now
-    names -= {p for p in names if group[p] in {group[x] for x in names if not _folder_or_none(root, x)}}
+    # nor can anything be put into a folder that is a file now, or where a folder is
+    free = {p for p in _placed(root, names) if not stat.S_ISDIR(getattr(_lstat(os.path.join(root, p)), "st_mode", 0))}
+    names -= {p for p in names if group[p] in {group[x] for x in names - free}}
     # a program goes on with the version from before and has begun a log of its own: the other log stays where it is
     lent = {p for p in names & kept if group[p] in late and not companions.order(p) and was[p] and p not in twice}
     names -= lent
@@ -3143,7 +3186,7 @@ def _part_from(repo: Path, where: Path, changes: Mapping[bytes, _Change], near: 
     root, slots = os.fsencode(repo), [where / name for name in ("old", "new", "gone", "base")]
     old, new, gone, base = map(os.fsencode, slots)
     has = {os.fsencode(folder): _held(folder) for folder in slots}
-    held = set().union(*has.values())
+    held = _placed(root, set().union(*has.values()))
     group = companions.groups(repo, held, {p: os.path.join(old, p) for p in has[old]})
     for path in (p for p in held if companions.order(p) and (p in changes or p in near)):
         at, change = os.path.join(root, path), changes.get(path)
@@ -3181,9 +3224,15 @@ def _near(
     return {p: there[p] for p in found if p in there and there[p][0] in _PLAIN}
 
 
-def _folder_or_none(root: bytes, path: bytes) -> bool:
-    """Is there a real folder for ``path`` below ``root``, or none at all yet?"""
-    return _in_the_way(root, path) is None
+def _placed(root: bytes, paths: Collection[bytes]) -> set[bytes]:
+    """Those of ``paths`` with a real folder below ``root``, or none at all yet: what a link in the place of the folder
+    leads to does not lie at the path."""
+    folders: dict[bytes, bool] = {}
+    for path in paths:
+        folder = os.path.dirname(path)
+        if folder not in folders:
+            folders[folder] = _in_the_way(root, path) is None
+    return {path for path in paths if folders[os.path.dirname(path)]}
 
 
 def _in_the_way(root: bytes, path: bytes) -> bytes | None:

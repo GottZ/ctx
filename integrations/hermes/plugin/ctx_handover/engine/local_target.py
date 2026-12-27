@@ -1209,8 +1209,10 @@ class LocalTarget:
 
         def snap_after(fn):  # every workspace step journals the transaction's new snapshot (restore point)
             def run(*_a):
+                known = len(getattr(txn, "warnings", None) or ())
                 fn()
-                return {"ws": txn.snapshot()}
+                told = list(getattr(txn, "warnings", None) or ())[known:]
+                return {"ws": txn.snapshot(), **({"told": told} if told else {})}
 
             return run
 
@@ -1341,6 +1343,7 @@ class LocalTarget:
             for e in self.ledger.events(job.job_id, Role.TARGET)
             if e["kind"] == "needs_attention"
         ]
+        told: list[str] = []
         for name in reversed(done_fwd):
             if name in done_inv or name not in inverse:
                 continue
@@ -1359,6 +1362,7 @@ class LocalTarget:
                     {"step": name, "error": error_dict(exc)},
                     epoch=self._epoch(job),
                 )
+            told += (undo_result.get("told") or ()) if isinstance(undo_result, dict) else ()
             self._step_event(job, "done", name, "rollback", undo_result if isinstance(undo_result, dict) else None)
         if not attention:
             attention = self._cleanup(job, discard_session=True)
@@ -1368,6 +1372,8 @@ class LocalTarget:
             why = str((attention[0].get("error") or {}).get("message") or "")
             if why and why not in str(last_error.get("message")):  # where a file is that did not get back
                 last_error["message"] = f"{last_error.get('message')}; {why}"
+        if told:  # a folder that was made anew for the files from before
+            last_error["message"] = "; ".join((str(last_error.get("message")), *told))
         self.ledger.job_update(job.job_id, Role.TARGET, last_error=last_error)
         self._go(job, "committing", "aborted", rolled_back=True)
         err = ImportFailed(

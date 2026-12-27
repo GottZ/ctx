@@ -82,7 +82,7 @@ def meant(name: bytes) -> bytes:
 
 def _drop(*names: bytes) -> None:
     for name in names:
-        with contextlib.suppress(FileNotFoundError):
+        with companions.gone():
             os.unlink(name)
 
 
@@ -176,10 +176,11 @@ def _place_copy(src: bytes, dst: bytes) -> None:
 
 def leave(name: bytes, other: bytes) -> None:
     """Remove ``name`` of a file that is safe as ``other``. What a program has put there meanwhile goes back."""
-    near = _near(name)
-    try:
+    near, there = _near(name), False
+    with companions.gone():
         os.rename(name, near)  # not a look and then a removal: a program may make its own file in between
-    except FileNotFoundError:
+        there = True
+    if not there:
         return
     if same(near, other):
         os.unlink(near)
@@ -223,6 +224,10 @@ def tidy(parts: Iterable[Part]) -> None:
                 os.rename(near, there)
             elif any(same(near, name) for name in names) or (_empty(near) and not companions.still_open(near)):
                 os.unlink(near)
+        elif not os.path.lexists(there):  # somebody has removed it while it was leaving: its other name is all there is
+            for slot in some:
+                if _copied(slot) in left and not os.path.lexists(slot):
+                    os.rename(_copied(slot), slot)
         for name in (there, *some):
             for spare in (_copied(name), _half(name), _half(_copied(name)), _copied(name) + b".part"):  # (0.1.13)
                 if spare in left:
@@ -232,7 +237,7 @@ def tidy(parts: Iterable[Part]) -> None:
 def _unfinished(folders: Iterable[bytes]) -> Iterator[bytes]:
     """What lies in ``folders`` under one of the names of this module."""
     for folder in folders:
-        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+        with companions.gone():
             yield from (os.path.join(folder, n) for n in os.listdir(folder or b".") if meant(n) != n)
 
 
@@ -312,11 +317,13 @@ def take(parts: Collection[Part]) -> bytes | None:
     try:
         for p in logs:
             if stop is None and not os.path.lexists(p.slot):
-                try:
+                stop = p.path  # unless it is there, the same: its program has just closed the database, or wrote to it
+                if _changed(p.place, p.was):
+                    continue
+                with companions.gone():
                     if not _link(p.place, p.slot):
                         _copy(p.place, p.slot)
-                except FileNotFoundError:  # its program has just closed the database
-                    stop = p.path
+                    stop = None
         if stop is not None:
             first = []
         for p in first:
@@ -339,8 +346,7 @@ def take(parts: Collection[Part]) -> bytes | None:
         _drop(*(name(p.slot) for p, _ in ways for name in (_copied, _half)))
         for p in logs:
             if p.slot not in before:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(p.slot)
+                _drop(p.slot)
         return stop
     across = [(p, way) for p, way in ways if way != p.slot]
     for p, way in across:
@@ -398,9 +404,7 @@ def put(parts: Collection[Part]) -> None:
             if os.path.lexists(p.place) and same(p.place, p.slot):
                 leave(p.place, p.slot)
         raise
-    for p in logs:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(p.slot)
+    _drop(*(p.slot for p in logs))
 
 
 def keep(parts: Iterable[Part]) -> None:
