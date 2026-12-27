@@ -388,6 +388,7 @@ def test_a_step_that_died_before_it_moved_anything(trip, tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch, pytest.raises(_Dies):
         patch.setattr(exchange, "_aside", dies)
+        patch.setattr(exchange, "_back", dies)  # nor does it clean up
         t.commit(txn)
     slot = dict(txn.items[0].state.backups)[Path(f"{case.db}-wal")]
     assert slot.stat().st_ino == Path(f"{case.db}-wal").stat().st_ino

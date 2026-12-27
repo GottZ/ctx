@@ -36,13 +36,25 @@ type Request struct {
 	Apply *ApplyRequest `json:"apply,omitempty"`
 	// Tidy: clear what stopped runs left (Tidy), and nothing else.
 	Tidy bool `json:"tidy,omitempty"`
+	// Check: check one file again (Check), and nothing else.
+	Check *CheckRequest `json:"check,omitempty"`
+	// Pulse is how often the child says what it does (life.go); 0: never.
+	Pulse time.Duration `json:"pulse,omitempty"`
 }
 
-// Answer is what the child writes to stdout. One of the four is set.
+// CheckRequest is Check's tried.
+type CheckRequest struct {
+	Tried map[string]time.Time `json:"tried,omitempty"`
+}
+
+// Answer is a line of what the child writes to stdout: a Pulse, as many as there are, and
+// in the last one of the others.
 type Answer struct {
+	Pulse   *Pulse   `json:"pulse,omitempty"`
 	Result  *Result  `json:"result,omitempty"`
 	Applied *Applied `json:"applied,omitempty"`
 	Tidied  *Tidied  `json:"tidied,omitempty"`
+	Checked *Checked `json:"checked,omitempty"`
 	Refusal string   `json:"refusal,omitempty"`
 	Busy    bool     `json:"busy,omitempty"` // of the refusal
 }
@@ -68,12 +80,19 @@ func ReadRequest(r io.Reader) (Request, error) {
 func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) error {
 	var a Answer
 	var err error
+	still := func() {}
+	if q.Pulse > 0 {
+		o.life = &life{}
+		still = o.life.tell(stdout, q.Pulse)
+	}
 	switch {
 	case q.Tidy:
 		a.Tidied = &Tidied{}
 		if a.Tidied.Kept, err = Tidy(ctx, o); err != nil && a.Tidied.Kept != nil {
 			a.Tidied.Error, err = err.Error(), nil
 		}
+	case q.Check != nil:
+		a.Checked, err = Check(ctx, o, q.Check.Tried)
 	case q.Apply != nil:
 		a.Applied, err = Apply(ctx, o, *q.Apply)
 	case q.Drop:
@@ -81,6 +100,7 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	default:
 		a.Result, err = Pack(ctx, o, q.Day)
 	}
+	still()
 	var no *Refusal
 	switch {
 	case errors.As(err, &no):
@@ -91,13 +111,18 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	return json.NewEncoder(stdout).Encode(a)
 }
 
-// Worker runs Pack, Drop, Apply and Tidy in a child process of the server.
+// Worker runs Pack, Drop, Apply, Tidy and Check in a child process of the server.
 type Worker struct {
 	// Argv is the child's command line: this binary and WorkerCommand.
 	Argv []string
 	// Life ends when the server shuts down; a run in progress then stops and
 	// takes back what it has written.
 	Life context.Context
+	// Every is the time between two runs of the archive's janitor, against which the
+	// silence of a child is held (life.go); 0: who asks waits for it to the end.
+	Every time.Duration
+	// Watch has the run that is silent, for every Worker of the process.
+	Watch *Watch
 }
 
 // stderrTail is how much an error carries of what the child wrote to stderr beside its
@@ -146,6 +171,15 @@ func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) (map[string]calla
 	return a.Tidied.Kept, err
 }
 
+// Check has the file checked whose last check is the longest ago, as Pack packs.
+func (w *Worker) Check(ctx context.Context, tried map[string]time.Time) (*Checked, error) {
+	a, err := w.run(ctx, Request{Check: &CheckRequest{Tried: tried}})
+	if err == nil && a.Checked == nil {
+		err = errNoAnswer
+	}
+	return a.Checked, err
+}
+
 var errNoAnswer = errors.New("call archive: the packing process answered something else")
 
 func result(a Answer, err error) (*Result, error) {
@@ -155,19 +189,46 @@ func result(a Answer, err error) (*Result, error) {
 	return a.Result, err
 }
 
-func (w *Worker) run(ctx context.Context, q Request) (a Answer, err error) {
+// run starts a child for q and waits for its answer, or until it is silent: then the
+// child is left to itself, and until it moves again no other is started, which would come
+// to stand beside it.
+func (w *Worker) run(ctx context.Context, q Request) (Answer, error) {
+	if s := w.Watch.Silent(); s != nil {
+		return Answer{}, silent(s)
+	}
+	q.Pulse = w.Every / 2 // so that one that is late is not one that is missing
 	in, err := json.Marshal(q)
 	if err != nil {
-		return a, err
+		return Answer{}, err
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancel()
-	defer context.AfterFunc(w.Life, cancel)()
+	stop := context.AfterFunc(w.Life, cancel)
+	type outcome struct {
+		a   Answer
+		err error
+	}
+	ended := make(chan outcome, 1)
+	f := follow(ctx, w.Watch, w.Every)
+	go func() {
+		defer cancel()
+		defer stop()
+		a, err := w.child(ctx, in, f)
+		f.end(err)
+		ended <- outcome{a, err}
+	}()
+	select {
+	case o := <-ended:
+		return o.a, o.err
+	case s := <-f.quiet:
+		return Answer{}, silent(s)
+	}
+}
 
-	var out bytes.Buffer
+// child runs the child to its end.
+func (w *Worker) child(ctx context.Context, in []byte, out *follower) (a Answer, err error) {
 	log := &childLog{ctx: ctx}
 	cmd := exec.CommandContext(ctx, w.Argv[0], w.Argv[1:]...) //nolint:gosec // G204: the server's own binary, never request input
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(in), &out, log
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(in), out, log
 	// The child gets the time to clean up that it takes itself, then it is
 	// killed; the next run cleans up after a killed one.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
@@ -180,8 +241,9 @@ func (w *Worker) run(ctx context.Context, q Request) (a Answer, err error) {
 	if len(other) > 0 {
 		slog.InfoContext(ctx, "call archive: the packing process", "says", string(other))
 	}
-	if err := json.Unmarshal(out.Bytes(), &a); err != nil || (a.Result == nil && a.Applied == nil && a.Tidied == nil) == (a.Refusal == "") {
-		return a, fmt.Errorf("call archive: the packing process gave no answer (%v): %.200q", err, out.Bytes()) //nolint:errorlint // no case of its own
+	answer := append(out.answer, out.line...) //nolint:gocritic // the child has ended
+	if err := json.Unmarshal(answer, &a); err != nil || (a.Result == nil && a.Applied == nil && a.Tidied == nil && a.Checked == nil) == (a.Refusal == "") {
+		return a, fmt.Errorf("call archive: the packing process gave no answer (%v): %.200q", err, answer) //nolint:errorlint // no case of its own
 	}
 	if a.Refusal != "" {
 		return a, &Refusal{Reason: a.Refusal, Busy: a.Busy}

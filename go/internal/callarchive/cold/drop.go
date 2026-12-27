@@ -255,8 +255,7 @@ func (r *run) rowsOf(ctx context.Context, name string, inTable map[uuid.UUID]boo
 // unfit enters in the catalog that the file of the day is state, and refuses.
 func (r *run) unfit(ctx context.Context, have *Result, state string, why error) error {
 	slog.Warn("call archive: the file of a packed day does not pass its check, the day stays in the table", "file", have.File, "state", state, "error", why)
-	if _, err := r.Pool.Exec(ctx, `UPDATE context_call_archive_copies SET state = $4, note = $5, checked_at = statement_timestamp()
-	  WHERE archive_id = $1::uuid AND generation = $2 AND store_id = $3::uuid AND state = 'present'`, have.ID, have.Generation, have.store, state, why.Error()); err != nil {
+	if err := (copyOf{have.ID, have.Generation, have.store, have.File}).unfit(ctx, r.Pool, state, why); err != nil {
 		return fmt.Errorf("call archive: the file %s is %s (%v), and the catalog could not be told: %w", have.File, state, why, err) //nolint:errorlint // the database's error is the one to act on
 	}
 	return refuse("the file of %s, %s, is %s: %v. The day stays in the table", r.start.Format(time.DateOnly), have.File, state, why)

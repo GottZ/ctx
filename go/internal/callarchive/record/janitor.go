@@ -31,6 +31,8 @@ type janitorStats struct {
 	keptDays           []KeptDay // never changed in place, as the next two
 	owedDays           []store.OwedArchiveDay
 	keptFiles          map[string]callarchive.KeptFile
+	fileCheck          callarchive.FileCheck
+	unfitFiles         []callarchive.UnfitFile // never changed in place
 }
 
 // Run is the janitor loop: once at the start, then every JanitorEvery until
@@ -40,6 +42,7 @@ func (r *Recorder) Run(ctx context.Context) {
 	defer t.Stop()
 	for {
 		r.janitorOnce(ctx)
+		r.checkFiles(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -63,7 +66,7 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 				r.jstats.keptFiles = kept
 				r.jmu.Unlock()
 			}
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrSilent) { // that has been said when it fell silent
 				slog.Warn("call archive: what a stopped packing run left is still there, the next run tries again", "error", err)
 			}
 		}
@@ -79,6 +82,53 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 	if err != nil {
 		slog.Warn("call archive: janitor failed", "error", err)
 	}
+}
+
+// checkFiles has one of the archive's files checked again, behind the janitor's own work:
+// nothing of that waits for it. What does not pass is named in the log when this instance
+// sees it for the first time, and in the status for as long as it is so.
+func (r *Recorder) checkFiles(ctx context.Context) {
+	if r.opts.Check == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("call archive: the check of a file panicked", "panic", p)
+		}
+	}()
+	last, unfit, err := r.opts.Check(ctx)
+	r.jmu.Lock()
+	before := r.jstats.fileCheck
+	switch {
+	case err == nil:
+		r.jstats.fileCheck = last
+	case !errors.Is(err, ErrBusy) && !errors.Is(err, ErrSilent): // the next run comes to it
+		r.jstats.fileCheck.Error = err.Error()
+	}
+	now := r.jstats.fileCheck
+	if unfit != nil {
+		r.jstats.unfitFiles = unfit
+	}
+	r.jmu.Unlock()
+	if now.Error != before.Error && now.Error != "" && ctx.Err() == nil {
+		slog.Warn("call archive: no file of the archive can be checked", "error", err)
+	}
+	if unfit == nil {
+		return
+	}
+	named := map[string]callarchive.UnfitFile{}
+	for _, f := range unfit {
+		if was, known := r.unfitNamed[f.File]; !known || was.State != f.State {
+			slog.Warn("call archive: a file does not pass its check, and nothing is removed or replaced for it", "file", f.File, "day", f.Day, "state", f.State, "since", f.Since, "only_copy", f.OnlyCopy, "reason", f.Reason)
+		}
+		named[f.File] = f
+	}
+	for file, f := range r.unfitNamed {
+		if _, still := named[file]; !still {
+			slog.Info("call archive: a file that did not pass its check is in order again, or not one of the archive any more", "file", file, "day", f.Day, "was", f.State)
+		}
+	}
+	r.unfitNamed = named
 }
 
 // presentSQL: the table exists (a schema before migration 204 has none), and
@@ -198,7 +248,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 // findOwed reads the days whose packing was begun and has no file (r.owed). Each is
 // named in the log when this instance sees it for the first time, long before it is
 // due: until it is packed it takes the room of new rows. Not one with an attempt while a
-// run is at work, which can be its packing.
+// run is at work, which can be its packing, unless that run is silent.
 func (r *Recorder) findOwed(ctx context.Context, pool *pgxpool.Pool, catalog bool) error {
 	if !catalog {
 		return nil
@@ -210,16 +260,27 @@ func (r *Recorder) findOwed(ctx context.Context, pool *pgxpool.Pool, catalog boo
 	r.jmu.Lock()
 	files := r.jstats.keptFiles
 	r.jmu.Unlock()
-	named := map[time.Time]bool{}
+	named, silent := map[time.Time]bool{}, r.silent()
 	for i := range days {
 		d := &days[i]
 		d.Explain(r.opts.DropPacked != nil, files)
-		if named[d.Day] = r.owedNamed[d.Day] || !d.Working; named[d.Day] && !r.owedNamed[d.Day] {
+		if d.Working && silent != nil {
+			d.Reason = fmt.Sprintf("the run at work has been silent since %s (%s %s), so nothing packs the day or clears what a stopped run left of it until the directory answers. Of the day itself: %s", silent.Since.UTC().Format(time.RFC3339), silent.Doing, silent.File, d.Reason)
+		}
+		if named[d.Day] = r.owedNamed[d.Day] || !d.Working || silent != nil; named[d.Day] && !r.owedNamed[d.Day] {
 			slog.Warn("call archive: a day waits to be packed again", "day", d.Day, "since", d.Since, "reason", d.Reason)
 		}
 	}
 	r.owed, r.owedNamed = days, named
 	return nil
+}
+
+// silent is the run over the archive's files that is silent now; nil: none is.
+func (r *Recorder) silent() *callarchive.SilentRun {
+	if r.opts.Silent == nil {
+		return nil
+	}
+	return r.opts.Silent()
 }
 
 // durationDays is how many whole days a time.Duration holds (about 292
