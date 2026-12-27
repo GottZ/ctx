@@ -1615,7 +1615,8 @@ Tested on Linux only.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or module,
   and listens on nothing of Hermes'. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
   `pre_llm_call`, `pre_tool_call` and `transform_llm_output` (each profile's copy all four; Hermes asks the plugins
-  of the profile a message is routed to), the tool `policy_channel_history`
+  of the profile a message is routed to), in every profile but the default one also the `llm_request` middleware and the hook
+  `post_api_request` (next point), the tool `policy_channel_history`
   (on Hermes 0.23.2 and 0.23.5, whose `register_tool` has no `default_platforms`, only in a profile whose Discord
   toolsets name it), a CLI command, a Discord platform handler and read-only RPC methods. The platform handler works
   on the discord.py client Hermes hands it, no Hermes object: `/policy` on the bot's command tree with its buttons
@@ -1635,6 +1636,19 @@ Tested on Linux only.
   Hermes' core-override lint finds nothing. A hook that fails blocks (`pre_tool_call`), drops
   (`pre_gateway_dispatch`) or withholds the answer (`transform_llm_output`); a failing `pre_llm_call` leaves the
   turn without the plugin's context.
+- **Your machines are not told to members.** Since 1.0.5 Hermes writes the SSH machines you opened to the agent into the
+  system prompt of every profile, whether its turns have a tool for them or not, with what it knows about them and your note. A
+  member's turn has no such tool and cannot reach them; the loaded plugin also takes that section, and the one about the computer
+  you use Hermes Desktop on, out of the system text of each request a member's turn sends to the model (`llm_request`, Hermes' own
+  middleware for plugins). It goes by Hermes' headings; where you opened a machine and there is no such heading, it takes out every
+  paragraph that names the machine by your note or by two of its names, and says so in the log once (that would be a paragraph of
+  the profile's own `SOUL.md` as well). Hermes sends a few requests past that middleware: the summary it asks for when a turn
+  used up its rounds, and those of a mixture-of-agents model. While a machine is opened, a member gets an answer only
+  where it is, word for word, what the model said to a request the plugin saw; otherwise a note to try again. That meets such a
+  summary, every answer of a mixture of agents (leave `display.show_reasoning` off there), an answer cut off several times
+  over, and Hermes' own messages about a failed provider. Your own turns, other platforms' turns and what Hermes
+  stores of a session stay as they are. `check-profile` says when a machine is opened. The kind of system the gateway runs on
+  and the paths of its folders stay in the prompt, as with every Hermes.
 - **Guidance and linked content are data.** A server's guidance and quoted messages are marked and quoted in the
   turn; they cannot open tools or change who is an operator. Linked messages, the recent messages of mentioned
   channels (at most two) and an earlier media message pointed at (`^`) are read with the rights of the person
@@ -1668,7 +1682,8 @@ Tested on Linux only.
   `DISCORD_REQUIRE_MENTION` and `DISCORD_FREE_RESPONSE_CHANNELS` (whether a message can become a turn); the
   gateway's own record `gateway_state.json`, whether a process holds its `gateway.lock` (`gateway.status`) and whether its
   `gateway.pid` is there; the `config.yaml` of
-  member and operators' profiles;
+  member and operators' profiles; the machines Hermes knows (`gateway-connections.json` and `gateway-connection-notes.json` in
+  the Hermes root), to find their names in a member's prompt, never shown;
   the names a member profile's `.env` and `.op.env` set (Hermes' `agent.secret_scope.load_env_file` and, for the process
   environment, `hermes_cli.env_loader._parse_dotenv_file`, the only readers that open the file: the plugin itself looks
   at its type, size and access only; the values stay in memory, only names are shown), the same of the administrator's

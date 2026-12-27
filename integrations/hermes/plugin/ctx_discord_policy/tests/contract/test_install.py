@@ -71,7 +71,9 @@ def test_validation_probe_records_every_declared_hook_and_tool(hermes, tmp_path)
     recorded, error = plugin_validate._run_capability_probe(tree, manifest)
     hermes.write_report("validation-probe", {"recorded": recorded, "error": error})
     assert recorded is not None, error
-    assert sorted(recorded["hooks"]) == sorted(manifest["provides_hooks"])
+    # The probe registers as the default profile does, which leaves the requests of its turns alone (dsp.policy.hooks).
+    assert sorted([*recorded["hooks"], "post_api_request"]) == sorted(manifest["provides_hooks"])
+    assert not recorded["middleware"] and manifest["provides_middleware"] == ["llm_request"]
     assert sorted(recorded["tools"]) == sorted(manifest["provides_tools"])
     assert "ctx-discord-policy" in recorded["commands"]
 
