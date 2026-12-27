@@ -620,13 +620,14 @@ type verdict struct {
 	reason  string       // it stays out
 }
 
-// decide is step 3, and what step 4 goes by. Of the orders it takes those that were
-// given since the file was begun (store.ArchiveOrdersSince says why). An older one that
+// decide is step 3, and what step 4 goes by. Of the orders it takes those that deleted
+// since the file was begun (store.ArchiveOrdersSince says which). An older one that
 // takes a row by its words leaves open whether the row was deleted: it is no reason to
 // take the row away, and none to show it. A deletion that was run again and names a
 // time before the file was begun is such an older one: the row was there after it, so
 // what is run again is not what was run then (a scope had another owner, a block other
-// tags).
+// tags), or its time is too late, or the first run was still at work when the file was
+// begun.
 func (h *held) decide(ctx context.Context, q pgxdb.Querier, by AdoptRequest) (v verdict, err error) {
 	blocks := map[uuid.UUID]bool{}
 	for _, row := range h.lost {
@@ -635,11 +636,12 @@ func (h *held) decide(ctx context.Context, q pgxdb.Querier, by AdoptRequest) (v 
 		}
 	}
 	shown := slices.Collect(maps.Keys(blocks))
-	ever, err := store.ArchiveOrdersSince(ctx, q, time.Time{}, shown)
+	archive := h.of.idx.Archive.ID
+	ever, err := store.ArchiveOrdersSince(ctx, q, archive, time.Time{}, shown)
 	if err != nil {
 		return v, err
 	}
-	since, err := store.ArchiveOrdersSince(ctx, q, begun(h.of.idx.Archive.ID), shown)
+	since, err := store.ArchiveOrdersSince(ctx, q, archive, begun(archive), shown)
 	if err != nil {
 		return v, err
 	}

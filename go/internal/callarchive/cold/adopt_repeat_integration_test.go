@@ -40,7 +40,8 @@ var deletions = map[string]func(*packFixture, testing.TB, *time.Time) time.Time{
 		if err := store.PruneTenant(context.Background(), f.pool, f.b, store.APIStamp(uuid.NewString(), "pk"), given...); err != nil {
 			t.Fatal(err)
 		}
-		return *store.TenantDeletedAsOf(context.Background(), f.pool, f.b)
+		at, _ := store.TenantDeletedAsOf(context.Background(), f.pool, f.b)
+		return *at
 	},
 }
 
@@ -59,6 +60,12 @@ func (f *packFixture) calls(t testing.TB, n int, blocks ...string) (ids []string
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// clock is the time of the database.
+func (f *packFixture) clock(t testing.TB) time.Time {
+	t.Helper()
+	return must(collect[time.Time](f.pool.Query(context.Background(), `SELECT clock_timestamp()`)))[0]
 }
 
 // restored is f after everything but its directory was lost and dump was restored.
@@ -236,10 +243,9 @@ func TestAPurgeThatCannotBeRepeated(t *testing.T) {
 // TestARepeatedDeletionThatIsAnother: the rows were in the table after the first
 // deletion, so what takes them now is not what ran then.
 func TestARepeatedDeletionThatIsAnother(t *testing.T) {
-	ctx := context.Background()
 	f := newPackFixture(t)
 	f.calls(t, 6)
-	at := must(collect[time.Time](f.pool.Query(ctx, `SELECT clock_timestamp()`)))[0]
+	at := f.clock(t)
 	packed := f.pack(t, testHooks{})
 	f.drop(t, testHooks{})
 	f.forget(t)
@@ -249,6 +255,130 @@ func TestARepeatedDeletionThatIsAnother(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	deletions["clear of a scope"](f, t, nil) // they are to go
+	if got, _ := f.report(t, packed.File); got.State != "cold" || got.RowsTaken != 6 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// TestARepeatedDeletionWithALateTime: run again up to a time that is after rows which the
+// first one left, but before their day was packed. It takes those rows by its words, and
+// they were in the table after that time. So the file stays out, whichever deletion it
+// is, and no row goes that nobody deleted.
+func TestARepeatedDeletionWithALateTime(t *testing.T) {
+	for name, del := range deletions {
+		t.Run(name, func(t *testing.T) {
+			f := newPackFixture(t)
+			f.calls(t, 6)
+			dump := f.dumpDatabase(t, false)
+			at := del(f, t, nil)
+			later := f.calls(t, 6)
+			time.Sleep(5 * time.Millisecond) // an id is of its millisecond
+			late := f.clock(t)
+			time.Sleep(5 * time.Millisecond)
+			packed := f.pack(t, testHooks{})
+			f.drop(t, testHooks{})
+
+			g := f.restored(t, dump)
+			del(g, t, &late)
+			got, id := g.report(t, packed.File)
+			if got.State != "" || got.RowsTaken != 0 || !strings.Contains(got.Reason, "takes 6 of its rows by its words") {
+				t.Fatalf("up to %s, the first ran at %s: %+v", late, at, got)
+			}
+			res, err := g.adopt(t, AdoptRequest{Apply: true, DeletionsRepeated: true, Store: id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fate(t, res, packed.File); !strings.Contains(got, "cannot be told") || len(g.states(t)) != 0 {
+				t.Fatalf("%q, the catalog: %q", got, g.states(t))
+			}
+			if _, err := Apply(context.Background(), g.options(testHooks{}), ApplyRequest{}); err != nil {
+				t.Fatal(err)
+			}
+			if lines, _ := g.lines(t, packed.File); len(lines) != len(later) {
+				t.Fatalf("the file has %d rows, want %d", len(lines), len(later))
+			}
+		})
+	}
+}
+
+// halfAPurge begins a purge of pk-b, which has no block, and returns when it has counted
+// and waits: for a row on its way to the table, before its pass over the archive. end lets
+// it go on, and returns when it is done.
+func (f *packFixture) halfAPurge(t *testing.T) (end func()) {
+	t.Helper()
+	ctx := context.Background()
+	tx := must(f.pool.Begin(ctx))
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-scope'), hashtext('pk-b'))`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		none := int64(0)
+		_, err := store.PurgeScope(ctx, f.pool, store.PurgeQuery{Scope: "pk-b", AllTenants: true, ConfirmBlocks: &none})
+		done <- err
+	}()
+	for waits := false; !waits; {
+		if len(done) > 0 {
+			t.Fatalf("the purge did not wait: %v", <-done)
+		}
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)`).Scan(&waits); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(5 * time.Millisecond) // an id is of its millisecond
+	return func() {
+		t.Helper()
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestAPurgeThatRanWhileTheDayWasPacked: an ordinary purge of a whole scope counts, and
+// its order comes at its end, after a day was packed and published. The order names the
+// time of the count, which is before the file was begun, and it names the file. adopt goes
+// by it: the file is not one that is in doubt, whether the table has the other rows of the
+// day or, as after a dump without them, none.
+func TestAPurgeThatRanWhileTheDayWasPacked(t *testing.T) {
+	f := newPackFixture(t)
+	f.calls(t, 6)
+	other := f.calls(t, 1)[0]
+	f.exec(t, `UPDATE context_call_archive SET scopes = '{pk-a}' WHERE id = $1::uuid`, other)
+
+	end := f.halfAPurge(t)
+	packed := f.pack(t, testHooks{})
+	end()
+	if packed.Rows != 7 || f.openOrders(t) != 1 {
+		t.Fatalf("%d rows packed, %d orders wait", packed.Rows, f.openOrders(t))
+	}
+
+	if res, err := f.adopt(t, AdoptRequest{}); err != nil || res.Known != 1 || len(res.Files) != 0 {
+		t.Fatalf("beside the table: %+v, %v", res, err)
+	}
+	f.exec(t, noRows)
+	if got, _ := f.report(t, packed.File); got.State != "cold" || got.RowsTaken != 6 {
+		t.Fatalf("without the rows of the table: %+v", got)
+	}
+	f.taken(t, packed.File, "")
+	f.once(t, []string{other})
+}
+
+// TestAClearThatBeganBeforeTheFile: a clear of many batches is given its order in the first
+// one, and one of the later ones deletes the rows of a day that was packed meanwhile, and
+// names the file. The test has one batch, and gives its order the times of before.
+func TestAClearThatBeganBeforeTheFile(t *testing.T) {
+	f := newPackFixture(t)
+	f.calls(t, 6)
+	time.Sleep(5 * time.Millisecond)
+	began := f.clock(t)
+	time.Sleep(5 * time.Millisecond)
+	packed := f.pack(t, testHooks{})
+	deletions["clear of a scope"](f, t, nil)
+	f.exec(t, `UPDATE context_call_archive_erasures SET created_at = $1, as_of = $1`, began)
 	if got, _ := f.report(t, packed.File); got.State != "cold" || got.RowsTaken != 6 {
 		t.Fatalf("%+v", got)
 	}
@@ -328,18 +458,30 @@ func TestAdoptBesideWhatIsLeftOfALaterFile(t *testing.T) {
 // hold any more; when it takes too long, the file stays out.
 func TestAdoptWaitsForADeletion(t *testing.T) {
 	ctx := context.Background()
+	// An order for a time before the file was begun, of rows that the table does not have.
+	const doubt = `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of) VALUES (uuidv7(), 'clear', 'scopes', '{pk-b}', now() - interval '1 minute')`
 	for name, tc := range map[string]struct {
 		commit bool
+		gone   bool // the table has none of the rows
+		does   string
 		want   string
-	}{"it commits": {true, "changed while"}, "it takes long": {false, "a deletion of archive rows is running"}} {
+	}{
+		"it commits":                   {commit: true, does: noRows, want: "changed while"},
+		"it commits, and brings doubt": {commit: true, gone: true, does: doubt, want: "changed while"},
+		"it takes long":                {does: noRows, want: "a deletion of archive rows is running"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			f := newPackFixture(t)
 			f.calls(t, 3)
+			f.exec(t, `UPDATE context_call_archive SET id = uuidv7('-1 hour')`)
 			packed := f.pack(t, testHooks{})
 			f.forget(t)
+			if tc.gone {
+				f.exec(t, noRows)
+			}
 			tx := must(f.pool.Begin(ctx))
 			defer func() { _ = tx.Rollback(ctx) }()
-			for _, sql := range []string{`SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`, noRows} {
+			for _, sql := range []string{`SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-erase'), 0)`, tc.does} {
 				if _, err := tx.Exec(ctx, sql); err != nil {
 					t.Fatal(err)
 				}
@@ -350,7 +492,7 @@ func TestAdoptWaitsForADeletion(t *testing.T) {
 			}
 			done := make(chan answer, 1)
 			go func() {
-				res, err := Adopt(ctx, f.options(testHooks{}), AdoptRequest{Apply: true})
+				res, err := Adopt(ctx, f.options(testHooks{}), AdoptRequest{Apply: true, DeletionsRepeated: true})
 				done <- answer{res, err}
 			}()
 			for waits := false; tc.commit && !waits; {

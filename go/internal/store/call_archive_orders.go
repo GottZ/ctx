@@ -142,17 +142,27 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, gen
 	return readArchiveOrders(ctx, q, openOrders, `g.applied OR u.id IN (SELECT unnest(c.block_ids) FROM context_call_archive_cold c WHERE c.id = $1::uuid)`, archive, generation)
 }
 
-// ArchiveOrdersSince reads the orders that were given after since, for rows of a
-// file that no order can name because the catalog never had it as published. The file
-// was read from the table by since, so the rows that such an order takes were there for
-// it to delete. An older one says nothing of them, whatever its words are: they were in
-// the table after it, or it ran while they were read. The same goes for one that was
-// given now and names a time before since, which is a deletion that is run again: the
-// first run left these rows. (An order over rows without blocks always names the time
-// its purge counted at, and the rows go after that.) blocks are those that the rows show.
-func ArchiveOrdersSince(ctx context.Context, q pgxdb.Querier, since time.Time, blocks []uuid.UUID) (*ArchiveOrders, error) {
-	return readArchiveOrders(ctx, q, `(SELECT * FROM context_call_archive_erasures WHERE created_at > $1 AND (as_of > $1 OR covers = 'scopes_without_blocks')
-	  AND (covers <> 'blocks' OR block_ids && $2::uuid[])) e`, `u.id = ANY($2::uuid[])`, since, blocks)
+// ArchiveOrdersSince reads the orders that take rows of the file of archive, which the
+// catalog need not have as published, so that no order could name it. The rows of the file
+// were read from the table since then, and three kinds of orders deleted some of them:
+//
+//   - one that was given after since, for a time after it: what it takes was there for it
+//   - one that was given after since by a deletion that was at work by then, which its id
+//     says, by the clock of its ctxd. A purge of a whole scope names the time it counted at
+//     and gives its order when its blocks are gone, so a file that was read meanwhile lies
+//     between the two
+//   - one that names the file in the catalog, whatever its times are: it deleted beside it
+//
+// Any other says nothing of the rows, whatever its words are. An older one ran before they
+// were read. One that was given now for a time before since is a deletion that is run
+// again: the first run left these rows, or its time is wrong, or it was at work when they
+// were read. Nothing tells which, and whoever took the rows for it could lose the only
+// copy. blocks are those that the rows show.
+func ArchiveOrdersSince(ctx context.Context, q pgxdb.Querier, archive string, since time.Time, blocks []uuid.UUID) (*ArchiveOrders, error) {
+	return readArchiveOrders(ctx, q, `(SELECT o.* FROM context_call_archive_erasures o
+	   WHERE (o.created_at > $1 AND (o.as_of > $1 OR uuid_extract_timestamp(o.deletion_id) <= $1)
+	      OR EXISTS (SELECT 1 FROM context_call_archive_erasure_targets g WHERE g.erasure_id = o.id AND g.archive_id = $3::uuid))
+	     AND (o.covers <> 'blocks' OR o.block_ids && $2::uuid[])) e`, `u.id = ANY($2::uuid[])`, since, blocks, archive)
 }
 
 // readArchiveOrders reads the orders e of from, and of the blocks u that they name

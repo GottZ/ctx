@@ -100,6 +100,11 @@ func TestAdoptAfterARestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.exec(t, `DELETE FROM context_call_archive WHERE id = $1::uuid`, id)
+	// The refusal left the day owed a file, as it has since #934.
+	if got := g.states(t); !slices.Equal(got, []string{"2026-12-07 p1 g0 packing", "2026-12-10 p1 g0 packing"}) {
+		t.Fatalf("after a refused packing: %q", got)
+	}
+	g.exec(t, `DELETE FROM context_call_archive_cold WHERE range_start = $1`, packDay.AddDate(0, 0, -3))
 	same := func(when string) {
 		t.Helper()
 		if !maps.Equal(before, g.onDisk(t)) || mark != string(must(os.ReadFile(filepath.Join(g.dir, markerName)))) {

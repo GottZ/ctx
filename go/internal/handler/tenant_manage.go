@@ -650,14 +650,15 @@ const tenantDeleteStatusSetBackMsg = "delete tenant failed: the tenant's status 
 var tenantDeleteDeadline = 2 * time.Hour
 
 // tenantDeleteSpec is the optional data of `manage tenant-delete`. Unknown fields are
-// refused: a misspelt as_of must not become a delete up to now.
+// refused: a misspelt as_of must not become a delete up to now, and nor must one without
+// a value.
 type tenantDeleteSpec struct {
 	// AsOf: when the delete ran first, for one that is run again on a database
 	// restored from a dump (store.PruneTenant).
-	AsOf *time.Time `json:"as_of"`
+	AsOf givenTime `json:"as_of"`
 }
 
-const tenantDeleteHelp = "data is optional and takes as_of alone (RFC 3339: the as_of of the same delete's first run, on a database restored from a dump) — unknown fields are refused"
+const tenantDeleteHelp = "data is optional and takes as_of alone (RFC 3339, never null: the as_of of the same delete's first run, on a database restored from a dump) — unknown fields are refused"
 
 func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, req manageRequest) {
 	if req.ID == "" {
@@ -681,8 +682,8 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var asOf []time.Time
-	if spec.AsOf != nil {
-		asOf = append(asOf, *spec.AsOf)
+	if spec.AsOf.at != nil {
+		asOf = append(asOf, *spec.AsOf.at)
 	}
 	// The delete runs to its end whatever the client does (issue #555), as a
 	// confirmed purge does: a client that gave up (the CLI's 120 s, a proxy's
@@ -723,11 +724,19 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	body := map[string]any{"success": true, "deleted": req.ID, "cold_archives": store.TenantColdArchives(dctx, h.pool, id.String())}
-	at := store.TenantDeletedAsOf(dctx, h.pool, id.String())
+	at, scopes := store.TenantDeletedAsOf(dctx, h.pool, id.String())
 	if at != nil {
 		body["as_of"] = at
 	}
-	slog.Info("manage: tenant deleted", "tenant_id", id.String(), "as_of", at, "request_id", RequestIDFromContext(r.Context()))
+	// The names of the scopes too: on a database restored from a dump that does not have
+	// the tenant, a clear of each stands in for this delete, and nothing else knows them.
+	about := []any{"tenant_id", id.String(), "scopes", scopes, "as_of", at, "request_id", RequestIDFromContext(r.Context())}
+	if spec.AsOf.at != nil {
+		left := store.TenantLeftByAsOf(dctx, h.pool, id.String())
+		body["left_by_as_of"] = left
+		about = append(about, "left_by_as_of", left)
+	}
+	slog.Info("manage: tenant deleted", about...)
 	writeJSON(w, http.StatusOK, body)
 }
 

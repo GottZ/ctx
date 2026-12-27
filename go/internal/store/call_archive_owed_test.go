@@ -12,6 +12,7 @@ import (
 // only copy of it, and names the way that leads out.
 func TestExplainNamesTheWayOut(t *testing.T) {
 	attempt := "a1"
+	const giveUp = "NO copy of it is left that the catalog knows: DELETE FROM context_call_archive_cold WHERE state = 'packing' AND "
 	for name, tc := range map[string]struct {
 		day       OwedArchiveDay
 		directory bool
@@ -31,6 +32,22 @@ func TestExplainNamesTheWayOut(t *testing.T) {
 		},
 		"a directory, and a file there that the catalog has forgotten": {
 			day: OwedArchiveDay{inTable: true}, directory: true, has: "look for it before you pack (ctx-callarchive adopt", lack: "left anywhere",
+		},
+		// It can have failed, or not have begun.
+		"a directory, and a packing of which nothing is there": {
+			day: OwedArchiveDay{inTable: true}, directory: true, has: "its packing has come to no file: pack the day again (ctx manage call-archive-offload", lack: "was stopped",
+		},
+		"no directory, and a packing of which nothing is there": {
+			day: OwedArchiveDay{inTable: true}, has: "its packing has come to no file, and this instance has no archive.cold_dir", lack: "was stopped",
+		},
+		"a directory, and it cannot be packed any more": {
+			day: OwedArchiveDay{inTable: true}, directory: true, has: giveUp + "attempt IS NULL AND part = 1 AND range_start = '2026-12-10Z'", lack: "left anywhere",
+		},
+		"a directory, and what a run left there cannot be cleared": {
+			day: OwedArchiveDay{Attempt: &attempt, inTable: true}, directory: true, has: giveUp + "attempt = 'a1' AND part = 1 AND range_start = '2026-12-10Z'", lack: "attempt IS NULL",
+		},
+		"a directory, and what a run left there can be the only copy": {
+			day: OwedArchiveDay{Attempt: &attempt}, directory: true, has: "can be the only copy", lack: "DELETE",
 		},
 	} {
 		tc.day.Day = time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
