@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/cold"
 	"github.com/GottZ/ctx/internal/callarchive/record"
@@ -27,7 +29,7 @@ var archiveWatch cold.Watch
 // ones, and the directory it does it in (archive.cold_dir); nil: the operator
 // set none. Without a directory nothing is written or read, and a packed day
 // stays in the table.
-func callArchiveWorker(ctx context.Context, cfg *config.Store) (w *cold.Worker, dir string) {
+func callArchiveWorker(ctx context.Context, pool *pgxpool.Pool, cfg *config.Store) (w *cold.Worker, dir string) {
 	if dir = cfg.Snapshot().Archive.ColdDir; dir == "" { //nolint:forbidigo // MT 06 BLIND: boot-time read of the restart-only, global-only archive.cold_dir; a directory of the container belongs to no tenant.
 		return nil, ""
 	}
@@ -36,12 +38,12 @@ func callArchiveWorker(ctx context.Context, cfg *config.Store) (w *cold.Worker, 
 		slog.Warn("call archive: packing is off, the own executable cannot be found", "error", err)
 		return nil, ""
 	}
-	return &cold.Worker{Argv: []string{exe, cold.WorkerCommand}, Life: ctx, Every: record.DefaultJanitorEvery, Watch: &archiveWatch}, dir
+	return &cold.Worker{Argv: []string{exe, cold.WorkerCommand}, Pool: pool, Life: ctx, Every: record.DefaultJanitorEvery, Watch: &archiveWatch}, dir
 }
 
 // wireCallArchivePacker gives `manage call-archive-offload` its packer.
-func wireCallArchivePacker(ctx context.Context, h *handler.ManageHandler, cfg *config.Store) {
-	if w, dir := callArchiveWorker(ctx, cfg); w != nil {
+func wireCallArchivePacker(ctx context.Context, pool *pgxpool.Pool, h *handler.ManageHandler, cfg *config.Store) {
+	if w, dir := callArchiveWorker(ctx, pool, cfg); w != nil {
 		h.SetCallArchivePacker(w)
 		slog.Info("call archive: a day can be packed on command (manage call-archive-offload)", "archive.cold_dir", dir)
 	}
@@ -53,7 +55,7 @@ func wireCallArchivePacker(ctx context.Context, h *handler.ManageHandler, cfg *c
 // file a run checked again. All read
 // files whole, and that is the child's work.
 func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) record.Options {
-	if w, _ := callArchiveWorker(ctx, cfg); w != nil {
+	if w, _ := callArchiveWorker(ctx, o.Pool, cfg); w != nil {
 		w.Every = cmp.Or(o.JanitorEvery, w.Every)
 		o.Tidy = func(ctx context.Context) (map[string]callarchive.KeptFile, error) { return w.Tidy(ctx, o.Pool) }
 		o.DropPacked = func(ctx context.Context, day time.Time) error {

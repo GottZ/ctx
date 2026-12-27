@@ -3,6 +3,7 @@
 package cold
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -16,6 +17,9 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/provenance"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // checks is a Checker that checks without a child process.
@@ -269,5 +273,122 @@ func TestAFileTheDiskDoesNotGive(t *testing.T) {
 	}
 	if last, files, err := c.Check(context.Background()); err == nil || files == nil || len(files) != 0 || last.File != "" {
 		t.Errorf("without its directory: %+v %+v %v", last, files, err)
+	}
+}
+
+// awayDisk is a disk whose file is put away at the moment that somebody opens it.
+type awayDisk struct {
+	disk
+	name string
+	away func()
+}
+
+func (d awayDisk) Open(name string) (io.ReadCloser, error) {
+	if name == d.name {
+		d.away()
+	}
+	return d.disk.Open(name)
+}
+
+func (d awayDisk) Stat(name string) (fs.FileInfo, error) {
+	if name == d.name {
+		d.away()
+	}
+	return d.disk.Stat(name)
+}
+
+// TestAFileThatIsPutAwayStaysSo (L2 of the review of #928): an operator puts a file away
+// and says where, while a run is about to read it. The run does not find it. That it is
+// missing does not take the place of what the operator has said.
+func TestAFileThatIsPutAwayStaysSo(t *testing.T) {
+	ctx := context.Background()
+	for name, run := range map[string]func(o Options, id string) error{
+		"check": func(o Options, _ string) error { _, err := Check(ctx, o, nil); return err },
+		"drop":  func(o Options, _ string) error { _, err := Drop(ctx, o, packDay); return err },
+		"apply": func(o Options, id string) error { _, err := Apply(ctx, o, ApplyRequest{Archive: id}); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPackFixture(t)
+			ids := f.seed(t, 6)
+			slices.Sort(ids)
+			res := f.pack(t, testHooks{})
+			if name == "apply" { // without an order it reads only what did not pass before
+				f.exec(t, `UPDATE context_call_archive_copies SET state = 'damaged'`)
+			}
+			var away bool
+			err := run(f.options(testHooks{disk: func(d disk) disk {
+				return awayDisk{d, res.File, func() {
+					if away {
+						return
+					}
+					away = true
+					if n, err := store.SetArchiveFilesOffline(ctx, f.pool, "", &packDay, "in the safe"); err != nil {
+						t.Errorf("%v %v", n, err)
+					}
+					if err := os.Rename(filepath.Join(f.dir, res.File), filepath.Join(f.dir, "..", filepath.Base(f.dir)+".safe")); err != nil {
+						t.Error(err)
+					}
+				}}
+			}}), res.ID)
+			t.Cleanup(func() { _ = os.Remove(filepath.Join(f.dir, "..", filepath.Base(f.dir)+".safe")) })
+			var state, note string
+			if err := f.pool.QueryRow(ctx, `SELECT state, coalesce(note, '') FROM context_call_archive_copies`).Scan(&state, &note); err != nil {
+				t.Fatal(err)
+			}
+			if !away || state != copyOffline || note != "in the safe" || (name == "drop") != (err != nil) || !slices.Equal(f.dayIDs(t), ids) {
+				t.Errorf("after %v: the catalog says %q, %q; %d of 6 rows", err, state, note, len(f.dayIDs(t)))
+			}
+		})
+	}
+}
+
+// TestAnotherWholeFileTakesNoDay (L6 of the review of #928): in the place of the packed
+// file lies one that is whole in itself, of the same archive, with the same rows and as
+// long as the catalog says. Only its bytes are others, so only the SHA-256 tells it.
+func TestAnotherWholeFileTakesNoDay(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	ids := f.seed(t, 6)
+	slices.Sort(ids)
+	res := f.pack(t, testHooks{})
+	path := filepath.Join(f.dir, res.File)
+	whole, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skip := func(*arcfile.Row) error { return nil }
+	idx, err := arcfile.Read(bytes.NewReader(whole), arcfile.ReaderOptions{}, skip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var twin bytes.Buffer
+	later := time.Now().Add(time.Hour)
+	if _, _, err := arcfile.Rewrite(&twin, bytes.NewReader(whole), arcfile.Header{CreatedAt: &later, CtxVersion: provenance.BuildVersion(), Migration: idx.Migration, Archive: idx.Archive},
+		arcfile.WriterOptions{}, func(n int) bool { return n < len(idx.Frames) }, func(*arcfile.Row) (bool, error) { return true, nil }, func() any {
+			return struct {
+				Rows int `json:"rows"`
+			}{6}
+		}); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := arcfile.Read(bytes.NewReader(twin.Bytes()), arcfile.ReaderOptions{}, skip); err != nil || other.Rows != idx.Rows || other.File.SHA256 == res.SHA256 {
+		t.Fatalf("the other file is not one: %+v, %v", other, err)
+	}
+	if err := os.WriteFile(path, twin.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(t, `UPDATE context_call_archive_cold SET file_bytes = $1`, twin.Len())
+	for name, run := range map[string]func() error{
+		"drop":  func() error { _, err := Drop(ctx, f.options(testHooks{}), packDay); return err },
+		"check": func() error { _, err := Check(ctx, f.options(testHooks{}), nil); return err },
+		"apply": func() error { _, err := Apply(ctx, f.options(testHooks{}), ApplyRequest{Archive: res.ID}); return err },
+	} {
+		// A drop reads only a file that passed before, and an apply without an order only one
+		// that did not.
+		f.exec(t, `UPDATE context_call_archive_copies SET note = NULL, state = $1`, map[bool]string{true: "damaged", false: copyPresent}[name == "apply"])
+		err := run()
+		if (name == "drop") != (err != nil) || !slices.Contains(f.catalog(t), "copy "+res.File+" damaged") || !slices.Equal(f.dayIDs(t), ids) {
+			t.Errorf("%s: %v; catalog %q, %d of 6 rows", name, err, f.catalog(t), len(f.dayIDs(t)))
+		}
 	}
 }

@@ -316,6 +316,7 @@ func TestFileIsNotTheDay(t *testing.T) {
 		if !errors.As(err, &no) || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
 		}
+		f.takeOwed(t, 1)
 		f.nothingPacked(t)
 	}
 
@@ -348,6 +349,7 @@ func TestFileIsNotTheDay(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), strings.TrimPrefix(name, "the file ")) && !strings.Contains(err.Error(), "another content") {
 			t.Errorf("%s: %v", name, err)
 		}
+		f.takeOwed(t, 1)
 		f.nothingPacked(t)
 	}
 	if f.table(t) != before {
@@ -422,6 +424,7 @@ func TestKeepsChanging(t *testing.T) {
 	if !errors.As(err, &no) || !strings.Contains(no.Reason, "keep changing") || rounds != 2 {
 		t.Errorf("after %d rounds: %v", rounds, err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 }
 
@@ -511,6 +514,7 @@ func TestEveryRowDeletedWhilePacked(t *testing.T) {
 	if !errors.As(err, &no) || !strings.Contains(err.Error(), "were deleted") {
 		t.Errorf("%v", err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 }
 
@@ -722,6 +726,7 @@ func TestPublicationStepsAside(t *testing.T) {
 	if err := <-done; !errors.As(err, &no) || !strings.Contains(no.Reason, "a deletion of archive rows has been running") {
 		t.Errorf("the publication: %v", err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 
 	// With more work to lose it goes on asking until the deletion is over.
@@ -979,6 +984,7 @@ func TestClearedHalfway(t *testing.T) {
 	if !errors.Is(err, errSuperseded) {
 		t.Errorf("%v", err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 }
 
@@ -999,6 +1005,7 @@ func TestStoppedRun(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("stopped at step %d: %v", at, err)
 		}
+		f.takeOwed(t, 1)
 		f.nothingPacked(t)
 		if !f.runLockFree(t) {
 			t.Error("the run lock is still held")

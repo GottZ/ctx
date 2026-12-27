@@ -2369,7 +2369,11 @@ def _step_dir(git: Git, repo: Path, state: GitApplyState) -> Path:
 
 def _held(folder: Path) -> set[bytes]:
     """The files below ``folder``, by their names in the work tree. What is half way to or from another disk is none."""
-    return {path for path in _names(folder) if exchange.meant(path) == path}
+    return _held_of(_names(folder))
+
+
+def _held_of(names: Collection[bytes]) -> set[bytes]:
+    return {path for path in names if exchange.meant(path) == path}
 
 
 def _names(folder: Path) -> set[bytes]:
@@ -2383,13 +2387,36 @@ def _names(folder: Path) -> set[bytes]:
 
 def _tidy(repo: Path, where: Path) -> None:
     """What a step, or an inverse, that died had in its hands (``exchange.tidy``). Afterwards the folders of ``where``
-    say of every database where it is."""
+    say of every database where it is. ``ConflictError`` when one was on its way and a link, or a file, has the place of
+    its folder by now (nothing behind it is touched), and when a version is left that belongs to none of them."""
     root = os.fsencode(repo)
-    exchange.tidy(
+    names = {name: _names(where / name) for name in ("old", "new", "gone", "base")}
+    meant = {name: {exchange.meant(path) for path in paths} for name, paths in names.items()}
+    placed = _placed(root, set().union(*meant.values()))
+    for path in sorted(exchange.meant(path) for paths in names.values() for path in paths - _held_of(paths)):
+        if path not in placed:
+            at = _in_the_way(root, path) or path
+            raise ConflictError(
+                f"{display_path(at)} in {repo} has the place of the folder {display_path(path)} was in when the "
+                "handover was interrupted: move it away and the folder back, then try again",
+                kind="changed_since_handover",
+                needs_attention=True,
+                path=str(repo),
+            )
+    left = exchange.tidy(
         exchange.Part(p, os.path.join(root, p), os.path.join(os.fsencode(where / name), p))
-        for name in ("old", "new", "gone", "base")
-        for p in {exchange.meant(path) for path in _names(where / name)}
+        for name, paths in meant.items()
+        for p in paths & placed
     )
+    for name in left:
+        at = exchange.meant(name)
+        raise ConflictError(
+            f"another version of {display_path(os.path.basename(at))}, that lay in {repo} after the handover had been "
+            f"interrupted, is {os.fsdecode(name)}: move it away, then try again",
+            kind="changed_since_handover",
+            needs_attention=True,
+            path=str(repo),
+        )
 
 
 def _write_out(
@@ -2547,6 +2574,7 @@ def commit(
     received = parse_item(item_pack)
     item = _applied(received, state)
     repo = state.dest
+    _refuse_gone(repo, resume)
     scratch = Path(tmp or state.tmp or (Path(state.qdir).parent if state.qdir is not None else repo.parent))
     where = _step_dir(git, repo, state)
     if not resume and _names(where / "old"):  # only a step that stopped leaves something there: it is all there is
@@ -3058,6 +3086,18 @@ def _release_added(
     return bool(names)
 
 
+def _refuse_gone(repo: Path, begun: bool) -> None:
+    """The repository is not there. Somebody has moved it, with all that the step had put aside in it."""
+    if not os.path.lexists(repo):
+        raise ConflictError(
+            f"{repo} is gone (if it was moved or renamed, move it back, then try again)"
+            + (", and the files from before that the handover had put aside are in its git folder" if begun else ""),
+            kind="changed_since_handover",
+            path=str(repo),
+            **({"needs_attention": True} if begun else {}),
+        )
+
+
 def _refuse_moved(git: Git, repo: Path, state: GitApplyState, item: _Item | None, current: Mapping[str, str]) -> None:
     """The inverse never takes a commit off a branch or out of HEAD that it did not put there."""
     moved = [n for n, new in state.planned_refs.items() if current.get(n) not in (None, new, state.old_refs.get(n))]
@@ -3373,6 +3413,7 @@ def rollback(
             os.chmod(state.partial, 0o700)
         return
     repo = state.dest
+    _refuse_gone(repo, True)
     refuse_orphaned_lock(git, repo)  # never run git against a locked index; the lock is the user's to remove
     spec = _wt_spec(repo)
     alt = _alt_env(state)

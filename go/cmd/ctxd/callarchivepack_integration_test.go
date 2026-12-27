@@ -207,6 +207,7 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 // when the directory answers nothing has gone: neither the day nor the file.
 func TestADirectoryThatHangs(t *testing.T) {
 	ctx := context.Background()
+	t.Cleanup(killPackChildren) // one that hangs would outlive a test that fails
 	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	dir := testtree.Scratch(t)
 	today := time.Now().UTC().Truncate(24 * time.Hour)

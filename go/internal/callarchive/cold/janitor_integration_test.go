@@ -169,7 +169,7 @@ func TestADayWithAFileThatStays(t *testing.T) {
 
 // TestADayStaysOwed: a day whose packing was stopped is owed a file until it has one.
 // A run that takes it up again and fails, or is stopped in its turn, changes nothing
-// about that, and one that fails with a day nobody had begun leaves no trace.
+// about that.
 func TestADayStaysOwed(t *testing.T) {
 	ctx := context.Background()
 	fails := func(at int) testHooks {
@@ -183,6 +183,7 @@ func TestADayStaysOwed(t *testing.T) {
 			if _, err := Pack(ctx, f.options(fails(at)), packDay); err == nil {
 				t.Fatal("the run did not fail")
 			}
+			f.takeOwed(t, 1)
 			f.nothingPacked(t)
 
 			h := fails(1)
@@ -234,8 +235,8 @@ func TestAnOwedDayThatIsDeleted(t *testing.T) {
 }
 
 // TestADayIsNeverBare: a deletion makes a packing begin anew. Between the two attempts
-// the catalog has the day as one to pack, so no janitor finds one that nobody packs; and
-// a run that gives up at last leaves nothing of that.
+// the catalog has the day as one to pack, so no janitor finds one that nobody packs. It
+// has it so after a run that gives up at last as well.
 func TestADayIsNeverBare(t *testing.T) {
 	f := newPackFixture(t)
 	f.seed(t, 12)
@@ -278,77 +279,61 @@ func TestADayIsNeverBare(t *testing.T) {
 		return nil
 	}}
 	_, err := Pack(context.Background(), f.options(changing), packDay)
-	if n := bare(); err == nil || !strings.Contains(err.Error(), "keep changing") || n != 1 {
-		t.Errorf("a day that is given up: %v, %d times nothing, want once, at the end", err, n)
+	if n := bare(); err == nil || !strings.Contains(err.Error(), "keep changing") || n != 0 {
+		t.Errorf("a run that gives up: %v, %d times the catalog had nothing of the day at a COMMIT", err, n)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
-
-	// One that was owed a file before is so afterwards.
-	f.exec(t, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state) VALUES (gen_random_uuid(), $1, $2, 'packing')`, packDay, packDay.AddDate(0, 0, 1))
-	_, err = Pack(context.Background(), f.options(changing), packDay)
-	if n := bare(); err == nil || n != 1 || !slices.Equal(f.catalog(t), []string{"archive p1 g0 packing rows=?"}) {
-		t.Errorf("an owed day that is given up: %v, %d times nothing, catalog %q", err, n-1, f.catalog(t))
-	}
 }
 
 // TestAStoppedPackingBetweenTwoAttempts (L4 of the review of #924): a deletion made the
 // packing begin anew, and it ends before it has: it is told to stop, or the database
-// fails it. It says so, and a day that was owed nothing before is owed nothing now; one
-// that was, is.
+// fails it. It says so, and the day is owed a file.
 func TestAStoppedPackingBetweenTwoAttempts(t *testing.T) {
-	const owes = `INSERT INTO context_call_archive_cold (id, range_start, range_end, state) VALUES (gen_random_uuid(), $1, $2, 'packing')`
 	for _, how := range []string{"told to stop", "a failure"} {
-		for _, owed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, owed before %v", how, owed), func(t *testing.T) {
-				f := newPackFixture(t)
-				f.seed(t, 12)
-				if owed {
-					f.exec(t, owes, packDay, packDay.AddDate(0, 0, 1))
-				}
-				// It acts on the entry that the first attempt leaves, once that is committed.
-				ctx, stop := context.WithCancel(context.Background())
-				defer stop()
-				f.exec(t, `CREATE TABLE left_behind (n int)`)
-				f.exec(t, `CREATE FUNCTION refuses() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+		t.Run(how, func(t *testing.T) {
+			f := newPackFixture(t)
+			f.seed(t, 12)
+			// It acts on the entry that the first attempt leaves, once that is committed.
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			f.exec(t, `CREATE TABLE left_behind (n int)`)
+			f.exec(t, `CREATE FUNCTION refuses() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 				  IF NEW.attempt IS NOT NULL AND EXISTS (SELECT 1 FROM left_behind) THEN RAISE EXCEPTION 'the disk of the database is full'; END IF; RETURN NEW; END $$`)
-				f.exec(t, `CREATE TRIGGER refuses BEFORE INSERT ON context_call_archive_cold FOR EACH ROW EXECUTE FUNCTION refuses()`)
-				written := false
-				o := f.options(testHooks{after: func(n int, _ attempt) error {
-					if n == 5 { // what comes next finds the day changed, and removes the files
-						f.clear(t, "pk-b")
-						if how == "a failure" {
-							f.exec(t, `INSERT INTO left_behind VALUES (1)`)
-						}
-						written = true
+			f.exec(t, `CREATE TRIGGER refuses BEFORE INSERT ON context_call_archive_cold FOR EACH ROW EXECUTE FUNCTION refuses()`)
+			written := false
+			o := f.options(testHooks{after: func(n int, _ attempt) error {
+				if n == 5 { // what comes next finds the day changed, and removes the files
+					f.clear(t, "pk-b")
+					if how == "a failure" {
+						f.exec(t, `INSERT INTO left_behind VALUES (1)`)
 					}
-					return nil
-				}, disk: func(d disk) disk {
-					return stops{d, func() {
-						if written && how == "told to stop" {
-							stop()
-						}
-					}}
-				}})
-				_, err := Pack(ctx, o, packDay)
-				if err == nil || strings.Contains(err.Error(), "still there") {
-					t.Fatalf("the run: %v", err)
+					written = true
 				}
-				want := []string(nil)
-				if owed {
-					want = []string{"archive p1 g0 packing rows=?"}
-				}
-				if got := f.catalog(t); !slices.Equal(got, want) || len(f.files(t)) != 0 {
-					t.Errorf("after %v: catalog %q, files %q, want %q", err, got, f.files(t), want)
-				}
-			})
-		}
+				return nil
+			}, disk: func(d disk) disk {
+				return stops{d, func() {
+					if written && how == "told to stop" {
+						stop()
+					}
+				}}
+			}})
+			_, err := Pack(ctx, o, packDay)
+			if err == nil || strings.Contains(err.Error(), "still there") {
+				t.Fatalf("the run: %v", err)
+			}
+			want := []string{"archive p1 g0 packing rows=?"}
+			if got := f.catalog(t); !slices.Equal(got, want) || len(f.files(t)) != 0 {
+				t.Errorf("after %v: catalog %q, files %q, want %q", err, got, f.files(t), want)
+			}
+		})
 	}
 }
 
-// TestAStoppedPackingTakesBackItsOwnEntryAlone: a run has lost its lock in its second
+// TestAStoppedPackingLeavesTheEntryOfAnother: a run has lost its lock in its second
 // attempt, and another instance has cleared that one: the day is owed a file. The first
-// run ends with its error then, and that entry is not the one it had left.
-func TestAStoppedPackingTakesBackItsOwnEntryAlone(t *testing.T) {
+// run ends with its error then, and that entry stays the one it is.
+func TestAStoppedPackingLeavesTheEntryOfAnother(t *testing.T) {
 	ctx := context.Background()
 	f := newPackFixture(t)
 	f.seed(t, 12)
@@ -473,44 +458,14 @@ func TestClearingLooksAtTheDayAlone(t *testing.T) {
 	}
 }
 
-// waits is a disk whose first look for room waits: a run has asked the table for the
-// day then, and has not entered it.
-type waits struct {
-	disk
-	there chan<- struct{}
-	goOn  <-chan struct{}
-}
-
-func (w waits) Free() (uint64, bool, error) {
-	w.there <- struct{}{}
-	<-w.goOn
-	return w.disk.Free()
-}
-
 // TestADayIsPackedThoughItsDropWaits (L1 of the review of #924): a day that nobody
-// packed is due, and the janitor waits for a reader of it. A packing run enters the day
-// meanwhile. The janitor leaves it, and the run comes to its file.
+// packed is due, and the janitor waits for a reader of it. Somebody asks for the day to be
+// packed meanwhile. The janitor leaves it, and the run comes to its file.
 func TestADayIsPackedThoughItsDropWaits(t *testing.T) {
 	ctx := context.Background()
 	f := newPackFixture(t)
 	ids := f.seed(t, 12)
 	f.row(t, packDay.AddDate(0, 0, 10), 1)
-	there, goOn, entered := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	packed := make(chan error, 1)
-	go func() {
-		_, err := Pack(ctx, f.options(testHooks{disk: func(d disk) disk { return waits{d, there, goOn} }, after: func(n int, _ attempt) error {
-			if n == 1 {
-				close(entered)
-			}
-			return nil
-		}}), packDay)
-		packed <- err
-	}()
-	select {
-	case <-there:
-	case err := <-packed:
-		t.Fatalf("the run did not come to the day: %v", err)
-	}
 	reader := must(f.pool.Begin(ctx))
 	defer func() { _ = reader.Rollback(ctx) }()
 	if _, err := reader.Exec(ctx, `LOCK TABLE `+f.chunkName(t)+` IN ACCESS SHARE MODE`); err != nil {
@@ -524,8 +479,9 @@ func TestADayIsPackedThoughItsDropWaits(t *testing.T) {
 		}
 		return some
 	})
-	close(goOn)
-	<-entered
+	packed := make(chan error, 1)
+	go func() { _, err := Pack(ctx, f.options(testHooks{}), packDay); packed <- err }()
+	until(t, "the day is entered", func() bool { return len(f.catalog(t)) > 0 })
 	if err := reader.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}

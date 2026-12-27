@@ -119,6 +119,9 @@ class TreeApplyState:
     proven: bool = True
     """``removed`` holds only what the sender deleted. False: a snapshot of a version before 0.1.9, which took every
     file the pack did not hold for deleted."""
+    folder: int = 0
+    """The inode of ``dest`` (update mode; 0: not known): another folder of that name is not the one that was prepared
+    (``_refuse_moved``)."""
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1189,6 +1192,7 @@ def prepare_update(
         staged_meta=tuple(staged_meta),
         partners=tuple(partners),
         held=tuple((final, *names) for final, names in held.items()),
+        folder=os.lstat(dest).st_ino,
         warnings=(*refused_warnings(dest, skipped), *kept_warnings(dest, kept)),
     )
 
@@ -1354,12 +1358,14 @@ def _part(state: TreeApplyState, final: Path, slot: Path, was: companions.Stamp 
     return exchange.Part(_rel(state, final), os.fsencode(final), os.fsencode(slot), was)
 
 
-def _tidy(state: TreeApplyState) -> None:
-    """``exchange.tidy``, before anybody looks at the slots. Not where nothing of ``dest`` can lie (``_taken``)."""
+def _tidy(state: TreeApplyState) -> list[Path]:
+    """``exchange.tidy``, before anybody looks at the slots. Not where nothing of ``dest`` can lie (``_taken``). Returns
+    what is left, under names that no slot has."""
     taken = _taken(state)
     names = [*state.backups, *((final, temp) for temp, final in state.staged)]
     names += [(final, name) for final, *both in state.held for name in both]
-    exchange.tidy(_part(state, final, slot) for final, slot in names if final not in taken)
+    left = exchange.tidy(_part(state, final, slot) for final, slot in names if final not in taken)
+    return [Path(os.fsdecode(name)) for name in left]
 
 
 def _databases(state: TreeApplyState) -> list[list[Path]]:
@@ -1441,17 +1447,42 @@ def _in_backup(state: TreeApplyState) -> list[Path]:
 
 
 def _refuse_moved(state: TreeApplyState) -> None:
-    """The folder itself is gone. Somebody has moved it, and nothing of this step belongs where it was."""
-    if os.path.lexists(state.dest):
+    """The folder itself is gone, or another one has its name. Somebody has moved it, and nothing of this step belongs
+    where it was."""
+    if os.path.lexists(state.dest) and not _another_folder(state):
         return
     left = _in_backup(state)
     told = f"{state.dest} is gone (if it was moved or renamed, move it back, then try again)"
+    if os.path.lexists(state.dest):
+        told = (
+            f"{state.dest} is another folder than the one the handover worked in, and has nothing of it (if that one "
+            "was moved or renamed, move this one away and that one back, then try again)"
+        )
     raise ConflictError(
         f"{told}, and {_from_before(left)}" if left else told,
         kind="foreign",
         path=str(state.dest)[:300],
         **({"needs_attention": True} if left else {}),
     )
+
+
+def _another_folder(state: TreeApplyState) -> bool:
+    """Is ``dest`` another folder than at PREPARE? One that was copied back is not: something of this step is in it, a
+    staged file, one that has arrived, or one from before that has not left (by what they hold: a copy has an inode of
+    its own). Of a step with nothing like that, or prepared by a version that did not note the folder, nobody can
+    say."""
+    with contextlib.suppress(OSError):
+        st = os.lstat(state.dest)
+        if not state.folder or st.st_ino == state.folder or not stat.S_ISDIR(st.st_mode):
+            return False
+    slots, metas = _slots(state), dict(zip((final for _, final in state.staged), state.staged_meta, strict=False))
+    was = {final: at for final, *at in (*state.expect, *state.partners)}
+    stay = [final for final in was if final not in slots or not os.path.lexists(slots[final])]
+    if any(os.path.lexists(temp) or _ours(final, metas.get(final), copy=True) for temp, final in state.staged):
+        return False
+    if any((companions.stamp(final) or ())[:2] == tuple(was[final][:2]) for final in stay):
+        return False
+    return bool(state.staged or stay)
 
 
 def _made_anew(anew: Collection[Path]) -> str:
@@ -1466,12 +1497,16 @@ def _let_go(state: TreeApplyState) -> None:
     have worked with it since."""
     temps = {final: temp for temp, final in state.staged}
     names = {**_held(state), **temps}
+    metas = dict(zip((final for _, final in state.staged), state.staged_meta, strict=False))
     for finals in _databases(state):
         first = [f for f in finals if f in names and companions.order(_rel(state, f))]
-        there = [_same_file(names[f], f) or (f in temps and not os.path.lexists(temps[f])) for f in first]
-        if there and all(there) and all(os.path.lexists(f) for f in first):
-            for f in names.keys() & set(finals):
-                names[f].unlink(missing_ok=True)
+        came = {f for f in first if f in temps and not os.path.lexists(temps[f]) and os.path.lexists(f)}
+        waits = [f for f in names.keys() & set(finals) if os.path.lexists(names[f])]
+        for f in (f for f in came if waits and f in metas and os.lstat(f).st_ino != metas[f][0]):
+            raise _changed(f)  # another database: the log is not for it
+        if first and all(f in came or _same_file(names[f], f) for f in first):
+            for f in waits:
+                names[f].unlink()
 
 
 def _refuse_opened(state: TreeApplyState, opened: Mapping[Path, Path]) -> None:
@@ -1529,15 +1564,16 @@ def commit(state: TreeApplyState) -> dict:
         raise prepared_by_older(state.dest)
     expected = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
     taken = _taken(state)
-    _tidy(state)
-    if not taken:
-        _let_go(state)
+    left = _tidy(state)
     pending = [(final, backup) for final, backup in state.backups if not os.path.lexists(backup)]
     backed, waiting = dict(state.backups), {final for final, _ in pending}
     still: set[Path] = set()
     try:  # from here on every refusal undoes what an earlier run of this step did: only the backups hold those files
         for at in sorted({*taken.values()}):
             raise ConflictError(f"{at} has the place of a folder", kind="foreign", path=str(at)[:300])
+        for name in left:
+            raise _changed(Path(os.fsdecode(exchange.meant(os.fsencode(name)))))
+        _let_go(state)
         for final, _ in pending:
             now = companions.stamp(final)
             if now is None:
@@ -1633,7 +1669,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> list[Pa
         metas = [None] * len(state.staged)
     meta = {final: m for (_, final), m in zip(state.staged, metas, strict=True)}
     temps = {final: temp for temp, final in state.staged}
-    _tidy(state)
+    left = _tidy(state)
     held, slots = _held(state), _slots(state)
     originals = {p: (size, mtime, ino) for p, size, mtime, ino in (*state.expect, *state.partners)}
     written: set[Path] = set()  # what is there now is this step's file
@@ -1752,12 +1788,19 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> list[Pa
     away = {f: temp for f, temp in away.items() if companions.still_open(temp) or not _ours(temp, meta[f], copy=True)}
     more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
     rest = _in_backup(state) if taken and not changed else []  # on its way there when the step died
-    if changed or more or rest or beyond:
-        final, parts = (changed or sorted(away) or sorted(taken))[0], [back[f] for f in changed] or rest
+    lies = {Path(os.fsdecode(exchange.meant(os.fsencode(name)))): name for name in left}
+    if changed or more or rest or beyond or left:
+        final = (changed or sorted(away) or sorted(taken) or sorted(lies))[0]
+        parts = [back[f] for f in changed] or rest
         told = [f"{final} was changed after the handover had put it there; it stays"] if final not in taken else []
         told += [f"{at} has the place of a folder (move it away, then try again)" for at in sorted({*taken.values()})]
         told += [_from_before(parts)] if parts else []
         told += [f"what a program wrote to the version that had arrived is in {', '.join(more)}"] if more else []
+        told += [
+            f"another version of {at.name}, that lay there after the handover had been interrupted, is {name} (move it "
+            "away, then try again)"
+            for at, name in sorted(lies.items())
+        ]
         told += [_made_anew(remade)] if remade else []
         raise ConflictError(
             ", and ".join(told),
@@ -1800,8 +1843,7 @@ def discard(state: TreeApplyState) -> None:
         if state.partial is not None and state.partial.exists():
             shutil.rmtree(state.partial, ignore_errors=True)
         return
-    _tidy(state)
-    if any(os.path.lexists(slot) for slot in _slots(state).values()):
+    if _tidy(state) or any(os.path.lexists(slot) for slot in _slots(state).values()):
         _undo_update(state)
     for temp, _ in state.staged:
         with contextlib.suppress(OSError):
@@ -1879,6 +1921,7 @@ def state_to_dict(s: TreeApplyState) -> dict:
         "partners": [[_ps(p), size, mtime, ino] for p, size, mtime, ino in s.partners],
         "held": [[_ps(p) for p in names] for names in s.held],
         "proven": s.proven,
+        "folder": s.folder,
     }
 
 
@@ -1900,4 +1943,5 @@ def state_from_dict(d: dict) -> TreeApplyState:
         partners=tuple((_pl(p), int(a), int(b), int(c)) for p, a, b, c in d.get("partners") or ()),  # type: ignore[misc]
         held=tuple((_pl(a), _pl(b), _pl(c)) for a, b, c in d.get("held") or ()),  # type: ignore[misc]
         proven=d.get("proven") is True,
+        folder=int(d.get("folder") or 0),
     )

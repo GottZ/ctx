@@ -202,7 +202,7 @@ func TestJanitorAndFiles(t *testing.T) {
 					}
 					f.because(t, s, map[bool]string{true: "pack the day again", false: "NO copy of it is left"}[with])
 				}
-				for _, says := range []string{"waits to be packed again", "is due to be dropped and stays"} {
+				for _, says := range []string{"waits to be packed", "is due to be dropped and stays"} {
 					if n := strings.Count(log.String(), says); n != 1 {
 						t.Errorf("%d warnings in two runs that a day %s, want one:\n%s", n, says, log.String())
 					}
@@ -352,7 +352,7 @@ func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			says := f.owed(t, f.janitor(t))
-			if len(says) != 2 || !strings.Contains(says[20], "a packing run has it open") || strings.Count(log.String(), "waits to be packed again") != 1 {
+			if len(says) != 2 || !strings.Contains(says[20], "a packing run has it open") || strings.Count(log.String(), "waits to be packed") != 1 {
 				t.Errorf("while a run is at work: %v\n%s", says, log.String())
 			}
 			if _, err := run.Exec(ctx, `SELECT pg_advisory_unlock`+runLock); err != nil {
@@ -755,7 +755,7 @@ func TestWhatTheFilesSay(t *testing.T) {
 	since := day(0)
 	f := newFixture(t, record.Options{JanitorEvery: time.Millisecond, DropPacked: func(context.Context, time.Time) error { return record.ErrSilent },
 		Silent: func() *callarchive.SilentRun {
-			return &callarchive.SilentRun{Since: since, Doing: "open", File: "x.ctxarc"}
+			return &callarchive.SilentRun{Since: since} // nothing was heard of it at all
 		},
 		Check: func(ctx context.Context) (callarchive.FileCheck, []callarchive.UnfitFile, error) {
 			select {
@@ -789,7 +789,7 @@ func TestWhatTheFilesSay(t *testing.T) {
 	go func() { defer close(done); f.rec.Run(ctx) }()
 	defer func() { stop(); <-done }()
 	<-seen
-	if s := f.rec.Stats(); len(s.OwedDays) != 1 || !strings.HasPrefix(s.OwedDays[0].Reason, "the run at work has been silent since") || s.SilentRun == nil || strings.Count(log.String(), "a day waits to be packed again") != 1 {
+	if s := f.rec.Stats(); len(s.OwedDays) != 1 || !strings.HasPrefix(s.OwedDays[0].Reason, "the run at work has been silent since "+since.Format(time.RFC3339)+", without a word about what it does, so nothing packs the day") || s.SilentRun == nil || strings.Count(log.String(), "a day waits to be packed") != 1 {
 		t.Errorf("a day that a silent run holds: %+v, the log:\n%s", s.OwedDays, log.String())
 	}
 	for i, a := range answers {

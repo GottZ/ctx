@@ -27,6 +27,9 @@ class FakeCtx:
         self.hooks.append((name, callback))
         return object() if self._handles else None
 
+    def register_middleware(self, kind: str, callback: Callable) -> object:
+        return object()
+
     def on_unload(self, callback: Callable[[], None]) -> object:
         self.unload.append(callback)
         return object()

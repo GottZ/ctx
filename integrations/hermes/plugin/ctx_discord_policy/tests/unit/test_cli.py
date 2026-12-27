@@ -116,6 +116,18 @@ def test_status_reports_servers_profiles_and_the_gateway(world, capsys):
 def test_check_profile(world, capsys):
     assert run("check-profile", "members") == 0
     assert run("check-profile", "default") == 1
+    assert "opened to the agent" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("content, says", [
+    ('{"connections": [{"id": "box-1", "host": "h", "kind": "ssh", "agentExec": true}]}', "1 machine is opened"),
+    ('{"connections": [{"id": "a", "agentExec": true}, {"id": "b", "agentExec": true}]}', "2 machines are opened"),
+    ("{", "cannot be read")])
+def test_check_profile_names_a_machine_opened_to_the_agent_and_passes(world, capsys, content, says):
+    (world.root / "gateway-connections.json").write_text(content, encoding="utf-8")
+    assert run("check-profile", "members") == 0
+    out = capsys.readouterr().out
+    assert says in out and "members: passes" in out and "box-1" not in out
 
 
 def test_migrate_dry_run_reports_and_writes_nothing(world, capsys):

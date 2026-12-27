@@ -706,7 +706,7 @@ def test_a_mark_from_before_there_were_files_in_it_counts(second):
 def unloads(world, profile):  # noqa: F811
     """What Hermes calls when it unloads the plugin's copy in ``profile``."""
     kept = []
-    ctx = SimpleNamespace(register_hook=lambda *_, **__: None, on_unload=kept.append)
+    ctx = SimpleNamespace(register_hook=lambda *_, **__: None, register_middleware=lambda *_: None, on_unload=kept.append)
     hooks.register(ctx, Instance("ctx_discord_policy", profile, world.home(profile), world.root))
     return kept
 
