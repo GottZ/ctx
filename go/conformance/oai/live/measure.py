@@ -70,8 +70,8 @@ failed, 2 on usage:
     status of its answer or by the name of the error that cut its connection
     (``ConnectionResetError``, …). A cut connection counts in ``no_answer``
     and does not end the run, but the run exits 1 with an ``error``: a
-    refusal without an answer tells the client no time to come back, which
-    is what this measurement rules out (#937). The Server header
+    client turned away without a whole answer may not learn when to come
+    back, which is what this measurement rules out (#937). The Server header
     tells nothing apart: behind the proxy ctx's own answers carry the
     proxy's Server too. A run whose 429 are all the proxy's never reached
     the door's limit — exit 1 with an ``error``, not a pass.
@@ -470,9 +470,10 @@ def retry_after(base_url: str, key: str, model: str, requests: int, concurrency:
            "proxy_servers": servers, "share_429": ctx_429 / answered if answered else 0.0,
            "retry_after": sorted(set(values)), "max_allowed": max_allowed, "violations": violations[:10], "ok": ok}
     if no_answer:
-        res["error"] = (f"{no_answer} of {requests} requests got no answer (status names the errors): the other side cut the "
-                        "connection, and a client turned away like that learns no Retry-After; find what cut it (a full "
-                        "listen queue, a connection limit of the proxy, a restart of ctx) and run again")
+        res["error"] = (f"{no_answer} of {requests} requests got no whole answer (status names the errors): the connection "
+                        "was refused or cut, and a client turned away like that may not learn when to come back; find the "
+                        "cause (nothing listens at --base-url, a full listen queue, a connection limit of the proxy, a "
+                        "restart of ctx) and run again")
     elif ctx_429 == 0:
         # Nothing of ctx's to judge: the flood never reached the door's limit
         # (or the proxy's limit stood in front of it) — not established, no pass.

@@ -41,9 +41,9 @@ def _envelope(code, etype, message="m"):
 
 
 class _Server(ThreadingHTTPServer):
-    """The server of every fake. It listens as ctxd does, with the platform's
-    maximum as its queue (Go's net.Listen takes net.core.somaxconn);
-    socketserver's own is 5. measure.py retry-after opens 16 connections at
+    """The server of every fake. Its listen queue is socket.SOMAXCONN (128 or
+    more, by the C library Python was built with), not socketserver's 5; ctxd's
+    is net.core.somaxconn. measure.py retry-after opens 16 connections at
     once: a queue of 5 dropped some of them, their handshake came again a
     second later, and once more than 5 handshakes were open the kernel
     answered with SYN cookies. A cookie is good for the client's first segment
@@ -814,8 +814,8 @@ def test_measure_retry_after_counts_a_cut_connection(fake, name):
     """#937: a connection the other side cuts under the flood is a result, not
     the end of the measurement: it counts in no_answer and under its error's
     name in status, the answers beside it are judged as ever (30 requests: 10
-    cut, 10 ctx, 10 × 200), and the run is no pass, since a refusal without an
-    answer carries no Retry-After. RED before #937: the first cut connection
+    cut, 10 ctx, 10 × 200), and the run is no pass, since a client turned
+    away like that may not learn when to come back. RED before #937: the first cut connection
     ended the run, with none of the numbers (a cut within the body even
     without the JSON line)."""
     rc, got, last, out = _retry(fake, 30)
@@ -823,7 +823,7 @@ def test_measure_retry_after_counts_a_cut_connection(fake, name):
     assert got.get("status") == {name: 10, "429": 10, "200": 10} and got.get("no_answer") == 10, f"{fake.mode}: {got}\n{out}"
     assert (got.get("ctx_429"), got.get("retry_after"), got.get("violations")) == (10, [5], []), f"{fake.mode}: {got}"
     assert got.get("share_429") == pytest.approx(10 / 20), f"share_429 is ctx's 429 over ctx's answers: {got}"
-    assert "10 of 30 requests got no answer" in (got.get("error") or ""), f"{fake.mode} must say why: {got}"
+    assert "10 of 30 requests got no whole answer" in (got.get("error") or ""), f"{fake.mode} must say why: {got}"
 
 
 @pytest.mark.parametrize("error,name", [
