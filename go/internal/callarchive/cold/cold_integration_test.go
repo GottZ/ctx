@@ -396,7 +396,7 @@ func TestPackRefuses(t *testing.T) {
 	} {
 		_, err := Pack(ctx, f.options(testHooks{}), c.day)
 		var no *Refusal
-		if !errors.As(err, &no) || !strings.Contains(no.Reason, c.want) || strings.Contains(err.Error(), dayStays) {
+		if !errors.As(err, &no) || !strings.Contains(no.Reason, c.want) || strings.Contains(err.Error(), DayStays) {
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
 		}
 		f.nothingPacked(t)

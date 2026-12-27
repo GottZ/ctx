@@ -215,7 +215,7 @@ func silent(s *callarchive.SilentRun, q Request, begun bool) error {
 		then = "It goes on by itself when the directory answers, and the log says what came of it then"
 	}
 	if q.owed {
-		then += ". " + dayStays
+		then += ". " + DayStays
 	}
 	return &Refusal{Silent: true, Reason: fmt.Sprintf("the packing process has been %s: does the directory of the archive's files answer? No other run begins until it moves again or has ended. %s", s, then)}
 }
@@ -341,7 +341,7 @@ func (f *follower) end(err error) {
 	if err != nil {
 		level, about = slog.LevelWarn, append(about, "error", err)
 		if f.asked.owed {
-			about = append(about, "the_day", dayStays, "pack_it_again", store.PackCommand(f.asked.Day))
+			about = append(about, "the_day", DayStays, "pack_it_again", store.PackCommand(f.asked.Day))
 		}
 	}
 	slog.Log(f.ctx, level, "call archive: the packing process that was silent has ended", about...)

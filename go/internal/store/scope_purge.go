@@ -284,6 +284,10 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (res *Pur
 	if err := CheckAsOf(ctx, pool, q.AsOf); err != nil {
 		return nil, err
 	}
+	// Its id says since when it is at work, so it comes before the time that it counts at: a
+	// file that is read in between is one that the purge deletes beside (ArchiveOrdersSince).
+	d := newArchiveDeletion("purge", tenantID, q.Stamp)
+	d.upTo = q.AsOf
 	if err := pool.QueryRow(ctx, `SELECT coalesce($1::timestamptz, now())`, q.AsOf).Scan(&res.AsOf); err != nil {
 		return nil, fmt.Errorf("store: purge as-of: %w", err)
 	}
@@ -332,8 +336,6 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (res *Pur
 	if err := writePurgeAudit(ctx, pool, q, tenantID, res); err != nil {
 		return nil, err
 	}
-	d := newArchiveDeletion("purge", tenantID, q.Stamp)
-	d.upTo = q.AsOf
 	err = runPurge(ctx, pool, q, d, res, match, args)
 	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, d.id)
 	return res, err

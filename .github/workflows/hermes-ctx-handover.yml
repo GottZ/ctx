@@ -13,8 +13,9 @@
 # together with a local run. What Hermes ships next is tested daily by hermes-ctx-handover-upstream.yml.
 #
 # The unit and integration suites run in parts (CTXH_SHARD=<i>/<n>: every n-th test of the collected list, see
-# tests/conftest.py). tests/unit/test_shards.py checks that the parts are the whole suite and that this matrix starts
-# every one of them.
+# tests/conftest.py), so a new test file needs no entry here. tests/unit/test_shards.py checks that the parts are the
+# whole suite and that this matrix starts every one of them. When a part nears the time limit of the job, cut the suite
+# into more parts, here and in hermes-ctx-handover-upstream.yml, instead of raising the limit.
 #
 # Not a required check (the ruleset is unchanged); a red run here is information for the PR.
 
@@ -87,8 +88,10 @@ jobs:
         hermes: [sessiondb, storage]
         run:
           - { suite: validate }
-          - { suite: unit, part: 1/2 }
-          - { suite: unit, part: 2/2 }
+          - { suite: unit, part: 1/4 }
+          - { suite: unit, part: 2/4 }
+          - { suite: unit, part: 3/4 }
+          - { suite: unit, part: 4/4 }
           - { suite: integration, part: 1/4 }
           - { suite: integration, part: 2/4 }
           - { suite: integration, part: 3/4 }

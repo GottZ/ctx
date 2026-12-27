@@ -250,7 +250,7 @@ type ArchiveCleared struct {
 	// Zero: nothing was asked for, or the tenant had none of the scopes any more.
 	AsOf time.Time
 	// LeftByAsOf: with ArchiveClear.AsOf, the rows (call_archive) and the files
-	// (cold_archives) of the scopes that it left for that time.
+	// (cold_archives) of the scopes that it left for that time: none without a scope.
 	LeftByAsOf LeftByAsOf
 }
 
@@ -272,6 +272,9 @@ type ArchiveCleared struct {
 // written after the clear like any later row.
 func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, c ArchiveClear) (res ArchiveCleared, err error) {
 	res.ColdArchives = &ColdArchives{}
+	if c.AsOf != nil {
+		res.LeftByAsOf = LeftByAsOf{"call_archive": 0, "cold_archives": 0}
+	}
 	if len(c.Scopes) == 0 {
 		return res, nil
 	}
