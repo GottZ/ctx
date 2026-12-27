@@ -1013,7 +1013,7 @@ Until such a file is adopted, `show`, `export` and deletions do not know it: the
 
 `adopt` enters the files of the directory in the catalog that the dump does not know. It is a command of `ctx-callarchive`, and the only one that writes to the database, because it belongs between the restore and ctxd's start: from then on the archive's janitor drops days. **It never removes a file.** What it does not take stays where it is, with a reason.
 
-1. Restore the dump. Leave ctxd stopped, or start it without `CTX_ARCHIVE_COLD_DIR` and with `archive.retention_days` and `archive.max_bytes` at `0` (a schema older than this release has to be migrated by one start).
+1. Restore the dump. Leave ctxd stopped, or start it without `CTX_ARCHIVE_COLD_DIR` and with `archive.retention_days` and `archive.max_bytes` at `0` (a schema older than this release has to be migrated by one start). No ctxd of the database from before may still pack into the directory: a file that it begins while a deletion is repeated here looks like one that this deletion was at work beside, and with a time that is too late `adopt` would take its rows (`rows_taken` in step 3 shows it).
 2. **Repeat the deletions, each up to the time it ran at then.** The orders of a purge, a clear or a tenant delete that ran after the dump began are in no dump and nowhere else, and a file can hold the rows that they took. Run each of them again on the restored database **with `as_of`**. Without it a clear, a purge of a whole scope and a tenant delete go up to *now*: they take what came after the first one as well, and step 5 deletes that from its only copy.
 
 ```bash
