@@ -236,6 +236,9 @@ type ArchiveClear struct {
 	TenantID string
 	Scopes   []string
 	Stamp    AuditStamp
+	// AsOf: take only what was there at that time; nil: what is there now. It is for a
+	// clear that is run again on a database that was restored from an older dump.
+	AsOf *time.Time
 }
 
 // ArchiveCleared is what a clear deleted, and the files that hold more of it
@@ -243,6 +246,12 @@ type ArchiveClear struct {
 type ArchiveCleared struct {
 	Rows         int64
 	ColdArchives *ColdArchives
+	// AsOf is up to when it took rows: what the same clear is given to be run again.
+	// Zero: nothing was asked for, or the tenant had none of the scopes any more.
+	AsOf time.Time
+	// LeftByAsOf: with ArchiveClear.AsOf, the rows (call_archive) and the files
+	// (cold_archives) of the scopes that it left for that time.
+	LeftByAsOf LeftByAsOf
 }
 
 // ClearCallArchive deletes every call archive row that names one of c.Scopes
@@ -273,12 +282,25 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, c ArchiveClear) (
 	if !have["context_call_archive"] {
 		return res, nil
 	}
+	if err := CheckAsOf(ctx, pool, c.AsOf); err != nil {
+		return res, err
+	}
 	if err := waitArchiveTenants(ctx, pool, c.Scopes); err != nil {
 		return res, err
 	}
 	order := &archiveOrder{archiveDeletion: newArchiveDeletion("clear", c.TenantID, c.Stamp), covers: "scopes", scopes: c.Scopes}
-	res.Rows, err = archivePass(ctx, pool, nil, order, clearCallArchiveSQL, c.Scopes, c.TenantID)
+	order.upTo = c.AsOf
+	res.Rows, err = archivePass(ctx, pool, nil, order, clearCallArchiveSQL, c.Scopes, c.TenantID, c.AsOf)
+	res.AsOf = order.at
 	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, order.archiveDeletion.id)
+	if err == nil && c.AsOf != nil {
+		rows, uncounted := countCallArchive(ctx, pool, `SELECT count(*) FROM context_call_archive a WHERE `+clearedScopes, c.Scopes, c.TenantID)
+		var files int64
+		if uncounted == nil {
+			files, uncounted = laterFiles(ctx, pool, laterDeletionFilesSQL, order.archiveDeletion.id)
+		}
+		res.LeftByAsOf = LeftByAsOf{"call_archive": rows, "cold_archives": files}.orWarn(uncounted, order.archiveDeletion.id)
+	}
 	return res, err
 }
 
@@ -331,11 +353,16 @@ func waitArchiveTenants(ctx context.Context, pool *pgxpool.Pool, scopes []string
 	return waitLockHolders(ctx, pool, "store: clear archive gate: inserts", archiveTenantHoldersSQL, scopes)
 }
 
-// clearCallArchiveSQL deletes the rows that name one of the scopes $1 which
-// the tenant $2 still owns, as its erasure order does; with $2 empty the names
-// count, whoever owns them.
-const clearCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]
-    AND ($2 = '' OR a.scopes && ARRAY(SELECT ts.scope::text FROM context_tenant_scopes ts WHERE ts.tenant_id = NULLIF($2, '')::uuid AND ts.scope = ANY($1::text[])))` + archiveDrainTail
+// clearedScopes are the rows that name one of the scopes $1 which the tenant $2 still
+// owns, as the erasure order of a clear has it; with $2 empty the names count, whoever
+// owns them.
+const clearedScopes = `a.scopes && $1::text[]
+    AND ($2 = '' OR a.scopes && ARRAY(SELECT ts.scope::text FROM context_tenant_scopes ts WHERE ts.tenant_id = NULLIF($2, '')::uuid AND ts.scope = ANY($1::text[])))`
+
+// clearCallArchiveSQL deletes them. With $3 it takes only the rows that were there at
+// that time (ArchiveOrder.takesScopes): their id says when they were written.
+const clearCallArchiveSQL = archiveDrainHead + clearedScopes + `
+    AND ($3::timestamptz IS NULL OR a.created_at <= $3 AND coalesce(CASE WHEN uuid_extract_version(a.id) = 7 THEN uuid_extract_timestamp(a.id) END, a.created_at) <= $3)` + archiveDrainTail
 
 // archiveOfBlocksSQL deletes every call archive row that shows one of the
 // blocks $1 — whichever scopes the row names: a block recorded in one scope
@@ -385,14 +412,18 @@ func deleteArchiveOfBlocks(ctx context.Context, tx pgx.Tx, d archiveDeletion, id
 // countArchiveWithoutBlocksSQL counts the rows of the scope $1 without block
 // ids whose call began at or before $2: what an unfiltered purge's pass
 // deletes beyond the rows of its blocks (GIN idx_call_archive_scopes).
-const countArchiveWithoutBlocksSQL = `SELECT count(*) FROM context_call_archive a
- WHERE a.scopes @> ARRAY[$1::text] AND a.block_ids IS NULL AND ` + archiveCallStart + ` <= $2`
+// countLaterWithoutBlocksSQL counts the others, whose call began after $2.
+const (
+	archiveWithoutBlocks         = `SELECT count(*) FROM context_call_archive a WHERE a.scopes @> ARRAY[$1::text] AND a.block_ids IS NULL AND ` + archiveCallStart
+	countArchiveWithoutBlocksSQL = archiveWithoutBlocks + ` <= $2`
+	countLaterWithoutBlocksSQL   = archiveWithoutBlocks + ` > $2`
+)
 
-// countCallArchiveWithoutBlocks is the dry run's count of the rows above
+// countCallArchive counts rows of the archive's table, such as the dry run's
 // (PurgeCounts.CallArchive); 0 on a schema before migration 204. It looks for
 // rows to delete, so it holds the erase lock as the run does: beside a day that
 // is being dropped it would wait for a chunk that is gone afterwards.
-func countCallArchiveWithoutBlocks(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time) (int64, error) {
+func countCallArchive(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) (int64, error) {
 	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
 	if err != nil {
 		return 0, err
@@ -401,12 +432,12 @@ func countCallArchiveWithoutBlocks(ctx context.Context, pool *pgxpool.Pool, scop
 		return 0, nil
 	}
 	var n int64
-	err = pgxdb.Read(ctx, pool, pgxdb.At("store: purge count call archive"), func(tx pgx.Tx) error {
+	err = pgxdb.Read(ctx, pool, pgxdb.At("store: count call archive"), func(tx pgx.Tx) error {
 		if err := holdEraseLock(ctx, tx); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, countArchiveWithoutBlocksSQL, scope, asOf).Scan(&n); err != nil {
-			return fmt.Errorf("store: purge count call archive: %w", err)
+		if err := tx.QueryRow(ctx, sql, args...).Scan(&n); err != nil {
+			return fmt.Errorf("store: count call archive: %w", err)
 		}
 		return nil
 	})

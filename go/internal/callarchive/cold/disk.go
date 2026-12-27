@@ -19,6 +19,8 @@ type disk interface {
 	// Publish gives a file its final name and fails when there is a file of
 	// that name already.
 	Publish(from, to string) error
+	// Replace gives a file a name that another one has now. Only the marker is replaced.
+	Replace(from, to string) error
 	// Sync makes the names of the directory last.
 	Sync() error
 	// Open opens a file to be read back from the disk, not from the memory it
@@ -90,6 +92,8 @@ func (d directory) Publish(from, to string) error {
 	}
 	return d.root.Remove(from)
 }
+
+func (d directory) Replace(from, to string) error { return d.root.Rename(from, to) }
 
 func (d directory) Sync() error {
 	f, err := d.root.Open(".")

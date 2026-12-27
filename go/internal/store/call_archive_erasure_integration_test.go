@@ -737,6 +737,47 @@ func TestErasureOrderOfAPurgeIsAsOfItsCount(t *testing.T) {
 	}
 }
 
+// TestErasureOrdersNameTheGivenTime: every order of a deletion that was given a time names
+// it, that over the blocks as well. A block of then goes with what shows it.
+func TestErasureOrdersNameTheGivenTime(t *testing.T) {
+	ctx := context.Background()
+	for name, run := range map[string]func(f *erasureFixture, at time.Time) error{
+		"a purge": func(f *erasureFixture, at time.Time) error {
+			_, err := f.purge(ctx, store.PurgeQuery{Scope: f.scope, AsOf: &at})
+			return err
+		},
+		"a clear": func(f *erasureFixture, at time.Time) error {
+			_, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{f.scope}, AsOf: &at})
+			return err
+		},
+		"a delete of the tenant": func(f *erasureFixture, at time.Time) error {
+			return store.PruneTenant(ctx, f.pool, f.tenant, f.stamp, at)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newErasureFixture(t)
+			var at time.Time
+			if err := f.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&at); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(f, at); err != nil {
+				t.Fatal(err)
+			}
+			var covers []string
+			for _, o := range f.orders(t, "") {
+				covers = append(covers, o.Covers)
+				if !o.AsOf.Equal(at) {
+					t.Errorf("the order over %s names %s, want %s", o.Covers, o.AsOf, at)
+				}
+			}
+			slices.Sort(covers)
+			if want := map[string]string{"a purge": "[blocks scopes_without_blocks]", "a clear": "[scopes]", "a delete of the tenant": "[blocks scopes]"}[name]; fmt.Sprint(slices.Compact(covers)) != want {
+				t.Errorf("orders over %v, want %s", covers, want)
+			}
+		})
+	}
+}
+
 // TestErasureLockWithoutACallersHelp: the delete of the rows of blocks takes
 // the lock itself: a caller that forgot it still deletes under it.
 func TestErasureLockWithoutACallersHelp(t *testing.T) {

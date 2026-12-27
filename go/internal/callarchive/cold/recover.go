@@ -184,7 +184,7 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 				}
 			}
 			if !some {
-				r.keep(a.attempt, callarchive.KeptFile{Reason: "it is in " + a.elsewhere + ", a place that is retired: whether it exists cannot be seen from here"})
+				r.keep(a.attempt, callarchive.KeptFile{Retired: a.elsewhere, Reason: "it is in " + a.elsewhere + ", a place that is retired: whether it exists cannot be seen from here"})
 				continue
 			}
 		}
@@ -233,7 +233,7 @@ func (r *run) stays(ctx context.Context, p *place, a attempt, read *time.Time) (
 		k = callarchive.KeptFile{Reason: fmt.Sprintf("what it holds cannot be told, so it can be the only copy of its day: %v", err)}
 		slog.Warn("call archive: the finished file of a stopped packing attempt stays: what it holds cannot be told, so it can be the only copy of its day", append(about, "error", err)...)
 	case only > 0:
-		k.Reason = fmt.Sprintf("%d of its %d rows are nowhere else: the table does not have them as they are in the file, and no erasure order takes them that was given since the file was read", only, all)
+		k.Reason = fmt.Sprintf("%d of its %d rows are nowhere else: the table does not have them as they are in the file, and no erasure order takes them that deleted since the file was read", only, all)
 		slog.Warn("call archive: the finished file of a stopped packing attempt stays: it has rows that the table does not have as they are in the file and that no later erasure order names, so it can be the only copy of them. Was the database restored from a dump? If not, they were deleted while the day was packed, or without an order: remove the files by hand",
 			append(about, "rows_only_here", only, "rows", all)...)
 	default:
@@ -256,9 +256,9 @@ func (r *run) keep(a attempt, k callarchive.KeptFile) {
 
 // onlyHere counts the rows of the finished file of a that nothing else has: the table
 // does not have them with the same content, as Drop asks it (rowsOf, compare), and
-// none of the orders that were given since the file was read takes them (Taking). No
-// order names the file itself: the catalog never had it as published, or has
-// forgotten it.
+// none of the orders that deleted since the file was read takes them (Taking,
+// store.ArchiveOrdersSince). No order names the file itself: the catalog never had it as
+// published, or has forgotten it.
 func (r *run) onlyHere(ctx context.Context, a attempt, read *time.Time) (only, all int, err error) {
 	if r.Memory < 0 {
 		return 0, 0, errors.New("the container leaves less memory beside the server (its limit less GOMEMLIMIT) than reading a file takes")
@@ -292,7 +292,7 @@ func (r *run) onlyHere(ctx context.Context, a attempt, read *time.Time) (only, a
 			blocks[b] = true
 		}
 	}
-	orders, err := store.ArchiveOrdersSince(ctx, r.Pool, *read, slices.Collect(maps.Keys(blocks)))
+	orders, err := store.ArchiveOrdersSince(ctx, r.Pool, a.archive, *read, slices.Collect(maps.Keys(blocks)))
 	if err != nil {
 		return 0, 0, err
 	}

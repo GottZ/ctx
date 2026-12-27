@@ -107,6 +107,10 @@ type PurgeQuery struct {
 	// fresh count's Blocks equals it.
 	ConfirmBlocks *int64
 	Stamp         AuditStamp
+	// AsOf: take only what was created by then, in the place of what is there when the
+	// purge counts. It is for a purge that is run again on a database that was restored
+	// from an older dump; its dry run is given the same.
+	AsOf *time.Time
 }
 
 // PurgeCounts is what a purge of the current state would remove.
@@ -160,6 +164,10 @@ type PurgeResult struct {
 	// deletes in the table, or would (call_archive_erasure.go); nil when they
 	// could not be counted.
 	ColdArchives *ColdArchives `json:"cold_archives"`
+	// LeftByAsOf: with PurgeQuery.AsOf, what the purge leaves of the scope for that time
+	// (blocks with their children, blobs, call_archive, cold_archives), each counted as
+	// in Counted; the files are also those that show a block which it left.
+	LeftByAsOf LeftByAsOf `json:"left_by_as_of,omitempty"`
 }
 
 var (
@@ -261,13 +269,22 @@ const purgeBlobsSQL = `DELETE FROM context_blobs WHERE ctid IN (
 // filter selects in one scope (see the comment above PurgeFilter). On
 // ErrPurgeConfirmMismatch and ErrPurgeChildOutsideScope the result carries the
 // fresh count.
-func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeResult, error) {
+func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (res *PurgeResult, err error) {
 	tenantID, err := purgeScopeOwner(ctx, pool, q)
 	if err != nil {
 		return nil, err
 	}
-	res := &PurgeResult{DryRun: q.ConfirmBlocks == nil}
-	if err := pool.QueryRow(ctx, `SELECT now()`).Scan(&res.AsOf); err != nil {
+	defer func() {
+		if err == nil && q.AsOf != nil {
+			left, uncounted := purgeLeft(ctx, pool, q, tenantID)
+			res.LeftByAsOf = left.orWarn(uncounted, q.Scope)
+		}
+	}()
+	res = &PurgeResult{DryRun: q.ConfirmBlocks == nil}
+	if err := CheckAsOf(ctx, pool, q.AsOf); err != nil {
+		return nil, err
+	}
+	if err := pool.QueryRow(ctx, `SELECT coalesce($1::timestamptz, now())`, q.AsOf).Scan(&res.AsOf); err != nil {
 		return nil, fmt.Errorf("store: purge as-of: %w", err)
 	}
 	match, args := purgeMatch(q.Scope, res.AsOf, q.Filter)
@@ -283,7 +300,7 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 			Scan(&c.Blobs); err != nil {
 			return nil, fmt.Errorf("store: purge count blobs: %w", err)
 		}
-		if c.CallArchive, err = countCallArchiveWithoutBlocks(ctx, pool, q.Scope, res.AsOf); err != nil {
+		if c.CallArchive, err = countCallArchive(ctx, pool, countArchiveWithoutBlocksSQL, q.Scope, res.AsOf); err != nil {
 			return nil, err
 		}
 	}
@@ -292,7 +309,7 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		return res, nil
 	}
 	if res.DryRun {
-		res.ColdArchives, err = purgeWouldReach(ctx, pool, match, args, unfiltered, tenantID)
+		res.ColdArchives, err = purgeWouldReach(ctx, pool, match, args, unfiltered, tenantID, nil)
 		return res, err
 	}
 	if *q.ConfirmBlocks != c.Blocks {
@@ -316,9 +333,38 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		return nil, err
 	}
 	d := newArchiveDeletion("purge", tenantID, q.Stamp)
+	d.upTo = q.AsOf
 	err = runPurge(ctx, pool, q, d, res, match, args)
 	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, d.id)
 	return res, err
+}
+
+// purgeLeft counts what came to the scope after q.AsOf, as the same purge without a time
+// would now: a filter narrows it too.
+func purgeLeft(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery, owner string) (LeftByAsOf, error) {
+	unfiltered, later := q.Filter.empty(), q.Filter
+	if later.CreatedAfter == nil || later.CreatedAfter.Before(*q.AsOf) {
+		later.CreatedAfter = q.AsOf
+	}
+	var now time.Time
+	if err := pool.QueryRow(ctx, `SELECT now()`).Scan(&now); err != nil {
+		return nil, fmt.Errorf("store: purge left: %w", err)
+	}
+	match, args := purgeMatch(q.Scope, now, later)
+	var blocks, blobs, rows int64
+	if err := pool.QueryRow(ctx, fmt.Sprintf(purgeGoneSQL, match)+` SELECT count(*) FROM gone`, args...).Scan(&blocks); err != nil {
+		return nil, fmt.Errorf("store: purge left: %w", err)
+	}
+	files, err := purgeWouldReach(ctx, pool, match, args, unfiltered, owner, q.AsOf)
+	if err == nil && unfiltered {
+		if err = pool.QueryRow(ctx, `SELECT count(*) FROM context_blobs WHERE scope = $1 AND created_at > $2`, q.Scope, *q.AsOf).Scan(&blobs); err == nil {
+			rows, err = countCallArchive(ctx, pool, countLaterWithoutBlocksSQL, q.Scope, *q.AsOf)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: purge left: %w", err)
+	}
+	return LeftByAsOf{"blocks": blocks, "blobs": blobs, "call_archive": rows, "cold_archives": files.Matched}, nil
 }
 
 // runPurge is the confirmed run: the blocks, the scope's blobs and the call
