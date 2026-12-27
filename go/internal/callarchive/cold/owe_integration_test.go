@@ -146,6 +146,43 @@ func TestADayStaysThoughItsPackingDoesNotStart(t *testing.T) {
 	f.takeOwed(t, 1)
 }
 
+// TestTheEntryOfADayEndsWithTheServer: the database holds the entry up, and the server shuts
+// down. Whoever asked gets an error, and nothing has begun.
+func TestTheEntryOfADayEndsWithTheServer(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	tx := must(f.pool.Begin(ctx))
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_call_archive_cold IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	life, shutdown := context.WithCancel(ctx)
+	defer shutdown()
+	w := &Worker{Argv: []string{filepath.Join(f.dir, "nope")}, Pool: f.pool, Life: life, Watch: &Watch{}}
+	asked := make(chan error, 1)
+	go func() { _, err := w.Pack(ctx, packDay); asked <- err }()
+	until(t, "the entry waits", func() (waits bool) {
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'context_call_archive_cold'::regclass)`).Scan(&waits); err != nil {
+			t.Fatal(err)
+		}
+		return waits
+	})
+	shutdown()
+	select {
+	case err := <-asked:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("a shutdown: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("the command outlives the server")
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.nothingPacked(t)
+}
+
 // TestADayIsWantedBeforeTheLastLook: the janitor has the day's chunk and has not looked into
 // the catalog for the last time when somebody asks for the day to be packed. The entry is
 // there while the chunk is still held, so the janitor finds it.

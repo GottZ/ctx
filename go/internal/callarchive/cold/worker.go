@@ -154,8 +154,10 @@ const stderrTail = 4096
 func (w *Worker) Pack(ctx context.Context, day time.Time) (*Result, error) {
 	q := Request{Day: day}
 	if w.Pool != nil {
+		of, end := w.living(ctx)
+		defer end()
 		var err error
-		if q.owed, err = owe(context.WithoutCancel(ctx), w.Pool, day); err != nil {
+		if q.owed, err = owe(of, w.Pool, day); err != nil {
 			return nil, err
 		}
 	}
@@ -216,6 +218,13 @@ func result(a Answer, err error) (*Result, error) {
 	return a.Result, err
 }
 
+// living is ctx without its end: what is done under it ends with the server.
+func (w *Worker) living(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(w.Life, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
 // run starts a child for q and waits for its answer, or until it is silent: then the
 // child is left to itself, and until it moves again no other is started, which would come
 // to stand beside it.
@@ -228,8 +237,7 @@ func (w *Worker) run(ctx context.Context, q Request) (Answer, error) {
 	if err != nil {
 		return Answer{}, err
 	}
-	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	stop := context.AfterFunc(w.Life, cancel)
+	ctx, end := w.living(ctx)
 	type outcome struct {
 		a   Answer
 		err error
@@ -237,8 +245,7 @@ func (w *Worker) run(ctx context.Context, q Request) (Answer, error) {
 	ended := make(chan outcome, 1)
 	f := follow(ctx, w.Watch, w.Every, q)
 	go func() {
-		defer cancel()
-		defer stop()
+		defer end()
 		a, err := w.child(ctx, in, f)
 		f.end(err)
 		ended <- outcome{a, err}

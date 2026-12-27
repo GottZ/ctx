@@ -28,7 +28,8 @@ import (
 // what the run has written. The other is the time between two runs of the archive's
 // janitor (Worker.Every). A call that is over both is taken for one that does not come
 // back. The server learns of it from the next pulse, and two of them come in that time:
-// so it is found out after up to one and a half of it. That costs the janitor a run. The
+// so it is found out up to half of it later, which is one and a half of it for a call at
+// the start of a run. That costs the janitor a run. The
 // one that waits for the call comes to its end that much later, and one that finds the
 // run lock taken meanwhile drops no day behind the first that needs a file. Neither time
 // is a limit of the work: a run that moves is waited for however long it takes, and one
