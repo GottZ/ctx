@@ -26,6 +26,7 @@ from .second import profiles as second_profiles
 from .store import migrate, ops
 from .store.file import StoreError
 from .store.schema import SchemaError, snowflake
+from .turn import machines
 
 EVERYONE = "everyone"
 
@@ -229,6 +230,10 @@ def _profile_check(args: argparse.Namespace) -> int:
     print(f"{name}: " + ("passes" if result.ok else "fails"))
     for problem in result.problems:
         print(f"  {problem}")
+    if (found := machines.opened(root)) != []:
+        print("  note: " + ("whether machines are opened to the agent cannot be read (gateway-connections.json)" if found is None
+                            else f"{len(found)} machine{'s are' if len(found) > 1 else ' is'} opened to the agent in Hermes")
+              + "; the loaded plugin keeps what Hermes says about them out of members' turns")
     if not second_profiles.switched_on(name, root):
         return 0 if result.ok else 1
     found = second_needs.stops(root) + second_front.problems(name, root)

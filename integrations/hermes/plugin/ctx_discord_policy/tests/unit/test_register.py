@@ -21,6 +21,9 @@ class FakeCtx:
     def register_hook(self, name, callback, **_):
         self.hooks.append(name)
 
+    def register_middleware(self, kind, callback):
+        self.hooks.append(kind)
+
     def register_tool(self, *, name, **_):
         self.tools.append(name)
 

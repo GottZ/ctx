@@ -34,6 +34,11 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   configuration. Any failure blocks (Hermes treats a raising ``pre_tool_call`` as a block as well).
 * ``transform_llm_output`` (member profiles): a member's final answer loses attachment directives, host paths
   and pings (``dsp.turn.answer``); registered with ``hold_stream`` there, so nothing unfiltered streams to Discord.
+* the middleware ``llm_request`` and the hook ``post_api_request`` (every profile but the default one, whose requests stay
+  untouched): a member's turn does not tell the model about the machines the operator opened to the agent
+  (``dsp.turn.machines``). Hermes sends some requests past that middleware, among them the summary it asks for when a turn
+  used up its rounds; an answer that did not come from a request the plugin had in its hands is withheld where there is
+  such a machine (:func:`untold`).
 
 Where the operator has members' turns run in a second Hermes (``dsp.second``, off unless a profile is named), the message
 is routed to the profile's front: ``pre_gateway_dispatch`` there asks the same questions, then marks the text with whose
@@ -58,7 +63,7 @@ from ..instance import Instance
 from ..managed import checker
 from ..second import attachments, front, mark, relay
 from ..second import profiles as second
-from ..turn import answer, identity
+from ..turn import answer, identity, machines
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -439,6 +444,10 @@ class _Checked:
             turn = self._known.get(("turn", str(turn_id or "")))
             return bool(self._known.get(("message", str(message_id or "")))) if turn is None else turn
 
+    def noted(self, kind: str, key: Any) -> bool:
+        with self._lock:
+            return self._known.get((kind, str(key or "")), False)
+
 
 _CHECKED = _Checked()
 
@@ -452,6 +461,13 @@ def unchecked(instance: Instance, turn: Any, turn_id: Any) -> bool:
     """Whether this is a member's turn nobody checked (:class:`_Checked`): one with a sender who is no operator."""
     return bool(turn.actor_id) and not _is_operator(instance.root, turn.actor_id) \
         and not _CHECKED.passed(turn_id, _message_key(turn.message_id, turn.chat_id, turn.actor_id))
+
+
+def untold(instance: Instance, turn_id: Any) -> bool:
+    """Whether the answer of a member's turn may rest on what the operator's machines are: there is one, or the turn's prompt
+    named one, and the answer did not come from a request it was taken out of (:func:`make_llm_request`)."""
+    return not _CHECKED.noted("answered", turn_id) and (_CHECKED.noted("named", turn_id)
+                                                        or machines.opened(instance.root) != [])
 
 
 _REPLIES: set = set()
@@ -716,6 +732,10 @@ def make_transform_llm_output(instance: Instance):
                 logger.warning("ctx_discord_policy: the answer of a turn in member profile %r that was not checked is "
                                "withheld", instance.profile)
                 return TURN_REFUSED
+            if untold(instance, turn_id):
+                logger.warning("ctx_discord_policy: the answer of a turn in member profile %r is withheld: it did not come from "
+                               "a request the plugin saw, and there are machines you opened to the agent", instance.profile)
+                return TURN_REFUSED
             clean = answer.member_answer(str(response_text or ""), turn.actor_id)
             return clean if clean and clean != response_text else None
         except Exception:
@@ -725,9 +745,47 @@ def make_transform_llm_output(instance: Instance):
     return on_transform_llm_output
 
 
+MIXTURE = "moa"           # with it Hermes sends a prompt it prepared before the middleware ran
+
+
+def make_llm_request(instance: Instance):
+    def on_llm_request(*, request: Any = None, turn_id: str = "", platform: str = "", **_: Any) -> Optional[dict]:
+        """Hermes sends the request as it was where this raises, so a failure is noted: the turn's answer is withheld then."""
+        try:
+            turn = identity.current(platform)
+            if not turn.is_discord or not runs_as_member(instance, turn):
+                return None
+            _CHECKED.note("answered", turn_id, False)
+            changed = machines.without(request, instance.root)
+            if changed is None:
+                return None
+            _CHECKED.note("named", turn_id, True)
+            return {"request": changed, "source": "ctx_discord_policy", "reason": "machines of the operator"}
+        except Exception:
+            logger.exception("ctx_discord_policy: a request of a member's turn could not be looked at; its answer is withheld")
+            _CHECKED.note("named", turn_id, True)
+            _CHECKED.note("unseen", turn_id, True)
+            return None
+
+    return on_llm_request
+
+
+def make_post_api_request(instance: Instance):
+    def on_post_api_request(*, turn_id: str = "", provider: str = "", finish_reason: Any = None,
+                            assistant_tool_call_count: Any = None, assistant_content_chars: Any = None, **_: Any) -> None:
+        """What came back can be the turn's answer: a text, whole, and no call of a tool. After anything else Hermes asks
+        again, by this way or past the middleware."""
+        _CHECKED.note("answered", turn_id, bool(assistant_content_chars) and assistant_tool_call_count == 0
+                      and finish_reason != "length" and str(provider or "").lower() != MIXTURE
+                      and not _CHECKED.noted("unseen", turn_id))
+
+    return on_post_api_request
+
+
 def hook_names(instance: Instance) -> list[str]:
-    """The hooks every profile's copy registers (:func:`register`)."""
-    return ["pre_llm_call", "pre_tool_call", "transform_llm_output", "pre_gateway_dispatch"]
+    """The hooks a profile's copy registers (:func:`register`)."""
+    return ["pre_llm_call", "pre_tool_call", "transform_llm_output", "pre_gateway_dispatch",
+            *([] if instance.is_bot_profile else ["post_api_request"])]
 
 
 def holds_stream(instance: Instance) -> bool:
@@ -752,7 +810,7 @@ def holds_stream(instance: Instance) -> bool:
 
 
 def register(ctx: Any, instance: Instance) -> None:
-    """Every hook in every profile. ``pre_gateway_dispatch`` too: Hermes asks the plugins of the profile a message
+    """The first four hooks in every profile. ``pre_gateway_dispatch`` too: Hermes asks the plugins of the profile a message
     is routed to (the gateway runs it in that profile's runtime scope, ``get_plugin_manager`` answers for the
     scope's home), so a member's message routed to a member profile reaches only that profile's copy. Hermes asks
     one profile's plugins once per message, so the hook acts once."""
@@ -761,5 +819,8 @@ def register(ctx: Any, instance: Instance) -> None:
     ctx.register_hook("transform_llm_output", make_transform_llm_output(instance),
                       hold_stream=holds_stream(instance))
     ctx.register_hook("pre_gateway_dispatch", make_pre_gateway_dispatch(instance))
+    if not instance.is_bot_profile:                      # never a member profile: the requests of its turns are not copied
+        ctx.register_hook("post_api_request", make_post_api_request(instance))
+        ctx.register_middleware("llm_request", make_llm_request(instance))
     if not instance.is_bot_profile and instance.profile.endswith(second.SUFFIX) and callable(getattr(ctx, "on_unload", None)):
         ctx.on_unload(lambda: front.last_look(instance.profile, instance.root))
