@@ -244,7 +244,8 @@ class GitCommandError(HandoverError):
 
 
 def _said(exc: BaseException) -> str:
-    return str(getattr(exc, "message", None) or exc or type(exc).__name__)[:600]
+    """The plugin's own messages in full: one of an undo ends with where the files from before are."""
+    return getattr(exc, "message", None) or (str(exc) or type(exc).__name__)[:600]
 
 
 def undo_failed(cause: BaseException, undo: BaseException, *, path: str | os.PathLike) -> ConflictError:
@@ -261,7 +262,7 @@ def undo_failed(cause: BaseException, undo: BaseException, *, path: str | os.Pat
         needs_attention=True,
         path=os.fspath(path),
         cause=str(getattr(cause, "code", None) or type(cause).__name__),
-        undo_error=_said(undo),
+        undo_error=_said(undo)[:600],
         **({"lock": extra["lock"]} if "lock" in extra else {}),
     )
 

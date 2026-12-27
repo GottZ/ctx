@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ctx_handover.engine import exchange, filetree, gitapply
+from ctx_handover.engine import exchange, filetree, gitapply, gitops
 from ctx_handover.engine.errors import ConflictError
 from ctx_handover.tests.unit.E import test_programs_that_stay
 from ctx_handover.tests.unit.E.test_another_kind import _Kinds, _put, no_fork
@@ -212,6 +212,15 @@ def test_git_a_stop_says_where_the_files_from_before_are(trip, tmp_path, monkeyp
     assert said
 
 
+def test_where_they_are_is_not_cut_off(tmp_path):
+    """It stands at the end, and names are long."""
+    undo = ConflictError(f"{'long/' * 400}app.db has the place; the file from before is b0000001", kind="foreign")
+    told = gitops.undo_failed(ConflictError("a file appeared", kind="foreign"), undo, path=tmp_path)
+    assert "(long/long/" in told.message and "the file from before is b0000001): check that place" in told.message
+    assert len(told.details["undo_error"]) == 600
+    assert len(gitops.undo_failed(OSError("x" * 9000), undo, path=tmp_path).message) < 3000
+
+
 def test_git_a_clean_repository_has_them_in_its_commit(tmp_path):
     state = SimpleNamespace(out_state=None, tmp=None, h0="c0ffee", dest=tmp_path)
     with pytest.raises(ConflictError) as raised, gitapply._says_where(state, tmp_path / "step"):
@@ -394,6 +403,11 @@ LIES = {  # what the step had, what somebody made since: what is left, where it 
         [".app.db.ctxh-part"],
         {"app.db": "db", ".app.db.ctxh-part": MINE},
     ),
+    "a log that was copied": (
+        {"app.db": "db", "app.db-wal": "log", "slots/.app.db-wal.ctxh-part": "l", ".app.db-wal.ctxh-moved": MINE},
+        [".app.db-wal.ctxh-moved"],
+        {"app.db": "db", "app.db-wal": "log", ".app.db-wal.ctxh-moved": MINE},
+    ),
     "it had not left": (
         {"app.db": "db", "slots/.app.db.ctxh-copy": None, ".app.db.ctxh-moved": MINE},
         [".app.db.ctxh-moved"],
@@ -410,13 +424,13 @@ LIES = {  # what the step had, what somebody made since: what is left, where it 
 @pytest.mark.parametrize("case", LIES)
 def test_what_is_known_not_to_be_the_steps_is_told_of(tmp_path, case):
     before, left, after = LIES[case]
-    parts = _parts(tmp_path, "app.db")
+    parts = _parts(tmp_path, "app.db", "app.db-wal")
     for name, text in before.items():
         if text is None:
             os.link(tmp_path / "app.db", tmp_path / name)
         else:
             (tmp_path / name).write_text(text)
-    assert exchange.tidy(parts, [b"app.db"]) == [os.fsencode(tmp_path / name) for name in left]
+    assert exchange.tidy(parts, [p.path for p in parts]) == [os.fsencode(tmp_path / name) for name in left]
     files = (path for path in tmp_path.rglob("*") if path.is_file())
     assert {str(path.relative_to(tmp_path)): path.read_text() for path in files} == after
 

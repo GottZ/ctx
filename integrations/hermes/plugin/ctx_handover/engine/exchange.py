@@ -390,7 +390,8 @@ def tidy(parts: Iterable[Part], mine: Collection[bytes] | None = None) -> list[b
                     _give(gone, slot)
             if kept in left:  # ``keep``: a copy of what is in the slot
                 os.unlink(kept) if os.path.lexists(slot) else os.rename(kept, slot)
-        begun = [slot for slot in some if os.path.lexists(_copied(slot)) or os.path.lexists(_half(slot))]
+        begun = [slot for slot, name in some.items() if companions.order(name)]  # a log never waits beside its place
+        begun = [slot for slot in begun if os.path.lexists(_copied(slot)) or os.path.lexists(_half(slot))]
         # it is at its place still, under one more name: what lies beside it under another one is not of this move
         still = any(_one_file(name, there) for name in (stays, *map(_copied, begun)))
         if stays in left:  # ``_aside``, for another disk: the database itself, while it is copied
