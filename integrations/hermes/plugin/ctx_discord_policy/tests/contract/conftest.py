@@ -108,6 +108,18 @@ def hermes(tmp_path_factory) -> HermesCheckout:
     return checkout
 
 
+@pytest.fixture(autouse=True)
+def _hermes_reaper_rests():
+    """Hermes' server for its clients (``tui_gateway.server``) starts a thread when it is imported, by whichever test of this
+    process, that lives as long as the process. Every five minutes it looks for idle sessions and reads the configuration of
+    the Hermes home the environment names, which by then is another test's, and Hermes keeps a copy of a file it reads
+    (``backups/config/config.yaml.good.<time>``). A test that compares a home before and after saw that copy as its own
+    (root's CI, 2026-12-27). The gateway of a test here has no such sessions: the thread finds nothing to do."""
+    server = sys.modules.get("tui_gateway.server")
+    if server is not None:
+        server._reap_idle_sessions = lambda: None
+
+
 def forget_the_plugin() -> None:
     """Its modules go, and the timers they started with them: one that goes on imports the plugin again at its next check."""
     withdraw = sys.modules.get("dsp.managed.withdraw")

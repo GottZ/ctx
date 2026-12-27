@@ -29,6 +29,7 @@ configuration that is not written yet), ``tui_gateway.launch_profile_policy.capt
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`, :func:`dotenv_readings`: a profile's .env as the
 loader of a process's environment reads it),
 ``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
+``agent.agent_runtime_helpers.strip_think_blocks`` (:func:`visible_text`: what of a model's text Hermes sends),
 ``hermes_cli.plugins.discover_plugins`` and ``hermes_cli.plugins.get_plugin_manager`` (:func:`load_plugins`: loads a
 profile's plugins, which Hermes' gateway does with the same call),
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
@@ -3441,6 +3442,18 @@ def reference_kinds(text: str) -> Optional[list[str]]:
         return [str(ref.kind) for ref in parse_context_references(str(text or ""))]
     except Exception:
         return None
+
+
+def visible_text(text: str) -> str:
+    """``text``, which a model wrote, as Hermes sends it: without the thoughts and tool calls some models write into it
+    (``agent.agent_runtime_helpers.strip_think_blocks``, read-only; not on the published plugin API). ``text`` itself where
+    it cannot be asked."""
+    try:
+        from agent.agent_runtime_helpers import strip_think_blocks
+
+        return str(strip_think_blocks(None, text)) if "<" in text else text
+    except Exception:
+        return text
 
 
 def tag_safe_display_name(name: Any) -> Optional[str]:

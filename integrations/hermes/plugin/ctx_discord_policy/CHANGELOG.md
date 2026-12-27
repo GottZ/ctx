@@ -2,6 +2,34 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.20
+
+A member's turn is not told the gateway's home channels, and beside a home channel or an opened machine an answer goes out only if
+every request of its turn was in the plugin's hands. No setting changed, and what passed under 4.2.19 passes. As after every update: update the plugin in each profile,
+run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Security
+
+- **A member's turn is not told the gateway's home channels.** Where the member writes (server, channel, topic, name) stays. README,
+  "Safety in short". Your own turns are what they were.
+- **An answer goes out only if every request of its turn was in the plugin's hands.** Otherwise the member gets a note to try again,
+  and the log says why. This holds while a machine is opened to the agent or the gateway has a home channel.
+- What names a machine opened to the agent goes wherever it stands in the prompt.
+
+### Changed
+
+- With a home channel set, a member gets the note to try again where 4.2.19 gave it only beside an opened machine: instead of the
+  summary of a turn that used up its rounds (`agent.max_turns`), an answer cut off several times over, and Hermes' messages about a
+  failed provider or an empty answer. A member profile whose model is a mixture of agents gives no answers then.
+- A text that is cleaned before it is sent (an unclosed thought, a tool call written as text) no longer holds the answer back.
+- Short or ordinary names of a machine (`home`, `dev`) no longer take other paragraphs along: a name counts as a word of its own, and
+  two spellings of one name count once.
+- While no machine is opened, a paragraph of the profile's own `SOUL.md` stays, whatever its heading is.
+- `check-profile` prints notes about `display.show_reasoning`, a mixture of agents, and prompt texts set in the gateway's
+  environment. None of them is a finding.
+- The plugin registers the hook `pre_api_request`, in every profile but the default one.
+
 ## 4.2.19
 
 A member's turn is no longer told about the machines you opened to the agent. No setting changed, and what passed under 4.2.18

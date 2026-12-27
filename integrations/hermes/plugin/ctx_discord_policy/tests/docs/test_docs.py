@@ -42,7 +42,7 @@ def test_manifest_fields():
     assert manifest["author"] == "Jan-Stefan Janetzky"
     assert manifest["requires_hermes"].startswith(">=")
     assert set(manifest["provides_hooks"]) == {"pre_llm_call", "pre_tool_call", "transform_llm_output",
-                                               "pre_gateway_dispatch", "post_api_request"}
+                                               "pre_gateway_dispatch", "pre_api_request", "post_api_request"}
     assert manifest["provides_middleware"] == ["llm_request"]
     assert manifest["provides_tools"] == ["policy_channel_history"]
     schema = manifest["config_schema"]
@@ -298,6 +298,7 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.20": changelog[changelog.index("## 4.2.20"):changelog.index("\n## ", changelog.index("## 4.2.20"))],
         "CHANGELOG 4.2.19": changelog[changelog.index("## 4.2.19"):changelog.index("\n## ", changelog.index("## 4.2.19"))],
         "CHANGELOG 4.2.18": changelog[changelog.index("## 4.2.18"):changelog.index("\n## ", changelog.index("## 4.2.18"))],
         "CHANGELOG 4.2.17": changelog[changelog.index("## 4.2.17"):changelog.index("\n## ", changelog.index("## 4.2.17"))],
