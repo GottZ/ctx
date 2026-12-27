@@ -2385,6 +2385,57 @@ def _names(folder: Path) -> set[bytes]:
     }
 
 
+def _record(where: Path) -> bytes:
+    """Where ``exchange.claim`` writes down the databases beside which a step may have files of its own."""
+    return os.fsencode(where / "begun")
+
+
+def _claim(repo: Path, where: Path, paths: Collection[bytes], arrives: Collection[bytes] = (), **details) -> None:
+    """Nothing moves while a file has a name the step itself needs beside one of ``paths`` (``exchange.claim``)."""
+    name = exchange.claim(_record(where), os.fsencode(repo), paths, arrives)
+    if name is not None:
+        raise ConflictError(
+            f"{os.fsdecode(name)} has a name the handover needs while it moves "
+            f"{display_path(os.path.basename(exchange.meant(name)))}: move it away, then try again",
+            path=str(repo),
+            **details,
+        )
+
+
+def _release(repo: Path, where: Path) -> None:
+    """The moves of this run are done (``exchange.release``)."""
+    for name in exchange.release(_record(where), os.fsencode(repo)):
+        raise _left_over(repo, name)
+
+
+def left_elsewhere(git: Git, state: GitApplyState) -> str | None:
+    """What the user has to know when the step has ended (``exchange.elsewhere``)."""
+    return exchange.elsewhere(_record(_step_dir(git, state.dest, state)), os.fsencode(state.dest))
+
+
+def _clear(where: Path) -> None:
+    """Remove what a step kept. Not the record while there may be a file it speaks of."""
+    record = Path(os.fsdecode(_record(where)))
+    if not record.exists():
+        shutil.rmtree(where, ignore_errors=True)
+        return
+    for name in where.iterdir():
+        if name.is_dir():
+            shutil.rmtree(name, ignore_errors=True)
+        elif name != record:
+            name.unlink()
+
+
+def _left_over(repo: Path, name: bytes) -> ConflictError:
+    return ConflictError(
+        f"another version of {display_path(os.path.basename(exchange.meant(name)))}, that lay in {repo} after the "
+        f"handover had been interrupted, is {os.fsdecode(name)}: move it away, then try again",
+        kind="changed_since_handover",
+        needs_attention=True,
+        path=str(repo),
+    )
+
+
 def _tidy(repo: Path, where: Path) -> None:
     """What a step, or an inverse, that died had in its hands (``exchange.tidy``). Afterwards the folders of ``where``
     say of every database where it is. ``ConflictError`` when one was on its way and a link, or a file, has the place of
@@ -2392,6 +2443,8 @@ def _tidy(repo: Path, where: Path) -> None:
     root = os.fsencode(repo)
     names = {name: _names(where / name) for name in ("old", "new", "gone", "base")}
     meant = {name: {exchange.meant(path) for path in paths} for name, paths in names.items()}
+    mine = exchange.claimed(_record(where)).keys()  # these may have another name when none of the folders shows it
+    meant["old"] |= mine
     placed = _placed(root, set().union(*meant.values()))
     for path in sorted(exchange.meant(path) for paths in names.values() for path in paths - _held_of(paths)):
         if path not in placed:
@@ -2403,20 +2456,14 @@ def _tidy(repo: Path, where: Path) -> None:
                 needs_attention=True,
                 path=str(repo),
             )
-    left = exchange.tidy(
+    parts = (
         exchange.Part(p, os.path.join(root, p), os.path.join(os.fsencode(where / name), p))
         for name, paths in meant.items()
         for p in paths & placed
     )
+    left = exchange.tidy(parts, mine)
     for name in left:
-        at = exchange.meant(name)
-        raise ConflictError(
-            f"another version of {display_path(os.path.basename(at))}, that lay in {repo} after the handover had been "
-            f"interrupted, is {os.fsdecode(name)}: move it away, then try again",
-            kind="changed_since_handover",
-            needs_attention=True,
-            path=str(repo),
-        )
+        raise _left_over(repo, name)
 
 
 def _write_out(
@@ -2465,6 +2512,9 @@ def _exchange(
             busy = exchange.take(parts)
         except PermissionError:  # Windows: a program holds it
             busy = parts[0].path
+        except FileExistsError as exc:  # somebody made a file with one of the names it needs (``_claim``)
+            since[exchange.meant(os.fsencode(exc.filename2 or exc.filename or b"")[len(root) + 1 :])] = b""
+            break
         if busy is not None:
             since[busy] = busy
             break
@@ -2507,7 +2557,7 @@ def _lstat(path: bytes) -> os.stat_result | None:
 def _movable(repo: Path, changes: Mapping[bytes, _Change], group: Mapping[bytes, companions.Group]) -> set[bytes]:
     """The databases among ``changes`` that lie here, with all their parts (``group``: ``companions.groups``):
     ``_exchange`` replaces them, not git. Not what is no plain file on one of both sides."""
-    found = companions.databases(repo, group)
+    found = {path for path in companions.databases(repo, group) if exchange.meant(path) == path}  # (``_held``)
     plain = (*_PLAIN, b"000000")
     stay = {group[path] for path in found if changes[path].old[0] not in plain or changes[path].new[0] not in plain}
     return {path for path in found if group[path] not in stay}
@@ -2592,7 +2642,8 @@ def commit(
             if state.proven and not used and _post_state(git, state, item, repo, scratch / "resume", peer):
                 _tail(git, repo, received)
                 _set_modes(git, repo, state, after=True, again=True)
-                shutil.rmtree(where, ignore_errors=True)
+                _release(repo, where)
+                _clear(where)
                 return repo
             _step_back(git, state, item_pack, repo, scratch / "resume", peer, used)
         except Exception as exc:
@@ -2659,7 +2710,7 @@ def commit(
     late: set[companions.Group] = set()
     untouched = False
     try:
-        shutil.rmtree(where, ignore_errors=True)
+        _clear(where)
         moved = _movable(repo, changes, group)
         # what the other machine has like that and belongs to one of these goes and comes with it
         near = {p for _, partners in companions.beside(repo, sorted(moved)) for p in partners} - changes.keys()
@@ -2677,9 +2728,14 @@ def commit(
         was = {path: at for path, at in was.items() if path in moved or (path in near and group[path] not in taken)}
         if moved:
             arrives = {path: changes[path].new for path in moved if changes[path].status != b"D"}
+            untouched = True
+            _claim(repo, where, was.keys() | moved, [p for p in changes if changes[p].status != b"D"], kind="dirty")
+            untouched = False
             _write_out(git, repo, where / "new", arrives, spec, state)
             source = {**dict.fromkeys(arrives, where / "new"), **dict.fromkeys(near & was.keys(), where / "old")}
-            for rel, partner in _exchange(repo, was, where / "old", source, known, group).items():
+            since = _exchange(repo, was, where / "old", source, known, group)
+            _release(repo, where)
+            for rel, partner in since.items():
                 untouched = not _names(where / "old")  # it is all back
                 if partner:
                     raise companions.refusal(rel, partner, repo, kind="dirty")
@@ -2743,10 +2799,10 @@ def commit(
         _move_head(git, repo, item, state.head_ref_before)
         _tail(git, repo, received)
         _set_modes(git, repo, state, after=True)
-        shutil.rmtree(where, ignore_errors=True)
+        _clear(where)
     except Exception as exc:
         if untouched:
-            shutil.rmtree(where, ignore_errors=True)
+            _clear(where)
             raise
         # undo the partial change; an undo that fails (an orphaned index.lock of the killed git, …) is reported as
         # such — the caller must not take the repository for untouched
@@ -2797,7 +2853,8 @@ def _step_back(
     root, old = os.fsencode(repo), os.fsencode(where / "old")
     away = any(not exchange.same(os.path.join(old, p), os.path.join(root, p)) for p in _held(where / "old"))
     if not away and _pre_state(git, state, repo, scratch, peer):
-        shutil.rmtree(where, ignore_errors=True)
+        _release(repo, where)
+        _clear(where)
         spec, alt = _wt_spec(repo), _alt_env(state)
         if state.out_state is not None:
             _store_tree(git, repo, state.out_state.index_tree, spec, alt, state.tmp)
@@ -3140,6 +3197,8 @@ def _give_back(
     old = os.fsencode(where / "old")
     strange = (_held(where / "old") | _held(where / "gone")) - changes.keys()  # as the other machine has them
     near = _near(git, repo, base, sorted(changes), strange, **look)
+    attention = {"kind": "changed_since_handover", "needs_attention": True}
+    _claim(repo, where, {p for name in ("old", "new", "gone", "base") for p in _held(where / name)}, **attention)
     _part_from(repo, where, changes, near)
     for name in ("new", "base", "told"):
         shutil.rmtree(where / name, ignore_errors=True)
@@ -3183,6 +3242,7 @@ def _give_back(
     lacking = {p: changes[p].old for p in names - kept - near.keys() if changes[p].status != b"A"}
     if lacking:
         _write_out(git, repo, where / "base", lacking, spec, state)
+    _claim(repo, where, names, [p for p in names if changes[p].status != b"A"], **attention)
     while names:
         source = {
             p: where / ("old" if p in kept else "gone" if p in near else "base")
@@ -3192,10 +3252,12 @@ def _give_back(
         going = {p for p in names if group[p] in late}
         since = _exchange(repo, {p: was[p] for p in names}, where / "gone", source, known, group, going)
         if not since:
+            _release(repo, where)
             return opened | lent, {**done, **{p: changes[p].old for p in names}}
         stay = {group[p] for p in since}
         opened |= {p for p in names if group[p] in stay}
         names -= opened
+    _release(repo, where)
     return opened | lent, done
 
 
@@ -3392,8 +3454,9 @@ def rollback(
     *,
     partial: bool = False,
     late: Collection[companions.Group] = (),
-) -> None:
-    """Inverse of ``commit`` (DESIGN §3.4 c1 inverse); idempotent. For fresh mode ``state.dest`` must be the path
+) -> str | None:
+    """Inverse of ``commit`` (DESIGN §3.4 c1 inverse); idempotent. Returns what the user has to know.
+    For fresh mode ``state.dest`` must be the path
     ``commit`` returned. ``partial=True``: the forward step may have stopped anywhere (an exception or a crash in
     its middle); return mode then resets the work tree to the out-state from an index that holds every path of
     the received tree (``read-tree -u --reset``) instead of the two-way merge, which refuses half-updated files
@@ -3411,7 +3474,7 @@ def rollback(
         if state.partial is not None and not state.partial.exists() and state.dest.is_dir():
             os.rename(state.dest, state.partial)
             os.chmod(state.partial, 0o700)
-        return
+        return None
     repo = state.dest
     _refuse_gone(repo, True)
     refuse_orphaned_lock(git, repo)  # never run git against a locked index; the lock is the user's to remove
@@ -3451,7 +3514,8 @@ def rollback(
         _release_added(git, repo, state, kept, spec, alt, base=state.h0)
         _reset(git, repo, state, state.h0, foreign | mine | _in_use(repo, opened, foreign), spec, alt)
     _set_modes(git, repo, state, after=False, but=foreign)
-    shutil.rmtree(_step_dir(git, repo, state), ignore_errors=True)
+    told = left_elsewhere(git, state)
+    _clear(_step_dir(git, repo, state))
     cmds = []
     for name in state.planned_refs:
         old = state.old_refs.get(name)
@@ -3485,6 +3549,7 @@ def rollback(
             path=str(repo),
             count=len(saved),
         )
+    return told
 
 
 def _in_use(repo: Path, opened: set[bytes], foreign: set[bytes]) -> set[bytes]:

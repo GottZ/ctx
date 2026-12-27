@@ -1,14 +1,34 @@
 # Changelog
 
+## 0.1.18
+
+While a database is moved, the plugin gives its files second names in the folder for a moment: `.app.db.ctxh-moved`,
+`-kept`, `-copy` and `-part`.
+
+- **A file of yours with such a name is not touched any more.** The return stops before anything moves, and the message
+  names the file, also when git ignores it or when it arrives from the other machine. In 0.1.17 and before it could be
+  replaced or deleted, renamed, or the return ended with `FileExistsError`, depending on the name and on whether the
+  project and the Hermes folder (in a repository its `.git`) are on two disks. The same before a return is taken back.
+- **No second name stays in a repository after a stop.** When Hermes was stopped at one of a few moments and a folder of
+  the project was moved away and back, or when a program had the database open, one could stay in the project: git
+  showed it as a new file, and the next return went to a new folder. The plugin writes down which files it is about to
+  move before it begins, and looks beside all of them afterwards. When the folder is another one by then, a warning
+  says what may be in the one that was moved.
+- What a program wrote to a database while the plugin copied it to another disk was lost when another database had been
+  made at its place in the same moment. The backup has it now.
+- The message after an interrupted return no longer names an empty mark or half a copy as the file from before, and it
+  says that a file was changed after the handover had put it there only when the handover had put it there.
+
 ## 0.1.17
 
 - **The last copy of a database is not deleted because something else lies at its place.** Hermes was stopped while a
   database was on its way out of the project or back into it, the project or the folder was moved or removed, and a
   program made a new database of that name there. The clean-up took the new one for the one that had arrived and
   deleted what it held under a second name: the version from before was gone, and after the folder had been put back
-  the return said "ok". A second name goes only when the same file is known to lie at the place or in the backup now.
-  Otherwise it goes to the backup, and the message names it. This needed a stop at one of a few moments, most of them
-  only when the project and the Hermes folder are on two disks.
+  the return said "ok". After a stop a second name goes only when the same file is known to lie at the place or in the
+  backup now. Otherwise it goes to the backup, and the message names it. This needed a stop at one of a few moments,
+  most of them only when the project and the Hermes folder are on two disks. (Not for a file of yours that has the name
+  of a second one, and not without a stop: see 0.1.18.)
 - **A new folder where the project was** (folders without git) is not taken for the project. When the project had been
   moved after a stop and another folder made under its name, the files from before went there, some of them without a
   message. The return stops now, as it does when nothing is there. Move the new folder away and the project back, and

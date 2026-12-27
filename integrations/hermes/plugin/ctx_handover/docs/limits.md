@@ -270,21 +270,31 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   - **A receiving machine with 0.1.8 or older deletes** what the sender does not send, whatever version the sender has.
     Update the machine that gets a project back first. Until then, hand back with `--no-workspace` and copy the files
     yourself when something in the project is on the secrets list, over `max_file_mb` or ignored only on this machine.
-- **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never was
-  part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
+- **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never
+  was part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
   committed, or when it is a database, the handover ends marked `needs_attention` and the message says where that
   version lies. The same when you put something in the place of a folder since, a file or a link, wherever it leads: it
   stays, nothing is written through it, and the message asks you to move it away. Do not move or rename the project, or
   a folder in it, before Hermes has finished. The return stops when the project is not there: move it back and try
-  again. In a folder without git it also stops when another folder has its name by now. It knows the folder by its inode
-  and by the files of the return, so it cannot tell when all the other machine did was to delete files, nor when the
-  return was prepared by 0.1.16 or older: then the files from before go into the new folder. In a folder without git, a
-  folder in the project that is gone is made anew for the files from before, and the message says where; what else was
-  in it stays where you moved it. If you have made a new one of that name, they go into that one without a message; a
-  database that lies there stays, and the message names the one from before. The same mark, and nothing is changed, when
-  you committed, checked out another branch or started a merge in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the files
-  (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover
-  gc --job <id> --force` deletes them, or says which it could not delete.
+  again. In a folder without git it also stops when another folder has its name by now. It knows the folder by its
+  inode and by the files of the return, so it cannot tell when all the other machine did was to delete files, nor when
+  the return was prepared by 0.1.16 or older: then the files from before go into the new folder. The same when you
+  deleted the project instead of moving it: the file system may give the inode to the next folder that is made, and
+  that one counts as the project then. In a folder without git, a folder in the project that is gone is made anew for
+  the files from before, and the message says where; what else was in it stays where you moved it. If you have made a
+  new one of that name, they go into that one without a message; a database that lies there stays, and the message
+  names the one from before. In both kinds of project a warning says so when a second name of a database may be in the
+  folder you moved. The same mark, and nothing is changed, when you committed, checked out another branch or started a
+  merge in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the
+  files (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and
+  `/handover gc --job <id> --force` deletes them, or says which it could not delete.
+- **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
+  in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
+  `.app.db.ctxh-part` and `..app.db.ctxh-copy.ctxh-part`. In a folder without git every file has them for a moment when
+  a return is taken back. When a file of yours has one of these names, nothing is moved, and the message names it: move
+  it away and try again. Where git, or in a folder without git the plugin, saw that file when the project was handed
+  over, the project has changed then, and the return goes to a new folder. A file that gets such a name in the short
+  time while the database moves is not covered: most of these names are looked at again, not all.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor
   that such a file was deleted or is something else now; the final message names the file. A folder in its place is the
   exception when git packs something of what is in it: the folder travels then, and takes the place of the file here
