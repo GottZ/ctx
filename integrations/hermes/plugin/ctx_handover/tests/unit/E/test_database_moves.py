@@ -494,7 +494,7 @@ def test_git_an_inverse_that_dies_twice(trip, tmp_path, monkeypatch):  # noqa: F
         take(*args) if len(args[0]) > 1 else None
         raise _Dies
 
-    for where, name in ((exchange, "take"), (gitapply, "_alike")):
+    for where, name in ((exchange, "take"), (exchange, "alike")):
         with monkeypatch.context() as patch, pytest.raises(_Dies):
             patch.setattr(where, name, dies if name == "take" else lambda *a: dies([]))
             inverse()

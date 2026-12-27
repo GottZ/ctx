@@ -20,7 +20,8 @@
   gives it the same inode (ext4 does so at once). A link was, wherever it leads, and a file with the same size and time.
   The undo now goes by the time a file was made too, where the file system says it, and reads what is in the files
   before it takes them back, anew at every try: a change that kept the size and the time is noticed, also when Hermes
-  has looked at that file before. A log of yours could go in such a case.
+  has looked at that file before. A log of yours could go in such a case, and the log from before could come to lie
+  beside a database you had changed.
 - **When the undo stops at a file and how you go on:** where the return had replaced a file, and another one lies there
   now that is not known to be the one that came, the message names it and says where the file from before is. That can
   be a copy of the very same file (`cp -p`, a restored backup, a project that was copied as a whole). Move it away and

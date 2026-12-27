@@ -132,6 +132,57 @@ def test_a_database_of_the_user_and_its_log_outlast_every_try(trip, tmp_path, mo
     assert at > 5 and hers > 5
 
 
+@no_fork
+@pytest.mark.parametrize("unreadable", [False, True], ids=["changed", "cannot be read"])
+def test_the_log_from_before_does_not_go_to_a_database_somebody_changed(trip, tmp_path, monkeypatch, unreadable):  # noqa: F811
+    """The undo died when the database from before was at its place and its log not yet. The user has changed the one,
+    with its size, its time and its inode as they were, and removed the other. One that is only not readable is still
+    the one from before."""
+    monkeypatch.setattr(test_programs_that_stay, "EVERY", True)
+    here = {DB: "db, log"}
+    way, at, ended, found = _Kinds(trip, tmp_path, FOLDER, False, here, here), 0, False, 0
+    while not ended:
+        at += 1
+        t = way.ready(at)
+        db, log, was = t.a / DB, t.a / LOG, (t.a / DB).read_bytes()
+        txn = t.prepare_back()
+        ((_, forward, inverse),) = txn.commit_steps()
+        assert _run(monkeypatch, ONE, forward) is None
+        with monkeypatch.context() as patch:
+            ended = not _dies(patch, ONE, inverse, at)
+        (state,) = [item["state"] for item in txn.snapshot()["items"]]
+        slots = {Path(final): Path(slot) for final, slot in state["backups"]}
+        if db.exists() and db.read_bytes() == was and not slots[db].exists() and slots[log].exists():
+            log.unlink(missing_ok=True)
+            if unreadable:
+                assert _back(monkeypatch, ONE, t, txn, db) == (None, "") and _files(t) == way.before, at
+            else:
+                _write(db, was[:-1] + bytes([was[-1] ^ 1]), db.stat())
+                mine = db.read_bytes()
+                told, _ = _back(monkeypatch, ONE, t, txn)
+                assert told is not None and f"(it belongs to {db} as that was before: " in told, (at, told)
+                assert not log.exists() and str(slots[log]) in told, (at, told)
+                os.rename(slots[log], t.tmp / "moved")
+                assert _back(monkeypatch, ONE, t, txn) == (None, "") and db.read_bytes() == mine, at
+                assert not log.exists(), at
+            found += 1
+        shutil.rmtree(t.tmp)
+    assert found
+
+
+def test_a_database_of_which_nobody_noted_what_was_in_it_is_known_by_its_stamp(trip, tmp_path, monkeypatch):  # noqa: F811
+    """Only its log came back changed. The log from before goes back beside it."""
+    t = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db, log"}, {LOG: "there\n"}).ready(1)
+    before = _files(t)
+    txn = t.prepare_back()
+    ((_, forward, _),) = txn.commit_steps()
+    assert _run(monkeypatch, ONE, forward) is None and _files(t) != before
+    snap = txn.snapshot()
+    (state,) = [item["state"] for item in snap["items"]]
+    assert [Path(final) for final, *_ in state["partners"]] == [t.a / DB] and state["fingerprint"]["files"].pop(DB)
+    assert _again(monkeypatch, ONE, t, snap, txn.staging) is None and _files(t) == before
+
+
 @pytest.mark.parametrize("asked", [True, False], ids=["both moved", "only the database"])
 @pytest.mark.parametrize("arrived", [True, False], ids=["it came", "it was away"])
 def test_the_message_names_the_log_beside_the_database(trip, tmp_path, monkeypatch, asked, arrived):  # noqa: F811

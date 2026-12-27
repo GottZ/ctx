@@ -1938,10 +1938,12 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
     stays |= opened.keys() - before.keys()  # a program has written to that database
 
     def before_lies(final: Path) -> bool:
-        """Is the file from before at its place, or a copy of it?"""
+        """Is the file from before at its place, or a copy of it? Its inode, size and time only say so where nobody
+        knows what was in it, or where it cannot be read: somebody can have changed it and kept all three."""
+        was = from_here.get(final)
+        holds = _copy_of(final, was) if was and was[3] else None
         now = companions.stamp(final)
-        same = now is not None and now == originals.get(final)
-        return same or (final in from_here and bool(_copy_of(final, from_here[final])))
+        return holds if holds is not None else now is not None and now == originals.get(final)
 
     # a database that never left its place while its log did (0.1.12 took the log first): it has to be the same still
     behind: dict[companions.Group, set[Path]] = {}
