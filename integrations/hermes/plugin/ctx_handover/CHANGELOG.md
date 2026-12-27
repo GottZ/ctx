@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.17
+
+- **The last copy of a database is not deleted because something else lies at its place.** Hermes was stopped while a
+  database was on its way out of the project or back into it, the project or the folder was moved or removed, and a
+  program made a new database of that name there. The clean-up took the new one for the one that had arrived and
+  deleted what it held under a second name: the version from before was gone, and after the folder had been put back
+  the return said "ok". A second name goes only when the same file is known to lie at the place or in the backup now.
+  Otherwise it goes to the backup, and the message names it. This needed a stop at one of a few moments, most of them
+  only when the project and the Hermes folder are on two disks.
+- **A new folder where the project was** (folders without git) is not taken for the project. When the project had been
+  moved after a stop and another folder made under its name, the files from before went there, some of them without a
+  message. The return stops now, as it does when nothing is there. Move the new folder away and the project back, and
+  try again.
+- **A database half way out of its folder is left alone when a link has the place of the folder** (repositories), as in
+  a folder without git since 0.1.16. The message asks to move the link away.
+- When a repository was moved or renamed after a stop, taking the return back ended with `FileNotFoundError`. It stops
+  with the message that says so, as for a folder without git.
+- The log of a database that had arrived is no longer dropped, or put beside another database, when that other one was
+  made in the place of the first after a stop (folders without git).
+- When a database could not be moved (no space left, a file that is in use on Windows), a second name of it stayed in
+  the backup.
+
 ## 0.1.16
 
 - **A return can be taken back whatever has the place of a database or its folder by then.** When the other machine had
