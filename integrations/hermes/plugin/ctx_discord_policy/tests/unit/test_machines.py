@@ -160,11 +160,12 @@ def test_values_of_another_kind_in_a_row_name_nothing(tmp_path):
 
 def _request(inst, prompt=PROMPT, turn_id="t1", rows=(), number=1, trace=None, **more):
     """A request on its way, as Hermes sends it: the middleware, then ``pre_api_request`` with whom it lists as its authors."""
-    changed = hooks.make_llm_request(inst)(request={"messages": [{"role": "system", "content": prompt}, *rows]}, turn_id=turn_id,
-                                           platform="discord", **more)
+    messages = [{"role": "system", "content": prompt}, *rows]
+    changed = hooks.make_llm_request(inst)(request={"messages": messages}, turn_id=turn_id, platform="discord", **more)
     if trace is None:
         trace = [{key: changed[key] for key in ("source", "reason")}] if changed else []
-    hooks.make_pre_api_request(inst)(turn_id=turn_id, api_request_id=f"{turn_id}:api:{number}", middleware_trace=trace)
+    hooks.make_pre_api_request(inst)(turn_id=turn_id, api_request_id=f"{turn_id}:api:{number}", api_call_count=number,
+                                     request_messages=messages, middleware_trace=trace)
     return changed
 
 
@@ -428,4 +429,4 @@ def test_the_default_profile_registers_nothing_for_requests(world):  # noqa: F81
     default, member = Ctx(), Ctx()
     hooks.register(default, instance(world))
     hooks.register(member, instance(world, "members"))
-    assert set(member.names) - set(default.names) == {"llm_request", "llm_execution", "pre_api_request", "post_api_request"}
+    assert set(member.names) - set(default.names) == {"llm_request", "pre_api_request", "post_api_request", "on_stream_end"}

@@ -8,8 +8,8 @@ homepage: https://github.com/GottZ/ctx
 requires_hermes: ">=0.23.2"          # live Discord role allowlist; the contract suite runs against this release
 platforms: [linux, macos, windows]   # the test suites run on Linux only (README: What does not work)
 tags: [discord, policy, security, moderation]
-provides_hooks: [pre_llm_call, pre_tool_call, transform_llm_output, pre_gateway_dispatch, pre_api_request, post_api_request]   # the last two in every profile but the default one
-provides_middleware: [llm_request, llm_execution]   # likewise: what a member's turn asks the model, without your machines and home channels, and what came back; README, Compatibility
+provides_hooks: [pre_llm_call, pre_tool_call, transform_llm_output, pre_gateway_dispatch, pre_api_request, post_api_request, on_stream_end]   # the last three not in the default profile, on_stream_end only where members' answers are held until they are whole
+provides_middleware: [llm_request]   # likewise: what a member's turn asks the model, without your machines and home channels; README, Compatibility
 provides_tools: [policy_channel_history]
 # Plugin settings (plugins.entries.ctx_discord_policy.settings.<key>) of the profile that runs the bot. Hermes Desktop
 # renders this as the form under Settings -> Plugins -> ctx_discord_policy; the plugin's own pages hang under the

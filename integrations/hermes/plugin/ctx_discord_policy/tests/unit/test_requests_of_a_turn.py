@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import random
 import re
 
@@ -10,7 +9,6 @@ import pytest
 from fakes import gave_rule
 from unit.test_hooks import world  # noqa: F401
 from unit.test_machines import _came_back, _open, _request, _sent, members  # noqa: F401
-from unit.test_second_memory import chain
 
 from dsp.policy import hooks
 from dsp.turn import homes
@@ -37,37 +35,52 @@ PARTS = ("hello ", "there", ".", "\n", " ", "<think>", "</think>", "<tool_call>"
 
 def _turn(requests, rng, turn_id: str):
     """One turn as Hermes makes it: texts that were cut off, which the next request shows, texts that came back whole beside a tool
-    call (or a tool call without one), and the last one. ``(those since the last whole one, those Hermes joins to the answer)``."""
-    texts, pieces, whole = [], [], False
+    call (or a tool call without one), and the last one. ``(those since the last whole one, those Hermes joins to the answer)``, each
+    text as the model wrote it and as the plugin was shown it. What a stream ended with is told before the next request goes out,
+    after it, when the turn is over, or never."""
+    texts, pieces, whole, later = [], [], False, []
     for number in reversed(range(rng.randint(1, 7))):
         text = "".join(rng.choices(PARTS, k=rng.randint(1, 7)))
-        requests.went_out(turn_id, str(number), True)
-        cut_off = number and rng.random() < 0.5
+        requests.went_out(turn_id, str(number), True, number, "the text before")
+        for late in [late for late in later if rng.random() < 0.5]:
+            requests.wrote(*late)
+            later.remove(late)
+        cut_off, shown = number and rng.random() < 0.5, text
         if cut_off:
             if rng.random() < 0.7:                                          # (else nobody told what the model wrote)
-                requests.wrote(turn_id, str(number), text)
-            requests.came_back(turn_id, _visible(text).strip() if requests._turns[turn_id].wrote else text)
-            pieces.append(text)
+                shown = _visible(text).strip()
+                if rng.random() < 0.5:
+                    requests.wrote(turn_id, number, text)
+                else:
+                    later.append((turn_id, number, text))
+            requests.came_back(turn_id, shown)
+            pieces.append((text, shown))
         elif number and rng.random() < 0.3:
             requests.came_back(turn_id, "", str(number))
             continue
         else:
             requests.came_back(turn_id, text, str(number))
-            pieces += [] if number else [text]
-        texts, whole = [*([] if whole else texts), text], not cut_off
+            pieces += [] if number else [(text, text)]
+        texts, whole = [*([] if whole else texts), (text, shown)], not cut_off
+    for late in later:
+        requests.wrote(*late)
     return texts, pieces
 
 
 def test_which_answer_a_turn_can_have_is_what_the_rule_says(requests):
+    """By the texts as the model wrote them, or as the plugin was shown them."""
     rng, found = random.Random(421), {True: 0, False: 0}
     for number in range(6000):
-        texts, pieces = _turn(requests, rng, f"t{number}")
+        told = _turn(requests, rng, f"t{number}")
+        texts, pieces = ([text for text, _shown in some] for some in told)
+        shown = [[shown for _text, shown in some if shown] for some in told]
         some = texts[rng.randrange(len(texts)):]
         whole = hooks._joined(pieces)
         for answer in (_visible(whole), "".join(map(_visible, some)), "".join(some), _visible("".join(some)), whole + "box-1",
                        "".join(map(hooks._without_thoughts, some)), "".join(rng.choices(PARTS, k=3))):
             said = requests.gave(f"t{number}", answer)
-            assert (said is not None) == gave_rule.gave(texts, pieces, answer, CLEANERS), (texts, pieces, answer)
+            assert (said is not None) == any(gave_rule.gave(*these, answer, CLEANERS) for these in ((texts, pieces), shown)), \
+                (told, answer)
             assert said is None or said.split() and "".join(said.split()) == "".join(answer.split()), (said, answer)
             assert said == requests.gave(f"t{number}", "\u2003".join(answer)), (said, answer)      # (its white space says nothing)
             found[said is not None] += 1
@@ -129,9 +142,9 @@ def test_the_texts_of_a_turn_are_one_answer_only_as_pieces_of_one(requests, cut_
     assert requests.gave("t", "I look. Once more. Here it is.") == ("I look.\nOnce more.\nHere it is." if cut_off else None)
 
 
-def _cut_off(requests, number: int, wrote: str, shown: str | None = None):
-    requests.went_out("t", str(number), True)
-    requests.wrote("t", str(number), wrote)
+def _cut_off(requests, number: int, wrote: str, shown: str | None = None, after: str = ""):
+    requests.went_out("t", str(number), True, number, after)
+    requests.wrote("t", number, wrote)
     requests.came_back("t", _visible(wrote).strip() if shown is None else shown)
 
 
@@ -146,52 +159,118 @@ def test_the_pieces_of_an_answer_meet_with_the_white_space_the_model_wrote(reque
     requests.went_out("t", "9", True)
     requests.came_back("t", pieces[-1], "9")
     for answer in (reads, " ".join(reads.split()), "\u2003".join("".join(reads.split()))):
-        assert requests.gave("t", answer) == reads, answer                  # (the white space of the answer says nothing)
+        assert requests.gave("t", answer) == reads, answer                  # (compared without white space)
     assert requests.gave("t", "7" + reads) is None
 
 
-def test_what_the_model_wrote_counts_for_its_request_and_only_where_the_next_one_shows_it(requests):
-    _cut_off(requests, 0, "the key is abc \n", shown="the key is ***")     # Hermes shows it in another way: that is what counts
-    requests.went_out("t", "1", True)
-    requests.wrote("t", "0", "late\n\n")                                   # of a request that is over
-    requests.came_back("t", "late")
-    requests.went_out("t", "2", True)
-    requests.wrote("t", "2", "failed\n\n")
-    requests.went_out("t", "3", True)                                       # asked again, and nobody says what came back
-    requests.came_back("t", "failed")
-    requests.wrote("t", "3", "x\n")
-    requests.wrote("t9", "3", "x\n")                                       # and of no turn at all
-    requests.went_out("t", "4", True)
-    requests.wrote("t", "4", " whole \n")
-    requests.came_back("t", "whole", "4")                                   # a text that came back whole is there as it is
-    assert requests.gave("t", "the key is *** late failed whole") == "the key is ***\nlate\nfailed\nwhole"
-    assert not requests.gave("t", "the key is abc late failed whole") and "t9" not in requests._turns
+@pytest.mark.parametrize("wrote", ["One.\n\nOr", "One.\n\n(cut", "", "One.\n\n<b>", "one.\n\n"])
+@pytest.mark.parametrize("shown", ["One.", "One.\n\nOr so", "***"])
+def test_a_text_that_is_not_the_one_the_next_request_shows_does_not_count(requests, wrote, shown):
+    """Neither one that begins with it or that it begins with, nor nothing where the next request shows a new one."""
+    _cut_off(requests, 0, wrote, shown=shown)
+    requests.went_out("t", "1", True, 1)
+    requests.came_back("t", "Two.", "1")
+    assert requests.gave("t", f"{shown} Two.") == f"{shown}\nTwo."
+    assert requests.gave("t", "One. Or Two.") is None and (not wrote or requests.gave("t", f"{wrote} Two.") is None)
+
+
+@pytest.mark.parametrize("turn_id, number", [("t9", 0), ("t", 1), ("t", None), ("t", "0"), ("", 0), (None, None), ("t0", 0)])
+def test_what_the_model_wrote_counts_for_its_own_request_only(requests, turn_id, number):
+    for other in ("t0", "t"):
+        requests.went_out(other, "0", True, 0)
+        requests.came_back(other, "One.")
+    requests.wrote(turn_id, number, "One.\n\n")
+    requests.went_out("t", "2", True, 2)
+    requests.came_back("t", "Two.", "2")
+    assert requests.gave("t", "One. Two.") == "One.\nTwo." and "t9" not in requests._turns
+    requests.wrote("t", 0, "One.\n\n")
+    assert requests.gave("t", "One. Two.") == "One.\n\nTwo."
 
 
 def test_what_the_model_wrote_is_kept_only_while_it_can_count(requests):
-    requests.went_out("t", "0", True)
-    requests.wrote("t", "0", "One.\n")
-    assert requests._turns["t"].wrote == ("One.", "One.\n")
-    requests.came_back("t", "One.\n", "0")
-    assert requests._turns["t"].wrote is None
-    requests.went_out("t", "1", False)                                      # a turn that gets no answer: one the plugin leaves alone
-    requests.wrote("t", "1", "Two.\n")
-    assert requests._turns["t"].wrote is None
+    requests.went_out("t", "0", True, 0)
+    requests.wrote("t", 0, "One.\n")
+    assert requests._turns["t"].waiting.wrote == ["One.\n"]
+    requests.came_back("t", "One.\n", "0")                                 # it came back whole: it is there as it came
+    requests.wrote("t", 0, "One.\n")
+    (whole,) = requests._turns["t"].texts
+    assert not whole.wrote and not requests._turns["t"].sent
+    requests.went_out("t", "1", False, 1)                                   # a turn that gets no answer: one the plugin leaves alone
+    requests.wrote("t", 1, "Two.\n")
+    requests.wrote("t", 0, "One.\n")
+    assert not requests._turns["t"].sent and not requests._turns["t"].waiting.wrote and not whole.wrote
 
 
 def test_a_request_that_failed_between_two_pieces_brings_no_text_of_its_own(requests):
     """The next request shows the piece before it once more, or an answer of an earlier turn."""
-    requests.went_out("t", "0", True)
-    requests.wrote("t", "0", "")
-    requests.came_back("t", "an earlier answer")
-    _cut_off(requests, 1, "if x:\n")
+    _cut_off(requests, 0, "", shown="an earlier answer", after="an earlier answer")
+    _cut_off(requests, 1, "if x:\n", after="an earlier answer")
     for number in (2, 3):
-        _cut_off(requests, number, "", shown="if x:")
-    _cut_off(requests, 4, "  ", shown="if x:")                              # (nothing but white space: that counts)
-    requests.went_out("t", "5", True)
+        _cut_off(requests, number, "", shown="if x:", after="if x:")
+    _cut_off(requests, 4, " ", shown="if x:", after="if x:")                # (nothing but white space: that counts)
+    _cut_off(requests, 6, " ", shown="[words of Hermes']", after="if x:")
+    requests.went_out("t", "5", True, 5, "if x:")
     requests.came_back("t", "  return 1", "5")
     assert requests.gave("t", "if x: return 1") == "if x:\n    return 1"
-    assert not requests.gave("t", "an earlier answer if x: return 1") and not requests.gave("t", "if x: if x: return 1")
+    assert not requests.gave("t", "an earlier answer if x: return 1")
+
+
+@pytest.mark.parametrize("wrote", [[], [""], ["", "thrown away"], ["thrown away", ""], ["thrown away\n"]], ids=repr)
+def test_a_request_behind_which_the_next_shows_the_same_text_brings_none(requests, wrote):
+    """Whatever its streams ended with, and also where a provider does not stream."""
+    for number, text in enumerate(("One.\n\n", "Two.\n  ")):
+        _cut_off(requests, number, text, after="" if not number else "One.")
+    requests.went_out("t", "2", True, 2, "Two.")
+    for text in wrote:
+        requests.wrote("t", 2, text)
+    requests.came_back("t", "Two.")
+    requests.went_out("t", "3", True, 3, "Two.")
+    requests.came_back("t", "Three.", "3")
+    assert requests.gave("t", "One. Two. Three.") == "One.\n\nTwo.\n  Three."
+    assert requests.gave("t", "One. Two. thrown away Three.") is None
+
+
+@pytest.mark.parametrize("wrote", [["\n\n"], ["", "\n\n"], ["\n\n", ""], ["<b>", "\n\n"]], ids=repr)
+@pytest.mark.parametrize("shown", ["One.", "", "[words of Hermes']"])
+def test_a_piece_of_which_nothing_is_to_be_seen_counts_as_it_is(requests, wrote, shown):
+    """Whatever the next request shows in its place, and whatever else was told under its number."""
+    _cut_off(requests, 0, "One.")
+    requests.went_out("t", "1", True, 1, "One.")
+    for text in wrote:
+        requests.wrote("t", 1, text)
+    requests.came_back("t", shown)
+    requests.went_out("t", "2", True, 2, shown)
+    requests.came_back("t", "Two.", "2")
+    assert requests.gave("t", "One. Two.") == "One.\n\nTwo."
+
+
+def test_a_piece_of_white_space_that_is_shown_as_it_is_counts(requests):
+    for number, text in enumerate(("One.", " \n  ")):
+        requests.went_out("t", str(number), True, number)
+        requests.came_back("t", text)
+    requests.went_out("t", "2", True, 2)
+    requests.came_back("t", "Two.", "2")
+    assert requests.gave("t", "One. Two.") == "One. \n  Two."
+
+
+def test_a_request_asked_twice_brings_the_text_of_the_second_time(requests):
+    """Hermes counts both as one call of the turn: the first one failed, and nothing or a part of a text was there."""
+    _cut_off(requests, 0, "One.\n\n")
+    _cut_off(requests, 1, "", shown="One.", after="One.")
+    _cut_off(requests, 1, "Two. \n    ", after="One.")
+    requests.went_out("t", "2", True, 2, "Two.")
+    requests.came_back("t", "Three.", "2")
+    assert requests.gave("t", "One. Two. Three.") == "One.\n\nTwo. \n    Three."
+
+
+def test_a_text_that_was_there_when_its_stream_failed_counts_as_it_is_shown(requests):
+    _cut_off(requests, 0, "One.\n\n")
+    _cut_off(requests, 1, "", shown="Two", after="One.")
+    _cut_off(requests, 2, "", shown="Two", after="Two")                     # nothing new, or the same once more: nobody can say
+    requests.went_out("t", "3", True, 3, "Two")
+    requests.came_back("t", "three.", "3")
+    assert requests.gave("t", "One. Two three.") == "One.\n\nTwo\nthree."
+    assert requests.gave("t", "One. Two Two three.") == "One.\nTwo\nTwo\nthree."
 
 
 def test_an_answer_is_compared_with_its_case(requests):
@@ -203,67 +282,35 @@ def test_an_answer_is_compared_with_its_case(requests):
         assert requests.gave("t", other) is None, other
 
 
-def _answered(inst, response, monkeypatch, *, number=1, turn_id="t1", request=None):
-    """A request on its way through the middleware around it: what Hermes gets for it."""
-    monkeypatch.setattr(hooks.hermes_api, "response_text", lambda response, api_mode: response[api_mode])
-    return chain(lambda **asked: hooks.make_llm_execution(inst)(**{
-        **asked, "turn_id": turn_id, "api_request_id": f"{turn_id}:api:{number}", "api_mode": "chat"}), request, response if callable(response) else lambda _asked: response)
-
-
-class Down(Exception):
-    pass
-
-
-def _down(_asked):
-    raise Down
-
-
 SHOWN = [{"role": "assistant", "content": "if x:"}, {"role": "user", "content": "go on"}]
 
 
-@pytest.mark.parametrize("text, reads", [("if x:\n    ", "if x:\n    return 1"), ([{"type": "text", "text": "if x:\n    "}], "if x:\n    return 1"),
-                                         (None, "if x:\nreturn 1")], ids=["text", "parts", "nobody_can_say"])
-def test_a_member_reads_the_white_space_at_which_an_answer_was_cut_off(world, members, monkeypatch, text, reads):  # noqa: F811
+@pytest.mark.parametrize("texts, reads", [(["if x:\n    "], "if x:\n    return 1"), ([[{"type": "text", "text": "if x:\n    "}]], "if x:\n    return 1"),
+                                          (["", "if x:\n    "], "if x:\n    return 1"), ([], "if x:\nreturn 1"), ([None], "if x:\nreturn 1")],
+                         ids=["text", "parts", "asked_twice", "does_not_stream", "no_text"])
+@pytest.mark.parametrize("late", [False, True])
+def test_a_member_reads_the_white_space_at_which_an_answer_was_cut_off(world, members, texts, reads, late):  # noqa: F811
+    def told(texts, number):
+        for text in texts:
+            hooks.on_stream_end(turn_id="t1", iteration=number, final_text=text, finished=bool(text), session_id="s")
     _open(world.root)
     _request(members)
-    response = {"chat": text}
-    assert _answered(members, response, monkeypatch) is response
-    _request(members, number=2, rows=SHOWN)
-    with pytest.raises(Down):
-        _answered(members, _down, monkeypatch, number=2)                    # it is asked again
+    _ = late or told(texts, 1)
+    _request(members, number=2, rows=SHOWN)                                  # this one fails, and is asked again
+    _ = late or told([""] if texts else [], 2)
     _request(members, number=3, rows=SHOWN)
     _came_back(members, "return 1", number=3)
+    if late:                                                                 # both come when the turn is nearly over
+        told(texts, 1)
+        told([""] if texts else [], 2)
     assert _sent(members, "if x: return 1") == reads
 
 
-def test_a_request_goes_out_and_comes_back_whatever_becomes_of_the_note(world, members, monkeypatch):  # noqa: F811
-    noted = []
-    monkeypatch.setattr(hooks._REQUESTS, "wrote", lambda *note: noted.append(note) or 1 / 0)
-    response = {"chat": "text"}
-    assert _answered(members, response, monkeypatch) is response and not noted           # nothing a member is not told: nothing noted
-    _open(world.root)
-    assert _answered(members, response, monkeypatch) is response
-    assert noted == [("t1", "t1:api:1", ""), ("t1", "t1:api:1", "text")]
-    with pytest.raises(Down):
-        _answered(members, _down, monkeypatch)
-
-
-def test_nothing_of_a_request_stays_behind_when_it_is_over(world, members, monkeypatch):  # noqa: F811
-    class Request(dict):
-        pass
-
-    def left():
-        return sum(type(thing) is Request for thing in gc.get_objects())
-    _open(world.root)
-    gc.collect()
-    gc.disable()
-    try:
-        before = left()
-        for number in range(5):
-            _answered(members, {"chat": "text"}, monkeypatch, number=number, request=Request(messages=[]))
-        assert left() == before
-    finally:
-        gc.enable()
+def test_the_end_of_a_stream_nobody_waits_for_leaves_nothing(world, members):  # noqa: F811
+    _request(members, "You are helpful.")                                    # nothing a member is not told: nothing is remembered
+    hooks.on_stream_end(turn_id="t1", iteration=1, final_text="text")
+    hooks.on_stream_end()
+    assert not hooks._REQUESTS._turns
 
 
 INTERRUPTED = "Operation interrupted: waiting for model response (12.3s elapsed)."          # the contract suite asks Hermes

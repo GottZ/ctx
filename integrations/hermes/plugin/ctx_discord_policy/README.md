@@ -1615,8 +1615,9 @@ Tested on Linux only.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or module,
   and listens on nothing of Hermes'. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
   `pre_llm_call`, `pre_tool_call` and `transform_llm_output` (each profile's copy all four; Hermes asks the plugins
-  of the profile a message is routed to), in every profile but the default one also the middleware `llm_request` and
-  `llm_execution` and the hooks `pre_api_request` and `post_api_request` (next points), the tool `policy_channel_history`
+  of the profile a message is routed to), in every profile but the default one also the `llm_request` middleware and the hooks
+  `pre_api_request` and `post_api_request` (next points), in the profiles whose answers it holds until they are whole (a member
+  profile's) also the hook `on_stream_end`, which only listens, the tool `policy_channel_history`
   (on Hermes 0.23.2 and 0.23.5, whose `register_tool` has no `default_platforms`, only in a profile whose Discord
   toolsets name it), a CLI command, a Discord platform handler and read-only RPC methods. The platform handler works
   on the discord.py client Hermes hands it, no Hermes object: `/policy` on the bot's command tree with its buttons
@@ -1652,7 +1653,9 @@ Tested on Linux only.
   That is so while a machine is opened to the agent, the gateway has a home channel on any platform, or a platform beside
   Discord is connected; `check-profile` says for a member profile whether it is so, and why (by the files, not by the
   running gateway). The answer has to be, word for word, what the model said to one of the requests, or the pieces of a
-  long one, and goes out as that text came back, new lines and indentation included; otherwise the member gets a note to
+  long one, and goes out as that text came back, new lines and indentation included (where two pieces of a long one meet the
+  plugin has them from `on_stream_end`: with a provider that does not stream, or with `model.streaming: false`, one new line
+  stands there, or the white space the second one begins with); otherwise the member gets a note to
   try again ("This answer could not be completed. ..."), and the log says why. The note comes instead of
   - the summary at the end of a turn that used up its rounds (`agent.max_turns`),
   - every answer of a mixture of agents,

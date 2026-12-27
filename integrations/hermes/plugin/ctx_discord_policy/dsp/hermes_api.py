@@ -3470,17 +3470,6 @@ def visible_text(text: str) -> str:
         return text
 
 
-def response_text(response: Any, api_mode: str) -> Any:
-    """What the model wrote in ``response`` ("": nothing), as Hermes reads it from an answer of that kind (``agent.transports``, on
-    the published plugin API); None where it cannot be asked."""
-    try:
-        from agent.transports import get_transport
-
-        return get_transport(api_mode).normalize_response(response).content or ""
-    except Exception:
-        return None
-
-
 def tag_safe_display_name(name: Any) -> Optional[str]:
     """``name`` as Hermes puts a sender's display name into a shared session's ``[name]`` label
     (``gateway.platforms.helpers.tag_safe_display_name``, on the published plugin API: one line, shortened, ``[``,

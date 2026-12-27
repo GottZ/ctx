@@ -42,8 +42,8 @@ def test_manifest_fields():
     assert manifest["author"] == "Jan-Stefan Janetzky"
     assert manifest["requires_hermes"].startswith(">=")
     assert set(manifest["provides_hooks"]) == {"pre_llm_call", "pre_tool_call", "transform_llm_output",
-                                               "pre_gateway_dispatch", "pre_api_request", "post_api_request"}
-    assert manifest["provides_middleware"] == ["llm_request", "llm_execution"]
+                                               "pre_gateway_dispatch", "pre_api_request", "post_api_request", "on_stream_end"}
+    assert manifest["provides_middleware"] == ["llm_request"]
     assert manifest["provides_tools"] == ["policy_channel_history"]
     schema = manifest["config_schema"]
     # #268: Hermes' form edits a ``list`` field as JSON; without a type the list setting is a text field
@@ -157,8 +157,9 @@ def test_readme_names_every_public_registration_and_no_change_to_hermes():
     finally:
         sys.path.remove(str(ROOT))
     member = Instance(plugin_id="ctx_discord_policy", profile="members", home=ROOT, root=ROOT)
+    manifest = _load_yaml((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
     section = " ".join(_readme_section("Safety in short").split())
-    for name in [*hook_names(member), "llm_request", "llm_execution"]:
+    for name in {*hook_names(member), *manifest["provides_hooks"], *manifest["provides_middleware"]}:
         assert f"`{name}`" in section, name
     assert "`policy_channel_history`" in section and "No Hermes code is changed" in section
     assert "sys.modules" not in _runtime_sources()      # Hermes' own core-override lint: tests/contract/test_lint.py

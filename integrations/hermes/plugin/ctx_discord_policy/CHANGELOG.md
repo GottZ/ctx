@@ -5,22 +5,26 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 ## 4.2.22
 
 Where the pieces of a long answer meet, a member reads the new lines, spaces and indentation the model wrote there. No setting
-changed, and what passed under 4.2.21 passes. As after every update: update the plugin in each profile, run `check-profile` for each
-member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+changed, and every answer that passed under 4.2.21 passes. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
 
 ### Fixed
 
 - **A long answer that came in pieces keeps its lines and its indentation where two pieces meet.** With 4.2.21 a line of code or of a
   list could land behind the line before it or lose its indentation there, an empty line could be lost, and a space could become a
   new line. That was so only where an answer goes out only if every request of its turn was in the plugin's hands (README, "Safety in
-  short"). Where the model wrote no white space between two pieces, one new line stands between them, as before. So it does with
-  the Responses API (`codex_responses`), whose texts are read without the white space at their ends.
-- Such an answer also goes out where a thought written into the text (`<think>`) begins in one piece and ends in the next one.
+  short"). Where the model wrote no white space between two pieces, one new line stands between them, as before. With a provider
+  that does not stream, with `model.streaming: false` and with the Responses API (`codex_responses`) the pieces meet as with 4.2.21.
+- Three kinds of such an answer now go out where the member got the note to try again: one in which a thought written into the text
+  (`<think>`) begins in one piece and ends in the next one, one with a request that failed and was sent again behind two or more
+  pieces, and one with a piece of nothing but white space.
 
 ### Changed
 
-- The plugin registers the middleware `llm_execution` beside `llm_request`, in every profile but the default one. It reads what came
-  back for a request of a member's turn, and changes neither the request nor what came back.
+- In the profiles whose answers the plugin holds until they are whole (a member profile's) it also registers the hook
+  `on_stream_end`. It only listens: it notes, for a member's turn in which there is something to keep back, what the model wrote for
+  a request. In your own profiles nothing is registered for it.
 
 ## 4.2.21
 
