@@ -43,9 +43,9 @@ def _loaded(hermes, tmp_path, monkeypatch):
     return w
 
 
-def _asked(w, home, srv, *, text="which machines do you know?", rounds=None, member=True, context=None):
+def _asked(w, home, srv, *, text="which machines do you know?", rounds=None, member=True, context=None, during=None):
     """``(what the turn answered, the prompt Hermes built, what the model was sent)`` of one Discord turn in ``home``;
-    ``context``: what the gateway tells the turn beside its prompt."""
+    ``context``: what the gateway tells the turn beside its prompt; ``during``: a list the agent is put into."""
     from gateway.run import _profile_runtime_scope
     from gateway.session_context import clear_session_vars, set_session_vars
 
@@ -58,6 +58,8 @@ def _asked(w, home, srv, *, text="which machines do you know?", rounds=None, mem
         agent = _session_agent(home, srv, kwargs)
     gateway_says(w.runner)                                               # (the plugin was loaded anew for the turn's tools)
     agent.ephemeral_system_prompt = context
+    if during is not None:
+        during.append(agent)
     if rounds:
         agent.max_iterations = rounds
         agent.iteration_budget.max_total = rounds

@@ -2,11 +2,11 @@
 
 A member's turn has no tool that could deliver anywhere, and where it answers stands above these lists. So they go from the
 system text of each request, at the same place as the machines (``dsp.turn.machines``); without a home channel and with no
-platform but Discord they say nothing and stay.
+platform but Discord they say nothing and stay. (:func:`beside`: what a configuration has of the two.)
 
 Which home channels there are, the running gateway says: Hermes hands it to ``pre_gateway_dispatch`` with every message
 (:func:`note`). With them a line that names one is found under any label, and an answer to a request the plugin did not have
-in its hands is withheld (``dsp.policy.hooks.untold``).
+in its hands is withheld (``dsp.policy.hooks.told``).
 """
 
 from __future__ import annotations
@@ -37,10 +37,20 @@ def note(gateway: Any) -> None:
     if gateway is None:                                         # Hermes did not say: what was known stays
         return
     try:
-        _KNOWN = [Home(str(getattr(platform, "value", platform)), str(home.chat_id or ""), str(home.name or ""))
-                  for platform, settings in gateway.config.platforms.items() if (home := settings.home_channel)]
+        _KNOWN = _of(gateway.config)
     except Exception:  # noqa: BLE001 -- another Hermes: then nobody can say
         _KNOWN = None
+
+
+def _of(config: Any) -> list[Home]:
+    return [Home(str(getattr(platform, "value", platform)), str(home.chat_id or ""), str(home.name or ""))
+            for platform, settings in config.platforms.items() if (home := settings.home_channel)]
+
+
+def beside(config: Any) -> tuple[list[str], list[str]]:
+    """The platforms with a home channel, and those connected beside Discord, by a configuration of the gateway."""
+    return (sorted({home.platform for home in _of(config)}),
+            sorted({str(getattr(platform, "value", platform)) for platform in config.get_connected_platforms()} - {"discord", "local"}))
 
 
 def known() -> Optional[list[Home]]:
@@ -90,4 +100,4 @@ def without(request: Mapping[str, Any], here: frozenset[str]) -> dict[str, Any]:
     return machines.system_text(request, lambda text: _lines(text, homes))
 
 
-__all__ = ["CONNECTED", "DELIVERY", "HOMES", "TARGETS", "Home", "known", "note", "without"]
+__all__ = ["CONNECTED", "DELIVERY", "HOMES", "TARGETS", "Home", "beside", "known", "note", "without"]
