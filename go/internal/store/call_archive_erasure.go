@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -110,8 +109,21 @@ func CheckAsOf(ctx context.Context, q pgxdb.Rower, asOf *time.Time) error {
 	return nil
 }
 
-func newArchiveDeletion(reason, tenantID string, stamp AuditStamp) archiveDeletion {
-	return archiveDeletion{id: uuid.Must(uuid.NewV7()).String(), reason: reason, tenantID: tenantID, stamp: stamp}
+// ClockID is a new id whose time (uuidv7) is of the clock of the database. The id of a
+// deletion says since when it is at work, and the one of a file when its packing began.
+// Both are held against times that the database gave (ArchiveOrdersSince, fileBegun), and
+// the clock of ctxd can be ahead of its clock, or behind.
+func ClockID(ctx context.Context, q pgxdb.Rower) (id string, err error) {
+	if err := q.QueryRow(ctx, `SELECT uuidv7()::text`).Scan(&id); err != nil {
+		return "", fmt.Errorf("store: an id of the database: %w", err)
+	}
+	return id, nil
+}
+
+// newArchiveDeletion is a deletion that is at work from now on.
+func newArchiveDeletion(ctx context.Context, q pgxdb.Rower, reason, tenantID string, stamp AuditStamp) (archiveDeletion, error) {
+	id, err := ClockID(ctx, q)
+	return archiveDeletion{id: id, reason: reason, tenantID: tenantID, stamp: stamp}, err
 }
 
 // haveErasures: the schema has the orders (from migration 216 on). Tests of

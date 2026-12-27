@@ -697,7 +697,8 @@ func (h *held) decide(ctx context.Context, q pgxdb.Querier, by AdoptRequest) (v 
 	return v, nil
 }
 
-// begun is when the packing of an archive began: its id is of that moment.
+// begun is when the packing of an archive began: its id is of that moment, by the clock of
+// the database that it was packed from (store.ClockID), or of a ctxd before that.
 func begun(archive string) time.Time {
 	id, err := uuid.Parse(archive)
 	if err != nil || id.Version() != 7 {

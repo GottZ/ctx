@@ -148,7 +148,7 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, gen
 //
 //   - one that was given after since, for a time after it: what it takes was there for it
 //   - one that was given after since by a deletion that was at work by then, which its id
-//     says, by the clock of its ctxd. A purge of a whole scope names the time it counted at
+//     says. A purge of a whole scope names the time it counted at
 //     and gives its order when its blocks are gone, so a file that was read meanwhile lies
 //     between the two
 //   - one that names the file in the catalog, whatever its times are: it deleted beside it

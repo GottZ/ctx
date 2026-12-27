@@ -886,7 +886,10 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 		return fmt.Errorf("store: prune tenant scopes: %w", err)
 	}
 	scopes = sortedScopes(scopes)
-	d := newArchiveDeletion("tenant_delete", tenantID, stamp)
+	d, err := newArchiveDeletion(ctx, pool, "tenant_delete", tenantID, stamp)
+	if err != nil {
+		return err
+	}
 	d.upTo = upTo
 	// 7b + 7, before every data pass (issue #555): the key step — HARD-delete
 	// the tenant's model keys and model consumers (7b, see above), then its
