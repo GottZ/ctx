@@ -92,6 +92,30 @@ def test_a_project_that_was_copied_as_a_whole(trip, tmp_path, monkeypatch, disk,
     assert at > 5 and asked > 5
 
 
+def test_the_undo_asks_only_for_what_is_in_its_way(trip, tmp_path, monkeypatch):  # noqa: F811
+    """First for what lies at the place of a file from before, then for the log beside which the database from before
+    cannot go back, and never for another new file."""
+    t = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db"}, {DB: "db, log", "d/new.txt": "new\n"}).ready(1)
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    assert _run(monkeypatch, ONE, forward) is None
+    os.rename(t.a, t.tmp / "copied")
+    shutil.copytree(t.tmp / "copied", t.a, symlinks=True)
+    db, log, new = t.a / DB, t.a / LOG, t.a / "d/new.txt"
+    told = _run(monkeypatch, ONE, inverse) or ""
+    assert f"{db} was changed after" in told and "move" not in told
+    assert f"{log}, {new} hold what came" in told and "they stay (delete them if" in told
+    db.unlink()
+    (t.a / "w.txt").unlink()
+    told = _run(monkeypatch, ONE, inverse) or ""
+    asks, says = told.index(f"{log} holds what came"), told.index(f"{new} holds what came")
+    assert "it stays (move it away, then try again), and the file from before is" in told[asks:says], told
+    assert "it stays (delete it if you do not want it)" in told[says:] and "nothing lies" not in told, told
+    assert not db.exists()
+    log.unlink()
+    assert _run(monkeypatch, ONE, inverse) is None and db.exists() and new.exists()
+
+
 @pytest.mark.parametrize("way", ["mirror", "the folder", "the project"])
 @pytest.mark.parametrize("disk", [ONE, NONE])
 def test_the_files_the_user_brought_here_instead_stay(trip, tmp_path, monkeypatch, way, disk):  # noqa: F811
@@ -301,8 +325,10 @@ def test_a_return_does_not_go_on_over_a_file_with_the_inode_of_the_one_before(tr
 
 
 @no_fork
-def test_a_file_that_was_changed_beside_its_copy_is_not_removed(trip, tmp_path, monkeypatch):  # noqa: F811
-    """Two disks, stopped when the copy was made and the file had not gone yet. Its size and its time are the same."""
+@pytest.mark.parametrize("changed", [True, False])
+def test_a_file_that_was_changed_beside_its_copy_is_not_removed(trip, tmp_path, monkeypatch, changed):  # noqa: F811
+    """Two disks, stopped when the copy was made and the file had not gone yet. Its size and its time are the same. When
+    nobody has changed it the return goes on."""
     monkeypatch.setattr(test_programs_that_stay, "EVERY", True)
     way, at, ended, found = _Kinds(trip, tmp_path, FOLDER, False, HERE, THERE), 0, False, 0
     while not ended:
@@ -315,14 +341,19 @@ def test_a_file_that_was_changed_beside_its_copy_is_not_removed(trip, tmp_path, 
         snap, file = txn.snapshot(), t.a / "d/f"
         (state,) = [item["state"] for item in snap["items"]]
         if file.exists() and file.read_text() == "here\n" and os.path.exists(dict(state["backups"])[str(file)]):
+            found += 1
             since = file.stat().st_mtime_ns
+            if not changed:
+                assert _again(monkeypatch, TWO, t, snap, txn.staging, "forward") is None
+                assert file.read_text() == "there\n"
+                shutil.rmtree(t.tmp)
+                continue
             file.write_text("mine\n")
             os.utime(file, ns=(since, since))
             assert "it stays" in (_again(monkeypatch, TWO, t, snap, txn.staging, "forward") or "")
             assert file.read_text() == "mine\n"
             assert _again_until_it_ends(monkeypatch, TWO, t, snap, txn.staging) == [file]
             assert file.read_text() == "here\n"
-            found += 1
         shutil.rmtree(t.tmp)
     assert found
 
