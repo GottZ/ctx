@@ -18,9 +18,21 @@ import (
 
 // TestMigration217WayBack: the command of docs/operations.md takes a database
 // from 217 to the schema of one at 216, and the next start takes it to 217
-// again.
+// again. The plan clause of both functions comes and goes with 217, and the
+// contract reports a function that lost it: the hash it compares is that of
+// pg_get_functiondef, which prints the clause.
 func TestMigration217WayBack(t *testing.T) {
 	ctx := context.Background()
+	wantClauses := func(pool *pgxpool.Pool, when string, want int) {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_proc WHERE proname IN ('ctx_rrf', 'ctx_rrf_arms') AND proconfig = '{plan_cache_mode=force_custom_plan}'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != want {
+			t.Errorf("%s: %d of the two functions carry the plan clause, want %d", when, n, want)
+		}
+	}
 	wayBack := wayBack217(t)
 	schema := func(pool *pgxpool.Pool) string {
 		t.Helper()
@@ -46,6 +58,7 @@ func TestMigration217WayBack(t *testing.T) {
 	if schema(pool) == want {
 		t.Fatal("217 changes nothing the contract reads")
 	}
+	wantClauses(pool, "at 217", 2)
 	for range 2 { // a second run of it finds nothing to do
 		if _, err := pool.Exec(ctx, wayBack); err != nil {
 			t.Fatalf("way back: %v", err)
@@ -54,6 +67,7 @@ func TestMigration217WayBack(t *testing.T) {
 	if got := schema(pool); got != want {
 		t.Errorf("the schema after the way back is not 216's:\n%s", firstDifference(got, want))
 	}
+	wantClauses(pool, "after the way back", 0)
 
 	if err := store.RunMigrations(ctx, pool); err != nil {
 		t.Fatalf("217 again: %v", err)
@@ -63,6 +77,18 @@ func TestMigration217WayBack(t *testing.T) {
 	}
 	if report, err := Check(ctx, pool); err != nil || report.Status != StatusOK {
 		t.Errorf("217 again: %s, %+v, %v", report.Status, report.Drifts, err)
+	}
+	wantClauses(pool, "at 217 again", 2)
+
+	if _, err := pool.Exec(ctx, `DO $$ BEGIN EXECUTE 'ALTER FUNCTION ' || (SELECT oid::regprocedure FROM pg_proc WHERE proname = 'ctx_rrf') || ' RESET plan_cache_mode'; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Check(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Drifts) != 1 || report.Drifts[0].Class != ClassDefinitionDrift || !strings.HasPrefix(report.Drifts[0].Object, "function:ctx_rrf(") {
+		t.Errorf("ctx_rrf without its plan clause: %s, %+v, want one definition drift of the function", report.Status, report.Drifts)
 	}
 }
 

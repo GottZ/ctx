@@ -3,7 +3,7 @@
   "generated_against": {
     "migration_max": 217,
     "migration_count": 105,
-    "migration_chain_sha256": "c0ab19a9f1fe3069f031d224678314aa713436a7251d642313ac86cf5ff55a86",
+    "migration_chain_sha256": "7104f3626690cd1f52f496bdeafcacb3f7d4b1c5222483494796eb3042503ed4",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -8548,10 +8548,10 @@
       "src_hash": "77d45df5527e257664bbb72a5ed5fd698b04c4718185b07da76be131964dd737"
     },
     "ctx_rrf(p_embedding halfvec, p_query text, p_query_spaced text, p_scopes text[], p_category text, p_tags text[], p_limit integer, p_temporal text, p_query_or text, p_types_visible text[], p_damped_types text[], p_damped_factors double precision[], p_categories_exclude text[], p_types_exclude text[], p_granted_block_ids uuid[], p_semantic_mode text, p_scan_tuples integer, p_exact_cap integer)": {
-      "src_hash": "843103cf8e07982892a51ab404bdc1c0bca1ccd14add32f2b745ce0d096af466"
+      "src_hash": "15d1a01fc08976982a4d324a1d3bd6d305dd73ee746b93df7da03b290a3e9baa"
     },
     "ctx_rrf_arms(p_embedding halfvec, p_query text, p_query_spaced text, p_scopes text[], p_category text, p_tags text[], p_limit integer, p_temporal text, p_query_or text, p_types_visible text[], p_damped_types text[], p_damped_factors double precision[], p_categories_exclude text[], p_types_exclude text[], p_granted_block_ids uuid[], p_semantic_mode text, p_scan_tuples integer, p_exact_cap integer, p_cap_semantic integer, p_cap_fts_de integer, p_cap_fts_en integer, p_cap_trigram integer, p_trgm_threshold double precision)": {
-      "src_hash": "9a56978f33dc7cc5246741f5958cd1e58a8aab139ae4dbee063e9bd5dae0ca3c"
+      "src_hash": "84d1a388369bbd31adade0bf6d1efa8f3e12fe74a56538ae1129497504fe91cb"
     },
     "hist_add(a bigint[], b bigint[])": {
       "src_hash": "5731502fcc7477dbba23b988180051f4cf97802217dbb6faf506cb49bd53e30a"

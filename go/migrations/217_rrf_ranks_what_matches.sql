@@ -1,6 +1,7 @@
 -- =============================================================================
 -- 217_rrf_ranks_what_matches.sql — the full-text arms of ctx_rrf and
--- ctx_rrf_arms rank the question only where it matches
+-- ctx_rrf_arms rank the question only where it matches, and every call of the
+-- two functions is planned with its own arguments
 -- Part of ctx by GottZ (https://github.com/GottZ/ctx)
 -- =============================================================================
 -- The defect (issue #950, point 3). With a date text (p_temporal) or an OR
@@ -21,7 +22,9 @@
 --   * where the spaced form is the question, a question without a hyphen, its
 --     rank was the same number twice in one GREATEST; it is computed once
 --     (v_spaced_differs).
--- Rows, their order and every value stay (TestMigration217AnswersAsBefore).
+-- Under one plan every row and every value stay, and ctx_rrf returns its rows
+-- in the order it did. ctx_rrf_arms has no ORDER BY and promises no order: its
+-- rows may arrive in another one (TestMigration217AnswersAsBefore).
 --
 -- NOT CHANGED: the ranks of the date text and of the OR text. They come from
 -- websearch_to_tsquery, whose text may negate a word, and under a negation
@@ -38,37 +41,72 @@
 --   1,700 characters              2,836 ->  170 ms      106 -> 109 ms
 --   one word, in 2,676 blocks       150 ->  144 ms      100 ->  84 ms
 --   one compound with a hyphen      148 ->  149 ms       70 ->  69 ms
--- The test costs about half a rank of one word: both unpack the vector. Where
--- every block matches it is paid for by the rank of the spaced form that is no
--- longer computed twice.
--- WHAT STAYS: from the sixth call on a connection PostgreSQL may keep one
--- plan for all calls. In that plan the question is parsed anew for each block
--- and each expression, and the fix takes away about half: 1,700 characters
--- with a date went from 10.0 to 5.8 s there. The condition of the arms is
--- left as it is, so that the estimate of that plan, which decides whether a
--- connection keeps it, moves by 2 of 2,986 points only.
+-- The test costs about half a rank of one word: both unpack the vector. In a
+-- question without a hyphen or dash the rank of the spaced form, no longer
+-- computed twice, pays for it. Where the two forms differ and nearly every
+-- block of the arm matches both, nothing does: two frequent words with a dash
+-- between them and a date, 176 -> 191 ms on this store, 259 -> 340 ms for a
+-- comparable case on another one of 3,000 blocks.
+--
+-- A PLAN FOR EACH CALL: SET plan_cache_mode = force_custom_plan on both
+-- functions. PL/pgSQL keeps the statements of a function per connection. From
+-- the sixth call on PostgreSQL may run them on one plan for all calls, if it
+-- prices that plan below the mean of the plans so far and the planning. That
+-- plan knows no argument: the question is parsed anew for each block and each
+-- expression, and the titles of the scope are sorted instead of read from
+-- their index. On the store above a connection changed to it with its sixth
+-- long question. 1,700 characters, the seventh to twelfth call:
+--                                   with a date         without
+--   147                               9.3 s              0.81 s
+--   the ranks above alone             5.7 s              0.76 s
+--   with the clause                   0.22 s             0.13 s
+-- The clause costs the planning of each call: 3 ms for a short question, 4 to
+-- 5 ms for one of 1,700 characters, at 3,000 and at 24,000 blocks; setting and
+-- resetting the value does not show. It holds for the call alone: the caller's
+-- plan_cache_mode is back after it, hnsw.ef_search as the caller set it is
+-- in force inside, and hnsw.iterative_scan, which the ann arm sets for the
+-- transaction, still outlives the call
+-- (TestRRFFunctionsPlanClauseLeavesTheTransactionAlone).
+-- Why here: the setting of a role or a database would reach every statement
+-- of ctx, and EXECUTE ... USING, planned per call as well, would turn the
+-- body into a string. Holding the parsed question in variables makes the one
+-- plan look cheaper, so that more connections keep it.
+-- CREATE OR REPLACE FUNCTION without the clause takes it away: a later file
+-- that replaces one of the two functions carries it on
+-- (TestRRFFunctionsPlanEachCall fails otherwise).
+--
+-- WHICH NEIGHBOURS THE ANN ARM FINDS. The one plan reads the vectors of the
+-- scope and sorts them, which finds the exact neighbours. A planned call reads
+-- the HNSW index where that is priced lower, at the depth of hnsw.ef_search.
+-- PostgreSQL kept the one plan in stores of up to about 6,000 blocks, and in
+-- none of 7,500 or more. So in a small store a connection that would have
+-- changed to it answers in ann mode as its first five calls did, and as every
+-- call in a larger store does. The exact mode answers the same under every
+-- plan. The recall that was measured: docs/operations.md, "Migration 217".
 --
 -- LOCKS. CREATE OR REPLACE FUNCTION writes two pg_proc rows and takes no lock
--- on a table; oids, parameters, defaults and privileges stay. The file goes
--- through beside a transaction that has run both functions, and that
--- transaction goes on (TestMigration217ReplacesBothInPlace).
+-- on a table; oids, parameters, defaults and privileges stay, the plan clause
+-- is new. The file goes through beside a transaction that has run both
+-- functions, and that transaction goes on (TestMigration217ReplacesBothInPlace).
 --
--- OLDER BINARY. It calls both functions with the same parameters and gets the
--- same rows. Its schema-contract check finds _migrations:217 without an
--- embedded file (breaking) and other bodies of the two functions: in mode warn
--- (the default) it starts and /health reports schema_contract attention; in
--- mode enforce it refuses to start until the way back below.
+-- OLDER BINARY. It calls both functions with the same parameters, gets the
+-- same answers as this release and the plan for each call with them: the clause
+-- is the function's, not the caller's. Its schema-contract check finds
+-- _migrations:217 without an embedded file (breaking) and other definitions of
+-- the two functions (param; pg_get_functiondef prints the clause): in mode
+-- warn (the default) it starts and /health reports schema_contract attention;
+-- in mode enforce it refuses to start until the way back below.
 --
 -- WAY BACK (forward-only tree; to undo temporarily): stop every instance of a
 -- release that embeds this file, run 147_fts_tiebreak.sql once more (it holds
--- the two functions and nothing else), then
+-- the two functions and nothing else, and takes the plan clause away), then
 -- DELETE FROM _migrations WHERE version = 217, and only then start the older
 -- image.
 --
 -- The two bodies below are the ones of 147 word for word but for the lines
--- marked (217) and the ranks of the question. No table, column, index or
--- trigger changes. Idempotent, forward-only. Registration by the runner
--- (store.RunMigrations).
+-- marked (217), the plan clause among them, and the ranks of the question. No
+-- table, column, index or trigger changes. Idempotent, forward-only.
+-- Registration by the runner (store.RunMigrations).
 -- =============================================================================
 
 SET LOCAL lock_timeout = '3s';
@@ -105,7 +143,9 @@ CREATE OR REPLACE FUNCTION ctx_rrf(
     scope       VARCHAR(50),
     updated_at  TIMESTAMPTZ,
     type_name   TEXT
-) LANGUAGE plpgsql AS $$
+) LANGUAGE plpgsql
+  SET plan_cache_mode = force_custom_plan   -- (217) a plan for each call, see the header
+AS $$
 DECLARE
     v_n BIGINT;
     -- (217) Without a date text and an OR text every full-text candidate
@@ -458,7 +498,9 @@ CREATE OR REPLACE FUNCTION ctx_rrf_arms(
     type_factor     DOUBLE PRECISION,  -- bereits COALESCEd wie in der Fusion
     type_name       TEXT               -- M-W1: Generation 3. Registry-Klassifikation,
                                        -- kein Inhalt; type_factor ist nicht injektiv
-) LANGUAGE plpgsql AS $$
+) LANGUAGE plpgsql
+  SET plan_cache_mode = force_custom_plan   -- (217) a plan for each call, see the header
+AS $$
 DECLARE
     v_n BIGINT;
     -- (217) Without a date text and an OR text every full-text candidate

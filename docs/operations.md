@@ -4435,7 +4435,7 @@ COMMIT;
 
 ### Migration 217: a search ranks the question only where it matches
 
-Issue #950. `ctx_rrf` and `ctx_rrf_arms` get new bodies; no table, index or setting changes, and every search answers with the same rows, in the same order, with the same values. Nothing has to be done before or after the upgrade.
+Issue #950. `ctx_rrf` and `ctx_rrf_arms` get new bodies and a plan clause; no table, index or setting changes, and nothing has to be done before or after the upgrade. Under one plan every search answers with the same rows and values, and `ctx_rrf` in the same order. What the plan clause changes in a small store is told below ("Which neighbours").
 
 With a date in the question a full-text arm takes every block that holds the date or its month, whether it matches the question or not. Until 217 it ranked each of them against all words of the question. That rank is 0 for a block without one of the words, and finding the 0 took longer with every word. Since 217 the rank is computed only for a block that matches ([architecture](architecture.md), "Migration 217").
 
@@ -4449,11 +4449,45 @@ With a date in the question a full-text arm takes every block that holds the dat
 | one word that 2,676 of the blocks hold | 150 ms | 144 ms | 100 ms | 84 ms |
 | one compound with a hyphen | 148 ms | 149 ms | 70 ms | 69 ms |
 
-**What stays.** From the sixth call on a connection PostgreSQL may keep one plan for all calls (`plan_cache_mode` `auto`). In that plan the question is parsed anew for each block, and a long question stays expensive: 1,700 characters with a date took 10.0 s before and 5.8 s since, and 1.0 s without a date in both. Which plan a connection gets hangs on the statistics and on the first five questions; 217 moves the estimate of that plan by 2 of 2,986 points.
+One kind of question gets dearer: two words that nearly every block holds, with a dash between them, and a date. The question and its spaced form then differ as texts, both are tested and both are ranked: 176 ms before and 191 ms since on this store, 259 and 340 ms for a comparable case on another one of 3,000 blocks.
 
-**Locks and older binaries.** `CREATE OR REPLACE FUNCTION` takes no table lock and keeps both functions' oids, parameters, defaults and privileges; the file goes through beside a transaction that has run them (`TestMigration217ReplacesBothInPlace`). An older release beside this schema gets the same answers. Its schema contract reports `_migrations:217` without an embedded file and the two bodies: in `contract.mode` `enforce` it does not start here before the way back below, in `warn` it logs them.
+**A plan for each call.** From the sixth call on a connection PostgreSQL may keep one plan for all calls of a function's statement. That plan parses the question anew for each block, so a long question stayed expensive on a connection that had changed to it. Since 217 both functions carry `SET plan_cache_mode = force_custom_plan`, and each call is planned with its own arguments. The same store at `hnsw.ef_search` 100, calls through the pool of ctxd, median of the seventh to the twelfth call on one connection:
 
-**Way back** (`TestMigration217WayBack`). Stop every instance of a release that embeds 217, put the functions of 147 back, take the row away, and only then start the older image. `147_fts_tiebreak.sql` holds the two functions and nothing else:
+| Question | Before 217 | The ranks above alone | Since 217 |
+|---|---:|---:|---:|
+| 1,700 characters, with a date | 9.3 s | 5.7 s | 0.22 s |
+| 1,700 characters, without | 0.81 s | 0.76 s | 0.13 s |
+| 40 characters, with a date | 0.35 s | 0.32 s | 0.13 s |
+| 40 characters, without (never changed to the one plan) | 0.06 s | 0.05 s | 0.06 s |
+
+The planning costs 3 ms per call for a short question and 4 to 5 ms for one of 1,700 characters, at 3,000 and at 24,000 blocks. The clause holds for the call alone. The caller's `plan_cache_mode` and `hnsw.ef_search` stay as they are.
+
+**Which neighbours.** In `ann` mode the one plan read the vectors of the scope and sorted them, which finds the exact neighbours; a planned call takes the HNSW index where the planner prices it lower. In a small store a search therefore answered by the age of its connection: through the index for five questions, exactly after them, if those questions were long or held a date. Since 217 it answers as on a new connection. Measured on synthetic stores with question vectors whose recall at 40, 100 and 400 is the one of the production store under [Switching an existing store](#switching-an-existing-store), blocks with texts as above:
+
+| Blocks in the store | `hnsw.ef_search` | A connection after long or dated questions, before | Since | Of its 10 and 30 nearest the vector arm finds | Of the first 10 and 30 rows of `ctx_rrf` stay |
+|---:|---:|---|---|---:|---:|
+| 3,000 to 4,500 | 100 | exact | exact | all | all |
+| 3,700 | 40 | exact | index | 92 % and 85 % | 96 % and 91 % |
+| 5,000 | 100 | exact | index or exact (the prices meet here) | 99 % and 95 % | not measured |
+| 6,000 | 100 | exact | index | 96 % and 94 % | 98 % and 96 % |
+| 6,000 | 40 | planned for each call | the same | as before | all |
+| 7,500 to 24,000 | 40 and 100 | planned for each call | the same | as before | all |
+| 120,000 | 100 | planned for each call | the same | as before | all |
+
+It is the size of the store that counts: a scope of 3,000 blocks in one of 24,000 was planned for each call before 217 as well.
+
+With the vector of a block as the question the index found all of the 10 nearest and 98 % or more of the 30. For exact neighbours in a small store on every connection, a new one included, switch on the selector and let its bound hold the scope:
+
+```bash
+ctx settings set retrieval.selector.exact_max 8192
+ctx settings set retrieval.selector.enabled true
+```
+
+A greater depth does it too: at `query.ef_search` 200 the index found all but one in a thousand of the 10 nearest and 99 % of the 30 at 5,000 and 6,000 blocks.
+
+**Locks and older binaries.** `CREATE OR REPLACE FUNCTION` takes no table lock and keeps both functions' oids, parameters, defaults and privileges; the file goes through beside a transaction that has run them (`TestMigration217ReplacesBothInPlace`). An older release beside this schema gets the same answers and the plan for each call. Its schema contract reports `_migrations:217` without an embedded file and the two definitions: in `contract.mode` `enforce` it does not start here before the way back below, in `warn` it logs them. A function that loses the clause later is a definition drift for the contract of this release.
+
+**Way back** (`TestMigration217WayBack`). Stop every instance of a release that embeds 217, put the functions of 147 back, take the row away, and only then start the older image. `147_fts_tiebreak.sql` holds the two functions and nothing else, without the plan clause, so the clause goes with it:
 
 ```bash
 psql -v ON_ERROR_STOP=1 -1 -f go/migrations/147_fts_tiebreak.sql -c 'DELETE FROM _migrations WHERE version = 217;'

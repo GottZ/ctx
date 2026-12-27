@@ -9,29 +9,44 @@
 // that 0 walks every position of every word the block shares with the question:
 // with the question's length grew the cost of a search that found nothing more.
 //
-// Three pins:
+// It also gives both functions SET plan_cache_mode = force_custom_plan. From
+// the sixth call on a connection PL/pgSQL may keep one plan for every
+// question, in which the question is parsed anew for each block and each
+// expression: a long question with a date took seconds again there.
+//
+// Five pins:
 //
 //   - the installed bodies compute no rank of the question for a block that
 //     does not match it, and none of the spaced form when that is the question
 //     itself, counted by a stand-in for ts_rank_cd; the bodies of 147 do both;
 //
-//   - both functions answer as the bodies of 147, in rows, order and values,
-//     for questions of one word to 1720 characters, with and without a date
-//     text, an OR text (a negated one too) and the request filters;
+//   - both functions answer as the bodies of 147, in rows and values, and
+//     ctx_rrf in their order, for questions of one word to 1720 characters,
+//     with and without a date text, an OR text (a negated one too) and the
+//     request filters;
 //
 //   - the migration replaces both functions in place beside a transaction that
-//     has run them.
+//     has run them, and the plan clause is all it changes beside the bodies;
 //
-//     go test -tags=integration ./internal/rrf/ -run TestMigration217 -count=1 -v
+//   - at the head of the chain both carry the clause, and on a warm connection
+//     every call is planned with its own arguments. CREATE OR REPLACE without
+//     the clause takes it away: a later migration that does so fails here;
+//
+//   - the clause leaves the settings of the caller's transaction alone.
+//
+//     go test -tags=integration ./internal/rrf/ -run 'TestMigration217|TestRRFFunctionsPlan' -count=1 -v
 package rrf_test
 
 import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/store"
@@ -46,6 +61,8 @@ const (
 	// Compared by TestMigration217AnswersAsBefore, by both functions.
 	m217Questions = 120
 	m217Date      = "2026-12-27 OR 2026-12"
+	// pg_proc.proconfig of both functions since 217.
+	m217Clause = "{plan_cache_mode=force_custom_plan}"
 )
 
 var (
@@ -230,8 +247,11 @@ func TestMigration217RanksOnlyWhatMatches(t *testing.T) {
 }
 
 // TestMigration217AnswersAsBefore compares both functions with the bodies of
-// 147 for every question: the whole rows as text, in order. PostgreSQL prints a
-// float8 so that it reads back to the same bits, so equal text is equal value.
+// 147 for every question: the whole rows as text. PostgreSQL prints a float8 so
+// that it reads back to the same bits, so equal text is equal value. The rows of
+// ctx_rrf are compared in their order. ctx_rrf_arms has no ORDER BY and
+// promises none (its reader sorts, armsweep.Fuse), so its rows are compared
+// sorted.
 func TestMigration217AnswersAsBefore(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, m217Version-1)
 	ctx := context.Background()
@@ -242,15 +262,20 @@ func TestMigration217AnswersAsBefore(t *testing.T) {
 	if err := store.RunMigrationsUpTo(ctx, pool, m217Version); err != nil {
 		t.Fatalf("apply migration %d: %v", m217Version, err)
 	}
-	// A plan for each call, as the first five on a connection get: the bodies
-	// of 147 under the generic plan take seconds for the long questions.
+	// A plan for each call, which since 217 the functions ask for themselves:
+	// under the generic plan the bodies of 147 take seconds for the long
+	// questions, and the ann arm may sort where the planned one reads the index.
 	pool = testdb.WithSessionSettings(t, pool, map[string]string{"plan_cache_mode": "force_custom_plan"})
 
 	rows := func(fn string, args []any) string {
 		t.Helper()
+		row, order := "r::text", "ordinality"
+		if strings.HasPrefix(fn, "ctx_rrf_arms") {
+			row, order = "(to_jsonb(r) - 'ordinality')::text", "id"
+		}
 		var out string
 		if err := pool.QueryRow(ctx,
-			`SELECT coalesce(string_agg(r::text, E'\n' ORDER BY ordinality), '') FROM `+fn+`(`+bw1ArgList+`) WITH ORDINALITY r`,
+			`SELECT coalesce(string_agg(`+row+`, E'\n' ORDER BY `+order+`), '') FROM `+fn+`(`+bw1ArgList+`) WITH ORDINALITY r`,
 			args...).Scan(&out); err != nil {
 			t.Fatalf("%s: %v", fn, err)
 		}
@@ -349,9 +374,9 @@ func m217Procs(t *testing.T, pool *pgxpool.Pool) map[string]m217Proc {
 }
 
 // TestMigration217ReplacesBothInPlace: beside an open transaction that has run
-// both functions the file finishes within its lock_timeout and keeps everything
-// of them but the body, and that transaction goes on. The way back is
-// TestMigration217WayBack in internal/schemacontract.
+// both functions the file finishes within its lock_timeout, adds the plan clause,
+// and keeps everything else of them but the body, and that transaction goes on.
+// The way back is TestMigration217WayBack in internal/schemacontract.
 func TestMigration217ReplacesBothInPlace(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, m217Version-1)
 	ctx := context.Background()
@@ -385,8 +410,158 @@ func TestMigration217ReplacesBothInPlace(t *testing.T) {
 			t.Errorf("%s keeps its body", fn)
 		}
 		b.body, s.body = "", ""
+		b.config = m217Clause // the one thing beside the body that changes
 		if b != s {
-			t.Errorf("%s changed beside its body: %+v, before %+v", fn, s, b)
+			t.Errorf("%s changed beside its body and its plan clause: %+v, before %+v", fn, s, b)
+		}
+	}
+}
+
+// m217Plans is a pool of one connection on the database of pool that keeps the
+// plan of every statement a function runs (auto_explain), and a function that
+// returns the plans since its last call.
+func m217Plans(t *testing.T, pool *pgxpool.Pool, planCacheMode string) (*pgxpool.Pool, func() []string) {
+	t.Helper()
+	ctx := context.Background()
+	var mu sync.Mutex
+	var notices []string
+	cfg := pool.Config() // a copy
+	cfg.MaxConns = 1
+	cfg.ConnConfig.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
+		mu.Lock()
+		notices = append(notices, n.Message)
+		mu.Unlock()
+	}
+	p, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	for _, s := range []string{
+		`LOAD 'auto_explain'`,
+		`SET auto_explain.log_min_duration = 0`,
+		`SET auto_explain.log_nested_statements = on`,
+		`SET plan_cache_mode = ` + planCacheMode,
+		`SET client_min_messages = log`,
+	} {
+		if _, err := p.Exec(ctx, s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	return p, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := notices
+		notices = nil
+		return out
+	}
+}
+
+// TestRRFFunctionsPlanEachCall runs both functions at the head of the migration
+// chain, so a later migration that replaces one of them without the clause of
+// 217 turns it red. Seven calls on one connection, one more than PostgreSQL
+// plans by itself: each plan must hold the scope of its own call as a literal
+// (a plan kept for all calls holds the parameter), also where the session asks
+// for the kept plan. Without the clause that session gets it: the control that
+// the reading tells the two apart, whatever the costs of the fixture.
+func TestRRFFunctionsPlanEachCall(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	m217Seed(t, pool)
+	for fn, p := range m217Procs(t, pool) {
+		if p.config != m217Clause {
+			t.Errorf("%s has the settings %q, want %q: a CREATE OR REPLACE FUNCTION without the clause takes it away", fn, p.config, m217Clause)
+		}
+	}
+
+	// own says for each of seven calls whether its plan was made for it.
+	own := func(p *pgxpool.Pool, plans func() []string, fn, mode string) (out []bool) {
+		t.Helper()
+		for i := range 7 {
+			scope := []string{m217Scope, m217Other}[i%2]
+			args := m217Args(bw1Query{text: "Datenbank Umzug", spaced: "Datenbank Umzug", temporal: m217Date, mode: mode}, []string{scope}, i)
+			plans()
+			var n int
+			if err := p.QueryRow(ctx, `SELECT count(*) FROM `+fn+`(`+bw1ArgList+`)`, args...).Scan(&n); err != nil {
+				t.Fatalf("%s: %v", fn, err)
+			}
+			if n == 0 {
+				t.Fatalf("%s finds nothing in %s: the case proves nothing", fn, scope)
+			}
+			var search []string
+			for _, s := range plans() {
+				if strings.Contains(s, "WITH semantic_ann") {
+					search = append(search, s)
+				}
+			}
+			if len(search) != 1 {
+				t.Fatalf("%s, call %d: %d plans of the search, want 1", fn, i+1, len(search))
+			}
+			out = append(out, strings.Contains(search[0], "'{"+scope+"}'::text[]"))
+		}
+		return out
+	}
+	each := []bool{true, true, true, true, true, true, true}
+	for _, session := range []string{"auto", "force_generic_plan"} {
+		p, plans := m217Plans(t, pool, session)
+		for _, fn := range m217Fns {
+			for _, mode := range []string{"ann", "exact"} {
+				if got := own(p, plans, fn, mode); !slices.Equal(got, each) {
+					t.Errorf("%s, %s, session at plan_cache_mode = %s: calls planned with their own arguments: %v, want all", fn, mode, session, got)
+				}
+			}
+		}
+	}
+
+	for _, fn := range m217Fns {
+		if _, err := pool.Exec(ctx, `DO $$ BEGIN EXECUTE 'ALTER FUNCTION ' || (SELECT oid::regprocedure FROM pg_proc WHERE proname = '`+fn+`') || ' RESET plan_cache_mode'; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		p, plans := m217Plans(t, pool, "force_generic_plan")
+		if got := own(p, plans, fn, "ann"); slices.Contains(got, true) {
+			t.Errorf("%s without the clause in a session that keeps one plan: calls planned with their own arguments: %v, want none — the reading does not tell the plans apart", fn, got)
+		}
+	}
+}
+
+// TestRRFFunctionsPlanClauseLeavesTheTransactionAlone: the clause holds for
+// the call. The depth the caller set for its transaction (query.ef_search)
+// stays, plan_cache_mode returns to the caller's, and what the ann arm sets for
+// the transaction still outlives the call, which is what ctx_rrf_arms after
+// ctx_rrf counts on (rrf.ArmRanksTx).
+func TestRRFFunctionsPlanClauseLeavesTheTransactionAlone(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	m217Seed(t, pool)
+	for _, fn := range m217Fns {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := func() (got [3]string) {
+			t.Helper()
+			if err := tx.QueryRow(ctx, `SELECT current_setting('hnsw.ef_search'), current_setting('plan_cache_mode'), current_setting('hnsw.iterative_scan')`).Scan(&got[0], &got[1], &got[2]); err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		if _, err := tx.Exec(ctx, `SELECT '[1]'::vector, set_config('hnsw.ef_search', '77', true), set_config('plan_cache_mode', 'force_generic_plan', true)`); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := read(), [3]string{"77", "force_generic_plan", "off"}; got != want {
+			t.Fatalf("before %s: %v, want %v", fn, got, want)
+		}
+		for range 2 {
+			if _, err := tx.Exec(ctx, `SELECT count(*) FROM `+fn+`(`+bw1ArgList+`)`,
+				m217Args(bw1Query{text: "Datenbank", spaced: "Datenbank", mode: "ann"}, []string{m217Scope}, 3)...); err != nil {
+				t.Fatalf("%s: %v", fn, err)
+			}
+			if got, want := read(), [3]string{"77", "force_generic_plan", "relaxed_order"}; got != want {
+				t.Errorf("after %s the transaction runs with ef_search, plan_cache_mode, iterative_scan = %v, want %v", fn, got, want)
+			}
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
