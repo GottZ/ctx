@@ -544,7 +544,7 @@ class _Requests:
                 return None
             texts, pieces = list(turn.texts), [*turn.pieces, turn.ends]
         wanted, whole = "".join(answer_.split()), _joined(pieces) if len(pieces) > 1 else ""
-        for clean in (_as_it_is, hermes_api.visible_text, _without_thoughts):
+        for clean in (_as_it_is, _without_thoughts, hermes_api.visible_text):
             own = clean(whole)
             if not whole or "".join(own.split()) != wanted:
                 own = _ends_as(wanted, texts, clean)

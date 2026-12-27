@@ -237,7 +237,7 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
                            "gateway.run_sessions_only.running_gateway_is_sessions_only",
                            "plugins.platforms.discord.adapter.DiscordAdapter",
                            "hermes_cli.plugins._resolve_hook_callback_timeout",
-                           "agent.agent_runtime_helpers.strip_think_blocks", "agent.transports.get_transport",
+                           "agent.agent_runtime_helpers.strip_think_blocks",
                            "hermes_cli.plugins.discover_plugins", "hermes_cli.plugins.get_plugin_manager",
                            "hermes_cli.fallback_config.get_fallback_chain",
                            "hermes_cli.runtime_provider_custom.named_custom_provider_config_path",

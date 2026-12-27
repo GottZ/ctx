@@ -1722,7 +1722,7 @@ Tested on Linux only.
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Thirty-six names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Thirty-five names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -1777,9 +1777,8 @@ Tested on Linux only.
     `.env` or a secret source), and `hermes_cli.managed_scope.get_managed_dir` with
     `hermes_cli.managed_scope._DEFAULT_MANAGED_DIR` (where the administrator's files are);
   - which gateway serves no bot: `gateway.run_sessions_only.running_gateway_is_sessions_only`;
-  - to compare a member's answer with what came back in its turn (above): `agent.transports.get_transport` (what the model
-    wrote in an answer that was cut off) and `agent.agent_runtime_helpers.strip_think_blocks` (what of a text is sent); where
-    one cannot be asked, the text counts as the next request shows it, or as it is;
+  - to compare a member's answer with what came back in its turn (above): `agent.agent_runtime_helpers.strip_think_blocks`
+    (what of a text the model wrote is sent); where it cannot be asked, the text counts as it is;
   - `hermes_cli.plugins._resolve_hook_callback_timeout` (how long Hermes waits for a hook), and
     `hermes_cli.plugins.discover_plugins` with `hermes_cli.plugins.get_plugin_manager` (a member profile's plugins, loaded in
     the checker's process with the call Hermes' gateway makes);

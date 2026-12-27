@@ -214,7 +214,8 @@ def test_what_the_model_wrote_is_read_from_each_kind_of_answer_that_can_be_cut_o
              "codex_responses": Said(status="incomplete", incomplete_details=None, output=[Said(
                  type="message", role="assistant", status="incomplete", content=[Said(type="output_text", text=text)])])}
     assert set(kinds) == set(_CONTINUABLE_MODES)
-    assert {kind: hermes_api.response_text(said, kind) for kind, said in kinds.items()} == dict.fromkeys(kinds, text)
+    assert {kind: hermes_api.response_text(said, kind) for kind, said in kinds.items()} == {
+        **dict.fromkeys(kinds, text), "codex_responses": text.strip()}                     # as Hermes reads that kind, and joins it
     kinds["chat_completions"].choices[0].message.content = None
     assert hermes_api.response_text(kinds["chat_completions"], "chat_completions") == ""
     assert hermes_api.response_text(object(), "chat_completions") is None and hermes_api.response_text(object(), "?") is None

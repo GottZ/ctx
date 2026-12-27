@@ -208,7 +208,6 @@ def test_readme_names_the_reads_outside_the_published_api():
                "from hermes_cli.managed_scope import get_managed_dir": "`hermes_cli.managed_scope.get_managed_dir`",
                "from hermes_cli.managed_scope import _DEFAULT_MANAGED_DIR": "`hermes_cli.managed_scope._DEFAULT_MANAGED_DIR`",
                "from gateway.run_sessions_only import": "`gateway.run_sessions_only.running_gateway_is_sessions_only`",
-               "from agent.transports import get_transport": "`agent.transports.get_transport`",
                "from agent.agent_runtime_helpers import strip_think_blocks": "`agent.agent_runtime_helpers.strip_think_blocks`",
                "from hermes_cli.fallback_config import get_fallback_chain":
                    "`hermes_cli.fallback_config.get_fallback_chain`",
@@ -220,7 +219,7 @@ def test_readme_names_the_reads_outside_the_published_api():
     assert "`hermes_cli.config_backups.list_config_backups`" in section
     assert "`hermes_cli.left_core_migration.LEFT_CORE`" in section
     # the count the README gives is the number of names (the install contract test pins the same ones)
-    assert "Thirty-six names outside Hermes' published plugin API" in section
+    assert "Thirty-five names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():
