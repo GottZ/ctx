@@ -36,6 +36,15 @@ DEFAULT_MAX_PREFETCH_RESULTS = 5
 # ``session-digest`` adds up to this many of them behind the recalled blocks (0 = off). The type is
 # damped (0.8), so a digest or fact that alone answers a question can rank below the five.
 DEFAULT_PREFETCH_SESSION_DIGEST_RESULTS = 3
+# The recall's search text for a long turn (clip_query). ctx answers a query over 10 KB with HTTP 400
+# (go/internal/handler/query.go). Below that its embedding, its full-text ranking and, where they run, its
+# translation and temporal calls take longer with the text, while Hermes waits 8 s. Measured on 60 long
+# messages: 600 characters find fewer helpful blocks than 1000, 1700 take longer for no measurable gain.
+# 2500 characters stay below 10 KB in any script (4 bytes each).
+DEFAULT_PREFETCH_QUERY_CHARS = 1000
+MIN_PREFETCH_QUERY_CHARS = 200
+MAX_PREFETCH_QUERY_CHARS = 2500
+_QUERY_GAP = "\n…\n"
 DEFAULT_API_TIMEOUT = 10.0
 DEFAULT_SYNTHESIS_TIMEOUT = 90.0
 
@@ -156,6 +165,7 @@ def _default_config() -> dict[str, Any]:
         "prefetch_mode": "query",  # "query" | "search"
         "max_prefetch_results": DEFAULT_MAX_PREFETCH_RESULTS,
         "prefetch_session_digest_results": DEFAULT_PREFETCH_SESSION_DIGEST_RESULTS,
+        "prefetch_query_chars": DEFAULT_PREFETCH_QUERY_CHARS,  # 0 = send the whole turn
         "auto_recall": True,
         "auto_capture": True,  # master switch for mirror + digest
         "auto_memory_mirror": True,  # on_memory_write → CTX (needs auto_capture)
@@ -243,6 +253,13 @@ def load_ctx_config(
         )
     except Exception:
         config["prefetch_session_digest_results"] = DEFAULT_PREFETCH_SESSION_DIGEST_RESULTS
+    try:
+        chars = int(config.get("prefetch_query_chars", DEFAULT_PREFETCH_QUERY_CHARS))
+        config["prefetch_query_chars"] = (
+            max(MIN_PREFETCH_QUERY_CHARS, min(MAX_PREFETCH_QUERY_CHARS, chars)) if chars > 0 else 0
+        )
+    except Exception:
+        config["prefetch_query_chars"] = DEFAULT_PREFETCH_QUERY_CHARS
     config["auto_recall"] = _as_bool(config.get("auto_recall"), True)
     config["auto_capture"] = _as_bool(config.get("auto_capture"), True)
     config["auto_memory_mirror"] = _as_bool(config.get("auto_memory_mirror"), True)
@@ -484,6 +501,28 @@ def shorten(text: str, max_len: int) -> str:
     cut = flat[:max_len]
     boundary = cut.rfind(" ")
     return (cut[:boundary] + "…") if boundary > max_len // 2 else cut + "…"
+
+
+def clip_query(text: str, max_chars: int) -> str:
+    """The recall's search text for a turn: unchanged up to ``max_chars``, else its beginning (~70 %)
+    and its end, cut at a space or a line break where one is near. ``max_chars`` caps the result,
+    ``0`` = never clip."""
+    text = (text or "").strip()
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    room = max_chars - len(_QUERY_GAP)
+    if room < 2:  # no place for both ends
+        return text[:max_chars]
+    head_len = room * 5 // 7
+    tail_len = room - head_len
+    head, tail = text[:head_len], text[-tail_len:]
+    cut = max(head.rfind(" "), head.rfind("\n"))
+    if cut > head_len * 0.6:
+        head = head[:cut]
+    starts = [i for i in (tail.find(" "), tail.find("\n")) if i >= 0]
+    if starts and min(starts) < tail_len * 0.4:
+        tail = tail[min(starts) :]
+    return f"{head.rstrip()}{_QUERY_GAP}{tail.lstrip()}"
 
 
 # ---------------------------------------------------------------------------

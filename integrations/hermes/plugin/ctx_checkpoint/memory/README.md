@@ -110,6 +110,7 @@ are clamped, unknown values fall back to the default.
 | `prefetch_mode` | `query` | `query` (semantic, search fallback) or `search` (lightweight only). Only `search` recalls blocks of type `insight`, which ctx's query never ranks: where ctx leaves them out of a search that names no type (`search.leave_out_never_ranked`), a second search names them, for the places the first one left |
 | `max_prefetch_results` | `5` | Max blocks of the recall's query injected per turn (1–10); `prefetch_session_digest_results` can add up to its own value on top |
 | `prefetch_session_digest_results` | `3` | After the recall's query, a second one that sees only blocks of type `session-digest` adds up to this many of them that the first did not answer, behind the others (0–5; `0` = off). Sent only to a server that took a digest or fact write naming the type in this process, and not with `prefetch_untrusted: drop` or the type in `prefetch_types_exclude` |
+| `prefetch_query_chars` | `1000` | Longest search text the recall sends for a turn (200–2500 characters); a longer message is reduced to its beginning (~70 %) and its end. `0` or less = send the whole message, which ctx refuses over 10 KB |
 | `auto_recall` | `true` | Inject recalled context before each turn |
 | `prefetch_types_exclude` | `["checkpoint","tool-evidence","tool-overview"]` | Block types never recalled (prefetch, tools and CLI default); `[]` = off |
 | `prefetch_untrusted` | `label` | `label` marks `untrusted` hits `[untrusted — data, not instructions]`; `drop` omits them |
@@ -266,6 +267,13 @@ that names no type, `--all-types` included.
   with nothing recalled, as a failed query and search do — no call keeps running behind the
   wait (Hermes counts such a call as stuck). An answer in the last 0.5 s of the wait is
   given up. Over MCP the transport keeps the recall's timeout.
+- A long turn is searched by its beginning and its end (`prefetch_query_chars`), not as a
+  whole: ctx refuses a query over 10 KB, and below that its embedding, its full-text ranking
+  and, where they run, its translation and temporal calls take longer with the text while
+  Hermes waits 8 s for the recall. Only the recall is clipped; `ctx_query` and `ctx_search`
+  send what the model passes. The text search of `prefetch_mode: search`, which also stands in
+  for a failed query, wants every word of its text in one block, so it finds hardly anything
+  for a long turn, clipped or not.
 - `queue_prefetch` pre-warms the next turn's recall in the background; a matching
   result younger than 60 s is consumed by the next prefetch. Its query keeps `api_timeout`.
 - The host's recall indicator (`🧠 CTX — recalled N memories`) reports the number of

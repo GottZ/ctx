@@ -6,6 +6,22 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.7] — 2026-12-27
+
+- **A long turn is searched by its beginning and its end** (`config.clip_query`, `provider.py` `_recall`; new setting
+  `prefetch_query_chars`). The recall sent the user's message to ctx without shortening it. ctx refuses a query over
+  10 KB with HTTP 400. Below that its embedding, its full-text ranking and, where they run, its translation and temporal
+  calls take longer with the text, and Hermes drops a recall after 8 seconds. Now a message over the limit goes out as
+  its beginning (about 70 %), a line with `…` and its end, cut at a space or a line break where one is near. Every read
+  of the recall takes that text, over REST and MCP: the query, the query for session digests, the search and the search
+  for insights. A warmed-up recall is still matched by the whole message.
+- **`prefetch_query_chars`**: 1000 characters by default, 200 to 2500 (2500 stay below 10 KB in any script), `0` or less
+  sends the whole message as before. On 60 long messages 600 characters found fewer helpful blocks than 1000, and 1700
+  took 2.2 s longer for no measurable gain. The tools `ctx_query` and `ctx_search` and the command line send what they
+  are given.
+- **Not better by this:** the text search of `prefetch_mode: search`, which also stands in for a failed query, wants
+  every word of its text in one block. For a long turn it finds hardly anything, clipped or not.
+
 ## [ctx_checkpoint 0.21.6] — 2026-12-25
 
 - **`ctx_search` says which types were not searched** (`tools.py`, `client.types_left_out`; GottZ/ctx#342). With
