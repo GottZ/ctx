@@ -284,13 +284,17 @@ func TenantDeletedAsOf(ctx context.Context, pool *pgxpool.Pool, tenantID string)
 //
 // cold_archives are files, not rows: those with rows of the scopes that were begun after
 // the time (fileBegun), and so can hold rows that were written after it. The catalog does
-// not have when a row was written, so all of the scopes' rows can be older. But none means
-// that no file holds one that was left. A file with rows on both sides of the time is one
-// that an order names as well.
+// not have when a row was written, so all of the scopes' rows can be older. None means that
+// no file which the catalog knows holds one that was left, but for the case at fileBegun.
+// Of a file that the catalog does not know, such as one that adopt is still to take after a
+// restore, it says nothing. A file with rows on both sides of the time is one that an order
+// names as well.
 type LeftByAsOf map[string]int64
 
 // fileBegun is when the packing of the file c began, which its id says: the rows were read
-// after that. (packed_at is no such time for a file that was adopted.)
+// after that, so one that was written in between, and after a time that is in between as
+// well, is left in a file that does not count. (packed_at would be the strict limit, but for
+// a file that was adopted it is the time of that.)
 const fileBegun = `coalesce(uuid_extract_timestamp(c.id), c.packed_at)`
 
 // orWarn is n, or nil and a warning when counting it failed.

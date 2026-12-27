@@ -154,7 +154,8 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, gen
 //   - one that names the file in the catalog, whatever its times are: it deleted beside it
 //
 // Any other says nothing of the rows, whatever its words are. An older one ran before they
-// were read. One that was given now for a time before since is a deletion that is run
+// were read, or began to: a clear of many batches gives its order in the first, and what a
+// later one deletes of a file that no order names stays in doubt. One that was given now for a time before since is a deletion that is run
 // again: the first run left these rows, or its time is wrong, or it was at work when they
 // were read. Nothing tells which, and whoever took the rows for it could lose the only
 // copy. blocks are those that the rows show.
