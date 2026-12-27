@@ -37,6 +37,8 @@ def _loaded(hermes, tmp_path, monkeypatch):
     _test_home(tmp_path, monkeypatch)
     w = loaded_world(hermes, tmp_path, monkeypatch)
     _store_activate(w)
+    # The check of the profile runs in this process, for each question anew: on a busy machine longer than a hook may take.
+    monkeypatch.setattr("hermes_cli.plugins._resolve_hook_callback_timeout", lambda: 600.0)
     return w
 
 

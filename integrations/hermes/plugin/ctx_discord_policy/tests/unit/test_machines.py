@@ -160,6 +160,14 @@ def test_an_answer_from_a_request_the_plugin_did_not_see_is_withheld_where_there
     assert _sent(members) == hooks.TURN_REFUSED
 
 
+def test_a_text_hermes_asked_on_after_is_not_the_answer(world, members):  # noqa: F811
+    _open(world.root)
+    _request(members)
+    _came_back(members)
+    _request(members, "You are helpful.")                                # asked again, and nothing came back
+    assert _sent(members) == hooks.TURN_REFUSED
+
+
 def test_a_turn_whose_prompt_named_a_machine_since_closed_counts_as_one_that_does(world, members):  # noqa: F811
     assert _request(members) is not None                                 # (the prompt is as old as the session)
     _came_back(members, assistant_tool_call_count=1)
