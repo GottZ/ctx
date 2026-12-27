@@ -56,16 +56,22 @@ failed, 2 on usage:
     ``failed_streams`` counts the streams that did not reach ``[DONE]``.
 ``retry-after --base-url URL --key-env NAME --model M --requests N [--concurrency C]``
     N non-streamed chats (C at a time):
-    ``{"requests", "status": {…}, "ctx_429", "proxy_429", "proxy_servers":
-    {…}, "share_429", "retry_after": [...], "max_allowed", "violations":
-    [...], "ok"}`` — ok = at least one 429 of ctx itself and every one
+    ``{"requests", "status": {…}, "no_answer", "ctx_429", "proxy_429",
+    "proxy_servers": {…}, "share_429", "retry_after": [...], "max_allowed",
+    "violations": [...], "ok"}`` — ok = every request got an answer, at least
+    one of them a 429 of ctx itself, and every one of those
     carries a whole-second Retry-After in [1, ceil(30 × (1 + --jitter))]
     (45 s at the default jitter 0.5) and an x-should-retry header. A 429
     of a reverse proxy in front of ctx (its own page: neither a JSON body
     nor x-should-retry — openresty's limit_req answers HTML) counts as
     ``proxy_429``, outside ``violations``, ``share_429`` (ctx's 429 over
-    the requests ctx answered: ``ctx_429 / (requests − proxy_429)``) and
-    ``retry_after``; ``status`` counts every answer. The Server header
+    the requests ctx answered: ``ctx_429 / (requests − proxy_429 −
+    no_answer)``) and ``retry_after``; ``status`` counts every request, by the
+    status of its answer or by the name of the error that cut its connection
+    (``ConnectionResetError``, …). A cut connection counts in ``no_answer``
+    and does not end the run, but the run exits 1 with an ``error``: a
+    client turned away without a whole answer may not learn when to come
+    back, which is what this measurement rules out (#937). The Server header
     tells nothing apart: behind the proxy ctx's own answers carry the
     proxy's Server too. A run whose 429 are all the proxy's never reached
     the door's limit — exit 1 with an ``error``, not a pass.
@@ -85,6 +91,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -397,6 +404,23 @@ def _from_ctx(should_retry, raw: bytes) -> bool:
     return True
 
 
+# The other side ended the connection before its answer was whole: reset,
+# refused or closed (RemoteDisconnected is a ConnectionResetError), closed
+# within the body, closed within TLS.
+_CUT = (ConnectionError, IncompleteRead, ssl.SSLEOFError)
+
+
+def _cut_by(e: Exception) -> str | None:
+    """The name of the error when e says that the other side cut the connection,
+    else None, which ends the run with e's own text: a name that does not
+    resolve, a certificate or a refused redirect is a wrong setup, and after a
+    timeout every further request of the flood may wait TIMEOUT_S as well.
+    urllib wraps what fails before the request is out in a URLError and raises
+    the rest as it is."""
+    cause = e.reason if isinstance(e, urllib.error.URLError) else e
+    return type(cause).__name__ if isinstance(cause, _CUT) else None
+
+
 def retry_after(base_url: str, key: str, model: str, requests: int, concurrency: int,
                 jitter: float = RETRY_AFTER_JITTER) -> tuple[bool, dict]:
     max_allowed = math.ceil(RETRY_AFTER_STEP_MAX * (1 + jitter))
@@ -404,7 +428,13 @@ def retry_after(base_url: str, key: str, model: str, requests: int, concurrency:
     url = base_url.rstrip("/") + "/v1/chat/completions"
 
     def one(_):
-        st, hdr, raw = http("POST", url, body, {"Authorization": f"Bearer {key}"})
+        try:
+            st, hdr, raw = http("POST", url, body, {"Authorization": f"Bearer {key}"})
+        except (OSError, IncompleteRead) as e:
+            cut = _cut_by(e)
+            if cut is None:
+                raise
+            return cut, None, None, None, b""
         return st, hdr.get("Retry-After"), hdr.get("x-should-retry"), hdr.get("Server"), raw
 
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
@@ -412,9 +442,10 @@ def retry_after(base_url: str, key: str, model: str, requests: int, concurrency:
     status: dict[str, int] = {}
     servers: dict[str, int] = {}
     values, violations = [], []
-    ctx_429 = 0
+    ctx_429 = no_answer = 0
     for st, ra, sr, server, raw in got:
         status[str(st)] = status.get(str(st), 0) + 1
+        no_answer += isinstance(st, str)
         if st != 429:
             continue
         if not _from_ctx(sr, raw):
@@ -433,12 +464,17 @@ def retry_after(base_url: str, key: str, model: str, requests: int, concurrency:
             violations.append(f"429 with Retry-After {n} outside [{RETRY_AFTER_MIN}, {max_allowed}]")
     proxy_429 = sum(servers.values())
     # The proxy's 429 never reached ctx: the share is over ctx's answers only.
-    answered = requests - proxy_429
-    ok = ctx_429 > 0 and not violations
-    res = {"requests": requests, "status": status, "ctx_429": ctx_429, "proxy_429": proxy_429, "proxy_servers": servers,
-           "share_429": ctx_429 / answered if answered else 0.0, "retry_after": sorted(set(values)),
-           "max_allowed": max_allowed, "violations": violations[:10], "ok": ok}
-    if ctx_429 == 0:
+    answered = requests - proxy_429 - no_answer
+    ok = ctx_429 > 0 and not violations and not no_answer
+    res = {"requests": requests, "status": status, "no_answer": no_answer, "ctx_429": ctx_429, "proxy_429": proxy_429,
+           "proxy_servers": servers, "share_429": ctx_429 / answered if answered else 0.0,
+           "retry_after": sorted(set(values)), "max_allowed": max_allowed, "violations": violations[:10], "ok": ok}
+    if no_answer:
+        res["error"] = (f"{no_answer} of {requests} requests got no whole answer (status names the errors): the connection "
+                        "was refused or cut, and a client turned away like that may not learn when to come back; find the "
+                        "cause (nothing listens at --base-url, a full listen queue, a connection limit of the proxy, a "
+                        "restart of ctx) and run again")
+    elif ctx_429 == 0:
         # Nothing of ctx's to judge: the flood never reached the door's limit
         # (or the proxy's limit stood in front of it) — not established, no pass.
         res["error"] = (f"no ctx 429 under the flood ({proxy_429} from a proxy in front of ctx) — "
