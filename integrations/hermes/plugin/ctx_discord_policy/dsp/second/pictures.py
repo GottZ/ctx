@@ -437,7 +437,7 @@ class Pictures:
             for key in turn.out - turn.against:
                 self._each(key, turn.whose, lambda one: one._replace(rests=one.rests - (one.rests > 0)))
             counts = [self._state(key).count(turn.whose) for key in turn.missing]
-            for key in turn.missing:
+            for key in turn.names(turn.missing):        # also as it was before it was smaller: that is how it comes next time
                 self._each(key, turn.whose, lambda one: one._replace(told=True))
             large = sum(count.rests == UNTIL_SENT for key, count in zip(turn.missing, counts) if key in turn.too_large)
             number = sum(count.rests == UNTIL_SENT for count in counts) - large
@@ -634,7 +634,7 @@ class Pictures:
         if ends := _is_none(answer):
             return self._came_to_nothing(turn, keys, answer, ends in DECLINED)
         turn.answered = True
-        gone = failed - turn.names(keys) if fewer else set()
+        gone = (failed | turn.too_large - turn.against) - turn.names(keys) if fewer else set()
         blamed = self._blamed(turn, gone - turn.crowded)
         self._heard_of(_signed(smaller.union(keys)))
         for key in smaller.union(keys):

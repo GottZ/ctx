@@ -1737,6 +1737,14 @@ def test_where_none_can_be_made_smaller_there_is_an_answer_without_any(shrinks):
     assert shrinks.ask("and now") == "fine" and [len(urls(sent)) for sent in shrinks.sent] == [0]
 
 
+def test_one_that_cannot_be_made_smaller_is_out_though_the_others_are_refused_as_well(shrinks):
+    """What the request after it comes to says nothing about that one. Else it would be tried with every message, and take its time."""
+    shrinks.plugin.apart.comes = {A: "failed", B: "fine"}
+    assert shrinks.ask("look", A, B, C) == f"fine\n\n{pictures.told(2)}\n\n{pictures.too_large(1)}"
+    assert [len(urls(sent)) for sent in shrinks.sent] == [3, 2, 0]
+    assert shrinks.ask("and now") == "fine" and [len(urls(sent)) for sent in shrinks.sent] == [0]
+
+
 def test_after_that_its_sender_is_as_patient_as_before(shrinks, called):
     """It was this picture. Where the provider is down for a moment then, Hermes gets to wait and to try it again, with the others."""
     shrinks.plugin.apart.comes = {B: "failed"}
