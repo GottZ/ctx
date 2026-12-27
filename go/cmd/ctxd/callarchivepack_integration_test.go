@@ -56,7 +56,9 @@ func TestCallArchivePackProcess(t *testing.T) {
 		t.Setenv(k, v)
 	}
 	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	if _, err := pool.Exec(context.Background(), `INSERT INTO context_call_archive (created_at, pipeline, scopes) SELECT $1::timestamptz + make_interval(mins => i), 'pk', '{private}' FROM generate_series(1, 20) i`, day); err != nil {
+	// The ids are of the day too: an order goes by when a row was written (store.ArchiveRow).
+	if _, err := pool.Exec(context.Background(), `INSERT INTO context_call_archive (id, created_at, pipeline, scopes)
+	  SELECT uuidv7(r.at - clock_timestamp()), r.at, 'pk', '{private}' FROM (SELECT $1::timestamptz + make_interval(mins => i) AS at FROM generate_series(1, 20) i) r`, day); err != nil {
 		t.Fatal(err)
 	}
 	w := &cold.Worker{Argv: []string{os.Args[0], "-test.run=^TestArgsHelperProcess$"}, Life: t.Context()}
