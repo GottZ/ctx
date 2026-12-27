@@ -193,6 +193,9 @@ func TestParseTemporalResponse_AnUnknownDirIsNoDirection(t *testing.T) {
 		t.Fatalf("parseTemporalResponse: %v, %v", tr, err)
 	}
 	want := []string{"", "", DirUntil, "past", "range"}
+	if len(tr.Dates) != len(want) {
+		t.Fatalf("%d entries, want all %d: %+v", len(tr.Dates), len(want), tr.Dates)
+	}
 	for i, d := range tr.Dates {
 		if d.Dir != want[i] {
 			t.Errorf("date %s: dir %q, want %q", d.Ref, d.Dir, want[i])
