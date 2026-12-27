@@ -204,7 +204,7 @@ func (w *rewrite) unfit(ctx context.Context, state string, why error) error {
 		return refuse("%s is offline (%s): bring it back to %s, and ask again", w.t.File, w.t.Note, w.place.dir)
 	}
 	slog.Warn("call archive: a file does not pass its check, its erasure orders stay open", "file", w.t.File, "state", state, "error", why)
-	if err := (copyOf{w.t.ID, w.t.Generation, w.t.Store, w.t.File}).unfit(ctx, w.Pool, state, why); err != nil {
+	if err := (copyOf{w.t.ID, w.t.Generation, w.t.Store, w.t.File, w.t.Copy == copyOffline}).unfit(ctx, w.Pool, state, why); err != nil {
 		return fmt.Errorf("call archive: the file %s is %s (%v), and the catalog could not be told: %w", w.t.File, state, why, err) //nolint:errorlint // the database's error is the one to act on
 	}
 	return refuse("%s is %s: %v", w.t.File, state, why)

@@ -275,10 +275,14 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   committed, or when it is a database, the handover ends marked `needs_attention` and the message says where that
   version lies. The same when you put something in the place of a folder since, a file or a link, wherever it leads: it
   stays, nothing is written through it, and the message asks you to move it away. Do not move or rename the project, or
-  a folder in it, before Hermes has finished. In a folder without git the return stops when the project is not there:
-  move it back and try again. A folder in it that is gone is made anew for the files from before, and the message says
-  where; what else was in it stays where you moved it. The same mark, and nothing is changed, when you committed, checked out another branch or started a merge
-  in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the files
+  a folder in it, before Hermes has finished. The return stops when the project is not there: move it back and try
+  again. In a folder without git it also stops when another folder has its name by now. It knows the folder by its inode
+  and by the files of the return, so it cannot tell when all the other machine did was to delete files, nor when the
+  return was prepared by 0.1.16 or older: then the files from before go into the new folder. In a folder without git, a
+  folder in the project that is gone is made anew for the files from before, and the message says where; what else was
+  in it stays where you moved it. If you have made a new one of that name, they go into that one without a message; a
+  database that lies there stays, and the message names the one from before. The same mark, and nothing is changed, when
+  you committed, checked out another branch or started a merge in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the files
   (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and `/handover
   gc --job <id> --force` deletes them, or says which it could not delete.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor

@@ -109,14 +109,17 @@ type copyOf struct {
 	generation int
 	store      string
 	file       string
+	offline    bool // the catalog had it as put away when the run began
 }
 
 // unfit enters that the file is state. The note keeps when it was first found so, and why:
-// a later check that finds the same moves only the time of the check.
+// a later check that finds the same moves only the time of the check. A file that an
+// operator has put away since the run began, and entered as that, stays so: his note says
+// where it is.
 func (c copyOf) unfit(ctx context.Context, pool *pgxpool.Pool, state string, why error) error {
 	_, err := pool.Exec(ctx, `UPDATE context_call_archive_copies SET state = $4, checked_at = statement_timestamp(),
 	    note = CASE WHEN state = $4 AND note IS NOT NULL THEN note ELSE to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') || ': ' || $5 END
-	  WHERE archive_id = $1::uuid AND generation = $2 AND store_id = $3::uuid AND state IN ('present', 'offline', 'damaged', 'missing')`, c.archive, c.generation, c.store, state, why.Error())
+	  WHERE archive_id = $1::uuid AND generation = $2 AND store_id = $3::uuid AND (state IN ('present', 'damaged', 'missing') OR state = 'offline' AND $6)`, c.archive, c.generation, c.store, state, why.Error(), c.offline)
 	return err
 }
 

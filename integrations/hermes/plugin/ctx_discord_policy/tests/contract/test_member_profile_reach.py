@@ -15,6 +15,7 @@ The red half of each test shows the gap on Hermes; the check then reports it, wh
 
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import os
@@ -1236,12 +1237,38 @@ LOADERS = {"hermes_cli.config": ("load_config", "load_config_readonly", "read_ra
            "hermes_cli.config_effective": ("load_user_config_effective", "load_user_config_raw_last_good")}
 
 
+WHOLE = "(every key)"
+
+
 def _keys_read(monkeypatch, name: str) -> set[str]:
     """The keys of the profile's block ``name`` that are asked for from now on (``get``, ``[]``, ``in``) in what one of
-    ``LOADERS`` gives, also where a module took the loader by name as it was imported."""
+    ``LOADERS`` gives, also where a module took the loader by name as it was imported; :data:`WHOLE` where somebody goes through
+    the block. A copy is watched as well. Not seen: who opens ``config.yaml`` without a loader of Hermes'."""
     read: set[str] = set()
 
     class Block(dict):
+        def _whole(self, of):
+            read.add(WHOLE)
+            return of(self)
+
+        def __iter__(self):
+            return self._whole(dict.__iter__)
+
+        def keys(self):
+            return self._whole(dict.keys)
+
+        def values(self):
+            return self._whole(dict.values)
+
+        def items(self):
+            return self._whole(dict.items)
+
+        def __deepcopy__(self, memo):
+            return Block(copy.deepcopy(dict(dict.items(self)), memo))
+
+        def copy(self):
+            return Block(dict.items(self))
+
         def get(self, key, default=None):
             read.add(key)
             return super().get(key, default)

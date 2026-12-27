@@ -173,19 +173,19 @@ def _crashed(case, t: Trip, monkeypatch, *, inverse: bool = False, prepare=Trip.
     ((_, forward, back),) = txn.commit_steps()
     if inverse:
         forward()
-    snap, place = txn.snapshot(), exchange.place
+    snap, link = txn.snapshot(), exchange._link
     child = os.fork()
     if not child:
         with monkeypatch.context() as patch:
             at, near = os.fsencode(case.db), b".ctxh-copy" if disk == "two disks" else b""
             DISKS.get(disk, lambda patch: None)(patch)
 
-            def dies(src: bytes, dst: bytes) -> None:
+            def dies(src: bytes, dst: bytes) -> bool:
                 if dst == at and src.endswith(near):
                     os._exit(9)
-                place(src, dst)
+                return link(src, dst)
 
-            patch.setattr(exchange, "place", dies)
+            patch.setattr(exchange, "_link", dies)
             _outcome(back if inverse else forward)
             os._exit(0)
     assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
@@ -576,11 +576,11 @@ LEAVING, GONE, KEPT = ".app.db.ctxh-copy", ".app.db.ctxh-moved", ".app.db.ctxh-k
 @pytest.mark.parametrize(
     ("place", "slot", "then"),
     [
-        ({"app.db": "2"}, {LEAVING: "1"}, ("2", None)),
+        ({"app.db": "2"}, {LEAVING: "1"}, ("2", "1")),
         ({GONE: "1"}, {LEAVING: "1"}, ("1", None)),
         ({GONE: "1", "app.db": "2"}, {LEAVING: "1"}, ("2", "1")),
         ({GONE: "1", "app.db": "2"}, {".app.db.ctxh-part": ""}, ("2", "1")),
-        ({"app.db": "2"}, {GONE: "1"}, ("2", None)),
+        ({"app.db": "2"}, {GONE: "1"}, ("2", "1")),
         ({LEAVING: "1"}, {GONE: "1"}, (None, "1")),
         ({LEAVING: "1", "app.db": "2"}, {GONE: "1"}, ("2", "1")),
         ({GONE: "", "app.db": "2"}, {"app.db": "1"}, ("2", "1")),
@@ -589,11 +589,11 @@ LEAVING, GONE, KEPT = ".app.db.ctxh-copy", ".app.db.ctxh-moved", ".app.db.ctxh-k
         ({LEAVING: "1", ".app.db.ctxh-part": "1"}, {"app.db": "1"}, (None, "1")),
     ],
     ids=[
-        "about to leave",
+        "another one where it was about to leave",
         "leaving",
         "left, its place is taken",
         "left without a copy, its place is taken",
-        "arrived, a program wrote to it",
+        "another one where it had arrived",
         "about to arrive",
         "about to arrive, its place is taken",
         "an empty one was looked at",
@@ -604,9 +604,9 @@ LEAVING, GONE, KEPT = ".app.db.ctxh-copy", ".app.db.ctxh-moved", ".app.db.ctxh-k
 )
 def test_on_the_way_between_two_disks(tmp_path, place, slot, then, like_it):
     """A database is in its slot when it has left its place, and only then: whoever goes on after a crash can tell what
-    lies at the place, also when a program has written to it since. ``like_it``: only its permissions have changed on
-    the other machine, so what arrives has the same bytes and the same time; that one is thrown away when the return is
-    taken back."""
+    lies at the place. What is not known to be the same file stays (``test_last_names``). ``like_it``: only its
+    permissions have changed on the other machine, so what arrives has the same bytes and the same time; that one is
+    thrown away when the return is taken back."""
     for folder, files in (("place", place), ("slot", slot)):
         (tmp_path / folder).mkdir()
         for name, text in files.items():

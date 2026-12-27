@@ -2,6 +2,28 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.19
+
+A member's turn is no longer told about the machines you opened to the agent. No setting changed, and what passed under 4.2.18
+passes. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and
+run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **The SSH machines you opened to the agent stay out of members' turns.** Hermes 1.0.5 and newer write them, with your note, into the
+  system prompt of every profile. A member's turn could not reach one, as it has no tool for that, but its model knew of them. The
+  loaded plugin now takes the section out of every request such a turn sends to the model, and withholds an answer that comes from
+  a request Hermes sends past plugins. Where Hermes names the section another way, what names one of the machines goes. README,
+  "Safety in short". Your own turns are what they were.
+
+### Changed
+
+- While a machine is opened to the agent, a member gets a note to try again instead of the summary of a turn that used up its
+  rounds (`agent.max_turns`), an answer cut off several times over, and Hermes' message about a failed provider; a member profile
+  whose model is a mixture of agents gives no answers then.
+- `check-profile` names it when machines are opened to the agent. That is no finding: the profile passes as before.
+- The plugin registers the middleware `llm_request` and the hook `post_api_request`, in every profile but the default one.
+
 ## 4.2.18
 
 What Hermes main added since 1.1.1 is taken in. No setting of the plugin changed, and what passed under 4.2.17 passes. As after

@@ -1,6 +1,9 @@
 package callarchive
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // SilentRun is a run over the archive's files whose process has not come back from a call
 // of their directory (package cold, life.go). Nothing waits for it, no other run is
@@ -14,4 +17,13 @@ type SilentRun struct {
 	File  string `json:"file"`
 	// Bytes are what the run has read and written before.
 	Bytes int64 `json:"bytes"`
+}
+
+// String says since when, and in which call.
+func (s SilentRun) String() string {
+	since := "silent since " + s.Since.UTC().Format(time.RFC3339)
+	if s.Doing == "" {
+		return since + ", without a word about what it does"
+	}
+	return since + ", in its call to " + strings.TrimSpace(s.Doing+" "+s.File)
 }

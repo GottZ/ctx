@@ -42,7 +42,7 @@ func TestMemoryLeft(t *testing.T) {
 // TestPackWithoutMemory: a container too small to pack in says so before
 // anything is opened.
 func TestPackWithoutMemory(t *testing.T) {
-	_, err := Pack(context.Background(), Options{Memory: -1}, time.Now())
+	_, err := (&run{Options: Options{Memory: -1}}).pack(context.Background())
 	var no *Refusal
 	if !errors.As(err, &no) || !strings.Contains(no.Reason, "320 MiB") {
 		t.Errorf("%v", err)
@@ -344,6 +344,9 @@ func TestASilentChild(t *testing.T) {
 			if _, err := other.Drop(context.Background(), time.Now()); !errors.Is(err, record.ErrSilent) {
 				t.Errorf("another was started beside it: %v", err)
 			}
+			if mode == "hang" {
+				time.Sleep(every) // two more pulses say the same: that is no other silence
+			}
 			if err := os.Remove(hold); err != nil {
 				t.Fatal(err)
 			}
@@ -386,7 +389,7 @@ func TestALateCallIsNoSilence(t *testing.T) {
 		{"open", time.Second, time.Hour, 0, false, true},
 	} {
 		w := &Watch{}
-		f := follow(context.Background(), w, c.every)
+		f := follow(context.Background(), w, c.every, Request{})
 		now := f.began.Add(c.worked + c.lasts)
 		f.pulse(Pulse{Doing: c.doing, Lasts: c.lasts}, now)
 		if s := w.Silent(); (s != nil) != c.silent || (len(f.quiet) == 0) != c.waited || s != nil && !s.Since.Equal(f.began.Add(c.worked)) {
@@ -399,12 +402,63 @@ func TestALateCallIsNoSilence(t *testing.T) {
 	}
 }
 
-// TestTwoSilentRuns: the end of one does not say that the other moves.
+// TestALatePulseIsNoSilence: a server that stood still has the pulse unread when its timer
+// goes off, so it listens once more before it takes the child for silent. One that has
+// come by then counts, also when the timer went off a moment before.
+func TestALatePulseIsNoSilence(t *testing.T) {
+	const every = time.Hour
+	w := &Watch{}
+	f := follow(context.Background(), w, every, Request{})
+	defer f.end(nil)
+	silent := func(ago time.Duration) bool {
+		f.heard = time.Now().Add(-ago)
+		f.unheard()
+		return w.Silent() != nil
+	}
+	for _, c := range []struct {
+		what   string
+		pulse  bool // one comes before the timer goes off
+		ago    time.Duration
+		silent bool
+	}{
+		{"the timer goes off beside a pulse", true, 0, false},
+		{"the first time without one", false, every, false},
+		{"it has come late", true, every, false},
+		{"and none in the time of one more", false, every + every/2, true},
+	} {
+		if c.pulse {
+			f.pulse(Pulse{}, time.Now())
+		}
+		if got := silent(c.ago); got != c.silent {
+			t.Errorf("%s: silent %v", c.what, got)
+		}
+	}
+}
+
+// TestTheLastPulse: when its work is done the child says so once more, with all it did.
+func TestTheLastPulse(t *testing.T) {
+	var out bytes.Buffer
+	l := &life{}
+	end := l.tell(&out, time.Hour)
+	_, _ = l.during("read", "f", func() (int, error) { return 7, nil })
+	end()
+	if lines := strings.Split(strings.TrimSpace(out.String()), "\n"); len(lines) != 2 || lines[1] != `{"pulse":{"bytes":7}}` {
+		t.Errorf("%q", lines)
+	}
+}
+
+// TestTwoSilentRuns: the end of one does not say that the other moves, and each is there
+// once, however often its pulses say the same.
 func TestTwoSilentRuns(t *testing.T) {
 	w := &Watch{}
-	a, b := follow(context.Background(), w, time.Minute), follow(context.Background(), w, time.Minute)
+	a, b := follow(context.Background(), w, time.Minute, Request{}), follow(context.Background(), w, time.Minute, Request{})
 	for _, f := range []*follower{b, a} {
-		f.pulse(Pulse{Doing: "open", Lasts: time.Hour}, f.began.Add(time.Hour))
+		for n := range 3 {
+			f.pulse(Pulse{Doing: "open", Lasts: time.Hour + time.Duration(n)*time.Minute}, f.began.Add(time.Hour+time.Duration(n)*time.Minute))
+		}
+	}
+	if len(w.silent) != 2 {
+		t.Errorf("%d silent runs, not two", len(w.silent))
 	}
 	b.end(nil)
 	if s := w.Silent(); s == nil || s != a.silent {
