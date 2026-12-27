@@ -2,23 +2,33 @@
 
 ## 0.1.19
 
-- **Taking a return back does not stop for good any more.** In a folder without git a file with one of the names the
-  plugin needs itself (`.notes.txt.ctxh-moved`) came with the return, or was changed by it, and so was `notes.txt`. The
-  return went through. When Hermes was stopped in it, or the return was taken back, the plugin asked to move that file
-  away, and asked again when it was gone, at every try: the project stayed half updated. Now the plugin puts such a
-  file back first and its version from before last, and the undo ends without asking. A file of yours that has such a
-  name and is not part of the return is still named, and after it was moved away the next try ends. No data was lost.
+- **Taking a return back no longer stops for good because a file with a name the plugin needs came with it.** In a
+  folder without git a file with one of these names (`.notes.txt.ctxh-moved`) came with the return, or was changed by
+  it, and so was `notes.txt`. The return went through. When Hermes was stopped in it, or the return was taken back, the
+  plugin asked to move that file away, and asked again when it was gone, at every try: the project stayed half updated.
+  Now the plugin puts such a file back first and its version from before last, and the undo ends without asking. When
+  you or a program change that file while it goes back, it stays and is named. A file of yours that has such a name and
+  is not part of the return is still named, and after it was moved away the next try ends. No data was lost.
+  Two other states still stop an undo at every try, as before; nothing is lost in them. Both need a database with a log
+  in a folder without git: a disk on which a file cannot have two names, and a file you made beside the log after a
+  stop, on two disks. How to get out of them: "Two states in which taking a return back stops at every try" in
+  `docs/limits.md`.
 - When an undo stops, the message says where the files from before are.
+- When a program has a file open that came with the return, and writes to it while the return is taken back, the undo
+  stops and names the file that has what was written. Such a file was deleted when nothing else lay at its place.
 - When a return stops because the *other* machine has a file with such a name, the message says so. It named a path on
   this machine where nothing lies.
 - A warning says when a second name of a database may be in a folder you moved away after a stop. It was missing when
   the undo ended with another message, for example because there was a new database at the place: the version from
   before could be in that folder only.
 - **A file that gets such a name while the return runs is not replaced any more**, also when the project and the Hermes
-  folder are on two disks. One that you make after a stop, before the return was taken back, is not deleted without a
-  word: the undo stops and names it. `.app.db.ctxh-part` was deleted each time.
-- The list of the files that are about to be moved is on the disk before the first of them moves, also after a power
-  failure.
+  folder are on two disks, and when it takes the name of a copy that is being made. One that you make after a stop,
+  before the return was taken back, is not deleted without a word: the undo stops and tells of it. It is deleted only
+  when it is empty, or when it holds the same as a file of the return or its beginning. `.app.db.ctxh-part` was deleted
+  each time.
+- The list of the files that are about to be moved is synced to the disk before the first of them moves, so that it is
+  there after a power failure, and nothing moves when the disk reports an error. Where the system cannot sync a folder
+  (Windows, some network disks), only the list itself is synced.
 
 ## 0.1.18
 
