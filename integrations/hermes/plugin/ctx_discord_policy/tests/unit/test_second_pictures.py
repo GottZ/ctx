@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import logging
 import os
 import struct
 import sys
@@ -1662,13 +1663,16 @@ def test_the_plugin_there_hears_who_wrote_what_the_model_is_asked(second):  # no
     assert (turn(ANN), turn(BEN)) == (ann, ben) and told[-1]["unanswered"] == "" and told[-1]["along"] == []
 
 
-def test_it_hears_how_many_pictures_came_with_the_message(second, monkeypatch):  # noqa: F811
+def test_it_hears_how_many_pictures_came_with_the_message_and_how_long_a_turn_may_take(second, monkeypatch):  # noqa: F811
     told = []
     second.running.broker.meanwhile = lambda: told.append(json.loads(
         (second.place / history_tool.file_name("s1")).read_text(encoding="utf-8")))
     monkeypatch.setattr(attachments, "content", lambda text, attached, beside: [user(text, A, B)])
     second.turn(marked("look", key=second.running.key))
-    assert told[0]["pictures"] == 2
+    assert told[0]["pictures"] == 2 and told[0]["seconds"] == 300
+    monkeypatch.setattr(relay, "broker_settings", lambda root: {"member_turn_seconds": 77})
+    second.turn(marked("look", key=second.running.key))
+    assert told[1]["seconds"] == 77
 
 
 def test_the_history_is_there_beside_it(second):  # noqa: F811
@@ -1836,6 +1840,14 @@ def test_where_it_is_not_known_which_is_which_it_is_those_that_look_as_before(sh
     smaller_ = shrinks.plugin.smaller
     shrinks.plugin.smaller = lambda messages, **how: smaller_([user("x", C), *messages], **how)
     assert shrinks.ask("look", A, B) == f"fine\n\n{pictures.too_large(1)}" and urls(shrinks.sent[-1]) == [A + "smaller"]
+
+
+def test_it_takes_the_place_of_hermes_own_where_hermes_loads_it(tmp_path, monkeypatch):
+    put = []
+    monkeypatch.setattr(smaller.Apart, "take_over", lambda self, *both: put.append(both))
+    here = pictures.register(SimpleNamespace(register_middleware=lambda *_: None, register_hook=lambda *_: None), tmp_path, dict)
+    logging.getLogger().removeHandler(here.memory)
+    assert put == [(here.smaller, here.as_png)]
 
 
 def test_a_hermes_that_does_it_in_another_way_does_not_get_to_do_it(shrinks):
