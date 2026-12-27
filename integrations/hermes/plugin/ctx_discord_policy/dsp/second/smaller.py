@@ -128,9 +128,8 @@ def _prepared(order: Mapping[str, Any]) -> Callable[[], tuple[Any, bool]]:
         return lambda: (base64.b64encode(made).decode() if (made := as_png(picture)) else None, not made)
     shrink, failed = getattr(_of_hermes(), METHOD), []
     importlib.import_module("tools.vision_tools")
-    shrink([])                                          # which does nothing but to have its module there
-    where = next(module for module in list(sys.modules.values())
-                 if getattr(getattr(module, PART, None), "__module__", "") == getattr(module, "__name__", None))
+    # The method knows by name what it leads to, and looks that up when it is called.
+    where = next(importlib.import_module(cell.cell_contents) for cell in shrink.__closure__ if "." in str(cell.cell_contents))
     each = getattr(where, PART)
 
     def noted(*args: Any, **how: Any) -> Any:
@@ -154,7 +153,6 @@ def main() -> None:
         os.nice(19)
     beside = importlib.util.spec_from_file_location("ctx_discord_policy_memory", Path(__file__).with_name("memory.py"))
     memory = importlib.util.module_from_spec(beside)    # type: ignore[arg-type]
-    sys.modules[beside.name] = memory                   # type: ignore[union-attr]
     beside.loader.exec_module(memory)                   # type: ignore[union-attr]
     order = json.loads(sys.stdin.buffer.read())
     memory.prepare_pillow()

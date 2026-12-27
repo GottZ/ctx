@@ -21,11 +21,11 @@ HERMES = {
     "agent/__init__.py": "", "tools/__init__.py": "", "tools/vision_tools.py": "",
     # The method that all of Hermes calls, and what it leads to, which lies elsewhere in each version.
     "agent/vision_message_prep.py": """
-def _forward(*args, **how):
-    from agent.somewhere import try_shrink_image_parts_in_messages
-    return try_shrink_image_parts_in_messages(*args, **how)
+import importlib
+def forward(module, name):
+    return staticmethod(lambda *args, **how: getattr(importlib.import_module(module), name)(*args, **how))
 class Mixin:
-    _try_shrink_image_parts_in_messages = staticmethod(_forward)
+    _try_shrink_image_parts_in_messages = forward("agent.somewhere", "try_shrink_image_parts_in_messages")
 """,
     "agent/somewhere.py": """
 import os, resource, signal, sys, time

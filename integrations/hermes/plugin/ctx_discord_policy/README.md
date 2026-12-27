@@ -1617,7 +1617,10 @@ Tested on Linux only.
 - **Authority lives on the host.** Operators come from the Hermes configuration only; the plugin's own files
   hold server settings, never authority. The member role says who may talk; it never grants tools.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or module,
-  and listens on nothing of Hermes'. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
+  and listens on nothing of Hermes', with one exception, which is never in your gateway: in a second Hermes
+  (`member_second_hermes`, off by default) the files that the plugin puts there stand, for as long as it runs, in the place of
+  two of Hermes' functions, `_try_shrink_image_parts_in_messages` of its agent and `agent.image_routing._transcode_to_png`, so that
+  a picture is unpacked in a process of its own. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
   `pre_llm_call`, `pre_tool_call` and `transform_llm_output` (each profile's copy all four; Hermes asks the plugins
   of the profile a message is routed to), the tool `policy_channel_history`
   (on Hermes 0.23.2 and 0.23.5, whose `register_tool` has no `default_platforms`, only in a profile whose Discord
