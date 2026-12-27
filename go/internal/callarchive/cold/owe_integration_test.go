@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,7 +70,11 @@ func TestADayThatWasToBePackedStays(t *testing.T) {
 			f.row(t, packDay.AddDate(0, 0, 10), 1)
 			slices.Sort(ids)
 			o := f.options(testHooks{})
-			undo := fail(t, f, &o)
+			undo := func() {}
+			if back := fail(t, f, &o); back != nil {
+				undo = sync.OnceFunc(back)
+				t.Cleanup(undo) // before the pool is closed, which waits for the run lock's connection
+			}
 			_, err := Pack(ctx, o, packDay)
 			var no *Refusal
 			if err == nil || errors.As(err, &no) != strings.HasSuffix(err.Error(), dayStays) {
@@ -85,9 +90,7 @@ func TestADayThatWasToBePackedStays(t *testing.T) {
 					}
 				}
 			}
-			if undo != nil {
-				undo()
-			}
+			undo()
 			f.throughAFile(t, due(t)["by age"], ids)
 		})
 	}
