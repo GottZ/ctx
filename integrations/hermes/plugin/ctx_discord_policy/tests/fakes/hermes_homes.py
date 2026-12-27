@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,6 +58,14 @@ def load_in(home: Path):
         return manager
     finally:
         reset_hermes_home_override(token)
+
+
+def gateway_says(runner) -> None:
+    """The running gateway's home channels, as every loaded copy of the plugin learns them from a message
+    (``pre_gateway_dispatch``), for a test that has a turn without its message."""
+    for name, module in list(sys.modules.items()):
+        if name.endswith("dsp.turn.homes"):
+            module.note(runner)
 
 
 def edit_config(home: Path, edit) -> None:

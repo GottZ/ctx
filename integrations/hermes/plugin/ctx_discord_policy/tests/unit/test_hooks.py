@@ -410,7 +410,7 @@ def test_registered_hook_names_match_the_manifest(world):
     manifest = yaml.safe_load((Path(__file__).resolve().parents[2] / "plugin.yaml").read_text(encoding="utf-8"))
     names = set(hooks.hook_names(instance(world, "members")))            # Hermes asks the routed profile's plugins
     assert names == set(manifest["provides_hooks"]) and manifest["provides_middleware"] == ["llm_request"]
-    assert names - set(hooks.hook_names(instance(world))) == {"post_api_request"}    # the default profile's turns are yours
+    assert names - set(hooks.hook_names(instance(world))) == {"pre_api_request", "post_api_request"}    # the default profile's turns are yours
 
 
 def test_member_profiles_hold_the_stream_and_operators_profiles_keep_it(world):

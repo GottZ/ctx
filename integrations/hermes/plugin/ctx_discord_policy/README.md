@@ -1615,8 +1615,8 @@ Tested on Linux only.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or module,
   and listens on nothing of Hermes'. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
   `pre_llm_call`, `pre_tool_call` and `transform_llm_output` (each profile's copy all four; Hermes asks the plugins
-  of the profile a message is routed to), in every profile but the default one also the `llm_request` middleware and the hook
-  `post_api_request` (next point), the tool `policy_channel_history`
+  of the profile a message is routed to), in every profile but the default one also the `llm_request` middleware and the hooks
+  `pre_api_request` and `post_api_request` (next point), the tool `policy_channel_history`
   (on Hermes 0.23.2 and 0.23.5, whose `register_tool` has no `default_platforms`, only in a profile whose Discord
   toolsets name it), a CLI command, a Discord platform handler and read-only RPC methods. The platform handler works
   on the discord.py client Hermes hands it, no Hermes object: `/policy` on the bot's command tree with its buttons
@@ -1636,19 +1636,31 @@ Tested on Linux only.
   Hermes' core-override lint finds nothing. A hook that fails blocks (`pre_tool_call`), drops
   (`pre_gateway_dispatch`) or withholds the answer (`transform_llm_output`); a failing `pre_llm_call` leaves the
   turn without the plugin's context.
-- **Your machines are not told to members.** Since 1.0.5 Hermes writes the SSH machines you opened to the agent into the
-  system prompt of every profile, whether its turns have a tool for them or not, with what it knows about them and your note. A
-  member's turn has no such tool and cannot reach them; the loaded plugin also takes that section, and the one about the computer
-  you use Hermes Desktop on, out of the system text of each request a member's turn sends to the model (`llm_request`, Hermes' own
-  middleware for plugins). It goes by Hermes' headings; where you opened a machine and there is no such heading, it takes out every
-  paragraph that names the machine by your note or by two of its names, and says so in the log once (that would be a paragraph of
-  the profile's own `SOUL.md` as well). Hermes sends a few requests past that middleware: the summary it asks for when a turn
-  used up its rounds, and those of a mixture-of-agents model. While a machine is opened, a member gets an answer only
-  where it is, word for word, what the model said to a request the plugin saw; otherwise a note to try again. That meets such a
-  summary, every answer of a mixture of agents (leave `display.show_reasoning` off there), an answer cut off several times
-  over, and Hermes' own messages about a failed provider. Your own turns, other platforms' turns and what Hermes
-  stores of a session stay as they are. `check-profile` says when a machine is opened. The kind of system the gateway runs on
-  and the paths of its folders stay in the prompt, as with every Hermes.
+- **Your machines and home channels are not told to members.** Hermes tells every turn, whatever profile it runs in, about
+  things only you can use: since 1.0.5 the SSH machines you opened to the agent, with what it knows about them and your note, and
+  on every version the bot's home channels with name and chat id (on some platforms a telephone number), the platforms the gateway
+  is connected to and where scheduled tasks can deliver. A member's turn has no tool that reaches any of it. The loaded plugin also
+  takes it out of the system text of each request a member's turn sends to the model (`llm_request`, Hermes' own middleware for
+  plugins), and with it the section about the computer you use Hermes Desktop on. The server, the channel and its topic, the name
+  of the member and the platform notes stay. Your own turns, other platforms' turns and what Hermes stores of a session stay as
+  they are.
+  - It goes by Hermes' headings, and by what the machines and home channels are called: a paragraph that names a machine by your
+    note, by its user and host or by two different names, and a line that names a home channel by its chat id or by platform and
+    name, go wherever they stand, also in the profile's own `SOUL.md` (the log says so once for a machine). While a machine is
+    opened, a text of the profile under one of the headings `## Connected machines` and `## User's computer` goes up to its next
+    heading; while none is, it stays.
+  - An answer goes out only if every request of its turn was in the plugin's hands and the answer is, word for word, what the
+    model said to one of them; otherwise the member gets a note to try again. So a Hermes that stops asking the plugin tells
+    nothing: members get no answers then, and the log says why. Today that meets the summary Hermes asks for when a turn used up
+    its rounds (`agent.max_turns`), every answer of a mixture-of-agents model, an answer cut off several times over, and Hermes'
+    own messages about a failed provider or an empty answer. It holds while a machine is opened or the bot has a home channel, and
+    in a turn Hermes resumes after a restart before any message came in, because nobody has said by then which home channels
+    there are.
+  - What stays out of reach: with `display.show_reasoning` on, Hermes shows members the model's thoughts past the plugin, also
+    above an answer it withheld; leave it off. `HERMES_ENVIRONMENT_HINT`, `HERMES_EPHEMERAL_SYSTEM_PROMPT` and
+    `HERMES_PREFILL_MESSAGES_FILE` in the gateway's environment put their text into the turns of every profile, members' too. The
+    kind of system the gateway runs on and the paths of its folders stay in the prompt, as with every Hermes. `check-profile`
+    names the first two, a mixture of agents, and machines that are opened; none of them makes a profile fail.
 - **Guidance and linked content are data.** A server's guidance and quoted messages are marked and quoted in the
   turn; they cannot open tools or change who is an operator. Linked messages, the recent messages of mentioned
   channels (at most two) and an earlier media message pointed at (`^`) are read with the rights of the person
@@ -1683,7 +1695,8 @@ Tested on Linux only.
   gateway's own record `gateway_state.json`, whether a process holds its `gateway.lock` (`gateway.status`) and whether its
   `gateway.pid` is there; the `config.yaml` of
   member and operators' profiles; the machines Hermes knows (`gateway-connections.json` and `gateway-connection-notes.json` in
-  the Hermes root), to find their names in a member's prompt, never shown;
+  the Hermes root) and the home channels of the running gateway (from the gateway Hermes hands to `pre_gateway_dispatch`), to
+  find their names in a member's prompt, never shown;
   the names a member profile's `.env` and `.op.env` set (Hermes' `agent.secret_scope.load_env_file` and, for the process
   environment, `hermes_cli.env_loader._parse_dotenv_file`, the only readers that open the file: the plugin itself looks
   at its type, size and access only; the values stay in memory, only names are shown), the same of the administrator's

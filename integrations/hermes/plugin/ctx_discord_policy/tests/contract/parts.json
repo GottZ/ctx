@@ -8,6 +8,7 @@
     "test_withdraw_beside_a_gateway.py"
   ],
   "check": [
+    "test_home_channels.py",
     "test_machines_of_the_operator.py",
     "test_member_profile_reach.py",
     "test_reader_parity.py",
