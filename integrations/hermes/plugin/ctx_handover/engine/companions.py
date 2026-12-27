@@ -20,7 +20,7 @@ import signal
 import stat
 import struct
 import sys
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 
 from .errors import ConflictError
@@ -213,12 +213,14 @@ def strangers(
     paths: Iterable[bytes],
     known: Collection[Stamp | None],
     away: Away = _NOTHING,
+    ours: Callable[[bytes], bool] = lambda partner: False,
 ) -> dict[bytes, bytes]:
     """Those of ``paths`` with a partner that is not one of ``known``, and that partner: a program has written to that
-    database since. ``away`` as in ``beside``."""
+    database since. ``away`` as in ``beside``. ``ours``: is that partner, which is not one of them, a copy the caller
+    has made?"""
     base, found = os.fsencode(root), dict[bytes, bytes]()
     for some, partners in beside(root, sorted(paths), away):
-        since = next((p for p in partners if stamp(os.path.join(base, p)) not in known), None)
+        since = next((p for p in partners if stamp(os.path.join(base, p)) not in known and not ours(p)), None)
         if since is not None:
             found = dict.fromkeys(some, since) | found
     return found

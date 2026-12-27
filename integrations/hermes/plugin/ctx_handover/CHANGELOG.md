@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.20
+
+- **A return into a folder without git can be taken back on a disk that cannot give a file two names** (no hard links:
+  exFAT, some network disks), also when a database with a log, or a LevelDB, came with it. The plugin puts a log there
+  as a copy, and took its own copy for one that a program had made since. Every try to take the return back stopped,
+  and said that the database was changed after the handover had put it there. When there was no database of that name
+  before the return, the undo said that all was done, and left it in the project. The plugin now knows such a copy by
+  its size, its time and its content, all three. A log that you or a program changed or made anew differs in one of
+  them: it stays, and the undo stops, as before. So does an empty log that was made since.
+- On such a disk Hermes could be stopped in the moment in which any file, not only a database, got its place. An empty
+  file stayed there, and the undo took it for yours. No such file is made any more.
+- A file that came with the return and that you replaced by a copy of itself with the same time (`cp -p`, a restored
+  backup) counts as the file that came: taking the return back takes it back too. Before, the undo stopped at it.
+- **When a file you made after a stop has become the log of a database, the message names it where it lies**, in a
+  folder without git. When it is away, the next try puts the log from before back, and ends. It said that nothing lies
+  there, at every try. This was the case when the project and the Hermes folder are on two disks.
+- When the log from before cannot go back, because its database was changed since or a program has it open, the message
+  says what to do.
+- When a program wrote to a file while it was taken back, the message says what to move away also when another file
+  lies at its place by now.
+
 ## 0.1.19
 
 - **Taking a return back no longer stops for good because a file with a name the plugin needs came with it.** In a
@@ -27,7 +48,8 @@
   when it is empty, or when it holds the same as a file of the return or its beginning. `.app.db.ctxh-part` was deleted
   each time.
 - When a copy to another disk fails, the database that goes back to its place does not replace one that a program has
-  made there meanwhile.
+  made there meanwhile. One instant is left on a disk that cannot give a file two names: one that is made after the
+  plugin has looked and before it moves the file back is replaced.
 - The list of the files that are about to be moved is synced to the disk before the first of them moves, so that it is
   there after a power failure. When the disk reports an error, that try stops there. Where the system cannot sync a
   folder (Windows, some network disks), only the list itself is synced.
