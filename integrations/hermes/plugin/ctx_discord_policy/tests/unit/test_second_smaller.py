@@ -106,10 +106,6 @@ def test_the_process_has_what_the_picture_takes_and_the_lowest_priority_and_no_k
     assert (dimension, nice) == ("7000", "19") and SIZE - 5_000_000 < int(left) <= SIZE
     assert "PYTHONPATH" in names and "KEY" not in names
     assert 10_000_000 < apart.memory.beside < 200_000_000       # and what it has before that counts from the next one on
-    asked = []
-    apart.memory.takes = lambda who, size: asked.append(size)
-    do(apart, "fine", seconds=0)
-    assert asked == [SIZE]
 
 
 @pytest.mark.parametrize("what", ["too much", "dies"])
@@ -145,6 +141,14 @@ def test_one_that_others_are_in_the_way_of_waits_for_them(apart, monkeypatch):
     assert do(apart, "large").made
     assert apart.memory.takes("another", SIZE) is True
     assert do(apart, "large", over=lambda: True).crowded
+
+
+@pytest.mark.parametrize("over, seconds", [(True, 60.0), (False, 0.0), (False, -1.0)])
+def test_nothing_is_begun_where_nobody_waits_or_the_time_is_over(apart, monkeypatch, over, seconds):
+    """The ones before it took that, which says nothing about this one."""
+    monkeypatch.setattr(subprocess, "Popen", None)
+    apart.memory.takes = None
+    assert do(apart, "large", lambda: over, seconds) == (None, True, True)
 
 
 def test_one_that_does_not_fit_by_itself_waits_for_nobody(apart, monkeypatch):
@@ -187,7 +191,7 @@ def test_a_hermes_that_has_it_elsewhere_is_said_to(apart, monkeypatch, missing, 
 
 def test_a_picture_becomes_a_png_there_as_well(apart):
     assert apart.as_png(b"\x00webp", lambda: False, 60.0) == b"png of \x00webp"
-    assert apart.as_png(b"none", lambda: False, 60.0) is None and apart.as_png(b"x", lambda: True, 0.0) in (None, b"png of x")
+    assert apart.as_png(b"none", lambda: False, 60.0) is None and apart.as_png(b"x", lambda: True, 60.0) is None
 
 
 def test_the_plugin_asks_for_that_before_there_is_a_turn(tmp_path):

@@ -1368,7 +1368,7 @@ What happens then:
   time that is left of the turn (`member_turn_seconds`), the other half is for the answer; where the turn is over or stopped, so is
   the process. One that cannot be made smaller is left out, whoever sent it reads so below the answer, and the others are there. One
   that others left no room for, for as long as it could wait, is there again with the next message. Each picture costs the start of
-  Python and of what Hermes needs for that, under a second.
+  Python and of what Hermes needs for that: measured, half a second to one more with Hermes 0.23.2, and one to two and a half with 1.1.1.
 - **What this does not cover:** a profile whose model takes no pictures has them described by another one (`auxiliary.vision`), and
   what Hermes does for that it does in the one process all answers of the profile come from. It is not measured; it only unpacks no
   more than one at a time there. And pictures that take all of their time keep their room for as long: large pictures of others can be

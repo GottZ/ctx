@@ -256,9 +256,9 @@ async def main(scenarios: list[str]) -> None:
         Model.answer, Model.always, Model.bens, Model.bad, Model.takes = None, None, None, b"", 0
         elsewhere()
         if scenario == "too many pixels":
-            # So large that there is room to make one smaller and not four of them, and that three at once would be too many
+            # So large that there is room to make one smaller, and that three at once would be too many
             has, may = memory(broker().status()["members"]["members"]["pid"])
-            side = max(8100, int(((may - has) / 2 / 12) ** 0.5))
+            side = max(8100, int(((may - has) / 3 / 12) ** 0.5))
             for mode, kind in (("RGBA", "PNG"), ("I;16", "PNG"), ("L", "GIF")):
                 large = blank(mode, kind, side)
                 Model.answer, Model.bad, hers = TOO_LARGE, base64.b64encode(large)[:120], gateway.d.channel

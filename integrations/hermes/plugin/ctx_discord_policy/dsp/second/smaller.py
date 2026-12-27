@@ -76,9 +76,13 @@ class Apart:
 
     def _do(self, order: dict[str, Any], picture: bytes, over: Callable[[], bool], seconds: float) -> Done:
         until, who, size = time.monotonic() + seconds, object(), self.unpacks(picture)
-        while not (fits := self.memory.takes(who, size)):
-            if fits is False or over() or time.monotonic() >= until:
-                return Done(crowded=fits is None)
+        while True:
+            if over() or time.monotonic() >= until:     # it has not had its turn, which says nothing about it
+                return Done(crowded=True)
+            if fits := self.memory.takes(who, size):
+                break
+            if fits is False:
+                return Done()
             time.sleep(LOOKS)
         try:
             return self._run({**order, "bytes": int(size)}, over, until)
@@ -96,7 +100,7 @@ class Apart:
             try:
                 while out is None:
                     try:
-                        out, _ = process.communicate(said, timeout=LOOKS)
+                        out, _ = process.communicate(said, timeout=max(0.0, min(LOOKS, until - time.monotonic())))
                     except subprocess.TimeoutExpired:
                         said = None                     # it is on its way, or there
                         if over() or time.monotonic() >= until:

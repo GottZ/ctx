@@ -108,14 +108,14 @@ def test_its_memory_does_not_grow_with_the_messages(turns):
 
 
 def test_nobodys_pictures_end_it_for_everybody(turns):
-    """Small files with so many pixels that Hermes, to make them smaller, would take all the memory there is: four in a message, in
-    three conversations at once. Each is answered without them and says so; one alone Hermes makes smaller. It is the same
-    second Hermes all the time, and Ann, who writes meanwhile, has her answers."""
+    """Small files with so many pixels that Hermes, to make them smaller in three conversations at once, would take all the memory there
+    is: four in a message. Each is answered, and says so where it is without one, for want of time or of room beside the others; one
+    alone Hermes makes smaller. It is the same second Hermes all the time, and Ann, who writes meanwhile, has her answers."""
     said = [turn for turn in turns if turn["scenario"] == PIXELS]
     assert len({turn["starts"] for turn in said}) == 1 and {turn["state"] for turn in said} == {"up"}, said
     assert all(turn["said"].startswith("heard") for turn in said), said
     bens = [turn["said"] for turn in said if turn["turn"].startswith("Ben")]
-    assert len(bens) == 9 and all("too large for the model" in answer for answer in bens), bens
+    assert len(bens) == 9 and all("(" not in answer or LEFT_OUT in answer or FOR_NOW in answer for answer in bens), bens
     alone = [turn for turn in said if turn["turn"].startswith(("one", "and later"))]
     assert len(alone) == 6 and not [turn for turn in alone if "(" in turn["said"]], alone
     assert all(turn["requests"] == [1, 1] for turn in alone if turn["turn"].startswith("one")), alone
