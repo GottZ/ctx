@@ -139,7 +139,8 @@ def _again(monkeypatch, disk: str, resume, then: str) -> tuple[str, list[str]]:
 @pytest.mark.parametrize("since", ["another database", "nothing"])
 def test_nothing_is_left_when_the_folder_is_back(trip, tmp_path, monkeypatch, kind, tracked, disk, step, since):  # noqa: F811
     """Somebody moves the folder away after a stop, and the return is taken back without it. A file the step gave a
-    second name there is told of, and gone when the folder is there again and the return was taken back once more."""
+    second name there is told of, and gone, or named, when the folder is there again and the return was taken back
+    once more. The next return ends at the place."""
     lost = 0
     for t, before, resume in _stopped(trip, tmp_path, kind, tracked, disk, step, patch_with=monkeypatch):
         folder, moved = t.a / "up/data", t.tmp / "moved"
@@ -162,6 +163,12 @@ def test_nothing_is_left_when_the_folder_is_back(trip, tmp_path, monkeypatch, ki
         if kind is FOLDER and since == "nothing":  # it was made anew with the files from before, somebody replaced it
             assert not warned and all(str(name) in told for name in _second(t.a)), told
             continue
+        if told:  # a whole copy of which nobody can say any more where it belongs: the user has to look at it
+            copies = _second(t.a)
+            assert disk == "two disks" and [str(path) in told for path in copies] == [True], told
+            assert copies[0].name.endswith("-copy") and "move it away, then try again" in told
+            copies[0].rename(t.tmp / "away")
+            told, warned = _again(monkeypatch, disk, resume, "is taken back")
         assert not told and not warned and not _names(t.a), told
         assert tree_digest(t.a) == before
         (t.b / "w.txt").write_text("three\n")
@@ -273,7 +280,7 @@ def test_the_record(tmp_path):
     (tmp_path / "proj/up").mkdir(parents=True)
     (tmp_path / "proj/up/.b.ctxh-kept").write_text(MINE)
     assert exchange.claim(record, root, [b"up/a", b"up/b"]) == os.path.join(root, b"up/.b.ctxh-kept")
-    assert exchange.claimed(record) == {} and exchange.release(record, root) == []
+    assert exchange.claimed(record) is None and exchange.release(record, root) == []
     assert exchange.claim(record, root, [b"up/a"], [b"up/.a.ctxh-copy"]) == os.path.join(root, b"up/.a.ctxh-copy")
     assert exchange.claim(record, root, [b"up/a", b"gone/c"]) is None
     assert exchange.claimed(record) == {b"up/a": (tmp_path / "proj/up").stat().st_ino, b"gone/c": 0}
@@ -286,7 +293,8 @@ def test_the_record(tmp_path):
     assert exchange.release(record, root) == [] and str(tmp_path / "proj/up") in exchange.elsewhere(record, root)
     (tmp_path / "moved").rename(tmp_path / "proj/up")
     own.unlink()
-    assert exchange.release(record, root) == [] and not list((tmp_path / "s").iterdir())
+    assert exchange.release(record, root) == [] and exchange.claimed(record) == {}
+    assert [path.name for path in (tmp_path / "s").iterdir()] == ["begun"]
 
 
 def test_tidy_leaves_alone_what_nobody_wrote_down(tmp_path):

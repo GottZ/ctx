@@ -1368,7 +1368,7 @@ def _tidy(state: TreeApplyState) -> list[Path]:
     taken = _taken(state)
     names = [*state.backups, *((final, temp) for temp, final in state.staged)]
     names += [(final, name) for final, *both in state.held for name in both]
-    mine = None if state.record is None else exchange.claimed(os.fsencode(state.record)).keys()
+    mine = None if state.record is None else exchange.claimed(os.fsencode(state.record)) or ()
     left = exchange.tidy((_part(state, final, slot) for final, slot in names if final not in taken), mine)
     return [Path(os.fsdecode(name)) for name in left]
 
@@ -1394,7 +1394,10 @@ def _release(state: TreeApplyState) -> list[Path]:
     """The moves of this run are done (``exchange.release``): what is there still under one of its names."""
     if state.record is None:
         return []
-    return [Path(os.fsdecode(name)) for name in exchange.release(os.fsencode(state.record), os.fsencode(state.dest))]
+    left = exchange.release(os.fsencode(state.record), os.fsencode(state.dest))
+    if not exchange.claimed(os.fsencode(state.record)):
+        state.record.unlink(missing_ok=True)
+    return [Path(os.fsdecode(name)) for name in left]
 
 
 def left_elsewhere(state: TreeApplyState) -> str | None:
@@ -1740,8 +1743,9 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         if linked and os.path.lexists(final) and ours:
             (beyond if final in taken else written).add(final)
     back = {final: slot for final, slot in slots.items() if os.path.lexists(slot)}
-    _claim(state, (written | back.keys()) - taken.keys(), left, needs_attention=True)
     group = _groups(state, {*temps, *slots})
+    moves = {group[final] for final in written | back.keys()}  # with what is the same on both sides and goes along
+    _claim(state, {final for final in group if group[final] in moves} - taken.keys(), left, needs_attention=True)
     # its backup is a second name or a copy only, the file itself is at its place still, or again
     twice = {final for final in back.keys() - written - taken.keys() if exchange.same(final, back[final])}
     for final in {final for final in twice if companions.order(_rel(state, final))}:  # a program finds it there

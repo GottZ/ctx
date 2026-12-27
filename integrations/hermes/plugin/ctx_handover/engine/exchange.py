@@ -101,14 +101,14 @@ def meant(name: bytes) -> bytes:
     return os.path.join(folder, base)
 
 
-def claimed(record: bytes) -> dict[bytes, int]:
+def claimed(record: bytes) -> dict[bytes, int] | None:
     """The places beside which a step may have files under the names above, by their names in the project, each with
-    the inode of its folder when that was written down (0: there was none)."""
+    the inode of its folder when that was written down (0: there was none). None: there is no record."""
     try:
         with open(record, "rb") as fh:
             fields = fh.read().split(b"\0")
     except FileNotFoundError:
-        return {}
+        return None
     return {name: int(ino) for name, ino in zip(fields[::2], fields[1::2], strict=False)}
 
 
@@ -117,7 +117,7 @@ def claim(record: bytes | None, root: bytes, names: Iterable[bytes], arrives: Co
     them is the step's. Returns a file that has one already, or that is one of ``arrives`` and will get it: it is
     somebody's, and nothing is written down then. ``record`` None: no place for it (a step an older version
     prepared)."""
-    known = claimed(record) if record is not None else {}
+    known = (claimed(record) if record is not None else None) or {}
     new = sorted(set(names) - known.keys())
     comes = {os.path.join(root, name) for name in arrives if meant(name) != name}
     for name in new:
@@ -131,10 +131,10 @@ def claim(record: bytes | None, root: bytes, names: Iterable[bytes], arrives: Co
 
 
 def release(record: bytes, root: bytes) -> list[bytes]:
-    """The moves are done: what is known to have left no other name is off the record. Returns the names that are still
-    there. A place whose folder is another one by now stays on record: they may be in the one that was here
-    (``elsewhere``)."""
-    known = claimed(record)
+    """The moves are done: what is known to have left no other name is off the record, which stays, maybe with nothing
+    in it. Returns the names that are still there. A place whose folder is another one by now stays on record: they may
+    be in the one that was here (``elsewhere``)."""
+    known = claimed(record) or {}
     left = [other for name in sorted(known) for other in _beside(os.path.join(root, name)) if os.path.lexists(other)]
     held = {meant(name) for name in left}
     stay = {
@@ -142,16 +142,15 @@ def release(record: bytes, root: bytes) -> list[bytes]:
         for name, ino in known.items()
         if os.path.join(root, name) in held or ino not in (0, _folder(os.path.join(root, name)))
     }
-    if stay:
+    if stay != known:
         _write_down(record, stay)
-    else:
-        _drop(record)
     return left
 
 
 def elsewhere(record: bytes, root: bytes) -> str | None:
     """What to say of the places that are still on record at the end."""
-    gone = sorted(name for name, ino in claimed(record).items() if ino not in (0, _folder(os.path.join(root, name))))
+    known = claimed(record) or {}
+    gone = sorted(name for name, ino in known.items() if ino not in (0, _folder(os.path.join(root, name))))
     if not gone:
         return None
     folder, base = os.path.split(os.path.join(root, gone[0]))
@@ -310,8 +309,8 @@ def tidy(parts: Iterable[Part], mine: Collection[bytes] | None = None) -> list[b
     then. ``parts``: with every slot a file may have. A whole file goes only when it is known to be somewhere else; one
     of which nobody can say where it belongs stays under the name it has, and those names are returned: the caller goes
     no further then, and somebody has to be told. ``mine``: the places on record (``claimed``). What lies beside
-    another one is left alone, unless one of its slots shows that a run was at work there (0.1.17 kept no record).
-    None: there is none, and every one counts."""
+    another one is left alone, unless one of its slots shows that a run was at work there. None: the run was one of
+    0.1.17 or older, which kept no record, and every one counts."""
     slots: dict[bytes, dict[bytes, bytes]] = {}
     for p in parts:
         slots.setdefault(p.place, {})[p.slot] = p.path

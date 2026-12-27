@@ -2416,7 +2416,7 @@ def left_elsewhere(git: Git, state: GitApplyState) -> str | None:
 def _clear(where: Path) -> None:
     """Remove what a step kept. Not the record while there may be a file it speaks of."""
     record = Path(os.fsdecode(_record(where)))
-    if not record.exists():
+    if not exchange.claimed(_record(where)):
         shutil.rmtree(where, ignore_errors=True)
         return
     for name in where.iterdir():
@@ -2443,8 +2443,9 @@ def _tidy(repo: Path, where: Path) -> None:
     root = os.fsencode(repo)
     names = {name: _names(where / name) for name in ("old", "new", "gone", "base")}
     meant = {name: {exchange.meant(path) for path in paths} for name, paths in names.items()}
-    mine = exchange.claimed(_record(where)).keys()  # these may have another name when none of the folders shows it
-    meant["old"] |= mine
+    begun = exchange.claimed(_record(where))
+    mine = begun.keys() if begun is not None else None
+    meant["old"] |= mine or set()  # these may have another name when none of the folders shows it
     placed = _placed(root, set().union(*meant.values()))
     for path in sorted(exchange.meant(path) for paths in names.values() for path in paths - _held_of(paths)):
         if path not in placed:
@@ -3239,10 +3240,10 @@ def _give_back(
     stay |= {group[p] for p in names - asked.keys() - twice if was[p]}
     opened |= {p for p in names if group[p] in stay}
     names -= opened
+    _claim(repo, where, names, [p for p in names if changes[p].status != b"A"], **attention)
     lacking = {p: changes[p].old for p in names - kept - near.keys() if changes[p].status != b"A"}
     if lacking:
         _write_out(git, repo, where / "base", lacking, spec, state)
-    _claim(repo, where, names, [p for p in names if changes[p].status != b"A"], **attention)
     while names:
         source = {
             p: where / ("old" if p in kept else "gone" if p in near else "base")
