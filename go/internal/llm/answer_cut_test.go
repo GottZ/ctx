@@ -88,6 +88,7 @@ func TestTranslateQueryKeepsTheQuestionWhenTheAnswerIsCut(t *testing.T) {
 		{name: "openai, cut at the cap", protocol: backends.ProtocolOpenAI, stop: "length", tokens: 100},
 		{name: "anthropic, cut at the cap", protocol: backends.ProtocolAnthropic, stop: "max_tokens", tokens: 100},
 		{name: "openai, stopped by the content filter", protocol: backends.ProtocolOpenAI, stop: "content_filter", tokens: 14},
+		{name: "openai, stopped by the content filter, in capitals", protocol: backends.ProtocolOpenAI, stop: "CONTENT_FILTER", tokens: 14},
 		{name: "anthropic, refused", protocol: backends.ProtocolAnthropic, stop: "refusal", tokens: 14},
 		{name: "openai, the context window is full", protocol: backends.ProtocolOpenAI, stop: "model_length", tokens: 14},
 		{name: "openai, the generation failed", protocol: backends.ProtocolOpenAI, stop: "error", tokens: 14},

@@ -354,6 +354,7 @@ func parseTemporalResponse(raw, query string) (*TemporalResult, error) {
 		return nil, fmt.Errorf("llm: temporal: invalid JSON: %w: %s", err, raw)
 	}
 
+	result.Dates = datedReferences(result.Dates)
 	// Empty dates = no temporal references found.
 	if len(result.Dates) == 0 {
 		return nil, nil
@@ -370,6 +371,34 @@ func parseTemporalResponse(raw, query string) (*TemporalResult, error) {
 
 	result.DimensionWeights = DeriveDimensionWeights(query, result.Dates)
 	return &result, nil
+}
+
+// datedReferences are the entries of the model's answer that name a day, in
+// their order. A vague word ("recently") often comes back as an entry with
+// "date": null, and the readers of TemporalResult.Dates take every entry for a
+// time the question names: one is enough to keep superseded blocks in the
+// results, the gravity reads the first one only, and the synthesis prompt
+// prints each. An End that is no day ("null" as a word) is no end. An End
+// before its Date stays: the readers take it for the day of Date
+// (linearGravityParams, issue #463).
+func datedReferences(dates []TemporalDate) []TemporalDate {
+	dated := make([]TemporalDate, 0, len(dates))
+	for _, d := range dates {
+		if !isDay(d.Date) {
+			continue
+		}
+		if d.End != nil && !isDay(*d.End) {
+			d.End = nil
+		}
+		dated = append(dated, d)
+	}
+	return dated
+}
+
+// isDay reports whether s is a day as the readers of a TemporalDate parse it.
+func isDay(s string) bool {
+	_, err := time.Parse("2006-01-02", s)
+	return err == nil
 }
 
 // fallbackDirs are the values of "dir" the temporal prompt asks the model
