@@ -410,7 +410,8 @@ def test_registered_hook_names_match_the_manifest(world):
     manifest = yaml.safe_load((Path(__file__).resolve().parents[2] / "plugin.yaml").read_text(encoding="utf-8"))
     names = set(hooks.hook_names(instance(world, "members")))            # Hermes asks the routed profile's plugins
     assert names == set(manifest["provides_hooks"]) and manifest["provides_middleware"] == ["llm_request"]
-    assert names - set(hooks.hook_names(instance(world))) == {"pre_api_request", "post_api_request"}    # the default profile's turns are yours
+    owner, default = (set(hooks.hook_names(instance(world, *profile))) for profile in (("owner",), ()))
+    assert names - owner == {"on_stream_end"} and owner - default == {"pre_api_request", "post_api_request"}   # those turns are yours
 
 
 def test_member_profiles_hold_the_stream_and_operators_profiles_keep_it(world):
@@ -422,19 +423,23 @@ def test_member_profiles_hold_the_stream_and_operators_profiles_keep_it(world):
     assert hooks.holds_stream(instance(world, "prepared")) is True
 
 
-def test_register_passes_hold_stream_for_the_answer_filter(world):
+@pytest.mark.parametrize("profile, held", [("members", True), ("owner", False), (None, False)])
+def test_register_passes_hold_stream_for_the_answer_filter(world, profile, held):
+    """And listens for the end of a stream there only."""
     configure(world)
-    calls = []
+    calls, asked = [], []
 
     class Ctx:
         def register_hook(self, name, callback, **kwargs):
             calls.append((name, kwargs))
 
         def register_middleware(self, kind, callback):
-            calls.append((kind, {}))
+            asked.append(kind)
 
-    hooks.register(Ctx(), instance(world, "members"))
-    assert ("transform_llm_output", {"hold_stream": True}) in calls
+    copy = instance(world, *([profile] if profile else []))
+    hooks.register(Ctx(), copy)
+    assert ("transform_llm_output", {"hold_stream": held}) in calls and (("on_stream_end", {}) in calls) is held
+    assert sorted(name for name, _ in calls) == sorted(hooks.hook_names(copy)) and asked == (["llm_request"] if profile else [])
 
 
 # ── host content in a member's message (@ references, /<skill>) ─────────────────────────────────────

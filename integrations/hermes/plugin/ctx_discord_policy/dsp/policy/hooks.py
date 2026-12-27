@@ -41,6 +41,8 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   more. So where there is something to keep back, an answer goes out only if every request of the turn was in the plugin's
   hands and it is what came back for one of them, and what goes out is the text that came back (:func:`told`). An interrupted
   turn ends with one fixed text (:data:`INTERRUPTED_TURN`).
+* ``on_stream_end`` (profiles whose answers do not stream, :func:`holds_stream`): the white space at which the pieces of a long
+  answer meet, as the model wrote it. The hook only listens.
 
 Where the operator has members' turns run in a second Hermes (``dsp.second``, off unless a profile is named), the message
 is routed to the profile's front: ``pre_gateway_dispatch`` there asks the same questions, then marks the text with whose
@@ -470,16 +472,44 @@ def unchecked(instance: Instance, turn: Any, turn_id: Any) -> bool:
         and not _CHECKED.passed(turn_id, _message_key(turn.message_id, turn.chat_id, turn.actor_id))
 
 
+class _Sent:
+    """A request of a turn, and the text that came back for it."""
+    __slots__ = ("after", "again", "id", "number", "shown", "wrote")
+
+    def __init__(self, request_id: str = "", number: Any = None, after: str = "") -> None:
+        self.id, self.number = request_id, number
+        self.after: str = after                    # the text it asked on after (``machines.piece``)
+        self.shown = ""                            # the text that came back; one that was cut off, as the next request shows it,
+        self.again = False                         # which is the text this one asked on after itself
+        self.wrote: list[str] = []                 # what its streams ended with ("" also: one that failed)
+
+    def as_shown(self) -> str:
+        return self.shown
+
+    def as_written(self) -> str:
+        """The text with the white space the model wrote at its ends, where a stream of this request ended with it, and else as it
+        was shown. A text of which nothing is to be seen counts as it is: the next request shows an older one, or words of Hermes'.
+        And where the next one asks on after the same text as this one, this one brought none, as one that failed."""
+        unseen = ""
+        for text in self.wrote:
+            seen = hermes_api.visible_text(text).strip()
+            if text and seen == self.shown.strip():
+                return text
+            unseen = unseen if seen else text or unseen
+        return unseen if unseen or self.again else self.shown
+
+
 class _Turn:
     """What is known of the requests of one turn."""
-    __slots__ = ("ends", "lost", "pieces", "texts", "waiting")
+    __slots__ = ("ends", "lost", "pieces", "sent", "texts", "waiting")
 
     def __init__(self) -> None:
         self.lost = False                          # one of them went out past the plugin
-        self.texts: list[str] = []                 # what came back since the last text that came back whole, and that one
-        self.pieces: list[str] = []                # those of them that were cut off,
-        self.ends = ""                             # and the one that came back whole behind them
-        self.waiting: Optional[str] = None         # the last request that went out, until its text is there
+        self.texts: list[_Sent] = []               # what came back since the last text that came back whole, and that one
+        self.pieces: list[_Sent] = []              # those of them that were cut off,
+        self.ends: Optional[_Sent] = None          # and the one that came back whole behind them
+        self.waiting: Optional[_Sent] = None       # the last request that went out, until its text is there
+        self.sent: dict[Any, _Sent] = {}           # by its number the last request whose text was cut off, or may be
 
 
 class _Requests:
@@ -491,7 +521,8 @@ class _Requests:
         self._turns: collections.OrderedDict[str, _Turn] = collections.OrderedDict()
         self._lock = threading.Lock()
 
-    def went_out(self, turn_id: Any, request_id: Any, seen: bool) -> None:
+    def went_out(self, turn_id: Any, request_id: Any, seen: bool, number: Any = None, after: str = "") -> None:
+        """``number``: which call of the turn it is, as Hermes counts them; ``after``: the text it asks on after."""
         if not turn_id:
             return
         with self._lock:
@@ -500,43 +531,74 @@ class _Requests:
             while len(self._turns) > CHECKED_KEEP:
                 self._turns.popitem(last=False)
             turn.lost = turn.lost or not seen
-            turn.waiting = str(request_id or "")
+            turn.waiting = _Sent(str(request_id or ""), number, after)
+            if not turn.lost:
+                turn.sent[number] = turn.waiting
 
     def lose(self, turn_id: Any) -> None:
         self.went_out(turn_id, None, False)
 
-    def came_back(self, turn_id: Any, text: str, request_id: Any = None) -> None:
-        """``request_id`` None: the request that waits, whichever it is; ``text`` was cut off, and the next one shows it."""
+    def wrote(self, turn_id: Any, number: Any, text: str) -> None:
+        """``text``: what a stream of the turn's call ``number`` ended with. It is looked at once there is an answer (:meth:`gave`): it
+        may be here only after the next request went out. A turn that gets no answer, or is not known, has no use for it."""
         with self._lock:
             turn = self._turns.get(str(turn_id or ""))
-            if turn is not None and turn.waiting is not None and request_id in (None, turn.waiting):
-                turn.waiting = None
-                if text:
-                    if turn.ends:                  # it came back whole: no answer begins with it and goes on
-                        turn.texts.clear()
-                    turn.texts.append(text)
-                    turn.ends = text if request_id is not None else ""
-                    if request_id is None:
-                        turn.pieces.append(text)
+            sent = None if turn is None or turn.lost else turn.sent.get(number)
+            if sent is not None:
+                sent.wrote.append(text)
+
+    def came_back(self, turn_id: Any, text: str, request_id: Any = None) -> None:
+        """``request_id`` None: the request that waits, whichever it is; ``text`` was cut off, and the next one shows it, without
+        the white space at its ends."""
+        with self._lock:
+            turn = self._turns.get(str(turn_id or ""))
+            sent = None if turn is None else turn.waiting
+            if sent is None or request_id not in (None, sent.id):
+                return
+            turn.waiting, sent.shown = None, text
+            if request_id is None:
+                sent.again, sent.after = "" != text.strip() == sent.after.strip(), ""
+                turn.pieces.append(sent)
+            else:                                  # it is there as it came back
+                turn.sent.pop(sent.number, None)
+                sent.wrote, sent.after = [], ""
+            if text:
+                if turn.ends is not None:          # it came back whole: no answer begins with it and goes on
+                    del turn.texts[:turn.texts.index(turn.ends) + 1]
+                turn.ends = None if request_id is None else sent
+            if text or request_id is None:
+                turn.texts.append(sent)
 
     def gave(self, turn_id: Any, answer_: str) -> Optional[str]:
         """The text that came back for ``answer_``, or None: the last one, or the last pieces of one that was cut off, or all pieces
-        and the text behind them in one (a text beside a tool call may stand between them). Each also without the thoughts and tool
-        calls some models write into a text. They are compared without white space; what is given back is made of the texts that
-        came back and of nothing else. For each way every text is cleaned at most once, and the pieces once more in one."""
+        and the text behind them in one (a text beside a tool call may stand between them). Each as the model wrote it, and where that
+        is not the answer, each as it was shown; and also without the thoughts and tool calls some models write into a text. They are
+        compared without white space; what is given back is made of the texts that came back and of nothing else. For each way every
+        text is cleaned at most once, and the pieces once more in one."""
         with self._lock:
             turn = self._turns.get(str(turn_id or ""))
             if turn is None or turn.lost or turn.waiting is not None:
                 return None
-            texts, pieces = list(turn.texts), [*turn.pieces, turn.ends]
-        wanted, whole = "".join(answer_.split()), _joined(pieces) if len(pieces) > 1 else ""
-        for clean in (_as_it_is, _without_thoughts, hermes_api.visible_text):
-            own = clean(whole)
-            if not whole or "".join(own.split()) != wanted:
-                own = _ends_as(wanted, texts, clean)
-            if own.strip():
-                return own.strip()
+            texts, pieces = list(turn.texts), list(turn.pieces)
+            ends = turn.ends or _Sent()
+        wanted = "".join(answer_.split())
+        for text in (_Sent.as_written, _Sent.as_shown):
+            own = _answers(wanted, [*filter(None, map(text, texts))], [*filter(None, map(text, pieces)), text(ends)])
+            if own:
+                return own
         return None
+
+
+def _answers(wanted: str, texts: list[str], pieces: list[str]) -> str:
+    """What of ``texts``, or of ``pieces`` in one, is ``wanted`` but for its white space (:meth:`_Requests.gave`), and else nothing."""
+    whole = _joined(pieces) if len(pieces) > 1 else ""
+    for clean in (_as_it_is, _without_thoughts, hermes_api.visible_text):
+        own = clean(whole)
+        if not whole or "".join(own.split()) != wanted:
+            own = _ends_as(wanted, texts, clean)
+        if own.strip():
+            return own.strip()
+    return ""
 
 
 def _joined(pieces: list[str]) -> str:
@@ -910,14 +972,23 @@ def make_llm_request(instance: Instance):
 
 
 def make_pre_api_request(instance: Instance):
-    def on_pre_api_request(*, turn_id: str = "", api_request_id: str = "", middleware_trace: Any = None, **_: Any) -> None:
+    def on_pre_api_request(*, turn_id: str = "", api_request_id: str = "", middleware_trace: Any = None, api_call_count: Any = None,
+                           request_messages: Any = None, **_: Any) -> None:
         """Hermes sends a request, and says who changed it: without the plugin among them it goes out as Hermes built it (the
         middleware was not called, or Hermes gave up on it)."""
         if _keeps_back(instance, turn_id):
             _REQUESTS.went_out(turn_id, api_request_id, any(isinstance(entry, dict) and entry.get("source") == SOURCE
-                                                            for entry in middleware_trace or ()))
+                                                            for entry in middleware_trace or ()),
+                               api_call_count, machines.piece({"messages": request_messages}))
 
     return on_pre_api_request
+
+
+def on_stream_end(*, turn_id: str = "", iteration: Any = None, final_text: Any = None, **_: Any) -> None:
+    """The model's text for a request, white space at the ends included ("" for a request that failed). Hermes tells it on a thread
+    of its own; ``iteration`` is the call of the turn, the ``api_call_count`` of ``pre_api_request``. A provider that does not
+    stream tells nothing here: then a piece counts as the next request shows it."""
+    _REQUESTS.wrote(turn_id, iteration, machines.written(final_text))
 
 
 def make_post_api_request(instance: Instance):
@@ -936,7 +1007,8 @@ def make_post_api_request(instance: Instance):
 def hook_names(instance: Instance) -> list[str]:
     """The hooks a profile's copy registers (:func:`register`)."""
     return ["pre_llm_call", "pre_tool_call", "transform_llm_output", "pre_gateway_dispatch",
-            *([] if instance.is_bot_profile else ["pre_api_request", "post_api_request"])]
+            *([] if instance.is_bot_profile else ["pre_api_request", "post_api_request"]),
+            *(["on_stream_end"] if holds_stream(instance) else [])]
 
 
 def holds_stream(instance: Instance) -> bool:
@@ -965,14 +1037,16 @@ def register(ctx: Any, instance: Instance) -> None:
     is routed to (the gateway runs it in that profile's runtime scope, ``get_plugin_manager`` answers for the
     scope's home), so a member's message routed to a member profile reaches only that profile's copy. Hermes asks
     one profile's plugins once per message, so the hook acts once."""
+    held = holds_stream(instance)
     ctx.register_hook("pre_llm_call", make_pre_llm_call(instance))
     ctx.register_hook("pre_tool_call", make_pre_tool_call(instance))
-    ctx.register_hook("transform_llm_output", make_transform_llm_output(instance),
-                      hold_stream=holds_stream(instance))
+    ctx.register_hook("transform_llm_output", make_transform_llm_output(instance), hold_stream=held)
     ctx.register_hook("pre_gateway_dispatch", make_pre_gateway_dispatch(instance))
     if not instance.is_bot_profile:                      # never a member profile: the requests of its turns are not copied
         ctx.register_hook("pre_api_request", make_pre_api_request(instance))
         ctx.register_hook("post_api_request", make_post_api_request(instance))
         ctx.register_middleware("llm_request", make_llm_request(instance))
+    if held:                                             # in an operators' profile nothing listens to its turns
+        ctx.register_hook("on_stream_end", on_stream_end)
     if not instance.is_bot_profile and instance.profile.endswith(second.SUFFIX) and callable(getattr(ctx, "on_unload", None)):
         ctx.on_unload(lambda: front.last_look(instance.profile, instance.root))

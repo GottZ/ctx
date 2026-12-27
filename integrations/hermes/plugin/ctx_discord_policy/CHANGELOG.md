@@ -2,6 +2,33 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.22
+
+Where the pieces of a long answer meet, a member reads the new lines, spaces and indentation the model wrote there. No setting
+changed, and every answer that passed under 4.2.21 passes. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Fixed
+
+- **A long answer that came in pieces keeps its lines and its indentation where two pieces meet.** With 4.2.21 a line of code or of a
+  list could land behind the line before it or lose its indentation there, an empty line could be lost, and a space could become a
+  new line. That was so only where an answer goes out only if every request of its turn was in the plugin's hands (README, "Safety in
+  short"). Where the model wrote no white space between two pieces, one new line stands between them, as before. With a provider
+  that does not stream, with `model.streaming: false` and with the Responses API (`codex_responses`) the pieces meet as with 4.2.21.
+- Three kinds of such an answer now go out where the member got the note to try again: one in which a thought written into the text
+  (`<think>`) begins in one piece and ends in the next one, one with a request that brought nothing and was sent again behind two or
+  more pieces, or behind one in a turn where the model also wrote a text beside a tool call, and one with a piece of nothing but
+  white space. The first and the last need a provider that streams.
+
+### Changed
+
+- In the profiles whose answers the plugin holds until they are whole (a member profile's) it also registers the hook
+  `on_stream_end`. It only listens: it notes, for a member's turn in which there is something to keep back, what the model wrote for
+  a request. In your own profiles nothing is registered for it. In a member's turn a few progress lines ("Requesting continuation
+  ...") are no longer printed on the gateway's console, and the last request of a mixture of agents is streamed to the gateway; what
+  is sent to Discord is the same.
+
 ## 4.2.21
 
 A turn that is interrupted ends with one fixed text and no note to try again, a long answer is no longer held back for a tool call
@@ -24,8 +51,9 @@ the profile passes, restart the gateway, then apply.
 - `check-profile` says for a member profile whether an answer goes out only if every request of its turn was in the plugin's hands,
   and why: an opened machine, a home channel (by the name of its platform), or a platform beside Discord. It goes by the files, not
   by the running gateway, and shows no id.
-- An answer that goes out under that rule is the text as it came back, white space included; the pieces of a long one are joined with a
-  new line.
+- An answer that goes out under that rule is the text as it came back, white space included. The pieces of a long one are joined
+  without the white space at the ends of those that were cut off: a new line stands between two of them, or the white space the last
+  one begins with (4.2.22 keeps all of it).
 - What 4.2.20 said of that rule was not all: it also applies while a platform beside Discord is connected, and the note also comes
   instead of Hermes' message that it stopped after many equal tool calls. README, "Safety in short", and the entry below say so now.
 - README, "Compatibility", names a line about `provides_middleware` in the log that can be ignored: the plugin works with it as

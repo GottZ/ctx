@@ -59,6 +59,25 @@ def test_an_interrupted_turn_ends_with_one_fixed_text_which_nobody_is_sent(herme
     assert _sanitize_gateway_final_response(Platform.DISCORD, hooks.ANSWER_WITHHELD) == hooks.ANSWER_WITHHELD
 
 
+@contextlib.contextmanager
+def _a_members_turns(w, home, srv):
+    """A function that asks in a member's turn, each a session's first, and says what the turn ends with."""
+    from gateway.run import _profile_runtime_scope
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    source = _member_source(w, 481)
+    _turn_tools(w, source, with_copy=True)
+    store, agent = _member_agent(w, source, srv, home)
+    gateway_says(w.runner)
+    with contextlib.closing(store), contextlib.closing(agent), _profile_runtime_scope(home):
+        tokens = set_session_vars(platform="discord", chat_id=str(source.chat_id), user_id=str(source.user_id), scope_id=GUILD,
+                                  message_id="1")
+        try:
+            yield lambda text: agent.run_conversation(text, conversation_history=[], task_id="contract")["final_response"]
+        finally:
+            clear_session_vars(tokens)
+
+
 def _two_turns(w, home, srv, rounds: int):
     """A turn that has ``rounds``, and the next one of its session: ``(what each ended with, what the session keeps of the first,
     what the model was sent for the second)``."""
@@ -134,6 +153,94 @@ def test_a_long_answer_with_a_tool_call_between_its_pieces_goes_out(hermes, tmp_
     assert said.split() == (PIECES[0] + " " + PIECES[2]).split(), said
 
 
+def _until(there, seconds: float = 20.0) -> None:
+    """Hermes tells of the end of a stream on a thread of its own."""
+    end = time.monotonic() + seconds
+    while not there() and time.monotonic() < end:
+        time.sleep(0.01)
+
+
+START = "It was a dark night and nobody was there to see it. A dog barked behind the mill. "
+MEET = {                                              # the pieces of an answer, and what the member reads
+    "code": (("```\ndef f(x):\n    if x:\n", "        return 1\n```\nDone."), "```\ndef f(x):\n    if x:\n        return 1\n```\nDone."),
+    "code, cut behind its indentation": (("```\ndef f(x):\n    ", "return x\n```"), "```\ndef f(x):\n    return x\n```"),
+    "code in three": (("```\nif x:\n", "    y = 1\n", "    return y\n```"), "```\nif x:\n    y = 1\n    return y\n```"),
+    "a list": (("- a\n", "  - b\n- c"), "- a\n  - b\n- c"),
+    "a list, tabs": (("- a\n", "\t- b"), "- a\n\t- b"),
+    "a paragraph": (("One.\n\n", "Two."), "One.\n\nTwo."),
+    "a new line on both sides": (("One.\n", "\n    Two."), "One.\n\n    Two."),
+    "a new line in front": (("One.", "\n\nTwo."), "One.\n\nTwo."),
+    "a space behind": (("The wind ", "blew."), "The wind blew."),
+    "a space in front": (("The wind", " blew."), "The wind blew."),
+    "a word": (("The wi", "nd blew."), "The wi\nnd blew."),
+    "two spaces in one line": (("a |", "  b |"), "a |  b |"),
+    "thoughts": (("<think>plan</think>- a\n", "<think>go on</think>\n  - b"), "- a\n\n  - b"),
+    "a request that failed in between": (("```\nif x:\n    ", None, "return 1\n```"), "```\nif x:\n    return 1\n```"),
+    "a request that failed and was sent again": (("```\nif x:\n    ", None, None, "return 1\n```"), "```\nif x:\n    return 1\n```"),
+    "the same behind two pieces": (("```\nif x:\n", "    y = 1\n", None, None, "    return y\n```"), "```\nif x:\n    y = 1\n    return y\n```"),
+    "nothing but white space in between": (("One.", "\n\n", "Two."), "One.\n\nTwo."),
+    "the same, twice": (("- a", "\n", "  ", "- b"), "- a\n  - b"),
+    "a thought over both": (("The wind\n<think>is it", " cold?</think>\n  blew."), "The wind\n\n  blew."),
+}
+
+
+def test_the_pieces_of_a_long_answer_meet_as_hermes_joins_them(hermes, tmp_path, monkeypatch):
+    """Each line, space and indentation as the model wrote it, with one new line where it wrote nothing in between. And Hermes tells for
+    each request what its stream ended with, under the number it sent the request with."""
+    from agent.agent_runtime_helpers import strip_think_blocks
+    from agent.conversation_loop import _join_truncated_parts
+
+    w = _loaded(hermes, tmp_path, monkeypatch)
+    _open_a_machine(w.root)
+    monkeypatch.setattr("time.sleep", lambda seconds, _sleep=time.sleep: _sleep(min(seconds, 0.05)))         # before it asks again
+    fake, script, sent, ended = _fake_llm(hermes, monkeypatch), [], [], []
+    with fake.FakeLLMServer(lambda _request: script.pop(0), aux=lambda _request: fake.Text("title")) as srv:
+        said, told = {}, {}
+        with _a_members_turns(w, _home(w), srv) as ask:
+            w.member_manager._hooks["pre_api_request"].append(lambda *, turn_id, api_call_count, **_: sent.append((turn_id, api_call_count)))
+            w.member_manager._hooks["on_stream_end"].append(lambda *, turn_id, iteration, final_text, finished, **_: ended.append(
+                (turn_id, iteration, final_text, finished)))
+            for name, (pieces, _reads) in MEET.items():
+                first, *more = (START + pieces[0], *pieces[1:])
+                script[:] = [*(fake.Text(piece, finish_reason="length") if piece else fake.Error(500, "down") for piece in (first, *more[:-1])),
+                             fake.Text(more[-1])]
+                sent.clear(), ended.clear()
+                said[name] = ask(name)
+                _until(lambda: sum(end[3] for end in ended) == len([first, *filter(None, more)]))
+                told[name] = list(sent), list(ended)
+    hermes.write_report("pieces-meet", {"said": said, "told": told})
+    for name, (pieces, _reads) in MEET.items():
+        (requests, ends), wrote = told[name], [START + pieces[0], *filter(None, pieces[1:])]
+        assert [end[1:3] for end in ends if end[3]] == list(enumerate(wrote, start=1)), (name, told[name])
+        assert all(end[2] == "" for end in ends if not end[3]) and any(not end[3] for end in ends) is (None in pieces), (name, told[name])
+        assert {end[:2] for end in ends} == set(requests) and requests == sorted(requests), (name, told[name])
+    joined = {name: strip_think_blocks(None, _join_truncated_parts([(START + pieces[0], False), *((piece, False) for piece in pieces[1:] if piece)]))
+              for name, (pieces, _reads) in MEET.items()}
+    reads = {name: START + text for name, (_pieces, text) in MEET.items()}
+    assert joined == reads
+    assert said == reads, json.dumps({name: said[name].removeprefix(START) for name in MEET if said[name] != reads[name]})
+
+
+def test_what_a_stream_ends_with_is_the_text_hermes_goes_on_with_for_each_kind_of_answer_that_can_be_cut_off(hermes):
+    from types import SimpleNamespace as Said
+
+    from agent.bedrock_adapter import normalize_converse_response
+    from agent.chat_completion_helpers import _stream_final_text
+    from agent.transports import get_transport
+    from agent.turn_truncation import _CONTINUABLE_MODES
+
+    text = "  if x:\n    "
+    kinds = {"chat_completions": Said(choices=[Said(message=Said(content=text, tool_calls=None), finish_reason="length")], usage=None),
+             "anthropic_messages": Said(content=[Said(type="text", text=text)], stop_reason="max_tokens", usage=None),
+             "bedrock_converse": normalize_converse_response({"output": {"message": {"role": "assistant", "content": [{"text": text}]}},
+                                                              "stopReason": "max_tokens", "usage": {}}),
+             "codex_responses": Said(status="incomplete", incomplete_details=None, output=[Said(
+                 type="message", role="assistant", status="incomplete", content=[Said(type="output_text", text=text)])])}
+    assert set(kinds) == set(_CONTINUABLE_MODES)
+    said = {kind: (_stream_final_text(answer), get_transport(kind).normalize_response(answer).content) for kind, answer in kinds.items()}
+    assert said == {**dict.fromkeys(kinds, (text, text)), "codex_responses": ("", text.strip())}, said     # (it goes on without the ends)
+
+
 def _notes(root) -> str:
     from dsp import cli
 
@@ -184,3 +291,11 @@ def test_the_middleware_works_whether_hermes_knows_its_field_of_the_manifest_or_
     assert bool(ignored) != knows, ignored
     assert not _loaded_plugin(w.member_manager).get("error")
     assert w.member_manager._middleware["llm_request"] and not w.root_manager._middleware.get("llm_request")
+
+
+def test_the_plugin_listens_for_the_end_of_a_stream_in_member_profiles_only_and_asks_hermes_for_no_call(hermes, tmp_path, monkeypatch):
+    w = _loaded(hermes, tmp_path, monkeypatch)
+    assert w.member_manager._hooks["on_stream_end"] and not w.root_manager._hooks.get("on_stream_end")
+    for manager in (w.member_manager, w.root_manager):
+        assert not manager._middleware.get("llm_execution") and not manager._hooks.get("on_stream_start") \
+            and not manager._hooks.get("on_stream_delta")
