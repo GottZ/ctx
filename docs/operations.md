@@ -4433,6 +4433,32 @@ DELETE FROM _migrations WHERE version = 216;
 COMMIT;
 ```
 
+### Migration 217: a search ranks the question only where it matches
+
+Issue #950. `ctx_rrf` and `ctx_rrf_arms` get new bodies; no table, index or setting changes, and every search answers with the same rows, in the same order, with the same values. Nothing has to be done before or after the upgrade.
+
+With a date in the question a full-text arm takes every block that holds the date or its month, whether it matches the question or not. Until 217 it ranked each of them against all words of the question. That rank is 0 for a block without one of the words, and finding the 0 took longer with every word. Since 217 the rank is computed only for a block that matches ([architecture](architecture.md), "Migration 217").
+
+**Measured** on the production image: `ctx_rrf` over one scope of 3,000 blocks of 2,200 characters, 1,306 of them with the month, median of nine calls, a plan for each call. `ctx_rrf_arms`, with three calls each, took the same times within their spread.
+
+| Question | With a date: before | since | Without: before | since |
+|---|---:|---:|---:|---:|
+| 199 characters | 308 ms | 130 ms | 50 ms | 49 ms |
+| 799 characters | 1,142 ms | 145 ms | 79 ms | 76 ms |
+| 1,700 characters | 2,836 ms | 170 ms | 106 ms | 109 ms |
+| one word that 2,676 of the blocks hold | 150 ms | 144 ms | 100 ms | 84 ms |
+| one compound with a hyphen | 148 ms | 149 ms | 70 ms | 69 ms |
+
+**What stays.** From the sixth call on a connection PostgreSQL may keep one plan for all calls (`plan_cache_mode` `auto`). In that plan the question is parsed anew for each block, and a long question stays expensive: 1,700 characters with a date took 10.0 s before and 5.8 s since, and 1.0 s without a date in both. Which plan a connection gets hangs on the statistics and on the first five questions; 217 moves the estimate of that plan by 2 of 2,986 points.
+
+**Locks and older binaries.** `CREATE OR REPLACE FUNCTION` takes no table lock and keeps both functions' oids, parameters, defaults and privileges; the file goes through beside a transaction that has run them (`TestMigration217ReplacesBothInPlace`). An older release beside this schema gets the same answers. Its schema contract reports `_migrations:217` without an embedded file and the two bodies: in `contract.mode` `enforce` it does not start here before the way back below, in `warn` it logs them.
+
+**Way back** (`TestMigration217WayBack`). Stop every instance of a release that embeds 217, put the functions of 147 back, take the row away, and only then start the older image. `147_fts_tiebreak.sql` holds the two functions and nothing else:
+
+```bash
+psql -v ON_ERROR_STOP=1 -1 -f go/migrations/147_fts_tiebreak.sql -c 'DELETE FROM _migrations WHERE version = 217;'
+```
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.
