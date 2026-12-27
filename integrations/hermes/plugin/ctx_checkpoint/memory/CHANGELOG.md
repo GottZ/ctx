@@ -20,7 +20,8 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   key; a JWT. ctx knows a password by the name in front of it and raises a question that holds both to the level
   `credentials`; a value without its name would stay at the default level. Not followed are a value that goes on in the
   next line outside `"…"` or `'…'` (a wrapped token, a line that ends in `\`) and what stands more than 4096 characters
-  from its name or its beginning. A turn of which nothing is left (one long key) is not searched for.
+  from its name, its beginning or its closing quotation mark. A turn of which nothing is left (one long key) is not
+  searched for.
 - **`prefetch_query_chars`**: 1000 characters by default, 200 to 2500 (2500 stay below 10 KB in any script), `0`, less
   or `false` (not the string `"false"`) sends the whole message as before. On 60 long messages 600 characters found
   fewer helpful blocks than 1000, and 1700 took 2.2 s longer for no measurable gain. The tools `ctx_query` and

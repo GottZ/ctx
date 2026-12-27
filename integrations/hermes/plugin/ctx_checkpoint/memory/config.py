@@ -49,7 +49,9 @@ _QUERY_GAP = "\n…\n"
 # ctx raises a question that holds a credential to the level ``credentials`` (``go/internal/sensitivity``). It knows a
 # key by its form and a password by the name in front of it, so what a cut goes through is left out whole:
 # - a word of up to 256 characters; where no white space is near (compact JSON, a URL), a run of the characters keys are
-#   made of. A longer one is cut, or nothing would be left of a text without spaces.
+#   made of. A longer one is cut, or nothing would be left of a text without spaces. The first and the last word stand
+#   at an edge of the text and have patterns of their own. In these a character from U+2E80 on (CJK) counts as white
+#   space, because a sentence written in it would be one word.
 # - a name ctx knows (``reAssign``) with its value and the rest of that line: a password can hold spaces and every sign
 #   that could end it. At most 512 characters of the line, and the rest of a key that stands there: in a message without
 #   line breaks the line is the message. In ``"…"`` or ``'…'`` a value can go on to a later line, there the line of the
@@ -59,6 +61,8 @@ _QUERY_GAP = "\n…\n"
 # key of 4096 bits. The lookahead finds a name inside a value as well.
 _WORD_BEFORE_CUT_RE = re.compile(r"\s\S{0,256}\Z|(?<=[^\w+/=.~-])[\w+/=.~-]{1,256}\Z", re.ASCII)
 _WORD_BEHIND_CUT_RE = re.compile(r"\S{0,256}(?=\s)|[\w+/=.~-]{0,256}(?=[^\w+/=.~-]|\Z)", re.ASCII)
+_FIRST_WORD_RE = re.compile(r"[^\s\u2e80-\uffff]{1,256}(?=[\s\u2e80-\uffff]|\Z)", re.ASCII)
+_LAST_WORD_RE = re.compile(r"(?:\A|(?<=[\s\u2e80-\uffff]))[^\s\u2e80-\uffff]{1,256}\Z", re.ASCII)
 _SECRET_RE = re.compile(
     r"(?=((?:(?<![\w-])[\w-]*)?"
     r"(?iu:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
@@ -529,6 +533,8 @@ def shorten(text: str, max_len: int) -> str:
 
 def _before_the_cut(text: str, at: int) -> int:
     """Where the kept beginning ends for a cut at ``at``: in front of the word and the secret it goes through."""
+    if (word := _FIRST_WORD_RE.match(text)) and at <= word.end():
+        return 0
     if word := _WORD_BEFORE_CUT_RE.search(text, 0, at):
         at = word.start()
     for secret in reversed([*_SECRET_RE.finditer(text, max(0, at - _SECRET_REACH), at + _SECRET_REACH)]):
@@ -539,6 +545,8 @@ def _before_the_cut(text: str, at: int) -> int:
 
 def _behind_the_cut(text: str, at: int) -> int:
     """Where the kept end begins for a cut at ``at``: behind the word and the secret it goes through."""
+    if (word := _LAST_WORD_RE.search(text, max(0, len(text) - 256))) and word.start() <= at:
+        return len(text)
     if word := _WORD_BEHIND_CUT_RE.match(text, at):
         at = word.end()
     for secret in _SECRET_RE.finditer(text, max(0, at - _SECRET_REACH)):

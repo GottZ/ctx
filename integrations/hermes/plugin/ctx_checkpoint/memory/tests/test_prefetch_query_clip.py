@@ -37,8 +37,8 @@ def _clipped(text: str) -> bool:
 
 
 def _ends(out: str) -> list[str]:
-    """The beginning and the end an excerpt keeps; one of them can be empty."""
-    return [part.strip() for part in f"\n{out}\n".split(cfg._QUERY_GAP)]
+    """The beginning and the end an excerpt keeps; each of them can be empty."""
+    return [part.strip() for part in f"\n{out}\n".split(cfg._QUERY_GAP)] if out else ["", ""]
 
 
 def _through_both_cuts(secret: str, limit: int):
@@ -185,11 +185,39 @@ def test_words_are_not_cut(space):
         assert set(cfg.clip_query(space.join(words), limit).replace("…", " ").split()) <= set(words)
 
 
+def test_no_cut_goes_through_a_word_of_up_to_256_characters():
+    """The first and the last word too, which stand at an edge of the text."""
+    rng = random.Random(951)  # noqa: S311 - a seeded test sample, not a secret
+    whole = {"first": 0, "last": 0}
+    for _ in range(3000):
+        # at the limit 200 the cuts stand behind 140 characters and 57 in front of the end
+        sizes = rng.choices((2, 7, 57, 140, 200, 255, 256, 257, 400), k=rng.randint(1, 30))
+        words = ["".join(rng.choices("abcdefghijkmnpqrstuvwxyz23456789/&?%#", k=size)) for size in sizes]
+        text, limit = " ".join(words), rng.choice((200, 300, 500, 900, 1000))
+        if len(text) <= limit:
+            continue
+        head, end = _ends(cfg.clip_query(text, limit))
+        for part in {*head.split(), *end.split()} - set(words):
+            assert any(part in word for word in words if len(word) > 256), part
+        room = limit - len(cfg._QUERY_GAP)
+        whole["first"] += not head and room * 5 // 7 < len(words[0]) <= 256
+        whole["last"] += not end and room - room * 5 // 7 < len(words[-1]) <= 256
+    assert min(whole.values()) > 50, "both are met"
+
+
+def test_a_sentence_without_spaces_at_either_end_is_no_word():
+    text = "数据库服务器的状态检查" * 20 + "\n" + "a log line\n" * 100 + "网络连接为什么失败" * 25
+    head, end = _ends(cfg.clip_query(text, 300))
+    assert text.startswith(head) and text.endswith(end) and len(head) > 200 and len(end) > 80
+
+
 def test_a_word_longer_than_the_room_is_cut_instead_of_dropped():
     """The only boundaries are far from the two cuts: giving up everything behind them would leave next to nothing."""
     out = cfg.clip_query("first " + "A" * 50_000 + " last", 1000)
     head, tail = out.split("\n…\n")
     assert head.startswith("first A") and tail.endswith("A last") and len(out) == 1000
+    out = cfg.clip_query("b" * 257 + " a log line" * 100 + " " + "c" * 257, 200)
+    assert _ends(out)[0] == "b" * 140, "a first word of more than 256 characters"
 
 
 # ctx ends a value at white space and at ``, ; ' "``. A password can hold them, and what stands behind one is as secret.
