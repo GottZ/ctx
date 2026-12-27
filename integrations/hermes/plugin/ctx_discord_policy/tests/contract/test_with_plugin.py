@@ -512,6 +512,7 @@ def test_an_answer_whose_filter_takes_longer_than_hermes_waits_for_a_hook_is_wit
         text = path.read_text(encoding="utf-8")
         path.write_text("{damaged", encoding="utf-8")
         loaded.member_manager = load_in(loaded.member_home)
+        gateway_says(loaded.runner)
         path.write_text(text, encoding="utf-8")
     slow = [0.0]
     callback, = loaded.member_manager._hooks["transform_llm_output"]
