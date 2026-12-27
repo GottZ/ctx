@@ -48,19 +48,26 @@ MAX_PREFETCH_QUERY_CHARS = 2500
 _QUERY_GAP = "\n…\n"
 # ctx raises a question that holds a credential to the level ``credentials`` (``go/internal/sensitivity``). It knows a
 # key by its form and a password by the name in front of it, so what a cut goes through is left out whole:
-# - a word of up to 256 characters that ends at white space; where none is near (compact JSON, a URL), a run of up to
-#   128 characters a key is mostly made of. A longer one is cut, or nothing would be left of a text without spaces.
-# - a name with its value (``password: x``, ``"api_key":"x"``, ``secret = x``), looked for up to 512 characters in
-#   front of the cut. The value goes to its closing quotation mark or to white space, because a password can hold the
-#   signs at which ctx ends one (``, ; ' "``). The lookahead also finds a name that is the value of another one. From
-#   U+2E80 on (CJK) only two characters may open a value (``「``): such a text has no spaces that would end it.
-_WORD_BEFORE_CUT_RE = re.compile(r"\s\S{0,256}\Z|(?<=[^\w+/=.~-])[\w+/=.~-]{1,128}\Z", re.ASCII)
-_WORD_BEHIND_CUT_RE = re.compile(r"\S{0,256}(?=\s)|[\w+/=.~-]{0,128}(?=[^\w+/=.~-])", re.ASCII)
-_NAMED_VALUE_RE = re.compile(
-    r"(?=([\w-]{1,64}[\"']?\s*[:=]\s*(?:\"[^\"\n]{1,128}\"|'[^'\n]{1,128}'|[\u2e80-\uffff]{0,2}[^\s\u2e80-\uffff]+)))",
-    re.ASCII,
+# - a word of up to 256 characters; where no white space is near (compact JSON, a URL), a run of the characters keys are
+#   made of. A longer one is cut, or nothing would be left of a text without spaces.
+# - a name ctx knows (``reAssign``) with its value and the rest of that line: a password can hold spaces and every sign
+#   that could end it. At most 512 characters of the line, and the rest of a key that stands there: in a message without
+#   line breaks the line is the message. In ``"…"`` or ``'…'`` a value can go on to a later line, there the line of the
+#   closing mark counts. Outside of them the next line stays: nothing tells a wrapped value from the text behind it.
+# - a private key and a JWT: they are longer than a word, and ctx does not know their last piece by its form.
+# Names, the beginning of a key and closing marks are looked for up to 4096 characters from a cut, which takes in an RSA
+# key of 4096 bits. The lookahead finds a name inside a value as well.
+_WORD_BEFORE_CUT_RE = re.compile(r"\s\S{0,256}\Z|(?<=[^\w+/=.~-])[\w+/=.~-]{1,256}\Z", re.ASCII)
+_WORD_BEHIND_CUT_RE = re.compile(r"\S{0,256}(?=\s)|[\w+/=.~-]{0,256}(?=[^\w+/=.~-]|\Z)", re.ASCII)
+_SECRET_RE = re.compile(
+    r"(?=((?:(?<![\w-])[\w-]*)?"
+    r"(?iu:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
+    r"[\"']?\s*[:=]\s*(?:\"(?:[^\"\\]|\\.|\"\")*\"|'(?:[^'\\]|\\.|'')*')?[^\r\n]{0,512}[\w+/=.~-]{0,256}"
+    r"|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----(?:[^-]|-(?!----))*"
+    r"|\beyJ[\w-]{8,}\.[\w.-]*))",
+    re.ASCII | re.DOTALL,
 )
-_NAME_REACH = 512
+_SECRET_REACH = 4096
 DEFAULT_API_TIMEOUT = 10.0
 DEFAULT_SYNTHESIS_TIMEOUT = 90.0
 
@@ -520,27 +527,30 @@ def shorten(text: str, max_len: int) -> str:
     return (cut[:boundary] + "…") if boundary > max_len // 2 else cut + "…"
 
 
+def _before_the_cut(text: str, at: int) -> int:
+    """Where the kept beginning ends for a cut at ``at``: in front of the word and the secret it goes through."""
+    if word := _WORD_BEFORE_CUT_RE.search(text, 0, at):
+        at = word.start()
+    for secret in reversed([*_SECRET_RE.finditer(text, max(0, at - _SECRET_REACH), at + _SECRET_REACH)]):
+        if secret.start() < at < secret.end(1):
+            at = secret.start()
+    return at
+
+
 def _behind_the_cut(text: str, at: int) -> int:
-    """Where the end that is kept begins for a cut at ``at``: behind the word and behind the named value it is in."""
+    """Where the kept end begins for a cut at ``at``: behind the word and the secret it goes through."""
     if word := _WORD_BEHIND_CUT_RE.match(text, at):
         at = word.end()
-    while True:
-        for pair in _NAMED_VALUE_RE.finditer(text, max(0, at - _NAME_REACH)):
-            if pair.start() >= at:
-                return at
-            if pair.end(1) > at:
-                at = pair.end(1)
-                if word := _WORD_BEHIND_CUT_RE.match(text, at):
-                    at = word.end()
-                break
-        else:
-            return at
+    for secret in _SECRET_RE.finditer(text, max(0, at - _SECRET_REACH)):
+        if secret.start() < at < secret.end(1):
+            at = secret.end(1)
+    return at
 
 
 def clip_query(text: str, max_chars: int) -> str:
     """The recall's search text for a turn: unchanged up to ``max_chars``, else its beginning (~70 %)
-    and its end. A word, or a name with its value, that a cut goes through is left out. ``max_chars``
-    caps the result, ``0`` = never clip."""
+    and its end. A word, or a name with its value, that a cut goes through is left out; ``""`` when
+    that leaves nothing. ``max_chars`` caps the result, ``0`` = never clip."""
     text = (text or "").strip()
     if max_chars <= 0 or len(text) <= max_chars:
         return text
@@ -548,12 +558,9 @@ def clip_query(text: str, max_chars: int) -> str:
     if room < 2:  # no place for both ends
         return text[:max_chars]
     head_len = room * 5 // 7
-    tail_len = room - head_len
-    head = text[:head_len]
-    if word := _WORD_BEFORE_CUT_RE.search(head):
-        head = head[: word.start()]
-    tail = text[_behind_the_cut(text, len(text) - tail_len) :]
-    return f"{head.rstrip()}{_QUERY_GAP}{tail.lstrip()}"
+    head = text[: _before_the_cut(text, head_len)].rstrip()
+    tail = text[_behind_the_cut(text, len(text) - (room - head_len)) :].lstrip()
+    return f"{head}{_QUERY_GAP}{tail}".strip() if head or tail else ""
 
 
 # ---------------------------------------------------------------------------

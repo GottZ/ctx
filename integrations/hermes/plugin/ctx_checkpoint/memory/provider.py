@@ -1892,6 +1892,8 @@ class CtxMemoryProvider(MemoryProvider):
             return "", 0
         started = self._now()
         text = clip_query(text, int(self._config.get("prefetch_query_chars", DEFAULT_PREFETCH_QUERY_CHARS)))
+        if not text:  # the turn is one long secret: nothing is left to search for
+            return "", 0
         types_exclude = self._types_exclude()
         deadline = None
         if within_host_wait and getattr(client, "transport", "") != "mcp":

@@ -7,7 +7,9 @@ full-text ranking and its model calls take longer with the text, while Hermes wa
 from __future__ import annotations
 
 import json
+import random
 import re
+from pathlib import Path
 
 import pytest
 
@@ -19,12 +21,14 @@ from ctx_plugin.mcp_client import McpClient
 
 CTX_MAX_QUERY_BYTES = 10 * 1024
 # ctx knows a password by the name in front of it (``reAssign`` in ``go/internal/sensitivity/sensitivity.go``) and
-# raises a question that holds one to the level ``credentials``.
+# raises a question that holds one to the level ``credentials``. White space is ASCII there.
 CTX_NAMED_VALUE = re.compile(
-    r"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
-    r"[\"']?\s*[:=]\s*[\"']?([^\s\"',;]+)"
+    r"""(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"""
+    r"""["']?\s*[:=]\s*["']?([^\s"',;]+)""",
+    re.ASCII,
 )
 LONG = "BEGIN Please check the reverse proxy. " + "A log line that says nothing. " * 700 + "Why is port 8443 mute? END"
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJ" + "zdWIiOiIxMjM0" * 60 + ".dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 KNOWLEDGE = {"id": "k1", "title": "Reverse proxy", "category": "infrastructure", "content": "Port 8443 is the proxy's."}
 
 
@@ -32,14 +36,19 @@ def _clipped(text: str) -> bool:
     return len(text) <= cfg.DEFAULT_PREFETCH_QUERY_CHARS and text.startswith("BEGIN") and text.endswith("END")
 
 
+def _ends(out: str) -> list[str]:
+    """The beginning and the end an excerpt keeps; one of them can be empty."""
+    return [part.strip() for part in f"\n{out}\n".split(cfg._QUERY_GAP)]
+
+
 def _through_both_cuts(secret: str, limit: int):
-    """Long texts with ``secret`` at every offset around the two places where ``clip_query`` cuts."""
-    words, size = "one more line of a log " * 260, 5000
+    """Long texts with ``secret`` in a line of its own, at every offset around the two cuts of ``clip_query``."""
+    words, size = "one more line of a log\n" * 200, limit + 500
     head = (limit - len(cfg._QUERY_GAP)) * 5 // 7
     for cut in (head, size - (limit - len(cfg._QUERY_GAP) - head)):
         for at in range(max(0, cut - len(secret) - 9), cut + 9):
-            text = f"{words[:at]} {secret} "
-            yield text + words[: size - len(text) - 1] + "."
+            text = f"{words[:at]}\n{secret}\n"
+            yield text + words[: max(size - len(text) - 3, 0)] + "END"
 
 
 def _setting(tmp_path, value):
@@ -131,6 +140,11 @@ def test_a_warmed_up_recall_is_matched_by_the_whole_turn(make_provider):
     assert len(c.reads) == 3, "another turn does not get the warmed-up answer"
 
 
+def test_a_turn_that_is_one_long_secret_is_not_searched_for(make_provider):
+    p, c = make_provider()
+    assert p.prefetch(JWT * 3) == "" and c.reads == []
+
+
 def test_the_setting_reaches_the_recall(make_provider):
     p, c = make_provider(config={"prefetch_query_chars": 400})
     p.prefetch(LONG)
@@ -178,56 +192,198 @@ def test_a_word_longer_than_the_room_is_cut_instead_of_dropped():
     assert head.startswith("first A") and tail.endswith("A last") and len(out) == 1000
 
 
+# ctx ends a value at white space and at ``, ; ' "``. A password can hold them, and what stands behind one is as secret.
 NAMED = {
     "colon": "password: {}",
-    "sign": "password={}",
-    "key": "api_key: {}",
+    "sign": "DB_PASSWORD={}",
     "spaces": "secret = {}",
     "nested": "env: password: {}",
     "next line": "private_key:\n  {}",
-    "far": "password:" + " " * 300 + "{}",
+    "far": "password:" + " " * 40 + "{}",
+    "sentence": "The password: {} is refused, why?",
     "cjk quotes": "password: 「{}」",
+    "low quotes": "password: „{}“",
+    "curly quotes": "password: “{}”",
+    "backticks": "password: `{}`",
+    "not closed": 'password: "{}',
     "json": '{{"user": "x", "api_key": "{}"}}',
-    "json in one word": '{{"id":"' + "x.y/" * 50 + '","api_key":"{}","more":"' + "x.y/" * 50 + '"}}',
-    "url": "https://host.invalid/?client_secret={}&state=" + "x%2F" * 50,
+    "json in one word": '{{"id":"x.y/x.y/x.y/","api_key":"{}","more":"x.y/x.y/x.y/"}}',
+    "url": "https://host.invalid/?client_secret={}&state=x%2Fx%2Fx%2F",
 }
-# ctx ends a value at white space and at ``, ; ' "``; a password can hold them, and the rest behind one is as secret.
 VALUES = {
     "random": "Zk7qX2mV9rT4bN8w",
-    "words": "correcthorsebatterystaple",
-    "comma": "Zk7qX2mV9r,T4bN8wQ2sL",
-    "quote": "Zk7qX2mV9r'T4bN8wQ2sL",
+    "words": "correct horse battery staple",
+    "two": "Zk7qX2mV9r, T4bN8wQ2sL",
+    "signs": "Zk7qX2mV9r'T4bN8w;Q2sL",
+    "cjk": "密码数据库Zk7qX2mV9rT4bN8w",
+    "hangul": "비밀번호 Zk7qX2mV9rT4bN8w",
+    "wide space": "\u3000\u3000\u3000Zk7qX2mV9r T4bN8w",
 }
-QUOTED = {"double": 'password: "{}"', "single": "'secret': '{}'"}
-
-
-@pytest.mark.parametrize("limit", [200, 1000, 2500])
-@pytest.mark.parametrize(
-    ("named", "value"),
-    [pytest.param(form, value, id=f"{f}-{v}") for f, form in NAMED.items() for v, value in VALUES.items()]
-    + [pytest.param(form, "Zk7qX2mV9r T4bN8wQ2sL", id=f"{f} quotes-space") for f, form in QUOTED.items()],
-)
-def test_a_value_does_not_stay_without_its_name(named, value, limit):
-    kept = 0
-    for text in _through_both_cuts(named.format(value), limit):
-        out = cfg.clip_query(text, limit)
-        assert len(out) <= limit
-        if any(value[i : i + 8] in out for i in range(len(value) - 7)):
-            kept += 1
-            assert any(value[:8] in found for found in CTX_NAMED_VALUE.findall(out)), out
-    assert kept or limit == 200, "excerpts that keep both are met as well"
+QUOTED = {
+    "double": ('password: "{}"', '"'),
+    "single": ("'secret': '{}'", "'"),
+    "behind another": ('api_key: x secret: "{}"', '"'),
+}
+INSIDE_QUOTES = {
+    "long": "Zk7qX2mV9r " + "kiwi lemon mango " * 9 + "T4bN8wQ2sL",
+    "doubled": "Zk7qX2mV9r{0}{0} x\nT4bN8wQ2sL",
+    "closed early": "Zk7qX2mV9r x{0} T4bN8wQ2sL",
+    "line break": "Zk7qX2mV9r\\{0} x\nT4bN8wQ2sL",
+}
 
 
 @pytest.mark.parametrize("limit", [200, 1000])
-@pytest.mark.parametrize("key", ["ghp_" + "a1B2" * 9, "0123456789abcdef" * 4], ids=["token", "hex"])
 @pytest.mark.parametrize(
-    "around", ["{}", '["x,y;x,y;' + "x,y;" * 50 + '",{}],["' + "x,y;" * 50 + '"]'], ids=["word", "json"]
+    ("named", "value"),
+    [pytest.param(form, VALUES[v], id=f"{f}-{v}") for f, form in NAMED.items() for v in ("random", "words")]
+    + [pytest.param("password: {}", value, id=f"colon-{v}") for v, value in [*VALUES.items()][2:]]
+    + [
+        pytest.param(form, value.format(sign), id=f"{f} quotes-{v}")
+        for f, (form, sign) in QUOTED.items()
+        for v, value in INSIDE_QUOTES.items()
+    ],
+)
+def test_a_value_stays_whole_with_its_name_or_not_at_all(named, value, limit):
+    secret = named.format(value)
+    whole = secret[CTX_NAMED_VALUE.search(secret).start() : secret.index(value) + len(value)]
+    pieces = ["DB_", *(value[i : i + 8] for i in range(len(value) - 7))]
+    kept = 0
+    for text in _through_both_cuts(secret, limit):
+        out = cfg.clip_query(text, limit)
+        assert len(out) <= limit and out == out.strip() and out.endswith("END"), "the lines behind the value stay"
+        kept += whole in out
+        assert whole in out or not any(piece in out for piece in pieces), out
+    assert kept or limit == 200, "excerpts that keep both are met as well"
+
+
+def test_no_cut_goes_through_the_line_of_a_name_ctx_knows():
+    """Random texts of names, signs, quotation marks and values, judged by ctx's pattern instead of by examples."""
+    names = ["password", "secret", "api_key", "client-secret", "PASSWD", "DB_Password", "user", "x"]
+    values = [
+        "Zk7qX2mV",
+        "9rT4bN8w",
+        "correct horse",
+        "密码数据",
+        "비밀",
+        "\u3000",
+        "「",
+        "„",
+        "https://",
+        "%20",
+        "ü",
+        "🧠",
+    ]
+    signs = [":", "=", ": ", " = ", ":\n  ", *" \n\r\t,;{}[(&?/-_@`"]
+    quotes = ['"', "'", '"', "'", '\\"', "\\'", '""', "''", "\\"]
+    parts = names + values + signs + quotes
+    rng = random.Random(951)  # noqa: S311 - a seeded test sample, not a secret
+    crossed = {"head": 0, "end": 0}
+    for _ in range(3000):
+        limit = rng.choice((200, 1000, 2500))
+        room = limit - len(cfg._QUERY_GAP)
+        named = [*rng.choices(parts, k=rng.randint(0, 9)), rng.choice(names), rng.choice(signs[:5])]
+        mixed = "".join(named + rng.choices(parts, k=rng.randint(1, 20)))
+        inside = rng.randint(0, len(mixed))
+        if rng.random() < 0.5:
+            text = ("a log line\n" * 170)[: max(room * 5 // 7 - inside, 1)] + mixed + "\nand more" * 280 + "."
+        else:
+            text = "a log line\n" * 240 + mixed + ("\nand more" * 90)[: max(room - room * 5 // 7 - inside, 0)] + "."
+        head, end = _ends(cfg.clip_query(text, limit))
+        for found in CTX_NAMED_VALUE.finditer(text):
+            line = re.compile(r"[^\r\n]*").match(text, found.end(1))
+            span = range(found.start() + 1, found.end(1) + len(line[0].rstrip()))
+            crossed["head"] += room * 5 // 7 in span
+            crossed["end"] += len(text) - (room - room * 5 // 7) in span
+            assert len(head) not in span, (found[0], head[-80:])
+            assert len(text) - len(end) not in span, (found[0], end[:80])
+    assert min(crossed.values()) > 100, "cuts inside such a line are met on both sides"
+
+
+def test_the_names_are_those_ctx_knows():
+    """A name ctx learns has to come into the plugin's list as well, or its value can stay without it."""
+    names = CTX_NAMED_VALUE.pattern.removeprefix("(?i)(?:").partition(")")[0]
+    assert f"(?iu:{names})" in cfg._SECRET_RE.pattern, "u: Go's (?i) takes ſ for s as well"
+    root = next((p for p in Path(__file__).resolve().parents if (p / "go" / "go.mod").is_file()), None)
+    if root is None:
+        pytest.skip("ctx's own list: only in a checkout of ctx")
+    scan = (root / "go" / "internal" / "sensitivity" / "sensitivity.go").read_text(encoding="utf-8")
+    assert f"`{CTX_NAMED_VALUE.pattern}`" in scan
+
+
+@pytest.mark.parametrize("limit", [200, 1000])
+@pytest.mark.parametrize(
+    "key",
+    ["ghp_" + "a1B2" * 9, "0123456789abcdef" * 4, "Sd4NnNF5Ili43AkLtKby+ZRQnvvns9plDS9BP1NNNLp="],
+    ids=["token", "hex", "base64"],
+)
+@pytest.mark.parametrize(
+    "around", ["{}", '["x,y;x,y;' + "x,y;" * 80 + '",{}],["' + "x,y;" * 80 + '"]'], ids=["word", "json"]
 )
 def test_no_piece_of_a_key_stays(around, key, limit):
-    """ctx knows both by their length alone: 36 characters behind ``ghp_``, 64 of a hex run."""
+    """ctx knows them by their length: 36 characters behind ``ghp_``, 64 of a hex run, 32 of base64."""
     for text in _through_both_cuts(around.format(key), limit):
         out = cfg.clip_query(text, limit)
         assert key in out or not any(key[i : i + 8] in out for i in range(len(key) - 7)), out
+    ending = "a log line " * 100 + key
+    assert key in cfg.clip_query(ending, limit) or _ends(cfg.clip_query(ending, limit))[1] == ""
+
+
+PEM = "-----BEGIN PRIVATE KEY-----" + ("\n" + "MIIEvQIBADANBgkq" * 4) * 50 + "\nq83vEjRWeJA="  # RSA with 4096 bits
+PEM_HEADERS = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0011\n"
+QUOTED_LINES = 'password: "' + "correct horse\n" * 200 + 'battery staple"'
+
+
+@pytest.mark.parametrize(
+    ("before", "key", "behind"),
+    [
+        ("a log line\n", JWT, "\nand more"),
+        ("数据库服务器", JWT, "网络连接状态"),
+        ("a log line\n", PEM, "\n-----END PRIVATE KEY-----"),
+        ("a log line\n", PEM_HEADERS + PEM[27:], "\n-----END RSA PRIVATE KEY-----"),
+        ("a log line\n", QUOTED_LINES, "\nand more"),
+    ],
+    ids=["jwt", "jwt in cjk", "pem", "pem with headers", "quoted lines"],
+)
+def test_a_secret_longer_than_a_word_is_left_out_whole(before, key, behind):
+    """ctx knows a JWT by its three parts and a private key by its first line, not by what a cut would leave of them."""
+    room = 1000 - len(cfg._QUERY_GAP)
+    head, tail = room * 5 // 7, room - room * 5 // 7
+    for inside in [*range(1, 90), *range(90, min(len(key), head), 40)]:
+        kept = (before * 200)[: head - inside]
+        kept = kept[: kept.rfind("\n") + 1] or kept
+        assert _ends(cfg.clip_query(kept + key + behind * 200, 1000))[0] == kept.strip()
+    for inside in range(1, tail - 9):
+        kept = (behind * 200)[: tail - inside - 1] + "."
+        assert _ends(cfg.clip_query(before * 300 + key + kept, 1000))[1] == kept.strip()
+
+
+def test_a_name_far_in_front_costs_nothing_of_a_message_in_one_line():
+    """There the rest of the line is the rest of the message, and the question often stands at its end."""
+    text = "Please look at this. The api_key: is set. " + "We moved the proxy and it answers slowly. " * 60 + "Why?"
+    head, end = _ends(cfg.clip_query(text, 1000))
+    assert "The api_key: is set. We moved" in head and len(head) > 690
+    assert end.endswith("slowly. Why?") and len(end) > 270
+
+
+def test_the_end_does_not_begin_inside_a_key_of_a_long_list():
+    """The 512 characters of the line end inside the 13th of these 14 keys."""
+    keys = [f"ghp_{i:02d}" + "a1B2c3" * 5 + "Zk7q" for i in range(14)]
+    text = "a log line\n" * 100 + "api_key: " + ", ".join(keys) + "\n"
+    seen = set()
+    for more in range(0, 300, 7):
+        _, end = _ends(cfg.clip_query(text + "x " * (more // 2) + "END", 1000))
+        words = {word for word in end.replace(",", " ").split() if len(word) > 3}
+        assert words <= set(keys), end[:80]
+        seen.add(len(words))
+    assert seen >= {0, 1}, "with the 14th key and without"
+
+
+def test_a_name_counts_wherever_its_word_begins():
+    """The word that ends in the name can begin in front of the part of the text that is looked through."""
+    kept = "\nand more" * 30 + "."
+    kept = kept[-(285 - len("ry staple")) :]
+    text = "a log line\n" * 100 + "-" * 5000 + "password: correct horse battery staple" + kept
+    assert _ends(cfg.clip_query(text, 1000))[1] == kept.strip()
 
 
 def test_a_text_without_spaces_keeps_its_end():
@@ -235,10 +391,15 @@ def test_a_text_without_spaces_keeps_its_end():
     assert cfg.clip_query(text, 1000).endswith(text[-280:]), "the text behind the colon is no value"
 
 
-@pytest.mark.parametrize("limit", [1, 2, 3, 4, 5, 200, 201, 999, 1700, 2500])
+@pytest.mark.parametrize("limit", [1, 2, 3, 4, 999, 1700, 2500])
 def test_a_text_without_white_space_keeps_the_limit(limit):
     out = cfg.clip_query("A" * 50_000, limit)
     assert len(out) == limit and out.startswith("A")
+
+
+def test_a_short_end_of_one_run_is_left_out():
+    """With a small limit the whole end can be the last piece of a key."""
+    assert _ends(cfg.clip_query("A" * 50_000, 200)) == ["A" * 140, ""]
 
 
 @pytest.mark.parametrize("char", ["a", "ä", "漢", "🧠"])
