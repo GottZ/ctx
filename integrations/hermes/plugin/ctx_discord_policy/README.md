@@ -1883,9 +1883,8 @@ Tested on Linux only.
 
 **A line in the log you can ignore.** Hermes before 1.1.0 writes, as it loads the plugin in a profile, `Plugin
 ctx_discord_policy: unknown manifest field(s) ignored: provides_middleware (newer manifest schema or typo; plugin still loads)`.
-The field names what the plugin registers for the requests of members' turns; newer Hermes reads it, and `hermes plugins
-validate` of every version compares it with what is registered. What it names works with the line as without it, and the contract suite holds that on every
-Hermes above.
+The field names what the plugin registers for the requests of members' turns; newer Hermes reads it to say what an update of a
+plugin adds. What it names works with the line as without it, and the contract suite holds that on every Hermes above.
 
 ## License
 
