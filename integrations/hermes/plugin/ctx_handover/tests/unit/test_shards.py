@@ -33,7 +33,7 @@ def _collect(suite: str, tmp_path: Path, shard: str = "") -> list[str]:
     return [line for line in out.stdout.splitlines() if "::" in line and not line.startswith(" ")]
 
 
-@pytest.mark.parametrize(("suite", "parts"), [("integration", 4), ("unit", 2)])
+@pytest.mark.parametrize(("suite", "parts"), [("integration", 4), ("unit", 4)])
 def test_the_parts_are_the_suite(suite, parts, tmp_path):
     """★ The parts together are the whole suite, no test twice, none missing. Mutant: ``n % parts != part`` in
     ``pytest_collection_modifyitems``."""
