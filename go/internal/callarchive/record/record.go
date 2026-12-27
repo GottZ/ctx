@@ -109,17 +109,23 @@ type Options struct {
 	MaxQueue      int           // rows waiting for an insert slot (defaultMaxQueue)
 	Slots         int           // concurrent inserts (defaultSlots)
 	InsertTimeout time.Duration // per insert (defaultInsertTimeout)
-	JanitorEvery  time.Duration // janitor interval (defaultJanitorEvery)
+	JanitorEvery  time.Duration // janitor interval (DefaultJanitorEvery)
 
 	// Tidy runs before each run of the janitor, the first one at the start:
 	// what a packing run that was stopped has left, and it returns the files that
 	// stay, by attempt; nil when it did not look (cold.Tidy). DropPacked
 	// takes the packed day that begins at day out of the table once its file
 	// is checked (cold.Worker.Drop); its error says why the day stays, ErrBusy
-	// for as long as something holds the archive. Both nil: this instance has
+	// for as long as something holds the archive, ErrSilent while their directory does
+	// not answer, which Silent has the account of. All nil: this instance has
 	// no directory for the archive's files.
 	Tidy       func(ctx context.Context) (map[string]callarchive.KeptFile, error)
 	DropPacked func(ctx context.Context, day time.Time) error
+	Silent     func() *callarchive.SilentRun
+	// Check runs after each run of the janitor: it has one of the archive's files checked,
+	// and returns which, and those that did not pass their last check; nil: that is not
+	// known (cold.Checker). Nil without a directory.
+	Check func(ctx context.Context) (callarchive.FileCheck, []callarchive.UnfitFile, error)
 }
 
 const (
@@ -145,8 +151,8 @@ const (
 	// It is half of what an insert may take, so the wait and the work under the
 	// locks together stay below it.
 	LockWait = defaultInsertTimeout / 2
-	// defaultJanitorEvery is the janitor's interval.
-	defaultJanitorEvery = 10 * time.Minute
+	// DefaultJanitorEvery is the janitor's interval.
+	DefaultJanitorEvery = 10 * time.Minute
 	// lossWarnInterval throttles the loss WARN, process-wide.
 	lossWarnInterval = time.Minute
 )
@@ -192,6 +198,15 @@ type Stats struct {
 	// OwedDays are the days, due or not, whose packing was begun and had not come to a
 	// file at the janitor's last run, oldest first: they stay until they are packed.
 	OwedDays []store.OwedArchiveDay `json:"owed_days,omitempty"`
+	// SilentRun is the run over the archive's files whose process does not come back from
+	// their directory, now. Until it does no packed day is dropped, and what needs no
+	// file goes on.
+	SilentRun *callarchive.SilentRun `json:"silent_run,omitempty"`
+	// LastFileCheck is the last check of a file of the archive, one a run of the janitor,
+	// and UnfitFiles are those that did not pass their last one, damaged, missing or
+	// unreadable, oldest day first. Both only with archive.cold_dir.
+	LastFileCheck *callarchive.FileCheck  `json:"last_file_check,omitempty"`
+	UnfitFiles    []callarchive.UnfitFile `json:"unfit_files,omitempty"`
 }
 
 // KeptDay is a day that is due and stays in the table.
@@ -260,8 +275,11 @@ type Recorder struct {
 	kept map[time.Time]keptDay
 	// owed are the days that wait for their packing, as its last run found them, and
 	// owedNamed those of them that the log has named; under janitorRun.
-	owed       []store.OwedArchiveDay
-	owedNamed  map[time.Time]bool
+	owed      []store.OwedArchiveDay
+	owedNamed map[time.Time]bool
+	// unfitNamed are the files that did not pass their check, as the log has named them;
+	// of the janitor's loop.
+	unfitNamed map[string]callarchive.UnfitFile
 	measureRun chan struct{}
 	chunkCache map[string]chunkSums
 	measured   atomic.Bool
@@ -284,7 +302,7 @@ func New(opts Options) *Recorder {
 		opts.InsertTimeout = defaultInsertTimeout
 	}
 	if opts.JanitorEvery <= 0 {
-		opts.JanitorEvery = defaultJanitorEvery
+		opts.JanitorEvery = DefaultJanitorEvery
 	}
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
 	if err != nil {
@@ -372,6 +390,12 @@ func (r *Recorder) Stats() Stats {
 		DaysKept:           len(j.keptDays),
 		KeptDays:           j.keptDays,
 		OwedDays:           j.owedDays,
+		SilentRun:          r.silent(),
+		UnfitFiles:         j.unfitFiles,
+	}
+	if j.fileCheck != (callarchive.FileCheck{}) {
+		c := j.fileCheck
+		s.LastFileCheck = &c
 	}
 	if !j.skipped.IsZero() {
 		k := j.skipped

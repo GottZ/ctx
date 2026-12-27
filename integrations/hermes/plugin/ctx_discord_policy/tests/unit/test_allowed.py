@@ -780,6 +780,17 @@ def test_the_choice_of_a_browser_is_no_finding_and_opens_nothing_beside_it(value
     assert paths(found) == [("browser.allow_private_urls", LOCKED)]
 
 
+@pytest.mark.parametrize("value", [True, False, None, "", "false", 0, 1, [], [False], {}, {"a": 1}, float("inf")], ids=repr)
+def test_how_missed_text_is_kept_for_the_dashboard_is_no_finding_and_opens_nothing_beside_it(value):
+    """``dashboard.replay_coalesce_deltas`` (Hermes main 03c5a0cdb689): Hermes takes ``false`` as off and anything else as on,
+    for the clients of the dashboard's server, which a member's turn is not (tests/contract/test_member_profile_reach.py)."""
+    assert classify("dashboard.replay_coalesce_deltas") == ALLOWED
+    assert findings(base(dashboard={"replay_coalesce_deltas": value}), context=CTX) == []
+    without = base(dashboard={"replay_coalesce_deltas": value})
+    del without["platform_toolsets"]
+    assert paths(findings(without, context=CTX)) == [("platform_toolsets.discord", REQUIRED)]
+
+
 @pytest.mark.parametrize("value", [0, None, "", 40, -1, "7", 0.5, "$5", True, [], [5], {}, {"a": 1}, "inf"], ids=repr)
 @pytest.mark.parametrize("key", ["max_tasks_per_call", "max_cost_usd_per_call"])
 def test_the_limits_of_a_delegation_call_are_no_finding_and_open_nothing_beside_them(key, value):
