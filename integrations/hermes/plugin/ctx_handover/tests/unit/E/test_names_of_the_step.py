@@ -201,13 +201,30 @@ def test_git_a_step_that_goes_on_says_it_too(trip, tmp_path, monkeypatch):  # no
 
 
 @CASES
-@pytest.mark.parametrize("when", ["before it goes", "after it came"])
+@pytest.mark.parametrize("when", ["before it goes", "after it came", "and goes again"])
 def test_one_that_appears_while_the_step_runs(trip, tmp_path, monkeypatch, kind, tracked, when):  # noqa: F811
     """``claim`` had seen none. The step is refused, the file is named and stays."""
     t = _Kinds(trip, tmp_path, kind, tracked, HERE, THERE).ready(1)
     mine, before = t.a / "up/data/.app.db.ctxh-moved", tree_digest(t.a)
     ((_, forward, inverse),) = t.prepare_back().commit_steps()
-    take, put = exchange.take, exchange.put
+    take, put, ready = exchange.take, exchange.put, tree_digest(t.a)
+
+    def for_a_moment(parts):
+        mine.write_text(MINE)
+        try:
+            return take(parts)
+        finally:
+            mine.unlink()
+
+    if when == "and goes again":
+        for run, then in ((forward, ready), (inverse, None)):
+            with monkeypatch.context() as patch:
+                patch.setattr(exchange, "take", for_a_moment)
+                told, now = _outcome(run), tree_digest(t.a)
+            assert told is not None and "failed too" not in told and now == (then or now), told
+            assert _outcome(forward if run is forward else inverse) is None
+        assert tree_digest(t.a) == before
+        return
     with monkeypatch.context() as patch:
         if when == "before it goes":
             patch.setattr(exchange, "take", lambda parts: (mine.exists() or mine.write_text(MINE), take(parts))[1])
@@ -341,6 +358,7 @@ def test_one_that_appears_meanwhile_is_not_replaced(tmp_path, monkeypatch, since
             exchange.take([part])
     assert os.fsencode(mine) in map(os.fsencode, filter(None, (told.value.filename, told.value.filename2)))
     assert mine.read_text() == MINE and place.read_text() == "before"
+    assert not list(slot.parent.iterdir())
 
 
 def test_the_record(tmp_path):
