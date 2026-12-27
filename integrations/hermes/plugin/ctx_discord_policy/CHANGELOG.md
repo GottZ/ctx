@@ -18,7 +18,8 @@ apply.
   that does not stream, with `model.streaming: false` and with the Responses API (`codex_responses`) the pieces meet as with 4.2.21.
 - Three kinds of such an answer now go out where the member got the note to try again: one in which a thought written into the text
   (`<think>`) begins in one piece and ends in the next one, one with a request that brought nothing and was sent again behind two or
-  more pieces, and one with a piece of nothing but white space.
+  more pieces, or behind one in a turn where the model also wrote a text beside a tool call, and one with a piece of nothing but
+  white space. The first and the last need a provider that streams.
 
 ### Changed
 
