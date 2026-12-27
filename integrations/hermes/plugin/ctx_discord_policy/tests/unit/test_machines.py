@@ -428,4 +428,4 @@ def test_the_default_profile_registers_nothing_for_requests(world):  # noqa: F81
     default, member = Ctx(), Ctx()
     hooks.register(default, instance(world))
     hooks.register(member, instance(world, "members"))
-    assert set(member.names) - set(default.names) == {"llm_request", "pre_api_request", "post_api_request"}
+    assert set(member.names) - set(default.names) == {"llm_request", "llm_execution", "pre_api_request", "post_api_request"}

@@ -2,6 +2,25 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.22
+
+Where the pieces of a long answer meet, a member reads the new lines, spaces and indentation the model wrote there. No setting
+changed, and what passed under 4.2.21 passes. As after every update: update the plugin in each profile, run `check-profile` for each
+member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Fixed
+
+- **A long answer that came in pieces keeps its lines and its indentation where two pieces meet.** With 4.2.21 a line of code or of a
+  list could land behind the line before it or lose its indentation there, an empty line could be lost, and a space could become a
+  new line. That was so only where an answer goes out only if every request of its turn was in the plugin's hands (README, "Safety in
+  short"). Where the model wrote no white space between two pieces, one new line stands between them, as before.
+- Such an answer also goes out where a thought written into the text (`<think>`) begins in one piece and ends in the next one.
+
+### Changed
+
+- The plugin registers the middleware `llm_execution` beside `llm_request`, in every profile but the default one. It reads what came
+  back for a request of a member's turn, and changes neither the request nor what came back.
+
 ## 4.2.21
 
 A turn that is interrupted ends with one fixed text and no note to try again, a long answer is no longer held back for a tool call
@@ -24,8 +43,9 @@ the profile passes, restart the gateway, then apply.
 - `check-profile` says for a member profile whether an answer goes out only if every request of its turn was in the plugin's hands,
   and why: an opened machine, a home channel (by the name of its platform), or a platform beside Discord. It goes by the files, not
   by the running gateway, and shows no id.
-- An answer that goes out under that rule is the text as it came back, white space included; the pieces of a long one are joined with a
-  new line.
+- An answer that goes out under that rule is the text as it came back, white space included. The pieces of a long one are joined
+  without the white space at the ends of those that were cut off: a new line stands between two of them, or the white space the last
+  one begins with (4.2.22 keeps all of it).
 - What 4.2.20 said of that rule was not all: it also applies while a platform beside Discord is connected, and the note also comes
   instead of Hermes' message that it stopped after many equal tool calls. README, "Safety in short", and the entry below say so now.
 - README, "Compatibility", names a line about `provides_middleware` in the log that can be ignored: the plugin works with it as

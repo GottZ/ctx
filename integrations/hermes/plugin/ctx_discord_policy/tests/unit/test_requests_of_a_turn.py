@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import random
 import re
 
@@ -9,6 +10,7 @@ import pytest
 from fakes import gave_rule
 from unit.test_hooks import world  # noqa: F401
 from unit.test_machines import _came_back, _open, _request, _sent, members  # noqa: F401
+from unit.test_second_memory import chain
 
 from dsp.policy import hooks
 from dsp.turn import homes
@@ -42,7 +44,9 @@ def _turn(requests, rng, turn_id: str):
         requests.went_out(turn_id, str(number), True)
         cut_off = number and rng.random() < 0.5
         if cut_off:
-            requests.came_back(turn_id, text)
+            if rng.random() < 0.7:                                          # (else nobody told what the model wrote)
+                requests.wrote(turn_id, str(number), text)
+            requests.came_back(turn_id, _visible(text).strip() if requests._turns[turn_id].wrote else text)
             pieces.append(text)
         elif number and rng.random() < 0.3:
             requests.came_back(turn_id, "", str(number))
@@ -67,7 +71,7 @@ def test_which_answer_a_turn_can_have_is_what_the_rule_says(requests):
             assert said is None or said.split() and "".join(said.split()) == "".join(answer.split()), (said, answer)
             assert said == requests.gave(f"t{number}", "\u2003".join(answer)), (said, answer)      # (its white space says nothing)
             found[said is not None] += 1
-        assert requests.gave(f"t{number}", _visible(whole)) or not _visible(whole).strip(), (texts, pieces)   # Hermes' goes out
+        assert requests.gave(f"t{number}", _visible(whole)) == (_visible(whole).strip() or None), (texts, pieces)   # Hermes' goes out
     assert min(found.values()) > 3000, found
 
 
@@ -123,6 +127,132 @@ def test_the_texts_of_a_turn_are_one_answer_only_as_pieces_of_one(requests, cut_
     assert requests.gave("t", "Here it is.") == "Here it is."
     assert requests.gave("t", "Once more. Here it is.") == ("Once more.\nHere it is." if cut_off else None)
     assert requests.gave("t", "I look. Once more. Here it is.") == ("I look.\nOnce more.\nHere it is." if cut_off else None)
+
+
+def _cut_off(requests, number: int, wrote: str, shown: str | None = None):
+    requests.went_out("t", str(number), True)
+    requests.wrote("t", str(number), wrote)
+    requests.came_back("t", _visible(wrote).strip() if shown is None else shown)
+
+
+@pytest.mark.parametrize("pieces, reads", [
+    (("if x:\n", "    return 1"), "if x:\n    return 1"), (("if x:\n    ", "return 1"), "if x:\n    return 1"),
+    (("if x:\n", "    y = 1\n", "\treturn y"), "if x:\n    y = 1\n\treturn y"), (("One.\n\n", "Two."), "One.\n\nTwo."),
+    (("The wind ", "blew."), "The wind blew."), (("The wind", " blew."), "The wind blew."), (("The wi", "nd blew."), "The wi\nnd blew."),
+    (("One.", "  ", "Two."), "One.  Two."), (("A\n<think>is", " it</think>\n  B"), "A\n\n  B")])
+def test_the_pieces_of_an_answer_meet_with_the_white_space_the_model_wrote(requests, pieces, reads):
+    for number, piece in enumerate(pieces[:-1]):
+        _cut_off(requests, number, piece)
+    requests.went_out("t", "9", True)
+    requests.came_back("t", pieces[-1], "9")
+    for answer in (reads, " ".join(reads.split()), "\u2003".join("".join(reads.split()))):
+        assert requests.gave("t", answer) == reads, answer                  # (the white space of the answer says nothing)
+    assert requests.gave("t", "7" + reads) is None
+
+
+def test_what_the_model_wrote_counts_for_its_request_and_only_where_the_next_one_shows_it(requests):
+    _cut_off(requests, 0, "the key is abc \n", shown="the key is ***")     # Hermes shows it in another way: that is what counts
+    requests.went_out("t", "1", True)
+    requests.wrote("t", "0", "late\n\n")                                   # of a request that is over
+    requests.came_back("t", "late")
+    requests.went_out("t", "2", True)
+    requests.wrote("t", "2", "failed\n\n")
+    requests.went_out("t", "3", True)                                       # asked again, and nobody says what came back
+    requests.came_back("t", "failed")
+    requests.wrote("t", "3", "x\n")
+    requests.wrote("t9", "3", "x\n")                                       # and of no turn at all
+    requests.went_out("t", "4", True)
+    requests.wrote("t", "4", " whole \n")
+    requests.came_back("t", "whole", "4")                                   # a text that came back whole is there as it is
+    assert requests.gave("t", "the key is *** late failed whole") == "the key is ***\nlate\nfailed\nwhole"
+    assert not requests.gave("t", "the key is abc late failed whole") and "t9" not in requests._turns
+
+
+def test_a_request_that_failed_between_two_pieces_brings_no_text_of_its_own(requests):
+    """The next request shows the piece before it once more, or an answer of an earlier turn."""
+    requests.went_out("t", "0", True)
+    requests.wrote("t", "0", "")
+    requests.came_back("t", "an earlier answer")
+    _cut_off(requests, 1, "if x:\n")
+    for number in (2, 3):
+        _cut_off(requests, number, "", shown="if x:")
+    _cut_off(requests, 4, "  ", shown="if x:")                              # (nothing but white space: that counts)
+    requests.went_out("t", "5", True)
+    requests.came_back("t", "  return 1", "5")
+    assert requests.gave("t", "if x: return 1") == "if x:\n    return 1"
+    assert not requests.gave("t", "an earlier answer if x: return 1") and not requests.gave("t", "if x: if x: return 1")
+
+
+def test_an_answer_is_compared_with_its_case(requests):
+    _cut_off(requests, 0, "I look ")
+    requests.went_out("t", "1", True)
+    requests.came_back("t", "once more.", "1")
+    assert requests.gave("t", "I look once more.") == "I look once more." and requests.gave("t", "once more.") == "once more."
+    for other in ("i look once more.", "I LOOK ONCE MORE.", "Once more.", "ONCE MORE."):
+        assert requests.gave("t", other) is None, other
+
+
+def _answered(inst, response, monkeypatch, *, number=1, turn_id="t1", request=None):
+    """A request on its way through the middleware around it: what Hermes gets for it."""
+    monkeypatch.setattr(hooks.hermes_api, "response_text", lambda response, api_mode: response[api_mode])
+    return chain(lambda **asked: hooks.make_llm_execution(inst)(**{
+        **asked, "turn_id": turn_id, "api_request_id": f"{turn_id}:api:{number}", "api_mode": "chat"}), request, response if callable(response) else lambda _asked: response)
+
+
+class Down(Exception):
+    pass
+
+
+def _down(_asked):
+    raise Down
+
+
+SHOWN = [{"role": "assistant", "content": "if x:"}, {"role": "user", "content": "go on"}]
+
+
+@pytest.mark.parametrize("text, reads", [("if x:\n    ", "if x:\n    return 1"), ([{"type": "text", "text": "if x:\n    "}], "if x:\n    return 1"),
+                                         (None, "if x:\nreturn 1")], ids=["text", "parts", "nobody_can_say"])
+def test_a_member_reads_the_white_space_at_which_an_answer_was_cut_off(world, members, monkeypatch, text, reads):  # noqa: F811
+    _open(world.root)
+    _request(members)
+    response = {"chat": text}
+    assert _answered(members, response, monkeypatch) is response
+    _request(members, number=2, rows=SHOWN)
+    with pytest.raises(Down):
+        _answered(members, _down, monkeypatch, number=2)                    # it is asked again
+    _request(members, number=3, rows=SHOWN)
+    _came_back(members, "return 1", number=3)
+    assert _sent(members, "if x: return 1") == reads
+
+
+def test_a_request_goes_out_and_comes_back_whatever_becomes_of_the_note(world, members, monkeypatch):  # noqa: F811
+    noted = []
+    monkeypatch.setattr(hooks._REQUESTS, "wrote", lambda *note: noted.append(note) or 1 / 0)
+    response = {"chat": "text"}
+    assert _answered(members, response, monkeypatch) is response and not noted           # nothing a member is not told: nothing noted
+    _open(world.root)
+    assert _answered(members, response, monkeypatch) is response
+    assert noted == [("t1", "t1:api:1", ""), ("t1", "t1:api:1", "text")]
+    with pytest.raises(Down):
+        _answered(members, _down, monkeypatch)
+
+
+def test_nothing_of_a_request_stays_behind_when_it_is_over(world, members, monkeypatch):  # noqa: F811
+    class Request(dict):
+        pass
+
+    def left():
+        return sum(type(thing) is Request for thing in gc.get_objects())
+    _open(world.root)
+    gc.collect()
+    gc.disable()
+    try:
+        before = left()
+        for number in range(5):
+            _answered(members, {"chat": "text"}, monkeypatch, number=number, request=Request(messages=[]))
+        assert left() == before
+    finally:
+        gc.enable()
 
 
 INTERRUPTED = "Operation interrupted: waiting for model response (12.3s elapsed)."          # the contract suite asks Hermes

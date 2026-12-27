@@ -3,8 +3,8 @@
 * every profile: the CLI (``hermes ctx-discord-policy``), the hooks ``pre_gateway_dispatch``, ``pre_llm_call``,
   ``pre_tool_call`` and ``transform_llm_output`` (``dsp.policy.hooks``; Hermes runs ``pre_gateway_dispatch`` with
   the plugins of the profile a message is routed to), the members' channel-history tool (``dsp.tools``);
-* every profile but the default one also: the middleware ``llm_request`` and the hooks ``pre_api_request`` and
-  ``post_api_request``, which keep the operator's machines and home channels out of what a member's turn asks the model
+* every profile but the default one also: the middleware ``llm_request`` and ``llm_execution`` and the hooks ``pre_api_request``
+  and ``post_api_request``, which keep the operator's machines and home channels out of what a member's turn asks the model
   (``dsp.turn.machines``, ``dsp.turn.homes``);
 * the default profile (the bot's) also: the Discord platform handler (``/policy``, the listener that prepares
   each message's facts, the timer that withdraws a server whose member profile lost the plugin's second line,

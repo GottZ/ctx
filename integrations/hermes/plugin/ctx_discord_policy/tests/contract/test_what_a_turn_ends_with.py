@@ -59,6 +59,27 @@ def test_an_interrupted_turn_ends_with_one_fixed_text_which_nobody_is_sent(herme
     assert _sanitize_gateway_final_response(Platform.DISCORD, hooks.ANSWER_WITHHELD) == hooks.ANSWER_WITHHELD
 
 
+@contextlib.contextmanager
+def _a_members_turns(w, home, srv):
+    """A function that asks in a member's turn, each a session's first, and says what the turn ends with."""
+    from gateway.run import _profile_runtime_scope
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    source = _member_source(w, 481)
+    _turn_tools(w, source, with_copy=True)
+    store, agent = _member_agent(w, source, srv, home)
+    gateway_says(w.runner)
+    with _profile_runtime_scope(home):
+        tokens = set_session_vars(platform="discord", chat_id=str(source.chat_id), user_id=str(source.user_id), scope_id=GUILD,
+                                  message_id="1")
+        try:
+            yield lambda text: agent.run_conversation(text, conversation_history=[], task_id="contract")["final_response"]
+        finally:
+            clear_session_vars(tokens)
+    agent.close()
+    store.close()
+
+
 def _two_turns(w, home, srv, rounds: int):
     """A turn that has ``rounds``, and the next one of its session: ``(what each ended with, what the session keeps of the first,
     what the model was sent for the second)``."""
@@ -134,6 +155,71 @@ def test_a_long_answer_with_a_tool_call_between_its_pieces_goes_out(hermes, tmp_
     assert said.split() == (PIECES[0] + " " + PIECES[2]).split(), said
 
 
+START = "It was a dark night and nobody was there to see it. A dog barked behind the mill. "
+MEET = {                                              # the pieces of an answer, and what the member reads
+    "code": (("```\ndef f(x):\n    if x:\n", "        return 1\n```\nDone."), "```\ndef f(x):\n    if x:\n        return 1\n```\nDone."),
+    "code, cut behind its indentation": (("```\ndef f(x):\n    ", "return x\n```"), "```\ndef f(x):\n    return x\n```"),
+    "code in three": (("```\nif x:\n", "    y = 1\n", "    return y\n```"), "```\nif x:\n    y = 1\n    return y\n```"),
+    "a list": (("- a\n", "  - b\n- c"), "- a\n  - b\n- c"),
+    "a list, tabs": (("- a\n", "\t- b"), "- a\n\t- b"),
+    "a paragraph": (("One.\n\n", "Two."), "One.\n\nTwo."),
+    "a new line on both sides": (("One.\n", "\n    Two."), "One.\n\n    Two."),
+    "a new line in front": (("One.", "\n\nTwo."), "One.\n\nTwo."),
+    "a space behind": (("The wind ", "blew."), "The wind blew."),
+    "a space in front": (("The wind", " blew."), "The wind blew."),
+    "a word": (("The wi", "nd blew."), "The wi\nnd blew."),
+    "two spaces in one line": (("a |", "  b |"), "a |  b |"),
+    "thoughts": (("<think>plan</think>- a\n", "<think>go on</think>\n  - b"), "- a\n\n  - b"),
+    "a request that failed in between": (("```\nif x:\n    ", None, "return 1\n```"), "```\nif x:\n    return 1\n```"),
+    "nothing but white space in between": (("One.", "\n\n", "Two."), "One.\n\nTwo."),
+    "a thought over both": (("The wind\n<think>is it", " cold?</think>\n  blew."), "The wind\n\n  blew."),
+}
+
+
+def test_the_pieces_of_a_long_answer_meet_as_hermes_joins_them(hermes, tmp_path, monkeypatch):
+    """Each line, space and indentation as the model wrote it, with one new line where it wrote nothing in between."""
+    from agent.agent_runtime_helpers import strip_think_blocks
+    from agent.conversation_loop import _join_truncated_parts
+
+    w = _loaded(hermes, tmp_path, monkeypatch)
+    _open_a_machine(w.root)
+    monkeypatch.setattr("time.sleep", lambda seconds, _sleep=time.sleep: _sleep(min(seconds, 0.05)))         # before it asks again
+    fake, script = _fake_llm(hermes, monkeypatch), []
+    with fake.FakeLLMServer(lambda _request: script.pop(0), aux=lambda _request: fake.Text("title")) as srv:
+        said = {}
+        with _a_members_turns(w, _home(w), srv) as ask:
+            for name, (pieces, _reads) in MEET.items():
+                first, *more = (START + pieces[0], *pieces[1:])
+                script[:] = [*(fake.Text(piece, finish_reason="length") if piece else fake.Error(500, "down") for piece in (first, *more[:-1])),
+                             fake.Text(more[-1])]
+                said[name] = ask(name)
+    hermes.write_report("pieces-meet", said)
+    joined = {name: strip_think_blocks(None, _join_truncated_parts([(START + pieces[0], False), *((piece, False) for piece in pieces[1:] if piece)]))
+              for name, (pieces, _reads) in MEET.items()}
+    reads = {name: START + text for name, (_pieces, text) in MEET.items()}
+    assert joined == reads
+    assert said == reads, json.dumps({name: said[name].removeprefix(START) for name in MEET if said[name] != reads[name]})
+
+
+def test_what_the_model_wrote_is_read_from_each_kind_of_answer_that_can_be_cut_off(hermes):
+    from types import SimpleNamespace as Said
+
+    from agent.turn_truncation import _CONTINUABLE_MODES
+    from dsp import hermes_api
+
+    text = "  if x:\n    "
+    kinds = {"chat_completions": Said(choices=[Said(message=Said(content=text, tool_calls=None), finish_reason="length")], usage=None),
+             "anthropic_messages": Said(content=[Said(type="text", text=text)], stop_reason="max_tokens", usage=None),
+             "bedrock_converse": {"output": {"message": {"role": "assistant", "content": [{"text": text}]}}, "stopReason": "max_tokens"},
+             "codex_responses": Said(status="incomplete", incomplete_details=None, output=[Said(
+                 type="message", role="assistant", status="incomplete", content=[Said(type="output_text", text=text)])])}
+    assert set(kinds) == set(_CONTINUABLE_MODES)
+    assert {kind: hermes_api.response_text(said, kind) for kind, said in kinds.items()} == dict.fromkeys(kinds, text)
+    kinds["chat_completions"].choices[0].message.content = None
+    assert hermes_api.response_text(kinds["chat_completions"], "chat_completions") == ""
+    assert hermes_api.response_text(object(), "chat_completions") is None and hermes_api.response_text(object(), "?") is None
+
+
 def _notes(root) -> str:
     from dsp import cli
 
@@ -183,4 +269,5 @@ def test_the_middleware_works_whether_hermes_knows_its_field_of_the_manifest_or_
     assert all("ctx_discord_policy: unknown manifest field(s) ignored: provides_middleware (" in line for line in ignored), ignored
     assert bool(ignored) != knows, ignored
     assert not _loaded_plugin(w.member_manager).get("error")
-    assert w.member_manager._middleware["llm_request"] and not w.root_manager._middleware.get("llm_request")
+    for kind in ("llm_request", "llm_execution"):
+        assert w.member_manager._middleware[kind] and not w.root_manager._middleware.get(kind)

@@ -30,6 +30,7 @@ configuration that is not written yet), ``tui_gateway.launch_profile_policy.capt
 loader of a process's environment reads it),
 ``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
 ``agent.agent_runtime_helpers.strip_think_blocks`` (:func:`visible_text`: what of a model's text Hermes sends),
+``agent.transports.get_transport`` (:func:`response_text`: what the model wrote in an answer),
 ``hermes_cli.plugins.discover_plugins`` and ``hermes_cli.plugins.get_plugin_manager`` (:func:`load_plugins`: loads a
 profile's plugins, which Hermes' gateway does with the same call),
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
@@ -3468,6 +3469,17 @@ def visible_text(text: str) -> str:
         return str(strip_think_blocks(None, text)) if "<" in text else text
     except Exception:
         return text
+
+
+def response_text(response: Any, api_mode: str) -> Any:
+    """What the model wrote in ``response`` ("": nothing), as Hermes reads it from an answer of that kind (``agent.transports``,
+    read-only; not on the published plugin API); None where it cannot be asked."""
+    try:
+        from agent.transports import get_transport
+
+        return get_transport(api_mode).normalize_response(response).content or ""
+    except Exception:
+        return None
 
 
 def tag_safe_display_name(name: Any) -> Optional[str]:
