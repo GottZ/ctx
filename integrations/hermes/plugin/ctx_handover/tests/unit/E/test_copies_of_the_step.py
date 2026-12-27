@@ -46,6 +46,18 @@ def _names(pair) -> str:
     )
 
 
+def _reused(snap: dict, path: Path, of: str) -> dict:
+    """The file system has given ``path`` the inode of a file that is gone: of the one that was ``staged`` for it, or of
+    the one that lay there ``before``."""
+    if os.path.lexists(path):
+        (state,) = [item["state"] for item in snap["items"]]
+        at = [final for _, final in state["staged"]].index(str(path))
+        rows, where = (state["staged_meta"], 0) if of == "staged" else (state["expect"], 3)
+        row = rows[at] if of == "staged" else next(row for row in rows if row[0] == str(path))
+        row[where] = path.stat().st_ino
+    return snap
+
+
 def _again(monkeypatch, disk: str, t, snap: dict, staging: Path, step: str = "inverse") -> str | None:
     ((_, forward, inverse),) = _resumed(t, snap, staging).commit_steps()
     return _run(monkeypatch, disk, forward if step == "forward" else inverse)
@@ -95,16 +107,26 @@ CHANGES = {  # what is in the log then, and whether it has the time it had
 }
 
 
-@pytest.mark.parametrize(
-    ("log", "how"), [("full", how) for how in CHANGES] + [("empty", how) for how in list(CHANGES)[2:5]]
-)
+HOW = [("full", how) for how in CHANGES] + [("empty", how) for how in list(CHANGES)[2:5]]
+# (not a new one with the same in it: it can have the inode of the staged file, and is that file with another time then)
+HOW += [("alone", how) for how in CHANGES if how != "made anew, the same in it"]
+
+
+@pytest.mark.parametrize(("log", "how"), HOW)
 def test_a_log_somebody_changed_is_not_the_copy(trip, tmp_path, monkeypatch, log, how):  # noqa: F811
     """The database is as it arrived; what lies beside it tells that a program was there. An empty log that was made
-    anew is told by its time."""
-    t = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db"}, {DB: "db" if log == "empty" else "db, log"}).ready(1)
+    anew is told by its time. ``alone``: only the log came, the database is the one from here."""
+    pair = (
+        ({DB: "db, log"}, {LOG: "there\n"})
+        if log == "alone"
+        else ({DB: "db"}, {DB: "db" if log == "empty" else "db, log"})
+    )
+    t = _Kinds(trip, tmp_path, FOLDER, False, *pair).ready(1)
+    before = tree_digest(t.a)
     if log == "empty":
         (t.b / LOG).touch()
-    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
     assert _run(monkeypatch, NONE, forward) is None
     path, (change, keeps) = t.a / LOG, CHANGES[how]
     was, st, new = path.read_bytes(), path.stat(), path.with_name("new")
@@ -113,13 +135,12 @@ def test_a_log_somebody_changed_is_not_the_copy(trip, tmp_path, monkeypatch, log
     if keeps:
         os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
     new.replace(path)
-    told = _run(monkeypatch, NONE, inverse)
     if how == "a copy with its time":  # nothing of it is different
-        assert told is None and not path.exists()
+        assert _run(monkeypatch, NONE, inverse) is None and tree_digest(t.a) == before
         return
-    for _ in range(2):
+    for snap in (txn.snapshot(), txn.snapshot(), _reused(txn.snapshot(), path, "staged")):
+        told = _again(monkeypatch, NONE, t, snap, txn.staging)
         assert told and str(t.a / DB) in told and path.read_bytes() == data, told
-        told = _run(monkeypatch, NONE, inverse)
 
 
 def test_what_is_a_copy_of_a_file(tmp_path):
@@ -139,10 +160,12 @@ def test_what_is_a_copy_of_a_file(tmp_path):
 
 @no_fork
 @pytest.mark.parametrize("stopped", ["forward", "inverse"])
-@pytest.mark.parametrize("disk", ["one disk", NONE, TWO])
+@pytest.mark.parametrize("disk", ["one disk", NONE, TWO, "staged", "before"])
 def test_a_log_that_differs_in_its_mode_only_is_not_lost(trip, tmp_path, monkeypatch, disk, stopped):  # noqa: F811
     """What arrives has the size, the time and the content of what lay here. The undo does not take what lay here for
-    it: not when it has not left yet, and not when an undo that died has put it back."""
+    it: not when it has not left yet, and not when an undo that died has put it back. ``staged``, ``before``: it has
+    the inode of that one (``_reused``)."""
+    disk, of = (NONE, disk) if disk in ("staged", "before") else (disk, "")
     monkeypatch.setattr(test_programs_that_stay, "EVERY", True)
     way, at, ended, stayed = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db, log", "d/k": "k\n"}, {}), 0, False, 0
     while not ended:
@@ -156,14 +179,39 @@ def test_a_log_that_differs_in_its_mode_only_is_not_lost(trip, tmp_path, monkeyp
             assert _run(monkeypatch, disk, steps[0]) is None and (t.a / LOG).stat().st_mode & 0o100
         with monkeypatch.context() as patch:
             ended = not _dies(patch, disk, steps[stopped == "inverse"], at)
-        still = os.path.exists(t.a / LOG) and (t.a / LOG).stat().st_ino == log.st_ino
-        assert _again(monkeypatch, disk, t, txn.snapshot(), txn.staging) is None, at
+        now = (t.a / LOG).stat() if (t.a / LOG).exists() else None  # (what has arrived can have its inode)
+        still = now is not None and (now.st_ino, now.st_mode) == (log.st_ino, log.st_mode)
+        snap = _reused(txn.snapshot(), t.a / LOG, of) if of else txn.snapshot()
+        assert _again(monkeypatch, disk, t, snap, txn.staging) is None, at
         assert tree_digest(t.a) == way.before, at
-        if still and stopped == "forward":  # it is the file itself: a program may have it open
+        if still and stopped == "forward" and not of:  # it is the file itself: a program may have it open
             stayed += 1
             assert (t.a / LOG).stat().st_ino == log.st_ino, at
         shutil.rmtree(t.tmp)
-    assert at > 5 and (stayed or stopped == "inverse")
+    assert at > 5 and (stayed or stopped == "inverse" or of)
+
+
+@no_fork
+@pytest.mark.parametrize("there", ["another log", "another mode"])
+def test_a_return_goes_on_when_the_log_has_the_inode_of_the_one_before(trip, tmp_path, monkeypatch, there):  # noqa: F811
+    monkeypatch.setattr(test_programs_that_stay, "EVERY", True)
+    pair = {DB: "db, log"}, ({DB: "db, log"} if there == "another log" else {})
+    way, at, ended = _Kinds(trip, tmp_path, FOLDER, False, *pair), 0, False
+    while not ended:
+        at += 1
+        t = way.ready(at)
+        for name in (DB, LOG):
+            (t.b / name).chmod(0o755)
+        txn = t.prepare_back()
+        ((_, forward, _),) = txn.commit_steps()
+        with monkeypatch.context() as patch:
+            ended = not _dies(patch, NONE, forward, at)
+        snap = _reused(txn.snapshot(), t.a / LOG, "before")
+        assert _again(monkeypatch, NONE, t, snap, txn.staging, "forward") is None, at
+        assert tree_digest(t.a / "d") == tree_digest(t.b / "d"), at
+        assert _again(monkeypatch, NONE, t, snap, txn.staging) is None and tree_digest(t.a) == way.before, at
+        shutil.rmtree(t.tmp)
+    assert at > 5
 
 
 def test_who_has_put_a_file_there(tmp_path):
@@ -201,7 +249,7 @@ def test_who_has_put_a_file_there(tmp_path):
         (dest / f".{name}.ctxh-000000").unlink()
     staging.with_name(".w0.ended").touch()  # they were dropped
     assert not there("app.db") and not there("app.db-wal", ino=1)
-    assert there("app.db", ino=(dest / "app.db").stat().st_ino) and there("app.db", record=False)
+    assert not there("app.db", ino=(dest / "app.db").stat().st_ino) and there("app.db", record=False)
 
 
 @pytest.mark.parametrize(
@@ -210,11 +258,13 @@ def test_who_has_put_a_file_there(tmp_path):
 @pytest.mark.parametrize("when", ["before it arrives", "after it was taken back"])
 @pytest.mark.parametrize("disk", ["one disk", NONE])
 def test_the_same_files_brought_here_in_another_way_stay(trip, tmp_path, monkeypatch, disk, when, there):  # noqa: F811
-    """Somebody copies them from the other machine, with their time. They are not the step's, whatever is in them."""
+    """Somebody copies them from the other machine, with their time. They are not the step's, whatever is in them, also
+    when one of them has got the inode of its staged file."""
     names = [name for name in (*there, LOG) if name in there or DB in there]
     for n, some in enumerate((names, names[-1:])):
         t = _Kinds(trip, tmp_path / str(n), FOLDER, False, {}, there).ready(1)
-        ((_, forward, inverse),) = t.prepare_back().commit_steps()
+        txn = t.prepare_back()
+        ((_, forward, inverse),) = txn.commit_steps()
         if when != "before it arrives":
             assert _run(monkeypatch, disk, forward) is None and _run(monkeypatch, disk, inverse) is None
             assert not any((t.a / name).exists() for name in names)
@@ -226,6 +276,8 @@ def test_the_same_files_brought_here_in_another_way_stay(trip, tmp_path, monkeyp
         for _ in range(2):
             assert _run(monkeypatch, disk, inverse) is None
             assert all((t.a / name).read_bytes() == (t.b / name).read_bytes() for name in some), some
+        snap = _reused(txn.snapshot(), t.a / some[-1], "staged")
+        assert _again(monkeypatch, disk, t, snap, txn.staging) is None and (t.a / some[-1]).exists()
 
 
 @pytest.mark.parametrize("disk", ["one disk", NONE])
