@@ -89,6 +89,9 @@ func TestTranslateQueryKeepsTheQuestionWhenTheAnswerIsCut(t *testing.T) {
 		{name: "anthropic, cut at the cap", protocol: backends.ProtocolAnthropic, stop: "max_tokens", tokens: 100},
 		{name: "openai, stopped by the content filter", protocol: backends.ProtocolOpenAI, stop: "content_filter", tokens: 14},
 		{name: "anthropic, refused", protocol: backends.ProtocolAnthropic, stop: "refusal", tokens: 14},
+		{name: "openai, the context window is full", protocol: backends.ProtocolOpenAI, stop: "model_length", tokens: 14},
+		{name: "openai, the generation failed", protocol: backends.ProtocolOpenAI, stop: "error", tokens: 14},
+		{name: "openai, the generation was aborted", protocol: backends.ProtocolOpenAI, stop: "abort", tokens: 14},
 		{name: "ollama, no stop reason, at the cap", protocol: backends.ProtocolOllama, tokens: 100},
 		{name: "openai, no stop reason, at the cap", protocol: backends.ProtocolOpenAI, tokens: 100},
 		{name: "no stop reason, at the row's lower cap", protocol: backends.ProtocolOpenAI, tokens: 40, models: capOf(40)},
@@ -96,6 +99,7 @@ func TestTranslateQueryKeepsTheQuestionWhenTheAnswerIsCut(t *testing.T) {
 		{name: "ollama, ended by the model", protocol: backends.ProtocolOllama, stop: "stop", tokens: 14, replaces: true},
 		{name: "openai, ended by the model", protocol: backends.ProtocolOpenAI, stop: "stop", tokens: 14, replaces: true},
 		{name: "anthropic, ended by the model", protocol: backends.ProtocolAnthropic, stop: "end_turn", tokens: 14, replaces: true},
+		{name: "ended by the model, in another server's word", protocol: backends.ProtocolOpenAI, stop: "eos", tokens: 14, replaces: true},
 		{name: "ended by the model on the cap's last token", protocol: backends.ProtocolOpenAI, stop: "stop", tokens: 100, replaces: true},
 		{name: "no stop reason, below the cap", protocol: backends.ProtocolOpenAI, tokens: 99, replaces: true},
 		{name: "no stop reason, below the row's higher cap", protocol: backends.ProtocolOpenAI, tokens: 100, models: capOf(200), replaces: true},
@@ -182,14 +186,14 @@ func TestNormalizeTemporalNamesTheCut(t *testing.T) {
 		{name: "cut behind the JSON", content: "```json\n" + date + "\n```\nThe question asks about", stop: "length", parses: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := normalizeOver(t, answeringRow(t, backends.ProtocolOpenAI, tt.content, tt.stop, 300), checkpointQuestion)
+			got, err := normalizeOver(t, answeringRow(t, backends.ProtocolOpenAI, tt.content, tt.stop, 301), checkpointQuestion)
 			if tt.parses {
 				if err != nil || got == nil || len(got.Dates) != 1 {
 					t.Errorf("result %+v, err %v", got, err)
 				}
 				return
 			}
-			if err == nil || strings.Contains(err.Error(), "cut at its output cap") != tt.cut {
+			if err == nil || strings.Contains(err.Error(), "cut at its output cap (301 tokens, cap 300)") != tt.cut {
 				t.Errorf("cut %v, error: %v", tt.cut, err)
 			}
 		})
@@ -204,11 +208,11 @@ func TestTranslateQueryLogsTheCut(t *testing.T) {
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Writer(&buf), nil)))
 	defer slog.SetDefault(prev)
-	if _, err := translateOver(t, answeringRow(t, backends.ProtocolOpenAI, "Please check", "length", 100), checkpointQuestion); err != nil {
+	if _, err := translateOver(t, answeringRow(t, backends.ProtocolOpenAI, "Please check", "length", 99), checkpointQuestion); err != nil {
 		t.Fatal(err)
 	}
 	log := buf.String()
-	if !strings.Contains(log, "translation dropped") || !strings.Contains(log, "output_cap=100") {
+	if !strings.Contains(log, "translation dropped") || !strings.Contains(log, "tokens=99 output_cap=100") {
 		t.Errorf("no line about the cut: %s", log)
 	}
 	if strings.Contains(log, "Datenbankserver") || strings.Contains(log, "Please check") {

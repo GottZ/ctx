@@ -122,8 +122,8 @@ DIRECTION RULES (strict priority):
 5. Bare weekday (no tense, no marker) → use NEXT from WEEKDAY REFERENCE TABLE.
 6. No temporal reference → empty dates.
 7. Vague (neulich/bald/irgendwann/damals) without anchor → empty dates.
-8. A month, or a part of one, is a reference: Anfang/early = its 1st, Mitte/mid = its 15th, Ende/end = its last day.
-   Without a year: the most recent one; with a FUTURE verb the next one.
+8. A month, or a part of one, is a window from date to end: Anfang/early = the 1st to the 10th, Mitte/mid = the 11th to the 20th, Ende/end = the 21st to the last day, the month alone = all of it.
+   Without a year: the most recent one; with a FUTURE verb or a deadline the next one.
 
 Use the WEEKDAY REFERENCE TABLE above to look up dates. Do NOT calculate — just pick LAST or NEXT.
 
@@ -140,10 +140,12 @@ JSON: {"dates":[{"ref":"matched text","date":"YYYY-MM-DD","end":"YYYY-MM-DD or n
 // comment above names the CALENDAR generation, not this prompt.
 //
 // Rule 8 belongs to that change. Without the repeated question, the model
-// measured (Qwen4-35B-A3B, 200 short questions that reach the fallback) took
-// a place in a month ("Anfang September") for no reference in 20 of 138 cases
-// instead of 1 and gave the right answer to 149 of 200 instead of 169; with
-// the rule it was 179, and none of the 138 came back empty.
+// measured (Qwen4-35B-A3B, 146 short questions with a place in a month, such
+// as "Anfang September") took 20 of them for no reference instead of 1; with
+// the rule, none. It asks for a window and not for a day, because the linear
+// gravity gives a day in the past nothing to the days after it: with the 1st
+// for "Anfang September", the 2nd to the 10th earned none. Of the days such a
+// question names, the gravity reached 60 % before, 88 % with the rule.
 var promptTemporal = prompts.Register(
 	"llm.temporalPromptTemplate", "2026-12-27", "github.com/GottZ/ctx/internal/llm")
 
@@ -318,7 +320,7 @@ func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 	// says in its error whether the provider cut it.
 	result, err := parseTemporalResponse(strings.TrimSpace(resp.Message.Content), query)
 	if err != nil && resp.CutBy() != "" {
-		return nil, fmt.Errorf("llm: temporal: answer cut at its output cap (%d tokens): %w", resp.EvalCount, err)
+		return nil, fmt.Errorf("llm: temporal: answer cut at its output cap (%d tokens, cap %d): %w", resp.EvalCount, resp.OutputCap, err)
 	}
 	return result, err
 }

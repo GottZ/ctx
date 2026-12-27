@@ -92,10 +92,18 @@ func (r *ChatResponse) CutBy() string {
 }
 
 // endedEarly reports that the provider ended the answer before the model
-// did: at the output cap (CutBy) or by its content filter (on the anthropic
-// wire a refusal). Such an answer stands for a part of what was asked.
+// did: at the output cap (CutBy), at the end of the context window
+// (model_length, Mistral's name for it), by its content filter (on the
+// anthropic wire a refusal), or because the generation failed or was aborted
+// (OpenRouter, vLLM, SGLang). Such an answer stands for a part of what was
+// asked. A reason not named here counts as the model's own end: servers have
+// several names for that one.
 func (r *ChatResponse) endedEarly() bool {
-	return r.CutBy() != "" || strings.EqualFold(r.FinishReason, "content_filter")
+	switch strings.ToLower(r.FinishReason) {
+	case "content_filter", "model_length", "error", "abort":
+		return true
+	}
+	return r.CutBy() != ""
 }
 
 // OutputCapFor is the output cap an attempt on row b for role sends for a
