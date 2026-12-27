@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import filetree
+from ctx_handover.engine import exchange, filetree
 from ctx_handover.engine.errors import ConflictError
 from ctx_handover.tests.unit.E import test_programs_that_stay
 from ctx_handover.tests.unit.E.test_another_kind import _Kinds, no_fork
@@ -37,7 +37,7 @@ PAIRS += [
     ({DB: "db"}, {DB: "db", LOG: "-> ../w.txt"}),
     (STORE, {"s/000003.log": "there\n", "s/000006.ldb": "there\n"}),
 ]
-OFTEN = [PAIRS[4], PAIRS[5], PAIRS[8]]  # stopped before every move; every pair is with CTXH_ALL_MOVES
+OFTEN = [PAIRS[1], PAIRS[5], PAIRS[8]]  # stopped before every move; every pair is with CTXH_ALL_MOVES
 
 
 def _names(pair) -> str:
@@ -76,6 +76,8 @@ def test_a_return_is_taken_back_without_a_word(trip, tmp_path, monkeypatch, pair
                 if stopped:
                     with monkeypatch.context() as patch:
                         ended = not _dies(patch, disk, inverse, at)
+            if stopped == "inverse" and at % 2:  # or is refused, when something of it is gone
+                _again(monkeypatch, disk, t, snap, txn.staging, "forward")
             for _ in range(2):
                 assert _again(monkeypatch, disk, t, snap, txn.staging) is None, at
                 assert tree_digest(t.a) == way.before, at
@@ -136,26 +138,70 @@ def test_what_is_a_copy_of_a_file(tmp_path):
 
 
 @no_fork
+@pytest.mark.parametrize("stopped", ["forward", "inverse"])
 @pytest.mark.parametrize("disk", ["one disk", NONE, TWO])
-def test_a_log_that_differs_in_its_mode_only_is_not_lost(trip, tmp_path, monkeypatch, disk):  # noqa: F811
-    """What arrives has the size, the time and the content of what lay here. An undo that died has put that back: the
-    next one does not take it for the one that arrived."""
+def test_a_log_that_differs_in_its_mode_only_is_not_lost(trip, tmp_path, monkeypatch, disk, stopped):  # noqa: F811
+    """What arrives has the size, the time and the content of what lay here. The undo does not take what lay here for
+    it: not when it has not left yet, and not when an undo that died has put it back."""
     monkeypatch.setattr(test_programs_that_stay, "EVERY", True)
-    way, at, ended = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db, log", "d/k": "k\n"}, {}), 0, False
+    way, at, ended, stayed = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db, log", "d/k": "k\n"}, {}), 0, False, 0
     while not ended:
         at += 1
         t = way.ready(at)
         for name in (DB, LOG, "d/k"):
             (t.b / name).chmod(0o755)
-        txn = t.prepare_back()
-        ((_, forward, inverse),) = txn.commit_steps()
-        assert _run(monkeypatch, disk, forward) is None and (t.a / LOG).stat().st_mode & 0o100
+        log, txn = (t.a / LOG).stat(), t.prepare_back()
+        ((_, *steps),) = txn.commit_steps()
+        if stopped == "inverse":
+            assert _run(monkeypatch, disk, steps[0]) is None and (t.a / LOG).stat().st_mode & 0o100
         with monkeypatch.context() as patch:
-            ended = not _dies(patch, disk, inverse, at)
+            ended = not _dies(patch, disk, steps[stopped == "inverse"], at)
+        still = os.path.exists(t.a / LOG) and (t.a / LOG).stat().st_ino == log.st_ino
         assert _again(monkeypatch, disk, t, txn.snapshot(), txn.staging) is None, at
         assert tree_digest(t.a) == way.before, at
+        if still and stopped == "forward":  # it is the file itself: a program may have it open
+            stayed += 1
+            assert (t.a / LOG).stat().st_ino == log.st_ino, at
         shutil.rmtree(t.tmp)
-    assert at > 5
+    assert at > 5 and (stayed or stopped == "inverse")
+
+
+def test_who_has_put_a_file_there(tmp_path):
+    """The staged name, whether it was dropped, the record of the moves and the inodes tell it, not only the content."""
+    dest, staging = tmp_path / "proj", tmp_path / "tree-backup/w0"
+    dest.mkdir()
+    staging.mkdir(parents=True)
+
+    def there(name: str, *, record: bool = True, ino: int | None = None) -> bool:
+        state = filetree.TreeApplyState(
+            dest=dest,
+            mode=filetree.DestMode.UPDATE,
+            partial=None,
+            staged=(),
+            backups=(),
+            removed=(),
+            record=staging.with_name(".w0.begun") if record else None,
+        )
+        temp = dest / f".{name}.ctxh-000000"
+        return filetree._put_there(
+            state, dest / name, temp, temp.stat().st_ino if ino is None and temp.exists() else ino
+        )
+
+    for name in ("app.db", "app.db-wal"):
+        (dest / name).write_text("text")
+        assert there(name)  # its staged name is gone
+        shutil.copy2(dest / name, dest / f".{name}.ctxh-000000")
+    assert not there("app.db") and there("app.db", ino=1)  # two names of one file, copied with the project
+    assert there("app.db-wal", record=False) and not there("app.db-wal")
+    exchange.claim(os.fsencode(staging.with_name(".w0.begun")), os.fsencode(dest), [b"app.db", b"app.db-wal"])
+    assert there("app.db-wal") and not there("app.db")
+    (dest / ".app.db-wal.ctxh-000000").write_text("a program wrote to it")
+    assert not there("app.db-wal") and not there("app.db-wal", ino=1)
+    for name in ("app.db", "app.db-wal"):
+        (dest / f".{name}.ctxh-000000").unlink()
+    staging.with_name(".w0.ended").touch()  # they were dropped
+    assert not there("app.db") and not there("app.db-wal", ino=1)
+    assert there("app.db", ino=(dest / "app.db").stat().st_ino) and there("app.db", record=False)
 
 
 @pytest.mark.parametrize(
@@ -311,7 +357,9 @@ def test_a_program_that_only_has_a_file_open_does_not_keep_it_here(trip, tmp_pat
     with monkeypatch.context() as patch:
         patch.setattr(filetree.companions, "still_open", looks)
         told = _outcome(inverse)
-    assert program and (told is None or beside == "d/notes.txt"), told
+    assert program, told
+    if beside == "d/k":  # nobody waits for the name: the file goes, open as it is
+        assert told is None and tree_digest(t.a) == before, told
     program[0].close()
     assert _outcome(inverse) is None and tree_digest(t.a) == before
 

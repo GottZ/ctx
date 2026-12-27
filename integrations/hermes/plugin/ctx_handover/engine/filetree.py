@@ -1731,6 +1731,9 @@ def commit(state: TreeApplyState) -> dict:
         waits |= {f for f, slot in slots.items() if os.path.lexists(slot) and companions.stamp(f) == was.get(f)}
         databases = [finals for finals in databases if not waits.isdisjoint(finals)]
         _claim(state, (final for finals in databases for final in finals))
+        ended = _ended(state)
+        if ended is not None and ended.exists():  # none was dropped yet, and what comes to a place now is the step's
+            ended.unlink()
         for final in sorted(waiting - apart):
             _move(final, backed[final], expected[final])
         for final in backed.keys() - apart:  # a cross-device move that stopped after the copy left the original
@@ -2051,9 +2054,10 @@ def discard(state: TreeApplyState) -> None:
     if _tidy(state) or any(os.path.lexists(slot) for slot in _slots(state).values()):
         _undo_update(state)
     if ended := _ended(state):  # before the first of them goes
-        ended.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        ended.touch()
-        exchange.fsync_dir(ended.parent)
+        with contextlib.suppress(OSError):  # a full disk does not keep them in the project
+            ended.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ended.touch()
+            exchange.fsync_dir(ended.parent)
     for temp, _ in state.staged:
         with contextlib.suppress(OSError):
             os.unlink(temp)

@@ -271,9 +271,7 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     Update the machine that gets a project back first. Until then, hand back with `--no-workspace` and copy the files
     yourself when something in the project is on the secrets list, over `max_file_mb` or ignored only on this machine.
 - **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never
-  was part of the handover) is left alone and the rest goes back to what it was. In a folder without git a file with
-  the size, the time and the content of one that came with the return counts as that one, also when you put a copy
-  there. When its version from before was not
+  was part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
   committed, or when it is a database, the handover ends marked `needs_attention` and the message says where that
   version lies. The same when you put something in the place of a folder since, a file or a link, wherever it leads: it
   stays, nothing is written through it, and the message asks you to move it away. Do not move or rename the project, or
@@ -289,7 +287,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   folder you moved. The same mark, and nothing is changed, when you committed, checked out another branch or started a
   merge in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the
   files (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and
-  `/handover gc --job <id> --force` deletes them, or says which it could not delete.
+  `/handover gc --job <id> --force` deletes them, or says which it could not delete. In a folder
+  without git a file with the size, the time and the content of the one that the return put there counts as that one,
+  also when you have replaced it by such a copy since.
 - **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
   in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
   `.app.db.ctxh-part`, `..app.db.ctxh-copy.ctxh-part` and `..app.db.ctxh-moved.ctxh-part`. In a folder without git every
@@ -303,8 +303,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   A file that gets such a name while the return runs stops it and stays. One instant is left: when the plugin has seen
   that a name is free, or has just made an empty file there for a copy, a file that gets the name before its next step
   is replaced. On a disk that cannot give a file two names the same goes for every file that gets its place. A program
-  that has a file open that came with the return can go on writing to it when it has left its
-  place. The undo looks at its end and names the file then; what is written after that is not kept.
+  that has a file open that came with the return can go on writing to it when it has left its place. The undo looks at
+  its end and names the file then; what is written after that is not kept.
   After a stop the plugin cannot tell for sure whose a file with such a name is, because its own may be there. It
   deletes one only when it is empty, or when it holds the same as a file of the return, or the beginning of one that was
   being copied. But one of yours may be moved to the place of the database or of its log, when nothing is there, or to

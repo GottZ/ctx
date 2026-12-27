@@ -8,11 +8,15 @@
   and said that the database was changed after the handover had put it there. When there was no database of that name
   before the return, the undo said that all was done, and left it in the project. The plugin now knows such a copy by
   its size, its time and its content, all three. A log that you or a program changed or made anew differs in one of
-  them: it stays, and the undo stops, as before. So does an empty log that was made since.
+  them, an empty one in its time: it stays, as before.
 - On such a disk Hermes could be stopped in the moment in which any file, not only a database, got its place. An empty
   file stayed there, and the undo took it for yours. No such file is made any more.
 - A file that came with the return and that you replaced by a copy of itself with the same time (`cp -p`, a restored
   backup) counts as the file that came: taking the return back takes it back too. Before, the undo stopped at it.
+- Files that you copied here from the other machine yourself, with their time, are not taken for those of the return.
+  When a return was refused because they lay there, the undo took the log of a database among them away.
+- A log that differed from the one here only in its permissions could stop the undo at every try when Hermes had been
+  stopped in it. This was the case when the project and the Hermes folder are on two disks.
 - **When a file you made after a stop has become the log of a database, the message names it where it lies**, in a
   folder without git. When it is away, the next try puts the log from before back, and ends. It said that nothing lies
   there, at every try. This was the case when the project and the Hermes folder are on two disks.
@@ -32,8 +36,7 @@
   is not part of the return is still named, and after it was moved away the next try ends. No data was lost.
   Two other states still stop an undo at every try, as before; nothing is lost in them. Both need a database with a log
   in a folder without git: a disk on which a file cannot have two names, and a file you made beside the log after a
-  stop, on two disks. How to get out of them: "Two states in which taking a return back stops at every try" in
-  `docs/limits.md`.
+  stop, on two disks. (0.1.20 ends both.)
 - When an undo stops, the message says where the files from before are.
 - When a program has a file open that came with the return, and writes to it while the return is taken back, the undo
   stops and names the file that has what was written. Such a file was deleted when nothing else lay at its place.
