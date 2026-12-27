@@ -48,7 +48,7 @@ func TestExplainNamesTheWayOut(t *testing.T) {
 		},
 		// It can have failed as well, and with it the removal of its files.
 		"a directory, and a run that ended with its attempt open": {
-			day: OwedArchiveDay{Attempt: &attempt, inTable: true}, directory: true, has: "its packing was stopped or has failed, and what that left, the files of attempt a1, is not cleared", lack: "was stopped,",
+			day: OwedArchiveDay{Attempt: &attempt, inTable: true}, directory: true, has: "its packing was stopped or has failed, as far as the catalog knows, and what that left, the files of attempt a1, is not cleared", lack: "was stopped,",
 		},
 		"a directory, and what a run left there can be the only copy": {
 			day: OwedArchiveDay{Attempt: &attempt}, directory: true, has: "can be the only copy", lack: "DELETE",

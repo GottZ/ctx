@@ -81,9 +81,10 @@ func PackCommand(day time.Time) string {
 // enters it there (cold.Adopt).
 const adoptCommand = `ctx-callarchive adopt -cold-dir <its directory>`
 
-// ended is what holds of an attempt that nobody is at work on. One that fails takes itself
-// back, but for what its directory does not let go.
-const ended = "its packing was stopped or has failed"
+// ended is what the catalog says with an attempt that nobody is at work on. One that fails
+// takes itself back, but for what its directory does not let go. In a database that was
+// restored from a dump it can also be one that was still open then and has ended well.
+const ended = "its packing was stopped or has failed, as far as the catalog knows"
 
 // Explain writes d.Reason for an instance that has archive.cold_dir, or has not. kept
 // are the finished files of stopped attempts that it knows to stay, by attempt.
@@ -103,11 +104,11 @@ func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.Kep
 	}
 	switch file := kept[attempt]; {
 	case file.File != "" && !d.inTable:
-		d.Reason = fmt.Sprintf(ended+" and has left the file %s, which stays: %s. %s: look at it before you remove it. When its rows are in the table again, pack the day again (%s)", file.File, file.Reason, stays, PackCommand(d.Day))
+		d.Reason = fmt.Sprintf(ended+", and has left the file %s, which stays: %s. %s: look at it before you remove it. When its rows are in the table again, pack the day again (%s)", file.File, file.Reason, stays, PackCommand(d.Day))
 	case file.Retired != "":
 		d.Reason = fmt.Sprintf(ended+", and its file %s can be in %s, a place that is retired. That holds up no packing: if the table has every row of the day, %s, now. If it has not, the file there can be the only copy of the rest: look at it first. %s", file.File, file.Retired, then, stays)
 	case file.File != "":
-		d.Reason = fmt.Sprintf(ended+" and has left the file %s, which stays: %s. When these rows are in the table again, or somebody has looked at the file and removed it, %s. %s", file.File, file.Reason, then, stays)
+		d.Reason = fmt.Sprintf(ended+", and has left the file %s, which stays: %s. When these rows are in the table again, or somebody has looked at the file and removed it, %s. %s", file.File, file.Reason, then, stays)
 	case d.Working:
 		d.Reason = "a packing run has it open, or a stopped one had while another is at work now, which clears that. " + stays
 	case directory && attempt != "":
