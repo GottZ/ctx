@@ -14,7 +14,8 @@
   ],
   "told": [
     "test_home_channels.py",
-    "test_machines_of_the_operator.py"
+    "test_machines_of_the_operator.py",
+    "test_what_a_turn_ends_with.py"
   ],
   "plugin": [
     "test_config_contract.py",

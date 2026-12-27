@@ -1648,14 +1648,22 @@ Tested on Linux only.
 - **The gateway's home channels are not told to members.** The loaded plugin keeps them, the other platforms of the gateway and
   the targets of scheduled tasks out of each request a member's turn sends to the model. The server, the channel and its topic and
   the member's name stay.
-- **Beside a machine or a home channel an answer goes out only if the plugin had every request of its turn.** It has to be, word
-  for word, what the model said to one of them; otherwise the member gets a note to try again, and the log says why. That meets
-  the summary at the end of a turn that used up its rounds (`agent.max_turns`), every answer of a mixture of agents, an answer cut
-  off several times over, and Hermes' own messages about a failed provider or an empty answer. The same holds in a turn that is
-  resumed after a restart before the first message came in. Leave `display.show_reasoning` off in a member profile: the plugin
-  cannot withhold what it shows. Your own turns, other platforms' turns and what Hermes stores of a session stay as they are.
-  `check-profile` names what to look at: opened machines, `display.show_reasoning`, a mixture of agents, and prompt texts set in
-  the gateway's environment. None of them makes a profile fail.
+- **Beside a machine, a home channel or another platform an answer goes out only if the plugin had every request of its turn.**
+  That is so while a machine is opened to the agent, the gateway has a home channel on any platform, or a platform beside Discord
+  is connected; `check-profile` says for a member profile whether it is so, and why. The answer has to be, word for word, what the
+  model said to one of the requests, or the pieces of a long one; otherwise the member gets a note to try again ("This answer could
+  not be completed. ..."), and the log says why. The note comes instead of
+  - the summary at the end of a turn that used up its rounds (`agent.max_turns`),
+  - every answer of a mixture of agents,
+  - an answer cut off several times over,
+  - Hermes' own messages: about a failed provider, about an empty answer, and that it stopped after many equal tool calls.
+
+  A turn that is interrupted while the model is asked, as by a restart of the gateway, gets no note: the text it ends with is
+  passed on as it is, and nothing is sent. The same holds in a turn that is resumed after a restart before the first message came
+  in. Leave `display.show_reasoning` off in a member profile: the plugin cannot withhold what it shows. Your own turns, other
+  platforms' turns and what Hermes stores of a session stay as they are. `check-profile` also names opened machines,
+  `display.show_reasoning`, a mixture of agents, and prompt texts set in the gateway's environment. None of them makes a profile
+  fail.
 - **Guidance and linked content are data.** A server's guidance and quoted messages are marked and quoted in the
   turn; they cannot open tools or change who is an operator. Linked messages, the recent messages of mentioned
   channels (at most two) and an earlier media message pointed at (`^`) are read with the rights of the person
@@ -1691,7 +1699,8 @@ Tested on Linux only.
   `gateway.pid` is there; the `config.yaml` of
   member and operators' profiles; the machines Hermes knows (`gateway-connections.json` and `gateway-connection-notes.json` in
   the Hermes root) and the home channels of the running gateway (from the gateway Hermes hands to `pre_gateway_dispatch`), to
-  find their names in a member's prompt, never shown;
+  find their names in a member's prompt, never shown; for `check-profile` the gateway's configuration as Hermes loads it, with
+  what the default profile's `.env` sets: only the names of the platforms that are connected or have a home channel are shown;
   the names a member profile's `.env` and `.op.env` set (Hermes' `agent.secret_scope.load_env_file` and, for the process
   environment, `hermes_cli.env_loader._parse_dotenv_file`, the only readers that open the file: the plugin itself looks
   at its type, size and access only; the values stay in memory, only names are shown), the same of the administrator's
@@ -1871,6 +1880,12 @@ Tested on Linux only.
 | latest three releases | daily | a security or infrastructure finding turns the run red |
 | v1.0.6 | on every change | a release pinned in the workflow; the newest ones are in the daily run |
 | v0.23.2 | on every change | oldest supported version |
+
+**A line in the log you can ignore.** Hermes before 1.1.0 writes, as it loads the plugin in a profile, `Plugin
+ctx_discord_policy: unknown manifest field(s) ignored: provides_middleware (newer manifest schema or typo; plugin still loads)`.
+The field names what the plugin registers for the requests of members' turns; newer Hermes reads it, and `hermes plugins
+validate` of every version compares it with what is registered. What it names works with the line as without it, and the contract suite holds that on every
+Hermes above.
 
 ## License
 

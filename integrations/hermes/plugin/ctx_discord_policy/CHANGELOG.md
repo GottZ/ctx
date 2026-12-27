@@ -2,11 +2,37 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.21
+
+A turn that was interrupted no longer ends with the note to try again, a long answer is no longer held back for a tool call between
+its pieces, and the texts say in full when the note comes. No setting changed, and what passed under 4.2.20 passes. As after every
+update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the
+profile passes, restart the gateway, then apply.
+
+### Fixed
+
+- **A turn that is interrupted while the model is asked gets no note.** Where a restart of the gateway came into a member's turn,
+  the member was told "This answer could not be completed", although the turn can go on after the restart. The text such a turn
+  ends with is passed on as it is, and nothing is sent.
+- **A long answer goes out also where the model used a tool between two pieces of it** and wrote something beside the call. The
+  pieces are compared with the answer joined as Hermes joins them.
+- To compare an answer with what came back in its turn takes time in proportion to the length of the turn. For 300 texts with
+  thoughts in them it took 2 seconds or more, and takes less than 50 milliseconds.
+
+### Changed
+
+- `check-profile` says for a member profile whether an answer goes out only if every request of its turn was in the plugin's hands,
+  and why: an opened machine, a home channel (by the name of its platform), or a platform beside Discord. It shows no id.
+- What 4.2.20 said of that rule was not all: it also applies while a platform beside Discord is connected, and the note also comes
+  instead of Hermes' message that it stopped after many equal tool calls. README, "Safety in short", and the entry below say so now.
+- README, "Compatibility", names a line about `provides_middleware` in the log of Hermes before 1.1.0. It means nothing for what the
+  plugin does, which works there as elsewhere.
+
 ## 4.2.20
 
-A member's turn is not told the gateway's home channels, and beside a home channel or an opened machine an answer goes out only if
-every request of its turn was in the plugin's hands. No setting changed, and what passed under 4.2.19 passes. As after every update: update the plugin in each profile,
-run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+A member's turn is not told the gateway's home channels, and beside a home channel, an opened machine or another platform an answer
+goes out only if every request of its turn was in the plugin's hands. No setting changed, and what passed under 4.2.19 passes. As
+after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
 apply.
 
 ### Security
@@ -14,14 +40,16 @@ apply.
 - **A member's turn is not told the gateway's home channels.** Where the member writes (server, channel, topic, name) stays. README,
   "Safety in short". Your own turns are what they were.
 - **An answer goes out only if every request of its turn was in the plugin's hands.** Otherwise the member gets a note to try again,
-  and the log says why. This holds while a machine is opened to the agent or the gateway has a home channel.
+  and the log says why. This holds while a machine is opened to the agent, the gateway has a home channel, or a platform beside
+  Discord is connected.
 - What names a machine opened to the agent goes wherever it stands in the prompt.
 
 ### Changed
 
-- With a home channel set, a member gets the note to try again where 4.2.19 gave it only beside an opened machine: instead of the
-  summary of a turn that used up its rounds (`agent.max_turns`), an answer cut off several times over, and Hermes' messages about a
-  failed provider or an empty answer. A member profile whose model is a mixture of agents gives no answers then.
+- With a home channel set or a platform beside Discord connected, a member gets the note to try again where 4.2.19 gave it only
+  beside an opened machine: instead of the summary of a turn that used up its rounds (`agent.max_turns`), an answer cut off several
+  times over, and Hermes' messages about a failed provider, an empty answer or many equal tool calls. A member profile whose model is
+  a mixture of agents gives no answers then.
 - A text that is cleaned before it is sent (an unclosed thought, a tool call written as text) no longer holds the answer back.
 - Short or ordinary names of a machine (`home`, `dev`) no longer take other paragraphs along: a name counts as a word of its own, and
   two spellings of one name count once.

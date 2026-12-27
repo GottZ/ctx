@@ -2954,6 +2954,20 @@ def effective_gateway_config(home: os.PathLike | str) -> Any:
         return load_gateway_config()
 
 
+def gateway_config_of(home: os.PathLike | str) -> Any:
+    """:func:`effective_gateway_config` with what the ``.env`` of ``home`` sets, as the gateway that starts there has it, also
+    where this command runs in another profile. The environment is what it was afterwards. For the CLI only, too."""
+    from agent.secret_scope import build_profile_secret_scope
+
+    before = dict(os.environ)
+    try:
+        os.environ.update(build_profile_secret_scope(Path(home)))
+        return effective_gateway_config(home)
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+
+
 # ── the running gateway ──────────────────────────────────────────────────────────────────────────────
 
 def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
