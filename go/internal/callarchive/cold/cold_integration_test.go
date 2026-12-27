@@ -251,8 +251,8 @@ func (f *packFixture) nothingPacked(t testing.TB) {
 	}
 }
 
-// takeOwed fails unless the catalog has exactly n days that are owed a file, because a
-// packing of theirs was stopped, and takes the entries away.
+// takeOwed fails unless the catalog has exactly n days that are owed a file, because
+// somebody wanted them packed and there is none, and takes the entries away.
 func (f *packFixture) takeOwed(t testing.TB, n int64) {
 	t.Helper()
 	tag, err := f.pool.Exec(context.Background(), `DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND part = 1`)
@@ -396,7 +396,7 @@ func TestPackRefuses(t *testing.T) {
 	} {
 		_, err := Pack(ctx, f.options(testHooks{}), c.day)
 		var no *Refusal
-		if !errors.As(err, &no) || !strings.Contains(no.Reason, c.want) {
+		if !errors.As(err, &no) || !strings.Contains(no.Reason, c.want) || strings.Contains(err.Error(), dayStays) {
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
 		}
 		f.nothingPacked(t)
@@ -410,6 +410,7 @@ func TestPackRefuses(t *testing.T) {
 	if _, err := Pack(ctx, f.options(testHooks{}), short); err == nil || !strings.Contains(err.Error(), "which is not one UTC day") {
 		t.Errorf("a chunk of six hours: %v", err)
 	}
+	f.nothingPacked(t) // an entry would keep a chunk that no release can pack
 	// None of them has made the directory a place, or left a trace in it.
 	var places int
 	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_stores`).Scan(&places); err != nil || places != 0 {
@@ -564,7 +565,7 @@ func TestPlace(t *testing.T) {
 		if after := list(); !slices.Equal(before, after) {
 			t.Errorf("%s: files %q, before %q", name, after, before)
 		}
-		if got := f.catalog(t); len(got) > 0 {
+		if got := f.catalog(t); !slices.Equal(got, []string{"archive p1 g0 packing rows=?"}) {
 			t.Errorf("%s: catalog %q", name, got)
 		}
 	}
@@ -800,6 +801,7 @@ func TestDiskFailures(t *testing.T) {
 		if f.table(t) != before {
 			t.Errorf("%s fails: the table changed", fails)
 		}
+		f.takeOwed(t, 1)
 		f.nothingPacked(t)
 	}
 
@@ -844,6 +846,7 @@ func TestFreeSpace(t *testing.T) {
 	if _, err := Pack(context.Background(), f.options(h), packDay); err == nil || !strings.Contains(err.Error(), "has 1000 bytes free") {
 		t.Errorf("a full disk: %v", err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 }
 

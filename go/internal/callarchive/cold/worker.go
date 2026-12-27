@@ -40,6 +40,23 @@ type Request struct {
 	Check *CheckRequest `json:"check,omitempty"`
 	// Pulse is how often the child says what it does (life.go); 0: never.
 	Pulse time.Duration `json:"pulse,omitempty"`
+
+	owed bool // of the day to pack: the catalog has it as owed a file (owe)
+}
+
+// about is what the log says of the run.
+func (q Request) about() []any {
+	switch {
+	case q.Tidy:
+		return []any{"run", "clear what stopped runs left"}
+	case q.Check != nil:
+		return []any{"run", "check a file"}
+	case q.Apply != nil:
+		return []any{"run", "apply the erasure orders"}
+	case q.Drop:
+		return []any{"run", "drop the day", "day", q.Day.UTC().Format(time.DateOnly)}
+	}
+	return []any{"run", "pack the day", "day", q.Day.UTC().Format(time.DateOnly)}
 }
 
 // CheckRequest is Check's tried.
@@ -115,6 +132,9 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 type Worker struct {
 	// Argv is the child's command line: this binary and WorkerCommand.
 	Argv []string
+	// Pool: a day that is to be packed is entered in the catalog before the child is
+	// started, which can fail or hang as well (owe). nil: the child alone enters it.
+	Pool *pgxpool.Pool
 	// Life ends when the server shuts down; a run in progress then stops and
 	// takes back what it has written.
 	Life context.Context
@@ -132,7 +152,14 @@ const stderrTail = 4096
 // Pack packs day. It does not end with ctx: whoever asked may be gone, and the
 // work of a minute is still worth having. Ctx's values go along.
 func (w *Worker) Pack(ctx context.Context, day time.Time) (*Result, error) {
-	return result(w.run(ctx, Request{Day: day}))
+	q := Request{Day: day}
+	if w.Pool != nil {
+		var err error
+		if q.owed, err = owe(context.WithoutCancel(ctx), w.Pool, day); err != nil {
+			return nil, err
+		}
+	}
+	return result(w.run(ctx, q))
 }
 
 // Drop takes the packed day out of the table, as Pack packs it.
@@ -194,7 +221,7 @@ func result(a Answer, err error) (*Result, error) {
 // to stand beside it.
 func (w *Worker) run(ctx context.Context, q Request) (Answer, error) {
 	if s := w.Watch.Silent(); s != nil {
-		return Answer{}, silent(s)
+		return Answer{}, silent(s, q, false)
 	}
 	q.Pulse = w.Every / 2 // so that one that is late is not one that is missing
 	in, err := json.Marshal(q)
@@ -208,7 +235,7 @@ func (w *Worker) run(ctx context.Context, q Request) (Answer, error) {
 		err error
 	}
 	ended := make(chan outcome, 1)
-	f := follow(ctx, w.Watch, w.Every)
+	f := follow(ctx, w.Watch, w.Every, q)
 	go func() {
 		defer cancel()
 		defer stop()
@@ -220,7 +247,7 @@ func (w *Worker) run(ctx context.Context, q Request) (Answer, error) {
 	case o := <-ended:
 		return o.a, o.err
 	case s := <-f.quiet:
-		return Answer{}, silent(s)
+		return Answer{}, silent(s, q, true)
 	}
 }
 

@@ -80,8 +80,8 @@ const (
 	// fileLate: a file holds the day, or orders took every row of it, and what the
 	// table has came after it.
 	fileLate = "late"
-	// fileOwed: a packing of the day is at work, or was stopped, and no file that the
-	// catalog knows has the day. The table is what is left of it, or nearly: a file
+	// fileOwed: somebody wanted the day packed, and no file that the catalog knows has it:
+	// the packing is at work, was stopped, has failed or was not begun. The table is what is left of it, or nearly: a file
 	// that a stopped run has finished can be there, with rows that the table has not,
 	// and without some that it has. A day can come here from a file as well, by way of
 	// a dump that was taken while it was packed (cold, onlyHere).

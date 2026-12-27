@@ -547,6 +547,7 @@ func TestNoFileUnderADump(t *testing.T) {
 	if !errors.As(err, &no) || !no.Busy || !strings.Contains(no.Reason, "pg_dump") {
 		t.Errorf("%v", err)
 	}
+	f.takeOwed(t, 1)
 	f.nothingPacked(t)
 	_ = dump.Close(ctx)
 	until(t, "the dump is over", func() bool {

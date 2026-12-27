@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // Signs of life of the child. A directory that does not answer, a network share or a
@@ -25,11 +26,16 @@ import (
 // The server holds that against two times. One is what the run had taken when the call
 // began: a call has less to do than all before it together, also an fsync, which writes
 // what the run has written. The other is the time between two runs of the archive's
-// janitor (Worker.Every): a call that is back before the next one is due has kept the
-// janitor from nothing. A call that is over both is taken for one that does not come
-// back. Neither is a limit of the work: a run that moves is waited for however long it
-// takes, and one that is silent is not stopped. It goes on by itself when the directory
-// answers, with all its checks still before it.
+// janitor (Worker.Every). A call that is over both is taken for one that does not come
+// back. The server learns of it from the next pulse, and two of them come in that time:
+// so it is found out after up to one and a half of it. That costs the janitor a run. The
+// one that waits for the call comes to its end that much later, and one that finds the
+// run lock taken meanwhile drops no day behind the first that needs a file. Neither time
+// is a limit of the work: a run that moves is waited for however long it takes, and one
+// that is silent is not stopped. It goes on by itself when the directory answers, with
+// all its checks still before it, and can fail then as any other: nobody waits for it, so
+// the log says what came of it (follower.end), and a day that it was to pack is owed a
+// file as before (owe).
 
 // Pulse is such a sign.
 type Pulse struct {
@@ -69,7 +75,8 @@ func (l *life) call(doing, file string, call func() error) error {
 }
 
 // tell writes a pulse at once and then every so often, until the function it returns is
-// called; the last one is written by then.
+// called, and one more then: what the process still needs to its end is counted from there,
+// and not from a pulse that was half as long ago as it takes to be silent.
 func (l *life) tell(out io.Writer, every time.Duration) (end func()) {
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -77,7 +84,7 @@ func (l *life) tell(out io.Writer, every time.Duration) (end func()) {
 		t := time.NewTicker(every)
 		defer t.Stop()
 		enc := json.NewEncoder(out)
-		for {
+		for ended := false; ; {
 			l.mu.Lock()
 			now := l.now
 			if now.Doing != "" {
@@ -85,9 +92,12 @@ func (l *life) tell(out io.Writer, every time.Duration) (end func()) {
 			}
 			l.mu.Unlock()
 			_ = enc.Encode(Answer{Pulse: &now}) // nobody listens any more: the run goes on
+			if ended {
+				return
+			}
 			select {
 			case <-stop:
-				return
+				ended = true
 			case <-t.C:
 			}
 		}
@@ -196,14 +206,17 @@ func (w *Watch) leave(s *callarchive.SilentRun) {
 	w.silent = slices.DeleteFunc(w.silent, func(o *callarchive.SilentRun) bool { return o == s })
 }
 
-// silent refuses for as long as s is silent.
-func silent(s *callarchive.SilentRun) error {
-	what := "and has said nothing since"
-	if s.Doing != "" {
-		what = fmt.Sprintf("in its call to %s %s", s.Doing, s.File)
+// silent refuses q for as long as s is silent. begun: s is the run of q; without it
+// another one stands before q, which was not begun.
+func silent(s *callarchive.SilentRun, q Request, begun bool) error {
+	then := "This one was not begun: ask again when it moves again or has ended"
+	if begun {
+		then = "It goes on by itself when the directory answers, and the log says what came of it then"
 	}
-	return &Refusal{Silent: true, Reason: fmt.Sprintf("the packing process has been silent since %s, %s: does the directory of the archive's files answer? Nothing is lost by it. No other run begins until it moves again, which it does by itself when the directory answers",
-		s.Since.UTC().Format(time.RFC3339), what)}
+	if q.owed {
+		then += ". " + dayStays
+	}
+	return &Refusal{Silent: true, Reason: fmt.Sprintf("the packing process has been %s: does the directory of the archive's files answer? No other run begins until it moves again or has ended. %s", s, then)}
 }
 
 // follower reads the child's stdout and holds its pulses against the time.
@@ -211,6 +224,7 @@ type follower struct {
 	ctx   context.Context
 	watch *Watch
 	every time.Duration
+	asked Request // what the child is for
 	began time.Time
 	quiet chan *callarchive.SilentRun // the first time that it is silent
 
@@ -219,26 +233,39 @@ type follower struct {
 	mu     sync.Mutex
 	last   Pulse
 	heard  time.Time   // the last pulse
-	mute   *time.Timer // no pulse came at all
+	mute   *time.Timer // no pulse came for as long as every (unheard)
+	late   bool        // that was so once
 	silent *callarchive.SilentRun
 	left   bool // nobody waits for the run any more
 	ended  bool
 }
 
 // follow watches a child that began now. Without every nothing is held against the time.
-func follow(ctx context.Context, w *Watch, every time.Duration) *follower {
+func follow(ctx context.Context, w *Watch, every time.Duration, q Request) *follower {
 	now := time.Now()
-	f := &follower{ctx: ctx, watch: w, every: every, began: now, heard: now, quiet: make(chan *callarchive.SilentRun, 1)}
+	f := &follower{ctx: ctx, watch: w, every: every, asked: q, began: now, heard: now, quiet: make(chan *callarchive.SilentRun, 1)}
 	if every > 0 {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.mute = time.AfterFunc(every, func() {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			f.falls(f.last.run(f.heard))
-		})
+		f.mute = time.AfterFunc(every, f.unheard)
 	}
 	return f
+}
+
+// unheard is called when no pulse came for as long as every. The server gives it the time
+// of one more: it can have stood still itself, as a machine without room or a container
+// that was paused does, and has the pulse unread then.
+func (f *follower) unheard() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case time.Since(f.heard) < f.every: // one came while this waited, and has set the timer anew
+	case !f.late:
+		f.late = true
+		f.mute.Reset(f.every / 2)
+	default:
+		f.falls(f.last.run(f.heard))
+	}
 }
 
 // Write takes the child's stdout: a pulse a line, and the answer.
@@ -262,7 +289,7 @@ func (f *follower) Write(p []byte) (int, error) {
 func (f *follower) pulse(p Pulse, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.last, f.heard = p, now
+	f.last, f.heard, f.late = p, now, false
 	if f.mute != nil {
 		f.mute.Reset(f.every)
 	}
@@ -306,7 +333,15 @@ func (f *follower) end(err error) {
 		f.mute.Stop()
 	}
 	f.watch.leave(f.silent)
-	if f.left {
-		slog.InfoContext(f.ctx, "call archive: the packing process that was silent has ended", "error", err)
+	if !f.left {
+		return
 	}
+	level, about := slog.LevelInfo, f.asked.about()
+	if err != nil {
+		level, about = slog.LevelWarn, append(about, "error", err)
+		if f.asked.owed {
+			about = append(about, "the_day", dayStays, "pack_it_again", store.PackCommand(f.asked.Day))
+		}
+	}
+	slog.Log(f.ctx, level, "call archive: the packing process that was silent has ended", about...)
 }

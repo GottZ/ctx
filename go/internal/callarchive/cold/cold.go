@@ -9,7 +9,8 @@
 //
 // # Packing
 //
-// Pack takes one UTC day, which is one chunk of the table, through six steps:
+// Pack takes one UTC day, which is one chunk of the table, through six steps. Before the
+// first of them the catalog has the day as one that is owed a file (owe):
 //
 //  1. the run lock, and the catalog row of the attempt (state packing)
 //  2. the rows are read page by page, no snapshot over the whole length, and
@@ -42,10 +43,12 @@
 // that fails takes back the file it has just written itself without asking: that one
 // came from the table a moment ago.
 //
-// For the same reason a day whose packing was stopped is owed a file, also when its
-// file has gone: an entry in the catalog says so until the day is packed (discard), and
-// the archive's janitor drops no such day. So no run takes away the one copy of a day
-// and a later one the other, with nothing published between the two.
+// A day that was to be packed is owed a file until it has one, whatever became of the
+// packing: an entry in the catalog says so from before anything that can hang or fail
+// (owe) to the publication, with an attempt while there is one and without between two
+// and after the last (discard), and the archive's janitor drops no such day. So no run takes
+// away the one copy of a day and a later one the other, with nothing published between
+// the two.
 //
 // # Dropping
 //
