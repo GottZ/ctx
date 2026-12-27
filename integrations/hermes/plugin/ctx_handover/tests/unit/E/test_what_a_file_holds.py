@@ -233,6 +233,7 @@ def _shut(patch, *paths: Path) -> None:
         return look
 
     patch.setattr(filetree, "sha256_file", asks(filetree.sha256_file))
+    patch.setattr(exchange.shutil, "copy2", asks(shutil.copy2))
     for module in (exchange, companions):
         patch.setattr(module, "open", asks(open), raising=False)
 
@@ -259,6 +260,16 @@ def _back(monkeypatch, disk, t, txn, *shut: Path) -> tuple[str | None, str]:
         return _run(patch, disk, inverse), "; ".join(now.warnings)
 
 
+def _asks_for(monkeypatch, disk, t, txn, *shut: Path) -> str:
+    """The same of a try that stops: the file it names in ``details``."""
+    ((_, _, inverse),) = _resumed(t, txn.snapshot(), txn.staging).commit_steps()
+    with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
+        DISKS.get(disk, lambda patch: None)(patch)
+        _shut(patch, *shut)
+        inverse()
+    return err.value.details["path"]
+
+
 @pytest.mark.parametrize("then", ["made readable", "moved away"])
 @pytest.mark.parametrize("name", ["d/f", DB, LOG, "d/y.db", "d/y.db-wal"])
 @pytest.mark.parametrize("disk", [ONE, NONE, TWO])
@@ -268,12 +279,7 @@ def test_one_that_cannot_be_read_holds_up_its_own_place(trip, tmp_path, monkeypa
     path = t.a / name
     data = path.read_bytes()
     for _ in range(2):
-        ((_, _, inverse),) = _resumed(t, txn.snapshot(), txn.staging).commit_steps()
-        with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
-            DISKS.get(disk, lambda patch: None)(patch)
-            _shut(patch, path)
-            inverse()
-        assert err.value.details["path"] == str(path)[:300]
+        assert _asks_for(monkeypatch, disk, t, txn, path) == str(path)[:300]
         told, _ = _back(monkeypatch, disk, t, txn, path)
         assert told is not None and told.startswith(f"{path} cannot be read, so nothing shows that it is still"), told
         assert "it stays" in told and "(make it readable or move it away, then try again)" in told, told
@@ -291,6 +297,40 @@ def test_one_that_cannot_be_read_holds_up_its_own_place(trip, tmp_path, monkeypa
         os.rename(_named(told), t.tmp / "moved-wal")
         told, warned = _back(monkeypatch, disk, t, txn)
     assert told is None and not warned and _files(t) == before, told
+
+
+@pytest.mark.parametrize("disk", [ONE, NONE])
+def test_a_log_from_here_that_goes_along_and_cannot_be_read(trip, tmp_path, monkeypatch, disk):  # noqa: F811
+    """It was the same on both sides. Nothing shows that it still is. With its database away nobody asks any more, but
+    without second names it would have to be copied. To move the log away would not help."""
+    t = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db, log"}, {}).ready(1)
+    db, log, before = t.a / DB, t.a / LOG, _files(t)
+    _other(t.b / DB)
+    txn = t.prepare_back()
+    ((_, forward, _),) = txn.commit_steps()
+    assert _run(monkeypatch, disk, forward) is None and db.read_bytes() == (t.b / DB).read_bytes()
+    data = log.read_bytes()
+    for at in range(2 if disk == ONE else 4):
+        if at > 1 and db.exists():
+            os.rename(db, t.tmp / f"away{at}")
+        told, _ = _back(monkeypatch, disk, t, txn, log)
+        assert told is not None and told.startswith(f"{log} cannot be read (make it readable, then try again)"), told
+        assert _asks_for(monkeypatch, disk, t, txn, log) == str(log)[:300]
+        assert log.read_bytes() == data
+    if disk == ONE:
+        os.rename(db, t.tmp / "away")
+    assert _back(monkeypatch, disk, t, txn, *([log] if disk == ONE else [])) == (None, "") and _files(t) == before
+
+
+def test_another_error_of_the_disk_is_still_one(trip, tmp_path, monkeypatch):  # noqa: F811
+    t, txn, _ = _came(trip, tmp_path, monkeypatch, ONE)
+
+    def take(parts):
+        raise PermissionError(13, "Permission denied", str(t.a / DB))
+
+    monkeypatch.setattr(exchange, "take", take)
+    with pytest.raises(PermissionError):
+        _back(monkeypatch, ONE, t, txn)
 
 
 @pytest.mark.parametrize("name", ["d/new.txt", NEW, NEW_LOG])

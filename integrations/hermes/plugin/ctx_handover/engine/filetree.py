@@ -1973,6 +1973,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
     remade: list[Path] = []  # folders
     aside: dict[companions.Group, list[exchange.Part]] = {}
     blocked: set[Path] = set()
+    sealed: set[Path] = set()  # logs from here that go along, and cannot be read to be copied
     with_it: dict[companions.Group, list[Path]] = {}
     for final in held:
         with_it.setdefault(group[final], []).append(final)
@@ -1997,6 +1998,11 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         except FileExistsError:  # a file has one of the names it needs, and is named at the end
             busy = True
             blocked |= whole(finals)
+        except PermissionError:
+            sealed |= {f for f in also if companions.unreadable(os.fsencode(f))}
+            if sealed.isdisjoint(also):
+                raise
+            busy = True
         if busy:
             stays |= whole(finals)
         else:
@@ -2060,9 +2066,9 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
     left = list(dict.fromkeys([*left, *_release(state)]))
     lost = lost or left_elsewhere(state)
     lies = {_meant(name): name for name in left}
-    if changed or more or rest or beyond or left:
+    if changed or more or rest or beyond or left or sealed:
         first = sorted(away, key=lambda f: (not os.path.lexists(f), f))
-        final = (changed or first or sorted(taken) or sorted(lies))[0]
+        final = (changed or first or sorted(taken) or sorted(lies) or sorted(sealed))[0]
         if changed and os.path.lexists(final) and exchange.same(final, back[final]):  # the one from before, again
             final = next((f for f in changed if os.path.lexists(f) and not exchange.same(f, back[f])), final)
         parts = [back[f] for f in changed] or _whole(rest)
@@ -2072,7 +2078,14 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         told = [_not_as_before(blocks, (), blocks=True)] if blocks else []
         closed = sorted(f for f in shut if group[f] in {group[one] for one in changed})
         told += [_cannot_read(closed, then=all(shut[f] for f in closed))] if closed else []
-        final = (blocks or closed or [final])[0]
+        # nor does anything show that a log that was the same on both sides still is
+        logs = {opened[f] for f in changed if f in opened} & from_here.keys() - temps.keys()
+        logs = sorted(sealed | {f for f in logs if not f.is_symlink() and companions.unreadable(os.fsencode(f))})
+        if logs and not told:
+            told = [
+                f"{_some(logs)} cannot be read (make {'it' if len(logs) == 1 else 'them'} readable, then try again)"
+            ]
+        final = (blocks or closed or logs or [final])[0]
         if (changed or more) and not told and final not in {*taken, *blocked} | (set() if changed else again):
             log = opened.get(final) if opened.get(final) not in theirs else None
             told = [_what_stays(final, log, arrived=final in temps and not os.path.lexists(temps[final]))]
