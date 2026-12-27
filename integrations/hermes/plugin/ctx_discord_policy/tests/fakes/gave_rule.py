@@ -8,9 +8,11 @@ from typing import Callable, Sequence
 
 
 def gave(texts: Sequence[str], pieces: Sequence[str], answer: str, cleaners: Sequence[Callable[[str], str]]) -> bool:
-    """``texts``: all that came back in the turn, of which the last ones, each cleaned, may be the answer; ``pieces``: those of a
-    long answer, cleaned as one."""
+    """``texts``: what came back in the turn since the last text that came back whole, of which the last ones, each cleaned, may be
+    the answer; ``pieces``: those of a long answer, cleaned as one."""
     wanted = "".join(answer.split())
+    if not wanted:
+        return False
     whole = ""
     for piece in pieces:
         whole += ("" if not whole or whole[-1].isspace() or piece[:1].isspace() else "\n") + piece

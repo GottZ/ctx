@@ -35,12 +35,13 @@ PARTS = ("hello ", "there", ".", "\n", " ", "<think>", "</think>", "<tool_call>"
 
 def _turn(requests, rng, turn_id: str):
     """One turn as Hermes makes it: texts that were cut off, which the next request shows, texts that came back whole beside a tool
-    call (or a tool call without one), and the last one. ``(all of them, those Hermes joins to the answer)``."""
-    texts, pieces = [], []
+    call (or a tool call without one), and the last one. ``(those since the last whole one, those Hermes joins to the answer)``."""
+    texts, pieces, whole = [], [], False
     for number in reversed(range(rng.randint(1, 7))):
         text = "".join(rng.choices(PARTS, k=rng.randint(1, 7)))
         requests.went_out(turn_id, str(number), True)
-        if number and rng.random() < 0.5:
+        cut_off = number and rng.random() < 0.5
+        if cut_off:
             requests.came_back(turn_id, text)
             pieces.append(text)
         elif number and rng.random() < 0.3:
@@ -49,7 +50,7 @@ def _turn(requests, rng, turn_id: str):
         else:
             requests.came_back(turn_id, text, str(number))
             pieces += [] if number else [text]
-        texts.append(text)
+        texts, whole = [*([] if whole else texts), text], not cut_off
     return texts, pieces
 
 
@@ -62,9 +63,11 @@ def test_which_answer_a_turn_can_have_is_what_the_rule_says(requests):
         for answer in (_visible(whole), "".join(map(_visible, some)), "".join(some), _visible("".join(some)), whole + "box-1",
                        "".join(map(hooks._without_thoughts, some)), "".join(rng.choices(PARTS, k=3))):
             said = requests.gave(f"t{number}", answer)
-            assert said == gave_rule.gave(texts, pieces, answer, CLEANERS), (texts, pieces, answer)
-            found[said] += 1
-        assert requests.gave(f"t{number}", _visible(whole)), (texts, pieces)              # what Hermes sends goes out
+            assert (said is not None) == gave_rule.gave(texts, pieces, answer, CLEANERS), (texts, pieces, answer)
+            assert said is None or said.split() and "".join(said.split()) == "".join(answer.split()), (said, answer)
+            assert said == requests.gave(f"t{number}", "\u2003".join(answer)), (said, answer)      # (its white space says nothing)
+            found[said is not None] += 1
+        assert requests.gave(f"t{number}", _visible(whole)) or not _visible(whole).strip(), (texts, pieces)   # Hermes' goes out
     assert min(found.values()) > 3000, found
 
 
@@ -95,7 +98,8 @@ def test_the_work_grows_with_the_texts_of_the_turn_and_not_with_their_square(req
     for number in range(300):
         requests.went_out("t", str(number), True)
         requests.came_back("t", "<think>a b c</think> x", None if cut_off else str(number))
-    assert requests.gave("t", answer) is (answer == "xxx") and sum(given) <= 3 * 300 * len("<think>a b c</think> x")
+    assert bool(requests.gave("t", answer)) is (cut_off and answer == "xxx")
+    assert sum(given) <= 3 * 300 * len("<think>a b c</think> x")
 
 
 def test_turns_that_fell_out_of_what_is_remembered_get_no_answer_and_leave_nothing(monkeypatch):
@@ -106,12 +110,23 @@ def test_turns_that_fell_out_of_what_is_remembered_get_no_answer_and_leave_nothi
         requests.came_back(f"t{number}", f"text {number}", "1")
         assert len(requests._turns) <= 3
     assert list(requests._turns) == ["t0", "t3", "t4"]
-    assert [requests.gave(f"t{number}", f"text {number}") for number in range(5)] == [True, False, False, True, True]
+    assert [requests.gave(f"t{number}", f"text {number}") for number in range(5)] == ["text 0", None, None, "text 3", "text 4"]
     requests.came_back("t1", "text 1", "1")                                 # a text that comes late brings no turn back
     assert "t1" not in requests._turns and not requests.gave("t1", "text 1")
 
 
+@pytest.mark.parametrize("cut_off", [True, False])
+def test_the_texts_of_a_turn_are_one_answer_only_as_pieces_of_one(requests, cut_off):
+    for number, text in enumerate(("I look.", "Once more.", "Here it is.")):
+        requests.went_out("t", str(number), True)
+        requests.came_back("t", text, None if cut_off and number < 2 else str(number))
+    assert requests.gave("t", "Here it is.") == "Here it is."
+    assert requests.gave("t", "Once more. Here it is.") == ("Once more.\nHere it is." if cut_off else None)
+    assert requests.gave("t", "I look. Once more. Here it is.") == ("I look.\nOnce more.\nHere it is." if cut_off else None)
+
+
 INTERRUPTED = "Operation interrupted: waiting for model response (12.3s elapsed)."          # the contract suite asks Hermes
+ENDS = "Operation interrupted: waiting for model response (0.0s elapsed)."
 
 
 def _a_machine(world, monkeypatch):  # noqa: F811
@@ -122,15 +137,41 @@ def _a_home_channel(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(homes, "_KNOWN", [homes.Home("telegram", "491700000001", "Owners phone")])
 
 
-@pytest.mark.parametrize("there_is", [_a_machine, _a_home_channel])
-def test_the_text_an_interrupted_turn_ends_with_is_passed_on(world, members, monkeypatch, there_is):  # noqa: F811
+def _nothing(world, monkeypatch):  # noqa: F811
+    pass
+
+
+@pytest.mark.parametrize("there_is", [_a_machine, _a_home_channel, _nothing])
+@pytest.mark.parametrize("seconds", ["12.3", "0.0", "12345678901.0"])
+def test_an_interrupted_turn_ends_with_one_fixed_text(world, members, monkeypatch, there_is, seconds):  # noqa: F811
     there_is(world, monkeypatch)
     _request(members)
-    assert _sent(members, INTERRUPTED) == INTERRUPTED
+    assert _sent(members, INTERRUPTED.replace("12.3", seconds)) == ENDS
+
+
+@pytest.mark.parametrize("there_is", [_a_machine, _a_home_channel])
+def test_no_other_text_is_that_of_an_interrupted_turn(world, members, monkeypatch, there_is):  # noqa: F811
+    there_is(world, monkeypatch)
+    _request(members)
     for other in (INTERRUPTED + " box-1", "box-1 " + INTERRUPTED, INTERRUPTED + "\n", INTERRUPTED.replace("12.3", "box-1"),
                   INTERRUPTED.replace("12.3", "\u0661\u0662.\u0663"), "Operation interrupted: handling API error (x: box-1).",
                   "Operation interrupted: retrying API call after error (retry 1/3)."):
         assert _sent(members, other) == hooks.ANSWER_WITHHELD, other
+
+
+CAME_BACK = "One.\n\n```\n  a  b\n```\nTwo\tthree."
+
+
+@pytest.mark.parametrize("there_is", [_a_machine, _a_home_channel])
+def test_an_answer_goes_out_with_the_white_space_it_came_back_with(world, members, monkeypatch, there_is):  # noqa: F811
+    there_is(world, monkeypatch)
+    _request(members)
+    _came_back(members, CAME_BACK + "\n")
+    assert hooks.make_transform_llm_output(members)(response_text=CAME_BACK, platform="discord", turn_id="t1") is None
+    for other in (" ".join(CAME_BACK.split()), "\u2003".join(CAME_BACK.split()), CAME_BACK.replace("\n", "\n\n"), f"\n{CAME_BACK}  "):
+        assert _sent(members, other) == CAME_BACK, other
+    for none in (" ", "\n\u2003\n"):
+        assert _sent(members, none) == hooks.ANSWER_WITHHELD
 
 
 def test_an_interrupted_turn_nobody_checked_ends_as_any_such_turn(world, members):  # noqa: F811

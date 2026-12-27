@@ -4,29 +4,32 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 ## 4.2.21
 
-A turn that was interrupted no longer ends with the note to try again, a long answer is no longer held back for a tool call between
-its pieces, and the texts say in full when the note comes. No setting changed, and what passed under 4.2.20 passes. As after every
-update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the
-profile passes, restart the gateway, then apply.
+A turn that is interrupted ends with one fixed text and no note to try again, a long answer is no longer held back for a tool call
+between its pieces, and the texts say in full when the note comes. No setting changed, and what passed under 4.2.20 passes. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until
+the profile passes, restart the gateway, then apply.
 
 ### Fixed
 
-- **A turn that is interrupted while the model is asked gets no note.** Where a restart of the gateway came into a member's turn,
-  the member was told "This answer could not be completed", although the turn can go on after the restart. The text such a turn
-  ends with is passed on as it is, and nothing is sent.
+- **A turn that is interrupted while the model is asked ends with one fixed text, and nothing is sent for it.** Where a restart of
+  the gateway came into a member's turn, the member was told "This answer could not be completed", although the turn can go on after
+  the restart.
 - **A long answer goes out also where the model used a tool between two pieces of it** and wrote something beside the call. The
-  pieces are compared with the answer joined as Hermes joins them.
-- To compare an answer with what came back in its turn takes time in proportion to the length of the turn. For 300 texts with
-  thoughts in them it took 2 seconds or more, and takes less than 50 milliseconds.
+  pieces are compared with the answer as one text.
+- Comparing an answer with what came back in its turn is faster: for 300 texts with thoughts in them it took 2 seconds or more, and
+  takes less than 50 milliseconds.
 
 ### Changed
 
 - `check-profile` says for a member profile whether an answer goes out only if every request of its turn was in the plugin's hands,
-  and why: an opened machine, a home channel (by the name of its platform), or a platform beside Discord. It shows no id.
+  and why: an opened machine, a home channel (by the name of its platform), or a platform beside Discord. It goes by the files, not
+  by the running gateway, and shows no id.
+- An answer that goes out under that rule is the text as it came back, white space included; the pieces of a long one are joined with a
+  new line.
 - What 4.2.20 said of that rule was not all: it also applies while a platform beside Discord is connected, and the note also comes
   instead of Hermes' message that it stopped after many equal tool calls. README, "Safety in short", and the entry below say so now.
-- README, "Compatibility", names a line about `provides_middleware` in the log of Hermes before 1.1.0. It means nothing for what the
-  plugin does, which works there as elsewhere.
+- README, "Compatibility", names a line about `provides_middleware` in the log that can be ignored: the plugin works with it as
+  without it.
 
 ## 4.2.20
 

@@ -227,7 +227,8 @@ def test_the_pieces_of_a_long_answer_count_joined_and_an_answer_some_servers_fil
     _request(members, rows=CUT_OFF[:1])
     _request(members, rows=CUT_OFF, number=2)
     _came_back(members, "rmy night.", number=2)
-    assert _sent(members, "It was a dark and stormy night.") == "It was a dark and stormy night."
+    for answer in ("It was a dark and sto\nrmy night.", "It was a dark and stormy night."):
+        assert _sent(members, answer) == "It was a dark and sto\nrmy night."     # (Hermes joins them with a new line)
     assert _sent(members, "It was a dark and sto") == hooks.ANSWER_WITHHELD
     _request(members, turn_id="t2")
     _came_back(members, None, turn_id="t2", reasoning="the whole answer")
@@ -300,7 +301,7 @@ def test_a_text_hermes_told_nobody_of_is_no_piece_once_the_last_request_has_its_
                             {"role": "user", "content": "go on"}], number=2)
     _came_back(members, ", and the rest", number=2)
     assert _sent(members, CUT_OFF_UNSEEN + ", and the rest") == hooks.ANSWER_WITHHELD
-    assert _sent(members, "I look it up., and the rest") != hooks.ANSWER_WITHHELD
+    assert _sent(members, ", and the rest") == ", and the rest"
 
 
 def test_a_request_is_named_as_seen_also_where_nothing_in_it_changed(world, members):  # noqa: F811

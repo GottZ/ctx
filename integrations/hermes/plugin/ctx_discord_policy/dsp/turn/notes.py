@@ -1,5 +1,5 @@
 """What ``check-profile`` says beside its findings: what a member would be shown past the plugin, and whether the loaded plugin
-holds answers back here (``dsp.policy.hooks.untold``). Nothing here makes a profile fail."""
+holds answers back here (``dsp.policy.hooks.told``). Nothing here makes a profile fail."""
 
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ def _only_what_the_plugin_saw(found: Any, root: Path) -> str:
         why += [f"the gateway has a home channel ({', '.join(with_home)})"] * bool(with_home)
         why += [f"a platform beside Discord is connected ({', '.join(others)})"] * bool(others)
     return f"{rule}, since {' and '.join(why)}" if why else \
-        f"that {rule} does not apply: no machine is opened to the agent, the gateway has no home channel, and no platform beside " \
-        "Discord is connected"
+        f"that {rule} does not apply: by the files, not by the running gateway, no machine is opened to the agent, the gateway " \
+        "has no home channel, and no platform beside Discord is connected"
 
 
 def notes(name: str, root: Path) -> list[str]:

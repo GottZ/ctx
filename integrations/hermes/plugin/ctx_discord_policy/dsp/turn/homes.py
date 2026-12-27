@@ -6,7 +6,7 @@ platform but Discord they say nothing and stay. (:func:`beside`: what a configur
 
 Which home channels there are, the running gateway says: Hermes hands it to ``pre_gateway_dispatch`` with every message
 (:func:`note`). With them a line that names one is found under any label, and an answer to a request the plugin did not have
-in its hands is withheld (``dsp.policy.hooks.untold``).
+in its hands is withheld (``dsp.policy.hooks.told``).
 """
 
 from __future__ import annotations

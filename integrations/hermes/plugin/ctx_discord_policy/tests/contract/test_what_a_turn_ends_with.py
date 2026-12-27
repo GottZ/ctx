@@ -1,5 +1,6 @@
-"""What a member's turn ends with that is no plain answer of the model, on real Hermes: an interrupted turn, and a long answer whose
-pieces have a tool call between them. And what ``check-profile`` and Hermes say about the part of the plugin that looks at it."""
+"""What a member's turn ends with that is no plain answer of the model, on real Hermes: an interrupted turn, a turn out of rounds, and
+a long answer whose pieces have a tool call between them. And what ``check-profile`` and Hermes say about the part of the plugin that
+looks at it."""
 
 from __future__ import annotations
 
@@ -10,15 +11,20 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 
 import pytest
 
 from contract.test_home_channels import DEN, PHONE, _world
 from contract.test_machines_of_the_operator import _asked, _loaded, _open_a_machine
-from contract.test_member_profile import _fake_llm
-from contract.test_member_profile_reach import _home
+from contract.test_member_profile import _fake_llm, _member_source, _turn_tools
+from contract.test_member_profile_reach import _home, _member_agent
 from contract.test_with_plugin import _loaded_plugin
+from contract.test_without_plugin import GUILD
+from fakes.hermes_homes import gateway_says
+
+ENDS = "Operation interrupted: waiting for model response (0.0s elapsed)."
 
 
 def _waiting_text(hermes) -> str:
@@ -32,7 +38,7 @@ def _waiting_text(hermes) -> str:
 
 
 @pytest.mark.parametrize("machine", [True, False])
-def test_an_interrupted_turn_ends_with_hermes_own_text_which_nobody_is_sent(hermes, tmp_path, monkeypatch, machine):
+def test_an_interrupted_turn_ends_with_one_fixed_text_which_nobody_is_sent(hermes, tmp_path, monkeypatch, machine):
     from dsp.policy import hooks
     from gateway.config import Platform
     from gateway.run import _sanitize_gateway_final_response
@@ -48,9 +54,67 @@ def test_an_interrupted_turn_ends_with_hermes_own_text_which_nobody_is_sent(herm
         return fake.Text("too late")
     with fake.FakeLLMServer(answer, aux=lambda _request: fake.Text("title")) as srv:
         said, _prompt, _bodies = _asked(w, _home(w), srv, during=agents)
-    assert hooks.INTERRUPTED.fullmatch(said) and hooks.INTERRUPTED.fullmatch(_waiting_text(hermes)), said
+    assert said == ENDS and hooks.INTERRUPTED.fullmatch(_waiting_text(hermes)), said
     assert _sanitize_gateway_final_response(Platform.DISCORD, said) == ""
     assert _sanitize_gateway_final_response(Platform.DISCORD, hooks.ANSWER_WITHHELD) == hooks.ANSWER_WITHHELD
+
+
+def _two_turns(w, home, srv, rounds: int):
+    """A turn that has ``rounds``, and the next one of its session: ``(what each ended with, what the session keeps of the first,
+    what the model was sent for the second)``."""
+    from gateway.run import _profile_runtime_scope
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    source = _member_source(w, 481)
+    _turn_tools(w, source, with_copy=True)
+    store, agent = _member_agent(w, source, srv, home)
+    gateway_says(w.runner)
+    full = agent.max_iterations, agent.iteration_budget.max_total
+    with _profile_runtime_scope(home):
+        tokens = set_session_vars(platform="discord", chat_id=str(source.chat_id), user_id=str(source.user_id), scope_id=GUILD,
+                                  message_id="1")
+        try:
+            agent.max_iterations = agent.iteration_budget.max_total = rounds
+            first = agent.run_conversation("read the channel", conversation_history=[], task_id="contract")
+            keeps = json.dumps(first["messages"], ensure_ascii=False, default=str)
+            for path in sorted(w.root.rglob("*.db")):
+                with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+                    if db.execute("select 1 from sqlite_master where name = 'messages'").fetchone():
+                        keeps += "".join(map(str, db.execute("select * from messages where role = 'assistant'")))
+            agent.max_iterations, agent.iteration_budget.max_total = full
+            asked = len(srv.requests)
+            second = agent.run_conversation("what did you say?", conversation_history=first["messages"], task_id="contract")
+        finally:
+            clear_session_vars(tokens)
+    agent.close()
+    store.close()
+    return (first["final_response"], second["final_response"]), keeps, json.dumps(
+        [record["body"] for record in list(srv.requests)[asked:]], ensure_ascii=False)
+
+
+BESIDE = ("I look into the channel.", "I look once more.")                 # what the model writes beside its tool calls
+
+
+@pytest.mark.parametrize("last, ends", [
+    ("Operation interrupted: waiting for model response (12345678901.0s elapsed).", ENDS),
+    (BESIDE[1].replace(" ", "   "), BESIDE[1]), ("\u2003".join(BESIDE[1].split()), BESIDE[1]), (" ".join(BESIDE), None)],
+    ids=["interrupted", "spaces", "wide_spaces", "joined"])
+def test_a_turn_out_of_rounds_ends_with_a_text_of_the_plugins_and_the_next_reads_no_other(hermes, tmp_path, monkeypatch, last, ends):
+    from dsp.policy import hooks
+
+    w = _loaded(hermes, tmp_path, monkeypatch)
+    _open_a_machine(w.root)
+    fake, asked = _fake_llm(hermes, monkeypatch), []
+
+    def answer(_request):
+        asked.append(1)
+        return fake.ToolCall("policy_channel_history", {"limit": 4 + len(asked)}, text=BESIDE[len(asked) - 1]) if len(asked) < 3 \
+            else fake.Text(last if len(asked) == 3 else "I said it.")
+    with fake.FakeLLMServer(answer, aux=lambda _request: fake.Text("title")) as srv:
+        (said, then), keeps, sent = _two_turns(w, _home(w), srv, rounds=2)
+    assert said == (ends or hooks.ANSWER_WITHHELD) and then == "I said it.", (said, then)
+    assert last not in keeps and json.dumps(last)[1:-1] not in keeps and last not in sent, (keeps, sent)
+    assert said in keeps and said in sent, (keeps, sent)
 
 
 PIECES = ("It was a dark night. " * 12 + "The wind", "I look into the channel.", "blew. " * 30)
