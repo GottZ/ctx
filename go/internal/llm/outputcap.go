@@ -1,6 +1,10 @@
 package llm
 
-import "github.com/GottZ/ctx/internal/backends"
+import (
+	"strings"
+
+	"github.com/GottZ/ctx/internal/backends"
+)
 
 // outputCapKeys are the names a request body states its output cap under, the
 // one that decides first: max_completion_tokens, which only a row's params or
@@ -68,6 +72,30 @@ func outputCap(opts Options, b *backends.Backend) int {
 		}
 	}
 	return 0
+}
+
+// CutBy says what shows that the provider cut the answer at its output cap:
+// "finish_reason" when it said so, "tokens" when it gave no stop reason and
+// the answer counts as many tokens as the attempt was sent (OutputCap, with
+// the row's params in it). "" when nothing shows a cut. A stated reason
+// other than "length" is an answer to the question, so the count never
+// overrules it; an OutputCap of 0 leaves nothing to count against.
+func (r *ChatResponse) CutBy() string {
+	switch {
+	case strings.EqualFold(r.FinishReason, "length"):
+		return "finish_reason"
+	case r.FinishReason == "" && r.OutputCap > 0 && r.EvalCount >= r.OutputCap:
+		return "tokens"
+	default:
+		return ""
+	}
+}
+
+// endedEarly reports that the provider ended the answer before the model
+// did: at the output cap (CutBy) or by its content filter (on the anthropic
+// wire a refusal). Such an answer stands for a part of what was asked.
+func (r *ChatResponse) endedEarly() bool {
+	return r.CutBy() != "" || strings.EqualFold(r.FinishReason, "content_filter")
 }
 
 // OutputCapFor is the output cap an attempt on row b for role sends for a

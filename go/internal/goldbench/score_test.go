@@ -220,10 +220,15 @@ func TestScoreTranslate(t *testing.T) {
 		mkRun(t, "c", `{"query":"Kontextspeicher Statistik"}`,
 			`{"must_contain_tokens":[],"max_len_ratio":3.0}`,
 			"context store\nstatistics"),
+		// Am Deckel abgeschnitten → fail, wie in TranslateQuery (#950).
+		mkRun(t, "d", `{"query":"Sicherheitskopie der Datenbank wiederherstellen"}`,
+			`{"must_contain_tokens":["backup"],"max_len_ratio":3.0}`,
+			`restore database backup`),
 	}
+	runs[3].truncated = 1
 	res, _ := scoreTranslate(runs)
-	almostEqual(t, res.PrimaryScore, 1.0/3.0, "pass rate")
-	almostEqual(t, res.Secondary["umlaut_free_rate"], 2.0/3.0, "umlautfrei")
+	almostEqual(t, res.PrimaryScore, 1.0/4.0, "pass rate")
+	almostEqual(t, res.Secondary["umlaut_free_rate"], 3.0/4.0, "umlautfrei")
 }
 
 func TestScoreTitleConstraint(t *testing.T) {

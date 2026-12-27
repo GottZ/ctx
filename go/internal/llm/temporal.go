@@ -84,7 +84,6 @@ const DirFrom = "from"
 //	"im März"          → {"linear": 0.5, "month": 0.5}
 type TemporalResult struct {
 	Dates            []TemporalDate     `json:"dates"`
-	Query            string             `json:"query"`
 	DimensionWeights map[string]float64 `json:"dimension_weights,omitempty"`
 }
 
@@ -123,20 +122,30 @@ DIRECTION RULES (strict priority):
 5. Bare weekday (no tense, no marker) → use NEXT from WEEKDAY REFERENCE TABLE.
 6. No temporal reference → empty dates.
 7. Vague (neulich/bald/irgendwann/damals) without anchor → empty dates.
+8. A month, or a part of one, is a reference: Anfang/early = its 1st, Mitte/mid = its 15th, Ende/end = its last day.
+   Without a year: the most recent one; with a FUTURE verb the next one.
 
 Use the WEEKDAY REFERENCE TABLE above to look up dates. Do NOT calculate — just pick LAST or NEXT.
 
-JSON: {"dates":[{"ref":"matched text","date":"YYYY-MM-DD","end":"YYYY-MM-DD or null","dir":"past|future|today|range|until"}],"query":"original with dates inserted"}`
+JSON: {"dates":[{"ref":"matched text","date":"YYYY-MM-DD","end":"YYYY-MM-DD or null","dir":"past|future|today|range|until"}]}`
 
 // promptTemporal is the identity of the temporal-resolver template (E04-5).
 // The %s the template carries is the calendar of the request, not a second
 // body: one text, one identity. Version = the date the template text last
-// changed (issue #463: rule 3 asks for "bis"/"until" with a past end as the
-// time up to it, dir "until", as the rules read it, instead of a range from
-// today; before, 82796166, the red/blue hardening pass) — the "V2" in the
+// changed (issue #950: the JSON line asks for the dates alone; it asked for
+// the question again, which nothing read, so the answer to a long question
+// ran into the output cap; before, 2026-11-21, issue #463: rule 3 asks for
+// "bis"/"until" with a past end as the time up to it, dir "until", as the
+// rules read it, instead of a range from today) — the "V2" in the
 // comment above names the CALENDAR generation, not this prompt.
+//
+// Rule 8 belongs to that change. Without the repeated question, the model
+// measured (Qwen4-35B-A3B, 200 short questions that reach the fallback) took
+// a place in a month ("Anfang September") for no reference in 20 of 138 cases
+// instead of 1 and gave the right answer to 149 of 200 instead of 169; with
+// the rule it was 179, and none of the 138 came back empty.
 var promptTemporal = prompts.Register(
-	"llm.temporalPromptTemplate", "2026-11-21", "github.com/GottZ/ctx/internal/llm")
+	"llm.temporalPromptTemplate", "2026-12-27", "github.com/GottZ/ctx/internal/llm")
 
 // weekdayDE maps Go's time.Weekday to German weekday names.
 var weekdayNameDE = [7]string{"Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"}
@@ -305,7 +314,13 @@ func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		return nil, fmt.Errorf("llm: temporal: %w", err)
 	}
 
-	return parseTemporalResponse(strings.TrimSpace(resp.Message.Content), query)
+	// An answer that parses is whole, wherever it ended; one that does not
+	// says in its error whether the provider cut it.
+	result, err := parseTemporalResponse(strings.TrimSpace(resp.Message.Content), query)
+	if err != nil && resp.CutBy() != "" {
+		return nil, fmt.Errorf("llm: temporal: answer cut at its output cap (%d tokens): %w", resp.EvalCount, err)
+	}
+	return result, err
 }
 
 // temporalPrompt is the prompt of the temporal normalisation: the template
