@@ -32,7 +32,7 @@ _ROLES = frozenset({"system", "developer"})
 _NOTE_CHARS = 12                                                # a shorter note names no machine by itself
 _ITEM = r"(?:[-*+•]|\d+[.)])\s"
 LISTED = re.compile(rf"^[ \t]*{_ITEM}", re.MULTILINE)          # a line of a list, a paragraph with one in it
-_GOES_ON = re.compile(rf"[ \t]|{_ITEM}|#{{3,}}\s")              # one that goes on with a section: indented, listed, a smaller heading
+_GOES_ON = re.compile(rf"[ \t]|{_ITEM}")                        # a paragraph that goes on with a list
 
 
 class Machine(NamedTuple):
@@ -91,18 +91,13 @@ def _named(machine: Machine, paragraph: str) -> bool:
         or any(note in paragraph for note in machine.notes if len(note) >= _NOTE_CHARS)
 
 
-def _mentioned(machine: Machine, paragraph: str) -> bool:
-    """Whether a paragraph in Hermes' section does: there one name is enough, and so is a short note."""
-    return bool(found_in(paragraph, machine.names)) or any(note in paragraph for note in machine.notes)
-
-
 def _sections(text: str, machines: Optional[list[Machine]]) -> tuple[str, bool]:
     """``text`` without Hermes' sections and without what names a machine beside them, and whether there was some beside.
 
     A section begins with the paragraph that has the heading. While nothing in it has listed a machine, everything up to the
-    next heading of its rank or a higher one belongs to it; behind the list (Hermes writes heading and list in one paragraph)
-    only what goes on with the list or mentions a machine does, for what Hermes writes next has no heading of its own (the
-    profile, the date). Where no machine is opened a paragraph under such a heading is Hermes' own only where it speaks of
+    next heading of its rank or a higher one belongs to it, and so under a smaller heading; behind the list (Hermes writes
+    heading and list in one paragraph) only what goes on with the list does, and the first other paragraph ends the section,
+    for what Hermes writes next has no heading of its own (the profile, the date). Where no machine is opened a paragraph under such a heading is Hermes' own only where it speaks of
     the tools (the prompt of a session older than the closing of its machine); another one is the profile's (``SOUL.md``)."""
     kept: list[str] = []
     inside = listed = beside = False
@@ -112,10 +107,10 @@ def _sections(text: str, machines: Optional[list[Machine]]) -> tuple[str, bool]:
         if heading in HEADINGS and (machines != [] or TOOLS in part):
             inside, listed = True, bool(LISTED.search(part))
             continue
-        if re.match(r"#{1,2}\s", heading):
-            inside = False
-        elif inside and (not listed or _GOES_ON.match(body) or any(_mentioned(machine, part) for machine in machines or ())):
-            listed = listed or bool(LISTED.search(part))
+        smaller = re.match(r"#{3,}\s", heading) is not None
+        inside = inside and re.match(r"#{1,2}\s", heading) is None and (not listed or smaller or bool(_GOES_ON.match(body)))
+        if inside:
+            listed = listed and not smaller or bool(LISTED.search(part))
             continue
         if any(_named(machine, part) for machine in machines or ()):
             beside = True

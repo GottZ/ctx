@@ -4,8 +4,8 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 ## 4.2.20
 
-A member's turn is not told the gateway's home channels, and an answer goes out only if every request of its turn was in the
-plugin's hands. No setting changed, and what passed under 4.2.19 passes. As after every update: update the plugin in each profile,
+A member's turn is not told the gateway's home channels, and beside a home channel or an opened machine an answer goes out only if
+every request of its turn was in the plugin's hands. No setting changed, and what passed under 4.2.19 passes. As after every update: update the plugin in each profile,
 run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
 apply.
 

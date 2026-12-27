@@ -477,8 +477,8 @@ class _Turn:
 
 class _Requests:
     """The requests of members' turns while there is something to keep back. A text counts only as what came back for the
-    last request, and only in a turn whose every request went out as the plugin gave it back: whoever stops asking the
-    plugin, or telling it, leaves no text behind, and the answer is withheld."""
+    last request, and only in a turn whose every request went out as the plugin gave it back and has its text: whoever
+    stops asking the plugin, or telling it, gets no answer out."""
 
     def __init__(self) -> None:
         self._turns: collections.OrderedDict[str, _Turn] = collections.OrderedDict()
@@ -513,7 +513,7 @@ class _Requests:
         that gave this very text says nothing the others did not."""
         with self._lock:
             turn = self._turns.get(str(turn_id or ""))
-            texts = [] if turn is None or turn.lost else list(turn.texts)
+            texts = [] if turn is None or turn.lost or turn.waiting is not None else list(turn.texts)
         wanted = "".join(answer_.split())
         for clean in (_as_it_is, _without_thoughts, hermes_api.visible_text):
             joined = ""
@@ -525,7 +525,7 @@ class _Requests:
         return any("".join(hermes_api.visible_text(text).split()) == wanted for text in whole)     # a thought in two pieces
 
 
-_THOUGHTS = re.compile(r"<(think|thinking|reasoning|thought|reasoning_scratchpad)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_THOUGHT = re.compile(r"<(/?)(think|thinking|reasoning|thought|reasoning_scratchpad)\b[^<>]*>", re.IGNORECASE)
 
 
 def _as_it_is(text: str) -> str:
@@ -533,7 +533,16 @@ def _as_it_is(text: str) -> str:
 
 
 def _without_thoughts(text: str) -> str:
-    return _THOUGHTS.sub("", text)
+    """``text`` without what stands between a thought's opening tag and its closing one; an opening tag alone stays."""
+    kept, end, opened = [], 0, {}
+    for tag in _THOUGHT.finditer(text):                        # once through, however many tags are never closed
+        name = tag.group(2).lower()
+        if not tag.group(1):
+            opened.setdefault(name, tag.start())
+        elif name in opened:
+            kept.append(text[end:opened[name]])
+            end, opened = tag.end(), {}
+    return "".join(kept) + text[end:]
 
 
 _REQUESTS = _Requests()

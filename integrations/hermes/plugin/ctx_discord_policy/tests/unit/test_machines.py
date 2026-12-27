@@ -100,7 +100,9 @@ AFTER = "Active Hermes profile: members.\n\nConversation started: Sunday\n\n## S
     ("\n\n".join([HEAD, INTRO, *ITEMS]), AFTER),                          # an empty line everywhere
     (f"{HEAD}\n\n{INTRO}\n" + "\n".join(ITEMS), AFTER), (f"{HEAD}\n{INTRO}\n\n" + "\n".join(ITEMS), AFTER),
     (f"{HEAD}\n\n\n{INTRO}\n\n\n" + "\n".join(ITEMS), AFTER), (SECTION + "\n\n  Memory: 64 GB", AFTER),
-    (SECTION + "\n\n- `box-2`: another\n\n### Rules\n\nAsk the Build box first.", AFTER),
+    (SECTION + "\n\n- `box-2`: another", AFTER), (SECTION, "Be brief.\n\n- Answer in French.\n\n  Always.\n\n### Tone\n\nKind."),
+    (SECTION + "\n\n### Rules\n\nAsk the Build box first.", "## Skills\n\n- one"),
+    (SECTION + "\n\n### Rules\n\n- Ask first.\n\n- Wait.", AFTER),
     (f"{HEAD}\n\nThere is one with 64 GB.\n\nIt is fast.", "## Skills\n\n- one"), (f"{HEAD}\n\nNone.", "# Project\n\nx")])
 def test_a_section_ends_at_the_next_heading_or_behind_its_list(tmp_path, section, after):
     """Behind the list what Hermes writes next (the profile, the date) stays: it has no heading of its own."""
@@ -115,6 +117,9 @@ def test_ordinary_words_as_names_take_nothing_else_along(tmp_path):
         _open(tmp_path, {**row, "agentExec": True})
         assert _without({"system": prompt}, tmp_path) is None, row
     assert _without({"system": "dev is example.org"}, tmp_path) == {"system": ""}
+    _open(tmp_path, {**ROW, "id": "home", "label": "Home"})
+    after = "Active Hermes profile: members. This session reads and writes /home/owner/.hermes/profiles/members/."
+    assert _without({"system": f"{SECTION}\n\n{after}"}, tmp_path) == {"system": after}
     _open(tmp_path, {"id": "build", "host": "build.example.org", "agentExec": True})      # one name in another
     assert _without({"system": "ssh build.example.org"}, tmp_path) is None
     assert _without({"system": "build at build.example.org"}, tmp_path) == {"system": ""}
@@ -133,9 +138,8 @@ def test_the_note_and_the_measured_name_are_read_from_hermes_file_beside_it(tmp_
                                                                    "facts": {"hostname": "probe-host"}}})
     (machine,) = machines.opened(tmp_path)
     assert machine.notes == {"a note kept elsewhere"} and "probe-host" in machine.names
-    short = f"{HEAD}\n{INTRO}\n- one\n\nFor tax.\n\nBe brief. For tax."
-    _open(tmp_path, {**ROW, "description": "For tax."})                    # a short note counts in the section only
-    assert _without({"system": short + "\n\n# Next\n\nFor tax."}, tmp_path) == {"system": "# Next\n\nFor tax."}
+    _open(tmp_path, {**ROW, "description": "For tax."})                    # a short note names no machine by itself
+    assert _without({"system": "Pay the bill. For tax."}, tmp_path) is None
 
 
 @pytest.mark.parametrize("content, found", [
@@ -241,7 +245,8 @@ WAYS_PAST = {                                      # what Hermes does -> the hoo
     "an earlier request past the plugin": ("sent past", "came back", "next", "asked", "sent", "came back"),
     "a later request past the plugin": ("asked", "sent", "came back", "next", "sent past", "came back"),
     "the text of another request": ("asked", "sent", "next", "came back"),
-    "a text twice": ("asked", "sent", "came back", "next", "came back"),
+    "a text of no request": ("asked", "sent", "came back", "next", "came back"),
+    "it tells of no later text": ("asked", "sent", "came back", "next", "asked", "sent"),
 }
 
 
@@ -317,6 +322,24 @@ def test_what_hermes_cleans_out_of_a_text_does_not_hold_the_answer_back(world, m
     assert _sent(members, visible) == hooks.ANSWER_WITHHELD                 # nobody can say what Hermes cleans
     monkeypatch.setattr(hooks.hermes_api, "visible_text", lambda text: visible if text == raw else text)
     assert _sent(members, visible) == visible and _sent(members, visible + " box-1") == hooks.ANSWER_WITHHELD
+
+
+@pytest.mark.parametrize("raw, visible", [
+    ("<think>a</think>hello <THOUGHT x='1'>b\n</Thought>there", "hello there"), ("<think>a <reasoning>b</think>hello", "hello"),
+    ("hello <think>a", "hello <think>a"), ("</think>hello", "</think>hello"), ("<think>a</reasoning>b</think>c", "c"),
+    ("<think>a <think>b</think>c", "c"), ("<thinker>a</thinker>", "<thinker>a</thinker>"),
+    ("<reasoning>a</reasoning></reasoning>b", "</reasoning>b")])
+def test_a_closed_thought_goes_also_where_hermes_cannot_be_asked(raw, visible):
+    assert hooks._without_thoughts(raw) == visible
+
+
+def test_thoughts_that_are_never_closed_cost_one_look_at_the_text():
+    import time
+
+    began = time.perf_counter()
+    for text in ("<think>" * 40000, "<think " * 40000):
+        assert hooks._without_thoughts(text) == text
+    assert time.perf_counter() - began < 5                                 # (searched anew behind each: a minute)
 
 
 def test_a_thought_that_runs_over_two_pieces_of_an_answer_is_cleaned_in_the_whole(world, members, monkeypatch):  # noqa: F811
