@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
@@ -340,6 +342,60 @@ func (f *packFixture) halfAPurge(t *testing.T, at string) (end func()) {
 		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// behind is a tracer that calls fn when the answer of the first statement with sql has come,
+// before whoever asked has it.
+type behind struct {
+	sql  string
+	fn   func()
+	once sync.Once
+}
+
+type behindIt struct{}
+
+func (b *behind) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return context.WithValue(ctx, behindIt{}, strings.Contains(d.SQL, b.sql))
+}
+
+func (b *behind) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if it, _ := ctx.Value(behindIt{}).(bool); it {
+		b.once.Do(b.fn)
+	}
+}
+
+// purgeBehindItsTime is halfAPurge, but the purge stops when it has read its time (as_of),
+// before its next statement.
+func (f *packFixture) purgeBehindItsTime(t *testing.T) (end func()) {
+	t.Helper()
+	ctx := context.Background()
+	stops, goOn := make(chan struct{}), make(chan struct{})
+	cfg := f.pool.Config()
+	cfg.ConnConfig.Tracer = &behind{sql: `SELECT coalesce($1::timestamptz, now())`, fn: func() { close(stops); <-goOn }}
+	pool := must(pgxpool.NewWithConfig(ctx, cfg))
+	t.Cleanup(pool.Close)
+	release := sync.OnceFunc(func() { close(goOn) })
+	t.Cleanup(release)
+	done := make(chan error, 1)
+	go func() {
+		none := int64(0)
+		_, err := store.PurgeScope(ctx, pool, store.PurgeQuery{Scope: "pk-b", AllTenants: true, ConfirmBlocks: &none})
+		done <- err
+	}()
+	select {
+	case <-stops:
+	case err := <-done:
+		t.Fatalf("the purge did not stop behind its time: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond) // an id is of its millisecond
+	return func() {
+		t.Helper()
+		time.Sleep(5 * time.Millisecond)
+		release()
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}

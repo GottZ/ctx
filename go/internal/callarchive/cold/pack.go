@@ -24,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/rows"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/provenance"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // pageRows is the page of step 2, the export's.
@@ -438,8 +439,12 @@ const (
 // the publication, its files go again, and its catalog row makes room for one that
 // says that the day is owed a file.
 func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
-	a := attempt{archive: newID(), id: newID(), start: r.start, part: 1, generation: 1}
 	stats = &RunStats{}
+	archive, err := store.ClockID(ctx, r.Pool) // its time is when the file was begun
+	if err != nil {
+		return stats, fmt.Errorf("call archive: enter the attempt: %w", err)
+	}
+	a := attempt{archive: archive, id: newID(), start: r.start, part: 1, generation: 1}
 	defer func() {
 		if err == nil {
 			return

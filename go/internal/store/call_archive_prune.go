@@ -291,7 +291,11 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, c ArchiveClear) (
 	if err := waitArchiveTenants(ctx, pool, c.Scopes); err != nil {
 		return res, err
 	}
-	order := &archiveOrder{archiveDeletion: newArchiveDeletion("clear", c.TenantID, c.Stamp), covers: "scopes", scopes: c.Scopes}
+	d, err := newArchiveDeletion(ctx, pool, "clear", c.TenantID, c.Stamp)
+	if err != nil {
+		return res, err
+	}
+	order := &archiveOrder{archiveDeletion: d, covers: "scopes", scopes: c.Scopes}
 	order.upTo = c.AsOf
 	res.Rows, err = archivePass(ctx, pool, nil, order, clearCallArchiveSQL, c.Scopes, c.TenantID, c.AsOf)
 	res.AsOf = order.at
