@@ -291,15 +291,16 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
   in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
   `.app.db.ctxh-part`, `..app.db.ctxh-copy.ctxh-part` and `..app.db.ctxh-moved.ctxh-part`. In a folder without git every
-  file has them for a moment when a return is taken back. When a file of yours has one of these names, nothing is moved, and the message names it: move
-  it away and try again. Where git, or in a folder without git the plugin, saw that file when the project was handed
-  over, the project has changed then, and the return goes to a new folder. When the file comes with the return, it lies
-  on the other machine, and the message says so: move it away there, then hand over again. (Without a database beside it
-  the return takes it along, and it is put back like any other file when the return is taken back.)
-  A file that gets such a name after the return has looked, while it runs, stops it and stays. After a stop the plugin
-  cannot tell for sure whose a file with such a name is, because its own may be there. What is not known to be the
-  plugin's is never deleted, but one of yours may be moved to the place of the database, when nothing is there, or to
-  its backup; the undo stops then and names what lies there. So do not make files with these names before the return
+  file has them for a moment when a return is taken back. When a file of yours has one of these names, nothing is moved,
+  and the message names it: move it away and try again. Where git, or in a folder without git the plugin, saw that file
+  when the project was handed over, the project has changed then, and the return goes to a new folder. When the file
+  comes with the return, it lies on the other machine, and the message says so: move it away there, then hand over
+  again. (Without a database beside it the return takes it along, and it is put back like any other file when the return
+  is taken back.)
+  A file that gets such a name while the return runs stops it and stays. After a stop the plugin cannot tell for sure
+  whose a file with such a name is, because its own may be there. It deletes one only when it is empty or when the same
+  is known to lie somewhere else, but one of yours may be moved to the place of the database, when nothing is there, or
+  to its backup; the undo stops then and names what lies there. So do not make files with these names before the return
   has ended.
   A return that 0.1.17 or older left unfinished is cleaned up by the rules of that version, because it wrote no list of
   its files: a file of yours that has one of these names can be taken for the plugin's in this one clean-up.

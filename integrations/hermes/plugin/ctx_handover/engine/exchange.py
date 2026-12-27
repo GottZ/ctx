@@ -267,8 +267,6 @@ def _copy_beside(src: bytes, dst: bytes) -> bytes:
     file stays. Returns the name."""
     copy = _copied(dst)
     part = _half(copy)
-    if os.path.lexists(copy):
-        raise _appeared(copy)
     if not os.path.islink(src):
         os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     elif os.path.lexists(part):
@@ -387,7 +385,7 @@ def tidy(parts: Iterable[Part], mine: Collection[bytes] | None = None) -> list[b
                 if (copy in left and _one_file(copy, there) and not _written(gone, there)) or same(gone, there):
                     os.unlink(gone)
                 else:
-                    if not _one_file(copy, there) and same(copy, gone):
+                    if not _one_file(copy, there) and _begins_as(copy, gone):
                         _drop(copy)
                     _give(gone, slot)
             if kept in left:  # ``keep``: a copy of what is in the slot

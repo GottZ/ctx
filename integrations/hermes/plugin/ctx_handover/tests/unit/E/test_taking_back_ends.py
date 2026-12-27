@@ -257,7 +257,7 @@ def test_the_folder_that_was_moved_away_is_named(trip, tmp_path, monkeypatch, ki
             continue
         folder.rename(moved)
         if since == "another database":
-            _put(t.a, {"up/data/app.db": "db"})
+            _put(t.a, {"up/data/app.db": "db, log"})
         elif since != "nothing":
             folder.write_text(MINE)
         txn = resume()
@@ -272,6 +272,55 @@ def test_the_folder_that_was_moved_away_is_named(trip, tmp_path, monkeypatch, ki
     assert lost or since == "a file in the place of the folder"
 
 
+@no_fork
+def test_a_stop_of_the_undo_says_both(trip, tmp_path, monkeypatch):  # noqa: F811
+    """What is to be moved away, and what may be in the folder that was moved away before."""
+    said = 0
+    for t, _, resume in _stopped(trip, tmp_path, FOLDER, False, "two disks", "there", patch_with=monkeypatch):
+        folder, mine = t.a / "up/data", t.a / "up/.k.ctxh-moved"
+        if not list(folder.glob(".app.db.ctxh-moved")):
+            continue
+        folder.rename(t.tmp / "moved")
+        mine.write_text(MINE)
+        ((_, _, inverse),) = resume().commit_steps()
+        told = _run(monkeypatch, "two disks", inverse) or ""
+        assert f"{mine} has a name the handover needs" in told, told
+        assert f"{folder} is another folder than when the handover was interrupted" in told, told
+        said += 1
+    assert said
+
+
+@no_fork
+def test_git_a_stop_of_the_undo_says_both(trip, tmp_path, monkeypatch):  # noqa: F811
+    said = 0
+    for t, _, resume in _stopped(trip, tmp_path, REPO, False, "two disks", "there", patch_with=monkeypatch):
+        folder = t.a / "up/data"
+        if not list(folder.glob(".app.db.ctxh-moved")):
+            continue
+        folder.rename(t.tmp / "moved")
+        folder.mkdir()
+        mine = folder / ".app.db.ctxh-copy"
+        mine.write_text(MINE)
+        ((_, _, inverse),) = resume().commit_steps()
+        told = _run(monkeypatch, "two disks", inverse) or ""
+        assert str(mine) in told and "move it away, then try again" in told, told
+        assert f"{folder} is another folder than when the handover was interrupted" in told, told
+        said += 1
+    assert said
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_git_an_undo_that_fails_at_once_says_where_they_are(trip, tmp_path, monkeypatch, tracked):  # noqa: F811
+    t = _Kinds(trip, tmp_path, REPO, tracked, HERE, THERE).ready(1)
+    mine, put = t.a / "up/data/.app.db.ctxh-moved", exchange.put
+    ((_, forward, _),) = t.prepare_back().commit_steps()
+    monkeypatch.setattr(exchange, "put", lambda parts: (put(parts), mine.exists() or mine.write_text(MINE))[0])
+    told = _outcome(forward) or ""
+    assert f"is {mine}: move it away, then try again" in told and mine.read_text() == MINE, told
+    assert re.search(r"files? from before (is|are) \S*/old/up/data/app\.db", told), told
+    assert "the files as they were before are in the git objects in " in told, told
+
+
 def _parts(folder: Path, *names: str) -> list[exchange.Part]:
     slots = folder / "slots"
     slots.mkdir(exist_ok=True)
@@ -284,15 +333,15 @@ def _parts(folder: Path, *names: str) -> list[exchange.Part]:
 @pytest.mark.parametrize("name", ["app.db", "app.db-wal"])
 def test_what_appears_while_a_copy_is_made_stays(tmp_path, monkeypatch, second, since, name, way):
     """On two disks: the file is somebody's, no matter when it got the name. ``back``: another program took the place
-    of the log meanwhile, and the database that had arrived goes to its slot again."""
-    parts = _parts(tmp_path, "app.db", "app.db-wal")
+    of the next database meanwhile, and the one that had arrived goes to its slot again."""
+    parts = _parts(tmp_path, "app.db", "app.db-wal", "b.app.db")
     for p in parts:
         Path(os.fsdecode(p.slot)).write_bytes(p.path * 9)
     mine, write, seen = tmp_path / second.format(name), exchange._write, []
     _other_disk(monkeypatch, "slots")
 
     def written(src, dst):
-        if since == "while it is written" and not mine.exists():
+        if since == "while it is written" and not seen:
             write(src, dst)
             mine.write_text(MINE)
             seen.append(dst)
@@ -303,25 +352,92 @@ def test_what_appears_while_a_copy_is_made_stays(tmp_path, monkeypatch, second, 
     if since == "before the copy":
         mine.write_text(MINE)
     if way == "back":
-        monkeypatch.setattr(exchange, "place", _and_then(exchange.place, parts, tmp_path))
+        monkeypatch.setattr(exchange, "place", _and_then(exchange.place, parts))
     try:
         exchange.put(parts)
     except FileExistsError:
-        assert all(Path(os.fsdecode(p.slot)).read_bytes() == p.path * 9 for p in parts)
+        places = [[Path(os.fsdecode(name)) for name in (p.slot, p.place)] for p in parts]
+        there = [{path.read_bytes() for path in both if path.exists()} for both in places]
+        assert all(p.path * 9 in found for p, found in zip(parts, there, strict=True)), there
     if mine.name in {os.path.basename(os.fsdecode(dst)) for dst in seen}:
         return  # it was the half copy itself
     assert mine.read_text() == MINE
-    assert _names(tmp_path) == [mine.name], "only the file of the user"
+    assert [n for n in _names(tmp_path) if not n.startswith("slots")] == [mine.name], "only the file of the user"
 
 
-def _and_then(place, parts, folder):
-    """Another program begins a log of its own when the database has arrived."""
+@pytest.mark.parametrize("second", ["copy", "copy.ctxh-part"])
+def test_a_link_does_not_take_the_place_of_one_either(tmp_path, second):
+    link, mine = (
+        tmp_path / "link",
+        tmp_path / (".app.db.ctxh-copy" if second == "copy" else "..app.db.ctxh-copy.ctxh-part"),
+    )
+    link.symlink_to("somewhere")
+    mine.write_text(MINE)
+    with pytest.raises(FileExistsError):
+        exchange._copy_beside(os.fsencode(link), os.fsencode(tmp_path / "app.db"))
+    assert mine.read_text() == MINE and _names(tmp_path) == [mine.name]
+
+
+LIES = {  # what the step had, what somebody made since: what is left, where it is told of, and what lies there then
+    "a copy that arrives": (
+        {"slots/.app.db.ctxh-moved": "db", "slots/..app.db.ctxh-moved.ctxh-part": "", ".app.db.ctxh-copy": MINE},
+        [".app.db.ctxh-copy"],
+        {"slots/app.db": "db", ".app.db.ctxh-copy": MINE},
+    ),
+    "nothing had begun": (
+        {"app.db": "db", ".app.db.ctxh-kept": MINE},
+        [".app.db.ctxh-kept"],
+        {"app.db": "db", ".app.db.ctxh-kept": MINE},
+    ),
+    "half a copy of something else": (
+        {"app.db": "db", ".app.db.ctxh-part": MINE, "..app.db.ctxh-copy.ctxh-part": "d"},
+        [".app.db.ctxh-part"],
+        {"app.db": "db", ".app.db.ctxh-part": MINE},
+    ),
+    "it had not left": (
+        {"app.db": "db", "slots/.app.db.ctxh-copy": None, ".app.db.ctxh-moved": MINE},
+        [".app.db.ctxh-moved"],
+        {"app.db": "db", ".app.db.ctxh-moved": MINE},
+    ),
+    "it had not left, for another disk": (
+        {"app.db": "db", ".app.db.ctxh-kept": None, "slots/.app.db.ctxh-part": "", ".app.db.ctxh-moved": MINE},
+        [".app.db.ctxh-moved"],
+        {"app.db": "db", ".app.db.ctxh-moved": MINE},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", LIES)
+def test_what_is_known_not_to_be_the_steps_is_told_of(tmp_path, case):
+    before, left, after = LIES[case]
+    parts = _parts(tmp_path, "app.db")
+    for name, text in before.items():
+        if text is None:
+            os.link(tmp_path / "app.db", tmp_path / name)
+        else:
+            (tmp_path / name).write_text(text)
+    assert exchange.tidy(parts, [b"app.db"]) == [os.fsencode(tmp_path / name) for name in left]
+    files = (path for path in tmp_path.rglob("*") if path.is_file())
+    assert {str(path.relative_to(tmp_path)): path.read_text() for path in files} == after
+
+
+def test_a_database_that_cannot_go_back_to_its_program_stays_in_its_slot(tmp_path, monkeypatch):
+    parts, mine = _parts(tmp_path, "app.db"), tmp_path / ".app.db.ctxh-copy"
+    (tmp_path / "slots/app.db").write_text("db")
+    mine.write_text(MINE)
+    _other_disk(monkeypatch, "slots")
+    exchange.keep(parts)
+    assert mine.read_text() == MINE and not (tmp_path / "app.db").exists()
+    assert [(path.name, path.read_text()) for path in (tmp_path / "slots").iterdir()] == [("app.db", "db")]
+
+
+def _and_then(place, parts):
+    """Another program makes the other database when this one has arrived."""
 
     def call(src, dst):
         place(src, dst)
         if dst == parts[0].place:
-            Path(os.fsdecode(parts[1].place)).unlink(missing_ok=True)
-            Path(os.fsdecode(parts[1].place)).write_text("another log")
+            Path(os.fsdecode(parts[2].place)).write_text("another one")
 
     return call
 
@@ -334,11 +450,12 @@ def test_what_somebody_makes_after_a_stop(trip, tmp_path, monkeypatch, kind, tra
     """The record says that the step may have files of these names, and it is not the step's all the same: the undo
     stops and names it, whatever it is; nothing somebody wrote is gone when it says that it is done."""
     _slow(kind, tracked, disk == "one disk", then == "goes on")
-    for second in SECOND[:-1] if FULL or kind is FOLDER else [SECOND[0], SECOND[3]]:
+    names = [second.format(name) for name in ("app.db", "app.db-wal") for second in SECOND[:-1]]
+    for name in names if FULL or kind is FOLDER else [names[0], names[3]]:
         for t, _, resume in _stopped(
-            trip, tmp_path / str(SECOND.index(second)), kind, tracked, disk, "there", patch_with=monkeypatch
+            trip, tmp_path / str(names.index(name)), kind, tracked, disk, "there", patch_with=monkeypatch
         ):
-            mine = t.a / "up/data" / second.format("app.db")
+            mine = t.a / "up/data" / name
             if os.path.lexists(mine) or not mine.parent.is_dir():
                 continue
             mine.write_text(MINE)
@@ -347,8 +464,8 @@ def test_what_somebody_makes_after_a_stop(trip, tmp_path, monkeypatch, kind, tra
             left = [
                 p for p in t.tmp.rglob("*") if p.is_file() and not p.is_symlink() and p.read_bytes() == MINE.encode()
             ]
-            assert left, (second, told)
-            assert told or left == [mine], (second, left)
+            assert left, (name, told)
+            assert told or left == [mine], (name, left)
 
 
 def test_half_a_copy_is_what_the_whole_one_begins_with(tmp_path):
