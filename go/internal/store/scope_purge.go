@@ -107,6 +107,10 @@ type PurgeQuery struct {
 	// fresh count's Blocks equals it.
 	ConfirmBlocks *int64
 	Stamp         AuditStamp
+	// AsOf: take only what was created by then, in the place of what is there when the
+	// purge counts. It is for a purge that is run again on a database that was restored
+	// from an older dump; its dry run is given the same.
+	AsOf *time.Time
 }
 
 // PurgeCounts is what a purge of the current state would remove.
@@ -267,7 +271,10 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		return nil, err
 	}
 	res := &PurgeResult{DryRun: q.ConfirmBlocks == nil}
-	if err := pool.QueryRow(ctx, `SELECT now()`).Scan(&res.AsOf); err != nil {
+	if err := CheckAsOf(ctx, pool, q.AsOf); err != nil {
+		return nil, err
+	}
+	if err := pool.QueryRow(ctx, `SELECT coalesce($1::timestamptz, now())`, q.AsOf).Scan(&res.AsOf); err != nil {
 		return nil, fmt.Errorf("store: purge as-of: %w", err)
 	}
 	match, args := purgeMatch(q.Scope, res.AsOf, q.Filter)
@@ -316,6 +323,7 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		return nil, err
 	}
 	d := newArchiveDeletion("purge", tenantID, q.Stamp)
+	d.upTo = q.AsOf
 	err = runPurge(ctx, pool, q, d, res, match, args)
 	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, d.id)
 	return res, err

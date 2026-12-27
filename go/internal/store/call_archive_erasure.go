@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -84,6 +85,29 @@ type archiveDeletion struct {
 	// written. Those of the former owner have the order of its own delete.
 	tenantID string
 	stamp    AuditStamp
+	// upTo is the time that a deletion was given (CheckAsOf); nil: it takes what is
+	// there now. A deletion that is run again on a restored database names the time of
+	// the first run, and takes nothing that came after it: neither here nor in a file.
+	upTo *time.Time
+}
+
+// ErrAsOfAhead: a deletion was given a time that has not come yet.
+var ErrAsOfAhead = errors.New("store: as_of is in the future")
+
+// CheckAsOf holds the time that a deletion was given against the clock of the database,
+// which the rows' times are of.
+func CheckAsOf(ctx context.Context, q pgxdb.Rower, asOf *time.Time) error {
+	if asOf == nil {
+		return nil
+	}
+	var ahead bool
+	if err := q.QueryRow(ctx, `SELECT $1::timestamptz > clock_timestamp()`, *asOf).Scan(&ahead); err != nil {
+		return fmt.Errorf("store: as_of: %w", err)
+	}
+	if ahead {
+		return ErrAsOfAhead
+	}
+	return nil
 }
 
 func newArchiveDeletion(reason, tenantID string, stamp AuditStamp) archiveDeletion {
@@ -102,13 +126,13 @@ func haveErasures(ctx context.Context, q pgxdb.Rower) (bool, error) {
 // archiveOfBlocksSQL does in the table.
 const orderBlocksSQL = `WITH o AS (
  INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, block_ids, as_of, completed_at, tenant_id, actor_key_id, request_id)
- VALUES ($2::uuid, $3, 'blocks', $1::uuid[], statement_timestamp(), statement_timestamp(), NULLIF($4, '')::uuid, NULLIF($5, '')::uuid, NULLIF($6, ''))
+ VALUES ($2::uuid, $3, 'blocks', $1::uuid[], coalesce($7::timestamptz, statement_timestamp()), statement_timestamp(), NULLIF($4, '')::uuid, NULLIF($5, '')::uuid, NULLIF($6, ''))
  RETURNING id
 ) INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id)
   SELECT o.id, c.id FROM o, ctx_call_archive_files_of($1::uuid[]) AS f(id) JOIN context_call_archive_cold c ON c.id = f.id WHERE ` + publishedFile
 
 func (d archiveDeletion) orderBlocks(ctx context.Context, tx pgx.Tx, ids []string) error {
-	if _, err := tx.Exec(ctx, orderBlocksSQL, ids, d.id, d.reason, d.tenantID, d.stamp.ActorKeyID, d.stamp.RequestID); err != nil {
+	if _, err := tx.Exec(ctx, orderBlocksSQL, ids, d.id, d.reason, d.tenantID, d.stamp.ActorKeyID, d.stamp.RequestID, d.upTo); err != nil {
 		return fmt.Errorf("store: erasure order for blocks: %w", err)
 	}
 	return nil
@@ -120,10 +144,11 @@ type archiveOrder struct {
 	archiveDeletion
 	covers string // context_call_archive_erasures.covers
 	scopes []string
-	// asOf is the time a purge counted at; nil: the time the order is opened,
-	// which is after the pass has read its rows.
+	// asOf is the time a purge counted at; nil: the one the deletion was given, or
+	// else the time the order is opened, which is after the pass has read its rows.
 	asOf *time.Time
-	id   string // set by open
+	id   string    // set by open
+	at   time.Time // its as_of, set by open
 }
 
 // openOrderSQL writes the order over those of the scopes $1 that the tenant $2
@@ -140,12 +165,12 @@ const openOrderSQL = `INSERT INTO context_call_archive_erasures (deletion_id, re
    FROM (SELECT array_agg(u.scope ORDER BY u.scope) AS scopes FROM unnest($1::text[]) AS u(scope)
           WHERE $2 = '' OR EXISTS (SELECT 1 FROM context_tenant_scopes ts WHERE ts.scope = u.scope AND ts.tenant_id = NULLIF($2, '')::uuid)) s
   WHERE s.scopes IS NOT NULL
- RETURNING id::text`
+ RETURNING id::text, as_of`
 
 // open writes the order; o.id stays empty when none of its scopes is left.
 func (o *archiveOrder) open(ctx context.Context, tx pgx.Tx) error {
-	err := tx.QueryRow(ctx, openOrderSQL, o.scopes, o.tenantID, o.archiveDeletion.id, o.reason, o.covers, o.asOf,
-		o.stamp.ActorKeyID, o.stamp.RequestID).Scan(&o.id)
+	err := tx.QueryRow(ctx, openOrderSQL, o.scopes, o.tenantID, o.archiveDeletion.id, o.reason, o.covers, cmp.Or(o.asOf, o.upTo),
+		o.stamp.ActorKeyID, o.stamp.RequestID).Scan(&o.id, &o.at)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("store: open erasure order: %w", err)
 	}
@@ -232,6 +257,17 @@ func coldArchives(ctx context.Context, pool *pgxpool.Pool, sql, id string) *Cold
 // runs, when it took more than one. nil: they could not be counted.
 func TenantColdArchives(ctx context.Context, pool *pgxpool.Pool, tenantID string) *ColdArchives {
 	return coldArchives(ctx, pool, countTenantFilesSQL, tenantID)
+}
+
+// TenantDeletedAsOf is up to when the delete of the tenant took rows of the call
+// archive: what the same delete is given to be run again on a restored database. nil:
+// it had no scope, or it could not be read.
+func TenantDeletedAsOf(ctx context.Context, pool *pgxpool.Pool, tenantID string) (at *time.Time) {
+	if err := pool.QueryRow(ctx, `SELECT max(as_of) FROM context_call_archive_erasures WHERE reason = 'tenant_delete' AND tenant_id = $1::uuid AND covers = 'scopes'`, tenantID).Scan(&at); err != nil {
+		slog.Warn("call archive: the time of a tenant's delete could not be read", "tenant_id", tenantID, "error", err)
+		return nil
+	}
+	return at
 }
 
 // purgeFilesSQL counts, for a dry run, the files a purge would name: behind

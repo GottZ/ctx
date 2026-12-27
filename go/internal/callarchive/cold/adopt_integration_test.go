@@ -21,7 +21,11 @@ func (f *packFixture) onDisk(t testing.TB) map[string]string {
 	t.Helper()
 	all := map[string]string{}
 	for _, e := range must(os.ReadDir(f.dir)) {
-		if e.Name() != markerName {
+		switch {
+		case e.Name() == markerName:
+		case !e.Type().IsRegular():
+			all[e.Name()] = e.Type().String()
+		default:
 			all[e.Name()] = string(must(os.ReadFile(filepath.Join(f.dir, e.Name()))))
 		}
 	}

@@ -36,10 +36,11 @@ type AdoptRequest struct {
 	// directory whose marker names another database.
 	Store string
 	// DeletionsRepeated: every deletion of archive rows that was run after the dump
-	// was taken has been run again on this database, or there was none. A dump does
-	// not have the orders of those, nothing else has them either, and a file can hold
-	// their rows. So without this word no file is taken that would make a row
-	// readable which the table does not have.
+	// was taken has been run again on this database, up to the time it ran at then, or
+	// there was none. A dump does not have the orders of those, nothing else has them
+	// either, and a file can hold their rows. So without this word no file is taken
+	// that would make a row readable which the table does not have. The word does not
+	// make a purge reach a block that came after the dump (AdoptedFile.UnknownBlocks).
 	DeletionsRepeated bool
 }
 
@@ -70,8 +71,25 @@ type AdoptedFile struct {
 	State string `json:"state,omitempty"`
 	// Orders are the erasure orders that take rows of the file. No reader shows such
 	// a row, and `manage call-archive-apply` takes it out of the file.
-	Orders int    `json:"orders"`
-	Reason string `json:"reason,omitempty"`
+	Orders int `json:"orders"`
+	// RowsTaken are the rows of the file that these orders take, and ByOrder says it of
+	// each: one with an as_of of today takes also what came after the deletion that it
+	// is to repeat.
+	RowsTaken int          `json:"rows_taken"`
+	ByOrder   []OrderTakes `json:"by_order,omitempty"`
+	// UnknownBlocks are the other rows that are in the file alone and show a block this
+	// database does not have. It came after the dump. If it was purged as well, no
+	// purge that is run again names it, and the row is readable.
+	UnknownBlocks int    `json:"rows_of_unknown_blocks"`
+	Reason        string `json:"reason,omitempty"`
+}
+
+// OrderTakes is what one erasure order takes of a file.
+type OrderTakes struct {
+	Order  string    `json:"order"`
+	Covers string    `json:"covers"`
+	AsOf   time.Time `json:"as_of"`
+	Rows   int       `json:"rows"`
 }
 
 // Adopt takes the files of o.Dir into the catalog that a restored catalog does not
@@ -82,7 +100,7 @@ type AdoptedFile struct {
 //  1. the marker is bound to this database, when q names it (claim)
 //  2. of the files of a day the one of the highest generation counts. An older one
 //     holds rows that were deleted since; it is never taken, also not in the place of
-//     one that is damaged
+//     one that is damaged, or of which only another name is left (remnant)
 //  3. the file is read whole and has to be the one that its name says, and its rows
 //     are held against the table. The table has all of them: the day is packed. It has
 //     none, which a chunk without rows does not change: the day is cold. Anything
@@ -131,6 +149,7 @@ type adoption struct {
 	place   *place
 	names   map[string]bool             // every name in the directory
 	days    map[time.Time][]*foundFile  // the files that the catalog does not know
+	remains map[time.Time][]remnant     // of files that are not there
 	catalog map[time.Time]*catalogEntry // the first part of each day
 }
 
@@ -140,6 +159,15 @@ type foundFile struct {
 	generation int
 	attempt    string
 	idx        *arcfile.Index // nil: it is not whole, or not what its name says
+}
+
+// remnant is a name that a file of a day has left while the file is not there: its
+// index, a link, a directory, a copy with another ending, a file that was not finished.
+// It says that there was such a generation, or was to be.
+type remnant struct {
+	name       string
+	generation int
+	attempt    string
 }
 
 // catalogEntry is what the catalog has of a day.
@@ -210,6 +238,9 @@ func (a *adoption) claim(ctx context.Context, d directory) error {
 		if err := bindMarker(a.place, m); err != nil {
 			return refuse("%s cannot be written: %v", a.place.dir, err)
 		}
+		if err := a.audit(ctx, a.options.Pool, m.ID, map[string]any{"place": a.place.dir, "store": m.ID, "other_database": a.res.OtherDatabase}); err != nil {
+			return err
+		}
 		slog.Warn("call archive: the directory belongs to this database from now on, and the other one is refused there", "place", a.place.dir, "store", m.ID, "other_database", a.res.OtherDatabase)
 	}
 	return nil
@@ -228,6 +259,59 @@ func bindMarker(out disk, m marker) error {
 }
 
 var archiveName = regexp.MustCompile(`^(\d{4}-\d\d-\d\d)\.p([1-9]\d*)\.g([1-9]\d*)\.([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})` + regexp.QuoteMeta(arcfile.Suffix) + `$`)
+
+// anyName is how every name begins that ctx gives to something of a day's first file.
+var anyName = regexp.MustCompile(`^(\d{4}-\d\d-\d\d)\.p1\.g([1-9]\d*)(?:\.([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}))?(?:\.|$)`)
+
+// remainders are the remnants among the names. known are the files of the catalog.
+func (a *adoption) remainders(known map[string]string) {
+	a.remains = map[time.Time][]remnant{}
+	of := func(name string) (day time.Time, r remnant, ok bool) {
+		part := anyName.FindStringSubmatch(name)
+		if part == nil {
+			return day, r, false
+		}
+		day, err := time.Parse(time.DateOnly, part[1])
+		generation, err2 := strconv.Atoi(part[2])
+		return day, remnant{name: name, generation: generation, attempt: part[3]}, errors.Join(err, err2) == nil
+	}
+	there := map[string]bool{} // the attempts whose file is in the directory, or was removed by ctx
+	for name, state := range known {
+		if _, r, ok := of(name); ok && (state == "removed" || a.names[name]) {
+			there[r.attempt] = true
+		}
+	}
+	for _, files := range a.days {
+		for _, f := range files {
+			there[f.attempt] = true
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(a.names)) {
+		day, r, ok := of(name)
+		if !ok || r.attempt != "" && there[r.attempt] {
+			continue
+		}
+		a.remains[day] = append(a.remains[day], r)
+		if entry := a.catalog[day]; !strings.Contains(name, arcfile.Suffix) && (!entry.published() || r.generation > entry.Generation) {
+			a.leave(AdoptedFile{File: name, Day: day.Format(time.DateOnly), Generation: r.generation}, "it is what is left of a file that is not there")
+		}
+	}
+}
+
+// later is a remnant of a generation that came after f, or can have been the one that
+// counted in its place; nil: there is none. The catalog says which one of a generation
+// counted when it has the file (packedAlready, which names no attempt). A run that was
+// stopped before its file had a name (attempt.tmp) is none: nobody ever read that file.
+func (a *adoption) later(day time.Time, f *foundFile) *remnant {
+	for i, r := range a.remains[day] {
+		if r.generation > f.generation || r.generation == f.generation && f.attempt != "" && r.attempt != f.attempt {
+			return &a.remains[day][i]
+		}
+	}
+	return nil
+}
+
+const laterRemnant = "%s is left of generation %d of the day, whose file is not there: whether this one holds rows that were deleted since cannot be told. If you know that it holds none, or have deleted them here once more, move that name out of the directory and ask again"
 
 // look lists the directory beside the catalog.
 func (a *adoption) look(ctx context.Context, d directory) error {
@@ -282,6 +366,7 @@ func (a *adoption) look(ctx context.Context, d directory) error {
 			a.days[day] = append(a.days[day], &foundFile{name: name, generation: generation, attempt: part[4]})
 		}
 	}
+	a.remainders(copies)
 	for day, e := range a.catalog {
 		switch {
 		case e.State != "packed" && e.State != "cold" || e.Copy == "" || e.Copy == copyOffline:
@@ -322,26 +407,62 @@ func (a *adoption) day(ctx context.Context, day time.Time) error {
 	}
 	f.Rows, f.InTable = len(h.inFile), h.same+h.changed
 	v, err := h.decide(ctx, a.options.Pool, a.q)
+	told := v                                                                                    // the counts, also of a file that stays out in the end
 	same := err == nil && entry.published() && entry.File == pick.name && v.state == entry.State // as the catalog has it
-	if err == nil && v.reason == "" && rejected && !same {
-		v.reason = "another file of the day stays out: it can be a later one, and this one then holds rows that were deleted since"
-	}
-	if err == nil && v.reason == "" && a.q.Apply && !same {
-		v, err = a.enter(ctx, r, h, v.state)
+	if err == nil && v.reason == "" && !same {
+		if v.reason = a.besides(day, pick, rejected); v.reason == "" && a.q.Apply {
+			if v, err = a.enter(ctx, r, h, f, v.state); v.reason == "" {
+				told = v
+			}
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("call archive: adopt %s: %w", pick.name, err)
 	}
+	f.tell(told)
 	switch {
 	case v.reason != "":
 		a.leave(f, "%s", v.reason)
 	case same:
 	default:
-		f.State, f.Orders = v.state, len(v.orders)
+		f.State = v.state
 		a.res.Files = append(a.res.Files, f)
 		if a.q.Apply {
-			slog.Info("call archive: the catalog has a file that it did not know", "file", f.File, "state", f.State, "rows", f.Rows, "in_table", f.InTable, "orders", f.Orders)
+			slog.Info("call archive: the catalog has a file that it did not know", "file", f.File, "state", f.State, "rows", f.Rows, "in_table", f.InTable, "orders", f.Orders, "rows_taken", f.RowsTaken, "rows_of_unknown_blocks", f.UnknownBlocks)
 		}
+	}
+	return nil
+}
+
+// besides is why pick stays out for what else the directory has of the day; "": it does
+// not. rejected: a file that the catalog does not know was not taken.
+func (a *adoption) besides(day time.Time, pick *foundFile, rejected bool) string {
+	if rejected {
+		return "another file of the day stays out: it can be a later one, and this one then holds rows that were deleted since"
+	}
+	if left := a.later(day, pick); left != nil {
+		return fmt.Sprintf(laterRemnant, left.name, left.generation)
+	}
+	return ""
+}
+
+func (f *AdoptedFile) tell(v verdict) {
+	f.Orders, f.RowsTaken, f.ByOrder, f.UnknownBlocks = len(v.orders), v.taken, v.orders, v.unknown
+}
+
+// audit writes down for good that somebody ran adopt, and what it did: the history
+// that also has the purges. The command has no key, so the entry names the user of the
+// system and of the database.
+func (a *adoption) audit(ctx context.Context, q pgxdb.Execer, key string, did map[string]any) error {
+	host, _ := os.Hostname()
+	value, err := json.Marshal(did)
+	if err != nil {
+		return fmt.Errorf("call archive: adopt: the history: %w", err)
+	}
+	if _, err := q.Exec(ctx, `INSERT INTO context_settings_audit (entity_type, entity_key, action, new_value, metadata)
+	 SELECT 'call_archive_adopt', $1, 'adopt', $2::jsonb, a.meta || jsonb_build_object('uid', $3::int, 'host', $4::text, 'db_user', session_user::text, 'deletions_repeated', $5::bool) FROM audit_actor_meta() a`,
+		key, value, os.Geteuid(), host, a.q.DeletionsRepeated); err != nil {
+		return fmt.Errorf("call archive: adopt: the history: %w", err)
 	}
 	return nil
 }
@@ -436,6 +557,9 @@ func (a *adoption) pick(ctx context.Context, r *run, entry *catalogEntry, files 
 	case entry != nil && entry.Attempt != "" && entry.Attempt != top.attempt && a.leftBy(entry.Attempt):
 		return all("the catalog has a run over that day that was stopped, attempt %s, and its files are there: start ctxd with this directory, which clears them or says why it does not, and adopt again", entry.Attempt)
 	}
+	if left := a.later(r.start, top); left != nil {
+		return all(laterRemnant, left.name, left.generation)
+	}
 	for _, f := range good[1:] {
 		out(f, "there is a later generation of it: this one holds rows that were deleted since")
 	}
@@ -489,15 +613,20 @@ func (f *foundFile) held(ctx context.Context, r *run, entry *catalogEntry) (h *h
 
 // verdict is what becomes of a file.
 type verdict struct {
-	state  string
-	orders []string // that take rows of it
-	reason string   // it stays out
+	state   string
+	orders  []OrderTakes // that take rows of it
+	taken   int          // the rows that they take
+	unknown int          // see AdoptedFile.UnknownBlocks
+	reason  string       // it stays out
 }
 
 // decide is step 3, and what step 4 goes by. Of the orders it takes those that were
 // given since the file was begun (store.ArchiveOrdersSince says why). An older one that
 // takes a row by its words leaves open whether the row was deleted: it is no reason to
-// take the row away, and none to show it.
+// take the row away, and none to show it. A deletion that was run again and names a
+// time before the file was begun is such an older one: the row was there after it, so
+// what is run again is not what was run then (a scope had another owner, a block other
+// tags).
 func (h *held) decide(ctx context.Context, q pgxdb.Querier, by AdoptRequest) (v verdict, err error) {
 	blocks := map[uuid.UUID]bool{}
 	for _, row := range h.lost {
@@ -514,29 +643,46 @@ func (h *held) decide(ctx context.Context, q pgxdb.Querier, by AdoptRequest) (v 
 	if err != nil {
 		return v, err
 	}
-	takes := map[string]bool{}
+	have, err := collect[uuid.UUID](q.Query(ctx, `SELECT id FROM context_blocks WHERE id = ANY($1::uuid[])`, shown))
+	if err != nil {
+		return v, err
+	}
+	for _, b := range have {
+		delete(blocks, b)
+	}
+	takes := make([]int, len(since.List))
 	unnamed, doubtful := 0, 0
 	for _, row := range h.lost {
 		taking := since.Taking(row)
 		for _, i := range taking {
-			takes[since.List[i].ID] = true
+			takes[i]++
 		}
-		if len(taking) == 0 {
-			unnamed++
-			if len(ever.Taking(row)) > 0 {
-				doubtful++
-			}
+		if len(taking) > 0 {
+			v.taken++
+			continue
+		}
+		unnamed++
+		if len(ever.Taking(row)) > 0 {
+			doubtful++
+		}
+		if slices.ContainsFunc(row.Blocks, func(b uuid.UUID) bool { return blocks[b] }) {
+			v.unknown++
 		}
 	}
-	v.orders = slices.Sorted(maps.Keys(takes))
+	for i, n := range takes {
+		if o := &since.List[i]; n > 0 {
+			v.orders = append(v.orders, OrderTakes{Order: o.ID, Covers: o.Covers, AsOf: o.AsOf, Rows: n})
+		}
+	}
 	inTable := h.same + h.changed
 	switch {
 	case h.changed > 0:
 		v.reason = fmt.Sprintf("%d of its %d rows have another content in the table", h.changed, len(h.inFile))
 	case doubtful > 0:
-		v.reason = fmt.Sprintf("an erasure order from before the file was begun takes %d of its rows by its words: whether they were deleted cannot be told", doubtful)
+		v.reason = fmt.Sprintf("an erasure order from before the file was begun (%s), or one that was given now for a time before it (as_of), takes %d of its rows by its words. They were in the table after that: whether they were deleted cannot be told. If they are to go, delete them here once more with a later as_of. If they are not, this database is not to have that order: restore the dump again, and repeat what was deleted then and no more",
+			begun(h.of.idx.Archive.ID).Format(time.RFC3339), doubtful)
 	case inTable == 0 && unnamed > 0 && !by.DeletionsRepeated:
-		v.reason = fmt.Sprintf("%d of its %d rows are in the file alone, and rows can have been deleted after the dump was taken, by an order that this database does not have. Repeat those deletions here, then say that you did, or that there were none", unnamed, len(h.inFile))
+		v.reason = fmt.Sprintf("%d of its %d rows are in the file alone, and rows can have been deleted after the dump was taken, by an order that this database does not have. Repeat those deletions here, each with the time it ran at (as_of), then say that you did, or that there were none", unnamed, len(h.inFile))
 	case inTable == 0:
 		v.state = "cold"
 	case unnamed > 0:
@@ -562,7 +708,7 @@ func begun(archive string) time.Time {
 // before it, and its order is read here, or wholly after it, and finds the file in the
 // catalog. The rows of the table are looked for once more, and what was decided has to
 // hold still.
-func (a *adoption) enter(ctx context.Context, r *run, h *held, state string) (v verdict, err error) {
+func (a *adoption) enter(ctx context.Context, r *run, h *held, f AdoptedFile, state string) (v verdict, err error) {
 	err = pgxdb.Write(ctx, a.options.Pool, pgxdb.At("call archive: adopt"), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, record.LockWait.Milliseconds())); err != nil {
 			return err
@@ -583,8 +729,13 @@ func (a *adoption) enter(ctx context.Context, r *run, h *held, state string) (v 
 		if err := a.enterFile(ctx, tx, h, state); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id) SELECT u.id, $1::uuid FROM unnest($2::uuid[]) AS u(id) ON CONFLICT DO NOTHING`, h.of.idx.Archive.ID, v.orders); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO context_call_archive_erasure_targets (erasure_id, archive_id) SELECT u.id, $1::uuid FROM unnest($2::uuid[]) AS u(id) ON CONFLICT DO NOTHING`, h.of.idx.Archive.ID, ids(v.orders)); err != nil {
 			return fmt.Errorf("the orders: %w", err)
+		}
+		f.State = state
+		f.tell(v)
+		if err := a.audit(ctx, tx, f.File, map[string]any{"file": f, "archive_id": h.of.idx.Archive.ID, "store": a.place.id}); err != nil {
+			return err
 		}
 		return r.enterLate(ctx, tx, 2, late)
 	})
@@ -596,6 +747,14 @@ func (a *adoption) enter(ctx context.Context, r *run, h *held, state string) (v 
 		return verdict{reason: "a deletion of archive rows is running: ask again when it is done"}, nil
 	}
 	return v, err
+}
+
+func ids(orders []OrderTakes) []string {
+	list := make([]string, len(orders))
+	for i := range orders {
+		list[i] = orders[i].Order
+	}
+	return list
 }
 
 // enterFile writes the catalog row of the file and of its copy. What the catalog had

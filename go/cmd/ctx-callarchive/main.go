@@ -47,7 +47,8 @@
 //
 // adopt is for a database that was restored from a dump, and the one command that
 // writes to it: it enters the files of a directory in the catalog that the dump does
-// not know (cold.Adopt). Without -apply it says what it would do. It removes no file.
+// not know (cold.Adopt). Without -apply it says what it would do, and how many rows of
+// each file the erasure orders of the database take. It removes no file.
 //
 //	ctx-callarchive adopt -cold-dir <dir>
 //	ctx-callarchive adopt -cold-dir <dir> -apply -store <id> -deletions-repeated
@@ -516,7 +517,8 @@ func runAdopt(args []string, stdout, stderr io.Writer, say func(...any)) int {
 	var q cold.AdoptRequest
 	fs.BoolVar(&q.Apply, "apply", false, "enter the files in the catalog; without it only say what would be entered, and why the rest would not")
 	fs.StringVar(&q.Store, "store", "", "the id in the directory's marker: take the directory over from the database it names. That one must not use it any more")
-	fs.BoolVar(&q.DeletionsRepeated, "deletions-repeated", false, "every deletion of archive rows (purge, clear, tenant delete) that was run after the dump was taken has been run again on this database, or there was none")
+	fs.BoolVar(&q.DeletionsRepeated, "deletions-repeated", false, "your word that every deletion of archive rows (purge, clear, tenant delete) that was run after the dump was taken has been run again on this database, each with as_of, the time it ran at then, or that there was none. "+
+		"A purge that is run again does not reach blocks that came after the dump, and a tenant or scope that came after it cannot be deleted here again: for those run manage call-archive-clear with the name of the scope and as_of first (rows_of_unknown_blocks of the answer counts the rows in question)")
 	memory := memoryFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return 1

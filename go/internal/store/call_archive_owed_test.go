@@ -14,6 +14,7 @@ func TestExplainNamesTheWayOut(t *testing.T) {
 	attempt := "a1"
 	for name, tc := range map[string]struct {
 		day       OwedArchiveDay
+		directory bool
 		kept      map[string]callarchive.KeptFile
 		has, lack string
 	}{
@@ -28,9 +29,12 @@ func TestExplainNamesTheWayOut(t *testing.T) {
 		"a file that the catalog has forgotten": {
 			day: OwedArchiveDay{inTable: true}, has: "first look for it (ctx-callarchive adopt", lack: "left anywhere",
 		},
+		"a directory, and a file there that the catalog has forgotten": {
+			day: OwedArchiveDay{inTable: true}, directory: true, has: "look for it before you pack (ctx-callarchive adopt", lack: "left anywhere",
+		},
 	} {
 		tc.day.Day = time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-		tc.day.Explain(false, tc.kept)
+		tc.day.Explain(tc.directory, tc.kept)
 		if why := tc.day.Reason; !strings.Contains(why, tc.has) || strings.Contains(why, tc.lack) {
 			t.Errorf("%s: %s", name, why)
 		}

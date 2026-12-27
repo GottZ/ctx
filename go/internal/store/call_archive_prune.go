@@ -236,6 +236,9 @@ type ArchiveClear struct {
 	TenantID string
 	Scopes   []string
 	Stamp    AuditStamp
+	// AsOf: take only what was there at that time; nil: what is there now. It is for a
+	// clear that is run again on a database that was restored from an older dump.
+	AsOf *time.Time
 }
 
 // ArchiveCleared is what a clear deleted, and the files that hold more of it
@@ -243,6 +246,9 @@ type ArchiveClear struct {
 type ArchiveCleared struct {
 	Rows         int64
 	ColdArchives *ColdArchives
+	// AsOf is up to when it took rows: what the same clear is given to be run again.
+	// Zero: nothing was asked for, or the tenant had none of the scopes any more.
+	AsOf time.Time
 }
 
 // ClearCallArchive deletes every call archive row that names one of c.Scopes
@@ -273,11 +279,16 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, c ArchiveClear) (
 	if !have["context_call_archive"] {
 		return res, nil
 	}
+	if err := CheckAsOf(ctx, pool, c.AsOf); err != nil {
+		return res, err
+	}
 	if err := waitArchiveTenants(ctx, pool, c.Scopes); err != nil {
 		return res, err
 	}
 	order := &archiveOrder{archiveDeletion: newArchiveDeletion("clear", c.TenantID, c.Stamp), covers: "scopes", scopes: c.Scopes}
-	res.Rows, err = archivePass(ctx, pool, nil, order, clearCallArchiveSQL, c.Scopes, c.TenantID)
+	order.upTo = c.AsOf
+	res.Rows, err = archivePass(ctx, pool, nil, order, clearCallArchiveSQL, c.Scopes, c.TenantID, c.AsOf)
+	res.AsOf = order.at
 	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, order.archiveDeletion.id)
 	return res, err
 }
@@ -333,8 +344,10 @@ func waitArchiveTenants(ctx context.Context, pool *pgxpool.Pool, scopes []string
 
 // clearCallArchiveSQL deletes the rows that name one of the scopes $1 which
 // the tenant $2 still owns, as its erasure order does; with $2 empty the names
-// count, whoever owns them.
+// count, whoever owns them. With $3 it takes only the rows that were there at
+// that time (ArchiveOrder.takesScopes): their id says when they were written.
 const clearCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]
+    AND ($3::timestamptz IS NULL OR a.created_at <= $3 AND coalesce(CASE WHEN uuid_extract_version(a.id) = 7 THEN uuid_extract_timestamp(a.id) END, a.created_at) <= $3)
     AND ($2 = '' OR a.scopes && ARRAY(SELECT ts.scope::text FROM context_tenant_scopes ts WHERE ts.tenant_id = NULLIF($2, '')::uuid AND ts.scope = ANY($1::text[])))` + archiveDrainTail
 
 // archiveOfBlocksSQL deletes every call archive row that shows one of the

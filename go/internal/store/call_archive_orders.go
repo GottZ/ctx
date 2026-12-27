@@ -28,6 +28,10 @@ const (
 // ArchiveRow is what an order goes by in a row of a file.
 type ArchiveRow struct {
 	At time.Time // created_at
+	// Written is when the row was written, by its id (uuidv7, to the millisecond, never
+	// late); zero: the id does not say. A call that takes minutes, or a row that waited
+	// for a lock, is written long after At.
+	Written time.Time
 	// CallStart is when its call began (archiveCallStart).
 	CallStart time.Time
 	Scopes    []string
@@ -50,9 +54,11 @@ type ArchiveOrder struct {
 // takesScopes is pruneCallArchiveSQL and clearCallArchiveSQL: a row that names a
 // scope of the order. In the table the scope had to be the tenant's still; in a
 // file it had to be the tenant's, or nobody's, when the file was written. AsOf
-// stands for what the pass has seen in the table.
+// stands for what the pass has seen in the table: a row that was written later was not
+// there, whenever its call began. (A file that the order named when it was given has no
+// such row. One that is adopted can, and the order then is one that was given a time.)
 func (o *ArchiveOrder) takesScopes(r ArchiveRow) bool {
-	return !r.At.After(o.AsOf) && o.names(r)
+	return !r.At.After(o.AsOf) && !r.Written.After(o.AsOf) && o.names(r)
 }
 
 // takesScopesWithoutBlocks is purgeCallArchiveSQL for a whole scope: a row that
@@ -140,10 +146,13 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, gen
 // file that no order can name because the catalog never had it as published. The file
 // was read from the table by since, so the rows that such an order takes were there for
 // it to delete. An older one says nothing of them, whatever its words are: they were in
-// the table after it, or it ran while they were read. blocks are those that the rows
-// show.
+// the table after it, or it ran while they were read. The same goes for one that was
+// given now and names a time before since, which is a deletion that is run again: the
+// first run left these rows. (An order over rows without blocks always names the time
+// its purge counted at, and the rows go after that.) blocks are those that the rows show.
 func ArchiveOrdersSince(ctx context.Context, q pgxdb.Querier, since time.Time, blocks []uuid.UUID) (*ArchiveOrders, error) {
-	return readArchiveOrders(ctx, q, `(SELECT * FROM context_call_archive_erasures WHERE created_at > $1 AND (covers <> 'blocks' OR block_ids && $2::uuid[])) e`, `u.id = ANY($2::uuid[])`, since, blocks)
+	return readArchiveOrders(ctx, q, `(SELECT * FROM context_call_archive_erasures WHERE created_at > $1 AND (as_of > $1 OR covers = 'scopes_without_blocks')
+	  AND (covers <> 'blocks' OR block_ids && $2::uuid[])) e`, `u.id = ANY($2::uuid[])`, since, blocks)
 }
 
 // readArchiveOrders reads the orders e of from, and of the blocks u that they name

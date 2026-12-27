@@ -105,7 +105,7 @@ func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.Kep
 	case directory && attempt != "":
 		d.Reason = fmt.Sprintf("its packing was stopped, and what that left, the files of attempt %s, is not cleared: the log says why. Once it is, %s. %s", attempt, then, stays)
 	case directory:
-		d.Reason = fmt.Sprintf("its packing was stopped, and no file that the catalog knows has it: %s. %s", then, stays)
+		d.Reason = fmt.Sprintf("its packing was stopped, and no file that the catalog knows has it: %s. %s. If this database was restored from a dump, a file that the catalog does not know can have the day, and more of it than the table: look for it before you pack (%s), because a day that is packed again shuts that file out for good", then, stays, adoptCommand)
 	case attempt != "" && !d.inTable:
 		d.Reason = fmt.Sprintf("its packing was stopped, and this instance has no archive.cold_dir, so it cannot say what that left. %s, and nothing removes such a file. If attempt %s has left one, enter it in the catalog (%s)", stays, attempt, adoptCommand)
 	case attempt != "":
