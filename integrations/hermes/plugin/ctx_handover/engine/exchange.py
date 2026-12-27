@@ -133,6 +133,8 @@ def claim(record: bytes | None, root: bytes, names: Iterable[bytes], arrives: Co
                 return other
     if new and record is not None:
         _write_down(record, known | {name: _folder(os.path.join(root, name)) for name in new})
+    elif known and record is not None:  # a try that ended here may have left it before its name was on the disk
+        _sync_name(record)
     return None
 
 
@@ -204,6 +206,11 @@ def _write_down(record: bytes, places: dict[bytes, int]) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(record + b".new", record)
+    _sync_name(record)
+
+
+def _sync_name(record: bytes) -> None:
+    folder = os.path.dirname(record)
     fsync_dir(folder, needed=True)
     fsync_dir(os.path.dirname(folder), needed=True)
 
@@ -272,6 +279,8 @@ def _write(src: bytes, dst: bytes) -> None:
         if not os.path.lexists(dst):  # (``_copy_beside`` has made it)
             os.symlink(os.readlink(src), dst)
         os.utime(dst, ns=(os.lstat(src).st_mtime_ns,) * 2, follow_symlinks=False)
+    elif os.path.islink(dst):  # what it leads to is not the copy
+        raise _appeared(dst)
     else:
         shutil.copy2(src, dst, follow_symlinks=False)
 
@@ -346,8 +355,10 @@ def _place_across(src: bytes, dst: bytes) -> None:
         if not linked:
             place(copy, dst)
     except BaseException:
-        os.rename(gone, src)
-        _drop(*([copy] if copy else []), _half(gone))
+        with contextlib.suppress(FileExistsError):  # one was made there meanwhile: ``gone`` stays, for ``tidy``
+            place(gone, src)
+            _drop(_half(gone))
+        _drop(*([copy] if copy else []))
         raise
     os.unlink(gone)
     if linked:

@@ -26,9 +26,11 @@
   before the return was taken back, is not deleted without a word: the undo stops and tells of it. It is deleted only
   when it is empty, or when it holds the same as a file of the return or its beginning. `.app.db.ctxh-part` was deleted
   each time.
+- When a copy to another disk fails, the database that goes back to its place does not replace one that a program has
+  made there meanwhile.
 - The list of the files that are about to be moved is synced to the disk before the first of them moves, so that it is
-  there after a power failure, and nothing moves when the disk reports an error. Where the system cannot sync a folder
-  (Windows, some network disks), only the list itself is synced.
+  there after a power failure. When the disk reports an error, that try stops there. Where the system cannot sync a
+  folder (Windows, some network disks), only the list itself is synced.
 
 ## 0.1.18
 

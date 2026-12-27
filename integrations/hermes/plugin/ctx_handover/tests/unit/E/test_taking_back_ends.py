@@ -514,6 +514,38 @@ def test_what_appears_while_a_copy_is_made_stays(tmp_path, monkeypatch, second, 
     assert [n for n in _names(tmp_path) if not n.startswith("slots")] == [mine.name], "only the file of the user"
 
 
+def test_a_copy_that_fails_does_not_replace_what_was_made_meanwhile(tmp_path, monkeypatch):
+    """A database goes back to its slot on another disk, a program makes a new one at its place, and that disk is full.
+    What is left is what a stop at this moment would leave: ``tidy`` knows it."""
+    parts, here = _parts(tmp_path, "app.db"), tmp_path / "app.db"
+    here.write_text("db")
+
+    def full(src, dst):
+        here.write_text("another one")
+        raise OSError(errno.ENOSPC, "full")
+
+    _other_disk(monkeypatch, "slots")
+    exchange._mark(parts[0].slot)
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="full"):
+        patch.setattr(exchange, "_write", full)
+        exchange.place(parts[0].place, parts[0].slot)
+    assert here.read_text() == "another one" and (tmp_path / ".app.db.ctxh-moved").read_text() == "db"
+    assert _names(tmp_path / ".") == ["..app.db.ctxh-moved.ctxh-part", ".app.db.ctxh-moved", "slots/.app.db.ctxh-part"]
+    assert exchange.tidy(parts, [b"app.db"]) == []
+    assert here.read_text() == "another one" and (tmp_path / "slots/app.db").read_text() == "db"
+    assert _names(tmp_path) == []
+
+
+def test_a_copy_is_not_written_through_a_link(tmp_path):
+    file, link, mine = tmp_path / "file", tmp_path / "link", tmp_path / "mine"
+    file.write_text("db")
+    mine.write_text(MINE)
+    link.symlink_to(mine)
+    with pytest.raises(FileExistsError):
+        exchange._write(os.fsencode(file), os.fsencode(link))
+    assert mine.read_text() == MINE
+
+
 @pytest.mark.parametrize("second", ["copy", "copy.ctxh-part"])
 def test_a_link_does_not_take_the_place_of_one_either(tmp_path, second):
     link, mine = (
@@ -696,8 +728,9 @@ def test_nothing_moves_when_the_disk_fails(tmp_path, monkeypatch, code, stops, w
     (tmp_path / "p").mkdir()
     folder = os.open(fails, os.O_RDONLY)
     monkeypatch.setattr(os, "fsync", syncs)
-    with pytest.raises(OSError, match="the disk") if stops else contextlib.nullcontext():
-        exchange.claim(os.fsencode(record), os.fsencode(tmp_path / "p"), [b"app.db"])
+    for _ in range(2):  # the list is there after the first try, and as little on the disk as before
+        with pytest.raises(OSError, match="the disk") if stops else contextlib.nullcontext():
+            exchange.claim(os.fsencode(record), os.fsencode(tmp_path / "p"), [b"app.db"])
     exchange.fsync_dir(fails)
     os.close(folder)
 

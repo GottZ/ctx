@@ -296,11 +296,12 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   when the project was handed over, the project has changed then, and the return goes to a new folder. When the file
   comes with the return, it lies on the other machine, and the message says so: move it away there, then hand over
   again. (Without a database beside it the return takes it along, and it is put back like any other file when the return
-  is taken back.)
-  A file that gets such a name while the return runs stops it and stays. One instant is left: the plugin looks whether
-  a name is free and then moves its file there, and a file that is made between the two is replaced. A program that has
-  a file open that came with the return can go on writing to it when it has left its place. The undo looks at its end
-  and names the file then; what is written after that is not kept.
+  is taken back. In a folder without git that is done first, so it has left the project already when the message names
+  another file.)
+  A file that gets such a name while the return runs stops it and stays. One instant is left: when the plugin has seen
+  that a name is free, or has just made an empty file there for a copy, a file that gets the name before its next step
+  is replaced. A program that has a file open that came with the return can go on writing to it when it has left its
+  place. The undo looks at its end and names the file then; what is written after that is not kept.
   After a stop the plugin cannot tell for sure whose a file with such a name is, because its own may be there. It
   deletes one only when it is empty, or when it holds the same as a file of the return, or the beginning of one that was
   being copied. But one of yours may be moved to the place of the database or of its log, when nothing is there, or to
@@ -314,16 +315,17 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   git it is in the staging folder of the handover and goes with it as soon as the return has been taken back: what the
   old folder may hold is only in the warning then.
 - **Two states in which taking a return back stops at every try.** Both need a database with a log (`app.db-wal`) in a
-  folder without git. Nothing is lost in them, but the message does not say how to get out.
+  folder without git. Nothing is lost in them, but the message does not say how to get out. Close the programs that use
+  the database first, and do not start them again before the return has been taken back and its log is beside it.
   - *The disk of the project cannot give a file two names* (no hard links: exFAT, some network disks), and the log came
     with the return, or the one that was here stayed because what came is not a database. The message says that `app.db`
     was changed after the handover had put it there, which it was not. Move `app.db-wal` away, keep it, and try again:
     that ends it. If there was a log before the return and none is there afterwards, the one you moved away is it: put
-    it back beside `app.db` before a program opens that.
+    it back beside `app.db`.
   - *The project and the Hermes folder are on two disks*, and after a stop you made a file with one of the names above
     for the log (`.app.db-wal.ctxh-moved`). It can become `app.db-wal`, and the message names only `app.db`. Move
     `app.db-wal` away; it is yours. Then move the file from before that belongs to it (`tree-backup/…-wal` in the
-    message) to `app.db-wal`, and try again. Move it, do not copy it: a copy with another time is not taken for it.
+    message) to `app.db-wal`, and try again. A copy has to keep its time (`cp -p`), or it is not taken for it.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor
   that such a file was deleted or is something else now; the final message names the file. A folder in its place is the
   exception when git packs something of what is in it: the folder travels then, and takes the place of the file here
