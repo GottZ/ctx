@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -725,4 +726,105 @@ func TestJanitorTidiesFirst(t *testing.T) {
 	if s := f.rec.Stats(); tidied.Load() != 1 || s.LastJanitor == nil || s.JanitorError != "" {
 		t.Errorf("tidied %d times, %+v", tidied.Load(), s)
 	}
+}
+
+// TestWhatTheFilesSay: behind each run of the janitor one file is checked. What the check
+// says is in the status, and in the log once; a check that could not be made leaves what
+// was known, and says why. An owed day that a silent run holds is named, and why.
+func TestWhatTheFilesSay(t *testing.T) {
+	var log lockedLog
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(before)
+	bad := []callarchive.UnfitFile{{Day: day(40), File: "a.ctxarc", State: "damaged", Since: day(1), Reason: "a bit"}}
+	type answer struct {
+		last  callarchive.FileCheck
+		unfit []callarchive.UnfitFile
+		err   error
+	}
+	answers := []answer{
+		{callarchive.FileCheck{At: day(1), File: "a.ctxarc"}, bad, nil},
+		{callarchive.FileCheck{}, bad, errors.New("not mounted")},
+		{callarchive.FileCheck{}, nil, record.ErrBusy},
+		{callarchive.FileCheck{At: day(0), File: "b.ctxarc"}, []callarchive.UnfitFile{}, nil},
+	}
+	next, seen := make(chan answer), make(chan struct{})
+	since := day(0)
+	f := newFixture(t, record.Options{JanitorEvery: time.Millisecond, DropPacked: func(context.Context, time.Time) error { return record.ErrSilent },
+		Silent: func() *callarchive.SilentRun {
+			return &callarchive.SilentRun{Since: since, Doing: "open", File: "x.ctxarc"}
+		},
+		Check: func(ctx context.Context) (callarchive.FileCheck, []callarchive.UnfitFile, error) {
+			select {
+			case seen <- struct{}{}: // the one before is in the status
+			case <-ctx.Done():
+				return callarchive.FileCheck{}, nil, ctx.Err()
+			}
+			select {
+			case a := <-next:
+				return a.last, a.unfit, a.err
+			case <-ctx.Done():
+				return callarchive.FileCheck{}, nil, ctx.Err()
+			}
+		}})
+	conn, err := f.pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	for _, sql := range []string{
+		`INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES (now() - interval '20 days', 'jd', '{jd}')`,
+		`INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) SELECT gen_random_uuid(), d, d + interval '1 day', 'packing', gen_random_uuid() FROM date_bin('1 day', now() - interval '20 days', '2000-01-01Z'::timestamptz) d`,
+		`SELECT pg_advisory_lock(` + store.ArchiveRunLock + `)`,
+	} {
+		if _, err := conn.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); f.rec.Run(ctx) }()
+	defer func() { stop(); <-done }()
+	<-seen
+	if s := f.rec.Stats(); len(s.OwedDays) != 1 || !strings.HasPrefix(s.OwedDays[0].Reason, "the run at work has been silent since") || s.SilentRun == nil || strings.Count(log.String(), "a day waits to be packed again") != 1 {
+		t.Errorf("a day that a silent run holds: %+v, the log:\n%s", s.OwedDays, log.String())
+	}
+	for i, a := range answers {
+		next <- a
+		<-seen
+		s := f.rec.Stats()
+		wantFile, wantError, wantUnfit := "a.ctxarc", "", 1
+		if i > 0 {
+			wantError = "not mounted"
+		}
+		if i == 3 {
+			wantFile, wantError, wantUnfit = "b.ctxarc", "", 0
+		}
+		if s.LastFileCheck == nil || s.LastFileCheck.File != wantFile || s.LastFileCheck.Error != wantError || len(s.UnfitFiles) != wantUnfit {
+			t.Errorf("answer %d: %+v, %+v", i, s.LastFileCheck, s.UnfitFiles)
+		}
+	}
+	for _, once := range []string{"level=WARN msg=\"call archive: a file does not pass its check", "level=WARN msg=\"call archive: no file of the archive can be checked", "did not pass its check is in order again"} {
+		if n := strings.Count(log.String(), once); n != 1 {
+			t.Errorf("%d times %q in the log:\n%s", n, once, log.String())
+		}
+	}
+}
+
+// lockedLog is a log that more than one goroutine writes to.
+type lockedLog struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
