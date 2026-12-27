@@ -7,6 +7,7 @@ full-text ranking and its model calls take longer with the text, while Hermes wa
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -17,12 +18,28 @@ from ctx_plugin.config import INSIGHT_TYPE, SESSION_DIGEST_TYPE
 from ctx_plugin.mcp_client import McpClient
 
 CTX_MAX_QUERY_BYTES = 10 * 1024
+# ctx knows a password by the name in front of it (``reAssign`` in ``go/internal/sensitivity/sensitivity.go``) and
+# raises a question that holds one to the level ``credentials``.
+CTX_NAMED_VALUE = re.compile(
+    r"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
+    r"[\"']?\s*[:=]\s*[\"']?([^\s\"',;]+)"
+)
 LONG = "BEGIN Please check the reverse proxy. " + "A log line that says nothing. " * 700 + "Why is port 8443 mute? END"
 KNOWLEDGE = {"id": "k1", "title": "Reverse proxy", "category": "infrastructure", "content": "Port 8443 is the proxy's."}
 
 
 def _clipped(text: str) -> bool:
     return len(text) <= cfg.DEFAULT_PREFETCH_QUERY_CHARS and text.startswith("BEGIN") and text.endswith("END")
+
+
+def _through_both_cuts(secret: str, limit: int):
+    """Long texts with ``secret`` at every offset around the two places where ``clip_query`` cuts."""
+    words, size = "one more line of a log " * 260, 5000
+    head = (limit - len(cfg._QUERY_GAP)) * 5 // 7
+    for cut in (head, size - (limit - len(cfg._QUERY_GAP) - head)):
+        for at in range(max(0, cut - len(secret) - 9), cut + 9):
+            text = f"{words[:at]} {secret} "
+            yield text + words[: size - len(text) - 1] + "."
 
 
 def _setting(tmp_path, value):
@@ -161,6 +178,63 @@ def test_a_word_longer_than_the_room_is_cut_instead_of_dropped():
     assert head.startswith("first A") and tail.endswith("A last") and len(out) == 1000
 
 
+NAMED = {
+    "colon": "password: {}",
+    "sign": "password={}",
+    "key": "api_key: {}",
+    "spaces": "secret = {}",
+    "nested": "env: password: {}",
+    "next line": "private_key:\n  {}",
+    "far": "password:" + " " * 300 + "{}",
+    "cjk quotes": "password: 「{}」",
+    "json": '{{"user": "x", "api_key": "{}"}}',
+    "json in one word": '{{"id":"' + "x.y/" * 50 + '","api_key":"{}","more":"' + "x.y/" * 50 + '"}}',
+    "url": "https://host.invalid/?client_secret={}&state=" + "x%2F" * 50,
+}
+# ctx ends a value at white space and at ``, ; ' "``; a password can hold them, and the rest behind one is as secret.
+VALUES = {
+    "random": "Zk7qX2mV9rT4bN8w",
+    "words": "correcthorsebatterystaple",
+    "comma": "Zk7qX2mV9r,T4bN8wQ2sL",
+    "quote": "Zk7qX2mV9r'T4bN8wQ2sL",
+}
+QUOTED = {"double": 'password: "{}"', "single": "'secret': '{}'"}
+
+
+@pytest.mark.parametrize("limit", [200, 1000, 2500])
+@pytest.mark.parametrize(
+    ("named", "value"),
+    [pytest.param(form, value, id=f"{f}-{v}") for f, form in NAMED.items() for v, value in VALUES.items()]
+    + [pytest.param(form, "Zk7qX2mV9r T4bN8wQ2sL", id=f"{f} quotes-space") for f, form in QUOTED.items()],
+)
+def test_a_value_does_not_stay_without_its_name(named, value, limit):
+    kept = 0
+    for text in _through_both_cuts(named.format(value), limit):
+        out = cfg.clip_query(text, limit)
+        assert len(out) <= limit
+        if any(value[i : i + 8] in out for i in range(len(value) - 7)):
+            kept += 1
+            assert any(value[:8] in found for found in CTX_NAMED_VALUE.findall(out)), out
+    assert kept or limit == 200, "excerpts that keep both are met as well"
+
+
+@pytest.mark.parametrize("limit", [200, 1000])
+@pytest.mark.parametrize("key", ["ghp_" + "a1B2" * 9, "0123456789abcdef" * 4], ids=["token", "hex"])
+@pytest.mark.parametrize(
+    "around", ["{}", '["x,y;x,y;' + "x,y;" * 50 + '",{}],["' + "x,y;" * 50 + '"]'], ids=["word", "json"]
+)
+def test_no_piece_of_a_key_stays(around, key, limit):
+    """ctx knows both by their length alone: 36 characters behind ``ghp_``, 64 of a hex run."""
+    for text in _through_both_cuts(around.format(key), limit):
+        out = cfg.clip_query(text, limit)
+        assert key in out or not any(key[i : i + 8] in out for i in range(len(key) - 7)), out
+
+
+def test_a_text_without_spaces_keeps_its_end():
+    text = "数据库服务器" * 500 + " port:" + "网络连接状态" * 60
+    assert cfg.clip_query(text, 1000).endswith(text[-280:]), "the text behind the colon is no value"
+
+
 @pytest.mark.parametrize("limit", [1, 2, 3, 4, 5, 200, 201, 999, 1700, 2500])
 def test_a_text_without_white_space_keeps_the_limit(limit):
     out = cfg.clip_query("A" * 50_000, limit)
@@ -178,7 +252,19 @@ def test_every_limit_the_setting_takes_stays_below_ctx_limit(char, tmp_path):
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(800, 800), ("900", 900), (0, 0), (-5, 0), (50, 200), (99_999, 2500), ("many", 1000), ([], 1000), (None, 1000)],
+    [
+        (800, 800),
+        ("900", 900),
+        (0, 0),
+        (-5, 0),
+        (50, 200),
+        (99_999, 2500),
+        ("many", 1000),
+        ([], 1000),
+        (None, 1000),
+        (True, 1000),
+        (False, 0),
+    ],
 )
 def test_the_setting_is_clamped(tmp_path, value, expected):
     assert _setting(tmp_path, value) == expected

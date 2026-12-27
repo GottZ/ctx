@@ -12,13 +12,17 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   `prefetch_query_chars`). The recall sent the user's message to ctx without shortening it. ctx refuses a query over
   10 KB with HTTP 400. Below that its embedding, its full-text ranking and, where they run, its translation and temporal
   calls take longer with the text, and Hermes drops a recall after 8 seconds. Now a message over the limit goes out as
-  its beginning (about 70 %), a line with `…` and its end, cut at a space or a line break where one is near. Every read
-  of the recall takes that text, over REST and MCP: the query, the query for session digests, the search and the search
-  for insights. A warmed-up recall is still matched by the whole message.
-- **`prefetch_query_chars`**: 1000 characters by default, 200 to 2500 (2500 stay below 10 KB in any script), `0` or less
-  sends the whole message as before. On 60 long messages 600 characters found fewer helpful blocks than 1000, and 1700
-  took 2.2 s longer for no measurable gain. The tools `ctx_query` and `ctx_search` and the command line send what they
-  are given.
+  its beginning (about 70 %), a line with `…` and its end. Every read of the recall takes that text, over REST and MCP:
+  the query, the query for session digests, the search and the search for insights. A warmed-up recall is still matched
+  by the whole message.
+- **What a cut goes through is left out whole**: a word of up to 256 characters, and a name with its value
+  (`password: x`, `"api_key":"x"`, `secret = x`). ctx knows a password by the name in front of it and raises a question
+  that holds both to the level `credentials`; a value without its name would stay at the default level.
+- **`prefetch_query_chars`**: 1000 characters by default, 200 to 2500 (2500 stay below 10 KB in any script), `0`, less
+  or `false` sends the whole message as before. On 60 long messages 600 characters found fewer helpful blocks than 1000,
+  and 1700 took 2.2 s longer for no measurable gain. The tools `ctx_query` and `ctx_search` and the command line send
+  what they are given. ctx keeps the text it receives (`context_access_log.query_text`, and the call archive where it is
+  on): for a longer message that is the excerpt.
 - **Not better by this:** the text search of `prefetch_mode: search`, which also stands in for a failed query, wants
   every word of its text in one block. For a long turn it finds hardly anything, clipped or not.
 

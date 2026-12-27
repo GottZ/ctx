@@ -40,11 +40,27 @@ DEFAULT_PREFETCH_SESSION_DIGEST_RESULTS = 3
 # (go/internal/handler/query.go). Below that its embedding, its full-text ranking and, where they run, its
 # translation and temporal calls take longer with the text, while Hermes waits 8 s. Measured on 60 long
 # messages: 600 characters find fewer helpful blocks than 1000, 1700 take longer for no measurable gain.
-# 2500 characters stay below 10 KB in any script (4 bytes each).
+# 2500 characters stay below 10 KB in any script (4 bytes each); of 200, some 140 are the beginning and 55 the
+# end, and less than that is hardly a question.
 DEFAULT_PREFETCH_QUERY_CHARS = 1000
 MIN_PREFETCH_QUERY_CHARS = 200
 MAX_PREFETCH_QUERY_CHARS = 2500
 _QUERY_GAP = "\n…\n"
+# ctx raises a question that holds a credential to the level ``credentials`` (``go/internal/sensitivity``). It knows a
+# key by its form and a password by the name in front of it, so what a cut goes through is left out whole:
+# - a word of up to 256 characters that ends at white space; where none is near (compact JSON, a URL), a run of up to
+#   128 characters a key is mostly made of. A longer one is cut, or nothing would be left of a text without spaces.
+# - a name with its value (``password: x``, ``"api_key":"x"``, ``secret = x``), looked for up to 512 characters in
+#   front of the cut. The value goes to its closing quotation mark or to white space, because a password can hold the
+#   signs at which ctx ends one (``, ; ' "``). The lookahead also finds a name that is the value of another one. From
+#   U+2E80 on (CJK) only two characters may open a value (``「``): such a text has no spaces that would end it.
+_WORD_BEFORE_CUT_RE = re.compile(r"\s\S{0,256}\Z|(?<=[^\w+/=.~-])[\w+/=.~-]{1,128}\Z", re.ASCII)
+_WORD_BEHIND_CUT_RE = re.compile(r"\S{0,256}(?=\s)|[\w+/=.~-]{0,128}(?=[^\w+/=.~-])", re.ASCII)
+_NAMED_VALUE_RE = re.compile(
+    r"(?=([\w-]{1,64}[\"']?\s*[:=]\s*(?:\"[^\"\n]{1,128}\"|'[^'\n]{1,128}'|[\u2e80-\uffff]{0,2}[^\s\u2e80-\uffff]+)))",
+    re.ASCII,
+)
+_NAME_REACH = 512
 DEFAULT_API_TIMEOUT = 10.0
 DEFAULT_SYNTHESIS_TIMEOUT = 90.0
 
@@ -254,7 +270,8 @@ def load_ctx_config(
     except Exception:
         config["prefetch_session_digest_results"] = DEFAULT_PREFETCH_SESSION_DIGEST_RESULTS
     try:
-        chars = int(config.get("prefetch_query_chars", DEFAULT_PREFETCH_QUERY_CHARS))
+        chars = config.get("prefetch_query_chars", DEFAULT_PREFETCH_QUERY_CHARS)
+        chars = DEFAULT_PREFETCH_QUERY_CHARS if chars is True else int(chars)  # false = 0 = off
         config["prefetch_query_chars"] = (
             max(MIN_PREFETCH_QUERY_CHARS, min(MAX_PREFETCH_QUERY_CHARS, chars)) if chars > 0 else 0
         )
@@ -503,10 +520,27 @@ def shorten(text: str, max_len: int) -> str:
     return (cut[:boundary] + "…") if boundary > max_len // 2 else cut + "…"
 
 
+def _behind_the_cut(text: str, at: int) -> int:
+    """Where the end that is kept begins for a cut at ``at``: behind the word and behind the named value it is in."""
+    if word := _WORD_BEHIND_CUT_RE.match(text, at):
+        at = word.end()
+    while True:
+        for pair in _NAMED_VALUE_RE.finditer(text, max(0, at - _NAME_REACH)):
+            if pair.start() >= at:
+                return at
+            if pair.end(1) > at:
+                at = pair.end(1)
+                if word := _WORD_BEHIND_CUT_RE.match(text, at):
+                    at = word.end()
+                break
+        else:
+            return at
+
+
 def clip_query(text: str, max_chars: int) -> str:
     """The recall's search text for a turn: unchanged up to ``max_chars``, else its beginning (~70 %)
-    and its end, cut at a space or a line break where one is near. ``max_chars`` caps the result,
-    ``0`` = never clip."""
+    and its end. A word, or a name with its value, that a cut goes through is left out. ``max_chars``
+    caps the result, ``0`` = never clip."""
     text = (text or "").strip()
     if max_chars <= 0 or len(text) <= max_chars:
         return text
@@ -515,13 +549,10 @@ def clip_query(text: str, max_chars: int) -> str:
         return text[:max_chars]
     head_len = room * 5 // 7
     tail_len = room - head_len
-    head, tail = text[:head_len], text[-tail_len:]
-    cut = max(head.rfind(" "), head.rfind("\n"))
-    if cut > head_len * 0.6:
-        head = head[:cut]
-    starts = [i for i in (tail.find(" "), tail.find("\n")) if i >= 0]
-    if starts and min(starts) < tail_len * 0.4:
-        tail = tail[min(starts) :]
+    head = text[:head_len]
+    if word := _WORD_BEFORE_CUT_RE.search(head):
+        head = head[: word.start()]
+    tail = text[_behind_the_cut(text, len(text) - tail_len) :]
     return f"{head.rstrip()}{_QUERY_GAP}{tail.lstrip()}"
 
 
