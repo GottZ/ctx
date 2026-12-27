@@ -240,12 +240,33 @@ def test_what_belongs_to_nothing_is_named(tmp_path):
             step(state)
         assert str(left) in str(told.value) and told.value.details["needs_attention"]
         assert final.read_text() == NEW and left.read_text() == "here"
+    final.unlink()  # nothing else is left to do
+    left.rename(slot.parent / ".b0000001.ctxh-moved")
+    slot.write_text("other")
+    with pytest.raises(ConflictError, match="move it away, then try again"):
+        filetree.commit(state)
+    (slot.parent / ".b0000001.ctxh-moved").rename(left)
+    final.write_text(NEW)
     where = tmp_path / "step"
     (where / "old").mkdir(parents=True)
     (where / "old/.app.db.ctxh-part").touch()
     with pytest.raises(ConflictError, match="another version of") as told:
         gitapply._tidy(tmp_path, where)
     assert str(left) in str(told.value) and left.read_text() == "here"
+
+
+def test_git_a_database_half_way_to_a_folder_that_is_a_link(tmp_path):
+    """It is new here, so nothing else tells that its folder has gone."""
+    where, repo = tmp_path / "step", tmp_path / "repo"
+    for folder in (where / "new/up", repo, tmp_path / "elsewhere"):
+        folder.mkdir(parents=True)
+    (where / "new/up/.app.db.ctxh-moved").write_text("1")
+    (tmp_path / "elsewhere/.app.db.ctxh-copy").write_text("1")
+    (repo / "up").symlink_to(tmp_path / "elsewhere")
+    before = tree_digest(tmp_path)
+    with pytest.raises(ConflictError, match=r"up in .* has the place of the folder up/app.db was in"):
+        gitapply._tidy(repo, where)
+    assert tree_digest(tmp_path) == before
 
 
 @pytest.mark.parametrize("folder", ["slot", "place"])
