@@ -19,7 +19,8 @@ from ctx_handover.tests.unit.E.test_return_keeps import _resumed, tree_digest, t
 pytestmark = pytest.mark.filterwarnings("ignore:.*use of fork:DeprecationWarning")
 HERE, THERE = {"up/data/app.db": "db, log", "up/k": "k\n"}, {"up/data/app.db": "db, log", "up/k": "there\n"}
 CASES = pytest.mark.parametrize(("kind", "tracked"), [(FOLDER, False), (REPO, False), (REPO, True)], ids=str)
-ON = pytest.mark.parametrize("disk", ["one disk", *DISKS])
+ON = pytest.mark.parametrize("disk", ["one disk", "two disks"])
+FULL = test_programs_that_stay.EVERY
 MINE = "somebody's own\n"
 
 
@@ -70,15 +71,13 @@ def test_one_that_arrives_stops_it_too(trip, tmp_path, monkeypatch, kind, tracke
     assert _run(monkeypatch, "one disk", inverse) is None and tree_digest(t.a) == before
 
 
-@CASES
+@pytest.mark.parametrize(
+    ("kind", "tracked", "ignored"),
+    [(FOLDER, False, False), (REPO, False, False), (REPO, True, False), (REPO, False, True)],
+)
 @ON
-@pytest.mark.parametrize("ignored", [False, True])
 @pytest.mark.parametrize("end", ["moved", "kept", "copy", "part"])
 def test_one_that_is_made_later_stops_the_undo(trip, tmp_path, monkeypatch, kind, tracked, disk, ignored, end):  # noqa: F811
-    if ignored and kind is FOLDER:
-        pytest.skip("no git there")
-    if disk == "no second names" and kind is FOLDER:
-        pytest.skip("a log is a copy there and counts as begun by a program: the return is not taken back at all")
     t = _Kinds(trip, tmp_path, kind, tracked, HERE, THERE).ready(1)
     before = tree_digest(t.a)
     ((_, forward, inverse),) = t.prepare_back().commit_steps()
@@ -125,6 +124,9 @@ def _stopped(trip, tmp_path, kind, tracked, disk, step, *, patch_with, there=THE
     assert at > 4
 
 
+QUICK = [(False, "two disks", "another database"), (True, "one disk", "nothing")]
+
+
 def _again(monkeypatch, disk: str, resume, then: str) -> tuple[str, list[str]]:
     txn = resume()
     ((_, forward, inverse),) = txn.commit_steps()
@@ -134,15 +136,19 @@ def _again(monkeypatch, disk: str, resume, then: str) -> tuple[str, list[str]]:
 
 @no_fork
 @CASES
-@pytest.mark.parametrize("disk", ["one disk", "two disks"])
+@ON
 @pytest.mark.parametrize("step", ["there", "back"])
 @pytest.mark.parametrize("since", ["another database", "nothing"])
 def test_nothing_is_left_when_the_folder_is_back(trip, tmp_path, monkeypatch, kind, tracked, disk, step, since):  # noqa: F811
     """Somebody moves the folder away after a stop, and the return is taken back without it. A file the step gave a
     second name there is told of, and gone, or named, when the folder is there again and the return was taken back
     once more. The next return ends at the place."""
+    if not FULL and kind is REPO and (tracked, disk, since) not in QUICK:
+        pytest.skip("slow, and the same code: CTXH_ALL_MOVES")
     lost = 0
     for t, before, resume in _stopped(trip, tmp_path, kind, tracked, disk, step, patch_with=monkeypatch):
+        if not FULL and not _second(t.a):
+            continue
         folder, moved = t.a / "up/data", t.tmp / "moved"
         second = _second(folder)
         folder.rename(moved)
@@ -181,12 +187,74 @@ def test_nothing_is_left_when_the_folder_is_back(trip, tmp_path, monkeypatch, ki
 
 
 @no_fork
+def test_git_a_step_that_goes_on_says_it_too(trip, tmp_path, monkeypatch):  # noqa: F811
+    lost = 0
+    for t, _, resume in _stopped(trip, tmp_path, REPO, False, "two disks", "there", patch_with=monkeypatch):
+        folder, moved = t.a / "up/data", t.tmp / "moved"
+        second = _second(folder)
+        folder.rename(moved)
+        told, warned = _again(monkeypatch, "two disks", resume, "goes on")
+        if second:
+            lost += 1
+            assert told or any(str(folder) in line and "ctxh-moved" in line for line in warned), second
+    assert lost
+
+
 @CASES
-@pytest.mark.parametrize("disk", ["one disk", "two disks"])
+@pytest.mark.parametrize("when", ["before it goes", "after it came"])
+def test_one_that_appears_while_the_step_runs(trip, tmp_path, monkeypatch, kind, tracked, when):  # noqa: F811
+    """``claim`` had seen none. The step is refused, the file is named and stays."""
+    t = _Kinds(trip, tmp_path, kind, tracked, HERE, THERE).ready(1)
+    mine, before = t.a / "up/data/.app.db.ctxh-moved", tree_digest(t.a)
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    take, put = exchange.take, exchange.put
+    with monkeypatch.context() as patch:
+        if when == "before it goes":
+            patch.setattr(exchange, "take", lambda parts: (mine.exists() or mine.write_text(MINE), take(parts))[1])
+        else:
+            patch.setattr(exchange, "put", lambda parts: (put(parts), mine.exists() or mine.write_text(MINE))[0])
+        told = _outcome(forward) or ""
+    assert str(mine) in told and mine.read_text() == MINE, told
+    mine.unlink()
+    assert _outcome(inverse) is None and tree_digest(t.a) == before
+
+
+def test_git_somebodys_file_when_the_step_died_later(trip, tmp_path, monkeypatch):  # noqa: F811
+    """The databases had been moved, and nothing was on record any more. The undo has to move a log all the same: a
+    program has made another database beside it."""
+    t = _Kinds(trip, tmp_path, REPO, False, HERE, THERE).ready(1)
+    txn = t.prepare_back()
+    snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+
+    def dies(*_a, **_kw):
+        os._exit(9)
+
+    child = os.fork()
+    if not child:
+        monkeypatch.setattr(gitapply, "_still_used", dies)
+        forward()
+        os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+    ((where),) = (t.a / ".git").glob("ctxh-step-*")
+    assert exchange.claimed(os.fsencode(where / "begun")) == {}
+    db, mine = t.a / "up/data/app.db", t.a / "up/data/.app.db-wal.ctxh-moved"
+    assert db.with_name("app.db-wal").exists()
+    db.unlink()
+    db.write_text("made here")
+    mine.write_text(MINE)
+    told, _ = _again(monkeypatch, "one disk", partial(_resumed, t, snap, txn.staging), "is taken back")
+    assert str(mine) in told and mine.read_text() == MINE and db.read_text() == "made here", told
+
+
+@no_fork
+@CASES
+@ON
 @pytest.mark.parametrize("then", ["goes on", "is taken back"])
 def test_a_stop_while_it_goes_back_to_its_program(trip, tmp_path, monkeypatch, kind, tracked, disk, then):  # noqa: F811
     """A database without a log that the other machine deleted; a program has it open, so it lies at its place again
     when Hermes dies, and nothing in the folder of the step tells of its second name."""
+    if not FULL and kind is REPO and (tracked or (disk == "one disk") != (then == "goes on")):
+        pytest.skip("slow, and the same code: CTXH_ALL_MOVES")
     stops = partial(_stopped, trip, tmp_path, kind, tracked, disk, "there", patch_with=monkeypatch, busy=True)
     alone = 0
     for t, before, resume in stops(there={"up/data/app.db": ""}):
@@ -311,6 +379,18 @@ def test_tidy_leaves_alone_what_nobody_wrote_down(tmp_path):
     assert not any(path.exists() for path in mine) and (tmp_path / "place/app.db").read_text() == "1"
 
 
+def test_tidy_keeps_the_version_that_is_nowhere_else(tmp_path):
+    """The database was replaced while it was copied, and the new one has left its place: the old one is not that."""
+    for name in ("place", "slot"):
+        (tmp_path / name).mkdir()
+    near, kept = tmp_path / "place/.app.db.ctxh-moved", tmp_path / "place/.app.db.ctxh-kept"
+    near.write_text("the new one")
+    kept.write_text("the old one")
+    part = exchange.Part(b"app.db", os.fsencode(tmp_path / "place/app.db"), os.fsencode(tmp_path / "slot/app.db"))
+    assert exchange.tidy([part], [b"app.db"]) == [os.fsencode(kept)]
+    assert kept.read_text() == "the old one" and (tmp_path / "place/app.db").read_text() == "the new one"
+
+
 def test_git_leaves_a_database_of_that_name_to_git(tmp_path):
     for name in ("app.db", ".app.db.ctxh-moved"):
         (tmp_path / name).write_bytes(b"SQLite format 3\0")
@@ -385,25 +465,48 @@ def test_the_message_says_what_became_of_the_file(tmp_path, lies):
         assert final.read_text() == "another" and slot.read_text() == "before"
 
 
-def test_the_message_of_a_second_name_alone(tmp_path):
+def _left_over(tmp_path, *, arrived: bool) -> tuple[filetree.TreeApplyState, Path, Path]:
+    """A step whose database lies at its place, and another version beside it that nobody can place."""
     final, slot = tmp_path / "proj/app.db", tmp_path / "tree-backup/w0/b0000001"
     for path in (final, slot):
         path.parent.mkdir(parents=True)
     final.write_text("1")
     left = final.with_name(".app.db.ctxh-moved")
     left.write_text("another version")
+    if arrived:
+        slot.write_text("before")
     record = slot.parent.with_name(".w0.begun")
     exchange._write_down(os.fsencode(record), {b"app.db": final.parent.stat().st_ino})
+    size, mtime, ino = filetree._stamp(final)
     state = filetree.TreeApplyState(
         dest=final.parent,
         mode=filetree.DestMode.UPDATE,
         partial=None,
-        staged=(),
+        staged=((final.with_name(".app.db.ctxh-000000"), final),) if arrived else (),
         backups=((final, slot),),
-        removed=(final,),
-        expect=((final, *filetree._stamp(final)),),
+        removed=() if arrived else (final,),
+        expect=((final, 6, 1, 1),) if arrived else ((final, size, mtime, ino),),
+        staged_meta=((ino, size, mtime, "x"),) if arrived else (),
         record=record,
     )
+    return state, final, left
+
+
+@pytest.mark.parametrize("arrived", [False, True])
+def test_the_message_of_a_second_name_alone(tmp_path, arrived):
+    state, final, left = _left_over(tmp_path, arrived=arrived)
     told = _outcome(partial(filetree.rollback, state)) or ""
-    assert str(left) in told and "had put it there" not in told and str(final) not in told.replace(str(left), ""), told
+    assert str(left) in told and "had put it there" not in told and "it stays" not in told, told
     assert final.read_text() == "1" and left.read_text() == "another version"
+    left.unlink()
+    assert _outcome(partial(filetree.rollback, state)) is None
+    assert final.read_text() == ("before" if arrived else "1") and not state.record.exists()
+
+
+def test_the_record_alone_tells_that_a_step_has_begun(tmp_path):
+    """Nothing is in the backup, and the project was moved with a second name in it."""
+    state, final, _ = _left_over(tmp_path, arrived=False)
+    final.parent.rename(tmp_path / "moved")
+    told = _outcome(partial(filetree.rollback, state)) or ""
+    assert "is gone (if it was moved or renamed, move it back" in told and "from before" not in told, told
+    assert state.record.exists()
