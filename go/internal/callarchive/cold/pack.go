@@ -108,19 +108,14 @@ const dayStays = "The day stays in the table until a file of it has been checked
 // A janitor that is about to drop the day has or waits for the lock of its chunk, and
 // closes the catalog to writers then for a last look into it (record, dropUnpacked). So
 // nothing here asks the chunk for anything before the entry is there: the janitor sees it,
-// or was first, and then there is no chunk by the time that the catalog is open again.
+// or was first, and then there is no chunk by the time that the catalog is open again and
+// the statement, which waited for that, looks for one.
 func owe(ctx context.Context, pool *pgxpool.Pool, day time.Time) (owed bool, err error) {
 	start, end := day.UTC(), day.UTC().AddDate(0, 0, 1)
-	err = pgxdb.Write(ctx, pool, pgxdb.At("call archive: enter the day"), func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `LOCK TABLE context_call_archive_cold IN ROW EXCLUSIVE MODE`); err != nil {
-			return err // before the statement that looks for the chunk takes its snapshot
-		}
-		_, err := tx.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state)
-		  SELECT $1::uuid, c.range_start, c.range_end, 1, 'packing' FROM timescaledb_information.chunks c
-		   WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' AND c.range_start = $2 AND c.range_end = $3 AND c.range_end <= now()
-		  ON CONFLICT (range_start, range_end, part) DO NOTHING`, newID(), start, end)
-		return err
-	})
+	_, err = pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state)
+	  SELECT $1::uuid, c.range_start, c.range_end, 1, 'packing' FROM timescaledb_information.chunks c
+	   WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' AND c.range_start = $2 AND c.range_end = $3 AND c.range_end <= now()
+	  ON CONFLICT (range_start, range_end, part) DO NOTHING`, newID(), start, end)
 	if err == nil {
 		err = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = 1 AND state = 'packing')
 		  AND EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, start, end).Scan(&owed)

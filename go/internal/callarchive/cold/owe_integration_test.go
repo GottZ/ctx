@@ -146,6 +146,35 @@ func TestADayStaysThoughItsPackingDoesNotStart(t *testing.T) {
 	f.takeOwed(t, 1)
 }
 
+// TestADayIsWantedBeforeTheLastLook: the janitor has the day's chunk and has not looked into
+// the catalog for the last time when somebody asks for the day to be packed. The entry is
+// there while the chunk is still held, so the janitor finds it.
+func TestADayIsWantedBeforeTheLastLook(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	tx := must(f.pool.Begin(ctx))
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE `+f.chunkName(t)+` IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	asked := make(chan error, 1)
+	go func() {
+		owed, err := owe(ctx, f.pool, packDay)
+		if err == nil && !owed {
+			err = errors.New("the day is owed nothing")
+		}
+		asked <- err
+	}()
+	until(t, "the entry is there", func() bool { return slices.Equal(f.catalog(t), []string{"archive p1 g0 packing rows=?"}) })
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-asked; err != nil {
+		t.Error(err)
+	}
+}
+
 // TestADayIsWantedWhileItGoes: the janitor has closed the catalog for its last look, found
 // nothing of the day, and drops it, when somebody asks for the day to be packed. The wish
 // waits for the janitor, and no entry is made for a day that is not there any more.
@@ -153,6 +182,11 @@ func TestADayIsWantedWhileItGoes(t *testing.T) {
 	ctx := context.Background()
 	f := newPackFixture(t)
 	f.seed(t, 4)
+	for range 6 { // so often that the database has a plan of its own for the statement
+		if owed, err := owe(ctx, f.pool, packDay.AddDate(0, 0, -9)); owed || err != nil {
+			t.Fatalf("a day that is not there: %v, %v", owed, err)
+		}
+	}
 	tx := must(f.pool.Begin(ctx))
 	defer func() { _ = tx.Rollback(ctx) }()
 	exec := func(sql string, args ...any) {
