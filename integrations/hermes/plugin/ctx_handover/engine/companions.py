@@ -20,7 +20,7 @@ import signal
 import stat
 import struct
 import sys
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 
 from .errors import ConflictError
@@ -91,7 +91,7 @@ def _begins(path: bytes, n: int) -> bytes | None:
         return None
 
 
-def _unreadable(path: bytes) -> bool:
+def unreadable(path: bytes) -> bool:
     """A regular file that cannot be read: nobody can say what is in it."""
     return os.path.isfile(path) and _begins(path, 1) is None
 
@@ -142,7 +142,7 @@ def _is_store(where: bytes, up: bytes, here: Iterable[bytes], away: Away) -> boo
     current = os.path.join(where, b"CURRENT")
     if not os.path.lexists(current):
         current = os.fsencode(away.get(up + b"CURRENT", current))
-    if _begins(current, 9) == b"MANIFEST-" or _unreadable(current):
+    if _begins(current, 9) == b"MANIFEST-" or unreadable(current):
         return True
     return any(_STORE_MARK.fullmatch(n) for n in here) or any(
         path.startswith(up) and _STORE_MARK.fullmatch(path[len(up) :]) for path in away
@@ -202,6 +202,26 @@ def stamp(path: str | bytes | os.PathLike) -> Stamp | None:
     return None
 
 
+def made(path: str | bytes | os.PathLike) -> int:
+    """When a file, or a link, was made, in ns. Linux gives the inode of a file that is gone to the next one, on ext4 at
+    once; this time tells the two apart, and no move, no second name and no program that writes to the file changes it.
+    0: the file system does not say it, or the system gives no inode away again (NTFS, APFS; and NTFS gives a file that
+    takes the name of another one the time of that one)."""
+    if sys.platform != "linux":
+        return 0
+    try:
+        import ctypes
+
+        statx = ctypes.CDLL(None).statx
+    except (ImportError, AttributeError, OSError, TypeError):
+        return 0
+    buf, birth = ctypes.create_string_buffer(256), 0x800  # AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_BTIME; stx_btime at 80
+    if statx(-100, os.fsencode(path), 0x100, birth, buf) or not struct.unpack_from("I", buf)[0] & birth:
+        return 0
+    seconds, ns = struct.unpack_from("qI", buf, 80)
+    return seconds * 10**9 + ns
+
+
 def stamps(root: str | os.PathLike, paths: Iterable[bytes]) -> set[Stamp | None]:
     """Of everything that lies beside ``paths`` now: what ``strangers`` takes for known afterwards."""
     base = os.fsencode(root)
@@ -213,12 +233,14 @@ def strangers(
     paths: Iterable[bytes],
     known: Collection[Stamp | None],
     away: Away = _NOTHING,
+    ours: Callable[[bytes], bool] = lambda partner: False,
 ) -> dict[bytes, bytes]:
     """Those of ``paths`` with a partner that is not one of ``known``, and that partner: a program has written to that
-    database since. ``away`` as in ``beside``."""
+    database since. ``away`` as in ``beside``. ``ours``: is that partner, which is not one of them, a copy the caller
+    has made?"""
     base, found = os.fsencode(root), dict[bytes, bytes]()
     for some, partners in beside(root, sorted(paths), away):
-        since = next((p for p in partners if stamp(os.path.join(base, p)) not in known), None)
+        since = next((p for p in partners if stamp(os.path.join(base, p)) not in known and not ours(p)), None)
         if since is not None:
             found = dict.fromkeys(some, since) | found
     return found
@@ -353,7 +375,7 @@ def _half_copied(wal: bytes) -> bool:
     ``nBackfill``, ``nBackfillAttempted``, in the byte order of the machine) once it is filled (``isInit``): it does not
     outlast a power failure."""
     if _begins(wal, 1) in (b"", None):
-        return _unreadable(wal)
+        return unreadable(wal)
     said = []
     try:
         with open(wal[: -len(b"-wal")] + _SHARED, "rb", buffering=0, opener=_plain) as fh:
@@ -375,7 +397,7 @@ def mark_unfinished(root: str | os.PathLike, names: dict[bytes, str]) -> None:
     for name in names:
         path = os.path.join(base, name)
         # the magic number is there before anything is written to the database (``syncJournal`` in ``pager.c``)
-        journal = _ends(name, (b"-journal",)) and (_begins(path, 1) not in (b"", b"\0", None) or _unreadable(path))
+        journal = _ends(name, (b"-journal",)) and (_begins(path, 1) not in (b"", b"\0", None) or unreadable(path))
         if journal or (_ends(name, (b"-wal",)) and _half_copied(path)):
             names[name] = UNFINISHED
 

@@ -31,7 +31,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
-import filecmp
 import hashlib
 import os
 import re
@@ -3400,7 +3399,7 @@ def _recall(
         entries = {p: entry for p, entry in entries.items() if entry[0] in _PLAIN}
         _write_out(git, repo, where / "told", entries, spec, state)
         told = os.fsencode(where / "told")
-        known[side] = {p for p in entries if _alike(os.path.join(gone, p), os.path.join(told, p))}
+        known[side] = {p for p in entries if exchange.alike(os.path.join(gone, p), os.path.join(told, p))}
         shutil.rmtree(where / "told", ignore_errors=True)
     back: set[bytes] = set()
     for one in away:
@@ -3446,13 +3445,6 @@ def _has(root: bytes, path: bytes) -> bool:
 def _one_file(a: bytes, b: bytes) -> bool:
     one, two = _lstat(a), _lstat(b)
     return one is not None and two is not None and (one.st_dev, one.st_ino) == (two.st_dev, two.st_ino)
-
-
-def _alike(a: bytes, b: bytes) -> bool:
-    try:
-        return filecmp.cmp(a, b, shallow=False)
-    except OSError:
-        return False
 
 
 def rollback(

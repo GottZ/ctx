@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.1.20
+
+- **A return into a folder without git can be taken back on a disk that cannot give a file two names** (no hard links:
+  exFAT, some network disks), also when a database with a log, or a LevelDB, came with it. The plugin puts a log there
+  as a copy, and took its own copy for one that a program had made since. Every try to take the return back stopped,
+  and said that the database was changed after the handover had put it there. When there was no database of that name
+  before the return, the undo said that all was done, and left it in the project. The plugin now knows such a copy by
+  the database that came with it, and by its size, its time and its content, all three. A log that you or a program
+  changed or made anew differs in one of them, an empty one in its time: it stays, as before.
+- On such a disk Hermes could be stopped in the moment in which any file, not only a database, got its place. An empty
+  file stayed there, and the undo took it for yours. No such file is made any more.
+- **Taking a return back takes only what the return put there.** In a folder without git a file that holds the same is
+  not enough: files that you copied here from the other machine yourself stay, with their time too, also when what the
+  return had prepared went away with the folder you replaced (`rsync -a --delete`, or `rm -r` and `cp -a`), and whether
+  the return had begun or was stopped. When a return was refused because they lay there, the undo took the log of a
+  database among them away.
+- A file, or a link, that you made where a file of the return had been is not taken for that one when the file system
+  gives it the same inode (ext4 does so at once). A link was, wherever it leads, and a file with the same size and time.
+  The undo now goes by the time a file was made too, where the file system says it, and reads what is in the files
+  before it takes them back, anew at every try: a change that kept the size and the time is noticed, also when Hermes
+  has looked at that file before. A log of yours could go in such a case, and the log from before could come to lie
+  beside a database you had changed.
+- **When the undo stops at a file and how you go on:** where the return had replaced a file, and another one lies there
+  now that is not known to be the one that came, the message names it and says where the file from before is. That can
+  be a copy of the very same file (`cp -p`, a restored backup, a project that was copied as a whole). Move it away and
+  try again: the file from before goes back. A new file does not stop the undo, except when it belongs to a database
+  that has to go back: the message names it then, and you move it away. Every other one stays, and a warning names it
+  when it holds what came: delete it if you do not want it.
+- When the file is a database, and a log beside it is not known either, the message names both: move both away, then try
+  again. It named only the database, and went on to name it when that lay there as it was before the return.
+- **A file that came and cannot be read** (its permissions, another owner) stays, because nothing shows that it is still
+  what came. Everything else goes back. Where the return had replaced a file the undo stops and names it: move it away,
+  or make it readable where the message says that this is enough, then try again. A new one stays with the rest of its
+  database, and a warning names it.
+- When somebody has deleted the backup of a file the return replaced, the undo leaves the file that came, and a warning
+  says so. It said nothing.
+- A log that differed from the one here only in its permissions could stop the undo at every try when Hermes had been
+  stopped in it. This was the case when the project and the Hermes folder are on two disks.
+- **When a file you made after a stop has become the log of a database, the message names it where it lies**, in a
+  folder without git. When it is away, the next try puts the log from before back, and ends. It said that nothing lies
+  there, at every try. This was the case when the project and the Hermes folder are on two disks.
+- When the log from before cannot go back, because its database was changed since or a program has it open, the message
+  says what to do.
+- When a program wrote to a file while it was taken back, the message says what to move away also when another file
+  lies at its place by now.
+
 ## 0.1.19
 
 - **Taking a return back no longer stops for good because a file with a name the plugin needs came with it.** In a
@@ -11,8 +57,7 @@
   is not part of the return is still named, and after it was moved away the next try ends. No data was lost.
   Two other states still stop an undo at every try, as before; nothing is lost in them. Both need a database with a log
   in a folder without git: a disk on which a file cannot have two names, and a file you made beside the log after a
-  stop, on two disks. How to get out of them: "Two states in which taking a return back stops at every try" in
-  `docs/limits.md`.
+  stop, on two disks. (0.1.20 ends both.)
 - When an undo stops, the message says where the files from before are.
 - When a program has a file open that came with the return, and writes to it while the return is taken back, the undo
   stops and names the file that has what was written. Such a file was deleted when nothing else lay at its place.
@@ -27,7 +72,8 @@
   when it is empty, or when it holds the same as a file of the return or its beginning. `.app.db.ctxh-part` was deleted
   each time.
 - When a copy to another disk fails, the database that goes back to its place does not replace one that a program has
-  made there meanwhile.
+  made there meanwhile. One instant is left on a disk that cannot give a file two names: one that is made after the
+  plugin has looked and before it moves the file back is replaced.
 - The list of the files that are about to be moved is synced to the disk before the first of them moves, so that it is
   there after a power failure. When the disk reports an error, that try stops there. Where the system cannot sync a
   folder (Windows, some network disks), only the list itself is synced.
