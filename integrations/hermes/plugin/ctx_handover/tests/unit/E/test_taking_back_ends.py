@@ -2,6 +2,8 @@
 with one of the names of ``exchange`` came with the return, or was changed by it. A stop says where the files from
 before are. What appears under such a name while the step runs, or after it died, is not replaced and not deleted."""
 
+import contextlib
+import errno
 import itertools
 import os
 import re
@@ -103,10 +105,11 @@ def test_taking_back_ends_after_the_advice(trip, tmp_path, monkeypatch, kind, tr
 NOTE = "d/.notes.txt.ctxh-moved"
 
 
-def _changed(trip, tmp_path):  # noqa: F811
+def _changed(trip, tmp_path, *others: str):  # noqa: F811
     """A folder without git; the return has changed a file and the one with the name of its second one."""
-    here = {"d/notes.txt": "one\n", NOTE: MINE}
-    return _Kinds(trip, tmp_path, FOLDER, False, here, {"d/notes.txt": "two\n", NOTE: "theirs\n"})
+    here = {"d/notes.txt": "one\n", NOTE: MINE} | dict.fromkeys(others, "one\n")
+    there = {"d/notes.txt": "two\n", NOTE: "theirs\n"} | dict.fromkeys(others, "two\n")
+    return _Kinds(trip, tmp_path, FOLDER, False, here, there)
 
 
 @no_fork
@@ -114,7 +117,7 @@ def _changed(trip, tmp_path):  # noqa: F811
 @pytest.mark.parametrize("since", ["nothing", "the folder was moved away"])
 def test_an_undo_that_dies_is_ended_by_the_next(trip, tmp_path, monkeypatch, disk, since):  # noqa: F811
     monkeypatch.setattr(test_programs_that_stay, "EVERY", True)
-    way, at, ended, named = _changed(trip, tmp_path), 0, False, 0
+    way, at, ended, named = _changed(trip, tmp_path, "d/z.txt"), 0, False, 0
     while not ended:
         at += 1
         t = way.ready(at)
@@ -136,6 +139,8 @@ def test_an_undo_that_dies_is_ended_by_the_next(trip, tmp_path, monkeypatch, dis
         elif second:
             named += 1
             assert any(f"{t.a / 'd'} is another folder" in line for line in txn.warnings), (second, txn.warnings)
+            ((record,),) = [list(t.tmp.rglob("*.begun"))]  # the undo has ended: what else that folder may hold
+            assert b"d/z.txt" in exchange.claimed(os.fsencode(record)), at
         shutil.rmtree(t.tmp)
     assert at > 8 and (named or since == "nothing" or disk == "one disk")  # there the one name it uses is NOTE's
 
@@ -188,6 +193,141 @@ def test_what_arrived_and_was_changed_is_not_taken_back(trip, tmp_path, monkeypa
     note.rename(t.tmp / "away")
     monkeypatch.setattr(filetree, "_groups", groups)
     assert _outcome(inverse) is None and note.read_text() == MINE and (t.tmp / "away").read_text() == text
+
+
+def _came(trip, tmp_path, monkeypatch, *, linked: bool = False, beside: str = "d/notes.txt"):  # noqa: F811
+    """The file with the name of a second one has come with the return, and that is taken back now. ``linked``: a run
+    died before the staged name of it had gone."""
+    here, there = {beside: "one\n"}, {beside: "two\n", NOTE: "theirs\n"}
+    t = _Kinds(trip, tmp_path, FOLDER, False, here, there).ready(1)
+    before, txn = tree_digest(t.a), t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    assert _run(monkeypatch, "one disk", forward) is None
+    note = t.a / NOTE
+    (staged,) = [temp for temp, final in txn.items[0].state.staged if final == note]
+    if linked:
+        os.link(note, staged)
+    return t, before, inverse, note, staged
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["moved", "two names"])
+@pytest.mark.parametrize("since", ["it is written to", "another one is there", "so late", "a program opens it"])
+def test_what_is_done_to_it_while_it_goes_back_stays(trip, tmp_path, monkeypatch, since, linked):  # noqa: F811
+    """After the undo has looked, and before the file has left: one more look, when nobody finds it by its name."""
+    t, before, inverse, note, staged = _came(trip, tmp_path, monkeypatch, linked=linked)
+    look, ours, one_file, done, program = filetree.companions.still_open, filetree._ours, filetree._same_file, [], []
+
+    def another():
+        done.append(since)
+        (t.tmp / "new").write_text("since\n")
+        (t.tmp / "new").replace(note)
+
+    def looks(path):
+        said = look(path)
+        if Path(os.fsdecode(path)) == note and not done:
+            if since == "another one is there":
+                another()
+            elif since == "it is written to":
+                done.append(note.write_text("since\n"))
+            elif since == "a program opens it":
+                done.append(program.append(note.open("r+")))
+        return said
+
+    def is_one_file(a, b):  # the last thing it asks before it moves the file
+        said = one_file(a, b)
+        if since == "so late" and (a, b) == (staged, note) and not done:
+            another()
+        return said
+
+    def is_ours(path, *args, **kwargs):  # the program ends as soon as the undo has seen that the file is as it was
+        said = ours(path, *args, **kwargs)
+        if path == staged and program and said:
+            with program.pop() as file:
+                file.write("since\n")
+        return said
+
+    monkeypatch.setattr(filetree.companions, "still_open", looks)
+    monkeypatch.setattr(filetree, "_ours", is_ours)
+    monkeypatch.setattr(filetree, "_same_file", is_one_file)
+    told = _outcome(inverse) or ""
+    assert done and f"{note} has a name the handover needs" in told and "move it away, then try again" in told, told
+    assert not staged.exists() and note.exists(), told
+    for file in program:
+        with file:
+            file.write("since\n")
+    assert note.read_text().startswith("since\n")
+    note.rename(t.tmp / "away")
+    assert _outcome(inverse) is None and tree_digest(t.a) == before
+
+
+@pytest.mark.parametrize("beside", ["d/notes.txt", "d/k"], ids=["its name is needed", "nobody needs its name"])
+def test_what_was_written_is_named_when_its_place_is_taken_too(trip, tmp_path, monkeypatch, beside):  # noqa: F811
+    """Two at once: the one that was written to keeps its staged name, and no try takes it for the step's."""
+    t, before, inverse, note, staged = _came(trip, tmp_path, monkeypatch, beside=beside)
+    wrote = f"what a program wrote to the version that had arrived is in {staged}"
+    look = filetree.companions.still_open
+
+    def looks(path):
+        said = look(path)
+        if Path(os.fsdecode(path)) in (note, staged) and not note.with_name("another").exists():
+            if note.exists():
+                note.write_text("since\n")
+            else:
+                note.with_name("another").touch()
+                note.write_text("another\n")
+        return said
+
+    with monkeypatch.context() as patch:
+        patch.setattr(filetree.companions, "still_open", looks)
+        told = _outcome(inverse) or ""
+    note.with_name("another").unlink()
+    both = f"{note} is not the file the handover knows; it stays, and {wrote}"
+    assert (both if beside == "d/k" else f"{note} has a name the handover needs") in told, told
+    assert note.read_text() == "another\n" and staged.read_text() == "since\n", told
+    note.rename(t.tmp / "away1")
+    for _ in range(2):  # until it is away
+        told = _outcome(inverse) or ""
+        assert f"nothing lies at {note}, and {wrote} (move it away, then try again)" in told, told
+        assert staged.read_text() == "since\n"
+    staged.rename(t.tmp / "away2")
+    assert _outcome(inverse) is None and tree_digest(t.a) == before
+
+
+@pytest.mark.parametrize("since", ["it writes", "another file is there too", "it only has it open"])
+def test_what_a_program_writes_to_a_file_that_goes_back_is_named(trip, tmp_path, monkeypatch, since):  # noqa: F811
+    """It has files open that came with the return, and goes on when they have left their places."""
+    there = {"d/k": "two\n", "d/a.txt": "theirs\n", "d/new.txt": "theirs\n"}
+    t = _Kinds(trip, tmp_path, FOLDER, False, {"d/k": "one\n"}, there).ready(1)
+    before, new, put = tree_digest(t.a), [t.a / "d/a.txt", t.a / "d/new.txt"], exchange.put
+    ((_, forward, inverse),) = t.prepare_back().commit_steps()
+    assert _run(monkeypatch, "one disk", forward) is None
+
+    def goes_on(parts):
+        put(parts)
+        for file in programs if since != "it only has it open" else ():
+            file.write("since\n")
+            file.flush()
+        if since == "another file is there too":
+            new[1].write_text("another\n")
+
+    with new[0].open("a") as one, new[1].open("a") as two, monkeypatch.context() as patch:
+        programs = [one, two]
+        patch.setattr(exchange, "put", goes_on)
+        told = _outcome(inverse) or ""
+    if since != "it only has it open":
+        staged = [path for file in new for path in file.parent.glob(f".{file.name}.ctxh-*")]
+        wrote = f"what a program wrote to the version that had arrived is in {staged[0]}, {staged[1]}"
+        assert wrote in told and all(path.read_text().endswith("since\n") for path in staged), told
+        if since == "it writes":
+            assert f"nothing lies at {new[0]}" in told and f"{staged[1]} (move it away, then try again)" in told, told
+        else:
+            assert f"{new[1]} is not the file the handover knows; it stays" in told and "move it away" not in told, told
+            new[1].rename(t.tmp / "another")
+        assert _outcome(inverse) and all(map(os.path.exists, staged))
+        for path in staged:
+            path.rename(t.tmp / path.name)
+        told = _outcome(inverse)
+    assert not told and tree_digest(t.a) == before, told
 
 
 @no_fork
@@ -385,6 +525,38 @@ def test_a_link_does_not_take_the_place_of_one_either(tmp_path, second):
     with pytest.raises(FileExistsError):
         exchange._copy_beside(os.fsencode(link), os.fsencode(tmp_path / "app.db"))
     assert mine.read_text() == MINE and _names(tmp_path) == [mine.name]
+    mine.unlink()
+    copy = exchange._copy_beside(os.fsencode(link), os.fsencode(tmp_path / "app.db"))
+    assert _names(tmp_path) == [".app.db.ctxh-copy"] and exchange.same(copy, os.fsencode(link))
+
+
+def test_a_file_that_appears_while_a_link_is_copied_stays(tmp_path, monkeypatch):
+    link, mine, reads = tmp_path / "link", tmp_path / "..app.db.ctxh-copy.ctxh-part", os.readlink
+    link.symlink_to("somewhere")
+    monkeypatch.setattr(os, "readlink", lambda name: (mine.exists() or mine.write_text(MINE), reads(name))[1])
+    with pytest.raises(FileExistsError):
+        exchange._copy_beside(os.fsencode(link), os.fsencode(tmp_path / "app.db"))
+    assert mine.read_text() == MINE and _names(tmp_path) == [mine.name]
+
+
+def test_a_file_that_takes_the_name_of_half_a_copy_stays(tmp_path, monkeypatch):
+    """A copy can take long. What is put in its place is not what was copied, and is not the plugin's to delete."""
+    parts = _parts(tmp_path, "app.db")
+    mine, write = tmp_path / "..app.db.ctxh-copy.ctxh-part", exchange._write
+    source = tmp_path / "slots/app.db"
+    source.write_text("db")
+
+    def written(src, dst):
+        write(src, dst)
+        if os.fsencode(mine) == dst:
+            (tmp_path / "new").write_text(MINE)
+            (tmp_path / "new").replace(mine)
+
+    monkeypatch.setattr(exchange, "_write", written)
+    _other_disk(monkeypatch, "slots")
+    with pytest.raises(FileExistsError):
+        exchange.put(parts)
+    assert mine.read_text() == MINE and source.read_text() == "db" and not (tmp_path / "app.db").exists()
 
 
 LIES = {  # what the step had, what somebody made since: what is left, where it is told of, and what lies there then
@@ -506,6 +678,28 @@ def test_the_record_is_on_the_disk_before_anything_moves(tmp_path, monkeypatch):
     (tmp_path / "p").mkdir()
     assert exchange.claim(os.fsencode(record), os.fsencode(tmp_path / "p"), [b"app.db"]) is None
     assert synced == [f"{record}.new", "named", str(record.parent), str(tmp_path)]
+
+
+@pytest.mark.parametrize("code, stops", [("EIO", True), ("ENOSPC", True), ("EINVAL", False), ("EACCES", False)])
+@pytest.mark.parametrize("which", ["step", ""], ids=["the folder", "the one above"])
+def test_nothing_moves_when_the_disk_fails(tmp_path, monkeypatch, code, stops, which):
+    """The list is not known to be on the disk then. A system that cannot sync a folder at all does not stop it."""
+    fsync, fails = os.fsync, tmp_path / which
+
+    def syncs(fd):
+        if os.path.sameopenfile(fd, folder):
+            raise OSError(getattr(errno, code), "the disk")
+        fsync(fd)
+
+    record = tmp_path / "step/begun"
+    record.parent.mkdir()
+    (tmp_path / "p").mkdir()
+    folder = os.open(fails, os.O_RDONLY)
+    monkeypatch.setattr(os, "fsync", syncs)
+    with pytest.raises(OSError, match="the disk") if stops else contextlib.nullcontext():
+        exchange.claim(os.fsencode(record), os.fsencode(tmp_path / "p"), [b"app.db"])
+    exchange.fsync_dir(fails)
+    os.close(folder)
 
 
 def test_how_far_a_name_stands_for_another(tmp_path):

@@ -1755,11 +1755,16 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
     group = _groups(state, {*temps, *slots})
     moves = {group[final] for final in written | back.keys()}  # with what is the same on both sides and goes along
     for final in sorted(filter(_second, written)):  # its name is needed: it goes first, and that needs no other name
+        temp = temps[final]
         if _ours(final, meta[final]) and not companions.still_open(final):
-            if _same_file(temps[final], final):
-                final.unlink()
-            else:
-                os.rename(final, temps[final])
+            if _same_file(temp, final):  # two names of one file: a rename would leave both
+                temp.unlink()
+            os.rename(final, temp)
+            # as below (``edited``): nobody finds it by its name any more, and what somebody did before that shows
+            if companions.still_open(temp) or not _ours(temp, meta[final]):
+                with contextlib.suppress(FileExistsError):  # another one is there by now: this one is named (``away``)
+                    exchange.place(os.fsencode(temp), os.fsencode(final))
+                    continue
             written.discard(final)
     _claim(state, {final for final in group if group[final] in moves} - taken.keys(), left)
     # its backup is a second name or a copy only, the file itself is at its place still, or again
@@ -1853,8 +1858,8 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
                 stays |= set(finals)
                 continue
             lost = lost or left_elsewhere(state)
-            if state.record is not None:
-                state.record.unlink(missing_ok=True)
+            if state.record is not None:  # not the others: they may be in a folder that was moved (``elsewhere``)
+                exchange.forget(os.fsencode(state.record), [_rel(state, final) for final in finals])
             _claim(state, finals, left)
         parts = [_part(state, f, back[f]) for f in finals if f in back and f not in twice]
         try:
@@ -1876,24 +1881,33 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
             _move(waits, parked)
             back[final] = parked
     changed = sorted((f for f in back if f in stays), key=lambda f: (f in taken, not os.path.lexists(f), f))
-    # another program made a database while one was at work with the version that had arrived, and that was away
-    away = {f: temp for f, temp in temps.items() if os.path.lexists(temp) and os.path.lexists(f)}
-    away = {f: temp for f, temp in away.items() if not _same_file(temp, f)}
-    away = {f: temp for f, temp in away.items() if companions.still_open(temp) or not _ours(temp, meta[f], copy=True)}
+    # another program made a database while one was at work with the version that had arrived, and that was away. One
+    # that somebody has written to is named as long as it is there, with nothing at its place too: ``discard`` drops it
+    away = {f: temp for f, temp in temps.items() if os.path.lexists(temp) and not _same_file(temp, f)}
+    away = {
+        f: temp
+        for f, temp in away.items()
+        if not _ours(temp, meta[f], copy=True) or (os.path.lexists(f) and companions.still_open(temp))
+    }
     more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
+    alone = not any(map(os.path.lexists, whole(away)))
     rest = _in_backup(state) if taken and not changed else []  # on its way there when the step died
     left = list(dict.fromkeys([*left, *_release(state)]))
     lost = lost or left_elsewhere(state)
     lies = {_meant(name): name for name in left}
     if changed or more or rest or beyond or left:
-        final = (changed or sorted(away) or sorted(taken) or sorted(lies))[0]
+        first = sorted(away, key=lambda f: (not os.path.lexists(f), f))
+        final = (changed or first or sorted(taken) or sorted(lies))[0]
         parts = [back[f] for f in changed] or _whole(rest)
         told = []
         if (changed or more) and final not in {*taken, *blocked}:
             told = [_what_stays(final, arrived=final in temps and not os.path.lexists(temps[final]))]
         told += [f"{at} has the place of a folder (move it away, then try again)" for at in sorted({*taken.values()})]
         told += [_from_before(parts)] if parts else []
-        told += [f"what a program wrote to the version that had arrived is in {', '.join(more)}"] if more else []
+        told += [
+            f"what a program wrote to the version that had arrived is in {', '.join(more)}"
+            + (" (move it away, then try again)" if alone else "")
+        ] * bool(more)
         told += [
             f"another version of {at.name}, that lay there after the handover had been interrupted, is {name} (move it "
             "away, then try again)"

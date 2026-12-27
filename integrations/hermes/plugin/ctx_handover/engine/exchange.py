@@ -165,6 +165,15 @@ def release(record: bytes, root: bytes) -> list[bytes]:
     return left
 
 
+def forget(record: bytes, names: Iterable[bytes]) -> None:
+    """Off the record, whatever is there: ``names``, for which the caller asks anew (``claim``), and what they would be
+    second names of. ``release`` would take them for those when they are at their places again."""
+    known, whose = claimed(record) or {}, {meant(name) for name in names}
+    stay = {name: ino for name, ino in known.items() if meant(name) not in whose}
+    if stay != known:
+        _write_down(record, stay)
+
+
 def elsewhere(record: bytes, root: bytes) -> str | None:
     """What to say of the places that are still on record at the end."""
     known = claimed(record) or {}
@@ -195,17 +204,22 @@ def _write_down(record: bytes, places: dict[bytes, int]) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(record + b".new", record)
-    fsync_dir(folder)
-    fsync_dir(os.path.dirname(folder))
+    fsync_dir(folder, needed=True)
+    fsync_dir(os.path.dirname(folder), needed=True)
 
 
-def fsync_dir(path: bytes | os.PathLike) -> None:
-    with contextlib.suppress(OSError):
+def fsync_dir(path: bytes | os.PathLike, *, needed: bool = False) -> None:
+    """``needed``: the caller goes no further when the disk fails. Not every system can do this for a folder, and that
+    is no error."""
+    try:
         fd = os.open(path, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+    except OSError as exc:
+        if needed and exc.errno in (errno.EIO, errno.ENOSPC, errno.EDQUOT):
+            raise
 
 
 def _one_file(a: bytes, b: bytes) -> bool:
@@ -255,7 +269,8 @@ def _copy(src: bytes, dst: bytes) -> None:
 
 def _write(src: bytes, dst: bytes) -> None:
     if os.path.islink(src):
-        os.symlink(os.readlink(src), dst)
+        if not os.path.lexists(dst):  # (``_copy_beside`` has made it)
+            os.symlink(os.readlink(src), dst)
         os.utime(dst, ns=(os.lstat(src).st_mtime_ns,) * 2, follow_symlinks=False)
     else:
         shutil.copy2(src, dst, follow_symlinks=False)
@@ -267,15 +282,19 @@ def _copy_beside(src: bytes, dst: bytes) -> bytes:
     file stays. Returns the name."""
     copy = _copied(dst)
     part = _half(copy)
-    if not os.path.islink(src):
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), part)
+    else:
         os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    elif os.path.lexists(part):
-        raise _appeared(part)
+    made = _inode(part)
     try:
         _write(src, part)
+        if _inode(part) != made:
+            raise _appeared(part)
         place(part, copy)
     except BaseException:
-        _drop(part)
+        if os.path.lexists(part) and _inode(part) == made:
+            _drop(part)
         raise
     return copy
 
