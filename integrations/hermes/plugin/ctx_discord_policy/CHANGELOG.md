@@ -13,7 +13,8 @@ member profile, fix what it finds and run it again until the profile passes, res
 - **A long answer that came in pieces keeps its lines and its indentation where two pieces meet.** With 4.2.21 a line of code or of a
   list could land behind the line before it or lose its indentation there, an empty line could be lost, and a space could become a
   new line. That was so only where an answer goes out only if every request of its turn was in the plugin's hands (README, "Safety in
-  short"). Where the model wrote no white space between two pieces, one new line stands between them, as before.
+  short"). Where the model wrote no white space between two pieces, one new line stands between them, as before. So it does with
+  the Responses API (`codex_responses`), whose texts are read without the white space at their ends.
 - Such an answer also goes out where a thought written into the text (`<think>`) begins in one piece and ends in the next one.
 
 ### Changed

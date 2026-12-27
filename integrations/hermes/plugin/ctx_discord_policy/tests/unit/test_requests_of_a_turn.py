@@ -168,6 +168,17 @@ def test_what_the_model_wrote_counts_for_its_request_and_only_where_the_next_one
     assert not requests.gave("t", "the key is abc late failed whole") and "t9" not in requests._turns
 
 
+def test_what_the_model_wrote_is_kept_only_while_it_can_count(requests):
+    requests.went_out("t", "0", True)
+    requests.wrote("t", "0", "One.\n")
+    assert requests._turns["t"].wrote == ("One.", "One.\n")
+    requests.came_back("t", "One.\n", "0")
+    assert requests._turns["t"].wrote is None
+    requests.went_out("t", "1", False)                                      # a turn that gets no answer: one the plugin leaves alone
+    requests.wrote("t", "1", "Two.\n")
+    assert requests._turns["t"].wrote is None
+
+
 def test_a_request_that_failed_between_two_pieces_brings_no_text_of_its_own(requests):
     """The next request shows the piece before it once more, or an answer of an earlier turn."""
     requests.went_out("t", "0", True)

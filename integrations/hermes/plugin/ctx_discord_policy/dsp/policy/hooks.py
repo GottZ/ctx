@@ -512,7 +512,7 @@ class _Requests:
         wrote = None if text is None else (hermes_api.visible_text(text).strip(), text)
         with self._lock:
             turn = self._turns.get(str(turn_id or ""))
-            if turn is not None and turn.waiting == str(request_id or ""):
+            if turn is not None and not turn.lost and turn.waiting == str(request_id or ""):
                 turn.wrote = wrote
 
     def came_back(self, turn_id: Any, text: str, request_id: Any = None) -> None:
@@ -522,9 +522,9 @@ class _Requests:
         with self._lock:
             turn = self._turns.get(str(turn_id or ""))
             if turn is not None and turn.waiting is not None and request_id in (None, turn.waiting):
-                turn.waiting = None
-                if request_id is None and turn.wrote is not None and turn.wrote[0] in ("", text.strip()):
-                    text = turn.wrote[1]
+                wrote, turn.waiting, turn.wrote = turn.wrote, None, None
+                if request_id is None and wrote is not None and wrote[0] in ("", text.strip()):
+                    text = wrote[1]
                 if text:
                     if turn.ends:                  # it came back whole: no answer begins with it and goes on
                         turn.texts.clear()

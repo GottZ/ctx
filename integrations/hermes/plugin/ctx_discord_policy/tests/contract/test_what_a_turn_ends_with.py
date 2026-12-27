@@ -69,15 +69,13 @@ def _a_members_turns(w, home, srv):
     _turn_tools(w, source, with_copy=True)
     store, agent = _member_agent(w, source, srv, home)
     gateway_says(w.runner)
-    with _profile_runtime_scope(home):
+    with contextlib.closing(store), contextlib.closing(agent), _profile_runtime_scope(home):
         tokens = set_session_vars(platform="discord", chat_id=str(source.chat_id), user_id=str(source.user_id), scope_id=GUILD,
                                   message_id="1")
         try:
             yield lambda text: agent.run_conversation(text, conversation_history=[], task_id="contract")["final_response"]
         finally:
             clear_session_vars(tokens)
-    agent.close()
-    store.close()
 
 
 def _two_turns(w, home, srv, rounds: int):
