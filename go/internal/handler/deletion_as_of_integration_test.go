@@ -134,8 +134,9 @@ func TestADeletionSaysWhatItsTimeLeft(t *testing.T) {
 		}
 	}
 	const purgeAll, purgeSome = "the purge of the scope", "the purge of a category"
-	// The scope has a block, a blob, a row that shows the block and two that show none, all
-	// of today, and three rows without a block in a file of the day, begun an hour after it.
+	// The scope has a block of the category and one of another, a blob, a row that shows the
+	// first block and two that show none, all of today, and three rows without a block in a
+	// file of the day, begun an hour after it.
 	for _, tc := range []struct {
 		name, at string
 		left     map[string]any // nil: nothing is said
@@ -147,8 +148,8 @@ func TestADeletionSaysWhatItsTimeLeft(t *testing.T) {
 		// After its last row, before it was begun: a call that took long can be in it.
 		{"call-archive-clear", "2026-12-11T00:30:00Z", map[string]any{"call_archive": 3.0, "cold_archives": 1.0}, 1},
 		{"call-archive-clear", "", nil, 1},
-		{purgeAll, "2020-01-01T00:00:00Z", map[string]any{"blocks": 1.0, "blobs": 1.0, "call_archive": 2.0, "cold_archives": 1.0}, 1},
-		{purgeAll, "2026-12-12T00:00:00Z", map[string]any{"blocks": 1.0, "blobs": 1.0, "call_archive": 2.0, "cold_archives": 0.0}, 1},
+		{purgeAll, "2020-01-01T00:00:00Z", map[string]any{"blocks": 2.0, "blobs": 1.0, "call_archive": 2.0, "cold_archives": 1.0}, 1},
+		{purgeAll, "2026-12-12T00:00:00Z", map[string]any{"blocks": 2.0, "blobs": 1.0, "call_archive": 2.0, "cold_archives": 0.0}, 1},
 		{purgeAll, "", nil, 1},
 		{purgeSome, "2020-01-01T00:00:00Z", map[string]any{"blocks": 1.0, "blobs": 0.0, "call_archive": 0.0, "cold_archives": 0.0}, 0},
 		{purgeSome, "", nil, 0},
@@ -172,6 +173,7 @@ func TestADeletionSaysWhatItsTimeLeft(t *testing.T) {
 			if err := pool.QueryRow(ctx, `INSERT INTO context_blocks (category, title, content, scope) VALUES ('learnings', 'dal', 'x', 'dal-x') RETURNING id::text`).Scan(&block); err != nil {
 				t.Fatal(err)
 			}
+			exec(`INSERT INTO context_blocks (category, title, content, scope) VALUES ('reference', 'dal', 'x', 'dal-x')`)
 			exec(`INSERT INTO context_blobs (category, title, filename, mime_type, data, file_size, scope) VALUES ('learnings', 'dal', 'f', 'text/plain', 'x', 1, 'dal-x')`)
 			exec(`INSERT INTO context_call_archive (created_at, pipeline, scopes, block_ids, stored_bytes) SELECT clock_timestamp(), 'pk', '{dal-x}', b.ids, 0 FROM (VALUES (NULL::uuid[]), (NULL), (ARRAY[$1::uuid])) AS b(ids)`, block)
 			testdb.PutColdFile(t, pool, testdb.ColdFile{Day: day, State: "cold", Scopes: map[string]map[string]int64{"dal-x": {tn.ID: 3}}, WithoutBlocks: 3})
@@ -216,5 +218,83 @@ func TestADeletionSaysWhatItsTimeLeft(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestWhatItsTimeLeftCannotBeCounted (L6 of the review of #929): the deletion stands, and
+// its answer says null of what it left, not a number that nobody has counted.
+func TestWhatItsTimeLeftCannotBeCounted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	call := asOfCall(t, NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil), &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})
+	var log bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	testdb.PutColdFile(t, pool, testdb.ColdFile{Day: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)}) // without one a purge asks no further
+	// The time that a file was begun is asked for by this count alone.
+	if _, err := pool.Exec(ctx, `ALTER TABLE context_call_archive_cold RENAME COLUMN packed_at TO not_there`); err != nil {
+		t.Fatal(err)
+	}
+	for action, data := range map[string]map[string]any{
+		"call-archive-clear": {"scope": "dan-x"},
+		"purge":              {"scope": "dan-x", "confirm_blocks": 0},
+		"tenant-delete":      {},
+	} {
+		t.Run(action, func(t *testing.T) {
+			tn, err := store.CreateTenant(ctx, pool, "dan", "dan")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.PruneTenant(ctx, pool, tn.ID, store.AuditStamp{}) })
+			if _, err := store.AssignTenantScope(ctx, pool, tn.ID, "dan-x", nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes, stored_bytes) VALUES (clock_timestamp(), 'pk', '{dan-x}', 0)`); err != nil {
+				t.Fatal(err)
+			}
+			data["as_of"] = time.Now()
+			log.Reset()
+			code, body := call(action, tn.ID, data)
+			left, said := body["left_by_as_of"]
+			if code != http.StatusOK || !said || left != nil {
+				t.Errorf("%d, left_by_as_of %v (there: %v), want null: %v", code, left, said, body)
+			}
+			if !strings.Contains(log.String(), "what a deletion left for the time it was given could not be counted") {
+				t.Errorf("no warning: %s", log.String())
+			}
+			var rows int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive WHERE scopes = '{dan-x}'`).Scan(&rows); err != nil || rows != 0 {
+				t.Errorf("%d rows are left, %v", rows, err)
+			}
+		})
+	}
+}
+
+// TestAClearOfATenantWithoutAScope (L4 of the review of #929): there was nothing to count,
+// and nothing is left. null would say that it could not be counted.
+func TestAClearOfATenantWithoutAScope(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	call := asOfCall(t, NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil), &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})
+	tn, err := store.CreateTenant(ctx, pool, "dao", "dao")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []string{"", "2020-01-01T00:00:00Z"} {
+		data := map[string]any{"tenant_id": tn.ID}
+		want := map[string]any{"success": true, "action": "call-archive-clear", "scopes": nil, "deleted": 0.0, "cold_archives": map[string]any{"matched": 0.0, "pending": 0.0, "unpublished": 0.0}}
+		if at != "" {
+			data["as_of"], want["left_by_as_of"] = at, map[string]any{"call_archive": 0.0, "cold_archives": 0.0}
+		}
+		if code, body := call("call-archive-clear", "", data); code != http.StatusOK || !reflect.DeepEqual(body, want) {
+			t.Errorf("up to %q: %d %v, want %v", at, code, body, want)
+		}
 	}
 }

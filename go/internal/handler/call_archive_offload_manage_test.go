@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -103,5 +104,18 @@ func TestCallArchiveOffload(t *testing.T) {
 	err = errors.New("the database is gone")
 	if code, body := call(server, good); code != http.StatusInternalServerError || strings.Contains(body["error"].(string), "database is gone") {
 		t.Errorf("a failure: %d %v, want 500 without the text", code, body)
+	}
+	// Of a day that is owed a file the answer says so, and the log has the cause as ever.
+	var log bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(before)
+	err = &cold.StaysError{Err: err}
+	code, body := call(server, good)
+	if says, _ := body["error"].(string); code != http.StatusInternalServerError || !strings.Contains(says, "The day stays in the table until a file of it has been checked") || !strings.Contains(says, "the log says why") || strings.Contains(says, "database is gone") {
+		t.Errorf("a failure of a day that stays: %d %v", code, body)
+	}
+	if line := log.String(); !strings.Contains(line, "level=ERROR") || !strings.Contains(line, "the database is gone") || !strings.Contains(line, "request_id") {
+		t.Errorf("the log: %s", line)
 	}
 }

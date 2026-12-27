@@ -150,7 +150,8 @@ type Worker struct {
 const stderrTail = 4096
 
 // Pack packs day. It does not end with ctx: whoever asked may be gone, and the
-// work of a minute is still worth having. Ctx's values go along.
+// work of a minute is still worth having. Ctx's values go along. A failure is a
+// StaysError once the day is owed a file.
 func (w *Worker) Pack(ctx context.Context, day time.Time) (*Result, error) {
 	q := Request{Day: day}
 	if w.Pool != nil {
@@ -161,7 +162,12 @@ func (w *Worker) Pack(ctx context.Context, day time.Time) (*Result, error) {
 			return nil, err
 		}
 	}
-	return result(w.run(ctx, q))
+	res, err := result(w.run(ctx, q))
+	var no *Refusal
+	if q.owed && err != nil && !errors.As(err, &no) {
+		err = &StaysError{err}
+	}
+	return res, err
 }
 
 // Drop takes the packed day out of the table, as Pack packs it.

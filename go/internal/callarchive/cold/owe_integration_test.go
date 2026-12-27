@@ -5,6 +5,8 @@ package cold
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,7 +79,7 @@ func TestADayThatWasToBePackedStays(t *testing.T) {
 			}
 			_, err := Pack(ctx, o, packDay)
 			var no *Refusal
-			if err == nil || errors.As(err, &no) != strings.HasSuffix(err.Error(), dayStays) {
+			if err == nil || errors.As(err, &no) != strings.HasSuffix(err.Error(), DayStays) {
 				t.Errorf("the answer: %v", err)
 			}
 			if got := f.catalog(t); !slices.Equal(got, []string{"archive p1 g0 packing rows=?"}) || len(f.files(t)) != 0 {
@@ -104,15 +106,31 @@ func TestADayStaysThoughItsPackingDoesNotStart(t *testing.T) {
 	f := newPackFixture(t)
 	f.seed(t, 4)
 	w := &Worker{Argv: []string{filepath.Join(f.dir, "nope")}, Pool: f.pool, Life: ctx, Watch: &Watch{}}
-	if _, err := w.Pack(ctx, packDay); err == nil || !strings.Contains(err.Error(), "the packing process") {
+	var stays *StaysError
+	if _, err := w.Pack(ctx, packDay); !errors.As(err, &stays) || !strings.Contains(err.Error(), "the packing process") || !errors.Is(err, fs.ErrNotExist) || !strings.HasSuffix(err.Error(), DayStays) {
 		t.Errorf("a process that does not start: %v", err)
+	}
+	f.takeOwed(t, 1)
+	w.Argv = []string{os.Args[0], "-test.run=^TestWorkerChild$"}
+	t.Setenv("WORKER_CHILD", "fail") // as over a disk that is gone
+	if _, err := w.Pack(ctx, packDay); !errors.As(err, &stays) || !strings.Contains(err.Error(), "the reason") {
+		t.Errorf("a process that fails: %v", err)
+	}
+	f.takeOwed(t, 1)
+	// Of a day that is owed nothing it is not said, and a refusal says it itself.
+	if _, err := w.Pack(ctx, packDay.AddDate(0, 0, -9)); err == nil || errors.As(err, &stays) {
+		t.Errorf("a day that is not there: %v", err)
+	}
+	t.Setenv("WORKER_CHILD", "refuse")
+	if _, err := w.Pack(ctx, packDay); err == nil || errors.As(err, &stays) {
+		t.Errorf("a refusal: %v", err)
 	}
 	f.takeOwed(t, 1)
 
 	run := &callarchive.SilentRun{Since: time.Now(), Doing: "sync", File: "f"}
 	w.Watch.enter(run)
 	_, err := w.Pack(ctx, packDay)
-	if !errors.Is(err, record.ErrSilent) || !strings.Contains(err.Error(), "in its call to sync f: ") || !strings.HasSuffix(err.Error(), "was not begun: ask again when it moves again or has ended. "+dayStays) {
+	if !errors.Is(err, record.ErrSilent) || !strings.Contains(err.Error(), "in its call to sync f: ") || !strings.HasSuffix(err.Error(), "was not begun: ask again when it moves again or has ended. "+DayStays) {
 		t.Errorf("behind a silent run: %v", err)
 	}
 	f.takeOwed(t, 1)
@@ -144,6 +162,42 @@ func TestADayStaysThoughItsPackingDoesNotStart(t *testing.T) {
 		t.Errorf("a caller who is gone: %v", err)
 	}
 	f.takeOwed(t, 1)
+}
+
+// TestADayWithoutARowIsEntered (L3 of the review of #934): a row of a day can still be on
+// its way when somebody asks for the day to be packed. So a day that has none is entered as
+// well. Nothing names it while it has none, and it goes with its chunk. If a row comes, the
+// day is owed a file, as if the row had been there.
+func TestADayWithoutARowIsEntered(t *testing.T) {
+	for _, comes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a row comes: %v", comes), func(t *testing.T) {
+			f := newPackFixture(t)
+			f.exec(t, `DELETE FROM context_call_archive WHERE id = $1::uuid`, f.row(t, packDay, 1))
+			f.row(t, packDay.AddDate(0, 0, 10), 1)
+			_, err := Pack(context.Background(), f.options(testHooks{}), packDay)
+			var no *Refusal
+			if !errors.As(err, &no) || !strings.HasSuffix(err.Error(), "the table has no rows of 2026-12-10") {
+				t.Fatalf("a day without a row: %v", err)
+			}
+			if s := f.janitor(t, true, record.Policy{}); len(s.OwedDays) != 0 {
+				t.Errorf("a day without a row is named: %+v", s.OwedDays)
+			}
+			if !comes {
+				if s := f.janitor(t, true, due(t)["by age"]); s.DaysKept != 0 || s.ChunksDropped != 1 {
+					t.Errorf("%+v", s)
+				}
+				f.nothingPacked(t)
+				return
+			}
+			ids := []string{f.row(t, packDay, 1)}
+			for how, p := range due(t) {
+				if s := f.janitor(t, true, p); s.DaysKept != 1 || len(s.OwedDays) != 1 || !slices.Equal(f.dayIDs(t), ids) {
+					t.Fatalf("%s: %d rows are in the table, %+v", how, len(f.dayIDs(t)), s)
+				}
+			}
+			f.throughAFile(t, due(t)["by age"], ids)
+		})
+	}
 }
 
 // TestTheEntryOfADayEndsWithTheServer: the database holds the entry up, and the server shuts
