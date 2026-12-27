@@ -7,11 +7,13 @@ import itertools
 import os
 import shutil
 import sqlite3
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import exchange, filetree
+from ctx_handover.engine import companions, exchange, filetree
 from ctx_handover.engine.errors import ConflictError
 from ctx_handover.tests.unit.E import test_programs_that_stay
 from ctx_handover.tests.unit.E.test_another_kind import _Kinds, no_fork
@@ -46,15 +48,17 @@ def _names(pair) -> str:
     )
 
 
-def _reused(snap: dict, path: Path, of: str) -> dict:
+def _reused(snap: dict, path: Path, of: str, *, made: bool = True) -> dict:
     """The file system has given ``path`` the inode of a file that is gone: of the one that was ``staged`` for it, or of
-    the one that lay there ``before``."""
+    the one that lay there ``before``. ``made`` False: one that does not say when a file was made."""
     if os.path.lexists(path):
         (state,) = [item["state"] for item in snap["items"]]
+        if not made:
+            state.pop("made", None)
         at = [final for _, final in state["staged"]].index(str(path))
         rows, where = (state["staged_meta"], 0) if of == "staged" else (state["expect"], 3)
         row = rows[at] if of == "staged" else next(row for row in rows if row[0] == str(path))
-        row[where] = path.stat().st_ino
+        row[where] = path.lstat().st_ino
     return snap
 
 
@@ -150,12 +154,60 @@ def test_what_is_a_copy_of_a_file(tmp_path):
     shutil.copy2(file, copy)
     link.symlink_to("file")
     st, at = file.stat(), link.lstat()
-    meta = st.st_ino, st.st_size, st.st_mtime_ns, filetree.sha256_file(file)
-    assert filetree._ours(copy, meta) and filetree._ours(file, meta)
-    assert not filetree._ours(copy, (*meta[:3], "another")) and not filetree._ours(copy, (0, 4, 1, meta[3]))
-    assert not filetree._ours(tmp_path, meta) and not filetree._ours(tmp_path / "gone", meta)
-    assert filetree._ours(link, (0, 4, at.st_mtime_ns, "file"))
-    assert not filetree._ours(link, (0, 4, at.st_mtime_ns, "copy")) and not filetree._ours(link, (0, 4, 1, "file"))
+    meta = st.st_ino, st.st_size, st.st_mtime_ns, filetree.sha256_file(file), 0
+    assert filetree._copy_of(copy, meta) and filetree._copy_of(file, meta)
+    assert not filetree._copy_of(copy, (*meta[:3], "another", 0)) and not filetree._copy_of(copy, (0, 4, 1, *meta[3:]))
+    assert not filetree._copy_of(tmp_path, meta) and not filetree._copy_of(tmp_path / "gone", meta)
+    there = (0, at.st_size, at.st_mtime_ns)
+    assert filetree._copy_of(link, (*there, "file", 0)) and not filetree._copy_of(link, (*there, "copy", 0))
+    assert not filetree._copy_of(link, (0, at.st_size, 1, "file", 0))
+
+
+def test_which_file_is_the_one_of_the_step(tmp_path, monkeypatch):
+    """Its inode, the time it was made, and what is in it, whatever its time is by now. A link: where it leads."""
+    file, copy, link = tmp_path / "file", tmp_path / "copy", tmp_path / "link"
+    file.write_text("text")
+    link.symlink_to("file")
+    st, since = file.stat(), companions.made(file)
+    meta = st.st_ino, st.st_size, st.st_mtime_ns, filetree.sha256_file(file), since
+    shutil.copy2(file, copy)
+    assert filetree._ours(file, meta) and filetree._ours(file, (*meta[:4], 0))
+    assert not filetree._ours(copy, meta) and filetree._ours(copy, meta, copy=True)
+    assert not filetree._ours(copy, (*meta[:4], 0))
+    os.rename(file, tmp_path / "moved")
+    os.link(tmp_path / "moved", file)
+    os.utime(file, ns=(1, 1))
+    file.chmod(0o755)
+    assert companions.made(file) == since and filetree._ours(file, meta)  # nothing of that makes another file of it
+    if since:
+        assert not filetree._ours(file, (*meta[:4], since - 1)) and not filetree._itself(file, (*meta[:4], since - 1))
+    file.write_text("tex.")  # in place, and then with its time from before
+    assert filetree._itself(file, meta) and not filetree._ours(file, meta) and not filetree._ours(file, meta, copy=True)
+    os.utime(file, ns=(1, st.st_mtime_ns))
+    assert not filetree._ours(file, meta)
+    of = link.lstat()
+    mine = of.st_ino, of.st_size, of.st_mtime_ns
+    for copied in (False, True):
+        assert filetree._ours(link, (*mine, "file", 0), copy=copied)
+        assert not filetree._ours(link, (*mine, "copy", 0), copy=copied)
+    assert filetree._ours(tmp_path / "gone", None) and not filetree._ours(tmp_path / "gone", meta)
+    monkeypatch.setattr(companions, "made", lambda path: 0)  # the system does not say it any more
+    assert filetree._itself(file, (*meta[:4], 1)) and not filetree._itself(copy, (*meta[:4], 1))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the inode of a file that is gone goes to the next one on Linux")
+def test_a_new_file_was_made_later(tmp_path):
+    file = tmp_path / "file"
+    file.write_text("text")
+    os.utime(file, ns=(1, 1))
+    first = companions.made(file)
+    if not first:
+        pytest.skip("this file system or C library does not say it")
+    assert first > 1 and first == companions.made(os.fsencode(file))
+    file.unlink()
+    time.sleep(0.05)
+    file.symlink_to("nowhere")
+    assert companions.made(file) > first and companions.made(tmp_path / "gone") == 0
 
 
 @no_fork
@@ -215,41 +267,98 @@ def test_a_return_goes_on_when_the_log_has_the_inode_of_the_one_before(trip, tmp
 
 
 def test_who_has_put_a_file_there(tmp_path):
-    """The staged name, whether it was dropped, the record of the moves and the inodes tell it, not only the content."""
+    """The staged name, whether it was dropped, the record of the moves, the inodes and the database beside a log tell
+    it, not only the content."""
     dest, staging = tmp_path / "proj", tmp_path / "tree-backup/w0"
     dest.mkdir()
     staging.mkdir(parents=True)
+    metas: dict[str, tuple] = {}
 
-    def there(name: str, *, record: bool = True, ino: int | None = None) -> bool:
+    def there(name: str, *, record: bool = True) -> bool:
         state = filetree.TreeApplyState(
             dest=dest,
             mode=filetree.DestMode.UPDATE,
             partial=None,
-            staged=(),
+            staged=tuple((dest / f".{name}.ctxh-000000", dest / name) for name in metas),
             backups=(),
             removed=(),
+            staged_meta=tuple(meta[:4] for meta in metas.values()),
+            made=tuple(meta[4] for meta in metas.values()),
             record=staging.with_name(".w0.begun") if record else None,
         )
-        temp = dest / f".{name}.ctxh-000000"
-        return filetree._put_there(
-            state, dest / name, temp, temp.stat().st_ino if ino is None and temp.exists() else ino
-        )
+        known = filetree._metas(state)
+        beside = filetree._beside_database(state, known)
+        return filetree._put_there(state, dest / name, dest / f".{name}.ctxh-000000", known.get(dest / name), beside)
 
     for name in ("app.db", "app.db-wal"):
-        (dest / name).write_text("text")
-        assert there(name)  # its staged name is gone
-        shutil.copy2(dest / name, dest / f".{name}.ctxh-000000")
-    assert not there("app.db") and there("app.db", ino=1)  # two names of one file, copied with the project
+        (dest / name).write_text(name)
+        metas[name] = _what_it_is(dest / name)
+    assert there("app.db") and there("app.db-wal")  # their staged names are gone
+    for name in ("app.db", "app.db-wal"):
+        os.link(dest / name, dest / f".{name}.ctxh-000000")
+    assert there("app.db") and there("app.db-wal")  # they have both names
+    _made_anew(dest / "app.db-wal")
     assert there("app.db-wal", record=False) and not there("app.db-wal")
     exchange.claim(os.fsencode(staging.with_name(".w0.begun")), os.fsencode(dest), [b"app.db", b"app.db-wal"])
-    assert there("app.db-wal") and not there("app.db")
+    assert there("app.db-wal")  # its database has not followed
     (dest / ".app.db-wal.ctxh-000000").write_text("a program wrote to it")
-    assert not there("app.db-wal") and not there("app.db-wal", ino=1)
+    assert not there("app.db-wal")
     for name in ("app.db", "app.db-wal"):
         (dest / f".{name}.ctxh-000000").unlink()
+    assert there("app.db") and there("app.db-wal")  # a copy, beside the database that came with it
+    os.utime(dest / "app.db-wal", ns=(1, 1))
+    assert not there("app.db-wal")
+    os.utime(dest / "app.db-wal", ns=(1, metas["app.db-wal"][2]))
+    os.rename(dest / "app.db", tmp_path / "away")
+    assert not there("app.db-wal")  # a copy, and nothing shows whose it is
+    shutil.copy2(tmp_path / "away", dest / "app.db")
+    assert not there("app.db") and not there("app.db-wal")  # the same database, brought here by somebody
+    metas["app.db-wal"] = _what_it_is(dest / "app.db-wal")
+    assert not there("app.db-wal")  # that one needs its log, wherever the log came from
+    (dest / "app.db").write_text("another database")
+    assert there("app.db-wal")
+    os.replace(tmp_path / "away", dest / "app.db")
+    assert there("app.db") and there("app.db-wal")
     staging.with_name(".w0.ended").touch()  # they were dropped
-    assert not there("app.db") and not there("app.db-wal", ino=1)
-    assert not there("app.db", ino=(dest / "app.db").stat().st_ino) and there("app.db", record=False)
+    assert not there("app.db") and not there("app.db-wal")
+    assert there("app.db", record=False)
+
+
+def test_a_store_is_the_one_of_the_step_as_a_whole(tmp_path):
+    """More than one of its files can say which version is the current one, and all of them have to be the step's."""
+    dest = tmp_path / "proj"
+    dest.mkdir()
+    names = "CURRENT", (marker := "marker.manifest.000001.MANIFEST-000002"), "000003.log"
+    for name in names:
+        (dest / name).write_text("MANIFEST-000002\n")
+    metas = {dest / name: _what_it_is(dest / name) for name in names}
+    state = filetree.TreeApplyState(
+        dest=dest,
+        mode=filetree.DestMode.UPDATE,
+        partial=None,
+        staged=tuple((dest / f".{name}.ctxh-000000", dest / name) for name in names),
+        backups=(),
+        removed=(),
+    )
+    log = dest / "000003.log"
+    assert filetree._beside_database(state, metas) == {log: True}
+    _made_anew(dest / marker)
+    assert filetree._beside_database(state, metas) == {log: False}  # like it, and somebody has put it there
+    (dest / marker).write_text("another")
+    assert filetree._beside_database(state, metas) == {}  # not theirs, and not the one of the step
+    _made_anew(dest / "CURRENT")
+    assert filetree._beside_database(state, metas) == {log: False}
+
+
+def _what_it_is(file: Path) -> tuple:
+    st = file.lstat()
+    return st.st_ino, st.st_size, st.st_mtime_ns, filetree.sha256_file(file), companions.made(file)
+
+
+def _made_anew(file: Path) -> None:
+    """A copy with its time takes its place."""
+    shutil.copy2(file, file.with_name("copy"))
+    os.replace(file.with_name("copy"), file)
 
 
 @pytest.mark.parametrize(
@@ -276,7 +385,7 @@ def test_the_same_files_brought_here_in_another_way_stay(trip, tmp_path, monkeyp
         for _ in range(2):
             assert _run(monkeypatch, disk, inverse) is None
             assert all((t.a / name).read_bytes() == (t.b / name).read_bytes() for name in some), some
-        snap = _reused(txn.snapshot(), t.a / some[-1], "staged")
+        snap = _reused(txn.snapshot(), t.a / some[-1], "staged", made=False)
         assert _again(monkeypatch, disk, t, snap, txn.staging) is None and (t.a / some[-1]).exists()
 
 

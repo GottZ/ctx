@@ -202,6 +202,26 @@ def stamp(path: str | bytes | os.PathLike) -> Stamp | None:
     return None
 
 
+def made(path: str | bytes | os.PathLike) -> int:
+    """When a file, or a link, was made, in ns. Linux gives the inode of a file that is gone to the next one, on ext4 at
+    once; this time tells the two apart, and no move, no second name and no program that writes to the file changes it.
+    0: the file system does not say it, or the system gives no inode away again (NTFS, APFS; and NTFS gives a file that
+    takes the name of another one the time of that one)."""
+    if sys.platform != "linux":
+        return 0
+    try:
+        import ctypes
+
+        statx = ctypes.CDLL(None).statx
+    except (ImportError, AttributeError, OSError, TypeError):
+        return 0
+    buf, birth = ctypes.create_string_buffer(256), 0x800  # AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_BTIME; stx_btime at 80
+    if statx(-100, os.fsencode(path), 0x100, birth, buf) or not struct.unpack_from("I", buf)[0] & birth:
+        return 0
+    seconds, ns = struct.unpack_from("qI", buf, 80)
+    return seconds * 10**9 + ns
+
+
 def stamps(root: str | os.PathLike, paths: Iterable[bytes]) -> set[Stamp | None]:
     """Of everything that lies beside ``paths`` now: what ``strangers`` takes for known afterwards."""
     base = os.fsencode(root)

@@ -287,9 +287,22 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   folder you moved. The same mark, and nothing is changed, when you committed, checked out another branch or started a
   merge in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the
   files (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and
-  `/handover gc --job <id> --force` deletes them, or says which it could not delete. In a folder
-  without git a file with the size, the time and the content of the one that the return put there counts as that one,
-  also when you have replaced it by such a copy since.
+  `/handover gc --job <id> --force` deletes them, or says which it could not delete.
+- **What an undo takes back in a folder without git** is what it can show to be the file the return put there: the very
+  same file, by its inode and, where the file system says it, by the time it was made, with what came in it. The log of
+  a database also counts as a copy, beside the database that came with it (a disk that cannot give a file two names).
+  Any other file stays, also one that holds the same: brought here from the other machine by yourself, replaced by a
+  copy of itself (`cp -p`, a restored backup), or all of them when the project was copied as a whole. Where the return
+  had replaced a file the undo stops then, and names yours and the one from before: move yours away and try again. A
+  project that was copied as a whole can need that a few times, one file after the other. Where there was none before
+  the undo does not stop, except when that file belongs to a database that has to go back (`app.db-wal` beside
+  `app.db`): it names it, and you move it away. Every other new one stays, a warning names it when it holds what came,
+  and you can delete it.
+  When the backup of a replaced file is gone the file that came stays, and a warning says that too. Two files cannot be
+  told apart when they hold the same, have the same inode one after the other, and the file system does not say when
+  they were made (some network disks): then a new one of yours counts as the one that came.
+- **Single files beside the project, and files of the Hermes folder,** need a disk that can give a file two names. On
+  another one the handover fails there with the error of the system (for example `PermissionError`), and replaces nothing.
 - **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
   in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
   `.app.db.ctxh-part`, `..app.db.ctxh-copy.ctxh-part` and `..app.db.ctxh-moved.ctxh-part`. In a folder without git every
@@ -302,7 +315,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   another file.)
   A file that gets such a name while the return runs stops it and stays. One instant is left: when the plugin has seen
   that a name is free, or has just made an empty file there for a copy, a file that gets the name before its next step
-  is replaced. On a disk that cannot give a file two names the same goes for every file that gets its place. A program
+  is replaced. On a disk that cannot give a file two names the same goes for every file that gets its place, also when
+  the program that makes one there insists on a new file. A program
   that has a file open that came with the return can go on writing to it when it has left its place. The undo looks at
   its end and names the file then; what is written after that is not kept.
   After a stop the plugin cannot tell for sure whose a file with such a name is, because its own may be there. It

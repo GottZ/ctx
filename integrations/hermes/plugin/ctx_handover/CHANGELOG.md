@@ -7,14 +7,27 @@
   as a copy, and took its own copy for one that a program had made since. Every try to take the return back stopped,
   and said that the database was changed after the handover had put it there. When there was no database of that name
   before the return, the undo said that all was done, and left it in the project. The plugin now knows such a copy by
-  its size, its time and its content, all three. A log that you or a program changed or made anew differs in one of
-  them, an empty one in its time: it stays, as before.
+  the database that came with it, and by its size, its time and its content, all three. A log that you or a program
+  changed or made anew differs in one of them, an empty one in its time: it stays, as before.
 - On such a disk Hermes could be stopped in the moment in which any file, not only a database, got its place. An empty
   file stayed there, and the undo took it for yours. No such file is made any more.
-- A file that came with the return and that you replaced by a copy of itself with the same time (`cp -p`, a restored
-  backup) counts as the file that came: taking the return back takes it back too. Before, the undo stopped at it.
-- Files that you copied here from the other machine yourself, with their time, are not taken for those of the return.
-  When a return was refused because they lay there, the undo took the log of a database among them away.
+- **Taking a return back takes only what the return put there.** In a folder without git a file that holds the same is
+  not enough: files that you copied here from the other machine yourself stay, with their time too, also when what the
+  return had prepared went away with the folder you replaced (`rsync -a --delete`, or `rm -r` and `cp -a`), and whether
+  the return had begun or was stopped. When a return was refused because they lay there, the undo took the log of a
+  database among them away.
+- A file, or a link, that you made where a file of the return had been is not taken for that one when the file system
+  gives it the same inode (ext4 does so at once). A link was, wherever it leads, and a file with the same size and time.
+  The undo now goes by the time a file was made too, where the file system says it, and reads what is in the files
+  before it takes them back: a change that kept the size and the time is noticed.
+- **When the undo stops at a file and how you go on:** where the return had replaced a file, and another one lies there
+  now that is not known to be the one that came, the message names it and says where the file from before is. That can
+  be a copy of the very same file (`cp -p`, a restored backup, a project that was copied as a whole). Move it away and
+  try again: the file from before goes back. A new file does not stop the undo, except when it belongs to a database
+  that has to go back: the message names it then, and you move it away. Every other one stays, and a warning names it
+  when it holds what came: delete it if you do not want it.
+- When somebody has deleted the backup of a file the return replaced, the undo leaves the file that came, and a warning
+  says so. It said nothing.
 - A log that differed from the one here only in its permissions could stop the undo at every try when Hermes had been
   stopped in it. This was the case when the project and the Hermes folder are on two disks.
 - **When a file you made after a stop has become the log of a database, the message names it where it lies**, in a

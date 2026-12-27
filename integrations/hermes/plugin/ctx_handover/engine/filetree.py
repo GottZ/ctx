@@ -126,7 +126,10 @@ class TreeApplyState:
     """The inode of ``dest`` (update mode; 0: not known): another folder of that name is not the one that was prepared
     (``_refuse_moved``)."""
     contents: tuple[str, ...] = ()
-    """What each of ``expect`` holds (sha256, or where a link leads). None there: prepared by 0.1.19 or older."""
+    """What each of ``expect`` holds (sha256, or where a link leads). Empty: prepared by 0.1.19 or older, or nothing is
+    replaced."""
+    made: tuple[int, ...] = ()
+    """When each of ``staged_meta`` was made (``companions.made``). Empty: prepared by 0.1.19 or older."""
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1114,6 +1117,7 @@ def prepare_update(
     staging.mkdir(parents=True, exist_ok=True, mode=0o700)
     staged: list[tuple[Path, Path]] = []
     staged_meta: list[tuple[int, int, int, str]] = []
+    made: list[int] = []
     backups: list[tuple[Path, Path]] = []
     removed: list[Path] = []
     expect: list[tuple[Path, int, int, int]] = []
@@ -1164,6 +1168,7 @@ def prepare_update(
                 new_fp[c.key] = ["symlink", 0, 0, c.entry["target"]]
                 st_t = os.lstat(temp)
                 staged_meta.append((st_t.st_ino, st_t.st_size, st_t.st_mtime_ns, c.entry["target"]))
+            made.append(companions.made(temp))
             staged.append((temp, final))
             if os.path.lexists(final):
                 goes(c.rel)
@@ -1202,6 +1207,7 @@ def prepare_update(
         record=staging.with_name(f".{staging.name}.begun"),
         folder=os.lstat(dest).st_ino,
         contents=tuple(contents),
+        made=tuple(made),
         warnings=(*refused_warnings(dest, skipped), *kept_warnings(dest, kept)),
     )
 
@@ -1258,8 +1264,9 @@ def _move(src: Path, dst: Path, expected: tuple[int, int, int] | None = None) ->
 _NO_HARDLINK = frozenset(
     e for e in (errno.EPERM, errno.EMLINK, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", None), errno.ENOSYS) if e
 )
-_Meta = tuple[int, int, int, str]
-"""What a file of this step is: its inode, size and time, and what it holds (sha256, or where a link leads)."""
+_Meta = tuple[int, int, int, str, int]
+"""What a file of this step is: its inode, size and time, what it holds (sha256, or where a link leads), and when it was
+made (``companions.made``; 0: not known)."""
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -1285,8 +1292,9 @@ def _changed(final: Path) -> ConflictError:
 def _swap_in(temp: Path, final: Path) -> None:
     """Put the staged ``temp`` at ``final`` only while nothing is there (H10): a hard link (fails on an existing
     name), then the staged name goes; a file system without hard links gets a look and a rename. (Not an empty file
-    that keeps the place for it: what a program does between two calls is lost with one too, and a step that dies there
-    leaves it.) Something at ``final`` ⇒ ``ConflictError(kind=foreign)`` — unless it is the staged file itself, linked
+    that keeps the place for it: a step that dies there leaves it, and what a program writes to it between the two calls
+    is lost with one too. Only a program that insists on a new file, ``O_EXCL``, was told so by one, and is not now.)
+    Something at ``final`` ⇒ ``ConflictError(kind=foreign)`` — unless it is the staged file itself, linked
     by a run of this step that died before removing the staged name (contract X11)."""
     try:
         os.link(temp, final, follow_symlinks=False)
@@ -1308,9 +1316,8 @@ def _copy_of(final: Path, meta: _Meta) -> bool:
     a log gets to its place as one (``exchange``), and from another disk every file does: it has an inode of its own,
     but the size, the time and what is in it are those of the file. What somebody has written to, or made anew, differs
     in one of the three; an empty file only in its time, so that one has to be the same whatever is in it."""
-    _, size, mtime_ns, digest = meta
     now = companions.stamp(final)
-    return now is not None and now[:2] == (size, mtime_ns) and _holds(final, digest)
+    return now is not None and now[:2] == meta[1:3] and _holds(final, meta[3])
 
 
 def _holds(final: Path, what: str) -> bool:
@@ -1320,24 +1327,33 @@ def _holds(final: Path, what: str) -> bool:
     return final.is_file() and sha256_file(final) == what
 
 
-def _ours(final: Path, meta: _Meta | None, *, copy: bool = False) -> bool:
-    """Does ``final`` still hold the file this step swapped in: that one (same inode; for a file also its content), or
-    its copy (``_copy_of``)? A state without ``staged_meta`` (older snapshot) cannot tell and answers True. ``copy``:
-    it is a copy of it in any case, and only its content is asked for."""
+def _itself(path: Path, meta: _Meta) -> bool:
+    """Is it the file ``meta`` itself, whatever its name is, and whatever a program has written to it? Its inode alone
+    does not say it: the next file gets that of one that is gone. Where nobody knows when they were made, two files that
+    hold the same cannot be told apart."""
+    now = companions.stamp(path)
+    return now is not None and now[2] == meta[0] and (not meta[4] or companions.made(path) in (0, meta[4]))
+
+
+def _ours(path: Path, meta: _Meta | None, *, copy: bool = False) -> bool:
+    """Is it the file of this step (``_itself``), and is in it, or does the link lead to, what the step has put there? A
+    state without ``staged_meta`` (older snapshot) cannot tell and answers True. ``copy``: the caller knows where the
+    file came from, and only asks whether somebody has written to it: its size and its time say that too."""
     if meta is None:
         return True
-    ino, size, mtime_ns, digest = meta
-    try:
-        st = os.lstat(final)
-    except OSError:
+    now = companions.stamp(path)
+    if now is None or not (copy or _itself(path, meta)):
         return False
-    if st.st_ino != ino and not copy:
-        return _copy_of(final, meta)
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if not stat.S_ISREG(st.st_mode):
-        return False
-    return (st.st_size, st.st_mtime_ns) == (size, mtime_ns) or (st.st_size == size and sha256_file(final) == digest)
+    if copy and now[:2] == meta[1:3] and not path.is_symlink():
+        return path.is_file()
+    return now[0] == meta[1] and _holds(path, meta[3])
+
+
+def _metas(state: TreeApplyState) -> dict[Path, _Meta]:
+    """What is known of the staged files, by their places."""
+    made = state.made or (0,) * len(state.staged_meta)
+    rows = zip(state.staged, state.staged_meta, made, strict=False)
+    return {final: (*meta, since) for (_, final), meta, since in rows}
 
 
 def _ended(state: TreeApplyState) -> Path | None:
@@ -1345,36 +1361,58 @@ def _ended(state: TreeApplyState) -> Path | None:
     return state.record.with_suffix(".ended") if state.record is not None else None
 
 
-def _put_there(state: TreeApplyState, final: Path, temp: Path, ino: int | None) -> bool:
-    """Can what lies at ``final`` be there because of this step? ``ino``: the inode of the file staged as ``temp``. That
-    name is gone then, and not because it was dropped, or both are names of one file, or were before the project was
-    copied with all that is in it: then the staged one has another inode too. A log is there as a copy as well while its
-    database has not followed (``exchange.put``), and as long as that can be so its place is on record
-    (``exchange.claim``). Else somebody has put it there, whatever is in it, and whatever its inode is (a file system
-    gives that of a file that is gone to the next one): the same files brought here in another way are not the step's.
-    """
-    if not os.path.lexists(temp):
-        ended = _ended(state)
-        return ended is None or not ended.exists()
-    if _identity(temp) == _identity(final):
-        return True
-    if not exchange.same(temp, final):
+def _dropped(state: TreeApplyState) -> bool:
+    ended = _ended(state)
+    return ended is not None and ended.exists()
+
+
+def _beside_database(state: TreeApplyState, metas: Mapping[Path, _Meta]) -> dict[Path, bool]:
+    """The logs of this step beside which their database lies. True: it is the one of the step, the file that arrived
+    with them or the one from here that made way for them (``held``). False: it holds the same, and somebody else has
+    put it there. Not the logs beside which none lies, or another one (``_opened``)."""
+    stay = {final: (size, mtime, ino) for final, size, mtime, ino in state.partners}
+    known = {final: meta for final, meta in _from_here(state).items() if final in stay} | metas
+    group = _groups(state, known)
+    found: dict[companions.Group, set[bool | None]] = {}
+    for final, one in group.items():
+        if companions.order(_rel(state, final)) and (now := companions.stamp(final)) is not None:
+            its = _itself(final, metas[final]) if final in metas else now == stay[final]
+            found.setdefault(one, set()).add(its or (False if _copy_of(final, known[final]) else None))
+    whose = {one: False not in some for one, some in found.items() if some == {True} or False in some}
+    return {f: whose[one] for f, one in group.items() if one in whose and not companions.order(_rel(state, f))}
+
+
+def _put_there(state: TreeApplyState, final: Path, temp: Path, new: _Meta | None, beside: Mapping[Path, bool]) -> bool:
+    """Is what lies at ``final`` there because of this step? Something has to show it, and that it holds the same as the
+    file that was staged as ``temp`` does not: the same files brought here in another way are not the step's. A file
+    keeps its inode on its way (``_swap_in``, ``exchange.place``): it has both names, or it is that file (``_itself``)
+    and has lost the staged name, and not because that was dropped. Only a log gets there as a copy (``exchange.put``):
+    while its database has not followed the staged name is there too, and its place is on record (``exchange.claim``);
+    then its database shows it (``beside``: ``_beside_database``). And it never goes from beside a database like its own
+    that somebody else has put there: that one needs it, wherever it came from."""
+    rel = _rel(state, final)
+    log, named = not companions.order(rel), os.path.lexists(temp)
+    if log and not beside.get(final, True):
         return False
-    rel, copied = _rel(state, final), ino is not None and os.lstat(temp).st_ino != ino
-    if companions.order(rel):
-        return copied
-    return state.record is None or rel in (exchange.claimed(os.fsencode(state.record)) or ())
+    if named and _identity(temp) == _identity(final):
+        return True
+    if named:
+        known = state.record is None or rel in (exchange.claimed(os.fsencode(state.record)) or ())
+        return log and known and exchange.same(temp, final)
+    if _dropped(state):
+        return False
+    return new is None or _itself(final, new) or (final in beside and _copy_of(final, new))
 
 
 def _from_here(state: TreeApplyState) -> dict[Path, _Meta]:
     """What lay here before the step and is replaced or removed, or moves with that (``held``)."""
     files = (state.fingerprint or {}).get("files") or {}
     known = {
-        final: (ino, size, mtime, what)
+        final: (ino, size, mtime, what, 0)
         for (final, size, mtime, ino), what in zip(state.expect, state.contents, strict=False)
     }
     for final, size, mtime, ino in state.partners:
-        known[final] = ino, size, mtime, (files.get(fp_key(_rel(state, final))) or ("", 0, 0, ""))[3]
+        known[final] = ino, size, mtime, (files.get(fp_key(_rel(state, final))) or ("", 0, 0, ""))[3], 0
     return known
 
 
@@ -1383,20 +1421,24 @@ def _as_before(final: Path, slot: Path) -> bool:
     return exchange.same(final, slot) and os.lstat(final).st_mode == os.lstat(slot).st_mode
 
 
-def _opened(state: TreeApplyState, finals: Iterable[Path], look: bool = False) -> dict[Path, Path]:
+def _opened(state: TreeApplyState, finals: Iterable[Path], arrived: Collection[Path] | None = None) -> dict[Path, Path]:
     """Those of ``finals`` with a partner beside them that PREPARE did not see like that and this step did not put
-    there: a program has written to that database since. ``look``: also at what is in a log that has the size, the time
-    and the inode it should have (the undo). Where it is a copy the staged file is gone, and its inode is free."""
+    there: a program has written to that database since. ``arrived``: it is the undo that asks, and those of the staged
+    files that are the step's at their places. No other one is, whatever is in it, and the undo also looks into a log
+    that has the size, the time and the inode it should have: the staged file can be gone, and its inode is free."""
     known = {(size, mtime, ino) for _, size, mtime, ino in (*state.expect, *state.partners)}
-    files = (dict(zip((final for _, final in state.staged), state.staged_meta, strict=False)), _from_here(state))
+    came, here = _metas(state), _from_here(state)
     known |= {(size, mtime, ino) for ino, size, mtime, _ in state.staged_meta}
-    if look:
-        logs = (meta for some in files for final, meta in some.items() if not companions.order(_rel(state, final)))
-        known -= {(size, mtime, ino) for ino, size, mtime, what in logs if what}
+    if arrived is not None:
+        logs = (
+            meta for some in (came, here) for final, meta in some.items() if not companions.order(_rel(state, final))
+        )
+        known -= {(size, mtime, ino) for ino, size, mtime, what, _ in logs if what}
 
     def ours(partner: bytes) -> bool:
         final = _join(state.dest, partner)
-        return any(final in some and _copy_of(final, some[final]) for some in files)
+        some = (here, came) if arrived is None or final in arrived else (here,)
+        return any(final in known and _copy_of(final, known[final]) for known in some)
 
     found = companions.strangers(state.dest, (_rel(state, final) for final in finals), known, _away(state), ours)
     return {_join(state.dest, rel): _join(state.dest, partner) for rel, partner in found.items()}
@@ -1612,7 +1654,7 @@ def _another_folder(state: TreeApplyState) -> bool:
         st = os.lstat(state.dest)
         if not state.folder or st.st_ino == state.folder or not stat.S_ISDIR(st.st_mode):
             return False
-    slots, metas = _slots(state), dict(zip((final for _, final in state.staged), state.staged_meta, strict=False))
+    slots, metas = _slots(state), _metas(state)
     was = {final: at for final, *at in (*state.expect, *state.partners)}
     stay = [final for final in was if final not in slots or not os.path.lexists(slots[final])]
     if any(os.path.lexists(temp) or _ours(final, metas.get(final), copy=True) for temp, final in state.staged):
@@ -1634,12 +1676,12 @@ def _let_go(state: TreeApplyState) -> None:
     have worked with it since."""
     temps = {final: temp for temp, final in state.staged}
     names = {**_held(state), **temps}
-    metas = dict(zip((final for _, final in state.staged), state.staged_meta, strict=False))
+    metas = _metas(state)
     for finals in _databases(state):
         first = [f for f in finals if f in names and companions.order(_rel(state, f))]
         came = {f for f in first if f in temps and not os.path.lexists(temps[f]) and os.path.lexists(f)}
         waits = [f for f in names.keys() & set(finals) if os.path.lexists(names[f])]
-        for f in (f for f in came if waits and f in metas and os.lstat(f).st_ino != metas[f][0]):
+        for f in (f for f in came if waits and f in metas and not _itself(f, metas[f])):
             raise _changed(f)  # another database: the log is not for it
         if first and all(f in came or _same_file(names[f], f) for f in first):
             for f in waits:
@@ -1721,12 +1763,14 @@ def commit(state: TreeApplyState) -> dict:
                 )
             if now != expected.get(final):
                 raise _changed(final)
-        metas = dict(zip((final for _, final in state.staged), state.staged_meta, strict=False))
+        metas, dropped = _metas(state), _dropped(state)
+        beside = _beside_database(state, metas)
         for temp, final in state.staged:  # free at PREPARE: still free (or the staged file itself), before any change
-            ino = metas[final][0] if final in metas else None
-            if final not in backed and os.path.lexists(final) and not _put_there(state, final, temp, ino):
+            named, there = os.path.lexists(temp), os.path.lexists(final)
+            arrived = _put_there(state, final, temp, metas.get(final), beside) if named and there else not dropped
+            if final not in backed and there and not arrived:
                 raise _appeared(final)
-            if not os.path.lexists(temp) and (final in waiting or not os.path.lexists(final)):  # not swapped in either
+            if not named and (final in waiting or not there):  # not swapped in either
                 raise _changed(temp)
         for final in backed.keys() - waiting:  # its copy is on another disk, the file itself had not gone yet
             now, was = companions.stamp(final), expected.get(final)
@@ -1754,7 +1798,7 @@ def commit(state: TreeApplyState) -> dict:
         for final in sorted(waiting - apart):
             _move(final, backed[final], expected[final])
         for final in backed.keys() - apart:  # a cross-device move that stopped after the copy left the original
-            if os.path.lexists(final) and _stamp(final) == expected.get(final):
+            if companions.stamp(final) == expected.get(final) and exchange.same(final, backed[final]):
                 os.unlink(final)
         for final in sorted(temps.keys() - apart):  # free at PREPARE or moved to its backup: filled only while free
             if os.path.lexists(temps[final]):
@@ -1816,28 +1860,34 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
     if _begun(state):
         _refuse_moved(state)
     taken = _taken(state)
-    metas: list[tuple[int, int, int, str] | None] = list(state.staged_meta)
-    if len(metas) != len(state.staged):
-        metas = [None] * len(state.staged)
-    meta = {final: m for (_, final), m in zip(state.staged, metas, strict=True)}
+    metas = _metas(state) if len(state.staged_meta) == len(state.staged) else {}
     temps = {final: temp for temp, final in state.staged}
+    meta: dict[Path, _Meta | None] = {final: metas.get(final) for final in temps}
     left = _tidy(state)
     held, slots = _held(state), _slots(state)
     originals = {p: (size, mtime, ino) for p, size, mtime, ino in (*state.expect, *state.partners)}
     from_here, backed = _from_here(state), dict(state.backups)
     written: set[Path] = set()  # what is there now is this step's file
     beyond: set[Path] = set()  # the same, and it is not in ``dest`` any more
+    alike: list[Path] = []  # a new file that holds the same, and nothing shows that this step has put it there
+    kept: list[Path] = []  # this step's file, and the one from before is not in its backup any more
+    beside, dropped = _beside_database(state, metas), _dropped(state)
     for final, temp in temps.items():
-        now, new = companions.stamp(final), meta[final]
-        if now is None or not _put_there(state, final, temp, new and new[0]):
+        now, new, slot = companions.stamp(final), meta[final], backed.get(final)
+        if now is None:
             continue
+        named = os.path.lexists(temp)
         # the file from here can be just like what came, but for its mode, and can have its inode by now. It lies there
         # while it is not in its backup; when it is there too, all that can be seen of it has to be the same
-        slot = backed.get(final)
-        if slot is not None and (not os.path.lexists(slot) or _as_before(final, slot)):
+        if slot is not None and not os.path.lexists(slot):
+            kept += [final] if new and not named and _ours(final, new) else []
             continue
-        seen = new is None or companions.order(_rel(state, final)) or _holds(final, new[3])  # (``_opened``)
-        if seen and _ours(final, new):
+        if not _put_there(state, final, temp, new, beside):
+            alike += [final] if new and slot is None and not dropped and _copy_of(final, new) else []
+            continue
+        if slot is not None and _as_before(final, slot):
+            continue
+        if new is None or (now[0] == new[1] and _holds(final, new[3])):
             (beyond if final in taken else written).add(final)
     back = {final: slot for final, slot in slots.items() if os.path.lexists(slot)}
     group = _groups(state, {*temps, *slots})
@@ -1866,11 +1916,20 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         back.pop(final).unlink()
     for final in back.keys() - written - twice - taken.keys():
         exchange.clear(_part(state, final, back[final]))
-    opened = _opened(state, written | back.keys(), True)
-    before = _of_before(state, opened, still)
+    opened = _opened(state, written | back.keys(), written)
+    # a log like the one that came belongs to that one, whoever has put it there, and not to the version from before
+    theirs = {log for log in {*opened.values()} & metas.keys() if _copy_of(log, metas[log])}
+    before = _of_before(state, {f: log for f, log in opened.items() if log not in theirs}, still)
     there = {final: _stamp(final) for final in back.keys() - written - twice if os.path.lexists(final)}
     stays = {f for f, now in there.items() if now != originals.get(f)}
     stays |= opened.keys() - before.keys()  # a program has written to that database
+
+    def before_lies(final: Path) -> bool:
+        """Is the file from before at its place, or a copy of it?"""
+        now = companions.stamp(final)
+        same = now is not None and now == originals.get(final)
+        return same or (final in from_here and _copy_of(final, from_here[final]))
+
     # a database that never left its place while its log did (0.1.12 took the log first): it has to be the same still
     behind: dict[companions.Group, set[Path]] = {}
     without: dict[Path, str] = {}  # such a log, and what there is to do
@@ -1881,9 +1940,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         logs = behind.get(one, set()) - {final}
         if first and logs and final not in written:
             rel, place = _rel(state, final), os.fsencode(final)
-            same = os.path.lexists(final) and (
-                _stamp(final) == originals[final] or (final in from_here and _copy_of(final, from_here[final]))
-            )
+            same = before_lies(final)
             if not same or companions.in_hand(rel, place, place, True):
                 stays |= logs
                 without |= dict.fromkeys(logs, _without_log(final, same=same))
@@ -1934,7 +1991,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
     # nothing is there now: a log that was not there before belongs to what has just gone, and so does an edit
     away = {f for one in aside for f in sets[one] if f in written}
     edited = {final for final in away if not _ours(temps[final], meta[final], copy=True)}
-    since = whole((_opened(state, away, True).keys() - opened.keys()) | edited)
+    since = whole((_opened(state, away, ()).keys() - opened.keys()) | edited)
     for one in {group[f] for f in since} & aside.keys():
         with contextlib.suppress(FileExistsError):
             exchange.put(aside[one])
@@ -1982,7 +2039,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         if not _ours(temp, meta[f], copy=True) or (os.path.lexists(f) and companions.still_open(temp))
     }
     more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
-    again = {f for f in whole(away) if f in from_here and _ours(f, from_here[f])}  # the one from before
+    again = {f for f in whole(away) if f in from_here and before_lies(f)}
     others = sorted(f for f in whole(away) - again if os.path.lexists(f))
     rest = _in_backup(state) if taken and not changed else []  # on its way there when the step died
     left = list(dict.fromkeys([*left, *_release(state)]))
@@ -1994,11 +2051,16 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         if changed and os.path.lexists(final) and exchange.same(final, back[final]):  # the one from before, again
             final = next((f for f in changed if os.path.lexists(f) and not exchange.same(f, back[f])), final)
         parts = [back[f] for f in changed] or _whole(rest)
-        told = []
-        if (changed or more) and final not in {*taken, *blocked} | (set() if changed else again):
+        # the version from before must not come to lie beside a log like the one that came (``theirs``)
+        waits = {group[f] for f in changed if opened.get(f) in theirs} if not os.path.lexists(final) else set()
+        blocks = sorted(f for f in alike if group[f] in waits)
+        final = blocks[0] if blocks else final
+        told = [_not_as_before(blocks, (), blocks=True)] if blocks else []
+        if (changed or more) and not blocks and final not in {*taken, *blocked} | (set() if changed else again):
             told = [_what_stays(final, arrived=final in temps and not os.path.lexists(temps[final]))]
         told += [f"{at} has the place of a folder (move it away, then try again)" for at in sorted({*taken.values()})]
         told += [_from_before(parts) + without.get(final, "") * (not os.path.lexists(final))] if parts else []
+        alike = [f for f in alike if f not in blocks]
         both = [str(f) for f in others if f in changed]  # until that one is away its version from before is not back
         move = f"that and {', '.join(both)}" if both else "that" if others else "it"
         told += [
@@ -2011,6 +2073,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
             for at, name in sorted(lies.items())
         ]
         told += [_made_anew(remade)] if remade else []
+        told += [_not_as_before(alike, kept)] if alike or kept else []
         told += [lost] if lost else []
         raise ConflictError(
             ", and ".join(told),
@@ -2019,7 +2082,35 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
             path=str(final)[:300],
             count=len(changed),
         )
-    return "; ".join(filter(None, [_made_anew(remade) if remade else None, lost])) or None
+    stay = _not_as_before(alike, kept) if alike or kept else None
+    return "; ".join(filter(None, [_made_anew(remade) if remade else None, stay, lost])) or None
+
+
+def _not_as_before(alike: Collection[Path], kept: Collection[Path], *, blocks: bool = False) -> str:
+    """The undo has ended, or ends once what it asks for is done, and leaves these where they are. ``blocks``: not
+    before that one is gone."""
+    told: list[str] = []
+    then = "move {} away, then try again" if blocks else "delete {0} if you do not want {0}"
+    if len(alike) == 1:
+        told.append(
+            f"{_some(alike)} holds what came with the return, but nothing shows that the handover put it there: it "
+            f"stays ({then.format('it')})"
+        )
+    elif alike:
+        told.append(
+            f"{_some(alike)} hold what came with the return, but nothing shows that the handover put them there: "
+            f"they stay ({then.format('them')})"
+        )
+    if len(kept) == 1:
+        told.append(f"{_some(kept)} stays as it arrived: the file from before is not in the backup any more")
+    elif kept:
+        told.append(f"{_some(kept)} stay as they arrived: the files from before are not in the backup any more")
+    return "; ".join(told)
+
+
+def _some(files: Collection[Path], most: int = 20) -> str:
+    more = f" and {len(files) - most} more" if len(files) > most else ""
+    return ", ".join(map(str, sorted(files)[:most])) + more
 
 
 def _what_stays(final: Path, *, arrived: bool) -> str:
@@ -2157,6 +2248,7 @@ def state_to_dict(s: TreeApplyState) -> dict:
         "record": _ps(s.record),
         "folder": s.folder,
         "contents": list(s.contents),
+        "made": list(s.made),
     }
 
 
@@ -2181,4 +2273,5 @@ def state_from_dict(d: dict) -> TreeApplyState:
         record=_pl(d.get("record")),
         folder=int(d.get("folder") or 0),
         contents=tuple(map(str, d.get("contents") or ())),
+        made=tuple(map(int, d.get("made") or ())),
     )
