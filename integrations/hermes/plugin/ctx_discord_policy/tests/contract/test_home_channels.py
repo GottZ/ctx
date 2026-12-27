@@ -106,10 +106,10 @@ def test_a_members_turn_is_told_of_no_home_channel_and_where_it_is(hermes, tmp_p
     assert how == "under_other_names" or sent.endswith(here), sent
 
 
-@pytest.mark.parametrize("homes", [True, False])
 @pytest.mark.parametrize("change", CHANGES)
-def test_beside_a_home_channel_nothing_goes_out_past_the_plugin(hermes, tmp_path, monkeypatch, change, homes):
-    w = _world(hermes, tmp_path, monkeypatch, homes=homes)
+def test_beside_a_home_channel_nothing_goes_out_past_the_plugin(hermes, tmp_path, monkeypatch, change):
+    """(That the answer goes out where there is none: the same changes in test_machines_of_the_operator.py.)"""
+    w = _world(hermes, tmp_path, monkeypatch)
     _dispatch(w, event_for(w, message(w, w.d.member, w.d.channel, 496, "hello")), monkeypatch)
     context = _context(w, w.d.member, 497)
     CHANGES[change](monkeypatch)
@@ -120,7 +120,7 @@ def test_beside_a_home_channel_nothing_goes_out_past_the_plugin(hermes, tmp_path
     with fake.FakeLLMServer(answer, aux=answer) as srv:
         said, _prompt, bodies = _asked(w, _home(w), srv, context=context)
     from dsp.policy import hooks
-    assert said == (hooks.ANSWER_WITHHELD if homes else "I know []."), said
+    assert said == hooks.ANSWER_WITHHELD, said
 
 
 def test_a_member_turn_without_home_channels_and_the_operators_own_are_what_they_were(hermes, tmp_path, monkeypatch):
