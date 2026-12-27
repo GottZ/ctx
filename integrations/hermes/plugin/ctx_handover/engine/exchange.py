@@ -21,6 +21,11 @@ database there when the folder was moved or removed after a crash. So a copy nev
 because it is known what lies there: it has another name in the folder until every other copy is gone (one file,
 whatever a program has written to it since), or it holds the same.
 
+Nor does a name of this module say whose the file is. So nothing moves before it is known that no file has one of these
+names beside the places of the step (``claim``): what has one while the step runs, or after it died, is the step's, and
+a file somebody had there before stops the step and is never touched. The places are on record from then until the
+last of the names is gone (``release``), whatever becomes of the slots.
+
 ``filetree`` (folders without git) and ``gitapply`` (repositories) move databases with this only; ``companions`` says
 what belongs to one."""
 
@@ -77,12 +82,97 @@ def _half(name: bytes) -> bytes:
 _NAMES = (b".ctxh-moved", b".ctxh-copy", b".ctxh-copy.part", b".ctxh-kept", b".ctxh-part")
 
 
+def _beside(place: bytes) -> tuple[bytes, ...]:
+    """Every name that a move from ``place``, or to it, may use for a moment in its folder."""
+    copy = _copied(place)
+    return _near(place), copy, _kept(place), _half(place), _half(copy), copy + b".part"  # (the last one: 0.1.13)
+
+
+def never_whole(name: bytes) -> bool:
+    """Is that the name of a mark, or of a copy that is not complete? What it stands for is somewhere else."""
+    return name.endswith((b".ctxh-part", b".part"))
+
+
 def meant(name: bytes) -> bytes:
     """The file for which one of the names above stands, ``name`` itself when it is none of them."""
     folder, base = os.path.split(name)
     while base.startswith(b".") and base.endswith(_NAMES):
         base = base[1 : base.rindex(b".ctxh-")]
     return os.path.join(folder, base)
+
+
+def claimed(record: bytes) -> dict[bytes, int] | None:
+    """The places beside which a step may have files under the names above, by their names in the project, each with
+    the inode of its folder when that was written down (0: there was none). None: there is no record."""
+    try:
+        with open(record, "rb") as fh:
+            fields = fh.read().split(b"\0")
+    except FileNotFoundError:
+        return None
+    return {name: int(ino) for name, ino in zip(fields[::2], fields[1::2], strict=False)}
+
+
+def claim(record: bytes | None, root: bytes, names: Iterable[bytes], arrives: Collection[bytes] = ()) -> bytes | None:
+    """Before the first move of the files ``names`` below ``root``: from here on what has one of the names above beside
+    them is the step's. Returns a file that has one already, or that is one of ``arrives`` and will get it: it is
+    somebody's, and nothing is written down then. ``record`` None: no place for it (a step an older version
+    prepared)."""
+    known = (claimed(record) if record is not None else None) or {}
+    new = sorted(set(names) - known.keys())
+    comes = {os.path.join(root, name) for name in arrives if meant(name) != name}
+    for name in new:
+        place = os.path.join(root, name)
+        for other in _beside(place):
+            if other in comes or os.path.lexists(other):
+                return other
+    if new and record is not None:
+        _write_down(record, known | {name: _folder(os.path.join(root, name)) for name in new})
+    return None
+
+
+def release(record: bytes, root: bytes) -> list[bytes]:
+    """The moves are done: what is known to have left no other name is off the record, which stays, maybe with nothing
+    in it. Returns the names that are still there. A place whose folder is another one by now stays on record: they may
+    be in the one that was here (``elsewhere``)."""
+    known = claimed(record) or {}
+    left = [other for name in sorted(known) for other in _beside(os.path.join(root, name)) if os.path.lexists(other)]
+    held = {meant(name) for name in left}
+    stay = {
+        name: ino
+        for name, ino in known.items()
+        if os.path.join(root, name) in held or ino not in (0, _folder(os.path.join(root, name)))
+    }
+    if stay != known:
+        _write_down(record, stay)
+    return left
+
+
+def elsewhere(record: bytes, root: bytes) -> str | None:
+    """What to say of the places that are still on record at the end."""
+    known = claimed(record) or {}
+    gone = sorted(name for name, ino in known.items() if ino not in (0, _folder(os.path.join(root, name))))
+    if not gone:
+        return None
+    folder, base = os.path.split(os.path.join(root, gone[0]))
+    return (
+        f"{os.fsdecode(folder)} is another folder than when the handover was interrupted: if that one was moved or "
+        f"renamed, a file in it with a name like {os.fsdecode(os.path.basename(_near(base)))} or "
+        f"{os.fsdecode(os.path.basename(_kept(base)))} is a second name the handover gave a file there"
+    )
+
+
+def _folder(place: bytes) -> int:
+    try:
+        return os.stat(os.path.dirname(place)).st_ino
+    except OSError:
+        return 0
+
+
+def _write_down(record: bytes, places: dict[bytes, int]) -> None:
+    os.makedirs(os.path.dirname(record), mode=0o700, exist_ok=True)
+    with open(record + b".new", "wb") as fh:
+        fh.write(b"\0".join(field for name, ino in sorted(places.items()) for field in (name, b"%d" % ino)))
+    os.replace(record + b".new", record)
 
 
 def _one_file(a: bytes, b: bytes) -> bool:
@@ -93,6 +183,14 @@ def _drop(*names: bytes) -> None:
     for name in names:
         with companions.gone():
             os.unlink(name)
+
+
+def _aside_of(name: bytes) -> bytes:
+    """``_near``, for a file that goes there: somebody may have made one of that name since ``claim``."""
+    near = _near(name)
+    if os.path.lexists(near):
+        raise _appeared(near)
+    return near
 
 
 def _inode(name: bytes) -> tuple[int, int]:
@@ -192,7 +290,7 @@ def _place_copy(src: bytes, dst: bytes) -> None:
 
 def leave(name: bytes, other: bytes) -> None:
     """Remove ``name`` of a file that is safe as ``other``. What a program has put there meanwhile goes back."""
-    near, there = _near(name), False
+    near, there = _aside_of(name), False
     with companions.gone():
         os.rename(name, near)  # not a look and then a removal: a program may make its own file in between
         there = True
@@ -205,18 +303,23 @@ def leave(name: bytes, other: bytes) -> None:
         place(near, name)
 
 
-def tidy(parts: Iterable[Part]) -> list[bytes]:
+def tidy(parts: Iterable[Part], mine: Collection[bytes] | None = None) -> list[bytes]:
     """Finish what a run that died had in its hands, before anybody looks at the places: a file between its two names,
     or a database half way to another disk. After that a database is in its slot when it has left its place, and only
     then. ``parts``: with every slot a file may have. A whole file goes only when it is known to be somewhere else; one
     of which nobody can say where it belongs stays under the name it has, and those names are returned: the caller goes
-    no further then, and somebody has to be told."""
+    no further then, and somebody has to be told. ``mine``: the places on record (``claimed``). What lies beside
+    another one is left alone, unless one of its slots shows that a run was at work there. None: the run was one of
+    0.1.17 or older, which kept no record, and every one counts."""
     slots: dict[bytes, dict[bytes, bytes]] = {}
     for p in parts:
         slots.setdefault(p.place, {})[p.slot] = p.path
     left = set(_unfinished({os.path.dirname(name) for there, some in slots.items() for name in (there, *some)}))
     whole: list[bytes] = []
     for there, some in slots.items() if left else ():
+        shown = any(name in left for slot in some for name in _beside(slot))
+        if mine is not None and not shown and not any(name in mine for name in some.values()):
+            continue
         copy, near, stays = _copied(there), _near(there), _kept(there)
         for slot in some:
             gone, kept = _near(slot), _kept(slot)
@@ -230,10 +333,10 @@ def tidy(parts: Iterable[Part]) -> list[bytes]:
             if kept in left:  # ``keep``: a copy of what is in the slot
                 os.unlink(kept) if os.path.lexists(slot) else os.rename(kept, slot)
         if stays in left:  # ``_aside``, for another disk: the database itself, while it is copied
-            if os.path.lexists(near):
-                os.unlink(stays)
-            else:
+            if not os.path.lexists(near):
                 os.rename(stays, near)
+            elif any(same(stays, name) for name in (near, *some)):
+                os.unlink(stays)
         if os.path.lexists(near):
             free, names = not os.path.lexists(there), [name for name in (*some, there) if os.path.lexists(name)]
             half = [slot for slot in some if os.path.lexists(_copied(slot)) or os.path.lexists(_half(slot))]
@@ -300,6 +403,8 @@ def clear(p: Part) -> bool:
     if sys.platform != "linux" or companions.still_open(p.place):
         return False
     near = _near(p.place)
+    if os.path.lexists(near):
+        return False
     os.rename(p.place, near)
     if _empty(near) and not companions.still_open(near):
         os.unlink(near)
@@ -328,6 +433,7 @@ def _aside(p: Part) -> bytes:
         return p.slot
     way, spare, stays, held = _near(p.place), _copied(p.slot), _kept(p.place), False
     _drop(spare)
+    _aside_of(p.place)
     try:
         os.link(p.place, spare, follow_symlinks=False)
     except OSError as exc:
@@ -339,7 +445,7 @@ def _aside(p: Part) -> bytes:
             _mark(p.slot)
     except NotImplementedError:
         _mark(p.slot)
-    os.rename(p.place, way)
+    os.rename(p.place, _aside_of(p.place))  # the copy can have taken a while
     if held:
         os.unlink(stays)
     return way
@@ -394,12 +500,15 @@ def take(parts: Collection[Part]) -> bytes | None:
                 stop = p.path
         if stop is None:
             stop = next((p.path for p in logs if _changed(p.slot, p.was)), None)
-    except BaseException:
+    except BaseException as exc:
         known = {p.path for p, _ in ways}
-        ways += ((p, _near(p.place)) for p in first if p.path not in known and os.path.lexists(_near(p.place)))
+        if not isinstance(exc, FileExistsError):  # then the name beside the place is somebody's (``_aside_of``)
+            ways += ((p, _near(p.place)) for p in first if p.path not in known and os.path.lexists(_near(p.place)))
         if _back(ways):  # as below, and the one that could not leave has no other name either
             for p in (p for p in first if os.path.lexists(p.place)):
-                _drop(_copied(p.slot), _half(p.slot), _half(_copied(p.slot)), _kept(p.place))
+                _drop(_copied(p.slot), _half(p.slot), _half(_copied(p.slot)))
+                if _one_file(_kept(p.place), p.place):  # else it is somebody's, or all there is of what was here
+                    _drop(_kept(p.place))
             _drop(*(name for p in logs if p.slot not in before for name in (p.slot, _half(p.slot))))
         raise
     if stop is not None and _back(ways):  # and its log has never been away, whatever became of it
@@ -411,6 +520,8 @@ def take(parts: Collection[Part]) -> bytes | None:
     for p, way in across:
         spare = _copied(p.slot)
         if os.path.lexists(spare):
+            if not (same(way, spare) if stop is not None else companions.stamp(way)[:2] == companions.stamp(spare)[:2]):
+                _copy(way, spare)  # a program wrote to it while it was copied, and its place is taken: it is the newer
             if os.path.lexists(_half(p.slot)):  # it says that the file beside the place has to go back
                 os.unlink(_half(p.slot))
             os.replace(spare, p.slot)
@@ -425,7 +536,8 @@ def take(parts: Collection[Part]) -> bytes | None:
 
 def _back(ways: Iterable[tuple[Part, bytes]]) -> bool:
     """The database lies at its place again, and there only. False: something else does. It keeps its other name until
-    its copy is gone (``tidy``)."""
+    its copy is gone: a program may write to it at once, and what is left of the copy would pass for the one that has
+    left its place (``tidy``)."""
     linked: list[bytes] = []
     for p, way in ways:
         try:

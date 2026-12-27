@@ -52,7 +52,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from . import companions, filetree, gitapply, gitpack, pathmap
+from . import companions, exchange, filetree, gitapply, gitpack, pathmap
 from .contracts import BlockSink
 from .errors import BadRequest, ConflictError, HandoverError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
@@ -598,6 +598,7 @@ def only_copies(staging: Path) -> list[Path]:
     repository that a step left half done. Nothing of a finished job is one: there they are the replaced versions."""
     staging = Path(staging)
     found = [p for item in _entries(staging / "tree-backup") for p in _entries(item)]
+    found = [p for p in found if not exchange.never_whole(os.fsencode(p))]
     for item in _entries(staging / "git-tmp"):
         found += _entries(item / "before")
     try:
@@ -1118,6 +1119,7 @@ class WorkspaceTxn:
                         )
             if final is None and p.kind == "git":
                 marker = self._half_done(p)
+                resume = self._steps.get(marker) is not None
                 try:
                     final = Path(
                         gitapply.commit(
@@ -1125,7 +1127,7 @@ class WorkspaceTxn:
                             p.state,
                             p.pack_item,
                             mark=lambda: self._steps.put(marker, {}),
-                            resume=self._steps.get(marker) is not None,
+                            resume=resume,
                             tmp=self.staging / "git-tmp" / p.item_id,
                         )
                     )
@@ -1133,8 +1135,12 @@ class WorkspaceTxn:
                     if not exc.details.get("needs_attention"):  # nothing of the step is left in the repository
                         self._steps.drop(marker)
                     raise
+                told = gitapply.left_elsewhere(self.git, p.state) if resume else None
+                self.warnings.extend([told] if told else [])
             elif final is None and p.kind == "tree":
                 final = Path(filetree.commit(p.state)["dest"])
+                told = filetree.left_elsewhere(p.state)
+                self.warnings.extend([told] if told else [])
             elif final is None:
                 final = self._extra_forward(p)
             p.final, p.committed = Path(final), True
@@ -1184,7 +1190,8 @@ class WorkspaceTxn:
                 marker = f"c1:{p.item_id}:inverse"
                 interrupted = self._steps.get(marker) is not None
                 self._steps.put(marker, {})
-                gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item, partial=interrupted)
+                told = gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item, partial=interrupted)
+                self.warnings.extend([told] if told else [])
                 self._steps.drop(self._half_done(p))
             elif p.kind == "tree":
                 told = filetree.rollback(replace(p.state, dest=final))
