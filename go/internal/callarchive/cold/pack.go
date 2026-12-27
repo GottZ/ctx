@@ -83,7 +83,6 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		return nil, err
 	}
 	r := &run{Options: o, start: day.UTC(), end: day.UTC().AddDate(0, 0, 1)}
-	defer r.close()
 	res, err := r.pack(ctx)
 	var no *Refusal
 	if owed && errors.As(err, &no) {
@@ -142,6 +141,7 @@ func (r *run) pack(ctx context.Context) (*Result, error) {
 		return nil, err
 	}
 	defer unlock()
+	defer r.close()
 	// What a stopped attempt left goes first, whatever day is asked for: its file
 	// can hold rows that are deleted by now, and no order names it.
 	left, err := stoppedAttempts(ctx, r.Pool)
