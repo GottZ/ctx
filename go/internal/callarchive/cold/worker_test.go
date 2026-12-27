@@ -344,6 +344,9 @@ func TestASilentChild(t *testing.T) {
 			if _, err := other.Drop(context.Background(), time.Now()); !errors.Is(err, record.ErrSilent) {
 				t.Errorf("another was started beside it: %v", err)
 			}
+			if mode == "hang" {
+				time.Sleep(every) // two more pulses say the same: that is no other silence
+			}
 			if err := os.Remove(hold); err != nil {
 				t.Fatal(err)
 			}
@@ -444,12 +447,18 @@ func TestTheLastPulse(t *testing.T) {
 	}
 }
 
-// TestTwoSilentRuns: the end of one does not say that the other moves.
+// TestTwoSilentRuns: the end of one does not say that the other moves, and each is there
+// once, however often its pulses say the same.
 func TestTwoSilentRuns(t *testing.T) {
 	w := &Watch{}
 	a, b := follow(context.Background(), w, time.Minute, Request{}), follow(context.Background(), w, time.Minute, Request{})
 	for _, f := range []*follower{b, a} {
-		f.pulse(Pulse{Doing: "open", Lasts: time.Hour}, f.began.Add(time.Hour))
+		for n := range 3 {
+			f.pulse(Pulse{Doing: "open", Lasts: time.Hour + time.Duration(n)*time.Minute}, f.began.Add(time.Hour+time.Duration(n)*time.Minute))
+		}
+	}
+	if len(w.silent) != 2 {
+		t.Errorf("%d silent runs, not two", len(w.silent))
 	}
 	b.end(nil)
 	if s := w.Silent(); s == nil || s != a.silent {
