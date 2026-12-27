@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.19
+
+- **Taking a return back does not stop for good any more.** In a folder without git a file with one of the names the
+  plugin needs itself (`.notes.txt.ctxh-moved`) came with the return, or was changed by it, and so was `notes.txt`. The
+  return went through. When Hermes was stopped in it, or the return was taken back, the plugin asked to move that file
+  away, and asked again when it was gone, at every try: the project stayed half updated. Now the plugin puts such a
+  file back first and its version from before last, and the undo ends without asking. A file of yours that has such a
+  name and is not part of the return is still named, and after it was moved away the next try ends. No data was lost.
+- When an undo stops, the message says where the files from before are.
+- When a return stops because the *other* machine has a file with such a name, the message says so. It named a path on
+  this machine where nothing lies.
+- A warning says when a second name of a database may be in a folder you moved away after a stop. It was missing when
+  the undo ended with another message, for example because there was a new database at the place: the version from
+  before could be in that folder only.
+- **A file that gets such a name while the return runs is not replaced any more**, also when the project and the Hermes
+  folder are on two disks. One that you make after a stop, before the return was taken back, is not deleted without a
+  word: the undo stops and names it. `.app.db.ctxh-part` was deleted each time.
+- The list of the files that are about to be moved is on the disk before the first of them moves, also after a power
+  failure.
+
 ## 0.1.18
 
 While a database is moved, the plugin gives its files second names in the folder for a moment: `.app.db.ctxh-moved`,

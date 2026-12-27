@@ -290,11 +290,22 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   `/handover gc --job <id> --force` deletes them, or says which it could not delete.
 - **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
   in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
-  `.app.db.ctxh-part` and `..app.db.ctxh-copy.ctxh-part`. In a folder without git every file has them for a moment when
-  a return is taken back. When a file of yours has one of these names, nothing is moved, and the message names it: move
+  `.app.db.ctxh-part`, `..app.db.ctxh-copy.ctxh-part` and `..app.db.ctxh-moved.ctxh-part`. In a folder without git every
+  file has them for a moment when a return is taken back. When a file of yours has one of these names, nothing is moved, and the message names it: move
   it away and try again. Where git, or in a folder without git the plugin, saw that file when the project was handed
-  over, the project has changed then, and the return goes to a new folder. A file that gets such a name in the short
-  time while the database moves is not covered: most of these names are looked at again, not all.
+  over, the project has changed then, and the return goes to a new folder. When the file comes with the return, it lies
+  on the other machine, and the message says so: move it away there, then hand over again. (Without a database beside it
+  the return takes it along, and it is put back like any other file when the return is taken back.)
+  A file that gets such a name after the return has looked, while it runs, stops it and stays. After a stop the plugin
+  cannot tell for sure whose a file with such a name is, because its own may be there. What is not known to be the
+  plugin's is never deleted, but one of yours may be moved to the place of the database, when nothing is there, or to
+  its backup; the undo stops then and names what lies there. So do not make files with these names before the return
+  has ended.
+  A return that 0.1.17 or older left unfinished is cleaned up by the rules of that version, because it wrote no list of
+  its files: a file of yours that has one of these names can be taken for the plugin's in this one clean-up.
+  When a folder was replaced after a stop, the list stays when the return has been taken back, so that the second names
+  can still be found when the folder comes back: `.git/ctxh-step-…/begun`, or `.….begun` in the staging folder. It
+  holds nothing up, git does not show it, and you can delete it when you do not need the old folder any more.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor
   that such a file was deleted or is something else now; the final message names the file. A folder in its place is the
   exception when git packs something of what is in it: the folder travels then, and takes the place of the file here
