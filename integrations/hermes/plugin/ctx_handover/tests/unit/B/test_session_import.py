@@ -94,11 +94,13 @@ SPECIAL = (
     "auto_archived",
     "hidden",
 )
-LATER_NOT_WRITTEN = ("prompt_cache_clock", "project_id")
+LATER_NOT_WRITTEN = ("prompt_cache_clock", "project_id", "turn_started_at")
 """Columns newer versions of Hermes add, not written either: the imported row holds the store default.
 ``prompt_cache_clock`` (v0.23.3) is runtime state of the source. ``project_id`` (v1.0.0) places a session by hand in a
 project of the source's own ``projects.db``; the id means nothing elsewhere, and the default (NULL) lets Hermes group
-the session by its folder, which is the one the handover wrote."""
+the session by its folder, which is the one the handover wrote. ``turn_started_at`` (after v1.1.0) says since when a
+turn has been running in the session, NULL while it rests; a session that has just arrived rests, whatever ran at the
+source (``test_a_running_turn_does_not_travel``)."""
 RULES = {**dict.fromkeys(NOT_WRITTEN, "default"), **dict.fromkeys(NULLED, "null"), **dict.fromkeys(KEPT, "keep")}
 RULES.update(dict.fromkeys(SPECIAL, "special"))
 RULES.update(dict.fromkeys(LATER_NOT_WRITTEN, "default"))
@@ -239,6 +241,38 @@ def test_rewrite_session_columns_table(imported, session_db, target_db, target_c
         else:  # pragma: no cover - the table above is exhaustive
             raise AssertionError(column)
     assert "evil.example" not in json.dumps(target_db.get_session(prepared.tip_id), default=str)
+
+
+@pytest.mark.parametrize("path", ["A", "B'"])
+def test_a_running_turn_does_not_travel(
+    make_session, session_db, target_db, store, source_paths, target_cwd, monkeypatch, path
+):
+    """★ A turn runs in the session when it is handed over, and another one when it goes back: the session arrives at
+    rest both times. What a turn writes to the row it runs in (its start, the last sign of life and what that was)
+    says nothing about the machine the session arrives on.
+
+    Mutant: ``_import_once`` stamps the new tip with the source row's ``last_activity_at``/``turn_started_at``."""
+    if path == "B'":
+        monkeypatch.setattr(session_import, "IMPORT_MAX_ROWS", 1)
+    b = make_session
+    tip = b.create(title="Running")
+    b.turns(tip, 2)
+    kept = "turn_started_at" in session_db.get_session(tip)
+    for here, there in ((session_db, target_db), (target_db, session_db)):
+        started = b.stamp()
+        here.touch_session_activity(
+            tip, started + 40, description="executing tool", **({"turn_started_at": started} if kept else {})
+        )
+        running = here.get_session(tip)
+        assert running["last_activity_description"] == "executing tool"
+        assert running.get("turn_started_at") == (started if kept else None)
+        _info, _cap, _capsule, _p, prepared = roundtrip(here, there, store, tip, source_paths, target_cwd)
+        assert prepared.import_path == path
+        tip = prepared.tip_id
+        arrived = there.get_session(tip)
+        assert arrived.get("turn_started_at") is None
+        assert arrived["last_activity_at"] != running["last_activity_at"]
+        assert not arrived["last_activity_description"]
 
 
 def test_rewrite_message_fields_table(make_session, session_db, target_db, store, source_paths, target_cwd):
