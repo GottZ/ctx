@@ -111,11 +111,11 @@ _begin()
 '''
 
 
-def blank(mode: str, kind: str, side: int) -> bytes:
-    """A picture of many pixels in a small file."""
+def blank(mode: str, kind: str, pixels: int) -> bytes:
+    """A picture of many pixels in a small file, wider than the provider is said to take."""
     from PIL import Image
 
-    Image.new(mode, (side, side)).save(out := io.BytesIO(), kind)
+    Image.new(mode, (8100, pixels // 8100)).save(out := io.BytesIO(), kind)
     return out.getvalue()
 
 
@@ -258,9 +258,9 @@ async def main(scenarios: list[str]) -> None:
         if scenario == "too many pixels":
             # So large that there is room to make one smaller, and that three at once would be too many
             has, may = memory(broker().status()["members"]["members"]["pid"])
-            side = max(8100, int(((may - has) / 3 / 12) ** 0.5))
+            pixels = (may - has) // 3 // 12
             for mode, kind in (("RGBA", "PNG"), ("I;16", "PNG"), ("L", "GIF")):
-                large = blank(mode, kind, side)
+                large = blank(mode, kind, pixels)
                 Model.answer, Model.bad, hers = TOO_LARGE, base64.b64encode(large)[:120], gateway.d.channel
                 bens = []
                 for n in range(3):                      # beside each other, and Ann writes in hers meanwhile
