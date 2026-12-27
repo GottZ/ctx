@@ -341,6 +341,18 @@ async def main(scenarios: list[str]) -> None:
             await tell(scenario, "look at this", ann, large.getvalue(), real=True)
             for n in range(texts):
                 await tell(scenario, f"text {n}", (ann, ben)[n % 2])
+        elif scenario == "one of three is spoiled":      # all are too large, and Hermes cannot make that one smaller
+            from PIL import Image
+
+            files = []
+            for shade in (0, 99, 199):
+                Image.new("L", (8100, 300), shade).save(out := io.BytesIO(), "PNG")
+                files.append(out.getvalue())
+            files[1] = files[1][:60] + bytes(20) + files[1][80:]
+            Model.answer, Model.bad = TOO_LARGE, base64.b64encode(files[0][:24])        # up to its size, the same in all three
+            await tell(scenario, "look at these", ben, *files, real=True)
+            for n in range(texts):
+                await tell(scenario, f"text {n}", (ann, ben)[n % 2])
         elif scenario == "one of two":                  # the first is taken, the second is not
             await tell(scenario, "look at this", ann, os.urandom(SIZE))
             second = os.urandom(SIZE)

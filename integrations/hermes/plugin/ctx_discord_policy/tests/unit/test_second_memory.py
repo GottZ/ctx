@@ -9,6 +9,7 @@ import errno
 import gc
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -388,39 +389,18 @@ def test_what_a_request_leaves_is_gone_before_anybody_looks(tmp_path, monkeypatc
     assert here.memory.largest == len("userimage_urldata:image/png;base64,A")
 
 
-def try_shrink_image_parts_in_messages(until):
-    """As Hermes calls what makes pictures smaller. (That it does, at each of them: ``tests/second_hermes/unpacking.py``.)"""
-    until.wait(10)
-
-
-def test_a_turn_that_is_over_holds_no_room_and_one_that_was_stopped_does_until_hermes_is_done(monkeypatch):
-    """Hermes before 1.0 does not say of each that it is over. And where its member stopped one, nobody waits for it, and Hermes goes
-    on unpacking all the same."""
+def test_room_is_held_until_it_is_given_back(monkeypatch):
+    """Whatever becomes of the turn: a process has what it has until it has ended. One that is too large by itself waits for nobody."""
     monkeypatch.setattr(memory, "room_for", lambda size, beside=0: beside <= 10)
-    here, waits, done = memory.Memory(), {"a": True, "b": True}, threading.Event()
-    for turn in waits:
-        here.begins(turn, lambda turn=turn: waits[turn])
-    assert here.takes("a", 6) is True and here.takes("b", 6) is None
-    waits["a"] = False
-    assert here.takes("b", 6) is True and here.takes("c", 6) is None
-    waits["b"] = False
-
-    def makes_smaller():
-        assert here.takes("d", 6) is True
-        came.set()
-        try_shrink_image_parts_in_messages(done)
-    came = threading.Event()
-    here.begins("d", lambda: False)                     # stopped by now
-    thread = threading.Thread(target=makes_smaller)
-    thread.start()
-    assert came.wait(10)
-    until = time.monotonic() + 10
-    while not memory._makes_smaller(thread.ident) and time.monotonic() < until:
-        time.sleep(0.01)
-    assert here.takes("c", 6) is None
-    done.set()
-    thread.join()
-    assert here.takes("c", 6) is True
+    here = memory.Memory()
+    here.begins("a")
+    assert here.takes("a", 6) is True and here.takes("b", 6) is None and here.takes("b", 11) is False
+    here.ends("a")
+    assert here.takes("b", 6) is None and here.takes("b", 4) is True and here.takes("c", math.inf) is False
+    here.gives_back("a")
+    here.gives_back("b")
+    here.beside = 5
+    assert here.takes("b", 6) is False and here.takes("b", 5) is True
 
 
 def test_it_is_tried_whether_there_is_room(monkeypatch):
@@ -455,7 +435,7 @@ sys.stdin.readline()
 """], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=Path(memory.__file__).parents[2])
     try:
         limit, _, said = child.stdout.readline().partition(" ")
-        assert said == "[True, None, False]\n"
+        assert said == "[True, False, False]\n"
         assert not second_hermes.was_full(child.pid, int(limit))
         child.stdin.write("\n")
         child.stdin.flush()

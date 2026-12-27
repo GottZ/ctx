@@ -103,6 +103,9 @@ def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_finds_them(monkeypatch)
     files = [data for data in heads.spoiled_passes(20_000) if memory.unpacks(data) < math.inf]
     assert len(files) > 3000 and max(len(heads.passes(data)) for data in files) == 10
     assert {memory._beginning(data).each for data in files if len(heads.passes(data)) > 1} == {memory.IN_PASSES}
+    jpeg = heads.of_passes(3)
+    at = jpeg.rindex(b"\xff\xda")
+    assert memory.unpacks(jpeg[:at] + b"\xff\xfe\0\2" + jpeg[at:]) < math.inf == memory.unpacks(jpeg[:at] + b"\xff\xfe\0\1" + jpeg[at:])
 
 
 def test_a_pass_that_a_file_hides_takes_its_time():

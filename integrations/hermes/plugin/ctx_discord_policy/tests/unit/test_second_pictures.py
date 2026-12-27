@@ -19,7 +19,7 @@ from unit.test_second_brings import ANN, BEN, facts, marked, second  # noqa: F40
 from unit.test_second_hermes import running, said, world  # noqa: F401  (fixtures)
 
 from dsp.broker.turns import REFUSALS
-from dsp.second import attachments, history_tool, leftovers, memory, pictures, profiles, relay
+from dsp.second import attachments, history_tool, leftovers, memory, pictures, profiles, relay, smaller
 
 posix = pytest.mark.skipif(os.name != "posix", reason="links as POSIX has them")
 
@@ -69,12 +69,13 @@ class Hermes:
 
     def __init__(self, home, provider, said=None):
         self.home, self.provider, self.said, self.model = home, provider, dict(said or {}), "m"
-        self.gives_up, self.waits = 3, lambda: None
+        self.gives_up, self.waits, self.shrinks = 3, lambda: None, False
         self.history, self.number = [], 0
         self.restart()
 
     def restart(self):
         self.plugin = pictures.Pictures(self.home, lambda: self.said)
+        self.plugin.apart.there = True                  # a Hermes that the plugin knows
 
     def ask(self, *message, calls=1, ends=True):
         """What the member reads; None where it fails for good, and then ``self.dumped`` is the request Hermes writes down."""
@@ -98,7 +99,7 @@ class Hermes:
         return text
 
     def _call(self, turn, call):
-        messages, failures = copy.deepcopy(self.history), 0
+        messages, failures, tried = copy.deepcopy(self.history), 0, not self.shrinks
         while True:
             request = {"messages": copy.deepcopy(messages)}
             changed = self.plugin.request(request=request, api_call_count=call, **turn)
@@ -120,6 +121,10 @@ class Hermes:
                     if isinstance(message["content"], list):
                         message["content"] = [part for part in message["content"] if part["type"] == "text"]
                 continue
+            if verdict is None and not tried:           # once for each request, as Hermes does it
+                tried = True
+                if self.plugin.smaller(messages, max_dimension=8000):
+                    continue
             failures += 1
             self.waits()
             if failures == self.gives_up or error.status_code and error.status_code < 500 and error.status_code not in (408, 429):
@@ -418,8 +423,9 @@ def test_the_same_picture_from_somebody_else_makes_no_other_impatient(tmp_path, 
     assert ask(hermes, "Ann", "text") == "fine" and [len(urls(request)) for request in hermes.sent] == [2, 2]
 
 
-def test_one_that_cannot_be_made_smaller_costs_one_message_and_nobody_a_second(tmp_path, called):
-    """Hermes knows what to do about one that is too large, and where that fails it gives up. It is not asked to try each time."""
+def test_one_that_is_refused_as_too_large_and_is_not_costs_nobody_a_message(tmp_path, called):
+    """Neither the first one: where all of them are as they should be, the provider refuses it all the same, and there is no other model,
+    there is an answer without it."""
     called.reason, called.retryable = "image_too_large", False
 
     def refuses(request):
@@ -427,8 +433,9 @@ def test_one_that_cannot_be_made_smaller_costs_one_message_and_nobody_a_second(t
             raise Refused(400)
         return good()
     hermes = Hermes(tmp_path, refuses)
+    hermes.shrinks, hermes.plugin.apart = True, Apart({A: "fine"})
     said_ = [ask(hermes, by, "text", *[A] * (number == 0)) for number, by in enumerate(("Ben", "Ann", "Cid", "Ben", "Ann", "Ann"))]
-    assert [answer is None for answer in said_] == [True, False, False, False, False, False]
+    assert None not in said_ and hermes.plugin.apart.asked == [A]
 
 
 def test_one_message_counts_once_where_hermes_gives_up_after_an_answer_that_was_none(tmp_path, called):
@@ -1684,111 +1691,141 @@ def test_half_for_new_pictures_and_all_for_those_on_their_way(tmp_path):
 
 # ── a picture that Hermes would have to unpack, to make it smaller ───────────────────────────────────
 
-ALPHA = 12_000                      # what every picture below takes for that, unless a test says otherwise
+class Apart:
+    """In the place of the processes (:mod:`dsp.second.smaller`): what comes of each picture is up to the test. ``asked``: which ones, and
+    how much time each had."""
+
+    def __init__(self, comes):
+        self.comes, self.asked, self.seconds, self.there, self.then = comes, [], [], True, lambda: None
+
+    def smaller(self, part, picture, how, over, seconds):
+        url = picture.decode()
+        self.asked.append(url)
+        self.seconds.append(seconds)
+        self.then()
+        assert how == {"max_dimension": 8000}
+        came = self.comes.get(url, "smaller")
+        if came == "smaller":
+            return smaller.Done({**part, "image_url": {"url": url + "smaller"}}, False)
+        return smaller.Done(failed=came != "fine", crowded=came == "crowded")
 
 
 @pytest.fixture
-def unpacking(monkeypatch, called):
-    """A provider that refuses pictures as too large. ``room``: how much there is left in this process. ``takes``: a picture."""
+def shrinks(tmp_path, called):
+    """A conversation with a model that refuses each of A, B and C as too large until it is smaller."""
     called.reason, called.retryable = "image_too_large", False
-    there = SimpleNamespace(room=4 * ALPHA, takes={}, asked=[])
-
-    def room_for(size, beside=0):
-        there.asked.append(beside)
-        return beside <= there.room
-    monkeypatch.setattr(pictures, "unpacks", lambda data: there.takes.get(data.decode(), ALPHA))
-    monkeypatch.setattr(memory, "room_for", room_for)
-    return there
+    hermes = Hermes(tmp_path, refusing(A, B, C), {"seconds": 300})
+    hermes.shrinks, hermes.plugin.apart = True, Apart({})
+    return hermes
 
 
-def test_what_does_not_fit_is_not_unpacked_and_whoever_sent_it_reads_so(tmp_path, unpacking):
-    """All of a request together: Hermes unpacks one after the other, and nobody can stop it."""
-    hermes = Hermes(tmp_path, refusing())
-    unpacking.room = 3 * ALPHA - 1
-    answer = hermes.ask("look", A, B, C)
-    assert answer.startswith("fine") and "3 pictures in this conversation are too large for the model" in answer
-    assert "one at a time" in answer and unpacking.asked == [3 * ALPHA]
-    assert [len(urls(sent)) for sent in hermes.sent] == [3, 0] and "You are asked without them" in words(hermes.sent[-1])
-    assert hermes.ask("and now") == "fine" and urls(hermes.sent[0]) == [] and len(unpacking.asked) == 1
-    hermes.ask("again", A)                              # it is there twice then, and that does: Hermes gets to do it
-    assert unpacking.asked[1:] == [2 * ALPHA]
+def test_one_that_cannot_be_made_smaller_costs_itself_and_no_other(shrinks):
+    shrinks.plugin.apart.comes = {B: "failed"}
+    answer = shrinks.ask("look", A, B, C)
+    assert [urls(sent) for sent in shrinks.sent] == [[A, B, C], [A + "smaller", C + "smaller"]] and pictures.OUT in words(shrinks.sent[1])
+    assert answer == f"fine\n\n{pictures.too_large(1)}" and "with fewer pixels" in answer
+    del shrinks.plugin.apart.asked[:]
+    assert shrinks.ask("and now") == "fine"             # Hermes keeps them as they came, and begins with these each time
+    assert [urls(sent) for sent in shrinks.sent] == [[A, C], [A + "smaller", C + "smaller"]]
+    assert shrinks.plugin.apart.asked == [A, C]         # and not the one that is out, which takes as long each time
 
 
-def test_the_same_picture_twice_is_unpacked_twice(tmp_path, unpacking):
-    unpacking.room = 2 * ALPHA - 1
-    answer = Hermes(tmp_path, refusing()).ask("look", A, A)
-    assert "A picture in this conversation is too large for the model" in answer and "it again with fewer pixels" in answer
+def test_where_none_can_be_made_smaller_there_is_an_answer_without_any(shrinks):
+    shrinks.plugin.apart.comes = dict.fromkeys((A, B), "failed")
+    assert shrinks.ask("look", A, B) == f"fine\n\n{pictures.too_large(2)}"
+    assert [len(urls(sent)) for sent in shrinks.sent] == [2, 0]
+    assert shrinks.ask("and now") == "fine" and [len(urls(sent)) for sent in shrinks.sent] == [0]
 
 
-@pytest.mark.parametrize("why", ["it is not known", "it never ends"])
-def test_one_of_which_nobody_can_say_how_much_it_takes_does_not_fit(tmp_path, unpacking, monkeypatch, why):
-    hermes = Hermes(tmp_path, refusing())
-    unpacking.room = float("inf")
-    monkeypatch.setattr(pictures, "unpacks", lambda data: float("inf"))
-    if why == "it is not known":
-        monkeypatch.setattr(pictures.Turn, "unpacks", property(lambda self: {}, lambda self, value: None), raising=False)
-    assert "too large for the model" in hermes.ask("look", A) and not unpacking.asked
+def test_one_that_others_had_no_room_for_is_there_with_the_next_message(shrinks):
+    shrinks.plugin.apart.comes = {A: "crowded", B: "failed"}
+    assert shrinks.ask("look", A, B, C) == f"fine\n\n{pictures.too_large(1)}\n\n{pictures.for_now(1)}"
+    shrinks.plugin.apart.comes = {}
+    assert shrinks.ask("and now") == "fine" and urls(shrinks.sent[-1]) == [A + "smaller", C + "smaller"]
 
 
-@pytest.mark.parametrize("reason, asks", [("image_too_large", True), ("payload_too_large", True), ("rate_limit", False),
-                                          ("multimodal_tool_content_unsupported", False)])
-def test_it_is_only_asked_where_hermes_would_unpack_them(tmp_path, unpacking, called, reason, asks):
-    called.reason, called.retryable = reason, reason == "payload_too_large"
-    unpacking.room = 0
-    Hermes(tmp_path, refusing(status=None if reason == "payload_too_large" else 400)).ask("look", A)
-    assert bool(unpacking.asked) is asks
+def test_one_that_was_taken_before_is_not_out_for_good(shrinks):
+    """Whatever it is that keeps it from being made smaller this time."""
+    shrinks.ask("look", A)
+    shrinks.plugin.apart.comes = {A: "failed"}
+    assert shrinks.ask("and this") == f"fine\n\n{pictures.for_now(1)}"
+    shrinks.plugin.apart.comes = {}
+    assert shrinks.ask("again") == "fine" and urls(shrinks.sent[-1]) == [A + "smaller"]
 
 
-def refused(plugin, conversation, turn_id, *pictures_):
-    """A request with pictures that the provider refuses, up to what Hermes hears of it: None where it unpacks them."""
-    turn = {"session_id": conversation, "turn_id": turn_id, "provider": "p", "base_url": "u", "model": "m"}
-    asked, error = {"messages": [user("look", *pictures_)]}, Refused(400)
-
-    def fails(_request):
-        raise error
-    plugin.request(request=asked, api_call_count=1, **turn)
-    with pytest.raises(Refused):
-        plugin.execution(request=asked, next_call=fails, api_call_count=1, **turn)
-    return plugin.classify(error=error, status_code=400), asked, turn
+def test_the_same_picture_twice_is_one(shrinks):
+    shrinks.plugin.apart.comes = {A: "failed"}
+    assert shrinks.ask("look", A, A) == f"fine\n\n{pictures.too_large(1)}"
 
 
-def test_what_others_are_unpacking_counts_until_they_are_done(tmp_path, unpacking):
-    """And a picture for which there is no room beside that is left out of this one answer: it may be there with the next."""
-    plugin = pictures.Pictures(tmp_path, lambda: {"pictures": 1})
-    unpacking.room = 2 * ALPHA - 1
-    first, asked, turn = refused(plugin, "one", "t1", A)
-    assert first is None
-    second, other, its = refused(plugin, "two", "t2", B)
-    assert second == {"reason": "image_corrupt"} and unpacking.asked == [ALPHA, 2 * ALPHA]
-    other["messages"][0]["content"].pop()
-    plugin.request(request=other, api_call_count=1, **its)
-    plugin.execution(request=other, next_call=lambda _: good(), api_call_count=1, **its)
-    said_ = plugin.answer(response_text="fine", turn_id="t2")
-    assert "just now" in said_ and "too large" not in said_
-    plugin.end(turn_id="t2")
-    plugin.request(request=asked, api_call_count=1, **turn)         # the first one is done, and Hermes sends what came of it
-    assert refused(plugin, "two", "t3", B)[0] is None
+def test_where_all_are_as_they_should_be_hermes_does_what_it_does_then(shrinks):
+    """It asks another model, where there is one. Else there is an answer without them, as where the smaller ones are refused as well."""
+    shrinks.plugin.apart.comes, shrinks.plugin.others = {A: "fine"}, 1
+    assert shrinks.ask("look", A) is None
+    shrinks.plugin.others = 0
+    assert shrinks.ask("look", A) == f"fine\n\n{pictures.told(1)}" and urls(shrinks.sent[-1]) == []
+    shrinks.provider = refusing()
+    shrinks.plugin.apart.comes = {}
+    assert shrinks.ask("look", B) == f"fine\n\n{pictures.told(1)}" and urls(shrinks.sent[-1]) == []
 
 
-@pytest.mark.parametrize("ends", [lambda plugin: plugin.end(turn_id="t1"),
-                                  lambda plugin: plugin.request(request={"messages": [user("x")]}, session_id="one", turn_id="t9")])
-def test_a_turn_that_is_over_holds_no_room(tmp_path, unpacking, ends):
-    plugin = pictures.Pictures(tmp_path, lambda: {"pictures": 1})
-    unpacking.room = ALPHA
-    assert refused(plugin, "one", "t1", A)[0] is None
-    ends(plugin)
-    assert refused(plugin, "two", "t2", B)[0] is None
+def test_pictures_have_half_of_what_is_left_of_the_turn_and_each_its_part(shrinks, monkeypatch):
+    """What one does not need goes to those after it, and what they all take is never all there is: an answer is to be written after
+    that."""
+    now = [1000.0]
+    monkeypatch.setattr(pictures, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    refuses = shrinks.provider
+
+    def slow(request):
+        now[0] += 100
+        return refuses(request)
+
+    def takes():
+        now[0] += 10
+    shrinks.provider, shrinks.plugin.apart.then = slow, takes
+    shrinks.ask("look", A, B, C)
+    assert shrinks.plugin.apart.seconds == [100 / 3, 90 / 2, 80]        # of 200 that are left of 300
+    shrinks.said.pop("seconds")
+    del shrinks.plugin.apart.seconds[:]
+    shrinks.ask("look")
+    assert shrinks.plugin.apart.seconds == [float("inf")] * 3           # nobody has said how long one may take
 
 
-def test_a_picture_that_was_taken_before_is_not_out_for_good(tmp_path, unpacking):
-    """Another model may say so of one that the first one took, or the same one of all together."""
-    hermes = Hermes(tmp_path, lambda request: good())
-    hermes.ask("look", A)
-    unpacking.room, hermes.provider = 0, refusing()
-    answer = hermes.ask("and this")
-    assert "just now" in answer and "from now on" not in answer
-    hermes.provider = lambda request: good()
-    assert hermes.ask("again") == "fine" and urls(hermes.sent[0]) == [A]
+def test_nobody_waits_any_more_so_nothing_is_said_of_the_pictures(shrinks):
+    waits = [True]
+    shrinks.said["still"], shrinks.plugin.apart.then = lambda: waits[0], lambda: waits.__setitem__(0, False)
+    shrinks.plugin.apart.comes = {A: "failed"}
+    assert shrinks.ask("look", A, B) is None and shrinks.plugin.apart.asked == [A]
+    waits[0], shrinks.plugin.apart.then = True, lambda: None
+    shrinks.plugin.apart.comes = {}
+    assert shrinks.ask("once more") == "fine" and len(urls(shrinks.sent[-1])) == 2
+
+
+def test_a_picture_that_its_provider_fetches_is_not_looked_at(shrinks):
+    messages = [user("look", "https://example.com/a.png", A)]
+    assert shrinks.plugin.smaller(messages, max_dimension=8000) is True
+    assert shrinks.plugin.apart.asked == [A] and urls({"messages": messages}) == ["https://example.com/a.png", A + "smaller"]
+
+
+def test_whoever_else_asks_hears_as_from_hermes_that_it_is_no_use(shrinks):
+    """Without a turn there is nobody to leave a picture out for."""
+    shrinks.plugin.apart.comes = {A: "failed"}
+    assert shrinks.plugin.smaller([user("look", A)], max_dimension=8000) is False
+    assert shrinks.plugin.smaller([user("look", A, B)], max_dimension=8000) is True
+
+
+def test_where_it_is_not_known_which_is_which_it_is_those_that_look_as_before(shrinks):
+    """Hermes sends another number of pictures than it has in the conversation."""
+    shrinks.plugin.apart.comes = {B: "failed"}
+    smaller_ = shrinks.plugin.smaller
+    shrinks.plugin.smaller = lambda messages, **how: smaller_([user("x", C), *messages], **how)
+    assert shrinks.ask("look", A, B) == f"fine\n\n{pictures.too_large(1)}" and urls(shrinks.sent[-1]) == [A + "smaller"]
+
+
+def test_a_hermes_that_does_it_in_another_way_does_not_get_to_do_it(shrinks):
+    shrinks.plugin.apart.there = False
+    assert shrinks.ask("look", A) == f"fine\n\n{pictures.too_large(1)}"
+    assert [len(urls(sent)) for sent in shrinks.sent] == [1, 0] and not shrinks.plugin.apart.asked
 
 
 @pytest.mark.parametrize("webp, pixels", [

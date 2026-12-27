@@ -16,11 +16,12 @@ that together. So there is no more than twice the work, however many conversatio
 
 **A picture.** Hermes makes one smaller where the provider refuses it as too large, and unpacks it for that, whatever its file
 takes: a picture of half a megabyte can have two gigabytes in it. So its beginning is read first (:func:`unpacks`), and Hermes
-gets to do it only where that fits into what this process has left, with what others are at that moment unpacking and with room
-for a message (:meth:`Memory.takes`). All the pictures of a request count together: Hermes unpacks one after the other, and
-nobody can stop it in between. What is read here has to be what Pillow reads there, and it reads a file that is not as it should be in
-ways of its own: it skips what means nothing, or takes the file for one of another kind. So there is one rule: a picture has a size
-only where each byte up to that is understood, and any other never fits. ``tests/unit/test_second_measure.py`` holds it against Pillow.
+gets to do it, in a process of its own (:mod:`.smaller`), only where that fits into what this process has left, with what others are
+at that moment unpacking and with room for a message (:meth:`Memory.takes`). That process may have so much and no more. What is read
+here has to be what Pillow reads there, and it reads a file that is not as it should be in ways of its own: it skips what means
+nothing, or takes the file for one of another kind. So there is one rule: a picture has a size only where each byte up to that is
+understood, and any other never fits. ``tests/unit/test_second_measure.py`` holds it against Pillow. Where that is not enough all the
+same, only this picture fails.
 
 **None left.** The process goes on then, answers whoever asks how it is, and fails with every message: "can't start new
 thread", ``MemoryError``. :class:`Memory` sees these where they come up, in a request or in what Hermes writes into its log. They
@@ -41,7 +42,6 @@ import math
 import os
 import re
 import struct
-import sys
 import threading
 import time
 from typing import Any, Callable, Iterator, NamedTuple, Optional
@@ -65,7 +65,6 @@ TEXT = 5 << 20                      # bytes for each packed text in a PNG, which
                                     # four times that where one letter in it needs it
 PIECE = 128                         # and for each piece of what a GIF says before its picture, however small that is. Measured: 90
 FORMATS = ("PNG", "JPEG", "GIF", "WEBP")                # all that comes here (.attachments), and what Pillow is to take a file for
-SHRINKS = "try_shrink_image_parts_in_messages"          # in Hermes: it is in there for as long as it makes pictures smaller
 BLOCK = 64 << 20                    # as Pillow gets its memory. In pieces above 32 MiB the C library gives each back by itself
                                     # (glibc: DEFAULT_MMAP_THRESHOLD_MAX); with Pillow's 16 every picture left some of its behind
 _MARKER = re.compile(rb"\xff[^\x00\x01\xd0-\xd8\xff]")          # in a JPEG, but for those that stand alone and those within a pass
@@ -144,17 +143,48 @@ def takes_of(message: int = MOST) -> int:
     return 2 * message
 
 
+def has() -> int:
+    """How many bytes this process has asked for: of its address space, which is what is limited. Raises where nobody says that."""
+    import resource
+
+    with open("/proc/self/statm", encoding="ascii") as said:
+        return int(said.read().split()[0]) * resource.getpagesize()
+
+
 def left() -> float:
     """How many bytes more this process may have, infinite where it may have what it likes, or the system does not say."""
     try:
         import resource
 
         most = resource.getrlimit(resource.RLIMIT_AS)[0]
-        with open("/proc/self/statm", encoding="ascii") as said:
-            has = int(said.read().split()[0]) * resource.getpagesize()
-        return math.inf if most == resource.RLIM_INFINITY else most - has
+        return math.inf if most == resource.RLIM_INFINITY else most - has()
     except (ImportError, OSError, ValueError):
         return math.inf
+
+
+def keep_to(more: int) -> int:
+    """From here on this process gets so many bytes beside those it has, and no more. How many it had; 0 where nobody says that."""
+    try:
+        import resource
+
+        had, most = has(), resource.getrlimit(resource.RLIMIT_AS)[1]
+        limit = had + more if most == resource.RLIM_INFINITY else min(had + more, most)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        return had
+    except (ImportError, OSError, ValueError):
+        return 0
+
+
+def prepare_pillow() -> None:
+    """As a picture is to be unpacked with it, wherever that is."""
+    with contextlib.suppress(Exception):                # another Pillow, or none
+        from PIL import Image
+
+        Image.core.set_block_size(BLOCK)
+        Image.init()
+        known = [name for name in FORMATS if name in Image.OPEN]
+        if Image.ID != known:                           # one that is spoiled as what it seems to be can be another kind, and large
+            Image.ID[:] = known
 
 
 def room_for(size: int, beside: int = 0) -> bool:
@@ -182,14 +212,7 @@ def unpacks(picture: bytes) -> float:
     """How many bytes Hermes takes at the most to make this picture smaller: of its beginning, nothing is unpacked here, and Pillow
     is not asked, as some pictures keep that at their beginning for half a minute. ``picture``: as it stands in a request. Infinite for
     every one that is not understood to the last byte of that, whatever the reason; this is the one place that says so."""
-    with contextlib.suppress(Exception):                # another Pillow, or none
-        from PIL import Image
-
-        Image.core.set_block_size(BLOCK)
-        Image.init()
-        known = [name for name in FORMATS if name in Image.OPEN]
-        if Image.ID != known:                           # one that is spoiled as what it seems to be can be another kind, and large
-            Image.ID[:] = known
+    prepare_pillow()
     try:
         data, called = picture, picture[:15]
         if data[:5] == b"data:" or data[:4] not in (b"\x89PNG", b"GIF8", b"RIFF") and data[:3] != b"\xff\xd8\xff":
@@ -306,19 +329,11 @@ def _jpeg(data: bytes) -> Head:
     return Head(width, height, IN_PASSES if in_passes or passes > 1 else OTHER)
 
 
-def _is_so(still: Callable[[], bool]) -> bool:
+def is_so(still: Callable[[], bool]) -> bool:
     try:
         return still()
     except MemoryError:                                 # not even that is to be had
         return False
-
-
-def _makes_smaller(thread: int) -> bool:
-    """Whether Hermes is making pictures smaller in this one."""
-    at = sys._current_frames().get(thread)
-    while at is not None and at.f_code.co_name != SHRINKS:
-        at = at.f_back
-    return at is not None
 
 
 class Memory(logging.Handler):
@@ -333,8 +348,8 @@ class Memory(logging.Handler):
         self.short = False                              # it ran out, and nobody has looked since
         self._ending = False
         self._turns: dict[Any, Callable[[], bool]] = {}         # those at work, and whether one still is
-        self._unpacking: dict[Any, tuple[float, int]] = {}      # turns whose pictures Hermes is making smaller, what that takes, and
-                                                        # the thread it does it in
+        self._unpacking: dict[Any, float] = {}          # processes that make a picture smaller (.smaller), and what each takes
+        self.beside = 0                                 # and what such a one has before it begins, as the last ones said
         self._count = threading.RLock()                 # what is done last can come by here again
 
     def begins(self, turn: Any, still: Callable[[], bool] = lambda: True) -> None:
@@ -345,7 +360,6 @@ class Memory(logging.Handler):
     def forget(self, turn: Any) -> None:
         with self._count:
             self._turns.pop(turn, None)
-            self._unpacking.pop(turn, None)
 
     def ends(self, turn: Any) -> None:
         self.forget(turn)
@@ -356,31 +370,26 @@ class Memory(logging.Handler):
         self.largest = max(self.largest, size)
         self.look(error, turn)
 
-    def takes(self, turn: Any, size: float) -> Optional[bool]:
-        """Hermes is about to unpack pictures of ``turn``, which takes ``size``: whether there is room for that. It is held for it
-        until :meth:`gives_back`. None: there is not, and others are at the same."""
+    def takes(self, who: Any, size: float) -> Optional[bool]:
+        """A process is about to unpack a picture, which takes ``size``: whether there is room for that. It is held for ``who`` until
+        :meth:`gives_back`. None: there is not, and others are at the same."""
         with self._count:
-            self._unpacking.pop(turn, None)
-            for other in [other for other in self._unpacking if not self._is_at_it(other)]:
-                del self._unpacking[other]
-            others = sum(size for size, _ in self._unpacking.values())
-            if size < math.inf and room_for(self.largest, int(size + others)):
-                self._unpacking[turn] = size, threading.get_ident()
-                return True
-            return None if others and size < math.inf else False
+            others, size = sum(self._unpacking.values()), size + self.beside
+            if size == math.inf or not room_for(self.largest, int(size)):
+                return False
+            if others and not room_for(self.largest, int(size + others)):
+                return None
+            self._unpacking[who] = size
+            return True
 
-    def _is_at_it(self, turn: Any) -> bool:
-        """Whether that one still needs its room: somebody waits for it, or it was stopped and Hermes is not done yet."""
-        return _is_so(self._turns.get(turn, lambda: True)) or _makes_smaller(self._unpacking[turn][1])
-
-    def gives_back(self, turn: Any) -> None:
+    def gives_back(self, who: Any) -> None:
         with self._count:
-            self._unpacking.pop(turn, None)
+            self._unpacking.pop(who, None)
 
     def at_work(self, but: Any = None) -> int:
         """How many turns are, not counting that one."""
         with self._count:
-            return sum(_is_so(still) for turn, still in self._turns.items() if turn is not but)
+            return sum(is_so(still) for turn, still in self._turns.items() if turn is not but)
 
     def emit(self, record: logging.LogRecord) -> None:
         said = record.args if isinstance(record.args, tuple) else ()

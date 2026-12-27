@@ -5,13 +5,13 @@ files, and what is in them comes out large again when it is written anew: the wo
 from __future__ import annotations
 
 import base64
-import importlib
 import io
 import json
 import os
 import re
 import struct
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -80,18 +80,8 @@ def size(what: str) -> int:
     return int(re.search(what + r":\s+(\d+) kB", Path("/proc/self/status").read_text())[1]) << 10
 
 
-def shrink():
-    """Hermes' own function, wherever this one has it."""
-    for name in ("conversation_compression_image_shrink", "compaction.conversation_compression_image_shrink", "conversation_compression"):
-        try:
-            return importlib.import_module(f"agent.{name}").try_shrink_image_parts_in_messages
-        except (ImportError, AttributeError):
-            continue
-    raise SystemExit("this Hermes makes pictures smaller elsewhere")
-
-
 if __name__ == "__main__":
-    from dsp.second import memory
+    from dsp.second import memory, smaller
 
     if len(sys.argv) > 2:                               # made in another process: this one is to grow by what Hermes does alone
         Path(sys.argv[2]).write_bytes(picture(*KINDS[sys.argv[1]]))
@@ -99,13 +89,19 @@ if __name__ == "__main__":
     data = sys.stdin.buffer.read()
     called = "png" if "called a png" in sys.argv[1] else KINDS[sys.argv[1]][1].lower()
     url = "data:image/%s;base64,%s" % (called, base64.b64encode(data).decode())
-    messages, smaller = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}], shrink()
+    messages, shrink = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}], getattr(smaller._of_hermes(), smaller.METHOD)
+    part = messages[0]["content"][0]
     import tools.vision_tools  # noqa: F401 -- not part of what a picture takes
 
     from PIL import Image
 
     said, before = memory.unpacks(url.encode()), size("VmSize")
     assert Image.core.get_block_size() == memory.BLOCK and memory._beginning(data)[:2] == Image.open(io.BytesIO(data)).size
-    assert smaller.__name__ == memory.SHRINKS
-    done = smaller(messages, max_dimension=8000)
-    print(json.dumps({"said": said, "took": size("VmPeak") - before, "done": done, "file": len(data)}))
+    began = time.monotonic()
+    done, here = shrink(messages, max_dimension=8000), time.monotonic() - began
+    took, began = size("VmPeak") - before, time.monotonic()
+    os.environ["PYTHONPATH"] = os.environ["HERMES_SRC"]
+    apart = smaller.Apart(memory.Memory(), memory.unpacks).smaller(part, url.encode(), {"max_dimension": 8000}, lambda: False, 300)
+    assert apart.made is None or (apart.made == messages[0]["content"][0]) is done        # the very same as Hermes makes
+    print(json.dumps({"said": said, "took": took, "done": done, "file": len(data), "apart": [apart.made is not None, apart.failed],
+                      "fails": max(Image.open(io.BytesIO(data)).size) > 8000 and not done, "seconds": [round(here, 2), round(time.monotonic() - began, 2)]}))

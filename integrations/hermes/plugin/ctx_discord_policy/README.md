@@ -1313,8 +1313,8 @@ What happens then:
 - **The model has one tool, the channel's recent messages** (`policy_channel_history`), under the same rules as in the
   gateway: only where the server allows it, only what the sender and everyone who sees the answer may read, and only of the
   channel the message was written in. The second Hermes does not load this plugin for it, nor any of yours. The tool is one
-  file, which is written into the second Hermes' own folder with its configuration (beside two that look after the pictures and
-  the memory); for as long as an answer is worked on,
+  file, which is written into the second Hermes' own folder with its configuration (beside three that look after the pictures
+  and the memory); for as long as an answer is worked on,
   the plugin lays the snapshot of that message beside it, under the name of the conversation, and takes it away when the
   answer is there. So nothing of your Hermes folder is opened to the second Hermes, it gets no login of the bot, and it
   connects to nothing for it. Where a turn joins messages of several people, the tool says that there is no history.
@@ -1358,17 +1358,21 @@ What happens then:
   messages holds no pictures. A refusal that reads as if the model took no pictures at all reaches Hermes without its text where
   the model has taken one before or somebody wrote those words: Hermes would send none any more. What the provider said is in the
   log.
-- **A picture of very many pixels is not unpacked where there is no room for it.** Hermes makes a picture smaller where the provider
-  refuses it as too large, and unpacks it for that, whatever its file takes. So the plugin reads its size from its beginning before that,
-  and Hermes gets to do it only where that fits into the memory its process has left, with what others are unpacking at that moment
-  and with room for a message. A file whose beginning is not understood to the last byte does not fit, however small the picture seems
-  to be: Pillow, which unpacks it, could find a larger one in it. There is no number of pixels in the settings: with more memory
-  (`member_memory_mb`) larger ones fit. It is about the memory a picture takes, not about the time: one that fits is made smaller in the
-  one process that all answers of the profile come from. All the pictures of one request count together, as Hermes unpacks one after
-  the other and nobody can stop it meanwhile. Whoever sent pictures that do not fit reads so below the answer, which comes without them; sent one at a time, or with fewer pixels, they may
-  do. One that did not fit only because of others is there again with the next message. A profile whose model takes no pictures
-  has them described by another one (`auxiliary.vision`); what Hermes does for that is not measured, it only unpacks no more
-  than one at a time there.
+- **A picture is made smaller in a process of its own.** Hermes does that where the provider refuses one as too large, and unpacks it
+  for it, whatever its file takes: a file of a megabyte can take gigabytes, or compute without end. The plugin has Hermes' own
+  function do it with one picture at a time in another process, so what a picture takes too much of is about that picture and about
+  nobody's answer. How much memory it takes is read from its beginning; the process is started where that fits into what the second
+  Hermes itself has left, with what others are unpacking at that moment and with room for a message, and gets no more than that. There
+  is no number of pixels in the settings: with more memory (`member_memory_mb`) larger ones fit. A file whose beginning is not
+  understood to the last byte does not fit, however small the picture seems to be. All pictures of a request together have half of the
+  time that is left of the turn (`member_turn_seconds`), the other half is for the answer; where the turn is over or stopped, so is
+  the process. One that cannot be made smaller is left out, whoever sent it reads so below the answer, and the others are there. One
+  that others left no room for, for as long as it could wait, is there again with the next message. Each picture costs the start of
+  Python and of what Hermes needs for that, under a second.
+- **What this does not cover:** a profile whose model takes no pictures has them described by another one (`auxiliary.vision`), and
+  what Hermes does for that it does in the one process all answers of the profile come from. It is not measured; it only unpacks no
+  more than one at a time there. And pictures that take all of their time keep their room for as long: large pictures of others can be
+  missing in an answer then. Messages and answers do not wait for that.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the
