@@ -114,4 +114,4 @@ jobs:
           SUITE: ${{ matrix.run.suite }}
         run: |
           mkdir -p "$TMPDIR"
-          python -m pytest "tests/$SUITE" -p no:cacheprovider -q -rfEs --durations=15 --basetemp="$RUNNER_TEMP/pytest-$SUITE"
+          python -m pytest "tests/$SUITE" -p no:cacheprovider -q -rfEs --durations=0 --durations-min=0.5 --basetemp="$RUNNER_TEMP/pytest-$SUITE"
