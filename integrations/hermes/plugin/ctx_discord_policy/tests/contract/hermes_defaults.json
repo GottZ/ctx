@@ -283,6 +283,7 @@
   "compression.micro_compact_every_n_turns": [1],
   "compression.min_tail_user_messages": [1],
   "compression.model_thresholds": [{}],
+  "compression.post_tool_compaction": ["cost-aware"],
   "compression.prepare_ahead": [false, true],
   "compression.proactive_prune_min_reclaim_tokens": [4096],
   "compression.proactive_prune_min_result_chars": [8000],
