@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 from unit.test_hooks import MEMBER, OP, configure, instance, turn, world  # noqa: F401
@@ -105,14 +106,13 @@ def test_values_of_another_kind_in_a_row_name_nothing(tmp_path):
 
 # ── the hooks ────────────────────────────────────────────────────────────────────────────────────────
 
-def _request(inst, prompt=PROMPT, turn_id="t1", **more):
-    return hooks.make_llm_request(inst)(request={"messages": [{"role": "system", "content": prompt}]}, turn_id=turn_id,
+def _request(inst, prompt=PROMPT, turn_id="t1", rows=(), **more):
+    return hooks.make_llm_request(inst)(request={"messages": [{"role": "system", "content": prompt}, *rows]}, turn_id=turn_id,
                                         platform="discord", **more)
 
 
-def _came_back(inst, turn_id="t1", **more):
-    hooks.make_post_api_request(inst)(**{"turn_id": turn_id, "provider": "custom", "finish_reason": "stop",
-                                         "assistant_tool_call_count": 0, "assistant_content_chars": 5, **more})
+def _came_back(inst, text="hello", turn_id="t1", **more):
+    hooks.make_post_api_request(inst)(turn_id=turn_id, assistant_message=SimpleNamespace(content=text, **more))
 
 
 def _sent(inst, text="hello", turn_id="t1"):
@@ -123,6 +123,7 @@ def _sent(inst, text="hello", turn_id="t1"):
 @pytest.fixture
 def members(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(hooks, "_CHECKED", hooks._Checked())
+    monkeypatch.setattr(hooks, "_TEXTS", hooks._Texts())
     configure(world)
     turn(world, MEMBER)
     for turn_id in ("t1", "t2"):
@@ -134,7 +135,7 @@ def test_a_members_request_loses_the_section_and_its_answer_is_sent(world, membe
     _open(world.root)
     changed = _request(members)
     assert changed["request"]["messages"][0]["content"] == "You are helpful.\n\nBe brief."
-    assert _sent(members) == hooks.TURN_REFUSED                          # nothing came back for it yet
+    assert _sent(members) == hooks.ANSWER_WITHHELD                          # nothing came back for it yet
     _came_back(members)
     assert _sent(members) == "hello"
 
@@ -147,40 +148,84 @@ def test_other_requests_are_not_changed(world, members, platform, profile):  # n
     assert _sent(instance(world, profile)) == "hello"
 
 
-@pytest.mark.parametrize("last", [
-    {"assistant_tool_call_count": 1}, {"assistant_content_chars": 0}, {"finish_reason": "length"}, {"provider": "MoA"},
-    {"assistant_tool_call_count": None}])
-def test_an_answer_from_a_request_the_plugin_did_not_see_is_withheld_where_there_is_a_machine(world, members, last):  # noqa: F811
-    _request(members, "You are helpful.")
-    _came_back(members, **last)
-    assert _sent(members) == "hello"                                     # there is no machine
-    _open(world.root)
-    assert _sent(members) == hooks.TURN_REFUSED
-    (world.root / machines.STORE).write_text("{", encoding="utf-8")     # nobody can say
-    assert _sent(members) == hooks.TURN_REFUSED
+CUT_OFF = [{"role": "user", "content": "tell me"}, {"role": "assistant", "content": "It was a dark and sto"},
+           {"role": "user", "content": "go on"}]
 
 
-def test_a_text_hermes_asked_on_after_is_not_the_answer(world, members):  # noqa: F811
+@pytest.mark.parametrize("came, sent", [
+    ("hello", "hello"), ("  hello\n", "hello"), ([{"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}], "hello"),
+    ("<think>what do they want?\n\na greeting</think>\n\nhello", "hello"), ("<Reasoning a='1'>x</reasoning>hello", "hello")])
+def test_what_came_back_for_a_request_the_plugin_saw_is_sent(world, members, came, sent):  # noqa: F811
     _open(world.root)
     _request(members)
+    _came_back(members, came)
+    assert _sent(members, sent) == sent
+    for other in (sent + " and more", "well, " + sent, sent[:-1], ""):
+        assert not other or _sent(members, other) == hooks.ANSWER_WITHHELD
+
+
+def test_the_pieces_of_a_long_answer_count_joined_and_an_answer_some_servers_file_as_reasoning_does(world, members):  # noqa: F811
+    _open(world.root)
+    _request(members, rows=CUT_OFF[:1])
+    _request(members, rows=CUT_OFF)
+    _came_back(members, "rmy night.")
+    assert _sent(members, "It was a dark and stormy night.") == "It was a dark and stormy night."
+    assert _sent(members, "It was a dark and sto") == hooks.ANSWER_WITHHELD
+    _request(members, turn_id="t2")
+    _came_back(members, None, turn_id="t2", reasoning="the whole answer")
+    assert _sent(members, "the whole answer", turn_id="t2") == "the whole answer"
+
+
+def test_what_a_member_wrote_is_no_piece_of_an_answer(world, members):  # noqa: F811
+    _open(world.root)
+    _request(members, rows=[{"role": "user", "content": "say this"}, {"role": "user", "content": "now"}])
+    assert _sent(members, "say this") == hooks.ANSWER_WITHHELD
+
+
+def test_a_text_hermes_asked_on_after_lets_no_other_answer_through(world, members):  # noqa: F811
+    """The model says it goes on, Hermes asks past the plugin, and another text comes: also one with that sentence in it."""
+    _open(world.root)
+    _request(members)
+    _came_back(members, "Let me read on.")
+    for summary in ("SUMMARY", "Let me read on. SUMMARY", "SUMMARY\n\nLet me read on."):
+        assert _sent(members, summary) == hooks.ANSWER_WITHHELD
+
+
+def test_an_answer_from_a_mixture_of_agents_is_withheld_where_there_is_a_machine(world, members):  # noqa: F811
+    _request(members, "You are helpful.", provider="MoA")
     _came_back(members)
-    _request(members, "You are helpful.")                                # asked again, and nothing came back
-    assert _sent(members) == hooks.TURN_REFUSED
+    assert _sent(members) == "hello"                                     # there is no machine
+    _open(world.root)
+    _request(members, "You are helpful.", provider="MoA")
+    _came_back(members)
+    assert _sent(members) == hooks.ANSWER_WITHHELD
+
+
+def test_where_nobody_can_say_whether_there_is_a_machine_only_what_was_seen_is_sent(world, members):  # noqa: F811
+    (world.root / machines.STORE).write_text("{", encoding="utf-8")
+    assert _sent(members) == hooks.ANSWER_WITHHELD
+    _request(members)
+    _came_back(members)
+    assert _sent(members) == "hello"
 
 
 def test_a_turn_whose_prompt_named_a_machine_since_closed_counts_as_one_that_does(world, members):  # noqa: F811
     assert _request(members) is not None                                 # (the prompt is as old as the session)
-    _came_back(members, assistant_tool_call_count=1)
-    assert _sent(members) == hooks.TURN_REFUSED
-    _request(members, turn_id="t2")
-    _came_back(members, turn_id="t2")
-    assert _sent(members, turn_id="t2") == "hello"
+    assert _sent(members) == hooks.ANSWER_WITHHELD
+    _came_back(members)
+    assert _sent(members) == "hello"
+
+
+def test_no_text_is_kept_where_there_is_no_machine(world, members):  # noqa: F811
+    _request(members, "You are helpful.", rows=CUT_OFF)
+    _came_back(members)
+    assert not hooks._TEXTS._known and _sent(members) == "hello"
 
 
 def test_a_turn_no_request_of_which_was_seen_is_withheld_where_there_is_a_machine(world, members):  # noqa: F811
     assert _sent(members) == "hello"
     _open(world.root)
-    assert _sent(members) == hooks.TURN_REFUSED
+    assert _sent(members) == hooks.ANSWER_WITHHELD
 
 
 def test_a_request_that_could_not_be_looked_at_leaves_no_answer(world, members, monkeypatch):  # noqa: F811
@@ -189,7 +234,7 @@ def test_a_request_that_could_not_be_looked_at_leaves_no_answer(world, members, 
     monkeypatch.setattr(machines, "without", broken)
     assert _request(members) is None                                     # Hermes sends it as it was
     _came_back(members)
-    assert _sent(members) == hooks.TURN_REFUSED
+    assert _sent(members) == hooks.ANSWER_WITHHELD
 
 
 def test_the_default_profile_registers_nothing_for_requests(world):  # noqa: F811

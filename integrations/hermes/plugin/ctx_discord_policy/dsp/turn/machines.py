@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional
 
@@ -114,6 +115,25 @@ def _system_text(request: Mapping[str, Any], wrong: Callable[[str], bool]) -> di
     return changed
 
 
+# What Hermes takes out of a text before it is an answer (``strip_think_blocks``): the thoughts some models write into it.
+_THOUGHTS = re.compile(r"<(think|thinking|reasoning|thought|reasoning_scratchpad)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+
+
+def said(value: Any) -> str:
+    """A text the model wrote (or the parts of one) without its thoughts and without white space, to compare it."""
+    if isinstance(value, (list, tuple)):
+        value = "".join(str(part.get("text") or "") for part in value if isinstance(part, dict))
+    return "".join(_THOUGHTS.sub("", value).split()) if isinstance(value, str) else ""
+
+
+def piece(request: Mapping[str, Any]) -> str:
+    """The text Hermes asks on after: the model's, before the last row of ``request``. No hook tells of an answer that was cut
+    off; the next request shows it."""
+    rows = next((request[key] for key in _ROWS if isinstance(request.get(key), list)), [])
+    before = rows[-2] if len(rows) > 1 else None
+    return said(before.get("content")) if isinstance(before, dict) and before.get("role") == "assistant" else ""
+
+
 _SAID: set[str] = set()
 
 
@@ -131,4 +151,4 @@ def without(request: Mapping[str, Any], root: Any) -> Optional[dict[str, Any]]:
     return {**request, **changed} if changed else None
 
 
-__all__ = ["HEADINGS", "opened", "without"]
+__all__ = ["HEADINGS", "opened", "piece", "said", "without"]

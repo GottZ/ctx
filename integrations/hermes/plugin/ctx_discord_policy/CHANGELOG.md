@@ -18,8 +18,9 @@ run it again until the profile passes, restart the gateway, then apply.
 
 ### Changed
 
-- While a machine is opened to the agent, a member's turn that uses up its rounds (`agent.max_turns`) ends with the note to try
-  again instead of Hermes' summary, and a member profile whose model is a mixture of agents gives no answers.
+- While a machine is opened to the agent, a member gets a note to try again instead of the summary of a turn that used up its
+  rounds (`agent.max_turns`), an answer cut off several times over, and Hermes' message about a failed provider; a member profile
+  whose model is a mixture of agents gives no answers then.
 - `check-profile` names it when machines are opened to the agent. That is no finding: the profile passes as before.
 - The plugin registers the middleware `llm_request` and the hook `post_api_request`, in every profile but the default one.
 

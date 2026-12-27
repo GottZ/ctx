@@ -1643,8 +1643,10 @@ Tested on Linux only.
   middleware for plugins). It goes by Hermes' headings; where you opened a machine and there is no such heading, it takes out every
   paragraph that names the machine by your note or by two of its names, and says so in the log once (that would be a paragraph of
   the profile's own `SOUL.md` as well). Hermes sends a few requests past that middleware: the summary it asks for when a turn
-  used up its rounds, and those of a mixture-of-agents model. While a machine is opened, a member's answer that comes from
-  such a request is withheld, and the member is asked to try again. Your own turns, other platforms' turns and what Hermes
+  used up its rounds, and those of a mixture-of-agents model. While a machine is opened, a member gets an answer only
+  where it is, word for word, what the model said to a request the plugin saw; otherwise a note to try again. That meets such a
+  summary, every answer of a mixture of agents (leave `display.show_reasoning` off there), an answer cut off several times
+  over, and Hermes' own messages about a failed provider. Your own turns, other platforms' turns and what Hermes
   stores of a session stay as they are. `check-profile` says when a machine is opened. The kind of system the gateway runs on
   and the paths of its folders stay in the prompt, as with every Hermes.
 - **Guidance and linked content are data.** A server's guidance and quoted messages are marked and quoted in the

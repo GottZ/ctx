@@ -77,6 +77,7 @@ BLOCK_ELSEWHERE = "BLOCKED by ctx_discord_policy: members' turns of this profile
 BLOCK_INTERNAL = "BLOCKED by ctx_discord_policy: the policy check failed internally, so the tool call is refused."
 TURN_REFUSED = ("This server's members are answered in their own profile, and this message did not reach it. "
                 "Please try again later.")
+ANSWER_WITHHELD = "This answer could not be completed. Please try again, or ask for less at a time."
 # Worded so that Hermes' parser finds no reference in it: a member who replies to it quotes it into the turn.
 HOST_CONTENT_REFUSED = ("This message was not passed on: references that start with @ (file, folder, diff, git, url) "
                         "and skill commands are not available here. Please write it without them.")
@@ -463,11 +464,39 @@ def unchecked(instance: Instance, turn: Any, turn_id: Any) -> bool:
         and not _CHECKED.passed(turn_id, _message_key(turn.message_id, turn.chat_id, turn.actor_id))
 
 
-def untold(instance: Instance, turn_id: Any) -> bool:
+class _Texts:
+    """What came back for the requests of a member's turn that the plugin had in its hands, while the operator has a machine
+    opened to the agent: the texts, one after the other, without white space (Hermes joins the pieces of a long answer)."""
+
+    def __init__(self) -> None:
+        self._known: collections.OrderedDict[str, list[str]] = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def add(self, turn_id: Any, text: str) -> None:
+        if turn_id and text:
+            with self._lock:
+                self._known.setdefault(str(turn_id), []).append(text)
+                self._known.move_to_end(str(turn_id))
+                while len(self._known) > CHECKED_KEEP:
+                    self._known.popitem(last=False)
+
+    def gave(self, turn_id: Any, answer: str) -> bool:
+        """Whether ``answer`` is the last of them, or the last ones joined: a request past the plugin that gave this very text
+        says nothing the others did not."""
+        with self._lock:
+            texts = list(self._known.get(str(turn_id or ""), ()))
+        return any(answer == "".join(texts[-count:]) for count in range(1, len(texts) + 1))
+
+
+_TEXTS = _Texts()
+
+
+def untold(instance: Instance, turn_id: Any, response_text: Any) -> bool:
     """Whether the answer of a member's turn may rest on what the operator's machines are: there is one, or the turn's prompt
-    named one, and the answer did not come from a request it was taken out of (:func:`make_llm_request`)."""
-    return not _CHECKED.noted("answered", turn_id) and (_CHECKED.noted("named", turn_id)
-                                                        or machines.opened(instance.root) != [])
+    named one, and the answer is not what came back for a request it was taken out of (:func:`make_llm_request`)."""
+    if not _CHECKED.noted("named", turn_id) and machines.opened(instance.root) == []:
+        return False
+    return _CHECKED.noted("unseen", turn_id) or not _TEXTS.gave(turn_id, machines.said(response_text))
 
 
 _REPLIES: set = set()
@@ -732,10 +761,11 @@ def make_transform_llm_output(instance: Instance):
                 logger.warning("ctx_discord_policy: the answer of a turn in member profile %r that was not checked is "
                                "withheld", instance.profile)
                 return TURN_REFUSED
-            if untold(instance, turn_id):
-                logger.warning("ctx_discord_policy: the answer of a turn in member profile %r is withheld: it did not come from "
-                               "a request the plugin saw, and there are machines you opened to the agent", instance.profile)
-                return TURN_REFUSED
+            if untold(instance, turn_id, response_text):
+                logger.warning("ctx_discord_policy: the answer of a turn in member profile %r is withheld: machines are opened "
+                               "to the agent, and this is not what the model answered to a request the plugin saw (a summary at "
+                               "the end of the turn's rounds, an answer cut off, or a message of Hermes' own)", instance.profile)
+                return ANSWER_WITHHELD
             clean = answer.member_answer(str(response_text or ""), turn.actor_id)
             return clean if clean and clean != response_text else None
         except Exception:
@@ -749,18 +779,22 @@ MIXTURE = "moa"           # with it Hermes sends a prompt it prepared before the
 
 
 def make_llm_request(instance: Instance):
-    def on_llm_request(*, request: Any = None, turn_id: str = "", platform: str = "", **_: Any) -> Optional[dict]:
+    def on_llm_request(*, request: Any = None, turn_id: str = "", platform: str = "", provider: str = "",
+                       **_: Any) -> Optional[dict]:
         """Hermes sends the request as it was where this raises, so a failure is noted: the turn's answer is withheld then."""
         try:
             turn = identity.current(platform)
             if not turn.is_discord or not runs_as_member(instance, turn):
                 return None
-            _CHECKED.note("answered", turn_id, False)
             changed = machines.without(request, instance.root)
-            if changed is None:
+            if changed is not None:
+                _CHECKED.note("named", turn_id, True)
+            elif machines.opened(instance.root) == []:
                 return None
-            _CHECKED.note("named", turn_id, True)
-            return {"request": changed, "source": "ctx_discord_policy", "reason": "machines of the operator"}
+            if str(provider or "").lower() == MIXTURE:
+                _CHECKED.note("unseen", turn_id, True)
+            _TEXTS.add(turn_id, machines.piece(request))
+            return changed and {"request": changed, "source": "ctx_discord_policy", "reason": "machines of the operator"}
         except Exception:
             logger.exception("ctx_discord_policy: a request of a member's turn could not be looked at; its answer is withheld")
             _CHECKED.note("named", turn_id, True)
@@ -771,13 +805,13 @@ def make_llm_request(instance: Instance):
 
 
 def make_post_api_request(instance: Instance):
-    def on_post_api_request(*, turn_id: str = "", provider: str = "", finish_reason: Any = None,
-                            assistant_tool_call_count: Any = None, assistant_content_chars: Any = None, **_: Any) -> None:
-        """What came back can be the turn's answer: a text, whole, and no call of a tool. After anything else Hermes asks
-        again, by this way or past the middleware."""
-        _CHECKED.note("answered", turn_id, bool(assistant_content_chars) and assistant_tool_call_count == 0
-                      and finish_reason != "length" and str(provider or "").lower() != MIXTURE
-                      and not _CHECKED.noted("unseen", turn_id))
+    def on_post_api_request(*, turn_id: str = "", assistant_message: Any = None, **_: Any) -> None:
+        """Each text can be the turn's answer, and after each Hermes may ask on, by this way or past the middleware: so the
+        answer is compared with them (:func:`untold`)."""
+        if not _CHECKED.noted("named", turn_id) and machines.opened(instance.root) == []:
+            return
+        texts = (machines.said(getattr(assistant_message, name, None)) for name in ("content", "reasoning", "reasoning_content"))
+        _TEXTS.add(turn_id, next(filter(None, texts), ""))      # (some servers file a whole answer as reasoning)
 
     return on_post_api_request
 

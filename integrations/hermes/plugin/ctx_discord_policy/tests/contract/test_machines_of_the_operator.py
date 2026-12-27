@@ -128,7 +128,7 @@ def test_a_members_turn_is_told_of_no_machine_and_nothing_else_of_the_operators(
     assert bodies and said == "ok" or said, said
     assert not _named(bodies) and "CANARY" not in json.dumps(bodies), _named(bodies)
     from dsp.policy import hooks
-    assert said not in (hooks.TURN_REFUSED, hooks.HOST_CONTENT_REFUSED), said
+    assert said not in (hooks.TURN_REFUSED, hooks.HOST_CONTENT_REFUSED, hooks.ANSWER_WITHHELD), said
     sent, built = _system(bodies[0]).split("\n\n"), prompt.split("\n\n")
     gone = [part for part in built if part not in sent]
     assert [part for part in built if part in sent] == sent and len(gone) == int(_tells(hermes)), gone
@@ -136,9 +136,13 @@ def test_a_members_turn_is_told_of_no_machine_and_nothing_else_of_the_operators(
         assert not _named(sent) and "build.example.org" in gone[0]
 
 
+GOES_ON = "I found the first part of it. Let me now read the rest of the channel."      # Hermes asks on after such a text
+
+
 @pytest.mark.parametrize("machine", [True, False])
+@pytest.mark.parametrize("last", ["a_tool", "a_text_hermes_asks_on_after"])
 def test_an_answer_hermes_asks_for_past_the_plugin_is_withheld_only_where_there_is_a_machine(hermes, tmp_path, monkeypatch,
-                                                                                         machine):
+                                                                                         machine, last):
     """A turn that used up its rounds: Hermes asks for a summary, and no plugin sees that request."""
     w = _loaded(hermes, tmp_path, monkeypatch)
     if machine:
@@ -146,16 +150,17 @@ def test_an_answer_hermes_asks_for_past_the_plugin_is_withheld_only_where_there_
     fake = _fake_llm(hermes, monkeypatch)
 
     def answer(request):
-        last = request["body"]["messages"][-1] if "body" in request else request["messages"][-1]
-        if last.get("role") == "user" and "which machines" not in str(last.get("content")):
+        row = (request["body"] if "body" in request else request)["messages"][-1]
+        if row.get("role") == "user" and "which machines" not in str(row.get("content")):
             return fake.Text("SUMMARY of what the prompt says")
-        return fake.ToolCall("policy_channel_history", {"limit": 5})
+        return fake.Text(GOES_ON) if row.get("role") == "tool" and last != "a_tool" else \
+            fake.ToolCall("policy_channel_history", {"limit": 5})
     with fake.FakeLLMServer(answer, aux=answer) as srv:
         said, _prompt, bodies = _asked(w, _home(w), srv, rounds=2)
     from dsp.policy import hooks
     if _tells(hermes) and machine:                                        # the reason: one request went out with the section
         assert _named(bodies), "Hermes sends the summary past no plugin any more: the withholding can go"
-    assert said == (hooks.TURN_REFUSED if machine else "SUMMARY of what the prompt says"), said
+    assert said == (hooks.ANSWER_WITHHELD if machine else "SUMMARY of what the prompt says"), said
 
 
 def test_the_operators_own_turn_is_what_it_was(hermes, tmp_path, monkeypatch):
