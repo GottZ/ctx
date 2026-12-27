@@ -1311,20 +1311,24 @@ def _swap_in(temp: Path, final: Path) -> None:
     os.unlink(temp)
 
 
-def _copy_of(final: Path, meta: _Meta) -> bool:
+def _copy_of(final: Path, meta: _Meta) -> bool | None:
     """Is ``final`` a copy this step made of the file ``meta``, and as it made it? Where no file can have a second name
     a log gets to its place as one (``exchange``), and from another disk every file does: it has an inode of its own,
     but the size, the time and what is in it are those of the file. What somebody has written to, or made anew, differs
-    in one of the three; an empty file only in its time, so that one has to be the same whatever is in it."""
+    in one of the three; an empty file only in its time, so that one has to be the same whatever is in it. None: it
+    looks like one, and cannot be read (``_holds``)."""
     now = companions.stamp(final)
     return now is not None and now[:2] == meta[1:3] and _holds(final, meta[3])
 
 
-def _holds(final: Path, what: str) -> bool:
-    """What is in it, or where the link leads (``_Meta``)."""
-    if final.is_symlink():
-        return os.readlink(final) == what
-    return final.is_file() and sha256_file(final) == what
+def _holds(final: Path, what: str) -> bool | None:
+    """Is ``what`` in it, or where the link leads (``_Meta``)? None: it cannot be read, so nothing shows it."""
+    try:
+        if final.is_symlink():
+            return os.readlink(final) == what
+        return final.is_file() and sha256_file(final) == what
+    except OSError:
+        return None
 
 
 def _itself(path: Path, meta: _Meta) -> bool:
@@ -1335,10 +1339,11 @@ def _itself(path: Path, meta: _Meta) -> bool:
     return now is not None and now[2] == meta[0] and (not meta[4] or companions.made(path) in (0, meta[4]))
 
 
-def _ours(path: Path, meta: _Meta | None, *, copy: bool = False) -> bool:
+def _ours(path: Path, meta: _Meta | None, *, copy: bool = False) -> bool | None:
     """Is it the file of this step (``_itself``), and is in it, or does the link lead to, what the step has put there? A
     state without ``staged_meta`` (older snapshot) cannot tell and answers True. ``copy``: the caller knows where the
-    file came from, and only asks whether somebody has written to it: its size and its time say that too."""
+    file came from, and only asks whether somebody has written to it: its size and its time say that too. None: it is
+    the file, and cannot be read (``_holds``)."""
     if meta is None:
         return True
     now = companions.stamp(path)
@@ -1368,8 +1373,8 @@ def _dropped(state: TreeApplyState) -> bool:
 
 def _beside_database(state: TreeApplyState, metas: Mapping[Path, _Meta]) -> dict[Path, bool]:
     """The logs of this step beside which their database lies. True: it is the one of the step, the file that arrived
-    with them or the one from here that made way for them (``held``). False: it holds the same, and somebody else has
-    put it there. Not the logs beside which none lies, or another one (``_opened``)."""
+    with them or the one from here that made way for them (``held``). False: it holds the same, or cannot be read, and
+    somebody else has put it there. Not the logs beside which none lies, or another one (``_opened``)."""
     stay = {final: (size, mtime, ino) for final, size, mtime, ino in state.partners}
     known = {final: meta for final, meta in _from_here(state).items() if final in stay} | metas
     group = _groups(state, known)
@@ -1377,7 +1382,7 @@ def _beside_database(state: TreeApplyState, metas: Mapping[Path, _Meta]) -> dict
     for final, one in group.items():
         if companions.order(_rel(state, final)) and (now := companions.stamp(final)) is not None:
             its = _itself(final, metas[final]) if final in metas else now == stay[final]
-            found.setdefault(one, set()).add(its or (False if _copy_of(final, known[final]) else None))
+            found.setdefault(one, set()).add(its or (None if _copy_of(final, known[final]) is False else False))
     whose = {one: False not in some for one, some in found.items() if some == {True} or False in some}
     return {f: whose[one] for f, one in group.items() if one in whose and not companions.order(_rel(state, f))}
 
@@ -1401,7 +1406,7 @@ def _put_there(state: TreeApplyState, final: Path, temp: Path, new: _Meta | None
         return log and known and exchange.same(temp, final)
     if _dropped(state):
         return False
-    return new is None or _itself(final, new) or (final in beside and _copy_of(final, new))
+    return new is None or _itself(final, new) or (final in beside and bool(_copy_of(final, new)))
 
 
 def _from_here(state: TreeApplyState) -> dict[Path, _Meta]:
@@ -1438,7 +1443,7 @@ def _opened(state: TreeApplyState, finals: Iterable[Path], arrived: Collection[P
     def ours(partner: bytes) -> bool:
         final = _join(state.dest, partner)
         some = (here, came) if arrived is None or final in arrived else (here,)
-        return any(final in known and _copy_of(final, known[final]) for known in some)
+        return any(final in known and bool(_copy_of(final, known[final])) for known in some)
 
     found = companions.strangers(state.dest, (_rel(state, final) for final in finals), known, _away(state), ours)
     return {_join(state.dest, rel): _join(state.dest, partner) for rel, partner in found.items()}
@@ -1871,6 +1876,9 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
     beyond: set[Path] = set()  # the same, and it is not in ``dest`` any more
     alike: list[Path] = []  # a new file that holds the same, and nothing shows that this step has put it there
     kept: list[Path] = []  # this step's file, and the one from before is not in its backup any more
+    shut: dict[
+        Path, bool
+    ] = {}  # what looks like this step's file, and cannot be read. True: that would show that it is
     beside, dropped = _beside_database(state, metas), _dropped(state)
     for final, temp in temps.items():
         now, new, slot = companions.stamp(final), meta[final], backed.get(final)
@@ -1880,15 +1888,20 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         # the file from here can be just like what came, but for its mode, and can have its inode by now. It lies there
         # while it is not in its backup; when it is there too, all that can be seen of it has to be the same
         if slot is not None and not os.path.lexists(slot):
-            kept += [final] if new and not named and _ours(final, new) else []
+            holds = new is not None and not named and _ours(final, new)
+            kept += [final] if holds else []
+        elif not _put_there(state, final, temp, new, beside):
+            holds = new is not None and not dropped and _copy_of(final, new)
+            alike += [final] if holds and slot is None else []
+        elif slot is not None and _as_before(final, slot):
             continue
-        if not _put_there(state, final, temp, new, beside):
-            alike += [final] if new and slot is None and not dropped and _copy_of(final, new) else []
-            continue
-        if slot is not None and _as_before(final, slot):
-            continue
-        if new is None or (now[0] == new[1] and _holds(final, new[3])):
-            (beyond if final in taken else written).add(final)
+        else:
+            holds = new is None or (now[0] == new[1] and _holds(final, new[3]))
+            (beyond if final in taken else written).update([final] if holds else [])
+        if holds is None and final in taken:
+            beyond.add(final)
+        elif holds is None:
+            shut[final] = _itself(final, new) or final in beside
     back = {final: slot for final, slot in slots.items() if os.path.lexists(slot)}
     group = _groups(state, {*temps, *slots})
     moves = {group[final] for final in written | back.keys()}  # with what is the same on both sides and goes along
@@ -1928,7 +1941,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         """Is the file from before at its place, or a copy of it?"""
         now = companions.stamp(final)
         same = now is not None and now == originals.get(final)
-        return same or (final in from_here and _copy_of(final, from_here[final]))
+        return same or (final in from_here and bool(_copy_of(final, from_here[final])))
 
     # a database that never left its place while its log did (0.1.12 took the log first): it has to be the same still
     behind: dict[companions.Group, set[Path]] = {}
@@ -1951,7 +1964,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
 
     lent = {group[final] for final in before}  # a program goes on with the version from before: that one comes back
     stays = whole(f for f in stays if group[f] not in lent)
-    stays |= whole(taken)
+    stays |= whole(shut.keys() | taken.keys())
     sets: dict[companions.Group, list[Path]] = {}
     for final in sorted(written | back.keys()):
         sets.setdefault(group[final], []).append(final)
@@ -2054,10 +2067,13 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         # the version from before must not come to lie beside a log like the one that came (``theirs``)
         waits = {group[f] for f in changed if opened.get(f) in theirs} if not os.path.lexists(final) else set()
         blocks = sorted(f for f in alike if group[f] in waits)
-        final = blocks[0] if blocks else final
         told = [_not_as_before(blocks, (), blocks=True)] if blocks else []
-        if (changed or more) and not blocks and final not in {*taken, *blocked} | (set() if changed else again):
-            told = [_what_stays(final, arrived=final in temps and not os.path.lexists(temps[final]))]
+        closed = sorted(f for f in shut if group[f] in {group[one] for one in changed})
+        told += [_cannot_read(closed, then=all(shut[f] for f in closed))] if closed else []
+        final = (blocks or closed or [final])[0]
+        if (changed or more) and not told and final not in {*taken, *blocked} | (set() if changed else again):
+            log = opened.get(final) if opened.get(final) not in theirs else None
+            told = [_what_stays(final, log, arrived=final in temps and not os.path.lexists(temps[final]))]
         told += [f"{at} has the place of a folder (move it away, then try again)" for at in sorted({*taken.values()})]
         told += [_from_before(parts) + without.get(final, "") * (not os.path.lexists(final))] if parts else []
         alike = [f for f in alike if f not in blocks]
@@ -2074,6 +2090,8 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         ]
         told += [_made_anew(remade)] if remade else []
         told += [_not_as_before(alike, kept)] if alike or kept else []
+        shut = {f: shows for f, shows in shut.items() if f not in closed}
+        told += [_cannot_read(shut, whole(shut))] if shut else []
         told += [lost] if lost else []
         raise ConflictError(
             ", and ".join(told),
@@ -2083,7 +2101,8 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
             count=len(changed),
         )
     stay = _not_as_before(alike, kept) if alike or kept else None
-    return "; ".join(filter(None, [_made_anew(remade) if remade else None, stay, lost])) or None
+    closed = _cannot_read(shut, whole(shut)) if shut else None
+    return "; ".join(filter(None, [_made_anew(remade) if remade else None, stay, closed, lost])) or None
 
 
 def _not_as_before(alike: Collection[Path], kept: Collection[Path], *, blocks: bool = False) -> str:
@@ -2108,17 +2127,37 @@ def _not_as_before(alike: Collection[Path], kept: Collection[Path], *, blocks: b
     return "; ".join(told)
 
 
+def _cannot_read(shut: Collection[Path], whole: Collection[Path] = (), *, then: bool | None = None) -> str:
+    """As ``_not_as_before``, of files of which nobody can say what is in them. ``whole``: with the rest of their
+    databases, that stays with them. ``then``: the undo goes on when they are away, and True: also when they can be
+    read."""
+    it, they = ("it", "it is") if len(shut) == 1 else ("them", "they are")
+    do = f"delete {it} if you do not want {it}"
+    if then is not None:
+        do = f"make {it} readable or " * then + f"move {it} away, then try again"
+    rest = [final for final in {*whole} - {*shut} if os.path.lexists(final)]
+    also = f", and so {'does' if len(rest) == 1 else 'do'} {_some(rest)}" if rest else ""
+    return (
+        f"{_some(shut)} cannot be read, so nothing shows that {they} still what came with the return: "
+        f"{'it stays' if len(shut) == 1 else 'they stay'}{also} ({do})"
+    )
+
+
 def _some(files: Collection[Path], most: int = 20) -> str:
     more = f" and {len(files) - most} more" if len(files) > most else ""
     return ", ".join(map(str, sorted(files)[:most])) + more
 
 
-def _what_stays(final: Path, *, arrived: bool) -> str:
+def _what_stays(final: Path, log: Path | None = None, *, arrived: bool) -> str:
+    """``log``: one that lies beside ``final``, and that the step does not know either. When only the database is moved
+    away, a program seems to have begun that log with the version from before (``_of_before``)."""
     if not os.path.lexists(final):
         return f"nothing lies at {final}"
-    if arrived:
-        return f"{final} was changed after the handover had put it there; it stays"
-    return f"{final} is not the file the handover knows; it stays"
+    if not final.is_symlink() and companions.unreadable(os.fsencode(final)):
+        return f"{final} cannot be read; it stays (move it away, then try again)"
+    told = "was changed after the handover had put it there" if arrived else "is not the file the handover knows"
+    both = f", with {log} beside it (move both away, then try again)" if log not in (None, final) else ""
+    return f"{final} {told}; it stays{both}"
 
 
 def _without_log(database: Path, *, same: bool) -> str:

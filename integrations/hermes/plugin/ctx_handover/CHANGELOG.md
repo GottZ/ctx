@@ -19,13 +19,20 @@
 - A file, or a link, that you made where a file of the return had been is not taken for that one when the file system
   gives it the same inode (ext4 does so at once). A link was, wherever it leads, and a file with the same size and time.
   The undo now goes by the time a file was made too, where the file system says it, and reads what is in the files
-  before it takes them back: a change that kept the size and the time is noticed.
+  before it takes them back, anew at every try: a change that kept the size and the time is noticed, also when Hermes
+  has looked at that file before. A log of yours could go in such a case.
 - **When the undo stops at a file and how you go on:** where the return had replaced a file, and another one lies there
   now that is not known to be the one that came, the message names it and says where the file from before is. That can
   be a copy of the very same file (`cp -p`, a restored backup, a project that was copied as a whole). Move it away and
   try again: the file from before goes back. A new file does not stop the undo, except when it belongs to a database
   that has to go back: the message names it then, and you move it away. Every other one stays, and a warning names it
   when it holds what came: delete it if you do not want it.
+- When the file is a database, and a log beside it is not known either, the message names both: move both away, then try
+  again. It named only the database, and went on to name it when that lay there as it was before the return.
+- **A file that came and cannot be read** (its permissions, another owner) stays, because nothing shows that it is still
+  what came. Everything else goes back. Where the return had replaced a file the undo stops and names it: move it away,
+  or make it readable where the message says that this is enough, then try again. A new one stays with the rest of its
+  database, and a warning names it.
 - When somebody has deleted the backup of a file the return replaced, the undo leaves the file that came, and a warning
   says so. It said nothing.
 - A log that differed from the one here only in its permissions could stop the undo at every try when Hermes had been

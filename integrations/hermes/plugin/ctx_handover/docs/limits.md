@@ -290,14 +290,21 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   `/handover gc --job <id> --force` deletes them, or says which it could not delete.
 - **What an undo takes back in a folder without git** is what it can show to be the file the return put there: the very
   same file, by its inode and, where the file system says it, by the time it was made, with what came in it. The log of
-  a database also counts as a copy, beside the database that came with it (a disk that cannot give a file two names).
+  a database also counts as a copy, beside the database that came with it or while that one has not followed yet (a
+  disk that cannot give a file two names).
   Any other file stays, also one that holds the same: brought here from the other machine by yourself, replaced by a
   copy of itself (`cp -p`, a restored backup), or all of them when the project was copied as a whole. Where the return
-  had replaced a file the undo stops then, and names yours and the one from before: move yours away and try again. A
-  project that was copied as a whole can need that a few times, one file after the other. Where there was none before
-  the undo does not stop, except when that file belongs to a database that has to go back (`app.db-wal` beside
-  `app.db`): it names it, and you move it away. Every other new one stays, a warning names it when it holds what came,
-  and you can delete it.
+  had replaced a file the undo stops then, and names yours and the one from before: move yours away and try again. When
+  it is a database with a log of yours beside it (`app.db`, `app.db-wal`), the message names both: move both away. With
+  only the database away the undo takes that log for one a program has begun with the version from before, puts that
+  version beside it, keeps a copy, and names the log then. A project that was copied as a whole can need that a few
+  times, one file after the other. Where there was none before the undo does not stop, except when that file belongs to
+  a database that has to go back (`app.db-wal` beside `app.db`): it names it, and you move it away. Every other new one
+  stays, a warning names it when it holds what came, and you can delete it.
+  A file that cannot be read (its permissions, another owner) is not known to be the one that came either. Where the
+  return had replaced a file the undo stops and names it: move it away, or make it readable where the message says that
+  this is enough, then try again. A new one stays, with the rest of its database when it belongs to one, and a warning
+  names it. Everything else goes back.
   When the backup of a replaced file is gone the file that came stays, and a warning says that too. Two files cannot be
   told apart when they hold the same, have the same inode one after the other, and the file system does not say when
   they were made (some network disks): then a new one of yours counts as the one that came.

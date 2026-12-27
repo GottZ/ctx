@@ -91,7 +91,7 @@ def _begins(path: bytes, n: int) -> bytes | None:
         return None
 
 
-def _unreadable(path: bytes) -> bool:
+def unreadable(path: bytes) -> bool:
     """A regular file that cannot be read: nobody can say what is in it."""
     return os.path.isfile(path) and _begins(path, 1) is None
 
@@ -142,7 +142,7 @@ def _is_store(where: bytes, up: bytes, here: Iterable[bytes], away: Away) -> boo
     current = os.path.join(where, b"CURRENT")
     if not os.path.lexists(current):
         current = os.fsencode(away.get(up + b"CURRENT", current))
-    if _begins(current, 9) == b"MANIFEST-" or _unreadable(current):
+    if _begins(current, 9) == b"MANIFEST-" or unreadable(current):
         return True
     return any(_STORE_MARK.fullmatch(n) for n in here) or any(
         path.startswith(up) and _STORE_MARK.fullmatch(path[len(up) :]) for path in away
@@ -375,7 +375,7 @@ def _half_copied(wal: bytes) -> bool:
     ``nBackfill``, ``nBackfillAttempted``, in the byte order of the machine) once it is filled (``isInit``): it does not
     outlast a power failure."""
     if _begins(wal, 1) in (b"", None):
-        return _unreadable(wal)
+        return unreadable(wal)
     said = []
     try:
         with open(wal[: -len(b"-wal")] + _SHARED, "rb", buffering=0, opener=_plain) as fh:
@@ -397,7 +397,7 @@ def mark_unfinished(root: str | os.PathLike, names: dict[bytes, str]) -> None:
     for name in names:
         path = os.path.join(base, name)
         # the magic number is there before anything is written to the database (``syncJournal`` in ``pager.c``)
-        journal = _ends(name, (b"-journal",)) and (_begins(path, 1) not in (b"", b"\0", None) or _unreadable(path))
+        journal = _ends(name, (b"-journal",)) and (_begins(path, 1) not in (b"", b"\0", None) or unreadable(path))
         if journal or (_ends(name, (b"-wal",)) and _half_copied(path)):
             names[name] = UNFINISHED
 
