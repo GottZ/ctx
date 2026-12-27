@@ -245,7 +245,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	return nil
 }
 
-// findOwed reads the days whose packing was begun and has no file (r.owed). Each is
+// findOwed reads the days that were to be packed and have no file (r.owed). Each is
 // named in the log when this instance sees it for the first time, long before it is
 // due: until it is packed it takes the room of new rows. Not one with an attempt while a
 // run is at work, which can be its packing, unless that run is silent.
@@ -264,11 +264,11 @@ func (r *Recorder) findOwed(ctx context.Context, pool *pgxpool.Pool, catalog boo
 	for i := range days {
 		d := &days[i]
 		d.Explain(r.opts.DropPacked != nil, files)
-		if d.Working && silent != nil {
-			d.Reason = fmt.Sprintf("the run at work has been silent since %s (%s %s), so nothing packs the day or clears what a stopped run left of it until the directory answers. Of the day itself: %s", silent.Since.UTC().Format(time.RFC3339), silent.Doing, silent.File, d.Reason)
+		if silent != nil {
+			d.Reason = fmt.Sprintf("the run at work has been %s, so nothing packs the day or clears what a stopped run left of it until that one moves again or has ended. Of the day itself: %s", silent, d.Reason)
 		}
 		if named[d.Day] = r.owedNamed[d.Day] || !d.Working || silent != nil; named[d.Day] && !r.owedNamed[d.Day] {
-			slog.Warn("call archive: a day waits to be packed again", "day", d.Day, "since", d.Since, "reason", d.Reason)
+			slog.Warn("call archive: a day waits to be packed, and stays in the table until it is", "day", d.Day, "since", d.Since, "reason", d.Reason)
 		}
 	}
 	r.owed, r.owedNamed = days, named

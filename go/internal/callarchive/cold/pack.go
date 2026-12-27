@@ -24,7 +24,6 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/rows"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/provenance"
-	"github.com/GottZ/ctx/internal/store"
 )
 
 // pageRows is the page of step 2, the export's.
@@ -69,8 +68,6 @@ type run struct {
 	closePlace func()
 	leftover   error                // of a rewrite, that could not be cleared
 	kept       []keptFile           // the finished files of stopped attempts that stay; nil: not all were looked at
-	owed       *bool                // the day was owed a file before the first attempt; nil: there was none yet
-	between    string               // the entry that the last attempt left for the next one (attempt.entry)
 	sums       map[uuid.UUID]rowSum // of the last attempt
 }
 
@@ -78,21 +75,71 @@ type run struct {
 // file's catalog entry. A day whose file is published already is answered from
 // the catalog. A Refusal says why nothing was packed; after any error the table
 // is as it was and the catalog names no new file, unless the database could not
-// be reached to find out: the next run then settles it.
+// be reached to find out: the next run then settles it. A day that could have been
+// packed is owed a file then (owe).
 func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
-	if o.Memory < 0 {
+	owed, err := owe(ctx, o.Pool, day)
+	if err != nil {
+		return nil, err
+	}
+	r := &run{Options: o, start: day.UTC(), end: day.UTC().AddDate(0, 0, 1)}
+	res, err := r.pack(ctx)
+	var no *Refusal
+	if owed && errors.As(err, &no) {
+		err = fmt.Errorf("%w. %s", err, dayStays)
+	}
+	return res, err
+}
+
+// dayStays is what holds of a day that is owed a file.
+const dayStays = "The day stays in the table until a file of it has been checked, whatever archive.retention_days and archive.max_bytes say"
+
+// owe enters the UTC day that begins at day in the catalog as one that is owed a file, and
+// says whether it is owed one now. It comes before everything that a packing can hang at,
+// fail at or be refused for: the start of its process (Worker.Pack), another run, the
+// memory, the directory. The janitor would take a day that is due for one that nobody
+// wanted packed, and drop the only copy of it, while its packing hangs or whoever asked
+// for it repairs what was wrong. The entry goes when a file of the day is published, or,
+// if the day has no row any more, with its chunk (record, dropEmpty).
+//
+// A day that is no day to pack is owed nothing: one that is not over, or is not one chunk
+// of the table (chunk says so), and one that the catalog has a file of.
+//
+// A janitor that is about to drop the day has or waits for the lock of its chunk, and
+// closes the catalog to writers then for a last look into it (record, dropUnpacked). So
+// nothing here asks the chunk for anything before the entry is there: the janitor sees it,
+// or was first, and then there is no chunk by the time that the catalog is open again and
+// the statement, which waited for that, looks for one.
+func owe(ctx context.Context, pool *pgxpool.Pool, day time.Time) (owed bool, err error) {
+	start, end := day.UTC(), day.UTC().AddDate(0, 0, 1)
+	_, err = pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state)
+	  SELECT $1::uuid, c.range_start, c.range_end, 1, 'packing' FROM timescaledb_information.chunks c
+	   WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' AND c.range_start = $2 AND c.range_end = $3 AND c.range_end <= now()
+	  ON CONFLICT (range_start, range_end, part) DO NOTHING`, newID(), start, end)
+	if err == nil {
+		err = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = 1 AND state = 'packing')
+		  AND EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, start, end).Scan(&owed)
+	}
+	if err != nil {
+		return false, fmt.Errorf("call archive: enter the day as one to pack: %w", err)
+	}
+	return owed, nil
+}
+
+// pack is Pack, once the day is in the catalog.
+func (r *run) pack(ctx context.Context) (*Result, error) {
+	if r.Memory < 0 {
 		return nil, refuse("the container leaves less memory beside the server (its limit less GOMEMLIMIT) than packing takes, %d MiB: give it more", packBase>>20)
 	}
-	ctx, unlock, err := lockRun(ctx, o.Pool)
+	ctx, unlock, err := lockRun(ctx, r.Pool)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	r := &run{Options: o, start: day.UTC(), end: day.UTC().AddDate(0, 0, 1)}
 	defer r.close()
 	// What a stopped attempt left goes first, whatever day is asked for: its file
 	// can hold rows that are deleted by now, and no order names it.
-	left, err := stoppedAttempts(ctx, o.Pool)
+	left, err := stoppedAttempts(ctx, r.Pool)
 	if err != nil {
 		return nil, err
 	}
@@ -101,8 +148,8 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		leftErr = r.open(ctx)
 	}
 	// Then what the catalog and the table say: a packed day is answered whatever
-	// became of its rows or of the directory, and a refused one leaves no trace in
-	// either.
+	// became of its rows or of the directory, and one that is no day to pack leaves no
+	// trace in either.
 	if have, err := r.published(ctx); err != nil || have != nil {
 		if leftErr != nil {
 			slog.Warn("call archive: what a stopped packing attempt left is still there", "error", leftErr)
@@ -138,12 +185,12 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 		stats, err := r.attempt(ctx)
 		if errors.Is(err, errChanged) && ctx.Err() == nil {
 			if n > 1 && !missesSome(before, r.sums) {
-				return nil, r.forget(ctx, refuse("the rows of %s keep changing while they are packed (%v)", r.start.Format(time.DateOnly), err))
+				return nil, refuse("the rows of %s keep changing while they are packed (%v)", r.start.Format(time.DateOnly), err)
 			}
 			continue
 		}
 		if err != nil {
-			return nil, r.forget(ctx, withCause(ctx, err))
+			return nil, withCause(ctx, err)
 		}
 		res, err := r.published(ctx)
 		if err != nil {
@@ -378,19 +425,14 @@ const (
 )
 
 // attempt takes the day through the six steps once. Whatever ends it before
-// the publication, its files and its catalog row go again.
+// the publication, its files go again, and its catalog row makes room for one that
+// says that the day is owed a file.
 func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 	a := attempt{archive: newID(), id: newID(), start: r.start, part: 1, generation: 1}
 	stats = &RunStats{}
 	defer func() {
 		if err == nil {
 			return
-		}
-		// The next attempt follows at once (Pack), and the janitor must not find the day
-		// between the two as one that nobody packs.
-		if errors.Is(err, errChanged) && ctx.Err() == nil {
-			a.owed, a.entry = true, newID()
-			r.between = a.entry
 		}
 		dctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
 		defer stop()
@@ -403,7 +445,7 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 		}
 	}()
 
-	if err := r.enter(ctx, &a); err != nil {
+	if err := r.enter(ctx, a); err != nil {
 		return stats, fmt.Errorf("call archive: enter the attempt: %w", err)
 	}
 	if err := r.test.step(1, a); err != nil {
@@ -465,38 +507,14 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 	return stats, r.test.step(6, a)
 }
 
-// owedSQL takes away the entry of a day that is owed a file (discard).
-const owedSQL = `DELETE FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = 1 AND state = 'packing' AND attempt IS NULL`
-
-// forget takes the entry back that an attempt has left for the next one of its run,
-// which ends with err and says so, when the day was owed nothing before. No other: this
-// run may have lost its lock, and the entry of the day be one that another has left. If
-// that fails, the day stays in the table until it is packed.
-func (r *run) forget(ctx context.Context, err error) error {
-	if r.between == "" || *r.owed {
-		return err
-	}
-	fctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
-	defer stop()
-	if _, ferr := r.Pool.Exec(fctx, `DELETE FROM context_call_archive_cold WHERE id = $1::uuid AND state = 'packing' AND attempt IS NULL`, r.between); ferr != nil {
-		slog.Warn("call archive: a day that could not be packed counts as one that is still to be: it stays in the table until it is", "day", r.start.Format(time.DateOnly), "pack_it_again", store.PackCommand(r.start), "error", ferr)
-	}
-	return err
-}
-
-// enter puts a into the catalog, in the place of the entry that another one has left
-// there for the day (discard).
-func (r *run) enter(ctx context.Context, a *attempt) error {
+// enter puts a into the catalog, in the place of the entry that says that the day is owed
+// a file (owe, discard).
+func (r *run) enter(ctx context.Context, a attempt) error {
 	return pgxdb.Write(ctx, r.Pool, pgxdb.At("call archive: enter an attempt"), func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, owedSQL, r.start, r.end)
-		if err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = 1 AND state = 'packing' AND attempt IS NULL`, r.start, r.end); err != nil {
 			return err
 		}
-		if owed := tag.RowsAffected() > 0; r.owed == nil {
-			r.owed = &owed
-		}
-		a.owed = *r.owed
-		_, err = tx.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state, attempt)
+		_, err := tx.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state, attempt)
 		  VALUES ($1::uuid, $2, $3, $4, 'packing', $5::uuid)`, a.archive, r.start, r.end, a.part, a.id)
 		return err
 	})
