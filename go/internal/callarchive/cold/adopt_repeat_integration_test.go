@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -301,15 +302,22 @@ func TestARepeatedDeletionWithALateTime(t *testing.T) {
 	}
 }
 
-// halfAPurge begins a purge of pk-b, which has no block, and returns when it has counted
-// and waits: for a row on its way to the table, before its pass over the archive. end lets
-// it go on, and returns when it is done.
-func (f *packFixture) halfAPurge(t *testing.T) (end func()) {
+// What a purge of pk-b waits for: a drop, while it counts and has taken its time (as_of)
+// already; and a row on its way to the table, when it has counted, before its pass over the
+// archive.
+const (
+	whileItCounts = record.EraseLockSQL
+	beforeItsPass = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-scope'), hashtext('pk-b'))`
+)
+
+// halfAPurge begins a purge of pk-b, which has no block, and returns when it waits for the
+// lock at. end lets it go on, and returns when it is done.
+func (f *packFixture) halfAPurge(t *testing.T, at string) (end func()) {
 	t.Helper()
 	ctx := context.Background()
 	tx := must(f.pool.Begin(ctx))
 	t.Cleanup(func() { _ = tx.Rollback(ctx) })
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-scope'), hashtext('pk-b'))`); err != nil {
+	if _, err := tx.Exec(ctx, at); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -349,7 +357,7 @@ func TestAPurgeThatRanWhileTheDayWasPacked(t *testing.T) {
 	other := f.calls(t, 1)[0]
 	f.exec(t, `UPDATE context_call_archive SET scopes = '{pk-a}' WHERE id = $1::uuid`, other)
 
-	end := f.halfAPurge(t)
+	end := f.halfAPurge(t, beforeItsPass)
 	packed := f.pack(t, testHooks{})
 	end()
 	if packed.Rows != 7 || f.openOrders(t) != 1 {

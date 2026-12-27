@@ -330,7 +330,11 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 		}},
 		// It names the time it counted at, which is before the file was read.
 		{name: "a purge counted before the file was read, and deleted after",
-			before: func(t *testing.T, f *packFixture, _ attempt) { endThePurge = f.halfAPurge(t) },
+			before: func(t *testing.T, f *packFixture, _ attempt) { endThePurge = f.halfAPurge(t, beforeItsPass) },
+			since:  func(*testing.T, *packFixture, attempt) { endThePurge() }},
+		// It is at work as well from the moment that it takes its time (L1 of the review of #929).
+		{name: "a purge was still counting when the file was read, and deleted after",
+			before: func(t *testing.T, f *packFixture, _ attempt) { endThePurge = f.halfAPurge(t, whileItCounts) },
 			since:  func(*testing.T, *packFixture, attempt) { endThePurge() }},
 		// The database was restored from a dump without the rows, and somebody has given a
 		// purge from before the file a time that is too late.
