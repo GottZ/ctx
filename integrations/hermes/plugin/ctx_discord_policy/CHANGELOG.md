@@ -17,14 +17,16 @@ apply.
   short"). Where the model wrote no white space between two pieces, one new line stands between them, as before. With a provider
   that does not stream, with `model.streaming: false` and with the Responses API (`codex_responses`) the pieces meet as with 4.2.21.
 - Three kinds of such an answer now go out where the member got the note to try again: one in which a thought written into the text
-  (`<think>`) begins in one piece and ends in the next one, one with a request that failed and was sent again behind two or more
-  pieces, and one with a piece of nothing but white space.
+  (`<think>`) begins in one piece and ends in the next one, one with a request that brought nothing and was sent again behind two or
+  more pieces, and one with a piece of nothing but white space.
 
 ### Changed
 
 - In the profiles whose answers the plugin holds until they are whole (a member profile's) it also registers the hook
   `on_stream_end`. It only listens: it notes, for a member's turn in which there is something to keep back, what the model wrote for
-  a request. In your own profiles nothing is registered for it.
+  a request. In your own profiles nothing is registered for it. In a member's turn a few progress lines ("Requesting continuation
+  ...") are no longer printed on the gateway's console, and the last request of a mixture of agents is streamed to the gateway; what
+  is sent to Discord is the same.
 
 ## 4.2.21
 
