@@ -4,11 +4,15 @@ package cold
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -38,17 +42,22 @@ func (f *packFixture) clockAhead(t testing.TB, d time.Duration) {
 	}
 }
 
-// stopped is an attempt to pack the day that was stopped when its file had its name.
-func (f *packFixture) stopped(t testing.TB) (a attempt) {
+// stopped is an attempt to pack the day that was stopped when its file had its name. A run
+// that ended before that has left no such file, so it is none, whatever its error was.
+func (f *packFixture) stopped(t testing.TB) attempt {
 	t.Helper()
+	var a *attempt
 	h := testHooks{after: func(n int, now attempt) error {
-		a = now
-		return map[bool]error{true: errDisk}[n == 3]
+		if n != 3 {
+			return nil
+		}
+		a = &now
+		return errDisk
 	}, disk: func(d disk) disk { return keeping{d} }}
-	if _, err := Pack(context.Background(), f.options(h), packDay); err == nil {
-		t.Fatal("the run did not stop")
+	if _, err := Pack(context.Background(), f.options(h), packDay); err == nil || a == nil {
+		t.Fatalf("the run did not stop when its file had its name: %v", err)
 	}
-	return a
+	return *a
 }
 
 // TestTheClockOfCtxdIsNotTheDatabases: the clock of ctxd is a minute ahead of the database's,
@@ -138,4 +147,112 @@ func TestTheClockOfCtxdIsNotTheDatabases(t *testing.T) {
 			}
 		})
 	}
+}
+
+// noTime is what the database answers a question for its time with (clockFails).
+const noTime = "PK001"
+
+// clockFails has the database fail when it is asked for an id of its time (store.ClockID),
+// and with nothing else: the defaults of the tables keep the function that they have.
+func (f *packFixture) clockFails(t testing.TB) (mended func()) {
+	t.Helper()
+	f.exec(t, `CREATE SCHEMA no_clock;
+	  CREATE FUNCTION no_clock.uuidv7() RETURNS uuid LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no time' USING ERRCODE = '`+noTime+`'; END $$;
+	  DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = public, no_clock, pg_catalog', current_database()); END $$`)
+	f.pool.Reset()
+	return func() {
+		t.Helper()
+		f.exec(t, `DROP FUNCTION no_clock.uuidv7()`)
+	}
+}
+
+// isNoTime: the answer is the error of the question.
+func isNoTime(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == noTime
+}
+
+// TestADeletionThatGetsNoTime: a deletion that cannot ask the database since when it is at
+// work answers with that error, and nothing is deleted (a tenant is offboarding by then, as
+// after every delete that stops). Asked again, it takes the rows.
+func TestADeletionThatGetsNoTime(t *testing.T) {
+	ctx := context.Background()
+	one := int64(1)
+	purge := store.PurgeQuery{Scope: "pk-b", AllTenants: true}
+	for name, del := range map[string]func(*packFixture) error{
+		"clear of a scope": func(f *packFixture) error {
+			_, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{"pk-b"}})
+			return err
+		},
+		"clear of a tenant": func(f *packFixture) error {
+			_, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{TenantID: f.b, Scopes: []string{"pk-b"}})
+			return err
+		},
+		"dry run of a purge": func(f *packFixture) error {
+			_, err := store.PurgeScope(ctx, f.pool, purge)
+			return err
+		},
+		"purge of a scope": func(f *packFixture) error {
+			q := purge
+			q.ConfirmBlocks = &one
+			_, err := store.PurgeScope(ctx, f.pool, q)
+			return err
+		},
+		"delete of a tenant": func(f *packFixture) error {
+			return store.PruneTenant(ctx, f.pool, f.b, store.APIStamp(uuid.NewString(), "pk"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPackFixture(t)
+			block := must(collect[string](f.pool.Query(ctx, `INSERT INTO context_blocks (category, title, content, scope) VALUES ('learnings', 'pk block', 'pk', 'pk-b') RETURNING id::text`)))
+			f.calls(t, 3)
+			f.calls(t, 3, block...)
+			if _, _, err := store.CreateApiKey(ctx, f.pool, "pk", "pk-b", []string{"pk-b"}, f.b); err != nil {
+				t.Fatal(err)
+			}
+			there := func() string {
+				t.Helper()
+				return must(collect[string](f.pool.Query(ctx, `SELECT format('%s rows, %s blocks, %s keys, %s orders', (SELECT count(*) FROM context_call_archive),
+				  (SELECT count(*) FROM context_blocks WHERE scope = 'pk-b'), (SELECT count(*) FROM context_api_keys WHERE home_scope = 'pk-b'), (SELECT count(*) FROM context_call_archive_erasures))`)))[0]
+			}
+			const all = "6 rows, 1 blocks, 1 keys, 0 orders"
+			mended := f.clockFails(t)
+			if err := del(f); !isNoTime(err) {
+				t.Errorf("without a time: %v", err)
+			}
+			if got := there(); got != all {
+				t.Errorf("without a time: %s, want %s", got, all)
+			}
+			mended()
+			if err := del(f); err != nil {
+				t.Errorf("asked again: %v", err)
+			}
+			want := "0 rows, "
+			if name == "dry run of a purge" {
+				want = all
+			}
+			if got := there(); !strings.HasPrefix(got, want) {
+				t.Errorf("asked again: %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// TestAPackingThatGetsNoTime: a packing that cannot ask the database when its file is begun
+// answers with that error. No file is begun, and the day stays owed one.
+func TestAPackingThatGetsNoTime(t *testing.T) {
+	f := newPackFixture(t)
+	f.calls(t, 6)
+	table := f.table(t)
+	mended := f.clockFails(t)
+	if res, err := Pack(context.Background(), f.options(testHooks{}), packDay); !isNoTime(err) {
+		t.Errorf("without a time: %+v, %v", res, err)
+	}
+	if f.table(t) != table {
+		t.Error("the table is not as it was")
+	}
+	f.takeOwed(t, 1)
+	f.nothingPacked(t)
+	mended()
+	f.packed(t, f.pack(t, testHooks{}), nil)
 }
