@@ -1737,6 +1737,14 @@ def test_where_none_can_be_made_smaller_there_is_an_answer_without_any(shrinks):
     assert shrinks.ask("and now") == "fine" and [len(urls(sent)) for sent in shrinks.sent] == [0]
 
 
+def test_after_that_its_sender_is_as_patient_as_before(shrinks, called):
+    """It was this picture. Where the provider is down for a moment then, Hermes gets to wait and to try it again, with the others."""
+    shrinks.plugin.apart.comes = {B: "failed"}
+    shrinks.ask("look", A, B)
+    shrinks.provider, called.reason, called.retryable = once(Refused(503)), "overloaded", True
+    assert shrinks.ask("text") == "fine" and [len(urls(sent)) for sent in shrinks.sent] == [1, 1]
+
+
 def test_one_that_others_had_no_room_for_is_there_with_the_next_message(shrinks):
     shrinks.plugin.apart.comes = {A: "crowded", B: "failed"}
     assert shrinks.ask("look", A, B, C) == f"fine\n\n{pictures.too_large(1)}\n\n{pictures.for_now(1)}"
