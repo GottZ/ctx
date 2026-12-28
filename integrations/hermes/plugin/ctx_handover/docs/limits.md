@@ -317,12 +317,17 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   When all is back and only a copy the handover had made for itself (`.notes.txt.ctxh-…`) cannot be deleted, the undo
   ends, and a warning names it.
   The same message comes when Hermes may not use a folder while the files are put there, or while a handover is dropped
-  that was only prepared, or that Hermes was stopped in. Such a handover is not over until it is dropped: that ends by
-  itself at a later try, when the folder can be used again. An undo of files that had all arrived is not tried again by
-  itself, and neither are files that could not be put in place and not be put back. The same goes for a handover that
-  cannot read its own notes in the staging folder, and for a file that seemed to be changed or could not be read because
-  its folder was closed at that moment. The handover ends then, says which folder or file it was and where the files from
-  before are, and needs you.
+  that was only prepared, or that Hermes was stopped in. Such a handover is not over until it is dropped, and
+  until then the session stays locked where it came from. Once the folder can be used again, the next try ends it. For a
+  cancelled handover the receiving machine tries all the time. For one that failed it does so while the other machine
+  waits for the outcome (30 minutes, `stall_timeout_min`), and after that only before the next handover and when Hermes
+  starts. The machine it came from tries then too, and that unlocks the session of a cancelled one.
+  This is so as well when files from before had already begun to go back. Up to 0.1.21 the handover ended at once in that
+  case, unlocked the session, and left the rest to you.
+  An undo of files that had all arrived is not tried again, and neither are files that could not be put in place and not
+  be put back. The same goes for a handover that cannot read its own notes in the staging folder, and for a file that
+  seemed to be changed or could not be read because its folder was closed at that moment. The handover ends then, says
+  which folder or file it was and where the files from before are, and needs you.
   Two things can stay without a word. What the handover had only prepared (`.notes.txt.ctxh-…`, or a hidden folder
   `.ctxh-…` beside the new one) does when it is dropped while its folder may be read and not changed, or, for a new
   folder, not be entered. And a new file of a return does when it cannot be read for a moment while the return is dropped

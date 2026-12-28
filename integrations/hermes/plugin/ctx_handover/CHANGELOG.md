@@ -15,9 +15,14 @@
   message could also say that the copy the handover had prepared is gone, or that the destination has appeared meanwhile.
   There it says that only where it is so now: when the system refuses the place for another reason (a full disk, a
   read-only one), the message is that reason. What was moved goes back, as before.
-- **A handover that could not be dropped because of such a folder ends by itself at a later try**, when the folder can be
-  used again, also when files from before still have to go back: that needed you. The status names the folder until
-  then. An undo of files that had all arrived is not tried again by itself. It needs you, as before.
+- **A handover that could not be dropped because of such a folder waits for it, and says which folder it is.** The session
+  stays locked where it came from until the handover has ended, as before. The next try after the folder can be used
+  again ends it. For a cancelled handover the receiving machine tries all the time. For one that failed it does so while
+  the other machine waits for the outcome (30 minutes, `stall_timeout_min`), and after that only before the next
+  handover and when Hermes starts.
+- **New is that it also waits when files from before had already begun to go back.** The next try puts the rest back.
+  Such a handover ended at once, unlocked the session, and left the rest to you. An undo of files that had all arrived
+  is not tried again. It needs you, as before.
 - **Files from before go back before anything of a stopped return is dropped**, also when the folder of the backups
   could not be entered for a moment while they went back. They counted as gone then, and could go with the rest.
 - **The message names what has to be changed.** A file that cannot be read is named also when a folder further up may not
