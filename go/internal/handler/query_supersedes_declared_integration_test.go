@@ -6,8 +6,10 @@
 //     supersedes link is not returned by a query without a date, whether or not
 //     its successor made it into the result set — the successor here has no
 //     vector and shares no words with the question, the window a fresh
-//     correction lives in. A question with a date still returns it. A block
-//     superseded by an UNPINNED (dream-guessed) link keeps the presence rule.
+//     correction lives in. A question with a date still returns it, and so
+//     does one the model gives only an end ("since the rebuild", #950); one it
+//     gives no day does not. A block superseded by an UNPINNED (dream-guessed)
+//     link keeps the presence rule.
 //   - TestGuardDeclaredSupersedes: the guard does not archive the successor as
 //     a duplicate of the block it declares to supersede.
 //   - TestDreamKeepsPinnedSupersedes: dream does not re-classify a pinned link
@@ -27,6 +29,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/guard"
@@ -65,8 +68,37 @@ func sdQueryEmbedServer(t *testing.T) *httptest.Server {
 
 func (f *sdFixture) query(t *testing.T, question string) []sourceResponse {
 	t.Helper()
-	srv := sdQueryEmbedServer(t)
-	h := NewQueryHandler(f.pool, config.NewStore(w023Config(false)), embedPool(srv.URL), nil, f.reg, snapshotTestAdmitter(t))
+	return f.queryOver(t, question, embedPool(sdQueryEmbedServer(t).URL))
+}
+
+// queryResolved asks a question whose dates the rules cannot read, with
+// answer as what the model of the temporal fallback says.
+func (f *sdFixture) queryResolved(t *testing.T, question, answer string) []sourceResponse {
+	t.Helper()
+	asked := false
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked = true
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": map[string]any{"role": "assistant", "content": answer}, "done": true, "eval_count": 1, "prompt_eval_count": 1})
+	}))
+	t.Cleanup(model.Close)
+	bpool := backends.NewPool(nil, nil)
+	bpool.SeedSnapshotForTest([]backends.Backend{
+		{ID: "e", Name: "sd-embed", Host: sdQueryEmbedServer(t).URL, Protocol: backends.ProtocolOllama,
+			Model: "test-embed", Trust: backends.TrustFull, Enabled: true, Priority: 1, Roles: []string{backends.RoleEmbed}},
+		{ID: "t", Name: "sd-temporal", Host: model.URL, Protocol: backends.ProtocolOllama,
+			Model: "test-chat", Trust: backends.TrustFull, Enabled: true, Priority: 1, Roles: []string{backends.RoleTranslate}},
+	})
+	src := f.queryOver(t, question, bpool)
+	if !asked {
+		t.Fatalf("premise: %q never reached the model", question)
+	}
+	return src
+}
+
+func (f *sdFixture) queryOver(t *testing.T, question string, bpool *backends.Pool) []sourceResponse {
+	t.Helper()
+	h := NewQueryHandler(f.pool, config.NewStore(w023Config(false)), bpool, nil, f.reg, snapshotTestAdmitter(t))
 	body, _ := json.Marshal(map[string]any{"query": question, "synthesize": false, "limit": 10})
 	req := httptest.NewRequest(http.MethodPost, "/api/query", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -154,6 +186,22 @@ func TestQueryDeclaredSupersedes(t *testing.T) {
 		}
 		if s.SupersededBy == nil || *s.SupersededBy != declaredNew {
 			t.Errorf("superseded_by = %v, want %s", s.SupersededBy, declaredNew)
+		}
+	})
+
+	t.Run("an_end_without_a_start_keeps_history", func(t *testing.T) {
+		src := f.queryResolved(t, "what changed in the "+sdQuestionMarker+" policy since the rebuild",
+			`{"dates":[{"ref":"since the rebuild","date":null,"end":"2026-12-27","dir":"range"}]}`)
+		if _, ok := sdFind(src, declaredOld); !ok {
+			t.Errorf("a question about the time up to a day lost the superseded block: %v", src)
+		}
+	})
+
+	t.Run("no_day_drops_declared_target", func(t *testing.T) {
+		src := f.queryResolved(t, "what changed in the "+sdQuestionMarker+" policy recently",
+			`{"dates":[{"ref":"recently","date":null,"end":null,"dir":"past"}]}`)
+		if _, ok := sdFind(src, declaredOld); ok {
+			t.Errorf("a vague question kept the superseded block %s", declaredOld)
 		}
 	})
 
