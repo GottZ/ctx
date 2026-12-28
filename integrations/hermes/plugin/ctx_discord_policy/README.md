@@ -122,7 +122,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   in place of the provider's, where the audio members send, or the text of a spoken answer, and the profile's key go
   (`stt.<provider>.base_url`, `tts.<provider>.base_url`, `tts.xai.streaming_url`, `tts.elevenlabs.wss_url`), and a file
   or folder of the host (`tts.gemini.persona_prompt_file`, `tts.neutts.ref_audio`, `tts.neutts.ref_text`,
-  `tts.piper.voices_dir`). In the `.env` a name Hermes files as a model provider's endpoint (`GEMINI_BASE_URL`,
+  `tts.piper.voices_dir`), and the text that can stand in place of the first of these files (`tts.gemini.style`; empty, it
+  passes). In the `.env` a name Hermes files as a model provider's endpoint (`GEMINI_BASE_URL`,
   `DEEPINFRA_BASE_URL`, `XAI_BASE_URL`) passes as before (below), also where Hermes' speech code reads it too;
 - **its model provider is one that answers there**: since Hermes 1.0.0 Google (`gemini`, `google`, ...) is a plugin
   Hermes installs into every new profile, and no plugin that brings a model provider runs in a member profile (below),

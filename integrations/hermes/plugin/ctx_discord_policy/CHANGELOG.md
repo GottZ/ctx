@@ -2,6 +2,21 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.23
+
+The member-profile check knows the speech setting `tts.gemini.style`. No setting of the plugin changed, and what passed under 4.2.22
+passes. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and
+run it again until the profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **`tts.gemini.style` is left to you in a member profile, as `tts.gemini.persona_prompt_file` beside it is.** An empty value (`""`,
+  `null`, `[]`, `{}`) passes now; 4.2.22 named it as a finding. Anything else there stays a finding, which now has a reason of its
+  own, and the entry `tts.gemini.style` in `member_profile_keys` lets it through, as before. A `${...}` reference in it is refused also
+  with that entry.
+- The list of settings a member profile may carry was compared with the defaults of Hermes 1.1.2 and of its main branch of
+  2026-12-28. Nothing else in them needed a new entry.
+
 ## 4.2.22
 
 Where the pieces of a long answer meet, a member reads the new lines, spaces and indentation the model wrote there. No setting

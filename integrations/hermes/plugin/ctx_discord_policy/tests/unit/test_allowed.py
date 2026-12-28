@@ -1284,6 +1284,26 @@ def test_an_address_or_a_host_path_of_a_speech_provider_is_the_operators_to_allo
     assert findings(_at(path, ""), context=CTX) == []                      # Hermes has no default there, or an empty one
 
 
+@pytest.mark.parametrize("defaults", [{"tts": {"gemini": {"persona_prompt_file": "", "style": ""}}},
+                                      {"tts": {"gemini": {"persona_prompt_file": ""}}}], ids=["with_the_key", "without_it"])
+def test_the_text_on_how_geminis_voice_speaks_is_the_operators_to_allow(defaults):
+    """``tts.gemini.style`` (Hermes main 822cddc67528) is left to the operator as ``persona_prompt_file`` beside it is: a
+    text there is a finding that says why, and an entry of ``member_profile_keys`` opens it, but no ``${...}`` in it. An
+    empty one passes, also on a Hermes without the key. Red on 4.2.22: an empty one was a finding, and none of them had a
+    reason of its own."""
+    path, context = "tts.gemini.style", Context(workspace=WS, defaults=defaults)
+    for value in ("Speak warmly.", ["x"], {"enabled": True}, True):
+        found = findings(_at(path, value), context=context)
+        assert [(f.kind, f.unlockable) for f in found] == [(UNCLASSIFIED, True)], (value, found)
+        assert found[0].path.startswith(path) and allowed.UNCLASSIFIED_KNOWN[path] in found[0].text, (value, found)
+        assert findings(_at(path, value), context=context, unlocked=[path]) == [], value
+    assert [f.kind for f in findings(_at(path, "${X}"), context=context, unlocked=[path])] == [LOCKED]
+    for value in (None, "", [], {}):
+        assert findings(_at(path, value), context=context) == [], value
+    assert allowed.classify(path) == UNCLASSIFIED and allowed.is_known_unclassified(path)
+    assert allowed.unlock_problem(path) is None
+
+
 def test_the_speech_tables_name_every_provider_a_member_profile_may_choose():
     assert set(allowed._STT_KEYS) == allowed.STT_PROVIDERS and set(allowed._TTS_KEYS) == allowed.TTS_PROVIDERS
 

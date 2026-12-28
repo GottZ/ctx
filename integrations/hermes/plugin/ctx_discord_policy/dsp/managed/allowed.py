@@ -43,7 +43,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0, 1.1.1 and main up to 03c5a0cdb689).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to d59eeca537cb).
 """
 
 from __future__ import annotations
@@ -873,9 +873,9 @@ RULES += _rules(LOCKED, "skills.config", "more skill sources, or host paths and 
 # 0.23.2 under tools/transcription_*.py and tools/tts_*.py). A rule per provider allowed each block whole before, and
 # with it keys Hermes reads there and does not list in its DEFAULT_CONFIG, so no drift test names them: addresses that
 # take the place of the provider's (the member's audio, or the text of an answer, and the profile's key go there), and
-# files and folders of the host. Those are left to the operator (UNCLASSIFIED_KNOWN below); the keys that choose model,
-# voice, language and quality, and the profile's own key for the provider, are allowed here. A key Hermes adds is a
-# finding until it is read.
+# files and folders of the host. Those are left to the operator (UNCLASSIFIED_KNOWN below), as is the text that can stand
+# in place of such a file (``tts.gemini.style``, Hermes main 822cddc67528); the keys that choose model, voice, language and
+# quality, and the profile's own key for the provider, are allowed here. A key Hermes adds is a finding until it is read.
 RULES += _rules(ALLOWED, _under("stt", "enabled echo_transcripts language streaming cloud_trim_silence "
                                        "cloud_trim_threshold_db cloud_trim_keep_ms"),
                 f"{_N}: settings of Hermes' own speech-to-text providers", "speech/transcription/transcriber.py:86-98")
@@ -1157,6 +1157,8 @@ UNCLASSIFIED_KNOWN: dict[str, str] = {
     "tts.gemini.persona_prompt_file": "a file of the host, read whole for each spoken answer: its text goes to Google's "
                                       "speech model (and, with audio_tags, to the auxiliary model that rewrites what is "
                                       "spoken)",
+    # speech/synthesis/providers.py:_generate_gemini_tts (main d59eeca537cb)
+    "tts.gemini.style": "a text on how spoken answers sound, in place of the one in persona_prompt_file",
     # speech/synthesis/local.py:62-71, neutts_synth.py:40-64
     "tts.neutts.ref_audio": "a file of the host: the recording whose voice spoken answers imitate",
     "tts.neutts.ref_text": "a file of the host, read whole for each spoken answer: the words of the reference recording",
