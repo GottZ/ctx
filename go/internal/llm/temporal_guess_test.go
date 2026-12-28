@@ -1,0 +1,183 @@
+package llm
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/GottZ/ctx/internal/backends"
+)
+
+// parserDay is the day the parser's tests ask on, that of normalizeOver.
+var parserDay = time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+// answerDates is an answer of the temporal prompt that holds the entries.
+func answerDates(t *testing.T, entries ...TemporalDate) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"dates": entries, "query": "the question again"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// spanOf is the entry ref from date to end; without an end it is the day.
+func spanOf(ref, date, end string) TemporalDate {
+	d := TemporalDate{Ref: ref, Date: date, Dir: "past"}
+	if end != "" {
+		d.End = &end
+	}
+	return d
+}
+
+// TestNormalizeTemporalGivesAThingNoDate: "last" and "next" before a thing name
+// no time, and the day the model looks up for them does not make the question a
+// temporal one. The answers are those of the model to these questions, moved to
+// the Sunday the helper asks on.
+func TestNormalizeTemporalGivesAThingNoDate(t *testing.T) {
+	for _, tt := range []struct {
+		question string
+		answer   []TemporalDate
+		want     string
+	}{
+		{question: "Beim letzten Umbau hat das niemand gemerkt, beim nächsten soll es anders laufen.",
+			answer: []TemporalDate{spanOf("beim letzten Umbau", "2026-12-14", "2026-12-20"), spanOf("beim nächsten", "2026-12-28", "2027-01-03")}},
+		{question: "During the last run nobody noticed, and the next attempt may go the same way.",
+			answer: []TemporalDate{spanOf("last run", "2026-12-26", ""), spanOf("next attempt", "2026-12-28", "")}},
+		{question: "Wer war beim letzten Umbau am Montag dabei?", want: "2026-12-21",
+			answer: []TemporalDate{spanOf("beim letzten Umbau", "2026-12-14", "2026-12-20"), spanOf("Montag", "2026-12-21", "")}},
+	} {
+		t.Run(tt.question, func(t *testing.T) {
+			got, err := normalizeOver(t, answeringRow(t, backends.ProtocolOpenAI, answerDates(t, tt.answer...), "stop", 60), tt.question)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case tt.want == "" && got != nil:
+				t.Errorf("the question counts as temporal: %+v", got.Dates)
+			case tt.want != "" && (got == nil || len(got.Dates) != 1 || got.Dates[0].Date != tt.want || got.Cut):
+				t.Errorf("got %+v, want %s alone", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestParseTemporalResponseKeepsATimeAndDropsAGuess: an entry is no time of
+// the question when its ref points back or ahead, names no time, and its date
+// is one the calendar lists; each of the three alone keeps it.
+func TestParseTemporalResponseKeepsATimeAndDropsAGuess(t *testing.T) {
+	const (
+		monday    = "2026-12-28"
+		thursday  = "2026-06-11"
+		wednesday = "2026-10-14"
+	)
+	for _, tt := range []struct {
+		now  string
+		drop bool
+		d    []TemporalDate
+	}{
+		{now: monday, drop: true, d: []TemporalDate{
+			spanOf("beim letzten Umbau", "2026-12-21", "2026-12-27"), spanOf("last run", "2026-12-21", "2026-12-27"), spanOf("last run", "2026-12-27", ""),
+			spanOf("beim nächsten", "2027-01-04", "2027-01-10"), spanOf("next attempt", "2026-12-29", ""), spanOf("next attempt", "2026-12-29", "2026-12-29"),
+			spanOf("letzte", "2026-12-21", ""), spanOf("Letzter", "2026-12-21", ""), spanOf("LAST RUN", "2026-12-27", ""),
+			spanOf("vorigen Lauf", "2026-12-26", ""), spanOf("kommenden Release", "2027-01-04", "2027-01-10"), spanOf("previous attempt", "2026-12-27", ""),
+			spanOf("the upcoming release", "2027-01-04", "2027-01-10"), spanOf("the last weekly digest", "2026-12-26", "2026-12-27"),
+			// Words that end or begin like a time.
+			spanOf("last outage", "2026-12-27", ""), spanOf("last stage", "2026-12-27", ""), spanOf("die letzte Etage", "2026-12-27", ""),
+			spanOf("next maintenance", "2027-01-04", "2027-01-10"), spanOf("the last tagged release", "2026-12-27", ""), spanOf("last secondary", "2026-12-27", ""),
+			// "die", "mit" and "der" are short for no weekday away from the word that points.
+			spanOf("die letzte Runde", "2026-12-22", ""), spanOf("mit dem letzten Stand", "2026-12-23", ""), spanOf("der letzten Runde", "2026-12-24", ""),
+			// The day confirms a short weekday, and here it is another one.
+			spanOf("last mon", "2026-12-27", ""), spanOf("letzten Di.", "2026-12-23", ""),
+			// Rules 3 and 4 of the prompt make one edge today.
+			spanOf("until the next release", "2026-12-28", "2027-01-10"), spanOf("seit dem letzten Release", "2026-12-21", "2026-12-28"),
+			// An end before the date is none.
+			spanOf("last run", "2026-12-27", "2026-12-21"),
+		}},
+		{now: monday, d: []TemporalDate{
+			// The date is none of the calendar's: another sentence names it.
+			spanOf("die letzte große Wartung", "2025-03-01", "2025-03-10"), spanOf("letzte", "2025-03-01", ""), spanOf("beim letzten Umbau", "2026-12-20", ""),
+			spanOf("beim letzten Umbau", "2026-12-20", "2026-12-28"), spanOf("until the next release", "2026-12-28", "2027-01-31"),
+			spanOf("beim letzten Umbau", "2026-12-22", "2026-12-26"),
+			// The ref does not point back or ahead.
+			spanOf("vorhin", "2026-12-28", ""), spanOf("vor dem Umzug", "2026-12-21", ""), spanOf("Nikolaus", "2026-12-27", ""), spanOf("since", "2026-12-28", ""),
+			spanOf("an Weinachten", "2026-12-25", ""), spanOf("yesterdya", "2026-12-27", ""), spanOf("", "2026-12-27", ""),
+			// A number may be a time.
+			spanOf("letzten 24 h", "2026-12-27", "2026-12-28"), spanOf("den letzten 15.", "2026-12-22", ""),
+			// Times and their units, in both languages, their forms and compounds.
+			spanOf("letzte Woche", "2026-12-21", "2026-12-27"), spanOf("last week's", "2026-12-21", "2026-12-27"), spanOf("in den letzten Wochen", "2026-12-21", "2026-12-28"),
+			spanOf("nächste Arbeitswoche", "2027-01-04", "2027-01-10"), spanOf("letztes Wochenende", "2026-12-26", "2026-12-27"), spanOf("next weekend", "2027-01-02", "2027-01-03"),
+			spanOf("letzten Tagen", "2026-12-21", "2026-12-28"), spanOf("die letzten Tage", "2026-12-21", "2026-12-28"), spanOf("the last few days", "2026-12-25", "2026-12-28"),
+			spanOf("letzten Feiertag", "2026-12-26", ""), spanOf("die letzten Feiertage", "2026-12-24", "2026-12-26"), spanOf("next bank holiday", "2027-01-01", ""),
+			spanOf("am letzten Arbeitstag", "2026-12-24", ""), spanOf("letzte Nacht", "2026-12-27", ""), spanOf("last night", "2026-12-27", ""),
+			spanOf("last evening", "2026-12-27", ""), spanOf("last hour", "2026-12-28", ""), spanOf("letzte Stunde", "2026-12-28", ""),
+			spanOf("letzten Freitag", "2026-12-25", ""), spanOf("last Friday's", "2026-12-25", ""), spanOf("next Friday", "2027-01-01", ""), spanOf("letzten Montagabend", "2026-12-21", ""),
+			spanOf("letztes Monatsende", "2026-12-28", ""), spanOf("nächsten Monatswechsel", "2027-01-01", ""), spanOf("nächsten Jahreswechsel", "2026-12-31", "2027-01-01"),
+			spanOf("kommenden Januar", "2027-01-01", ""), spanOf("next year", "2027-01-01", ""), spanOf("next quarter", "2027-01-01", ""), spanOf("last winter", "2026-12-21", ""),
+			spanOf("letzte Weihnachten", "2026-12-25", ""), spanOf("last Christmas", "2026-12-25", ""), spanOf("nächstes Silvester", "2026-12-31", ""), spanOf("next New Year's Eve", "2026-12-31", ""),
+			spanOf("letzten Umbau am Montag", "2026-12-21", ""), spanOf("letzten Umbau gestern", "2026-12-27", ""),
+			// Short and misspelt, confirmed by the date.
+			spanOf("letzten Di.", "2026-12-22", ""), spanOf("last Mon", "2026-12-21", ""), spanOf("last tues", "2026-12-22", ""), spanOf("letzten Dienstga", "2026-12-22", ""),
+			spanOf("last Wensday", "2026-12-23", ""), spanOf("letzten Dienztag", "2026-12-22", ""), spanOf("bis nächsten Do", "2026-12-28", "2026-12-31"),
+			spanOf("letzte Wohce", "2026-12-21", "2026-12-27"), spanOf("letzte KW", "2026-12-21", "2026-12-27"), spanOf("last wk", "2026-12-21", "2026-12-27"),
+			spanOf("letztes WE", "2026-12-26", "2026-12-27"),
+		}},
+		{now: thursday, d: []TemporalDate{
+			spanOf("letzten Herbst", "2025-09-01", "2025-11-30"), spanOf("last winter", "2025-12-01", "2026-02-28"), spanOf("letzte Weihnachten", "2025-12-25", "2025-12-25"),
+			spanOf("Ostern", "2026-04-05", ""), spanOf("Jahreswechsel", "2025-12-31", "2026-01-01"), spanOf("gesten", "2026-06-10", ""), spanOf("tonight", "2026-06-11", ""),
+		}},
+		{now: thursday, drop: true, d: []TemporalDate{spanOf("last", "2026-06-04", ""), spanOf("next", "2026-06-18", "")}},
+		{now: wednesday, d: []TemporalDate{
+			spanOf("last xmas", "2025-12-25", ""), spanOf("Last Easter", "2025-04-20", ""), spanOf("Thanksgiving", "2026-11-26", ""), spanOf("last May", "2026-05-01", "2026-05-31"),
+			spanOf("a fortnight ago", "2026-09-30", ""), spanOf("Mo früh", "2026-10-19", ""), spanOf("Übernächste Woche", "2026-10-26", "2026-11-01"),
+		}},
+	} {
+		now, err := time.Parse("2006-01-02", tt.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range tt.d {
+			got, err := parseTemporalResponse(answerDates(t, d), "q", now.Add(12*time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (got == nil) != tt.drop {
+				end := "none"
+				if d.End != nil {
+					end = *d.End
+				}
+				t.Errorf("on %s %q, %s (end %s): dropped %v, want %v", tt.now, d.Ref, d.Date, end, got == nil, tt.drop)
+			}
+		}
+	}
+}
+
+// TestCalendarGuessesFollowTheCalendar: on every day of a leap year, what the
+// prompt's calendar lists for a word that points back or ahead is a guess
+// beside a thing, and the day after its last one and the week before last are
+// none.
+func TestCalendarGuessesFollowTheCalendar(t *testing.T) {
+	iso := func(d time.Time) string { return d.Format("2006-01-02") }
+	for now := time.Date(2027, 12, 25, 0, 0, 0, 0, time.UTC); now.Year() < 2029; now = now.AddDate(0, 0, 1) {
+		week := now.AddDate(0, 0, -(int(now.Weekday())+6)%7)
+		guesses := []TemporalDate{
+			spanOf("letzten Umbau", iso(week.AddDate(0, 0, -7)), iso(week.AddDate(0, 0, -1))),
+			spanOf("nächsten Umbau", iso(week.AddDate(0, 0, 7)), iso(week.AddDate(0, 0, 13))),
+			spanOf("letzten Umbau", iso(week.AddDate(0, 0, -2)), iso(week.AddDate(0, 0, -1))),
+			spanOf("nächsten Umbau", iso(week.AddDate(0, 0, 12)), iso(week.AddDate(0, 0, 13))),
+		}
+		for n := -7; n <= 7; n++ {
+			guesses = append(guesses, spanOf("letzten Umbau", iso(now.AddDate(0, 0, n)), ""))
+		}
+		if left := withoutCalendarGuesses(guesses, now); len(left) != 0 {
+			t.Fatalf("on %s stay %+v", iso(now), left)
+		}
+		times := []TemporalDate{
+			spanOf("nächsten Umbau", iso(week.AddDate(0, 0, 21)), ""),
+			spanOf("letzten Umbau", iso(week.AddDate(0, 0, -14)), iso(week.AddDate(0, 0, -8))),
+		}
+		if left := withoutCalendarGuesses(times, now); len(left) != 2 {
+			t.Fatalf("on %s stay %+v", iso(now), left)
+		}
+	}
+}

@@ -44,7 +44,7 @@ func TestParseTemporalResponseKeepsWhatItsReadersRead(t *testing.T) {
 		{name: "an empty end", dates: `{"ref":"gestern","date":"2026-12-26","end":"","dir":"past"}`, want: []TemporalDate{day}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseTemporalResponse(`{"dates":[`+tt.dates+`]}`, "q")
+			got, err := parseTemporalResponse(`{"dates":[`+tt.dates+`]}`, "q", parserDay)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -65,7 +65,7 @@ func TestParseTemporalResponseKeepsWhatItsReadersRead(t *testing.T) {
 // first entry with a date, the one the gravity reads.
 func TestParseTemporalResponseWeighsTheDateItKeeps(t *testing.T) {
 	got, err := parseTemporalResponse(`{"dates":[{"ref":"neulich","date":null,"end":null,"dir":"past"},`+
-		`{"ref":"am Dienstag","date":"2026-12-22","end":null,"dir":"past"}]}`, "was war neulich am dienstag")
+		`{"ref":"am Dienstag","date":"2026-12-22","end":null,"dir":"past"}]}`, "was war neulich am dienstag", parserDay)
 	if err != nil || got == nil || got.DimensionWeights["weekday"] != 0.4 {
 		t.Errorf("err %v, result %+v", err, got)
 	}

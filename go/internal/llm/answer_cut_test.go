@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
@@ -178,7 +177,7 @@ func repeatingModel(t *testing.T) *httptest.Server {
 func normalizeOver(t *testing.T, row backends.Backend, question string) (*TemporalResult, error) {
 	t.Helper()
 	return NormalizeTemporal(testPrincipalCtx(), nil, questionPool([]backends.Backend{row}), nil, "t", backends.SensPersonal,
-		question, time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC), "", 0, testAdmission(t, dispatch.ClassInteractive))
+		question, parserDay, "", 0, testAdmission(t, dispatch.ClassInteractive))
 }
 
 // TestNormalizeTemporalAnswersALongQuestion: a long question gets its dates

@@ -37,7 +37,7 @@ func TestParseTemporalResponseCutAnywhere(t *testing.T) {
 		{name: "in a fence without a language", before: "```\n"},
 	} {
 		for n := range len(cutAnswer) + 1 {
-			got, err := parseTemporalResponse(tt.before+cutAnswer[:n], "q")
+			got, err := parseTemporalResponse(tt.before+cutAnswer[:n], "q", parserDay)
 			if n < closed {
 				if err == nil {
 					t.Errorf("%s, cut behind byte %d, inside the dates: result %+v and no error", tt.name, n, got)
@@ -91,11 +91,19 @@ func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
 		{name: "whole, a number for the question", raw: `{` + dates + `,"query":5}`, want: "2026-12-26"},
 
 		{name: "an escape JSON does not have, in the question", raw: `{` + dates + `,"query":"siehe C:\Daten"}`, want: "2026-12-26"},
-		{name: "a comment behind the JSON", raw: `{` + dates + `,"query":"was"} The question names a day.`, want: "2026-12-26"},
+		{name: "an escape JSON does not have, in the question, and a cut behind it", raw: `{` + dates + `,"query":"siehe C:\Daten auf`, want: "2026-12-26"},
+
+		// A list closed too early is not all of the dates, and an object with
+		// something behind it may be one the model quotes.
+		{name: "text behind the JSON", raw: `{` + dates + `,"query":"was"} The question names a day.`, want: unread},
+		{name: "a second answer behind the first", raw: `{` + dates + `,"query":"was"}{` + other + `,"query":"was"}`, want: unread},
+		{name: "a quoted object, then the answer, cut", raw: `{` + dates + `} was in the question. {` + other + `,"query":"wa`, want: unread},
+		{name: "the list closed behind the first entry", raw: `{"dates":[` + day + `],{"ref":"morgen","date":"2026-12-28"}],"query":"was"}`, want: unread},
+		{name: "text behind the list", raw: `{` + dates + ` and so on`, want: unread},
 		{name: "a fenced object in the question", raw: "{" + dates + ",\"query\":\"was tut ```{\\\"a\\\":1}``` seit", want: "2026-12-26"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseTemporalResponse(tt.raw, "q")
+			got, err := parseTemporalResponse(tt.raw, "q", parserDay)
 			is := unread
 			switch {
 			case err == nil && got == nil:
@@ -146,7 +154,7 @@ func TestNormalizeTemporalReadsTheDatesOfACutAnswer(t *testing.T) {
 					}
 					return
 				}
-				if err != nil || got == nil || len(got.Dates) != tt.dates || got.Dates[0].Date != "2026-05-01" {
+				if err != nil || got == nil || len(got.Dates) != tt.dates || got.Dates[0].Date != "2026-05-01" || !got.Cut {
 					t.Errorf("result %+v, err %v", got, err)
 				}
 			})

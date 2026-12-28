@@ -21,8 +21,11 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -86,6 +89,8 @@ type TemporalResult struct {
 	Dates            []TemporalDate     `json:"dates"`
 	Query            string             `json:"query"`
 	DimensionWeights map[string]float64 `json:"dimension_weights,omitempty"`
+	// Cut says that the LLM's answer ended at its output cap, behind the dates.
+	Cut bool `json:"-"`
 }
 
 // TemporalOptions returns Ollama options for temporal normalization.
@@ -307,9 +312,13 @@ func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 
 	// The parser reads the dates of a cut answer too, once they are whole
 	// (closedDates); the error of one cut before that says so.
-	result, err := parseTemporalResponse(strings.TrimSpace(resp.Message.Content), query)
-	if err != nil && resp.CutBy() != "" {
+	result, err := parseTemporalResponse(strings.TrimSpace(resp.Message.Content), query, now)
+	cut := resp.CutBy() != ""
+	if err != nil && cut {
 		return nil, fmt.Errorf("llm: temporal: answer cut at its output cap (%d tokens, cap %d): %w", resp.EvalCount, resp.OutputCap, err)
+	}
+	if result != nil {
+		result.Cut = cut
 	}
 	return result, err
 }
@@ -325,14 +334,14 @@ func temporalPrompt(query string, now time.Time) (system, user string) {
 // parseTemporalResponse turns the raw LLM answer into a TemporalResult and
 // derives the DimensionWeights (D-B post-derivation, dimweights_fallback.go).
 // Split from NormalizeTemporal so the parse+derive contract is unit-testable
-// without an LLM call.
+// without an LLM call. now is the day the prompt's calendar was built for.
 //
 // Any dimension_weights the LLM may have hallucinated into the JSON are
 // DISCARDED unconditionally: the prompt never asks for weights, and the
 // consumer budget would inflate on unknown keys (query.go Step 6a — a
 // hallucinated "year" inflates cyclicWeightSum while ComputeCyclicGravity
 // skips it, design 01 R5). The derivation is the only weight source.
-func parseTemporalResponse(raw, query string) (*TemporalResult, error) {
+func parseTemporalResponse(raw, query string, now time.Time) (*TemporalResult, error) {
 	answer := raw
 	// Strip markdown fences if present.
 	if m := jsonFenceRe.FindStringSubmatch(raw); len(m) > 1 {
@@ -348,7 +357,7 @@ func parseTemporalResponse(raw, query string) (*TemporalResult, error) {
 		result = TemporalResult{Dates: dates}
 	}
 
-	result.Dates = datedReferences(result.Dates)
+	result.Dates = withoutCalendarGuesses(datedReferences(result.Dates), now)
 	// Empty dates = no temporal references found.
 	if len(result.Dates) == 0 {
 		return nil, nil
@@ -373,22 +382,26 @@ func parseTemporalResponse(raw, query string) (*TemporalResult, error) {
 // does not get through the cap (issue #950). It reads the object from its
 // start and reports the dates only when their field is closed: an answer that
 // ends in them would lose some of them unseen, so it yields none. Neither does
-// one that states them twice, since a cut answer does not show which count.
+// one that states them twice, since a cut answer does not show which count,
+// nor one whose object breaks off otherwise than in a field nothing reads or
+// at the end of the answer: "[A],B]" lists more than A, and an object with
+// text behind it may be one the model quotes from the question.
 func closedDates(answer string) (dates []TemporalDate, closed bool) {
-	dec := json.NewDecoder(strings.NewReader(StripJSONFence(answer)))
+	text := StripJSONFence(answer)
+	dec := json.NewDecoder(strings.NewReader(text))
 	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
 		return nil, false
 	}
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
-			break
+			return dates, closed && endsWith(text, err)
 		}
 		// json.Unmarshal takes a key in any case, too.
 		if name, _ := key.(string); !strings.EqualFold(name, "dates") {
 			var unread json.RawMessage
 			if dec.Decode(&unread) != nil {
-				break
+				return dates, closed
 			}
 			continue
 		}
@@ -397,7 +410,20 @@ func closedDates(answer string) (dates []TemporalDate, closed bool) {
 		}
 		closed = true
 	}
-	return dates, closed
+	if _, err := dec.Token(); err != nil {
+		return dates, closed && endsWith(text, err)
+	}
+	// The object is whole: what json.Unmarshal refused is a field nothing
+	// reads, or what stands behind the object.
+	_, err := dec.Token()
+	return dates, closed && errors.Is(err, io.EOF)
+}
+
+// endsWith reports whether err, of a json.Decoder that reads text, says that
+// text is over, not that something in it is wrong.
+func endsWith(text string, err error) bool {
+	var syntax *json.SyntaxError
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntax) && syntax.Offset >= int64(len(text))
 }
 
 // datedReferences are the entries of the model's answer that name a day, in
@@ -420,6 +446,70 @@ func datedReferences(dates []TemporalDate) []TemporalDate {
 		dated = append(dated, d)
 	}
 	return dated
+}
+
+// withoutCalendarGuesses drops from dates, in place, the entries that hold no
+// time of the question: the prompt's first direction rule sends "last" and
+// "next" to its calendar, and the model follows it for a thing, too. "Beim
+// letzten Umbau" comes back as last week, "the next attempt" as tomorrow. Two
+// things tell such an entry: the ref points back or ahead and names no time
+// (directsAThing), and its date is one the calendar lists (inCalendar). A
+// date the calendar does not hold came from the question ("die letzte große
+// Wartung", whose month stands in another sentence), so it stays.
+func withoutCalendarGuesses(dates []TemporalDate, now time.Time) []TemporalDate {
+	calendar, today := buildCalendar(now), now.Format("2006-01-02")
+	return slices.DeleteFunc(dates, func(d TemporalDate) bool {
+		return directsAThing(d) && inCalendar(d, calendar, today)
+	})
+}
+
+// inCalendar reports whether d is a day or a window the prompt's calendar
+// lists, or a window between today and such a day (direction rules 3 and 4).
+func inCalendar(d TemporalDate, calendar, today string) bool {
+	switch {
+	case d.End == nil || *d.End <= d.Date || *d.End == today:
+		return strings.Contains(calendar, d.Date)
+	case d.Date == today:
+		return strings.Contains(calendar, *d.End)
+	}
+	return strings.Contains(calendar, d.Date+" to "+*d.End) || strings.Contains(calendar, d.Date+" + "+*d.End)
+}
+
+// directsAThing reports whether the ref of d has one of the words that point
+// back or ahead from today ("letzten", "next") and no time beside it: no digit,
+// no word the rules know for one (timeWord, reHoliday), and right behind the
+// pointing word no short or misspelt name of what d is a date of ("letzten
+// Di.", "last Wensday"). In doubt the entry stays.
+func directsAThing(d TemporalDate) bool {
+	ref := strings.ToLower(d.Ref)
+	if strings.ContainsAny(ref, "0123456789") || reHoliday.MatchString(ref) {
+		return false
+	}
+	directs, behind := false, false
+	for w := range strings.FieldsFuncSeq(ref, func(r rune) bool { return !unicode.IsLetter(r) }) {
+		if timeWord(w) || behind && namesDayOf(w, d) {
+			return false
+		}
+		behind = explicitPastSet[w] || explicitFutureSet[w]
+		directs = directs || behind
+	}
+	return directs
+}
+
+// namesDayOf reports whether w is a weekday d starts or ends on, or the week or
+// weekend, cut short or misspelt (misspells). The date confirms the reading:
+// "Di." is a Tuesday beside a date that is one.
+func namesDayOf(w string, d TemporalDate) bool {
+	names := []string{"woche", "kalenderwoche", "wochenende", "week", "weekend"}
+	for _, day := range []*string{&d.Date, d.End} {
+		if day == nil {
+			continue
+		}
+		if t, err := time.Parse("2006-01-02", *day); err == nil {
+			names = append(names, weekdayStemsDE[t.Weekday()], strings.ToLower(weekdayNameEN[t.Weekday()]))
+		}
+	}
+	return slices.ContainsFunc(names, func(name string) bool { return misspells(w, name) })
 }
 
 // isDay reports whether s is a day as the readers of a TemporalDate parse it.
