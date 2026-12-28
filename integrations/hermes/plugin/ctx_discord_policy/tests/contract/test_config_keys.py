@@ -307,6 +307,75 @@ def test_a_reference_passes_wherever_hermes_reads_a_providers_entry(hermes):
     assert not wrong, wrong
 
 
+def test_a_reference_is_refused_where_hermes_own_list_reads_no_entry(hermes):
+    """The other side, for the sections of that list: a block, a map of blocks and a list, each with names a setting has too. The
+    check lets the reference stand in exactly those the list reads: a map of blocks is no list of entries
+    (``fallback_model``), and a list no map of them (``auxiliary``). Red on 4.2.23 for both."""
+    from hermes_cli.config import DEFAULT_CONFIG
+    from hermes_cli.config_secret_refs import _credential_blocks
+
+    from dsp.managed import allowed
+
+    differs, passed = [], 0
+    for head in ("model", "delegation", "auxiliary", "providers", "custom_providers", "fallback_providers", "fallback_model"):
+        block = {"api_key": "${KEY}", "base_url": "${URL}"}
+        for held in (block, [block], [[block]], *({name: block} for name in ("corp", "0", "model", "provider")), {"corp": [block]}):
+            read = any(found is block for found in _credential_blocks({head: held}))
+            refused = [f.path for f in allowed.env_ref_findings({head: held}, DEFAULT_CONFIG)]
+            passed += read
+            if len(refused) != (0 if read else 2):
+                differs.append((head, held, read, refused))
+    assert passed == 16, passed
+    assert not differs, differs
+
+
+def test_every_setting_hermes_reads_beside_the_entries_of_a_section_is_in_the_table(hermes):
+    """``image_gen.<provider>`` is a provider's entry and ``image_gen.model`` a setting beside them;
+    ``allowed.BESIDE_THE_ENTRIES`` names those settings. Asked for each section there: the keys of Hermes'
+    ``DEFAULT_CONFIG`` that hold no block, its own list of the keys that select a backend, and for ``image_gen`` and
+    ``video_gen``, which have no defaults, every text its modules ask the section for (read from their syntax tree) that is no
+    provider's name. A new one turns this red until it is looked at."""
+    import ast
+    import re
+
+    from hermes_cli.config import DEFAULT_CONFIG
+    from tools.tool_backend_helpers import selection_config_keys
+
+    from dsp.managed import allowed
+
+    read: dict[str, set[str]] = {}
+    for section in allowed.BESIDE_THE_ENTRIES:
+        node: Any = DEFAULT_CONFIG
+        for key in section:
+            node = node.get(key) if isinstance(node, dict) else None
+        single = {str(key) for key, value in node.items() if not isinstance(value, dict)} if isinstance(node, dict) else set()
+        read[".".join(section)] = single | {allowed.split(key)[-1] for key in selection_config_keys()
+                                            if allowed.split(key)[:-1] == section}
+    providers = {}
+    for section in ("image_gen", "video_gen"):
+        providers[section] = {p.name for p in (hermes.src / "plugins" / section).iterdir() if p.is_dir()}
+        whole = rf"(?:\bget|_section)\((?:\w+, )?'{section}'(?:, {{}})?\)|\bload_{section}_config\(\)"
+        for file in (p for folder in ("agent", "hermes_cli", "plugins", "tools") for p in (hermes.src / folder).rglob("*.py")):
+            text = file.read_text(encoding="utf-8")
+            if section not in text:
+                continue
+            for function in ast.walk(ast.parse(text)):
+                if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    code = ast.unparse(function)
+                    held = "|".join({rf"\b{name}" for name in re.findall(rf"(\w+) = [^\n]*(?:{whole})(?! *\.)", code)} | {whole})
+                    read[section] |= set(re.findall(rf"(?:{held})\.get\('([\w-]+)'", code))
+                    read[section] |= set(re.findall(rf"\bcfg_get\(\w+(?:\(\))?, '{section}', '([\w-]+)'", code))
+                    read[section] |= set(re.findall(rf"\b_read_{section}_key\('([\w-]+)'", code))
+        read[section] -= providers[section] | {section}         # ``cfg = cfg.get("video_gen")``: the name holds both
+    hermes.write_report("beside-the-entries", {"read": {k: sorted(v) for k, v in read.items()},
+                                               "providers": {k: sorted(v) for k, v in providers.items()}})
+    assert {"model", "provider", "max_parallel_requests"} <= read["image_gen"], read
+    assert {"model", "provider"} <= read["video_gen"] and len(providers["image_gen"]) > 5 < 2 * len(providers["video_gen"]), read
+    table = {".".join(section): keys for section, keys in allowed.BESIDE_THE_ENTRIES.items()}
+    assert not {k: sorted(v - table[k]) for k, v in read.items() if v - table[k]}
+    assert not {k: sorted(v & table[k]) for k, v in providers.items() if v & table[k]}
+
+
 def test_every_key_hermes_reads_in_a_speech_providers_block_is_one_of_the_tables(hermes):
     """#672, point 2: Hermes reads keys of a provider's block it does not list in its ``DEFAULT_CONFIG``
     (``stt.openai.base_url``, ``tts.piper.voices_dir``), so no comparison of defaults names them. Its speech modules are

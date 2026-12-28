@@ -54,7 +54,7 @@ import ast
 import math
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional, Union
 
 from ..plain import NotText, plain_key
 from .desired import MEMBER_TOOLSETS, PLUGIN
@@ -172,7 +172,7 @@ def _provider_entry(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
 
 def _runtime(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
     # agent/codex_runtime.py:631-695, hermes_cli/runtime_provider.py:340-350
-    return (f"hands the member's turn to a codex app-server process with tools of its own, past the profile's "
+    return ("hands the member's turn to a codex app-server process with tools of its own, past the profile's "
             "toolsets") if _text(value) == CODEX_RUNTIME else None
 
 
@@ -1459,60 +1459,90 @@ ENV_REF = re.compile(r"\$\{[^}]+\}")
 # Where a reference is what operators write and its value never reaches a turn's text: the whole value of a
 # provider's key or address, and any header sent to a provider, in the entry of a provider or of a route to one. By the
 # place, not by the name alone: a key ``api_key`` in a mapping at any other key is part of that key's value, and one in
-# ``extra_headers`` is a header.
+# ``extra_headers`` is a header. A header is an entry of that mapping: an item of a list there has no name and is none.
 ENV_REF_FIELDS = frozenset({"api_key", "base_url"})
 ENV_REF_HEADERS = "extra_headers"
 # The entries: Hermes' own two lists (``hermes_cli/config_secret_refs.py:_credential_blocks``,
 # ``gateway/session_policy_credentials.py:_route_owner``, main d59eeca537cb, the first one the same on 0.23.2), an entry of
 # ``custom_providers`` and of the fallbacks also as the one mapping there, the blocks of its own speech providers and live
-# engines, and ``image_gen.<provider>``.
+# engines, and ``image_gen.<provider>``. ``*`` is a name in a mapping, :data:`ITEM` an item of a list, and neither is the
+# other: the lists are the four Hermes reads entries from (``fallback_config.py:_fallback_candidates``,
+# ``config_providers.py:get_compatible_custom_providers``, ``agent/auxiliary_client.py:_try_configured_fallback_chain``).
+ITEM = "[]"
 PROVIDER_ENTRIES: tuple[Path_, ...] = tuple(split(path) for path in (
-    "model model.aliases.* model_aliases.* providers.* custom_providers custom_providers.* fallback_providers "
-    "fallback_providers.* fallback_model fallback_model.* delegation auxiliary.* auxiliary.*.fallback_chain.* image_gen.* "
+    "model model.aliases.* model_aliases.* providers.* custom_providers custom_providers.[] fallback_providers "
+    "fallback_providers.[] fallback_model fallback_model.[] delegation auxiliary.* auxiliary.*.fallback_chain.[] image_gen.* "
     "video_gen.* voice.gpt_live voice.grok_live voice.gemini_live voice.elevenlabs_live "
     + _under("stt", " ".join(sorted(STT_PROVIDERS))) + " " + _under("tts", " ".join(sorted(TTS_PROVIDERS)))).split())
+# What stands beside the entries in each section that maps names to them: the keys Hermes reads as one value or a list
+# there, so no entry, nor is anything below them (main d59eeca537cb, the same on 1.1.2, 1.0.5 and 0.23.2; ``image_gen`` and
+# ``video_gen`` have no defaults: ``tools/tool_backend_helpers.py:selection_config_keys``,
+# ``tools/image_generation_tool.py:_read_image_gen_key``, ``agent/tool_executor.py:_image_generate_parallel_limit``). One a
+# newer Hermes adds is known by its default, where it has one.
+BESIDE_THE_ENTRIES: Mapping[Path_, frozenset[str]] = {split(section): frozenset(keys.split()) for section, keys in {
+    "auxiliary": "free_only openrouter_model stream_only_base_urls transient_retries",
+    "image_gen": "backend cloud_provider max_parallel_requests model provider use_gateway",
+    "video_gen": "backend cloud_provider model provider use_gateway",
+    "providers": "", "model.aliases": "", "model_aliases": "",      # each name there is an entry's
+}.items()}
+Steps = tuple[Union[str, int], ...]       # a path that knows a key of a mapping (text) from an item of a list (its index)
 
 
-def _provider_entry_at(path: Path_, defaults: Optional[Mapping[str, Any]]) -> bool:
+def _provider_entry_at(path: Steps, defaults: Optional[Mapping[str, Any]]) -> bool:
     """Whether Hermes reads the node ``path`` as the entry of a provider, or of a route to one (:data:`PROVIDER_ENTRIES`).
-    Not, where a ``*`` of the list stands for a key that holds one value or a list by its ``defaults``
-    (``auxiliary.stream_only_base_urls``)."""
-    if not any(_matches(entry, path, True) for entry in PROVIDER_ENTRIES):
+    Not, where a name in it is that of a key that holds one value or a list: one of :data:`BESIDE_THE_ENTRIES`, whatever
+    ``defaults`` say, or one that does by them."""
+    def is_step(entry: Path_, place: int) -> bool:
+        part, step = entry[place], path[place]
+        if part == ITEM or isinstance(step, int):
+            return part == ITEM and isinstance(step, int)
+        return part == step or (part == "*" and step not in BESIDE_THE_ENTRIES[entry[:place]])
+
+    if not any(len(entry) == len(path) and all(is_step(entry, place) for place in range(len(entry)))
+               for entry in PROVIDER_ENTRIES):
         return False
     node: Any = defaults
-    for key in path:
-        node = node.get(key) if isinstance(node, Mapping) else None
-    return len(path) == 1 or node is None or isinstance(node, Mapping)
+    for place, step in enumerate(path):
+        node = node.get(step) if isinstance(node, Mapping) else None
+        # a whole section may have another default (``model``: a text), and so may what the entry stands in (a list of them)
+        if place and node is not None and not isinstance(node, Mapping):
+            return place == len(path) - 2
+    return True
 
 
 def env_ref_findings(config: Any, defaults: Optional[Mapping[str, Any]] = None) -> list[Finding]:
     """A finding for every string value of ``config`` that holds a ``${...}`` reference anywhere but in the entry of a
-    provider (:data:`PROVIDER_ENTRIES`): there the whole value of its ``api_key`` or ``base_url`` may be one, and a header
-    in its ``extra_headers`` may hold one. ``defaults``: the running Hermes' own. Never shows the value."""
+    provider (:data:`PROVIDER_ENTRIES`): there the whole value of its ``api_key`` or ``base_url`` may be one, and its
+    ``extra_headers`` may hold one, as one text or in a header of a mapping of names to values. ``defaults``: the running
+    Hermes' own. Never shows the value."""
     out: list[Finding] = []
 
-    def may_hold_one(path: Path_, value: str) -> bool:
+    def may_hold_one(path: Steps, value: str) -> bool:
+        if not path or isinstance(path[-1], int):         # an item of a list is no key, address or header
+            return False
         # the headers first, all of them as one value or one by its name: a header may be called ``api_key``, ``base_url`` or
         # ``extra_headers`` too, and is not that field of the entry then
         if any(path[-size:][:1] == (ENV_REF_HEADERS,) and _provider_entry_at(path[:-size], defaults) for size in (1, 2)):
             return True
-        whole = bool(path) and path[-1] in ENV_REF_FIELDS and bool(ENV_REF.fullmatch(value.strip()))
+        whole = path[-1] in ENV_REF_FIELDS and bool(ENV_REF.fullmatch(value.strip()))
         return whole and _provider_entry_at(path[:-1], defaults)
 
-    def walk(path: Path_, value: Any) -> None:
+    def walk(path: Steps, value: Any) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
                 walk(path + (str(key),), item)
         elif isinstance(value, list):
             for index, item in enumerate(value):
-                walk(path + (str(index),), item)
+                walk(path + (index,), item)
         elif isinstance(value, str) and ENV_REF.search(value) and not may_hold_one(path, value):
-            out.append(Finding(dotted(path), LOCKED,
-                               f"{dotted(path)} holds a ${{...}} reference: Hermes replaces it with a value of the "
+            keys = tuple(map(str, path))
+            out.append(Finding(dotted(keys), LOCKED,
+                               f"{dotted(keys)} holds a ${{...}} reference: Hermes replaces it with a value of the "
                                "profile's .env or environment when it loads the file, so the check cannot see the "
                                "value it uses, and text that reaches a member's turn could carry a credential (only "
                                "a provider's api_key or base_url, in that provider's entry, may be one reference as "
-                               "a whole)", path))
+                               "a whole, and its extra_headers may hold one, as one text or in a header of a mapping "
+                               "of names to values)", keys))
 
     walk((), config)
     return out
