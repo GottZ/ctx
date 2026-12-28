@@ -1164,11 +1164,44 @@ class WorkspaceTxn:
         os.unlink(temp)
         return p.dest
 
+    def _extra_inverse(self, p: _Prepared, final: Path) -> str | None:
+        """Take the file back while it is the one of this step and holds what came. Its inode alone does not say so:
+        somebody can have written to it, or made a new one that got the inode of the one that is gone. Returns what the
+        user has to know of a file that stays."""
+        temp: Path = p.state
+        do = "it stays (delete it if you do not want it)"
+        changed = f"{final} was changed or replaced after the handover had put it there: {do}"
+        try:
+            was = companions.stamp(final)
+            if was is None:
+                return None
+            ident = p.ident or _ident(final)
+            if not _same(final, ident):
+                # with the staged name, and the step not done, it never got there: what lies there is somebody's
+                return changed if p.committed or not os.path.lexists(temp) else None
+            if not self._ours_by_content(p, final):
+                return changed if p.ident is not None else None
+            if not os.path.lexists(temp):
+                os.link(final, temp)
+            if companions.stamp(final) != was:  # since it was read
+                os.unlink(temp)
+                return changed
+            os.unlink(final)
+        except OSError as exc:
+            why = f"Hermes cannot read it, or not change what is in {final.parent} ({exc.strerror or exc})"
+        except HandoverError:
+            why = "what came is not there any more to compare it with"
+        else:
+            return None
+        return f"the handover could not take {final} back, because {why}: {do}"
+
     def _inverse(self, p: _Prepared) -> Callable[[], None]:
         def run() -> None:
             final = p.final or p.dest
             if p.kind in ("git", "tree") and p.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
                 landed = self._fresh_landed(p) if p.ident is not None else final
+                if landed is None and p.kind == "tree":  # it is gone, or nobody can say so
+                    filetree.refuse_closed(replace(p.state, dest=final))
                 if landed is not None:
                     final = landed
                     if p.kind == "git":
@@ -1188,12 +1221,8 @@ class WorkspaceTxn:
                 told = filetree.rollback(replace(p.state, dest=final))
                 self.warnings.extend([told] if told else [])
             else:
-                temp: Path = p.state
-                ours = _same(final, p.ident) if p.ident is not None else self._ours_by_content(p, final)
-                if ours and os.path.lexists(final):
-                    if not os.path.lexists(temp):
-                        os.link(final, temp)
-                    os.unlink(final)
+                told = self._extra_inverse(p, final)
+                self.warnings.extend([told] if told else [])
             p.committed = False
             self.journal("done", f"c1-inverse:{p.item_id}", {"dest": str(final)})
 

@@ -267,6 +267,7 @@ def _asks_for(monkeypatch, disk, t, txn, *shut: Path) -> str:
         DISKS.get(disk, lambda patch: None)(patch)
         _shut(patch, *shut)
         inverse()
+    assert err.value.details["needs_attention"] is True
     return err.value.details["path"]
 
 
