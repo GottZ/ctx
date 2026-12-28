@@ -1635,11 +1635,13 @@ def _whole(files: Iterable[Path]) -> list[Path]:
 def _refuse_moved(state: TreeApplyState) -> None:
     """The folder itself is gone, or another one has its name. Somebody has moved it, and nothing of this step belongs
     where it was."""
-    if os.path.lexists(state.dest) and not _another_folder(state):
+    with _kept_out(state, undo=False):  # it is not gone when a folder above it may not be entered
+        there = companions.stamp(state.dest) is not None
+    if there and not _another_folder(state):
         return
     whole = _whole(_in_backup(state))
     told = f"{state.dest} is gone (if it was moved or renamed, move it back, then try again)"
-    if os.path.lexists(state.dest):
+    if there:
         told = (
             f"{state.dest} is another folder than the one the handover worked in, and has nothing of it (if that one "
             "was moved or renamed, move this one away and that one back, then try again)"
@@ -1849,9 +1851,10 @@ def rollback(state: TreeApplyState) -> str | None:
     """Inverse of ``commit`` (idempotent): fresh ⇒ rename back into the partial; update ⇒ remove swapped-in new
     files, restore every backup, remove directories the prepare created. Returns what the user has to know."""
     if state.mode is DestMode.FRESH:
-        if state.partial is not None and not state.partial.exists() and state.dest.is_dir():
-            os.rename(state.dest, state.partial)
-            os.chmod(state.partial, 0o700)
+        with _kept_out(state):
+            if state.partial is not None and companions.stamp(state.partial) is None and state.dest.is_dir():
+                os.rename(state.dest, state.partial)
+                os.chmod(state.partial, 0o700)
         return None
     told = _undo_update(state)
     discard(state)
@@ -1861,33 +1864,49 @@ def rollback(state: TreeApplyState) -> str | None:
 def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | None:
     """``_put_back``, and what to do when the permissions of a file or a folder keep it from going on. What was moved
     before that is where the next try looks for it."""
-    try:
+    with _kept_out(state):
         return _put_back(state, still)
+
+
+@contextlib.contextmanager
+def _kept_out(state: TreeApplyState, *, undo: bool = True) -> Iterator[None]:
+    """A ``PermissionError`` whose reason is a folder or a file (``_shut_out``) becomes a ``ConflictError`` that names
+    it and says what to do. Every other one stays what it is: to change the permissions would not help. ``undo``: it
+    needs a person in any case, else only when a run of this step has begun."""
+    try:
+        yield
     except PermissionError as exc:
         if (at := _shut_out(state, exc)) is None:
             raise
+        begun = True
+        with contextlib.suppress(OSError):
+            begun = undo or _begun(state)
         told = [f"{at} cannot be read (make it readable, then try again)"]
         if at.is_dir():
-            do = "make that folder readable and writable, then try again"
+            do = "Hermes has to be able to read, write and enter that folder: correct its permissions, then try again"
             told = [f"the handover cannot read or change what is in {at} ({do})"]
         with contextlib.suppress(OSError):
             told += [_from_before(whole)] if (whole := _whole(_in_backup(state))) else []
-        raise ConflictError(", and ".join(told), kind="foreign", needs_attention=True, path=str(at)[:300]) from exc
+        raise ConflictError(
+            ", and ".join(told),
+            kind="foreign",
+            path=str(at)[:300],
+            **({"needs_attention": True} if begun else {}),
+        ) from exc
 
 
 def _shut_out(state: TreeApplyState, exc: PermissionError) -> Path | None:
-    """The folder of the project or of the backups that Hermes may not enter, or the file there that cannot be read, if
-    that is the reason for ``exc`` (a move to another disk is a copy; the name it had for that is gone when the move
-    ends). None: it is another reason, and to change the permissions would not help."""
-    roots = [state.dest, *([state.record.parent] if state.record is not None else [])]
+    """The folder of the project or of the backups that Hermes may not use, or one above them that it may not enter, or
+    the file there that cannot be read. (A move to another disk is a copy; the name the file had for that is gone when
+    the move ends.)"""
+    roots = [state.dest.parent if state.mode is DestMode.FRESH else state.dest]
+    roots += [state.record.parent] if state.record is not None else []
     for name in (name for name in (exc.filename, exc.filename2) if isinstance(name, (str, bytes))):
         path = Path(os.fsdecode(name))
         path = path if os.path.lexists(path) else _meant(path)
-        inside = [
-            at for at in (*reversed(path.parents), path) if any(at == root or root in at.parents for root in roots)
-        ]
-        for at in inside:
-            if at.is_dir() and not os.access(at, os.R_OK | os.W_OK | os.X_OK):
+        for at in (*reversed(path.parents), path):
+            inside = any(at == root or root in at.parents for root in roots)
+            if at.is_dir() and not os.access(at, os.R_OK | os.W_OK | os.X_OK if inside else os.X_OK):
                 return at
         if inside and companions.unreadable(os.fsencode(path)):
             return path
@@ -2054,9 +2073,9 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
             back |= {f: held[f] for f in also}
             finals += [f for f in also if f not in finals]
     # nothing is there now: a log that was not there before belongs to what has just gone, and so does an edit
-    gone = {f for one in aside for f in sets[one] if f in written}
-    edited = {final for final in gone if not _ours(temps[final], meta[final], copy=True)}
-    since = whole((_opened(state, gone, ()).keys() - opened.keys()) | edited)
+    away = {f for one in aside for f in sets[one] if f in written}
+    edited = {final for final in away if not _ours(temps[final], meta[final], copy=True)}
+    since = whole((_opened(state, away, ()).keys() - opened.keys()) | edited)
     for one in {group[f] for f in since} & aside.keys():
         with contextlib.suppress(FileExistsError):
             exchange.put(aside[one])
@@ -2100,22 +2119,17 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
     away = {f: temp for f, temp in temps.items() if os.path.lexists(temp) and not _same_file(temp, f)}
     # they are read once more: until one was away somebody could change it, and keep its size and its time. Not before
     # the files from before are back: a program must not find the place of its database empty for so long
-    away = {
-        f: temp
-        for f, temp in away.items()
-        if not _ours(temp, meta[f], copy=True)
-        or (now := _still(temp, meta[f])) is False
-        or (now is None and f in gone)
-        or (os.path.lexists(f) and companions.still_open(temp))
-    }
-    more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
+    holds = {f: _still(temp, meta[f]) for f, temp in away.items()}
+    away = {f: temp for f, temp in away.items() if not holds[f] or (os.path.lexists(f) and companions.still_open(temp))}
+    dark = whole(f for f in away if holds[f] is None)  # nobody can say what is in it: it stays until somebody can
+    more = [str(temps[f]) for f in sorted(whole(away) - dark) if f in temps and os.path.lexists(temps[f])]
     again = {f for f in whole(away) if f in from_here and before_lies(f)}
     others = sorted(f for f in whole(away) - again if os.path.lexists(f))
     rest = _in_backup(state) if taken and not changed else []  # on its way there when the step died
     left = list(dict.fromkeys([*left, *_release(state)]))
     lost = lost or left_elsewhere(state)
     lies = {_meant(name): name for name in left}
-    if changed or more or rest or beyond or left or sealed:
+    if changed or more or dark or rest or beyond or left or sealed:
         first = sorted(away, key=lambda f: (not os.path.lexists(f), f))
         final = (changed or first or sorted(taken) or sorted(lies) or sorted(sealed))[0]
         if changed and os.path.lexists(final) and exchange.same(final, back[final]):  # the one from before, again
@@ -2147,6 +2161,9 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
             f"what a program wrote to the version that had arrived is in {', '.join(more)} (move {move} away, then try "
             "again)"
         ] * bool(more)
+        if dark:
+            unread = [temps[f] for f in away if holds[f] is None]
+            told += [_cannot_read(unread, [temps[f] for f in dark if f in temps], bare=(), then=True)]
         told += [
             f"another version of {at.name}, that lay there after the handover had been interrupted, is {name} (move it "
             "away, then try again)"

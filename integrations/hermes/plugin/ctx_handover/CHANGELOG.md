@@ -4,18 +4,21 @@
 
 - **Taking a return back says what to do when the permissions of a file or a folder hold it up**, in a folder without
   git. When a file has to go to another disk, or to come back from there, and cannot be read, the message names it: make
-  it readable, then try again. The same for a folder of the project, or of the backups, that Hermes may not read or
-  change: make it readable and writable. The undo ended with the error of the system (`PermissionError`). Nothing was
-  lost by that, and the next try goes on from there, as before. One such file is the log of a database that was the same
-  on both machines and goes along with its database.
+  it readable, then try again. The same for a folder of the project, or of the backups, that Hermes may not read, change
+  or enter, and for one above them that it may not enter: correct its permissions. The undo ended with the error of the
+  system (`PermissionError`), or said that the project is gone. Nothing was lost by that, and the next try goes on from
+  there, as before. One such file is the log of a database that was the same on both machines and goes along with its
+  database.
 - **A file you change while a return is taken back is kept, also when its size and its time are the same after that.** In
   a folder without git the undo reads each file that came once more when the files from before are back. One that does
-  not hold what came any more stays under the name it has by then, and the message says where: move it away, then try
-  again. A change between the first look and the move was lost when it kept both.
+  not hold what came any more, or cannot be read by then, stays under the name it has, and the message says where, at
+  every try until it is out of the way: move it away, then try again. A change between the first look and the move was
+  lost when it kept both.
 - When a file that came cannot be read, and somebody has deleted the backup of the one it replaced, the message says
   that this backup is gone. It said only that you can delete the file or move it away.
 - **A single file beside the project that you have changed stays when the handover fails after that and is taken back**,
-  and so does one that cannot be read. The message names it. It was removed.
+  and so does one that cannot be read, or whose folder Hermes may not use. The message names it. A file you had written
+  to was removed. One that you had replaced stayed, and nothing named it.
 
 ## 0.1.20
 

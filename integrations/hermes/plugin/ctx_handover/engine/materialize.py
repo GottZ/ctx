@@ -1165,27 +1165,34 @@ class WorkspaceTxn:
         return p.dest
 
     def _extra_inverse(self, p: _Prepared, final: Path) -> str | None:
-        """Take the file back while it holds what came. Its inode alone does not say so: somebody can have written to
-        it, or made a new one that got the inode of the one that is gone. Returns what the user has to know."""
-        was = companions.stamp(final)
-        if was is None or (p.ident is not None and not _same(final, p.ident)):
-            return None
-        why = None
-        try:
-            ours = self._ours_by_content(p, final) and companions.stamp(final) == was
-        except OSError:
-            ours, why = False, "it cannot be read"
-        except HandoverError:
-            ours, why = False, "what came is not there any more to compare it with"
+        """Take the file back while it is the one of this step and holds what came. Its inode alone does not say so:
+        somebody can have written to it, or made a new one that got the inode of the one that is gone. Returns what the
+        user has to know of a file that stays."""
+        temp: Path = p.state
         do = "it stays (delete it if you do not want it)"
-        if why is not None:
-            return f"nothing shows that {final} is still what came with the handover, because {why}: {do}"
-        if not ours:
-            return f"{final} was changed after the handover had put it there: {do}" if p.ident is not None else None
-        if not os.path.lexists(p.state):
-            os.link(final, p.state)
-        os.unlink(final)
-        return None
+        changed = f"{final} was changed or replaced after the handover had put it there: {do}"
+        try:
+            was = companions.stamp(final)
+            if was is None:
+                return None
+            ident = p.ident or _ident(final)
+            if not _same(final, ident):
+                return None if os.path.lexists(temp) else changed  # it never got there: what lies there is somebody's
+            if not self._ours_by_content(p, final):
+                return changed if p.ident is not None else None
+            if not os.path.lexists(temp):
+                os.link(final, temp)
+            if companions.stamp(final) != was:  # since it was read
+                os.unlink(temp)
+                return changed
+            os.unlink(final)
+        except OSError as exc:
+            why = f"Hermes cannot read it, or not change what is in {final.parent} ({exc.strerror or exc})"
+        except HandoverError:
+            why = "what came is not there any more to compare it with"
+        else:
+            return None
+        return f"the handover could not take {final} back, because {why}: {do}"
 
     def _inverse(self, p: _Prepared) -> Callable[[], None]:
         def run() -> None:

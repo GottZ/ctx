@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from ctx_handover.engine import companions, exchange, filetree, materialize
-from ctx_handover.engine.errors import NotFound
+from ctx_handover.engine.errors import ConflictError, NotFound
 from ctx_handover.engine.model import ItemKind
 from ctx_handover.tests.fakes.git_fake import RecordingJournal
 from ctx_handover.tests.unit.E import test_programs_that_stay
@@ -260,22 +260,23 @@ def test_a_change_before_a_try_that_died_is_named_by_the_next(trip, tmp_path, mo
     assert found
 
 
-def test_a_staged_file_that_cannot_be_read_is_dropped_as_before(trip, tmp_path, monkeypatch):  # noqa: F811
-    """The step was prepared and has not begun. Its size and its time are those of the file the handover staged."""
-    t = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}).ready(1)
-    before = _files(t)
-    txn = t.prepare_back()
-    staged = [Path(temp) for temp, _ in _state(txn)["staged"]]
-    assert _back(monkeypatch, ONE, t, txn, *staged) == (None, "") and _files(t) == before
-
-
-def test_a_file_that_cannot_be_read_any_more_when_it_was_taken_is_kept(trip, tmp_path, monkeypatch):  # noqa: F811
-    """Somebody took the permissions away in that moment. In case of doubt nothing is dropped."""
+@pytest.mark.parametrize("then", ["made readable", "moved away"])
+@pytest.mark.parametrize("name", ["d/f", DB])
+def test_what_was_taken_away_and_cannot_be_read_is_never_dropped(trip, tmp_path, monkeypatch, name, then):  # noqa: F811
+    """Somebody took the permissions away in that moment. Nothing shows that he has not changed the file too, however
+    often the undo asks."""
     t, txn, before = _came(trip, tmp_path, monkeypatch, ONE)
-    staged = next(Path(temp) for temp, final in _state(txn)["staged"] if Path(final) == t.a / "d/f")
-    told, _ = _back(monkeypatch, ONE, t, txn, staged)
-    assert told is not None and _written(told) == [staged] and staged.read_text() == "there\n", told
-    assert _back(monkeypatch, ONE, t, txn) == (None, "") and _files(t) == before
+    staged = next(Path(temp) for temp, final in _state(txn)["staged"] if Path(final) == t.a / name)
+    data = (t.a / name).read_bytes()
+    for _ in range(3):
+        told, _ = _back(monkeypatch, ONE, t, txn, staged)
+        assert told is not None and told.startswith(f"{staged} cannot be read, so nothing shows that it is still"), told
+        assert "(make it readable or move it away, then try again)" in told and "wrote to" not in told, told
+        assert (", and so does " in told) == (name == DB) and staged.read_bytes() == data, told
+        assert _files(t) == before
+    if then == "moved away":
+        os.rename(staged, t.tmp / "moved")
+    assert _back(monkeypatch, ONE, t, txn) == (None, "") and _files(t) == before and not staged.exists()
 
 
 # -- a file that cannot be read, and no backup --------------------------------------------------------------------
@@ -339,7 +340,7 @@ def _closed(patch, folder: Path) -> None:
     """Nothing in ``folder`` can be reached, by root neither."""
 
     def asks(real):
-        def look(path, *args, **kwargs):
+        def look(path=".", *args, **kwargs):
             if not isinstance(path, int) and folder in Path(os.fsdecode(path)).parents:
                 raise PermissionError(13, "Permission denied", os.fsdecode(path))
             return real(path, *args, **kwargs)
@@ -347,30 +348,76 @@ def _closed(patch, folder: Path) -> None:
         return look
 
     def access(path, mode, *args, _real=os.access, **kwargs):
-        return Path(os.fsdecode(path)) != folder and _real(path, mode, *args, **kwargs)
+        return not mode if Path(os.fsdecode(path)) == folder else _real(path, mode, *args, **kwargs)
 
-    for name in ("lstat", "stat", "rename", "replace", "link", "unlink"):
+    for name in ("lstat", "stat", "rename", "replace", "link", "unlink", "mkdir"):
         patch.setattr(os, name, asks(getattr(os, name)))
     patch.setattr(os, "access", access)
 
 
-@pytest.mark.parametrize("name", ["d", "."])
+@pytest.mark.parametrize(
+    "name", ["d", "the project", "above the project", "the backups", "the staging folder", "above it"]
+)
 @pytest.mark.parametrize("disk", [ONE, NONE, TWO])
 def test_a_folder_the_plugin_may_not_enter_is_named(trip, tmp_path, monkeypatch, disk, name):  # noqa: F811
     t, txn, before = _came(trip, tmp_path, monkeypatch, disk)
-    folder, came = t.a / name, _files(t)
-    text = f"the handover cannot read or change what is in {folder} (make that folder readable and writable, then"
+    folder, came, now = t.a / name, _files(t), _resumed(t, txn.snapshot(), txn.staging)
+    folder = {
+        "the project": t.a,
+        "above the project": t.a.parent,
+        "the backups": txn.staging / "tree-backup",
+        "the staging folder": txn.staging,
+        "above it": txn.staging.parent,
+    }.get(name, folder)
+    ((_, _, inverse),) = now.commit_steps()
+    text = f"the handover cannot read or change what is in {folder} (Hermes has to be able to read, write and enter"
     for _ in range(2):
-        with monkeypatch.context() as patch:
+        with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
             _closed(patch, folder)
-            told, _ = _back(patch, disk, t, txn)
-            path = _asks_for(patch, disk, t, txn)
-        assert told is not None and told.startswith(text) and "try again), and the files from before are" in told, told
-        assert path == str(folder) and _files(t) == came
+            inverse()
+        assert err.value.message.startswith(text) and "correct its permissions, then try again)" in err.value.message
+        assert err.value.details["path"] == str(folder) and err.value.details["needs_attention"] is True
+        assert _files(t) == came
     assert _back(monkeypatch, disk, t, txn) == (None, "") and _files(t) == before
 
 
+def test_a_return_that_has_not_begun_needs_nobody_when_a_folder_is_closed(trip, tmp_path, monkeypatch):  # noqa: F811
+    """The project is not gone. Nothing was moved yet, so there is nothing to look after."""
+    t = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}).ready(1)
+    before = _files(t)
+    ((_, forward, _),) = t.prepare_back().commit_steps()
+    with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
+        _closed(patch, t.a.parent)
+        forward()
+    assert err.value.details["path"] == str(t.a.parent) and "needs_attention" not in err.value.details
+    assert " is gone" not in err.value.message and _files(t) == before
+
+
+@pytest.mark.parametrize("mode", ["not entered", "not changed"])
+def test_a_new_folder_whose_parent_is_closed_is_named(monkeypatch, handover_root, mode):
+    """The handover put the whole project there, and cannot take it back."""
+    dest, partial = handover_root / "new", handover_root / ".ctxh-partial"
+    dest.mkdir()
+    state = filetree.TreeApplyState(
+        dest=dest, mode=filetree.DestMode.FRESH, partial=partial, staged=(), backups=(), removed=()
+    )
+    with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
+        if mode == "not entered":
+            _closed(patch, dest.parent)
+        else:
+            refused = PermissionError(13, "Permission denied", str(dest), None, str(partial))
+            patch.setattr(os, "rename", lambda *_: (_ for _ in ()).throw(refused))
+            patch.setattr(os, "access", lambda path, asked: not (Path(path) == dest.parent and asked & os.W_OK))
+        filetree.rollback(state)
+    assert err.value.details["path"] == str(dest.parent) and err.value.details["needs_attention"] is True
+    filetree.rollback(state)
+    assert partial.is_dir() and not dest.exists()
+
+
 # -- a single file beside the project ------------------------------------------------------------------------------
+
+
+CHANGED = "{} was changed or replaced after the handover had put it there: it stays (delete it if you do not want it)"
 
 
 @pytest.fixture
@@ -401,12 +448,12 @@ def test_a_single_file_somebody_has_changed_stays(single, how):
     else:
         shutil.copy2(dest, dest.with_name("copy"))
         os.replace(dest.with_name("copy"), dest)
-    mine, same = dest.read_bytes(), dest.stat().st_ino == inode
+    mine = dest.read_bytes()
+    assert how != "a copy of it" or dest.stat().st_ino != inode
     inverse()
     txn.discard()
     assert dest.read_bytes() == mine and [*dest.parent.iterdir()] == [dest]
-    told = f"{dest} was changed after the handover had put it there: it stays (delete it if you do not want it)"
-    assert txn.warnings == ([told] if same else [])
+    assert txn.warnings == [CHANGED.format(dest)]
 
 
 def test_a_single_file_is_taken_back(single):
@@ -436,11 +483,11 @@ def test_a_single_file_of_which_nobody_can_say_what_is_in_it_stays(single, monke
         inverse()
     txn.discard()
     assert dest.read_text() == "came\n" and [*dest.parent.iterdir()] == [dest]
-    why = "it cannot be read" if what == "the file" else "what came is not there any more to compare it with"
-    assert txn.warnings == [
-        f"nothing shows that {dest} is still what came with the handover, because {why}: it stays "
-        "(delete it if you do not want it)"
-    ]
+    why = f"Hermes cannot read it, or not change what is in {dest.parent} (Permission denied)"
+    if what == "what came":
+        why = "what came is not there any more to compare it with"
+    told = f"the handover could not take {dest} back, because {why}: it stays (delete it if you do not want it)"
+    assert txn.warnings == [told]
 
 
 def test_a_single_file_written_to_while_it_is_read_stays(single, monkeypatch):
@@ -456,7 +503,61 @@ def test_a_single_file_written_to_while_it_is_read_stays(single, monkeypatch):
     monkeypatch.setattr(materialize, "sha256_file", late)
     inverse()
     txn.discard()
-    assert dest.read_text() == "mine\n" and len(txn.warnings) == 1
+    assert dest.read_text() == "mine\n" and txn.warnings == [CHANGED.format(dest)]
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_single_file_replaced_just_before_it_is_taken_stays(single, monkeypatch, when):
+    """What was read is not what lies there by then. ``when``: it got its second name."""
+    txn, dest, forward, inverse = single
+    forward()
+    link = os.link
+
+    def late(src, dst, **kw):
+        if when == "after":
+            link(src, dst, **kw)
+        (dest.parent / "mine").write_text("mine\n")
+        os.replace(dest.parent / "mine", dest)
+        if when == "before":
+            link(src, dst, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", late)
+        inverse()
+    for n in range(1, 4):
+        assert dest.read_text() == "mine\n" and txn.warnings == [CHANGED.format(dest)] * n
+        inverse()
+    txn.discard()
+    assert dest.read_text() == "mine\n" and [*dest.parent.iterdir()] == [dest]
+
+
+@pytest.mark.parametrize("mode", ["not entered", "not changed"])
+def test_a_single_file_in_a_folder_hermes_may_not_use_stays(single, monkeypatch, mode):
+    """Its folder, or one above it."""
+    txn, dest, forward, inverse = single
+    forward()
+    for n in range(2):
+        with monkeypatch.context() as patch:
+            if mode == "not entered":
+                _closed(patch, dest.parent)
+            else:
+                patch.setattr(os, "link", lambda *_, **__: (_ for _ in ()).throw(PermissionError(13, "no", str(dest))))
+            inverse()
+        assert dest.exists() and len(txn.warnings) == n + 1
+        assert txn.warnings[n].startswith(f"the handover could not take {dest} back, because Hermes cannot read it")
+        assert txn.warnings[n].endswith("): it stays (delete it if you do not want it)")
+    inverse()
+    txn.discard()
+    assert [*dest.parent.iterdir()] == []
+
+
+def test_nothing_is_said_of_a_file_that_is_not_the_one_of_the_step(single):
+    """The step never got so far: somebody else had made one there."""
+    txn, dest, _, inverse = single
+    dest.write_text("mine\n")
+    inverse()
+    txn.discard()
+    assert dest.read_text() == "mine\n" and txn.warnings == []
 
 
 # -- what 0.1.20 does and no test said ----------------------------------------------------------------------------
