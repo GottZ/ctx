@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.21
+
+- **Taking a return back says what to do when the permissions of a file or a folder hold it up**, in a folder without
+  git. When a file has to go to another disk, or to come back from there, and cannot be read, the message names it: make
+  it readable, then try again. The same for a folder of the project, or of the backups, that lets Hermes not in or not
+  change what is in it. The undo ended with the error of the system (`PermissionError`). Nothing was lost by that, and
+  the next try goes on from there, as before. One such file is the log of a database that was the same on both machines
+  and goes along with its database.
+- **A file you change while a return is taken back stays, also when its size and its time are the same after that.** In
+  a folder without git the undo reads each file that came once more when it has taken it from its place. One that does
+  not hold what came any more goes back there. Where the return had replaced a file the undo stops then and names both,
+  as for every other change. A change between the first look and the move was lost.
+- When a file that came cannot be read, and somebody has deleted the backup of the one it replaced, the message says
+  that this backup is gone. It said only that you can delete the file or move it away.
+- **A single file beside the project that you have changed stays when the handover fails after that and is taken back**,
+  and so does one that cannot be read. The message names it. It was removed.
+
 ## 0.1.20
 
 - **A return into a folder without git can be taken back on a disk that cannot give a file two names** (no hard links:

@@ -1342,8 +1342,8 @@ def _itself(path: Path, meta: _Meta) -> bool:
 def _ours(path: Path, meta: _Meta | None, *, copy: bool = False) -> bool | None:
     """Is it the file of this step (``_itself``), and is in it, or does the link lead to, what the step has put there? A
     state without ``staged_meta`` (older snapshot) cannot tell and answers True. ``copy``: the caller knows where the
-    file came from, and only asks whether somebody has written to it: its size and its time say that too. None: it is
-    the file, and cannot be read (``_holds``)."""
+    file came from, and only asks whether somebody has written to it: its size and its time say that too, where it was
+    read already (``_still``) or nothing is taken away. None: it is the file, and cannot be read (``_holds``)."""
     if meta is None:
         return True
     now = companions.stamp(path)
@@ -1351,7 +1351,14 @@ def _ours(path: Path, meta: _Meta | None, *, copy: bool = False) -> bool | None:
         return False
     if copy and now[:2] == meta[1:3] and not path.is_symlink():
         return path.is_file()
-    return now[0] == meta[1] and _holds(path, meta[3])
+    return _still(path, meta)
+
+
+def _still(path: Path, meta: _Meta | None) -> bool | None:
+    """Whatever file it is: is in it, or does the link lead to, what the step has put there? True and None as ``_ours``
+    has them."""
+    now = companions.stamp(path)
+    return meta is None or (now is not None and now[0] == meta[1] and _holds(path, meta[3]))
 
 
 def _metas(state: TreeApplyState) -> dict[Path, _Meta]:
@@ -1852,6 +1859,42 @@ def rollback(state: TreeApplyState) -> str | None:
 
 
 def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | None:
+    """``_put_back``, and what to do when the permissions of a file or a folder keep it from going on. What was moved
+    before that is where the next try looks for it."""
+    try:
+        return _put_back(state, still)
+    except PermissionError as exc:
+        if (at := _shut_out(state, exc)) is None:
+            raise
+        told = [f"{at} cannot be read (make it readable, then try again)"]
+        if at.is_dir():
+            do = "make that folder readable and writable, then try again"
+            told = [f"the handover cannot read or change what is in {at} ({do})"]
+        with contextlib.suppress(OSError):
+            told += [_from_before(whole)] if (whole := _whole(_in_backup(state))) else []
+        raise ConflictError(", and ".join(told), kind="foreign", needs_attention=True, path=str(at)[:300]) from exc
+
+
+def _shut_out(state: TreeApplyState, exc: PermissionError) -> Path | None:
+    """The folder of the project or of the backups that lets nobody in, or the file there that cannot be read, when that
+    is the reason for ``exc`` (a move to another disk is a copy; the name it had for that is gone when the move ends).
+    None: it is another reason, and to change the permissions would not help."""
+    roots = [state.dest, *([state.record.parent] if state.record is not None else [])]
+    for name in (name for name in (exc.filename, exc.filename2) if isinstance(name, (str, bytes))):
+        path = Path(os.fsdecode(name))
+        path = path if os.path.lexists(path) else _meant(path)
+        inside = [
+            at for at in (*reversed(path.parents), path) if any(at == root or root in at.parents for root in roots)
+        ]
+        for at in inside:
+            if at.is_dir() and not os.access(at, os.R_OK | os.W_OK | os.X_OK):
+                return at
+        if inside and companions.unreadable(os.fsencode(path)):
+            return path
+    return None
+
+
+def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None:
     """Put an update-mode destination back as PREPARE found it, from wherever the forward step stopped:
     swapped-in new files go back to their staged names — only while they are the file this step put there
     (``_put_there``, ``_ours``; a file replaced or edited since stays, H10) — and every backup returns. The staged
@@ -1896,12 +1939,13 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         elif slot is not None and _as_before(final, slot):
             continue
         else:
-            holds = new is None or (now[0] == new[1] and _holds(final, new[3]))
+            holds = _still(final, new)
             (beyond if final in taken else written).update([final] if holds else [])
         if holds is None and final in taken:
             beyond.add(final)
         elif holds is None:
             shut[final] = _itself(final, new) or final in beside
+    bare = {final for final in shut if final in backed and not os.path.lexists(backed[final])}  # as ``kept``
     back = {final: slot for final, slot in slots.items() if os.path.lexists(slot)}
     group = _groups(state, {*temps, *slots})
     moves = {group[final] for final in written | back.keys()}  # with what is the same on both sides and goes along
@@ -2010,9 +2054,10 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
             back |= {f: held[f] for f in also}
             finals += [f for f in also if f not in finals]
     # nothing is there now: a log that was not there before belongs to what has just gone, and so does an edit
-    away = {f for one in aside for f in sets[one] if f in written}
-    edited = {final for final in away if not _ours(temps[final], meta[final], copy=True)}
-    since = whole((_opened(state, away, ()).keys() - opened.keys()) | edited)
+    gone = {f for one in aside for f in sets[one] if f in written}
+    # they are read once more: until it was away somebody could change one, and keep its size and its time
+    edited = {final for final in gone if not _still(temps[final], meta[final])}
+    since = whole((_opened(state, gone, ()).keys() - opened.keys()) | edited)
     for one in {group[f] for f in since} & aside.keys():
         with contextlib.suppress(FileExistsError):
             exchange.put(aside[one])
@@ -2054,10 +2099,14 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
     # another program made a database while one was at work with the version that had arrived, and that was away. One
     # that somebody has written to is named as long as it is there, with nothing at its place too: ``discard`` drops it
     away = {f: temp for f, temp in temps.items() if os.path.lexists(temp) and not _same_file(temp, f)}
+    # (one that an earlier try took from its place was not read since)
     away = {
         f: temp
         for f, temp in away.items()
-        if not _ours(temp, meta[f], copy=True) or (os.path.lexists(f) and companions.still_open(temp))
+        if f in edited
+        or not _ours(temp, meta[f], copy=True)
+        or (f not in gone and _still(temp, meta[f]) is False)
+        or (os.path.lexists(f) and companions.still_open(temp))
     }
     more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]
     again = {f for f in whole(away) if f in from_here and before_lies(f)}
@@ -2077,7 +2126,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         blocks = sorted(f for f in alike if group[f] in waits)
         told = [_not_as_before(blocks, (), blocks=True)] if blocks else []
         closed = sorted(f for f in shut if group[f] in {group[one] for one in changed})
-        told += [_cannot_read(closed, then=all(shut[f] for f in closed))] if closed else []
+        told += [_cannot_read(closed, bare=bare, then=all(shut[f] for f in closed))] if closed else []
         # nor does anything show that a log that was the same on both sides still is
         logs = {opened[f] for f in changed if f in opened} & from_here.keys() - temps.keys()
         logs = sorted(sealed | {f for f in logs if not f.is_symlink() and companions.unreadable(os.fsencode(f))})
@@ -2106,7 +2155,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
         told += [_made_anew(remade)] if remade else []
         told += [_not_as_before(alike, kept)] if alike or kept else []
         shut = {f: shows for f, shows in shut.items() if f not in closed}
-        told += [_cannot_read(shut, whole(shut))] if shut else []
+        told += [_cannot_read(shut, whole(shut), bare=bare)] if shut else []
         told += [lost] if lost else []
         raise ConflictError(
             ", and ".join(told),
@@ -2116,7 +2165,7 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
             count=len(changed),
         )
     stay = _not_as_before(alike, kept) if alike or kept else None
-    closed = _cannot_read(shut, whole(shut)) if shut else None
+    closed = _cannot_read(shut, whole(shut), bare=bare) if shut else None
     return "; ".join(filter(None, [_made_anew(remade) if remade else None, stay, closed, lost])) or None
 
 
@@ -2142,19 +2191,25 @@ def _not_as_before(alike: Collection[Path], kept: Collection[Path], *, blocks: b
     return "; ".join(told)
 
 
-def _cannot_read(shut: Collection[Path], whole: Collection[Path] = (), *, then: bool | None = None) -> str:
+def _cannot_read(
+    shut: Collection[Path], whole: Collection[Path] = (), *, bare: Collection[Path], then: bool | None = None
+) -> str:
     """As ``_not_as_before``, of files of which nobody can say what is in them. ``whole``: with the rest of their
-    databases, that stays with them. ``then``: the undo goes on when they are away, and True: also when they can be
-    read."""
+    databases, that stays with them. ``bare``: those the return had replaced, and the file from before is not in its
+    backup any more. ``then``: the undo goes on when they are away, and True: also when they can be read."""
     it, they = ("it", "it is") if len(shut) == 1 else ("them", "they are")
     do = f"delete {it} if you do not want {it}"
     if then is not None:
         do = f"make {it} readable or " * then + f"move {it} away, then try again"
     rest = [final for final in {*whole} - {*shut} if os.path.lexists(final)]
     also = f", and so {'does' if len(rest) == 1 else 'do'} {_some(rest)}" if rest else ""
+    lost = [final for final in shut if final in bare]
+    more = f"; the backup of what {_some(lost)} was before is gone" if lost else ""
+    if len(lost) > 1:
+        more = f"; the backups of what {_some(lost)} were before are gone"
     return (
         f"{_some(shut)} cannot be read, so nothing shows that {they} still what came with the return: "
-        f"{'it stays' if len(shut) == 1 else 'they stay'}{also} ({do})"
+        f"{'it stays' if len(shut) == 1 else 'they stay'}{also} ({do}){more}"
     )
 
 

@@ -1164,6 +1164,29 @@ class WorkspaceTxn:
         os.unlink(temp)
         return p.dest
 
+    def _extra_inverse(self, p: _Prepared, final: Path) -> str | None:
+        """Take the file back while it holds what came. Its inode alone does not say so: somebody can have written to
+        it, or made a new one that got the inode of the one that is gone. Returns what the user has to know."""
+        was = companions.stamp(final)
+        if was is None or (p.ident is not None and not _same(final, p.ident)):
+            return None
+        why = None
+        try:
+            ours = self._ours_by_content(p, final) and companions.stamp(final) == was
+        except OSError:
+            ours, why = False, "it cannot be read"
+        except HandoverError:
+            ours, why = False, "what came is not there any more to compare it with"
+        do = "it stays (delete it if you do not want it)"
+        if why is not None:
+            return f"nothing shows that {final} is still what came with the handover, because {why}: {do}"
+        if not ours:
+            return f"{final} was changed after the handover had put it there: {do}" if p.ident is not None else None
+        if not os.path.lexists(p.state):
+            os.link(final, p.state)
+        os.unlink(final)
+        return None
+
     def _inverse(self, p: _Prepared) -> Callable[[], None]:
         def run() -> None:
             final = p.final or p.dest
@@ -1188,12 +1211,8 @@ class WorkspaceTxn:
                 told = filetree.rollback(replace(p.state, dest=final))
                 self.warnings.extend([told] if told else [])
             else:
-                temp: Path = p.state
-                ours = _same(final, p.ident) if p.ident is not None else self._ours_by_content(p, final)
-                if ours and os.path.lexists(final):
-                    if not os.path.lexists(temp):
-                        os.link(final, temp)
-                    os.unlink(final)
+                told = self._extra_inverse(p, final)
+                self.warnings.extend([told] if told else [])
             p.committed = False
             self.journal("done", f"c1-inverse:{p.item_id}", {"dest": str(final)})
 
