@@ -2,10 +2,11 @@
 #
 # The plugin under integrations/hermes/plugin/ctx_checkpoint is Python; none of the Go/web jobs of ci.yml touch it.
 # This workflow runs when the plugin, its installer, this file, the ctx MCP handlers (the plugin parses the
-# answers of the MCP store/search/get/query tools) or the server files an access-group binding goes through over REST
-# change (keys, per-request narrowing, whoami, keyset-provision, store, manage, audit; the list below): ruff, `hermes
-# plugins validate`, the umbrella suite (tests/:
-# checkpoint contract, setup surfaces, status, MCP transport, loader and installer) and the engine suite (memory/tests/:
+# answers of the MCP store/search/get/query tools), ctx's credential rules (go/internal/sensitivity: the plugin carries
+# a copy, memory/tests/test_prefetch_query_clip.py compares the two) or the server files an access-group binding goes
+# through over REST change (keys, per-request narrowing, whoami, keyset-provision, store, manage, audit; the list
+# below): ruff, `hermes plugins validate`, the umbrella suite (tests/: checkpoint contract, setup surfaces, status,
+# MCP transport, loader and installer) and the engine suite (memory/tests/:
 # recall, tools, mirror, facts, digests, chain, MCP answer contract, CLI, security sweep). Both suites use fakes for
 # ctx; no network. The store answers of the MCP doubles come from memory/tests/mcp_answers.json, which the Go test
 # go/internal/handler/mcp_checkpoint_answers_integration_test.go (ci.yml, handler shard) compares with the real
@@ -40,6 +41,7 @@ on:
       - "go/internal/handler/audit.go"
       - "go/internal/store/keyset*.go"
       - "go/internal/auth/**"
+      - "go/internal/sensitivity/**"
   pull_request:
     branches: [root]
     paths:
@@ -56,6 +58,7 @@ on:
       - "go/internal/handler/audit.go"
       - "go/internal/store/keyset*.go"
       - "go/internal/auth/**"
+      - "go/internal/sensitivity/**"
   schedule:
     # The job real-ctxd alone, on root: a change of ctx outside the files above (the guard, the search) that breaks the
     # binding shows within a day.
