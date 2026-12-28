@@ -4,16 +4,30 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 ## 4.2.23
 
-The member-profile check knows the speech setting `tts.gemini.style`. No setting of the plugin changed, and what passed under 4.2.22
-passes. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and
-run it again until the profile passes, restart the gateway, then apply.
+The member-profile check knows the speech setting `tts.gemini.style`, and a mapping with a key in it no longer counts as an empty
+value. No setting of the plugin changed, and what passed under 4.2.22 passes but for such a mapping. As after every update: update the
+plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
+restart the gateway, then apply.
+
+### Security
+
+- **A mapping with a key in it is no empty value, also where the key holds nothing** (`{"a text": ""}`, at any depth). Until now each
+  value in it was looked at by itself, and an empty one passes at two kinds of settings; the mapping is a finding there now:
+  - at a setting left to you whose default is no block of settings (`agent.environment_hint`, `tts.gemini.persona_prompt_file`,
+    `stt.<provider>.base_url`, `mcp_servers`, `quick_commands`, ...). Its entry in `member_profile_keys` lets the mapping through;
+  - at a setting that takes only certain values: `context.engine`, `memory.provider`, `plugins.enabled`, `plugins.isolation`,
+    `security.redact_phone_numbers`, `stt.provider`, `tts.provider`, `tts.streaming.provider`, `terminal.backend`,
+    `terminal.env_type` and `display.skin`. No entry lets it through.
+
+  Where the default is a block of settings (`cron`, `curator`, ...) its keys are looked at one by one, as before; a block in it that
+  the running Hermes has no default for is a finding also where all its keys hold nothing.
 
 ### Changed
 
 - **`tts.gemini.style` is left to you in a member profile, as `tts.gemini.persona_prompt_file` beside it is.** An empty value (`""`,
   `null`, `[]`, `{}`) passes now; 4.2.22 named it as a finding. Anything else there stays a finding, which now has a reason of its
-  own, and the entry `tts.gemini.style` in `member_profile_keys` lets it through, as before. A `${...}` reference in it is refused also
-  with that entry.
+  own, and the entry `tts.gemini.style` in `member_profile_keys` lets it through, as before. A value there with a `${...}` reference is
+  refused also with that entry.
 - The list of settings a member profile may carry was compared with the defaults of Hermes 1.1.2 and of its main branch of
   2026-12-28. Nothing else in them needed a new entry.
 

@@ -114,7 +114,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each. An empty value
   (`null`, `""`, `[]`, `{}`) counts there like any other: Hermes puts it in place of the key's default (it ignores only
   `null` over a block of settings, and `{}` changes nothing in one). At a key the list leaves to you on purpose an empty
-  value passes where it leaves Hermes' own default standing. A block whose keys the list reads one by one (`agent`,
+  value passes where it leaves Hermes' own default standing. A mapping with a key in it is no empty value there, also where
+  the key holds nothing, unless the default is a block of settings, whose keys are looked at one by one. A block whose keys the list reads one by one (`agent`,
   `stt`, `stt.openai`, `voice.grok_live`, ...) may only be a block of settings, `{}` or `null`: any other value there
   takes the place of all its defaults, and no entry opens it;
 - **the blocks of Hermes' own speech providers are read key by key**: what chooses model, voice, language and quality,

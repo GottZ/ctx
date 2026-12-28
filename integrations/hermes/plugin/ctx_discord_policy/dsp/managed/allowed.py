@@ -36,6 +36,8 @@ empty value at a key whose default is no block takes the place of that default. 
   escapes the reading key by key;
 * at a deliberately unclassified key (:data:`UNCLASSIFIED_KNOWN`) an empty value is no finding only where it leaves
   Hermes' own default standing or Hermes has none (:func:`_as_absent`);
+* a mapping that holds a key is no empty value, also where the key holds nothing: at a key left to the operator whose
+  default is no block it is a finding, and a rule that looks at values looks at it whole;
 * at every other key no rule reads, a finding, as any value there.
 
 The source references (``file:line``) are to Hermes main ``1c995639`` unless a rule's comment names a later
@@ -1270,12 +1272,17 @@ def rules_for(platforms: Iterable[str] = ()) -> Rules:
 _KNOWN_DEPTH = max(len(split(key)) for key in UNCLASSIFIED_KNOWN)
 
 
-def _known(path: Path_) -> Optional[str]:
+def _known_key(path: Path_) -> Optional[Path_]:
+    """The key of :data:`UNCLASSIFIED_KNOWN` at or above ``path``."""
     for size in range(min(len(path), _KNOWN_DEPTH), 0, -1):
-        why = UNCLASSIFIED_KNOWN.get(dotted(path[:size]))
-        if why is not None:
-            return why
+        if dotted(path[:size]) in UNCLASSIFIED_KNOWN:
+            return path[:size]
     return None
+
+
+def _known(path: Path_) -> Optional[str]:
+    key = _known_key(path)
+    return UNCLASSIFIED_KNOWN[dotted(key)] if key is not None else None
 
 
 def classify(path: str, *, platforms: Iterable[str] = ()) -> str:
@@ -1530,13 +1537,20 @@ def _as_absent(path: Path_, value: Any, defaults: Optional[Mapping[str, Any]]) -
     its own merge of a profile's file over ``defaults`` (its ``DEFAULT_CONFIG``; ``hermes_cli/config.py:_deep_merge``):
     null or ``{}`` over a block of defaults leaves the block standing, and where Hermes has no default, or an empty one,
     nothing is set either way. Any other empty value takes the place of the default (``security.redact_secrets: ""``
-    is falsy where the default is true). Not, where Hermes cannot say its defaults (None)."""
+    is falsy where the default is true). Not, where Hermes cannot say its defaults (None).
+
+    ``path`` can lead below the key the operator has (into a mapping the file holds there). That is looked at key by key
+    only where the default is a block of settings: at a key with another default, or with none, the mapping is itself the
+    value, set and not empty whatever its keys hold."""
     node: Any = defaults
     if node is None:
         return False
-    for key in path:
-        if not isinstance(node, Mapping) or key not in node:
-            return True
+    itself = path == _known_key(path)
+    for size, key in enumerate(path, 1):
+        if not isinstance(node, Mapping):
+            return itself
+        if key not in node:
+            return itself or (size == len(path) and bool(node))
         node = node[key]
     if isinstance(node, Mapping) and node:
         return value is None or value == {}
@@ -1602,6 +1616,13 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     out: list[Finding] = []
     seen_required: set[Path_] = set()
 
+    def look_at(rule: Rule, path: Path_, value: Any) -> None:
+        why = rule.refuse(path, value, context) if rule.refuse is not None else None
+        if why:
+            text = f"{dotted(path)} {why}" if why.startswith(("is ", "has ", "names ")) \
+                else f"{dotted(path)} is {_shown(value)}: {why}"
+            out.append(Finding(dotted(path), LOCKED, text, path))
+
     def visit(path: Path_, value: Any) -> None:
         if path in REQUIRED_VALUES:
             seen_required.add(path)
@@ -1625,8 +1646,11 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         # A mapping is a block of settings, read key by key, except below a locked rule where Hermes reads one value
         # (a switch, a text, a number, a list): there it is that value, read whole like a list (``Rule.blocks``).
         if isinstance(value, dict) and value and (rule is None or rule.cls != LOCKED or rule.reads_block_at(path)):
+            before = len(out)
             for key, item in value.items():
                 visit(path + (plain_key(key),), item)          # a key that is no text stays marked (NotText)
+            if len(out) == before and rule is not None and rule.refuse is not None and not rule.refuse_empty:
+                look_at(rule, path, value)      # nothing in it is a finding, but the mapping can be the value there
             return
         if rules.read_key_by_key(path, rule):
             if value is not None and value != {}:
@@ -1658,11 +1682,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
                 out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set{how}: {rule.why}", path))
             return
         if rule.refuse is not None and (rule.refuse_empty or not empty(value)):
-            why = rule.refuse(path, value, context)
-            if why:
-                text = f"{dotted(path)} {why}" if why.startswith(("is ", "has ", "names ")) \
-                    else f"{dotted(path)} is {_shown(value)}: {why}"
-                out.append(Finding(dotted(path), LOCKED, text, path))
+            look_at(rule, path, value)
 
     if not isinstance(config, Mapping):
         return [Finding("", REQUIRED, "the configuration is not a mapping")]

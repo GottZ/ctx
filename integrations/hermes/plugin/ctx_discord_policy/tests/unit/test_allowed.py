@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from dsp.managed import allowed
@@ -1262,6 +1265,69 @@ def test_an_empty_value_at_a_key_left_to_the_operator_passes_only_where_hermes_d
     assert [f for f in findings(_at(path, value), context=unknown) if f.path == path]
 
 
+def _reviewed_defaults() -> dict:
+    """The newest default of every key ``tests/contract/hermes_defaults.json`` names, as one configuration."""
+    reviewed = json.loads((Path(__file__).resolve().parents[1] / "contract" / "hermes_defaults.json").read_text("utf-8"))
+    out: dict = {}
+    for path, values in reviewed["defaults"].items():
+        node = out
+        *above, last = path.split(".")
+        for key in above:
+            node = node.setdefault(key, {})
+            if not isinstance(node, dict):
+                break
+        else:
+            node[last] = values[-1]
+    return out
+
+
+# The keys left to the operator where Hermes' default is a block of settings: what is in one is read key by key, and an
+# empty value at a key Hermes does not know there does nothing.
+KNOWN_BLOCKS = {"cron", "curator", "moa", "local_runtime", "display.runtime_footer", "gateway.bot_loop_guard",
+                "gateway.respawn_storm", "gateway.restart_loop_guard", "gateway.scale_to_zero"}
+# Rules that look at a value and take only certain ones, each with a text they refuse.
+LOOKED_AT = {"context.engine": "lcm", "memory.provider": "mem0", "plugins.enabled": "other", "plugins.isolation": "host",
+             "security.redact_phone_numbers": "off", "stt.provider": "x", "tts.provider": "x", "tts.streaming.provider": "x",
+             "terminal.backend": "docker", "terminal.env_type": "docker", "display.skin": "../x"}
+HOLDERS = {"empty": lambda text: {text: ""}, "null": lambda text: {text: None}, "list": lambda text: {text: []},
+           "block": lambda text: {text: {}}, "deeper": lambda text: {"a": {"b": {text: ""}}}, "false": lambda text: {text: False},
+           "in_a_list": lambda text: [{text: ""}], "list_below": lambda text: {text: [{}]}}
+
+
+@pytest.mark.parametrize("holder", HOLDERS)
+def test_a_mapping_is_no_empty_value_whatever_the_keys_in_it_hold(holder):
+    """An empty value passes at a key left to the operator, and at one whose rule looks at the value. A mapping with a key in
+    it is none, also where all its keys hold nothing: the text can be the key. Red on 4.2.22 and at the first commit of
+    4.2.23: each value was looked at by itself, and an empty one passed at every depth."""
+    context = Context(workspace=WS, defaults=_reviewed_defaults())
+    passed = []
+    for path in sorted({*allowed.UNCLASSIFIED_KNOWN, *LOOKED_AT} - KNOWN_BLOCKS):
+        text = LOOKED_AT.get(path, "Speak warmly.")
+        value = HOLDERS[holder](text)
+        assert findings(_at(path, text), context=context), path
+        found = [f for f in findings(_at(path, value), context=context) if f.keys[:path.count(".") + 1] == allowed.split(path)]
+        if not found:
+            passed.append(path)
+        elif path not in LOOKED_AT:
+            assert all(f.kind == UNCLASSIFIED for f in found), (path, found)
+            assert findings(_at(path, value), context=context, unlocked=[path]) == [], path
+    assert passed == []
+
+
+def test_an_empty_value_in_a_block_of_settings_left_to_the_operator_still_passes():
+    """The other side: where Hermes' default is a block, the keys in it are looked at one by one, one Hermes does not know
+    included (a copy of an older or a newer Hermes); a block in it that Hermes does not know is none."""
+    defaults = _reviewed_defaults()
+    context = Context(workspace=WS, defaults=defaults)
+    for path in sorted(KNOWN_BLOCKS):
+        node = defaults
+        for key in path.split("."):
+            node = node[key]
+        assert isinstance(node, dict) and node, path
+        assert findings(_at(path, {"brand_new_knob": ""}), context=context) == [], path
+        assert findings(_at(path, {"brand_new_block": {"brand_new_knob": ""}}), context=context), path
+
+
 # ── #672, point 2: the blocks of Hermes' own speech providers, key by key ──────────────────────────────────────────
 
 ADDRESSES = ["stt.openai.base_url", "stt.xai.base_url", "stt.elevenlabs.base_url", "stt.deepinfra.base_url",
@@ -1300,6 +1366,9 @@ def test_the_text_on_how_geminis_voice_speaks_is_the_operators_to_allow(defaults
     assert [f.kind for f in findings(_at(path, "${X}"), context=context, unlocked=[path])] == [LOCKED]
     for value in (None, "", [], {}):
         assert findings(_at(path, value), context=context) == [], value
+        for held in ({"Speak warmly.": value}, {"a": {"Speak warmly.": value}}, [{"Speak warmly.": value}]):
+            assert findings(_at(path, held), context=context), held
+            assert findings(_at(path, held), context=context, unlocked=[path]) == [], held
     assert allowed.classify(path) == UNCLASSIFIED and allowed.is_known_unclassified(path)
     assert allowed.unlock_problem(path) is None
 

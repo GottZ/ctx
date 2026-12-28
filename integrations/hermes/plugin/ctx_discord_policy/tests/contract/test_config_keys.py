@@ -240,6 +240,42 @@ def test_an_empty_value_passes_only_where_hermes_own_merge_loses_nothing_by_it_o
     assert not wrong, wrong
 
 
+def test_a_text_that_is_a_finding_is_one_as_the_key_of_a_mapping_too(hermes):
+    """Every key of the tested Hermes that holds one value or none, and every key left to the operator, asked with a text and
+    with mappings whose key is that text and which hold nothing else, at any depth: where the text is a finding, each of the
+    mappings is. Not asked: where Hermes' default is a block of settings, and a mapping of names the allowlist reads as a
+    block (``providers``, ``hooks``, ``secrets.onepassword.env``). Red at the first commit of 4.2.23, and on 4.2.22 for
+    every key left to the operator that it knew."""
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    from dsp.managed import allowed, restricted
+
+    context = restricted.context(None)
+    rules = allowed.rules_for(context.platforms)
+    text = "Speak of it."
+
+    def found(path, value) -> bool:
+        for key in reversed(path):
+            value = {key: value}
+        return any(f.keys[:len(path)] == path and f.kind != allowed.REQUIRED
+                   for f in allowed.findings(value, context=context))
+
+    single = {path + (str(key),): value for path, node in _nodes(DEFAULT_CONFIG) for key, value in node.items()}
+    blocks = {path for path, value in single.items() if isinstance(value, dict) and value}
+    asked, passed = 0, []
+    for path in sorted((set(single) | {allowed.split(key) for key in allowed.UNCLASSIFIED_KNOWN}) - blocks):
+        rule = rules.best(path)
+        if path in allowed.REQUIRED_VALUES or rules.read_key_by_key(path, rule) or not found(path, text) \
+                or (rule is not None and rule.reads_block_at(path)):
+            continue
+        asked += 1
+        passed += [(".".join(path), value) for value in ({text: ""}, {text: None}, {text: []}, {text: {}}, {"a": {text: ""}},
+                                                         {"a": {"b": {text: []}}}) if not found(path, value)]
+    hermes.write_report("texts-as-keys", {"asked": asked})
+    assert asked > 100, asked
+    assert not passed, passed
+
+
 def test_every_key_hermes_reads_in_a_speech_providers_block_is_one_of_the_tables(hermes):
     """#672, point 2: Hermes reads keys of a provider's block it does not list in its ``DEFAULT_CONFIG``
     (``stt.openai.base_url``, ``tts.piper.voices_dir``), so no comparison of defaults names them. Its speech modules are
