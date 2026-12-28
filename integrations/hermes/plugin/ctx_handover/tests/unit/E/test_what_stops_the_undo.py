@@ -1,4 +1,4 @@
-"""An undo that cannot go on says which file or folder it is and what to do, and one that can go on takes nothing that
+"""An undo that cannot go on says which file or folder it is and what to do, and one that can go on drops nothing that
 somebody has changed: what it has taken from its place is read once more before it counts as what came."""
 
 import os
@@ -27,7 +27,6 @@ from ctx_handover.tests.unit.E.test_what_a_file_holds import (
     _back,
     _came,
     _files,
-    _named,
     _other,
     _shut,
     _write,
@@ -168,48 +167,64 @@ def _changes(patch, path: Path, how: str) -> list[bytes]:
 @pytest.mark.parametrize("how", ["written to", "made anew"])
 @pytest.mark.parametrize("name", ["d/f", "d/new.txt", DB, LOG, NEW, NEW_LOG, "d/y.db"])
 @pytest.mark.parametrize("disk", [ONE, NONE, TWO])
-def test_a_change_between_the_look_and_the_move_stays(trip, tmp_path, monkeypatch, disk, name, how):  # noqa: F811
-    """With the size and the time of the file. It lies at its place after that, and its backup stays; when it is out of
-    the way the next try ends."""
+def test_a_change_between_the_look_and_the_move_is_kept(trip, tmp_path, monkeypatch, disk, name, how):  # noqa: F811
+    """With the size and the time of the file. What lay here before is back, and the message names the changed one where
+    it lies, at every try, until it is out of the way."""
     t, txn, before = _came(trip, tmp_path, monkeypatch, disk)
-    path = t.a / name
     with monkeypatch.context() as patch:
-        mine = _changes(patch, path, how)
+        mine = _changes(patch, t.a / name, how)
         told, _ = _back(patch, disk, t, txn)
-    assert mine and path.read_bytes() == mine[0], told
-    new = name in ("d/new.txt", NEW, NEW_LOG)
-    assert (told is None) == new, told
-    if not new:
-        assert _named(told) in (path, t.a / name.removesuffix("-wal")) and "it stays" in told, told
-        for n in range(3):
-            os.rename(_named(told), t.tmp / f"moved{n}")
-            if (told := _back(monkeypatch, disk, t, txn)[0]) is None:
-                break
-        assert told is None and _files(t) == before, told
-        assert mine[0] in {p.read_bytes() for p in t.tmp.glob("moved*")}
-    else:
-        assert before.items() <= _files(t).items()
+    for _ in range(2):
+        assert mine and told is not None and _files(t) == before, told
+        named = _written(told)
+        assert mine[0] in {path.read_bytes() for path in named}, told
+        told, _ = _back(monkeypatch, disk, t, txn)
+    for n, path in enumerate(named):
+        os.rename(path, t.tmp / f"moved{n}")
+    assert _back(monkeypatch, disk, t, txn) == (None, "") and _files(t) == before
+
+
+def _written(told: str) -> list[Path]:
+    """With the rest of its database."""
+    some = told.split("what a program wrote to the version that had arrived is in ")[1].split(" (move ")[0]
+    return [Path(name) for name in some.split(", ")]
+
+
+@pytest.mark.parametrize("disk", [ONE, NONE, TWO])
+def test_the_place_of_a_database_is_not_empty_while_the_undo_reads(trip, tmp_path, monkeypatch, disk):  # noqa: F811
+    """A program that finds none there makes one."""
+    t, txn, before = _came(trip, tmp_path, monkeypatch, disk)
+    db, looks, read = t.a / DB, [], filetree.sha256_file
+
+    def look(path):
+        looks.append(db.exists())
+        return read(path)
+
+    monkeypatch.setattr(filetree, "sha256_file", look)
+    assert _run(monkeypatch, disk, _resumed(t, txn.snapshot(), txn.staging).commit_steps()[0][2]) is None
+    assert _files(t) == before and len(looks) >= 2 * len(_state(txn)["staged"]) and all(looks)
 
 
 @pytest.mark.parametrize("name", ["d/f", "d/new.txt"])
-def test_a_change_that_finds_its_place_taken_is_named(trip, tmp_path, monkeypatch, name):  # noqa: F811
-    """While it was away somebody else has made a file there. Both stay."""
+def test_a_change_is_named_when_another_file_has_its_place(trip, tmp_path, monkeypatch, name):  # noqa: F811
+    """While it was away somebody else has made one there. Both stay."""
     t, txn, before = _came(trip, tmp_path, monkeypatch, ONE)
     path = t.a / name
     with monkeypatch.context() as patch:
         mine = _changes(patch, path, "written to")
-        put = exchange.put
+        take = exchange.take
 
         def taken(parts):
-            if any(p.place == os.fsencode(path) for p in parts) and mine and not path.exists():
+            busy = take(parts)
+            if any(p.place == os.fsencode(path) for p in parts):
                 path.write_text("of another program\n")
-            return put(parts)
+            return busy
 
-        patch.setattr(exchange, "put", taken)
+        patch.setattr(exchange, "take", taken)
         told, _ = _back(patch, ONE, t, txn)
     assert told is not None and path.read_text() == "of another program\n", told
-    staged = Path(told.split("to the version that had arrived is in ")[1].split(" ")[0])
-    assert staged.read_bytes() == mine[0] and staged != path, told
+    (staged,) = _written(told)
+    assert staged.read_bytes() == mine[0] and (f"(move that and {path} away" in told) == (name == "d/f"), told
     for n, one in enumerate((path, staged)):
         os.rename(one, t.tmp / f"moved{n}")
     assert _back(monkeypatch, ONE, t, txn) == (None, "") and _files(t) == before
@@ -236,8 +251,8 @@ def test_a_change_before_a_try_that_died_is_named_by_the_next(trip, tmp_path, mo
             found += 1
             told, _ = _back(monkeypatch, ONE, t, txn)
             assert told is not None and "a program wrote to the version that had arrived is in " in told, (at, told)
-            named = told.split(" is in ")[1].split(" (move it away, then try again)")[0].split(", ")
-            assert named[0] == str(staged) and staged.read_bytes() == mine, (at, told)
+            named = _written(told)
+            assert named[0] == staged and staged.read_bytes() == mine, (at, told)
             for n, one in enumerate(named):  # with its log
                 os.rename(one, t.tmp / f"moved{n}")
             assert _back(monkeypatch, ONE, t, txn) == (None, "") and _files(t) == before, at
@@ -254,14 +269,12 @@ def test_a_staged_file_that_cannot_be_read_is_dropped_as_before(trip, tmp_path, 
     assert _back(monkeypatch, ONE, t, txn, *staged) == (None, "") and _files(t) == before
 
 
-def test_a_file_that_cannot_be_read_any_more_when_it_was_taken_goes_back(trip, tmp_path, monkeypatch):  # noqa: F811
-    """Somebody took the permissions away in that moment. In case of doubt it stays."""
+def test_a_file_that_cannot_be_read_any_more_when_it_was_taken_is_kept(trip, tmp_path, monkeypatch):  # noqa: F811
+    """Somebody took the permissions away in that moment. In case of doubt nothing is dropped."""
     t, txn, before = _came(trip, tmp_path, monkeypatch, ONE)
-    path = t.a / "d/f"
-    staged = next(Path(temp) for temp, final in _state(txn)["staged"] if Path(final) == path)
+    staged = next(Path(temp) for temp, final in _state(txn)["staged"] if Path(final) == t.a / "d/f")
     told, _ = _back(monkeypatch, ONE, t, txn, staged)
-    assert told is not None and told.startswith(f"{path} was changed after the handover had put it there"), told
-    assert path.read_text() == "there\n" and not staged.exists()
+    assert told is not None and _written(told) == [staged] and staged.read_text() == "there\n", told
     assert _back(monkeypatch, ONE, t, txn) == (None, "") and _files(t) == before
 
 

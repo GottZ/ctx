@@ -1876,9 +1876,9 @@ def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | N
 
 
 def _shut_out(state: TreeApplyState, exc: PermissionError) -> Path | None:
-    """The folder of the project or of the backups that lets nobody in, or the file there that cannot be read, when that
-    is the reason for ``exc`` (a move to another disk is a copy; the name it had for that is gone when the move ends).
-    None: it is another reason, and to change the permissions would not help."""
+    """The folder of the project or of the backups that Hermes may not enter, or the file there that cannot be read, if
+    that is the reason for ``exc`` (a move to another disk is a copy; the name it had for that is gone when the move
+    ends). None: it is another reason, and to change the permissions would not help."""
     roots = [state.dest, *([state.record.parent] if state.record is not None else [])]
     for name in (name for name in (exc.filename, exc.filename2) if isinstance(name, (str, bytes))):
         path = Path(os.fsdecode(name))
@@ -2055,8 +2055,7 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
             finals += [f for f in also if f not in finals]
     # nothing is there now: a log that was not there before belongs to what has just gone, and so does an edit
     gone = {f for one in aside for f in sets[one] if f in written}
-    # they are read once more: until it was away somebody could change one, and keep its size and its time
-    edited = {final for final in gone if not _still(temps[final], meta[final])}
+    edited = {final for final in gone if not _ours(temps[final], meta[final], copy=True)}
     since = whole((_opened(state, gone, ()).keys() - opened.keys()) | edited)
     for one in {group[f] for f in since} & aside.keys():
         with contextlib.suppress(FileExistsError):
@@ -2099,13 +2098,14 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
     # another program made a database while one was at work with the version that had arrived, and that was away. One
     # that somebody has written to is named as long as it is there, with nothing at its place too: ``discard`` drops it
     away = {f: temp for f, temp in temps.items() if os.path.lexists(temp) and not _same_file(temp, f)}
-    # (one that an earlier try took from its place was not read since)
+    # they are read once more: until one was away somebody could change it, and keep its size and its time. Not before
+    # the files from before are back: a program must not find the place of its database empty for so long
     away = {
         f: temp
         for f, temp in away.items()
-        if f in edited
-        or not _ours(temp, meta[f], copy=True)
-        or (f not in gone and _still(temp, meta[f]) is False)
+        if not _ours(temp, meta[f], copy=True)
+        or (now := _still(temp, meta[f])) is False
+        or (now is None and f in gone)
         or (os.path.lexists(f) and companions.still_open(temp))
     }
     more = [str(temps[f]) for f in sorted(whole(away)) if f in temps and os.path.lexists(temps[f])]

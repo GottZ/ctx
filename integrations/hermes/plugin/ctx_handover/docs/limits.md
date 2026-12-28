@@ -307,11 +307,12 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   names it. Everything else goes back.
   Two things hold up all of it, because the undo cannot go on: a file that has to go to another disk, or to come back
   from there, and cannot be read (a backup, or the log of a database that was the same on both machines and goes along
-  with its database), and a folder of the project or of the backups that lets Hermes not in or not change what is in it.
-  The message names the one or the other: make it readable, a folder writable too, then try again. Nothing is lost, and
-  the next try goes on from there.
-  The undo reads what came before it takes it from its place, and once more after that: a change in between stays, also
-  one that keeps the size and the time.
+  with its database), and a folder of the project or of the backups that Hermes may not read or change. The message names
+  the one or the other: make it readable, a folder writable too, then try again. Nothing is lost, and the next try goes
+  on from there.
+  The undo reads what came before it takes it from its place, and once more when the files from before are back. A file
+  somebody has changed in between is kept, also when its size and its time are the same, and the message says where it
+  lies: move it away and try again.
   When the backup of a replaced file is gone the file that came stays, and a warning says that too. Two files cannot be
   told apart when they hold the same, have the same inode one after the other, and the file system does not say when
   they were made (some network disks): then a new one of yours counts as the one that came.
