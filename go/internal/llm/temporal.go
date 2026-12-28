@@ -353,8 +353,9 @@ func parseTemporalResponse(raw, query string, now time.Time) (*TemporalResult, e
 	var result TemporalResult
 	err := json.Unmarshal([]byte(raw), &result)
 	if err != nil {
+		// Whole JSON with a value of the wrong type is not cut: it stays an error.
 		dates, closed := closedDates(answer)
-		if !closed {
+		if !closed || json.Valid([]byte(raw)) {
 			return nil, fmt.Errorf("llm: temporal: invalid JSON: %w: %s", err, raw)
 		}
 		result = TemporalResult{Dates: dates}
@@ -385,7 +386,7 @@ func parseTemporalResponse(raw, query string, now time.Time) (*TemporalResult, e
 	return &result, nil
 }
 
-// closedDates reads the dates of an answer json.Unmarshal refuses, most often
+// closedDates reads the dates of an answer that is no whole JSON, most often
 // one the provider cut at the output cap: the prompt asks for the dates and
 // then for the question again, which nothing reads and which a long question
 // does not get through the cap (issue #950). It reads the object from its
@@ -421,8 +422,8 @@ func closedDates(answer string) (dates []TemporalDate, closed bool) {
 	if _, err := dec.Token(); err != nil {
 		return dates, closed && endsWith(err)
 	}
-	// The object is whole: what json.Unmarshal refused is a field nothing
-	// reads, or what stands behind the object.
+	// The object is whole: what json.Unmarshal refused is a fence that is not
+	// closed, or what stands behind the object.
 	_, err := dec.Token()
 	return dates, closed && errors.Is(err, io.EOF)
 }

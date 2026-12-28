@@ -2,6 +2,7 @@ package llm
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -88,7 +89,8 @@ func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
 
 		// What json.Unmarshal takes is read as before: of two fields the last.
 		{name: "whole, the dates twice", raw: `{` + dates + `,` + other + `,"query":"was"}`, want: "2026-12-28"},
-		{name: "whole, a number for the question", raw: `{` + dates + `,"query":5}`, want: "2026-12-26"},
+		{name: "whole, a number for the question", raw: `{` + dates + `,"query":5}`, want: unread},
+		{name: "a number for the question, and a cut behind it", raw: `{` + dates + `,"query":5,"note":"cut he`, want: "2026-12-26"},
 
 		{name: "an escape JSON does not have, in the question", raw: `{` + dates + `,"query":"siehe C:\Daten"}`, want: unread},
 		{name: "such an escape, then the dates again", raw: `{` + dates + `,"query":"siehe C:\Daten","dates":[],"note":"cut`, want: unread},
@@ -120,6 +122,73 @@ func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
 				t.Errorf("%s, want %s (result %+v, err %v)", is, tt.want, got, err)
 			}
 		})
+	}
+}
+
+// TestParseTemporalResponseLeavesWholeJSONToUnmarshal: an answer that is whole JSON
+// is what json.Unmarshal makes of it, entries and error, whatever is in it: the
+// step that reads a cut answer (closedDates, withoutCalendarGuesses) has no
+// part in it. want is the parser without that step.
+func TestParseTemporalResponseLeavesWholeJSONToUnmarshal(t *testing.T) {
+	const question = "Was ging beim letzten Umbau schief, und was war gestern?"
+	want := func(raw string) (*TemporalResult, string) {
+		if m := jsonFenceRe.FindStringSubmatch(raw); len(m) > 1 {
+			raw = m[1]
+		}
+		if !json.Valid([]byte(raw)) && !strings.HasPrefix(raw, "```") {
+			t.Fatalf("the case is no whole JSON: %s", raw)
+		}
+		var r TemporalResult
+		if err := json.Unmarshal([]byte(raw), &r); err != nil {
+			return nil, fmt.Sprintf("llm: temporal: invalid JSON: %v: %s", err, raw)
+		}
+		if r.Dates = datedReferences(r.Dates); len(r.Dates) == 0 {
+			return nil, ""
+		}
+		for i := range r.Dates {
+			if !fallbackDirs[r.Dates[i].Dir] {
+				r.Dates[i].Dir = ""
+			}
+		}
+		r.DimensionWeights = DeriveDimensionWeights(question, r.Dates)
+		return &r, ""
+	}
+	const (
+		guess = `{"ref":"beim letzten Umbau","date":"2026-12-14","end":"2026-12-20","dir":"past"}`
+		day   = `{"ref":"gestern","date":"2026-12-26","end":null,"dir":"past"}`
+	)
+	dates := []string{`[` + guess + `]`, `[` + guess + `,` + day + `]`, `[{"ref":"seit dem letzten Umbau","date":null,"end":"2026-12-27","dir":"range"}]`, `[]`, `null`,
+		`[` + day + `,{"ref":"morgen","date":20261228}]`, `[` + day + `,{"ref":"morgen","date":"2026-12-28","end":5}]`, `[{"ref":7,"date":"2026-12-26"}]`,
+		`[` + day + `,"morgen"]`, `"2026-12-26"`, day, `5`, `[` + guess + `],"dates":[` + day + `]`, `[` + day + `],"Dates":5`}
+	rest := []string{``, `,"query":"was"`, `,"query":5`, `,"query":null`, `,"query":["was"]`, `,"query":{"dates":[]}`, `,"dimension_weights":{"linear":"1"}`,
+		`,"dimension_weights":[1]`, `,"note":5`, `,"note":{"a":[1,2]},"query":false`}
+	var answers []string
+	for _, d := range dates {
+		for _, r := range rest {
+			answers = append(answers, `{"dates":`+d+r+`}`, `{"query":5,"dates":`+d+r+`}`)
+		}
+	}
+	answers = append(answers, `[{"dates":[`+day+`]}]`, `[`+day+`]`, `[]`, `{}`, `"gestern"`, `5`, `null`, `{"result":{"dates":[`+day+`]}}`)
+	refused := 0
+	for _, a := range answers {
+		for _, raw := range []string{a, "```json\n" + a + "\n```", "```\n" + a + "\n```", "Hier:\n```json\n" + a + "\n```\nFertig."} {
+			if !strings.HasPrefix(a, "{") && strings.HasPrefix(raw, "Hier") {
+				continue // the fence of an array stays, and the text around it is no JSON
+			}
+			wantRes, wantErr := want(raw)
+			got, err := parseTemporalResponse(raw, question, parserDay)
+			gotErr := ""
+			if err != nil {
+				gotErr = err.Error()
+				refused++
+			}
+			if gotErr != wantErr || !reflect.DeepEqual(got, wantRes) {
+				t.Errorf("%s\n got %+v, %q\nwant %+v, %q", raw, got, gotErr, wantRes, wantErr)
+			}
+		}
+	}
+	if refused == 0 || refused == 4*len(answers) {
+		t.Errorf("%d answers refused: the cases do not cover both", refused)
 	}
 }
 
