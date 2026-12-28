@@ -2,6 +2,7 @@ package llm
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -21,6 +22,10 @@ func answerDates(t *testing.T, entries ...TemporalDate) string {
 	return string(b)
 }
 
+// cutBehindDates is an answer of answerDates that breaks off in the question
+// behind the dates.
+func cutBehindDates(answer string) string { return answer[:len(answer)-len(`again"}`)] }
+
 // spanOf is the entry ref from date to end; without an end it is the day.
 func spanOf(ref, date, end string) TemporalDate {
 	d := TemporalDate{Ref: ref, Date: date, Dir: "past"}
@@ -31,9 +36,11 @@ func spanOf(ref, date, end string) TemporalDate {
 }
 
 // TestNormalizeTemporalGivesAThingNoDate: "last" and "next" before a thing name
-// no time, and the day the model looks up for them does not make the question a
-// temporal one. The answers are those of the model to these questions, moved to
-// the Sunday the helper asks on.
+// no time, and the day the model looks up for them in an answer that is cut
+// does not make the question a temporal one: it had no date before the dates of
+// such an answer were read. A whole answer keeps its entries as they are. The
+// answers are those of the model to these questions, moved to the Sunday the
+// helper asks on.
 func TestNormalizeTemporalGivesAThingNoDate(t *testing.T) {
 	for _, tt := range []struct {
 		question string
@@ -48,23 +55,45 @@ func TestNormalizeTemporalGivesAThingNoDate(t *testing.T) {
 			answer: []TemporalDate{spanOf("beim letzten Umbau", "2026-12-14", "2026-12-20"), spanOf("Montag", "2026-12-21", "")}},
 	} {
 		t.Run(tt.question, func(t *testing.T) {
-			got, err := normalizeOver(t, answeringRow(t, backends.ProtocolOpenAI, answerDates(t, tt.answer...), "stop", 60), tt.question)
+			whole := answerDates(t, tt.answer...)
+			got, err := normalizeOver(t, answeringRow(t, backends.ProtocolOpenAI, whole, "stop", 60), tt.question)
+			if err != nil || got == nil || !reflect.DeepEqual(got.Dates, tt.answer) || got.Cut {
+				t.Errorf("whole: got %+v, err %v, want all of %+v", got, err, tt.answer)
+			}
+			got, err = normalizeOver(t, answeringRow(t, backends.ProtocolOpenAI, cutBehindDates(whole), "length", 300), tt.question)
 			if err != nil {
 				t.Fatal(err)
 			}
 			switch {
 			case tt.want == "" && got != nil:
-				t.Errorf("the question counts as temporal: %+v", got.Dates)
-			case tt.want != "" && (got == nil || len(got.Dates) != 1 || got.Dates[0].Date != tt.want || got.Cut):
-				t.Errorf("got %+v, want %s alone", got, tt.want)
+				t.Errorf("cut: the question counts as temporal: %+v", got.Dates)
+			case tt.want != "" && (got == nil || len(got.Dates) != 1 || got.Dates[0].Date != tt.want || !got.Cut):
+				t.Errorf("cut: got %+v, want %s alone", got, tt.want)
 			}
 		})
 	}
 }
 
-// TestParseTemporalResponseKeepsATimeAndDropsAGuess: an entry is no time of
-// the question when its ref points back or ahead, names no time, and its date
-// is one the calendar lists; each of the three alone keeps it.
+// parsedAlone reports whether d, the only entry of an answer to question, stays
+// in the whole answer and in one cut behind the dates.
+func parsedAlone(t *testing.T, d TemporalDate, question string, now time.Time) (whole, cut bool) {
+	t.Helper()
+	answer := answerDates(t, d)
+	var stays [2]bool
+	for i, raw := range []string{answer, cutBehindDates(answer)} {
+		got, err := parseTemporalResponse(raw, question, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stays[i] = got != nil
+	}
+	return stays[0], stays[1]
+}
+
+// TestParseTemporalResponseKeepsATimeAndDropsAGuess: an entry of a cut answer
+// is no time of the question when its ref points back or ahead, names no time,
+// and its date is one the calendar lists; each of the three alone keeps it. A
+// whole answer keeps them all.
 func TestParseTemporalResponseKeepsATimeAndDropsAGuess(t *testing.T) {
 	const (
 		monday    = "2026-12-28"
@@ -143,16 +172,12 @@ func TestParseTemporalResponseKeepsATimeAndDropsAGuess(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, d := range tt.d {
-			got, err := parseTemporalResponse(answerDates(t, d), "q", now.Add(12*time.Hour))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if (got == nil) != tt.drop {
+			if whole, cut := parsedAlone(t, d, "q", now.Add(12*time.Hour)); !whole || cut == tt.drop {
 				end := "none"
 				if d.End != nil {
 					end = *d.End
 				}
-				t.Errorf("on %s %q, %s (end %s): dropped %v, want %v", tt.now, d.Ref, d.Date, end, got == nil, tt.drop)
+				t.Errorf("on %s %q, %s (end %s): stays in a whole answer %v, in a cut one %v, want %v", tt.now, d.Ref, d.Date, end, whole, cut, !tt.drop)
 			}
 		}
 	}
@@ -193,12 +218,42 @@ func TestParseTemporalResponseKeepsADayTheQuestionGives(t *testing.T) {
 		{drop: true, question: "Im Mai und im letzten Monat war Ruhe. Was ging beim letzten Umbau schief?", d: friday},
 		{drop: true, question: "Der Dienst steht. Was ging beim Dienst mit dem letzten Umbau schief?", d: spanOf("letzten Umbau", "2026-10-13", "")},
 	} {
-		got, err := parseTemporalResponse(answerDates(t, tt.d), tt.question, now)
+		if whole, cut := parsedAlone(t, tt.d, tt.question, now); !whole || cut == tt.drop {
+			t.Errorf("%q, %s: stays in a whole answer %v, in a cut one %v, want %v", tt.question, tt.d.Date, whole, cut, !tt.drop)
+		}
+	}
+}
+
+// TestParseTemporalResponseLosesAnUnknownTimeOfACutAnswerOnly: a time behind
+// "last" or "next" that the rules have no word for is one to the reader and not
+// to the filter. A whole answer keeps it. A cut one loses it, a known limit:
+// its question had no date before either.
+func TestParseTemporalResponseLosesAnUnknownTimeOfACutAnswerOnly(t *testing.T) {
+	for _, tt := range []struct {
+		now  string
+		lost bool
+		d    []TemporalDate
+	}{
+		{now: "2026-12-28", lost: true, d: []TemporalDate{
+			spanOf("in den letzten Std.", "2026-12-28", ""), spanOf("last couple of hrs", "2026-12-28", ""), spanOf("last few mins", "2026-12-28", ""),
+			spanOf("last sunrise", "2026-12-28", ""), spanOf("in der letzten Morgendämmerung", "2026-12-28", ""), spanOf("an der letzten Wintersonnenwende", "2026-12-21", ""),
+			spanOf("am nächsten Ersten", "2027-01-01", ""), spanOf("zum nächsten Ultimo", "2026-12-31", ""), spanOf("next Hogmanay", "2026-12-31", ""),
+			spanOf("letzten Weihnachtsfest", "2026-12-25", ""), spanOf("letzte Adventszeit", "2026-12-21", "2026-12-27"),
+			spanOf("letzten Ferien", "2026-12-21", "2026-12-27"), spanOf("last semester", "2026-12-21", ""),
+		}},
+		{now: "2026-08-10", lost: true, d: []TemporalDate{spanOf("am letzten Friedensfest", "2026-08-08", "")}},
+		{now: "2026-12-28", d: []TemporalDate{
+			spanOf("während des letzten Werktages", "2026-12-24", ""), spanOf("während des letzten Arbeitstages", "2026-12-24", ""), spanOf("die letzten Festtage", "2026-12-21", "2026-12-27"),
+		}},
+	} {
+		now, err := time.Parse("2006-01-02", tt.now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (got == nil) != tt.drop {
-			t.Errorf("%q, %s: dropped %v, want %v", tt.question, tt.d.Date, got == nil, tt.drop)
+		for _, d := range tt.d {
+			if whole, cut := parsedAlone(t, d, "q", now.Add(12*time.Hour)); !whole || cut == tt.lost {
+				t.Errorf("%q, %s: stays in a whole answer %v, in a cut one %v, want %v", d.Ref, d.Date, whole, cut, !tt.lost)
+			}
 		}
 	}
 }

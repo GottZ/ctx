@@ -117,9 +117,10 @@ func TestScoreTemporalQueryEmptyGold(t *testing.T) {
 		mkRun(t, "b", `{"query":"letzten Montag","today":"2026-08-12"}`,
 			`{"dates":[{"date":"2026-08-10","end":null,"dir":"past"}]}`,
 			`{"dates":[{"ref":"letzten Montag","date":"2026-08-10","end":null,"dir":"past"}],"query":"x"}`),
-		// Der Parser liest den Kalender des Fragetags: das Ding hat keine Zeit.
+		// Der Parser liest den Kalender des Fragetags: das Ding hat in einer
+		// abgeschnittenen Antwort keine Zeit.
 		mkRun(t, "c", `{"query":"beim letzten Umbau","today":"2026-08-12"}`, `{"dates":[]}`,
-			`{"dates":[{"ref":"letzten Umbau","date":"2026-08-03","end":"2026-08-09","dir":"past"}],"query":"x"}`),
+			`{"dates":[{"ref":"letzten Umbau","date":"2026-08-03","end":"2026-08-09","dir":"past"}],"query":"beim le`),
 	}
 	res, _ := scoreTemporalQuery(runs)
 	almostEqual(t, res.ParseRate, 1.0, "parse rate")

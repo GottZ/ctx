@@ -125,7 +125,8 @@ func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
 
 // TestParseTemporalResponseCutAnswerWithAnEndAlone: of an answer cut behind its
 // dates, the entry that names only its end stays as in a whole one, though its
-// ref says "last", and the week looked up for the thing beside it goes.
+// ref says "last", and the week looked up for the thing beside it goes. The
+// whole answer keeps all three.
 func TestParseTemporalResponseCutAnswerWithAnEndAlone(t *testing.T) {
 	const (
 		question = "Was hat sich seit dem letzten Umbau geändert? Beim letzten Umbau fehlte der Plan, und gestern war es laut."
@@ -133,12 +134,19 @@ func TestParseTemporalResponseCutAnswerWithAnEndAlone(t *testing.T) {
 			`{"ref":"beim letzten Umbau","date":"2026-12-14","end":"2026-12-20","dir":"past"},` +
 			`{"ref":"gestern","date":"2026-12-26","end":null,"dir":"past"}],"query":"Was hat sich seit dem let`
 	)
-	today := "2026-12-27"
-	want := []TemporalDate{{Ref: "seit dem letzten Umbau", End: &today, Dir: "range"}, {Ref: "gestern", Date: "2026-12-26", Dir: "past"}}
-	for name, raw := range map[string]string{"cut": answer, "whole": answer + `zten"}`} {
-		got, err := parseTemporalResponse(raw, question, parserDay)
-		if err != nil || got == nil || !reflect.DeepEqual(got.Dates, want) {
-			t.Errorf("%s: result %+v, err %v, want %+v", name, got, err, want)
+	today, sunday := "2026-12-27", "2026-12-20"
+	since, guess, day := TemporalDate{Ref: "seit dem letzten Umbau", End: &today, Dir: "range"},
+		TemporalDate{Ref: "beim letzten Umbau", Date: "2026-12-14", End: &sunday, Dir: "past"}, TemporalDate{Ref: "gestern", Date: "2026-12-26", Dir: "past"}
+	for _, tt := range []struct {
+		name, raw string
+		want      []TemporalDate
+	}{
+		{name: "cut", raw: answer, want: []TemporalDate{since, day}},
+		{name: "whole", raw: answer + `zten"}`, want: []TemporalDate{since, guess, day}},
+	} {
+		got, err := parseTemporalResponse(tt.raw, question, parserDay)
+		if err != nil || got == nil || !reflect.DeepEqual(got.Dates, tt.want) {
+			t.Errorf("%s: result %+v, err %v, want %+v", tt.name, got, err, tt.want)
 		}
 	}
 }

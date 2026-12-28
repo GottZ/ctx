@@ -351,7 +351,8 @@ func parseTemporalResponse(raw, query string, now time.Time) (*TemporalResult, e
 	}
 
 	var result TemporalResult
-	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+	err := json.Unmarshal([]byte(raw), &result)
+	if err != nil {
 		dates, closed := closedDates(answer)
 		if !closed {
 			return nil, fmt.Errorf("llm: temporal: invalid JSON: %w: %s", err, raw)
@@ -359,7 +360,13 @@ func parseTemporalResponse(raw, query string, now time.Time) (*TemporalResult, e
 		result = TemporalResult{Dates: dates}
 	}
 
-	result.Dates = withoutCalendarGuesses(datedReferences(result.Dates), query, now)
+	result.Dates = datedReferences(result.Dates)
+	if err != nil {
+		// Only here: without closedDates such an answer had no dates at all, so
+		// a time the filter takes for a thing is no loss against that. In a
+		// whole answer it would be one.
+		result.Dates = withoutCalendarGuesses(result.Dates, query, now)
+	}
 	// Empty dates = no temporal references found.
 	if len(result.Dates) == 0 {
 		return nil, nil
@@ -459,16 +466,21 @@ func datedReferences(dates []TemporalDate) []TemporalDate {
 	return dated
 }
 
-// withoutCalendarGuesses drops from dates, in place, the entries that hold no
-// time of the question: the prompt's first direction rule sends "last" and
-// "next" to its calendar, and the model follows it for a thing, too. "Beim
-// letzten Umbau" comes back as last week, "the next attempt" as tomorrow.
+// withoutCalendarGuesses drops from the dates of a cut answer (closedDates), in
+// place, the entries that hold no time of the question: the prompt's first
+// direction rule sends "last" and "next" to its calendar, and the model follows
+// it for a thing, too. "Beim letzten Umbau" comes back as last week, "the next
+// attempt" as tomorrow.
 // Three things tell such an entry: the ref points back or ahead and names no
 // time (directsAThing), its date is one the calendar lists (inCalendar), and
 // the question has no word that may have given the model that day (placesDay).
 // A date the calendar does not hold came from the question ("die letzte große
 // Wartung", whose month stands in another sentence), so it stays. So does an
 // entry without a Date: nothing was looked up for it.
+//
+// The words for a time have no end, and one timeWord does not know ("last
+// sunrise", "am nächsten Ersten") is dropped like a thing. That is why a whole
+// answer does not come here (parseTemporalResponse).
 func withoutCalendarGuesses(dates []TemporalDate, question string, now time.Time) []TemporalDate {
 	calendar, today := buildCalendar(now), now.Format("2006-01-02")
 	return slices.DeleteFunc(dates, func(d TemporalDate) bool {
