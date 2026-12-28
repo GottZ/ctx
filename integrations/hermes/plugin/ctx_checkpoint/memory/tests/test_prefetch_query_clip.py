@@ -140,9 +140,11 @@ def test_a_warmed_up_recall_is_matched_by_the_whole_turn(make_provider):
     assert len(c.reads) == 3, "another turn does not get the warmed-up answer"
 
 
-def test_a_turn_that_is_one_long_secret_is_not_searched_for(make_provider):
+def test_a_turn_that_is_one_long_secret_is_not_searched_for(make_provider, caplog):
     p, c = make_provider()
-    assert p.prefetch(JWT * 3) == "" and c.reads == []
+    with caplog.at_level("DEBUG", logger="ctx_plugin.provider"):
+        assert p.prefetch(JWT * 3) == "" and c.reads == []
+    assert ["leave no word of this turn" in r.getMessage() for r in caplog.records].count(True) == 1
 
 
 def test_the_setting_reaches_the_recall(make_provider):
@@ -178,6 +180,12 @@ def test_a_text_of_the_limit_is_not_clipped():
     assert "…" in cfg.clip_query(text + "s", 1000)
 
 
+def test_white_space_around_a_turn_does_not_count():
+    text = "a word " * 142 + "ends."
+    assert len(text) == 999
+    assert cfg.clip_query(f"\n  {text}{' ' * 40}\n", 1000) == text
+
+
 @pytest.mark.parametrize("space", [" ", "\n"], ids=["spaces", "line breaks"])
 def test_words_are_not_cut(space):
     words = [f"word{i:04d}" for i in range(2000)]
@@ -205,8 +213,11 @@ def test_no_cut_goes_through_a_word_of_up_to_256_characters():
     assert min(whole.values()) > 50, "both are met"
 
 
-def test_a_sentence_without_spaces_at_either_end_is_no_word():
-    text = "数据库服务器的状态检查" * 20 + "\n" + "a log line\n" * 100 + "网络连接为什么失败" * 25
+@pytest.mark.parametrize(
+    "sentence", ["数据库服务器的状态检查", "\u0e23\u0e2b\u0e31\u0e2a\u0e1c\u0e48\u0e32\u0e19"], ids=["chinese", "thai"]
+)
+def test_a_sentence_without_spaces_at_either_end_is_no_word(sentence):
+    text = (sentence * 30)[:220] + "\n" + "a log line\n" * 100 + (sentence * 30)[:225]
     head, end = _ends(cfg.clip_query(text, 300))
     assert text.startswith(head) and text.endswith(end) and len(head) > 200 and len(end) > 80
 
@@ -284,8 +295,9 @@ def test_a_value_stays_whole_with_its_name_or_not_at_all(named, value, limit):
     assert kept or limit == 200, "excerpts that keep both are met as well"
 
 
-def test_no_cut_goes_through_the_line_of_a_name_ctx_knows():
+def test_no_cut_goes_through_the_line_of_a_name_ctx_knows(monkeypatch):
     """Random texts of names, signs, quotation marks and values, judged by ctx's pattern instead of by examples."""
+    monkeypatch.setattr(cfg, "_repeated_values", lambda *_: [])  # the places below are counted from both ends
     names = ["password", "secret", "api_key", "client-secret", "PASSWD", "DB_Password", "user", "x"]
     values = [
         "Zk7qX2mV",
@@ -327,15 +339,107 @@ def test_no_cut_goes_through_the_line_of_a_name_ctx_knows():
     assert min(crossed.values()) > 100, "cuts inside such a line are met on both sides"
 
 
+def _scan_source() -> str:
+    root = next((p for p in Path(__file__).resolve().parents if (p / "go" / "go.mod").is_file()), None)
+    if root is None:
+        pytest.skip("ctx's own rules: only in a checkout of ctx")
+    source = (root / "go" / "internal" / "sensitivity" / "sensitivity.go").read_text(encoding="utf-8")
+    source = re.sub(r"[`\"] \+(?: //[^\n]*)?\n\t+[`\"]", "", source)  # a pattern written over several lines
+    return source.replace("\\\\", "\\").replace('\\"', '"')
+
+
+def _as_in_go(pattern: re.Pattern[str]) -> str:
+    """A pattern with Go's shorthands: Python's mean more characters."""
+    for python, go in (
+        *((f"[{cfg._SPACE}]", r"\s"), (cfg._SPACE, r"\s"), ("[0-9]{3}", r"\d{3}")),
+        *(("(?iu:", "(?i)(?:"), ('\\"', '"')),
+    ):
+        pattern = pattern.replace(python, go) if isinstance(pattern, str) else pattern.pattern.replace(python, go)
+    return pattern
+
+
 def test_the_names_are_those_ctx_knows():
     """A name ctx learns has to come into the plugin's list as well, or its value can stay without it."""
     names = CTX_NAMED_VALUE.pattern.removeprefix("(?i)(?:").partition(")")[0]
     assert f"(?iu:{names})" in cfg._SECRET_RE.pattern, "u: Go's (?i) takes ſ for s as well"
-    root = next((p for p in Path(__file__).resolve().parents if (p / "go" / "go.mod").is_file()), None)
-    if root is None:
-        pytest.skip("ctx's own list: only in a checkout of ctx")
-    scan = (root / "go" / "internal" / "sensitivity" / "sensitivity.go").read_text(encoding="utf-8")
-    assert f"`{CTX_NAMED_VALUE.pattern}`" in scan
+    assert _as_in_go(cfg._NAMED_VALUE_RE) == _as_in_go(CTX_NAMED_VALUE)
+    assert f"`{_as_in_go(CTX_NAMED_VALUE)}`" in _scan_source()
+
+
+def test_what_raises_a_text_is_what_ctx_has():
+    """A rule ctx changes has to change here as well: a text ctx does not raise would keep its bare value."""
+    source = _scan_source()
+    for pattern in (*map(re.compile, cfg._KNOWN_FORMS), cfg._BASE64_BLOB_RE, cfg._HEX_BLOB_RE):
+        assert f"`{_as_in_go(pattern)}`" in source, pattern
+    assert _as_in_go(cfg._HASH_LABEL_RE) in source
+    assert re.search(rf"hashLabelWindow\s*= {cfg._HASH_LABEL_WINDOW}\n", source)
+    assert re.search(rf"base64MinEntropy\s*= {cfg._BASE64_MIN_ENTROPY}\n", source)
+    assert re.search(rf"assignMinEntropy\s*= {cfg._VALUE_MIN_ENTROPY}\n", source)
+    assert re.search(rf"assignMinLen\s*= {2**cfg._VALUE_MIN_ENTROPY:.0f}\n", source), (
+        "n bytes have log2(n) bits at most"
+    )
+    placeholders = re.search(r"func placeholderValue\(.*?\n}\n", source, re.DOTALL)[0]
+    listed, shapes = placeholders.split("return true", 1)
+    assert tuple(re.findall(r'"([^"]+)"', listed.split("switch", 1)[1])) == cfg._PLACEHOLDERS
+    assert re.findall(r'strings\.(\w+)\((l?v), "([^"]+)"\)', listed.split("switch", 1)[0] + shapes) == [
+        *(("Trim", "v", "<>{}[]()"), ("HasPrefix", "v", "$"), ("HasPrefix", "v", "{{"), ("HasPrefix", "v", "<")),
+        *(("HasPrefix", "lv", "your"), ("HasSuffix", "lv", "_here")),
+        *(("Trim", "lv", "x"), ("Trim", "lv", "*"), ("Trim", "lv", ".")),
+    ]
+    rules = re.search(r"func Scan\(.*?\n}\n", source, re.DOTALL)[0]
+    assert re.findall(r"(re\w+|hexBlobUnlabelled)[.(]", rules) == [
+        *("reAWSKey", "rePEMPrivate", "reJWT", "reTokenPrefix", "reAssign", "reBase64Blob", "hexBlobUnlabelled")
+    ]
+
+
+# put together here: as one string a push to GitHub would be blocked
+KNOWN_BY_FORM = {
+    "aws key": "AKIA" + "Z" * 16,
+    "private key": "-----BEGIN RSA PRIVATE" + " KEY-----",
+    "github token": "ghp_" + "a1B2" * 9,
+    "openai token": "sk-" + "b" * 28,
+    "jwt": ".".join(("eyJ" + "a" * 12, "eyJ" + "b" * 14, "c" * 20)),
+    "base64": "aB3xK9mP2qR7vT5wZ1nL" + "8jH4gF6dS0cVeY2uI4oP",
+    "hex": "0123456789abcdef" * 4,
+    "name": "DB_PASSWORD=" + "Qw8eR5tY2uI9oP3a",
+    "folded name": "api_\u212aey: " + "Qw8eR5tY2uI9oP3a",
+    "vertical tab in the value": "PASSWORD:aaaaaa\v/" + "Qw8eR5tY2u",
+}
+NOT_KNOWN = {
+    "prose": "The secret is stored; the api_key_ref names a secret, never the value.",
+    "git sha": "rev " + "a1b2" * 10,
+    "low entropy": "password=aaaaaaaa",
+    "word": "set password = changeme in the example",
+    "word in brackets": "password: [changeme]",
+    "template": "api_key: <your-token-value>",
+    "variable": "export API_KEY=${CTX_ADMIN_KEY}",
+    "braces": "api_key={{vault_admin_key}}",
+    "your": "api_key: your-token-goes-in",
+    "here": "api_key: (put_the_token_here)",
+    "sha256": "SHA256: " + "0123456789abcdef" * 4,
+    "digest": "image digest = '" + "0123456789abcdef" * 4,
+    "folded label": "\u017fha256: " + "0123456789abcdef" * 4,
+    "one letter": "x" * 60,
+    "word in many brackets": "secret: ([{redacted}])",
+    "x in many brackets": "secret: ([{<x>}])",
+    "vertical tab behind the name": "access_token\v:0123456789",
+    "lone surrogates": "secret=a\ud800b\udc00c\ud801d",
+}
+
+
+@pytest.mark.parametrize("text", KNOWN_BY_FORM.values(), ids=KNOWN_BY_FORM)
+def test_a_text_ctx_raises(text):
+    assert cfg._is_raised(f"one {text} two")
+
+
+@pytest.mark.parametrize("text", NOT_KNOWN.values(), ids=NOT_KNOWN)
+def test_a_text_ctx_does_not_raise(text):
+    assert not cfg._is_raised(f"one {text} two")
+
+
+def test_a_dotless_i_makes_no_name_for_ctx():
+    """Python's (?i) takes it for an i."""
+    assert not cfg._is_raised("ap\u0131_key: " + "Qw8eR5tY2uI9oP3a")
 
 
 @pytest.mark.parametrize("limit", [200, 1000])
@@ -394,16 +498,12 @@ def test_a_name_far_in_front_costs_nothing_of_a_message_in_one_line():
 
 
 def test_the_end_does_not_begin_inside_a_key_of_a_long_list():
-    """The 512 characters of the line end inside the 13th of these 14 keys."""
+    """The 512 characters of the line end inside the 13th of these 14 keys; the 14th is too far from the name."""
     keys = [f"ghp_{i:02d}" + "a1B2c3" * 5 + "Zk7q" for i in range(14)]
     text = "a log line\n" * 100 + "api_key: " + ", ".join(keys) + "\n"
-    seen = set()
     for more in range(0, 300, 7):
         _, end = _ends(cfg.clip_query(text + "x " * (more // 2) + "END", 1000))
-        words = {word for word in end.replace(",", " ").split() if len(word) > 3}
-        assert words <= set(keys), end[:80]
-        seen.add(len(words))
-    assert seen >= {0, 1}, "with the 14th key and without"
+        assert {word for word in end.replace(",", " ").split() if len(word) > 3} <= set(keys), end[:80]
 
 
 def test_a_name_counts_wherever_its_word_begins():
@@ -412,6 +512,311 @@ def test_a_name_counts_wherever_its_word_begins():
     kept = kept[-(285 - len("ry staple")) :]
     text = "a log line\n" * 100 + "-" * 5000 + "password: correct horse battery staple" + kept
     assert _ends(cfg.clip_query(text, 1000))[1] == kept.strip()
+
+
+# -- a value that stands again without its name -----------------------------------
+
+NAMED_ONCE = {
+    "colon": "password: {}",
+    "json": '{{"user": "x", "password": "{}"}}',
+    "quotes": 'DB_PASSWORD="{}"',
+    "low quotes": "password: „{}“",
+    "sentence": "The new password: {} counts from today.",
+    "end of a sentence": "It is secret = {}.",
+    "next line": "client_secret:\n  {}",
+    "url": "https://host.invalid/?client_secret={}&state=abc",
+    "markup": "<p>password: {}</p>",
+    "escaped": '{{"text":"password: {}\\nand more"}}',
+    "cjk behind it": "password={}数据库abc服务器",
+    "first of two": "api_key: {}, Qw8eR5tY2uI9",
+    "second of two": "api_key: Qw8eR5tY2uI9, {}",
+    "list over lines": "api_key: Qw8eR5tY2uI9,\n  {},\n  x",
+    # glued to it
+    "sentence mark": "The new password: {}!",
+    "host": "password={}@db.host.invalid",
+    "port": "password={}:5432",
+    "path": "secret={}/v2/items",
+    "fragment": "https://host.invalid/cb?api_key={}#top",
+    "pipe": "echo PASSWORD={}|base64",
+    "bracket": "(see password={})here",
+    "link": "[password: {}](https://host.invalid/doc)",
+    "fixed space": "password: {}\u00a0please",
+    "thai": "password: {}\u0e23\u0e2b\u0e31\u0e2a",
+    "user in front": "user/password: bob/{}",
+    "scheme in front": "password: {{bcrypt}}{}",
+    "name in front": "SECRET=password={}",
+}
+AGAIN = {
+    "The login with {} still fails.": "The login with … still fails.",
+    "„{}“ or ({})?": "… or (…)?",
+    "https://bob:{}@host.invalid/x": "https://bob:…@host.invalid/x",
+    "网络{}连接": "网络…连接",
+}
+SECRETS = {
+    "random": "Zk7qX2mV9rT4bN8w",
+    "words": "correcthorsebatterystaple",
+    "short word": "wolkenburg",
+    "short with a sign": "Berlin1!",
+    "sign in front": "!Berlin1",
+    "sign inside": "GzrkPGpPkM&zxBtespk",
+    "sign early": "Zk7&qX2mV9rT4b",
+    "sign late": "Zk7qX2mV9#T4b",
+    "word first": "abcdef&Zk7qX2mV9",
+    "weak word first": "letmein-letmein!7Q",
+    "comma": "Zk7qX2mV9r,T4bN8wQ2sL",
+    "space": "Zk7qX2mV9r T4bN8wQ2sL",
+}
+
+
+def _log(*places: tuple[int, str], base: str = "one more line of a log\n", around: str = "\n") -> str:
+    """A text of 6000 characters with these parts in it, from the last place to the first."""
+    text = (base * 1000)[:6000]
+    for at, part in sorted(places, reverse=True):
+        text = f"{text[:at]}{around}{part}{around}{text[at:]}"
+    return text + "END"
+
+
+def _pieces(value: str, text: str) -> list[str]:
+    return [value[i : i + 8] for i in range(len(value) - 7) if value[i : i + 8] in text]
+
+
+@pytest.mark.parametrize(
+    ("named", "value"),
+    [
+        pytest.param(form, value, id=f"{f}-{v}")
+        for f, form in NAMED_ONCE.items()
+        for v, value in SECRETS.items()
+        if (v in ("random", "space") or f in ("low quotes", "url", "host")) and (f, v) != ("list over lines", "space")
+    ],
+)
+def test_a_value_is_taken_out_where_it_stands_again_without_its_name(named, value):
+    """ctx raised the whole message for the name; the excerpt would hold the value at the default level."""
+    secret = named.format(value)
+    for form, left in AGAIN.items():
+        again = form.replace("{}", value)
+        # the cuts stand 712 characters behind the beginning and 285 in front of the end
+        for at in [*range(708 - len(again), 716, 9), *range(5715, 5723 + len(again), 9), 30, 5800]:
+            out = cfg.clip_query(_log((2000, secret), (at, again)), 1000)
+            assert out.endswith("END") and not _pieces(value, out), out
+        assert left.replace("…@", "…") in out.replace("„…“", "…").replace("…@", "…"), "only the value goes"
+
+
+@pytest.mark.parametrize("value", SECRETS.values(), ids=SECRETS)
+def test_a_value_is_taken_out_of_a_text_without_spaces(value):
+    """There the word a cut goes through has no beginning and no end."""
+    for at in [*range(708 - len(value), 716, 3), *range(5715, 5723 + len(value), 3)]:
+        text = _log((2000, f"password={value}"), (at, value), base="数据库服务器", around="")
+        assert not _pieces(value, cfg.clip_query(text, 1000)), at
+
+
+@pytest.mark.parametrize(
+    ("named", "again"),
+    [
+        ("password: incorrect", "Why does it say incorrect?"),
+        ("password: incorrect password for bob", "Why incorrect password for eve?"),
+        ("password: hunter2", "Is hunter2 too short?"),
+        ("password: „falsch“", "Is it falsch?"),
+        ("password: Sommer2024", "Is Sommer2024 too simple?"),
+        ("password: ${DB_PASSWORD_PROD}", "Why is ${DB_PASSWORD_PROD} empty?"),
+        ("secret: <value-of-the-vault>", "What is <value-of-the-vault>?"),
+        ("https://host.invalid/?client_secret=required&user=bob17", "Is it required?"),
+        ('{"password": "Zk7qX2mV9rT4bN8w", "database_host": "x"}', "Where is database_host set?"),
+        ("password=Zk7qX2mV9rT4bN8w;Database_Name=x", "Where is Database_Name set?"),
+        ("password: Zk7qX2mV9rT4bN8w", "Is api_key: Zk7qX2mV9rT4bN8w the same?"),
+        ("password=Zk7qX2mV9rT4bN8w@db01.host.invalid", "Where is db01.host.invalid?"),
+        ("password: 数据库服务器的状态检查日志", "Is 数据库服务器 down?"),
+        ("secret: my-application-db", "Why does my-application-web not start?"),
+        ('api_key = os.getenv("SOME_API_KEY")', 'Why is os.getenv("DB_HOST") None?'),
+        ("password: Optional[str] = None", "What does Optional[int] mean?"),
+        ("private_key: /etc/letsencrypt/live/x/privkey.pem", "Why does letsencrypt not renew?"),
+    ],
+    ids=[
+        "plain word",
+        "plain phrase",
+        "short",
+        "short in quotes",
+        "weak password",
+        "variable",
+        "template",
+        "plain part",
+        "json key",
+        "next field",
+        "with a name",
+        "host",
+        "less than 8 characters of it",
+        "resource name",
+        "call",
+        "type",
+        "path",
+    ],
+)
+def test_what_is_no_secret_for_ctx_stays_where_it_stands_again(named, again):
+    """The line is the one ctx draws, or a question would lose its words."""
+    assert again in cfg.clip_query(_log((2000, named), (5800, again)), 1000)
+
+
+@pytest.mark.parametrize(
+    ("named", "again", "left"),
+    [
+        ("password: authentication failed", "Why does authentication fail?", "Why does … fail?"),
+        ("const secret = process.env.AUTH_SECRET;", "Why is process.env.AUTH_SECRET empty?", "Why is … empty?"),
+        ("secret:\n  secretName: web-tls", "Which secretName is right?", "Which … is right?"),
+    ],
+    ids=["word", "code", "manifest"],
+)
+def test_what_ctx_takes_for_a_secret_costs_the_question_a_word(named, again, left):
+    """README and changelog name this price."""
+    assert f"\n{left}\n" in cfg.clip_query(_log((2000, named), (5800, again)), 1000)
+
+
+def test_what_follows_a_value_goes_as_far_as_it_is_the_same():
+    text = _log((2000, "password: Zk7qX2mV9r horse 2026 is new"), (5800, "Zk7qX2mV9r horse 2027 or Zk7qX2mV9r mule?"))
+    assert "\n… 2027 or … mule?\n" in cfg.clip_query(text, 1000)
+
+
+@pytest.mark.parametrize(
+    ("named", "again", "left"),
+    [
+        ("api_key: sk-proj-aB3dE6fG…", "It is sk-proj-aB3dE6fG7hJ8kL9mN0 now", "It is … now"),
+        ("api_key: sk-proj-aB3dE6- …", "It is sk-proj-aB3dE6-fG7hJ8kL9mN0 now", "It is … now"),
+        ("password: Zk7qX2mV9rT4bN8w", "x=pw_Zk7qX2mV9rT4bN8w-end;", "x=…;"),
+        ("password: 'Zk7qX2mV9r T4bN8w'", "aZk7qX2mV9r T4bN8wb, no", "…, no"),
+        ("password: Qm8xZk3pLw", "cat /home/x/.config/Qm8xZk3pLw/state.json", "cat /home/x/.config/…/state.json"),
+    ],
+    ids=["shortened key", "shortened at a hyphen", "both sides", "two words", "path"],
+)
+def test_the_word_a_value_stands_in_goes_whole(named, again, left):
+    assert f"\n{left}\n" in cfg.clip_query(_log((2000, named), (5800, again)), 1000)
+
+
+@pytest.mark.parametrize("known", KNOWN_BY_FORM.values(), ids=KNOWN_BY_FORM)
+def test_an_excerpt_ctx_still_raises_goes_out_as_it_is(known):
+    """What is taken out can be all that ctx raises it for, and another secret would stay at the default level."""
+    again = f"Zk7qX2mV9rT4bN8w and {known}"
+    text = _log((2000, f"password: Zk7qX2mV9rT4bN8w\napi_key: {known[:16]}…"), (5900, again))
+    assert f"\n{again}\n" in cfg.clip_query(text, 1000)
+
+
+@pytest.mark.parametrize("unknown", NOT_KNOWN.values(), ids=NOT_KNOWN)
+def test_a_value_beside_something_ctx_does_not_know_is_taken_out(unknown):
+    text = _log((2000, "password: Zk7qX2mV9rT4bN8w"), (5900, f"Zk7qX2mV9rT4bN8w and {unknown}"))
+    assert f"\n… and {unknown}\n" in cfg.clip_query(text, 1000)
+
+
+@pytest.mark.parametrize(
+    ("named", "again"),
+    [
+        ("password: db-password", "db-password: Qw8eR5tY2uI9oP3a"),
+        ("api_key: Zk7qX2mV9rT4b, password: Qw8eR5tY2uI9", "Zk7qX2mV9rT4b, password: Hn4bG7vF2cD8xS1z"),
+        ("password: secret=Zk7qX2mV", "client_secret=Zk7qX2mV!Hn4bG7vF"),
+    ],
+    ids=["the value is a name", "behind the value", "the value begins in a name"],
+)
+def test_a_name_is_not_taken_from_its_value(named, again):
+    assert f"\n{again}\n" in cfg.clip_query(_log((2000, named), (5800, again)), 1000)
+
+
+def test_a_value_that_stands_again_inside_what_is_read_as_its_end():
+    """Without white space 512 characters are read as the value: here up to the middle of its second place."""
+    value, base = "Zk7qX2mV9#T4bN8wQ2sL", "数据库服务器的状态检查网络连接" * 60
+    text = base[:720] + f"password={value}" + base[:483] + value + base[:274]
+    assert text.rindex(value) < len(text) - 285 < text.rindex(value) + 12, "the cut goes through the second place"
+    assert not _pieces(value, cfg.clip_query(text, 1000))
+
+
+def test_a_name_inside_a_value_is_seen():
+    """Without white space the value behind one name goes on over the next name."""
+    value = "Zk7qX2mV9rT4b"
+    places = (1800, "api_key=Qw8eR5tY2uI9"), (2000, f"password={value}"), (5800, value)
+    assert not _pieces(value, cfg.clip_query(_log(*places, base="数据库服务器", around=""), 1000))
+
+
+def test_a_value_without_a_digit_behind_another_word():
+    out = cfg.clip_query(_log((2000, "user/password: bob/ovuFqMeUmRzJc"), (5800, "Is ovuFqMeUmRzJc right?")), 1000)
+    assert "\nIs … right?\n" in out
+
+
+@pytest.mark.parametrize(
+    ("named", "value"),
+    [
+        ("The new password: Sommer2024!", "Sommer2024"),
+        ("https://host.invalid/?password=Sommer2024&next=%2Fhome", "Sommer2024"),
+        ("password: Hallo123!x", "Hallo123"),
+    ],
+    ids=["mark", "url", "8 characters"],
+)
+def test_a_weak_value_ctx_knows_only_with_what_is_glued_to_it(named, value):
+    assert cfg._is_secret(CTX_NAMED_VALUE.search(named)[1]) and not cfg._is_secret(value)
+    assert "\nIs … too weak?\n" in cfg.clip_query(_log((2000, named), (5800, f"Is {value} too weak?")), 1000)
+
+
+def test_a_list_goes_on_behind_a_long_value():
+    first = "sk-" + "Zk7qX2mV9r" * 12
+    out = cfg.clip_query(_log((2000, f"API_KEY={first},Qw8eR5tY2uI9"), (5800, "Is Qw8eR5tY2uI9 in use?")), 1000)
+    assert "\nIs … in use?\n" in out
+
+
+def test_a_value_on_the_next_line_of_a_list_goes_without_its_line():
+    """The cut of the end leaves out the line of the name."""
+    out = cfg.clip_query(_log((5775, "api_key: Qw8eR5tY2uI9,\n  Zk7qX2mV9rT4b, and why does it fail?")), 1000)
+    assert "Qw8eR5tY2uI9" not in out and "\n…, and why does it fail?\n" in out
+
+
+def test_values_that_stand_again_in_another_order():
+    named, again = "password: Zk7qX2mV9rT4b\napi_key: Qw8eR5tY2uI9", "First Qw8eR5tY2uI9, then Zk7qX2mV9rT4b"
+    for at in (30, 5800):
+        assert "\nFirst …, then …\n" in cfg.clip_query(_log((2000, named), (at, again)), 1000)
+
+
+def test_a_long_value_that_reaches_over_the_cut_of_the_end():
+    """It begins 3000 characters in front of the cut."""
+    value = " ".join(f"Zk7qX2mV{i:03}" for i in range(260))
+    text = _log((30, f"password: '{value}'"), (5800, value))
+    assert text.rindex(value) < len(text) - 3000 and text.rindex(value) + len(value) > len(text) - 285
+    out = cfg.clip_query(text, 1000)
+    assert "Zk7qX2mV" not in out and out.endswith("END")
+
+
+def test_a_lone_surrogate_in_a_value():
+    out = cfg.clip_query(_log((2000, "password: Zk7qX2\ud800mV9rT4b"), (5800, "Is Zk7qX2\ud800mV9rT4b fine?")), 1000)
+    assert "\nIs … fine?\n" in out
+
+
+def test_each_place_with_a_name_is_compared():
+    """The value is known from the place where it stands whole."""
+    named = "password: Zk7qX2mV9r is old\npassword: 'Zk7qX2mV9r T4bN8wQ2sL'"
+    out = cfg.clip_query(_log((2000, named), (5800, "It was Zk7qX2mV9r T4bN8wQ2sL before")), 1000)
+    assert "\nIt was … before\n" in out
+
+
+def test_a_value_of_signs_only_is_looked_for_as_it_stands():
+    out = cfg.clip_query(_log((2000, "password: §$%!&/()=?+*#"), (5800, "Is §$%!&/()=?+*# too hard to type?")), 1000)
+    assert "\nIs … too hard to type?\n" in out
+
+
+def test_random_values_do_not_stand_again_in_the_excerpt():
+    letters = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    rng = random.Random(951)  # noqa: S311 - a seeded test sample, not a secret
+    named, tested = [*NAMED_ONCE.values()], 0
+    for _ in range(1500):
+        value = "".join(rng.choices(letters, k=9) + rng.choices(letters + "!#$%&*+-./<>?@^_|~, ", k=rng.randint(3, 9)))
+        value += "7Q"
+        form = rng.choice(named)
+        if not cfg._is_secret(re.split("[ ,]", value)[0]) or (
+            form == NAMED_ONCE["list over lines"] and {*" ,"} & {*value}
+        ):
+            continue
+        secret, again = form.format(value), rng.choice([*AGAIN]).replace("{}", value)
+        text, limit = _log((rng.randrange(6000), secret), (rng.randrange(6000), again)), rng.choice((200, 1000, 2500))
+        out = cfg.clip_query(text, limit)
+        tested += bool(_pieces(value, text[: limit * 5 // 7] + text[-limit * 2 // 7 :]))
+        assert not _pieces(value, out) or cfg._is_raised(out), (secret, again, out)
+    assert tested > 300, "values in the kept parts are met"
+
+
+def test_an_excerpt_without_a_word_is_none():
+    key, value = PEM + "\n-----END PRIVATE KEY-----", "Zk7qX2mV9rT4bN8w"
+    assert cfg.clip_query(f"{value}\n{JWT * 9}\npassword: {value}\n{key[:-26]}\n{value}", 1000) == ""
 
 
 def test_a_text_without_spaces_keeps_its_end():

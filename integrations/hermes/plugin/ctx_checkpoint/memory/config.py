@@ -13,12 +13,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -48,10 +51,10 @@ MAX_PREFETCH_QUERY_CHARS = 2500
 _QUERY_GAP = "\n…\n"
 # ctx raises a question that holds a credential to the level ``credentials`` (``go/internal/sensitivity``). It knows a
 # key by its form and a password by the name in front of it, so what a cut goes through is left out whole:
-# - a word of up to 256 characters; where no white space is near (compact JSON, a URL), a run of the characters keys are
-#   made of. A longer one is cut, or nothing would be left of a text without spaces. The first and the last word stand
-#   at an edge of the text and have patterns of their own. In these a character from U+2E80 on (CJK) counts as white
-#   space, because a sentence written in it would be one word.
+# - a word of up to 256 characters; where no white space is near (compact JSON, a URL), a run of the characters keys
+#   are made of. A longer one is cut, or nothing would be left of a text without spaces. The first and the last word
+#   stand at an edge of the text and have patterns of their own. In these a character from U+0E00 on counts as white
+#   space: a Thai or Chinese sentence has none and would be one word.
 # - a name ctx knows (``reAssign``) with its value and the rest of that line: a password can hold spaces and every sign
 #   that could end it. At most 512 characters of the line, and the rest of a key that stands there: in a message without
 #   line breaks the line is the message. In ``"…"`` or ``'…'`` a value can go on to a later line, there the line of the
@@ -61,17 +64,67 @@ _QUERY_GAP = "\n…\n"
 # key of 4096 bits. The lookahead finds a name inside a value as well.
 _WORD_BEFORE_CUT_RE = re.compile(r"\s\S{0,256}\Z|(?<=[^\w+/=.~-])[\w+/=.~-]{1,256}\Z", re.ASCII)
 _WORD_BEHIND_CUT_RE = re.compile(r"\S{0,256}(?=\s)|[\w+/=.~-]{0,256}(?=[^\w+/=.~-]|\Z)", re.ASCII)
-_FIRST_WORD_RE = re.compile(r"[^\s\u2e80-\uffff]{1,256}(?=[\s\u2e80-\uffff]|\Z)", re.ASCII)
-_LAST_WORD_RE = re.compile(r"(?:\A|(?<=[\s\u2e80-\uffff]))[^\s\u2e80-\uffff]{1,256}\Z", re.ASCII)
+_FIRST_WORD_RE = re.compile(r"[^\s\u0e00-\uffff]{1,256}(?=[\s\u0e00-\uffff]|\Z)", re.ASCII)
+_LAST_WORD_RE = re.compile(r"(?:\A|(?<=[\s\u0e00-\uffff]))[^\s\u0e00-\uffff]{1,256}\Z", re.ASCII)
+_NAMES = r"(?iu:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
 _SECRET_RE = re.compile(
-    r"(?=((?:(?<![\w-])[\w-]*)?"
-    r"(?iu:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
-    r"[\"']?\s*[:=]\s*(?:\"(?:[^\"\\]|\\.|\"\")*\"|'(?:[^'\\]|\\.|'')*')?[^\r\n]{0,512}[\w+/=.~-]{0,256}"
+    r"(?=((?:(?<![\w-])[\w-]*)?" + _NAMES + r"[\"']?\s*[:=]\s*"
+    r"(?:\"(?:[^\"\\]|\\.|\"\")*\"|'(?:[^'\\]|\\.|'')*')?[^\r\n]{0,512}[\w+/=.~-]{0,256}"
     r"|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----(?:[^-]|-(?!----))*"
     r"|\beyJ[\w-]{8,}\.[\w.-]*))",
     re.ASCII | re.DOTALL,
 )
 _SECRET_REACH = 4096
+# When ctx still raises the excerpt (``_is_raised``), it goes out as it is: what is taken out could be all that ctx
+# raises it for, and another secret in it would stay at the default level. When ctx does not raise it, a value that
+# stands behind a name elsewhere in the message can stand in it without that name. Such a value is taken out.
+# - At its name something can be glued to it: ``„x“``, ``x@host``, ``x&y=1``, ``bob/x``. So it is read in pieces, a
+#   word or a single sign, and looked for by the fewest that count: from its beginning and from each piece up to the
+#   second word, or up to the first word if that looks like a key.
+# - Pieces count from 8 characters on, when they look like a key (a letter and a digit, or a capital behind a small
+#   letter) or ctx would take them for a secret. ctx measures the value with what is glued to it, and ``Sommer2024``
+#   reaches the entropy only with a ``!`` behind it. Other plain words stay. Behind the first word only what looks like
+#   a key counts, or ``private_key: /etc/letsencrypt/x`` would take ``letsencrypt``. In a list (``api_key: x, y``) each
+#   value counts.
+# - ``.``, ``-``, ``(`` and ``[`` join words: ``my-app`` of ``secret: my-app-db`` or ``os.getenv`` of ``api_key =
+#   os.getenv("X")`` is no secret, and the question would lose its subject. From U+0E00 on each character is a piece,
+#   for the reason given above.
+# - What follows goes too, as far as the same follows behind the name: ``"x y"`` is one value. And so does the rest of
+#   the word it stands in: at its name a key can be shortened (``sk-proj-aB3dE6…``).
+_KNOWN_FORMS = (
+    r"\b(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}\b",
+    r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----",
+    r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+    r"\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{36}|ghu_[A-Za-z0-9]{36}|ghs_[A-Za-z0-9]{36}"
+    r"|github_pat_[A-Za-z0-9_]{50,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_\-]{35}|glpat-[A-Za-z0-9_\-]{20,})\b",
+)
+_KNOWN_FORM_RE = re.compile("|".join(_KNOWN_FORMS), re.ASCII)
+_BASE64_BLOB_RE = re.compile(r"\b[A-Za-z0-9+/]{32,}={0,2}\b", re.ASCII)
+_BASE64_MIN_ENTROPY = 4.5
+_HEX_BLOB_RE = re.compile(r"\b[0-9a-fA-F]{64,}\b", re.ASCII)
+_SPACE = r"\t\n\f\r "  # what \s is in Go: Python's takes \v as well
+_HASH_LABEL_RE = re.compile(  # without re.ASCII, because Go's (?i) takes ſ for s
+    r"(?i)(?:sha-?(?:224|256|384|512)|sha3-[0-9]{3}|blake[23][bs]?(?:-[0-9]{3})?|checksum|digest|fingerprint|hash)"
+    rf"(?:sum)?[{_SPACE}]*[:=]?[{_SPACE}]*[\"'`(<\[]*[{_SPACE}]*$"
+)
+_HASH_LABEL_WINDOW = 32
+_NAMED_VALUE_RE = re.compile(rf"{_NAMES}[\"']?[{_SPACE}]*[:=][{_SPACE}]*[\"']?([^{_SPACE}\"',;]+)")
+_VALUE_MIN_LEN = 8
+_VALUE_MIN_ENTROPY = 3.0
+_PLACEHOLDERS = (
+    *("changeme", "password", "secret", "example", "redacted", "your_token"),
+    *("your-token", "yourtoken", "todo", "none", "null", "xxxxxxxx"),
+)
+# In the whole message a name inside a value counts as well, as it does for a cut.
+_VALUE_RE = re.compile(rf"{_NAMES}[\"']?[{_SPACE}]*[:=][{_SPACE}]*[\"']?(?=(?P<value>[^{_SPACE}\"',;]{{1,512}}))")
+_NEXT_VALUE_RE = re.compile(
+    r"[\"']?\s*[,;]\s*[\"']?(?P<value>[^\s\"',;:=\u0e00-\uffff]+)(?=[\s\"',;\u0e00-\uffff]|\Z)(?![\"']?\s*[:=])",
+    re.ASCII,
+)
+_PIECE_RE = re.compile(r"(?P<word>[^\W\u0e00-\uffff]+(?:(?:[.-]+|[(\[]\W*)[^\W\u0e00-\uffff]+)*)|.", re.DOTALL)
+_REST_OF_WORD_RE = re.compile(r"(?<=[.-]|[^\W\u0e00-\uffff])(?:[.-]*[^\W\u0e00-\uffff]+)*|")
+_LIKE_A_KEY_RE = re.compile(r"(?=.*[^\W\d_])(?=.*\d).{8}|(?=.*[a-z][A-Z]).{8}", re.DOTALL)
+_LINE_RE = re.compile(r"[^\r\n]{0,512}")
 DEFAULT_API_TIMEOUT = 10.0
 DEFAULT_SYNTHESIS_TIMEOUT = 90.0
 
@@ -531,6 +584,121 @@ def shorten(text: str, max_len: int) -> str:
     return (cut[:boundary] + "…") if boundary > max_len // 2 else cut + "…"
 
 
+def _entropy(value: str) -> float:
+    """Bits per byte, as ``shannonEntropy`` counts them. ctx reads a lone surrogate as U+FFFD."""
+    data = value.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode("utf-8")
+    return -sum(n / len(data) * math.log2(n / len(data)) for n in Counter(data).values())
+
+
+def _is_secret(value: str) -> bool:
+    """Whether ctx takes a value for a secret behind its name (``Scan``, ``placeholderValue``). Fewer bytes than
+    ``assignMinLen`` do not reach the entropy."""
+    bare = value.strip("<>{}[]()").lower()
+    placeholder = (
+        value.startswith(("$", "{{", "<"))
+        or bare.startswith("your")
+        or bare.endswith("_here")
+        or bare in _PLACEHOLDERS
+        or "" in (bare.strip("x"), bare.strip("*"), bare.strip("."))
+    )
+    return not placeholder and _entropy(value) >= _VALUE_MIN_ENTROPY
+
+
+def _is_raised(text: str) -> bool:
+    """Whether ctx raises a text to the level ``credentials`` (``Scan``)."""
+    text = text.translate({0x130: "Ł", 0x131: "ł"})  # Python's (?i) takes İ and ı for i, Go's does not
+    return (
+        bool(_KNOWN_FORM_RE.search(text))
+        or any(_is_secret(name[1]) for name in _NAMED_VALUE_RE.finditer(text))
+        or any(_entropy(blob[0]) >= _BASE64_MIN_ENTROPY for blob in _BASE64_BLOB_RE.finditer(text))
+        or any(
+            not _HASH_LABEL_RE.search(text[max(0, blob.start() - _HASH_LABEL_WINDOW) : blob.start()])
+            for blob in _HEX_BLOB_RE.finditer(text)
+        )
+    )
+
+
+def _looks_like_a_key(part: str) -> bool:
+    return bool(_LIKE_A_KEY_RE.match(part))
+
+
+def _counts(part: str) -> bool:
+    return _looks_like_a_key(part) or (len(part) >= _VALUE_MIN_LEN and _is_secret(part))
+
+
+def _fewest_pieces(text: str, start: int, stop: int, counts: Callable[[str], bool]) -> str:
+    """The fewest pieces of the value ``text[start:stop]`` that count, else all. The last one can go beyond the value
+    (``os.getenv("X``)."""
+    for piece in islice(_PIECE_RE.finditer(text, start), 16):
+        if piece.end() >= stop or counts(text[start : piece.end()]):
+            return text[start : piece.end()]
+    return text[start:stop]
+
+
+def _looked_for(text: str, start: int, stop: int) -> dict[int, str]:
+    """What the value ``text[start:stop]`` is looked for by, and where each of it begins."""
+    parts = {start: _fewest_pieces(text, start, stop, _counts)}
+    counts, words, sign_at = _counts, 0, -1
+    for piece in islice(_PIECE_RE.finditer(text, start, stop), 8):
+        part = _fewest_pieces(text, piece.start(), stop, counts)
+        if counts(part):
+            if parts.get(sign_at, "").endswith(part):
+                del parts[sign_at]  # the sign in front can stay
+            parts[piece.start()] = part
+        sign_at = -1 if piece["word"] else piece.start()
+        if piece["word"]:
+            counts, words = _looks_like_a_key, words + 1
+            if words == 2 or counts(piece[0]) or not counts(text[start:stop]):
+                break
+    return parts
+
+
+def _repeated_values(text: str, head: int, tail: int) -> list[tuple[int, int]]:
+    """Where in ``text[:head]`` or around and behind ``tail`` a value stands that is a secret behind its name."""
+    values: dict[str, list[tuple[int, int, int]]] = {}  # by what to look for: the place of the name and of the value
+    for name in _VALUE_RE.finditer(text):
+        value: re.Match[str] | None = name if _is_secret(name["value"]) else None
+        while value:
+            start, stop = value.span("value")
+            if value is name or _counts(value["value"]):
+                for begin, part in _looked_for(text, start, stop).items():
+                    values.setdefault(part, []).append((name.start(), begin, stop))
+            value = _NEXT_VALUE_RE.match(text, stop)
+    spans = []
+    for part, places in values.items():
+        for begin, end in ((0, head + len(part)), (max(0, tail - _SECRET_REACH), len(text))):
+            at = text.find(part, begin, end)
+            while at >= 0:
+                stop = max(_as_far_as_the_same(text, at, len(part), *place) for place in places[:9])
+                spans.append(_whole_words(text, at, stop))
+                at = text.find(part, at + len(part), end)
+    return spans
+
+
+def _as_far_as_the_same(text: str, at: int, size: int, name: int, value: int, value_end: int) -> int:
+    """Where the text at ``at`` stops being the same as the value behind ``name`` and what belongs to it: behind a word
+    or the whole value. The first ``size`` characters are the same."""
+    end = value_end
+    if at != value:
+        secret, line = _SECRET_RE.match(text, name, name + _SECRET_REACH), _LINE_RE.match(text, value)
+        end = max(secret.end(1) if secret else 0, line.end())
+    same = size
+    for piece in _PIECE_RE.finditer(text, value + size, end):
+        stop = at + piece.end() - value
+        if text[at + same : stop] != piece[0]:
+            break
+        same = stop - at
+        if piece["word"] or piece[0].isalnum() or piece.end() == value_end:
+            size = same
+    return at + size
+
+
+def _whole_words(text: str, start: int, stop: int) -> tuple[int, int]:
+    """``start`` and ``stop`` moved to the edges of the words they stand in."""
+    before = text[max(0, start - 256) : start + 1][::-1]
+    return start - _REST_OF_WORD_RE.match(before, 1).end() + 1, _REST_OF_WORD_RE.match(text, stop).end()
+
+
 def _before_the_cut(text: str, at: int) -> int:
     """Where the kept beginning ends for a cut at ``at``: in front of the word and the secret it goes through."""
     if (word := _FIRST_WORD_RE.match(text)) and at <= word.end():
@@ -555,20 +723,39 @@ def _behind_the_cut(text: str, at: int) -> int:
     return at
 
 
+def _without(text: str, begin: int, end: int, spans: list[tuple[int, int]]) -> str:
+    """``text[begin:end]`` with ``…`` for each span that begins in it, and without the rest of one it cuts."""
+    kept = ""
+    for start, stop in sorted(spans):
+        if begin <= start < end:
+            kept += text[begin:start] + "…"
+        if start < end:
+            begin = max(begin, stop)
+    return kept + text[begin:end]
+
+
+def _joined(head: str, tail: str) -> str:
+    head, tail = head.rstrip(), tail.lstrip()
+    return f"{head}{_QUERY_GAP}{tail}".strip() if re.search(r"\w", head + tail) else ""
+
+
 def clip_query(text: str, max_chars: int) -> str:
     """The recall's search text for a turn: unchanged up to ``max_chars``, else its beginning (~70 %)
-    and its end. A word, or a name with its value, that a cut goes through is left out; ``""`` when
-    that leaves nothing. ``max_chars`` caps the result, ``0`` = never clip."""
+    and its end. A word, or a name with its value, that a cut goes through is left out, and so is a value
+    that stands again without its name, unless ctx still raises the excerpt; ``""`` when that leaves no word.
+    ``max_chars`` caps the result, ``0`` = never clip."""
     text = (text or "").strip()
     if max_chars <= 0 or len(text) <= max_chars:
         return text
     room = max_chars - len(_QUERY_GAP)
     if room < 2:  # no place for both ends
         return text[:max_chars]
-    head_len = room * 5 // 7
-    head = text[: _before_the_cut(text, head_len)].rstrip()
-    tail = text[_behind_the_cut(text, len(text) - (room - head_len)) :].lstrip()
-    return f"{head}{_QUERY_GAP}{tail}".strip() if head or tail else ""
+    head = _before_the_cut(text, room * 5 // 7)
+    tail = _behind_the_cut(text, len(text) - (room - room * 5 // 7))
+    excerpt = _joined(text[:head], text[tail:])
+    if excerpt and not _is_raised(excerpt) and (again := _repeated_values(text, head, tail)):
+        excerpt = _joined(_without(text, 0, head, again), _without(text, tail, len(text), again))
+    return excerpt
 
 
 # ---------------------------------------------------------------------------
