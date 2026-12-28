@@ -400,6 +400,56 @@ def test_references_where_operators_write_them_pass(extra):
     assert paths(findings(base(**extra), context=CTX)) == []
 
 
+NAMED = {"key": {"api_key": "${X}"}, "address": {"base_url": "${X}"}, "header": {"extra_headers": {"Authorization": "${X}"}},
+         "deeper": {"a": {"api_key": "${X}"}}, "deeper_header": {"a": {"extra_headers": {"b": "Text ${X}"}}},
+         "in_a_list": [{"api_key": "${X}"}]}
+
+
+@pytest.mark.parametrize("held", NAMED)
+def test_a_reference_is_refused_by_its_place_whatever_the_key_it_stands_at_is_called(held):
+    """A reference passes as a provider's key, address or header in that provider's entry. In a mapping at any other key it is
+    part of that key's value, also where a key in it is called ``api_key``, and no entry of ``member_profile_keys`` opens it
+    (the review bot on PR #957). Red on 4.2.22: the name alone let it through at every key and depth."""
+    context = Context(workspace=WS, defaults=_reviewed_defaults())
+    keys = {".".join(p) for p, v in _leaves(_reviewed_defaults())} | set(allowed.UNCLASSIFIED_KNOWN)
+    keys |= {".".join(r.pattern) for r in allowed.RULES if "*" not in r.pattern and not r.block}
+    keys |= {"personalities.kind", "platform_hints.discord", "brand_new.key"}
+    keys -= {".".join(p) for p in allowed.PROVIDER_ENTRIES} | {"providers", "custom_providers", "fallback_providers", "auxiliary"}
+    passed = []
+    for path in sorted(keys):
+        parts = allowed.split(path)
+        if parts in allowed.REQUIRED_VALUES:
+            continue
+        unlocked = [path] if classify(path) == UNCLASSIFIED else []
+        found = [f for f in findings(_at(path, NAMED[held]), context=context, unlocked=unlocked) if f.keys[:len(parts)] == parts]
+        if not found:
+            passed.append(path)
+        assert all(not f.unlockable for f in found), (path, found)
+    assert len(keys) > 900 and {"agent.system_prompt", "tts.gemini.style"} <= keys and passed == []
+
+
+ENTRIES = ["model", "model.aliases.*", "model_aliases.*", "providers.*", "custom_providers", "custom_providers.*",
+           "fallback_providers", "fallback_providers.*", "fallback_model", "fallback_model.*", "delegation", "auxiliary.*",
+           "auxiliary.*.fallback_chain.*", "image_gen.*", "video_gen.*", "voice.gpt_live", "voice.grok_live",
+           "voice.gemini_live", "voice.elevenlabs_live", *(f"stt.{name}" for name in sorted(allowed.STT_PROVIDERS)),
+           *(f"tts.{name}" for name in sorted(allowed.TTS_PROVIDERS))]
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_reference_passes_in_every_entry_of_a_provider(entry):
+    """The other side, at each place of the list, with the running Hermes' defaults and without."""
+    assert {".".join(path) for path in allowed.PROVIDER_ENTRIES} == set(ENTRIES)
+    listed = {"custom_providers", "fallback_providers", "fallback_model"}
+    for defaults in (_reviewed_defaults(), {}, None):
+        value = {"api_key": "${KEY}", "base_url": " ${env:URL} ", "extra_headers": {"Authorization": "Bearer ${TOKEN}"}}
+        for key in reversed(allowed.split(entry.replace("*", "corp"))):
+            value = {key: value}
+        if entry.partition(".")[0] in listed and "*" in entry:
+            value = {key: list(item.values()) for key, item in value.items()}
+        found = findings(value, context=Context(workspace=WS, defaults=defaults), unlocked=[entry.replace("*", "corp")])
+        assert not [f for f in found if "reference" in f.text], (defaults is None, found)
+
+
 def test_the_reason_without_a_value():
     assert allowed.why("context.engine", LOCKED).startswith("context.engine is set to a value the check refuses")
     assert "is not on the list" in allowed.why("brand_new.key", UNCLASSIFIED)
@@ -1279,6 +1329,14 @@ def _reviewed_defaults() -> dict:
         else:
             node[last] = values[-1]
     return out
+
+
+def _leaves(config: dict, prefix: tuple = ()):
+    for key, value in config.items():
+        if isinstance(value, dict) and value:
+            yield from _leaves(value, prefix + (key,))
+        else:
+            yield prefix + (key,), value
 
 
 # The keys left to the operator where Hermes' default is a block of settings: what is in one is read key by key, and an

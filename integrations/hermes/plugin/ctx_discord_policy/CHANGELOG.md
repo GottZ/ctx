@@ -4,10 +4,10 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 ## 4.2.23
 
-The member-profile check knows the speech setting `tts.gemini.style`, and a mapping with a key in it no longer counts as an empty
-value. No setting of the plugin changed, and what passed under 4.2.22 passes but for such a mapping. As after every update: update the
-plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
-restart the gateway, then apply.
+The member-profile check knows the speech setting `tts.gemini.style`, a mapping with a key in it no longer counts as an empty value,
+and a `${...}` reference passes only in the entry of a provider. No setting of the plugin changed, and what passed under 4.2.22 passes
+but for such a mapping and such a reference. As after every update: update the plugin in each profile, run `check-profile` for each
+member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
 
 ### Security
 
@@ -21,13 +21,18 @@ restart the gateway, then apply.
 
   Where the default is a block of settings (`cron`, `curator`, ...) its keys are looked at one by one, as before; a block in it that
   the running Hermes has no default for is a finding also where all its keys hold nothing.
+- **A `${...}` reference passes only as the `api_key`, the `base_url` or a header in `extra_headers` of a provider's entry**: `model`
+  and its aliases, `providers.<name>`, `custom_providers`, `fallback_providers`, `fallback_model`, `delegation`, `auxiliary.<task>`
+  and its `fallback_chain`, `image_gen.<name>`, `video_gen.<name>`, the blocks of Hermes' own speech providers under `stt` and `tts`,
+  and the four live engines under `voice`. Until now the name of the key was enough, so that one passed in a mapping at any other
+  setting (`agent: {system_prompt: {api_key: "${NAME}"}}`). `check-profile` refuses a profile with a reference anywhere else, also in a
+  mapping or a list and as a part of a text, and names the key; no entry of `member_profile_keys` lets it through.
 
 ### Changed
 
 - **`tts.gemini.style` is left to you in a member profile, as `tts.gemini.persona_prompt_file` beside it is.** An empty value (`""`,
   `null`, `[]`, `{}`) passes now; 4.2.22 named it as a finding. Anything else there stays a finding, which now has a reason of its
-  own, and the entry `tts.gemini.style` in `member_profile_keys` lets it through, as before. A value there with a `${...}` reference is
-  refused also with that entry.
+  own, and the entry `tts.gemini.style` in `member_profile_keys` lets it through, as before, but for a `${...}` reference.
 - The list of settings a member profile may carry was compared with the defaults of Hermes 1.1.2 and of its main branch of
   2026-12-28. Nothing else in them needed a new entry.
 

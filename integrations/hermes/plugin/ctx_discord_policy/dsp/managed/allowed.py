@@ -1457,32 +1457,61 @@ def env_findings(values: Mapping[str, str], *, context: EnvContext = EnvContext(
 # prompt, a personality) can carry a credential of the .env to the model, which may repeat it to a member.
 ENV_REF = re.compile(r"\$\{[^}]+\}")
 # Where a reference is what operators write and its value never reaches a turn's text: the whole value of a
-# provider's key or address, and any header sent to a provider.
+# provider's key or address, and any header sent to a provider, in the entry of a provider or of a route to one. By the
+# place, not by the name alone: a key ``api_key`` in a mapping at any other key is part of that key's value.
 ENV_REF_FIELDS = frozenset({"api_key", "base_url"})
-ENV_REF_SECTIONS = frozenset({"extra_headers"})
+ENV_REF_HEADERS = "extra_headers"
+# The entries: Hermes' own two lists (``hermes_cli/config_secret_refs.py:_credential_blocks``,
+# ``gateway/session_policy_credentials.py:_route_owner``, main d59eeca537cb, the first one the same on 0.23.2), an entry of
+# ``custom_providers`` and of the fallbacks also as the one mapping there, the blocks of its own speech providers and live
+# engines, and ``image_gen.<provider>``.
+PROVIDER_ENTRIES: tuple[Path_, ...] = tuple(split(path) for path in (
+    "model model.aliases.* model_aliases.* providers.* custom_providers custom_providers.* fallback_providers "
+    "fallback_providers.* fallback_model fallback_model.* delegation auxiliary.* auxiliary.*.fallback_chain.* image_gen.* "
+    "video_gen.* voice.gpt_live voice.grok_live voice.gemini_live voice.elevenlabs_live "
+    + _under("stt", " ".join(sorted(STT_PROVIDERS))) + " " + _under("tts", " ".join(sorted(TTS_PROVIDERS)))).split())
 
 
-def env_ref_findings(config: Any) -> list[Finding]:
-    """A finding for every string value of ``config`` that holds a ``${...}`` reference outside a provider's key or
-    address (the whole value of an ``api_key``/``base_url``) and outside ``extra_headers``. Never shows the value."""
+def _provider_entry_at(path: Path_, defaults: Optional[Mapping[str, Any]]) -> bool:
+    """Whether Hermes reads the node ``path`` as the entry of a provider, or of a route to one (:data:`PROVIDER_ENTRIES`).
+    Not, where a ``*`` of the list stands for a key that holds one value or a list by its ``defaults``
+    (``auxiliary.stream_only_base_urls``)."""
+    if not any(_matches(entry, path, True) for entry in PROVIDER_ENTRIES):
+        return False
+    node: Any = defaults
+    for key in path:
+        node = node.get(key) if isinstance(node, Mapping) else None
+    return len(path) == 1 or node is None or isinstance(node, Mapping)
+
+
+def env_ref_findings(config: Any, defaults: Optional[Mapping[str, Any]] = None) -> list[Finding]:
+    """A finding for every string value of ``config`` that holds a ``${...}`` reference anywhere but in the entry of a
+    provider (:data:`PROVIDER_ENTRIES`): there the whole value of its ``api_key`` or ``base_url`` may be one, and a header
+    in its ``extra_headers`` may hold one. ``defaults``: the running Hermes' own. Never shows the value."""
     out: list[Finding] = []
 
-    def walk(path: Path_, value: Any, headers: bool) -> None:
+    def may_hold_one(path: Path_, value: str) -> bool:
+        if path[-1:] and path[-1] in ENV_REF_FIELDS:
+            return bool(ENV_REF.fullmatch(value.strip())) and _provider_entry_at(path[:-1], defaults)
+        size = next((size for size in (1, 2) if path[-size:][:1] == (ENV_REF_HEADERS,)), None)     # all of them, or one
+        return size is not None and _provider_entry_at(path[:-size], defaults)
+
+    def walk(path: Path_, value: Any) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
-                walk(path + (str(key),), item, headers or str(key) in ENV_REF_SECTIONS)
+                walk(path + (str(key),), item)
         elif isinstance(value, list):
             for index, item in enumerate(value):
-                walk(path + (str(index),), item, headers)
-        elif isinstance(value, str) and ENV_REF.search(value) and not headers \
-                and not (path and path[-1] in ENV_REF_FIELDS and ENV_REF.fullmatch(value.strip())):
+                walk(path + (str(index),), item)
+        elif isinstance(value, str) and ENV_REF.search(value) and not may_hold_one(path, value):
             out.append(Finding(dotted(path), LOCKED,
                                f"{dotted(path)} holds a ${{...}} reference: Hermes replaces it with a value of the "
                                "profile's .env or environment when it loads the file, so the check cannot see the "
                                "value it uses, and text that reaches a member's turn could carry a credential (only "
-                               "a provider's api_key or base_url may be one reference as a whole)", path))
+                               "a provider's api_key or base_url, in that provider's entry, may be one reference as "
+                               "a whole)", path))
 
-    walk((), config, False)
+    walk((), config)
     return out
 
 
@@ -1691,7 +1720,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     # A ${...} reference is locked; where the path is not classified as well, the locked reason is the one that
     # counts (an entry for the path would not open it), so that is the finding. One key of the file is one path of keys:
     # the text of another can be the same (:func:`dotted`).
-    refs = env_ref_findings(config)
+    refs = env_ref_findings(config, context.defaults)
     referenced = {f.keys for f in refs}
     out = [f for f in out if not (f.kind == UNCLASSIFIED and f.keys in referenced)]
     seen = {f.keys for f in out}

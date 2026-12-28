@@ -80,8 +80,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   without its credentials, and those stay locked in the `.env`) in `plugins.enabled`, unless it is one of the other
   plugins Hermes installs into every profile by default and `plugins.disabled` names it too (below); and a `${VAR}`
   reference
-  anywhere but as the whole value of a provider's
-  `api_key` or `base_url` or in `extra_headers` (Hermes replaces it with a value of the `.env` when it loads the
+  anywhere but as the whole value of the
+  `api_key` or `base_url` or in the `extra_headers` of a provider's entry (`model`, `providers.<name>`, `auxiliary.<task>`,
+  `tts.openai`, ...; a key of that name in a mapping at another setting is none) (Hermes replaces it with a value of the `.env` when it loads the
   file: the check could not see the value Hermes uses, and free text such as a system prompt would hand a
   credential to the model);
 - **the same holds for the configuration as Hermes loads it**: the administrator's managed overlay
