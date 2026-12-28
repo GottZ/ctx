@@ -121,6 +121,26 @@ func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
 	}
 }
 
+// TestParseTemporalResponseCutAnswerWithAnEndAlone: of an answer cut behind its
+// dates, the entry that names only its end stays as in a whole one, though its
+// ref says "last", and the week looked up for the thing beside it goes.
+func TestParseTemporalResponseCutAnswerWithAnEndAlone(t *testing.T) {
+	const (
+		question = "Was hat sich seit dem letzten Umbau geändert? Beim letzten Umbau fehlte der Plan, und gestern war es laut."
+		answer   = `{"dates":[{"ref":"seit dem letzten Umbau","date":null,"end":"2026-12-27","dir":"range"},` +
+			`{"ref":"beim letzten Umbau","date":"2026-12-14","end":"2026-12-20","dir":"past"},` +
+			`{"ref":"gestern","date":"2026-12-26","end":null,"dir":"past"}],"query":"Was hat sich seit dem let`
+	)
+	today := "2026-12-27"
+	want := []TemporalDate{{Ref: "seit dem letzten Umbau", End: &today, Dir: "range"}, {Ref: "gestern", Date: "2026-12-26", Dir: "past"}}
+	for name, raw := range map[string]string{"cut": answer, "whole": answer + `zten"}`} {
+		got, err := parseTemporalResponse(raw, question, parserDay)
+		if err != nil || got == nil || !reflect.DeepEqual(got.Dates, want) {
+			t.Errorf("%s: result %+v, err %v, want %+v", name, got, err, want)
+		}
+	}
+}
+
 // TestNormalizeTemporalReadsTheDatesOfACutAnswer: on every wire, one call
 // brings the dates of a question whose repetition runs into the output cap,
 // and an answer cut inside its dates brings none and no second call.

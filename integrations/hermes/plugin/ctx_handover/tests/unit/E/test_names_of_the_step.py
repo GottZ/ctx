@@ -167,7 +167,8 @@ def test_nothing_is_left_when_the_folder_is_back(trip, tmp_path, monkeypatch, ki
         moved.rename(folder)
         told, warned = _again(monkeypatch, disk, resume, "is taken back")
         if kind is FOLDER and since == "nothing":  # it was made anew with the files from before, somebody replaced it
-            assert not warned and all(str(name) in told for name in _second(t.a)), told
+            assert all(str(name) in told for name in _second(t.a)), told
+            assert all("not in the backup any more" in text for text in warned)  # what had arrived in it is back
             continue
         if told:  # a whole copy of which nobody can say any more where it belongs: the user has to look at it
             copies = _second(t.a)
@@ -505,7 +506,7 @@ def _left_over(tmp_path, *, arrived: bool) -> tuple[filetree.TreeApplyState, Pat
         backups=((final, slot),),
         removed=() if arrived else (final,),
         expect=((final, 6, 1, 1),) if arrived else ((final, size, mtime, ino),),
-        staged_meta=((ino, size, mtime, "x"),) if arrived else (),
+        staged_meta=((ino, size, mtime, filetree.sha256_file(final)),) if arrived else (),
         record=record,
     )
     return state, final, left

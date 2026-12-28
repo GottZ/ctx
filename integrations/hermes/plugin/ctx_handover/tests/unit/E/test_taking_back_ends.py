@@ -195,10 +195,10 @@ def test_what_arrived_and_was_changed_is_not_taken_back(trip, tmp_path, monkeypa
     assert _outcome(inverse) is None and note.read_text() == MINE and (t.tmp / "away").read_text() == text
 
 
-def _came(trip, tmp_path, monkeypatch, *, linked: bool = False, beside: str = "d/notes.txt"):  # noqa: F811
+def _came(trip, tmp_path, monkeypatch, *, linked: bool = False, beside: str = "d/notes.txt", mine: bool = False):  # noqa: F811
     """The file with the name of a second one has come with the return, and that is taken back now. ``linked``: a run
-    died before the staged name of it had gone."""
-    here, there = {beside: "one\n"}, {beside: "two\n", NOTE: "theirs\n"}
+    died before the staged name of it had gone. ``mine``: there was one here, and it was changed."""
+    here, there = {beside: "one\n"} | ({NOTE: MINE} if mine else {}), {beside: "two\n", NOTE: "theirs\n"}
     t = _Kinds(trip, tmp_path, FOLDER, False, here, there).ready(1)
     before, txn = tree_digest(t.a), t.prepare_back()
     ((_, forward, inverse),) = txn.commit_steps()
@@ -260,10 +260,12 @@ def test_what_is_done_to_it_while_it_goes_back_stays(trip, tmp_path, monkeypatch
     assert _outcome(inverse) is None and tree_digest(t.a) == before
 
 
+@pytest.mark.parametrize("mine", [False, True], ids=["it is new", "it was changed"])
 @pytest.mark.parametrize("beside", ["d/notes.txt", "d/k"], ids=["its name is needed", "nobody needs its name"])
-def test_what_was_written_is_named_when_its_place_is_taken_too(trip, tmp_path, monkeypatch, beside):  # noqa: F811
-    """Two at once: the one that was written to keeps its staged name, and no try takes it for the step's."""
-    t, before, inverse, note, staged = _came(trip, tmp_path, monkeypatch, beside=beside)
+def test_what_was_written_is_named_when_its_place_is_taken_too(trip, tmp_path, monkeypatch, beside, mine):  # noqa: F811
+    """Two at once: the one that was written to keeps its staged name, and no try takes it for the step's. The message
+    says what has to be moved away: both, when there is a version from before for the place."""
+    t, before, inverse, note, staged = _came(trip, tmp_path, monkeypatch, beside=beside, mine=mine)
     wrote = f"what a program wrote to the version that had arrived is in {staged}"
     look = filetree.companions.still_open
 
@@ -281,13 +283,17 @@ def test_what_was_written_is_named_when_its_place_is_taken_too(trip, tmp_path, m
         patch.setattr(filetree.companions, "still_open", looks)
         told = _outcome(inverse) or ""
     note.with_name("another").unlink()
-    both = f"{note} is not the file the handover knows; it stays, and {wrote}"
-    assert (both if beside == "d/k" else f"{note} has a name the handover needs") in told, told
+    if beside == "d/k":
+        assert f"{note} is not the file the handover knows; it stays, and " in told, told
+        assert f"{wrote} (move that{f' and {note}' if mine else ''} away, then try again)" in told, told
+    else:
+        assert f"{note} has a name the handover needs" in told, told
     assert note.read_text() == "another\n" and staged.read_text() == "since\n", told
     note.rename(t.tmp / "away1")
-    for _ in range(2):  # until it is away
+    for _ in range(1 if mine else 2):  # until it is away
         told = _outcome(inverse) or ""
-        assert f"nothing lies at {note}, and {wrote} (move it away, then try again)" in told, told
+        lies = "" if mine else f"nothing lies at {note}, and "  # else the version from before, again
+        assert told == f"{lies}{wrote} (move it away, then try again)", told
         assert staged.read_text() == "since\n"
     staged.rename(t.tmp / "away2")
     assert _outcome(inverse) is None and tree_digest(t.a) == before
@@ -321,7 +327,8 @@ def test_what_a_program_writes_to_a_file_that_goes_back_is_named(trip, tmp_path,
         if since == "it writes":
             assert f"nothing lies at {new[0]}" in told and f"{staged[1]} (move it away, then try again)" in told, told
         else:
-            assert f"{new[1]} is not the file the handover knows; it stays" in told and "move it away" not in told, told
+            assert f"{new[1]} is not the file the handover knows; it stays" in told, told
+            assert f"{staged[1]} (move that away, then try again)" in told, told
             new[1].rename(t.tmp / "another")
         assert _outcome(inverse) and all(map(os.path.exists, staged))
         for path in staged:

@@ -405,11 +405,12 @@ const (
 // window up to target and a DirFrom date the window from target on (issue
 // #463): every date inside earns the full gravity,
 // so "seit März 2024" rewards 2025 and 2026 like March 2024, and "bis März
-// 2015" rewards what lies before its end instead of today. A window whose
-// start or End does not parse, or whose End lies before its start (only an
-// LLM answer can carry one), keeps the day of target as before — with an
-// unparsable start that is the zero time (plus an hour), which no content
-// date is near.
+// 2015" rewards what lies before its end instead of today. A date with End
+// and no start, or with an End before its start, is no window (only an LLM
+// answer carries either; what is no day never gets here, llm.datedReferences)
+// and keeps the day of target as before — without a start that is the zero
+// time (plus an hour), which no content date is near: "seit dem Umbau" moves
+// no block, for nothing tells which dates lie behind the rebuild.
 func linearGravityParams(d llm.TemporalDate, target time.Time, boostWeight float64) rrf.GravityParams {
 	p := rrf.GravityParams{
 		TargetDate:  target,

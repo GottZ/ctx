@@ -91,6 +91,14 @@ def test_a_message_after_it_takes_no_more_room_than_a_message(run, scenario):
     assert [turn["turn"] for turn in texts(run, scenario) if turn["grew"] > A_MESSAGE] == []
 
 
+def test_what_it_keeps_for_itself_it_writes_once(turns):
+    """What the test above does not count. It may come at any message, or be there before the first; from then on it is as large as
+    it was, whatever is written and whichever picture is refused. (The turn at which it comes can see half of it.)"""
+    own = [turn["own"] for turn in turns if turn["scenario"] not in (FULL, PIXELS)]
+    there = [size for size in own if size]
+    assert own == [0] * (len(own) - len(there)) + there and len({*there[1:]}) <= 1, own
+
+
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_no_turn_leaves_anything_that_nobody_reads(run, scenario):
     assert [(turn["turn"], turn["left"]) for turn in run[scenario] if turn["left"]] == []

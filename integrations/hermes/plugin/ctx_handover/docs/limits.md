@@ -288,6 +288,28 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   merge in the meantime. The staging folder of such a handover stays. `/handover gc --all` passes over it and names the
   files (the first 20; `--json` has all of them), `/handover gc --job <id>` refuses it while they are in there, and
   `/handover gc --job <id> --force` deletes them, or says which it could not delete.
+- **What an undo takes back in a folder without git** is what it can show to be the file the return put there: the very
+  same file, by its inode and, where the file system says it, by the time it was made, with what came in it. The log of
+  a database also counts as a copy, beside the database that came with it or while that one has not followed yet (a
+  disk that cannot give a file two names).
+  Any other file stays, also one that holds the same: brought here from the other machine by yourself, replaced by a
+  copy of itself (`cp -p`, a restored backup), or all of them when the project was copied as a whole. Where the return
+  had replaced a file the undo stops then, and names yours and the one from before: move yours away and try again. When
+  it is a database with a log of yours beside it (`app.db`, `app.db-wal`), the message names both: move both away. With
+  only the database away the undo takes that log for one a program has begun with the version from before, puts that
+  version beside it, keeps a copy, and names the log then. A project that was copied as a whole can need that a few
+  times, one file after the other. Where there was none before the undo does not stop, except when that file belongs to
+  a database that has to go back (`app.db-wal` beside `app.db`): it names it, and you move it away. Every other new one
+  stays, a warning names it when it holds what came, and you can delete it.
+  A file that cannot be read (its permissions, another owner) is not known to be the one that came either. Where the
+  return had replaced a file the undo stops and names it: move it away, or make it readable where the message says that
+  this is enough, then try again. A new one stays, with the rest of its database when it belongs to one, and a warning
+  names it. Everything else goes back.
+  When the backup of a replaced file is gone the file that came stays, and a warning says that too. Two files cannot be
+  told apart when they hold the same, have the same inode one after the other, and the file system does not say when
+  they were made (some network disks): then a new one of yours counts as the one that came.
+- **Single files beside the project, and files of the Hermes folder,** need a disk that can give a file two names. On
+  another one the handover fails there with the error of the system (for example `PermissionError`), and replaces nothing.
 - **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
   in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
   `.app.db.ctxh-part`, `..app.db.ctxh-copy.ctxh-part` and `..app.db.ctxh-moved.ctxh-part`. In a folder without git every
@@ -300,13 +322,16 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   another file.)
   A file that gets such a name while the return runs stops it and stays. One instant is left: when the plugin has seen
   that a name is free, or has just made an empty file there for a copy, a file that gets the name before its next step
-  is replaced. A program that has a file open that came with the return can go on writing to it when it has left its
-  place. The undo looks at its end and names the file then; what is written after that is not kept.
+  is replaced. On a disk that cannot give a file two names the same goes for every file that gets its place, also when
+  the program that makes one there insists on a new file. A program
+  that has a file open that came with the return can go on writing to it when it has left its place. The undo looks at
+  its end and names the file then; what is written after that is not kept.
   After a stop the plugin cannot tell for sure whose a file with such a name is, because its own may be there. It
   deletes one only when it is empty, or when it holds the same as a file of the return, or the beginning of one that was
   being copied. But one of yours may be moved to the place of the database or of its log, when nothing is there, or to
-  the backup. The undo stops then. The message names a file that still has such a name; of one that was moved to the
-  place of a log it names only the database beside it. So do not make files with these names before the return has ended.
+  the backup. The undo stops then, and in a folder without git the message names the file where it lies by now. In a
+  repository it names the first of the files that stay, and says how many more there are. So do not make files with
+  these names before the return has ended.
   A return that 0.1.17 or older left unfinished is cleaned up by the rules of that version, because it wrote no list of
   its files: a file of yours that has one of these names can be taken for the plugin's in this one clean-up.
   When a folder was replaced after a stop, the plugin keeps the list, so that the second names can still be found when
@@ -314,18 +339,13 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   holds nothing up, git does not show it, and you can delete it when you do not need the old folder any more. Without
   git it is in the staging folder of the handover and goes with it as soon as the return has been taken back: what the
   old folder may hold is only in the warning then.
-- **Two states in which taking a return back stops at every try.** Both need a database with a log (`app.db-wal`) in a
-  folder without git. Nothing is lost in them, but the message does not say how to get out. Close the programs that use
-  the database first, and do not start them again before the return has been taken back and its log is beside it.
-  - *The disk of the project cannot give a file two names* (no hard links: exFAT, some network disks), and the log came
-    with the return, or the one that was here stayed because what came is not a database. The message says that `app.db`
-    was changed after the handover had put it there, which it was not. Move `app.db-wal` away, keep it, and try again:
-    that ends it. If there was a log before the return and none is there afterwards, the one you moved away is it: put
-    it back beside `app.db`.
-  - *The project and the Hermes folder are on two disks*, and after a stop you made a file with one of the names above
-    for the log (`.app.db-wal.ctxh-moved`). It can become `app.db-wal`, and the message names only `app.db`. Move
-    `app.db-wal` away; it is yours. Then move the file from before that belongs to it (`tree-backup/…-wal` in the
-    message) to `app.db-wal`, and try again. A copy has to keep its time (`cp -p`), or it is not taken for it.
+- **The log from before may not fit its database any more.** When only `app.db-wal` came back changed, `app.db` stays
+  the same file, with a new log beside it. A program that uses the database then writes what is in that log into
+  `app.db`. When the return is taken back after that, the log from before belongs to nothing that is there. In a folder
+  without git the undo stops and says so, with the place of that log. Move it away and try again: that ends it, and
+  `app.db` stays as the program left it. When nobody changed `app.db`, the undo puts the log back by itself. It asks
+  you to do it only for a return that 0.1.19 or older prepared, because that version did not write down what was in
+  `app.db`: move the log to its place then. A copy has to keep its time (`cp -p`), or it is not taken for it.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel, nor
   that such a file was deleted or is something else now; the final message names the file. A folder in its place is the
   exception when git packs something of what is in it: the folder travels then, and takes the place of the file here
