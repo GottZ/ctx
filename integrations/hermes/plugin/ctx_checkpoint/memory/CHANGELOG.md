@@ -12,30 +12,18 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   `prefetch_query_chars`). The recall sent the user's message to ctx without shortening it. ctx refuses a query over
   10 KB with HTTP 400. Below that its embedding, its full-text ranking and, where they run, its translation and temporal
   calls take longer with the text, and Hermes drops a recall after 8 seconds. Now a message over the limit goes out as
-  its beginning (about 70 %), a line with `…` and its end. Every read of the recall takes that text, over REST and MCP:
-  the query, the query for session digests, the search and the search for insights. A warmed-up recall is still matched
-  by the whole message.
-- **What a cut goes through is left out whole**: a word of up to 256 characters; a name ctx knows a credential by
-  (`password`, `secret`, `api_key`, …) with its value and the rest of that line, up to 512 characters of it; a private
-  key; a JWT. ctx knows a password by the name in front of it and raises a question that holds both to the level
-  `credentials`; a value without its name would stay at the default level. Not followed are a value that goes on in the
-  next line outside `"…"` or `'…'` (a wrapped token, a line that ends in `\`) and what stands more than 4096 characters
-  from its name, its beginning or its closing quotation mark. A turn of which no word is left (one long key) is not
-  searched for.
-- **A value does not stay without its name**: ctx looks for credentials in the text it gets. When the excerpt still
-  holds something ctx raises a question for, it goes out as it is. When it does not, a value that is a secret behind
-  its name elsewhere in the message (at least 8 bytes and 3.0 bits of entropy per byte), and each value of a list
-  (`api_key: x, y`), is replaced by `…`, with the rest of the word it stands in. What is glued to it at its name does
-  not hide it (`x@host`, `x&y=1`, `bob/x`), except a letter, a digit, `_`, `.`, `-`, `(` or `[`, or a word in front of
-  it that looks like a key itself (`user2024/x`). What is below the 3.0 bits stays in the question: plain words, but
-  also a password such as `Sommer2024` (2.9 bits), which ctx does not know in the whole message either and raises only
-  for another credential beside it. What is above them is lost from such an excerpt: `authentication` in a message with
-  `password: authentication failed`, or `process.env.AUTH_SECRET` in one with `const secret = process.env.AUTH_SECRET`.
+  its beginning (about 70 %), a line with `…` and its end, cut at a space or a line break where one is near. Every read
+  of the recall takes that text, over REST and MCP: the query, the query for session digests, the search and the search
+  for insights. A warmed-up recall is still matched by the whole message.
+- **The excerpt goes out at the level of the message.** ctx raises a question that holds a credential to the level
+  `credentials`, and it knows a password by the name in front of it. The beginning and the end of a message can hold
+  the password without that name. So when ctx would raise the whole message, the line between them reads
+  `… password=left-out-of-this-excerpt …`, and ctx raises the excerpt for it. For that the plugin has a copy of ctx's
+  rules (`go/internal/sensitivity`); a credential that only a newer ctx knows is not in it.
 - **`prefetch_query_chars`**: 1000 characters by default, 200 to 2500 (2500 stay below 10 KB in any script), `0`, less
   or `false` (not the string `"false"`) sends the whole message as before. On 60 long messages 600 characters found
   fewer helpful blocks than 1000, and 1700 took 2.2 s longer for no measurable gain. The tools `ctx_query` and
-  `ctx_search` and the command line send what they are given. ctx keeps the text it receives
-  (`context_access_log.query_text`, and the call archive where it is on): for a longer message that is the excerpt.
+  `ctx_search` and the command line send what they are given.
 - **Not better by this:** the text search of `prefetch_mode: search`, which also stands in for a failed query, wants
   every word of its text in one block. For a long turn it finds hardly anything, clipped or not.
 
