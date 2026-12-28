@@ -97,22 +97,35 @@ func TestRequestKeyGateMakesNoMultiXact(t *testing.T) {
 // exclusive one. One batch stands at its COMMIT, so the key step has a holder
 // to wait for as long as the test looks: the other seven write on beside that
 // holder, and from the key step's request on each of them ends the batch it
-// is in and queues behind the request. That request is the first statement by
-// which the key step asks for the gate: one that answers beside the held batch
-// did not wait but gave up (a try, a lock timeout), and until the key step
-// asks again the writers go on past it. Then the held batch commits, and the
-// delete ends. What is compared is who got the gate after whom; how long a
-// batch takes, and with it the key step's wait, depends on the host.
+// is in and queues behind the request. Until the key step has asked, the
+// writers go on past it, so it has to ask at once: its statement after the list
+// of the gates it takes is the one that asks for the first of them, that
+// statement queues before the writers have ended more than the batches they had
+// open (openBatches), and it does not answer beside the held batch — one that
+// does gave up (a try, a lock timeout) and has to ask again. Then the held
+// batch commits, and the delete ends. What is compared is who got the gate
+// after whom; how long a batch takes, and with it the key step's wait, depends
+// on the host. A key step that comes late with nothing sent meanwhile is a slow
+// host to this test.
 func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 	const writers = 8
+	// The batches that may end while the key step's statement on the gate is out
+	// and its request not in the queue: the one each writer beside the held one
+	// had open as the statement went out, or had committed and not counted yet.
+	// One more took the gate after that. The seven write into the same scopes,
+	// which a batch locks, so their batches end one after the other: eight of
+	// them, against one statement that has nothing to do but queue. Measured
+	// without a fault, idle and with 8 tests on 2 cores: 0 or 1. A statement that
+	// tries for 2 s and queues only then lets eight by on an idle host within the
+	// first half second; with 8 tests on 2 cores 3 of 24 such runs stayed below.
+	const openBatches = writers - 1
 	f := newP547Fixture(t)
 	ctx := testdb.HangGuard(t)
 	tenantID, scopes, raw := pruneWritersTenant(t, f, "gst", 3)
 	pool := zzGatePool(t, f.dsn, 16)
-	// Set once the delete's first statement that names the gate has answered.
 	// Opened before the held pool, so closed after the held batch is let go.
-	var answered atomic.Bool
-	deletes := mkTracedPool(t, f.pool, &afterStatement{sql: "'ctx:request-key'", do: func() { answered.Store(true) }})
+	keyStepSQL := &keyStepTracer{}
+	deletes := mkTracedPool(t, f.pool, keyStepSQL)
 	held, hold := testdb.HoldCommitPool(t, f.dsn, func(sql string) bool { return strings.Contains(sql, "INSERT INTO context_blocks") })
 	rctx, ar := gateAuth(t, pool, raw)
 	stop := make(chan struct{})
@@ -168,9 +181,12 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 			if msg := failed.Load(); msg != nil {
 				t.Fatalf("until %s: a writer failed: %v", step, msg)
 			}
+			if sql := keyStepSQL.between.Load(); sql != nil {
+				t.Fatalf("until %s: the key step listed the gates it takes and then sent a statement that asks for none — it did not queue, and the writers go on past it: %s", step, *sql)
+			}
 			// Read after done: a request seen in the queue that is not the
 			// key step's first was sent after the first had answered.
-			if answered.Load() {
+			if keyStepSQL.answered.Load() {
 				t.Fatalf("until %s: the key step's first statement on the gate answered beside a batch that holds it — the key step did not queue, and the writers go on past it", step)
 			}
 			if ok {
@@ -195,6 +211,8 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 		}
 		return true
 	})
+	var sent atomic.Pointer[[writers]int64]
+	keyStepSQL.asks = func() { n := counts(); sent.Store(&n) }
 	start := time.Now()
 	go func() { pruned <- store.PruneTenant(ctx, deletes, tenantID, store.AuditStamp{}) }()
 	// The queue of the key's gate: the key step's request, the writers'.
@@ -207,7 +225,20 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 		}
 		return keyStep, shared
 	}
-	await("the key step waits for the gate", func() bool { n, _ := queue(); return n > 0 })
+	await("the key step waits for the gate", func() bool {
+		// Counted before the queue is read: these ended without the request in it.
+		var passed int64
+		if from := sent.Load(); from != nil {
+			for g, n := range counts() {
+				passed += n - from[g]
+			}
+		}
+		keyStep, _ := queue()
+		if keyStep == 0 && passed > openBatches {
+			t.Fatalf("%d batches ended while the key step's statement on the gate was out and its request not in the queue, want at most the %d that were open — the statement did not queue, and the writers go on past it", passed, openBatches)
+		}
+		return keyStep > 0
+	})
 	asked := counts()
 	// Counted after the request was seen in the queue, a writer has at most
 	// one batch to come: the one that held the gate by then, or one committed
@@ -237,8 +268,8 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 		t.Fatalf("tenant-delete: %v", perr)
 	}
 	noneBarged()
-	if !answered.Load() {
-		t.Fatal("no statement of the delete named the gate — the test did not see the key step ask for it")
+	if !keyStepSQL.listed.Load() || !keyStepSQL.answered.Load() {
+		t.Fatalf("seen on the delete's pool: the list of gates %v, a statement that names the gate %v, want both — the test did not see the key step ask for it", keyStepSQL.listed.Load(), keyStepSQL.answered.Load())
 	}
 	// The held batch's writer may stop before it asks again.
 	if n := refused.Load(); n < writers-1 {
@@ -249,6 +280,41 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 	}
 	t.Logf("8 overlapping writers: batches per writer %v when the key step had asked for the gate, %v in the end; the delete took %s",
 		asked, counts(), took.Round(time.Millisecond))
+}
+
+// keyStepTracer watches, on the delete's pool, the key step come to the gates
+// of the keys that go: it lists them and asks for the first.
+type keyStepTracer struct {
+	asks     func()                 // run as the first statement that names the gate goes out
+	listed   atomic.Bool            // the list has answered
+	between  atomic.Pointer[string] // the first statement after the list, if it does not name the gate
+	asked    atomic.Bool            // a statement that names the gate has gone out
+	answered atomic.Bool            // one that names it has answered
+}
+
+type keyStepTracerKey struct{}
+
+func (k *keyStepTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	var answers *atomic.Bool
+	switch {
+	case strings.Contains(d.SQL, "'ctx:request-key'"):
+		if k.asked.CompareAndSwap(false, true) {
+			k.asks()
+		}
+		answers = &k.answered
+	case k.asked.Load():
+	case k.listed.Load():
+		k.between.CompareAndSwap(nil, &d.SQL)
+	case d.SQL == store.PruneKeyDeleteGatesSQLForTest:
+		answers = &k.listed
+	}
+	return context.WithValue(ctx, keyStepTracerKey{}, answers)
+}
+
+func (k *keyStepTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if answers, _ := ctx.Value(keyStepTracerKey{}).(*atomic.Bool); answers != nil {
+		answers.Store(true)
+	}
 }
 
 // zzGatePool is a pool of n connections on dsn.
