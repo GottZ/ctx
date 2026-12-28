@@ -1461,7 +1461,9 @@ class LocalTarget:
         return to_wire(ack)
 
     def _cleanup(self, job: JobContext, *, discard_session: bool) -> list[dict]:
-        """Returns what needs a person (``{"step", "error"}``): the staging has the only copy of a file, and stays."""
+        """Returns what needs a person (``{"step", "error"}``): the staging has the only copy of a file, and stays. A
+        folder that Hermes may not use needs nobody for good: the error goes on, nothing is dropped, and the next try
+        ends it when the folder can be used again."""
         ctx = self._ctx(job.job_id)
         if discard_session and ctx.get("prepared") is not None:
             try:
@@ -1476,6 +1478,8 @@ class LocalTarget:
                 self._txn(job, restore=True).discard()
         except HandoverError as exc:
             staging = self.data_dir / "staging" / job.job_id
+            if exc.details.get("reason") == "permissions" and exc.details.get("needs_attention") is not True:
+                raise
             if exc.details.get("needs_attention") is True or self.ports.materialize.only_copies(staging):
                 attention.append({"step": "discard", "error": error_dict(exc)})
                 self.ledger.event(job.job_id, Role.TARGET, "needs_attention", attention[0], epoch=self._epoch(job))

@@ -101,6 +101,7 @@ SNAPSHOT_VERSION = 2
 STEP_DIR = "ws-steps"
 """Staging subdirectory of the transaction's durable step records (with ``quarantine/``, ``git-tmp/``,
 ``tree-backup/``)."""
+_NEW_FOLDER = (DestMode.FRESH, DestMode.NO_CHECKOUT)
 
 
 def _never() -> bool:
@@ -1085,11 +1086,14 @@ class WorkspaceTxn:
 
     def _fresh_landed(self, p: _Prepared) -> Path | None:
         """Where an earlier run of this fresh/extra step put the prepared directory or file (identity check at the
-        destination and the fallback), or None."""
+        destination and the fallback), or None. ``PermissionError`` when nobody can say so."""
         fallback = getattr(p.state, "fallback", None)
         for cand in (p.final, p.dest, fallback):
-            if cand is not None and _same(Path(cand), p.ident):
-                return Path(cand)
+            if cand is not None:
+                with companions.gone():
+                    st = os.lstat(cand)
+                    if (st.st_dev, st.st_ino) == p.ident:
+                        return Path(cand)
         return None
 
     @staticmethod
@@ -1099,10 +1103,14 @@ class WorkspaceTxn:
 
     def _forward(self, p: _Prepared) -> Callable[[], None]:
         def run() -> None:
+            with filetree.kept_out(p.dest.parent if p.mode in _NEW_FOLDER else p.dest):
+                put()
+
+        def put() -> None:
             final: Path | None = None
-            if p.kind in ("git", "tree") and p.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
+            if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
                 partial = getattr(p.state, "partial", None)
-                if p.ident is not None and partial is not None and not os.path.lexists(partial):
+                if p.ident is not None and partial is not None and companions.stamp(partial) is None:
                     final = self._fresh_landed(p)  # resumed: the rename happened in a process that died
                     if final is None:
                         raise ConflictError(
@@ -1148,7 +1156,7 @@ class WorkspaceTxn:
 
     def _extra_forward(self, p: _Prepared) -> Path:
         temp: Path = p.state
-        if not os.path.lexists(temp):
+        if companions.stamp(temp) is None:
             if _same(p.dest, p.ident) or (p.ident is None and self._ours_by_content(p, p.dest)):
                 return p.dest  # linked and the temp name removed by a process that died
             raise ConflictError("the file the handover had prepared is gone", kind="partial_missing", path=str(temp))
@@ -1198,16 +1206,15 @@ class WorkspaceTxn:
     def _inverse(self, p: _Prepared) -> Callable[[], None]:
         def run() -> None:
             final = p.final or p.dest
-            if p.kind in ("git", "tree") and p.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
-                landed = self._fresh_landed(p) if p.ident is not None else final
-                if landed is None and p.kind == "tree":  # it is gone, or nobody can say so
-                    filetree.refuse_closed(replace(p.state, dest=final))
-                if landed is not None:
-                    final = landed
-                    if p.kind == "git":
-                        gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item)
-                    else:
-                        filetree.rollback(replace(p.state, dest=final))
+            if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
+                with filetree.kept_out(final.parent, undo=True):
+                    landed = self._fresh_landed(p) if p.ident is not None else final
+                    if landed is not None:
+                        final = landed
+                        if p.kind == "git":
+                            gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item)
+                        else:
+                            filetree.rollback(replace(p.state, dest=final))
             elif p.kind == "git":
                 # a rollback that was itself interrupted resets (partial); a first one merges, and resets what git
                 # refuses to merge. Neither overwrites what someone changed in the repository since the forward step
@@ -1427,7 +1434,8 @@ class WorkspaceTxn:
         """Drop everything prepared and not committed (partials, staged files, quarantines, created parents) — also
         what a PREPARE that was cut short left without a snapshot naming it (``_drop_recorded``). ``ConflictError``
         (``needs_attention``) while the staging holds the only copy of a file of the destination: the caller keeps
-        it."""
+        it. When permissions keep it from looking, the error says so (``reason`` ``permissions``), and the caller tries
+        again."""
         for p in reversed(self.items):
             if p.committed:
                 continue
@@ -1436,12 +1444,13 @@ class WorkspaceTxn:
                     raise gitapply.half_done(p.state)
                 gitapply.discard(self.git, p.state)
             elif p.kind == "tree":
-                filetree.discard(p.state)
+                filetree.discard(p.state, undo=None)
             elif p.state is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(p.state)
             self._remove_dirs(p.created_parents)
-        self._drop_recorded()
+        with filetree.kept_out(self.staging):
+            self._drop_recorded()
         for sub in ("quarantine", "git-tmp", "tree-backup", STEP_DIR):
             shutil.rmtree(self.staging / sub, ignore_errors=True)
         self.journal("done", "discard", {})

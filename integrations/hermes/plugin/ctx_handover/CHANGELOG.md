@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.22
+
+- **A repository that went to a new folder, and that Hermes cannot get to when the handover is taken back, is named**,
+  like a project without git: the message says which folder it is, and to correct its permissions. The repository stayed
+  there without a word when a folder above it may not be entered, and the undo ended with the error of the system
+  (`PermissionError`) when the folder it is in may not be changed. A new folder that was closed for a moment only is
+  named too, with git and without.
+- **A folder that is open again by the time the undo stops does not end it with the error of the system.** Nothing shows
+  then what it was. The message names the file and says to try again. Nothing was lost by that, and the next try goes on
+  from there, as before.
+- **When Hermes may not use a folder while a handover puts its files there, or drops what it had only prepared, the
+  message names the folder and what to do.** That was the error of the system, or the message said that the copy the
+  handover had prepared is gone, or that the destination has appeared meanwhile. What was moved goes back, as before. A
+  handover that could not be cancelled or taken back for that reason ends by itself at a later try, when the folder can
+  be used again.
+- **Files from before go back before anything of a stopped return is dropped**, also when the folder of the backups
+  could not be entered for a moment while they went back. They counted as gone then, and could go with the rest.
+- **The message names what has to be changed.** A file that cannot be read is named also when a folder further up may not
+  be changed, and with the folder it is in when both can be the reason. The message named the folder first, and the file
+  only at the next try.
+
 ## 0.1.21
 
 - **Taking a return back says what to do when the permissions of a file or a folder hold it up**, in a folder without

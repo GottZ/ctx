@@ -309,10 +309,19 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   from there, and cannot be read (a backup, or the log of a database that was the same on both machines and goes along
   with its database), and a folder of the project or of the backups that Hermes may not read, change or enter, or one
   above them that it may not enter. The message names the one or the other: make the file readable, or correct the
-  permissions of the folder, then try again. Nothing is lost, and the next try goes on from there. A project that went to
-  a new folder is named like that too when a folder above it may not be entered, or the one it is in not be changed.
+  permissions of the folder, then try again. It names both when both can be the reason. Nothing is lost, and the next try
+  goes on from there. When the folder is open again by the time the undo stops, nothing shows what it was: the message
+  names the file and says to try again. When it says so at every try, another program has the file open, or a rule of
+  the system keeps Hermes from it. A project that went to a new folder, a repository too, is named like that when a
+  folder above it may not be entered, or the one it is in not be changed.
   When all is back and only a copy the handover had made for itself (`.notes.txt.ctxh-…`) cannot be deleted, the undo
   ends, and a warning names it.
+  The same message comes when Hermes may not use a folder while the files are put there, or while a handover that was only
+  prepared is dropped. Such a handover is not over until it is dropped: it ends by itself at a later try, when the folder
+  can be used again. One thing is not named: what the handover had only prepared (`.notes.txt.ctxh-…`, or a hidden folder
+  `.ctxh-…` beside the new one) stays when its folder may be read and not changed at that moment, or, for a new folder,
+  not be entered. Delete it then. In a repository that was there before, git works on the files and says itself what it
+  could not do, and taking a return back there can still end with the error of the system.
   The undo reads what came before it takes it from its place, and once more when the files from before are back. A file
   somebody has changed in between is kept, also when its size and its time are the same, and so is one that cannot be
   read by then. The message says where it lies, at every try: move it away and try again.
@@ -326,7 +335,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   it. Two changes are not noticed: one made in place after the plugin has read the file and before it takes it away, when
   the size and the time are the same after that, and any change in the last instant before the file goes. When Hermes was
   stopped at the moment the file got its place, and you replaced it before the handover went on, the handover fails and
-  says that a file appeared at the destination: yours stays.
+  says that a file appeared at the destination: yours stays. When its folder may not be changed any more at just that
+  moment, the handover fails and names the folder, and the file stays there: delete it if you do not want it.
 - **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
   in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
   `.app.db.ctxh-part`, `..app.db.ctxh-copy.ctxh-part` and `..app.db.ctxh-moved.ctxh-part`. In a folder without git every

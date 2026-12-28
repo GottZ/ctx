@@ -194,6 +194,22 @@ def gone() -> Iterator[None]:
             raise
 
 
+def is_folder(path: str | bytes | os.PathLike) -> bool:
+    """No link to one. It is not gone when a folder above it may not be entered: ``PermissionError``."""
+    with gone():
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    return False
+
+
+def make_folders(path: str | bytes | os.PathLike, mode: int = 0o777) -> None:
+    """``os.makedirs`` takes one that is there for a file when it may not look at it by then: ``PermissionError``."""
+    try:
+        os.makedirs(path, mode, exist_ok=True)
+    except FileExistsError:
+        if not stat.S_ISDIR(os.stat(path).st_mode):
+            raise
+
+
 def stamp(path: str | bytes | os.PathLike) -> Stamp | None:
     """Size, time and inode of a file; None when there is none (``gone``): a program has just ended its transaction."""
     with gone():

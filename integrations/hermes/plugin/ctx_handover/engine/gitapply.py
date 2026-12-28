@@ -2244,6 +2244,8 @@ def commit_fresh(state: GitApplyState) -> Path:
     except OSError as exc:
         if exc.errno not in _APPEARED or state.fallback is None:
             os.chmod(state.partial, 0o700)
+            if exc.errno == errno.EACCES:  # the caller says what it is (``filetree.kept_out``)
+                raise
             raise ConflictError(
                 "the destination folder appeared while the handover was putting the copy in place",
                 kind="dest_appeared",
@@ -2253,6 +2255,8 @@ def commit_fresh(state: GitApplyState) -> Path:
         _rename_dir(state.partial, state.fallback)
     except OSError as exc:
         os.chmod(state.partial, 0o700)
+        if exc.errno == errno.EACCES:
+            raise
         raise ConflictError(
             "the alternative folder for the copy exists too", kind="dest_appeared", path=str(state.fallback)
         ) from exc
@@ -3471,7 +3475,7 @@ def rollback(
     belongs to what lies at the place now: that database stays with it. The inverse takes databases away and puts them
     back itself (``_give_back``), so that it can tell for one that is opened meanwhile too."""
     if state.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
-        if state.partial is not None and not state.partial.exists() and state.dest.is_dir():
+        if state.partial is not None and companions.stamp(state.partial) is None and companions.is_folder(state.dest):
             os.rename(state.dest, state.partial)
             os.chmod(state.partial, 0o700)
         return None
