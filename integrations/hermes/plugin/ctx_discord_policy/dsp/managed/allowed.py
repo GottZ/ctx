@@ -36,6 +36,8 @@ empty value at a key whose default is no block takes the place of that default. 
   escapes the reading key by key;
 * at a deliberately unclassified key (:data:`UNCLASSIFIED_KNOWN`) an empty value is no finding only where it leaves
   Hermes' own default standing or Hermes has none (:func:`_as_absent`);
+* a mapping that holds a key is no empty value, also where the key holds nothing: at a key left to the operator whose
+  default is no block it is a finding, and a rule that looks at values looks at it whole;
 * at every other key no rule reads, a finding, as any value there.
 
 The source references (``file:line``) are to Hermes main ``1c995639`` unless a rule's comment names a later
@@ -43,7 +45,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0, 1.1.1 and main up to 03c5a0cdb689).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to d59eeca537cb).
 """
 
 from __future__ import annotations
@@ -873,9 +875,9 @@ RULES += _rules(LOCKED, "skills.config", "more skill sources, or host paths and 
 # 0.23.2 under tools/transcription_*.py and tools/tts_*.py). A rule per provider allowed each block whole before, and
 # with it keys Hermes reads there and does not list in its DEFAULT_CONFIG, so no drift test names them: addresses that
 # take the place of the provider's (the member's audio, or the text of an answer, and the profile's key go there), and
-# files and folders of the host. Those are left to the operator (UNCLASSIFIED_KNOWN below); the keys that choose model,
-# voice, language and quality, and the profile's own key for the provider, are allowed here. A key Hermes adds is a
-# finding until it is read.
+# files and folders of the host. Those are left to the operator (UNCLASSIFIED_KNOWN below), as is the text that can stand
+# in place of such a file (``tts.gemini.style``, Hermes main 822cddc67528); the keys that choose model, voice, language and
+# quality, and the profile's own key for the provider, are allowed here. A key Hermes adds is a finding until it is read.
 RULES += _rules(ALLOWED, _under("stt", "enabled echo_transcripts language streaming cloud_trim_silence "
                                        "cloud_trim_threshold_db cloud_trim_keep_ms"),
                 f"{_N}: settings of Hermes' own speech-to-text providers", "speech/transcription/transcriber.py:86-98")
@@ -1157,6 +1159,8 @@ UNCLASSIFIED_KNOWN: dict[str, str] = {
     "tts.gemini.persona_prompt_file": "a file of the host, read whole for each spoken answer: its text goes to Google's "
                                       "speech model (and, with audio_tags, to the auxiliary model that rewrites what is "
                                       "spoken)",
+    # speech/synthesis/providers.py:_generate_gemini_tts (main d59eeca537cb)
+    "tts.gemini.style": "a text on how spoken answers sound, in place of the one in persona_prompt_file",
     # speech/synthesis/local.py:62-71, neutts_synth.py:40-64
     "tts.neutts.ref_audio": "a file of the host: the recording whose voice spoken answers imitate",
     "tts.neutts.ref_text": "a file of the host, read whole for each spoken answer: the words of the reference recording",
@@ -1268,12 +1272,17 @@ def rules_for(platforms: Iterable[str] = ()) -> Rules:
 _KNOWN_DEPTH = max(len(split(key)) for key in UNCLASSIFIED_KNOWN)
 
 
-def _known(path: Path_) -> Optional[str]:
+def _known_key(path: Path_) -> Optional[Path_]:
+    """The key of :data:`UNCLASSIFIED_KNOWN` at or above ``path``."""
     for size in range(min(len(path), _KNOWN_DEPTH), 0, -1):
-        why = UNCLASSIFIED_KNOWN.get(dotted(path[:size]))
-        if why is not None:
-            return why
+        if dotted(path[:size]) in UNCLASSIFIED_KNOWN:
+            return path[:size]
     return None
+
+
+def _known(path: Path_) -> Optional[str]:
+    key = _known_key(path)
+    return UNCLASSIFIED_KNOWN[dotted(key)] if key is not None else None
 
 
 def classify(path: str, *, platforms: Iterable[str] = ()) -> str:
@@ -1448,32 +1457,64 @@ def env_findings(values: Mapping[str, str], *, context: EnvContext = EnvContext(
 # prompt, a personality) can carry a credential of the .env to the model, which may repeat it to a member.
 ENV_REF = re.compile(r"\$\{[^}]+\}")
 # Where a reference is what operators write and its value never reaches a turn's text: the whole value of a
-# provider's key or address, and any header sent to a provider.
+# provider's key or address, and any header sent to a provider, in the entry of a provider or of a route to one. By the
+# place, not by the name alone: a key ``api_key`` in a mapping at any other key is part of that key's value, and one in
+# ``extra_headers`` is a header.
 ENV_REF_FIELDS = frozenset({"api_key", "base_url"})
-ENV_REF_SECTIONS = frozenset({"extra_headers"})
+ENV_REF_HEADERS = "extra_headers"
+# The entries: Hermes' own two lists (``hermes_cli/config_secret_refs.py:_credential_blocks``,
+# ``gateway/session_policy_credentials.py:_route_owner``, main d59eeca537cb, the first one the same on 0.23.2), an entry of
+# ``custom_providers`` and of the fallbacks also as the one mapping there, the blocks of its own speech providers and live
+# engines, and ``image_gen.<provider>``.
+PROVIDER_ENTRIES: tuple[Path_, ...] = tuple(split(path) for path in (
+    "model model.aliases.* model_aliases.* providers.* custom_providers custom_providers.* fallback_providers "
+    "fallback_providers.* fallback_model fallback_model.* delegation auxiliary.* auxiliary.*.fallback_chain.* image_gen.* "
+    "video_gen.* voice.gpt_live voice.grok_live voice.gemini_live voice.elevenlabs_live "
+    + _under("stt", " ".join(sorted(STT_PROVIDERS))) + " " + _under("tts", " ".join(sorted(TTS_PROVIDERS)))).split())
 
 
-def env_ref_findings(config: Any) -> list[Finding]:
-    """A finding for every string value of ``config`` that holds a ``${...}`` reference outside a provider's key or
-    address (the whole value of an ``api_key``/``base_url``) and outside ``extra_headers``. Never shows the value."""
+def _provider_entry_at(path: Path_, defaults: Optional[Mapping[str, Any]]) -> bool:
+    """Whether Hermes reads the node ``path`` as the entry of a provider, or of a route to one (:data:`PROVIDER_ENTRIES`).
+    Not, where a ``*`` of the list stands for a key that holds one value or a list by its ``defaults``
+    (``auxiliary.stream_only_base_urls``)."""
+    if not any(_matches(entry, path, True) for entry in PROVIDER_ENTRIES):
+        return False
+    node: Any = defaults
+    for key in path:
+        node = node.get(key) if isinstance(node, Mapping) else None
+    return len(path) == 1 or node is None or isinstance(node, Mapping)
+
+
+def env_ref_findings(config: Any, defaults: Optional[Mapping[str, Any]] = None) -> list[Finding]:
+    """A finding for every string value of ``config`` that holds a ``${...}`` reference anywhere but in the entry of a
+    provider (:data:`PROVIDER_ENTRIES`): there the whole value of its ``api_key`` or ``base_url`` may be one, and a header
+    in its ``extra_headers`` may hold one. ``defaults``: the running Hermes' own. Never shows the value."""
     out: list[Finding] = []
 
-    def walk(path: Path_, value: Any, headers: bool) -> None:
+    def may_hold_one(path: Path_, value: str) -> bool:
+        # the headers first, all of them as one value or one by its name: a header may be called ``api_key``, ``base_url`` or
+        # ``extra_headers`` too, and is not that field of the entry then
+        if any(path[-size:][:1] == (ENV_REF_HEADERS,) and _provider_entry_at(path[:-size], defaults) for size in (1, 2)):
+            return True
+        whole = bool(path) and path[-1] in ENV_REF_FIELDS and bool(ENV_REF.fullmatch(value.strip()))
+        return whole and _provider_entry_at(path[:-1], defaults)
+
+    def walk(path: Path_, value: Any) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
-                walk(path + (str(key),), item, headers or str(key) in ENV_REF_SECTIONS)
+                walk(path + (str(key),), item)
         elif isinstance(value, list):
             for index, item in enumerate(value):
-                walk(path + (str(index),), item, headers)
-        elif isinstance(value, str) and ENV_REF.search(value) and not headers \
-                and not (path and path[-1] in ENV_REF_FIELDS and ENV_REF.fullmatch(value.strip())):
+                walk(path + (str(index),), item)
+        elif isinstance(value, str) and ENV_REF.search(value) and not may_hold_one(path, value):
             out.append(Finding(dotted(path), LOCKED,
                                f"{dotted(path)} holds a ${{...}} reference: Hermes replaces it with a value of the "
                                "profile's .env or environment when it loads the file, so the check cannot see the "
                                "value it uses, and text that reaches a member's turn could carry a credential (only "
-                               "a provider's api_key or base_url may be one reference as a whole)", path))
+                               "a provider's api_key or base_url, in that provider's entry, may be one reference as "
+                               "a whole)", path))
 
-    walk((), config, False)
+    walk((), config)
     return out
 
 
@@ -1528,13 +1569,20 @@ def _as_absent(path: Path_, value: Any, defaults: Optional[Mapping[str, Any]]) -
     its own merge of a profile's file over ``defaults`` (its ``DEFAULT_CONFIG``; ``hermes_cli/config.py:_deep_merge``):
     null or ``{}`` over a block of defaults leaves the block standing, and where Hermes has no default, or an empty one,
     nothing is set either way. Any other empty value takes the place of the default (``security.redact_secrets: ""``
-    is falsy where the default is true). Not, where Hermes cannot say its defaults (None)."""
+    is falsy where the default is true). Not, where Hermes cannot say its defaults (None).
+
+    ``path`` can lead below the key the operator has (into a mapping the file holds there). That is looked at key by key
+    only where the default is a block of settings: at a key with another default, or with none, the mapping is itself the
+    value, set and not empty whatever its keys hold."""
     node: Any = defaults
     if node is None:
         return False
-    for key in path:
-        if not isinstance(node, Mapping) or key not in node:
-            return True
+    itself = path == _known_key(path)
+    for size, key in enumerate(path, 1):
+        if not isinstance(node, Mapping):
+            return itself
+        if key not in node:
+            return itself or (size == len(path) and bool(node))
         node = node[key]
     if isinstance(node, Mapping) and node:
         return value is None or value == {}
@@ -1600,6 +1648,13 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     out: list[Finding] = []
     seen_required: set[Path_] = set()
 
+    def look_at(rule: Rule, path: Path_, value: Any) -> None:
+        why = rule.refuse(path, value, context) if rule.refuse is not None else None
+        if why:
+            text = f"{dotted(path)} {why}" if why.startswith(("is ", "has ", "names ")) \
+                else f"{dotted(path)} is {_shown(value)}: {why}"
+            out.append(Finding(dotted(path), LOCKED, text, path))
+
     def visit(path: Path_, value: Any) -> None:
         if path in REQUIRED_VALUES:
             seen_required.add(path)
@@ -1623,8 +1678,11 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         # A mapping is a block of settings, read key by key, except below a locked rule where Hermes reads one value
         # (a switch, a text, a number, a list): there it is that value, read whole like a list (``Rule.blocks``).
         if isinstance(value, dict) and value and (rule is None or rule.cls != LOCKED or rule.reads_block_at(path)):
+            before = len(out)
             for key, item in value.items():
                 visit(path + (plain_key(key),), item)          # a key that is no text stays marked (NotText)
+            if len(out) == before and rule is not None and rule.refuse is not None and not rule.refuse_empty:
+                look_at(rule, path, value)      # nothing in it is a finding, but the mapping can be the value there
             return
         if rules.read_key_by_key(path, rule):
             if value is not None and value != {}:
@@ -1656,11 +1714,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
                 out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set{how}: {rule.why}", path))
             return
         if rule.refuse is not None and (rule.refuse_empty or not empty(value)):
-            why = rule.refuse(path, value, context)
-            if why:
-                text = f"{dotted(path)} {why}" if why.startswith(("is ", "has ", "names ")) \
-                    else f"{dotted(path)} is {_shown(value)}: {why}"
-                out.append(Finding(dotted(path), LOCKED, text, path))
+            look_at(rule, path, value)
 
     if not isinstance(config, Mapping):
         return [Finding("", REQUIRED, "the configuration is not a mapping")]
@@ -1669,7 +1723,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     # A ${...} reference is locked; where the path is not classified as well, the locked reason is the one that
     # counts (an entry for the path would not open it), so that is the finding. One key of the file is one path of keys:
     # the text of another can be the same (:func:`dotted`).
-    refs = env_ref_findings(config)
+    refs = env_ref_findings(config, context.defaults)
     referenced = {f.keys for f in refs}
     out = [f for f in out if not (f.kind == UNCLASSIFIED and f.keys in referenced)]
     seen = {f.keys for f in out}

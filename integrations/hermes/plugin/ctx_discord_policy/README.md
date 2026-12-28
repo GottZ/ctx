@@ -80,8 +80,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   without its credentials, and those stay locked in the `.env`) in `plugins.enabled`, unless it is one of the other
   plugins Hermes installs into every profile by default and `plugins.disabled` names it too (below); and a `${VAR}`
   reference
-  anywhere but as the whole value of a provider's
-  `api_key` or `base_url` or in `extra_headers` (Hermes replaces it with a value of the `.env` when it loads the
+  anywhere but as the whole value of the
+  `api_key` or `base_url` or in the `extra_headers` of a provider's entry (`model`, `providers.<name>`, `auxiliary.<task>`,
+  `tts.openai`, ...; a key of that name in a mapping at another setting is none) (Hermes replaces it with a value of the `.env` when it loads the
   file: the check could not see the value Hermes uses, and free text such as a system prompt would hand a
   credential to the model);
 - **the same holds for the configuration as Hermes loads it**: the administrator's managed overlay
@@ -114,7 +115,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each. An empty value
   (`null`, `""`, `[]`, `{}`) counts there like any other: Hermes puts it in place of the key's default (it ignores only
   `null` over a block of settings, and `{}` changes nothing in one). At a key the list leaves to you on purpose an empty
-  value passes where it leaves Hermes' own default standing. A block whose keys the list reads one by one (`agent`,
+  value passes where it leaves Hermes' own default standing. A mapping with a key in it is no empty value there, also where
+  the key holds nothing, unless the default is a block of settings, whose keys are looked at one by one. A block whose keys the list reads one by one (`agent`,
   `stt`, `stt.openai`, `voice.grok_live`, ...) may only be a block of settings, `{}` or `null`: any other value there
   takes the place of all its defaults, and no entry opens it;
 - **the blocks of Hermes' own speech providers are read key by key**: what chooses model, voice, language and quality,
@@ -122,7 +124,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   in place of the provider's, where the audio members send, or the text of a spoken answer, and the profile's key go
   (`stt.<provider>.base_url`, `tts.<provider>.base_url`, `tts.xai.streaming_url`, `tts.elevenlabs.wss_url`), and a file
   or folder of the host (`tts.gemini.persona_prompt_file`, `tts.neutts.ref_audio`, `tts.neutts.ref_text`,
-  `tts.piper.voices_dir`). In the `.env` a name Hermes files as a model provider's endpoint (`GEMINI_BASE_URL`,
+  `tts.piper.voices_dir`), and the text that can stand in place of the first of these files (`tts.gemini.style`; empty, it
+  passes). In the `.env` a name Hermes files as a model provider's endpoint (`GEMINI_BASE_URL`,
   `DEEPINFRA_BASE_URL`, `XAI_BASE_URL`) passes as before (below), also where Hermes' speech code reads it too;
 - **its model provider is one that answers there**: since Hermes 1.0.0 Google (`gemini`, `google`, ...) is a plugin
   Hermes installs into every new profile, and no plugin that brings a model provider runs in a member profile (below),
