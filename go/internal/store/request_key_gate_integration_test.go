@@ -97,7 +97,10 @@ func TestRequestKeyGateMakesNoMultiXact(t *testing.T) {
 // exclusive one. One batch stands at its COMMIT, so the key step has a holder
 // to wait for as long as the test looks: the other seven write on beside that
 // holder, and from the key step's request on each of them ends the batch it
-// is in and queues behind the request. Then the held batch commits, and the
+// is in and queues behind the request. That request is the first statement by
+// which the key step asks for the gate: one that answers beside the held batch
+// did not wait but gave up (a try, a lock timeout), and until the key step
+// asks again the writers go on past it. Then the held batch commits, and the
 // delete ends. What is compared is who got the gate after whom; how long a
 // batch takes, and with it the key step's wait, depends on the host.
 func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
@@ -106,6 +109,10 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 	ctx := testdb.HangGuard(t)
 	tenantID, scopes, raw := pruneWritersTenant(t, f, "gst", 3)
 	pool := zzGatePool(t, f.dsn, 16)
+	// Set once the delete's first statement that names the gate has answered.
+	// Opened before the held pool, so closed after the held batch is let go.
+	var answered atomic.Bool
+	deletes := mkTracedPool(t, f.pool, &afterStatement{sql: "'ctx:request-key'", do: func() { answered.Store(true) }})
 	held, hold := testdb.HoldCommitPool(t, f.dsn, func(sql string) bool { return strings.Contains(sql, "INSERT INTO context_blocks") })
 	rctx, ar := gateAuth(t, pool, raw)
 	stop := make(chan struct{})
@@ -156,9 +163,18 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 	pruned := make(chan error, 1)
 	await := func(step string, done func() bool) {
 		t.Helper()
-		for !done() {
+		for {
+			ok := done()
 			if msg := failed.Load(); msg != nil {
 				t.Fatalf("until %s: a writer failed: %v", step, msg)
+			}
+			// Read after done: a request seen in the queue that is not the
+			// key step's first was sent after the first had answered.
+			if answered.Load() {
+				t.Fatalf("until %s: the key step's first statement on the gate answered beside a batch that holds it — the key step did not queue, and the writers go on past it", step)
+			}
+			if ok {
+				return
 			}
 			select {
 			case err := <-pruned:
@@ -180,7 +196,7 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 		return true
 	})
 	start := time.Now()
-	go func() { pruned <- store.PruneTenant(ctx, f.pool, tenantID, store.AuditStamp{}) }()
+	go func() { pruned <- store.PruneTenant(ctx, deletes, tenantID, store.AuditStamp{}) }()
 	// The queue of the key's gate: the key step's request, the writers'.
 	queue := func() (keyStep, shared int) {
 		t.Helper()
@@ -221,6 +237,9 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 		t.Fatalf("tenant-delete: %v", perr)
 	}
 	noneBarged()
+	if !answered.Load() {
+		t.Fatal("no statement of the delete named the gate — the test did not see the key step ask for it")
+	}
 	// The held batch's writer may stop before it asks again.
 	if n := refused.Load(); n < writers-1 {
 		t.Fatalf("%d writers refused, want the %d that queued behind the key step", n, writers-1)
