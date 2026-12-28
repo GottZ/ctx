@@ -108,7 +108,7 @@ func TestParseTemporalResponseKeepsATimeAndDropsAGuess(t *testing.T) {
 			spanOf("letzte Woche", "2026-12-21", "2026-12-27"), spanOf("last week's", "2026-12-21", "2026-12-27"), spanOf("in den letzten Wochen", "2026-12-21", "2026-12-28"),
 			spanOf("nächste Arbeitswoche", "2027-01-04", "2027-01-10"), spanOf("letztes Wochenende", "2026-12-26", "2026-12-27"), spanOf("next weekend", "2027-01-02", "2027-01-03"),
 			spanOf("letzten Tagen", "2026-12-21", "2026-12-28"), spanOf("die letzten Tage", "2026-12-21", "2026-12-28"), spanOf("the last few days", "2026-12-25", "2026-12-28"),
-			spanOf("letzten Feiertag", "2026-12-26", ""), spanOf("die letzten Feiertage", "2026-12-24", "2026-12-26"), spanOf("next bank holiday", "2027-01-01", ""),
+			spanOf("letzten Feiertag", "2026-12-26", ""), spanOf("die letzten Feiertage", "2026-12-21", "2026-12-27"), spanOf("des letzten Arbeitstages", "2026-12-24", ""), spanOf("next bank holiday", "2027-01-01", ""),
 			spanOf("am letzten Arbeitstag", "2026-12-24", ""), spanOf("letzte Nacht", "2026-12-27", ""), spanOf("last night", "2026-12-27", ""),
 			spanOf("last evening", "2026-12-27", ""), spanOf("last hour", "2026-12-28", ""), spanOf("letzte Stunde", "2026-12-28", ""),
 			spanOf("letzten Freitag", "2026-12-25", ""), spanOf("last Friday's", "2026-12-25", ""), spanOf("next Friday", "2027-01-01", ""), spanOf("letzten Montagabend", "2026-12-21", ""),
@@ -131,6 +131,8 @@ func TestParseTemporalResponseKeepsATimeAndDropsAGuess(t *testing.T) {
 		// A feast within a week of the day asked on, the rules' own and others.
 		{now: "2026-04-08", d: []TemporalDate{spanOf("letzte Ostern", "2026-04-05", ""), spanOf("last Easter", "2026-04-05", "2026-04-05"), spanOf("last Good Friday", "2026-04-03", "")}},
 		{now: "2026-11-30", d: []TemporalDate{spanOf("last Thanksgiving", "2026-11-26", ""), spanOf("letzten Advent", "2026-11-29", "")}},
+		{now: "2026-08-31", d: []TemporalDate{spanOf("next fall", "2026-09-01", ""), spanOf("next autumn", "2026-09-01", "")}},
+		{now: "2026-08-31", drop: true, d: []TemporalDate{spanOf("beim letzten Fall", "2026-08-30", "")}},
 		{now: wednesday, d: []TemporalDate{
 			spanOf("last xmas", "2025-12-25", ""), spanOf("Last Easter", "2025-04-20", ""), spanOf("Thanksgiving", "2026-11-26", ""), spanOf("last May", "2026-05-01", "2026-05-31"),
 			spanOf("a fortnight ago", "2026-09-30", ""), spanOf("Mo früh", "2026-10-19", ""), spanOf("Übernächste Woche", "2026-10-26", "2026-11-01"),

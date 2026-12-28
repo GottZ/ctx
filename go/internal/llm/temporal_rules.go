@@ -6114,14 +6114,18 @@ var reTimeUnitEnd = regexp.MustCompile(`(?:` + timeUnits + `)$`)
 
 // timeWord reports whether w, a word in lower case, names a time or a unit of
 // one: a day, a part of it, a week, a feast, a month, a quarter, a season or a
-// year, in a German compound, too ("monatsende", "jahreswechsel"). The plural
-// "tage" counts as a word of its own only: "outage" and "stage" end with it.
+// year, in a German compound, too ("monatsende", "jahreswechsel"), but none
+// of notDays.
 func timeWord(w string) bool {
 	_, part := dayPartHours[w]
-	unit := reTimeUnitEnd.FindString(w)
 	return part || dayKeywords[w] || dateWord(w) || feasts[w] || longPeriod(w) || strings.Contains(w, "woche") ||
-		unit != "" && (unit == w || unit != "tage" && unit != "tages")
+		reTimeUnitEnd.MatchString(w) && !notDays[w]
 }
+
+// notDays are things that end like the days of a German compound do
+// ("Arbeitstage", "Feiertages").
+var notDays = toWordSet("outage", "outages", "stage", "stages", "shortage", "shortages", "percentage", "advantage", "advantages", "voltage",
+	"etage", "montage", "reportage")
 
 // longPeriod reports whether w, a timeWord, names a month or more.
 func longPeriod(w string) bool {

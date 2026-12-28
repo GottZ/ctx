@@ -90,8 +90,9 @@ func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
 		{name: "whole, the dates twice", raw: `{` + dates + `,` + other + `,"query":"was"}`, want: "2026-12-28"},
 		{name: "whole, a number for the question", raw: `{` + dates + `,"query":5}`, want: "2026-12-26"},
 
-		{name: "an escape JSON does not have, in the question", raw: `{` + dates + `,"query":"siehe C:\Daten"}`, want: "2026-12-26"},
-		{name: "an escape JSON does not have, in the question, and a cut behind it", raw: `{` + dates + `,"query":"siehe C:\Daten auf`, want: "2026-12-26"},
+		{name: "an escape JSON does not have, in the question", raw: `{` + dates + `,"query":"siehe C:\Daten"}`, want: unread},
+		{name: "such an escape, then the dates again", raw: `{` + dates + `,"query":"siehe C:\Daten","dates":[],"note":"cut`, want: unread},
+		{name: "an escape JSON does not have, in the question, and a cut behind it", raw: `{` + dates + `,"query":"siehe C:\Daten auf`, want: unread},
 
 		// A list closed too early is not all of the dates, and an object with
 		// something behind it may be one the model quotes.
@@ -99,6 +100,7 @@ func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
 		{name: "a second answer behind the first", raw: `{` + dates + `,"query":"was"}{` + other + `,"query":"was"}`, want: unread},
 		{name: "a quoted object, then the answer, cut", raw: `{` + dates + `} was in the question. {` + other + `,"query":"wa`, want: unread},
 		{name: "the list closed behind the first entry", raw: `{"dates":[` + day + `],{"ref":"morgen","date":"2026-12-28"}],"query":"was"}`, want: unread},
+		{name: "the list closed behind the first entry, cut there", raw: `{"dates":[` + day + `],{`, want: unread},
 		{name: "text behind the list", raw: `{` + dates + ` and so on`, want: unread},
 		{name: "a bracket too many behind the list", raw: `{` + dates + `],"query":"was"}`, want: unread},
 		{name: "a fenced object in the question", raw: "{" + dates + ",\"query\":\"was tut ```{\\\"a\\\":1}``` seit", want: "2026-12-26"},

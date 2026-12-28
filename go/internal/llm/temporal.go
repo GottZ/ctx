@@ -385,25 +385,24 @@ func parseTemporalResponse(raw, query string, now time.Time) (*TemporalResult, e
 // start and reports the dates only when their field is closed: an answer that
 // ends in them would lose some of them unseen, so it yields none. Neither does
 // one that states them twice, since a cut answer does not show which count,
-// nor one whose object breaks off otherwise than in a field nothing reads or
-// at the end of the answer: "[A],B]" lists more than A, and an object with
-// text behind it may be one the model quotes from the question.
+// nor one that is wrong behind them instead of over: "[A],B]" lists more than
+// A, and an object with text behind it may be one the model quotes from the
+// question.
 func closedDates(answer string) (dates []TemporalDate, closed bool) {
-	text := StripJSONFence(answer)
-	dec := json.NewDecoder(strings.NewReader(text))
+	dec := json.NewDecoder(strings.NewReader(StripJSONFence(answer)))
 	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
 		return nil, false
 	}
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
-			return dates, closed && endsWith(text, err)
+			return dates, closed && endsWith(err)
 		}
 		// json.Unmarshal takes a key in any case, too.
 		if name, _ := key.(string); !strings.EqualFold(name, "dates") {
 			var unread json.RawMessage
-			if dec.Decode(&unread) != nil {
-				return dates, closed
+			if err := dec.Decode(&unread); err != nil {
+				return dates, closed && endsWith(err)
 			}
 			continue
 		}
@@ -413,7 +412,7 @@ func closedDates(answer string) (dates []TemporalDate, closed bool) {
 		closed = true
 	}
 	if _, err := dec.Token(); err != nil {
-		return dates, closed && endsWith(text, err)
+		return dates, closed && endsWith(err)
 	}
 	// The object is whole: what json.Unmarshal refused is a field nothing
 	// reads, or what stands behind the object.
@@ -421,11 +420,12 @@ func closedDates(answer string) (dates []TemporalDate, closed bool) {
 	return dates, closed && errors.Is(err, io.EOF)
 }
 
-// endsWith reports whether err, of a json.Decoder that reads text, says that
-// text is over, not that something in it is wrong.
-func endsWith(text string, err error) bool {
+// endsWith reports whether err, of a json.Decoder, says that its input is over,
+// not that something in it is wrong. The decoder has no value of its own for an
+// end between two tokens, only the text of a json.SyntaxError.
+func endsWith(err error) bool {
 	var syntax *json.SyntaxError
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntax) && syntax.Offset >= int64(len(text))
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntax) && syntax.Error() == "unexpected end of JSON input"
 }
 
 // datedReferences are the entries of the model's answer that name a day, in
@@ -498,11 +498,12 @@ func directsAThing(d TemporalDate) bool {
 	if strings.ContainsAny(ref, "0123456789") || reHoliday.MatchString(ref) {
 		return false
 	}
-	directs, behind := false, false
+	directs, behind, before := false, false, ""
 	for w := range strings.FieldsFuncSeq(ref, func(r rune) bool { return !unicode.IsLetter(r) }) {
-		if timeWord(w) || behind && namesDayOf(w, d) {
+		if timeWord(w) || behind && namesDayOf(w, d) || (before == "last" || before == "next") && englishSeasons[w] {
 			return false
 		}
+		before = w
 		behind = explicitPastSet[w] || explicitFutureSet[w]
 		directs = directs || behind
 	}
