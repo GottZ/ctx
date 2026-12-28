@@ -52,7 +52,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from . import companions, exchange, filetree, gitapply, gitpack, pathmap
+from . import companions, exchange, filetree, gitapply, gitpack, newfolder, pathmap
 from .contracts import BlockSink
 from .errors import BadRequest, ConflictError, HandoverError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
@@ -531,6 +531,10 @@ class _StepLog:
     def _path(self, name: str) -> Path:
         return self.root / (hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:40] + ".json")
 
+    def beside(self, name: str) -> Path:
+        """Where something that is too long for a record is written. It is none (``items``)."""
+        return self._path(name).with_suffix(".long")
+
     def put(self, name: str, data: dict) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self._path(name)
@@ -773,6 +777,7 @@ class WorkspaceTxn:
                 alternates=alternates,
                 claimed=True,
                 room=self._room.check,
+                record=self._steps.beside(f"laid:{item_id}"),
             )
         except BaseException:
             self._unclaim(partial, created)
@@ -796,6 +801,7 @@ class WorkspaceTxn:
                 claimed=True,
                 max_bytes=cfg.max_total_bytes,
                 room=self._room.check,
+                record=self._steps.beside(f"laid:{item_id}"),
             )
         except BaseException:
             self._unclaim(partial, created)
@@ -1212,12 +1218,18 @@ class WorkspaceTxn:
             if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
                 with filetree.kept_out(final.parent, undo=True):
                     landed = self._fresh_landed(p) if p.ident is not None else final
+                    told = None
                     if landed is not None:
-                        final = landed
+                        p.final = final = landed
                         if p.kind == "git":
-                            gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item)
+                            told = gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item)
                         else:
-                            filetree.rollback(replace(p.state, dest=final))
+                            told = filetree.rollback(replace(p.state, dest=final))
+                    elif p.committed and companions.there(final) and not self._put_aside(p):
+                        told = newfolder.another(final)
+                    self.warnings.extend([told] if told else [])
+                    if told and _same(final, p.ident):
+                        p.final = None  # it stays there: ``discard`` has nothing of it to look for
             elif p.kind == "git":
                 # a rollback that was itself interrupted resets (partial); a first one merges, and resets what git
                 # refuses to merge. Neither overwrites what someone changed in the repository since the forward step
@@ -1237,6 +1249,12 @@ class WorkspaceTxn:
             self.journal("done", f"c1-inverse:{p.item_id}", {"dest": str(final)})
 
         return run
+
+    @staticmethod
+    def _put_aside(p: _Prepared) -> bool:
+        """Has the new folder left its place already (an undo that died after that)?"""
+        partial = getattr(p.state, "partial", None)
+        return partial is not None and (companions.there(partial) or companions.there(newfolder.going(partial)))
 
     # -- HERMES files (c3) --------------------------------------------------------------------------------
 
@@ -1438,13 +1456,16 @@ class WorkspaceTxn:
         what a PREPARE that was cut short left without a snapshot naming it (``_drop_recorded``). ``ConflictError``
         (``needs_attention``) while the staging holds the only copy of a file of the destination: the caller keeps
         it. When permissions keep it from looking, the error says so (``reason`` ``permissions``), and the caller tries
-        again."""
+        again. A new folder that has something of somebody's goes back to its place, and ``warnings`` names it."""
+        stays: list[str | None] = []
         for p in reversed(self.items):
             if p.committed:
                 continue
-            if p.kind == "git":
-                if self._steps.get(self._half_done(p)) is not None:
-                    raise gitapply.half_done(p.state)
+            if p.kind == "git" and self._steps.get(self._half_done(p)) is not None:
+                raise gitapply.half_done(p.state)
+            if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
+                stays.append(self._drop_new_folder(p))
+            elif p.kind == "git":
                 gitapply.discard(self.git, p.state)
             elif p.kind == "tree":
                 filetree.discard(p.state, undo=False)
@@ -1454,9 +1475,36 @@ class WorkspaceTxn:
             self._remove_dirs(p.created_parents)
         with filetree.kept_out(self.staging):
             self._drop_recorded()
+        self.warnings.extend(told for told in stays if told)
         for sub in ("quarantine", "git-tmp", "tree-backup", STEP_DIR):
             shutil.rmtree(self.staging / sub, ignore_errors=True)
         self.journal("done", "discard", {})
+
+    def _drop_new_folder(self, p: _Prepared) -> str | None:
+        """Delete it, or put it back when something in it is not of the handover: ``discard`` tells the user, also when
+        this process dies before. One that never was at its place has only what came."""
+        if p.final is None:
+            if p.kind == "git":
+                gitapply.discard(self.git, p.state)
+            else:
+                filetree.discard(p.state)
+            return None
+
+        def tell(text: str) -> None:
+            with contextlib.suppress(OSError):  # a full disk does not keep the folder from its place
+                self._steps.put(f"stays:{p.item_id}", {"told": text})
+            with contextlib.suppress(OSError):
+                self._steps.drop(self._record_name(p.state.partial))  # ``_drop_recorded`` is not to look for it
+
+        state = replace(p.state, dest=p.final)
+        if p.kind == "git":
+            told = gitapply.discard_landed(self.git, state, tell)
+        else:
+            told = filetree.discard_landed(state, tell)
+        if told is None:
+            with contextlib.suppress(ConflictError):
+                told = (self._steps.get(f"stays:{p.item_id}") or {}).get("told")  # a process that died has put it back
+        return told
 
     def dests(self) -> list[tuple[str, str, DestMode]]:
         """``(item_id, destination, mode)`` per prepared item (the final path after commit)."""

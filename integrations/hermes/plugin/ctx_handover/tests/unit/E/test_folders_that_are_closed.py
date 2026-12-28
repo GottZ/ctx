@@ -423,9 +423,11 @@ def test_a_return_that_stopped_is_dropped_when_the_folder_is_open_again(
     assert found
 
 
-def test_a_return_that_stopped_needs_nobody_when_the_folder_is_open_again_by_then(trip, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("look", ["first", "second"])
+def test_a_return_that_stopped_needs_nobody_when_the_folder_is_open_again_by_then(trip, tmp_path, monkeypatch, look):  # noqa: F811
     """While a file from before goes back its folder is closed, and nothing shows that any more. The next try puts the
-    file back, so the handover waits for it."""
+    file back, so the handover waits for it. ``second``: at first the file had counted as gone. Mutant: the second
+    ``_undo_update`` of ``_discard`` without ``undo=undo``."""
     t = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}).ready(1)
     before, place = _files(t), t.a / "d/f"
     txn = t.prepare_back()
@@ -435,7 +437,14 @@ def test_a_return_that_stopped_needs_nobody_when_the_folder_is_open_again_by_the
     def closed_once(parts):
         raise _refused(place)
 
+    put_back, calls = filetree._put_back, []
+
+    def seen_as_gone(*args):
+        calls.append(args)
+        return put_back(*args) if len(calls) > 1 or look == "first" else None
+
     with monkeypatch.context() as patch, pytest.raises(HandoverError) as err:
+        patch.setattr(filetree, "_put_back", seen_as_gone)
         patch.setattr(exchange, "put", closed_once)
         _resumed(t, txn.snapshot(), txn.staging).discard()
     assert err.value.message.startswith(f"{place}{AGAIN}") and str(slot) in err.value.message, err.value.message

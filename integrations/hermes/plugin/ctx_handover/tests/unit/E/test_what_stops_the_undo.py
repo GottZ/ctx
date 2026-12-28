@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import companions, exchange, filetree, materialize
+from ctx_handover.engine import companions, exchange, filetree, materialize, newfolder
 from ctx_handover.engine.errors import ConflictError, HandoverError, NotFound
 from ctx_handover.engine.ignore import IgnoreMatcher
 from ctx_handover.engine.model import ItemKind
@@ -529,7 +529,13 @@ def test_a_new_folder_whose_parent_is_closed_is_named(monkeypatch, handover_root
     dest, partial = handover_root / "new", handover_root / ".ctxh-partial"
     dest.mkdir()
     state = filetree.TreeApplyState(
-        dest=dest, mode=filetree.DestMode.FRESH, partial=partial, staged=(), backups=(), removed=()
+        dest=dest,
+        mode=filetree.DestMode.FRESH,
+        partial=partial,
+        staged=(),
+        backups=(),
+        removed=(),
+        laid=newfolder.lay(dest),
     )
     with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
         if mode == "not entered":

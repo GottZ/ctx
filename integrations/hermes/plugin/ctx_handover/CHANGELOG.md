@@ -2,6 +2,18 @@
 
 ## 0.1.22
 
+- **What you put into a new folder of a handover stays when the handover is taken back.** A handover, or a return, can
+  put the project into a new folder and fail after that, or Hermes is stopped then. The folder goes again only while it
+  holds exactly what the handover had put there, with git and without: the plugin reads what is in the files, and in
+  `.git`. When you have made, changed, moved or deleted something in it, or put another folder in its place, the whole
+  folder stays. The handover ends all the same, the session is free where it came from, and the message names the folder
+  and what is not as it was. The next handover goes to a new folder beside it. Delete the one you do not want. Until now
+  the new folder went as a whole, with everything in it.
+- It is looked at once more before anything in it is deleted. What came in between goes back to its place with the
+  folder, or to a free name beside it (`proj-handover-…`), and the message says where.
+- **A new folder that was prepared by 0.1.21 or older stays when this version takes the handover back**, and so does one
+  whose notes in the staging folder are gone or damaged: nothing shows what the handover had put there. The message says
+  so.
 - **A repository that went to a new folder, and that Hermes cannot get to when the handover is taken back, is named**,
   like a project without git: the message says which folder it is, and to correct its permissions. The repository stayed
   there without a word when a folder above it may not be entered, and the undo ended with the error of the system

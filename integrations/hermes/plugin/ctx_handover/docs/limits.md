@@ -351,6 +351,25 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   When the backup of a replaced file is gone the file that came stays, and a warning says that too. Two files cannot be
   told apart when they hold the same, have the same inode one after the other, and the file system does not say when
   they were made (some network disks): then a new one of yours counts as the one that came.
+- **A new folder of a handover that is taken back** goes only while it holds exactly what the handover had put there. The
+  plugin writes that down when it prepares the folder: every file by its content, links, folders, permissions, and in a
+  repository all of `.git`. It reads the folder again before it takes it away. One thing that is not as it was is enough
+  for the whole folder to stay: a file, a link or a folder that you made, changed, moved or deleted, also an empty
+  folder, a hidden file of a program (`.DS_Store`) or other permissions, and in a repository a commit, a branch, a stash,
+  a setting or something you staged. Nothing in it is deleted then, the handover ends, the session is free where it came
+  from, and the message names the folder and up to five things that are not as they were. The same when Hermes may not
+  read or change something in it, and when another folder lies in its place. To have looked at it is no change, and
+  neither is another time of a file or a `git status`. The next handover of the project goes to a new folder beside it.
+  Delete the one you do not want.
+  A folder that you moved or renamed as a whole stays where it is now, and nothing is said about it.
+  Each file is read once more right before it is deleted. When a program that is in the folder puts something there in
+  that moment, what is left of the folder goes back to its place, or to a free name beside it (`proj-handover-…`), and
+  the message says where. What had been deleted by then is only what the handover had put there, and that is still where
+  it came from. Not noticed is what a program writes after that into a file it still has open.
+  The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or older,
+  or the notes about it in the staging folder are gone, damaged or cannot be read. A copy that was only prepared and
+  never was at its place (`.ctxh-…` beside it) is deleted without a look, as before.
+  Reading takes time. In our test a folder of 10 000 files needed about a second and a half longer to go away.
 - **Single files beside the project, and files of the Hermes folder,** need a disk that can give a file two names. On
   another one the handover fails there with the error of the system (for example `PermissionError`), and replaces nothing.
   When the handover fails after a single file beside the project got its place, that file goes again as long as it holds

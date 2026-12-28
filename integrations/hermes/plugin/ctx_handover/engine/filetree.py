@@ -33,7 +33,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import companions, exchange
+from . import companions, exchange, newfolder
 from .contracts import BlockSink, BlockSource
 from .errors import (
     BadRequest,
@@ -138,6 +138,9 @@ class TreeApplyState:
     replaced."""
     made: tuple[int, ...] = ()
     """When each of ``staged_meta`` was made (``companions.made``). Empty: prepared by 0.1.19 or older."""
+    laid: newfolder.Laid | Path | None = None
+    """What PREPARE has put into the new folder (fresh mode), or the file that says it. None: prepared by 0.1.21 or
+    older."""
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -688,12 +691,14 @@ def prepare_fresh(
     claimed: bool = False,
     max_bytes: int = DEFAULT_MAX_BYTES,
     room: Callable[[int, Path, int, str], None] | None = None,
+    record: Path | None = None,
 ) -> TreeApplyState:
     """Fresh mode PREPARE: build the tree in ``partial`` (created 0700; must not exist — ``claimed``: created empty
     and recorded by the caller). Something already at the path is never used or removed:
     ``ConflictError(kind=partial_exists)`` (L3-F08). Unsafe, colliding or unknown-type entries are skipped and
     reported in ``skipped``. The declared bytes of the files are checked against ``max_bytes`` and the free space
-    first (``check_room``: ``PayloadTooLarge`` | ``InsufficientStorage``, H11; ``room`` the job-wide check)."""
+    first (``check_room``: ``PayloadTooLarge`` | ``InsufficientStorage``, H11; ``room`` the job-wide check). What is in
+    the folder then is written down (``newfolder.lay``), in ``record`` when there is one."""
     entries = load_manifest(store, manifest_id, max_files=max_files)
     checked, skipped = _check_entries(entries, rules)
     partial = Path(partial)
@@ -742,6 +747,8 @@ def prepare_fresh(
             mtime = int(c.entry.get("mtime_ns") or 0)
             if mtime > 0:
                 os.utime(_join(partial, c.rel), ns=(mtime, mtime))
+        known = {_key_bytes(key): rec[3] for key, rec in fp.items() if rec[0] == "file"}
+        laid = newfolder.keep(newfolder.lay(partial, known, cancelled=cancelled), record)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
@@ -756,6 +763,7 @@ def prepare_fresh(
         fingerprint={"v": FP_VERSION, "files": fp, "held": []},
         fallback=Path(fallback) if fallback is not None else None,
         warnings=tuple(refused_warnings(Path(dest) if dest is not None else partial, skipped)),
+        laid=laid,
     )
 
 
@@ -1869,18 +1877,12 @@ def _commit(state: TreeApplyState) -> dict:
 
 
 def rollback(state: TreeApplyState) -> str | None:
-    """Inverse of ``commit`` (idempotent): fresh ⇒ rename back into the partial; update ⇒ remove swapped-in new
-    files, restore every backup, remove directories the prepare created. Returns what the user has to know."""
+    """Inverse of ``commit`` (idempotent): fresh ⇒ rename back into the partial, only while the folder holds what
+    PREPARE put there (``newfolder``); update ⇒ remove swapped-in new files, restore every backup, remove directories
+    the prepare created. Returns what the user has to know."""
     if state.mode is DestMode.FRESH:
         with _kept_out(state):
-            if (
-                state.partial is not None
-                and companions.stamp(state.partial) is None
-                and companions.is_folder(state.dest)
-            ):
-                os.rename(state.dest, state.partial)
-                os.chmod(state.partial, 0o700)
-        return None
+            return newfolder.undo(state, newfolder.read(state.laid))
     told = _undo_update(state)
     try:
         left = discard(state)
@@ -2351,6 +2353,12 @@ def _among_backups(state: TreeApplyState) -> list[Path]:
     return [*_tidy(state), *(slot for slot in _slots(state).values() if companions.there(slot))]
 
 
+def discard_landed(state: TreeApplyState, tell: Callable[[str], None]) -> str | None:
+    """``discard`` of a new folder that has been at its place, where somebody can have worked in it
+    (``newfolder.drop``)."""
+    return newfolder.drop(state, newfolder.read(state.laid), tell=tell)
+
+
 def discard(state: TreeApplyState, *, undo: bool = True) -> list[Path]:
     """Drop a prepared, uncommitted item (partial or staged files and created directories). A file that lies in its
     backup only goes back first (``ConflictError`` with ``needs_attention`` when it cannot). Returns the staged files
@@ -2465,6 +2473,7 @@ def state_to_dict(s: TreeApplyState) -> dict:
         "folder": s.folder,
         "contents": list(s.contents),
         "made": list(s.made),
+        "laid": newfolder.to_dict(s.laid),
     }
 
 
@@ -2490,4 +2499,5 @@ def state_from_dict(d: dict) -> TreeApplyState:
         folder=int(d.get("folder") or 0),
         contents=tuple(map(str, d.get("contents") or ())),
         made=tuple(map(int, d.get("made") or ())),
+        laid=newfolder.from_dict(d.get("laid")),
     )

@@ -1343,7 +1343,6 @@ class LocalTarget:
             for e in self.ledger.events(job.job_id, Role.TARGET)
             if e["kind"] == "needs_attention"
         ]
-        told: list[str] = []
         for name in reversed(done_fwd):
             if name in done_inv or name not in inverse:
                 continue
@@ -1362,17 +1361,17 @@ class LocalTarget:
                     {"step": name, "error": error_dict(exc)},
                     epoch=self._epoch(job),
                 )
-            told += (undo_result.get("told") or ()) if isinstance(undo_result, dict) else ()
             self._step_event(job, "done", name, "rollback", undo_result if isinstance(undo_result, dict) else None)
+        told = self._told_undoing(job)
         if not attention:
-            attention = self._cleanup(job, discard_session=True)
+            attention = self._cleanup(job, discard_session=True, told=told)
         last_error = dict(failure or {"code": "import_failed", "message": "finishing the handover failed"})
         if attention:
             last_error["needs_attention"] = attention
             why = str((attention[0].get("error") or {}).get("message") or "")
             if why and why not in str(last_error.get("message")):  # where a file is that did not get back
                 last_error["message"] = f"{last_error.get('message')}; {why}"
-        if told:  # a folder that was made anew for the files from before
+        if told:  # a folder that was made anew for the files from before, or one that stays
             last_error["message"] = "; ".join((str(last_error.get("message")), *told))
         self.ledger.job_update(job.job_id, Role.TARGET, last_error=last_error)
         self._go(job, "committing", "aborted", rolled_back=True)
@@ -1382,6 +1381,15 @@ class LocalTarget:
             needs_attention=attention,
         )
         raise err
+
+    def _told_undoing(self, job: JobContext) -> list[str]:
+        """What the user has to know of the steps taken back so far, also in a process that died since."""
+        results = [
+            (e["data"] or {}).get("result")
+            for e in self.ledger.events(job.job_id, Role.TARGET)
+            if e["kind"] == "done" and (e["data"] or {}).get("direction") == "rollback"
+        ]
+        return [str(told) for result in results if isinstance(result, dict) for told in result.get("told") or ()]
 
     def _finalize(self, job: JobContext) -> dict:
         """c7: workspace-map ``in`` rows, the ``committed`` row with the ``CommitAck`` (point of no return), the ctx
@@ -1460,10 +1468,11 @@ class LocalTarget:
         self._cleanup(job, discard_session=False)
         return to_wire(ack)
 
-    def _cleanup(self, job: JobContext, *, discard_session: bool) -> list[dict]:
+    def _cleanup(self, job: JobContext, *, discard_session: bool, told: list[str] | None = None) -> list[dict]:
         """Returns what needs a person (``{"step", "error"}``): the staging has the only copy of a file, and stays. A
         folder that Hermes may not look into has no such mark: the job says which one it is, the error goes on, nothing
-        is dropped, and the next try ends it when the folder can be used again."""
+        is dropped, and the next try ends it when the folder can be used again. ``told`` gets what the user has to know
+        besides (a new folder that stays)."""
         ctx = self._ctx(job.job_id)
         if discard_session and ctx.get("prepared") is not None:
             try:
@@ -1475,7 +1484,10 @@ class LocalTarget:
         attention: list[dict] = []
         try:
             if discard_session:
-                self._txn(job, restore=True).discard()
+                txn = self._txn(job, restore=True)
+                txn.discard()
+                if told is not None:
+                    told += getattr(txn, "warnings", None) or ()
         except HandoverError as exc:
             staging = self.data_dir / "staging" / job.job_id
             if exc.details.get("reason") == "permissions" and exc.details.get("needs_attention") is not True:
@@ -1575,8 +1587,12 @@ class LocalTarget:
     def _abort_locked(self, job: JobContext, state: str, reason: str, final_state: str) -> None:
         if state != "aborting":
             self._go(job, state, "aborting", abort_reason=reason)
-        attention = self._cleanup(job, discard_session=True)
+        told: list[str] = []
+        attention = self._cleanup(job, discard_session=True, told=told)
         error = {**attention[0]["error"], "needs_attention": attention} if attention else None
+        if told:
+            why = [error["message"]] if error else []
+            error = {**(error or {"code": "conflict"}), "message": "; ".join([*why, *told])}
         if error or self._row(job)["last_error"]:  # the folder an earlier try waited for can be used again
             self.ledger.job_update(job.job_id, Role.TARGET, last_error=error)
         self._go(job, "aborting", final_state)
