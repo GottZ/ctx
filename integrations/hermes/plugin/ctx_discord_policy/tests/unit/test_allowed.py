@@ -387,6 +387,7 @@ def test_a_reference_outside_a_providers_key_or_address_is_refused(extra, path):
     found = {f.path: f for f in findings(base(**extra), context=CTX)}
     assert path in found and found[path].kind == LOCKED and "${...} reference" in found[path].text, found
     assert "OPENROUTER_API_KEY" not in found[path].text and "SECRET" not in found[path].text
+    assert "its extra_headers may hold one, as one text or in a header of a mapping of names to values" in found[path].text
 
 
 @pytest.mark.parametrize("extra", [
@@ -434,22 +435,21 @@ def test_a_reference_is_refused_by_its_place_whatever_the_key_it_stands_at_is_ca
     assert passed == (["model.extra_headers"] if held in ("key", "address") else [])
 
 
-ENTRIES = ["model", "model.aliases.*", "model_aliases.*", "providers.*", "custom_providers", "custom_providers.*",
-           "fallback_providers", "fallback_providers.*", "fallback_model", "fallback_model.*", "delegation", "auxiliary.*",
-           "auxiliary.*.fallback_chain.*", "image_gen.*", "video_gen.*", "voice.gpt_live", "voice.grok_live",
+ENTRIES = ["model", "model.aliases.*", "model_aliases.*", "providers.*", "custom_providers", "custom_providers.[]",
+           "fallback_providers", "fallback_providers.[]", "fallback_model", "fallback_model.[]", "delegation", "auxiliary.*",
+           "auxiliary.*.fallback_chain.[]", "image_gen.*", "video_gen.*", "voice.gpt_live", "voice.grok_live",
            "voice.gemini_live", "voice.elevenlabs_live", *(f"stt.{name}" for name in sorted(allowed.STT_PROVIDERS)),
            *(f"tts.{name}" for name in sorted(allowed.TTS_PROVIDERS))]
 
 
 def _references_in(entry: str, held) -> list[list[tuple]]:
     """Where the check names a reference in a provider's ``entry`` that holds ``held`` (the keys from the entry on): with the
-    running Hermes' defaults, with none it knows, and without."""
+    running Hermes' defaults, with none it knows, and without. ``[]`` in ``entry``: an item of a list, the first one."""
     value, above = held, allowed.split(entry.replace("*", "corp"))
     for key in reversed(above):
-        value = {key: value}
-    if entry.partition(".")[0] in {"custom_providers", "fallback_providers", "fallback_model"} and "*" in entry:
-        value = {key: list(item.values()) for key, item in value.items()}
-    return [[f.keys[len(above):] for f in findings(value, context=Context(workspace=WS, defaults=defaults), unlocked=[".".join(above)])
+        value = [value] if key == "[]" else {key: value}
+    unlocked = [entry.replace("*", "corp").partition(".[]")[0]]
+    return [[f.keys[len(above):] for f in findings(value, context=Context(workspace=WS, defaults=defaults), unlocked=unlocked)
              if "reference" in f.text] for defaults in (_reviewed_defaults(), {}, None)]
 
 
@@ -497,34 +497,96 @@ def test_a_header_may_be_called_by_a_number(entry, name):
     assert _references_in(entry, {"extra_headers": {name: "${X}", "a": "Bearer ${X}"}}) == [[], [], []]
 
 
-BESIDE_THE_TASKS = ["free_only", "openrouter_model", "stream_only_base_urls", "transient_retries"]
+BESIDE_THE_ENTRIES = {
+    "auxiliary": ["free_only", "openrouter_model", "stream_only_base_urls", "transient_retries"],
+    "image_gen": ["backend", "cloud_provider", "max_parallel_requests", "model", "provider", "use_gateway"],
+    "video_gen": ["backend", "cloud_provider", "model", "provider", "use_gateway"],
+    "providers": [], "model.aliases": [], "model_aliases": []}
 
-
-def test_the_list_names_every_setting_beside_the_side_tasks():
-    held = {key for key, value in _reviewed_defaults()["auxiliary"].items() if not isinstance(value, dict)}
-    assert held == set(BESIDE_THE_TASKS) == {path[1] for path in allowed.BESIDE_THE_TASKS}
-    assert {path[0] for path in allowed.BESIDE_THE_TASKS} == {"auxiliary"}
-
-
-@pytest.mark.parametrize("held, at", [
+REFERENCES = [                                      # what an entry of a provider may hold, and where the reference stands in it
     ({"api_key": "${X}"}, ("api_key",)), ({"base_url": "${X}"}, ("base_url",)),
-    ({"extra_headers": {"a": "${X}"}}, ("extra_headers", "a")), ({"extra_headers": "${X}"}, ("extra_headers",)),
-    ({"fallback_chain": [{"api_key": "${X}"}]}, ("fallback_chain", "0", "api_key")),
+    ({"extra_headers": {"a": "Bearer ${X}"}}, ("extra_headers", "a")), ({"extra_headers": "${X}"}, ("extra_headers",)),
+]
+A_CHAIN = ({"fallback_chain": [{"api_key": "${X}"}]}, ("fallback_chain", "0", "api_key"))
+
+
+def test_the_table_names_every_setting_beside_the_entries():
+    """A row for each section that maps names to entries, and in it every key that holds one value or a list by the defaults
+    of the Hermes versions the allowlist was checked against. (``image_gen`` and ``video_gen`` have no defaults: the contract
+    test asks the running Hermes.)"""
+    assert {".".join(section): sorted(keys) for section, keys in allowed.BESIDE_THE_ENTRIES.items()} == BESIDE_THE_ENTRIES
+    assert set(BESIDE_THE_ENTRIES) == {entry.partition(".*")[0] for entry in ENTRIES if "*" in entry}
+    for section, named in BESIDE_THE_ENTRIES.items():
+        held = _reviewed_defaults()
+        for key in section.split("."):
+            held = held.get(key) if isinstance(held, dict) else None
+        single = {key for key, value in (held or {}).items() if not isinstance(value, dict)}
+        assert single == (set(named) if section == "auxiliary" else set()), section
+
+
+@pytest.mark.parametrize("held, at", [*REFERENCES, A_CHAIN])
+@pytest.mark.parametrize("path", [f"{section}.{key}" for section, keys in BESIDE_THE_ENTRIES.items() for key in keys])
+def test_a_setting_beside_the_entries_is_no_entry_of_a_provider(path, held, at):
+    """``auxiliary.<task>`` and ``image_gen.<provider>`` are entries; a key beside them that holds one value or a list is none,
+    with the running Hermes' defaults and also where it cannot say them, whatever the operator allows (the second review of
+    PR #957, and the review of #961)."""
+    assert _references_in(path, held) == [[at]] * 3
+
+
+def test_a_setting_beside_the_entries_only_the_running_hermes_knows_is_no_entry_either():
+    for section in BESIDE_THE_ENTRIES:
+        for value, passes in ((1, False), ([], False), ("", False), ({}, True), ({"provider": "auto"}, True)):
+            context = Context(workspace=WS, defaults=_at(f"{section}.brand_new", value))
+            for held, _ in (*REFERENCES, A_CHAIN) if section == "auxiliary" else REFERENCES:
+                found = [f for f in findings(_at(f"{section}.brand_new", held), context=context, unlocked=[section])
+                         if "reference" in f.text]
+                assert (found == []) is passes, (section, value, held, found)
+
+
+@pytest.mark.parametrize("path, held", [
+    ("model", {"api_key": "${X}"}), ("fallback_providers", [{"api_key": "${X}"}]), ("model.aliases", {"corp": {"api_key": "${X}"}}),
+    ("auxiliary.vision.fallback_chain", [{"api_key": "${X}"}]),
 ])
-@pytest.mark.parametrize("key", BESIDE_THE_TASKS)
-def test_a_setting_beside_the_side_tasks_is_no_entry_of_a_provider(key, held, at):
-    """``auxiliary.<task>`` is an entry; a key beside the tasks that holds one value or a list is none, with the running
-    Hermes' defaults and also where it cannot say them (the second review of PR #957). Red on 4.2.23 without the defaults,
-    and with them for the entry of a ``fallback_chain``."""
-    assert _references_in(f"auxiliary.{key}", held) == [[at]] * 3
+def test_a_default_of_what_the_entries_stand_in_closes_none_of_them(path, held):
+    """A list of entries is empty by default, and a section may be a text (``model``): neither says what an entry in it is."""
+    for value in ([], "", None):
+        context = Context(workspace=WS, defaults=_at(path, value))
+        assert [f for f in findings(_at(path, held), context=context) if "reference" in f.text] == [], value
 
 
-def test_a_setting_beside_the_side_tasks_only_the_running_hermes_knows_is_no_entry_either():
-    for value, passes in ((1, False), ([], False), ("", False), ({}, True), ({"provider": "auto"}, True)):
-        context = Context(workspace=WS, defaults={"auxiliary": {"brand_new": value}})
-        for held in ({"api_key": "${X}"}, {"fallback_chain": [{"api_key": "${X}"}]}):
-            found = [f for f in findings({"auxiliary": {"brand_new": held}}, context=context) if "reference" in f.text]
-            assert (found == []) is passes, (value, held, found)
+@pytest.mark.parametrize("held, at", [*REFERENCES, A_CHAIN])
+@pytest.mark.parametrize("section", [*BESIDE_THE_ENTRIES, "model", "delegation", "voice", "voice.gpt_live", "stt", "stt.openai", "tts",
+                                     "tts.openai"])
+def test_an_item_of_a_list_is_no_named_entry(section, held, at):
+    """An entry in these sections has a name, a key of the mapping the section is. An item of a list there has none, so
+    ``auxiliary: [{"api_key": ...}]`` holds no task called ``0`` (the review of PR #961)."""
+    assert _references_in(f"{section}.[]", held) == [[at]] * 3
+    assert _references_in(f"{section}.[].[]", held) == [[at]] * 3
+
+
+@pytest.mark.parametrize("held, at", REFERENCES)
+@pytest.mark.parametrize("name", ["corp", "provider", "model", "name", "base_url", "0"])
+@pytest.mark.parametrize("section", ["custom_providers", "fallback_providers", "fallback_model", "auxiliary.vision.fallback_chain"])
+def test_a_named_block_is_no_item_of_a_list_of_entries(section, name, held, at):
+    """The other way round: in a section that is a list of entries, a key of a mapping is a setting of the one entry the
+    mapping is, or nothing, and none of the entries, whatever it is called."""
+    assert _references_in(f"{section}.{name}", held) == [[at]] * 3
+    assert _references_in(f"{section}.[].{name}", held) == [[at]] * 3
+
+
+def test_entries_beside_the_settings_of_their_section_pass():
+    """Every item of the lists, and names that are numbers, or those of a setting in another section."""
+    entry = {"api_key": "${X}", "base_url": "${X}", "extra_headers": {"a": "Bearer ${X}"}}
+    config = base(
+        image_gen={"provider": "openai", "model": "m", "max_parallel_requests": 2, "openai": entry, "free_only": entry},
+        video_gen={"provider": "fal", "use_gateway": False, "fal": entry, "max_parallel_requests": entry},
+        auxiliary={"free_only": True, "stream_only_base_urls": ["https://x.invalid"], "model": entry, 0: entry,
+                   "vision": {**entry, "fallback_chain": [entry, entry]}},
+        providers={"model": entry, "provider": entry, "0": entry}, model_aliases={"free_only": entry, 0: entry},
+        custom_providers=[{"name": "a", **entry}, {"name": "b", **entry}], fallback_providers=[entry, entry])
+    for defaults in (_reviewed_defaults(), {}, None):
+        found = findings(config, context=Context(workspace=WS, defaults=defaults), unlocked=["image_gen", "video_gen", "model_aliases"])
+        assert [f for f in found if "reference" in f.text] == []
 
 
 @pytest.mark.parametrize("held, at", [
@@ -538,11 +600,10 @@ def test_a_setting_beside_the_side_tasks_only_the_running_hermes_knows_is_no_ent
     ({"api_key": "Text ${X}"}, ("api_key",)),                                                         # as a whole, or not at all
     ({"base_url": "https://${X}/v1"}, ("base_url",)),
 ])
-@pytest.mark.parametrize("entry", [e for e in ENTRIES if f"{e}.*" not in ENTRIES])
+@pytest.mark.parametrize("entry", ENTRIES)
 def test_a_reference_deeper_in_a_providers_entry_is_refused(entry, held, at):
-    """The entry opens its own key, address and headers, and nothing in a mapping that stands at one of them. (Where the
-    section is an entry or a map of them, as ``custom_providers`` is, a mapping in it is an entry whatever it is called; the
-    list has those as ``custom_providers.*``.)"""
+    """The entry opens its own key, address and headers, and nothing in a mapping that stands at one of them, also where the
+    section can be an entry or a list of them (``custom_providers``)."""
     assert _references_in(entry, held) == [[at], [at], [at]]
 
 

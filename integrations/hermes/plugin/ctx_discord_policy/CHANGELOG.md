@@ -4,22 +4,33 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 ## 4.2.24
 
-The member-profile check lets a `${...}` reference stand in `extra_headers` only where the header has a name, and no longer takes four
-settings of `auxiliary` for the entry of a provider. No setting of the plugin changed, and what passed under 4.2.23 passes but for the
-two forms below. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it
-finds and run it again until the profile passes, restart the gateway, then apply.
+The member-profile check says more exactly what the entry of a provider is, the one place where a `${...}` reference may stand: an item
+of a list, a named block and a setting beside the entries count as one only where they are one. No setting of the plugin changed, and
+what passed under 4.2.23 passes but for the four forms below; no entry of `member_profile_keys` lets one of them through. As after every
+update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the
+profile passes, restart the gateway, then apply.
 
 ### Changed
 
 - **A header in `extra_headers` is an entry of a mapping of names to values.** A `${...}` reference in an item of a list there
   (`extra_headers: ["${TOKEN}"]`) is a finding now, in the entry of every provider; 4.2.23 took the item for a header called `0`. Write
-  the header with its name (`extra_headers: {Authorization: "Bearer ${TOKEN}"}`); no entry of `member_profile_keys` lets the list
-  through. A header in the mapping passes as before whatever it is called, a number included, and so does `extra_headers` as one text.
-- **`auxiliary.free_only`, `auxiliary.openrouter_model`, `auxiliary.stream_only_base_urls` and `auxiliary.transient_retries` are no
-  entries of a provider.** A reference in a mapping at one of them (`stream_only_base_urls: {base_url: "${URL}"}`) is a finding whether
-  or not the running Hermes can say its defaults, and so is one in a `fallback_chain` in such a mapping. With the defaults at hand
-  4.2.23 named all of these but the `fallback_chain`. The entries of the tasks (`auxiliary.<task>`) pass as before.
-- The finding for a reference also says where in `extra_headers` one may stand.
+  the header with its name (`extra_headers: {Authorization: "Bearer ${TOKEN}"}`). A header in the mapping passes as before whatever it
+  is called, a number included, and so does `extra_headers` as one text.
+- **An item of a list is the entry of a provider only in a list of entries**: `custom_providers`, `fallback_providers`, `fallback_model`
+  and the `fallback_chain` of a task. A reference in a list at `auxiliary`, `providers`, `model.aliases`, `model_aliases`, `image_gen` or
+  `video_gen` (`auxiliary: [{api_key: "${KEY}"}]`) is a finding now; 4.2.23 took the item for an entry called `0`. Write the entry with
+  its name (`auxiliary: {vision: {api_key: "${KEY}"}}`).
+- **A named block in one of these four lists is no entry.** A reference in one (`custom_providers: {corp: {api_key: "${KEY}"}}`) is a
+  finding now, whatever the block is called. Write it as an item of the list (`custom_providers: [{name: corp, api_key: "${KEY}"}]`), or
+  under `providers`. The items pass as before, and so does the one entry `custom_providers`, `fallback_providers` or `fallback_model` is
+  as a mapping.
+- **A setting that stands beside the entries in its section is none**: `free_only`, `openrouter_model`, `stream_only_base_urls` and
+  `transient_retries` in `auxiliary`; `backend`, `cloud_provider`, `model`, `provider` and `use_gateway` in `image_gen` and `video_gen`;
+  `max_parallel_requests` in `image_gen`. A reference in a mapping at one of them (`image_gen: {model: {api_key: "${KEY}"}}`) is a finding
+  whether or not the running Hermes can say its defaults, also where `member_profile_keys` names the section, and so is one in a
+  `fallback_chain` in such a mapping. With the defaults at hand 4.2.23 named those in `auxiliary`, but for the `fallback_chain`. The
+  entries (`auxiliary.<task>`, `image_gen.<provider>`, `video_gen.<provider>`) pass as before.
+- The finding for a reference also says where in `extra_headers` one may stand: as one text, or in a header of a mapping.
 
 ## 4.2.23
 

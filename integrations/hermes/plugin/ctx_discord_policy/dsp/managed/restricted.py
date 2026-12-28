@@ -23,8 +23,8 @@ A member's turn runs in the routed profile's home with that profile's configurat
 * the same holds for the configuration as Hermes loads it (:func:`effective_findings`): the administrator's managed
   overlay laid over every leaf and ``${VAR}`` references expanded (``hermes_cli/config_effective.py``). A finding
   there that the file as written does not have counts too, shown by path and reason, never by value; a ``${...}``
-  reference itself is a finding but as a provider's whole ``api_key``/``base_url`` or in a header of its
-  ``extra_headers``, in that provider's entry (:func:`allowed.env_ref_findings`);
+  reference itself is a finding but as a provider's whole ``api_key``/``base_url`` or in its ``extra_headers`` (one
+  text, or a header of a mapping), in that provider's entry (:func:`allowed.env_ref_findings`);
 * every name its ``.env`` sets is on the allowlist of names (:func:`allowed.env_finding`, built on Hermes' own
   classification of .env names): model providers' credentials and endpoints; never ``DISCORD_BOT_TOKEN`` or
   another platform adapter's credentials and settings (a bot of its own, with this profile's command rules,

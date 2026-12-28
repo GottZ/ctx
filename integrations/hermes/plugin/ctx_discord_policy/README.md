@@ -83,9 +83,11 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   anywhere but as the whole value of the
   `api_key` or `base_url` or in the `extra_headers` (one text, or a mapping of header names to values; an item of
   a list is no header) of a provider's entry (`model`, `providers.<name>`, `auxiliary.<task>`,
-  `tts.openai`, ...; a key of that name in a mapping at another setting is none) (Hermes replaces it with a value of the `.env` when it loads the
-  file: the check could not see the value Hermes uses, and free text such as a system prompt would hand a
-  credential to the model);
+  `tts.openai`, ...; a key of that name in a mapping at another setting is none, also at one beside the entries of its
+  section such as `image_gen.model`; an item of a list is an entry in `custom_providers`, `fallback_providers`,
+  `fallback_model` and a task's `fallback_chain` only, and a named block is none there) (Hermes replaces it with a
+  value of the `.env` when it loads the file: the check could not see the value Hermes uses, and free text such as a
+  system prompt would hand a credential to the model);
 - **the same holds for the configuration as Hermes loads it**: the administrator's managed overlay
   (`HERMES_MANAGED_DIR`, else `/etc/hermes`) laid over every key, `${VAR}` references expanded; a finding only
   there is named by path and reason, never by value;
