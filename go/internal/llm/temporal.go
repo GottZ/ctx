@@ -456,11 +456,12 @@ func datedReferences(dates []TemporalDate) []TemporalDate {
 // time (directsAThing), its date is one the calendar lists (inCalendar), and
 // the question has no word that may have given the model that day (placesDay).
 // A date the calendar does not hold came from the question ("die letzte große
-// Wartung", whose month stands in another sentence), so it stays.
+// Wartung", whose month stands in another sentence), so it stays. So does an
+// entry without a Date: nothing was looked up for it.
 func withoutCalendarGuesses(dates []TemporalDate, question string, now time.Time) []TemporalDate {
 	calendar, today := buildCalendar(now), now.Format("2006-01-02")
 	return slices.DeleteFunc(dates, func(d TemporalDate) bool {
-		return directsAThing(d) && inCalendar(d, calendar, today) && !placesDay(question, d)
+		return d.Date != "" && directsAThing(d) && inCalendar(d, calendar, today) && !placesDay(question, d)
 	})
 }
 

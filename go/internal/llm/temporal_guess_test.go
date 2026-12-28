@@ -201,6 +201,15 @@ func TestParseTemporalResponseKeepsADayTheQuestionGives(t *testing.T) {
 	}
 }
 
+// TestCalendarGuessesLeaveAnEntryWithoutAStart: "since the last upgrade" with
+// the end alone, today, is no day looked up for the upgrade.
+func TestCalendarGuessesLeaveAnEntryWithoutAStart(t *testing.T) {
+	entry := spanOf("since the last upgrade", "", "2026-12-27")
+	if left := withoutCalendarGuesses([]TemporalDate{entry}, "What changed since the last upgrade?", parserDay); len(left) != 1 {
+		t.Errorf("dropped, left %+v", left)
+	}
+}
+
 // TestCalendarGuessesFollowTheCalendar: on every day of a leap year, what the
 // prompt's calendar lists for a word that points back or ahead is a guess
 // beside a thing, and the day after its last one and the week before last are
