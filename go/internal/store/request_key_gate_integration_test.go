@@ -94,23 +94,35 @@ func TestRequestKeyGateMakesNoMultiXact(t *testing.T) {
 // transactions overlap all the time; a tenant-delete beside them. The key
 // step waits only for the transactions that hold the gate when it asks for
 // it — the lock manager queues every later shared request behind its
-// exclusive one — so the first refusal comes within a second of the delete's
-// start, and the delete ends.
+// exclusive one. One batch stands at its COMMIT, so the key step has a holder
+// to wait for as long as the test looks: the other seven write on beside that
+// holder, and from the key step's request on each of them ends the batch it
+// is in and queues behind the request. Then the held batch commits, and the
+// delete ends. What is compared is who got the gate after whom; how long a
+// batch takes, and with it the key step's wait, depends on the host.
 func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
+	const writers = 8
 	f := newP547Fixture(t)
-	ctx := context.Background()
-	tenantID, scopes, raw := pruneWritersTenant(t, f, "gst", 2)
+	ctx := testdb.HangGuard(t)
+	tenantID, scopes, raw := pruneWritersTenant(t, f, "gst", 3)
 	pool := zzGatePool(t, f.dsn, 16)
+	held, hold := testdb.HoldCommitPool(t, f.dsn, func(sql string) bool { return strings.Contains(sql, "INSERT INTO context_blocks") })
 	rctx, ar := gateAuth(t, pool, raw)
 	stop := make(chan struct{})
+	end := sync.OnceFunc(func() { close(stop) })
+	t.Cleanup(end) // before the pools close: a failed step leaves no writer running
 	var wg sync.WaitGroup
-	var written atomic.Int64
-	var firstRefusal atomic.Int64
+	var written [writers]atomic.Int64
+	var refused atomic.Int64
 	var failed atomic.Value
-	for g := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for g := range writers {
+		// A batch locks its scopes until it ends, so the held one writes into a
+		// scope of its own; the others share two.
+		on, into := pool, scopes[:2]
+		if g == 0 {
+			on, into = held, scopes[2:]
+		}
+		wg.Go(func() {
 			for i := 0; ; i++ {
 				select {
 				case <-stop:
@@ -119,28 +131,88 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 				}
 				items := make([]store.BatchUpsert, 20)
 				for k := range items {
-					items[k] = store.BatchUpsert{Category: "learnings", Title: fmt.Sprintf("gst %d %d %d", g, i, k), Content: "overlapping", Scope: scopes[k%2], ScopeExplicit: true}
+					items[k] = store.BatchUpsert{Category: "learnings", Title: fmt.Sprintf("gst %d %d %d", g, i, k), Content: "overlapping", Scope: into[k%len(into)], ScopeExplicit: true}
 				}
-				_, err := store.UpsertBlocks(rctx, pool, items, ar.ApiKeyID, f.set, nil)
+				_, err := store.UpsertBlocks(rctx, on, items, ar.ApiKeyID, f.set, nil)
 				switch {
 				case err == nil:
-					written.Add(1)
+					written[g].Add(1)
 				case errors.Is(err, store.ErrRequestKeyGone):
-					firstRefusal.CompareAndSwap(0, time.Now().UnixNano())
+					refused.Add(1)
 					return
 				default:
 					failed.CompareAndSwap(nil, err.Error())
 					return
 				}
 			}
-		}()
+		})
 	}
-	time.Sleep(300 * time.Millisecond)
-	w0 := written.Load()
+	counts := func() (n [writers]int64) {
+		for g := range n {
+			n[g] = written[g].Load()
+		}
+		return n
+	}
+	pruned := make(chan error, 1)
+	await := func(step string, done func() bool) {
+		t.Helper()
+		for !done() {
+			if msg := failed.Load(); msg != nil {
+				t.Fatalf("until %s: a writer failed: %v", step, msg)
+			}
+			select {
+			case err := <-pruned:
+				t.Fatalf("until %s: the tenant-delete ended beside a batch that holds the gate (%v)", step, err)
+			case <-ctx.Done():
+				t.Fatalf("until %s: %v", step, ctx.Err())
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
+	}
+	hold.Wait(t)
+	before := counts()
+	await("every other writer has written beside the held batch", func() bool {
+		for g, n := range counts() {
+			if g != 0 && n == before[g] {
+				return false
+			}
+		}
+		return true
+	})
 	start := time.Now()
-	perr := store.PruneTenant(ctx, f.pool, tenantID, store.AuditStamp{})
+	go func() { pruned <- store.PruneTenant(ctx, f.pool, tenantID, store.AuditStamp{}) }()
+	// The queue of the key's gate: the key step's request, the writers'.
+	queue := func() (keyStep, shared int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE mode = 'ExclusiveLock')::int, count(*) FILTER (WHERE mode = 'ShareLock')::int
+			  FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+			   AND classid = hashtext('ctx:request-key')::oid AND objid = hashtext($1::uuid::text)::oid`, ar.ApiKeyID).Scan(&keyStep, &shared); err != nil {
+			t.Fatalf("the gate's queue: %v", err)
+		}
+		return keyStep, shared
+	}
+	await("the key step waits for the gate", func() bool { n, _ := queue(); return n > 0 })
+	asked := counts()
+	// Counted after the request was seen in the queue, a writer has at most
+	// one batch to come: the one that held the gate by then, or one committed
+	// and not counted yet. A second took the gate past the request.
+	noneBarged := func() {
+		t.Helper()
+		for g, n := range counts() {
+			if n -= asked[g]; n > 1 {
+				t.Fatalf("writer %d got %d batches through after the key step had asked for the gate — the key step waits behind the writers' stream", g, n)
+			}
+		}
+	}
+	await("the other writers queue behind the key step", func() bool {
+		noneBarged()
+		keyStep, shared := queue()
+		return keyStep > 0 && shared == writers-1
+	})
+	hold.Release()
+	perr := <-pruned
 	took := time.Since(start)
-	close(stop)
+	end()
 	wg.Wait()
 	if msg := failed.Load(); msg != nil {
 		t.Fatalf("a writer failed: %v", msg)
@@ -148,22 +220,16 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 	if perr != nil {
 		t.Fatalf("tenant-delete: %v", perr)
 	}
-	if w0 == 0 {
-		t.Fatal("the writers wrote nothing before the delete")
-	}
-	fr := firstRefusal.Load()
-	if fr == 0 {
-		t.Fatal("no writer was refused")
-	}
-	keyStep := time.Duration(fr - start.UnixNano())
-	if keyStep > time.Second {
-		t.Fatalf("the first refusal came %s after the delete began — the key step waited behind the writers' stream", keyStep)
+	noneBarged()
+	// The held batch's writer may stop before it asks again.
+	if n := refused.Load(); n < writers-1 {
+		t.Fatalf("%d writers refused, want the %d that queued behind the key step", n, writers-1)
 	}
 	if blocks, links, other, tenant := pruneLeftovers(t, f.pool, tenantID, scopes); blocks+links+other+tenant != 0 {
 		t.Fatalf("%d blocks, %d links, %d other rows, tenant %d left", blocks, links, other, tenant)
 	}
-	t.Logf("8 overlapping writers (%d batches before the delete): first refusal %s after the delete began, the delete took %s",
-		w0, keyStep.Round(time.Millisecond), took.Round(time.Millisecond))
+	t.Logf("8 overlapping writers: batches per writer %v when the key step had asked for the gate, %v in the end; the delete took %s",
+		asked, counts(), took.Round(time.Millisecond))
 }
 
 // zzGatePool is a pool of n connections on dsn.

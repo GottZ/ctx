@@ -43,7 +43,9 @@ type madTracer struct {
 	mu     sync.Mutex
 	byTag  map[string][]string
 	probes []madProbe
-	live   atomic.Int64 // ctx_model_auth_live statements (W01-8 sweep cost)
+	// onLive, when set, runs at the start of every ctx_model_auth_live
+	// statement, on the goroutine that sends it (W01-8 sweep cost).
+	onLive atomic.Pointer[func()]
 	// afterAuth, when set, runs once when a ctx_model_auth statement has
 	// returned its row and before the door goes on — inside the door's
 	// database step (W01-8: a revocation while the check runs).
@@ -59,14 +61,16 @@ func (m *madTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Trac
 	if tag != "" {
 		m.byTag[tag] = append(m.byTag[tag], d.SQL)
 	}
-	if strings.Contains(d.SQL, "ctx_model_auth_live(") {
-		m.live.Add(1)
-	}
 	auth := strings.Contains(d.SQL, "ctx_model_auth(")
 	if auth {
 		m.probes = append(m.probes, madProbe{tag: tag, at: time.Now()})
 	}
 	m.mu.Unlock()
+	if strings.Contains(d.SQL, "ctx_model_auth_live(") {
+		if f := m.onLive.Load(); f != nil {
+			(*f)()
+		}
+	}
 	if auth {
 		return context.WithValue(ctx, madAuthQuery{}, true)
 	}
