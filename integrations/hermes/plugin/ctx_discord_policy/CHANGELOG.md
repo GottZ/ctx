@@ -2,6 +2,25 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.24
+
+The member-profile check lets a `${...}` reference stand in `extra_headers` only where the header has a name, and no longer takes four
+settings of `auxiliary` for the entry of a provider. No setting of the plugin changed, and what passed under 4.2.23 passes but for the
+two forms below. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it
+finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **A header in `extra_headers` is an entry of a mapping of names to values.** A `${...}` reference in an item of a list there
+  (`extra_headers: ["${TOKEN}"]`) is a finding now, in the entry of every provider; 4.2.23 took the item for a header called `0`. Write
+  the header with its name (`extra_headers: {Authorization: "Bearer ${TOKEN}"}`); no entry of `member_profile_keys` lets the list
+  through. A header in the mapping passes as before whatever it is called, a number included, and so does `extra_headers` as one text.
+- **`auxiliary.free_only`, `auxiliary.openrouter_model`, `auxiliary.stream_only_base_urls` and `auxiliary.transient_retries` are no
+  entries of a provider.** A reference in a mapping at one of them (`stream_only_base_urls: {base_url: "${URL}"}`) is a finding whether
+  or not the running Hermes can say its defaults, and so is one in a `fallback_chain` in such a mapping. With the defaults at hand
+  4.2.23 named all of these but the `fallback_chain`. The entries of the tasks (`auxiliary.<task>`) pass as before.
+- The finding for a reference also says where in `extra_headers` one may stand.
+
 ## 4.2.23
 
 The member-profile check knows the speech setting `tts.gemini.style`, a mapping with a key in it no longer counts as an empty value,

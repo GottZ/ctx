@@ -469,6 +469,64 @@ def test_a_header_may_hold_a_reference_whatever_the_header_is_called(entry, name
         assert _references_in(entry, {"extra_headers": {name: value}}) == [[], [], []], value
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_the_headers_of_an_entry_may_be_one_reference_as_a_whole(entry):
+    assert _references_in(entry, {"extra_headers": "${X}"}) == [[], [], []]
+
+
+@pytest.mark.parametrize("headers, at", [
+    (["${X}"], ("0",)),
+    (["a", "Bearer ${X}"], ("1",)),                # at any item, and as a part of it
+    ([["${X}"]], ("0", "0")),
+    ({"a": ["${X}"]}, ("a", "0")),
+    ([{"a": "${X}"}], ("0", "a")),
+    ([{"api_key": "${X}"}], ("0", "api_key")),
+    ([{"extra_headers": "${X}"}], ("0", "extra_headers")),
+])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_an_item_of_a_list_is_no_header(entry, headers, at):
+    """A header has a name: it is an entry of the mapping ``extra_headers``. An item of a list has none, at any depth (the
+    second review of PR #957). Red on 4.2.23 for the first two: an item counted as a header called ``0``."""
+    assert _references_in(entry, {"extra_headers": headers}) == [[("extra_headers", *at)]] * 3
+
+
+@pytest.mark.parametrize("name", ["0", 0, "1"])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_header_may_be_called_by_a_number(entry, name):
+    """The other side: in a mapping it is a header's name, also where YAML reads it as a number."""
+    assert _references_in(entry, {"extra_headers": {name: "${X}", "a": "Bearer ${X}"}}) == [[], [], []]
+
+
+BESIDE_THE_TASKS = ["free_only", "openrouter_model", "stream_only_base_urls", "transient_retries"]
+
+
+def test_the_list_names_every_setting_beside_the_side_tasks():
+    held = {key for key, value in _reviewed_defaults()["auxiliary"].items() if not isinstance(value, dict)}
+    assert held == set(BESIDE_THE_TASKS) == {path[1] for path in allowed.BESIDE_THE_TASKS}
+    assert {path[0] for path in allowed.BESIDE_THE_TASKS} == {"auxiliary"}
+
+
+@pytest.mark.parametrize("held, at", [
+    ({"api_key": "${X}"}, ("api_key",)), ({"base_url": "${X}"}, ("base_url",)),
+    ({"extra_headers": {"a": "${X}"}}, ("extra_headers", "a")), ({"extra_headers": "${X}"}, ("extra_headers",)),
+    ({"fallback_chain": [{"api_key": "${X}"}]}, ("fallback_chain", "0", "api_key")),
+])
+@pytest.mark.parametrize("key", BESIDE_THE_TASKS)
+def test_a_setting_beside_the_side_tasks_is_no_entry_of_a_provider(key, held, at):
+    """``auxiliary.<task>`` is an entry; a key beside the tasks that holds one value or a list is none, with the running
+    Hermes' defaults and also where it cannot say them (the second review of PR #957). Red on 4.2.23 without the defaults,
+    and with them for the entry of a ``fallback_chain``."""
+    assert _references_in(f"auxiliary.{key}", held) == [[at]] * 3
+
+
+def test_a_setting_beside_the_side_tasks_only_the_running_hermes_knows_is_no_entry_either():
+    for value, passes in ((1, False), ([], False), ("", False), ({}, True), ({"provider": "auto"}, True)):
+        context = Context(workspace=WS, defaults={"auxiliary": {"brand_new": value}})
+        for held in ({"api_key": "${X}"}, {"fallback_chain": [{"api_key": "${X}"}]}):
+            found = [f for f in findings({"auxiliary": {"brand_new": held}}, context=context) if "reference" in f.text]
+            assert (found == []) is passes, (value, held, found)
+
+
 @pytest.mark.parametrize("held, at", [
     ({"extra_headers": {"extra_headers": {"a": "${X}"}}}, ("extra_headers", "extra_headers", "a")),   # headers in a header
     ({"extra_headers": {"extra_headers": {"api_key": "${X}"}}}, ("extra_headers", "extra_headers", "api_key")),
@@ -1422,6 +1480,18 @@ def test_an_empty_value_in_a_block_of_settings_left_to_the_operator_still_passes
         assert isinstance(node, dict) and node, path
         assert findings(_at(path, {"brand_new_knob": ""}), context=context) == [], path
         assert findings(_at(path, {"brand_new_block": {"brand_new_knob": ""}}), context=context), path
+
+
+def test_a_named_preset_that_sets_nothing_passes_and_what_one_sets_is_the_operators_to_allow():
+    """``moa.presets`` maps names of the operator's own to presets. A preset that sets nothing passes, as any empty value in
+    that block; each key one sets is a finding, until ``member_profile_keys`` names it."""
+    context = Context(workspace=WS, defaults=_reviewed_defaults())
+    for name in ("default", "council"):
+        for nothing in ({}, None):
+            assert findings(base(moa={"presets": {name: nothing}}), context=context) == [], (name, nothing)
+    config = base(moa={"presets": {"council": {"reference_models": [{"provider": "openrouter", "model": "m"}]}}})
+    assert paths(findings(config, context=context)) == [("moa.presets.council.reference_models", UNCLASSIFIED)]
+    assert findings(config, context=context, unlocked=["moa.presets.council"]) == []
 
 
 # ── #672, point 2: the blocks of Hermes' own speech providers, key by key ──────────────────────────────────────────
