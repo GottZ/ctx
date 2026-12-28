@@ -100,6 +100,7 @@ func TestParseTemporalResponseThatIsNoWholeJSON(t *testing.T) {
 		{name: "a quoted object, then the answer, cut", raw: `{` + dates + `} was in the question. {` + other + `,"query":"wa`, want: unread},
 		{name: "the list closed behind the first entry", raw: `{"dates":[` + day + `],{"ref":"morgen","date":"2026-12-28"}],"query":"was"}`, want: unread},
 		{name: "text behind the list", raw: `{` + dates + ` and so on`, want: unread},
+		{name: "a bracket too many behind the list", raw: `{` + dates + `],"query":"was"}`, want: unread},
 		{name: "a fenced object in the question", raw: "{" + dates + ",\"query\":\"was tut ```{\\\"a\\\":1}``` seit", want: "2026-12-26"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
