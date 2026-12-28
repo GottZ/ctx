@@ -5,6 +5,7 @@ left, answers nobody of the profile."""
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from dsp.broker.turns import REFUSALS
-from fakes import stacks
+from fakes import marked, stacks
 
 HERE = Path(__file__).resolve().parent
 TEXTS = 20                      # after one picture, and after five
@@ -43,6 +44,8 @@ PIXELS = "too many pixels"
 # What a message and its answer take in Hermes' database, however it writes it (pages of 4 KiB, a journal beside it). Measured
 # at the four Hermes this runs with: 0.02 MB, now and then 0.5; a picture takes 4, and 5.3 as text in a request.
 A_MESSAGE = 1_000_000
+# What the second Hermes keeps for itself, by the names ``OWN`` in ``refusing.py`` has for it.
+OWN = ("plugins", "models")
 
 
 @pytest.fixture(scope="module")
@@ -91,12 +94,32 @@ def test_a_message_after_it_takes_no_more_room_than_a_message(run, scenario):
     assert [turn["turn"] for turn in texts(run, scenario) if turn["grew"] > A_MESSAGE] == []
 
 
-def test_what_it_keeps_for_itself_it_writes_once(turns):
-    """What the test above does not count. It may come at any message, or be there before the first; from then on it is as large as
-    it was, whatever is written and whichever picture is refused. (The turn at which it comes can see half of it.)"""
-    own = [turn["own"] for turn in turns if turn["scenario"] not in (FULL, PIXELS)]
+@pytest.mark.parametrize("what", OWN)
+def test_what_it_keeps_for_itself_it_writes_once(turns, what):
+    """What the test above does not count, each file by itself. It may come at any message, or be there before the first; from then
+    on it is as large as it was, whatever is written and whichever picture is refused. (The turn at which it comes can see half of
+    it.) How large that is says nothing, but there is no picture in it at any turn, nor a piece of one."""
+    assert {*turns[0]["own"]} == {*OWN}
+    own = [turn["own"][what] for turn in turns if turn["scenario"] not in (FULL, PIXELS)]
     there = [size for size in own if size]
     assert own == [0] * (len(own) - len(there)) + there and len({*there[1:]}) <= 1, own
+    assert [(turn["scenario"], turn["turn"]) for turn in turns if what in turn["seen"]] == []
+
+
+def test_a_picture_in_a_file_is_seen(run):
+    """That the test above sees none is because there is none: at the same turns the same look finds one in what the second Hermes
+    keeps of them, and it finds a piece of one wherever that begins, by its bytes and as text."""
+    kept = [turn for turn in run["refused"] if turn["pictures"]]
+    assert kept and all("pictures" in turn["seen"] for turn in kept), run["refused"]
+    sent, around = marked.picture(100_000), os.urandom(10_000)
+    forms = [sent, *(base64.b64encode(b"head"[:more] + sent) for more in range(3))]
+    for at in (0, 1, 2, 3_333, 50_000):
+        assert all(marked.is_in(around + form[at:at + 5_000] + around) for form in forms), at
+    assert marked.is_in(base64.encodebytes(sent)) and not marked.is_in(around)
+    made = os.urandom(100_001)                  # as the smaller one is that Hermes makes of one
+    assert not marked.is_in(made)
+    marked.know(made)
+    assert marked.is_in(around + made + around) and marked.is_in(base64.b64encode(made)) and not marked.is_in(around)
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)

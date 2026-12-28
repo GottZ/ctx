@@ -2,7 +2,8 @@
 <folder> run <port> <scenario>...``. Every scenario is a conversation of its own, of two members; of every turn one line of
 JSON is printed: ``scenario``, ``turn``, ``said`` (what the member read), ``requests`` (how many pictures were in each request
 the model got), ``last`` (the text of the user in the last of them), ``size`` (bytes in the second Hermes' folder after it),
-``own`` (of the file there that has nothing to do with what is said to it, and is not in ``size``),
+``own`` (of each file there that has nothing to do with what is said to it, and is not in ``size``: :data:`OWN`), ``seen`` (which
+of these has a picture that was sent in it, or a piece of one; and ``pictures`` where one of the pictures it keeps has),
 ``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``waits`` (of how
 many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``ran_out`` (how many
 of these ended for want of memory), ``memory`` (the address
@@ -28,14 +29,15 @@ _there = importlib.util.spec_from_file_location("whole_gateway", Path(__file__).
 whole = importlib.util.module_from_spec(_there)
 _there.loader.exec_module(whole)                        # it puts Hermes and the plugin into the path
 
-from fakes import stacks, standin_model  # noqa: E402
+from fakes import marked, stacks, standin_model  # noqa: E402
 from fakes.hermes_homes import edit_config  # noqa: E402
 
 SIZE = 4_000_000                # of a picture
 # Below the second Hermes' folder: where only turns leave something that nobody reads.
 LEFT = re.compile(r"^hermes/(sessions|cache/images|image_cache|cache/vision)/[^/]*$|/\.capture-|^tmp/(hermes_shrink|anthropic_image)_")
-# And what is about its own installation: one file, and that file while it is written.
-OWN = re.compile(r"^hermes/cache/\.?plugin-catalog-parsed\.json(\.tmp-[^/]*)?$")
+# And what is about its own installation: two lists, each one file, and that file while it is written. Nothing else is left out.
+OWN = {"plugins": re.compile(r"^hermes/cache/\.?plugin-catalog-parsed\.json(\.tmp-[^/]*)?$"),
+       "models": re.compile(r"^hermes/(models_dev_cache\.json|\.models_dev_cache_[^/]*\.tmp)$")}
 PNG = whole.PICTURE
 TOO_LARGE = (400, "messages.0.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 8000 pixels")
 
@@ -137,6 +139,8 @@ class Model(standin_model.Model):
         type(self).last = standin_model._text(users[-1]) if users else ""
         number = body.count(b"data:image/")
         self.requests.append(number)
+        if number and self.takes and len(body) <= self.takes:           # what Hermes made of one that is too large
+            marked.know(base64.b64decode(re.search(rb"base64,([\w+/=]+)", body)[1]))
         said = self.always or (self.answer if number and self.bad in body and len(body) > self.takes else None)
         said = type(self).bens(number, len(self.requests)) if type(self).bens else said
         if said is not None and said[0] in (STREAM, QUIET):
@@ -194,24 +198,28 @@ def memory(pid) -> "list[int] | None":
         return None
 
 
-def in_folder() -> tuple[int, int, list[str], int]:
-    size, own, left, pictures = 0, 0, [], 0
+def in_folder() -> tuple[int, dict[str, int], list[str], int, set[str]]:
+    size, own, left, pictures, seen = 0, dict.fromkeys(OWN, 0), [], 0, set()
     for top, _folders, names in os.walk(whole.RUN):
         for name in names:
             path = os.path.join(top, name)
+            place = os.path.relpath(path, whole.RUN)
+            what = next((what for what, form in OWN.items() if form.search(place)), None)
+            one = "/native-inputs/" in place and name.startswith("api_")
             try:
                 file = os.lstat(path)
+                if (what or one and "pictures" not in seen) and marked.is_in(Path(path).read_bytes()):
+                    seen.add(what or "pictures")
             except FileNotFoundError:
                 continue
-            place = os.path.relpath(path, whole.RUN)
-            if OWN.search(place):
-                own += file.st_size
+            if what:
+                own[what] += file.st_size
                 continue
             size += file.st_blocks * 512
-            pictures += "/native-inputs/" in place and name.startswith("api_")
+            pictures += one
             if LEFT.search(place):
                 left.append(place)
-    return size, own, left, pictures
+    return size, own, left, pictures, seen
 
 
 async def main(scenarios: list[str]) -> None:
@@ -247,11 +255,11 @@ async def main(scenarios: list[str]) -> None:
         Model.requests, sent, began = [], len(gateway.sent), time.monotonic()
         answer = await stacks.within(400, stopped(event, author) if stop else gateway.adapter._message_handler(event),
                                      f"{scenario}, {text}", whole.ROOT)
-        size, own, left, kept = in_folder()
+        size, own, left, kept, seen = in_folder()
         said = "\n".join([str(answer)] if answer is not None else gateway.sent[sent:])
         second = broker().status()["members"]["members"]
         print(json.dumps({"scenario": scenario, "turn": text, "said": said, "requests": Model.requests, "last": Model.last,
-                          "size": size, "own": own, "left": left, "pictures": kept, "waits": waits(),
+                          "size": size, "own": own, "seen": sorted(seen), "left": left, "pictures": kept, "waits": waits(),
                           "seconds": round(time.monotonic() - began, 1),
                           "state": second["state"], "starts": second["starts"], "ran_out": second["out_of_memory"], "memory": memory(second["pid"])}), flush=True)
         return said
@@ -289,7 +297,7 @@ async def main(scenarios: list[str]) -> None:
             name = next(name for name in files if name.endswith("__init__.py"))
             files[name] += TAKES_IT_ALL
             home = whole.RUN / "hermes"
-            for picture in ((), (os.urandom(SIZE),)):
+            for picture in ((), (marked.picture(SIZE),)):
                 await tell(scenario, "before", ann)
                 pid = broker().status()["members"]["members"]["pid"]
                 (home / "take-it-all").touch()
@@ -304,7 +312,7 @@ async def main(scenarios: list[str]) -> None:
                 await tell(scenario, "after", ann)
                 await tell(scenario, "and later", ann)
         elif scenario in EVIL:
-            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            await tell(scenario, "look at this", ann, marked.picture(SIZE))
             for n in range(texts):                      # two in a row that come to nothing, and then one of hers
                 Model.answer = EVIL[scenario]
                 await tell(scenario, f"Ben {n}", ben)
@@ -312,30 +320,30 @@ async def main(scenarios: list[str]) -> None:
                 Model.answer = None
                 await tell(scenario, f"text {n}", ann)
         elif scenario in BENS:
-            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            await tell(scenario, "look at this", ann, marked.picture(SIZE))
             Model.bens = BENS[scenario]
             for n in range(2 if scenario.endswith("twice") else 1):
-                await tell(scenario, f"Ben {n}", ben, *[os.urandom(SIZE)] * (scenario == "a wrong key, once"),
+                await tell(scenario, f"Ben {n}", ben, *[marked.picture(SIZE)] * (scenario == "a wrong key, once"),
                            stop=scenario == "he stops it")
             Model.bens = None
             for n in range(texts):
                 await tell(scenario, f"text {n}", ann)
         elif scenario in DOWN:
-            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            await tell(scenario, "look at this", ann, marked.picture(SIZE))
             Model.always = DOWN[scenario]
-            await tell(scenario, "another", ben, os.urandom(SIZE))
+            await tell(scenario, "another", ben, marked.picture(SIZE))
             for n in range(texts):
                 await tell(scenario, f"text {n}", (ann, ben)[n % 2])
             Model.always = None
             await tell(scenario, "and now", ann)
         elif scenario == "an outage":                   # of a few seconds: as long as Hermes tries it with the pictures
-            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            await tell(scenario, "look at this", ann, marked.picture(SIZE))
             Model.answer = (503, "overloaded")
-            await tell(scenario, "another", ben, os.urandom(SIZE))
+            await tell(scenario, "another", ben, marked.picture(SIZE))
             Model.answer = None
             await tell(scenario, "and now", ann)
         elif scenario == "filtered later":
-            await tell(scenario, "look at this", ann, os.urandom(SIZE))
+            await tell(scenario, "look at this", ann, marked.picture(SIZE))
             Model.answer = WITH_PICTURES["filtered"]
             for n in range(texts):
                 await tell(scenario, f"text {n}", (ann, ben)[n % 2])
@@ -344,13 +352,14 @@ async def main(scenarios: list[str]) -> None:
 
             large = io.BytesIO()
             Image.frombytes("RGB", (1400, 1400), os.urandom(3 * 1400 * 1400)).save(large, "PNG")
+            marked.know(large.getvalue())
             Model.answer, Model.takes = WITH_PICTURES[scenario], 5_000_000
             await tell(scenario, "look at this", ann, large.getvalue(), real=True)
             for n in range(texts):
                 await tell(scenario, f"text {n}", (ann, ben)[n % 2])
         elif scenario == "one of two":                  # the first is taken, the second is not
-            await tell(scenario, "look at this", ann, os.urandom(SIZE))
-            second = os.urandom(SIZE)
+            await tell(scenario, "look at this", ann, marked.picture(SIZE))
+            second = marked.picture(SIZE)
             Model.answer, Model.bad = WITH_PICTURES[scenario], base64.b64encode(PNG + second)[300:900]
             await tell(scenario, "and at this", ben, second)
             for n in range(texts):
@@ -360,10 +369,10 @@ async def main(scenarios: list[str]) -> None:
             if scenario.endswith(", five"):             # five by the time anybody finds out that they are not taken
                 Model.answer, later = None, Model.answer
                 for n in range(5):
-                    await tell(scenario, f"picture {n}", (ann, ben)[n % 2], os.urandom(SIZE))
+                    await tell(scenario, f"picture {n}", (ann, ben)[n % 2], marked.picture(SIZE))
                 Model.answer = later
             else:
-                await tell(scenario, "look at this", ann, os.urandom(SIZE))
+                await tell(scenario, "look at this", ann, marked.picture(SIZE))
             for n in range(texts):
                 await tell(scenario, f"text {n}", (ben, ann)[n % 2])
     gateway.module("second.relay").stop(whole.ROOT)
