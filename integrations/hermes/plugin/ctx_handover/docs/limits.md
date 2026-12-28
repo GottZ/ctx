@@ -309,7 +309,10 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   from there, and cannot be read (a backup, or the log of a database that was the same on both machines and goes along
   with its database), and a folder of the project or of the backups that Hermes may not read, change or enter, or one
   above them that it may not enter. The message names the one or the other: make the file readable, or correct the
-  permissions of the folder, then try again. Nothing is lost, and the next try goes on from there.
+  permissions of the folder, then try again. Nothing is lost, and the next try goes on from there. A project that went to
+  a new folder is named like that too when a folder above it may not be entered, or the one it is in not be changed.
+  When all is back and only a copy the handover had made for itself (`.notes.txt.ctxh-…`) cannot be deleted, the undo
+  ends, and a warning names it.
   The undo reads what came before it takes it from its place, and once more when the files from before are back. A file
   somebody has changed in between is kept, also when its size and its time are the same, and so is one that cannot be
   read by then. The message says where it lies, at every try: move it away and try again.
@@ -320,7 +323,10 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   another one the handover fails there with the error of the system (for example `PermissionError`), and replaces nothing.
   When the handover fails after a single file beside the project got its place, that file goes again as long as it holds
   what came. One you have changed or replaced since, or that cannot be read or taken away, stays, and the message names
-  it.
+  it. Two changes are not noticed: one made in place after the plugin has read the file and before it takes it away, when
+  the size and the time are the same after that, and any change in the last instant before the file goes. When Hermes was
+  stopped at the moment the file got its place, and you replaced it before the handover went on, the handover fails and
+  says that a file appeared at the destination: yours stays.
 - **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
   in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
   `.app.db.ctxh-part`, `..app.db.ctxh-copy.ctxh-part` and `..app.db.ctxh-moved.ctxh-part`. In a folder without git every

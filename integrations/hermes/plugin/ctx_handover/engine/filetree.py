@@ -1852,13 +1852,30 @@ def rollback(state: TreeApplyState) -> str | None:
     files, restore every backup, remove directories the prepare created. Returns what the user has to know."""
     if state.mode is DestMode.FRESH:
         with _kept_out(state):
-            if state.partial is not None and companions.stamp(state.partial) is None and state.dest.is_dir():
+            if state.partial is not None and companions.stamp(state.partial) is None and _is_folder(state.dest):
                 os.rename(state.dest, state.partial)
                 os.chmod(state.partial, 0o700)
         return None
     told = _undo_update(state)
-    discard(state)
-    return told
+    try:
+        with _kept_out(state):
+            left = discard(state)
+    except ConflictError as exc:  # the next try does not know what this one has made anew
+        raise ConflictError("; ".join(filter(None, [exc.message, told])), details=exc.details) from exc
+    return "; ".join(filter(None, [told, _not_deleted(left) if left else None])) or None
+
+
+def _is_folder(path: Path) -> bool:
+    """No link to one. It is not gone when a folder above it may not be entered: ``PermissionError``."""
+    with companions.gone():
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    return False
+
+
+def refuse_closed(state: TreeApplyState) -> None:
+    """Nobody can say whether ``dest`` is there when a folder above it may not be entered: ``ConflictError``."""
+    with _kept_out(state):
+        companions.stamp(state.dest)
 
 
 def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | None:
@@ -2181,6 +2198,8 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
             path=str(final)[:300],
             count=len(changed),
         )
+    for slot in slots.values():  # a backup in a folder that may not be entered any more counted as none
+        companions.stamp(slot)
     stay = _not_as_before(alike, kept) if alike or kept else None
     closed = _cannot_read(shut, whole(shut), bare=bare) if shut else None
     return "; ".join(filter(None, [_made_anew(remade) if remade else None, stay, closed, lost])) or None
@@ -2206,6 +2225,12 @@ def _not_as_before(alike: Collection[Path], kept: Collection[Path], *, blocks: b
     elif kept:
         told.append(f"{_some(kept)} stay as they arrived: the files from before are not in the backup any more")
     return "; ".join(told)
+
+
+def _not_deleted(left: Collection[Path]) -> str:
+    """The undo has ended. These hold what came, and their folder may not be changed."""
+    what, it = ("a copy", "it") if len(left) == 1 else ("copies", "them")
+    return f"{_some(left)} could not be deleted: {what} the handover had made for itself (delete {it})"
 
 
 def _cannot_read(
@@ -2238,7 +2263,7 @@ def _some(files: Collection[Path], most: int = 20) -> str:
 def _what_stays(final: Path, log: Path | None = None, *, arrived: bool) -> str:
     """``log``: one that lies beside ``final``, and that the step does not know either. When only the database is moved
     away, a program seems to have begun that log with the version from before (``_of_before``)."""
-    if not os.path.lexists(final):
+    if companions.stamp(final) is None:  # (``PermissionError`` when nobody can say)
         return f"nothing lies at {final}"
     if not final.is_symlink() and companions.unreadable(os.fsencode(final)):
         return f"{final} cannot be read; it stays (move it away, then try again)"
@@ -2281,13 +2306,14 @@ def drop_staged(dest: Path, tag: str) -> list[Path]:
     return removed
 
 
-def discard(state: TreeApplyState) -> None:
+def discard(state: TreeApplyState) -> list[Path]:
     """Drop a prepared, uncommitted item (partial or staged files and created directories). A file that lies in its
-    backup only goes back first (``ConflictError`` with ``needs_attention`` when it cannot)."""
+    backup only goes back first (``ConflictError`` with ``needs_attention`` when it cannot). Returns the staged files
+    that could not be deleted."""
     if state.mode is DestMode.FRESH:
         if state.partial is not None and state.partial.exists():
             shutil.rmtree(state.partial, ignore_errors=True)
-        return
+        return []
     if _tidy(state) or any(os.path.lexists(slot) for slot in _slots(state).values()):
         _undo_update(state)
     if ended := _ended(state):  # before the first of them goes
@@ -2295,13 +2321,18 @@ def discard(state: TreeApplyState) -> None:
             ended.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             ended.touch()
             exchange.fsync_dir(ended.parent)
+    left: list[Path] = []
     for temp, _ in state.staged:
-        with contextlib.suppress(OSError):
-            os.unlink(temp)
+        try:
+            with companions.gone():
+                os.unlink(temp)
+        except OSError:
+            left.append(temp)
     for d in sorted(state.created_dirs, key=lambda p: -len(p.parts)):
         with contextlib.suppress(OSError):
             if _no_folder(state.dest, d) is None:  # not an empty one of somebody, behind a link
                 d.rmdir()
+    return left
 
 
 def manifest_sha256(store: BlockSource, object_id: str) -> str:

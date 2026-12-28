@@ -1177,7 +1177,8 @@ class WorkspaceTxn:
                 return None
             ident = p.ident or _ident(final)
             if not _same(final, ident):
-                return None if os.path.lexists(temp) else changed  # it never got there: what lies there is somebody's
+                # with the staged name, and the step not done, it never got there: what lies there is somebody's
+                return changed if p.committed or not os.path.lexists(temp) else None
             if not self._ours_by_content(p, final):
                 return changed if p.ident is not None else None
             if not os.path.lexists(temp):
@@ -1199,6 +1200,8 @@ class WorkspaceTxn:
             final = p.final or p.dest
             if p.kind in ("git", "tree") and p.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
                 landed = self._fresh_landed(p) if p.ident is not None else final
+                if landed is None and p.kind == "tree":  # it is gone, or nobody can say so
+                    filetree.refuse_closed(replace(p.state, dest=final))
                 if landed is not None:
                     final = landed
                     if p.kind == "git":
