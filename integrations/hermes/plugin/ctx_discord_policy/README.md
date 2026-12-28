@@ -81,8 +81,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   plugins Hermes installs into every profile by default and `plugins.disabled` names it too (below); and a `${VAR}`
   reference
   anywhere but as the whole value of the
-  `api_key` or `base_url` or in the `extra_headers` (a mapping of header names to values; an item of a list is no header)
-  of a provider's entry (`model`, `providers.<name>`, `auxiliary.<task>`,
+  `api_key` or `base_url` or in the `extra_headers` (one text, or a mapping of header names to values; an item of
+  a list is no header) of a provider's entry (`model`, `providers.<name>`, `auxiliary.<task>`,
   `tts.openai`, ...; a key of that name in a mapping at another setting is none) (Hermes replaces it with a value of the `.env` when it loads the
   file: the check could not see the value Hermes uses, and free text such as a system prompt would hand a
   credential to the model);
