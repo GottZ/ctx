@@ -1462,7 +1462,7 @@ class LocalTarget:
 
     def _cleanup(self, job: JobContext, *, discard_session: bool) -> list[dict]:
         """Returns what needs a person (``{"step", "error"}``): the staging has the only copy of a file, and stays. A
-        folder that Hermes may not use needs nobody for good: the job says which one it is, the error goes on, nothing
+        folder that Hermes may not look into has no such mark: the job says which one it is, the error goes on, nothing
         is dropped, and the next try ends it when the folder can be used again."""
         ctx = self._ctx(job.job_id)
         if discard_session and ctx.get("prepared") is not None:

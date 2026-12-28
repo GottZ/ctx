@@ -316,14 +316,26 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   folder above it may not be entered, or the one it is in not be changed.
   When all is back and only a copy the handover had made for itself (`.notes.txt.ctxh-…`) cannot be deleted, the undo
   ends, and a warning names it.
-  The same message comes when Hermes may not use a folder while the files are put there, or while a handover is dropped
-  that was only prepared, or that Hermes was stopped in. Such a handover is not over until it is dropped, and
-  until then the session stays locked where it came from. Once the folder can be used again, the next try ends it. For a
-  cancelled handover the receiving machine tries all the time. For one that failed it does so while the other machine
-  waits for the outcome (30 minutes, `stall_timeout_min`), and after that only before the next handover and when Hermes
-  starts. The machine it came from tries then too, and that unlocks the session of a cancelled one.
-  This is so as well when files from before had already begun to go back. Up to 0.1.21 the handover ended at once in that
-  case, unlocked the session, and left the rest to you.
+  A folder that Hermes may not use can also hold up a handover while it puts the files there, or while it is dropped:
+  one that was only prepared, or that Hermes was stopped in. When Hermes may read and enter the folder, and only not
+  change it, the handover ends, and the session is free where it came from. A file from before that has to go back there
+  needs you then: the handover is marked `needs_attention`, and says which folder it is and where the file lies.
+  When Hermes may not read or enter the folder, the handover waits for it, and the session stays locked where it came
+  from until the handover has ended. It waits too when the folder was closed for a moment only, and when Hermes was
+  stopped within a move, so that one of the plugin's own names has to go from the folder first. What you can do:
+  - Correct the permissions of the folder. A handover that the other machine sent ends within seconds then, as long as
+    the Hermes that sends it is still running. Until then `/handover status` on the receiving machine names the folder.
+    One that the receiving machine fetched itself tries again while it waits for the outcome (30 minutes,
+    `stall_timeout_min`). After that run `/handover resume <job>` there. The next handover and the next start of Hermes
+    on that machine do the same. For such a one status says on both machines only that it has not ended, and
+    `/handover logs <job>` on the machine that fetched it names the folder.
+  - When the folder cannot be corrected, run `/handover reclaim <session> --force` on the machine the session came from.
+    It is free there at once. The handover itself stays open, with the files from before in the staging folder of the
+    receiving machine, until the folder can be used again. `/handover cancel` and `/handover gc` do not end it earlier.
+  - A handover you had cancelled before it put anything in place waits as well, and status names the folder. The machine
+    that started it tries again before its next handover, when Hermes starts there, and with `/handover resume <job>`,
+    and that unlocks the session. When that is the machine that sends, `/handover cancel <job> --force` ends it there at
+    once, also with the folder closed.
   An undo of files that had all arrived is not tried again, and neither are files that could not be put in place and not
   be put back. The same goes for a handover that cannot read its own notes in the staging folder, and for a file that
   seemed to be changed or could not be read because its folder was closed at that moment. The handover ends then, says

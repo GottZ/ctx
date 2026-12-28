@@ -15,16 +15,18 @@
   message could also say that the copy the handover had prepared is gone, or that the destination has appeared meanwhile.
   There it says that only where it is so now: when the system refuses the place for another reason (a full disk, a
   read-only one), the message is that reason. What was moved goes back, as before.
-- **A handover that could not be dropped because of such a folder waits for it, and says which folder it is.** The session
-  stays locked where it came from until the handover has ended, as before. The next try after the folder can be used
-  again ends it. For a cancelled handover the receiving machine tries all the time. For one that failed it does so while
-  the other machine waits for the outcome (30 minutes, `stall_timeout_min`), and after that only before the next
-  handover and when Hermes starts.
-- **New is that it also waits when files from before had already begun to go back.** The next try puts the rest back.
-  Such a handover ended at once, unlocked the session, and left the rest to you. An undo of files that had all arrived
-  is not tried again. It needs you, as before.
+- **A handover that cannot be dropped because Hermes may not read or enter a folder waits for it.** The session stays
+  locked where it came from until the handover has ended, as before. When the other machine sent the handover,
+  `/handover status` on the receiving machine names the folder now. When the receiving machine fetched it and it failed,
+  status says on neither machine which folder it is, and `/handover logs <job>` on the receiving machine does.
+  `docs/limits.md` says when the next try comes, and which two commands help: `/handover resume <job>` once the folder
+  can be used again, and `/handover reclaim <session> --force` when it cannot.
+- **A folder that Hermes may read and enter, and not change, does not hold the end of such a handover up, as before.**
+  When a file from before has to go back there, the handover ends, unlocks the session, is marked `needs_attention`, and
+  says which folder it is and where the file lies.
 - **Files from before go back before anything of a stopped return is dropped**, also when the folder of the backups
-  could not be entered for a moment while they went back. They counted as gone then, and could go with the rest.
+  could not be entered for a moment while they went back. They counted as gone then, and could go with the rest. When
+  that folder stays closed the handover waits for it.
 - **The message names what has to be changed.** A file that cannot be read is named also when a folder further up may not
   be changed, and with the folder it is in when both can be the reason. The message named the folder first, and the file
   only at the next try.

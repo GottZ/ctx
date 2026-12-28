@@ -1892,7 +1892,7 @@ def rollback(state: TreeApplyState) -> str | None:
 def _undo_update(state: TreeApplyState, still: Collection[Path] = (), *, undo: bool = True) -> str | None:
     """``_put_back``, and what to do when the permissions of a file or a folder keep it from going on (``_refused``).
     What was moved before that is where the next try looks for it."""
-    with _kept_out(state, undo=undo):
+    with _kept_out(state, undo=undo, back=True):
         return _put_back(state, still)
 
 
@@ -1903,21 +1903,22 @@ def kept_out(folder: Path, *, undo: bool = False) -> contextlib.AbstractContextM
 
 
 @contextlib.contextmanager
-def _kept_out(state: TreeApplyState, *, undo: bool = True) -> Iterator[None]:
+def _kept_out(state: TreeApplyState, *, undo: bool = True, back: bool = False) -> Iterator[None]:
     """A ``PermissionError`` becomes an error that names what Hermes may not use and says what to do (``_refused``)."""
     try:
         yield
     except PermissionError as exc:
-        if (told := _refused(state, exc, undo=undo)) is None:
+        if (told := _refused(state, exc, undo=undo, back=back)) is None:
             raise
         raise told from exc
 
 
-def _refused(state: TreeApplyState, exc: PermissionError, *, undo: bool) -> HandoverError | None:
+def _refused(state: TreeApplyState, exc: PermissionError, *, undo: bool, back: bool = False) -> HandoverError | None:
     """None when to change the permissions would not help. A folder that is open again by now does not say what it was:
     the next try does. ``undo``: a step is taken back, and nobody asks for that again, so it needs a person. Else what
     was only prepared, or put there by half, is dropped after this, and that is tried until it works: the error is like
-    the one of the system, worth another try."""
+    the one of the system, worth another try. ``back``: files from before are on their way back for that. What is shut
+    now needs a person then too, so that the handover ends and the session is not locked for as long as it is."""
     names = [Path(os.fsdecode(name)) for name in (exc.filename, exc.filename2) if isinstance(name, (str, bytes))]
     names = [path if os.path.lexists(path) else _meant(path) for path in names]
     if shut := _shut_out(state, names):
@@ -1938,7 +1939,7 @@ def _refused(state: TreeApplyState, exc: PermissionError, *, undo: bool) -> Hand
     with contextlib.suppress(OSError):
         told += [_from_before(whole)] if (whole := _whole(_in_backup(state))) else []
     details = {"kind": "foreign", "reason": "permissions", "path": str((shut or names)[0])[:300]}
-    if undo:
+    if undo or (back and shut):
         return ConflictError(", and ".join(told), details={**details, "needs_attention": True})
     return HandoverError(", and ".join(told), details=details)
 

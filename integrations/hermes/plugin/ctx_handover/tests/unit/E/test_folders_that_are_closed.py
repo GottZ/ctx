@@ -395,7 +395,8 @@ def test_a_return_that_stopped_is_dropped_when_the_folder_is_open_again(
     close,
 ):
     """Files from before are among the backups. Dropping it puts them back, and says until then which folder it is and
-    where they are: it is not left to a person, also when it is while they go back that Hermes cannot go on."""
+    where they are. That is left to a person, and does not hold up the handover, when it is while they go back that
+    Hermes cannot go on: what is in the folder can be read, and not be changed."""
     way, at, ended, found = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}), 0, False, 0
     while not ended:
         at += 1
@@ -414,11 +415,33 @@ def test_a_return_that_stopped_is_dropped_when_the_folder_is_open_again(
             assert (", and the file" in err.value.message and str(backup) in err.value.message) or (
                 name == "the staging folder"
             )
-            assert "needs_attention" not in err.value.details and err.value.retryable and backup.exists()
+            person = err.value.details.get("needs_attention") is True
+            assert (person, err.value.retryable) == (close is _fixed, close is _closed) and backup.exists()
             _resumed(t, txn.snapshot(), txn.staging).discard()
             assert _files(t) == way.before, at
         shutil.rmtree(t.tmp)
     assert found
+
+
+def test_a_return_that_stopped_needs_nobody_when_the_folder_is_open_again_by_then(trip, tmp_path, monkeypatch):  # noqa: F811
+    """While a file from before goes back its folder is closed, and nothing shows that any more. The next try puts the
+    file back, so the handover waits for it."""
+    t = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}).ready(1)
+    before, place = _files(t), t.a / "d/f"
+    txn = t.prepare_back()
+    slot = Path(_state(txn)["backups"][0][1])
+    os.rename(place, slot)  # as a step that stopped leaves it
+
+    def closed_once(parts):
+        raise _refused(place)
+
+    with monkeypatch.context() as patch, pytest.raises(HandoverError) as err:
+        patch.setattr(exchange, "put", closed_once)
+        _resumed(t, txn.snapshot(), txn.staging).discard()
+    assert err.value.message.startswith(f"{place}{AGAIN}") and str(slot) in err.value.message, err.value.message
+    assert "needs_attention" not in err.value.details and err.value.retryable and slot.exists()
+    _resumed(t, txn.snapshot(), txn.staging).discard()
+    assert _files(t) == before
 
 
 def test_a_return_that_goes_on_does_not_name_what_goes_back_next(trip, tmp_path, monkeypatch):  # noqa: F811
