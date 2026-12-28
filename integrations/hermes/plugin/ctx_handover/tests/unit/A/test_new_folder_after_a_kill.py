@@ -54,14 +54,14 @@ def _dies(where: str) -> None:
         Ledger.event = noted
     if where == "deletion":
         rmdir = os.rmdir
-        newfolder.os.rmdir = lambda path: _die() if b"ctxh" in os.fsencode(path) else rmdir(path)
+        newfolder.os.rmdir = lambda path, **where: _die() if where else rmdir(path)
     if where in ("back", "there"):
         put = os.rename
 
-        def rename(a, b):
+        def rename(a, b, **at):
             there = b"ctxh" in os.fsencode(a) and str(b).endswith("proj")
             if not there or where == "there":
-                put(a, b)
+                put(a, b, **at)
             if there:
                 _die()
 

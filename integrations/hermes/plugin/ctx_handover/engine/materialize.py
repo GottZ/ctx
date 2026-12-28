@@ -47,7 +47,7 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -883,10 +883,11 @@ class WorkspaceTxn:
             self._steps.drop(self._record_name(path))
         self._remove_dirs(parents)
 
-    def _drop_recorded(self) -> None:
+    def _drop_recorded(self, landed: Collection[Path] = ()) -> None:
         """``discard`` of what the records name and no prepared item covers: partials and staged extra files of
         this job (by identity), the parents made for them, the staged files of tree updates (``filetree.drop_staged``
-        with this job's tag)."""
+        with this job's tag). ``landed``: partials that were at their place, where somebody can have put something in
+        them (``_drop_new_folder``): what is left of one is not deleted without a look."""
         covered = {p.dest for p in self.items if p.kind == "tree" and p.mode in (DestMode.UPDATE, DestMode.RETURN)}
         for rec in self._steps.items("staged:"):
             dest = Path(dec_path(rec["dest"]))
@@ -895,7 +896,7 @@ class WorkspaceTxn:
                     filetree.drop_staged(dest, str(rec.get("tag") or self.job6))
         for rec in self._steps.items("partial:"):
             path = Path(dec_path(rec["path"]))
-            if os.path.lexists(path) and self._own_leftover(path, rec):
+            if os.path.lexists(path) and path not in landed and self._own_leftover(path, rec):
                 with contextlib.suppress(OSError):
                     _drop_path(path)
             if not os.path.lexists(path):
@@ -1474,7 +1475,8 @@ class WorkspaceTxn:
                     os.unlink(p.state)
             self._remove_dirs(p.created_parents)
         with filetree.kept_out(self.staging):
-            self._drop_recorded()
+            folders = [p for p in self.items if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER]
+            self._drop_recorded({p.state.partial for p in folders if p.final is not None})
         self.warnings.extend(told for told in stays if told)
         for sub in ("quarantine", "git-tmp", "tree-backup", STEP_DIR):
             shutil.rmtree(self.staging / sub, ignore_errors=True)
@@ -1493,8 +1495,6 @@ class WorkspaceTxn:
         def tell(text: str) -> None:
             with contextlib.suppress(OSError):  # a full disk does not keep the folder from its place
                 self._steps.put(f"stays:{p.item_id}", {"told": text})
-            with contextlib.suppress(OSError):
-                self._steps.drop(self._record_name(p.state.partial))  # ``_drop_recorded`` is not to look for it
 
         state = replace(p.state, dest=p.final)
         if p.kind == "git":

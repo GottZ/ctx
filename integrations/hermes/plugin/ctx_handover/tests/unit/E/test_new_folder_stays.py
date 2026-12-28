@@ -4,6 +4,7 @@ handover put there, by content, goes away again (and says nothing)."""
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import errno
 import hashlib
@@ -11,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -320,6 +322,7 @@ LOST = {
     "not to be read": _shut,
     "empty": lambda t: _list_of(t).write_bytes(b""),
     "cut off": _cut,
+    "nested too deep": lambda t: _list_of(t).write_text("[" * 200_000),
     "of another form": lambda t: _list_of(t).write_text("[1]"),
     "one name short": _one_short,
 }
@@ -396,7 +399,7 @@ class Stop:
     """Counts what the undo and the deletion of a new folder ask of the system. Before the ``at``-th call somebody does
     something (``act``), or the process dies (``die``), or both."""
 
-    CALLS = ("rename", "unlink", "rmdir", "listdir", "lstat", "open", "readlink", "access", "replace")
+    CALLS = ("rename", "unlink", "rmdir", "listdir", "lstat", "open", "readlink", "access", "mkdir", "link")
 
     def __init__(self, at: int = 0, act=None, die: bool = False):
         self.n, self.at, self.act, self.die = 0, at, act, die
@@ -561,6 +564,202 @@ def test_its_place_is_taken(trip, taken):
     assert f"{t.dest} stays (it is {at} now)" in "; ".join(t.txn.warnings)
 
 
+def _undone(t: Trip) -> Path:
+    """Taken back, not deleted yet; where the folder is."""
+    ((_, _, inverse),) = t.txn.commit_steps()
+    inverse()
+    return t.txn.items[0].state.partial
+
+
+@pytest.mark.parametrize("where", ["dir", "dir/sub"])
+@BOTH
+def test_a_link_in_the_place_of_a_folder_does_not_lead_the_deletion_out(trip, monkeypatch, kind, where):
+    """★ Before each call of the deletion somebody moves a folder of the project away and puts a link there, to a copy
+    of his own that holds the same: nobody touches that copy, and what he has moved away loses one file at most, the
+    one that is deleted in that moment. Mutants: links are followed; nobody asks whether the folder is still there."""
+    first, swaps, losses = trip(kind), 0, 0
+    counted = Stop()
+    _undone(first)
+    with monkeypatch.context() as m:
+        m.setattr(newfolder, "os", counted)
+        first.txn.discard()
+    every = 1 if kind == FOLDER or os.environ.get("CTXH_ALL_MOVES") else 7
+    for at in range(1, counted.n + 1, every):
+        t = first.once_more(first.at.with_name(f"at{at}"), first.dest.parent.with_name(f"at{at}") / "app")
+        t.arrive()
+        copied = t.dest.parent.with_name(f"copied{at}")
+        shutil.copytree(t.dest / where, copied, symlinks=True)
+        his, moved = (everything(copied), copied.stat().st_mtime_ns), []
+        gone = newfolder.going(_undone(t))
+
+        def swap(gone=gone, copied=copied, moved=moved) -> None:
+            if (gone / where).is_dir():
+                away = copied.with_name(f"moved-{copied.name}")
+                os.rename(gone / where, away)
+                (gone / where).symlink_to(copied)
+                moved.append((away, everything(away)))
+
+        with monkeypatch.context() as m:
+            m.setattr(newfolder, "os", Stop(at, swap))
+            t.txn.discard()
+        assert (everything(copied), copied.stat().st_mtime_ns) == his, at
+        losses += sum(bool(before.items() - everything(away).items()) for away, before in moved)
+        assert not moved or ((t.dest / where).is_symlink() and "(changed)" in "; ".join(t.txn.warnings)), at
+        assert not [name for name in os.listdir(t.dest.parent) if ".ctxh" in name], at
+        swaps += len(moved)
+    assert swaps > 3 and losses <= len([p for p in (first.dest.parent.with_name("copied1")).rglob("*") if p.is_file()])
+
+
+@pytest.mark.parametrize("moves", [True, False], ids=["under its last name", "where it was"])
+@BOTH
+def test_what_cannot_be_deleted_is_named_and_nobody_else_deletes_it(trip, monkeypatch, kind, moves):
+    """★ Mutants: the record of the workspace folder is left, and ``discard`` deletes it without a look; no message."""
+    t = trip(kind)
+    partial = _undone(t)
+    unlink, rename = os.unlink, os.rename
+
+    def refuse(path, **where):
+        raise PermissionError(errno.EACCES, "Permission denied", os.fsdecode(path))
+
+    def only_files(a, b, **where):
+        rename(a, b, **where) if moves or where else refuse(a)
+
+    with monkeypatch.context() as m:
+        m.setattr(newfolder.os, "rename", only_files)
+        m.setattr(newfolder.os, "unlink", lambda path, **where: refuse(path) if where else unlink(path))
+        t.txn.discard()
+    at = newfolder.going(partial) if moves else partial
+    assert (at / "keep.txt").is_file() and (at / "dir/sub/deep.txt").is_file()
+    assert f"is in {at} now and could not be deleted" in "; ".join(t.txn.warnings)
+
+
+def test_the_folder_for_the_last_look_is_there_already(trip, monkeypatch):
+    """Nobody makes one of that name by chance. What is in it is not touched all the same."""
+    t = trip(FOLDER)
+    gone, mkdir = newfolder.going(_undone(t)), os.mkdir
+
+    def late(name, *args, **where):
+        with contextlib.suppress(FileExistsError):
+            mkdir(gone / os.fsdecode(name))
+            _write_mine(gone / os.fsdecode(name))
+        mkdir(name, *args, **where)
+
+    with monkeypatch.context() as m:
+        m.setattr(newfolder.os, "mkdir", late)
+        t.txn.discard()
+    assert _mine(t.dest.parent) == [b"mine\n"] and f"{t.dest} stays" in "; ".join(t.txn.warnings)
+
+
+@pytest.mark.parametrize("links", [True, False], ids=["a file can have two names", "it cannot"])
+def test_a_file_made_anew_during_the_last_look_is_not_overwritten(trip, monkeypatch, links):
+    """★ The file was changed right before the last look, and somebody has made another one of that name when it gets
+    its name back: both stay. Mutant: it is renamed over the new one."""
+    t = trip(FOLDER)
+    gone, link, rename = newfolder.going(_undone(t)), os.link, os.rename
+
+    def changed(a, b, **where):
+        if a == b"keep.txt":
+            (gone / "keep.txt").write_text("first\n")
+        rename(a, b, **where)
+
+    def anew(a, b, **where):
+        if not (gone / "keep.txt").exists():
+            _write_mine(gone)
+            os.replace(gone / "mine.txt", gone / "keep.txt")
+        if not links:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        link(a, b, **where)
+
+    with monkeypatch.context() as m:
+        m.setattr(newfolder.os, "rename", changed)
+        m.setattr(newfolder.os, "link", anew)
+        t.txn.discard()
+    assert (t.dest / "keep.txt").read_text() == "mine\n" and (t.dest / "keep.txt-2").read_text() == "first\n"
+    assert "keep.txt (changed)" in "; ".join(t.txn.warnings)
+
+
+@BOTH
+def test_the_project_is_moved_while_it_is_taken_back(trip, monkeypatch, kind):
+    """★ Before each call somebody moves the whole project away and puts a link to it in its place. Both stay, and the
+    place is named. Mutants: what was moved is not looked at; the link is not put back."""
+    first = trip(kind)
+    with monkeypatch.context() as m:
+        m.setattr(newfolder, "os", counted := Stop())
+        _undone(first)
+    moved = carried = 0
+    for at in range(1, counted.n + 1, 1 if kind == FOLDER or os.environ.get("CTXH_ALL_MOVES") else 7):
+        t = first.once_more(first.at.with_name(f"at{at}"), first.dest.parent.with_name(f"at{at}") / "app")
+        t.arrive()
+        away = t.dest.parent.with_name(f"away{at}")
+        before = everything(t.dest)
+
+        link: list[int] = []
+
+        def move(t=t, away=away, link=link) -> None:
+            if t.dest.is_dir():
+                os.rename(t.dest, away)
+                t.dest.symlink_to(away)
+                time.sleep(0.01)  # the clock of a file system is coarse
+                link.append(os.lstat(t.dest).st_ctime_ns)
+
+        with monkeypatch.context() as m:
+            m.setattr(newfolder, "os", Stop(at, move))
+            _undone(t)
+        t.again()
+        t.txn.discard()
+        if away.exists():
+            moved += 1
+            carried += os.lstat(t.dest).st_ctime_ns != link[0]
+            assert everything(away) == before and t.dest.is_symlink(), at
+            assert os.listdir(t.dest.parent) == ["app"] and f"{t.dest} stays" in "; ".join(t.told), at
+    assert moved and carried <= 1, "the link was moved, and put back, only when it came in the very moment of the move"
+
+
+def test_a_link_in_its_place_is_named(trip):
+    t = trip(FOLDER)
+    state = t.txn.items[0].state
+    os.rename(t.dest, t.dest.with_name("away"))
+    t.dest.symlink_to(t.dest.with_name("away"))
+    assert f"{t.dest} stays" in (newfolder.undo(state, newfolder.read(state.laid)) or "")
+    t.dest.unlink()
+    assert newfolder.undo(state, newfolder.read(state.laid)) is None
+
+
+@BOTH
+def test_a_copy_that_never_was_at_its_place_is_dropped_at_the_second_try(
+    git, user_home, tmp_path, staging, cfg, store, handover_root, monkeypatch, kind
+):
+    """As before: it was closed for a moment. Mutant: no copy is dropped by its record any more."""
+    t = Trip(kind, git, user_home, tmp_path, staging, cfg, store, handover_root / "place/app")
+    rmtree, calls = shutil.rmtree, []
+    monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: calls.append(a) if not calls else rmtree(*a, **k))
+    t.txn.discard()
+    assert calls == [(t.txn.items[0].state.partial,)] and os.listdir(t.dest.parent) == []
+
+
+@BOTH
+def test_a_folder_that_could_not_go_back_is_not_forgotten(trip, monkeypatch, kind):
+    """★ Something came in the moment of the move, and the folder could not go back then. ``discard`` puts it back.
+    Mutant: ``final`` is taken out of the item whenever something was told."""
+    t = trip(kind)
+    rename = os.rename
+
+    def once(a, b, **where):
+        if Path(os.fsdecode(a)) != t.dest:
+            raise PermissionError(errno.EACCES, "Permission denied", os.fsdecode(a))
+        rename(a, b, **where)
+        _write_mine(Path(b))
+
+    ((_, _, inverse),) = t.txn.commit_steps()
+    with monkeypatch.context() as m:
+        m.setattr(newfolder.os, "rename", once)
+        inverse()
+    assert not t.dest.exists()
+    t.again()
+    t.txn.discard()
+    assert (t.dest / "mine.txt").exists() and os.listdir(t.dest.parent) == ["app"]
+
+
 @BOTH
 def test_the_snapshot_is_older_than_the_step(trip, kind):
     """It does not say that the folder was at its place; the undo has found it there."""
@@ -589,7 +788,7 @@ def test_nobody_can_look_whether_it_is_there(trip, monkeypatch, kind):
         raise PermissionError(errno.EACCES, "Permission denied", str(path))
 
     with monkeypatch.context() as m:
-        m.setattr(newfolder.companions, "is_folder", shut)
+        m.setattr(newfolder.companions, "there", shut)
         t.txn.discard()
     assert everything(partial) == before
     assert f"{t.dest} stays (it is {partial} now)" in "; ".join(t.txn.warnings)
@@ -608,7 +807,7 @@ def test_what_stays_at_its_place_is_named_once(trip, monkeypatch, kind):
         raise PermissionError(errno.EACCES, "Permission denied", str(path))
 
     with monkeypatch.context() as m:
-        m.setattr(newfolder.companions, "is_folder", shut)
+        m.setattr(newfolder.companions, "there", shut)
         t.txn.discard()
     assert (t.dest / "mine.txt").exists()
     assert "; ".join([*t.told, *t.txn.warnings]).count(f"{t.dest} stays") == 1

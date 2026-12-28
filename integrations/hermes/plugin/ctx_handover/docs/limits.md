@@ -361,11 +361,15 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   read or change something in it, and when another folder lies in its place. To have looked at it is no change, and
   neither is another time of a file or a `git status`. The next handover of the project goes to a new folder beside it.
   Delete the one you do not want.
-  A folder that you moved or renamed as a whole stays where it is now, and nothing is said about it.
+  A folder that you moved or renamed as a whole stays where it is now, and nothing is said about it. When you have put a
+  link or another folder in its place, that stays too, and the message names it.
   Each file is read once more right before it is deleted. When a program that is in the folder puts something there in
   that moment, what is left of the folder goes back to its place, or to a free name beside it (`proj-handover-…`), and
   the message says where. What had been deleted by then is only what the handover had put there, and that is still where
-  it came from. Not noticed is what a program writes after that into a file it still has open.
+  it came from. Not noticed is what a program writes after that into a file it still has open. No link is followed there:
+  when somebody moves a folder out of the new one in that moment and puts a link in its place, nothing behind the link is
+  touched, and what he has moved loses one file at most, the one that is deleted just then. (On Windows the plugin has to
+  go by the path and looks for a link before each step.) What cannot be deleted stays, and the message says where.
   The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or older,
   or the notes about it in the staging folder are gone, damaged or cannot be read. A copy that was only prepared and
   never was at its place (`.ctxh-…` beside it) is deleted without a look, as before.
