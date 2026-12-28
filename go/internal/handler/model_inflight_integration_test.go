@@ -733,7 +733,10 @@ func TestInflightSweepIsTheSecondLine(t *testing.T) {
 // Each statement notes, as it starts, how many sweeps have ended: the worker
 // runs one sweep after the other, so that number names the statement's sweep.
 // Two counters read at one instant do not: a statement counts from its start,
-// its sweep from its end, and the instant may lie between the two.
+// its sweep from its end, and the instant may lie between the two. A sweep
+// that got no connection within its deadline sends none, and notes that the
+// same way: every sweep has one note of its own, and no sweep's failure
+// stands for a statement that another sweep did not send.
 func TestInflightSweepCost(t *testing.T) {
 	e := ifSetup(t, ifOpts{sweep: time.Second, quiet: true})
 	keys := make([]modelkey.Key, 50)
@@ -749,35 +752,43 @@ func TestInflightSweepCost(t *testing.T) {
 	if p := e.door.Inflight().period(); p != time.Second {
 		t.Errorf("the door sweeps every %v, want its gateway.inflight_sweep_interval of 1 s", p)
 	}
-	statements := make(chan ModelAuthStats, 1024)
-	note := func() {
+	type sweepNote struct {
+		ModelAuthStats
+		sent bool // the statement started; false: no connection for it
+	}
+	notes := make(chan sweepNote, 1024)
+	note := func(sent bool) {
 		select {
-		case statements <- e.door.Stats():
+		case notes <- sweepNote{e.door.Stats(), sent}:
 		default:
 		}
 	}
 	e.tracer.onLive.Store(&note)
 	guard := testdb.HangGuard(t)
-	next := func() ModelAuthStats {
+	next := func() sweepNote {
 		select {
-		case s := <-statements:
+		case s := <-notes:
 			return s
 		case <-guard.Done():
 			t.Fatalf("three sweeps whose statement answered did not come: %+v", e.door.Stats())
-			return ModelAuthStats{}
+			return sweepNote{}
 		}
 	}
 	last := next()
-	for answered := uint64(0); answered < 3; {
+	for answered := 0; answered < 3; {
 		s := next()
-		// The statement before this one was its sweep's only one, and no sweep
-		// between the two sent none — but one that failed: it may not have got
-		// a connection within its deadline.
+		// One sweep ended between the two notes, the one last names: what
+		// failed since then is that sweep.
 		ended, failed := s.InflightSweeps-last.InflightSweeps, s.InflightSweepErrors-last.InflightSweepErrors
-		if ended == 0 || ended-1 > failed {
-			t.Fatalf("%d sweeps ended (%d failed) between the starts of two ctx_model_auth_live statements, want 1: exactly one statement each", ended, failed)
+		if ended != 1 {
+			t.Fatalf("%d sweeps ended (%d failed) from one sweep's ctx_model_auth_live statement to the next's, want 1: exactly one statement each", ended, failed)
 		}
-		answered += ended - failed
+		if failed == 0 {
+			if !last.sent {
+				t.Fatal("a sweep that got no connection for its ctx_model_auth_live statement did not count as failed")
+			}
+			answered++
+		}
 		last = s
 	}
 	// Three sweeps read their answer and have ended, their cancels included.

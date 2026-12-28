@@ -44,8 +44,10 @@ type madTracer struct {
 	byTag  map[string][]string
 	probes []madProbe
 	// onLive, when set, runs at the start of every ctx_model_auth_live
-	// statement, on the goroutine that sends it (W01-8 sweep cost).
-	onLive atomic.Pointer[func()]
+	// statement (sent), and when the pool had no connection for whoever asked
+	// for one (not sent: that caller's statement never starts) — on the
+	// caller's goroutine (W01-8 sweep cost).
+	onLive atomic.Pointer[func(sent bool)]
 	// afterAuth, when set, runs once when a ctx_model_auth statement has
 	// returned its row and before the door goes on — inside the door's
 	// database step (W01-8: a revocation while the check runs).
@@ -68,7 +70,7 @@ func (m *madTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Trac
 	m.mu.Unlock()
 	if strings.Contains(d.SQL, "ctx_model_auth_live(") {
 		if f := m.onLive.Load(); f != nil {
-			(*f)()
+			(*f)(true)
 		}
 	}
 	if auth {
@@ -83,6 +85,16 @@ func (m *madTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQ
 	}
 	if f := m.afterAuth.Swap(nil); f != nil {
 		(*f)()
+	}
+}
+
+func (m *madTracer) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	return ctx
+}
+
+func (m *madTracer) TraceAcquireEnd(_ context.Context, _ *pgxpool.Pool, d pgxpool.TraceAcquireEndData) {
+	if f := m.onLive.Load(); f != nil && d.Err != nil {
+		(*f)(false)
 	}
 }
 
