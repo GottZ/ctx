@@ -53,36 +53,41 @@
 -- the sixth call on PostgreSQL may run them on one plan for all calls, if it
 -- prices that plan below the mean of the plans so far and the planning. That
 -- plan knows no argument: the question is parsed anew for each block and each
--- expression, and the titles of the scope are sorted instead of read from
--- their index. On the store above a connection changed to it with its sixth
--- long question. 1,700 characters, the seventh to twelfth call:
+-- expression, and in the stores measured the titles of the scope were sorted
+-- instead of read from their index. On the store above a connection changed to
+-- it with its sixth question when its questions were long or held a date, on
+-- another one also when they were single words that most blocks hold. On the
+-- store above, 1,700 characters, the seventh to twelfth call:
 --                                   with a date         without
 --   147                               9.3 s              0.81 s
 --   the ranks above alone             5.7 s              0.76 s
 --   with the clause                   0.22 s             0.13 s
--- The clause costs the planning of each call: 3 ms for a short question, 4 to
--- 5 ms for one of 1,700 characters, at 3,000 and at 24,000 blocks; setting and
--- resetting the value does not show. It holds for the call alone: the caller's
--- plan_cache_mode is back after it, hnsw.ef_search as the caller set it is
--- in force inside, and hnsw.iterative_scan, which the ann arm sets for the
--- transaction, still outlives the call
+-- The clause costs the planning of each call, measured in stores of 3,000 and
+-- of 24,000 blocks: 3 ms for a short question, 4 to 5 ms for one of 1,700
+-- characters; setting and resetting the value does not show. It holds for the
+-- call alone: the caller's plan_cache_mode is back after it, hnsw.ef_search as
+-- the caller set it is in force inside, and hnsw.iterative_scan, which the ann
+-- arm sets for the transaction, still outlives the call
 -- (TestRRFFunctionsPlanClauseLeavesTheTransactionAlone).
 -- Why here: the setting of a role or a database would reach every statement
 -- of ctx, and EXECUTE ... USING, planned per call as well, would turn the
--- body into a string. Holding the parsed question in variables makes the one
--- plan look cheaper, so that more connections keep it.
+-- body into a string. Holding the parsed question in variables lowered the
+-- price of the one plan, which makes a change to it more likely.
 -- CREATE OR REPLACE FUNCTION without the clause takes it away: a later file
 -- that replaces one of the two functions carries it on
 -- (TestRRFFunctionsPlanEachCall fails otherwise).
 --
--- WHICH NEIGHBOURS THE ANN ARM FINDS. The one plan reads the vectors of the
--- scope and sorts them, which finds the exact neighbours. A planned call reads
--- the HNSW index where that is priced lower, at the depth of hnsw.ef_search.
--- PostgreSQL kept the one plan in stores of up to about 6,000 blocks, and in
--- none of 7,500 or more. So in a small store a connection that would have
--- changed to it answers in ann mode as its first five calls did, and as every
--- call in a larger store does. The exact mode answers the same under every
--- plan. The recall that was measured: docs/operations.md, "Migration 217".
+-- WHICH NEIGHBOURS THE ANN ARM FINDS. In the stores measured the one plan read
+-- the vectors of the scope and sorted them, which finds the exact neighbours.
+-- A planned call reads the HNSW index where that is priced lower, at the depth
+-- of hnsw.ef_search. Whether a connection changed to the one plan depended
+-- on the number of blocks, the length of their texts and its first questions;
+-- no number of blocks alone is the bound. Measured on synthetic stores only,
+-- some connections changed in stores of 3,000 to 12,000 blocks, and none of
+-- those tried in stores of 24,000 and 120,000. A connection that would have
+-- changed now answers in ann mode as its first five calls did. The exact mode
+-- answers the same under every plan. What was measured of the recall:
+-- docs/operations.md, "Migration 217".
 --
 -- LOCKS. CREATE OR REPLACE FUNCTION writes two pg_proc rows and takes no lock
 -- on a table; oids, parameters, defaults and privileges stay, the plan clause

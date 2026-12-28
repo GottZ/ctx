@@ -4435,7 +4435,7 @@ COMMIT;
 
 ### Migration 217: a search ranks the question only where it matches
 
-Issue #950. `ctx_rrf` and `ctx_rrf_arms` get new bodies and a plan clause; no table, index or setting changes, and nothing has to be done before or after the upgrade. Under one plan every search answers with the same rows and values, and `ctx_rrf` in the same order. What the plan clause changes in a small store is told below ("Which neighbours").
+Issue #950. `ctx_rrf` and `ctx_rrf_arms` get new bodies and a plan clause; no table, index or setting changes, and nothing has to be done before or after the upgrade. Under one plan every search answers with the same rows and values, and `ctx_rrf` in the same order. What the plan clause changes on a connection that had kept one plan for all questions is told below ("Which neighbours").
 
 With a date in the question a full-text arm takes every block that holds the date or its month, whether it matches the question or not. Until 217 it ranked each of them against all words of the question. That rank is 0 for a block without one of the words, and finding the 0 took longer with every word. Since 217 the rank is computed only for a block that matches ([architecture](architecture.md), "Migration 217").
 
@@ -4458,32 +4458,41 @@ One kind of question gets dearer: two words that nearly every block holds, with 
 | 1,700 characters, with a date | 9.3 s | 5.7 s | 0.22 s |
 | 1,700 characters, without | 0.81 s | 0.76 s | 0.13 s |
 | 40 characters, with a date | 0.35 s | 0.32 s | 0.13 s |
-| 40 characters, without (never changed to the one plan) | 0.06 s | 0.05 s | 0.06 s |
+| 40 characters, without (did not change to the one plan here) | 0.06 s | 0.05 s | 0.06 s |
 
-The planning costs 3 ms per call for a short question and 4 to 5 ms for one of 1,700 characters, at 3,000 and at 24,000 blocks. The clause holds for the call alone. The caller's `plan_cache_mode` and `hnsw.ef_search` stay as they are.
+The planning costs 3 ms per call for a short question and 4 to 5 ms for one of 1,700 characters, measured in stores of 3,000 and of 24,000 blocks. The clause holds for the call alone. The caller's `plan_cache_mode` and `hnsw.ef_search` stay as they are.
 
-**Which neighbours.** In `ann` mode the one plan read the vectors of the scope and sorted them, which finds the exact neighbours; a planned call takes the HNSW index where the planner prices it lower. In a small store a search therefore answered by the age of its connection: through the index for five questions, exactly after them, if those questions were long or held a date. Since 217 it answers as on a new connection. Measured on synthetic stores with question vectors whose recall at 40, 100 and 400 is the one of the production store under [Switching an existing store](#switching-an-existing-store), blocks with texts as above:
+**Which neighbours.** In `ann` mode the one plan read the vectors of the scope and sorted them in every store measured, which finds the exact neighbours; a planned call takes the HNSW index where the planner prices it lower. A search on a connection that had changed to the one plan therefore answered by the age of that connection: through the index for five questions, exactly after them. Since 217 it answers as on a new connection.
 
-| Blocks in the store | `hnsw.ef_search` | A connection after long or dated questions, before | Since | Of its 10 and 30 nearest the vector arm finds | Of the first 10 and 30 rows of `ctx_rrf` stay |
-|---:|---:|---|---|---:|---:|
-| 3,000 to 4,500 | 100 | exact | exact | all | all |
-| 3,700 | 40 | exact | index | 92 % and 85 % | 96 % and 91 % |
-| 5,000 | 100 | exact | index or exact (the prices meet here) | 99 % and 95 % | not measured |
-| 6,000 | 100 | exact | index | 96 % and 94 % | 98 % and 96 % |
-| 6,000 | 40 | planned for each call | the same | as before | all |
-| 7,500 to 24,000 | 40 and 100 | planned for each call | the same | as before | all |
-| 120,000 | 100 | planned for each call | the same | as before | all |
+Whether a connection changed depended on the number of blocks, the length of their texts and its first questions: long ones, ones with a date and single words that most blocks hold led to the change, other short ones without a date did not. No number of blocks alone is the bound, and none of the numbers below is one. They are measurements on synthetic stores of two generators, with invented texts and vectors; the recall of their question vectors at the depths 40, 100 and 400 is near the one of the production store under [Switching an existing store](#switching-an-existing-store) or below it. Where connections were counted, they asked short questions with a date:
 
-It is the size of the store that counts: a scope of 3,000 blocks in one of 24,000 was planned for each call before 217 as well.
+| Blocks in the store, length of a text | `hnsw.ef_search` | On the one plan with the sixth question, before | A planned call reads the vectors | Of the first 10 rows of `ctx_rrf` stay where it had changed | Of the first 30 |
+|---|---:|---|---|---:|---:|
+| 3,000 to 4,500, 2 kB | 100 | yes | exactly | all | all |
+| 5,000, 2 kB | 100 | yes | exactly or through the index (the prices meet here) | all where exactly, else not measured | the same |
+| 3,700 to 5,000, 2 kB | 40 | yes | through the index | 94.2 to 97.3 % | 91.1 to 95.7 % |
+| 6,000, 2 kB | 100 | 10 of 10 connections | through the index | 97.0 to 98.7 % | 96.2 to 98.7 % |
+| 6,000, 2 kB | 40 | yes | through the index | 91.4 to 96.5 % | 89.5 to 94.8 % |
+| 7,000, 2 kB | 100 | 10 of 10 | through the index | 97.3 to 98.8 % | 97.5 to 98.5 % |
+| 8,000, 2 kB | 100 | 1 of 10 | through the index | 97.3 % | 96.6 % |
+| 9,000 and 10,000, 9 kB | 100 | 10 and 6 of 10 | exactly | all (at 10,000) | all (at 10,000) |
+| 11,000, 9 kB | 100 | 4 of 10 | through the index | not measured | not measured |
+| 12,000, 31 % with a vector, 9 kB | 100 | 4 of 10 | through the index | 99.1 to 99.8 % | 98.5 to 99.4 % |
+| 10,000, and 12,000 with 31 % with a vector, 2 kB | 100 | 0 of 10 | as before | all | all |
+| 24,000 and 120,000, 2 kB | 100 | none of those tried | as before | all | all |
 
-With the vector of a block as the question the index found all of the 10 nearest and 98 % or more of the 30. For exact neighbours in a small store on every connection, a new one included, switch on the selector and let its bound hold the scope:
+The blocks of the whole store count, the ones without a vector included: connections changed at 6,000 blocks of which 31 % held a vector, and a scope of 3,000 blocks in a store of 24,000 was planned for each call before 217 as well.
+
+With the vector of a block as the question the index found, at the depth 100, all of the 10 nearest and 99 % or more of the 30. For exact neighbours in a small scope on every connection, a new one included, switch on the selector and let its bound hold the scope:
 
 ```bash
 ctx settings set retrieval.selector.exact_max 8192
 ctx settings set retrieval.selector.enabled true
 ```
 
-A greater depth does it too: at `query.ef_search` 200 the index found all but one in a thousand of the 10 nearest and 99 % of the 30 at 5,000 and 6,000 blocks.
+`exact_max` is compared with all active blocks of the scopes a search reads, the ones without a vector included (and the blocks granted to the caller on top): a scope of 12,000 blocks is above 8192, however few of them have a vector. The switch does a second thing: a search over more blocks than `exact_max` runs in the grey zone up to an estimate of `retrieval.selector.grey_max` (65,536) blocks, where the `ann` arm may visit `retrieval.selector.grey_scan_tuples` (60,000) rows of the index instead of pgvector's 20,000.
+
+A greater depth finds more as well: at `query.ef_search` 200 the index found 99.8 % or more of the 10 nearest and 99 % or more of the 30 at 5,000 and 6,000 blocks.
 
 **Locks and older binaries.** `CREATE OR REPLACE FUNCTION` takes no table lock and keeps both functions' oids, parameters, defaults and privileges; the file goes through beside a transaction that has run them (`TestMigration217ReplacesBothInPlace`). An older release beside this schema gets the same answers and the plan for each call. Its schema contract reports `_migrations:217` without an embedded file and the two definitions: in `contract.mode` `enforce` it does not start here before the way back below, in `warn` it logs them. A function that loses the clause later is a definition drift for the contract of this release.
 
