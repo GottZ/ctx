@@ -116,6 +116,7 @@ func TestParseTemporalResponseKeepsATimeAndDropsAGuess(t *testing.T) {
 			spanOf("kommenden Januar", "2027-01-01", ""), spanOf("next year", "2027-01-01", ""), spanOf("next quarter", "2027-01-01", ""), spanOf("last winter", "2026-12-21", ""),
 			spanOf("letzte Weihnachten", "2026-12-25", ""), spanOf("last Christmas", "2026-12-25", ""), spanOf("nächstes Silvester", "2026-12-31", ""), spanOf("next New Year's Eve", "2026-12-31", ""),
 			spanOf("letzten Umbau am Montag", "2026-12-21", ""), spanOf("letzten Umbau gestern", "2026-12-27", ""),
+			spanOf("letzten Umbau am Mittwoch", "2026-12-23", ""), spanOf("letzten Wochenanfang", "2026-12-21", ""),
 			// Short and misspelt, confirmed by the date.
 			spanOf("letzten Di.", "2026-12-22", ""), spanOf("last Mon", "2026-12-21", ""), spanOf("last tues", "2026-12-22", ""), spanOf("letzten Dienstga", "2026-12-22", ""),
 			spanOf("last Wensday", "2026-12-23", ""), spanOf("letzten Dienztag", "2026-12-22", ""), spanOf("last Mondsy", "2026-12-21", ""), spanOf("bis nächsten Do", "2026-12-28", "2026-12-31"),
