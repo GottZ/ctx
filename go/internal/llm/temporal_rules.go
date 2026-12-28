@@ -882,6 +882,31 @@ func fuzzyMatch(tok, target string) bool {
 	return true
 }
 
+// misspells reports whether w may be name, a word of ASCII letters, cut short
+// or misspelt: with letters left out behind the first ("di", "wensday"), two
+// neighbours swapped ("dienstga") or one letter wrong (fuzzyMatch).
+func misspells(w, name string) bool {
+	if w == "" || w[0] != name[0] {
+		return false
+	}
+	i := 0
+	for i < min(len(w), len(name)) && w[i] == name[i] {
+		i++
+	}
+	if len(w) == len(name) && i+1 < len(w) && w[i] == name[i+1] && w[i+1] == name[i] && w[i+2:] == name[i+2:] {
+		return true
+	}
+	rest := name
+	for _, r := range w {
+		_, behind, ok := strings.Cut(rest, string(r))
+		if !ok {
+			return fuzzyMatch(w, name)
+		}
+		rest = behind
+	}
+	return true
+}
+
 // --- Month Maps ---.
 
 // lookupMonth returns the month for a German or English month name.
@@ -4128,10 +4153,14 @@ func lookBehind(re *regexp.Regexp, before string) bool {
 // Only the word right before counts ("Welche Tage waren vor dem …" is an
 // edge).
 var (
-	reTimeUnitBefore = regexp.MustCompile(`(?i)\b(?:sekunde|sekunden|minute|minuten|stunde|stunden|tag|tage|tagen|tages|nacht|nächte|abend|abende|morgen|vormittag|mittag|nachmittag|woche|wochen|wochenende|wochenenden|monat|monate|monaten|monats|quartal|quartale|quartals|jahr|jahre|jahren|jahres|` +
-		`second|seconds|minutes|hour|hours|day|days|night|nights|evening|evenings|morning|mornings|noon|afternoon|week|weeks|weekend|weekends|month|months|quarter|quarters|year|years)\s+$`)
+	reTimeUnitBefore = regexp.MustCompile(`(?i)\b(?:` + timeUnits + `)\s+$`)
 	reNearBefore = regexp.MustCompile(`(?i)\b(?:kurz|knapp|direkt|unmittelbar|gleich|shortly|right|just|immediately|soon)\s+$`)
 )
+
+// timeUnits are the units of time and the times of day of both languages, in
+// their forms.
+const timeUnits = `sekunde|sekunden|minute|minuten|stunde|stunden|tag|tage|tagen|tages|nacht|nächte|abend|abende|morgen|vormittag|mittag|nachmittag|woche|wochen|wochenende|wochenenden|monat|monate|monaten|monats|quartal|quartale|quartals|jahr|jahre|jahren|jahres|` +
+	`second|seconds|minutes|hour|hours|day|days|night|nights|evening|evenings|morning|mornings|noon|afternoon|week|weeks|weekend|weekends|month|months|quarter|quarters|year|years`
 
 func matchWeekSegment(query string, now time.Time) *TemporalResult {
 	lower := strings.ToLower(query)
@@ -6071,6 +6100,38 @@ var (
 func otherPeriod(w string) bool {
 	return seasons[w] || strings.Contains(w, "jahr") || strings.Contains(w, "year") || strings.HasPrefix(w, "quart") ||
 		len(w) == 2 && w[0] == 'q' && w[1] >= '1' && w[1] <= '4'
+}
+
+// feasts are holidays the rules name no date for (matchAnnualHoliday has the
+// ones they do); a feast that ends like a day or a night is a timeWord without
+// a place here ("Karfreitag", "Mother's Day", "Fastnacht").
+var feasts = toWordSet("ostern", "pfingsten", "himmelfahrt", "fronleichnam", "allerheiligen", "advent", "nikolaus", "karneval", "fasching",
+	"easter", "pentecost", "whitsun", "halloween", "thanksgiving", "carnival", "lent", "ramadan", "eid", "passover", "hanukkah", "diwali")
+
+// reTimeUnitEnd matches the time unit a word ends with ("Feiertag",
+// "Kalenderwoche", "holiday").
+var reTimeUnitEnd = regexp.MustCompile(`(?:` + timeUnits + `)$`)
+
+// timeWord reports whether w, a word in lower case, names a time or a unit of
+// one: a day, a part of it, a week, a feast, a month, a quarter, a season or a
+// year, in a German compound, too ("monatsende", "jahreswechsel"), but none
+// of notDays.
+func timeWord(w string) bool {
+	_, part := dayPartHours[w]
+	return part || dayKeywords[w] || dateWord(w) || feasts[w] || longPeriod(w) || strings.Contains(w, "woche") ||
+		reTimeUnitEnd.MatchString(w) && !notDays[w]
+}
+
+// notDays are things that end like the days of a German compound do
+// ("Arbeitstage", "Feiertages").
+var notDays = toWordSet("outage", "outages", "stage", "stages", "shortage", "shortages", "percentage", "advantage", "advantages", "voltage",
+	"etage", "montage", "reportage")
+
+// longPeriod reports whether w, a timeWord, names a month or more.
+func longPeriod(w string) bool {
+	_, month := lookupMonth(w)
+	_, year := isYear(w)
+	return month || year || otherPeriod(w) || strings.Contains(w, "monat") || w == "month" || w == "months"
 }
 
 // placeInMonth reports whether word i of c, behind a month, names a place in it

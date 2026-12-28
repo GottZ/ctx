@@ -21,10 +21,11 @@ func BenchTemporalPromptTemplate() string { return temporalPromptTemplate }
 func BenchBuildCalendar(now time.Time) string { return buildCalendar(now) }
 
 // BenchParseTemporalResponse parst eine query-temporal-Antwort inkl.
-// Fence-Stripping und DimensionWeights-Derivation (temporal.go:282).
+// Fence-Stripping und DimensionWeights-Derivation (temporal.go:282); today ist
+// der Tag des Kalenders im Prompt (BenchBuildCalendar).
 // Rückgabe (nil, nil) = valide Antwort ohne temporale Referenzen.
-func BenchParseTemporalResponse(raw, query string) (*TemporalResult, error) {
-	return parseTemporalResponse(raw, query)
+func BenchParseTemporalResponse(raw, query string, today time.Time) (*TemporalResult, error) {
+	return parseTemporalResponse(raw, query, today)
 }
 
 // BenchClassifySystemPrompt liefert den System-Prompt der

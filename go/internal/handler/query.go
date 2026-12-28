@@ -1039,6 +1039,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			slog.Info("temporal normalization (LLM fallback)",
 				"dates", temporalResult.Dates,
 				"fts_terms", temporal,
+				"answer_cut", temporalResult.Cut,
 				"request_id", requestID,
 			)
 		}

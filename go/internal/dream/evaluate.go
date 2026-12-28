@@ -687,7 +687,8 @@ func noteDroppedInvalid(entry *llmlog.Entry, parsed, valid int) bool {
 // signals stay distinguishable in the log) and reports it. Returns false and
 // touches nothing for every other parse failure.
 //
-// Two signals, in strict precedence:
+// Two signals, in strict precedence (llm.ChatResponse.CutBy, which the query
+// path reads too, #950):
 //
 //  1. The PROVIDER's own stop reason. Since issue #26 the non-streaming path
 //     decodes done_reason (Ollama) / choices[0].finish_reason (OpenAI), and
@@ -721,13 +722,8 @@ func capHit(entry *llmlog.Entry, resp *llm.ChatResponse) bool {
 	if entry == nil || resp == nil {
 		return false
 	}
-	var source string
-	switch {
-	case strings.EqualFold(resp.FinishReason, "length"):
-		source = "finish_reason"
-	case resp.FinishReason == "" && resp.OutputCap > 0 && resp.EvalCount >= resp.OutputCap:
-		source = "tokens"
-	default:
+	source := resp.CutBy()
+	if source == "" {
 		return false
 	}
 	if entry.Metadata == nil {

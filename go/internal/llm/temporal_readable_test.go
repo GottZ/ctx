@@ -54,7 +54,7 @@ func TestParseTemporalResponseKeepsWhatItsReadersRead(t *testing.T) {
 		{name: "an empty end", dates: `{"ref":"gestern","date":"2026-12-26","end":"","dir":"past"}`, want: []TemporalDate{day}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseTemporalResponse(`{"dates":[`+tt.dates+`]}`, "q")
+			got, err := parseTemporalResponse(`{"dates":[`+tt.dates+`]}`, "q", parserDay)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -72,10 +72,10 @@ func TestParseTemporalResponseKeepsWhatItsReadersRead(t *testing.T) {
 }
 
 // TestParseTemporalResponseWeighsTheDateItKeeps: the weights come from the
-// first entry with a date, the one the gravity reads.
+// first entry that stays, the one the gravity reads.
 func TestParseTemporalResponseWeighsTheDateItKeeps(t *testing.T) {
 	got, err := parseTemporalResponse(`{"dates":[{"ref":"neulich","date":null,"end":null,"dir":"past"},`+
-		`{"ref":"am Dienstag","date":"2026-12-22","end":null,"dir":"past"}]}`, "was war neulich am dienstag")
+		`{"ref":"am Dienstag","date":"2026-12-22","end":null,"dir":"past"}]}`, "was war neulich am dienstag", parserDay)
 	if err != nil || got == nil || got.DimensionWeights["weekday"] != 0.4 {
 		t.Errorf("err %v, result %+v", err, got)
 	}
@@ -111,7 +111,7 @@ func TestParseTemporalResponseSinceAnEvent(t *testing.T) {
 		// A Sunday, a Sunday and a Friday: with the end for its date the entry
 		// would weigh the weekday of the question.
 		weekday := map[string]string{"2026-12-27": "Sonntag", "2026-11-15": "Sonntag", "2027-01-01": "Freitag"}[end]
-		got, err := parseTemporalResponse(`{"dates":[{"ref":"seit dem Umbau","date":null,"end":"`+end+`","dir":"range"}]}`, "was hat sich seit dem umbau am "+weekday+" geändert")
+		got, err := parseTemporalResponse(`{"dates":[{"ref":"seit dem Umbau","date":null,"end":"`+end+`","dir":"range"}]}`, "was hat sich seit dem umbau am "+weekday+" geändert", parserDay)
 		if err != nil || got == nil || len(got.Dates) != 1 {
 			t.Fatalf("end %s: the question is not temporal: %+v, err %v", end, got, err)
 		}
