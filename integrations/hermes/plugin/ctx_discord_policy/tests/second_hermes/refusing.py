@@ -2,7 +2,7 @@
 <folder> run <port> <scenario>...``. Every scenario is a conversation of its own, of two members; of every turn one line of
 JSON is printed: ``scenario``, ``turn``, ``said`` (what the member read), ``requests`` (how many pictures were in each request
 the model got), ``last`` (the text of the user in the last of them), ``size`` (bytes in the second Hermes' folder after it),
-``own`` (of the file there that has nothing to do with what is said to it, and is not in ``size``),
+``own`` (of each file there that has nothing to do with what is said to it, and is not in ``size``: :data:`OWN`),
 ``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``waits`` (of how
 many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``ran_out`` (how many
 of these ended for want of memory), ``memory`` (the address
@@ -34,8 +34,9 @@ from fakes.hermes_homes import edit_config  # noqa: E402
 SIZE = 4_000_000                # of a picture
 # Below the second Hermes' folder: where only turns leave something that nobody reads.
 LEFT = re.compile(r"^hermes/(sessions|cache/images|image_cache|cache/vision)/[^/]*$|/\.capture-|^tmp/(hermes_shrink|anthropic_image)_")
-# And what is about its own installation: one file, and that file while it is written.
-OWN = re.compile(r"^hermes/cache/\.?plugin-catalog-parsed\.json(\.tmp-[^/]*)?$")
+# And what is about its own installation: two lists, each one file, and that file while it is written. Nothing else is left out.
+OWN = {"plugins": re.compile(r"^hermes/cache/\.?plugin-catalog-parsed\.json(\.tmp-[^/]*)?$"),
+       "models": re.compile(r"^hermes/(models_dev_cache\.json|\.models_dev_cache_[^/]*\.tmp)$")}
 PNG = whole.PICTURE
 TOO_LARGE = (400, "messages.0.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 8000 pixels")
 
@@ -194,8 +195,8 @@ def memory(pid) -> "list[int] | None":
         return None
 
 
-def in_folder() -> tuple[int, int, list[str], int]:
-    size, own, left, pictures = 0, 0, [], 0
+def in_folder() -> tuple[int, dict[str, int], list[str], int]:
+    size, own, left, pictures = 0, dict.fromkeys(OWN, 0), [], 0
     for top, _folders, names in os.walk(whole.RUN):
         for name in names:
             path = os.path.join(top, name)
@@ -204,8 +205,8 @@ def in_folder() -> tuple[int, int, list[str], int]:
             except FileNotFoundError:
                 continue
             place = os.path.relpath(path, whole.RUN)
-            if OWN.search(place):
-                own += file.st_size
+            if what := next((what for what, form in OWN.items() if form.search(place)), None):
+                own[what] += file.st_size
                 continue
             size += file.st_blocks * 512
             pictures += "/native-inputs/" in place and name.startswith("api_")

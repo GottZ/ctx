@@ -43,6 +43,11 @@ PIXELS = "too many pixels"
 # What a message and its answer take in Hermes' database, however it writes it (pages of 4 KiB, a journal beside it). Measured
 # at the four Hermes this runs with: 0.02 MB, now and then 0.5; a picture takes 4, and 5.3 as text in a request.
 A_MESSAGE = 1_000_000
+# What the second Hermes keeps for itself, by the names ``OWN`` in ``refusing.py`` has for it, and the most a file of that may
+# take: two and a half of the pictures of 4 MB sent here. That leaves either list room to grow, and none for a picture in it. One
+# that has grown as far as that is to be looked at, and measured anew.
+OWN = ("plugins", "models")
+OF_ITS_OWN = 10_000_000
 
 
 @pytest.fixture(scope="module")
@@ -91,12 +96,16 @@ def test_a_message_after_it_takes_no_more_room_than_a_message(run, scenario):
     assert [turn["turn"] for turn in texts(run, scenario) if turn["grew"] > A_MESSAGE] == []
 
 
-def test_what_it_keeps_for_itself_it_writes_once(turns):
-    """What the test above does not count. It may come at any message, or be there before the first; from then on it is as large as
-    it was, whatever is written and whichever picture is refused. (The turn at which it comes can see half of it.)"""
-    own = [turn["own"] for turn in turns if turn["scenario"] not in (FULL, PIXELS)]
+@pytest.mark.parametrize("what", OWN)
+def test_what_it_keeps_for_itself_it_writes_once(turns, what):
+    """What the test above does not count, each file by itself. It may come at any message, or be there before the first, and is no
+    larger than :data:`OF_ITS_OWN` then; from then on it is as large as it was, whatever is written and whichever picture is
+    refused. (The turn at which it comes can see half of it.)"""
+    assert {*turns[0]["own"]} == {*OWN}
+    own = [turn["own"][what] for turn in turns if turn["scenario"] not in (FULL, PIXELS)]
     there = [size for size in own if size]
     assert own == [0] * (len(own) - len(there)) + there and len({*there[1:]}) <= 1, own
+    assert max(there, default=0) <= OF_ITS_OWN, own
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
