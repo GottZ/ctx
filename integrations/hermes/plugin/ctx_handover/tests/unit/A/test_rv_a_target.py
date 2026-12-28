@@ -153,13 +153,16 @@ def test_rv_a_a_folder_that_is_closed_holds_up_the_end_and_not_for_good(env, end
                 env.target.abort(env.job, "cancelled")
         row = env.ledger.job(env.job.job_id, Role.TARGET)
         assert row["state"] == ("committing" if ends == "commit" else "aborting") and copy.exists()
+        assert "is in /p" in row["last_error"]["message"] and "needs_attention" not in row["last_error"]
     closed.clear()
     if ends == "commit":
         assert "changed" in env.wait(env.target.recover(env.job)).error["message"]
     else:
         env.target.abort(env.job, "cancelled")
     row = env.ledger.job(env.job.job_id, Role.TARGET)
-    assert row["state"] == "aborted" and not (row["last_error"] or {}).get("needs_attention") and not staging.exists()
+    assert row["state"] == "aborted" and not staging.exists()
+    told = (row["last_error"] or {"message": None})["message"]  # the folder can be used again: nothing of it is left
+    assert told == ("a file at the destination changed" if ends == "commit" else None), told
     assert not [e for e in env.ledger.events(env.job.job_id, Role.TARGET) if e["kind"] == "needs_attention"]
 
 

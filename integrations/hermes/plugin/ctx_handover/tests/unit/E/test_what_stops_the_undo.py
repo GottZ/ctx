@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from ctx_handover.engine import companions, exchange, filetree, materialize
-from ctx_handover.engine.errors import ConflictError, NotFound
+from ctx_handover.engine.errors import ConflictError, HandoverError, NotFound
 from ctx_handover.engine.ignore import IgnoreMatcher
 from ctx_handover.engine.model import ItemKind
 from ctx_handover.tests.fakes.git_fake import RecordingJournal
@@ -516,7 +516,7 @@ def test_a_return_that_has_not_begun_needs_nobody_when_a_folder_is_closed(trip, 
     t = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}).ready(1)
     before = _files(t)
     ((_, forward, _),) = t.prepare_back().commit_steps()
-    with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
+    with monkeypatch.context() as patch, pytest.raises(HandoverError) as err:
         _closed(patch, t.a.parent)
         forward()
     assert err.value.details["path"] == str(t.a.parent) and "needs_attention" not in err.value.details

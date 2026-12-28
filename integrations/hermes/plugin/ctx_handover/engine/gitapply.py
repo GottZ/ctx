@@ -2244,7 +2244,7 @@ def commit_fresh(state: GitApplyState) -> Path:
     except OSError as exc:
         if exc.errno not in _APPEARED or state.fallback is None:
             os.chmod(state.partial, 0o700)
-            if exc.errno == errno.EACCES:  # the caller says what it is (``filetree.kept_out``)
+            if exc.errno not in _APPEARED:  # a permission: the caller says of what (``filetree.kept_out``)
                 raise
             raise ConflictError(
                 "the destination folder appeared while the handover was putting the copy in place",
@@ -2255,7 +2255,7 @@ def commit_fresh(state: GitApplyState) -> Path:
         _rename_dir(state.partial, state.fallback)
     except OSError as exc:
         os.chmod(state.partial, 0o700)
-        if exc.errno == errno.EACCES:
+        if exc.errno not in _APPEARED:
             raise
         raise ConflictError(
             "the alternative folder for the copy exists too", kind="dest_appeared", path=str(state.fallback)

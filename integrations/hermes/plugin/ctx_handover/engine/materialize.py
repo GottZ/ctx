@@ -506,6 +506,12 @@ def _same(path: Path | None, ident: tuple[int, int] | None) -> bool:
     return ident is not None and path is not None and _ident(path) == tuple(ident)
 
 
+def _lies_at(path: Path, ident: tuple[int, int] | None) -> bool:
+    """``_same`` where a wrong "no" would count (``companions.seen``)."""
+    found = companions.seen(path) if ident is not None else None
+    return found is not None and (found.st_dev, found.st_ino) == tuple(ident)
+
+
 def _drop_path(path: Path) -> None:
     """Remove a partial directory (its whole tree, no symlink followed) or a staged file of this job."""
     if stat.S_ISDIR(os.lstat(path).st_mode):
@@ -1089,11 +1095,8 @@ class WorkspaceTxn:
         destination and the fallback), or None. ``PermissionError`` when nobody can say so."""
         fallback = getattr(p.state, "fallback", None)
         for cand in (p.final, p.dest, fallback):
-            if cand is not None:
-                with companions.gone():
-                    st = os.lstat(cand)
-                    if (st.st_dev, st.st_ino) == p.ident:
-                        return Path(cand)
+            if cand is not None and _lies_at(cand, p.ident):
+                return Path(cand)
         return None
 
     @staticmethod
@@ -1110,7 +1113,7 @@ class WorkspaceTxn:
             final: Path | None = None
             if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
                 partial = getattr(p.state, "partial", None)
-                if p.ident is not None and partial is not None and companions.stamp(partial) is None:
+                if p.ident is not None and partial is not None and not companions.there(partial):
                     final = self._fresh_landed(p)  # resumed: the rename happened in a process that died
                     if final is None:
                         raise ConflictError(
@@ -1156,8 +1159,8 @@ class WorkspaceTxn:
 
     def _extra_forward(self, p: _Prepared) -> Path:
         temp: Path = p.state
-        if companions.stamp(temp) is None:
-            if _same(p.dest, p.ident) or (p.ident is None and self._ours_by_content(p, p.dest)):
+        if not companions.there(temp):
+            if _lies_at(p.dest, p.ident) or (p.ident is None and self._ours_by_content(p, p.dest)):
                 return p.dest  # linked and the temp name removed by a process that died
             raise ConflictError("the file the handover had prepared is gone", kind="partial_missing", path=str(temp))
         try:
@@ -1444,7 +1447,7 @@ class WorkspaceTxn:
                     raise gitapply.half_done(p.state)
                 gitapply.discard(self.git, p.state)
             elif p.kind == "tree":
-                filetree.discard(p.state, undo=None)
+                filetree.discard(p.state, undo=False)
             elif p.state is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(p.state)

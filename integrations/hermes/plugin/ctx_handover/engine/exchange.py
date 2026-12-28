@@ -646,7 +646,7 @@ def take(parts: Collection[Part]) -> bytes | None:
     across = [(p, way) for p, way in ways if way != p.slot]
     for p, way in across:
         spare = _copied(p.slot)
-        if companions.stamp(spare) is not None:
+        if companions.there(spare):
             if not same(way, spare):
                 _copy(way, spare)  # somebody wrote to it while it was copied: it is the newer
             if os.path.lexists(_half(p.slot)):  # it says that the file beside the place has to go back

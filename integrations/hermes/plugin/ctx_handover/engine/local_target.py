@@ -1462,8 +1462,8 @@ class LocalTarget:
 
     def _cleanup(self, job: JobContext, *, discard_session: bool) -> list[dict]:
         """Returns what needs a person (``{"step", "error"}``): the staging has the only copy of a file, and stays. A
-        folder that Hermes may not use needs nobody for good: the error goes on, nothing is dropped, and the next try
-        ends it when the folder can be used again."""
+        folder that Hermes may not use needs nobody for good: the job says which one it is, the error goes on, nothing
+        is dropped, and the next try ends it when the folder can be used again."""
         ctx = self._ctx(job.job_id)
         if discard_session and ctx.get("prepared") is not None:
             try:
@@ -1479,6 +1479,7 @@ class LocalTarget:
         except HandoverError as exc:
             staging = self.data_dir / "staging" / job.job_id
             if exc.details.get("reason") == "permissions" and exc.details.get("needs_attention") is not True:
+                self.ledger.job_update(job.job_id, Role.TARGET, last_error=error_dict(exc))
                 raise
             if exc.details.get("needs_attention") is True or self.ports.materialize.only_copies(staging):
                 attention.append({"step": "discard", "error": error_dict(exc)})
@@ -1575,8 +1576,8 @@ class LocalTarget:
         if state != "aborting":
             self._go(job, state, "aborting", abort_reason=reason)
         attention = self._cleanup(job, discard_session=True)
-        if attention:
-            error = {**attention[0]["error"], "needs_attention": attention}
+        error = {**attention[0]["error"], "needs_attention": attention} if attention else None
+        if error or self._row(job)["last_error"]:  # the folder an earlier try waited for can be used again
             self.ledger.job_update(job.job_id, Role.TARGET, last_error=error)
         self._go(job, "aborting", final_state)
 

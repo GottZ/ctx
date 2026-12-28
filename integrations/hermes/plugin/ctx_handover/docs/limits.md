@@ -316,12 +316,18 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   folder above it may not be entered, or the one it is in not be changed.
   When all is back and only a copy the handover had made for itself (`.notes.txt.ctxh-…`) cannot be deleted, the undo
   ends, and a warning names it.
-  The same message comes when Hermes may not use a folder while the files are put there, or while a handover that was only
-  prepared is dropped. Such a handover is not over until it is dropped: it ends by itself at a later try, when the folder
-  can be used again. One thing is not named: what the handover had only prepared (`.notes.txt.ctxh-…`, or a hidden folder
-  `.ctxh-…` beside the new one) stays when its folder may be read and not changed at that moment, or, for a new folder,
-  not be entered. Delete it then. In a repository that was there before, git works on the files and says itself what it
-  could not do, and taking a return back there can still end with the error of the system.
+  The same message comes when Hermes may not use a folder while the files are put there, or while a handover is dropped
+  that was only prepared, or that Hermes was stopped in. Such a handover is not over until it is dropped: that ends by
+  itself at a later try, when the folder can be used again. An undo of files that had all arrived is not tried again by
+  itself, and neither are files that could not be put in place and not be put back. The same goes for a handover that
+  cannot read its own notes in the staging folder, and for a file that seemed to be changed or could not be read because
+  its folder was closed at that moment. The handover ends then, says which folder or file it was and where the files from
+  before are, and needs you.
+  Two things can stay without a word. What the handover had only prepared (`.notes.txt.ctxh-…`, or a hidden folder
+  `.ctxh-…` beside the new one) does when it is dropped while its folder may be read and not changed, or, for a new
+  folder, not be entered. And a new file of a return does when it cannot be read for a moment while the return is dropped
+  or taken back. Delete them if you do not want them. In a repository that was there before, git works on the files and
+  says itself what it could not do, and taking a return back there can still end with the error of the system.
   The undo reads what came before it takes it from its place, and once more when the files from before are back. A file
   somebody has changed in between is kept, also when its size and its time are the same, and so is one that cannot be
   read by then. The message says where it lies, at every try: move it away and try again.

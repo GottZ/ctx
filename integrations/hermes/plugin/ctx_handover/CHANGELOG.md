@@ -11,10 +11,13 @@
   then what it was. The message names the file and says to try again. Nothing was lost by that, and the next try goes on
   from there, as before.
 - **When Hermes may not use a folder while a handover puts its files there, or drops what it had only prepared, the
-  message names the folder and what to do.** That was the error of the system, or the message said that the copy the
-  handover had prepared is gone, or that the destination has appeared meanwhile. What was moved goes back, as before. A
-  handover that could not be cancelled or taken back for that reason ends by itself at a later try, when the folder can
-  be used again.
+  message names the folder and what to do.** That was the error of the system. For a new folder and for a single file the
+  message could also say that the copy the handover had prepared is gone, or that the destination has appeared meanwhile.
+  There it says that only where it is so now: when the system refuses the place for another reason (a full disk, a
+  read-only one), the message is that reason. What was moved goes back, as before.
+- **A handover that could not be dropped because of such a folder ends by itself at a later try**, when the folder can be
+  used again, also when files from before still have to go back: that needed you. The status names the folder until
+  then. An undo of files that had all arrived is not tried again by itself. It needs you, as before.
 - **Files from before go back before anything of a stopped return is dropped**, also when the folder of the backups
   could not be entered for a moment while they went back. They counted as gone then, and could go with the rest.
 - **The message names what has to be changed.** A file that cannot be read is named also when a folder further up may not

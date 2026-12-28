@@ -2,6 +2,7 @@
 and what to do. That holds for a repository in a new folder, for a step that puts its files there or drops them, and for
 a folder that is open again by then. Nothing is lost, and the next try ends as if nothing had been in the way."""
 
+import dataclasses
 import errno
 import os
 import shutil
@@ -22,7 +23,7 @@ from ctx_handover.tests.unit.E.test_materialize import _decision, _item
 from ctx_handover.tests.unit.E.test_names_of_the_step import _run
 from ctx_handover.tests.unit.E.test_programs_that_stay import _dies
 from ctx_handover.tests.unit.E.test_return_keeps import _resumed, trip  # noqa: F401 (fixture)
-from ctx_handover.tests.unit.E.test_what_a_file_holds import ONE, _back, _came, _files, _shut
+from ctx_handover.tests.unit.E.test_what_a_file_holds import ONE, _back, _came, _files, _other, _shut
 from ctx_handover.tests.unit.E.test_what_stops_the_undo import _closed, _state
 
 pytestmark = pytest.mark.filterwarnings("ignore:.*use of fork:DeprecationWarning")
@@ -175,6 +176,41 @@ def test_a_project_in_a_folder_that_is_open_again_by_then_is_named_too(new, monk
     assert not dest.exists()
 
 
+@pytest.mark.parametrize("new", ["a single file"], indirect=True)
+def test_a_file_that_is_there_already_in_a_folder_closed_by_then_is_not_gone(new, monkeypatch):
+    """Hermes was stopped before it could write that down. Its second name is gone, and then the folder is closed."""
+    txn, dest, shows = new
+    was = txn.snapshot()
+    _steps(txn)[1]()
+    with monkeypatch.context() as patch, pytest.raises(HandoverError) as err:
+        _closed_once(patch, dest)
+        _steps(txn, was)[1]()
+    assert err.value.message.startswith(f"{dest}{AGAIN}"), err.value.message
+    _steps(txn, was)[1]()
+    assert shows.exists()
+
+
+@pytest.mark.parametrize("name", ["came" * 58, "came" * 62], ids=["232 bytes", "248 bytes"])
+@pytest.mark.parametrize("new", ["a repository", "a folder"], indirect=True)
+def test_a_name_that_leaves_no_room_for_a_second_one(new, name):
+    """The name of the second place is too long for the disk then. Nothing can lie there, and that is no error."""
+    txn, dest, _ = new
+    here, (item,) = dest.parent, txn.items
+    item.dest = here / name
+    item.state = dataclasses.replace(item.state, dest=item.dest, fallback=here / f"{name}-handover-20261228-140000")
+    was = txn.snapshot()
+    _, forward, inverse = _steps(txn)
+    forward()
+    os.rename(item.dest, here / "moved away")
+    for _ in range(2):  # there is nothing to take back
+        _steps(txn, was)[2]()
+    with pytest.raises(ConflictError, match="the copy the handover had prepared is gone"):
+        _steps(txn, was)[1]()
+    os.rename(here / "moved away", item.dest)
+    inverse()
+    assert [path.name for path in here.iterdir()] == [item.state.partial.name]
+
+
 def test_what_was_prepared_in_a_folder_that_is_open_again_by_then_is_not_gone(new, monkeypatch):
     txn, _, shows = new
     (item,) = txn.items
@@ -228,6 +264,32 @@ def test_a_second_place_in_a_folder_closed_by_then_is_named(new, monkeypatch):
     assert second.is_dir() and (dest / "mine").read_text() == "mine\n"
 
 
+@pytest.mark.parametrize("error", [errno.EPERM, errno.EROFS, errno.ENOSPC])
+@pytest.mark.parametrize("second", [False, True])
+@pytest.mark.parametrize("new", ["a repository", "a folder"], indirect=True)
+def test_a_place_the_system_refuses_has_not_appeared(new, monkeypatch, second, error):
+    """No permission of a folder is the reason, so the error stays the one of the system. The copy stays private."""
+    txn, dest, shows = new
+    now, forward, _ = _steps(txn)
+    partial, rename = now.items[0].state.partial, os.rename
+    refused = now.items[0].state.fallback if second else dest
+    if second:
+        dest.mkdir()
+        (dest / "mine").write_text("mine\n")
+
+    def refuses(src, dst):
+        if Path(dst) == refused:
+            raise OSError(error, os.strerror(error), str(src), None, str(dst))
+        return rename(src, dst)
+
+    with monkeypatch.context() as patch, pytest.raises(OSError, match=os.strerror(error)):
+        patch.setattr(os, "rename", refuses)
+        forward()
+    assert partial.stat().st_mode & 0o777 == 0o700
+    forward()
+    assert refused.is_dir() and shows.exists() == (not second)
+
+
 # -- a return that is on its way, or is dropped -------------------------------------------------------------------
 
 
@@ -255,7 +317,7 @@ def test_a_return_that_has_not_begun_names_the_folder(trip, tmp_path, monkeypatc
         assert err.value.message.startswith(NAMED.format(folder)), err.value.message
         assert err.value.details["path"] == str(folder) and "needs_attention" not in err.value.details
         assert err.value.details["reason"] == "permissions"
-        assert (type(err.value) is HandoverError and err.value.retryable) or name == "above the project"
+        assert type(err.value) is HandoverError and err.value.retryable
         assert {path.name for path in t.a.rglob("*")} == ready
     _resumed(t, txn.snapshot(), txn.staging).discard()
     assert _files(t) == before and not [path for path in t.a.rglob("*") if ".ctxh-" in path.name]
@@ -320,7 +382,9 @@ def test_a_folder_that_cannot_be_changed_is_named_on_the_way(trip, tmp_path, mon
 
 
 @no_fork
-@pytest.mark.parametrize("name", ["d", "the project", "the staging folder"])
+@pytest.mark.parametrize(
+    ("name", "close"), [("d", _closed), ("the project", _closed), ("the staging folder", _closed), ("d", _fixed)]
+)
 @pytest.mark.parametrize("disk", [ONE, NONE, TWO])
 def test_a_return_that_stopped_is_dropped_when_the_folder_is_open_again(
     trip,  # noqa: F811
@@ -328,9 +392,10 @@ def test_a_return_that_stopped_is_dropped_when_the_folder_is_open_again(
     monkeypatch,
     disk,
     name,
+    close,
 ):
-    """Files from before are among the backups. Dropping it puts them back, and says until then which folder it is: it
-    is not left to a person."""
+    """Files from before are among the backups. Dropping it puts them back, and says until then which folder it is and
+    where they are: it is not left to a person, also when it is while they go back that Hermes cannot go on."""
     way, at, ended, found = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}), 0, False, 0
     while not ended:
         at += 1
@@ -343,14 +408,69 @@ def test_a_return_that_stopped_is_dropped_when_the_folder_is_open_again(
             found += 1
             with monkeypatch.context() as patch, pytest.raises(HandoverError) as err:
                 DISKS.get(disk, lambda patch: None)(patch)
-                _closed(patch, _closes(t, txn, name))
+                close(patch, _closes(t, txn, name))
                 _resumed(t, txn.snapshot(), txn.staging).discard()
             assert err.value.message.startswith(NAMED.format(_closes(t, txn, name))), err.value.message
-            assert "needs_attention" not in err.value.details and backup.exists()
+            assert (", and the file" in err.value.message and str(backup) in err.value.message) or (
+                name == "the staging folder"
+            )
+            assert "needs_attention" not in err.value.details and err.value.retryable and backup.exists()
             _resumed(t, txn.snapshot(), txn.staging).discard()
             assert _files(t) == way.before, at
         shutil.rmtree(t.tmp)
     assert found
+
+
+def test_a_return_that_goes_on_does_not_name_what_goes_back_next(trip, tmp_path, monkeypatch):  # noqa: F811
+    """It stopped with a file from before among the backups. When it cannot go on it is dropped, and that file goes
+    back: the message would name a place where it is not any more."""
+    t = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}).ready(1)
+    before = _files(t)
+    txn = t.prepare_back()
+    slot = Path(_state(txn)["backups"][0][1])
+    os.rename(t.a / "d/f", slot)  # as a step that stopped leaves it
+    now = _resumed(t, txn.snapshot(), txn.staging)
+    ((_, forward, _),) = now.commit_steps()
+    with monkeypatch.context() as patch, pytest.raises(HandoverError) as err:
+        _closed(patch, t.a / "d")
+        forward()
+    assert err.value.message.startswith(NAMED.format(t.a / "d")), err.value.message
+    assert str(slot) not in err.value.message and slot.exists()
+    now.discard()
+    assert _files(t) == before
+
+
+def test_a_folder_closed_for_a_moment_is_no_other_disk(trip, tmp_path, monkeypatch):  # noqa: F811
+    """A database goes to backups on another disk, where a copy of it lies ready. When the plugin may not ask for that
+    copy, whenever it is, it does not go on as if there were none."""
+    way = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db, log"}, {DB: "db"})
+    look, at, more, told = os.lstat, 0, True, []
+    while more:
+        at += 1
+        t = way.ready(at)
+        txn = t.prepare_back()
+        ((_, forward, _),) = txn.commit_steps()
+        copies, asked = {exchange._copied(os.fsencode(slot)) for _, slot in _state(txn)["backups"]}, []
+
+        def closed_then(path, *args, _copies=copies, _asked=asked, _at=at, **kwargs):
+            if not isinstance(path, int) and os.fsencode(path) in _copies:
+                _asked.append(path)
+                if len(_asked) == _at:
+                    raise _refused(Path(os.fsdecode(path)))
+            return look(path, *args, **kwargs)
+
+        try:
+            with monkeypatch.context() as patch:
+                DISKS[TWO](patch)
+                patch.setattr(os, "lstat", closed_then)
+                forward()
+        except HandoverError as exc:
+            told.append(exc.message)
+            txn.discard()
+            assert _files(t) == way.before, (at, exc.message)
+        more = len(asked) >= at
+        shutil.rmtree(t.tmp)
+    assert any(AGAIN in message for message in told), told
 
 
 def test_backups_that_cannot_be_got_at_any_more_do_not_count_as_none(trip, tmp_path, monkeypatch):  # noqa: F811
@@ -404,6 +524,47 @@ def test_what_was_among_the_backups_is_not_dropped_with_them(trip, tmp_path, mon
     assert _files(t) == before
 
 
+def test_a_log_whose_waiting_name_would_be_too_long_does_not_hold_up_the_rest(trip, tmp_path):  # noqa: F811
+    """The step gives a log from here such a name. It cannot, and says so: that is no reason why nothing goes back, or
+    why nothing is ever dropped."""
+    db = "d/" + "n" * 234 + ".db"
+    t = _Kinds(trip, tmp_path, FOLDER, False, {db: "db, log"}, {}).ready(1)
+    _other(t.b / db)
+    before = _files(t)
+    txn = t.prepare_back()
+    ((_, waits, _),) = _state(txn)["held"]
+    assert len(os.path.basename(waits)) > 255
+    ((_, forward, _),) = _resumed(t, txn.snapshot(), txn.staging).commit_steps()
+    with pytest.raises(OSError, match="File name too long"):
+        forward()
+    assert {name: what for name, what in _files(t).items() if name in before} == before
+    _resumed(t, txn.snapshot(), txn.staging).discard()
+    assert _files(t) == before and not [path for path in t.a.rglob("*") if ".ctxh-" in path.name]
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EIO, errno.ESTALE])
+def test_a_disk_that_does_not_answer_has_not_said_no(trip, tmp_path, monkeypatch, error):  # noqa: F811
+    """A file from before is among the backups, and nobody can ask for it. It is not dropped with them."""
+    t = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}).ready(1)
+    before = _files(t)
+    txn = t.prepare_back()
+    slot = Path(_state(txn)["backups"][0][1])
+    os.rename(t.a / "d/f", slot)  # as a step that stopped leaves it
+    look = os.lstat
+
+    def refuses(path, *args, **kwargs):
+        if Path(os.fsdecode(path)) == slot:
+            raise OSError(error, os.strerror(error), os.fsdecode(path))
+        return look(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch, pytest.raises((HandoverError, OSError)):
+        patch.setattr(os, "lstat", refuses)
+        _resumed(t, txn.snapshot(), txn.staging).discard()
+    assert slot.read_text() == "here\n"
+    _resumed(t, txn.snapshot(), txn.staging).discard()
+    assert _files(t) == before
+
+
 def test_what_a_step_wrote_down_and_cannot_be_got_at_is_named(new, monkeypatch):
     """Its own notes, in the staging folder: nobody can say then what is left to drop."""
     txn, dest, _ = new
@@ -440,11 +601,14 @@ def test_a_folder_that_is_open_again_by_then_is_worth_another_try(trip, tmp_path
     assert _back(monkeypatch, disk, t, txn) == (None, "") and _files(t) == before
 
 
-@pytest.mark.parametrize("then", ["closed", "open again", "a file"])
+@pytest.mark.parametrize("then", ["closed", "open again", "a file", "a link to nothing"])
 def test_a_folder_that_is_there_is_not_taken_for_a_file(tmp_path, monkeypatch, then):
     """The plugin makes sure of its folders. One is there, and is closed before Python has looked what it is."""
     folder = tmp_path / "f"
-    folder.write_text("mine") if then == "a file" else folder.mkdir()
+    if then == "a link to nothing":
+        folder.symlink_to(tmp_path / "nothing")
+    else:
+        folder.write_text("mine") if then == "a file" else folder.mkdir()
     monkeypatch.setattr(os.path, "isdir", lambda path: False)
     if then == "closed":
         _closed(monkeypatch, tmp_path)
