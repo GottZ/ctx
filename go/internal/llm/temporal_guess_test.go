@@ -127,6 +127,9 @@ func TestParseTemporalResponseKeepsATimeAndDropsAGuess(t *testing.T) {
 			spanOf("Ostern", "2026-04-05", ""), spanOf("Jahreswechsel", "2025-12-31", "2026-01-01"), spanOf("gesten", "2026-06-10", ""), spanOf("tonight", "2026-06-11", ""),
 		}},
 		{now: thursday, drop: true, d: []TemporalDate{spanOf("last", "2026-06-04", ""), spanOf("next", "2026-06-18", "")}},
+		// A feast within a week of the day asked on, the rules' own and others.
+		{now: "2026-04-08", d: []TemporalDate{spanOf("letzte Ostern", "2026-04-05", ""), spanOf("last Easter", "2026-04-05", "2026-04-05"), spanOf("last Good Friday", "2026-04-03", "")}},
+		{now: "2026-11-30", d: []TemporalDate{spanOf("last Thanksgiving", "2026-11-26", ""), spanOf("letzten Advent", "2026-11-29", "")}},
 		{now: wednesday, d: []TemporalDate{
 			spanOf("last xmas", "2025-12-25", ""), spanOf("Last Easter", "2025-04-20", ""), spanOf("Thanksgiving", "2026-11-26", ""), spanOf("last May", "2026-05-01", "2026-05-31"),
 			spanOf("a fortnight ago", "2026-09-30", ""), spanOf("Mo früh", "2026-10-19", ""), spanOf("Übernächste Woche", "2026-10-26", "2026-11-01"),
@@ -152,6 +155,51 @@ func TestParseTemporalResponseKeepsATimeAndDropsAGuess(t *testing.T) {
 	}
 }
 
+// TestParseTemporalResponseKeepsADayTheQuestionGives: the model may name the
+// thing alone for a day the question gives elsewhere, in words the rules do not
+// resolve. Such a word keeps the entry, wherever it stands; one that gives no
+// day, or another one, does not. The day asked on is a Wednesday.
+func TestParseTemporalResponseKeepsADayTheQuestionGives(t *testing.T) {
+	now := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	friday, week := spanOf("last deploy", "2026-10-09", ""), spanOf("letzten Testlauf", "2026-10-05", "2026-10-11")
+	for _, tt := range []struct {
+		question string
+		d        TemporalDate
+		drop     bool
+	}{
+		{question: "The last deploy was on Fri. What changed with the last deploy?", d: friday},
+		{question: "On Fri we shipped. What broke with the last deploy?", d: friday},
+		{question: "The deploy was on friday\u2019s list. What changed with the last deploy?", d: friday},
+		{question: "Der Umbau war am Freitagabend. Was ging beim letzten Umbau schief?", d: friday},
+		{question: "Wir haben am 9. umgebaut. Was ging beim letzten Umbau schief?", d: friday},
+		{question: "We shipped on the 9th. What broke with the last deploy?", d: friday},
+		{question: "The last delivery came a week ago. What was missing in the last delivery?", d: spanOf("last delivery", "2026-10-07", "")},
+		{question: "Der letzte Testlauf war vorige Woche. Welche Fehler gab es beim letzten Testlauf?", d: week},
+		{question: "Vor zwei Tagen haben wir umgebaut. Was ging beim letzten Umbau schief?", d: spanOf("letzten Umbau", "2026-10-12", "")},
+
+		{drop: true, question: "The last deploy was on Tue. What changed with the last deploy?", d: friday},
+		{drop: true, question: "The job runs every Monday. What changed with the last deploy?", d: friday},
+		{drop: true, question: "We fri the last deploy.", d: friday},
+		{drop: true, question: "Fri is a word. What changed with the last deploy?", d: friday},
+		{drop: true, question: "Der Freitag gehört uns. Was ging beim letzten Testlauf schief?", d: week},
+		{drop: true, question: "The run takes three days. What changed with the last deploy?", d: friday},
+		{drop: true, question: "It prints 9 lines. What changed with the last deploy?", d: friday},
+		{drop: true, question: "Das Treffen am 7. Mai war kurz. Was ging beim letzten Umbau schief?", d: friday},
+		{question: "Der Umbau war am dritten Tag. Was ging beim letzten Umbau schief?", d: friday},
+		{drop: true, question: "Der Umzug war Mitte Mai 2026, seit 2025 geplant. Was ging beim letzten Umbau schief?", d: friday},
+		{drop: true, question: "Im Mai und im letzten Monat war Ruhe. Was ging beim letzten Umbau schief?", d: friday},
+		{drop: true, question: "Der Dienst steht. Was ging beim Dienst mit dem letzten Umbau schief?", d: spanOf("letzten Umbau", "2026-10-13", "")},
+	} {
+		got, err := parseTemporalResponse(answerDates(t, tt.d), tt.question, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (got == nil) != tt.drop {
+			t.Errorf("%q, %s: dropped %v, want %v", tt.question, tt.d.Date, got == nil, tt.drop)
+		}
+	}
+}
+
 // TestCalendarGuessesFollowTheCalendar: on every day of a leap year, what the
 // prompt's calendar lists for a word that points back or ahead is a guess
 // beside a thing, and the day after its last one and the week before last are
@@ -169,14 +217,14 @@ func TestCalendarGuessesFollowTheCalendar(t *testing.T) {
 		for n := -7; n <= 7; n++ {
 			guesses = append(guesses, spanOf("letzten Umbau", iso(now.AddDate(0, 0, n)), ""))
 		}
-		if left := withoutCalendarGuesses(guesses, now); len(left) != 0 {
+		if left := withoutCalendarGuesses(guesses, "Was war beim letzten Umbau?", now); len(left) != 0 {
 			t.Fatalf("on %s stay %+v", iso(now), left)
 		}
 		times := []TemporalDate{
 			spanOf("nächsten Umbau", iso(week.AddDate(0, 0, 21)), ""),
 			spanOf("letzten Umbau", iso(week.AddDate(0, 0, -14)), iso(week.AddDate(0, 0, -8))),
 		}
-		if left := withoutCalendarGuesses(times, now); len(left) != 2 {
+		if left := withoutCalendarGuesses(times, "Was war beim letzten Umbau?", now); len(left) != 2 {
 			t.Fatalf("on %s stay %+v", iso(now), left)
 		}
 	}

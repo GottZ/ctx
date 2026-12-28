@@ -6102,19 +6102,32 @@ func otherPeriod(w string) bool {
 		len(w) == 2 && w[0] == 'q' && w[1] >= '1' && w[1] <= '4'
 }
 
+// feasts are holidays the rules name no date for (matchAnnualHoliday has the
+// ones they do); a feast that ends like a day or a night is a timeWord without
+// a place here ("Karfreitag", "Mother's Day", "Fastnacht").
+var feasts = toWordSet("ostern", "pfingsten", "himmelfahrt", "fronleichnam", "allerheiligen", "advent", "nikolaus", "karneval", "fasching",
+	"easter", "pentecost", "whitsun", "halloween", "thanksgiving", "carnival", "lent", "ramadan", "eid", "passover", "hanukkah", "diwali")
+
 // reTimeUnitEnd matches the time unit a word ends with ("Feiertag",
 // "Kalenderwoche", "holiday").
 var reTimeUnitEnd = regexp.MustCompile(`(?:` + timeUnits + `)$`)
 
 // timeWord reports whether w, a word in lower case, names a time or a unit of
-// one: a day, a part of it, a week, a month, a quarter, a season or a year, in
-// a German compound, too ("monatsende", "jahreswechsel"). The plural "tage"
-// counts as a word of its own only: "outage" and "stage" end with it.
+// one: a day, a part of it, a week, a feast, a month, a quarter, a season or a
+// year, in a German compound, too ("monatsende", "jahreswechsel"). The plural
+// "tage" counts as a word of its own only: "outage" and "stage" end with it.
 func timeWord(w string) bool {
 	_, part := dayPartHours[w]
 	unit := reTimeUnitEnd.FindString(w)
-	return part || dayKeywords[w] || dateWord(w) || otherPeriod(w) || strings.Contains(w, "woche") || strings.Contains(w, "monat") ||
+	return part || dayKeywords[w] || dateWord(w) || feasts[w] || longPeriod(w) || strings.Contains(w, "woche") ||
 		unit != "" && (unit == w || unit != "tage" && unit != "tages")
+}
+
+// longPeriod reports whether w, a timeWord, names a month or more.
+func longPeriod(w string) bool {
+	_, month := lookupMonth(w)
+	_, year := isYear(w)
+	return month || year || otherPeriod(w) || strings.Contains(w, "monat") || w == "month" || w == "months"
 }
 
 // placeInMonth reports whether word i of c, behind a month, names a place in it

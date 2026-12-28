@@ -357,7 +357,7 @@ func parseTemporalResponse(raw, query string, now time.Time) (*TemporalResult, e
 		result = TemporalResult{Dates: dates}
 	}
 
-	result.Dates = withoutCalendarGuesses(datedReferences(result.Dates), now)
+	result.Dates = withoutCalendarGuesses(datedReferences(result.Dates), query, now)
 	// Empty dates = no temporal references found.
 	if len(result.Dates) == 0 {
 		return nil, nil
@@ -451,15 +451,16 @@ func datedReferences(dates []TemporalDate) []TemporalDate {
 // withoutCalendarGuesses drops from dates, in place, the entries that hold no
 // time of the question: the prompt's first direction rule sends "last" and
 // "next" to its calendar, and the model follows it for a thing, too. "Beim
-// letzten Umbau" comes back as last week, "the next attempt" as tomorrow. Two
-// things tell such an entry: the ref points back or ahead and names no time
-// (directsAThing), and its date is one the calendar lists (inCalendar). A
-// date the calendar does not hold came from the question ("die letzte große
+// letzten Umbau" comes back as last week, "the next attempt" as tomorrow.
+// Three things tell such an entry: the ref points back or ahead and names no
+// time (directsAThing), its date is one the calendar lists (inCalendar), and
+// the question has no word that may have given the model that day (placesDay).
+// A date the calendar does not hold came from the question ("die letzte große
 // Wartung", whose month stands in another sentence), so it stays.
-func withoutCalendarGuesses(dates []TemporalDate, now time.Time) []TemporalDate {
+func withoutCalendarGuesses(dates []TemporalDate, question string, now time.Time) []TemporalDate {
 	calendar, today := buildCalendar(now), now.Format("2006-01-02")
 	return slices.DeleteFunc(dates, func(d TemporalDate) bool {
-		return directsAThing(d) && inCalendar(d, calendar, today)
+		return directsAThing(d) && inCalendar(d, calendar, today) && !placesDay(question, d)
 	})
 }
 
@@ -500,16 +501,63 @@ func directsAThing(d TemporalDate) bool {
 // weekend, cut short or misspelt (misspells). The date confirms the reading:
 // "Di." is a Tuesday beside a date that is one.
 func namesDayOf(w string, d TemporalDate) bool {
-	names := []string{"woche", "kalenderwoche", "wochenende", "week", "weekend"}
-	for _, day := range []*string{&d.Date, d.End} {
-		if day == nil {
-			continue
-		}
-		if t, err := time.Parse("2006-01-02", *day); err == nil {
-			names = append(names, weekdayStemsDE[t.Weekday()], strings.ToLower(weekdayNameEN[t.Weekday()]))
-		}
+	names := append(weekdayNamesOf(d.Date), "woche", "kalenderwoche", "wochenende", "week", "weekend")
+	if d.End != nil {
+		names = append(names, weekdayNamesOf(*d.End)...)
 	}
 	return slices.ContainsFunc(names, func(name string) bool { return misspells(w, name) })
+}
+
+// weekdayNamesOf are the names of the weekday date falls on, in lower case.
+func weekdayNamesOf(date string) []string {
+	t, err := time.Parse("2006-01-02", date)
+	if err != nil {
+		return nil
+	}
+	return []string{weekdayStemsDE[t.Weekday()], strings.ToLower(weekdayNameEN[t.Weekday()])}
+}
+
+// placesDay reports whether a word of the question, wherever it stands, may
+// have given the model the day of d: "The last deploy was on Fri. What changed
+// with the last deploy?" comes back as "last deploy" alone, with the right
+// day. Such a word is the weekday of d, also cut short with its capital (but
+// "Dienst" is a word of its own), its number in a month ("am 12.",
+// partOfMonth), or a day, a part of one or a week in a clause with a word that
+// places it ("vorige Woche", "a week ago"). The rules answer most of these
+// questions before the model is asked.
+func placesDay(question string, d TemporalDate) bool {
+	c, lower := clauseTokens(question), strings.ToLower(question)
+	var weekday []string
+	if d.End == nil || *d.End <= d.Date {
+		weekday = weekdayNamesOf(d.Date)
+	}
+	number := strings.TrimLeft(d.Date[len(d.Date)-2:], "0")
+	clause, near, placed := -1, false, false
+	for i, w := range c.words {
+		if s, _ := c.clauseOf(i); s != clause {
+			clause, near, placed = s, false, false
+		}
+		w, _, _ = strings.Cut(strings.ReplaceAll(w, "\u2019", "'"), "'")
+		if day, ok := weekdayWord(w); ok {
+			if weekday != nil && weekdayStemsDE[day] == weekday[0] {
+				return true
+			}
+			continue
+		}
+		short := c.capInSentence(i) && w != "dienst" && slices.ContainsFunc(weekday, func(name string) bool { return strings.HasPrefix(name, w) })
+		if short || c.partOfMonth(lower, i) && (!startsWithDigit(w) || strings.TrimRight(w, "stndrh") == number) {
+			return true
+		}
+		if timeWord(w) && !longPeriod(w) {
+			near = true
+		} else {
+			placed = placed || temporalIntentSet[w] || explicitPastSet[w] || explicitFutureSet[w]
+		}
+		if near && placed {
+			return true
+		}
+	}
+	return false
 }
 
 // isDay reports whether s is a day as the readers of a TemporalDate parse it.
