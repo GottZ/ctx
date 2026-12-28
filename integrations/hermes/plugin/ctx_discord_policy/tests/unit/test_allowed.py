@@ -394,6 +394,9 @@ def test_a_reference_outside_a_providers_key_or_address_is_refused(extra, path):
     {"providers": {"corp": {"api_key": " ${env:CORP_KEY} ", "base_url": "${CORP_URL}"}}},
     {"custom_providers": [{"name": "c", "base_url": "${URL}", "api_key": "${KEY}"}]},
     {"model": {"extra_headers": {"Authorization": "Bearer ${TOKEN}"}}},
+    {"model": {"extra_headers": {"api_key": "${KEY}", "base_url": "${URL}", "extra_headers": "${X}"}}},     # headers' names
+    {"providers": {"corp": {"extra_headers": {"api_key": "${KEY}", "base_url": "${URL}", "extra_headers": "${X}"}}}},
+    {"custom_providers": [{"name": "c", "extra_headers": {"api_key": "${KEY}", "base_url": "${URL}", "extra_headers": "${X}"}}]},
     {"agent": {"system_prompt": "costs $5 {per} hour"}},                         # no reference
 ])
 def test_references_where_operators_write_them_pass(extra):
@@ -402,14 +405,16 @@ def test_references_where_operators_write_them_pass(extra):
 
 NAMED = {"key": {"api_key": "${X}"}, "address": {"base_url": "${X}"}, "header": {"extra_headers": {"Authorization": "${X}"}},
          "deeper": {"a": {"api_key": "${X}"}}, "deeper_header": {"a": {"extra_headers": {"b": "Text ${X}"}}},
-         "in_a_list": [{"api_key": "${X}"}]}
+         "in_a_list": [{"api_key": "${X}"}], "text_in_a_header": {"extra_headers": {"a": "Text ${X}"}},
+         "header_named_key": {"extra_headers": {"api_key": "${X}"}}, "header_named_address": {"extra_headers": {"base_url": "${X}"}},
+         "header_named_headers": {"extra_headers": {"extra_headers": "${X}"}}}
 
 
 @pytest.mark.parametrize("held", NAMED)
 def test_a_reference_is_refused_by_its_place_whatever_the_key_it_stands_at_is_called(held):
     """A reference passes as a provider's key, address or header in that provider's entry. In a mapping at any other key it is
     part of that key's value, also where a key in it is called ``api_key``, and no entry of ``member_profile_keys`` opens it
-    (the review bot on PR #957). Red on 4.2.22: the name alone let it through at every key and depth."""
+    (the review bot on PR #957). The one key asked here at which ``{"api_key": ...}`` is a header is ``model.extra_headers``."""
     context = Context(workspace=WS, defaults=_reviewed_defaults())
     keys = {".".join(p) for p, v in _leaves(_reviewed_defaults())} | set(allowed.UNCLASSIFIED_KNOWN)
     keys |= {".".join(r.pattern) for r in allowed.RULES if "*" not in r.pattern and not r.block}
@@ -425,7 +430,8 @@ def test_a_reference_is_refused_by_its_place_whatever_the_key_it_stands_at_is_ca
         if not found:
             passed.append(path)
         assert all(not f.unlockable for f in found), (path, found)
-    assert len(keys) > 900 and {"agent.system_prompt", "tts.gemini.style"} <= keys and passed == []
+    assert len(keys) > 900 and {"agent.system_prompt", "tts.gemini.style", "model.extra_headers"} <= keys
+    assert passed == (["model.extra_headers"] if held in ("key", "address") else [])
 
 
 ENTRIES = ["model", "model.aliases.*", "model_aliases.*", "providers.*", "custom_providers", "custom_providers.*",
@@ -435,19 +441,51 @@ ENTRIES = ["model", "model.aliases.*", "model_aliases.*", "providers.*", "custom
            *(f"tts.{name}" for name in sorted(allowed.TTS_PROVIDERS))]
 
 
+def _references_in(entry: str, held) -> list[list[tuple]]:
+    """Where the check names a reference in a provider's ``entry`` that holds ``held`` (the keys from the entry on): with the
+    running Hermes' defaults, with none it knows, and without."""
+    value, above = held, allowed.split(entry.replace("*", "corp"))
+    for key in reversed(above):
+        value = {key: value}
+    if entry.partition(".")[0] in {"custom_providers", "fallback_providers", "fallback_model"} and "*" in entry:
+        value = {key: list(item.values()) for key, item in value.items()}
+    return [[f.keys[len(above):] for f in findings(value, context=Context(workspace=WS, defaults=defaults), unlocked=[".".join(above)])
+             if "reference" in f.text] for defaults in (_reviewed_defaults(), {}, None)]
+
+
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_a_reference_passes_in_every_entry_of_a_provider(entry):
     """The other side, at each place of the list, with the running Hermes' defaults and without."""
     assert {".".join(path) for path in allowed.PROVIDER_ENTRIES} == set(ENTRIES)
-    listed = {"custom_providers", "fallback_providers", "fallback_model"}
-    for defaults in (_reviewed_defaults(), {}, None):
-        value = {"api_key": "${KEY}", "base_url": " ${env:URL} ", "extra_headers": {"Authorization": "Bearer ${TOKEN}"}}
-        for key in reversed(allowed.split(entry.replace("*", "corp"))):
-            value = {key: value}
-        if entry.partition(".")[0] in listed and "*" in entry:
-            value = {key: list(item.values()) for key, item in value.items()}
-        found = findings(value, context=Context(workspace=WS, defaults=defaults), unlocked=[entry.replace("*", "corp")])
-        assert not [f for f in found if "reference" in f.text], (defaults is None, found)
+    held = {"api_key": "${KEY}", "base_url": " ${env:URL} ", "extra_headers": {"Authorization": "Bearer ${TOKEN}"}}
+    assert _references_in(entry, held) == [[], [], []]
+
+
+@pytest.mark.parametrize("name", ["api_key", "base_url", "extra_headers"])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_header_may_hold_a_reference_whatever_the_header_is_called(entry, name):
+    """Also as a part of its value, as every header (the review bot on PR #957)."""
+    for value in ("${X}", "Bearer ${X}"):
+        assert _references_in(entry, {"extra_headers": {name: value}}) == [[], [], []], value
+
+
+@pytest.mark.parametrize("held, at", [
+    ({"extra_headers": {"extra_headers": {"a": "${X}"}}}, ("extra_headers", "extra_headers", "a")),   # headers in a header
+    ({"extra_headers": {"extra_headers": {"api_key": "${X}"}}}, ("extra_headers", "extra_headers", "api_key")),
+    ({"extra_headers": {"extra_headers": {"extra_headers": "${X}"}}}, ("extra_headers", "extra_headers", "extra_headers")),
+    ({"extra_headers": {"api_key": {"a": "${X}"}}}, ("extra_headers", "api_key", "a")),              # a header is one text
+    ({"extra_headers": {"api_key": {"api_key": "${X}"}}}, ("extra_headers", "api_key", "api_key")),
+    ({"api_key": {"api_key": "${X}"}}, ("api_key", "api_key")),                                      # a key is one, too
+    ({"api_key": {"extra_headers": {"a": "${X}"}}}, ("api_key", "extra_headers", "a")),
+    ({"api_key": "Text ${X}"}, ("api_key",)),                                                         # as a whole, or not at all
+    ({"base_url": "https://${X}/v1"}, ("base_url",)),
+])
+@pytest.mark.parametrize("entry", [e for e in ENTRIES if f"{e}.*" not in ENTRIES])
+def test_a_reference_deeper_in_a_providers_entry_is_refused(entry, held, at):
+    """The entry opens its own key, address and headers, and nothing in a mapping that stands at one of them. (Where the
+    section is an entry or a map of them, as ``custom_providers`` is, a mapping in it is an entry whatever it is called; the
+    list has those as ``custom_providers.*``.)"""
+    assert _references_in(entry, held) == [[at], [at], [at]]
 
 
 def test_the_reason_without_a_value():

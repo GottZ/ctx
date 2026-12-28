@@ -24,9 +24,9 @@ member profile, fix what it finds and run it again until the profile passes, res
 - **A `${...}` reference passes only as the `api_key`, the `base_url` or a header in `extra_headers` of a provider's entry**: `model`
   and its aliases, `providers.<name>`, `custom_providers`, `fallback_providers`, `fallback_model`, `delegation`, `auxiliary.<task>`
   and its `fallback_chain`, `image_gen.<name>`, `video_gen.<name>`, the blocks of Hermes' own speech providers under `stt` and `tts`,
-  and the four live engines under `voice`. Until now the name of the key was enough, so that one passed in a mapping at any other
-  setting (`agent: {system_prompt: {api_key: "${NAME}"}}`). `check-profile` refuses a profile with a reference anywhere else, also in a
-  mapping or a list and as a part of a text, and names the key; no entry of `member_profile_keys` lets it through.
+  and the four live engines under `voice`. A key of that name in a mapping at any other setting is none of them. `check-profile`
+  refuses a profile with a reference anywhere else, also in a mapping or a list and as a part of a text, and names the key; no entry of
+  `member_profile_keys` lets it through.
 
 ### Changed
 

@@ -1458,7 +1458,8 @@ def env_findings(values: Mapping[str, str], *, context: EnvContext = EnvContext(
 ENV_REF = re.compile(r"\$\{[^}]+\}")
 # Where a reference is what operators write and its value never reaches a turn's text: the whole value of a
 # provider's key or address, and any header sent to a provider, in the entry of a provider or of a route to one. By the
-# place, not by the name alone: a key ``api_key`` in a mapping at any other key is part of that key's value.
+# place, not by the name alone: a key ``api_key`` in a mapping at any other key is part of that key's value, and one in
+# ``extra_headers`` is a header.
 ENV_REF_FIELDS = frozenset({"api_key", "base_url"})
 ENV_REF_HEADERS = "extra_headers"
 # The entries: Hermes' own two lists (``hermes_cli/config_secret_refs.py:_credential_blocks``,
@@ -1491,10 +1492,12 @@ def env_ref_findings(config: Any, defaults: Optional[Mapping[str, Any]] = None) 
     out: list[Finding] = []
 
     def may_hold_one(path: Path_, value: str) -> bool:
-        if path[-1:] and path[-1] in ENV_REF_FIELDS:
-            return bool(ENV_REF.fullmatch(value.strip())) and _provider_entry_at(path[:-1], defaults)
-        size = next((size for size in (1, 2) if path[-size:][:1] == (ENV_REF_HEADERS,)), None)     # all of them, or one
-        return size is not None and _provider_entry_at(path[:-size], defaults)
+        # the headers first, all of them as one value or one by its name: a header may be called ``api_key``, ``base_url`` or
+        # ``extra_headers`` too, and is not that field of the entry then
+        if any(path[-size:][:1] == (ENV_REF_HEADERS,) and _provider_entry_at(path[:-size], defaults) for size in (1, 2)):
+            return True
+        whole = bool(path) and path[-1] in ENV_REF_FIELDS and bool(ENV_REF.fullmatch(value.strip()))
+        return whole and _provider_entry_at(path[:-1], defaults)
 
     def walk(path: Path_, value: Any) -> None:
         if isinstance(value, dict):
