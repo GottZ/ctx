@@ -570,6 +570,12 @@ def _is_secret(value: str) -> bool:
     return len(_utf8(value)) >= _VALUE_MIN_LEN and not _is_placeholder(value) and _entropy(value) >= _VALUE_MIN_ENTROPY
 
 
+def _is_unlabelled(text: str, stop: int) -> bool:
+    """``hexBlobUnlabelled`` for one blob, which begins at ``stop``. The window in front of it is counted in bytes."""
+    window = _utf8(text[max(0, stop - _HASH_LABEL_WINDOW) : stop])[-_HASH_LABEL_WINDOW:]
+    return not _HASH_LABEL_RE.search(window.decode("utf-8", "replace"))
+
+
 def _is_raised(text: str) -> bool:
     """``Scan``: whether ctx raises a text to the level ``credentials``."""
     names = text.translate({0x130: "Ł", 0x131: "ł"})  # Python's (?i) takes İ and ı for i, Go's does not
@@ -578,10 +584,7 @@ def _is_raised(text: str) -> bool:
         or any(jwt[1] for jwt in _JWT_RE.finditer(text))
         or any(_is_secret(text[slice(*name.span(1))]) for name in _NAMED_VALUE_RE.finditer(names))
         or any(_entropy(blob[0]) >= _BASE64_MIN_ENTROPY for blob in _BASE64_BLOB_RE.finditer(text))
-        or any(
-            not _HASH_LABEL_RE.search(names[max(0, blob.start() - _HASH_LABEL_WINDOW) : blob.start()])
-            for blob in _HEX_BLOB_RE.finditer(text)
-        )
+        or any(_is_unlabelled(names, blob.start()) for blob in _HEX_BLOB_RE.finditer(text))
     )
 
 
