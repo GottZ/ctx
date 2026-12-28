@@ -80,13 +80,16 @@
 -- WHICH NEIGHBOURS THE ANN ARM FINDS. In the stores measured the one plan read
 -- the vectors of the scope and sorted them, which finds the exact neighbours.
 -- A planned call reads the HNSW index where that is priced lower, at the depth
--- of hnsw.ef_search. Whether a connection changed to the one plan depended
--- on the number of blocks, the length of their texts and its first questions;
--- no number of blocks alone is the bound. Measured on synthetic stores only,
--- some connections changed in stores of 3,000 to 12,000 blocks, and none of
--- those tried in stores of 24,000 and 120,000. A connection that would have
--- changed now answers in ann mode as its first five calls did. The exact mode
--- answers the same under every plan. What was measured of the recall:
+-- of hnsw.ef_search. Whether a connection changed to the one plan was seen to
+-- depend on the number of blocks, the length of their texts and the share of
+-- them with a vector, on the arguments of its first calls (the question, its
+-- date or OR text, the filters, the scopes), on hnsw.ef_search and on
+-- random_page_cost. Other things may decide it as well, and no number of
+-- blocks alone is the bound. Measured on synthetic stores only, some
+-- connections changed in stores of 3,000 to 12,000 blocks, and none of those
+-- tried in stores of 24,000 and 120,000. A connection that would have changed
+-- now answers in ann mode as its first five calls did. The exact mode answers
+-- the same under every plan. What was measured of the recall:
 -- docs/operations.md, "Migration 217".
 --
 -- LOCKS. CREATE OR REPLACE FUNCTION writes two pg_proc rows and takes no lock

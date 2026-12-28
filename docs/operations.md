@@ -4464,22 +4464,27 @@ The planning costs 3 ms per call for a short question and 4 to 5 ms for one of 1
 
 **Which neighbours.** In `ann` mode the one plan read the vectors of the scope and sorted them in every store measured, which finds the exact neighbours; a planned call takes the HNSW index where the planner prices it lower. A search on a connection that had changed to the one plan therefore answered by the age of that connection: through the index for five questions, exactly after them. Since 217 it answers as on a new connection.
 
-Whether a connection changed depended on the number of blocks, the length of their texts and its first questions: long ones, ones with a date and single words that most blocks hold led to the change, other short ones without a date did not. No number of blocks alone is the bound, and none of the numbers below is one. They are measurements on synthetic stores of two generators, with invented texts and vectors; the recall of their question vectors at the depths 40, 100 and 400 is near the one of the production store under [Switching an existing store](#switching-an-existing-store) or below it. Where connections were counted, they asked short questions with a date:
+Whether a connection changed was seen to depend on the number of blocks, the length of their texts and the share of them with a vector, on the arguments of its first calls (the question, its date or OR text, the filters, the scopes), on `hnsw.ef_search` and on `random_page_cost`; other things may decide it as well. Long questions, ones with a date and single words that most blocks hold could lead to the change. Other short questions without a date did not, unless the call held an OR text (`p_query_or`), which ctxd does not pass today. A filter or a scope that leaves few blocks kept the plan for each call.
 
-| Blocks in the store, length of a text | `hnsw.ef_search` | On the one plan with the sixth question, before | A planned call reads the vectors | Of the first 10 rows of `ctx_rrf` stay where it had changed | Of the first 30 |
+No number of blocks alone is the bound, and none of the numbers below is one. They are measurements on synthetic stores of two generators, with invented texts and vectors, and the shares hold for those alone. The table was measured at `random_page_cost` 4, the default of PostgreSQL. At 1.1 no connection that was tried changed, in stores of 3,700 to 24,000 blocks, and each planned call without a filter read the index. The connections of the table asked short questions with a date:
+
+| Blocks in the store, length of a text | `hnsw.ef_search` | On the one plan with the sixth question, before 217 | A planned call reads the vectors | Of the first 10 rows of `ctx_rrf` stay where it had changed | Of the first 30 |
 |---|---:|---|---|---:|---:|
 | 3,000 to 4,500, 2 kB | 100 | yes | exactly | all | all |
 | 5,000, 2 kB | 100 | yes | exactly or through the index (the prices meet here) | all where exactly, else not measured | the same |
 | 3,700 to 5,000, 2 kB | 40 | yes | through the index | 94.2 to 97.3 % | 91.1 to 95.7 % |
-| 6,000, 2 kB | 100 | 10 of 10 connections | through the index | 97.0 to 98.7 % | 96.2 to 98.7 % |
-| 6,000, 2 kB | 40 | yes | through the index | 91.4 to 96.5 % | 89.5 to 94.8 % |
-| 7,000, 2 kB | 100 | 10 of 10 | through the index | 97.3 to 98.8 % | 97.5 to 98.5 % |
-| 8,000, 2 kB | 100 | 1 of 10 | through the index | 97.3 % | 96.6 % |
-| 9,000 and 10,000, 9 kB | 100 | 10 and 6 of 10 | exactly | all (at 10,000) | all (at 10,000) |
+| 6,000, 2 kB | 100 | yes | through the index | 97.0 to 98.7 % | 96.2 to 98.7 % |
+| 6,000, 2 kB | 40 | yes in the store of one generator, no in the other's | through the index | 91.4 to 96.5 % | 89.5 to 94.8 % |
+| 7,000, 2 kB | 100 | yes | through the index | 97.3 to 98.8 % | 97.5 to 98.5 % |
+| 7,000, 2 kB | 40 | no | as before | all | all |
+| 8,000, 2 kB | 100 | some connections | through the index | 97.3 % * | 96.6 % * |
+| 9,000 and 10,000, 9 kB | 100 | 10 and 6 of 10 connections | exactly | all (at 10,000) | all (at 10,000) |
 | 11,000, 9 kB | 100 | 4 of 10 | through the index | not measured | not measured |
-| 12,000, 31 % with a vector, 9 kB | 100 | 4 of 10 | through the index | 99.1 to 99.8 % | 98.5 to 99.4 % |
-| 10,000, and 12,000 with 31 % with a vector, 2 kB | 100 | 0 of 10 | as before | all | all |
+| 12,000, 31 % with a vector, 9 kB | 100 | 4 of 10 | through the index | 99.1 to 99.8 % * | 98.5 to 99.4 % * |
+| 10,000, and 12,000 with 31 % with a vector, 2 kB | 100 | none of those tried | as before | all | all |
 | 24,000 and 120,000, 2 kB | 100 | none of those tried | as before | all | all |
+
+\* From a second, independent measurement of which only the summary was kept.
 
 The blocks of the whole store count, the ones without a vector included: connections changed at 6,000 blocks of which 31 % held a vector, and a scope of 3,000 blocks in a store of 24,000 was planned for each call before 217 as well.
 
@@ -4490,9 +4495,9 @@ ctx settings set retrieval.selector.exact_max 8192
 ctx settings set retrieval.selector.enabled true
 ```
 
-`exact_max` is compared with all active blocks of the scopes a search reads, the ones without a vector included (and the blocks granted to the caller on top): a scope of 12,000 blocks is above 8192, however few of them have a vector. The switch does a second thing: a search over more blocks than `exact_max` runs in the grey zone up to an estimate of `retrieval.selector.grey_max` (65,536) blocks, where the `ann` arm may visit `retrieval.selector.grey_scan_tuples` (60,000) rows of the index instead of pgvector's 20,000.
+`exact_max` is compared with all active blocks of the scopes a search reads, the ones without a vector included (and the blocks granted to the caller on top): a scope of 10,000 blocks is above 8192, however few of them have a vector. The switch does a second thing: a search over more blocks than `exact_max` runs in the grey zone up to an estimate of `retrieval.selector.grey_max` (65,536) blocks, where the `ann` arm may visit `retrieval.selector.grey_scan_tuples` (60,000) rows of the index instead of pgvector's 20,000.
 
-A greater depth finds more as well: at `query.ef_search` 200 the index found 99.8 % or more of the 10 nearest and 99 % or more of the 30 at 5,000 and 6,000 blocks.
+A greater depth finds more as well: at `query.ef_search` 200 the index found 99.8 % or more of the 10 nearest and 99 % or more of the 30 at 6,000 blocks (measured at `random_page_cost` 1.1; at 4 the planned call read all vectors there).
 
 **Locks and older binaries.** `CREATE OR REPLACE FUNCTION` takes no table lock and keeps both functions' oids, parameters, defaults and privileges; the file goes through beside a transaction that has run them (`TestMigration217ReplacesBothInPlace`). An older release beside this schema gets the same answers and the plan for each call. Its schema contract reports `_migrations:217` without an embedded file and the two definitions: in `contract.mode` `enforce` it does not start here before the way back below, in `warn` it logs them. A function that loses the clause later is a definition drift for the contract of this release.
 
