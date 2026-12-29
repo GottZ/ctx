@@ -237,7 +237,9 @@ type queryRequest struct {
 	// Precedence: request > settings key pool.default_query_sensitivity
 	// (initial personal — queries are user-typed and rarely carry secrets;
 	// credentials would lock translate/synthesis failover for harmless
-	// questions, decision F3-E2). MCP query inherits via delegation.
+	// questions, decision F3-E2): it replaces that default, up or down. The
+	// MCP query tool's field of the same name only raises and does not come
+	// this way (questionRaise).
 	Sensitivity string `json:"sensitivity,omitempty"`
 	// IncludeContent attaches a content snippet (retrievalSnippetRunes) to
 	// each source on the retrieval-only path (F6 ctx_query tool delegation).
@@ -884,6 +886,17 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		}
 		querySens = s
 	}
+	// The MCP query tool's `sensitivity` raises and never lowers. It is folded
+	// in here and not in the tool, so that the default it is held against is
+	// the one of this request's snapshot. A level it names itself is stated, as
+	// the request's own is (heldQuestionLevel).
+	stated := req.Sensitivity
+	if raise, ok := questionRaise(ctx); ok {
+		querySens = backends.MaxSensitivity(querySens, raise)
+		if querySens == raise {
+			stated = string(raise)
+		}
+	}
 
 	// G40 credentials detector: a query carrying a secret must never reach a
 	// lower-trust backend — raise to credentials regardless of the requested or
@@ -1094,7 +1107,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		slog.Error("embedding failed: no eligible backend", "error", err, "request_id", requestID)
 		var noElig *backends.ErrNoEligibleBackend
 		if errors.As(err, &noElig) {
-			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, req.Sensitivity))
+			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, stated))
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "embedding failed"})
@@ -1740,7 +1753,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		}
 		var noElig *backends.ErrNoEligibleBackend
 		if errors.As(err, &noElig) {
-			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, req.Sensitivity))
+			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, stated))
 			return
 		}
 		// A question the synthesis prompt cannot hold beside the rest of it
