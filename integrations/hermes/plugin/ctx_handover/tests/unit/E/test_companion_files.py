@@ -1121,10 +1121,10 @@ def _when(monkeypatch, t: Trip, point: str, act, *, name: str = "app.db") -> Non
     elif point == "between":  # both ask for a log then
         real = companions.strangers
 
-        def strangers(root, paths, known, away=companions._NOTHING):
+        def strangers(root, paths, known, away=companions._NOTHING, *more):
             if away:
                 once()
-            return real(root, paths, known, away)
+            return real(root, paths, known, away, *more)
 
         monkeypatch.setattr(companions, "strangers", strangers)
     else:

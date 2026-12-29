@@ -824,9 +824,8 @@ def skip_warning(outcome: dict[str, Any]) -> str:
 
 
 def _failure_hint(cause: str, server: str) -> str:
-    # ``mcp_tool_name(server, "")`` is the prefix of every tool of the entry (a shortened name is
-    # matched whole).
-    if any(f"Unknown tool: {mcp_tool_name(server, tool)}" in cause for tool in ("", *CHECKPOINT_TOOLS)):
+    # The tools the plugin calls, by their whole names: the start of a shortened one can be another entry's.
+    if any(f"Unknown tool: {mcp_tool_name(server, tool)}" in cause for tool in (*CHECKPOINT_TOOLS, "query")):
         return (
             f"The ctx MCP server '{server}' is not connected in this Hermes: check it with "
             f"`hermes mcp test {server}`; a new session connects again."

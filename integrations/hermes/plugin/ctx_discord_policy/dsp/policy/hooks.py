@@ -42,7 +42,8 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   hands and it is what came back for one of them, and what goes out is the text that came back (:func:`told`). An interrupted
   turn ends with one fixed text (:data:`INTERRUPTED_TURN`).
 * ``on_stream_end`` (profiles whose answers do not stream, :func:`holds_stream`): the white space at which the pieces of a long
-  answer meet, as the model wrote it. The hook only listens.
+  answer meet, as the model wrote it. Where it wrote none they meet as in Hermes' answer: with a new line, or with nothing in
+  between (:func:`_as_answered`). The hook only listens.
 
 Where the operator has members' turns run in a second Hermes (``dsp.second``, off unless a profile is named), the message
 is routed to the profile's front: ``pre_gateway_dispatch`` there asks the same questions, then marks the text with whose
@@ -573,45 +574,97 @@ class _Requests:
         """The text that came back for ``answer_``, or None: the last one, or the last pieces of one that was cut off, or all pieces
         and the text behind them in one (a text beside a tool call may stand between them). Each as the model wrote it, and where that
         is not the answer, each as it was shown; and also without the thoughts and tool calls some models write into a text. They are
-        compared without white space; what is given back is made of the texts that came back and of nothing else. For each way every
-        text is cleaned at most once, and the pieces once more in one."""
+        compared without white space; what is given back is made of the texts that came back and of nothing else. Of the answer's
+        white space one thing counts: whether two pieces meet in it without any (:func:`_as_answered`). For each way every text is
+        cleaned at most once, and the pieces in one once more for each way Hermes joins them (:func:`_joined`)."""
         with self._lock:
             turn = self._turns.get(str(turn_id or ""))
             if turn is None or turn.lost or turn.waiting is not None:
                 return None
             texts, pieces = list(turn.texts), list(turn.pieces)
             ends = turn.ends or _Sent()
-        wanted = "".join(answer_.split())
+        looked_at = None
         for text in (_Sent.as_written, _Sent.as_shown):
-            own = _answers(wanted, [*filter(None, map(text, texts))], [*filter(None, map(text, pieces)), text(ends)])
-            if own:
-                return own
+            own = [*filter(None, map(text, texts))], [*filter(None, map(text, pieces)), text(ends)]
+            said = _answers(answer_, *own) if own != looked_at else ""
+            if said:
+                return said
+            looked_at = own
         return None
 
 
-def _answers(wanted: str, texts: list[str], pieces: list[str]) -> str:
-    """What of ``texts``, or of ``pieces`` in one, is ``wanted`` but for its white space (:meth:`_Requests.gave`), and else nothing."""
-    whole = _joined(pieces) if len(pieces) > 1 else ""
+def _answers(answer_: str, texts: list[str], pieces: list[str]) -> str:
+    """What of ``texts``, or of ``pieces`` in one, is ``answer_`` but for its white space (:meth:`_Requests.gave`), and else nothing."""
+    ways = []
+    if len(pieces) > 1:
+        once = _once(pieces)
+        ways = [_joined(some) for some in ([pieces] if once == pieces else [pieces, once])]
     for clean in (_as_it_is, _without_thoughts, hermes_api.visible_text):
-        own = clean(whole)
-        if not whole or "".join(own.split()) != wanted:
-            own = _ends_as(wanted, texts, clean)
+        own = next(filter(None, (_as_answered(answer_, *map(clean, way)) for way in ways)), "") or _ends_as(answer_, texts, clean)
         if own.strip():
             return own.strip()
     return ""
 
 
-def _joined(pieces: list[str]) -> str:
-    """The pieces of an answer in one, as Hermes joins them: with a new line where neither has white space."""
+REPEATS = 32                                       # from how many characters on Hermes takes a text for one sent again
+
+
+def _once(pieces: list[str]) -> list[str]:
+    """``pieces``, each without what it repeats of the text in front of it: how it begins, where that text ends so. Hermes leaves it
+    out where the model did not go on at the place it was cut off, as after a stream that broke."""
+    kept, before = [], ""
+    for piece in pieces:
+        width, matched, back = min(len(before), len(piece)), 0, [0]
+        if width >= REPEATS and piece[:REPEATS] in before[-width:]:
+            text = [*piece[:width], None, *before[-width:]]                   # (one pass, whatever the texts)
+            for char in text[1:]:
+                while matched and char != text[matched]:
+                    matched = back[matched - 1]
+                matched += char == text[matched]
+                back.append(matched)
+        kept.append(piece[matched:] if matched >= REPEATS else piece)
+        before += kept[-1]
+    return kept
+
+
+def _joined(pieces: list[str]) -> tuple[str, ...]:
+    """The pieces of an answer in one, in the ways Hermes joins them: with a new line where neither has white space, and as they
+    are. Once where that is the same."""
     whole = pieces[:1]
     for before, piece in zip(pieces, pieces[1:]):
         whole += [piece] if before[-1:].isspace() or piece[:1].isspace() or not piece else ["\n", piece]
-    return "".join(whole)
+    return tuple(dict.fromkeys(("".join(whole), "".join(pieces))))
 
 
-def _ends_as(wanted: str, texts: list[str], clean: Callable[[str], str]) -> str:
-    """What ``clean`` leaves of the last of ``texts``, or of the last ones, joined, where that is ``wanted`` but for its white space,
+def _as_answered(answer_: str, *joined: str) -> str:
+    """The one of ``joined`` (:func:`_joined`) that is ``answer_`` but for its white space, and else nothing. Where both are, they
+    differ in the white space at which two pieces meet, and each place is as the second has it where ``answer_`` has it so, and else
+    as the first: Hermes joins the pieces of one answer with a new line here and with nothing there."""
+    wanted = "".join(answer_.split())
+    ways = [text for text in joined if "".join(text.split()) == wanted]
+    if len(ways) < 2:
+        return "".join(ways)
+    said, lines, bare = map(_spaces, (answer_, *ways))
+    own, at = [], 0
+    for place in sorted(lines.keys() | bare.keys()):
+        own += [wanted[at:place], (bare if said.get(place) == bare.get(place) else lines).get(place, "")]
+        at = place
+    return "".join(own) + wanted[at:]
+
+
+def _spaces(text: str) -> dict[int, str]:
+    """The white space in ``text``, each by the number of other characters in front of it."""
+    found, before = {}, 0
+    for space in re.finditer(r"\s+", text):
+        found[space.start() - before] = space.group()
+        before += len(space.group())
+    return found
+
+
+def _ends_as(answer_: str, texts: list[str], clean: Callable[[str], str]) -> str:
+    """What ``clean`` leaves of the last of ``texts``, or of the last ones, joined, where that is ``answer_`` but for its white space,
     and else nothing: looked at from the end, as long as it fits."""
+    wanted = "".join(answer_.split())
     end, own = len(wanted), []
     for text in reversed(texts):
         own.append(clean(text))
@@ -620,7 +673,7 @@ def _ends_as(wanted: str, texts: list[str], clean: Callable[[str], str]) -> str:
             return ""
         end -= len(part)
         if not end:
-            return _joined(own[::-1])
+            return _as_answered(answer_, *_joined(own[::-1]))
     return ""
 
 

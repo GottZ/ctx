@@ -374,7 +374,8 @@ func scoreTranslate(runs []caseRun) (AxisResult, []CaseScore) {
 		cs.Parsed = true
 		translated := llm.BenchStripSQLMeta(out)
 
-		valid := llm.BenchValidateTranslation(translated, in.Query)
+		// Eine am Deckel abgeschnittene Antwort verwirft TranslateQuery (#950).
+		valid := r.truncated == 0 && llm.BenchValidateTranslation(translated, in.Query)
 		toks := containsAllTokens(translated, gold.MustContainTokens)
 		noUmlaut := !containsUmlaut(translated)
 		lenOK := float64(len(translated)) <= gold.MaxLenRatio*float64(len(in.Query))

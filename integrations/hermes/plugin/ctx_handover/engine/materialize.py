@@ -47,12 +47,12 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from . import companions, exchange, filetree, gitapply, gitpack, pathmap
+from . import companions, exchange, filetree, gitapply, gitpack, newfolder, pathmap
 from .contracts import BlockSink
 from .errors import BadRequest, ConflictError, HandoverError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
@@ -101,6 +101,7 @@ SNAPSHOT_VERSION = 2
 STEP_DIR = "ws-steps"
 """Staging subdirectory of the transaction's durable step records (with ``quarantine/``, ``git-tmp/``,
 ``tree-backup/``)."""
+_NEW_FOLDER = (DestMode.FRESH, DestMode.NO_CHECKOUT)
 
 
 def _never() -> bool:
@@ -505,6 +506,12 @@ def _same(path: Path | None, ident: tuple[int, int] | None) -> bool:
     return ident is not None and path is not None and _ident(path) == tuple(ident)
 
 
+def _lies_at(path: Path, ident: tuple[int, int] | None) -> bool:
+    """``_same`` where a wrong "no" would count (``companions.seen``)."""
+    found = companions.seen(path) if ident is not None else None
+    return found is not None and (found.st_dev, found.st_ino) == tuple(ident)
+
+
 def _drop_path(path: Path) -> None:
     """Remove a partial directory (its whole tree, no symlink followed) or a staged file of this job."""
     if stat.S_ISDIR(os.lstat(path).st_mode):
@@ -523,6 +530,10 @@ class _StepLog:
 
     def _path(self, name: str) -> Path:
         return self.root / (hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:40] + ".json")
+
+    def beside(self, name: str) -> Path:
+        """Where something that is too long for a record is written. It is none (``items``)."""
+        return self._path(name).with_suffix(".long")
 
     def put(self, name: str, data: dict) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -766,6 +777,7 @@ class WorkspaceTxn:
                 alternates=alternates,
                 claimed=True,
                 room=self._room.check,
+                record=self._steps.beside(f"laid:{item_id}"),
             )
         except BaseException:
             self._unclaim(partial, created)
@@ -789,6 +801,7 @@ class WorkspaceTxn:
                 claimed=True,
                 max_bytes=cfg.max_total_bytes,
                 room=self._room.check,
+                record=self._steps.beside(f"laid:{item_id}"),
             )
         except BaseException:
             self._unclaim(partial, created)
@@ -870,10 +883,11 @@ class WorkspaceTxn:
             self._steps.drop(self._record_name(path))
         self._remove_dirs(parents)
 
-    def _drop_recorded(self) -> None:
+    def _drop_recorded(self, landed: Collection[Path] = ()) -> None:
         """``discard`` of what the records name and no prepared item covers: partials and staged extra files of
         this job (by identity), the parents made for them, the staged files of tree updates (``filetree.drop_staged``
-        with this job's tag)."""
+        with this job's tag). ``landed``: partials that were at their place, where somebody can have put something in
+        them (``_drop_new_folder``): what is left of one is not deleted without a look."""
         covered = {p.dest for p in self.items if p.kind == "tree" and p.mode in (DestMode.UPDATE, DestMode.RETURN)}
         for rec in self._steps.items("staged:"):
             dest = Path(dec_path(rec["dest"]))
@@ -882,7 +896,7 @@ class WorkspaceTxn:
                     filetree.drop_staged(dest, str(rec.get("tag") or self.job6))
         for rec in self._steps.items("partial:"):
             path = Path(dec_path(rec["path"]))
-            if os.path.lexists(path) and self._own_leftover(path, rec):
+            if os.path.lexists(path) and path not in landed and self._own_leftover(path, rec):
                 with contextlib.suppress(OSError):
                     _drop_path(path)
             if not os.path.lexists(path):
@@ -1085,10 +1099,10 @@ class WorkspaceTxn:
 
     def _fresh_landed(self, p: _Prepared) -> Path | None:
         """Where an earlier run of this fresh/extra step put the prepared directory or file (identity check at the
-        destination and the fallback), or None."""
+        destination and the fallback), or None. ``PermissionError`` when nobody can say so."""
         fallback = getattr(p.state, "fallback", None)
         for cand in (p.final, p.dest, fallback):
-            if cand is not None and _same(Path(cand), p.ident):
+            if cand is not None and _lies_at(cand, p.ident):
                 return Path(cand)
         return None
 
@@ -1099,10 +1113,14 @@ class WorkspaceTxn:
 
     def _forward(self, p: _Prepared) -> Callable[[], None]:
         def run() -> None:
+            with filetree.kept_out(p.dest.parent if p.mode in _NEW_FOLDER else p.dest):
+                put()
+
+        def put() -> None:
             final: Path | None = None
-            if p.kind in ("git", "tree") and p.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
+            if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
                 partial = getattr(p.state, "partial", None)
-                if p.ident is not None and partial is not None and not os.path.lexists(partial):
+                if p.ident is not None and partial is not None and not companions.there(partial):
                     final = self._fresh_landed(p)  # resumed: the rename happened in a process that died
                     if final is None:
                         raise ConflictError(
@@ -1148,8 +1166,8 @@ class WorkspaceTxn:
 
     def _extra_forward(self, p: _Prepared) -> Path:
         temp: Path = p.state
-        if not os.path.lexists(temp):
-            if _same(p.dest, p.ident) or (p.ident is None and self._ours_by_content(p, p.dest)):
+        if not companions.there(temp):
+            if _lies_at(p.dest, p.ident) or (p.ident is None and self._ours_by_content(p, p.dest)):
                 return p.dest  # linked and the temp name removed by a process that died
             raise ConflictError("the file the handover had prepared is gone", kind="partial_missing", path=str(temp))
         try:
@@ -1164,17 +1182,55 @@ class WorkspaceTxn:
         os.unlink(temp)
         return p.dest
 
+    def _extra_inverse(self, p: _Prepared, final: Path) -> str | None:
+        """Take the file back while it is the one of this step and holds what came. Its inode alone does not say so:
+        somebody can have written to it, or made a new one that got the inode of the one that is gone. Returns what the
+        user has to know of a file that stays."""
+        temp: Path = p.state
+        do = "it stays (delete it if you do not want it)"
+        changed = f"{final} was changed or replaced after the handover had put it there: {do}"
+        try:
+            was = companions.stamp(final)
+            if was is None:
+                return None
+            ident = p.ident or _ident(final)
+            if not _same(final, ident):
+                # with the staged name, and the step not done, it never got there: what lies there is somebody's
+                return changed if p.committed or not os.path.lexists(temp) else None
+            if not self._ours_by_content(p, final):
+                return changed if p.ident is not None else None
+            if not os.path.lexists(temp):
+                os.link(final, temp)
+            if companions.stamp(final) != was:  # since it was read
+                os.unlink(temp)
+                return changed
+            os.unlink(final)
+        except OSError as exc:
+            why = f"Hermes cannot read it, or not change what is in {final.parent} ({exc.strerror or exc})"
+        except HandoverError:
+            why = "what came is not there any more to compare it with"
+        else:
+            return None
+        return f"the handover could not take {final} back, because {why}: {do}"
+
     def _inverse(self, p: _Prepared) -> Callable[[], None]:
         def run() -> None:
             final = p.final or p.dest
-            if p.kind in ("git", "tree") and p.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
-                landed = self._fresh_landed(p) if p.ident is not None else final
-                if landed is not None:
-                    final = landed
-                    if p.kind == "git":
-                        gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item)
-                    else:
-                        filetree.rollback(replace(p.state, dest=final))
+            if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
+                with filetree.kept_out(final.parent, undo=True):
+                    landed = self._fresh_landed(p) if p.ident is not None else final
+                    told = None
+                    if landed is not None:
+                        p.final = final = landed
+                        if p.kind == "git":
+                            told = gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item)
+                        else:
+                            told = filetree.rollback(replace(p.state, dest=final))
+                    elif p.committed and companions.there(final) and not self._put_aside(p):
+                        told = newfolder.another(final)
+                    self.warnings.extend([told] if told else [])
+                    if told and _same(final, p.ident):
+                        p.final = None  # it stays there: ``discard`` has nothing of it to look for
             elif p.kind == "git":
                 # a rollback that was itself interrupted resets (partial); a first one merges, and resets what git
                 # refuses to merge. Neither overwrites what someone changed in the repository since the forward step
@@ -1188,16 +1244,18 @@ class WorkspaceTxn:
                 told = filetree.rollback(replace(p.state, dest=final))
                 self.warnings.extend([told] if told else [])
             else:
-                temp: Path = p.state
-                ours = _same(final, p.ident) if p.ident is not None else self._ours_by_content(p, final)
-                if ours and os.path.lexists(final):
-                    if not os.path.lexists(temp):
-                        os.link(final, temp)
-                    os.unlink(final)
+                told = self._extra_inverse(p, final)
+                self.warnings.extend([told] if told else [])
             p.committed = False
             self.journal("done", f"c1-inverse:{p.item_id}", {"dest": str(final)})
 
         return run
+
+    @staticmethod
+    def _put_aside(p: _Prepared) -> bool:
+        """Has the new folder left its place already (an undo that died after that)?"""
+        partial = getattr(p.state, "partial", None)
+        return partial is not None and (companions.there(partial) or companions.there(newfolder.going(partial)))
 
     # -- HERMES files (c3) --------------------------------------------------------------------------------
 
@@ -1398,24 +1456,55 @@ class WorkspaceTxn:
         """Drop everything prepared and not committed (partials, staged files, quarantines, created parents) — also
         what a PREPARE that was cut short left without a snapshot naming it (``_drop_recorded``). ``ConflictError``
         (``needs_attention``) while the staging holds the only copy of a file of the destination: the caller keeps
-        it."""
+        it. When permissions keep it from looking, the error says so (``reason`` ``permissions``), and the caller tries
+        again. A new folder that has something of somebody's goes back to its place, and ``warnings`` names it."""
+        stays: list[str | None] = []
         for p in reversed(self.items):
             if p.committed:
                 continue
-            if p.kind == "git":
-                if self._steps.get(self._half_done(p)) is not None:
-                    raise gitapply.half_done(p.state)
+            if p.kind == "git" and self._steps.get(self._half_done(p)) is not None:
+                raise gitapply.half_done(p.state)
+            if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
+                stays.append(self._drop_new_folder(p))
+            elif p.kind == "git":
                 gitapply.discard(self.git, p.state)
             elif p.kind == "tree":
-                filetree.discard(p.state)
+                filetree.discard(p.state, undo=False)
             elif p.state is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(p.state)
             self._remove_dirs(p.created_parents)
-        self._drop_recorded()
+        with filetree.kept_out(self.staging):
+            folders = [p for p in self.items if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER]
+            self._drop_recorded({p.state.partial for p in folders if p.final is not None})
+        self.warnings.extend(told for told in stays if told)
         for sub in ("quarantine", "git-tmp", "tree-backup", STEP_DIR):
             shutil.rmtree(self.staging / sub, ignore_errors=True)
         self.journal("done", "discard", {})
+
+    def _drop_new_folder(self, p: _Prepared) -> str | None:
+        """Delete it, or put it back when something in it is not of the handover: ``discard`` tells the user, also when
+        this process dies before. One that never was at its place has only what came."""
+        if p.final is None:
+            if p.kind == "git":
+                gitapply.discard(self.git, p.state)
+            else:
+                filetree.discard(p.state)
+            return None
+
+        def tell(text: str) -> None:
+            with contextlib.suppress(OSError):  # a full disk does not keep the folder from its place
+                self._steps.put(f"stays:{p.item_id}", {"told": text})
+
+        state = replace(p.state, dest=p.final)
+        if p.kind == "git":
+            told = gitapply.discard_landed(self.git, state, tell)
+        else:
+            told = filetree.discard_landed(state, tell)
+        if told is None:
+            with contextlib.suppress(ConflictError):
+                told = (self._steps.get(f"stays:{p.item_id}") or {}).get("told")  # a process that died has put it back
+        return told
 
     def dests(self) -> list[tuple[str, str, DestMode]]:
         """``(item_id, destination, mode)`` per prepared item (the final path after commit)."""

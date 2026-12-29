@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,23 +95,66 @@ func TestRequestKeyGateMakesNoMultiXact(t *testing.T) {
 // transactions overlap all the time; a tenant-delete beside them. The key
 // step waits only for the transactions that hold the gate when it asks for
 // it — the lock manager queues every later shared request behind its
-// exclusive one — so the first refusal comes within a second of the delete's
-// start, and the delete ends.
+// exclusive one. One batch stands at its COMMIT, so the key step has a holder
+// to wait for as long as the test looks: the other seven write on beside that
+// holder, and from the key step's request on each of them ends the batch it
+// is in and queues behind the request. Until the key step has asked, the
+// writers go on past it, so it has to ask at once. Until it lists the gates it
+// takes, the delete sends nothing twice, word for word: no statement within one
+// transaction, no whole transaction, no statement outside one, and a batch counts
+// as one statement. What asks again is a poll. One thing the delete does ask
+// again, whether a server run's write still holds the tenant's gate: here one
+// holds it as the delete starts and ends once the delete has found it twice. The
+// statement after the list is the one that asks for the first gate. In that
+// transaction each statement up to the list answers, and the one that asks queues,
+// before the writers have ended more than the batches they had open (openBatches).
+// The one that asks does not answer beside the held batch — one that does gave up
+// (a try, a lock timeout) and has to ask again. Then the held batch commits, and
+// the delete ends. What is compared is who got the gate after whom; how long a
+// batch takes, and with it the key step's wait, depends on the host. A key step
+// that comes late with nothing sent in that transaction meanwhile is a slow host
+// to this test.
 func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
+	const writers = 8
+	// The batches that may end while the key step's statement on the gate is out
+	// and its request not in the queue: the one each writer beside the held one
+	// had open as the statement went out, or had committed and not counted yet.
+	// One more took the gate after that. The seven write into the same scopes,
+	// which a batch locks, so their batches end one after the other: eight of
+	// them, against one statement that has nothing to do but queue. The same goes
+	// for each statement the transaction sends before that one: its begin, the
+	// turn, which no other delete holds here, and the list of the gates, which
+	// reads and waits for nobody. Measured without a fault, idle and with 8 tests
+	// on 2 cores: 0 or 1. A statement that tries for 2 s and queues only then lets
+	// eight by on an idle host within the first half second. With 8 tests on 2
+	// cores the batches are slow too: such runs were red in 21 of 24 in one
+	// measurement and in 0 to 5 of 24 on a busier host. That is a gap in what the
+	// test catches there, not a test that wavers without a fault.
+	const openBatches = writers - 1
 	f := newP547Fixture(t)
-	ctx := context.Background()
-	tenantID, scopes, raw := pruneWritersTenant(t, f, "gst", 2)
+	ctx := testdb.HangGuard(t)
+	tenantID, scopes, raw := pruneWritersTenant(t, f, "gst", 3)
 	pool := zzGatePool(t, f.dsn, 16)
+	// Opened before the held pool, so closed after the held batch is let go.
+	keyStepSQL := &keyStepTracer{open: openBatches}
+	deletes := mkTracedPool(t, f.pool, keyStepSQL)
+	held, hold := testdb.HoldCommitPool(t, f.dsn, func(sql string) bool { return strings.Contains(sql, "INSERT INTO context_blocks") })
 	rctx, ar := gateAuth(t, pool, raw)
 	stop := make(chan struct{})
+	end := sync.OnceFunc(func() { close(stop) })
+	t.Cleanup(end) // before the pools close: a failed step leaves no writer running
 	var wg sync.WaitGroup
-	var written atomic.Int64
-	var firstRefusal atomic.Int64
+	var written [writers]atomic.Int64
+	var refused atomic.Int64
 	var failed atomic.Value
-	for g := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for g := range writers {
+		// A batch locks its scopes until it ends, so the held one writes into a
+		// scope of its own; the others share two.
+		on, into := pool, scopes[:2]
+		if g == 0 {
+			on, into = held, scopes[2:]
+		}
+		wg.Go(func() {
 			for i := 0; ; i++ {
 				select {
 				case <-stop:
@@ -119,28 +163,138 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 				}
 				items := make([]store.BatchUpsert, 20)
 				for k := range items {
-					items[k] = store.BatchUpsert{Category: "learnings", Title: fmt.Sprintf("gst %d %d %d", g, i, k), Content: "overlapping", Scope: scopes[k%2], ScopeExplicit: true}
+					items[k] = store.BatchUpsert{Category: "learnings", Title: fmt.Sprintf("gst %d %d %d", g, i, k), Content: "overlapping", Scope: into[k%len(into)], ScopeExplicit: true}
 				}
-				_, err := store.UpsertBlocks(rctx, pool, items, ar.ApiKeyID, f.set, nil)
+				_, err := store.UpsertBlocks(rctx, on, items, ar.ApiKeyID, f.set, nil)
 				switch {
 				case err == nil:
-					written.Add(1)
+					written[g].Add(1)
 				case errors.Is(err, store.ErrRequestKeyGone):
-					firstRefusal.CompareAndSwap(0, time.Now().UnixNano())
+					refused.Add(1)
 					return
 				default:
 					failed.CompareAndSwap(nil, err.Error())
 					return
 				}
 			}
-		}()
+		})
 	}
-	time.Sleep(300 * time.Millisecond)
-	w0 := written.Load()
+	counts := func() (n [writers]int64) {
+		for g := range n {
+			n[g] = written[g].Load()
+		}
+		return n
+	}
+	// Set before the delete starts, which is the first to send on its pool.
+	keyStepSQL.ended = func() (sum int64) {
+		for _, n := range counts() {
+			sum += n
+		}
+		return sum
+	}
+	pruned := make(chan error, 1)
+	await := func(step string, done func() bool) {
+		t.Helper()
+		for {
+			ok := done()
+			if msg := failed.Load(); msg != nil {
+				t.Fatalf("until %s: a writer failed: %v", step, msg)
+			}
+			if what := keyStepSQL.late.Load(); what != nil {
+				t.Fatalf("until %s: the key step did not come to the gates at once, and the writers go on past it: %s", step, *what)
+			}
+			if sql := keyStepSQL.between.Load(); sql != nil {
+				t.Fatalf("until %s: the key step listed the gates it takes and then sent a statement that asks for none — it did not queue, and the writers go on past it: %s", step, *sql)
+			}
+			// Read after done: a request seen in the queue that is not the
+			// key step's first was sent after the first had answered.
+			if keyStepSQL.answered.Load() {
+				t.Fatalf("until %s: the key step's first statement on the gate answered beside a batch that holds it — the key step did not queue, and the writers go on past it", step)
+			}
+			if ok {
+				return
+			}
+			select {
+			case err := <-pruned:
+				t.Fatalf("until %s: the tenant-delete ended beside a batch that holds the gate (%v)", step, err)
+			case <-ctx.Done():
+				t.Fatalf("until %s: %v", step, ctx.Err())
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
+	}
+	hold.Wait(t)
+	before := counts()
+	await("every other writer has written beside the held batch", func() bool {
+		for g, n := range counts() {
+			if g != 0 && n == before[g] {
+				return false
+			}
+		}
+		return true
+	})
+	run, err := pool.Begin(ctx)
+	if err == nil {
+		t.Cleanup(func() { _ = run.Rollback(context.Background()) }) // before the pool closes
+		err = store.HoldRunTenant(ctx, run, tenantID)
+	}
+	if err != nil {
+		t.Fatalf("a server run's write takes the tenant's gate: %v", err)
+	}
 	start := time.Now()
-	perr := store.PruneTenant(ctx, f.pool, tenantID, store.AuditStamp{})
+	go func() { pruned <- store.PruneTenant(ctx, deletes, tenantID, store.AuditStamp{}) }()
+	await("the delete looks again for the run's write", func() bool {
+		if keyStepSQL.listed.Load() {
+			t.Fatal("the key step listed the gates it takes beside a run's write that holds the tenant's gate — the delete did not wait for it")
+		}
+		return keyStepSQL.looks.Load() > 1
+	})
+	if err := run.Rollback(ctx); err != nil {
+		t.Fatalf("the run's write ends: %v", err)
+	}
+	// The queue of the key's gate: the key step's request, the writers'.
+	queue := func() (keyStep, shared int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE mode = 'ExclusiveLock')::int, count(*) FILTER (WHERE mode = 'ShareLock')::int
+			  FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+			   AND classid = hashtext('ctx:request-key')::oid AND objid = hashtext($1::uuid::text)::oid`, ar.ApiKeyID).Scan(&keyStep, &shared); err != nil {
+			t.Fatalf("the gate's queue: %v", err)
+		}
+		return keyStep, shared
+	}
+	await("the key step waits for the gate", func() bool {
+		// Counted before the queue is read: these ended without the request in it.
+		var passed int64
+		if from := keyStepSQL.asked.Load(); from != nil {
+			passed = keyStepSQL.ended() - *from
+		}
+		keyStep, _ := queue()
+		if keyStep == 0 && passed > openBatches {
+			t.Fatalf("%d batches ended while the key step's statement on the gate was out and its request not in the queue, want at most the %d that were open — the statement did not queue, and the writers go on past it", passed, openBatches)
+		}
+		return keyStep > 0
+	})
+	asked := counts()
+	// Counted after the request was seen in the queue, a writer has at most
+	// one batch to come: the one that held the gate by then, or one committed
+	// and not counted yet. A second took the gate past the request.
+	noneBarged := func() {
+		t.Helper()
+		for g, n := range counts() {
+			if n -= asked[g]; n > 1 {
+				t.Fatalf("writer %d got %d batches through after the key step had asked for the gate — the key step waits behind the writers' stream", g, n)
+			}
+		}
+	}
+	await("the other writers queue behind the key step", func() bool {
+		noneBarged()
+		keyStep, shared := queue()
+		return keyStep > 0 && shared == writers-1
+	})
+	hold.Release()
+	perr := <-pruned
 	took := time.Since(start)
-	close(stop)
+	end()
 	wg.Wait()
 	if msg := failed.Load(); msg != nil {
 		t.Fatalf("a writer failed: %v", msg)
@@ -148,22 +302,121 @@ func TestKeyStepNotStarvedByOverlappingWriters(t *testing.T) {
 	if perr != nil {
 		t.Fatalf("tenant-delete: %v", perr)
 	}
-	if w0 == 0 {
-		t.Fatal("the writers wrote nothing before the delete")
+	noneBarged()
+	if !keyStepSQL.listed.Load() || !keyStepSQL.answered.Load() {
+		t.Fatalf("seen on the delete's pool: the list of gates %v, a statement that names the gate %v, want both — the test did not see the key step ask for it", keyStepSQL.listed.Load(), keyStepSQL.answered.Load())
 	}
-	fr := firstRefusal.Load()
-	if fr == 0 {
-		t.Fatal("no writer was refused")
-	}
-	keyStep := time.Duration(fr - start.UnixNano())
-	if keyStep > time.Second {
-		t.Fatalf("the first refusal came %s after the delete began — the key step waited behind the writers' stream", keyStep)
+	// The held batch's writer may stop before it asks again.
+	if n := refused.Load(); n < writers-1 {
+		t.Fatalf("%d writers refused, want the %d that queued behind the key step", n, writers-1)
 	}
 	if blocks, links, other, tenant := pruneLeftovers(t, f.pool, tenantID, scopes); blocks+links+other+tenant != 0 {
 		t.Fatalf("%d blocks, %d links, %d other rows, tenant %d left", blocks, links, other, tenant)
 	}
-	t.Logf("8 overlapping writers (%d batches before the delete): first refusal %s after the delete began, the delete took %s",
-		w0, keyStep.Round(time.Millisecond), took.Round(time.Millisecond))
+	t.Logf("8 overlapping writers: batches per writer %v when the key step had asked for the gate, %v in the end; the delete took %s",
+		asked, counts(), took.Round(time.Millisecond))
+}
+
+// keyStepTracer watches, on the delete's pool, the key step come to the gates
+// of the keys that go: that the delete sends nothing twice until it lists them,
+// the transaction that lists them, and in it the first statement that asks for
+// one. That a transaction is this one shows only when it sends the list, so
+// what was out too long in the delete's current transaction is kept until then.
+// The delete sends one statement after the other: sent, done and slow are its
+// goroutine's alone.
+type keyStepTracer struct {
+	open     int64                  // the batches that may end while one statement is out
+	ended    func() int64           // the batches that have ended so far
+	sent     []string               // the statements of the delete's current transaction
+	done     []string               // its transactions that have ended, and its statements outside one
+	slow     string                 // the first in its current transaction that was out for longer than open
+	late     atomic.Pointer[string] // what kept it from the gates: sent twice, or slow in the transaction that has listed them
+	looks    atomic.Int64           // its looks for a run's write that found one
+	listed   atomic.Bool            // the list has answered
+	between  atomic.Pointer[string] // the first statement after the list, if it does not name the gate
+	asked    atomic.Pointer[int64]  // ended, as the first statement that names the gate went out
+	answered atomic.Bool            // one that names it has answered
+}
+
+type keyStepTracerKey struct{}
+
+// starts is called as sql goes out: a statement, or a batch as one (its
+// statements joined). What it puts into the context is called with the rows of
+// the answer.
+func (k *keyStepTracer) starts(ctx context.Context, conn *pgx.Conn, sql string) context.Context {
+	answers := func(int64) {}
+	switch from := k.ended(); {
+	case strings.Contains(sql, "'ctx:request-key'"):
+		k.asked.CompareAndSwap(nil, &from)
+		answers = func(int64) { k.answered.Store(true) }
+	case k.asked.Load() != nil:
+	case k.listed.Load():
+		k.between.CompareAndSwap(nil, &sql)
+	default:
+		if conn.PgConn().TxStatus() == 'I' { // a transaction's begin, or a statement outside one
+			k.sent, k.slow = nil, ""
+		}
+		k.once(k.sent, sql)
+		k.sent = append(k.sent, sql)
+		answers = func(rows int64) {
+			if n := k.ended() - from; n > k.open && k.slow == "" {
+				k.slow = fmt.Sprintf("%d batches ended, want at most the %d that were open, while one statement of its transaction was out: %s", n, k.open, sql)
+			}
+			if strings.HasSuffix(sql, store.PruneKeyDeleteGatesSQLForTest) {
+				if what := k.slow; what != "" {
+					k.late.CompareAndSwap(nil, &what)
+				}
+				k.listed.Store(true)
+			}
+			if conn.PgConn().TxStatus() != 'I' {
+				return
+			}
+			all := strings.Join(k.sent, "; ")
+			if all == store.RunTenantHoldersSQLForTest && rows > 0 {
+				k.looks.Add(1) // so it has to look again
+				return
+			}
+			k.once(k.done, all)
+			k.done = append(k.done, all)
+		}
+	}
+	return context.WithValue(ctx, keyStepTracerKey{}, answers)
+}
+
+// once notes that the delete sends what for the second time.
+func (k *keyStepTracer) once(before []string, what string) {
+	if slices.Contains(before, what) {
+		what = "before it listed them, the delete sent something twice, as a poll does (if it does not poll, send it once or in one batch, or except it in keyStepTracer as the look for a run's write is): " + what
+		k.late.CompareAndSwap(nil, &what)
+	}
+}
+
+func (k *keyStepTracer) answers(ctx context.Context, rows int64) {
+	if answers, ok := ctx.Value(keyStepTracerKey{}).(func(int64)); ok {
+		answers(rows)
+	}
+}
+
+func (k *keyStepTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return k.starts(ctx, conn, d.SQL)
+}
+
+func (k *keyStepTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	k.answers(ctx, d.CommandTag.RowsAffected())
+}
+
+func (k *keyStepTracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
+	var all []string
+	for _, q := range d.Batch.QueuedQueries {
+		all = append(all, q.SQL)
+	}
+	return k.starts(ctx, conn, strings.Join(all, "; "))
+}
+
+func (k *keyStepTracer) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (k *keyStepTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchEndData) {
+	k.answers(ctx, 0)
 }
 
 // zzGatePool is a pool of n connections on dsn.

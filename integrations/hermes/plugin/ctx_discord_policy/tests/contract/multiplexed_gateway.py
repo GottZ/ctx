@@ -248,7 +248,8 @@ def once_it_is_over(_world) -> dict:
     if "STOPPED" in os.environ:
         from gateway.status import write_runtime_status
 
-        (ROOT / "gateway.pid").unlink()
+        write_runtime_status(gateway_state="running")               # as that one had by then: what is asked here does not hang on
+        (ROOT / "gateway.pid").unlink()                             # how fast git answers in the checkout this runs from
         write_runtime_status(gateway_state="stopped")
     if "NO_RECORD" in os.environ:
         (hermes_api.plugin_data_dir(ROOT) / running.FILENAME).unlink()

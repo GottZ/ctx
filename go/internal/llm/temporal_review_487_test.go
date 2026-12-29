@@ -188,11 +188,14 @@ func TestParseTemporalResponse_AnUnknownDirIsNoDirection(t *testing.T) {
 		`{"ref":"c","date":"2026-03-03","end":null,"dir":"until"},` +
 		`{"ref":"d","date":"2026-03-04","end":null,"dir":"past"},` +
 		`{"ref":"e","date":"2026-03-05","end":"2026-03-06","dir":"range"}],"query":"q"}`
-	tr, err := parseTemporalResponse(raw, "q")
+	tr, err := parseTemporalResponse(raw, "q", parserDay)
 	if err != nil || tr == nil {
 		t.Fatalf("parseTemporalResponse: %v, %v", tr, err)
 	}
 	want := []string{"", "", DirUntil, "past", "range"}
+	if len(tr.Dates) != len(want) {
+		t.Fatalf("%d entries, want all %d: %+v", len(tr.Dates), len(want), tr.Dates)
+	}
 	for i, d := range tr.Dates {
 		if d.Dir != want[i] {
 			t.Errorf("date %s: dir %q, want %q", d.Ref, d.Dir, want[i])

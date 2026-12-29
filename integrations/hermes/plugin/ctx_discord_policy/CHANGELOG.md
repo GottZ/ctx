@@ -2,6 +2,104 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.25
+
+The member-profile check knows two settings of Hermes' main branch. One of them it asks for: where Hermes has
+`session_search.allow_cross_profile`, a member profile passes only with `false` there. And two pieces of a long answer meet as in
+Hermes' answer. No setting of the plugin changed. On a Hermes without that setting (1.1.2 and older) what passed under 4.2.24 passes,
+but for two things an entry of `member_profile_keys` could let through: a value other than `false` at that key, and a `session_search`
+that is no block of settings (a list, a text, a number, `true` or `false`). As after every update: update the plugin in each profile,
+run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Changed
+
+- **A member profile keeps Hermes' session search to its own sessions.** On a Hermes that has the setting (its main branch since
+  2026-12-28), `check-profile` asks for `session_search.allow_cross_profile: false`. A profile without the line fails, and so does one with
+  anything else there: `true`, a text (`"false"` as well), a `${...}` reference, an empty value. No entry of `member_profile_keys` lets it
+  through. An apply writes the line, also over another value there, but it leaves a `0` as it is and does not replace a
+  `session_search` that is no block of settings. `check-profile` goes on naming these two until you have set the line by hand (a
+  `session_search` that is no block comes out first): `hermes -p <profile> config set session_search.allow_cross_profile false`.
+  After an update to such a Hermes members get no answer until the line is there. You may write it before that update: a Hermes without
+  the setting does not read it (`config set` says so and saves it), and the check passes with the line and without it. There an apply
+  writes nothing at that key: what stands there stays as it is, and where `check-profile` names it, set the line by hand.
+  Hermes reads the setting for both profiles of a search, so your own profile's session search no longer reads the sessions of the
+  member profile. Members' turns have no session search on any Hermes.
+- `agent.codex_websocket` passes with any value, as `agent.codex_request_compression` beside it: how the requests of a model of a
+  ChatGPT login are carried. A `${...}` reference is a finding there, as everywhere.
+- **A word that was cut in two is one word again.** Where the model wrote no white space between two pieces of a long answer, they meet
+  as in Hermes' answer: with a new line between them, as before on every release up to 1.1.2, or with nothing, as Hermes' main branch
+  joins most of them. This is about the answers that go out only as the model wrote them (beside an opened machine, a home channel or
+  another platform).
+- **Such an answer also goes out where a piece begins with the text the one in front of it ends with**, and Hermes' answer has that text
+  once: after a stream that broke, and with Hermes' main branch also where the model used a tool in between. Until now the member got
+  the note to try again.
+- The list of settings a member profile may carry was compared with the defaults of Hermes' main branch of 2026-12-29.
+
+## 4.2.24
+
+The member-profile check says more exactly what the entry of a provider is, the one place where a `${...}` reference may stand: an item
+of a list, a named block and a setting beside the entries count as one only where they are one. No setting of the plugin changed, and
+what passed under 4.2.23 passes but for the four forms below; no entry of `member_profile_keys` lets one of them through. As after every
+update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the
+profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **A header in `extra_headers` is an entry of a mapping of names to values.** A `${...}` reference in an item of a list there
+  (`extra_headers: ["${TOKEN}"]`) is a finding now, in the entry of every provider; 4.2.23 took the item for a header called `0`. Write
+  the header with its name (`extra_headers: {Authorization: "Bearer ${TOKEN}"}`). A header in the mapping passes as before whatever it
+  is called, a number included, and so does `extra_headers` as one text.
+- **An item of a list is the entry of a provider only in a list of entries**: `custom_providers`, `fallback_providers`, `fallback_model`
+  and the `fallback_chain` of a task. A reference in a list at `auxiliary`, `providers`, `model.aliases`, `model_aliases`, `image_gen` or
+  `video_gen` (`auxiliary: [{api_key: "${KEY}"}]`) is a finding now; 4.2.23 took the item for an entry called `0`. Write the entry with
+  its name (`auxiliary: {vision: {api_key: "${KEY}"}}`).
+- **A named block in one of these four lists is no entry.** A reference in one (`custom_providers: {corp: {api_key: "${KEY}"}}`) is a
+  finding now, whatever the block is called. Write it as an item of the list (`custom_providers: [{name: corp, api_key: "${KEY}"}]`), or
+  under `providers`. The items pass as before, and so does the one entry `custom_providers`, `fallback_providers` or `fallback_model` is
+  as a mapping.
+- **A setting that stands beside the entries in its section is none**: `free_only`, `openrouter_model`, `stream_only_base_urls` and
+  `transient_retries` in `auxiliary`; `backend`, `cloud_provider`, `model`, `provider` and `use_gateway` in `image_gen` and `video_gen`;
+  `max_parallel_requests` in `image_gen`. A reference in a mapping at one of them (`image_gen: {model: {api_key: "${KEY}"}}`) is a finding
+  whether or not the running Hermes can say its defaults, also where `member_profile_keys` names the section, and so is one in a
+  `fallback_chain` in such a mapping. With the defaults at hand 4.2.23 named those in `auxiliary`, but for the `fallback_chain`. The
+  entries (`auxiliary.<task>`, `image_gen.<provider>`, `video_gen.<provider>`) pass as before.
+- The finding for a reference also says where in `extra_headers` one may stand: as one text, or in a header of a mapping.
+
+## 4.2.23
+
+The member-profile check knows the speech setting `tts.gemini.style`, a mapping with a key in it no longer counts as an empty value,
+and a `${...}` reference passes only in the entry of a provider. No setting of the plugin changed, and what passed under 4.2.22 passes
+but for such a mapping and such a reference. As after every update: update the plugin in each profile, run `check-profile` for each
+member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **A mapping with a key in it is no empty value, also where the key holds nothing** (`{"a text": ""}`, at any depth). Until now each
+  value in it was looked at by itself, and an empty one passes at two kinds of settings; the mapping is a finding there now:
+  - at a setting left to you whose default is no block of settings (`agent.environment_hint`, `tts.gemini.persona_prompt_file`,
+    `stt.<provider>.base_url`, `mcp_servers`, `quick_commands`, ...). Its entry in `member_profile_keys` lets the mapping through;
+  - at a setting that takes only certain values: `context.engine`, `memory.provider`, `plugins.enabled`, `plugins.isolation`,
+    `security.redact_phone_numbers`, `stt.provider`, `tts.provider`, `tts.streaming.provider`, `terminal.backend`,
+    `terminal.env_type` and `display.skin`. No entry lets it through.
+
+  Where the default is a block of settings (`cron`, `curator`, ...) its keys are looked at one by one, as before; a block in it that
+  the running Hermes has no default for is a finding also where all its keys hold nothing.
+- **A `${...}` reference passes only as the `api_key`, the `base_url` or a header in `extra_headers` of a provider's entry**: `model`
+  and its aliases, `providers.<name>`, `custom_providers`, `fallback_providers`, `fallback_model`, `delegation`, `auxiliary.<task>`
+  and its `fallback_chain`, `image_gen.<name>`, `video_gen.<name>`, the blocks of Hermes' own speech providers under `stt` and `tts`,
+  and the four live engines under `voice`. A key of that name in a mapping at any other setting is none of them. `check-profile`
+  refuses a profile with a reference anywhere else, also in a mapping or a list and as a part of a text, and names the key; no entry of
+  `member_profile_keys` lets it through.
+
+### Changed
+
+- **`tts.gemini.style` is left to you in a member profile, as `tts.gemini.persona_prompt_file` beside it is.** An empty value (`""`,
+  `null`, `[]`, `{}`) passes now; 4.2.22 named it as a finding. Anything else there stays a finding, which now has a reason of its
+  own, and the entry `tts.gemini.style` in `member_profile_keys` lets it through, as before, but for a `${...}` reference.
+- The list of settings a member profile may carry was compared with the defaults of Hermes 1.1.2 and of its main branch of
+  2026-12-28. Nothing else in them needed a new entry.
+
 ## 4.2.22
 
 Where the pieces of a long answer meet, a member reads the new lines, spaces and indentation the model wrote there. No setting

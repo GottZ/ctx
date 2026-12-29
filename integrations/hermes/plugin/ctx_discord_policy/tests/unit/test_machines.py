@@ -229,7 +229,8 @@ def test_the_pieces_of_a_long_answer_count_joined_and_an_answer_some_servers_fil
     _request(members, rows=CUT_OFF, number=2)
     _came_back(members, "rmy night.", number=2)
     for answer in ("It was a dark and sto\nrmy night.", "It was a dark and stormy night."):
-        assert _sent(members, answer) == "It was a dark and sto\nrmy night."     # (Hermes joins them with a new line)
+        assert _sent(members, answer) == answer                                 # (Hermes joins them with a new line, or with nothing)
+    assert _sent(members, "It was a  dark and\nsto  rmy night.") == "It was a dark and sto\nrmy night."
     assert _sent(members, "It was a dark and sto") == hooks.ANSWER_WITHHELD
     _request(members, turn_id="t2")
     _came_back(members, None, turn_id="t2", reasoning="the whole answer")

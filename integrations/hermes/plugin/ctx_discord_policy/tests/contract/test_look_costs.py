@@ -32,9 +32,18 @@ def api(hermes, tmp_path, monkeypatch):
     _forget_plugin_modules()
 
 
+def _anew():
+    """Nothing is kept of the documents read so far. What a document costs is what its first reading costs, and ``growth``
+    reads each more than once."""
+    import hermes_yaml
+
+    getattr(hermes_yaml, "_PARSED", {}).clear()
+
+
 def _loaded(text):
     from hermes_yaml import safe_load
 
+    _anew()
     return safe_load(text)
 
 
@@ -52,10 +61,29 @@ def _viewed(api):
 def _written(api, home):
     """What an apply has Hermes write, on a copy of the file."""
     def write(text):
+        _anew()
         (home / "config.yaml").write_text(text, encoding="utf-8")
         with suppress(api.ConfigNotWritable):          # Hermes may refuse what it wrote, once it has written it
             api.config_as_written(home, api.read_config_raw(home))
     return write
+
+
+@pytest.mark.parametrize("reader", ["loaded", "viewed", "written"])
+def test_every_reading_that_is_measured_parses_its_document(api, tmp_path, monkeypatch, reader):
+    """The second time as the first. Every cost in this file would be small, and every bound held, by a reader that remembers
+    the document: if this is red, :func:`_anew` has more to forget."""
+    from ruamel.yaml import YAML
+
+    read = {"loaded": _loaded, "viewed": _viewed(api), "written": _written(api, tmp_path)}[reader]
+    parses, load = [], YAML.load
+    monkeypatch.setattr(YAML, "load", lambda yaml, stream: parses.append(yaml) or load(yaml, stream))
+    read("note: imports and caches\n")
+    counts = []
+    for text in ("note: a text\n", "note: a text\n", "note: another\n"):
+        parses.clear()
+        read(text)
+        counts.append(len(parses))
+    assert counts[0] > 0 and counts == counts[:1] * 3, counts
 
 
 # (form, which reader, the shorter of the two lengths): one for each cause of time that holds every supported Hermes (many

@@ -1,5 +1,119 @@
 # Changelog
 
+## 0.1.22
+
+- **What you put into a new folder of a handover stays when the handover is taken back.** A handover, or a return, can
+  put the project into a new folder and fail after that, or Hermes is stopped then. The folder goes again only while it
+  holds exactly what the handover had put there, with git and without: the plugin reads what is in the files, and in
+  `.git`. When you have made, changed, moved or deleted something in it, or put another folder in its place, the whole
+  folder stays. The handover ends all the same, the session is free where it came from, and the message names the folder
+  and what is not as it was. The next handover goes to a new folder beside it. Delete the one you do not want. Until now
+  the new folder went as a whole, with everything in it.
+- It is looked at once more before anything in it is deleted. What came in between goes back to its place with the
+  folder, or to a free name beside it (`proj-handover-…`), and the message says where.
+- **A new folder that was prepared by 0.1.21 or older stays when this version takes the handover back**, and so does one
+  whose notes in the staging folder are gone or damaged: nothing shows what the handover had put there. The message says
+  so.
+- **A repository that went to a new folder, and that Hermes cannot get to when the handover is taken back, is named**,
+  like a project without git: the message says which folder it is, and to correct its permissions. The repository stayed
+  there without a word when a folder above it may not be entered, and the undo ended with the error of the system
+  (`PermissionError`) when the folder it is in may not be changed. A new folder that was closed for a moment only is
+  named too, with git and without.
+- **A folder that is open again by the time the undo stops does not end it with the error of the system.** Nothing shows
+  then what it was. The message names the file and says to try again. Nothing was lost by that, and the next try goes on
+  from there, as before.
+- **When Hermes may not use a folder while a handover puts its files there, or drops what it had only prepared, the
+  message names the folder and what to do.** That was the error of the system. For a new folder and for a single file the
+  message could also say that the copy the handover had prepared is gone, or that the destination has appeared meanwhile.
+  There it says that only where it is so now: when the system refuses the place for another reason (a full disk, a
+  read-only one), the message is that reason. What was moved goes back, as before.
+- **A handover that cannot be dropped because Hermes may not read or enter a folder waits for it.** The session stays
+  locked where it came from until the handover has ended, as before. When the other machine sent the handover,
+  `/handover status` on the receiving machine names the folder now. When the receiving machine fetched it and it failed,
+  status says on neither machine which folder it is, and `/handover logs <job>` on the receiving machine does.
+  `docs/limits.md` says when the next try comes, and which two commands help: `/handover resume <job>` once the folder
+  can be used again, and `/handover reclaim <session> --force` when it cannot.
+- **A folder that Hermes may read and enter, and not change, does not hold the end of such a handover up, as before.**
+  When a file from before has to go back there, the handover ends, unlocks the session, is marked `needs_attention`, and
+  says which folder it is and where the file lies.
+- **Files from before go back before anything of a stopped return is dropped**, also when the folder of the backups
+  could not be entered for a moment while they went back. They counted as gone then, and could go with the rest. When
+  that folder stays closed the handover waits for it.
+- **The message names what has to be changed.** A file that cannot be read is named also when a folder further up may not
+  be changed, and with the folder it is in when both can be the reason. The message named the folder first, and the file
+  only at the next try.
+
+## 0.1.21
+
+- **Taking a return back says what to do when the permissions of a file or a folder hold it up**, in a folder without
+  git. When a file has to go to another disk, or to come back from there, and cannot be read, the message names it: make
+  it readable, then try again. The same for a folder of the project, or of the backups, that Hermes may not read, change
+  or enter, and for one above them that it may not enter: correct its permissions. It makes no difference whether the
+  folder was closed before the undo began or while it runs. The undo ended with the error of the system
+  (`PermissionError`), or said that the project is gone. Nothing was lost by that, and the next try goes on from there,
+  as before. One such file is the log of a database that was the same on both machines and goes along with its database.
+- **A project that went to a new folder, and that Hermes cannot get to when the handover is taken back, is named.** It
+  stayed there without a word when a folder above it may not be entered.
+- When all is back, and a copy the handover had made for itself (`.notes.txt.ctxh-…`) cannot be deleted because its
+  folder may not be changed, a warning names it. It stayed there without a word too.
+- **A file you change while a return is taken back is kept, also when its size and its time are the same after that.** In
+  a folder without git the undo reads each file that came once more when the files from before are back. One that does
+  not hold what came any more, or cannot be read by then, stays under the name it has, and the message says where, at
+  every try until it is out of the way: move it away, then try again. A change between the first look and the move was
+  lost when it kept both.
+- When a file that came cannot be read, and somebody has deleted the backup of the one it replaced, the message says
+  that this backup is gone. It said only that you can delete the file or move it away.
+- **A single file beside the project that you have changed stays when the handover fails after that and is taken back**,
+  and so does one that cannot be read, or whose folder Hermes may not use. The message names it, also when Hermes was
+  stopped while it took the file back. A file you had written to was removed. One that you had replaced stayed, and
+  nothing named it.
+
+## 0.1.20
+
+- **A return into a folder without git can be taken back on a disk that cannot give a file two names** (no hard links:
+  exFAT, some network disks), also when a database with a log, or a LevelDB, came with it. The plugin puts a log there
+  as a copy, and took its own copy for one that a program had made since. Every try to take the return back stopped,
+  and said that the database was changed after the handover had put it there. When there was no database of that name
+  before the return, the undo said that all was done, and left it in the project. The plugin now knows such a copy by
+  the database that came with it, and by its size, its time and its content, all three. A log that you or a program
+  changed or made anew differs in one of them, an empty one in its time: it stays, as before.
+- On such a disk Hermes could be stopped in the moment in which any file, not only a database, got its place. An empty
+  file stayed there, and the undo took it for yours. No such file is made any more.
+- **Taking a return back takes only what the return put there.** In a folder without git a file that holds the same is
+  not enough: files that you copied here from the other machine yourself stay, with their time too, also when what the
+  return had prepared went away with the folder you replaced (`rsync -a --delete`, or `rm -r` and `cp -a`), and whether
+  the return had begun or was stopped. When a return was refused because they lay there, the undo took the log of a
+  database among them away.
+- A file, or a link, that you made where a file of the return had been is not taken for that one when the file system
+  gives it the same inode (ext4 does so at once). A link was, wherever it leads, and a file with the same size and time.
+  The undo now goes by the time a file was made too, where the file system says it, and reads what is in the files
+  before it takes them back, anew at every try: a change that kept the size and the time is noticed, also when Hermes
+  has looked at that file before. A log of yours could go in such a case, and the log from before could come to lie
+  beside a database you had changed.
+- **When the undo stops at a file and how you go on:** where the return had replaced a file, and another one lies there
+  now that is not known to be the one that came, the message names it and says where the file from before is. That can
+  be a copy of the very same file (`cp -p`, a restored backup, a project that was copied as a whole). Move it away and
+  try again: the file from before goes back. A new file does not stop the undo, except when it belongs to a database
+  that has to go back: the message names it then, and you move it away. Every other one stays, and a warning names it
+  when it holds what came: delete it if you do not want it.
+- When the file is a database, and a log beside it is not known either, the message names both: move both away, then try
+  again. It named only the database, and went on to name it when that lay there as it was before the return.
+- **A file that came and cannot be read** (its permissions, another owner) stays, because nothing shows that it is still
+  what came. Everything else goes back. Where the return had replaced a file the undo stops and names it: move it away,
+  or make it readable where the message says that this is enough, then try again. A new one stays with the rest of its
+  database, and a warning names it.
+- When somebody has deleted the backup of a file the return replaced, the undo leaves the file that came, and a warning
+  says so. It said nothing.
+- A log that differed from the one here only in its permissions could stop the undo at every try when Hermes had been
+  stopped in it. This was the case when the project and the Hermes folder are on two disks.
+- **When a file you made after a stop has become the log of a database, the message names it where it lies**, in a
+  folder without git. When it is away, the next try puts the log from before back, and ends. It said that nothing lies
+  there, at every try. This was the case when the project and the Hermes folder are on two disks.
+- When the log from before cannot go back, because its database was changed since or a program has it open, the message
+  says what to do.
+- When a program wrote to a file while it was taken back, the message says what to move away also when another file
+  lies at its place by now.
+
 ## 0.1.19
 
 - **Taking a return back no longer stops for good because a file with a name the plugin needs came with it.** In a
@@ -11,8 +125,7 @@
   is not part of the return is still named, and after it was moved away the next try ends. No data was lost.
   Two other states still stop an undo at every try, as before; nothing is lost in them. Both need a database with a log
   in a folder without git: a disk on which a file cannot have two names, and a file you made beside the log after a
-  stop, on two disks. How to get out of them: "Two states in which taking a return back stops at every try" in
-  `docs/limits.md`.
+  stop, on two disks. (0.1.20 ends both.)
 - When an undo stops, the message says where the files from before are.
 - When a program has a file open that came with the return, and writes to it while the return is taken back, the undo
   stops and names the file that has what was written. Such a file was deleted when nothing else lay at its place.
@@ -27,7 +140,8 @@
   when it is empty, or when it holds the same as a file of the return or its beginning. `.app.db.ctxh-part` was deleted
   each time.
 - When a copy to another disk fails, the database that goes back to its place does not replace one that a program has
-  made there meanwhile.
+  made there meanwhile. One instant is left on a disk that cannot give a file two names: one that is made after the
+  plugin has looked and before it moves the file back is replaced.
 - The list of the files that are about to be moved is synced to the disk before the first of them moves, so that it is
   there after a power failure. When the disk reports an error, that try stops there. Where the system cannot sync a
   folder (Windows, some network disks), only the list itself is synced.

@@ -56,11 +56,13 @@ from .config import (
     CATEGORY_LEARNINGS,
     CATEGORY_MEMORY,
     CATEGORY_USER,
+    DEFAULT_PREFETCH_QUERY_CHARS,
     INSIGHT_TYPE,
     ORIGIN_NOTE_PREFIX,
     SESSION_DIGEST_TYPE,
     UNTRUSTED_LABEL,
     FactLedger,
+    clip_query,
     derive_profile_name,
     derive_title,
     env_secret,
@@ -1874,7 +1876,8 @@ class CtxMemoryProvider(MemoryProvider):
     ) -> tuple[str, int]:
         """Retrieval-only recall → ``(context block, hit count)``. Query path with search
         fallback (embedding backfill can make /api/query time out right after stores). Both
-        paths send ``types_exclude`` (P2: checkpoints are browseable on /api/search).
+        paths send ``types_exclude`` (P2: checkpoints are browseable on /api/search). Every search of
+        the recall takes the clipped turn (``prefetch_query_chars``, :func:`clip_query`).
         ``client`` pins the call to a binding (prefetch, warm-ups); default: the current client.
         ``entry``: that binding's server entry (:meth:`_recall_entry`) — with it, after an answer of
         the query path, the second query of :meth:`_session_digest_sources` may add digests and facts
@@ -1888,6 +1891,7 @@ class CtxMemoryProvider(MemoryProvider):
         if not client:
             return "", 0
         started = self._now()
+        text = clip_query(text, int(self._config.get("prefetch_query_chars", DEFAULT_PREFETCH_QUERY_CHARS)))
         types_exclude = self._types_exclude()
         deadline = None
         if within_host_wait and getattr(client, "transport", "") != "mcp":

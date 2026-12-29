@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import filecmp
 import os
 import shutil
 import stat
@@ -200,7 +199,7 @@ def _folder(place: bytes) -> int:
 def _write_down(record: bytes, places: dict[bytes, int]) -> None:
     """On the disk when this returns: after a power failure a step that had moved something has its record."""
     folder = os.path.dirname(record)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    companions.make_folders(folder, 0o700)
     with open(record + b".new", "wb") as fh:
         fh.write(b"\0".join(field for name, ino in sorted(places.items()) for field in (name, b"%d" % ino)))
         fh.flush()
@@ -263,7 +262,22 @@ def same(a: bytes | os.PathLike, b: bytes | os.PathLike) -> bool:
         return True
     if os.path.islink(one) or os.path.islink(two):
         return os.path.islink(one) and os.path.islink(two) and os.readlink(one) == os.readlink(two)
-    return os.path.isfile(one) and os.path.isfile(two) and filecmp.cmp(one, two, shallow=False)
+    return alike(one, two)
+
+
+def alike(a: bytes, b: bytes) -> bool:
+    """Do two files hold the same? They are read every time: the answer of ``filecmp`` is one from before as long as
+    size and time are, and somebody may have changed a file since. False too when one cannot be read."""
+    if not os.path.isfile(a) or not os.path.isfile(b):
+        return False
+    try:
+        with open(a, "rb") as one, open(b, "rb") as two:
+            while (part := one.read(1 << 20)) == two.read(1 << 20):
+                if not part:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def _copy(src: bytes, dst: bytes) -> None:
@@ -476,10 +490,13 @@ def _begins_as(half: bytes, name: bytes) -> bool:
         return os.path.islink(half) and os.path.islink(name) and os.readlink(half) == os.readlink(name)
     if not os.path.isfile(half) or not os.path.isfile(name):
         return False
-    with open(half, "rb") as part, open(name, "rb") as all_of_it:
-        while begun := part.read(1 << 20):
-            if all_of_it.read(len(begun)) != begun:
-                return False
+    try:
+        with open(half, "rb") as part, open(name, "rb") as all_of_it:
+            while begun := part.read(1 << 20):
+                if all_of_it.read(len(begun)) != begun:
+                    return False
+    except OSError:  # nobody can say
+        return False
     return True
 
 
@@ -629,9 +646,9 @@ def take(parts: Collection[Part]) -> bytes | None:
     across = [(p, way) for p, way in ways if way != p.slot]
     for p, way in across:
         spare = _copied(p.slot)
-        if os.path.lexists(spare):
-            if not (same(way, spare) if stop is not None else companions.stamp(way)[:2] == companions.stamp(spare)[:2]):
-                _copy(way, spare)  # a program wrote to it while it was copied, and its place is taken: it is the newer
+        if companions.there(spare):
+            if not same(way, spare):
+                _copy(way, spare)  # somebody wrote to it while it was copied: it is the newer
             if os.path.lexists(_half(p.slot)):  # it says that the file beside the place has to go back
                 os.unlink(_half(p.slot))
             os.replace(spare, p.slot)
