@@ -19,12 +19,12 @@ import json
 import shlex
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from agent.context_engine import sanitize_memory_context
 from agent.memory_manager import MemoryManager
+from fakes.host_agent import HostAgent
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location(
@@ -346,7 +346,7 @@ def _host_agent(provider):
 
     manager = MemoryManager()
     manager.add_provider(provider)
-    agent = SimpleNamespace(
+    agent = HostAgent(
         load_soul_identity=False,
         skip_context_files=True,
         valid_tool_names=[],
