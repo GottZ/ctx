@@ -622,8 +622,9 @@ def _import_b_prime(
             "the session history has a shape this import cannot rebuild (a part with only archived messages)",
             segment=seg.old_id,
         )
-    if type(row.get("compression_count")) is int:  # as ``rewrite_session`` keeps it
-        db.set_compression_count(seg.new_id, row["compression_count"])
+    count, put = row.get("compression_count"), getattr(db, "set_compression_count", None)
+    if type(count) is int and put is not None:  # as ``rewrite_session`` keeps it; an older Hermes has no such number
+        put(seg.new_id, count)
     title = _set_title(db, seg.new_id, seg.title, plan)
     if not seg.is_tip:
         db.end_session(seg.new_id, row.get("end_reason") or "compression")
