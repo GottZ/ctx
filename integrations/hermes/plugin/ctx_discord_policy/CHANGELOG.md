@@ -9,12 +9,6 @@ when an older one runs again. No setting of the plugin changed, and what passed 
 plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
 restart the gateway, then apply.
 
-### Added
-
-- **This version brings the second Hermes for members' turns** (`member_second_hermes`; README, "Members' turns in a second Hermes").
-  It is off: while the setting is empty, none of its processes, ports, profiles or files exist on your machine, and members' turns
-  run as they always did. Parts of it are still missing, as that section says: leave the setting empty.
-
 ### Fixed
 
 - **An apply writes `false` or `true` also where the file holds `0` or `1`** at a switch the plugin sets: the seven in a member profile
@@ -28,6 +22,10 @@ restart the gateway, then apply.
 
 ### Changed
 
+- **The second Hermes for members' turns makes each picture smaller in a process of its own** (`member_second_hermes`; README,
+  "Members' turns in a second Hermes"). That part of the plugin has been in it since 4.2.14 without an entry here. It is off: while
+  the setting is empty, the plugin starts no process, opens no port and writes no profile and no file for it, and members' turns run
+  as they always did. Parts of it are still missing, as that section says: leave the setting empty.
 - **What an apply wrote for a newer Hermes stays when an older one runs again**: the line `session_search.allow_cross_profile: false`,
   and the toolsets in `agent.disabled_toolsets` that the older one does not know. Until now the next apply took them out, or put back
   the `true` that had stood at the line before, which the check refuses. The profile is right for the newer Hermes when that comes back,
