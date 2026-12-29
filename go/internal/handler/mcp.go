@@ -164,6 +164,10 @@ type queryInput struct {
 	// body is byte-identical to before the fields existed.
 	Synthesize     *bool `json:"synthesize,omitempty" jsonschema:"false = retrieval only: answer the ranked sources as JSON without the LLM synthesis (default true)"`
 	IncludeContent bool  `json:"include_content,omitempty" jsonschema:"with synthesize false: attach each source's content (up to 1500 characters by default, settings key query.max_source_runes; a cut one carries truncated true, get the id for the full text); an error otherwise"`
+	// Sensitivity raises the level the question is handled at and never lowers
+	// it (questionRaise), unlike /api/query's field of the same name, which
+	// replaces the default in either direction. Empty is no level, as there.
+	Sensitivity string `json:"sensitivity,omitempty" jsonschema:"raise the sensitivity the question is handled at: credentials|personal|internal|public; only backends trusted with that level receive it. ctx works out a level itself (settings default, credentials found in the text); a lower value here changes nothing"`
 }
 
 type storeInput struct {
@@ -706,6 +710,13 @@ func mcpQueryHandler(cfg MCPConfig) mcp.ToolHandlerFor[queryInput, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, input queryInput) (*mcp.CallToolResult, any, error) {
 		if input.Question == "" {
 			return errResult("question is required"), nil, nil
+		}
+		if input.Sensitivity != "" {
+			level := backends.Sensitivity(input.Sensitivity)
+			if !backends.ValidSensitivity(level) {
+				return classInvalidSensitivity.errResult("Invalid sensitivity: must be credentials|personal|internal|public"), nil, nil
+			}
+			ctx = withQuestionRaise(ctx, level)
 		}
 		// A client that disconnects ends ctx (withClientBound), and with it the
 		// delegated pipeline below: no backend call and no quota for an answer

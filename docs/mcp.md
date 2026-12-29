@@ -131,7 +131,7 @@ layer's provenance (no card is issued for an update the confirm cannot execute);
 `rate_limit`; `confirm` codes the claim verdict, the identity collision of a
 confirmed update and `size_cap` for a card staged before the tag cap with a longer
 tag or whose metadata passes the block's bound (issue #569); the issue tools code
-`reserved_metadata`, the identity collision (`constraint`, issue #275) and tags or metadata over the block's bounds (`size_cap`); the read tools and the guard tools never code, except for the one class below. Every write tool
+`reserved_metadata`, the identity collision (`constraint`, issue #275) and tags or metadata over the block's bounds (`size_cap`); `query` codes an unknown `sensitivity` (`invalid_sensitivity`) and the refusals of the query itself that have a code ([api](api.md), "Refusals on the MCP `query` tool"); the other read tools and the guard tools never code, except for the one class below. Every write tool
 (`store`, `store_batch`, `update`, `archive`, `guard_resolve`, the issue tools) can answer `write_conflict` for a write that lost to concurrent
 writes of its rows and wrote nothing (issue #547; the same call can be sent again); every tool that puts a row into a
 scope (`store`, `store_batch`, `blob_store`, the issue tools) and every stage answers `unauthorized` when the key the
@@ -231,6 +231,7 @@ Hybrid semantic + fulltext search with LLM synthesis, or retrieval only. Read-on
 | `types_exclude` | string[] | | exclude these block types |
 | `synthesize` | boolean | | `false` = retrieval only: no synthesis step, the answer is the ranked sources as JSON (default `true`) |
 | `include_content` | boolean | | with `synthesize: false`, attach each source's content (at most 1500 characters by default, `query.max_source_runes`; a cut one carries `truncated: true`, `get` its id for the full text); an error without it |
+| `sensitivity` | string | | `credentials`, `personal`, `internal` or `public`: handle the question at this level at least; raises only, see below |
 
 `category`, `tags` and `categories_exclude` are passed to `POST /api/query` under
 the same names and narrow the candidates of the rank-fusion step; given together,
@@ -273,6 +274,28 @@ read access, as on the HTTP route; the HTTP route's admin measurement fields
 (`arm_ranks`, `pinned_*`, `shadow_types`) are not arguments of this tool.
 `include_content` without `synthesize: false` is refused, because the synthesis
 path never attaches content.
+
+**Sensitivity of the question.** Only a backend whose [trust](security.md#trust--sensitivity-gating)
+covers the level of the question receives it: for the translation, the temporal check,
+the embedding, the rerank and the synthesis. ctx works that level out itself: the settings
+key `pool.default_query_sensitivity`, and `credentials` when the text of the question
+contains a credential. `sensitivity` is for a caller that knows more about the question
+than its text shows, for example that it is an excerpt of a longer text with a password in
+it. The higher of the two levels counts, so the argument raises the level and never lowers
+it: a value at or below the level ctx worked out changes nothing. The blocks keep their own
+levels and the floors of their scopes; the rerank and the synthesis go by the highest of
+the question and the blocks they send. The model-call log holds each call at the level
+it was sent at, and the call archive leaves out a call above `archive.max_sensitivity`
+(default `personal`), so by default nothing of a question raised to `credentials`.
+
+This differs from `POST /api/query`, whose field of the same name replaces the default, up
+or down ([api](api.md)). An empty string is the argument left out. Any other value that is
+not one of the four levels is refused with the code `invalid_sensitivity`, before the query
+runs. A raised level can leave a step without a backend: without one for the embedding or
+the synthesis the call answers `no_eligible_backend`, without one for the translation, the
+temporal check or the rerank that step is skipped. A server from before the argument
+answers a call that carries it with a schema error that names it as an unexpected
+additional property.
 
 ### search
 
