@@ -13,4 +13,7 @@ type KeptFile struct {
 	Rows         *int      `json:"rows"`
 	RowsOnlyHere *int      `json:"rows_only_here"`
 	CheckedAt    time.Time `json:"checked_at"`
+	// Retired is the place that the file is in, when that is one the catalog has retired:
+	// nothing there is looked at, and it holds up no packing.
+	Retired string `json:"retired,omitempty"`
 }

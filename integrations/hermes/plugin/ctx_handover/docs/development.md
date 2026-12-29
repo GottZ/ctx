@@ -14,8 +14,8 @@ PYTHONPATH=/path/to/hermes-agent:integrations/hermes/plugin python -m pytest \
 hermes plugins validate integrations/hermes/plugin/ctx_handover
 ```
 
-`CTXH_SHARD=<i>/<n>` runs part `i` of `n` of a suite (every n-th test of the collected list); CI runs `unit` in two and
-`integration` in four parts. `tests/unit/test_shards.py` checks that the parts are the whole suite and that both
+`CTXH_SHARD=<i>/<n>` runs part `i` of `n` of a suite (every n-th test of the collected list); CI runs `unit` and
+`integration` in four parts each. `tests/unit/test_shards.py` checks that the parts are the whole suite and that both
 workflows start every part. A new test needs no entry anywhere. Parts that run side by side need separate
 `--basetemp` folders.
 

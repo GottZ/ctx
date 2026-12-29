@@ -36,15 +36,12 @@ MOVES = ("rename", "replace", "link", "unlink", "rmdir")
 CHECKPOINT = "pragma wal_checkpoint(truncate)"
 
 
-def _before_every_move(patch, act, disk: str) -> None:
-    """``act()`` before each move of the database and what belongs to it, or of any file (``CTXH_ALL_MOVES``). Not of
-    any where no file can have a second name: an ordinary file gets its place there with an empty one (``_swap_in``),
-    and that stays when the step dies."""
-    any_file = EVERY and disk != "no second names"
+def _before_every_move(patch, act) -> None:
+    """``act()`` before each move of the database and what belongs to it, or of any file (``CTXH_ALL_MOVES``)."""
 
     def watched(run):
         def call(*args, **kw):
-            if any_file or b"app.db" in b"".join(os.fsencode(a) for a in args if isinstance(a, (str, bytes, Path))):
+            if EVERY or b"app.db" in b"".join(os.fsencode(a) for a in args if isinstance(a, (str, bytes, Path))):
                 act()
             return run(*args, **kw)
 
@@ -69,7 +66,7 @@ def _dies(patch, disk: str, step, at: int) -> bool:
                     os._exit(9)
 
             DISKS.get(disk, lambda patch: None)(patch)
-            _before_every_move(patch, act, disk)
+            _before_every_move(patch, act)
             _outcome(step)
             code = 0
         finally:
@@ -141,7 +138,7 @@ def test_a_program_that_stays(trip, tmp_path, monkeypatch, kind, tracked, disk, 
                 ((_, forward, inverse),) = txn.commit_steps()
                 with monkeypatch.context() as patch:
                     DISKS.get(disk, lambda patch: None)(patch)
-                    _before_every_move(patch, lambda saved=saved, where=where: case.whole(saved, where), disk)
+                    _before_every_move(patch, lambda saved=saved, where=where: case.whole(saved, where))
                     told.append(_outcome(forward if then == "goes on" else inverse))
                     if then == "goes on" and told[-1] is not None:
                         told.append(_outcome(txn.discard))  # what the job does with a step that was refused

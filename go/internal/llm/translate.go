@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"unicode"
@@ -806,9 +807,11 @@ func has(set map[string]struct{}, w []byte) bool {
 // TranslateQuery translates a query to English over the translate
 // chain (F3-P3: Chain is the only way to a backend; the prompt is Q-only, so
 // required = query sensitivity). Writes a slim llmlog row per wire call.
-// Returns the original query unchanged if translation fails validation; an
-// empty chain surfaces as *backends.ErrNoEligibleBackend and the caller
-// fail-opens (skip the step, keep the original query).
+// Returns the original query unchanged if translation fails validation or the
+// provider ended the answer before the model did (endedEarly, #950): an answer
+// cut at its cap reads like a translation and is one of the question's
+// beginning. An empty chain surfaces as *backends.ErrNoEligibleBackend and
+// the caller fail-opens (skip the step, keep the original query).
 //
 // quota/quotaScope gate the chain by the caller tenant's quota before any
 // wire call (ChainCall.Quota; §C3): a tenant over its call budget, or over a
@@ -845,6 +848,12 @@ func TranslateQuery(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
 	}.Do(ctx, db, adm)
 	if err != nil {
 		return query, fmt.Errorf("llm: translate: %w", err)
+	}
+
+	if resp.endedEarly() {
+		slog.Info("translation dropped, the provider ended the answer early: the question stays as written",
+			"finish_reason", resp.FinishReason, "tokens", resp.EvalCount, "output_cap", resp.OutputCap, "question_bytes", len(query))
+		return query, nil
 	}
 
 	translated := strings.TrimSpace(resp.Message.Content)

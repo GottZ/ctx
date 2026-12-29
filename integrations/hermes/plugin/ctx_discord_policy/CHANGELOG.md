@@ -2,6 +2,191 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.25
+
+The member-profile check knows two settings of Hermes' main branch. One of them it asks for: where Hermes has
+`session_search.allow_cross_profile`, a member profile passes only with `false` there. And two pieces of a long answer meet as in
+Hermes' answer. No setting of the plugin changed. On a Hermes without that setting (1.1.2 and older) what passed under 4.2.24 passes,
+but for two things an entry of `member_profile_keys` could let through: a value other than `false` at that key, and a `session_search`
+that is no block of settings (a list, a text, a number, `true` or `false`). As after every update: update the plugin in each profile,
+run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Changed
+
+- **A member profile keeps Hermes' session search to its own sessions.** On a Hermes that has the setting (its main branch since
+  2026-12-28), `check-profile` asks for `session_search.allow_cross_profile: false`. A profile without the line fails, and so does one with
+  anything else there: `true`, a text (`"false"` as well), a `${...}` reference, an empty value. No entry of `member_profile_keys` lets it
+  through. An apply writes the line, also over another value there, but it leaves a `0` as it is and does not replace a
+  `session_search` that is no block of settings. `check-profile` goes on naming these two until you have set the line by hand (a
+  `session_search` that is no block comes out first): `hermes -p <profile> config set session_search.allow_cross_profile false`.
+  After an update to such a Hermes members get no answer until the line is there. You may write it before that update: a Hermes without
+  the setting does not read it (`config set` says so and saves it), and the check passes with the line and without it. There an apply
+  writes nothing at that key: what stands there stays as it is, and where `check-profile` names it, set the line by hand.
+  Hermes reads the setting for both profiles of a search, so your own profile's session search no longer reads the sessions of the
+  member profile. Members' turns have no session search on any Hermes.
+- `agent.codex_websocket` passes with any value, as `agent.codex_request_compression` beside it: how the requests of a model of a
+  ChatGPT login are carried. A `${...}` reference is a finding there, as everywhere.
+- **A word that was cut in two is one word again.** Where the model wrote no white space between two pieces of a long answer, they meet
+  as in Hermes' answer: with a new line between them, as before on every release up to 1.1.2, or with nothing, as Hermes' main branch
+  joins most of them. This is about the answers that go out only as the model wrote them (beside an opened machine, a home channel or
+  another platform).
+- **Such an answer also goes out where a piece begins with the text the one in front of it ends with**, and Hermes' answer has that text
+  once: after a stream that broke, and with Hermes' main branch also where the model used a tool in between. Until now the member got
+  the note to try again.
+- The list of settings a member profile may carry was compared with the defaults of Hermes' main branch of 2026-12-29.
+
+## 4.2.24
+
+The member-profile check says more exactly what the entry of a provider is, the one place where a `${...}` reference may stand: an item
+of a list, a named block and a setting beside the entries count as one only where they are one. No setting of the plugin changed, and
+what passed under 4.2.23 passes but for the four forms below; no entry of `member_profile_keys` lets one of them through. As after every
+update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the
+profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **A header in `extra_headers` is an entry of a mapping of names to values.** A `${...}` reference in an item of a list there
+  (`extra_headers: ["${TOKEN}"]`) is a finding now, in the entry of every provider; 4.2.23 took the item for a header called `0`. Write
+  the header with its name (`extra_headers: {Authorization: "Bearer ${TOKEN}"}`). A header in the mapping passes as before whatever it
+  is called, a number included, and so does `extra_headers` as one text.
+- **An item of a list is the entry of a provider only in a list of entries**: `custom_providers`, `fallback_providers`, `fallback_model`
+  and the `fallback_chain` of a task. A reference in a list at `auxiliary`, `providers`, `model.aliases`, `model_aliases`, `image_gen` or
+  `video_gen` (`auxiliary: [{api_key: "${KEY}"}]`) is a finding now; 4.2.23 took the item for an entry called `0`. Write the entry with
+  its name (`auxiliary: {vision: {api_key: "${KEY}"}}`).
+- **A named block in one of these four lists is no entry.** A reference in one (`custom_providers: {corp: {api_key: "${KEY}"}}`) is a
+  finding now, whatever the block is called. Write it as an item of the list (`custom_providers: [{name: corp, api_key: "${KEY}"}]`), or
+  under `providers`. The items pass as before, and so does the one entry `custom_providers`, `fallback_providers` or `fallback_model` is
+  as a mapping.
+- **A setting that stands beside the entries in its section is none**: `free_only`, `openrouter_model`, `stream_only_base_urls` and
+  `transient_retries` in `auxiliary`; `backend`, `cloud_provider`, `model`, `provider` and `use_gateway` in `image_gen` and `video_gen`;
+  `max_parallel_requests` in `image_gen`. A reference in a mapping at one of them (`image_gen: {model: {api_key: "${KEY}"}}`) is a finding
+  whether or not the running Hermes can say its defaults, also where `member_profile_keys` names the section, and so is one in a
+  `fallback_chain` in such a mapping. With the defaults at hand 4.2.23 named those in `auxiliary`, but for the `fallback_chain`. The
+  entries (`auxiliary.<task>`, `image_gen.<provider>`, `video_gen.<provider>`) pass as before.
+- The finding for a reference also says where in `extra_headers` one may stand: as one text, or in a header of a mapping.
+
+## 4.2.23
+
+The member-profile check knows the speech setting `tts.gemini.style`, a mapping with a key in it no longer counts as an empty value,
+and a `${...}` reference passes only in the entry of a provider. No setting of the plugin changed, and what passed under 4.2.22 passes
+but for such a mapping and such a reference. As after every update: update the plugin in each profile, run `check-profile` for each
+member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **A mapping with a key in it is no empty value, also where the key holds nothing** (`{"a text": ""}`, at any depth). Until now each
+  value in it was looked at by itself, and an empty one passes at two kinds of settings; the mapping is a finding there now:
+  - at a setting left to you whose default is no block of settings (`agent.environment_hint`, `tts.gemini.persona_prompt_file`,
+    `stt.<provider>.base_url`, `mcp_servers`, `quick_commands`, ...). Its entry in `member_profile_keys` lets the mapping through;
+  - at a setting that takes only certain values: `context.engine`, `memory.provider`, `plugins.enabled`, `plugins.isolation`,
+    `security.redact_phone_numbers`, `stt.provider`, `tts.provider`, `tts.streaming.provider`, `terminal.backend`,
+    `terminal.env_type` and `display.skin`. No entry lets it through.
+
+  Where the default is a block of settings (`cron`, `curator`, ...) its keys are looked at one by one, as before; a block in it that
+  the running Hermes has no default for is a finding also where all its keys hold nothing.
+- **A `${...}` reference passes only as the `api_key`, the `base_url` or a header in `extra_headers` of a provider's entry**: `model`
+  and its aliases, `providers.<name>`, `custom_providers`, `fallback_providers`, `fallback_model`, `delegation`, `auxiliary.<task>`
+  and its `fallback_chain`, `image_gen.<name>`, `video_gen.<name>`, the blocks of Hermes' own speech providers under `stt` and `tts`,
+  and the four live engines under `voice`. A key of that name in a mapping at any other setting is none of them. `check-profile`
+  refuses a profile with a reference anywhere else, also in a mapping or a list and as a part of a text, and names the key; no entry of
+  `member_profile_keys` lets it through.
+
+### Changed
+
+- **`tts.gemini.style` is left to you in a member profile, as `tts.gemini.persona_prompt_file` beside it is.** An empty value (`""`,
+  `null`, `[]`, `{}`) passes now; 4.2.22 named it as a finding. Anything else there stays a finding, which now has a reason of its
+  own, and the entry `tts.gemini.style` in `member_profile_keys` lets it through, as before, but for a `${...}` reference.
+- The list of settings a member profile may carry was compared with the defaults of Hermes 1.1.2 and of its main branch of
+  2026-12-28. Nothing else in them needed a new entry.
+
+## 4.2.22
+
+Where the pieces of a long answer meet, a member reads the new lines, spaces and indentation the model wrote there. No setting
+changed, and every answer that passed under 4.2.21 passes. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Fixed
+
+- **A long answer that came in pieces keeps its lines and its indentation where two pieces meet.** With 4.2.21 a line of code or of a
+  list could land behind the line before it or lose its indentation there, an empty line could be lost, and a space could become a
+  new line. That was so only where an answer goes out only if every request of its turn was in the plugin's hands (README, "Safety in
+  short"). Where the model wrote no white space between two pieces, one new line stands between them, as before. With a provider
+  that does not stream, with `model.streaming: false` and with the Responses API (`codex_responses`) the pieces meet as with 4.2.21.
+- Three kinds of such an answer now go out where the member got the note to try again: one in which a thought written into the text
+  (`<think>`) begins in one piece and ends in the next one, one with a request that brought nothing and was sent again behind two or
+  more pieces, or behind one in a turn where the model also wrote a text beside a tool call, and one with a piece of nothing but
+  white space. The first and the last need a provider that streams.
+
+### Changed
+
+- In the profiles whose answers the plugin holds until they are whole (a member profile's) it also registers the hook
+  `on_stream_end`. It only listens: it notes, for a member's turn in which there is something to keep back, what the model wrote for
+  a request. In your own profiles nothing is registered for it. In a member's turn a few progress lines ("Requesting continuation
+  ...") are no longer printed on the gateway's console, and the last request of a mixture of agents is streamed to the gateway; what
+  is sent to Discord is the same.
+
+## 4.2.21
+
+A turn that is interrupted ends with one fixed text and no note to try again, a long answer is no longer held back for a tool call
+between its pieces, and the texts say in full when the note comes. No setting changed, and what passed under 4.2.20 passes. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until
+the profile passes, restart the gateway, then apply.
+
+### Fixed
+
+- **A turn that is interrupted while the model is asked ends with one fixed text, and nothing is sent for it.** Where a restart of
+  the gateway came into a member's turn, the member was told "This answer could not be completed", although the turn can go on after
+  the restart.
+- **A long answer goes out also where the model used a tool between two pieces of it** and wrote something beside the call. The
+  pieces are compared with the answer as one text.
+- Comparing an answer with what came back in its turn is faster: for 300 texts with thoughts in them it took 2 seconds or more, and
+  takes less than 50 milliseconds.
+
+### Changed
+
+- `check-profile` says for a member profile whether an answer goes out only if every request of its turn was in the plugin's hands,
+  and why: an opened machine, a home channel (by the name of its platform), or a platform beside Discord. It goes by the files, not
+  by the running gateway, and shows no id.
+- An answer that goes out under that rule is the text as it came back, white space included. The pieces of a long one are joined
+  without the white space at the ends of those that were cut off: a new line stands between two of them, or the white space the last
+  one begins with (4.2.22 keeps all of it).
+- What 4.2.20 said of that rule was not all: it also applies while a platform beside Discord is connected, and the note also comes
+  instead of Hermes' message that it stopped after many equal tool calls. README, "Safety in short", and the entry below say so now.
+- README, "Compatibility", names a line about `provides_middleware` in the log that can be ignored: the plugin works with it as
+  without it.
+
+## 4.2.20
+
+A member's turn is not told the gateway's home channels, and beside a home channel, an opened machine or another platform an answer
+goes out only if every request of its turn was in the plugin's hands. No setting changed, and what passed under 4.2.19 passes. As
+after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Security
+
+- **A member's turn is not told the gateway's home channels.** Where the member writes (server, channel, topic, name) stays. README,
+  "Safety in short". Your own turns are what they were.
+- **An answer goes out only if every request of its turn was in the plugin's hands.** Otherwise the member gets a note to try again,
+  and the log says why. This holds while a machine is opened to the agent, the gateway has a home channel, or a platform beside
+  Discord is connected.
+- What names a machine opened to the agent goes wherever it stands in the prompt.
+
+### Changed
+
+- With a home channel set or a platform beside Discord connected, a member gets the note to try again where 4.2.19 gave it only
+  beside an opened machine: instead of the summary of a turn that used up its rounds (`agent.max_turns`), an answer cut off several
+  times over, and Hermes' messages about a failed provider, an empty answer or many equal tool calls. A member profile whose model is
+  a mixture of agents gives no answers then.
+- A text that is cleaned before it is sent (an unclosed thought, a tool call written as text) no longer holds the answer back.
+- Short or ordinary names of a machine (`home`, `dev`) no longer take other paragraphs along: a name counts as a word of its own, and
+  two spellings of one name count once.
+- While no machine is opened, a paragraph of the profile's own `SOUL.md` stays, whatever its heading is.
+- `check-profile` prints notes about `display.show_reasoning`, a mixture of agents, and prompt texts set in the gateway's
+  environment. None of them is a finding.
+- The plugin registers the hook `pre_api_request`, in every profile but the default one.
+
 ## 4.2.19
 
 A member's turn is no longer told about the machines you opened to the agent. No setting changed, and what passed under 4.2.18

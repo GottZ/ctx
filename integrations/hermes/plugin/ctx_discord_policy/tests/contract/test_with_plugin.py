@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 from fakes import text_cost
 from fakes import checker_here
-from fakes.hermes_homes import PLUGIN, install_plugin, link_plugin, load_in
+from fakes.hermes_homes import PLUGIN, gateway_says, install_plugin, link_plugin, load_in
 
 from contract.test_without_plugin import GUILD, MEMBER, OP, _enable, build_world, event_for, message
 
@@ -36,6 +36,7 @@ def loaded_world(hermes, tmp_path, monkeypatch):
     w.member_manager = load_in(member_home)
     for manager in (w.root_manager, w.member_manager):
         checker_here.install_in(manager, monkeypatch)
+    gateway_says(w.runner)
     w.member_home = member_home
     w.src_skills = hermes.src / "skills"
     return w
@@ -511,6 +512,7 @@ def test_an_answer_whose_filter_takes_longer_than_hermes_waits_for_a_hook_is_wit
         text = path.read_text(encoding="utf-8")
         path.write_text("{damaged", encoding="utf-8")
         loaded.member_manager = load_in(loaded.member_home)
+        gateway_says(loaded.runner)
         path.write_text(text, encoding="utf-8")
     slow = [0.0]
     callback, = loaded.member_manager._hooks["transform_llm_output"]

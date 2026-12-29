@@ -117,6 +117,10 @@ func TestScoreTemporalQueryEmptyGold(t *testing.T) {
 		mkRun(t, "b", `{"query":"letzten Montag","today":"2026-08-12"}`,
 			`{"dates":[{"date":"2026-08-10","end":null,"dir":"past"}]}`,
 			`{"dates":[{"ref":"letzten Montag","date":"2026-08-10","end":null,"dir":"past"}],"query":"x"}`),
+		// Der Parser liest den Kalender des Fragetags: das Ding hat in einer
+		// abgeschnittenen Antwort keine Zeit.
+		mkRun(t, "c", `{"query":"beim letzten Umbau","today":"2026-08-12"}`, `{"dates":[]}`,
+			`{"dates":[{"ref":"letzten Umbau","date":"2026-08-03","end":"2026-08-09","dir":"past"}],"query":"beim le`),
 	}
 	res, _ := scoreTemporalQuery(runs)
 	almostEqual(t, res.ParseRate, 1.0, "parse rate")
@@ -220,10 +224,15 @@ func TestScoreTranslate(t *testing.T) {
 		mkRun(t, "c", `{"query":"Kontextspeicher Statistik"}`,
 			`{"must_contain_tokens":[],"max_len_ratio":3.0}`,
 			"context store\nstatistics"),
+		// Am Deckel abgeschnitten → fail, wie in TranslateQuery (#950).
+		mkRun(t, "d", `{"query":"Sicherheitskopie der Datenbank wiederherstellen"}`,
+			`{"must_contain_tokens":["backup"],"max_len_ratio":3.0}`,
+			`restore database backup`),
 	}
+	runs[3].truncated = 1
 	res, _ := scoreTranslate(runs)
-	almostEqual(t, res.PrimaryScore, 1.0/3.0, "pass rate")
-	almostEqual(t, res.Secondary["umlaut_free_rate"], 2.0/3.0, "umlautfrei")
+	almostEqual(t, res.PrimaryScore, 1.0/4.0, "pass rate")
+	almostEqual(t, res.Secondary["umlaut_free_rate"], 3.0/4.0, "umlautfrei")
 }
 
 func TestScoreTitleConstraint(t *testing.T) {

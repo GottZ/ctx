@@ -72,7 +72,8 @@ def wanted(profile: str, root: Any, record: profiles.Record) -> dict[str, bytes]
     config: dict[str, Any] = {}
     nowhere = {"provider": "custom", "default": NO_MODEL, "base_url": f"{profiles.url(record)}/{NO_MODEL}/v1",
                "api_key": NO_MODEL}
-    values = {**allowed.required_values(workspace.path(home(profile, root))), **NOTHING_HERE, "model": nowhere}
+    values = {**allowed.required_values(workspace.path(home(profile, root)), hermes_api.default_config()), **NOTHING_HERE,
+              "model": nowhere}
     version = hermes_api.config_version()
     if version is not None:                             # else the next ``hermes update`` migrates the file
         values["_config_version"] = version

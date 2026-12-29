@@ -42,7 +42,7 @@ def test_manifest_fields():
     assert manifest["author"] == "Jan-Stefan Janetzky"
     assert manifest["requires_hermes"].startswith(">=")
     assert set(manifest["provides_hooks"]) == {"pre_llm_call", "pre_tool_call", "transform_llm_output",
-                                               "pre_gateway_dispatch", "post_api_request"}
+                                               "pre_gateway_dispatch", "pre_api_request", "post_api_request", "on_stream_end"}
     assert manifest["provides_middleware"] == ["llm_request"]
     assert manifest["provides_tools"] == ["policy_channel_history"]
     schema = manifest["config_schema"]
@@ -158,8 +158,9 @@ def test_readme_names_every_public_registration_and_no_change_to_hermes():
     finally:
         sys.path.remove(str(ROOT))
     member = Instance(plugin_id="ctx_discord_policy", profile="members", home=ROOT, root=ROOT)
+    manifest = _load_yaml((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
     section = " ".join(_readme_section("Safety in short").split())
-    for name in [*hook_names(member), "llm_request"]:
+    for name in {*hook_names(member), *manifest["provides_hooks"], *manifest["provides_middleware"]}:
         assert f"`{name}`" in section, name
     assert "`policy_channel_history`" in section and "No Hermes code is changed" in section
     assert "sys.modules" not in _runtime_sources()      # Hermes' own core-override lint: tests/contract/test_lint.py
@@ -213,6 +214,7 @@ def test_readme_names_the_reads_outside_the_published_api():
                "from hermes_cli.managed_scope import get_managed_dir": "`hermes_cli.managed_scope.get_managed_dir`",
                "from hermes_cli.managed_scope import _DEFAULT_MANAGED_DIR": "`hermes_cli.managed_scope._DEFAULT_MANAGED_DIR`",
                "from gateway.run_sessions_only import": "`gateway.run_sessions_only.running_gateway_is_sessions_only`",
+               "from agent.agent_runtime_helpers import strip_think_blocks": "`agent.agent_runtime_helpers.strip_think_blocks`",
                "from hermes_cli.fallback_config import get_fallback_chain":
                    "`hermes_cli.fallback_config.get_fallback_chain`",
                "from hermes_cli.runtime_provider_custom import named_custom_provider_config_path":
@@ -223,7 +225,7 @@ def test_readme_names_the_reads_outside_the_published_api():
     assert "`hermes_cli.config_backups.list_config_backups`" in section
     assert "`hermes_cli.left_core_migration.LEFT_CORE`" in section
     # the count the README gives is the number of names (the install contract test pins the same ones)
-    assert "Thirty-four names outside Hermes' published plugin API" in section
+    assert "Thirty-five names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():
@@ -247,7 +249,7 @@ def test_readme_names_every_key_the_plugin_writes():
     desired = Desired(operators=("1" * 18,), general_profile="members", caps=Capabilities(),
                       servers=(Server("2" * 18, "active", "members", member_roles=("3" * 18,)),))
     keys = set(default_wish(desired, {"2" * 18}).lists) | set(default_wish(desired, {"2" * 18}).scalars)
-    member = member_wish("members", "/srv/hermes/profiles/members", ["a-skill"])
+    member = member_wish("members", "/srv/hermes/profiles/members", ["a-skill"], defaults=None)      # every key it can write
     keys |= set(member.scalars) | set(member.lists) | set(owner_wish("owner").scalars) | {"profile_routes"}
     section = _readme_section("What the plugin writes into Hermes' configuration")
     for key in keys:
@@ -303,6 +305,10 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.25": changelog[changelog.index("## 4.2.25"):changelog.index("\n## ", changelog.index("## 4.2.25"))],
+        "CHANGELOG 4.2.24": changelog[changelog.index("## 4.2.24"):changelog.index("\n## ", changelog.index("## 4.2.24"))],
+        "CHANGELOG 4.2.23": changelog[changelog.index("## 4.2.23"):changelog.index("\n## ", changelog.index("## 4.2.23"))],
+        "CHANGELOG 4.2.20": changelog[changelog.index("## 4.2.20"):changelog.index("\n## ", changelog.index("## 4.2.20"))],
         "CHANGELOG 4.2.19": changelog[changelog.index("## 4.2.19"):changelog.index("\n## ", changelog.index("## 4.2.19"))],
         "CHANGELOG 4.2.18": changelog[changelog.index("## 4.2.18"):changelog.index("\n## ", changelog.index("## 4.2.18"))],
         "CHANGELOG 4.2.17": changelog[changelog.index("## 4.2.17"):changelog.index("\n## ", changelog.index("## 4.2.17"))],

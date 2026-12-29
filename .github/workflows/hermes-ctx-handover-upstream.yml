@@ -47,8 +47,10 @@ jobs:
         hermes: [main, latest release]
         run: # the parts: see hermes-ctx-handover.yml
           - { suite: validate }
-          - { suite: unit, part: 1/2 }
-          - { suite: unit, part: 2/2 }
+          - { suite: unit, part: 1/4 }
+          - { suite: unit, part: 2/4 }
+          - { suite: unit, part: 3/4 }
+          - { suite: unit, part: 4/4 }
           - { suite: integration, part: 1/4 }
           - { suite: integration, part: 2/4 }
           - { suite: integration, part: 3/4 }

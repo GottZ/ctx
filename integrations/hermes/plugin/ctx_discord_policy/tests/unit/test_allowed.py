@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from dsp.managed import allowed
@@ -11,10 +14,11 @@ WS = "/srv/hermes/profiles/members/ctx_discord_policy/workspace"
 CTX = Context(workspace=WS)
 
 
-def base(**extra) -> dict:
-    """The values the plugin writes, as ``required_values`` says (the same source ``member_wish`` uses)."""
+def base(*, hermes=None, **extra) -> dict:
+    """The values the plugin writes, as ``required_values`` says (the same source ``member_wish`` uses): on a Hermes that has every
+    setting it asks for, or on the one whose own defaults are ``hermes``."""
     config: dict = {}
-    for dotted_key, value in allowed.required_values(WS).items():
+    for dotted_key, value in allowed.required_values(WS, hermes).items():
         node = config
         parts = dotted_key.split(".")
         for part in parts[:-1]:
@@ -33,7 +37,8 @@ def paths(found) -> list[tuple[str, str]]:
 
 
 def test_the_prepared_configuration_has_no_finding():
-    assert findings(base(), context=CTX) == []
+    assert findings(base(), context=CTX) == [] == findings(base(hermes={}), context=CTX)
+    assert findings(base(), context=Context(workspace=WS, defaults=None)) == []
 
 
 def test_required_values_are_what_the_table_asks_for():
@@ -51,6 +56,8 @@ def test_required_values_are_what_the_table_asks_for():
     ("gateway.strict", REQUIRED), ("display.credits_notices", REQUIRED), ("display.show_cost", ALLOWED),
     ("agent.max_turns", ALLOWED), ("model.default", ALLOWED), ("model", ALLOWED), ("providers.x.base_url", ALLOWED),
     ("hooks.output_spill.enabled", ALLOWED), ("platform_toolsets.telegram", ALLOWED), ("personalities.pirate", ALLOWED),
+    ("session_search.allow_cross_profile", REQUIRED), ("session_search", UNCLASSIFIED),
+    ("session_search.something_new", UNCLASSIFIED), ("agent.codex_websocket", ALLOWED),
     ("approvals.mode", ALLOWED), ("discord.require_mention", ALLOWED), ("context.engine", ALLOWED),
     ("hooks", LOCKED), ("hooks.pre_llm_call", LOCKED), ("hooks.output_spill.directory", LOCKED),
     ("hooks_auto_accept", LOCKED), ("gateway.proxy_url", LOCKED), ("gateway.platforms.discord.token", LOCKED),
@@ -384,6 +391,7 @@ def test_a_reference_outside_a_providers_key_or_address_is_refused(extra, path):
     found = {f.path: f for f in findings(base(**extra), context=CTX)}
     assert path in found and found[path].kind == LOCKED and "${...} reference" in found[path].text, found
     assert "OPENROUTER_API_KEY" not in found[path].text and "SECRET" not in found[path].text
+    assert "its extra_headers may hold one, as one text or in a header of a mapping of names to values" in found[path].text
 
 
 @pytest.mark.parametrize("extra", [
@@ -391,10 +399,216 @@ def test_a_reference_outside_a_providers_key_or_address_is_refused(extra, path):
     {"providers": {"corp": {"api_key": " ${env:CORP_KEY} ", "base_url": "${CORP_URL}"}}},
     {"custom_providers": [{"name": "c", "base_url": "${URL}", "api_key": "${KEY}"}]},
     {"model": {"extra_headers": {"Authorization": "Bearer ${TOKEN}"}}},
+    {"model": {"extra_headers": {"api_key": "${KEY}", "base_url": "${URL}", "extra_headers": "${X}"}}},     # headers' names
+    {"providers": {"corp": {"extra_headers": {"api_key": "${KEY}", "base_url": "${URL}", "extra_headers": "${X}"}}}},
+    {"custom_providers": [{"name": "c", "extra_headers": {"api_key": "${KEY}", "base_url": "${URL}", "extra_headers": "${X}"}}]},
     {"agent": {"system_prompt": "costs $5 {per} hour"}},                         # no reference
 ])
 def test_references_where_operators_write_them_pass(extra):
     assert paths(findings(base(**extra), context=CTX)) == []
+
+
+NAMED = {"key": {"api_key": "${X}"}, "address": {"base_url": "${X}"}, "header": {"extra_headers": {"Authorization": "${X}"}},
+         "deeper": {"a": {"api_key": "${X}"}}, "deeper_header": {"a": {"extra_headers": {"b": "Text ${X}"}}},
+         "in_a_list": [{"api_key": "${X}"}], "text_in_a_header": {"extra_headers": {"a": "Text ${X}"}},
+         "header_named_key": {"extra_headers": {"api_key": "${X}"}}, "header_named_address": {"extra_headers": {"base_url": "${X}"}},
+         "header_named_headers": {"extra_headers": {"extra_headers": "${X}"}}}
+
+
+@pytest.mark.parametrize("held", NAMED)
+def test_a_reference_is_refused_by_its_place_whatever_the_key_it_stands_at_is_called(held):
+    """A reference passes as a provider's key, address or header in that provider's entry. In a mapping at any other key it is
+    part of that key's value, also where a key in it is called ``api_key``, and no entry of ``member_profile_keys`` opens it
+    (the review bot on PR #957). The one key asked here at which ``{"api_key": ...}`` is a header is ``model.extra_headers``."""
+    context = Context(workspace=WS, defaults=_reviewed_defaults())
+    keys = {".".join(p) for p, v in _leaves(_reviewed_defaults())} | set(allowed.UNCLASSIFIED_KNOWN)
+    keys |= {".".join(r.pattern) for r in allowed.RULES if "*" not in r.pattern and not r.block}
+    keys |= {"personalities.kind", "platform_hints.discord", "brand_new.key"}
+    keys -= {".".join(p) for p in allowed.PROVIDER_ENTRIES} | {"providers", "custom_providers", "fallback_providers", "auxiliary"}
+    passed = []
+    for path in sorted(keys):
+        parts = allowed.split(path)
+        if parts in allowed.REQUIRED_VALUES:
+            continue
+        unlocked = [path] if classify(path) == UNCLASSIFIED else []
+        found = [f for f in findings(_at(path, NAMED[held]), context=context, unlocked=unlocked) if f.keys[:len(parts)] == parts]
+        if not found:
+            passed.append(path)
+        assert all(not f.unlockable for f in found), (path, found)
+    assert len(keys) > 900 and {"agent.system_prompt", "tts.gemini.style", "model.extra_headers"} <= keys
+    assert passed == (["model.extra_headers"] if held in ("key", "address") else [])
+
+
+ENTRIES = ["model", "model.aliases.*", "model_aliases.*", "providers.*", "custom_providers", "custom_providers.[]",
+           "fallback_providers", "fallback_providers.[]", "fallback_model", "fallback_model.[]", "delegation", "auxiliary.*",
+           "auxiliary.*.fallback_chain.[]", "image_gen.*", "video_gen.*", "voice.gpt_live", "voice.grok_live",
+           "voice.gemini_live", "voice.elevenlabs_live", *(f"stt.{name}" for name in sorted(allowed.STT_PROVIDERS)),
+           *(f"tts.{name}" for name in sorted(allowed.TTS_PROVIDERS))]
+
+
+def _references_in(entry: str, held) -> list[list[tuple]]:
+    """Where the check names a reference in a provider's ``entry`` that holds ``held`` (the keys from the entry on): with the
+    running Hermes' defaults, with none it knows, and without. ``[]`` in ``entry``: an item of a list, the first one."""
+    value, above = held, allowed.split(entry.replace("*", "corp"))
+    for key in reversed(above):
+        value = [value] if key == "[]" else {key: value}
+    unlocked = [entry.replace("*", "corp").partition(".[]")[0]]
+    return [[f.keys[len(above):] for f in findings(value, context=Context(workspace=WS, defaults=defaults), unlocked=unlocked)
+             if "reference" in f.text] for defaults in (_reviewed_defaults(), {}, None)]
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_reference_passes_in_every_entry_of_a_provider(entry):
+    """The other side, at each place of the list, with the running Hermes' defaults and without."""
+    assert {".".join(path) for path in allowed.PROVIDER_ENTRIES} == set(ENTRIES)
+    held = {"api_key": "${KEY}", "base_url": " ${env:URL} ", "extra_headers": {"Authorization": "Bearer ${TOKEN}"}}
+    assert _references_in(entry, held) == [[], [], []]
+
+
+@pytest.mark.parametrize("name", ["api_key", "base_url", "extra_headers"])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_header_may_hold_a_reference_whatever_the_header_is_called(entry, name):
+    """Also as a part of its value, as every header (the review bot on PR #957)."""
+    for value in ("${X}", "Bearer ${X}"):
+        assert _references_in(entry, {"extra_headers": {name: value}}) == [[], [], []], value
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_the_headers_of_an_entry_may_be_one_reference_as_a_whole(entry):
+    assert _references_in(entry, {"extra_headers": "${X}"}) == [[], [], []]
+
+
+@pytest.mark.parametrize("headers, at", [
+    (["${X}"], ("0",)),
+    (["a", "Bearer ${X}"], ("1",)),                # at any item, and as a part of it
+    ([["${X}"]], ("0", "0")),
+    ({"a": ["${X}"]}, ("a", "0")),
+    ([{"a": "${X}"}], ("0", "a")),
+    ([{"api_key": "${X}"}], ("0", "api_key")),
+    ([{"extra_headers": "${X}"}], ("0", "extra_headers")),
+])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_an_item_of_a_list_is_no_header(entry, headers, at):
+    """A header has a name: it is an entry of the mapping ``extra_headers``. An item of a list has none, at any depth (the
+    second review of PR #957). Red on 4.2.23 for the first two: an item counted as a header called ``0``."""
+    assert _references_in(entry, {"extra_headers": headers}) == [[("extra_headers", *at)]] * 3
+
+
+@pytest.mark.parametrize("name", ["0", 0, "1"])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_header_may_be_called_by_a_number(entry, name):
+    """The other side: in a mapping it is a header's name, also where YAML reads it as a number."""
+    assert _references_in(entry, {"extra_headers": {name: "${X}", "a": "Bearer ${X}"}}) == [[], [], []]
+
+
+BESIDE_THE_ENTRIES = {
+    "auxiliary": ["free_only", "openrouter_model", "stream_only_base_urls", "transient_retries"],
+    "image_gen": ["backend", "cloud_provider", "max_parallel_requests", "model", "provider", "use_gateway"],
+    "video_gen": ["backend", "cloud_provider", "model", "provider", "use_gateway"],
+    "providers": [], "model.aliases": [], "model_aliases": []}
+
+REFERENCES = [                                      # what an entry of a provider may hold, and where the reference stands in it
+    ({"api_key": "${X}"}, ("api_key",)), ({"base_url": "${X}"}, ("base_url",)),
+    ({"extra_headers": {"a": "Bearer ${X}"}}, ("extra_headers", "a")), ({"extra_headers": "${X}"}, ("extra_headers",)),
+]
+A_CHAIN = ({"fallback_chain": [{"api_key": "${X}"}]}, ("fallback_chain", "0", "api_key"))
+
+
+def test_the_table_names_every_setting_beside_the_entries():
+    """A row for each section that maps names to entries, and in it every key that holds one value or a list by the defaults
+    of the Hermes versions the allowlist was checked against. (``image_gen`` and ``video_gen`` have no defaults: the contract
+    test asks the running Hermes.)"""
+    assert {".".join(section): sorted(keys) for section, keys in allowed.BESIDE_THE_ENTRIES.items()} == BESIDE_THE_ENTRIES
+    assert set(BESIDE_THE_ENTRIES) == {entry.partition(".*")[0] for entry in ENTRIES if "*" in entry}
+    for section, named in BESIDE_THE_ENTRIES.items():
+        held = _reviewed_defaults()
+        for key in section.split("."):
+            held = held.get(key) if isinstance(held, dict) else None
+        single = {key for key, value in (held or {}).items() if not isinstance(value, dict)}
+        assert single == (set(named) if section == "auxiliary" else set()), section
+
+
+@pytest.mark.parametrize("held, at", [*REFERENCES, A_CHAIN])
+@pytest.mark.parametrize("path", [f"{section}.{key}" for section, keys in BESIDE_THE_ENTRIES.items() for key in keys])
+def test_a_setting_beside_the_entries_is_no_entry_of_a_provider(path, held, at):
+    """``auxiliary.<task>`` and ``image_gen.<provider>`` are entries; a key beside them that holds one value or a list is none,
+    with the running Hermes' defaults and also where it cannot say them, whatever the operator allows (the second review of
+    PR #957, and the review of #961)."""
+    assert _references_in(path, held) == [[at]] * 3
+
+
+def test_a_setting_beside_the_entries_only_the_running_hermes_knows_is_no_entry_either():
+    for section in BESIDE_THE_ENTRIES:
+        for value, passes in ((1, False), ([], False), ("", False), ({}, True), ({"provider": "auto"}, True)):
+            context = Context(workspace=WS, defaults=_at(f"{section}.brand_new", value))
+            for held, _ in (*REFERENCES, A_CHAIN) if section == "auxiliary" else REFERENCES:
+                found = [f for f in findings(_at(f"{section}.brand_new", held), context=context, unlocked=[section])
+                         if "reference" in f.text]
+                assert (found == []) is passes, (section, value, held, found)
+
+
+@pytest.mark.parametrize("path, held", [
+    ("model", {"api_key": "${X}"}), ("fallback_providers", [{"api_key": "${X}"}]), ("model.aliases", {"corp": {"api_key": "${X}"}}),
+    ("auxiliary.vision.fallback_chain", [{"api_key": "${X}"}]),
+])
+def test_a_default_of_what_the_entries_stand_in_closes_none_of_them(path, held):
+    """A list of entries is empty by default, and a section may be a text (``model``): neither says what an entry in it is."""
+    for value in ([], "", None):
+        context = Context(workspace=WS, defaults=_at(path, value))
+        assert [f for f in findings(_at(path, held), context=context) if "reference" in f.text] == [], value
+
+
+@pytest.mark.parametrize("held, at", [*REFERENCES, A_CHAIN])
+@pytest.mark.parametrize("section", [*BESIDE_THE_ENTRIES, "model", "delegation", "voice", "voice.gpt_live", "stt", "stt.openai", "tts",
+                                     "tts.openai"])
+def test_an_item_of_a_list_is_no_named_entry(section, held, at):
+    """An entry in these sections has a name, a key of the mapping the section is. An item of a list there has none, so
+    ``auxiliary: [{"api_key": ...}]`` holds no task called ``0`` (the review of PR #961)."""
+    assert _references_in(f"{section}.[]", held) == [[at]] * 3
+    assert _references_in(f"{section}.[].[]", held) == [[at]] * 3
+
+
+@pytest.mark.parametrize("held, at", REFERENCES)
+@pytest.mark.parametrize("name", ["corp", "provider", "model", "name", "base_url", "0"])
+@pytest.mark.parametrize("section", ["custom_providers", "fallback_providers", "fallback_model", "auxiliary.vision.fallback_chain"])
+def test_a_named_block_is_no_item_of_a_list_of_entries(section, name, held, at):
+    """The other way round: in a section that is a list of entries, a key of a mapping is a setting of the one entry the
+    mapping is, or nothing, and none of the entries, whatever it is called."""
+    assert _references_in(f"{section}.{name}", held) == [[at]] * 3
+    assert _references_in(f"{section}.[].{name}", held) == [[at]] * 3
+
+
+def test_entries_beside_the_settings_of_their_section_pass():
+    """Every item of the lists, and names that are numbers, or those of a setting in another section."""
+    entry = {"api_key": "${X}", "base_url": "${X}", "extra_headers": {"a": "Bearer ${X}"}}
+    config = base(
+        image_gen={"provider": "openai", "model": "m", "max_parallel_requests": 2, "openai": entry, "free_only": entry},
+        video_gen={"provider": "fal", "use_gateway": False, "fal": entry, "max_parallel_requests": entry},
+        auxiliary={"free_only": True, "stream_only_base_urls": ["https://x.invalid"], "model": entry, 0: entry,
+                   "vision": {**entry, "fallback_chain": [entry, entry]}},
+        providers={"model": entry, "provider": entry, "0": entry}, model_aliases={"free_only": entry, 0: entry},
+        custom_providers=[{"name": "a", **entry}, {"name": "b", **entry}], fallback_providers=[entry, entry])
+    for defaults in (_reviewed_defaults(), {}, None):
+        found = findings(config, context=Context(workspace=WS, defaults=defaults), unlocked=["image_gen", "video_gen", "model_aliases"])
+        assert [f for f in found if "reference" in f.text] == []
+
+
+@pytest.mark.parametrize("held, at", [
+    ({"extra_headers": {"extra_headers": {"a": "${X}"}}}, ("extra_headers", "extra_headers", "a")),   # headers in a header
+    ({"extra_headers": {"extra_headers": {"api_key": "${X}"}}}, ("extra_headers", "extra_headers", "api_key")),
+    ({"extra_headers": {"extra_headers": {"extra_headers": "${X}"}}}, ("extra_headers", "extra_headers", "extra_headers")),
+    ({"extra_headers": {"api_key": {"a": "${X}"}}}, ("extra_headers", "api_key", "a")),              # a header is one text
+    ({"extra_headers": {"api_key": {"api_key": "${X}"}}}, ("extra_headers", "api_key", "api_key")),
+    ({"api_key": {"api_key": "${X}"}}, ("api_key", "api_key")),                                      # a key is one, too
+    ({"api_key": {"extra_headers": {"a": "${X}"}}}, ("api_key", "extra_headers", "a")),
+    ({"api_key": "Text ${X}"}, ("api_key",)),                                                         # as a whole, or not at all
+    ({"base_url": "https://${X}/v1"}, ("base_url",)),
+])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_reference_deeper_in_a_providers_entry_is_refused(entry, held, at):
+    """The entry opens its own key, address and headers, and nothing in a mapping that stands at one of them, also where the
+    section can be an entry or a list of them (``custom_providers``)."""
+    assert _references_in(entry, held) == [[at], [at], [at]]
 
 
 def test_the_reason_without_a_value():
@@ -543,6 +757,79 @@ def test_hermes_does_not_update_the_plugins_of_a_member_profile_by_itself():
     assert paths(found) == [("plugins.auto_apply", REQUIRED)], found
     assert "is not set (the plugin sets it to False)" in found[0].text
     assert findings(config, context=CTX, unlocked=["plugins", "plugins.auto_apply"]) == found
+
+
+# ── Hermes main be67ceb3adc1 against 1.1.2: whether Hermes' session search crosses profiles (4.2.25) ─────────
+
+SEARCH = "session_search.allow_cross_profile"
+HAS_IT = [{"session_search": {"allow_cross_profile": True}}, {"session_search": {"allow_cross_profile": False}}]
+HAS_IT_NOT = [{}, {"session_search": {}}, {"session_search": None}, {"session_search": {"something_new": True}}, {"agent": {}}]
+ENTRIES_FOR_IT = [[], ["session_search"], [SEARCH], ["session_search", SEARCH, "curator"]]
+
+
+def _searches(section, defaults, unlocked=()):
+    config = base(hermes={}, **({} if section is None else {"session_search": section}))     # (without the plugin's own)
+    return findings(config, context=Context(workspace=WS, defaults=defaults), unlocked=unlocked)
+
+
+@pytest.mark.parametrize("unlocked", ENTRIES_FOR_IT, ids=len)
+@pytest.mark.parametrize("defaults", [*HAS_IT, None], ids=["on", "off", "cannot say"])
+def test_a_member_profile_says_that_the_session_search_stays_within_it_where_hermes_has_the_setting(defaults, unlocked):
+    """Exactly ``false`` passes, whatever Hermes' own default is and whatever the operator allows: not a missing key, no text
+    (``"false"`` neither), number, reference, empty value or mapping. Red on 4.2.24: the key was a finding with every value,
+    and a profile without it passed."""
+    assert _searches({"allow_cross_profile": False}, defaults, unlocked) == []
+    for missing in (None, {}):
+        found = _searches(missing, defaults, unlocked)
+        assert paths(found) == [(SEARCH, REQUIRED)], found
+        assert "is not set (the plugin sets it to False)" in found[0].text
+        assert "an apply writes it" in found[0].text and f"config set {SEARCH} false" in found[0].text
+        assert not found[0].unlockable
+    assert paths(findings({**base(), "session_search": None}, context=Context(workspace=WS, defaults=defaults),
+                          unlocked=unlocked)) == [(SEARCH, REQUIRED)]
+    assert findings(base(hermes=defaults), context=Context(workspace=WS, defaults=defaults), unlocked=unlocked) == []
+    for value in (True, "true", "false", "off", "no", 0, 1, 0.0, None, "", [], {}, [False], {"enabled": False}, "${X}", "${env:X}",
+                  "x ${X}"):
+        found = _searches({"allow_cross_profile": value}, defaults, unlocked)
+        assert [(f.path, f.kind) for f in found][:1] == [(SEARCH, REQUIRED)] and len(found) == 1, (value, found)
+        assert "not False" in found[0].text, (value, found)
+
+
+@pytest.mark.parametrize("unlocked", ENTRIES_FOR_IT, ids=len)
+@pytest.mark.parametrize("defaults", HAS_IT_NOT, ids=repr)
+def test_where_hermes_does_not_have_the_setting_nothing_is_asked_and_the_value_may_stand_there(defaults, unlocked):
+    """What passed under 4.2.24 on such a Hermes passes; the operator may write ``false`` ahead of an update of Hermes. Any other
+    value stays what it was, a finding."""
+    for section in (None, {}, {"allow_cross_profile": False}):
+        assert _searches(section, defaults, unlocked) == [], section
+    for value in (True, "false", 0, None, "", "${X}"):
+        assert paths(_searches({"allow_cross_profile": value}, defaults, unlocked)) == [(SEARCH, REQUIRED)], value
+
+
+def test_the_plugin_writes_the_setting_only_where_hermes_has_it():
+    for defaults in (*HAS_IT, None):
+        assert allowed.required_values(WS, defaults) == {**allowed.required_values(WS), SEARCH: False}, defaults
+    for defaults in HAS_IT_NOT:
+        assert allowed.required_values(WS, defaults) == allowed.required_values(WS) and SEARCH not in allowed.required_values(WS)
+    known = [path for path, spec in allowed.REQUIRED_VALUES.items() if spec.where_known]
+    assert known == [("session_search", "allow_cross_profile")]                  # every other value is asked for on every Hermes
+    assert "set by the plugin" in allowed.unlock_problem(SEARCH)
+
+
+def test_another_key_or_no_block_at_the_session_search_is_a_finding():
+    for defaults in (HAS_IT[0], {}):
+        found = _searches({"allow_cross_profile": False, "something_new": True}, defaults)
+        assert paths(found) == [("session_search.something_new", UNCLASSIFIED)], found
+        for value in (False, "", [], "off"):
+            assert ("session_search", LOCKED) in paths(_searches(value, defaults, ["session_search"])), value
+
+
+@pytest.mark.parametrize("value", [True, False, None, "", "false", 0, {}, []], ids=repr)
+def test_how_requests_to_a_chatgpt_login_are_carried_is_open(value):
+    """``agent.codex_websocket`` (Hermes main 208d79e96c) as ``agent.codex_request_compression`` beside it: no value chooses an
+    address, a file, a command or a tool. A reference is a finding there as everywhere."""
+    assert findings(base(agent={"codex_websocket": value}), context=CTX) == []
+    assert paths(findings(base(agent={"codex_websocket": "${X}"}), context=CTX)) == [("agent.codex_websocket", LOCKED)]
 
 
 @pytest.mark.parametrize("value", [True, "true", 1, "yes"])
@@ -1189,7 +1476,7 @@ def test_approvals_privacy_or_webapp_as_null_or_an_empty_block_passes(block, val
 # rule, and the blocks with a rule that says so. A head whose keys the plugin writes (agent, gateway, memory, ...) had
 # its missing value named already; the value itself was "not on the list", which an entry for the head let through.
 KEY_BY_KEY = ["agent", "browser", "context", "display", "gateway", "memory", "platform_toolsets", "plugins", "providers",
-              "security", "skills", "stt", "telemetry", "terminal", "tts", "voice", "plugins.entries",
+              "security", "session_search", "skills", "stt", "telemetry", "terminal", "tts", "voice", "plugins.entries",
               "plugins.entries.other", "providers.corp", "security.website_blocklist", "voice.gpt_live",
               "voice.grok_live", "voice.gemini_live", "voice.elevenlabs_live", "tts.streaming",
               *(f"stt.{name}" for name in sorted(allowed.STT_PROVIDERS)),
@@ -1262,6 +1549,89 @@ def test_an_empty_value_at_a_key_left_to_the_operator_passes_only_where_hermes_d
     assert [f for f in findings(_at(path, value), context=unknown) if f.path == path]
 
 
+def _reviewed_defaults() -> dict:
+    """The newest default of every key ``tests/contract/hermes_defaults.json`` names, as one configuration."""
+    reviewed = json.loads((Path(__file__).resolve().parents[1] / "contract" / "hermes_defaults.json").read_text("utf-8"))
+    out: dict = {}
+    for path, values in reviewed["defaults"].items():
+        node = out
+        *above, last = path.split(".")
+        for key in above:
+            node = node.setdefault(key, {})
+            if not isinstance(node, dict):
+                break
+        else:
+            node[last] = values[-1]
+    return out
+
+
+def _leaves(config: dict, prefix: tuple = ()):
+    for key, value in config.items():
+        if isinstance(value, dict) and value:
+            yield from _leaves(value, prefix + (key,))
+        else:
+            yield prefix + (key,), value
+
+
+# The keys left to the operator where Hermes' default is a block of settings: what is in one is read key by key, and an
+# empty value at a key Hermes does not know there does nothing.
+KNOWN_BLOCKS = {"cron", "curator", "moa", "local_runtime", "display.runtime_footer", "gateway.bot_loop_guard",
+                "gateway.respawn_storm", "gateway.restart_loop_guard", "gateway.scale_to_zero"}
+# Rules that look at a value and take only certain ones, each with a text they refuse.
+LOOKED_AT = {"context.engine": "lcm", "memory.provider": "mem0", "plugins.enabled": "other", "plugins.isolation": "host",
+             "security.redact_phone_numbers": "off", "stt.provider": "x", "tts.provider": "x", "tts.streaming.provider": "x",
+             "terminal.backend": "docker", "terminal.env_type": "docker", "display.skin": "../x"}
+HOLDERS = {"empty": lambda text: {text: ""}, "null": lambda text: {text: None}, "list": lambda text: {text: []},
+           "block": lambda text: {text: {}}, "deeper": lambda text: {"a": {"b": {text: ""}}}, "false": lambda text: {text: False},
+           "in_a_list": lambda text: [{text: ""}], "list_below": lambda text: {text: [{}]}}
+
+
+@pytest.mark.parametrize("holder", HOLDERS)
+def test_a_mapping_is_no_empty_value_whatever_the_keys_in_it_hold(holder):
+    """An empty value passes at a key left to the operator, and at one whose rule looks at the value. A mapping with a key in
+    it is none, also where all its keys hold nothing: the text can be the key. Red on 4.2.22 and at the first commit of
+    4.2.23: each value was looked at by itself, and an empty one passed at every depth."""
+    context = Context(workspace=WS, defaults=_reviewed_defaults())
+    passed = []
+    for path in sorted({*allowed.UNCLASSIFIED_KNOWN, *LOOKED_AT} - KNOWN_BLOCKS):
+        text = LOOKED_AT.get(path, "Speak warmly.")
+        value = HOLDERS[holder](text)
+        assert findings(_at(path, text), context=context), path
+        found = [f for f in findings(_at(path, value), context=context) if f.keys[:path.count(".") + 1] == allowed.split(path)]
+        if not found:
+            passed.append(path)
+        elif path not in LOOKED_AT:
+            assert all(f.kind == UNCLASSIFIED for f in found), (path, found)
+            assert findings(_at(path, value), context=context, unlocked=[path]) == [], path
+    assert passed == []
+
+
+def test_an_empty_value_in_a_block_of_settings_left_to_the_operator_still_passes():
+    """The other side: where Hermes' default is a block, the keys in it are looked at one by one, one Hermes does not know
+    included (a copy of an older or a newer Hermes); a block in it that Hermes does not know is none."""
+    defaults = _reviewed_defaults()
+    context = Context(workspace=WS, defaults=defaults)
+    for path in sorted(KNOWN_BLOCKS):
+        node = defaults
+        for key in path.split("."):
+            node = node[key]
+        assert isinstance(node, dict) and node, path
+        assert findings(_at(path, {"brand_new_knob": ""}), context=context) == [], path
+        assert findings(_at(path, {"brand_new_block": {"brand_new_knob": ""}}), context=context), path
+
+
+def test_a_named_preset_that_sets_nothing_passes_and_what_one_sets_is_the_operators_to_allow():
+    """``moa.presets`` maps names of the operator's own to presets. A preset that sets nothing passes, as any empty value in
+    that block; each key one sets is a finding, until ``member_profile_keys`` names it."""
+    context = Context(workspace=WS, defaults=_reviewed_defaults())
+    for name in ("default", "council"):
+        for nothing in ({}, None):
+            assert findings(base(moa={"presets": {name: nothing}}), context=context) == [], (name, nothing)
+    config = base(moa={"presets": {"council": {"reference_models": [{"provider": "openrouter", "model": "m"}]}}})
+    assert paths(findings(config, context=context)) == [("moa.presets.council.reference_models", UNCLASSIFIED)]
+    assert findings(config, context=context, unlocked=["moa.presets.council"]) == []
+
+
 # ── #672, point 2: the blocks of Hermes' own speech providers, key by key ──────────────────────────────────────────
 
 ADDRESSES = ["stt.openai.base_url", "stt.xai.base_url", "stt.elevenlabs.base_url", "stt.deepinfra.base_url",
@@ -1282,6 +1652,29 @@ def test_an_address_or_a_host_path_of_a_speech_provider_is_the_operators_to_allo
     assert allowed.unlock_problem(path) is None and allowed.UNCLASSIFIED_KNOWN[path]
     assert findings(_at(path, "x"), context=CTX, unlocked=[path]) == []
     assert findings(_at(path, ""), context=CTX) == []                      # Hermes has no default there, or an empty one
+
+
+@pytest.mark.parametrize("defaults", [{"tts": {"gemini": {"persona_prompt_file": "", "style": ""}}},
+                                      {"tts": {"gemini": {"persona_prompt_file": ""}}}], ids=["with_the_key", "without_it"])
+def test_the_text_on_how_geminis_voice_speaks_is_the_operators_to_allow(defaults):
+    """``tts.gemini.style`` (Hermes main 822cddc67528) is left to the operator as ``persona_prompt_file`` beside it is: a
+    text there is a finding that says why, and an entry of ``member_profile_keys`` opens it, but no ``${...}`` in it. An
+    empty one passes, also on a Hermes without the key. Red on 4.2.22: an empty one was a finding, and none of them had a
+    reason of its own."""
+    path, context = "tts.gemini.style", Context(workspace=WS, defaults=defaults)
+    for value in ("Speak warmly.", ["x"], {"enabled": True}, True):
+        found = findings(_at(path, value), context=context)
+        assert [(f.kind, f.unlockable) for f in found] == [(UNCLASSIFIED, True)], (value, found)
+        assert found[0].path.startswith(path) and allowed.UNCLASSIFIED_KNOWN[path] in found[0].text, (value, found)
+        assert findings(_at(path, value), context=context, unlocked=[path]) == [], value
+    assert [f.kind for f in findings(_at(path, "${X}"), context=context, unlocked=[path])] == [LOCKED]
+    for value in (None, "", [], {}):
+        assert findings(_at(path, value), context=context) == [], value
+        for held in ({"Speak warmly.": value}, {"a": {"Speak warmly.": value}}, [{"Speak warmly.": value}]):
+            assert findings(_at(path, held), context=context), held
+            assert findings(_at(path, held), context=context, unlocked=[path]) == [], held
+    assert allowed.classify(path) == UNCLASSIFIED and allowed.is_known_unclassified(path)
+    assert allowed.unlock_problem(path) is None
 
 
 def test_the_speech_tables_name_every_provider_a_member_profile_may_choose():

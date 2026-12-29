@@ -24,6 +24,8 @@ func TestOrdersTaking(t *testing.T) {
 	}{
 		{owned, ArchiveOrder{Covers: "scopes", Scopes: []string{"x"}, AsOf: at}, true},
 		{owned, ArchiveOrder{Covers: "scopes", Scopes: []string{"x"}, AsOf: at.Add(-time.Microsecond)}, false},
+		{writtenAt(owned, at), ArchiveOrder{Covers: "scopes", Scopes: []string{"x"}, AsOf: at}, true},
+		{writtenAt(owned, at.Add(time.Millisecond)), ArchiveOrder{Covers: "scopes", Scopes: []string{"x"}, AsOf: at}, false}, // began before, written after
 		{owned, ArchiveOrder{Covers: "scopes", Scopes: []string{"x"}, Tenant: "t1", AsOf: at}, true},
 		{owned, ArchiveOrder{Covers: "scopes", Scopes: []string{"x"}, Tenant: "t2", AsOf: at}, false},
 		{owned, ArchiveOrder{Covers: "scopes", Scopes: []string{"y"}, Tenant: "t2", AsOf: at}, true},
@@ -49,4 +51,9 @@ func TestOrdersTaking(t *testing.T) {
 	if fmt.Sprint(got) != "[0 1 2]" {
 		t.Errorf("taken by %v, want 0, 1 and 2", got)
 	}
+}
+
+func writtenAt(r ArchiveRow, at time.Time) ArchiveRow {
+	r.Written = at
+	return r
 }

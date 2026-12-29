@@ -205,9 +205,11 @@ func TestAuditListEntities(t *testing.T) {
 	t0 := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
 	auSeed(ctx, t, pool, "api_key", "key-a", tA, t0)
 	auSeed(ctx, t, pool, "instance", "peer-1", tA, t0)
+	auSeed(ctx, t, pool, "model_recording", "rec-1", tA, t0)
+	auSeed(ctx, t, pool, "call_archive_adopt", "file-1", tA, t0)
 	auSeed(ctx, t, pool, "setting", "dream.enabled", tA, t0)
 
-	want := []string{"api_key", "consumer_usage", "forge_sync", "gateway_limits", "instance", "model_alias", "model_consumer", "model_grant", "model_key", "model_recording", "scope_purge", "tenant_quota"}
+	want := []string{"api_key", "call_archive_adopt", "consumer_usage", "forge_sync", "gateway_limits", "instance", "model_alias", "model_consumer", "model_grant", "model_key", "model_recording", "scope_purge", "tenant_quota"}
 	if got := store.AuditEntities(); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("AuditEntities() = %v, want %v", got, want)
 	}
@@ -239,18 +241,20 @@ func TestAuditListEntities(t *testing.T) {
 			}
 		}
 	})
-	t.Run("instance_is_server_admin_only", func(t *testing.T) {
-		if rows := auList(ctx, t, q, store.AuditQuery{Entity: "instance", Limit: 10, AllTenants: true}); len(rows) != 1 {
-			t.Errorf("server-admin instance rows %d, want 1", len(rows))
-		}
-		before := q.calls
-		if rows := auList(ctx, t, q, store.AuditQuery{Entity: "instance", Limit: 10, TenantID: tA}); len(rows) != 0 {
-			t.Errorf("tenant instance rows %d, want 0 (server-admin-only entity), even with metadata.tenant_id = the reader", len(rows))
-		}
-		if q.calls != before {
-			t.Errorf("tenant instance read sent %d statement(s), want none", q.calls-before)
-		}
-	})
+	for _, e := range []string{"instance", "model_recording", "call_archive_adopt"} {
+		t.Run(e+"_is_server_admin_only", func(t *testing.T) {
+			if rows := auList(ctx, t, q, store.AuditQuery{Entity: e, Limit: 10, AllTenants: true}); len(rows) != 1 {
+				t.Errorf("server-admin %s rows %d, want 1", e, len(rows))
+			}
+			before := q.calls
+			if rows := auList(ctx, t, q, store.AuditQuery{Entity: e, Limit: 10, TenantID: tA}); len(rows) != 0 {
+				t.Errorf("tenant %s rows %d, want 0 (server-admin-only entity), even with metadata.tenant_id = the reader", e, len(rows))
+			}
+			if q.calls != before {
+				t.Errorf("tenant %s read sent %d statement(s), want none", e, q.calls-before)
+			}
+		})
+	}
 	t.Run("limit_below_one_is_an_error", func(t *testing.T) {
 		for _, n := range []int{0, -1} {
 			if _, err := store.ListAudit(ctx, q, store.AuditQuery{Entity: "api_key", Limit: n, AllTenants: true}); err == nil {

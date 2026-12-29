@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
@@ -237,6 +240,35 @@ func TestInflightSweepFloorIsV49(t *testing.T) {
 	if got := r.period(); got != inflightSweepFloor {
 		t.Errorf("period with a zero interval = %v, want the floor", got)
 	}
+}
+
+// TestInflightSweepsOncePerPeriod: 1 000 requests running on 50 keys ⇒ one
+// liveness check over the 50 keys per gateway.inflight_sweep_interval, not one
+// more, not one less and none late. On the bubble's clock, which moves only
+// while the worker waits: a loaded host makes no sweep late. That a check is
+// one statement: TestInflightSweepCost.
+func TestInflightSweepsOncePerPeriod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const every = 1500 * time.Millisecond
+		start := time.Now()
+		var at []time.Duration
+		live := &fakeLive{during: func() { at = append(at, time.Since(start)) }}
+		r := newInflightRegistry(live.fn, func() time.Duration { return every }, func(string) {}, time.Now, slog.New(slog.DiscardHandler))
+		for i := range 1000 {
+			unitRegister(r, "key-"+strconv.Itoa(i%50), "consumer", "tenant", "", nil)
+		}
+		go r.Run(t.Context())
+		time.Sleep(3*every + every/2)
+		synctest.Wait()
+		if want := []time.Duration{every, 2 * every, 3 * every}; !slices.Equal(at, want) {
+			t.Errorf("checks at %v, want %v", at, want)
+		}
+		for i, ids := range live.calls {
+			if len(ids) != 50 {
+				t.Errorf("check %d asks for %d keys, want the 50 the 1 000 requests run on", i, len(ids))
+			}
+		}
+	})
 }
 
 // TestInflightRegistrationRace: a revocation signal that arrives while a

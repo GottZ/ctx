@@ -33,6 +33,7 @@ type callArchiveOffloadSpec struct {
 
 const (
 	callArchiveOffloadHelp = "data payload required: day (a UTC day, YYYY-MM-DD) and drop (false: pack the day; true: take the packed day out of the table) — unknown fields are refused"
+	callArchiveOffloadFail = "the packing failed, and the log says why. "
 	callArchiveOffloadOff  = "archive.cold_dir (CTX_ARCHIVE_COLD_DIR) is not set: this instance has no place for the call archive's files"
 )
 
@@ -72,10 +73,15 @@ func (h *ManageHandler) handleCallArchiveOffload(w http.ResponseWriter, r *http.
 	}
 	res, err := run(r.Context(), day)
 	var no *cold.Refusal
+	var stays *cold.StaysError
 	switch {
 	case errors.As(err, &no):
 		slog.Warn("manage: call-archive-offload refused", "day", spec.Day, "drop", spec.Drop, "reason", no.Reason, "request_id", RequestIDFromContext(r.Context()))
 		answer(ka, http.StatusConflict, no.Reason)
+	case errors.As(err, &stays):
+		// As internalError: the cause is for the log alone.
+		logRequestError(r.Context(), "manage: call-archive-offload failed", "day", spec.Day, "error", err, "request_id", RequestIDFromContext(r.Context()))
+		answer(ka, http.StatusInternalServerError, callArchiveOffloadFail+cold.DayStays)
 	case err != nil:
 		internalError(ka, r.Context(), "manage: call-archive-offload failed", err)
 	default:

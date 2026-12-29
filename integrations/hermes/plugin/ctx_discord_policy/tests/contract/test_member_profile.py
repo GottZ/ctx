@@ -1715,6 +1715,7 @@ OVERLAID_REQUIRED = {
     "display.credits_notices": "display:\n  credits_notices: true\n",
     "agent.disabled_toolsets": "agent:\n  disabled_toolsets: [memory]\n",
     "plugins.auto_apply": "plugins:\n  auto_apply: true\n",
+    "session_search.allow_cross_profile": "session_search:\n  allow_cross_profile: true\n",
 }
 
 

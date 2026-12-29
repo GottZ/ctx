@@ -309,6 +309,8 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 	ctx := context.Background()
 	const every = `DELETE FROM context_call_archive WHERE created_at >= '2026-12-10Z' AND created_at < '2026-12-11Z'`
 	path := func(f *packFixture, a attempt) string { return filepath.Join(f.dir, a.file()) }
+	var endThePurge func()
+	var early time.Time
 	for _, c := range []struct {
 		name          string
 		before, since func(t *testing.T, f *packFixture, a attempt)
@@ -326,6 +328,28 @@ func TestWhatAStoppedAttemptLeaves(t *testing.T) {
 				f.clear(t, scope)
 			}
 		}},
+		// It names the time it counted at, which is before the file was read.
+		{name: "a purge counted before the file was read, and deleted after",
+			before: func(t *testing.T, f *packFixture, _ attempt) { endThePurge = f.halfAPurge(t, beforeItsPass) },
+			since:  func(*testing.T, *packFixture, attempt) { endThePurge() }},
+		// It is at work as well from the moment that it takes its time (L1 of the review of #929).
+		{name: "a purge was still counting when the file was read, and deleted after",
+			before: func(t *testing.T, f *packFixture, _ attempt) { endThePurge = f.halfAPurge(t, whileItCounts) },
+			since:  func(*testing.T, *packFixture, attempt) { endThePurge() }},
+		{name: "a purge had its time and was not counting yet when the file was read, and deleted after",
+			before: func(t *testing.T, f *packFixture, _ attempt) { endThePurge = f.purgeBehindItsTime(t) },
+			since:  func(*testing.T, *packFixture, attempt) { endThePurge() }},
+		// The database was restored from a dump without the rows, and somebody has given a
+		// purge from before the file a time that is too late.
+		{name: "a purge was run again up to a time before the file was read", says: "rows_only_here=4 rows=12",
+			before: func(t *testing.T, f *packFixture, _ attempt) {
+				early = f.clock(t)
+				time.Sleep(5 * time.Millisecond)
+			},
+			since: func(t *testing.T, f *packFixture, _ attempt) {
+				f.exec(t, `DELETE FROM context_call_archive WHERE scopes = '{pk-b}'`)
+				deletions["purge of a scope"](f, t, &early)
+			}},
 		{name: "every row went without an order", says: "rows_only_here=12 rows=12",
 			since: func(t *testing.T, f *packFixture, _ attempt) { f.exec(t, every) }},
 		{name: "one row went without an order, beside an order", says: "rows_only_here=1 rows=12", since: func(t *testing.T, f *packFixture, _ attempt) {

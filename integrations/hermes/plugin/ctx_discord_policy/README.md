@@ -47,8 +47,9 @@ which are those of every profile of the Hermes root, and from no other folder of
 turns Hermes' built-in memory off there (`MEMORY.md` and `USER.md` stay out of members' system prompt), turns off
 Hermes' notices about the provider account in members' chats (`display.credits_notices`) and disables every skill of
 the profile (`skills.disabled`, and again for Discord: a member who types `/<skill>` or a skill bundle's `/<name>`
-would load it). It routes members only to a profile that passes the member-profile check below, and asks Hermes' own
-toolset resolver what a turn there would get.
+would load it). Where Hermes has the setting it also keeps Hermes' session search to the profile's own sessions
+(`session_search.allow_cross_profile: false`). It routes members only to a profile that passes the member-profile check below, and asks
+Hermes' own toolset resolver what a turn there would get.
 
 Members' text and images go to the model endpoints the member profile configures: its model, its `auxiliary.*`
 tasks (compression, vision and the like) and its fallback providers. That is the provider access the profile is
@@ -80,10 +81,14 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   without its credentials, and those stay locked in the `.env`) in `plugins.enabled`, unless it is one of the other
   plugins Hermes installs into every profile by default and `plugins.disabled` names it too (below); and a `${VAR}`
   reference
-  anywhere but as the whole value of a provider's
-  `api_key` or `base_url` or in `extra_headers` (Hermes replaces it with a value of the `.env` when it loads the
-  file: the check could not see the value Hermes uses, and free text such as a system prompt would hand a
-  credential to the model);
+  anywhere but as the whole value of the
+  `api_key` or `base_url` or in the `extra_headers` (one text, or a mapping of header names to values; an item of
+  a list is no header) of a provider's entry (`model`, `providers.<name>`, `auxiliary.<task>`,
+  `tts.openai`, ...; a key of that name in a mapping at another setting is none, also at one beside the entries of its
+  section such as `image_gen.model`; an item of a list is an entry in `custom_providers`, `fallback_providers`,
+  `fallback_model` and a task's `fallback_chain` only, and a named block is none there) (Hermes replaces it with a
+  value of the `.env` when it loads the file: the check could not see the value Hermes uses, and free text such as a
+  system prompt would hand a credential to the model);
 - **the same holds for the configuration as Hermes loads it**: the administrator's managed overlay
   (`HERMES_MANAGED_DIR`, else `/etc/hermes`) laid over every key, `${VAR}` references expanded; a finding only
   there is named by path and reason, never by value;
@@ -109,12 +114,16 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `skills.config` itself, the speech providers' blocks): Hermes reads a switch such as `voice.grok_live.discord` with
   `bool()` or its truthy-value test, so `{enabled: false}` there is on, and the keys of a mapping where it expects a
   list, a command or a skill's variable can be what it runs or puts into the turn;
-- **the values the plugin writes are there** (above), and nothing allows them away;
+- **the values the plugin writes are there** (above), and nothing allows them away. One of them,
+  `session_search.allow_cross_profile: false`, is asked for only where the running Hermes has that setting (its main branch since
+  2026-12-28): after an update to such a Hermes the profile fails until the next Apply has written it, or you have
+  (`hermes -p <profile> config set session_search.allow_cross_profile false`, also before the update);
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each. An empty value
   (`null`, `""`, `[]`, `{}`) counts there like any other: Hermes puts it in place of the key's default (it ignores only
   `null` over a block of settings, and `{}` changes nothing in one). At a key the list leaves to you on purpose an empty
-  value passes where it leaves Hermes' own default standing. A block whose keys the list reads one by one (`agent`,
+  value passes where it leaves Hermes' own default standing. A mapping with a key in it is no empty value there, also where
+  the key holds nothing, unless the default is a block of settings, whose keys are looked at one by one. A block whose keys the list reads one by one (`agent`,
   `stt`, `stt.openai`, `voice.grok_live`, ...) may only be a block of settings, `{}` or `null`: any other value there
   takes the place of all its defaults, and no entry opens it;
 - **the blocks of Hermes' own speech providers are read key by key**: what chooses model, voice, language and quality,
@@ -122,7 +131,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   in place of the provider's, where the audio members send, or the text of a spoken answer, and the profile's key go
   (`stt.<provider>.base_url`, `tts.<provider>.base_url`, `tts.xai.streaming_url`, `tts.elevenlabs.wss_url`), and a file
   or folder of the host (`tts.gemini.persona_prompt_file`, `tts.neutts.ref_audio`, `tts.neutts.ref_text`,
-  `tts.piper.voices_dir`). In the `.env` a name Hermes files as a model provider's endpoint (`GEMINI_BASE_URL`,
+  `tts.piper.voices_dir`), and the text that can stand in place of the first of these files (`tts.gemini.style`; empty, it
+  passes). In the `.env` a name Hermes files as a model provider's endpoint (`GEMINI_BASE_URL`,
   `DEEPINFRA_BASE_URL`, `XAI_BASE_URL`) passes as before (below), also where Hermes' speech code reads it too;
 - **its model provider is one that answers there**: since Hermes 1.0.0 Google (`gemini`, `google`, ...) is a plugin
   Hermes installs into every new profile, and no plugin that brings a model provider runs in a member profile (below),
@@ -485,6 +495,7 @@ operator action runs.
 | | `memory.memory_enabled: false`, `memory.user_profile_enabled: false` | the profile's `MEMORY.md` and `USER.md` stay out of members' system prompt |
 | | `display.credits_notices: false` | Hermes' notices about the provider account (with a Nous provider: credits used of the cap, a spent grant, depletion) are not sent into members' chats |
 | | `plugins.auto_apply: false` | Hermes does not update the profile's plugins by itself: without the key, Hermes 1.0.4 and newer apply each update the gateway's daily check finds for the profile and load the new code into the running gateway. Update the member profile's plugins yourself (`hermes -p <profile> plugins update ctx_discord_policy`, in the order the upgrade notes give) |
+| | `session_search.allow_cross_profile: false` | only where Hermes has the setting (its main branch since 2026-12-28): its session search reads no other profile's sessions from the member profile, and none of the member profile's from another, your own profile included. Members' turns have no session search either way |
 | | `skills.disabled`, `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` or a skill bundle's `/<name>` would load it; only the first list stops Hermes' own skill `hermes-agent`) |
 | | `agent.disabled_toolsets` | every toolset Hermes could give a member's Discord turn but the plugin's own: the toolsets Hermes knows and what its resolver adds for the profile (`x_search` with xAI credentials, other plugins' toolsets, newly shipped ones), computed anew on every apply; your own entries stay |
 | | `plugins.disabled` | every plugin Hermes' default installer put into the profile that is not a quiet platform plugin (since Hermes 1.0.0 the Google model provider `google` and Hermes Mobile `hermes-mobile-app-connector`, which a new profile gets installed and enabled): Hermes' disable wins over `plugins.enabled`, so none of their code runs for members' turns. Hermes keeps them in `plugins.enabled` and `hermes doctor` notes that both lists name them: in a member profile, do not follow its advice to enable them. A member profile whose model runs through `google` (Gemini since Hermes 1.0.0) then gets no answer from it: give member profiles another provider. Your own entries stay |
@@ -1623,8 +1634,9 @@ Tested on Linux only.
   a picture is made smaller in a process of its own. Should a later Hermes no longer call these two, the plugin's test suite fails,
   but a second Hermes that runs does not say so yet. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
   `pre_llm_call`, `pre_tool_call` and `transform_llm_output` (each profile's copy all four; Hermes asks the plugins
-  of the profile a message is routed to), in every profile but the default one also the `llm_request` middleware and the hook
-  `post_api_request` (next point), the tool `policy_channel_history`
+  of the profile a message is routed to), in every profile but the default one also the `llm_request` middleware and the hooks
+  `pre_api_request` and `post_api_request` (next points), in the profiles whose answers it holds until they are whole (a member
+  profile's) also the hook `on_stream_end`, which only listens, the tool `policy_channel_history`
   (on Hermes 0.23.2 and 0.23.5, whose `register_tool` has no `default_platforms`, only in a profile whose Discord
   toolsets name it), a CLI command, a Discord platform handler and read-only RPC methods. The platform handler works
   on the discord.py client Hermes hands it, no Hermes object: `/policy` on the bot's command tree with its buttons
@@ -1648,15 +1660,35 @@ Tested on Linux only.
   system prompt of every profile, whether its turns have a tool for them or not, with what it knows about them and your note. A
   member's turn has no such tool and cannot reach them; the loaded plugin also takes that section, and the one about the computer
   you use Hermes Desktop on, out of the system text of each request a member's turn sends to the model (`llm_request`, Hermes' own
-  middleware for plugins). It goes by Hermes' headings; where you opened a machine and there is no such heading, it takes out every
-  paragraph that names the machine by your note or by two of its names, and says so in the log once (that would be a paragraph of
-  the profile's own `SOUL.md` as well). Hermes sends a few requests past that middleware: the summary it asks for when a turn
-  used up its rounds, and those of a mixture-of-agents model. While a machine is opened, a member gets an answer only
-  where it is, word for word, what the model said to a request the plugin saw; otherwise a note to try again. That meets such a
-  summary, every answer of a mixture of agents (leave `display.show_reasoning` off there), an answer cut off several times
-  over, and Hermes' own messages about a failed provider. Your own turns, other platforms' turns and what Hermes
-  stores of a session stay as they are. `check-profile` says when a machine is opened. The kind of system the gateway runs on
-  and the paths of its folders stay in the prompt, as with every Hermes.
+  middleware for plugins). A section goes up to the next heading or the end of its list. While a machine is opened, every other
+  paragraph that names it by your note, by its user and host or by two different names goes as well, also one of the profile's own
+  `SOUL.md` (the log says so once), and so does a text of the profile under one of the headings `## Connected machines` and
+  `## User's computer`. While none is opened, the profile's own texts stay. The kind of system the gateway runs on and the paths
+  of its folders stay in the prompt, as with every Hermes.
+- **The gateway's home channels are not told to members.** The loaded plugin keeps them, the other platforms of the gateway and
+  the targets of scheduled tasks out of each request a member's turn sends to the model. The server, the channel and its topic and
+  the member's name stay.
+- **Beside a machine, a home channel or another platform an answer goes out only if the plugin had every request of its turn.**
+  That is so while a machine is opened to the agent, the gateway has a home channel on any platform, or a platform beside
+  Discord is connected; `check-profile` says for a member profile whether it is so, and why (by the files, not by the
+  running gateway). The answer has to be, word for word, what the model said to one of the requests, or the pieces of a
+  long one, and goes out as that text came back, new lines and indentation included (where two pieces of a long one meet the
+  plugin has them from `on_stream_end`: with a provider that does not stream, or with `model.streaming: false`, one new line
+  stands there, or the white space the second one begins with; where the model wrote none, the two meet as in Hermes' answer,
+  with one new line or with nothing in between, and a text the second one repeats from the end of the first stands there once
+  where it does so in Hermes' answer); otherwise the member gets a note to
+  try again ("This answer could not be completed. ..."), and the log says why. The note comes instead of
+  - the summary at the end of a turn that used up its rounds (`agent.max_turns`),
+  - every answer of a mixture of agents,
+  - an answer cut off several times over,
+  - Hermes' own messages: about a failed provider, about an empty answer, and that it stopped after many equal tool calls.
+
+  A turn that is interrupted while the model is asked, as by a restart of the gateway, gets no note: it ends with one
+  fixed text, and nothing is sent for it. The same holds in a turn that is resumed after a restart before the first
+  message came in. Leave `display.show_reasoning` off in a member profile: the plugin cannot withhold what it shows. Your
+  own turns, other platforms' turns and what Hermes stores of a session stay as they are. `check-profile` also names
+  opened machines, `display.show_reasoning`, a mixture of agents, and prompt texts set in the gateway's environment. None
+  of them makes a profile fail.
 - **Guidance and linked content are data.** A server's guidance and quoted messages are marked and quoted in the
   turn; they cannot open tools or change who is an operator. Linked messages, the recent messages of mentioned
   channels (at most two) and an earlier media message pointed at (`^`) are read with the rights of the person
@@ -1691,7 +1723,9 @@ Tested on Linux only.
   gateway's own record `gateway_state.json`, whether a process holds its `gateway.lock` (`gateway.status`) and whether its
   `gateway.pid` is there; the `config.yaml` of
   member and operators' profiles; the machines Hermes knows (`gateway-connections.json` and `gateway-connection-notes.json` in
-  the Hermes root), to find their names in a member's prompt, never shown;
+  the Hermes root) and the home channels of the running gateway (from the gateway Hermes hands to `pre_gateway_dispatch`), to
+  find their names in a member's prompt, never shown; for `check-profile` the gateway's configuration as Hermes loads it, with
+  what the default profile's `.env` sets: only the names of the platforms that are connected or have a home channel are shown;
   the names a member profile's `.env` and `.op.env` set (Hermes' `agent.secret_scope.load_env_file` and, for the process
   environment, `hermes_cli.env_loader._parse_dotenv_file`, the only readers that open the file: the plugin itself looks
   at its type, size and access only; the values stay in memory, only names are shown), the same of the administrator's
@@ -1712,7 +1746,7 @@ Tested on Linux only.
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Thirty-four names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Thirty-five names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -1767,6 +1801,8 @@ Tested on Linux only.
     `.env` or a secret source), and `hermes_cli.managed_scope.get_managed_dir` with
     `hermes_cli.managed_scope._DEFAULT_MANAGED_DIR` (where the administrator's files are);
   - which gateway serves no bot: `gateway.run_sessions_only.running_gateway_is_sessions_only`;
+  - to compare a member's answer with what came back in its turn (above): `agent.agent_runtime_helpers.strip_think_blocks`
+    (what of a text the model wrote is sent); where it cannot be asked, the text counts as it is;
   - `hermes_cli.plugins._resolve_hook_callback_timeout` (how long Hermes waits for a hook), and
     `hermes_cli.plugins.discover_plugins` with `hermes_cli.plugins.get_plugin_manager` (a member profile's plugins, loaded in
     the checker's process with the call Hermes' gateway makes);
@@ -1871,6 +1907,11 @@ Tested on Linux only.
 | latest three releases | daily | a security or infrastructure finding turns the run red |
 | v1.0.6 | on every change | a release pinned in the workflow; the newest ones are in the daily run |
 | v0.23.2 | on every change | oldest supported version |
+
+**A line in the log you can ignore.** Hermes before 1.1.0 writes, as it loads the plugin in a profile, `Plugin
+ctx_discord_policy: unknown manifest field(s) ignored: provides_middleware (newer manifest schema or typo; plugin still loads)`.
+The field names what the plugin registers for the requests of members' turns. What it names works with the line as without it, and
+the contract suite holds that on every Hermes above.
 
 ## License
 

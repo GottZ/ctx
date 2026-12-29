@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -17,9 +20,32 @@ import (
 type callArchiveClearSpec struct {
 	TenantID string `json:"tenant_id"`
 	Scope    string `json:"scope"`
+	// AsOf: only rows that were there at that time. A clear that is run again on a
+	// database restored from a dump names the as_of of the first one's answer.
+	AsOf givenTime `json:"as_of"`
 }
 
-const callArchiveClearHelp = "data payload required: exactly one of tenant_id (uuid) and scope — unknown fields are refused"
+// givenTime is a time that a deletion may be given. nil: the field is not there, and the
+// deletion goes up to now. So null is refused: a script that has no value would else
+// delete what it was to spare.
+type givenTime struct{ at *time.Time }
+
+func (g *givenTime) UnmarshalJSON(raw []byte) error {
+	var at *time.Time
+	if err := json.Unmarshal(raw, &at); err != nil {
+		return err
+	}
+	if at == nil {
+		return errors.New("null is no time")
+	}
+	g.at = at
+	return nil
+}
+
+const (
+	callArchiveClearHelp = "data payload required: exactly one of tenant_id (uuid) and scope; optional as_of (RFC 3339, never null: only rows that were there at that time) — unknown fields are refused"
+	asOfAhead            = "as_of must not be in the future"
+)
 
 // handleCallArchiveClear is `manage call-archive-clear`: it deletes every
 // call archive row (migration 204) that names one of a tenant's scopes, or
@@ -45,7 +71,7 @@ func (h *ManageHandler) handleCallArchiveClear(w http.ResponseWriter, r *http.Re
 	notFound := func(what string) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": what + " not found"})
 	}
-	clearing := store.ArchiveClear{Stamp: auditStamp(r, ar)}
+	clearing := store.ArchiveClear{Stamp: auditStamp(r, ar), AsOf: spec.AsOf.at}
 	switch {
 	case spec.TenantID != "":
 		id, err := uuid.Parse(spec.TenantID)
@@ -82,12 +108,26 @@ func (h *ManageHandler) handleCallArchiveClear(w http.ResponseWriter, r *http.Re
 		clearing.Scopes = []string{spec.Scope}
 	}
 	cleared, err := store.ClearCallArchive(ctx, h.pool, clearing)
+	if errors.Is(err, store.ErrAsOfAhead) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": asOfAhead})
+		return
+	}
 	if err != nil {
 		internalError(w, ctx, "manage: call-archive-clear failed", err)
 		return
 	}
-	slog.Info("manage: call archive cleared", "rows", cleared.Rows, "scopes", len(clearing.Scopes),
-		"request_id", RequestIDFromContext(ctx))
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "action": "call-archive-clear", "scopes": clearing.Scopes,
-		"deleted": cleared.Rows, "cold_archives": cleared.ColdArchives})
+	body := map[string]any{"success": true, "action": "call-archive-clear", "scopes": clearing.Scopes,
+		"deleted": cleared.Rows, "cold_archives": cleared.ColdArchives}
+	if !cleared.AsOf.IsZero() {
+		body["as_of"] = cleared.AsOf
+	}
+	// The names and the time as well: a clear that ran after a dump was taken has to be
+	// run again after a restore, and then the log is all that knows of it.
+	about := []any{"rows", cleared.Rows, "scopes", clearing.Scopes, "tenant_id", clearing.TenantID, "as_of", cleared.AsOf, "request_id", RequestIDFromContext(ctx)}
+	if spec.AsOf.at != nil {
+		body["left_by_as_of"] = cleared.LeftByAsOf
+		about = append(about, "left_by_as_of", cleared.LeftByAsOf)
+	}
+	slog.Info("manage: call archive cleared", about...)
+	writeJSON(w, http.StatusOK, body)
 }

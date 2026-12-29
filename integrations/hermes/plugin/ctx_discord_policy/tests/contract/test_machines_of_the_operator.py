@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from fakes.hermes_homes import gateway_says
 
 from contract.test_member_profile import _fake_llm, _member_source, _session_agent, _session_store, _test_home, _turn_tools
 from contract.test_member_profile_reach import _home, _member_agent
@@ -42,8 +43,9 @@ def _loaded(hermes, tmp_path, monkeypatch):
     return w
 
 
-def _asked(w, home, srv, *, text="which machines do you know?", rounds=None, member=True):
-    """``(what the turn answered, the prompt Hermes built, what the model was sent)`` of one Discord turn in ``home``."""
+def _asked(w, home, srv, *, text="which machines do you know?", rounds=None, member=True, context=None, during=None):
+    """``(what the turn answered, the prompt Hermes built, what the model was sent)`` of one Discord turn in ``home``;
+    ``context``: what the gateway tells the turn beside its prompt; ``during``: a list the agent is put into."""
     from gateway.run import _profile_runtime_scope
     from gateway.session_context import clear_session_vars, set_session_vars
 
@@ -54,6 +56,10 @@ def _asked(w, home, srv, *, text="which machines do you know?", rounds=None, mem
     else:
         store, kwargs = _session_store(home, create=True)
         agent = _session_agent(home, srv, kwargs)
+    gateway_says(w.runner)                                               # (the plugin was loaded anew for the turn's tools)
+    agent.ephemeral_system_prompt = context
+    if during is not None:
+        during.append(agent)
     if rounds:
         agent.max_iterations = rounds
         agent.iteration_budget.max_total = rounds
@@ -104,16 +110,33 @@ def test_red_hermes_tells_every_agent_about_the_operators_machines(hermes, tmp_p
         from dsp.turn import machines
 
         assert set(machines.HEADINGS) == {user_device_prompt.CONNECTED_MACHINES_HEADER, user_device_prompt.USER_DEVICE_HEADER}
+        # by this the plugin tells the section of a machine since closed from a text of the profile under the same heading
+        section = user_device_prompt.connected_machines_block((MACHINE,))
+        assert machines.TOOLS in section and "\n\n" not in section and machines.LISTED.search(section), section
+        assert machines.TOOLS in (hermes.src / "agent" / "user_device_prompt.py").read_text().split("def user_device_block")[1]\
+            .split("\ndef ")[0]
 
 
-@pytest.mark.parametrize("heading", ["as_hermes_writes_it", "under_another_name"])
-def test_a_members_turn_is_told_of_no_machine_and_nothing_else_of_the_operators(hermes, tmp_path, monkeypatch, heading):
+WRITTEN = {                                                                # how Hermes writes the section, or might one day
+    "as_hermes_writes_it": lambda text: text,
+    "under_another_name": lambda text: text.replace("## Connected machines", "## Hosts within reach"),
+    "an_empty_line_behind_the_heading": lambda text: text.replace("\n", "\n\n", 1),
+    "an_empty_line_before_the_machines": lambda text: text.replace("\n- ", "\n\n- ", 1),
+    "an_empty_line_everywhere": lambda text: text.replace("\n", "\n\n"),
+}
+
+
+@pytest.mark.parametrize("written", WRITTEN)
+def test_a_members_turn_is_told_of_no_machine_and_nothing_else_of_the_operators(hermes, tmp_path, monkeypatch, written):
     """Nothing of what lies in the Hermes root or belongs to the default profile is in any request of the turn, the machine
-    also not where Hermes names the section another way; all the rest of the prompt is as Hermes built it."""
+    also not where Hermes writes the section another way; all the rest of the prompt is as Hermes built it."""
     w = _loaded(hermes, tmp_path, monkeypatch)
     _open_a_machine(w.root)
-    if _tells(hermes) and heading == "under_another_name":
-        monkeypatch.setattr("agent.user_device_prompt.CONNECTED_MACHINES_HEADER", "## Hosts within reach")
+    if _tells(hermes):
+        from agent import user_device_prompt
+
+        block = user_device_prompt.connected_machines_block
+        monkeypatch.setattr(user_device_prompt, "connected_machines_block", lambda machines: WRITTEN[written](block(machines)))
     (w.root / "memories").mkdir(exist_ok=True)
     for name in ("SOUL.md", "AGENTS.md", ".hermes.md", "memories/MEMORY.md", "memories/USER.md"):
         (w.root / name).write_text(f"CANARY of the root's {name}\n", encoding="utf-8")
@@ -131,9 +154,68 @@ def test_a_members_turn_is_told_of_no_machine_and_nothing_else_of_the_operators(
     assert said not in (hooks.TURN_REFUSED, hooks.HOST_CONTENT_REFUSED, hooks.ANSWER_WITHHELD), said
     sent, built = _system(bodies[0]).split("\n\n"), prompt.split("\n\n")
     gone = [part for part in built if part not in sent]
-    assert [part for part in built if part in sent] == sent and len(gone) == int(_tells(hermes)), gone
-    if _tells(hermes):
-        assert not _named(sent) and "build.example.org" in gone[0]
+    assert [part for part in built if part in sent] == sent and bool(gone) == _tells(hermes), gone
+    assert not _tells(hermes) or not _named(sent) and "build.example.org" in "".join(gone)
+    if _tells(hermes):                                                   # the section, and nothing of what stands around it
+        assert "\n\n".join(gone) == WRITTEN[written](block(user_device_prompt.agent_machines(None))), gone
+
+
+CHANGES = {                                                                # a Hermes that no longer does one of these
+    "asks_the_middleware": lambda patch: patch.setattr("hermes_cli.middleware.LLM_REQUEST_MIDDLEWARE", "model_request"),
+    "sends_what_the_middleware_gave_back": lambda patch: _gives_up_on_the_middleware(patch),
+    "tells_of_a_request": lambda patch: _calls_no_more(patch, "pre_api_request"),
+    "tells_of_an_answer": lambda patch: _calls_no_more(patch, "post_api_request"),
+}
+
+
+def _gives_up_on_the_middleware(patch) -> None:
+    """The chain fails when the plugin has had its part; Hermes logs it and sends the request as it built it."""
+    from hermes_cli import middleware
+
+    chain = middleware._apply_request_chain
+
+    def failing(*args, **kwargs):
+        chain(*args, **kwargs)
+        raise RuntimeError("synthetic")
+    patch.setattr(middleware, "_apply_request_chain", failing)
+
+
+def _calls_no_more(patch, name: str) -> None:
+    from hermes_cli import lifecycle
+
+    has_hook = lifecycle.has_hook
+    patch.setattr(lifecycle, "has_hook", lambda hook, *args, **kwargs: hook != name and has_hook(hook, *args, **kwargs))
+
+
+@pytest.mark.parametrize("machine", [True, False])
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_hermes_that_stops_asking_or_telling_the_plugin_gets_no_answer_out(hermes, tmp_path, monkeypatch, change, machine):
+    """The model says what it was told, so what is sent would name the machine. Without one the answer goes out as before."""
+    w = _loaded(hermes, tmp_path, monkeypatch)
+    if machine:
+        _open_a_machine(w.root)
+    CHANGES[change](monkeypatch)
+    fake = _fake_llm(hermes, monkeypatch)
+
+    def answer(request):
+        return fake.Text(f"I know {_named([request['body'] if 'body' in request else request])}.")
+    with fake.FakeLLMServer(answer, aux=answer) as srv:
+        said, _prompt, bodies = _asked(w, _home(w), srv)
+    from dsp.policy import hooks
+    assert said == (hooks.ANSWER_WITHHELD if machine else "I know []."), said
+    if change in ("asks_the_middleware", "sends_what_the_middleware_gave_back"):
+        assert bool(_named(bodies)) == (machine and _tells(hermes))          # the reason: the section went out
+
+
+@pytest.mark.parametrize("raw", ["hello there.\n<think>and then", "<REASONING>x</REASONING>hello there.", "thoughts</think>hello there.",
+                                 'hello there. <tool_call>{"name": "x"}</tool_call>', "hello there."])
+def test_what_hermes_cleans_out_of_a_text_does_not_hold_the_answer_back(hermes, tmp_path, monkeypatch, raw):
+    w = _loaded(hermes, tmp_path, monkeypatch)
+    _open_a_machine(w.root)
+    fake = _fake_llm(hermes, monkeypatch)
+    with fake.FakeLLMServer(lambda _request: fake.Text(raw), aux=lambda _request: fake.Text("title")) as srv:
+        said, _prompt, _bodies = _asked(w, _home(w), srv)
+    assert "hello there." in said and "<" not in said, said
 
 
 GOES_ON = "I found the first part of it. Let me now read the rest of the channel."      # Hermes asks on after such a text

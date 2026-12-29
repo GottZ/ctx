@@ -184,7 +184,7 @@ func TestParseTemporalResponse_DiscardsHallucinatedWeights(t *testing.T) {
 	raw := `{"dates":[{"ref":"am dienstag","date":"2026-06-30","end":null,"dir":"past"}],` +
 		`"query":"was war am dienstag","dimension_weights":{"year":1.0,"weekday":3.5}}`
 
-	res, err := parseTemporalResponse(raw, "was war am dienstag")
+	res, err := parseTemporalResponse(raw, "was war am dienstag", parserDay)
 	if err != nil {
 		t.Fatalf("parseTemporalResponse: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestParseTemporalResponse_DiscardsHallucinatedWeights(t *testing.T) {
 // empty-dates→nil contract that NormalizeTemporal callers rely on.
 func TestParseTemporalResponse_Contract(t *testing.T) {
 	fenced := "```json\n{\"dates\":[{\"ref\":\"im märz\",\"date\":\"2026-03-15\",\"end\":null,\"dir\":\"past\"}],\"query\":\"q\"}\n```"
-	res, err := parseTemporalResponse(fenced, "entscheidungen im märz")
+	res, err := parseTemporalResponse(fenced, "entscheidungen im märz", parserDay)
 	if err != nil || res == nil {
 		t.Fatalf("fenced parse failed: res=%v err=%v", res, err)
 	}
@@ -214,12 +214,12 @@ func TestParseTemporalResponse_Contract(t *testing.T) {
 		t.Fatalf("fenced parse: weights = %v, want month:0.5", res.DimensionWeights)
 	}
 
-	res, err = parseTemporalResponse(`{"dates":[],"query":"q"}`, "q")
+	res, err = parseTemporalResponse(`{"dates":[],"query":"q"}`, "q", parserDay)
 	if err != nil || res != nil {
 		t.Fatalf("empty dates: want (nil, nil), got (%v, %v)", res, err)
 	}
 
-	if _, err := parseTemporalResponse(`not json`, "q"); err == nil {
+	if _, err := parseTemporalResponse(`not json`, "q", parserDay); err == nil {
 		t.Fatal("invalid JSON: want error")
 	}
 }

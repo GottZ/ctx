@@ -237,6 +237,7 @@ def _hermes_loads(monkeypatch, overlay) -> None:
     """Hermes is there (the check reads the configuration as Hermes loads it) and lays ``overlay`` over the member
     profile's file; its resolver and skill finder agree with the prepared profile."""
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "default_config", dict)
     monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
     monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, **overlay})

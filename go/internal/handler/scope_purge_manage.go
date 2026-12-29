@@ -29,9 +29,13 @@ type purgeSpec struct {
 	// whose read timeout only bytes reset. The first space commits the 200; a
 	// refusal after it is that 200 with success:false in the body.
 	Keepalive bool `json:"keepalive"`
+	// AsOf: only what was created by then. A purge that is run again on a database
+	// restored from a dump names the as_of of the first one's answer, in the dry run
+	// and in the run.
+	AsOf givenTime `json:"as_of"`
 }
 
-const purgeSpecHelp = "data payload required: scope; optional tags, category, created_before, created_after (RFC 3339), archived_only, confirm_blocks, keepalive — unknown fields are refused"
+const purgeSpecHelp = "data payload required: scope; optional tags, category, created_before, created_after (RFC 3339), archived_only, confirm_blocks, keepalive, as_of (RFC 3339, never null: only what was created by then) — unknown fields are refused"
 
 // handlePurge is `manage purge`: the hard delete of block data inside one
 // scope (store.PurgeScope). Tier tierTenantAdmin; the per-scope check is the
@@ -85,8 +89,12 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 		Filter:        filter,
 		ConfirmBlocks: spec.ConfirmBlocks,
 		Stamp:         auditStamp(r, ar),
+		AsOf:          spec.AsOf.at,
 	})
 	switch {
+	case errors.Is(err, store.ErrAsOfAhead):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": asOfAhead})
+		return
 	case errors.Is(err, store.ErrPurgeScopeInvalid):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "scope must be a non-empty scope outside the '_' system namespace"})
 		return
@@ -119,14 +127,21 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 		"dry_run": res.DryRun, "as_of": res.AsOf, "counted": res.Counted,
 		"cold_archives": res.ColdArchives,
 	}
+	if spec.AsOf.at != nil {
+		body["left_by_as_of"] = res.LeftByAsOf
+	}
 	if res.DryRun {
 		body["confirm_blocks"] = res.Counted.Blocks
 	} else {
 		body["deleted"] = res.Deleted
-		slog.Info("manage: scope purged", "scope", spec.Scope, "blocks", res.Deleted.Blocks,
+		about := []any{"scope", spec.Scope, "blocks", res.Deleted.Blocks,
 			"dream_links", res.Deleted.DreamLinks, "blobs", res.Deleted.Blobs,
-			"call_archive", res.Deleted.CallArchive,
-			"api_key_id", ar.ApiKeyID, "request_id", reqID)
+			"call_archive", res.Deleted.CallArchive, "filter", filter, "as_of", res.AsOf,
+			"api_key_id", ar.ApiKeyID, "request_id", reqID}
+		if spec.AsOf.at != nil {
+			about = append(about, "left_by_as_of", res.LeftByAsOf)
+		}
+		slog.Info("manage: scope purged", about...)
 	}
 	writeJSON(w, http.StatusOK, body)
 }

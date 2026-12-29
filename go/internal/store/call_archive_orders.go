@@ -28,6 +28,10 @@ const (
 // ArchiveRow is what an order goes by in a row of a file.
 type ArchiveRow struct {
 	At time.Time // created_at
+	// Written is when the row was written, by its id (uuidv7, to the millisecond, never
+	// late); zero: the id does not say. A call that takes minutes, or a row that waited
+	// for a lock, is written long after At.
+	Written time.Time
 	// CallStart is when its call began (archiveCallStart).
 	CallStart time.Time
 	Scopes    []string
@@ -50,9 +54,11 @@ type ArchiveOrder struct {
 // takesScopes is pruneCallArchiveSQL and clearCallArchiveSQL: a row that names a
 // scope of the order. In the table the scope had to be the tenant's still; in a
 // file it had to be the tenant's, or nobody's, when the file was written. AsOf
-// stands for what the pass has seen in the table.
+// stands for what the pass has seen in the table: a row that was written later was not
+// there, whenever its call began. (A file that the order named when it was given has no
+// such row. One that is adopted can, and the order then is one that was given a time.)
 func (o *ArchiveOrder) takesScopes(r ArchiveRow) bool {
-	return !r.At.After(o.AsOf) && o.names(r)
+	return !r.At.After(o.AsOf) && !r.Written.After(o.AsOf) && o.names(r)
 }
 
 // takesScopesWithoutBlocks is purgeCallArchiveSQL for a whole scope: a row that
@@ -136,14 +142,28 @@ func OpenArchiveOrders(ctx context.Context, q pgxdb.Querier, archive string, gen
 	return readArchiveOrders(ctx, q, openOrders, `g.applied OR u.id IN (SELECT unnest(c.block_ids) FROM context_call_archive_cold c WHERE c.id = $1::uuid)`, archive, generation)
 }
 
-// ArchiveOrdersSince reads the orders that were given after since, for rows of a
-// file that no order can name because the catalog never had it as published. The file
-// was read from the table by since, so the rows that such an order takes were there for
-// it to delete. An older one says nothing of them, whatever its words are: they were in
-// the table after it, or it ran while they were read. blocks are those that the rows
-// show.
-func ArchiveOrdersSince(ctx context.Context, q pgxdb.Querier, since time.Time, blocks []uuid.UUID) (*ArchiveOrders, error) {
-	return readArchiveOrders(ctx, q, `(SELECT * FROM context_call_archive_erasures WHERE created_at > $1 AND (covers <> 'blocks' OR block_ids && $2::uuid[])) e`, `u.id = ANY($2::uuid[])`, since, blocks)
+// ArchiveOrdersSince reads the orders that take rows of the file of archive, which the
+// catalog need not have as published, so that no order could name it. The rows of the file
+// were read from the table since then, and three kinds of orders deleted some of them:
+//
+//   - one that was given after since, for a time after it: what it takes was there for it
+//   - one that was given after since by a deletion that was at work by then, which its id
+//     says. A purge of a whole scope names the time it counted at
+//     and gives its order when its blocks are gone, so a file that was read meanwhile lies
+//     between the two
+//   - one that names the file in the catalog, whatever its times are: it deleted beside it
+//
+// Any other says nothing of the rows, whatever its words are. An older one ran before they
+// were read, or began to: a clear of many batches gives its order in the first, and what a
+// later one deletes of a file that no order names stays in doubt. One that was given now for a time before since is a deletion that is run
+// again: the first run left these rows, or its time is wrong, or it was at work when they
+// were read. Nothing tells which, and whoever took the rows for it could lose the only
+// copy. blocks are those that the rows show.
+func ArchiveOrdersSince(ctx context.Context, q pgxdb.Querier, archive string, since time.Time, blocks []uuid.UUID) (*ArchiveOrders, error) {
+	return readArchiveOrders(ctx, q, `(SELECT o.* FROM context_call_archive_erasures o
+	   WHERE (o.created_at > $1 AND (o.as_of > $1 OR uuid_extract_timestamp(o.deletion_id) <= $1)
+	      OR EXISTS (SELECT 1 FROM context_call_archive_erasure_targets g WHERE g.erasure_id = o.id AND g.archive_id = $3::uuid))
+	     AND (o.covers <> 'blocks' OR o.block_ids && $2::uuid[])) e`, `u.id = ANY($2::uuid[])`, since, blocks, archive)
 }
 
 // readArchiveOrders reads the orders e of from, and of the blocks u that they name

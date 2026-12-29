@@ -24,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/rows"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/provenance"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // pageRows is the page of step 2, the export's.
@@ -86,13 +87,21 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 	res, err := r.pack(ctx)
 	var no *Refusal
 	if owed && errors.As(err, &no) {
-		err = fmt.Errorf("%w. %s", err, dayStays)
+		err = fmt.Errorf("%w. %s", err, DayStays)
 	}
 	return res, err
 }
 
-// dayStays is what holds of a day that is owed a file.
-const dayStays = "The day stays in the table until a file of it has been checked, whatever archive.retention_days and archive.max_bytes say"
+// DayStays is what holds of a day that is owed a file.
+const DayStays = "The day stays in the table until a file of it has been checked, whatever archive.retention_days and archive.max_bytes say"
+
+// StaysError is why the packing of a day that is owed a file has failed. A Refusal says that
+// the day stays itself. (It holds as well when the file was published and only the word of it
+// is lost: the drop checks it.)
+type StaysError struct{ Err error }
+
+func (e *StaysError) Error() string { return e.Err.Error() + ". " + DayStays }
+func (e *StaysError) Unwrap() error { return e.Err }
 
 // owe enters the UTC day that begins at day in the catalog as one that is owed a file, and
 // says whether it is owed one now. It comes before everything that a packing can hang at,
@@ -103,7 +112,9 @@ const dayStays = "The day stays in the table until a file of it has been checked
 // if the day has no row any more, with its chunk (record, dropEmpty).
 //
 // A day that is no day to pack is owed nothing: one that is not over, or is not one chunk
-// of the table (chunk says so), and one that the catalog has a file of.
+// of the table (chunk says so), and one that the catalog has a file of. One without a row
+// is owed nothing either, and is entered all the same: a row of it can still be on its way,
+// which nobody could tell afterwards from one that nobody wanted packed.
 //
 // A janitor that is about to drop the day has or waits for the lock of its chunk, and
 // closes the catalog to writers then for a last look into it (record, dropUnpacked). So
@@ -149,7 +160,7 @@ func (r *run) pack(ctx context.Context) (*Result, error) {
 	}
 	// Then what the catalog and the table say: a packed day is answered whatever
 	// became of its rows or of the directory, and one that is no day to pack leaves no
-	// trace in either.
+	// trace in the directory.
 	if have, err := r.published(ctx); err != nil || have != nil {
 		if leftErr != nil {
 			slog.Warn("call archive: what a stopped packing attempt left is still there", "error", leftErr)
@@ -428,8 +439,12 @@ const (
 // the publication, its files go again, and its catalog row makes room for one that
 // says that the day is owed a file.
 func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
-	a := attempt{archive: newID(), id: newID(), start: r.start, part: 1, generation: 1}
 	stats = &RunStats{}
+	archive, err := store.ClockID(ctx, r.Pool) // its time is when the file was begun
+	if err != nil {
+		return stats, fmt.Errorf("call archive: enter the attempt: %w", err)
+	}
+	a := attempt{archive: archive, id: newID(), start: r.start, part: 1, generation: 1}
 	defer func() {
 		if err == nil {
 			return

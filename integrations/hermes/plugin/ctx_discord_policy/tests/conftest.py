@@ -42,6 +42,16 @@ def _isolated_hermes_home(request, monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_home_channels(request, monkeypatch):
+    """Until a gateway says which home channels it has, the plugin takes it that there are some: a unit test that is not about
+    them runs beside one that has none."""
+    if "contract" not in Path(str(request.node.path)).parts:
+        from dsp.turn import homes
+
+        monkeypatch.setattr(homes, "_KNOWN", [])
+
+
+@pytest.fixture(autouse=True)
 def _checker_here(request):
     """The member-profile check runs in the test's own process, but in a test marked ``checker_process``
     (``fakes.checker_here`` says why)."""

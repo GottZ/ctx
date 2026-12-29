@@ -5,6 +5,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/GottZ/ctx/internal/callarchive/arcfile"
 	"github.com/GottZ/ctx/internal/callarchive/rows"
 	"github.com/GottZ/ctx/internal/store"
@@ -15,6 +17,9 @@ import (
 func ArchiveRow(row *arcfile.Row) store.ArchiveRow {
 	scopes, blocks, _ := row.Names()
 	a := store.ArchiveRow{At: row.CreatedAt(), CallStart: row.CreatedAt(), Scopes: slices.Clone(scopes), Owners: slices.Clone(row.ScopeTenants), Blocks: slices.Clone(blocks)}
+	if id, err := uuid.Parse(row.ID()); err == nil && id.Version() == 7 {
+		a.Written = time.Unix(id.Time().UnixTime()).UTC()
+	}
 	var c struct {
 		Blocks *json.RawMessage `json:"block_ids"`
 		Decode json.RawMessage  `json:"decode"`

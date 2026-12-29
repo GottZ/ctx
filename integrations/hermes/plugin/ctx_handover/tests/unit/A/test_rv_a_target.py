@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from ctx_handover.engine import jobs, materialize
-from ctx_handover.engine.errors import ConflictError, InvalidState
+from ctx_handover.engine.errors import ConflictError, HandoverError, InvalidState
 from ctx_handover.engine.ids import ulid
 from ctx_handover.engine.local_target import LocalTarget
 from ctx_handover.engine.model import DestMode, ItemKind, MapRow, OpState, Role, TargetDecision
@@ -71,7 +71,7 @@ def test_rv_a_workspace_warnings_reach_the_commit_ack(env):  # noqa: F811
     assert any("went to a new folder" in w for w in st.result["warnings"])
 
 
-@pytest.mark.parametrize("marked", [True, False])
+@pytest.mark.parametrize("marked", [True, False, "a folder was closed meanwhile"])
 @pytest.mark.parametrize("ends", ["commit", "abort"])
 def test_rv_a_the_staging_stays_while_it_has_the_only_copy_of_a_file(env, ends, marked):  # noqa: F811
     """The workspace transaction cannot put back what it moved aside. Until 0.1.8 the staging went all the same. What
@@ -81,6 +81,7 @@ def test_rv_a_the_staging_stays_while_it_has_the_only_copy_of_a_file(env, ends, 
     class HoldingTxn(WorkspaceTxn):
         def discard(self) -> None:
             details = {"needs_attention": True} if marked else {}
+            details |= {"reason": "permissions"} if marked not in (True, False) else {}
             raise ConflictError("the file from before is in the staging", kind="foreign", **details)
 
         def commit_steps(self):
@@ -113,6 +114,56 @@ def test_rv_a_the_staging_stays_while_it_has_the_only_copy_of_a_file(env, ends, 
         jobs.gc_job(env.ledger, env.job.job_id, data_dir=env.target.data_dir)
     (staging / "of a kind this version does not know").unlink()
     assert jobs.gc_job(env.ledger, env.job.job_id, data_dir=env.target.data_dir) == [] and not staging.exists()
+
+
+@pytest.mark.parametrize("ends", ["commit", "abort"])
+def test_rv_a_a_folder_that_is_closed_holds_up_the_end_and_not_for_good(env, ends):  # noqa: F811
+    """Nothing can be dropped while Hermes may not look into the project. The handover says which folder it is, keeps
+    everything, the files from before too, and ends by itself at the next try when the folder is open again. It needs
+    nobody for that, so it is not marked."""
+    closed = [True]
+
+    class ClosedTxn(WorkspaceTxn):
+        def discard(self) -> None:
+            if closed:
+                raise HandoverError("the handover cannot read or change what is in /p", reason="permissions", path="/p")
+            super().discard()
+
+        def commit_steps(self):
+            def fails() -> None:
+                raise ConflictError("a file at the destination changed", kind="foreign")
+
+            return [("c1:w0", fails, lambda *_: None)]
+
+    env.target.ports.materialize.WorkspaceTxn = ClosedTxn
+    env.target.ports.materialize.only_copies = materialize.only_copies
+    env.prepared()
+    staging = env.target.data_dir / "staging" / env.job.job_id
+    copy = staging / "tree-backup" / "w0" / "b0000001"
+    copy.parent.mkdir(parents=True)
+    copy.write_text("from before")
+    for _ in range(2):
+        if ends == "commit":
+            first = env.target.start_commit(env.job) if len(closed) == 1 else env.target.recover(env.job)
+            closed.append(True)
+            told = env.wait(first).error
+            assert "is in /p" in told["message"] and told["retryable"] is True, told
+        else:
+            with pytest.raises(HandoverError, match="is in /p"):
+                env.target.abort(env.job, "cancelled")
+        row = env.ledger.job(env.job.job_id, Role.TARGET)
+        assert row["state"] == ("committing" if ends == "commit" else "aborting") and copy.exists()
+        assert "is in /p" in row["last_error"]["message"] and "needs_attention" not in row["last_error"]
+    closed.clear()
+    if ends == "commit":
+        assert "changed" in env.wait(env.target.recover(env.job)).error["message"]
+    else:
+        env.target.abort(env.job, "cancelled")
+    row = env.ledger.job(env.job.job_id, Role.TARGET)
+    assert row["state"] == "aborted" and not staging.exists()
+    told = (row["last_error"] or {"message": None})["message"]  # the folder can be used again: nothing of it is left
+    assert told == ("a file at the destination changed" if ends == "commit" else None), told
+    assert not [e for e in env.ledger.events(env.job.job_id, Role.TARGET) if e["kind"] == "needs_attention"]
 
 
 def test_rv_a_the_base_of_a_return_is_the_folder_it_comes_from(env):  # noqa: F811

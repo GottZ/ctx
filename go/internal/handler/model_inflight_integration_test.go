@@ -34,6 +34,7 @@ import (
 	"github.com/GottZ/ctx/internal/modelkey"
 	"github.com/GottZ/ctx/internal/oai"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
@@ -724,9 +725,18 @@ func TestInflightSweepIsTheSecondLine(t *testing.T) {
 }
 
 // TestInflightSweepCost: 1 000 requests running on 50 keys ⇒ exactly ONE
-// ctx_model_auth_live statement per sweep period, whatever the number of
-// requests (pgx QueryTracer over the door's pool); a failed sweep ends
-// nothing.
+// ctx_model_auth_live statement per sweep, whatever the number of requests
+// (pgx QueryTracer over the door's pool), and a sweep of live keys ends
+// nothing. That the worker runs one sweep per period:
+// TestInflightSweepsOncePerPeriod; here only which period the door gave it.
+//
+// Each statement notes, as it starts, how many sweeps have ended: the worker
+// runs one sweep after the other, so that number names the statement's sweep.
+// Two counters read at one instant do not: a statement counts from its start,
+// its sweep from its end, and the instant may lie between the two. A sweep
+// that got no connection within its deadline sends none, and notes that the
+// same way: every sweep has one note of its own, and no sweep's failure
+// stands for a statement that another sweep did not send.
 func TestInflightSweepCost(t *testing.T) {
 	e := ifSetup(t, ifOpts{sweep: time.Second, quiet: true})
 	keys := make([]modelkey.Key, 50)
@@ -739,16 +749,51 @@ func TestInflightSweepCost(t *testing.T) {
 	if s := e.door.Stats(); s.Inflight != 1000 || s.InflightKeys != 50 {
 		t.Fatalf("registry %d running on %d keys, want 1000 on 50", s.Inflight, s.InflightKeys)
 	}
-	live := func() int { return int(e.tracer.live.Load()) }
-	s0, q0 := e.door.Stats().InflightSweeps, live()
-	time.Sleep(3500 * time.Millisecond)
-	s1, q1 := e.door.Stats().InflightSweeps, live()
-	t.Logf("3.5 s at a 1-s sweep with 1 000 running requests on 50 keys: %d sweeps, %d ctx_model_auth_live statements", s1-s0, q1-q0)
-	if s1-s0 < 2 || s1-s0 > 4 || q1-q0 != int(s1-s0) {
-		t.Errorf("%d sweeps, %d statements — want 3 ± 1 sweeps and exactly one statement each", s1-s0, q1-q0)
+	if p := e.door.Inflight().period(); p != time.Second {
+		t.Errorf("the door sweeps every %v, want its gateway.inflight_sweep_interval of 1 s", p)
 	}
-	if e.stream.running.Load() != 1000 {
-		t.Errorf("%d streams run, want 1000 (a sweep of live keys ends nothing)", e.stream.running.Load())
+	type sweepNote struct {
+		ModelAuthStats
+		sent bool // the statement started; false: no connection for it
+	}
+	notes := make(chan sweepNote, 1024)
+	note := func(sent bool) {
+		select {
+		case notes <- sweepNote{e.door.Stats(), sent}:
+		default:
+		}
+	}
+	e.tracer.onLive.Store(&note)
+	guard := testdb.HangGuard(t)
+	next := func() sweepNote {
+		select {
+		case s := <-notes:
+			return s
+		case <-guard.Done():
+			t.Fatalf("three sweeps whose statement answered did not come: %+v", e.door.Stats())
+			return sweepNote{}
+		}
+	}
+	last := next()
+	for answered := 0; answered < 3; {
+		s := next()
+		// One sweep ended between the two notes, the one last names: what
+		// failed since then is that sweep.
+		ended, failed := s.InflightSweeps-last.InflightSweeps, s.InflightSweepErrors-last.InflightSweepErrors
+		if ended != 1 {
+			t.Fatalf("%d sweeps ended (%d failed) from one sweep's ctx_model_auth_live statement to the next's, want 1: exactly one statement each", ended, failed)
+		}
+		if failed == 0 {
+			if !last.sent {
+				t.Fatal("a sweep that got no connection for its ctx_model_auth_live statement did not count as failed")
+			}
+			answered++
+		}
+		last = s
+	}
+	// Three sweeps read their answer and have ended, their cancels included.
+	if n := e.stream.running.Load(); n != 1000 || last.InflightCancelled != 0 {
+		t.Errorf("%d streams run, %d ended by the registry, want 1000 and none (a sweep of live keys ends nothing)", n, last.InflightCancelled)
 	}
 }
 

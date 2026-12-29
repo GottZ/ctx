@@ -233,6 +233,8 @@ def test_a_gateway_of_one_profile_is_asked_the_same(root):  # noqa: F811
 
 def test_asking_hermes_leaves_the_home_and_the_environment_as_they_are(root):  # noqa: F811
     """Hermes' loader writes what it reads into the environment of its process, and copies of the file beside it."""
+    from hermes_cli.config_backups import list_config_backups
+
     from dsp import hermes_api
     from dsp.managed import admission
 
@@ -244,6 +246,8 @@ def test_asking_hermes_leaves_the_home_and_the_environment_as_they_are(root):  #
     _discord(root, beside="Moderators", allow_all_users=True)
     doc = hermes_api.read_config_raw(root)
     doc["discord"]["allowed_roles"].remove(GUILD)
+    for copy in list_config_backups(root / "config.yaml"):      # Hermes makes one copy a second at most, and none of a file
+        copy.unlink()                                           # whose newest copy equals it: without one it would make one
     before = seen()
     answer = admission.ask(root, doc)
     assert seen() == before
