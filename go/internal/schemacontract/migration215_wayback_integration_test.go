@@ -75,8 +75,11 @@ func TestMigration215WayBack(t *testing.T) {
 	if strings.Count(after, "gin_pending_list_limit='1024'") != 2 {
 		t.Fatalf("at 215: %s", after)
 	}
+	if _, err := pool.Exec(ctx, wayBack217(t)); err != nil {
+		t.Fatalf("way back of 217, which comes first: %v", err)
+	}
 	if _, err := pool.Exec(ctx, wayBack216(t)); err != nil {
-		t.Fatalf("way back of 216, which comes first: %v", err)
+		t.Fatalf("way back of 216, which comes next: %v", err)
 	}
 	for range 2 { // a second run of it finds nothing to do
 		for stmt := range strings.SplitSeq(wayBack, ";\n") { // each by itself, as psql sends them

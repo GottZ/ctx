@@ -4433,6 +4433,80 @@ DELETE FROM _migrations WHERE version = 216;
 COMMIT;
 ```
 
+### Migration 217: a search ranks the question only where it matches
+
+Issue #950. `ctx_rrf` and `ctx_rrf_arms` get new bodies and a plan clause; no table, index or setting changes, and nothing has to be done before or after the upgrade. Under one plan every search answers with the same rows and values, and `ctx_rrf` in the same order. What the plan clause changes on a connection that had kept one plan for all questions is told below ("Which neighbours").
+
+With a date in the question a full-text arm takes every block that holds the date or its month, whether it matches the question or not. Until 217 it ranked each of them against all words of the question. That rank is 0 for a block without one of the words, and finding the 0 took longer with every word. Since 217 the rank is computed only for a block that matches ([architecture](architecture.md), "Migration 217").
+
+**Measured** on the production image: `ctx_rrf` over one scope of 3,000 blocks of 2,200 characters, 1,306 of them with the month, median of nine calls, a plan for each call. `ctx_rrf_arms`, with three calls each, took the same times within their spread.
+
+| Question | With a date: before | since | Without: before | since |
+|---|---:|---:|---:|---:|
+| 199 characters | 308 ms | 130 ms | 50 ms | 49 ms |
+| 799 characters | 1,142 ms | 145 ms | 79 ms | 76 ms |
+| 1,700 characters | 2,836 ms | 170 ms | 106 ms | 109 ms |
+| one word that 2,676 of the blocks hold | 150 ms | 144 ms | 100 ms | 84 ms |
+| one compound with a hyphen | 148 ms | 149 ms | 70 ms | 69 ms |
+
+One kind of question gets dearer: two words that nearly every block holds, with a dash between them, and a date. The question and its spaced form then differ as texts, both are tested and both are ranked: 176 ms before and 191 ms since on this store, 259 and 340 ms for a comparable case on another one of 3,000 blocks.
+
+**A plan for each call.** From the sixth call on a connection PostgreSQL may keep one plan for all calls of a function's statement. That plan parses the question anew for each block, so a long question stayed expensive on a connection that had changed to it. Since 217 both functions carry `SET plan_cache_mode = force_custom_plan`, and each call is planned with its own arguments. The same store at `hnsw.ef_search` 100, calls through the pool of ctxd, median of the seventh to the twelfth call on one connection:
+
+| Question | Before 217 | The ranks above alone | Since 217 |
+|---|---:|---:|---:|
+| 1,700 characters, with a date | 9.3 s | 5.7 s | 0.22 s |
+| 1,700 characters, without | 0.81 s | 0.76 s | 0.13 s |
+| 40 characters, with a date | 0.35 s | 0.32 s | 0.13 s |
+| 40 characters, without (did not change to the one plan here) | 0.06 s | 0.05 s | 0.06 s |
+
+The planning costs 3 ms per call for a short question and 4 to 5 ms for one of 1,700 characters, measured in stores of 3,000 and of 24,000 blocks. The clause holds for the call alone. The caller's `plan_cache_mode` and `hnsw.ef_search` stay as they are.
+
+**Which neighbours.** In `ann` mode the one plan read the vectors of the scope and sorted them in every store measured, which finds the exact neighbours; a planned call takes the HNSW index where the planner prices it lower. A search on a connection that had changed to the one plan therefore answered by the age of that connection: through the index for five questions, exactly after them. Since 217 it answers as on a new connection.
+
+Whether a connection changed was seen to depend on the number of blocks, the length of their texts and the share of them with a vector, on the arguments of its first calls (the question, its date or OR text, the filters, the scopes), on `hnsw.ef_search` and on `random_page_cost`; other things may decide it as well. Long questions, ones with a date and single words that most blocks hold could lead to the change. Other short questions without a date did not, unless the call held an OR text (`p_query_or`), which ctxd does not pass today. A filter or a scope that leaves few blocks kept the plan for each call.
+
+No number of blocks alone is the bound, and none of the numbers below is one. They are measurements on synthetic stores of two generators, with invented texts and vectors, and the shares hold for those alone. The table was measured at `random_page_cost` 4, the default of PostgreSQL. At 1.1 no connection that was tried changed, in stores of 3,700 to 24,000 blocks, and each planned call without a filter read the index. The connections of the table asked short questions with a date:
+
+| Blocks in the store, length of a text | `hnsw.ef_search` | On the one plan with the sixth question, before 217 | A planned call reads the vectors | Of the first 10 rows of `ctx_rrf` stay where it had changed | Of the first 30 |
+|---|---:|---|---|---:|---:|
+| 3,000 to 4,500, 2 kB | 100 | yes | exactly | all | all |
+| 5,000, 2 kB | 100 | yes | exactly or through the index (the prices meet here) | all where exactly, else not measured | the same |
+| 3,700 to 5,000, 2 kB | 40 | yes | through the index | 94.2 to 97.3 % | 91.1 to 95.7 % |
+| 6,000, 2 kB | 100 | yes | through the index | 97.0 to 98.7 % | 96.2 to 98.7 % |
+| 6,000, 2 kB | 40 | yes in the store of one generator, no in the other's | through the index | 91.4 to 96.5 % | 89.5 to 94.8 % |
+| 7,000, 2 kB | 100 | yes | through the index | 97.3 to 98.8 % | 97.5 to 98.5 % |
+| 7,000, 2 kB | 40 | no | as before | all | all |
+| 8,000, 2 kB | 100 | some connections | through the index | 97.3 % * | 96.6 % * |
+| 9,000 and 10,000, 9 kB | 100 | 10 and 6 of 10 connections | exactly | all (at 10,000) | all (at 10,000) |
+| 11,000, 9 kB | 100 | 4 of 10 | through the index | not measured | not measured |
+| 12,000, 31 % with a vector, 9 kB | 100 | 4 of 10 | through the index | 99.1 to 99.8 % * | 98.5 to 99.4 % * |
+| 10,000, and 12,000 with 31 % with a vector, 2 kB | 100 | none of those tried | as before | all | all |
+| 24,000 and 120,000, 2 kB | 100 | none of those tried | as before | all | all |
+
+\* From a second, independent measurement of which only the summary was kept.
+
+The blocks of the whole store count, the ones without a vector included: connections changed at 6,000 blocks of which 31 % held a vector, and a scope of 3,000 blocks in a store of 24,000 was planned for each call before 217 as well.
+
+With the vector of a block as the question the index found, at the depth 100, all of the 10 nearest and 99 % or more of the 30. For exact neighbours in a small scope on every connection, a new one included, switch on the selector and let its bound hold the scope:
+
+```bash
+ctx settings set retrieval.selector.exact_max 8192
+ctx settings set retrieval.selector.enabled true
+```
+
+`exact_max` is compared with all active blocks of the scopes a search reads, the ones without a vector included (and the blocks granted to the caller on top): a scope of 10,000 blocks is above 8192, however few of them have a vector. The switch does a second thing: a search over more blocks than `exact_max` runs in the grey zone up to an estimate of `retrieval.selector.grey_max` (65,536) blocks, where the `ann` arm may visit `retrieval.selector.grey_scan_tuples` (60,000) rows of the index instead of pgvector's 20,000.
+
+A greater depth finds more as well: at `query.ef_search` 200 the index found 99.8 % or more of the 10 nearest and 99 % or more of the 30 at 6,000 blocks (measured at `random_page_cost` 1.1; at 4 the planned call read all vectors there).
+
+**Locks and older binaries.** `CREATE OR REPLACE FUNCTION` takes no table lock and keeps both functions' oids, parameters, defaults and privileges; the file goes through beside a transaction that has run them (`TestMigration217ReplacesBothInPlace`). An older release beside this schema gets the same answers and the plan for each call. Its schema contract reports `_migrations:217` without an embedded file and the two definitions: in `contract.mode` `enforce` it does not start here before the way back below, in `warn` it logs them. A function that loses the clause later is a definition drift for the contract of this release.
+
+**Way back** (`TestMigration217WayBack`). Stop every instance of a release that embeds 217, put the functions of 147 back, take the row away, and only then start the older image. `147_fts_tiebreak.sql` holds the two functions and nothing else, without the plan clause, so the clause goes with it:
+
+```bash
+psql -v ON_ERROR_STOP=1 -1 -f go/migrations/147_fts_tiebreak.sql -c 'DELETE FROM _migrations WHERE version = 217;'
+```
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.
