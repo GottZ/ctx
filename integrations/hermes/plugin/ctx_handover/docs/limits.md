@@ -359,8 +359,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   a setting or something you staged. Nothing in it is deleted then, the handover ends, the session is free where it came
   from, and the message names the folder and up to five things that are not as they were. The same when Hermes may not
   read or change something in it, and when another folder lies in its place. To have looked at it is no change, and
-  neither is another time of a file or a `git status`. The next handover of the project goes to a new folder beside it.
-  Delete the one you do not want.
+  neither is another time of a file or a `git status` (on Windows one that writes the index anew is: the folder stays
+  then, and is named). The next handover of the project goes to a new folder beside it. Delete the one you do not want.
+  A project that has an entry of its own named `.ctxh-gone` stays there too, and the message names that entry.
   A folder that you moved or renamed as a whole stays where it is now, and nothing is said about it. When you have put a
   link or another folder in its place, that stays too, and the message names it.
   Each file is read once more right before it is deleted. When a program that is in the folder puts something there in
@@ -368,8 +369,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   the message says where. What had been deleted by then is only what the handover had put there, and that is still where
   it came from. Not noticed is what a program writes after that into a file it still has open. No link is followed there:
   when somebody moves a folder out of the new one in that moment and puts a link in its place, nothing behind the link is
-  touched, and what he has moved loses one file at most, the one that is deleted just then. (On Windows the plugin has to
-  go by the path and looks for a link before each step.) What cannot be deleted stays, and the message says where.
+  touched, and what he has moved loses one file at most, the one that is deleted just then. What cannot be
+  deleted stays, and the message says where. On Windows the plugin goes by the path there, and can follow a link that is
+  put in place in that very moment. None of this has ever run on Windows.
   The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or older,
   or the notes about it in the staging folder are gone, damaged or cannot be read. A copy that was only prepared and
   never was at its place (`.ctxh-…` beside it) is deleted without a look, as before.
