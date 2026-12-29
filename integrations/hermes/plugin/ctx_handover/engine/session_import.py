@@ -427,6 +427,8 @@ def plan_import(
 def rewrite_session(row: Mapping, seg: SegmentPlan, plan: ImportPlan) -> dict:
     """The session dict ``import_sessions`` receives for ``seg`` (every column rule of DESIGN §6.4)."""
     out = {col: row.get(col) for col in _KEEP_SESSION_COLS}
+    if type(row.get("compression_count")) is int:  # newer versions of Hermes: how often this segment was summarized
+        out["compression_count"] = row["compression_count"]
     out.update(
         id=seg.new_id,
         source="cli",
@@ -620,6 +622,8 @@ def _import_b_prime(
             "the session history has a shape this import cannot rebuild (a part with only archived messages)",
             segment=seg.old_id,
         )
+    if type(row.get("compression_count")) is int:  # as ``rewrite_session`` keeps it
+        db.set_compression_count(seg.new_id, row["compression_count"])
     title = _set_title(db, seg.new_id, seg.title, plan)
     if not seg.is_tip:
         db.end_session(seg.new_id, row.get("end_reason") or "compression")

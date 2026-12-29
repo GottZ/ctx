@@ -17,6 +17,9 @@
   this has run on Windows. It was tested on Linux with the other separator.)
 - **A project that has an entry of its own named `.ctxh-gone` goes too when nothing in it was changed.** The new folder
   stayed, and the message called that entry new. The plugin takes a name now that the project does not have.
+- **How often the conversation was summarized travels with the session**, for each part of it, where the Hermes on both
+  machines keeps that number (`compression_count`). When only one of them does, the session travels as before, and the
+  number starts at 0 on the machine that keeps it.
 - `docs/limits.md` says what the plugin cannot tell apart: other permissions of `.git/index` after git has written that
   file anew.
 
