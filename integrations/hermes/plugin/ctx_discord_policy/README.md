@@ -1667,7 +1667,8 @@ Tested on Linux only.
   long one, and goes out as that text came back, new lines and indentation included (where two pieces of a long one meet the
   plugin has them from `on_stream_end`: with a provider that does not stream, or with `model.streaming: false`, one new line
   stands there, or the white space the second one begins with; where the model wrote none, the two meet as in Hermes' answer,
-  with one new line or with nothing in between); otherwise the member gets a note to
+  with one new line or with nothing in between, and a text the second one repeats from the end of the first stands there once
+  where it does so in Hermes' answer); otherwise the member gets a note to
   try again ("This answer could not be completed. ..."), and the log says why. The note comes instead of
   - the summary at the end of a turn that used up its rounds (`agent.max_turns`),
   - every answer of a mixture of agents,

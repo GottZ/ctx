@@ -576,7 +576,7 @@ class _Requests:
         is not the answer, each as it was shown; and also without the thoughts and tool calls some models write into a text. They are
         compared without white space; what is given back is made of the texts that came back and of nothing else. Of the answer's
         white space one thing counts: whether two pieces meet in it without any (:func:`_as_answered`). For each way every text is
-        cleaned at most once, and the pieces at most twice more in one."""
+        cleaned at most once, and the pieces in one once more for each way Hermes joins them (:func:`_joined`)."""
         with self._lock:
             turn = self._turns.get(str(turn_id or ""))
             if turn is None or turn.lost or turn.waiting is not None:
@@ -595,12 +595,36 @@ class _Requests:
 
 def _answers(answer_: str, texts: list[str], pieces: list[str]) -> str:
     """What of ``texts``, or of ``pieces`` in one, is ``answer_`` but for its white space (:meth:`_Requests.gave`), and else nothing."""
-    wholes = _joined(pieces) if len(pieces) > 1 else ()
+    ways = []
+    if len(pieces) > 1:
+        once = _once(pieces)
+        ways = [_joined(some) for some in ([pieces] if once == pieces else [pieces, once])]
     for clean in (_as_it_is, _without_thoughts, hermes_api.visible_text):
-        own = _as_answered(answer_, *map(clean, wholes)) or _ends_as(answer_, texts, clean)
+        own = next(filter(None, (_as_answered(answer_, *map(clean, way)) for way in ways)), "") or _ends_as(answer_, texts, clean)
         if own.strip():
             return own.strip()
     return ""
+
+
+REPEATS = 32                                       # from how many characters on Hermes takes a text for one sent again
+
+
+def _once(pieces: list[str]) -> list[str]:
+    """``pieces``, each without what it repeats of the text in front of it: how it begins, where that text ends so. Hermes leaves it
+    out where the model did not go on at the place it was cut off, as after a stream that broke."""
+    kept, before = [], ""
+    for piece in pieces:
+        width, matched, back = min(len(before), len(piece)), 0, [0]
+        if width >= REPEATS and piece[:REPEATS] in before[-width:]:
+            text = [*piece[:width], None, *before[-width:]]                   # (one pass, whatever the texts)
+            for char in text[1:]:
+                while matched and char != text[matched]:
+                    matched = back[matched - 1]
+                matched += char == text[matched]
+                back.append(matched)
+        kept.append(piece[matched:] if matched >= REPEATS else piece)
+        before += kept[-1]
+    return kept
 
 
 def _joined(pieces: list[str]) -> tuple[str, ...]:

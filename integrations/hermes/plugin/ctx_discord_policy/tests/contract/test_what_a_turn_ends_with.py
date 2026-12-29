@@ -182,6 +182,32 @@ def test_pieces_in_front_of_a_tool_call_and_behind_it_meet_each_as_hermes_joins_
     assert said == cut[0] + _seam() + cut[1] + "\n" + PIECES[2].strip(), said
 
 
+@pytest.mark.parametrize("cut", ["a tool call in between", "a stream that broke"])
+def test_an_answer_whose_second_piece_repeats_the_end_of_the_first_goes_out_as_hermes_joins_it(hermes, tmp_path, monkeypatch, cut):
+    """Once where Hermes leaves the repeated text out, and else as the model wrote it. Red on 4.2.24 where it leaves it out: a note came
+    instead of the answer."""
+    from agent import turn_truncation
+    from agent.conversation_loop import _join_truncated_parts
+
+    w = _loaded(hermes, tmp_path, monkeypatch)
+    _open_a_machine(w.root)
+    monkeypatch.setattr("time.sleep", lambda seconds, _sleep=time.sleep: _sleep(min(seconds, 0.05)))         # before it asks again
+    fake = _fake_llm(hermes, monkeypatch)
+    first, again = START + "The wind blew over the dark hills and the river", "over the dark hills and the river, and far away."
+    if cut == "a stream that broke":
+        script, loose = [fake.DropMidStream(first + ", and", after_chars=len(first)), fake.Text(again)], True
+    else:
+        script = [fake.Text(first, finish_reason="length"), fake.ToolCall("policy_channel_history", {"limit": 5}, text=PIECES[1]),
+                  fake.Text(again)]
+        loose = hasattr(turn_truncation, "loosen_open_seam")                        # (47bea3ee9c, main after 1.1.2)
+    with fake.FakeLLMServer(lambda _request: script.pop(0), aux=lambda _request: fake.Text("title")) as srv:
+        said, _prompt, _bodies = _asked(w, _home(w), srv)
+    joined = _join_truncated_parts([(first, loose), (again, False)])
+    hermes.write_report(f"a-piece-that-repeats-{'broke' if loose else 'cut'}", {"said": said, "joined": joined, "how": cut})
+    assert ("".join(joined.split()) == "".join((START + "The wind blew " + again).split())) == loose, joined
+    assert said == joined, said
+
+
 def _until(there, seconds: float = 20.0) -> None:
     """Hermes tells of the end of a stream on a thread of its own."""
     end = time.monotonic() + seconds

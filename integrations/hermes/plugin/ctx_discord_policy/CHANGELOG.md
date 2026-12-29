@@ -28,6 +28,9 @@ restart the gateway, then apply.
   as in Hermes' answer: with a new line between them, as before on every release up to 1.1.2, or with nothing, as Hermes' main branch
   joins most of them. This is about the answers that go out only as the model wrote them (beside an opened machine, a home channel or
   another platform).
+- **Such an answer also goes out where a piece begins with the text the one in front of it ends with**, and Hermes' answer has that text
+  once: after a stream that broke, and with Hermes' main branch also where the model used a tool in between. Until now the member got
+  the note to try again.
 - The list of settings a member profile may carry was compared with the defaults of Hermes' main branch of 2026-12-29.
 
 ## 4.2.24
