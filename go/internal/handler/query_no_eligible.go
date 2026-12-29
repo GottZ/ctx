@@ -50,10 +50,14 @@ func questionLevel(cfg *config.Config, requested string) (level backends.Sensiti
 // its text is scanned) although neither its request (stated) nor a setting
 // says so: a generation on which pool.default_query_sensitivity is refused
 // holds credentials in its place (config.MergeMax, issue #750). "" where the
-// level is the request's or the setting's.
+// level is the request's or the setting's, also where the _global value makes
+// it credentials beside a refused row of the tenant: no repair of that row
+// lowers it.
 func heldQuestionLevel(cfg *config.Config, level backends.Sensitivity, stated string) string {
 	switch {
 	case !cfg.RowRefused(defaultQuerySensKey) || level != backends.SensCredentials || stated == string(level):
+		return ""
+	case !cfg.GlobalRowRefused(defaultQuerySensKey) && cfg.GlobalSensitivity(defaultQuerySensKey) == backends.SensCredentials:
 		return ""
 	case settings.SettingsUnread(cfg):
 		return "the settings were not read at start: a question counts as credentials until a reload reads them"

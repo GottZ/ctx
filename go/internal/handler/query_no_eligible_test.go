@@ -22,6 +22,8 @@ import (
 // the level holds where neither the request nor a setting set it. A request
 // that names a level below the key's _global value gets the level its question
 // is held at, not the one it named, and the reason where that value is unknown.
+// Where the _global value itself is credentials, no reason beside a refused row
+// of the tenant: the level stays when that row is fixed.
 func TestQueryWithoutAnEligibleEmbedBackendSaysWhatIsMissing(t *testing.T) {
 	t.Setenv("CONTEXT_DB_PASSWORD", "test-password")
 	envCfg, envIssues := config.FromEnv()
@@ -29,7 +31,10 @@ func TestQueryWithoutAnEligibleEmbedBackendSaysWhatIsMissing(t *testing.T) {
 	cancel()
 	unread, _ := settings.Bootstrap(ended, brokenPool(t), envCfg, envIssues)
 	refused, _ := config.Build([]config.Override{{Key: defaultQuerySensKey, Refused: true}}, nil)
-	tenantRefused, _ := config.Build([]config.Override{{Key: defaultQuerySensKey, Value: "internal"}, {Key: defaultQuerySensKey, Raise: true, Refused: true}}, nil)
+	tenantRow := config.Override{Key: defaultQuerySensKey, Raise: true, Refused: true}
+	tenantRefused, _ := config.Build([]config.Override{{Key: defaultQuerySensKey, Value: "internal"}, tenantRow}, nil)
+	tenantRefusedUnderCredentials, _ := config.Build([]config.Override{{Key: defaultQuerySensKey, Value: "credentials"}, tenantRow}, nil)
+	bothRefused, _ := config.Build([]config.Override{{Key: defaultQuerySensKey, Refused: true}, tenantRow}, nil)
 	for _, c := range []struct {
 		name, body string
 		cfg        *config.Config
@@ -45,6 +50,9 @@ func TestQueryWithoutAnEligibleEmbedBackendSaysWhatIsMissing(t *testing.T) {
 		{"named_beside_row_refused", `{"query":"alpha bravo","sensitivity":"personal"}`, refused, backends.SensCredentials, "a settings row on pool.default_query_sensitivity does not take effect"},
 		{"named_beside_the_tenants_row_refused", `{"query":"alpha bravo","sensitivity":"public"}`, tenantRefused, backends.SensInternal, ""},
 		{"nothing_named_beside_the_tenants_row_refused", `{"query":"alpha bravo"}`, tenantRefused, backends.SensCredentials, "a settings row on pool.default_query_sensitivity does not take effect"},
+		{"named_beside_the_tenants_row_refused_under_credentials", `{"query":"alpha bravo","sensitivity":"public"}`, tenantRefusedUnderCredentials, backends.SensCredentials, ""},
+		{"nothing_named_beside_the_tenants_row_refused_under_credentials", `{"query":"alpha bravo"}`, tenantRefusedUnderCredentials, backends.SensCredentials, ""},
+		{"named_beside_both_rows_refused", `{"query":"alpha bravo","sensitivity":"public"}`, bothRefused, backends.SensCredentials, "a settings row on pool.default_query_sensitivity does not take effect"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv, hits := fakeEmbedServer(t)

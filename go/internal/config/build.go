@@ -174,10 +174,9 @@ func withRefused(c *Config, refused refusals) *Config {
 	if len(refused) == 0 {
 		return c
 	}
-	c.refused = make(map[string]bool, len(refused))
+	c.refused = refused
 	rv := reflect.ValueOf(c).Elem()
 	for key, atGlobal := range refused {
-		c.refused[key] = true
 		if e, ok := entryByKey()[key]; ok && e.Merge == MergeMax && e.typ == typSensitivity {
 			global := backends.SensCredentials
 			if !atGlobal {

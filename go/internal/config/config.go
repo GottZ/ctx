@@ -148,7 +148,7 @@ type Config struct {
 	// refused records the keys on which a settings row this generation was
 	// built from did not take effect (RowRefused). Written once by Build, nil
 	// when every row did; read-only afterwards.
-	refused map[string]bool
+	refused refusals
 
 	// globalSens is the value at _global of each merge:"max" sensitivity key
 	// that this generation holds a tenant row on, or a refused one
@@ -3400,6 +3400,13 @@ func (c *Config) Source(key string) string {
 // generation builds, so the rule "a generation that does not build sends
 // nothing" alone would read the row as no floor.
 func (c *Config) RowRefused(key string) bool {
+	_, ok := c.refused[key]
+	return ok
+}
+
+// GlobalRowRefused reports whether a refused row on key (RowRefused) was not
+// the tenant's: the value at _global is then not known either.
+func (c *Config) GlobalRowRefused(key string) bool {
 	return c.refused[key]
 }
 
