@@ -1200,26 +1200,40 @@ func TestVerifyLinks(t *testing.T) {
 	t.Run("the_reverse_pair_is_another_link", func(t *testing.T) {
 		wantOnly(t, verifyDir(t, with(link(idA, idB, "")+link(idB, idA, "")).write(t)))
 	})
-	// A file of line feeds alone is within the size cap and millions of lines:
-	// it is read without a slice or a map slot per line.
+	// A file of line feeds alone has as many lines as bytes. It is read as a
+	// stream, without a slice or a map slot per line, so what the check of the
+	// file allocates does not grow with the number of lines. Two sizes are
+	// compared with each other, not with a clock or a fixed amount: half a byte
+	// per line is less than any slot, and less than the file itself.
 	t.Run("line_feeds_only", func(t *testing.T) {
-		const n = 4 << 20
-		dir := with(strings.Repeat("\n", n)).write(t)
-		var before, after runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&before)
-		rep := verifyDir(t, dir)
-		runtime.ReadMemStats(&after)
-		if len(rep.Findings) != maxLinkFindings+1 {
-			t.Fatalf("%d findings, want %d and one line for the rest", len(rep.Findings), maxLinkFindings)
+		allocated := func(n int) uint64 {
+			t.Helper()
+			lines := strings.Repeat("\n", n)
+			dir := t.TempDir()
+			writeFile(t, dir, linksFile, lines)
+			fsys, man := os.DirFS(dir), Manifest{LinksSHA256: sha(lines)}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			// The links alone: the rest of a pack is the same for both sizes,
+			// and verifyDir's guard is for an entry that blocks.
+			_, findings, err := validateLinks(fsys, man, packLayout{links: true}, nil, Limits{})
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(findings) != maxLinkFindings+1 {
+				t.Fatalf("%d findings, want %d and one line for the rest", len(findings), maxLinkFindings)
+			}
+			want := fmt.Sprintf("%d more lines", n-maxLinkFindings)
+			if last := findings[len(findings)-1].Detail; !strings.HasPrefix(last, want) {
+				t.Fatalf("last finding = %q, want %q", last, want)
+			}
+			return after.TotalAlloc - before.TotalAlloc
 		}
-		want := fmt.Sprintf("%d more lines", n-maxLinkFindings)
-		if last := rep.Findings[len(rep.Findings)-1].Detail; !strings.HasPrefix(last, want) {
-			t.Fatalf("last finding = %q, want %q", last, want)
-		}
-		// The file is read as a stream: nothing is held per line.
-		if grew := after.TotalAlloc - before.TotalAlloc; grew > 8<<20 {
-			t.Fatalf("verifying %d empty lines allocated %d MiB", n, grew>>20)
+		const few, many = 1 << 10, 1 << 18
+		base, grown := allocated(few), allocated(many)
+		if limit := base + (many-few)/2; grown > limit {
+			t.Fatalf("%d lines allocated %d bytes and %d lines %d, want at most %d: something is kept per line", few, base, many, grown, limit)
 		}
 	})
 	t.Run("many_faults_are_capped", func(t *testing.T) {
