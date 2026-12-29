@@ -16,6 +16,7 @@ from dsp.managed import apply as apply_mod
 from dsp.managed import ledger as ledger_mod
 from dsp.managed.apply import Refused, apply, release_profiles
 from dsp.managed.desired import Desired, Server, routes
+from dsp.managed.liveness import gateway_start, retired_targets, routed_profiles
 
 OP = "100000000000000001"
 OP2 = "100000000000000002"
@@ -215,6 +216,208 @@ def test_a_member_profile_is_prepared_before_any_route_points_there(world):
     assert fresh["platform_toolsets"]["discord"] == ["ctx_discord_policy", "no_mcp"]
     assert fresh["gateway"] == {"strict": True, "trust_recent_files": False}
     assert world.writes.index("fresh") < world.writes.index("default")
+
+
+HAS_IT = {"session_search": {"allow_cross_profile": True}}            # a Hermes with that setting
+SEARCH = "session_search.allow_cross_profile"
+
+
+@pytest.mark.parametrize("number", [int, float])
+def test_an_apply_writes_a_switch_where_the_file_holds_a_number(world, monkeypatch, number):
+    """``0 == False`` in Python: the check names a number at a switch the plugin sets, and the apply took it for the switch and left
+    it, in every file it writes. Red on 4.2.25."""
+    from dsp.managed import allowed
+
+    monkeypatch.setattr(hermes_api, "default_config", lambda: HAS_IT)
+    switches = {allowed.split(key): value for key, value in allowed.required_values("", HAS_IT).items() if isinstance(value, bool)}
+    assert len(switches) == 7 and allowed.split(SEARCH) in switches
+    config = world.read("members")
+    for (section, key), value in switches.items():
+        config.setdefault(section, {})[key] = number(value)
+    world.write("members", config)
+    world.write("default", {**world.read("default"), "multiplex_profiles": number(True), "discord": {"history_backfill": number(False)}})
+    assert set(switches) <= {f.keys for f in allowed.findings(world.read("members"))}
+    run(world, desired(server()))
+    written = world.read("members")
+    assert all(written[section][key] is value for (section, key), value in switches.items()), written
+    default = world.read("default")
+    assert default["multiplex_profiles"] is True and default["discord"]["history_backfill"] is False
+    assert run(world, desired(server())).changes == []
+    run(world, desired())                                                  # the way back: what stood there before
+    world.restart()
+    release_profiles(root=world.root, now=world.now)
+    back = world.read("members")
+    assert all(repr(back[section][key]) == repr(number(value)) for (section, key), value in switches.items()), back
+
+
+def test_a_number_that_somebody_put_in_the_place_of_the_plugins_switch_is_theirs(world):
+    """What the plugin gives back is what it wrote itself, and a number is not."""
+    run(world, desired(server()))
+    run(world, desired())
+    world.restart()
+    config = world.read("members")
+    config["gateway"]["strict"] = 1
+    world.write("members", config)
+    report = release_profiles(root=world.root, now=world.now)
+    assert repr(world.read("members")["gateway"]["strict"]) == "1"
+    assert [c.key for c in report.changes if c.kind == "drift"] == ["gateway.strict"], report.changes
+
+
+def _number_at_the_catch_all(world) -> dict:
+    config = world.read("default")
+    route = next(r for r in config["profile_routes"] if r["name"] == "ctx_discord_policy:catch-all")
+    assert route["history_backfill"] is False
+    route["history_backfill"] = 0
+    world.write("default", config)
+    return route
+
+
+def _catch_all(world) -> dict:
+    return next(r for r in world.read("default")["profile_routes"] if r["name"] == "ctx_discord_policy:catch-all")
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_a_number_at_the_switch_of_a_route_is_another_route(world, admitted):
+    """For a Hermes whose routes have a switch (``history_backfill``): it is written again, counts as written now, and lets nobody
+    in who was not before the next restart."""
+    d = desired(server(), caps=Capabilities(route_history_backfill=True))
+    run(world, d)
+    world.restart()
+    if admitted:
+        assert run(world, d).admitted == [GUILD]
+    route = _number_at_the_catch_all(world)
+    before = ledger_mod.load(hermes_api.plugin_data_dir(world.root))["routes"][route["name"]]["written_at"]
+    world.clock += 60
+    report = run(world, d)
+    assert _catch_all(world)["history_backfill"] is False
+    assert [c.line() for c in report.changes if c.kind == "routes"] == [f"default: profile_routes: change {route['name']}"]
+    assert report.restart_needed and report.admitted == ([GUILD] if admitted else [])
+    assert admitted or "is new or changed and takes effect at the next gateway start" in report.pending[GUILD]
+    assert ledger_mod.load(hermes_api.plugin_data_dir(world.root))["routes"][route["name"]]["written_at"] > before
+
+
+@pytest.mark.parametrize("by_hand", ["a number", "another profile", "gone"])
+def test_a_profile_still_counts_as_routed_after_its_route_was_written_again(world, by_hand):
+    """Somebody changed the plugin's route in the file, and an apply writes it again. The gateway that runs still has it, so its
+    target counts until the restart, also once members are to go to another profile. Red on 4.2.25."""
+    d = desired(server(), caps=Capabilities(route_history_backfill=True))
+    run(world, d)
+    world.restart()
+    assert run(world, d).admitted == [GUILD]
+
+    def counted() -> set[str]:
+        return routed_profiles(ledger_mod.load(hermes_api.plugin_data_dir(world.root)), gateway_start(world.root))
+    assert counted() == {"members"}
+    if by_hand == "a number":
+        _number_at_the_catch_all(world)
+    else:
+        config = world.read("default")
+        for route in [r for r in config["profile_routes"] if r["name"].startswith("ctx_discord_policy:") and not r.get("user_id")]:
+            if by_hand == "gone":
+                config["profile_routes"].remove(route)
+            else:
+                route["profile"] = "tg"
+        world.write("default", config)
+    world.clock += 60
+    run(world, d)
+    assert _catch_all(world)["history_backfill"] is False and counted() == {"members"}
+    world.make_profile("fresh", {"model": {"default": "m"}}, plugin=True)
+    world.clock += 60
+    run(world, desired(server(member_profile="fresh"), general="fresh", caps=Capabilities(route_history_backfill=True)))
+    assert "members" in counted()
+    world.restart()
+    run(world, desired(server(member_profile="fresh"), general="fresh", caps=Capabilities(route_history_backfill=True)))
+    assert counted() == {"fresh"}
+
+
+def test_a_route_written_again_is_a_former_one_only_where_it_was_written_before():
+    route = {"name": "ctx_discord_policy:catch-all", "platform": "discord", "profile": "members"}
+    own = {"name": "ctx_discord_policy:operator:1", "platform": "discord", "user_id": "1", "profile": "default"}
+    former = [{"profile": "members", "route": route["name"], "until": None}]
+    for written_at, anew, expected in ((5.0, [route["name"], own["name"]], former), (5.0, [], []), (None, [route["name"]], [])):
+        led = {"routes": {r["name"]: {"entry": dict(r), "written_at": written_at} for r in (route, own)}}
+        assert retired_targets(led, [route, own], None, anew) == expected, (written_at, anew)
+
+
+def test_a_number_at_the_switch_of_a_route_into_a_profile_that_is_not_right_is_not_written_again(world):
+    d = desired(server(), caps=Capabilities(route_history_backfill=True))
+    run(world, d)
+    route = _number_at_the_catch_all(world)
+    right = world.read("members")
+    world.write("members", {**right, "agent": {"disabled_toolsets": "a text"}})             # cannot be prepared
+    report = run(world, d)
+    assert any(p.startswith(f"route {route['name']} into profile 'members' is not written") for p in report.problems), report.problems
+    assert _catch_all(world) == route and _catch_all(world)["history_backfill"] is not False
+    world.write("members", {**right, "hooks": {"x": [{"command": "y"}]}})                    # does not pass the check
+    with pytest.raises(Refused, match=f"route {route['name']} would send members to profile 'members'"):
+        run(world, d)
+
+
+def test_a_file_that_holds_a_number_does_not_hold_what_was_written():
+    from dsp.managed.desired import FileWish
+    from dsp.managed.reconcile import verify
+
+    route = {"name": "ctx_discord_policy:catch-all", "platform": "discord", "profile": "members", "history_backfill": False}
+    wish = FileWish("default", scalars={"multiplex_profiles": True}, routes=[route])
+    assert verify({"multiplex_profiles": True, "profile_routes": [dict(route)]}, wish) == []
+    assert verify({"multiplex_profiles": 1, "profile_routes": [dict(route)]}, wish) == ["multiplex_profiles is 1, not True"]
+    assert verify({"multiplex_profiles": True, "profile_routes": [{**route, "history_backfill": 0}]}, wish) \
+        == ["profile_routes do not hold the plugin's routes"]
+
+
+def test_a_switch_is_no_number_at_any_depth():
+    from dsp.managed.docpath import same_value
+    from dsp.plain import same
+
+    for one, other, alike in ((0, False, False), (1.0, True, False), (0, 0.0, True), ("", False, False), (None, False, False),
+                              ("0", 0, False), ([0], [False], False), ({"a": [1]}, {"a": [True]}, False), ([], {}, False),
+                              ({"a": [1]}, {"a": [1]}, True), ({"a": 1}, {"a": 1, "b": None}, False), ([1], [1, 2], False),
+                              (False, False, True), ((1, 2), [1, 2], True)):
+        assert same(one, other) is alike and same(other, one) is alike and same_value(one, other) is alike, (one, other)
+
+
+def test_the_settings_page_stores_a_switch_where_the_file_holds_a_number(world):
+    config = world.read("default")
+    config["plugins"] = {"entries": {"ctx_discord_policy": {"settings": {"notify_operators": 0}}}}
+    world.write("default", config)
+    assert hermes_api.set_plugin_settings(world.root, {"notify_operators": False}) == ["notify_operators"]
+    assert world.read("default")["plugins"]["entries"]["ctx_discord_policy"]["settings"]["notify_operators"] is False
+    assert hermes_api.set_plugin_settings(world.root, {"notify_operators": False}) == []
+
+
+@pytest.mark.parametrize("before", ["no line", True, False])
+def test_the_line_stays_when_an_older_hermes_runs_again(world, monkeypatch, before):
+    """The setting is one not every Hermes has. The apply took its line back on a Hermes without it, or put back the operator's
+    ``true`` that stood there before, which the check refuses on every Hermes; and a later Hermes with the setting found the
+    profile without the line. Red on 4.2.25. Given back it is where the profile is no member profile any more."""
+    if before != "no line":
+        world.write("members", {**world.read("members"), "session_search": {"allow_cross_profile": before}})
+    monkeypatch.setattr(hermes_api, "default_config", lambda: HAS_IT)
+    run(world, desired(server()))
+    assert world.read("members")["session_search"] == {"allow_cross_profile": False}
+    monkeypatch.setattr(hermes_api, "default_config", dict)
+    for again in (False, True):
+        changes = [c.line() for c in run(world, desired(server())).changes]                      # (its record of the operator's
+        assert changes == ([] if before is not False or again else [f"members: {SEARCH} back to False"])        # line goes)
+        assert world.read("members")["session_search"] == {"allow_cross_profile": False}
+    world.write("members", {**world.read("members"), "session_search": {"allow_cross_profile": True}})
+    run(world, desired(server()))                                          # the plugin's line it keeps right there too, the
+    assert world.read("members")["session_search"] == {"allow_cross_profile": before is False}               # operator's not
+    world.write("members", {**world.read("members"), "session_search": {"allow_cross_profile": False}})
+    run(world, desired())
+    world.restart()
+    release_profiles(root=world.root, now=world.now)
+    assert world.read("members").get("session_search") == (None if before == "no line" else {"allow_cross_profile": before})
+
+
+def test_on_a_hermes_without_the_setting_an_apply_writes_no_line_of_its_own(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "default_config", dict)
+    for section in (None, {"allow_cross_profile": True}, {"allow_cross_profile": 0}):
+        config = world.read("members")
+        config.pop("session_search", None)
+        world.write("members", config if section is None else {**config, "session_search": section})
+        run(world, desired(server()))
+        assert repr(world.read("members").get("session_search")) == repr(section)
 
 
 def test_a_profile_with_another_plugin_gets_no_route(world):

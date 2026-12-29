@@ -1,5 +1,5 @@
 """The keys of a plain copy of a YAML document (``hermes_api.to_plain``): text, and a mark for a key that is no text in
-the document. Pure; no IO, no Hermes import."""
+the document; and how two plain values compare (:func:`same`). Pure; no IO, no Hermes import."""
 
 from __future__ import annotations
 
@@ -19,3 +19,13 @@ def plain_key(key: Any) -> str:
     if isinstance(key, NotText):
         return key
     return str(key) if isinstance(key, str) else NotText(str(key))
+
+
+def same(a: Any, b: Any) -> bool:
+    """Whether two plain values are the same, at any depth. A switch is no number: Python takes ``0`` for ``False`` and ``1`` for
+    ``True``, the member-profile check does not (``allowed._same``), so a file with the one does not hold the other."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(value, b[key]) for key, value in a.items())
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(map(same, a, b))
+    return isinstance(a, bool) is isinstance(b, bool) and a == b

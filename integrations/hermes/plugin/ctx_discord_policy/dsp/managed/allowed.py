@@ -56,7 +56,7 @@ import math
 import re
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, Optional, Union
+from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Union
 
 from ..plain import NotText, plain_key
 from .desired import MEMBER_TOOLSETS, PLUGIN
@@ -1103,7 +1103,8 @@ class Required:
     # an entry the operator adds only narrows further. Not among :func:`required_values` (single values).
     at_least: bool = False
     # Not every Hermes has the setting: it is written, and has to be there, only where the running Hermes' own defaults
-    # name it, or where Hermes cannot say them (:func:`asked_for`). What the file holds there has to be the value everywhere.
+    # name it, or where Hermes cannot say them (:func:`asked_for`); a line an earlier apply wrote stays on every Hermes
+    # (:func:`required_values`). What the file holds there has to be the value everywhere.
     where_known: bool = False
 
 
@@ -1154,8 +1155,7 @@ REQUIRED_VALUES: dict[Path_, Required] = {
     # the plugin writes the value. A ${...} reference is none either.
     ("session_search", "allow_cross_profile"): Required(
         False, "Hermes' session search reads no other profile's sessions from the member profile, and none of the member "
-        "profile's from another; an apply writes it, and so does `hermes -p <profile> config set "
-        "session_search.allow_cross_profile false`",
+        "profile's from another",
         "tools/session_search_tool.py:_allows_cross_profile,_resolve_profile_db", where_known=True),
 }
 
@@ -1173,12 +1173,40 @@ def asked_for(path: Path_, spec: Required, defaults: Optional[Mapping[str, Any]]
     return True
 
 
-def required_values(workspace: str, defaults: Optional[Mapping[str, Any]] = MappingProxyType({})) -> dict[str, Any]:
+def required_values(workspace: str, defaults: Optional[Mapping[str, Any]] = MappingProxyType({}),
+                    written: Collection[str] = ()) -> dict[str, Any]:
     """The single values :data:`REQUIRED_VALUES` asks for, as dotted key -> value (what ``member_wish`` writes as
     values; a list it writes entry by entry, ``at_least``, is not among them), on the Hermes whose own defaults are
-    ``defaults`` (:func:`asked_for`)."""
+    ``defaults`` (:func:`asked_for`), and those the plugin has ``written`` into the profile before: a Hermes without the
+    setting does not read the line, and the next one that has it finds the profile as it was."""
     return {dotted(path): (workspace if spec.value is WORKSPACE else _copy(spec.value))
-            for path, spec in REQUIRED_VALUES.items() if not spec.at_least and asked_for(path, spec, defaults)}
+            for path, spec in REQUIRED_VALUES.items()
+            if not spec.at_least and (asked_for(path, spec, defaults) or dotted(path) in written)}
+
+
+def _set_by(path: Path_, spec: Required, defaults: Optional[Mapping[str, Any]]) -> str:
+    """For the finding at a setting not every Hermes has: what an apply does about it on the running one, and the command."""
+    if not spec.where_known:
+        return ""
+    by_hand = f"`hermes -p <profile> config set {dotted(path)} {str(spec.value).lower()}`"
+    if asked_for(path, spec, defaults):
+        return f"; an apply writes it, and so does {by_hand}"
+    return ("; the running Hermes does not have this setting, so an apply leaves it as it is, unless an earlier one wrote it: take "
+            f"the line out, or set it with {by_hand}")
+
+
+def _in_the_way(config: Mapping[str, Any], path: Path_) -> str:
+    """What the finding for the missing ``path`` adds where a key above it holds something else than a block of settings: an
+    apply does not replace that (``docpath.set_``)."""
+    node: Any = config
+    for size, key in enumerate(path[:-1], 1):
+        node = node.get(key)
+        if node is None:
+            break
+        if not isinstance(node, Mapping):
+            return (f" (not while {dotted(path[:size])} is no block of settings: an apply does not replace it, so take it out "
+                    "first)")
+    return ""
 
 
 def _copy(value: Any) -> Any:
@@ -1739,7 +1767,8 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
             wanted = context.workspace if spec.value is WORKSPACE else spec.value
             if wanted is None or not _same(value, wanted, spec.as_set):
                 out.append(Finding(dotted(path), REQUIRED,
-                                   f"{dotted(path)} is {_shown(value)}, not {_shown(wanted)}: {spec.why}", path))
+                                   f"{dotted(path)} is {_shown(value)}, not {_shown(wanted)}: {spec.why}"
+                                   + _set_by(path, spec, context.defaults), path))
             return
         rule = rules.best(path)
         if rule is None and rules.may_be_a_platform_block(path, value):
@@ -1804,9 +1833,10 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         if path not in seen_required and spec.at_least:
             found = _at_least(path, None, spec, context, False)
             if found is not None:
-                out.append(found)
+                out.append(replace(found, text=found.text + _in_the_way(config, path)))
         elif path not in seen_required and asked_for(path, spec, context.defaults):
             wanted = context.workspace if spec.value is WORKSPACE else spec.value
             out.append(Finding(dotted(path), REQUIRED,
-                               f"{dotted(path)} is not set (the plugin sets it to {_shown(wanted)}): {spec.why}", path))
+                               f"{dotted(path)} is not set (the plugin sets it to {_shown(wanted)}): {spec.why}"
+                               + _set_by(path, spec, context.defaults) + _in_the_way(config, path), path))
     return sorted(out)

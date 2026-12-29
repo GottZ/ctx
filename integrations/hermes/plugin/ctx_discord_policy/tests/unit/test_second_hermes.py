@@ -117,6 +117,17 @@ def test_a_setting_nobody_can_read_brings_no_turn_back_into_the_gateway(world):
     assert profiles.chosen(world.root) == ("members",)
 
 
+def test_a_front_holds_what_the_plugin_writes_for_the_running_hermes(world, monkeypatch):
+    """A setting not every Hermes has is in the front's file where the running one has it, or cannot say, and only there."""
+    for defaults, line in (({"session_search": {"allow_cross_profile": True}}, {"allow_cross_profile": False}), (None, {"allow_cross_profile": False}),
+                           ({}, None), ({"session_search": {}}, None)):
+        monkeypatch.setattr(hermes_api, "default_config", lambda defaults=defaults: defaults)
+        front.write("members", world.root)
+        written = json.loads((front.home("members", world.root) / "config.yaml").read_text(encoding="utf-8").split("\n", 1)[1])
+        assert written.get("session_search") == line, defaults
+        assert front.problems("members", world.root) == [], defaults
+
+
 def test_switched_off_nothing_exists_and_nothing_starts(world, monkeypatch):
     settle(world, None)
     before = {t.ident for t in threading.enumerate()}

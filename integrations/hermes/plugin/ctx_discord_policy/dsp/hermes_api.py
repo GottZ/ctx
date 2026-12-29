@@ -77,7 +77,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Container, Iterable, Iterator, Mapping, Optional
 
-from .plain import plain_key
+from .plain import plain_key, same
 
 PLUGIN = "ctx_discord_policy"
 # Hermes' profile id rule (``hermes_constants`` / ``hermes_cli.profiles``), mirrored so the plugin can
@@ -3651,7 +3651,7 @@ def set_plugin_settings(home: os.PathLike | str, values: dict[str, Any]) -> list
         if not isinstance(child, dict):
             raise ConfigNotWritable(f"{config_path(home)}: {key} is not a mapping; fix config.yaml first")
         node = child
-    changed = sorted(k for k, v in values.items() if k not in node or to_plain(node[k], distinct=False) != v)
+    changed = sorted(k for k, v in values.items() if k not in node or not same(to_plain(node[k], distinct=False), v))
     if not changed:
         return []
     for key in changed:
@@ -3659,7 +3659,7 @@ def set_plugin_settings(home: os.PathLike | str, values: dict[str, Any]) -> list
     write_config_raw(home, document)
     after = read_config_raw(home)
     stored = (((after.get("plugins") or {}).get("entries") or {}).get(PLUGIN) or {}).get("settings") or {}
-    wrong = sorted(k for k in values if to_plain(stored.get(k), distinct=False) != values[k])
+    wrong = sorted(k for k in values if not same(to_plain(stored.get(k), distinct=False), values[k]))
     if wrong:
         raise SettingsNotStored(f"{config_path(home)}: {', '.join(wrong)} did not read back as written")
     return changed

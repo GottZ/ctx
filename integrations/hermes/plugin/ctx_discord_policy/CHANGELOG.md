@@ -2,6 +2,41 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.26
+
+An apply writes a switch also where the file holds a number, and what it wrote into a member profile for a newer Hermes stays there
+when an older one runs again. No setting of the plugin changed, and what passed under 4.2.25 passes. As after every update: update the
+plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
+restart the gateway, then apply.
+
+### Fixed
+
+- **An apply writes `false` or `true` also where the file holds `0` or `1`** at a switch the plugin sets: the seven in a member profile
+  (`gateway.strict`, `gateway.trust_recent_files`, `memory.memory_enabled`, `memory.user_profile_enabled`, `display.credits_notices`,
+  `plugins.auto_apply` and, where Hermes has it, `session_search.allow_cross_profile`), and `multiplex_profiles` and
+  `discord.history_backfill` in your default profile. `check-profile` names such a number as a finding; until now the apply left it, and
+  the profile went on failing. The settings page stores a switch of the plugin over a number too. A number you put in the place of a
+  switch the plugin wrote is yours: it stays when the plugin takes its entries back, and the run says so.
+- When somebody changed or removed one of the plugin's routes in `config.yaml` and an apply writes it again, the profile it leads to
+  counts as one that serves members until the gateway restarts, also when you choose another profile for them meanwhile.
+
+### Changed
+
+- **The second Hermes for members' turns** (`member_second_hermes`; README, "Members' turns in a second Hermes") has been in the
+  plugin since 4.2.14 without an entry here, and this version contains the changes made to it since 4.2.25. It is off: as long as
+  you have not switched it on, the plugin starts no process, opens no port and writes no profile and no file for it, and members'
+  turns run as they always did. Parts of it are still missing, as that section says: leave the setting empty.
+- **What an apply wrote for a newer Hermes stays when an older one runs again**: the line `session_search.allow_cross_profile: false`,
+  and the toolsets in `agent.disabled_toolsets` that the older one does not know. Until now the next apply took them out, or put back
+  the `true` that had stood at the line before, which the check refuses. The profile is right for the newer Hermes when that comes back,
+  and turning more off is never wrong in a member profile. The skills an apply turned off (`skills.disabled`) stay off in the same
+  way while Hermes cannot list the skills of the profile. `release` and `uninstall` take all of it out, as before.
+- The finding for `session_search.allow_cross_profile` says what an apply does there on the running Hermes: it writes the line where Hermes
+  has the setting; where Hermes does not have it, it leaves what stands there unless an earlier apply wrote it (a line you had set yourself is yours). A finding for a missing
+  value below something that is no block of settings (`memory: off`) says that an apply does not replace that.
+- The finding for a FIFO, a device or a folder in the place of a file of the profile's home, and the one for a folder the check cannot
+  list, say only what the check does: it takes only regular files there.
+
 ## 4.2.25
 
 The member-profile check knows two settings of Hermes' main branch. One of them it asks for: where Hermes has
@@ -19,7 +54,7 @@ apply.
   anything else there: `true`, a text (`"false"` as well), a `${...}` reference, an empty value. No entry of `member_profile_keys` lets it
   through. An apply writes the line, also over another value there, but it leaves a `0` as it is and does not replace a
   `session_search` that is no block of settings. `check-profile` goes on naming these two until you have set the line by hand (a
-  `session_search` that is no block comes out first): `hermes -p <profile> config set session_search.allow_cross_profile false`.
+  `session_search` that is a list comes out first): `hermes -p <profile> config set session_search.allow_cross_profile false`.
   After an update to such a Hermes members get no answer until the line is there. You may write it before that update: a Hermes without
   the setting does not read it (`config set` says so and saves it), and the check passes with the line and without it. There an apply
   writes nothing at that key: what stands there stays as it is, and where `check-profile` names it, set the line by hand.
@@ -195,11 +230,10 @@ run it again until the profile passes, restart the gateway, then apply.
 
 ### Security
 
-- **The SSH machines you opened to the agent stay out of members' turns.** Hermes 1.0.5 and newer write them, with your note, into the
-  system prompt of every profile. A member's turn could not reach one, as it has no tool for that, but its model knew of them. The
-  loaded plugin now takes the section out of every request such a turn sends to the model, and withholds an answer that comes from
-  a request Hermes sends past plugins. Where Hermes names the section another way, what names one of the machines goes. README,
-  "Safety in short". Your own turns are what they were.
+- **The SSH machines you opened to the agent stay out of members' turns**, and so does what you noted about them. A member's turn has no
+  tool to reach one; the loaded plugin now also takes the section that lists them out of every request such a turn sends to the model,
+  and withholds an answer that comes from a request it did not have. Under any other heading, what names one of the machines goes.
+  README, "Safety in short". Your own turns are what they were.
 
 ### Changed
 
