@@ -125,13 +125,32 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Its own time limit and retries: see hermes-ctx-discord-policy.yml.
       - name: Checkout hermes-agent (${{ matrix.hermes }})
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ env.HERMES_AGENT_REPO }}
-          ref: ${{ matrix.hermes == 'release' && env.HERMES_AGENT_RELEASE_SHA || env.HERMES_AGENT_SHA }}
-          path: hermes-agent
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERMES_REF: ${{ matrix.hermes == 'release' && env.HERMES_AGENT_RELEASE_SHA || env.HERMES_AGENT_SHA }}
+        run: &checkout-hermes |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          for attempt in 1 2 3; do
+            [ "$attempt" = 1 ] || sleep 10
+            rm -rf hermes-agent
+            git init -q hermes-agent
+            git -C hermes-agent remote add origin "https://github.com/$HERMES_AGENT_REPO"
+            rc=0
+            timeout 180 git -C hermes-agent fetch --no-tags --depth=1 origin "$HERMES_REF" || rc=$?
+            if [ "$rc" = 0 ]; then
+              git -C hermes-agent checkout -q --detach FETCH_HEAD
+              git -C hermes-agent log -1 --format='Hermes %H'
+              exit 0
+            fi
+            [ "$rc" = 124 ] && why="hung and was stopped after 3 minutes" || why="failed, git ended with $rc"
+            echo "::warning::Fetch $attempt of 3 of $HERMES_AGENT_REPO at $HERMES_REF $why."
+          done
+          echo "::error::$HERMES_AGENT_REPO at $HERMES_REF could not be checked out: the last fetch $why. The plugin was not tested."
+          exit 1
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -195,12 +214,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Checkout hermes-agent (${{ matrix.hermes }})
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ env.HERMES_AGENT_REPO }}
-          ref: ${{ matrix.hermes == 'release' && env.HERMES_AGENT_RELEASE_SHA || env.HERMES_AGENT_SHA }}
-          path: hermes-agent
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERMES_REF: ${{ matrix.hermes == 'release' && env.HERMES_AGENT_RELEASE_SHA || env.HERMES_AGENT_SHA }}
+        run: *checkout-hermes
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -255,12 +272,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Checkout hermes-agent (pinned)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ env.HERMES_AGENT_REPO }}
-          ref: ${{ env.HERMES_AGENT_SHA }}
-          path: hermes-agent
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERMES_REF: ${{ env.HERMES_AGENT_SHA }}
+        run: *checkout-hermes
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
