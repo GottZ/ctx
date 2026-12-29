@@ -118,13 +118,40 @@ jobs:
         with:
           persist-credentials: false
 
+      # Not actions/checkout: it has no time limit, and now and then GitHub takes the request for this repository and
+      # sends nothing. Of 971 checkouts from 2026-12-23 to 2026-12-29 half took 14 s or less and all but three 136 s or
+      # less. Those three took 13, 21 and 22 minutes while other jobs had the same commit within 66 s, and two of their
+      # jobs ran into the 30 minutes of the job. So a fetch is stopped after 3 minutes, which none of the others needed,
+      # and asked for again in an empty directory: three fetches, 10 s apart, as actions/checkout does after a failed
+      # one. One hung fetch still fits into the longest job, which takes 26 minutes without this step. Every workflow
+      # that checks out Hermes has this script; the token is the one actions/checkout sends.
       - name: Check out Hermes at ${{ matrix.ref }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          repository: NousResearch/hermes-agent
-          ref: ${{ matrix.ref }}
-          path: hermes-agent
-          persist-credentials: false
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERMES_AGENT_REPO: NousResearch/hermes-agent
+          HERMES_REF: ${{ matrix.ref }}
+        run: &checkout-hermes |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          for attempt in 1 2 3; do
+            [ "$attempt" = 1 ] || sleep 10
+            rm -rf hermes-agent
+            git init -q hermes-agent
+            git -C hermes-agent remote add origin "https://github.com/$HERMES_AGENT_REPO"
+            rc=0
+            timeout 180 git -C hermes-agent fetch --no-tags --depth=1 origin "$HERMES_REF" || rc=$?
+            if [ "$rc" = 0 ]; then
+              git -C hermes-agent checkout -q --detach FETCH_HEAD
+              git -C hermes-agent log -1 --format='Hermes %H'
+              exit 0
+            fi
+            [ "$rc" = 124 ] && why="hung and was stopped after 3 minutes" || why="failed, git ended with $rc"
+            echo "::warning::Fetch $attempt of 3 of $HERMES_AGENT_REPO at $HERMES_REF $why."
+          done
+          echo "::error::$HERMES_AGENT_REPO at $HERMES_REF could not be checked out: the last fetch $why. The plugin was not tested."
+          exit 1
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
@@ -190,12 +217,12 @@ jobs:
           persist-credentials: false
 
       - name: Check out Hermes at ${{ matrix.ref }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          repository: NousResearch/hermes-agent
-          ref: ${{ matrix.ref }}
-          path: hermes-agent
-          persist-credentials: false
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERMES_AGENT_REPO: NousResearch/hermes-agent
+          HERMES_REF: ${{ matrix.ref }}
+        run: *checkout-hermes
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
