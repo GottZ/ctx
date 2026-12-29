@@ -1014,8 +1014,8 @@ func TestVerifyQuotedTags(t *testing.T) {
 	}
 }
 
-// The format has no cap on the number of blocks: a backup of a whole instance
-// is one pack.
+// The format has no cap on the number of blocks: the live blocks of a scope,
+// however many, fit in one pack.
 func TestVerifyHasNoBlockCountCap(t *testing.T) {
 	f := &fixture{files: map[string]string{}}
 	const n = 1500

@@ -120,8 +120,8 @@ type Limits struct {
 	// FileBytes is the most the verifier reads of any one file: pack.json,
 	// links.jsonl and each block file; 0 means no bound. The format itself
 	// has no cap on the number of blocks or links nor on the size of a file:
-	// a backup of a whole instance is one pack, and what a write path takes
-	// is for the import to say.
+	// the live blocks of a scope, however many, fit in one pack, and what a
+	// write path takes is for the import to say.
 	//
 	// Without a bound the files are still read as streams, and the first NUL
 	// or raw control byte that cannot belong to one ends its read, so a
@@ -130,8 +130,8 @@ type Limits struct {
 	// one block file at a time. One value is held whole, though: a single
 	// string of pack.json or a single line of links.jsonl of real text takes
 	// several times its size in memory (measured about six and eight times),
-	// and so does a block file (about three times its content, about four
-	// times a title, about seven times a single metadata line); only a bound
+	// and so does a block file (measured four to eight times for one long
+	// value, up to forty times for a list of one-letter tags); only a bound
 	// limits that.
 	FileBytes int64
 }
