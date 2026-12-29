@@ -21,7 +21,8 @@ apply.
   `session_search` that is no block of settings. `check-profile` goes on naming these two until you have set the line by hand (a
   `session_search` that is no block comes out first): `hermes -p <profile> config set session_search.allow_cross_profile false`.
   After an update to such a Hermes members get no answer until the line is there. You may write it before that update: a Hermes without
-  the setting does not read it (`config set` says so and saves it), and the check passes with the line and without it.
+  the setting does not read it (`config set` says so and saves it), and the check passes with the line and without it. There an apply
+  writes nothing at that key: what stands there stays as it is, and where `check-profile` names it, set the line by hand.
   Hermes reads the setting for both profiles of a search, so your own profile's session search no longer reads the sessions of the
   member profile. Members' turns have no session search on any Hermes.
 - `agent.codex_websocket` passes with any value, as `agent.codex_request_compression` beside it: how the requests of a model of a
