@@ -532,6 +532,7 @@ def _whole(record: object) -> bool:
     paths, parents = [record.get(_PATH_IN[at]) for at in _PATH_IN if name.startswith(at)], record.get("parents")
     if not isinstance(parents, list | None) or not isinstance(record.get("told", ""), str):
         return False
+    paths += [record["at"]] if "at" in record else []
     if any(type(record.get(number)) not in (int, type(None)) for number in ("dev", "ino")):
         return False
     try:
@@ -1289,13 +1290,16 @@ class WorkspaceTxn:
         told = []
         for p in self.items:
             partial = getattr(p.state, "partial", None) if p.mode in _NEW_FOLDER else None
-            for at in (partial, newfolder.going(partial)) if partial is not None else ():
-                try:
-                    there, sure = companions.there(at), True
-                except PermissionError:  # one whose step stands is at its place, as far as anybody knows
-                    there, sure = at == partial and not p.committed, False
-                if there and not re.search(re.escape(str(at)) + r"(?![\w.-])", said):
-                    told.append(newfolder.aside(p.final or p.dest, at, waits=waits, sure=sure))
+            if partial is None:
+                continue
+            names = [partial, newfolder.going(partial)]
+            try:
+                found, sure = [[at] for at in names if companions.there(at)], True
+            except PermissionError:  # one whose step stands is at its place, as far as anybody knows
+                found, sure = [] if p.committed else [names if p.final is not None else [partial]], False
+            for at in found:
+                if not re.search(re.escape(str(at[0])) + r"(?![\w.-])", said):
+                    told.append(newfolder.aside(p.final or p.dest, *at, waits=waits, sure=sure))
         return told
 
     # -- HERMES files (c3) --------------------------------------------------------------------------------
@@ -1534,9 +1538,9 @@ class WorkspaceTxn:
                 filetree.discard(p.state)
             return None
 
-        def tell(text: str) -> None:
+        def tell(text: str, at: Path) -> None:
             with contextlib.suppress(OSError):  # a full disk does not keep the folder from its place
-                self._steps.put(f"stays:{p.item_id}", {"told": text})
+                self._steps.put(f"stays:{p.item_id}", {"told": text, "at": enc_path(str(at))})
 
         state = replace(p.state, dest=p.final)
         if p.kind == "git":
@@ -1545,10 +1549,18 @@ class WorkspaceTxn:
             told = filetree.discard_landed(state, tell)
         if told is None:  # a process that died can have put it back
             try:
-                told = (self._steps.get(f"stays:{p.item_id}") or {}).get("told")
+                told = self._noted(p)
             except ConflictError:  # it has, and what it wrote down is damaged
                 told = newfolder.unknown(p.final) if os.path.lexists(p.final) else None
         return told
+
+    def _noted(self, p: _Prepared) -> str | None:
+        """What a process that died has written down of the new folder, as long as something is where that says."""
+        note = self._steps.get(f"stays:{p.item_id}") or {}
+        with contextlib.suppress(PermissionError):
+            if "at" in note and not companions.there(Path(dec_path(note["at"]))):  # 0.1.22 wrote down no place
+                return None
+        return note.get("told")
 
     def dests(self) -> list[tuple[str, str, DestMode]]:
         """``(item_id, destination, mode)`` per prepared item (the final path after commit)."""

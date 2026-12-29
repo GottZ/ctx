@@ -16,6 +16,7 @@ from ctx_handover.engine.errors import ConflictError
 from ctx_handover.tests.fakes.git_fake import RecordingJournal
 
 from .test_new_folder_stays import BOTH, FOLDER, GIT, Stop, _git, _list_of, _undone, _write_mine, everything, trip
+from .test_what_stops_the_undo import _closed
 
 __all__ = ["trip"]  # the fixture
 
@@ -325,3 +326,87 @@ def test_what_was_only_prepared_and_nobody_can_look_at_is_named(trip, monkeypatc
         m.setattr(materialize.companions, "there", shut)
         t.txn.discard()
     assert [f"can still be in {partial} (delete it" in told for told in t.txn.warnings] == [True]
+
+
+def _dies(t, monkeypatch, meanwhile=lambda m: None) -> None:
+    """``discard``, and the process is killed when all is said of the new folder, before the handover has ended."""
+
+    def die(*_):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(materialize.WorkspaceTxn, "_drop_recorded", die)
+        meanwhile(m)
+        t.txn.discard()
+
+
+@pytest.mark.parametrize("last", ["taken back", "its deletion had begun", "put back"])
+@BOTH
+def test_nobody_can_look_where_it_is(trip, monkeypatch, kind, last):
+    """★ The folder it is in may not be entered: the message names every place where it can be, wherever a process that
+    died has left it. Later it can be entered again, and what is said then is what is so. Mutants: the message has one
+    name only; it is written down for the next try, over what the process that died had said."""
+    t = trip(kind)
+    partial = _undone(t)
+    gone = newfolder.going(partial)
+    if last == "its deletion had begun":
+        with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+            m.setattr(newfolder, "_delete_all", lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
+            t.txn.discard()
+    if last == "put back":
+        _write_mine(partial)
+        _dies(t, monkeypatch)
+    at = {"taken back": partial, "its deletion had begun": gone, "put back": t.dest}[last]
+    assert os.listdir(t.dest.parent) == [at.name]
+    before = everything(at)
+    t.again()
+    where = f"the new folder {t.dest} can still be in {partial} or in {gone}, or be back at its place or beside it"
+    with monkeypatch.context() as m:
+        _closed(m, t.dest.parent)
+        assert t.txn.aside() == [f"what the handover had prepared for {where} (delete it if you do not want it)"]
+        assert t.txn.aside(waits=True) == [f"until the handover has ended, what it had prepared for {where}"]
+    _dies(t, monkeypatch, lambda m: _closed(m, t.dest.parent))
+    assert [where in told for told in t.txn.warnings] == [True] and everything(at) == before
+    t.again()
+    t.txn.discard()
+    if last == "put back":
+        assert everything(at) == before
+        (told,) = t.txn.warnings
+        assert f"{t.dest} stays, with everything in it" in told and "mine.txt (new)" in told
+    else:
+        assert os.listdir(t.dest.parent) == [] and t.txn.warnings == []
+
+
+@pytest.mark.parametrize("last", ["it could not be deleted", "it could not go back", "it went back"])
+@BOTH
+def test_what_is_gone_by_the_next_try_is_not_named(trip, monkeypatch, kind, last):
+    """★ A process that died had written down where the folder was. By the next try it can be deleted, or somebody has
+    done that. Mutant: the note is told without a look at that place."""
+    t = trip(kind)
+    partial = _undone(t)
+    unlink = os.unlink
+
+    def refuse(*args, **_):
+        raise PermissionError(13, "Permission denied", str(args[0]))
+
+    def only_here(path, **where):
+        refuse(path) if where else unlink(path)
+
+    if last != "it could not be deleted":
+        _write_mine(partial)
+    _dies(
+        t,
+        monkeypatch,
+        {
+            "it could not be deleted": lambda m: m.setattr(newfolder.os, "unlink", only_here),
+            "it could not go back": lambda m: m.setattr(newfolder.os, "rename", refuse),
+            "it went back": lambda m: None,
+        }[last],
+    )
+    at = {"it could not be deleted": newfolder.going(partial), "it could not go back": partial, "it went back": t.dest}
+    assert os.listdir(t.dest.parent) == [at[last].name] and str(at[last]) in "; ".join(t.txn.warnings)
+    if last != "it could not be deleted":
+        shutil.rmtree(at[last])
+    t.again()
+    t.txn.discard()
+    assert os.listdir(t.dest.parent) == [] and t.txn.warnings == []

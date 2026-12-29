@@ -46,6 +46,8 @@ Seen = dict[bytes, tuple[Stamp, str]]
 """What each file held when it was read, and its stamp then."""
 Listing = Callable[[Path], str]
 """What git has staged in a repository. ``git status`` may write ``.git/index`` anew, and that is no change."""
+Tell = Callable[[str, Path], None]
+"""Gets what the user has to know of a new folder, and where that folder is then."""
 
 
 @dataclass(frozen=True)
@@ -453,20 +455,19 @@ def undo(state: State, laid: Laid | None, listing: Listing | None = None) -> str
 
 
 def drop(
-    state: State, laid: Laid | None, listing: Listing | None = None, *, tell: Callable[[str], None] = lambda _: None
+    state: State, laid: Laid | None, listing: Listing | None = None, *, tell: Tell = lambda _, at: None
 ) -> str | None:
     """Delete a folder that has been at its place and is at ``state.partial`` now: what the handover put there, and only
     while there is nothing else in it. Otherwise it goes back to its place, or to a free one beside it. Returns what the
-    user has to know; ``tell`` gets it before the folder moves."""
+    user has to know; ``tell`` gets it before the folder moves, and where the folder is then."""
     partial = state.partial
     if partial is None:
         return None
     told = None
     try:
         begun, whole = companions.there(going(partial)), companions.there(partial)
-    except PermissionError:  # it is there, or it is gone: nobody can look
-        tell(told := _stays(state.dest, {b"": _SHUT}, at=partial))
-        return told
+    except PermissionError:  # nobody can look. ``tell`` does not get it: what a process that died has said is better
+        return aside(state.dest, partial, going(partial), sure=False)
     if begun:  # a process died that had begun with it
         told = _drop(state, going(partial), laid, listing, tell)
     if whole:
@@ -474,9 +475,7 @@ def drop(
     return told
 
 
-def _drop(
-    state: State, folder: Path, laid: Laid | None, listing: Listing | None, tell: Callable[[str], None]
-) -> str | None:
+def _drop(state: State, folder: Path, laid: Laid | None, listing: Listing | None, tell: Tell) -> str | None:
     begun = folder != state.partial
 
     def back(found: Mapping[bytes, str] | None, *, rest: bool = begun) -> str:
@@ -511,7 +510,7 @@ def _drop(
     with contextlib.suppress(PermissionError):
         if not companions.there(folder):
             return None
-    tell(told := _left(state.dest, folder))
+    tell(told := _left(state.dest, folder), folder)
     return told
 
 
@@ -637,14 +636,14 @@ def _go(name: bytes, here: _Open, last: _Open, rel: bytes, was: Entry, seen: tup
     return True
 
 
-def _back(state: State, folder: Path, say: Callable[[Path], str], tell: Callable[[str], None] = lambda _: None) -> str:
+def _back(state: State, folder: Path, say: Callable[[Path], str], tell: Tell = lambda _, at: None) -> str:
     """Put something of somebody's back to the place of the new folder, or to a free one beside it. ``say``: what the
     user is told when it is there."""
     beside = (state.dest.with_name(f"{state.dest.name}-handover-{n}") for n in itertools.count(2))
     for place in itertools.chain([state.dest], [state.fallback] if state.fallback else [], beside):
         if os.path.lexists(place):
             continue
-        tell(told := say(place))
+        tell(told := say(place), place)
         try:
             if companions.is_folder(folder):
                 os.rename(folder, place)
@@ -655,7 +654,7 @@ def _back(state: State, folder: Path, say: Callable[[Path], str], tell: Callable
                 continue
             break  # nothing can be put there now: it stays where it is, and nobody deletes it
         return told
-    tell(told := say(folder))
+    tell(told := say(folder), folder)
     return told
 
 
@@ -675,10 +674,13 @@ def unknown(dest: Path) -> str:
     return _stays(dest, None)
 
 
-def aside(dest: Path, at: Path, *, waits: bool = False, sure: bool = True) -> str:
+def aside(dest: Path, *at: Path, waits: bool = False, sure: bool = True) -> str:
     """Of a folder that is not at its place, and that nobody deletes now. ``waits``: the handover does when it ends.
-    ``sure``: False when nobody can look whether it is there."""
-    here = f"{'is' if sure else 'can still be'} in {at}"
+    ``sure``: False when nobody can look whether it is there. One that was at its place can have either name then
+    (``going``), and a process that died can have put it back."""
+    here = f"{'is' if sure else 'can still be'} in {' or in '.join(map(str, at))}"
+    if len(at) > 1:
+        here += ", or be back at its place or beside it"
     if waits:
         return f"until the handover has ended, what it had prepared for the new folder {dest} {here}"
     return f"what the handover had prepared for the new folder {dest} {here} (delete it if you do not want it)"

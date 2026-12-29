@@ -11,7 +11,8 @@
 - **The message says where a new folder is that is not at its place** (`.ctxh-…` beside it): when something else holds
   the end of the handover up, when the handover ends and needs you, and when what was only prepared cannot be deleted.
   It stayed there without a word. What the message had to say of another new folder that stays is no longer lost when
-  the handover stops after that.
+  the handover stops after that. When Hermes may not look there, the message names every place where the folder can be,
+  and one that is gone by the next try is not named any more.
 - **On Windows a new folder that is taken back is looked at like elsewhere.** The plugin asks for a link at every folder
   on the way, not only at the last one, and a `git status` that writes the index anew is no change there either. (None of
   this has run on Windows. It was tested on Linux with the other separator.)

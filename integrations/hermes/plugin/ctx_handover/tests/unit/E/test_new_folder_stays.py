@@ -836,7 +836,8 @@ def test_nobody_can_look_whether_it_is_there(trip, monkeypatch, kind):
         m.setattr(newfolder.companions, "there", shut)
         t.txn.discard()
     assert everything(partial) == before
-    assert f"{t.dest} stays (it is {partial} now)" in "; ".join(t.txn.warnings)
+    (told,) = t.txn.warnings
+    assert f"{t.dest} can still be in {partial} or in {newfolder.going(partial)}, or be back at its place" in told
 
 
 @BOTH

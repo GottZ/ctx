@@ -344,7 +344,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   What the handover had only prepared for a new folder (a hidden folder `.ctxh-…` beside its place) can stay when it
   is dropped while the folder it is in may not be changed or entered. The message says where it is. It says that too
   when something else holds the end of the handover up, or when the handover ends and needs you: until then, or until
-  you delete it, a new folder that was taken back is under that name. Two things can stay without a word. A single
+  you delete it, a new folder that was taken back is under that name, or under `.ctxh-….gone` when its deletion had
+  begun. While Hermes may not enter the folder it is in, nobody can look which it is: then the message names both, and
+  says that it can be back at its place or beside it. Two things can stay without a word. A single
   prepared file (`.notes.txt.ctxh-…`) does when it is dropped while its folder may be read and not changed. And a new
   file of a return does when it cannot be read for a moment while the return is dropped or taken back. Delete them if
   you do not want them. In a repository that was there before, git works on the files and says itself what it could
