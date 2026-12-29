@@ -337,11 +337,6 @@ def mcp_tool_name(server: str, tool: str) -> str:
     return name
 
 
-def mcp_tool_name_start(server: str) -> str:
-    """What the name of every tool of the entry ``server`` starts with, whole or shortened with a hash."""
-    return f"mcp__{_tool_name_part(server)}__"[: MCP_TOOL_NAME_MAX_CHARS - MCP_TOOL_NAME_HASH_CHARS - 1]
-
-
 def colliding_servers(server: str, servers: Any) -> list[str]:
     """The other entries of ``mcp_servers`` (the mapping) that can register a tool under the name
     of one of ``server``'s checkpoint tools, entries with ``enabled: false`` left out. Hermes keeps

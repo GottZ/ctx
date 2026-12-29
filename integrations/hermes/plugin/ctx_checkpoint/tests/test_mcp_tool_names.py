@@ -415,8 +415,18 @@ def test_the_failure_hint_reads_the_registered_name():
 @pytest.mark.parametrize("naming", NAMINGS.values(), ids=NAMINGS)
 @pytest.mark.parametrize("server", ["ctx", LONG, "a" * 50, "ünïcode"])
 @pytest.mark.parametrize("tool", ["search", "get", "store", "query"])
-def test_the_failure_hint_knows_every_form_of_the_name(naming, server, tool):
-    hint = status.failure_warning({"error": f"ctx checkpoint failed: Unknown tool: {naming(server, tool)}"}, server)
-    assert f"`hermes mcp test {server}`" in hint
-    other = status.failure_warning({"error": f"ctx checkpoint failed: Unknown tool: {naming(server, tool)}"}, "kb")
-    assert "hermes mcp test" not in other
+def test_the_failure_hint_knows_every_form_of_the_name(monkeypatch, naming, server, tool):
+    _hermes_names_tools_by(monkeypatch, naming)
+    error = {"error": f"ctx checkpoint failed: Unknown tool: {naming(server, tool)}"}
+
+    assert f"`hermes mcp test {server}`" in status.failure_warning(error, server)
+    assert "hermes mcp test" not in status.failure_warning(error, "kb")
+
+
+@pytest.mark.parametrize("tool", ["search", "get", "store", "query"])
+def test_the_failure_hint_does_not_take_another_entry_with_the_same_long_beginning(tool):
+    one, two = "a" * 50 + "one", "a" * 50 + "two"
+    error = {"error": f"ctx checkpoint failed: Unknown tool: {mcp_prefixed_tool_name(one, tool)}"}
+
+    assert f"`hermes mcp test {one}`" in status.failure_warning(error, one)
+    assert "hermes mcp test" not in status.failure_warning(error, two)
