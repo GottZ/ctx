@@ -197,6 +197,17 @@ func (f *tfrFixture) publicQuestions(t *testing.T) {
 	qlSetDefault(t, f.pool, store.GlobalScope, backends.SensPublic)
 }
 
+// askedPublic gives cs, a store of configStore, the base of a request that
+// names public (qlNamedPublic). A key whose home scope has no row reads that
+// base, its arm mode included; a generation built from rows has neither.
+func askedPublic(t *testing.T, cs *config.Store) *config.Store {
+	t.Helper()
+	if err := cs.Replace(qlNamedPublic(t, cs.Snapshot())); err != nil {
+		t.Fatal(err)
+	}
+	return cs
+}
+
 // stage is the level at which the query path sends a public block of scope
 // on for the key ar: backfillFloor over the key's read scopes, with the
 // caller's floor from the key's own configuration (SnapshotForRequest, as
@@ -241,7 +252,7 @@ func (f *tfrFixture) query(t *testing.T, rec *ownfRecorder, ar *auth.AuthResult,
 	}
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest(rows)
-	h := NewQueryHandler(f.pool, f.configStore(armOn), bpool, nil, f.reg, snapshotTestAdmitter(t))
+	h := NewQueryHandler(f.pool, askedPublic(t, f.configStore(armOn)), bpool, nil, f.reg, snapshotTestAdmitter(t))
 	raw, _ := json.Marshal(map[string]any{"query": q, "synthesize": synthTrust != "", "sensitivity": "public"})
 	keyCtx := context.WithValue(context.Background(), authResultKey, ar)
 	req := httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(string(raw))).WithContext(keyCtx)
@@ -558,7 +569,7 @@ func TestTenantFloorFailsClosedWhenARowDoesNotBuild(t *testing.T) {
 			reader := f.key(t, "tfr-x", tfrFloored, nil, f.tenant, auth.RoleMember)
 
 			var builds atomic.Int64
-			cs := f.configStore(armOn)
+			cs := askedPublic(t, f.configStore(armOn))
 			ov := settings.TenantOverlay(f.pool)
 			cs.SetOverlay(func(ctx context.Context, base *config.Config, scope string) (*config.Config, error) {
 				if scope == tfrHome {

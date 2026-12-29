@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -43,6 +44,25 @@ func qlSetDefault(t *testing.T, pool *pgxpool.Pool, scope string, level backends
 	}); err != nil {
 		t.Fatalf("default level %s at %s: %v", level, scope, err)
 	}
+}
+
+// qlNamedPublic is cfg for a request that names public. The _global value is
+// public, so the request is held at the level it names; the default of the
+// key's tenant is credentials, so a step that takes the default in place of the
+// request's level does not run at public.
+func qlNamedPublic(t *testing.T, cfg *config.Config) *config.Config {
+	t.Helper()
+	t.Setenv("CONTEXT_DB_PASSWORD", "test-password") // the build requires it
+	next := qlConfig(t, string(backends.SensPublic), string(backends.SensCredentials))
+	level := next.Pool.DefaultQuerySensitivity
+	from, to := reflect.ValueOf(cfg).Elem(), reflect.ValueOf(next).Elem()
+	for i := range to.NumField() {
+		if to.Type().Field(i).IsExported() {
+			to.Field(i).Set(from.Field(i))
+		}
+	}
+	next.Pool.DefaultQuerySensitivity = level
+	return next
 }
 
 // qlStore is a configuration store over the rows, as boot builds it, each

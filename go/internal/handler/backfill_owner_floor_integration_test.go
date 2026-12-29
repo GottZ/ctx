@@ -148,9 +148,8 @@ func ownfQuery(t *testing.T, f *bfsFixture, rec *ownfRecorder, keyCtx context.Co
 // is built for the request's config.Store, so that it can reload it.
 func ownfQueryOverlay(t *testing.T, f *bfsFixture, rec *ownfRecorder, keyCtx context.Context, callerFloor config.ScopeFloor, armOn bool, overlay func(*config.Store) config.TenantOverlay) {
 	t.Helper()
-	base := bw2Config()
+	base := qlNamedPublic(t, bw2Config())
 	base.EmbedBackfill.SyncCap = 4
-	base.Pool.DefaultQuerySensitivity = backends.SensPublic // the question names public, no request goes below this
 	if armOn {
 		base.EmbedBackfill.Interval = 15 * time.Second
 	}
