@@ -15,12 +15,15 @@ The red half of each test shows the gap on Hermes; the check then reports it, wh
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib
 import json
 import os
 import shutil
+import stat
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -844,36 +847,75 @@ def test_the_private_address_switch_in_the_member_env_is_locked_though_a_routed_
 
 
 # ── a file of the home Hermes' left-core reading opens that is no regular file ─────────────────────────────────
-# The review bot's open question on PR #714 at 118a66f9: Hermes' predicates open the home's files without looking at
-# what they are, so a FIFO without a writer stalls them; the member-profile check runs them before members' turns.
+# The review bot's open question on PR #714 at 118a66f9: Hermes' predicates open the home's files, and the member-profile
+# check runs them before members' turns. What the check says to a FIFO in such a place is the same on every Hermes. Whether
+# Hermes' own reading waits on it is Hermes' to say, file by file and release by release: that goes into the report, and
+# that Hermes reads the file at all is asked with a file in the FIFO's place, or the case would show nothing.
 
+A_FILE = {".env": "HASS_TOKEN=\nXAI_API_KEY=\n", "auth.json": "{}", "gateway.json": "{}", "cron/jobs.json": '{"jobs": []}',
+          "weixin/accounts/acc.json": "{}", "skills/notes/SKILL.md": "---\nname: notes\ndescription: d\n---\nbody\n"}
 STALL_FILES = [".env", "auth.json", "config.yaml", "gateway.json", "cron/jobs.json", "weixin/accounts/acc.json"]
 WEIXIN_WAITING = {"weixin": {"enabled": True, "extra": {"account_id": "acc"}}}      # a saved login is looked up
 
 
 def _in_thread(fn):
-    import threading
-
     box: dict = {}
     thread = threading.Thread(target=lambda: box.update(value=fn()), daemon=True)
     thread.start()
     return thread, box
 
 
-def _release(path: Path) -> None:
-    """Open a FIFO for writing once and close it: a reader that waits on it gets the end of the file."""
+def _release(path: Path) -> bool:
+    """Open a FIFO for writing once and close it: a reader that waits on it gets the end of the file. Whether there was one
+    (without a reader a FIFO does not open for writing)."""
     try:
-        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
     except OSError:
-        pass
+        return False
+    try:
+        return stat.S_ISFIFO(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+
+
+def _waits_on(thread, path: Path) -> bool:
+    """Whether what runs in ``thread`` waits on the FIFO ``path``: it has not ended after three seconds and has the FIFO open.
+    The clock alone does not say so (a slow reading is none that waits). A reader that waits is let go."""
+    thread.join(3)
+    deadline = time.monotonic() + 60
+    while thread.is_alive():
+        if _release(path):
+            return True
+        assert time.monotonic() < deadline, f"the reading neither ended nor opened {path}"
+        time.sleep(0.05)
+    return False
+
+
+def _reads(fn, path: Path) -> bool:
+    """Whether ``fn`` opens the file ``path`` (an audit hook, this thread only), whatever it returns or raises."""
+    opened: list[str] = []
+    recording, here = [True], threading.get_ident()
+
+    def hook(event, args):
+        if recording[0] and event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)) \
+                and threading.get_ident() == here:
+            opened.append(os.fsdecode(args[0]))
+    sys.addaudithook(hook)
+    try:
+        with contextlib.suppress(Exception):
+            fn()
+    finally:
+        recording[0] = False
+    return path in map(Path, opened)
 
 
 @pytest.mark.parametrize("name", STALL_FILES)
 def test_red_a_fifo_hermes_left_core_reading_opens_stalls_hermes_and_the_check_names_it_instead(hermes, tmp_path,
                                                                                               monkeypatch, name):
-    """Hermes' own reading of the home (``feature_in_use`` of every row, the installer's ``_read_config``) waits on a
-    FIFO in place of one of the files it opens; the check looks at those files first and answers at once with a
-    finding that names the file. Red before: the check waited with Hermes (executed on 1.0.5)."""
+    """A FIFO in place of one of the files Hermes' own reading of the home opens (``feature_in_use`` of every row, the
+    installer's ``_read_config``): the check looks at those files first and answers at once with a finding that names the
+    file, on every Hermes, whether that reading waits on the FIFO (the report says it) or not. Red before: the check waited
+    (executed on 1.0.5)."""
     import time as clock
 
     from dsp.managed import restricted
@@ -890,21 +932,21 @@ def test_red_a_fifo_hermes_left_core_reading_opens_stalls_hermes_and_the_check_n
     home = _home(w)
     path = home / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        path.unlink()
+    a_file = path.read_bytes() if path.exists() else A_FILE[name].encode()
+    path.unlink(missing_ok=True)
     os.mkfifo(path)
     from hermes_cli.left_core_migration import feature_in_use
 
-    hermes_reading, _ = _in_thread(lambda: [feature_in_use(row, home, process_env=False) for row in rows.values()]
-                                   + [_installer()._read_config(home)])
+    def reading():
+        return [feature_in_use(row, home, process_env=False) for row in rows.values()] + [_installer()._read_config(home)]
+
+    hermes_reading, _ = _in_thread(reading)
     checking, box = _in_thread(lambda: restricted.left_core_problems(home))
     try:
         checking.join(30)
-        hermes_reading.join(3)                    # a reading that is only slow ends here, one that waits does not
-        stalled = hermes_reading.is_alive()
-        hermes.write_report(f"left-core-stall-{name.replace('/', '_')}", {"hermes_stalls": stalled})
-        assert stalled, "Hermes' reading did not wait on the FIFO: this case shows nothing"   # the gap
-        assert not checking.is_alive(), "the check waited on the FIFO"
+        answered = not checking.is_alive()        # before anything opens the FIFO for writing: that lets a reader go
+        hermes.write_report(f"left-core-stall-{name.replace('/', '_')}", {"hermes_waits": _waits_on(hermes_reading, path)})
+        assert answered, "the check waited on the FIFO"
         assert box["value"] and all(f"{path} is a FIFO, not a regular file" in p for p in box["value"]), box
     finally:
         deadline = clock.monotonic() + 10
@@ -912,6 +954,9 @@ def test_red_a_fifo_hermes_left_core_reading_opens_stalls_hermes_and_the_check_n
             _release(path)
             clock.sleep(0.05)
         _forget_plugin_modules()
+    path.unlink()
+    path.write_bytes(a_file)
+    assert _reads(reading, path), f"Hermes' reading does not open {name}: this case shows nothing"
 
 
 def test_every_file_hermes_left_core_reading_opens_is_looked_at_before_it_is_asked(hermes, tmp_path, monkeypatch):
@@ -1065,9 +1110,10 @@ def _hermes_reads_the_home(home: Path) -> None:
 @pytest.mark.parametrize("name", WHOLE_CHECK_STALLS)
 def test_red_a_fifo_in_the_member_home_stalls_hermes_and_the_whole_check_names_it_instead(hermes, tmp_path,
                                                                                         monkeypatch, name):
-    """Hermes' toolset resolver and skill finder wait on a FIFO in place of ``.env``, ``auth.json`` or a ``SKILL.md`` of
-    the member profile's home; the whole member-profile check looks at those files first and answers at once with the
-    one finding. Red before: the check waited (executed on 1.0.5)."""
+    """A FIFO in place of ``.env``, ``auth.json`` or a ``SKILL.md`` of the member profile's home, which Hermes' toolset
+    resolver and skill finder read: the whole member-profile check looks at those files first and answers at once with the
+    one finding, on every Hermes, whether Hermes' reading waits on the FIFO (the report says it) or not. Red before: the
+    check waited (executed on 1.0.5)."""
     import time as clock
 
     from dsp.managed import restricted
@@ -1077,18 +1123,16 @@ def test_red_a_fifo_in_the_member_home_stalls_hermes_and_the_whole_check_names_i
     home = _home(w)
     path = home / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        path.unlink()
+    a_file = path.read_bytes() if path.exists() else A_FILE[name].encode()
+    path.unlink(missing_ok=True)
     os.mkfifo(path)
     hermes_reading, _ = _in_thread(lambda: _hermes_reads_the_home(home))
     checking, box = _in_thread(lambda: restricted.check("members", w.root))
     try:
         checking.join(30)
-        hermes_reading.join(3)
-        stalled = hermes_reading.is_alive()
-        hermes.write_report(f"whole-check-stall-{name.replace('/', '_')}", {"hermes_stalls": stalled})
-        assert stalled, "Hermes' reading did not wait on the FIFO: this case shows nothing"       # the gap
-        assert not checking.is_alive(), "the check waited on the FIFO"
+        answered = not checking.is_alive()        # before anything opens the FIFO for writing: that lets a reader go
+        hermes.write_report(f"whole-check-stall-{name.replace('/', '_')}", {"hermes_waits": _waits_on(hermes_reading, path)})
+        assert answered, "the check waited on the FIFO"
         assert box["value"].problems == (f"{path} is a FIFO, not a regular file: Hermes opens it when it reads the "
                                          "profile's home, and a FIFO there stalls that reading, so the profile cannot "
                                          "be checked; make it a regular file or remove it",), box["value"].problems
@@ -1098,10 +1142,13 @@ def test_red_a_fifo_in_the_member_home_stalls_hermes_and_the_whole_check_names_i
             _release(path)
             clock.sleep(0.05)
         _forget_plugin_modules()
+    path.unlink()
+    path.write_bytes(a_file)
+    assert _reads(lambda: _hermes_reads_the_home(home), path), f"Hermes' reading does not open {name}: this case shows nothing"
 
 
 def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_at_first(hermes, tmp_path, monkeypatch):
-    """Every file of the member profile's home opened with a blocking open while the check runs, as it is and as it
+    """Every file of the member profile's home opened while the check runs, as it is and as it
     would be prepared, and while an apply writes the profile and a release gives it back (recorded by an audit hook, in a
     home that has each file Hermes reads, a skill among them), is
     one the check looks at first (``hermes_api.home_paths``); the plugin's own reads that cannot wait
@@ -1144,7 +1191,8 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
     def hook(event, args):
         if recording[0] and event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
             flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
-            if not flags & getattr(os, "O_NONBLOCK", 0):
+            # told by who opens it, not by the flag alone: a Hermes may open a file of the home without waiting as well
+            if not (flags & getattr(os, "O_NONBLOCK", 0) and sys._getframe(1).f_globals.get("__name__", "").startswith("dsp.")):
                 opened.append(os.fsdecode(args[0]))
                 if flags & 3 == os.O_RDONLY:
                     read.append(os.fsdecode(args[0]))

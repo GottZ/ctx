@@ -208,6 +208,29 @@ def test_an_answer_whose_second_piece_repeats_the_end_of_the_first_goes_out_as_h
     assert said == joined, said
 
 
+def test_from_how_many_characters_on_a_text_was_sent_again_is_one_number_for_hermes_and_the_plugin(hermes):
+    """``hooks.REPEATS`` is a number of Hermes' own. What each leaves out is asked for every length around it, so that the number
+    is held in both directions and by what it does; where Hermes has a name for it, that says the same."""
+    from agent import conversation_loop
+    from dsp.policy import hooks
+
+    lengths, letters = range(1, 101), "".join(map(chr, range(0x4E00, 0x4E00 + 300)))              # no two alike: nothing else repeats
+    left_out = {"hermes": [], "plugin": []}
+    for length in lengths:
+        again = letters[100:100 + length]
+        first, second = letters[:100] + again, again + letters[200:]
+        joined = {"hermes": conversation_loop._join_truncated_parts([(first, True), (second, False)]).replace("\n", ""),
+                  "plugin": "".join(hooks._once([first, second]))}
+        for who, text in joined.items():
+            assert text in (first + second, first + letters[200:]), (who, length, text)
+            if text != first + second:
+                left_out[who].append(length)
+    named = getattr(conversation_loop, "_MIN_CONTINUATION_OVERLAP", None)
+    hermes.write_report("sent-again", {"hermes_from": min(left_out["hermes"], default=None), "hermes_names_it": named})
+    assert left_out["hermes"] == left_out["plugin"] == list(range(hooks.REPEATS, 101)), left_out
+    assert named in (hooks.REPEATS, None), named
+
+
 def _until(there, seconds: float = 20.0) -> None:
     """Hermes tells of the end of a stream on a thread of its own."""
     end = time.monotonic() + seconds
