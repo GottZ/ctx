@@ -65,12 +65,18 @@ func bootStore(t *testing.T, f *tfrFixture, unread, armOn bool) *config.Store {
 }
 
 // bootQuery is lbQuery over the store cs: one POST /api/query as ar against
-// a public-only embed backend on rec.
+// a public-only embed backend on rec. The question counts as credentials while
+// the settings are unread, whatever level the request names, and as personal
+// (the default) after that: it goes to an embed backend behind the public-only
+// one, which takes everything and is not recorded.
 func bootQuery(t *testing.T, f *tfrFixture, rec *ownfRecorder, cs *config.Store, ar *auth.AuthResult, q string) {
 	t.Helper()
 	rows := []backends.Backend{
 		{ID: "e", Name: "boot-embed", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
-			Model: "test-embed", Trust: backends.TrustPublic, Enabled: true, Priority: 1,
+			Model: "test-embed", Trust: backends.TrustPublic, Enabled: true, Priority: 2,
+			Roles: []string{backends.RoleEmbed}},
+		{ID: "f", Name: "boot-embed-full", Host: ownfNewRecorder(t).srv.URL, Protocol: backends.ProtocolOllama,
+			Model: "test-embed", Trust: backends.TrustFull, Enabled: true, Priority: 1,
 			Roles: []string{backends.RoleEmbed}},
 		{ID: "t", Name: "boot-translate", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
 			Model: "test-chat", Trust: backends.TrustFull, Enabled: true, Priority: 1,
@@ -110,23 +116,25 @@ func TestStartWithoutSettingsOnTheRequestPath(t *testing.T) {
 				reader := f.key(t, "tfr-boot-reader", tfrFirst, []string{tfrFloored}, f.tenant, auth.RoleMember)
 				cs := bootStore(t, f, c.unread, !m.everyScope)
 				bootQuery(t, f, rec, cs, reader, bw2GoldenQuery)
-				reached := rec.received(tfrTitle) || f.embedded(t, tfrTitle)
 				if !c.global {
-					if !reached {
+					if !rec.received(tfrTitle) {
 						t.Fatal("premise: a start that read the settings and found no floor row sends the block on this path")
 					}
 					return
 				}
-				if reached {
-					t.Errorf("a public-only backend received %q before the settings were read; the operator floored it to internal", tfrTitle)
+				if rec.received(tfrTitle) || f.embedded(t, tfrTitle) {
+					t.Errorf("a backend received %q before the settings were read; the operator floored it to internal", tfrTitle)
 				}
 				// A reload that reads the rows: the operator's floor holds.
 				if err := settings.Reload(context.Background(), f.pool, cs); err != nil {
 					t.Fatal(err)
 				}
 				bootQuery(t, f, rec, cs, reader, bw2GoldenQuery)
-				if rec.received(tfrTitle) || f.embedded(t, tfrTitle) {
+				if rec.received(tfrTitle) {
 					t.Errorf("after the reload a public-only backend received %q, which the operator floored to internal", tfrTitle)
+				}
+				if !f.embedded(t, tfrTitle) {
+					t.Errorf("after the reload %q has no vector although a backend takes its level", tfrTitle)
 				}
 			})
 		}

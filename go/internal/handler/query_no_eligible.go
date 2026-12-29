@@ -30,14 +30,30 @@ func writeNoEligibleBackend(w http.ResponseWriter, e *backends.ErrNoEligibleBack
 	writeJSON(w, http.StatusServiceUnavailable, body)
 }
 
-// heldQuestionLevel says why a question that states no sensitivity (requested)
-// counts as credentials although no setting says so: a generation on which
-// pool.default_query_sensitivity is refused holds credentials in its place
-// (config.MergeMax, issue #750). "" where the level is the request's or the
-// setting's.
-func heldQuestionLevel(cfg *config.Config, requested string) string {
+// questionLevel is the level a question is handled at before its text is
+// scanned: pool.default_query_sensitivity, or the level its request names
+// (requested) in place of that default. The request's level goes below the
+// caller's tenant's default and never below the key's _global value, whatever
+// key asks: _global is the operator's lower bound (config.MergeMax). ok is
+// false where requested is not a level.
+func questionLevel(cfg *config.Config, requested string) (level backends.Sensitivity, ok bool) {
+	if requested == "" {
+		return cfg.Pool.DefaultQuerySensitivity, true
+	}
+	if level = backends.Sensitivity(requested); !backends.ValidSensitivity(level) {
+		return "", false
+	}
+	return backends.MaxSensitivity(level, cfg.GlobalSensitivity(defaultQuerySensKey)), true
+}
+
+// heldQuestionLevel says why a question counts as credentials (level, before
+// its text is scanned) although neither its request (stated) nor a setting
+// says so: a generation on which pool.default_query_sensitivity is refused
+// holds credentials in its place (config.MergeMax, issue #750). "" where the
+// level is the request's or the setting's.
+func heldQuestionLevel(cfg *config.Config, level backends.Sensitivity, stated string) string {
 	switch {
-	case requested != "" || !cfg.RowRefused(defaultQuerySensKey):
+	case !cfg.RowRefused(defaultQuerySensKey) || level != backends.SensCredentials || stated == string(level):
 		return ""
 	case settings.SettingsUnread(cfg):
 		return "the settings were not read at start: a question counts as credentials until a reload reads them"

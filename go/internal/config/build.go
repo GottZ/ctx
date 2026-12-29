@@ -36,7 +36,9 @@ const (
 // (issue #750). Refused marks a row the caller could not read a value from
 // (settings: a value that is not a JSON scalar; the caller has said why):
 // Build applies nothing for it and records the key as refused
-// (Config.RowRefused), as it does for an override it refuses itself.
+// (Config.RowRefused), as it does for an override it refuses itself. A tenant
+// row refused that way carries Raise too: the _global value stays known beside
+// it (Config.GlobalSensitivity).
 type Override struct {
 	Key     string
 	Value   string
@@ -93,17 +95,17 @@ type admittedOverride struct {
 // that the value is not the one the settings hold.
 func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 	var issues []Issue
-	refused := map[string]bool{}
+	refused := refusals{}
 	adm := make([]admittedOverride, 0, len(overrides))
 	for _, o := range overrides {
 		if o.Refused {
-			refused[o.Key] = true
+			refused.add(o.Key, o.Raise)
 			continue
 		}
 		a, warn := admitOverride(o, resolve)
 		if warn != nil {
 			issues = append(issues, *warn)
-			refused[o.Key] = true
+			refused.add(o.Key, o.Raise)
 			continue
 		}
 		adm = append(adm, a)
@@ -127,7 +129,7 @@ func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 		if len(dropWarns) > 0 {
 			issues = append(issues, dropWarns...)
 			for _, w := range dropWarns {
-				refused[w.Field] = true // one WARN per dropped override, Field is its key
+				refused.add(w.Field, false) // one WARN per dropped override, Field is its key
 			}
 			adm = keep
 			continue
@@ -136,7 +138,7 @@ func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 			issues = append(issues, Issue{Field: "settings", Severity: SeverityWarn,
 				Msg: fmt.Sprintf("validation failed on non-overridden fields — withdrawing all %d DB overrides for this generation", len(adm))})
 			for _, a := range adm {
-				refused[a.e.Key] = true
+				refused.add(a.e.Key, a.raise)
 			}
 			adm = nil
 			continue
@@ -145,6 +147,15 @@ func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 		// boot path has already exited on env errors before any Build call).
 		return withRefused(candidate, refused), append(issues, runIssues...)
 	}
+}
+
+// refusals are the keys on which an override did not take effect. The value is
+// true where one of them was not a tenant row (Override.Raise): the value at
+// _global is then not known either.
+type refusals map[string]bool
+
+func (r refusals) add(key string, tenantRow bool) {
+	r[key] = r[key] || !tenantRow
 }
 
 // withRefused records refused in c (Config.RowRefused). An empty set leaves
@@ -156,19 +167,35 @@ func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 // that did not take effect may have set it higher than what the generation
 // holds; credentials is above every level an operator can set, so no reader
 // of the field sends below the operator's value. A floor has no such value
-// (it names scopes); its readers check RowRefused and send nothing.
-func withRefused(c *Config, refused map[string]bool) *Config {
+// (it names scopes); its readers check RowRefused and send nothing. The value
+// at _global (Config.GlobalSensitivity) is credentials the same way, except
+// where every refused row is the tenant's: then it is the one it was.
+func withRefused(c *Config, refused refusals) *Config {
 	if len(refused) == 0 {
 		return c
 	}
-	c.refused = refused
+	c.refused = make(map[string]bool, len(refused))
 	rv := reflect.ValueOf(c).Elem()
-	for key := range refused {
+	for key, atGlobal := range refused {
+		c.refused[key] = true
 		if e, ok := entryByKey()[key]; ok && e.Merge == MergeMax && e.typ == typSensitivity {
+			global := backends.SensCredentials
+			if !atGlobal {
+				global = c.GlobalSensitivity(key)
+			}
+			c.setGlobalSens(key, global)
 			rv.FieldByIndex(e.path).Set(reflect.ValueOf(backends.SensCredentials))
 		}
 	}
 	return c
+}
+
+// setGlobalSens records level as key's value at _global (GlobalSensitivity).
+func (c *Config) setGlobalSens(key string, level backends.Sensitivity) {
+	if c.globalSens == nil {
+		c.globalSens = map[string]backends.Sensitivity{}
+	}
+	c.globalSens[key] = level
 }
 
 // admitOverride gates one override against the registry: key known, mutability
@@ -248,6 +275,9 @@ func buildCandidate(adm []admittedOverride) (*Config, []Issue) {
 			case ScopeFloor:
 				val = raiseFloor(rv.FieldByIndex(a.e.path).Interface().(ScopeFloor), v)
 			case backends.Sensitivity:
+				if _, known := c.globalSens[a.e.Key]; a.raise && !known {
+					c.setGlobalSens(a.e.Key, c.GlobalSensitivity(a.e.Key)) // before the first tenant row
+				}
 				val = backends.MaxSensitivity(rv.FieldByIndex(a.e.path).Interface().(backends.Sensitivity), v)
 			}
 		}

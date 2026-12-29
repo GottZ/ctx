@@ -51,6 +51,7 @@ func TestQueryOwnerFloorReachesSynthesis(t *testing.T) {
 		base := bw2Config()
 		base.EmbedBackfill.SyncCap = 4
 		base.EmbedBackfill.Interval = 15 * time.Second
+		base.Pool.DefaultQuerySensitivity = backends.SensPublic // the question names public, no request goes below this
 		cs := config.NewStore(base)
 		cs.SetOverlay(settings.TenantOverlay(f.pool))
 		bpool := backends.NewPool(nil, nil)

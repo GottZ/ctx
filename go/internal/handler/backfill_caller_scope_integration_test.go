@@ -271,6 +271,8 @@ func (f *bfsFixture) queryAs(t *testing.T, reqCtx context.Context, cfg *config.C
 
 	body := map[string]any{"query": bw2GoldenQuery, "synthesize": false}
 	if f.querySens != "" {
+		// No request goes below the _global value: here the operator's is public.
+		cfg.Pool.DefaultQuerySensitivity = backends.SensPublic
 		body["sensitivity"] = f.querySens
 	}
 	raw, _ := json.Marshal(body)

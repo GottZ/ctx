@@ -424,6 +424,7 @@ func TestTenantFloorHoldsOnTheRemainingRequestPaths(t *testing.T) {
 	// the grantee's strictest, at whichever of its scopes the row sits.
 	t.Run("grantee_floor", func(t *testing.T) {
 		f := tfrSetup(t)
+		f.publicQuestions(t)
 		id := f.block(t, tfrOther, "tfo granted block quuxgrant zebrafinch")
 		if _, err := store.CreateBlockGrant(context.Background(), f.pool, id, f.tenant, ""); err != nil {
 			t.Fatal(err)
@@ -440,6 +441,7 @@ func TestTenantFloorHoldsOnTheRemainingRequestPaths(t *testing.T) {
 	})
 	t.Run("grantee_floor_row_generation_fails", func(t *testing.T) {
 		f := tfrSetup(t)
+		f.publicQuestions(t)
 		id := f.block(t, tfrOther, "tfo granted block quuxgrant zebrafinch")
 		if _, err := store.CreateBlockGrant(context.Background(), f.pool, id, f.tenant, ""); err != nil {
 			t.Fatal(err)

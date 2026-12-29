@@ -179,12 +179,22 @@ func (f *tfrFixture) setFloor(t *testing.T, ar *auth.AuthResult, floor map[strin
 func (f *tfrFixture) configStore(armOn bool) *config.Store {
 	base := bw2Config()
 	base.EmbedBackfill.SyncCap = 4
+	base.Pool.DefaultQuerySensitivity = backends.SensPublic // as publicQuestions; a tenant's generation reads the row
 	if armOn {
 		base.EmbedBackfill.Interval = 15 * time.Second
 	}
 	cs := config.NewStore(base)
 	cs.SetOverlay(settings.TenantOverlay(f.pool))
 	return cs
+}
+
+// publicQuestions sets the operator's default level of a question to public. A
+// test about the levels of the blocks asks its question at public, and no
+// request goes below the _global value. A store that builds its base from the
+// rows (lbStore) has to be made after it.
+func (f *tfrFixture) publicQuestions(t *testing.T) {
+	t.Helper()
+	qlSetDefault(t, f.pool, store.GlobalScope, backends.SensPublic)
 }
 
 // stage is the level at which the query path sends a public block of scope
@@ -215,6 +225,7 @@ var armModes = []struct {
 // rec. It returns the decoded answer; the request has to answer 200.
 func (f *tfrFixture) query(t *testing.T, rec *ownfRecorder, ar *auth.AuthResult, armOn bool, q string, embedTrust, synthTrust backends.Trust) map[string]any {
 	t.Helper()
+	f.publicQuestions(t)
 	rows := []backends.Backend{
 		{ID: "e", Name: "tfr-embed", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
 			Model: "test-embed", Trust: embedTrust, Enabled: true, Priority: 1,
@@ -537,6 +548,7 @@ func TestTenantFloorFailsClosedWhenARowDoesNotBuild(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f, rec := tfrSetup(t), tfrNewWire(t)
+			f.publicQuestions(t)
 			title := word + " block of " + tfrFloored
 			if _, err := store.UpsertBlock(context.Background(), f.pool, "tfr", title, "body "+word+" "+title, nil, nil, tfrFloored, true,
 				store.SensitivityWrite{Value: backends.SensPublic}, ""); err != nil {

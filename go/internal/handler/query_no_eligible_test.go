@@ -19,7 +19,9 @@ import (
 // counts as credentials. Without an embed backend that takes credentials the
 // query answered `500 embedding failed`, which says nothing of the cause. It
 // answers what the synthesis step answers for an empty chain, and names why
-// the level holds where neither the request nor a setting set it.
+// the level holds where neither the request nor a setting set it. A request
+// that names a level below the key's _global value gets the level its question
+// is held at, not the one it named, and the reason where that value is unknown.
 func TestQueryWithoutAnEligibleEmbedBackendSaysWhatIsMissing(t *testing.T) {
 	t.Setenv("CONTEXT_DB_PASSWORD", "test-password")
 	envCfg, envIssues := config.FromEnv()
@@ -27,6 +29,7 @@ func TestQueryWithoutAnEligibleEmbedBackendSaysWhatIsMissing(t *testing.T) {
 	cancel()
 	unread, _ := settings.Bootstrap(ended, brokenPool(t), envCfg, envIssues)
 	refused, _ := config.Build([]config.Override{{Key: defaultQuerySensKey, Refused: true}}, nil)
+	tenantRefused, _ := config.Build([]config.Override{{Key: defaultQuerySensKey, Value: "internal"}, {Key: defaultQuerySensKey, Raise: true, Refused: true}}, nil)
 	for _, c := range []struct {
 		name, body string
 		cfg        *config.Config
@@ -37,13 +40,21 @@ func TestQueryWithoutAnEligibleEmbedBackendSaysWhatIsMissing(t *testing.T) {
 		{"row_refused", `{"query":"alpha bravo"}`, refused, backends.SensCredentials, "a settings row on pool.default_query_sensitivity does not take effect"},
 		{"the_requests_level", `{"query":"alpha bravo","sensitivity":"credentials"}`, unread, backends.SensCredentials, ""},
 		{"the_settings_level", `{"query":"alpha bravo"}`, envCfg, backends.SensPersonal, ""},
+		{"named_below_the_settings_level", `{"query":"alpha bravo","sensitivity":"public"}`, envCfg, backends.SensPersonal, ""},
+		{"named_beside_settings_unread", `{"query":"alpha bravo","sensitivity":"public"}`, unread, backends.SensCredentials, "the settings were not read at start"},
+		{"named_beside_row_refused", `{"query":"alpha bravo","sensitivity":"personal"}`, refused, backends.SensCredentials, "a settings row on pool.default_query_sensitivity does not take effect"},
+		{"named_beside_the_tenants_row_refused", `{"query":"alpha bravo","sensitivity":"public"}`, tenantRefused, backends.SensInternal, ""},
+		{"nothing_named_beside_the_tenants_row_refused", `{"query":"alpha bravo"}`, tenantRefused, backends.SensCredentials, "a settings row on pool.default_query_sensitivity does not take effect"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv, hits := fakeEmbedServer(t)
 			pool := backends.NewPool(nil, nil)
 			trust := backends.TrustNoCredentials
-			if c.required == backends.SensPersonal {
+			switch c.required {
+			case backends.SensPersonal:
 				trust = backends.TrustNonPersonal
+			case backends.SensInternal:
+				trust = backends.TrustPublic
 			}
 			pool.SeedSnapshotForTest([]backends.Backend{{
 				ID: "e", Name: "secret-row-name", Host: srv.URL, Protocol: backends.ProtocolOllama, Model: "m",

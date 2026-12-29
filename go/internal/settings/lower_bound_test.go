@@ -105,6 +105,32 @@ func TestRowThatDidNotTakeEffectIsRecorded(t *testing.T) {
 	}
 }
 
+// TestGlobalSensitivityBesideTheTenantsRow: the build of a tenant's generation
+// from the rows keeps the _global value of a sensitivity key apart from what the
+// tenant's row makes of it, also where that row holds no scalar.
+func TestGlobalSensitivityBesideTheTenantsRow(t *testing.T) {
+	resetEnv(t)
+	const key = "pool.default_query_sensitivity"
+	for _, c := range []struct {
+		name string
+		rows []store.SettingOverride
+		want backends.Sensitivity
+	}{
+		{"tenant_above", []store.SettingOverride{row(key, `"internal"`), tenantRow(key, testTenant, `"credentials"`)}, backends.SensInternal},
+		{"tenant_not_a_scalar", []store.SettingOverride{row(key, `"internal"`), tenantRow(key, testTenant, `{"x":1}`)}, backends.SensInternal},
+		{"tenant_not_a_scalar_no_global_row", []store.SettingOverride{tenantRow(key, testTenant, `{"x":1}`)}, backends.SensPersonal},
+		{"global_not_a_scalar", []store.SettingOverride{row(key, `{"x":1}`), tenantRow(key, testTenant, `"internal"`)}, backends.SensCredentials},
+		{"global_null", []store.SettingOverride{row(key, `null`), tenantRow(key, testTenant, `"internal"`)}, backends.SensCredentials},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, _ := buildWith(c.rows, nil, []string{store.GlobalScope, testTenant})
+			if got := cfg.GlobalSensitivity(key); got != c.want || cfg.Pool.DefaultQuerySensitivity != backends.SensCredentials {
+				t.Errorf("at _global %q, value %q; want %q, credentials", got, cfg.Pool.DefaultQuerySensitivity, c.want)
+			}
+		})
+	}
+}
+
 // TestOwnerFoldRefusesAGenerationWithARefusedRow: the fold reads a
 // generation that builds while a row on its key did not take effect, at an
 // owner's configuration or at the base, as ErrOwnerConfigFallback, never as

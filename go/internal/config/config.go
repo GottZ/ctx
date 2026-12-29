@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -148,6 +149,12 @@ type Config struct {
 	// built from did not take effect (RowRefused). Written once by Build, nil
 	// when every row did; read-only afterwards.
 	refused map[string]bool
+
+	// globalSens is the value at _global of each merge:"max" sensitivity key
+	// that this generation holds a tenant row on, or a refused one
+	// (GlobalSensitivity). Written once by Build, nil without either;
+	// read-only afterwards.
+	globalSens map[string]backends.Sensitivity
 }
 
 // ServerConfig is the restart-only process surface: DB connection + listener.
@@ -3394,6 +3401,23 @@ func (c *Config) Source(key string) string {
 // nothing" alone would read the row as no floor.
 func (c *Config) RowRefused(key string) bool {
 	return c.refused[key]
+}
+
+// GlobalSensitivity is the value of the sensitivity key at _global, whatever
+// the tenant's row makes of it in this generation: the _global row's, else the
+// environment's or the default (MergeMax). Read from the rows this generation
+// was built from, so it and the key's own value are of one state of the
+// settings. credentials where the _global row did not take effect or the rows
+// were not read (RowRefused), and for a key that holds no sensitivity.
+func (c *Config) GlobalSensitivity(key string) backends.Sensitivity {
+	if level, ok := c.globalSens[key]; ok {
+		return level
+	}
+	e, ok := entryByKey()[key]
+	if !ok || e.typ != typSensitivity {
+		return backends.SensCredentials
+	}
+	return reflect.ValueOf(c).Elem().FieldByIndex(e.path).Interface().(backends.Sensitivity)
 }
 
 // ChatBackend died with the primary chat tuple in β8 — the last of the five

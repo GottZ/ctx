@@ -150,6 +150,7 @@ func ownfQueryOverlay(t *testing.T, f *bfsFixture, rec *ownfRecorder, keyCtx con
 	t.Helper()
 	base := bw2Config()
 	base.EmbedBackfill.SyncCap = 4
+	base.Pool.DefaultQuerySensitivity = backends.SensPublic // the question names public, no request goes below this
 	if armOn {
 		base.EmbedBackfill.Interval = 15 * time.Second
 	}
@@ -168,8 +169,8 @@ func ownfQueryOverlay(t *testing.T, f *bfsFixture, rec *ownfRecorder, keyCtx con
 			Roles: []string{backends.RoleTranslate}},
 	})
 	h := NewQueryHandler(f.pool, ownfConfigStore{Store: cs, request: &request}, bpool, nil, f.reg, snapshotTestAdmitter(t))
-	// The question itself is public: the embed backend takes no credentials,
-	// and an unset query sensitivity counts as credentials.
+	// The question itself is public: what the backend gets is decided by the
+	// levels of the blocks.
 	raw, _ := json.Marshal(map[string]any{"query": bw2GoldenQuery, "synthesize": false, "sensitivity": "public"})
 	req := httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(string(raw))).WithContext(keyCtx)
 	req.Header.Set("Content-Type", "application/json")

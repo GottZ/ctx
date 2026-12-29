@@ -116,6 +116,7 @@ func lbRequestFloor(t *testing.T, f *tfrFixture, ar *auth.AuthResult, scope stri
 // and, when synth is set, a public-only synthesis backend, both on rec.
 func lbQuery(t *testing.T, f *tfrFixture, rec *ownfRecorder, ar *auth.AuthResult, armOn, synth bool, q string) string {
 	t.Helper()
+	f.publicQuestions(t)
 	rows := []backends.Backend{
 		{ID: "e", Name: "lb-embed", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
 			Model: "test-embed", Trust: backends.TrustPublic, Enabled: true, Priority: 1,
