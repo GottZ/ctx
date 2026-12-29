@@ -9,7 +9,7 @@ from typing import Callable, Sequence
 
 def gave(texts: Sequence[str], pieces: Sequence[str], answer: str, cleaners: Sequence[Callable[[str], str]]) -> bool:
     """``texts``: what came back in the turn since the last text that came back whole, of which the last ones, each cleaned, may be
-    the answer; ``pieces``: those of a long answer, cleaned as one."""
+    the answer; ``pieces``: those of a long answer, cleaned as one, with a new line where two meet without white space or as they are."""
     wanted = "".join(answer.split())
     if not wanted:
         return False
@@ -20,6 +20,6 @@ def gave(texts: Sequence[str], pieces: Sequence[str], answer: str, cleaners: Seq
         cleaned = ["".join(clean(text).split()) for text in texts]
         if any("".join(cleaned[at:]) == wanted for at in range(len(texts))):
             return True
-        if len(pieces) > 1 and "".join(clean(whole).split()) == wanted:
+        if len(pieces) > 1 and wanted in ("".join(clean(whole).split()), "".join(clean("".join(pieces)).split())):
             return True
     return False

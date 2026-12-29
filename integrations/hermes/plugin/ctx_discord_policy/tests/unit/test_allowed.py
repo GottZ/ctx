@@ -14,10 +14,11 @@ WS = "/srv/hermes/profiles/members/ctx_discord_policy/workspace"
 CTX = Context(workspace=WS)
 
 
-def base(**extra) -> dict:
-    """The values the plugin writes, as ``required_values`` says (the same source ``member_wish`` uses)."""
+def base(*, hermes=None, **extra) -> dict:
+    """The values the plugin writes, as ``required_values`` says (the same source ``member_wish`` uses): on a Hermes that has every
+    setting it asks for, or on the one whose own defaults are ``hermes``."""
     config: dict = {}
-    for dotted_key, value in allowed.required_values(WS).items():
+    for dotted_key, value in allowed.required_values(WS, hermes).items():
         node = config
         parts = dotted_key.split(".")
         for part in parts[:-1]:
@@ -36,7 +37,8 @@ def paths(found) -> list[tuple[str, str]]:
 
 
 def test_the_prepared_configuration_has_no_finding():
-    assert findings(base(), context=CTX) == []
+    assert findings(base(), context=CTX) == [] == findings(base(hermes={}), context=CTX)
+    assert findings(base(), context=Context(workspace=WS, defaults=None)) == []
 
 
 def test_required_values_are_what_the_table_asks_for():
@@ -54,6 +56,8 @@ def test_required_values_are_what_the_table_asks_for():
     ("gateway.strict", REQUIRED), ("display.credits_notices", REQUIRED), ("display.show_cost", ALLOWED),
     ("agent.max_turns", ALLOWED), ("model.default", ALLOWED), ("model", ALLOWED), ("providers.x.base_url", ALLOWED),
     ("hooks.output_spill.enabled", ALLOWED), ("platform_toolsets.telegram", ALLOWED), ("personalities.pirate", ALLOWED),
+    ("session_search.allow_cross_profile", REQUIRED), ("session_search", UNCLASSIFIED),
+    ("session_search.something_new", UNCLASSIFIED), ("agent.codex_websocket", ALLOWED),
     ("approvals.mode", ALLOWED), ("discord.require_mention", ALLOWED), ("context.engine", ALLOWED),
     ("hooks", LOCKED), ("hooks.pre_llm_call", LOCKED), ("hooks.output_spill.directory", LOCKED),
     ("hooks_auto_accept", LOCKED), ("gateway.proxy_url", LOCKED), ("gateway.platforms.discord.token", LOCKED),
@@ -755,6 +759,79 @@ def test_hermes_does_not_update_the_plugins_of_a_member_profile_by_itself():
     assert findings(config, context=CTX, unlocked=["plugins", "plugins.auto_apply"]) == found
 
 
+# ── Hermes main be67ceb3adc1 against 1.1.2: whether Hermes' session search crosses profiles (4.2.25) ─────────
+
+SEARCH = "session_search.allow_cross_profile"
+HAS_IT = [{"session_search": {"allow_cross_profile": True}}, {"session_search": {"allow_cross_profile": False}}]
+HAS_IT_NOT = [{}, {"session_search": {}}, {"session_search": None}, {"session_search": {"something_new": True}}, {"agent": {}}]
+ENTRIES_FOR_IT = [[], ["session_search"], [SEARCH], ["session_search", SEARCH, "curator"]]
+
+
+def _searches(section, defaults, unlocked=()):
+    config = base(hermes={}, **({} if section is None else {"session_search": section}))     # (without the plugin's own)
+    return findings(config, context=Context(workspace=WS, defaults=defaults), unlocked=unlocked)
+
+
+@pytest.mark.parametrize("unlocked", ENTRIES_FOR_IT, ids=len)
+@pytest.mark.parametrize("defaults", [*HAS_IT, None], ids=["on", "off", "cannot say"])
+def test_a_member_profile_says_that_the_session_search_stays_within_it_where_hermes_has_the_setting(defaults, unlocked):
+    """Exactly ``false`` passes, whatever Hermes' own default is and whatever the operator allows: not a missing key, no text
+    (``"false"`` neither), number, reference, empty value or mapping. Red on 4.2.24: the key was a finding with every value,
+    and a profile without it passed."""
+    assert _searches({"allow_cross_profile": False}, defaults, unlocked) == []
+    for missing in (None, {}):
+        found = _searches(missing, defaults, unlocked)
+        assert paths(found) == [(SEARCH, REQUIRED)], found
+        assert "is not set (the plugin sets it to False)" in found[0].text
+        assert "an apply writes it" in found[0].text and f"config set {SEARCH} false" in found[0].text
+        assert not found[0].unlockable
+    assert paths(findings({**base(), "session_search": None}, context=Context(workspace=WS, defaults=defaults),
+                          unlocked=unlocked)) == [(SEARCH, REQUIRED)]
+    assert findings(base(hermes=defaults), context=Context(workspace=WS, defaults=defaults), unlocked=unlocked) == []
+    for value in (True, "true", "false", "off", "no", 0, 1, 0.0, None, "", [], {}, [False], {"enabled": False}, "${X}", "${env:X}",
+                  "x ${X}"):
+        found = _searches({"allow_cross_profile": value}, defaults, unlocked)
+        assert [(f.path, f.kind) for f in found][:1] == [(SEARCH, REQUIRED)] and len(found) == 1, (value, found)
+        assert "not False" in found[0].text, (value, found)
+
+
+@pytest.mark.parametrize("unlocked", ENTRIES_FOR_IT, ids=len)
+@pytest.mark.parametrize("defaults", HAS_IT_NOT, ids=repr)
+def test_where_hermes_does_not_have_the_setting_nothing_is_asked_and_the_value_may_stand_there(defaults, unlocked):
+    """What passed under 4.2.24 on such a Hermes passes; the operator may write ``false`` ahead of an update of Hermes. Any other
+    value stays what it was, a finding."""
+    for section in (None, {}, {"allow_cross_profile": False}):
+        assert _searches(section, defaults, unlocked) == [], section
+    for value in (True, "false", 0, None, "", "${X}"):
+        assert paths(_searches({"allow_cross_profile": value}, defaults, unlocked)) == [(SEARCH, REQUIRED)], value
+
+
+def test_the_plugin_writes_the_setting_only_where_hermes_has_it():
+    for defaults in (*HAS_IT, None):
+        assert allowed.required_values(WS, defaults) == {**allowed.required_values(WS), SEARCH: False}, defaults
+    for defaults in HAS_IT_NOT:
+        assert allowed.required_values(WS, defaults) == allowed.required_values(WS) and SEARCH not in allowed.required_values(WS)
+    known = [path for path, spec in allowed.REQUIRED_VALUES.items() if spec.where_known]
+    assert known == [("session_search", "allow_cross_profile")]                  # every other value is asked for on every Hermes
+    assert "set by the plugin" in allowed.unlock_problem(SEARCH)
+
+
+def test_another_key_or_no_block_at_the_session_search_is_a_finding():
+    for defaults in (HAS_IT[0], {}):
+        found = _searches({"allow_cross_profile": False, "something_new": True}, defaults)
+        assert paths(found) == [("session_search.something_new", UNCLASSIFIED)], found
+        for value in (False, "", [], "off"):
+            assert ("session_search", LOCKED) in paths(_searches(value, defaults, ["session_search"])), value
+
+
+@pytest.mark.parametrize("value", [True, False, None, "", "false", 0, {}, []], ids=repr)
+def test_how_requests_to_a_chatgpt_login_are_carried_is_open(value):
+    """``agent.codex_websocket`` (Hermes main 208d79e96c) as ``agent.codex_request_compression`` beside it: no value chooses an
+    address, a file, a command or a tool. A reference is a finding there as everywhere."""
+    assert findings(base(agent={"codex_websocket": value}), context=CTX) == []
+    assert paths(findings(base(agent={"codex_websocket": "${X}"}), context=CTX)) == [("agent.codex_websocket", LOCKED)]
+
+
 @pytest.mark.parametrize("value", [True, "true", 1, "yes"])
 @pytest.mark.parametrize("unlocked", [[], ["voice.grok_live.discord"], ["voice.grok_live"], ["voice"]])
 def test_grok_voice_in_discord_voice_channels_is_locked(value, unlocked):
@@ -1399,7 +1476,7 @@ def test_approvals_privacy_or_webapp_as_null_or_an_empty_block_passes(block, val
 # rule, and the blocks with a rule that says so. A head whose keys the plugin writes (agent, gateway, memory, ...) had
 # its missing value named already; the value itself was "not on the list", which an entry for the head let through.
 KEY_BY_KEY = ["agent", "browser", "context", "display", "gateway", "memory", "platform_toolsets", "plugins", "providers",
-              "security", "skills", "stt", "telemetry", "terminal", "tts", "voice", "plugins.entries",
+              "security", "session_search", "skills", "stt", "telemetry", "terminal", "tts", "voice", "plugins.entries",
               "plugins.entries.other", "providers.corp", "security.website_blocklist", "voice.gpt_live",
               "voice.grok_live", "voice.gemini_live", "voice.elevenlabs_live", "tts.streaming",
               *(f"stt.{name}" for name in sorted(allowed.STT_PROVIDERS)),

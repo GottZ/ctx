@@ -139,6 +139,16 @@ def test_a_turn_out_of_rounds_ends_with_a_text_of_the_plugins_and_the_next_reads
 PIECES = ("It was a dark night. " * 12 + "The wind", "I look into the channel.", "blew. " * 30)
 
 
+def _seam() -> str:
+    """What this Hermes puts between two pieces of an answer where the model wrote no white space: a new line, or nothing since
+    0120fc2c4f (main after 1.1.2). Asked with two pieces of its own, so that the texts of these tests are held to one of the two."""
+    from agent.conversation_loop import _join_truncated_parts
+
+    met = _join_truncated_parts([("a", False), ("b", False)])
+    assert met in ("a\nb", "ab"), met
+    return met[1:-1]
+
+
 def test_a_long_answer_with_a_tool_call_between_its_pieces_goes_out(hermes, tmp_path, monkeypatch):
     w = _loaded(hermes, tmp_path, monkeypatch)
     _open_a_machine(w.root)
@@ -151,6 +161,25 @@ def test_a_long_answer_with_a_tool_call_between_its_pieces_goes_out(hermes, tmp_
     with fake.FakeLLMServer(answer, aux=lambda _request: fake.Text("title")) as srv:
         said, _prompt, _bodies = _asked(w, _home(w), srv)
     assert said.split() == (PIECES[0] + " " + PIECES[2]).split(), said
+    assert said == PIECES[0] + "\n" + PIECES[2].strip(), said                              # (a new line on every Hermes)
+
+
+def test_pieces_in_front_of_a_tool_call_and_behind_it_meet_each_as_hermes_joins_them(hermes, tmp_path, monkeypatch):
+    """A word that was cut in two, and in the same answer two pieces with a tool call between them, where every Hermes puts a new
+    line. Red on 4.2.24 with a Hermes that puts nothing into the word: a new line at both."""
+    w = _loaded(hermes, tmp_path, monkeypatch)
+    _open_a_machine(w.root)
+    fake, asked = _fake_llm(hermes, monkeypatch), []
+    cut = (PIECES[0].removesuffix("nd"), "nd was cold")
+
+    def answer(_request):
+        asked.append(1)
+        return fake.Text(cut[len(asked) - 1], finish_reason="length") if len(asked) < 3 else \
+            fake.ToolCall("policy_channel_history", {"limit": 5}, text=PIECES[1]) if len(asked) == 3 else fake.Text(PIECES[2])
+    with fake.FakeLLMServer(answer, aux=lambda _request: fake.Text("title")) as srv:
+        said, _prompt, _bodies = _asked(w, _home(w), srv)
+    hermes.write_report("pieces-around-a-tool-call", {"said": said, "a word that was cut": _seam() or "nothing"})
+    assert said == cut[0] + _seam() + cut[1] + "\n" + PIECES[2].strip(), said
 
 
 def _until(there, seconds: float = 20.0) -> None:
@@ -172,7 +201,7 @@ MEET = {                                              # the pieces of an answer,
     "a new line in front": (("One.", "\n\nTwo."), "One.\n\nTwo."),
     "a space behind": (("The wind ", "blew."), "The wind blew."),
     "a space in front": (("The wind", " blew."), "The wind blew."),
-    "a word": (("The wi", "nd blew."), "The wi\nnd blew."),
+    "a word": (("The wi", "nd blew."), ("The wi", "nd blew.")),               # one word, or two lines: _seam()
     "two spaces in one line": (("a |", "  b |"), "a |  b |"),
     "thoughts": (("<think>plan</think>- a\n", "<think>go on</think>\n  - b"), "- a\n\n  - b"),
     "a request that failed in between": (("```\nif x:\n    ", None, "return 1\n```"), "```\nif x:\n    return 1\n```"),
@@ -185,8 +214,8 @@ MEET = {                                              # the pieces of an answer,
 
 
 def test_the_pieces_of_a_long_answer_meet_as_hermes_joins_them(hermes, tmp_path, monkeypatch):
-    """Each line, space and indentation as the model wrote it, with one new line where it wrote nothing in between. And Hermes tells for
-    each request what its stream ended with, under the number it sent the request with."""
+    """Each line, space and indentation as the model wrote it, and where it wrote nothing in between what this Hermes puts there
+    (:func:`_seam`). And Hermes tells for each request what its stream ended with, under the number it sent the request with."""
     from agent.agent_runtime_helpers import strip_think_blocks
     from agent.conversation_loop import _join_truncated_parts
 
@@ -208,7 +237,8 @@ def test_the_pieces_of_a_long_answer_meet_as_hermes_joins_them(hermes, tmp_path,
                 said[name] = ask(name)
                 _until(lambda: sum(end[3] for end in ended) == len([first, *filter(None, more)]))
                 told[name] = list(sent), list(ended)
-    hermes.write_report("pieces-meet", {"said": said, "told": told})
+    seam = _seam()
+    hermes.write_report("pieces-meet", {"said": said, "told": told, "a word that was cut": seam or "nothing"})
     for name, (pieces, _reads) in MEET.items():
         (requests, ends), wrote = told[name], [START + pieces[0], *filter(None, pieces[1:])]
         assert [end[1:3] for end in ends if end[3]] == list(enumerate(wrote, start=1)), (name, told[name])
@@ -216,7 +246,8 @@ def test_the_pieces_of_a_long_answer_meet_as_hermes_joins_them(hermes, tmp_path,
         assert {end[:2] for end in ends} == set(requests) and requests == sorted(requests), (name, told[name])
     joined = {name: strip_think_blocks(None, _join_truncated_parts([(START + pieces[0], False), *((piece, False) for piece in pieces[1:] if piece)]))
               for name, (pieces, _reads) in MEET.items()}
-    reads = {name: START + text for name, (_pieces, text) in MEET.items()}
+    reads = {name: START + (text if isinstance(text, str) else seam.join(text)) for name, (_pieces, text) in MEET.items()}
+    assert [name for name, (_pieces, text) in MEET.items() if not isinstance(text, str)] == ["a word"]      # every other is fixed
     assert joined == reads
     assert said == reads, json.dumps({name: said[name].removeprefix(START) for name in MEET if said[name] != reads[name]})
 

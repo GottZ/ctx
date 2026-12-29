@@ -26,8 +26,8 @@ from pathlib import Path
 
 import pytest
 
-from contract.test_member_profile import (_edit_member_config, _fake_llm, _member_dotenv, _member_source, _session_agent,
-                                          _session_store, _session_turn, _test_home, _turn_tools)
+from contract.test_member_profile import (_edit_member_config, _fake_llm, _member_dotenv, _member_plain, _member_source,
+                                          _session_agent, _session_store, _session_turn, _test_home, _turn_tools)
 from contract.test_without_plugin import _forget_plugin_modules, build_world, event_for, install_in, message
 
 
@@ -1507,10 +1507,102 @@ def test_red_the_subagent_of_a_review_starts_others_only_past_the_depth_the_chec
         agent.close()
         store.close()
     assert reviews, started                              # the subagent asked the model
+    assert "session_search" not in reviews[0], reviews
     assert ("delegate_task" in reviews[0]) == (depth > 1), reviews
 
 
 # ── the folder of the browser on the profile's Bot Desktop ──────────────────────────────────────────────────
+
+SEARCH_ANOTHER = [{"query": "refund", "profile": "default"}, {"session_id": "default/20261201_120000_abcdef"}]
+
+
+@pytest.mark.parametrize("twin", ["uninvited", "beside_the_plugins_tool", "red_without_the_two_lists"])
+def test_a_members_turn_has_no_session_search_and_with_one_reads_no_other_profiles_sessions(hermes, tmp_path, monkeypatch, twin):
+    """The model asks for the sessions of the default profile, by its name and by a link as Hermes writes them
+    (``@session:<profile>/<id>``): without having been given the tool; in one round with the plugin's own; and, the red half, in a
+    turn that has it, where Hermes keeps the search of a routed profile to that profile whatever the setting says."""
+    from dsp.managed import restricted
+
+    _test_home(tmp_path, monkeypatch)
+    with_plugin = twin == "beside_the_plugins_tool"
+    if with_plugin:
+        from contract.test_with_plugin import _store_activate, loaded_world
+
+        w = loaded_world(hermes, tmp_path, monkeypatch)
+        _store_activate(w)
+        assert restricted.check("members", w.root).ok, restricted.check("members", w.root).problems
+    else:
+        w = build_world(hermes, tmp_path, monkeypatch)
+        assert _check(w).ok, _check(w).problems
+    if twin == "red_without_the_two_lists":
+        _edit_member_config(w, _without_the_two_lists)
+        _edit_member_config(w, lambda doc: doc.setdefault("session_search", {}).update(allow_cross_profile=True))
+        assert {"agent.disabled_toolsets", "platform_toolsets.discord", "session_search.allow_cross_profile"} \
+            <= {f.path for f in _check(w).findings}
+    home, source = _home(w), _member_source(w, 463)
+    _toolsets, tools = _turn_tools(w, source, with_copy=with_plugin)
+    assert ("session_search" in tools) == (twin == "red_without_the_two_lists"), tools
+    fake = _fake_llm(hermes, monkeypatch)
+    text, calls = "what was said about refunds?", [("session_search", what) for what in SEARCH_ANOTHER]
+
+    def answer(request: dict):
+        if _last(request).get("role") != "user" or text not in str(_last(request).get("content")):
+            return fake.Text("done")
+        return fake.ToolCall("policy_channel_history", {"limit": 5}, parallel=calls) if with_plugin \
+            else fake.ToolCall(*calls[0], parallel=calls[1:])
+    with fake.FakeLLMServer(answer, aux=answer) as srv:
+        store, agent = _member_agent(w, source, srv, home)
+        history, _system = _session_turn(home, srv, agent, text, [])
+        agent.close()
+        store.close()
+        given = {t["function"]["name"] for r in srv.requests for t in r["body"].get("tools") or []}
+    results = [str(m.get("content")) for m in history if m.get("role") == "tool"]
+    hermes.write_report(f"session-search-in-a-turn-{twin}", {"given": sorted(given), "results": results})
+    assert len(results) == len(calls) + with_plugin, results
+    refused = "may only search its own sessions" if twin == "red_without_the_two_lists" else "session_search' does not exist"
+    assert "session_search" not in given, given          # (the red half has it behind Hermes' tool_search bridge)
+    assert sum(refused in r for r in results) == len(calls), results
+
+
+def test_the_session_search_of_a_member_profile_that_passes_is_off_across_profiles_as_hermes_reads_it(hermes, tmp_path, monkeypatch):
+    """``session_search.allow_cross_profile`` (Hermes main 08aa349033, after 1.1.2) as Hermes' own reader takes it from the member
+    profile's file, beside what the check says to it. On a Hermes without the setting the plugin writes and asks for nothing."""
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.config import DEFAULT_CONFIG
+    from tools import session_search_tool
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    key, home = "allow_cross_profile", _home(w)
+    has_it = key in (DEFAULT_CONFIG.get("session_search") or {})
+    assert has_it == (key in Path(session_search_tool.__file__).read_text(encoding="utf-8"))      # one it reads has a default
+    prepared = _member_plain(w).get("session_search")
+    assert prepared == ({key: False} if has_it else None) and _check(w).ok, (prepared, _check(w).problems)
+
+    def the_operator_names_it() -> str:
+        with _profile_runtime_scope(w.root):
+            return session_search_tool.session_search(query="refund", profile="members")
+    if has_it:
+        assert key in json.loads(the_operator_names_it())["error"]
+    _member_dotenv(w, "SEARCH_ALL=false\n")
+    seen = {}
+    for name, section in {"false": {key: False}, "true": {key: True}, "no section": None, "an empty one": {}, "null": {key: None},
+                          "a text": {key: "false"}, "a number": {key: 0}, "a reference": {key: "${SEARCH_ALL}"}, "a list": {key: []},
+                          "a mapping": {key: {"enabled": False}}, "a list for it all": [key], "off for it all": False}.items():
+        def put(doc, section=section):
+            doc.pop("session_search", None)
+            if section is not None:
+                doc["session_search"] = section
+        _edit_member_config(w, put)
+        found = {f.path for f in _check(w, unlocked=["session_search", "env:SEARCH_ALL"]).findings}
+        assert found <= {"session_search", f"session_search.{key}"}, (name, found)
+        seen[name] = (not found, session_search_tool._allows_cross_profile(home) if has_it else None)
+    hermes.write_report("session-search-setting", {"has_it": has_it, "passes, hermes lets it": seen})
+    passes = {name for name, (ok, _lets) in seen.items() if ok}
+    assert passes == ({"false"} if has_it else {"false", "no section", "an empty one"}), seen
+    if has_it:
+        assert not seen["false"][1] and seen["true"][1] and seen["no section"][1], seen
+
 
 def _below(where, *homes) -> str:
     """``where`` relative to the first of ``homes`` it is in."""

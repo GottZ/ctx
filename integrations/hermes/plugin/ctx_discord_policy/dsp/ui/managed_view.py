@@ -34,6 +34,7 @@ MEMBER_PROFILE_ENTRIES = ("platform_toolsets.discord: [ctx_discord_policy, no_mc
                           "terminal.cwd: the profile's own empty folder ctx_discord_policy/workspace",
                           "memory.memory_enabled: false", "memory.user_profile_enabled: false",
                           "display.credits_notices: false", "plugins.auto_apply: false",
+                          "session_search.allow_cross_profile: false (where Hermes has the setting)",
                           "skills.disabled: every skill of the profile",
                           "skills.platform_disabled.discord: every skill of the profile",
                           "agent.disabled_toolsets: every toolset Hermes could add but the plugin's",

@@ -68,24 +68,59 @@ def _turn(requests, rng, turn_id: str):
 
 
 def test_which_answer_a_turn_can_have_is_what_the_rule_says(requests):
-    """By the texts as the model wrote them, or as the plugin was shown them."""
-    rng, found = random.Random(421), {True: 0, False: 0}
+    """By the texts as the model wrote them, or as the plugin was shown them. The white space of the answer says one thing: where two
+    pieces meet without any, whether Hermes put a new line between them."""
+    rng, found, bare = random.Random(421), {True: 0, False: 0}, 0
     for number in range(6000):
         told = _turn(requests, rng, f"t{number}")
         texts, pieces = ([text for text, _shown in some] for some in told)
         shown = [[shown for _text, shown in some if shown] for some in told]
         some = texts[rng.randrange(len(texts)):]
-        whole = hooks._joined(pieces)
-        for answer in (_visible(whole), "".join(map(_visible, some)), "".join(some), _visible("".join(some)), whole + "box-1",
+        whole, *plain = hooks._joined(pieces)
+        for answer in (_visible(whole), *map(_visible, plain), "".join(map(_visible, some)), "".join(some), _visible("".join(some)), whole + "box-1",
                        "".join(map(hooks._without_thoughts, some)), "".join(rng.choices(PARTS, k=3))):
             said = requests.gave(f"t{number}", answer)
             assert (said is not None) == any(gave_rule.gave(*these, answer, CLEANERS) for these in ((texts, pieces), shown)), \
                 (told, answer)
             assert said is None or said.split() and "".join(said.split()) == "".join(answer.split()), (said, answer)
-            assert said == requests.gave(f"t{number}", "\u2003".join(answer)), (said, answer)      # (its white space says nothing)
+            spread = requests.gave(f"t{number}", "\u2003".join(answer))      # (white space everywhere: a new line where they meet)
+            if said != spread:
+                assert said.replace("\n", "") == spread.replace("\n", "") and said.count("\n") < spread.count("\n"), (said, spread)
+                bare += 1
             found[said is not None] += 1
-        assert requests.gave(f"t{number}", _visible(whole)) == (_visible(whole).strip() or None), (texts, pieces)   # Hermes' goes out
-    assert min(found.values()) > 3000, found
+        for text in (whole, *plain):                                                      # Hermes' goes out as it is
+            assert requests.gave(f"t{number}", _visible(text)) == (_visible(text).strip() or None), (texts, pieces)
+    assert min(found.values()) > 3000 and bare > 300, (found, bare)
+
+
+@pytest.mark.parametrize("seams", [("\n", "\n"), ("", ""), ("\n", ""), ("", "\n")], ids=repr)
+@pytest.mark.parametrize("beside_a_tool", [False, True])
+def test_two_pieces_without_white_space_meet_as_in_the_answer(requests, seams, beside_a_tool):
+    """With a new line, or as one word, each place for itself (Hermes main 0120fc2c4f and 47bea3ee9c: some with one, some without). Nothing
+    else of the answer's white space goes out, and no other text. Red on 4.2.24: a new line at every place."""
+    pieces = ("The  wi", "nd blew ha", "rd. \n It rained.")
+    for number, piece in enumerate(pieces[:-1]):
+        _cut_off(requests, number, piece)
+    if beside_a_tool:
+        requests.went_out("t", "8", True)
+        requests.came_back("t", "I look it up.", "8")
+    requests.went_out("t", "9", True)
+    requests.came_back("t", pieces[-1], "9")
+    reads = pieces[0] + seams[0] + pieces[1] + seams[1] + pieces[2]
+    assert requests.gave("t", reads) == reads
+    assert requests.gave("t", reads.replace("  ", "\u2003").replace(" \n ", "\n\n")) == reads
+    assert requests.gave("t", "".join(reads.split())) == "".join(pieces)
+    assert requests.gave("t", "\u2003".join("".join(reads.split()))) == "\n".join(pieces)
+    assert requests.gave("t", reads + "x") is None
+
+
+@pytest.mark.parametrize("seam, reads", [("\n", "The wi"), ("", "The wind blew.")], ids=repr)
+def test_an_opening_tag_where_two_pieces_meet_is_read_as_in_the_answer(requests, seam, reads):
+    """One that begins a line and is never closed hides what follows it, and one in a line does not."""
+    _cut_off(requests, 0, "The wi")
+    requests.went_out("t", "9", True)
+    requests.came_back("t", "<think>nd blew.", "9")
+    assert _visible(f"The wi{seam}<think>nd blew.") == reads and requests.gave("t", reads) == reads
 
 
 def test_a_text_beside_a_tool_call_between_the_pieces_of_an_answer_does_not_hold_it_back(requests):
