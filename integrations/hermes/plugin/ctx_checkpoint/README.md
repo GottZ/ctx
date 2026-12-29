@@ -182,7 +182,9 @@ manages that entry's authentication itself (no auth yet, or `Bearer ${CTX_API_KE
 from an earlier setup). An entry with its own `headers` or `auth`, or a stdio
 `command` entry, keeps them untouched. Setup always targets the entry named by
 `mcp_server`; change that name in `config.yaml` if your ctx entry is called
-differently. Hermes registers the entry's tools with every character outside
+differently. It may contain the letters A-Z and a-z, digits, `_` and `-`; with any
+other name the plugin is not available, and it says that the name is the reason
+(0.21.9). Hermes registers the entry's tools with every character outside
 `A-Za-z0-9_` replaced by `_` (an entry `ctx-prod` gives `mcp__ctx_prod__store`,
 a name over 64 characters is shortened with a hash), and the plugin calls and
 names them by the name the running Hermes gives them (0.21.8: it asks Hermes for
@@ -1134,7 +1136,8 @@ The workflow `.github/workflows/hermes-ctx-checkpoint.yml` runs ruff,
 commit of the reference deployment and a 1.x release)
 for every change of this directory, of `integrations/hermes/scripts/install.sh`,
 of the ctx MCP handlers (`go/internal/handler/mcp*.go`, whose answers the plugin
-parses) or of the server files an access-group binding goes through (keys, per-request
+parses), of ctx's credential rules (`go/internal/sensitivity`, of which the plugin has a
+copy) or of the server files an access-group binding goes through (keys, per-request
 narrowing, `whoami`, `keyset-provision`, store, manage, audit).
 `tests/test_hermes_contract.py` checks that every name the plugin imports from Hermes is
 there: most of them are read behind `try`, so a moved one would only show as a fallback.

@@ -40,7 +40,6 @@ import hashlib
 import inspect
 import json
 import logging
-import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -59,7 +58,7 @@ from .memory.config import (
     umbrella_section,
     umbrella_transport,
 )
-from .memory.mcp_client import McpClient, colliding_servers, collision_text, mcp_tool_name
+from .memory.mcp_client import McpClient, colliding_servers, collision_text, mcp_tool_name, server_name_error
 from .memory.provider import CtxMemoryProvider
 
 logger = logging.getLogger(__name__)
@@ -148,7 +147,6 @@ _MAX_PARTS_CEILING = _cp.MAX_PARTS_CEILING
 # ctx sensitivity levels, least to most sensitive (go/internal/backends/trust.go).
 _SENSITIVITY_CHOICES = ("public", "internal", "personal", "credentials")
 _MEMORY_CHOICES = ("off", "on")
-_MCP_SERVER_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 # Setup stores the key in Hermes' .env and references it from the MCP server entry;
 # the key itself is never written into config.yaml.
 SETUP_API_KEY_ENV = _st.SETUP_API_KEY_ENV
@@ -354,8 +352,9 @@ def _normalize_setup_values(values: dict[str, Any], current: dict[str, Any]) -> 
         return value or default
 
     mcp_server = text("mcp_server", _DEFAULT_MCP_SERVER)
-    if not _MCP_SERVER_NAME_RE.fullmatch(mcp_server):
-        raise ValueError(f"MCP server name {mcp_server!r} may only contain letters, digits, '_' and '-'")
+    unusable = server_name_error(mcp_server)
+    if unusable:
+        raise ValueError(unusable)
     sensitivity = text("sensitivity", _DEFAULT_SENSITIVITY)
     if sensitivity not in _SENSITIVITY_CHOICES:
         raise ValueError(f"sensitivity must be one of {', '.join(_SENSITIVITY_CHOICES)}, not {sensitivity!r}")
@@ -913,6 +912,11 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             super()._connect()
             return
         name = self._server_name()
+        unusable = server_name_error(name)
+        if unusable:
+            # Reached where the profile's access groups make the provider available (``is_available``).
+            logger.warning("ctx_checkpoint inactive: %s; %s", unusable, _st.RENAME_ENTRY)
+            return
         self._client = McpClient(
             self._dispatch,
             name,
@@ -962,7 +966,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
 
             config = load_config()
             server = _configured_server(config, self._server_name())
-            if not server or server.get("enabled", True) is False:
+            if not server or server.get("enabled", True) is False or server_name_error(self._server_name()):
                 return False
             return not self._colliding_servers(config)
         except Exception:
@@ -981,6 +985,9 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
                 "transport rest: set CTX_KEY in .env and the server URL — rest_base_url in "
                 "memory.ctx_checkpoint, CTX_BASE_URL in .env or ctx_base_url in ctx.json"
             )
+        unusable = server_name_error(self._server_name())
+        if unusable:
+            return f"{unusable}: {_st.RENAME_ENTRY}"
         others = self._colliding_servers(_effective_config())
         if others:
             return collision_text(self._server_name(), others)

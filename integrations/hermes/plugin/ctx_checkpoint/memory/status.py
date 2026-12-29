@@ -39,7 +39,7 @@ from .config import (
     shorten,
     umbrella_section,
 )
-from .mcp_client import colliding_servers, collision_text, mcp_tool_name
+from .mcp_client import CALLED_TOOLS, colliding_servers, collision_text, mcp_tool_name, server_name_error
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,9 @@ ERROR_MAX_CHARS = 300
 CONNECTION_TEST_TIMEOUT_S = 15.0
 # MCP tools of the ctx server that every checkpoint calls (head lookup, head read, store).
 CHECKPOINT_TOOLS = ("search", "get", "store")
+# What to do about an entry whose name the plugin does not use (``mcp_client.server_name_error``). Setup and the forms
+# do not change the name; it is set in config.yaml.
+RENAME_ENTRY = "rename the entry in mcp_servers and set memory.ctx_checkpoint.mcp_server to its new name"
 # Plain http is fine on this computer and in the local network, not across the internet.
 _LOCAL_NETWORKS = tuple(
     ipaddress.ip_network(net)
@@ -825,7 +828,7 @@ def skip_warning(outcome: dict[str, Any]) -> str:
 
 def _failure_hint(cause: str, server: str) -> str:
     # The tools the plugin calls, by their whole names: the start of a shortened one can be another entry's.
-    if any(f"Unknown tool: {mcp_tool_name(server, tool)}" in cause for tool in (*CHECKPOINT_TOOLS, "query")):
+    if any(f"Unknown tool: {mcp_tool_name(server, tool)}" in cause for tool in CALLED_TOOLS):
         return (
             f"The ctx MCP server '{server}' is not connected in this Hermes: check it with "
             f"`hermes mcp test {server}`; a new session connects again."
@@ -872,7 +875,10 @@ def mcp_status(
     url = entry.get("url") if entry else None
     if url:
         status["url"] = display_url(url)
-    if not entry:
+    unusable = server_name_error(name)
+    if unusable:
+        status["summary"] = f"✗ {unusable}: {RENAME_ENTRY}"
+    elif not entry:
         status["summary"] = (
             f"✗ no MCP server entry mcp_servers.{name} — run `hermes memory setup ctx_checkpoint` "
             "or fill in Settings → Memory → ctx_checkpoint"

@@ -6,6 +6,26 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.9] — 2026-12-29
+
+- **An entry name the plugin does not take makes it unavailable, and that is the reason it gives**
+  (`mcp_client.server_name_error`). `mcp_server` takes the letters A-Z and a-z, digits, `_` and `-`. With any other name
+  in `config.yaml` (`éctx`, `ctx.prod`) the client refused to connect, but `is_available()` said yes, the reason named a
+  setup that refuses the name too, and `hermes memory status` could report a passed connection test. Now all three name
+  the entry and what to do: rename it in `mcp_servers` and set `mcp_server` to the new name. A profile that is available
+  through its access groups runs its own sessions without ctx then, as before, and the log says why.
+- **Nothing is said about a tool of another entry any more** (`mcp_client.colliding_servers`). Without Hermes' naming
+  function the check for two entries with the same tool names warned about the name of a tool of the other entry, one
+  this plugin never calls and that need not exist. The entries are refused as before, and the refusal names both.
+- **The tools the client calls are one list** (`mcp_client.CALLED_TOOLS`) that the hint of a failed checkpoint goes by.
+  A test holds it against the calls in the source and against the tools ctx registers.
+- **The tests read the tool names from what Hermes registers**: Hermes connects to a server of each entry over loopback
+  (`tests/fakes/mcp_entries.py`), and every name is called and answered by the tool it belongs to. The rule for two
+  entries with the same tool names is held the same way: a pair is refused exactly when a call by this entry's names
+  reaches the other server.
+- The stand-in agent of the compaction tests has the defaults Hermes declares for an agent
+  (`tests/fakes/host_agent.py`), so the tests run on Hermes `main` of today too. No change in the plugin.
+
 ## [ctx_checkpoint 0.21.8] — 2026-12-29
 
 - **The tool names are those of the running Hermes** (`mcp_client.mcp_tool_name`; GottZ/ctx#965). The name Hermes
