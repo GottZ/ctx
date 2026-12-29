@@ -37,9 +37,8 @@ func packVerifyCmd() *cobra.Command {
 		Short: "Check a ctx-pack/1 directory offline (hashes, frontmatter, links)",
 		Long: "Reads pack.json, every block file and links.jsonl and checks them against\n" +
 			"each other and against the format: the manifest hash, every file hash, the\n" +
-			"strict flat frontmatter, the store's caps on the header fields, each block's\n" +
-			"level against the pack's ceiling, and that no two blocks share (category,\n" +
-			"title).\n" +
+			"strict flat frontmatter and its fields, each block's level against the\n" +
+			"pack's ceiling, and that no two blocks share (category, title).\n" +
 			"Entries at the top level whose name starts with a dot (.git, .gitignore)\n" +
 			"are not part of the pack and are not read. Findings go to stderr, the\n" +
 			"summary to stdout.\n\n" +

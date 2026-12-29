@@ -237,7 +237,10 @@ func scalar(value string) (string, error) {
 	return text, nil
 }
 
-// validateFrontmatter applies the schema and the store's own caps.
+// validateFrontmatter applies the schema. It puts no cap on a category, a title
+// or a tag, as on the content: the caps a write meets are rules of its write
+// path, a store holds blocks beyond them, and such a block has to be a valid
+// part of a pack. What an import cannot write it says before it writes.
 func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 	var out []Finding
 	// Header fields are single-line text: a NUL or any other control character
@@ -282,21 +285,9 @@ func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 	}
 	if fm.Category == "" {
 		out = append(out, Finding{Code: "category_missing", Detail: "category is empty"})
-	} else if len(fm.Category) > MaxCategoryBytes {
-		out = append(out, Finding{Code: "category_too_long",
-			Detail: fmt.Sprintf("%d bytes, limit %d", len(fm.Category), MaxCategoryBytes)})
 	}
 	if fm.Title == "" {
 		out = append(out, Finding{Code: "block_title_missing", Detail: "title is empty"})
-	} else if len(fm.Title) > MaxTitleBytes {
-		out = append(out, Finding{Code: "block_title_too_long",
-			Detail: fmt.Sprintf("%d bytes, limit %d", len(fm.Title), MaxTitleBytes)})
-	}
-	for i, tag := range fm.Tags {
-		if len(tag) > MaxTagBytes {
-			out = append(out, Finding{Code: "tag_too_long",
-				Detail: fmt.Sprintf("tag %d is %d bytes, limit %d per tag", i, len(tag), MaxTagBytes)})
-		}
 	}
 	if fm.Type != "" && !typeRe.MatchString(fm.Type) && !headerHasForbidden(fm.Type) {
 		out = append(out, Finding{Code: "type_invalid",

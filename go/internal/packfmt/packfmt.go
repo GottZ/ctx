@@ -50,12 +50,6 @@ const (
 	// MaxVersion is the highest version a pack may carry: the version is
 	// stored as a 32-bit integer on the importing side.
 	MaxVersion = 1<<31 - 1
-	// MaxCategoryBytes, MaxTitleBytes and MaxTagBytes mirror the store caps
-	// (category 100 B, title 500 B, EACH tag 2000 B). The tag cap is per tag,
-	// not over their sum — that is what the store checks.
-	MaxCategoryBytes = 100
-	MaxTitleBytes    = 500
-	MaxTagBytes      = 2000
 	// maxLinkFindings bounds the findings one links.jsonl can produce.
 	maxLinkFindings = 50
 	// maxDreamVersion is the range of the column (a 16-bit integer).
@@ -136,8 +130,9 @@ type Limits struct {
 	// one block file at a time. One value is held whole, though: a single
 	// string of pack.json or a single line of links.jsonl of real text takes
 	// several times its size in memory (measured about six and eight times),
-	// and so does a block file (about three times its content, about seven
-	// times a single metadata line); only a bound limits that.
+	// and so does a block file (about three times its content, about four
+	// times a title, about seven times a single metadata line); only a bound
+	// limits that.
 	FileBytes int64
 }
 
@@ -794,7 +789,7 @@ func firstManifestForbidden(s string) (rune, bool) {
 	return 0, false
 }
 
-// validateManifest judges pack.json against the format and the caps.
+// validateManifest judges the fields of pack.json.
 func validateManifest(man Manifest) []Finding {
 	var out []Finding
 	add := func(code, detail string) {
@@ -969,7 +964,7 @@ func validateBlocks(fsys fs.FS, man Manifest, layout packLayout, lim Limits) (ma
 	}
 
 	ceiling := levelRank(man.Ceiling)
-	seenIdentity := map[string]string{}
+	seenIdentity := map[[sha256.Size]byte]string{}
 	judged := map[string]bool{}
 	for _, e := range man.Blocks {
 		if judged[e.File] || !fileRe.MatchString(e.File) {
@@ -1001,10 +996,10 @@ func validateBlocks(fsys fs.FS, man Manifest, layout packLayout, lim Limits) (ma
 }
 
 // validateBlock checks the file behind one manifest line: its hash, its
-// frontmatter, the caps, its id against the file name, its level against the
+// frontmatter and its fields, its id against the file name, its level against the
 // pack's ceiling, and that no earlier block has its (category, title). It
 // returns the block's id when the header gave a valid one.
-func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int, seenIdentity map[string]string) (string, []Finding, error) {
+func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int, seenIdentity map[[sha256.Size]byte]string) (string, []Finding, error) {
 	var out []Finding
 	stem := fileRe.FindStringSubmatch(e.File)[1]
 	data, tooLarge, nul, readErr := readBlock(fsys, e.File, lim.FileBytes)
@@ -1060,16 +1055,20 @@ func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int, seenIde
 		out = append(out, Finding{Code: "id_mismatch", File: e.File,
 			Detail: fmt.Sprintf("frontmatter id %q, file name says %q", fm.ID, stem)})
 	default:
-		id = fm.ID
+		// The same id, but not fm.ID: that is a piece of the block's header,
+		// and keeping it would keep the whole header, title and metadata.
+		id = stem
 	}
 	if rank := levelRank(fm.Sensitivity); rank >= 0 && ceiling >= 0 && rank > ceiling {
 		out = append(out, Finding{Code: "sensitivity_above_ceiling", File: e.File,
 			Detail: fmt.Sprintf("the block is %s, the pack's ceiling is %s", fm.Sensitivity, levels[ceiling])})
 	}
-	key := fm.Category + "\x00" + fm.Title
+	// A title has no cap, so what is held per block is a hash of the pair, and
+	// the finding shows the beginning of both.
+	key := sha256.Sum256([]byte(fm.Category + "\x00" + fm.Title))
 	if prev, ok := seenIdentity[key]; ok {
 		out = append(out, Finding{Code: "identity_collision", File: e.File,
-			Detail: fmt.Sprintf("(category %q, title %q) already used by %s — the import writes one scope, where the pair names one block", fm.Category, fm.Title, prev)})
+			Detail: fmt.Sprintf("(category %.100q, title %.100q) already used by %s — the import writes one scope, where the pair names one block", fm.Category, fm.Title, prev)})
 	} else {
 		seenIdentity[key] = e.File
 	}

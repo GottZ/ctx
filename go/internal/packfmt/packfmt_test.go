@@ -303,27 +303,31 @@ func TestVerifyBlockFiles(t *testing.T) {
 		{name: "content_nul", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", "a\x00b\n")
 		}, want: []string{"content_nul"}},
-		{name: "tag_over_the_cap", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "tags: [ok, "+strings.Repeat("t", MaxTagBytes+1)+"]\n", "x\n")
-		}, want: []string{"tag_too_long"}},
-		{name: "many_tags_each_below_the_cap", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "tags: ["+strings.Repeat(strings.Repeat("t", MaxTagBytes)+", ", 3)+"z]\n", "x\n")
+		// No cap on a category, a title or a tag either: the store's columns and
+		// indexes hold more than a client write takes (500 bytes of title, 100
+		// of category, 2000 of a tag), and a block of a store is a block of a
+		// pack.
+		{name: "tags_beyond_a_client_write", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "tags: ["+strings.Repeat(strings.Repeat("t", 2001)+", ", 3)+"z]\n", "x\n")
 		}},
 		{name: "category_missing", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = "---\nid: " + idB + "\ntitle: T\n---\nx\n"
 		}, want: []string{"category_missing"}},
-		{name: "category_over_the_cap", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, strings.Repeat("c", MaxCategoryBytes+1), "T", "", "x\n")
-		}, want: []string{"category_too_long"}},
+		{name: "category_of_100_characters_in_200_bytes", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, strings.Repeat("ä", 100), "T", "", "x\n")
+		}},
 		{name: "title_missing", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = "---\nid: " + idB + "\ncategory: c\n---\nx\n"
 		}, want: []string{"block_title_missing"}},
-		{name: "title_over_the_cap", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "c", strings.Repeat("t", MaxTitleBytes+1), "", "x\n")
-		}, want: []string{"block_title_too_long"}},
-		{name: "title_at_the_cap", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "c", strings.Repeat("t", MaxTitleBytes), "", "x\n")
+		{name: "title_of_2001_bytes", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", strings.Repeat("t", 2001), "", "x\n")
 		}},
+		{name: "title_of_any_size", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", strings.Repeat("t", 1<<20), "", "x\n")
+		}},
+		{name: "long_title_with_a_control_character", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", `"`+strings.Repeat("t", 2001)+`\n"`, "", "x\n")
+		}, want: []string{"frontmatter_invalid"}},
 		{name: "type_over_the_store's_length", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "c", "T", "type: "+strings.Repeat("k", 51)+"\n", "x\n")
 		}, want: []string{"type_invalid"}},
@@ -398,6 +402,72 @@ func TestVerifyBlockFiles(t *testing.T) {
 			}
 			wantOnly(t, verifyDir(t, dir), c.want...)
 		})
+	}
+}
+
+// Two blocks with one long title collide by the whole of it, two that differ in
+// its last byte do not, and the finding does not carry the title at length.
+func TestVerifyLongTitlesCollideByTheWholeTitle(t *testing.T) {
+	long := strings.Repeat("t", 64<<10)
+	pack := func(last string) *fixture {
+		f := twoBlocks()
+		f.files[blockPath(idA)] = block(idA, "c", long+"a", "", "x\n")
+		f.files[blockPath(idB)] = block(idB, "c", long+last, "", "x\n")
+		return f
+	}
+	wantOnly(t, verifyDir(t, pack("b").write(t)))
+	rep := verifyDir(t, pack("a").write(t))
+	wantOnly(t, rep, "identity_collision")
+	if detail := rep.Findings[0].Detail; len(detail) > 500 || !strings.Contains(detail, blockPath(idA)) {
+		t.Fatalf("a detail of %d bytes: %.300s", len(detail), detail)
+	}
+}
+
+// liveHeapAt notes the memory in use at the moment a file is opened.
+type liveHeapAt struct {
+	fs.FS
+	name string
+	live uint64
+}
+
+func (f *liveHeapAt) Open(name string) (fs.File, error) {
+	if name == f.name {
+		f.live = liveHeap()
+	}
+	return f.FS.Open(name)
+}
+
+func liveHeap() uint64 {
+	var m runtime.MemStats
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// Of a block that was judged, neither its title nor the header it was cut from
+// stays in memory: a pack of long titles takes one block at a time.
+func TestVerifyKeepsNoHeaderOfAJudgedBlock(t *testing.T) {
+	const blocks, title = 32, 256 << 10
+	id := func(i int) string { return fmt.Sprintf("0198c0de-0000-7000-8000-%012x", i) }
+	write := func() string {
+		f := &fixture{files: map[string]string{}}
+		for i := range blocks {
+			f.order = append(f.order, id(i))
+			f.files[blockPath(id(i))] = block(id(i), "c", strings.Repeat("t", title)+id(i), "", "x\n")
+		}
+		return f.write(t)
+	}
+	dir := write()
+	fsys := &liveHeapAt{FS: os.DirFS(dir), name: blockPath(id(blocks - 1))}
+	before := liveHeap()
+	rep, err := Verify(fsys, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOnly(t, rep)
+	if held := int64(fsys.live) - int64(before); held > blocks*title/4 {
+		t.Fatalf("before the last of %d blocks %d KiB are held, their titles are %d KiB", blocks, held>>10, blocks*title>>10)
 	}
 }
 
