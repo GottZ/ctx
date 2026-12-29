@@ -410,3 +410,25 @@ def test_what_is_gone_by_the_next_try_is_not_named(trip, monkeypatch, kind, last
     t.again()
     t.txn.discard()
     assert os.listdir(t.dest.parent) == [] and t.txn.warnings == []
+
+
+@pytest.mark.parametrize("landed", [False, True], ids=["only prepared", "taken back"])
+@BOTH
+def test_the_folder_above_is_closed_while_nobody_finds_it(trip, monkeypatch, kind, landed):
+    """★ It is not under its first name, and then nobody can look any more: that name is not told. Mutant: what the
+    first look has shown is forgotten."""
+    t = trip(kind)
+    if not landed:
+        t = t.once_more(t.at.with_name("second"), t.dest.with_name("other"))
+    partial = _undone(t) if landed else t.txn.items[0].state.partial
+    shutil.rmtree(partial)
+    there = materialize.companions.there
+
+    def then_shut(path):
+        if path == newfolder.going(partial):
+            raise PermissionError(13, "Permission denied", str(path))
+        return there(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(materialize.companions, "there", then_shut)
+        assert t.txn.aside() == t.txn.aside(waits=True) == []

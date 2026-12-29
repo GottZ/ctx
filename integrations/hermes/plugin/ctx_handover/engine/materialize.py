@@ -1293,10 +1293,14 @@ class WorkspaceTxn:
             if partial is None:
                 continue
             names = [partial, newfolder.going(partial)]
-            try:
-                found, sure = [[at] for at in names if companions.there(at)], True
-            except PermissionError:  # one whose step stands is at its place, as far as anybody knows
-                found, sure = [] if p.committed else [names if p.final is not None else [partial]], False
+            found, sure = [], True
+            for at in names:
+                try:
+                    found += [[at]] if companions.there(at) else []
+                except PermissionError:  # one whose step stands is at its place, as far as anybody knows
+                    if at == partial and not p.committed:
+                        found, sure = [names if p.final is not None else [partial]], False
+                    break
             for at in found:
                 if not re.search(re.escape(str(at[0])) + r"(?![\w.-])", said):
                     told.append(newfolder.aside(p.final or p.dest, *at, waits=waits, sure=sure))
