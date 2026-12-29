@@ -117,6 +117,19 @@ def test_one_question_says_nothing_however_long_it_took(said):
     assert not watch.hung()
 
 
+def test_one_that_works_and_answers_nothing_is_silent_whoever_asks():
+    """Another turn that asks finds that it is not hung, and looks at the next while. How long it has answered nothing is what it was."""
+    play = Play(uses=1.0)
+    watch = play.watch()
+    assert not silent_for(play, watch, 60) and watch.silent()
+    asked = play.now
+    play.go(1)
+    watch.not_heard(asked)
+    assert not watch.hung() and watch.silent()
+    watch.heard()
+    assert not watch.silent()
+
+
 def test_the_silence_begins_with_the_first_question_not_with_the_last_answer():
     """Nobody asked for a long time (nobody wrote, or the broker was held up): that says nothing."""
     play = Play()

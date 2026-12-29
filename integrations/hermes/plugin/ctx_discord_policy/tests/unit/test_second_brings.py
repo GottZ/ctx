@@ -347,18 +347,18 @@ def test_a_link_in_the_second_hermes_folder_leads_the_gateway_nowhere(second, tm
     assert (outside / history_tool.file_name("s1")).read_text(encoding="utf-8") == "the operator's"
 
 
-def test_the_plugin_in_the_second_hermes_is_three_files_that_need_nothing_of_this_one(world):  # noqa: F811
+def test_the_plugin_in_the_second_hermes_is_four_files_that_need_nothing_of_this_one(world):  # noqa: F811
     files = {**home.make(world.home("members"))["files"], **history.plugin_files()}
     assert f"name: {history.NAME}\n" in files[f"plugins/{history.NAME}/plugin.yaml"]
     assert home.make(world.home("members"))["env"]["HERMES_VISION_MAX_CONCURRENCY"] == "1"
     ours = json.loads(files["config.yaml"])
     assert ours["plugins"]["enabled"] == [history.NAME] and history_tool.TOOLSET in ours["platform_toolsets"]["api_server"]
-    assert {Path(name).name for name in history.plugin_files()} == {"plugin.yaml", "__init__.py", "pictures.py", "memory.py"}
+    assert {Path(name).name for name in history.plugin_files()} == {"plugin.yaml", "__init__.py", "pictures.py", "memory.py", "smaller.py"}
     # What each takes from elsewhere: the first reads, and no more, the second keeps a file of its own beside that, the third
-    # can end the process. No connection.
+    # can end the process, the fourth begins others. No connection.
     for name, hermes, beside in (("__init__.py", {"gateway", "hermes_constants"}, {"pictures"}),
-                                 ("pictures.py", {"agent"}, {"Memory", "cut", "ran_out", "tidy", "unpacks", "weight"}),
-                                 ("memory.py", {"PIL"}, set())):
+                                 ("pictures.py", {"agent"}, {"Apart", "Memory", "cut", "is_so", "ran_out", "tidy", "unpacks", "weight"}),
+                                 ("memory.py", {"PIL"}, set()), ("smaller.py", set(), set())):
         nodes = [node for node in ast.walk(ast.parse(files[f"plugins/{history.NAME}/{name}"]))
                  if isinstance(node, (ast.Import, ast.ImportFrom))]
         here = [node for node in nodes if isinstance(node, ast.ImportFrom) and node.level]
@@ -366,7 +366,7 @@ def test_the_plugin_in_the_second_hermes_is_three_files_that_need_nothing_of_thi
         taken = {(node.module if isinstance(node, ast.ImportFrom) else alias.name).split(".")[0]
                  for node in nodes if node not in here for alias in node.names}
         assert taken - set(sys.stdlib_module_names) == hermes
-        assert not taken & {"socket", "subprocess", "urllib", "http", "ctypes", "shutil", *(("os",) if name == "__init__.py" else ())}
+        assert not taken & {"socket", "subprocess", "urllib", "http", "ctypes", "shutil", *(("os",) if name == "__init__.py" else ())} - {"subprocess" if name == "smaller.py" else ""}
     # And the process that makes the configuration has nothing of this package but the one file.
     made_by = ast.parse(Path(home.__file__).read_text(encoding="utf-8"))
     assert {node.level for node in ast.walk(made_by) if isinstance(node, ast.ImportFrom) and node.level} == {2}

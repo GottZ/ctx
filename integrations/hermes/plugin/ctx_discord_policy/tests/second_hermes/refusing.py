@@ -116,11 +116,11 @@ _begin()
 '''
 
 
-def blank(mode: str, kind: str, side: int) -> bytes:
-    """A picture of many pixels in a small file."""
+def blank(mode: str, kind: str, pixels: int) -> bytes:
+    """A picture of many pixels in a small file, wider than the provider is said to take."""
     from PIL import Image
 
-    Image.new(mode, (side, side)).save(out := io.BytesIO(), kind)
+    Image.new(mode, (8100, pixels // 8100)).save(out := io.BytesIO(), kind)
     return out.getvalue()
 
 
@@ -271,11 +271,11 @@ async def main(scenarios: list[str]) -> None:
         Model.answer, Model.always, Model.bens, Model.bad, Model.takes = None, None, None, b"", 0
         elsewhere()
         if scenario == "too many pixels":
-            # So large that there is room to make one smaller and not four of them, and that three at once would be too many
+            # So large that there is room to make one smaller, and that three at once would be too many
             has, may = memory(broker().status()["members"]["members"]["pid"])
-            side = max(8100, int(((may - has) / 2 / 12) ** 0.5))
+            pixels = (may - has) // 3 // 12
             for mode, kind in (("RGBA", "PNG"), ("I;16", "PNG"), ("L", "GIF")):
-                large = blank(mode, kind, side)
+                large = blank(mode, kind, pixels)
                 Model.answer, Model.bad, hers = TOO_LARGE, base64.b64encode(large)[:120], gateway.d.channel
                 bens = []
                 for n in range(3):                      # beside each other, and Ann writes in hers meanwhile
@@ -355,6 +355,18 @@ async def main(scenarios: list[str]) -> None:
             marked.know(large.getvalue())
             Model.answer, Model.takes = WITH_PICTURES[scenario], 5_000_000
             await tell(scenario, "look at this", ann, large.getvalue(), real=True)
+            for n in range(texts):
+                await tell(scenario, f"text {n}", (ann, ben)[n % 2])
+        elif scenario == "one of three is spoiled":      # all are too large, and Hermes cannot make that one smaller
+            from PIL import Image
+
+            files = []
+            for shade in (0, 99, 199):
+                Image.new("L", (8100, 300), shade).save(out := io.BytesIO(), "PNG")
+                files.append(out.getvalue())
+            files[1] = files[1][:60] + bytes(20) + files[1][80:]
+            Model.answer, Model.bad = TOO_LARGE, base64.b64encode(files[0][:24])        # up to its size, the same in all three
+            await tell(scenario, "look at these", ben, *files, real=True)
             for n in range(texts):
                 await tell(scenario, f"text {n}", (ann, ben)[n % 2])
         elif scenario == "one of two":                  # the first is taken, the second is not

@@ -9,11 +9,14 @@ import errno
 import gc
 import json
 import logging
+import math
 import os
+import subprocess
 import sys
 import threading
 import time
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -245,7 +248,7 @@ def test_one_that_gets_no_memory_ends_itself(full, capfd):
     full.look(ValueError())
     assert not full.done
     full.look(MemoryError())
-    assert full.done == ["last", memory.NO_MEMORY] == ["last", second_hermes.NO_MEMORY]
+    assert full.done == ["last", memory.NO_MEMORY]
     assert "used up the memory" in capfd.readouterr().err
 
 
@@ -386,39 +389,18 @@ def test_what_a_request_leaves_is_gone_before_anybody_looks(tmp_path, monkeypatc
     assert here.memory.largest == len("userimage_urldata:image/png;base64,A")
 
 
-def try_shrink_image_parts_in_messages(until):
-    """As Hermes calls what makes pictures smaller. (That it does, at each of them: ``tests/second_hermes/unpacking.py``.)"""
-    until.wait(10)
-
-
-def test_a_turn_that_is_over_holds_no_room_and_one_that_was_stopped_does_until_hermes_is_done(monkeypatch):
-    """Hermes before 1.0 does not say of each that it is over. And where its member stopped one, nobody waits for it, and Hermes goes
-    on unpacking all the same."""
+def test_room_is_held_until_it_is_given_back(monkeypatch):
+    """Whatever becomes of the turn: a process has what it has until it has ended. One that is too large by itself waits for nobody."""
     monkeypatch.setattr(memory, "room_for", lambda size, beside=0: beside <= 10)
-    here, waits, done = memory.Memory(), {"a": True, "b": True}, threading.Event()
-    for turn in waits:
-        here.begins(turn, lambda turn=turn: waits[turn])
-    assert here.takes("a", 6) is True and here.takes("b", 6) is None
-    waits["a"] = False
-    assert here.takes("b", 6) is True and here.takes("c", 6) is None
-    waits["b"] = False
-
-    def makes_smaller():
-        assert here.takes("d", 6) is True
-        came.set()
-        try_shrink_image_parts_in_messages(done)
-    came = threading.Event()
-    here.begins("d", lambda: False)                     # stopped by now
-    thread = threading.Thread(target=makes_smaller)
-    thread.start()
-    assert came.wait(10)
-    until = time.monotonic() + 10
-    while not memory._makes_smaller(thread.ident) and time.monotonic() < until:
-        time.sleep(0.01)
-    assert here.takes("c", 6) is None
-    done.set()
-    thread.join()
-    assert here.takes("c", 6) is True
+    here = memory.Memory()
+    here.begins("a")
+    assert here.takes("a", 6) is True and here.takes("b", 6) is None and here.takes("b", 11) is False
+    here.ends("a")
+    assert here.takes("b", 6) is None and here.takes("b", 4) is True and here.takes("c", math.inf) is False
+    here.gives_back("a")
+    here.gives_back("b")
+    here.beside = 5
+    assert here.takes("b", 6) is False and here.takes("b", 5) is True
 
 
 def test_it_is_tried_whether_there_is_room(monkeypatch):
@@ -430,8 +412,37 @@ def test_it_is_tried_whether_there_is_room(monkeypatch):
     monkeypatch.setattr(memory, "_thread", SimpleNamespace(start_new_thread=none))
     assert not memory.room_for(0)
     monkeypatch.undo()
-    assert not memory.room_for(1 << 60) and not memory.room_for(0, beside=1 << 62) and not memory.room_for(0, beside=1 << 70)
-    assert memory.room_for(1000, beside=1 << 30)        # asked for, and not touched
+    assert not memory.room_for(1 << 60) and memory.room_for(1000, beside=1 << 62)          # this process may have what it likes
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="how much a process has, as Linux says it")
+def test_the_look_whether_there_is_room_makes_no_process_full():
+    """It asks for nothing that it would not get. Else one that had been asked for a picture that just fits would be a full one to its
+    broker for ever after, and whatever ends it later an end for want of memory."""
+    child = subprocess.Popen([sys.executable, "-c", """
+import resource, sys
+from dsp.second import memory
+has = lambda: int(open("/proc/self/statm").read().split()[0]) * resource.getpagesize()
+limit = has() + (1 << 30)
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+here = memory.Memory()
+said = [here.takes("a", (1 << 30) - 45_000_000), here.takes("b", 1 << 30), memory.room_for(0, 1 << 70)]
+print(limit, said, flush=True)
+sys.stdin.readline()
+kept = bytes(limit - has() - 5_000_000)
+print("full", flush=True)
+sys.stdin.readline()
+"""], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=Path(memory.__file__).parents[2])
+    try:
+        limit, _, said = child.stdout.readline().partition(" ")
+        assert said == "[True, False, False]\n"
+        assert not second_hermes.was_full(child.pid, int(limit))
+        child.stdin.write("\n")
+        child.stdin.flush()
+        assert child.stdout.readline() == "full\n" and second_hermes.was_full(child.pid, int(limit))
+    finally:
+        child.kill()
+        child.communicate()
 
 
 def test_the_look_whether_there_is_room_waits_for_no_thread(monkeypatch):
@@ -532,7 +543,7 @@ def of_this_process():
 def test_one_that_is_ended_for_its_silence_with_its_memory_full_is_counted_as_well(tmp_path, monkeypatch, left, how, counts):
     """That is how most of them end then: Hermes waits for a thread of its own that never comes to be, and can end itself no more.
     Full is one that had less left than :mod:`dsp.second.memory` asks for before it says that there is room."""
-    assert second_hermes.A_MESSAGE == memory.MOST == attachments.REQUEST_BYTES
+    assert memory.MOST == attachments.REQUEST_BYTES and memory.takes_of() == 2 * memory.MOST
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
     second._after = lambda life, outside=False: None
     monkeypatch.setattr(second, "_insist", lambda life, hard: asyncio.sleep(0))

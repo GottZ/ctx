@@ -12,6 +12,8 @@ one it imports nothing of the plugin. Hermes asks it at five places:
   Hermes does by itself for a picture it knows to be broken. Where that fails too, it was not the pictures. First comes what
   Hermes knows to do about a failure: make pictures smaller, wait and try again, ask another model. Should it have given up on
   a request with pictures all the same, the first failure in the next turn is enough;
+* where it makes pictures smaller (:meth:`Pictures.smaller`), each in a process of its own (:mod:`.smaller`): one that cannot be made
+  smaller is left out, and the others are there;
 * when the answer is there (:meth:`Pictures.answer`): whoever wrote reads below it that it is without pictures.
 
 A conversation can be several people's, and what one of them writes can make a request fail that has the others' pictures in it:
@@ -42,11 +44,14 @@ import json
 import logging
 import math
 import os
+import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optional
 
-from .memory import Memory, cut, ran_out, tidy, unpacks, weight
+from .memory import Memory, cut, is_so, ran_out, tidy, unpacks, weight
+from .smaller import Apart
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -63,7 +68,7 @@ GIVES_UP = frozenset((
     "guardrail_blocked", "data_policy_denied", "provider_policy_blocked", "upstream_blocked", "region_blocked", "auth",
     "auth_permanent", "billing", "model_not_found", "model_entitlement"))
 TOO_LONG = frozenset(("context_overflow", "payload_too_large"))         # and it asks no other model about these
-SMALLER = frozenset(("image_too_large", "payload_too_large"))           # and for these it unpacks the pictures (.memory)
+SMALLER = frozenset(("image_too_large", "payload_too_large"))           # and for these it makes the pictures smaller
 # What can be about a picture, of all it calls a failure. What is not among them is about something else.
 ABOUT_IT = frozenset((
     "format_error", "unknown", "image_corrupt", "image_too_large", "multimodal_tool_content_unsupported",
@@ -78,6 +83,7 @@ NO_ROOM = "[A picture was here. There is no room to send it along at the moment.
 UNTIL_SENT = -1                     # see State.rests
 # Before a picture on its way: it came with the message; it did not; it is not in the request; the model has begun to write.
 NEW, OLD, LEFT_OUT, BEGUN = "+", "=", "-", "~"
+_ELSEWHERE = re.compile(rb"https?:", re.IGNORECASE)
 MARK = "_ctx_discord_policy_failed"     # on a failure: which one it is. The turn does not keep it, as it holds the whole request.
 
 
@@ -123,11 +129,11 @@ def told(number: int) -> str:
 
 
 def too_large(number: int) -> str:
-    """The same where the model takes them smaller, and there is no room to make them so."""
+    """The same where the model takes them smaller, and they could not be made so: too much memory, too much time, or a spoiled file."""
     which, they, again = ("A picture in this conversation is", "it is", "it again with fewer pixels") if number == 1 else (
-        f"{number} pictures in this conversation are", "they are", "them again with fewer pixels, or one at a time")
-    return (f"({which} too large for the model, and there is no room here to make a picture of so many pixels smaller, so {they} left "
-            f"out from now on. You can send {again}. Everything else goes on as before.)")
+        f"{number} pictures in this conversation are", "they are", "them again with fewer pixels")
+    return (f"({which} too large for the model and could not be made smaller here, so {they} left out from now on. You can send "
+            f"{again}. Everything else goes on as before.)")
 
 
 def for_now(number: int, more: int = 0) -> str:
@@ -160,15 +166,19 @@ class Turn:
         self.without: set[str] = set()          # it got an answer only without these, and is not sent them again
         self.sent: list[str] = []               # the pictures of its last request, in their order
         self.sent_to = ""                       # and where that went
-        self.unpacks: dict[str, float] = {}     # what each takes to be made smaller
-        self.too_large: set[str] = set()        # those there was no room for
-        self.crowded = False                    # there was none for them beside what others were at, which says nothing about them
+        self.began, self.thread = time.monotonic(), 0           # and the thread Hermes works in
+        self.too_large: set[str] = set()        # those that could not be made smaller
+        self.crowded: set[str] = set()          # and those for which others had the room, which says nothing about them
         self.also: dict[str, set[str]] = {}     # what one of them was called before: at another model, or before it was smaller
         self.answered = False                   # the last request has an answer
         self.failed_at: set[str] = set()        # the models a request failed with for good
         self.on_the_way: set[str] = set()       # what is written down of the request it is at
         self.call: Any = None                   # which request of the turn it is at
         self.again()
+
+    def names(self, keys: Iterable[str]) -> set[str]:
+        """These pictures, by every name they have had in this turn."""
+        return {name for key in keys for name in self.also.get(key, set()) | {key}}
 
     def again(self) -> None:
         """What is known of the request it is at, as long as that has no answer."""
@@ -190,12 +200,13 @@ class Pictures:
         ``by``: who wrote the message of this turn, by a name that says nothing, or several with a space between. ``along``: the
         same of each turn that failed since the last answer, as Hermes puts their messages to this one. ``unanswered``: the turn
         before this one ended at its time limit, or with this Hermes: who wrote that one's. ``pictures``: how many came with the
-        message of this turn."""
+        message of this turn. ``seconds``: how long a turn may take."""
         self.home, self.said, self.file = Path(home), said, Path(home).joinpath(*PLACE)
         self.attempts, self.others = _of_the_configuration(self.home)
         self._lock = threading.Lock()
         self._turns: dict[str, Turn] = {}
         self.memory = Memory(self.lost)
+        self.apart = Apart(self.memory, unpacks)
         self._stuck: dict[tuple[str, str], dict[str, str]] = {}     # conversation, who: see Turn.stuck, and _against
         self._hasty: set[tuple[str, str]] = set()       # conversation, who: see Turn.hasty
         self._blind: set[str] = set()           # models and conversations for which Hermes may take pictures out by itself
@@ -212,14 +223,12 @@ class Pictures:
         with self._lock:
             turn = self._turn(turn_id, session_id)
             begins = turn.said is None
-        self.memory.gives_back(turn)            # Hermes has done what it knows about the pictures, and sends them
         if begins:
             turn.said = self.said()
             still = turn.said.get("still")
             self.memory.begins(turn, still if callable(still) else lambda: True)
         where = _where(route, turn.said)
         found = list(_pictures(request, where))
-        turn.unpacks.update({picture.key: unpacks(picture.data) for picture in found if picture.key not in turn.unpacks})
         with self._lock:
             before = self._now()
             if begins:
@@ -342,8 +351,11 @@ class Pictures:
             a_word = isinstance(status_code, int)
             passing = retryable and (not a_word or status_code >= 500 or status_code in PASSING)
             turn.about_it, turn.heard_of_it, turn.asked = not passing and reason in ABOUT_IT, a_word or not passing, True
-            if self._knows(turn, reason, passing) and (reason not in SMALLER or self._fits(turn)):
+            turn.thread = threading.get_ident()
+            if self._knows(turn, reason, passing) and (reason not in SMALLER or self.apart.there):
                 return None
+            if reason in SMALLER and not self.apart.there:
+                turn.too_large |= set(turn.failed)
             number = len(turn.failed)
         logger.info("ctx_discord_policy: a request with %d pictures failed (%s); it is sent once more without them", number,
                     status_code or type(error).__name__)
@@ -353,6 +365,9 @@ class Pictures:
         """Whether Hermes gets to do what it knows about a failure."""
         if turn.stuck:
             return False
+        if reason == "image_too_large" and self.apart.there and reason not in turn.remedies:
+            turn.remedies.add(reason)           # what comes of it is said of each picture by itself, however often that was
+            return True
         doubted = turn.hasty or any(self._state(key).count(turn.whose).failed for key in turn.failed)
         if passing and turn.failures < self.attempts and not doubted:
             return True
@@ -361,15 +376,75 @@ class Pictures:
             return True
         return len(turn.failed_at) <= self.others and reason not in TOO_LONG        # another model is asked, and may take them
 
-    def _fits(self, turn: Turn) -> bool:
-        """Whether there is room for Hermes to unpack the pictures of the last request. Where others are at the same, it may be
-        there for the next message; else they are too large for here."""
-        fits = self.memory.takes(turn, sum(turn.unpacks.get(key, math.inf) for key in turn.failed))
-        if fits is None:
-            turn.crowded = True
-        elif not fits:
-            turn.too_large |= set(turn.failed)
-        return bool(fits)
+    def smaller(self, *asked: Any, **how: Any) -> bool:
+        """In the place of Hermes' own function (:meth:`.smaller.Apart.take_over`). Whether there is anything to be sent now: a picture
+        that looks different, or one less. Whatever goes wrong here ends no turn, as where Hermes asks in another way than the plugin
+        knows: the next request is without the pictures that are still as they were."""
+        with self._lock:
+            turn = next((turn for turn in self._turns.values() if turn.failed and turn.thread == threading.get_ident()), None)
+        try:
+            return self._smaller(turn, *asked, **how)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("ctx_discord_policy: pictures could not be made smaller; the request goes without them", exc_info=True)
+            if turn:
+                with self._lock:
+                    turn.without |= set(turn.failed)
+                    (turn.crowded if ran_out(exc) else turn.too_large).update(turn.failed)
+            return bool(turn)
+
+    def _smaller(self, turn: Optional[Turn], api_messages: list[Any], **how: Any) -> bool:
+        """The pictures of the request that was just refused, each made smaller by itself. One that cannot be is not in the next request,
+        nor in any other of this turn. Where all are as they should be and refused all the same, none is, unless there is another
+        model to be asked."""
+        with self._lock:
+            sent, asked = (turn.sent, set(turn.failed)) if turn else ([], set())
+        found = list(_pictures({"messages": api_messages}, ""))
+        known = len(sent) == len(found)                 # which of them is which
+        said = turn.said or {} if turn else self.said()
+        over, until = self._half_of_the_time(said, turn.began if turn else time.monotonic())
+        at = [number for number in range(len(found)) if not known or sent[number] in asked]
+        changed = False
+        for left, number in zip(range(len(at), 0, -1), at):
+            picture = found[number]
+            if _ELSEWHERE.match(picture.data):          # its provider fetches that one by itself
+                continue
+            done = self.apart.smaller(picture.part, picture.data, how, over, (until - time.monotonic()) / left)
+            if over():
+                if turn:
+                    turn.failed = []                    # that says nothing about them
+                return False
+            if done.made is not None:
+                picture.message["content"] = [done.made if part is picture.part else part for part in picture.message["content"]]
+                changed = True
+            elif done.failed and turn:
+                with self._lock:
+                    keys = {sent[number]} if known else asked
+                    turn.without |= keys
+                    (turn.crowded if done.crowded else turn.too_large).update(keys)
+                changed = True
+        if turn and not changed and not self.others:
+            turn.without |= asked
+        return changed or bool(turn and not self.others)
+
+    def as_png(self, *asked: Any, **how: Any) -> Optional[bytes]:
+        """The same for one that Hermes writes as a PNG on its way in, before there is a request. None: it does not go along."""
+        try:
+            over, until = self._half_of_the_time(self.said(), time.monotonic())
+            return self.apart.as_png(*asked, over, until - time.monotonic(), **how)
+        except Exception:  # noqa: BLE001
+            logger.error("ctx_discord_policy: a picture could not be made a PNG; it does not go along", exc_info=True)
+            return None
+
+    @staticmethod
+    def _half_of_the_time(said: Mapping[str, Any], began: float) -> tuple[Callable[[], bool], float]:
+        """Whether nobody waits for a turn any more, and until when it can be about its pictures: half of what is left of it, as
+        there is an answer to be written after that."""
+        still, seconds, now = said.get("still"), said.get("seconds"), time.monotonic()
+        left = max(0.0, began + seconds - now) if isinstance(seconds, (int, float)) else math.inf
+
+        def over() -> bool:
+            return callable(still) and not is_so(still)
+        return over, now + left / 2
 
     def answer(self, response_text: Any = None, turn_id: str = "", **_: Any) -> Optional[str]:
         with self._lock:
@@ -380,7 +455,7 @@ class Pictures:
             for key in turn.out - turn.against:
                 self._each(key, turn.whose, lambda one: one._replace(rests=one.rests - (one.rests > 0)))
             counts = [self._state(key).count(turn.whose) for key in turn.missing]
-            for key in turn.missing:
+            for key in turn.names(turn.missing):        # also as it was before it was smaller: that is how it comes next time
                 self._each(key, turn.whose, lambda one: one._replace(told=True))
             large = sum(count.rests == UNTIL_SENT for key, count in zip(turn.missing, counts) if key in turn.too_large)
             number = sum(count.rests == UNTIL_SENT for count in counts) - large
@@ -458,7 +533,7 @@ class Pictures:
         if turn is None:
             return
         whose = turn.session, turn.by
-        (self._hasty.add if turn.without and not turn.crowded else self._hasty.discard)(whose)
+        (self._hasty.add if turn.without - turn.crowded - turn.too_large else self._hasty.discard)(whose)
         self._stuck.pop(whose, None)
         if turn.failed:                         # Hermes has given up, with these in its last request
             before, against = self._now(), self._against(turn, self._blamed(turn, turn.failed) - turn.against)
@@ -561,7 +636,7 @@ class Pictures:
         if self._fewer(turn, keys):             # without them it fails as well: it was not the pictures
             self._heard_of(_signed(turn.failed), turn.by)
             self._blind.add(where)
-            turn.missing |= set(turn.failed) - set(keys)
+            turn.missing |= set(turn.failed) - turn.names(keys)
         if isinstance(getattr(error, "status_code", None), int):    # that is a word from the provider
             self._heard_of(_signed(keys) | turn.on_the_way, turn.by)
         self._keep(before)
@@ -572,13 +647,13 @@ class Pictures:
 
     def _answered(self, turn: Turn, keys: list[str], answer: Any, where: str) -> None:
         fewer, failed, about_it, heard_of_it = self._fewer(turn, keys), set(turn.failed), turn.about_it, turn.heard_of_it
-        smaller = failed if len(keys) >= len(turn.failed) else set()        # and what they were before is the same picture
+        smaller = failed if len(keys) >= len(turn.failed) else failed & turn.names(keys)       # what they were before is the same picture
         turn.again()
         if ends := _is_none(answer):
             return self._came_to_nothing(turn, keys, answer, ends in DECLINED)
         turn.answered = True
-        gone = failed - set(keys) if fewer else set()
-        blamed = self._blamed(turn, gone)
+        gone = (failed | turn.too_large - turn.against) - turn.names(keys) if fewer else set()
+        blamed = self._blamed(turn, gone - turn.crowded)
         self._heard_of(_signed(smaller.union(keys)))
         for key in smaller.union(keys):
             self._clear(key, turn.whose)
@@ -589,7 +664,7 @@ class Pictures:
         self._blind.add(where)                  # it may have been Hermes that took them out, and then it goes on doing so
         blamed = {also for key in blamed for also in turn.also.get(key, set()) | {key}} - turn.against
         turn.without |= gone
-        if turn.crowded:
+        if not gone - turn.crowded:
             return
         if heard_of_it and not about_it:
             blamed = {key for key in blamed if not self._state(key).taken}
@@ -784,6 +859,7 @@ def _of_the_configuration(home: Path) -> tuple[int, int]:
 
 def register(ctx: Any, home: Path, said: Callable[[], Mapping[str, Any]]) -> Pictures:
     here = Pictures(home, said)
+    here.apart.take_over(here.smaller, here.as_png)
     logging.getLogger().addHandler(here.memory)
     ctx.register_middleware("llm_request", here.request)
     ctx.register_middleware("llm_execution", here.execution)

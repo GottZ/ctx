@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, NamedTuple, Optional
 
+from ..second.memory import NO_MEMORY, takes_of
 from . import confine
 from .inside import ORDERS
 from .keeper import TOO_DEEP, WEIGH, _free, adopt_orphans, end_strays, given_out, nearly_full, regain, weigh
@@ -63,8 +64,6 @@ MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOT
 PROCESSES = 71          # of one with ten answers at once (settings.py)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
 TRY_AGAIN = 75          # how Hermes ends itself where its event loop got nowhere for long: "restart me" (EX_TEMPFAIL)
-NO_MEMORY = 71          # how the plugin in it ends it where it can answer nobody any more for want of memory (dsp/second/memory.py)
-A_MESSAGE = 10_000_000  # bytes of the longest one, as there (MOST); it takes it twice, as text and as it goes out
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
 
@@ -360,12 +359,12 @@ def used_seconds(pid: int) -> Optional[float]:
 
 def was_full(pid: int, limit: int) -> bool:
     """Whether the process has had less left of the ``limit`` bytes it may have than a message takes in it, so than the plugin in it
-    looks for before it says that there is room (``dsp/second/memory.py:room_for``). At any time: what it stands still for does not
+    looks for before it says that there is room (:func:`dsp.second.memory.room_for`, which asks for nothing that is not there). At any time: what it stands still for does not
     come back when others in it have given back what they took. False where the system does not say."""
     with suppress(OSError, ValueError, StopIteration):
         with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as said:
             has = next(int(line.split()[1]) << 10 for line in said if line.startswith("VmPeak:"))
-        return limit - has < 2 * A_MESSAGE
+        return limit - has < takes_of()
     return False
 
 
@@ -429,15 +428,17 @@ class Watch:
         self.missed = 0
         self.works = False                              # while it is silent, at the last look
         self.replaced = False                           # another process has its port
-        self.since: Optional[float] = None              # of the first question it owes an answer to
+        self.since: Optional[float] = None              # of the first question it owes an answer to, or since it was last seen to work
+        self.owes: Optional[float] = None               # and of the first one, whatever it has done since
         self._work: Optional[Work] = None
 
     def heard(self) -> None:
-        self.since, self._work, self.missed, self.works = None, None, 0, False
+        self.since, self.owes, self._work, self.missed, self.works = None, None, None, 0, False
 
     def not_heard(self, asked_at: float) -> None:
         if self.since is None or self._work is None:
             self.since, self._work, self.missed = asked_at, self._new_work(self.pid), 0
+        self.owes = asked_at if self.owes is None else self.owes
         self._work.look()
         if (works := self._work.enough()) is not None:  # it may be gone already, and that not be said yet
             self.works = works
@@ -445,7 +446,7 @@ class Watch:
 
     def silent(self) -> bool:
         """Whether it has answered nothing for so long, whatever it does. One question alone says nothing."""
-        return self.since is not None and self._clock() - self.since >= self.silence
+        return self.owes is not None and self._clock() - self.owes >= self.silence
 
     def hung(self) -> bool:
         if self.replaced:

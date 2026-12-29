@@ -395,6 +395,7 @@ class Relay:
 
     async def _run_turn(self, name: str, session: str, text: str, marks: list[mark.Mark], files: list[attachments.File],
                         number: int, response: Any) -> str:
+        from ..broker.settings import read as read_settings
         from ..broker.turns import REFUSALS
         from ..policy.hooks import TURN_REFUSED
 
@@ -418,7 +419,8 @@ class Relay:
         said = await asyncio.to_thread(attachments.content, text, attached, beside)
         snapshot = history.Snapshot(run, session, looked.history, looked.until, number, {
             "room": None if space is None else space.spare, "by": by, "along": list(self._failed.get(session, ())),
-            "unanswered": self._unanswered.get(session, ""), "pictures": attachments.pictures_in(said)})
+            "unanswered": self._unanswered.get(session, ""), "pictures": attachments.pictures_in(said),
+            "seconds": read_settings(broker_settings(self.root))[0].member_turn_seconds})
         try:
             await asyncio.to_thread(snapshot.begin)
             await asyncio.to_thread(snapshot.write)

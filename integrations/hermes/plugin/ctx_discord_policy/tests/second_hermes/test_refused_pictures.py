@@ -29,7 +29,7 @@ LEFT_OUT = "left out from now on"
 FOR_NOW = "This answer is without"
 SCENARIOS = {"refused": TEXTS, "refused, five": TEXTS, "one of two": FEW, "too long": 4, "moderated": FEW,
              "an error of its own": FEW, "filtered": FEW, "filtered later": 4, "broken off": FEW, "too large": FEW,
-             "an outage": 0, "down": FEW, "a wrong key": FEW}
+             "one of three is spoiled": FEW, "an outage": 0, "down": FEW, "a wrong key": FEW}
 # What a member can do with a text to a conversation that has another one's picture in it, and what can befall the provider
 # meanwhile: how many requests that turn takes, and whether it is answered (without the picture).
 BENS = {"it writes until the limit": False, "it thinks until the limit": False, "it calls a tool until the limit": False,
@@ -139,14 +139,14 @@ def test_its_memory_does_not_grow_with_the_messages(turns):
 
 
 def test_nobodys_pictures_end_it_for_everybody(turns):
-    """Small files with so many pixels that Hermes, to make them smaller, would take all the memory there is: four in a message, in
-    three conversations at once. Each is answered without them and says so; one alone Hermes makes smaller. It is the same
-    second Hermes all the time, and Ann, who writes meanwhile, has her answers."""
+    """Small files with so many pixels that Hermes, to make them smaller in three conversations at once, would take all the memory there
+    is: four in a message. Each is answered, and says so where it is without one, for want of time or of room beside the others; one
+    alone Hermes makes smaller. It is the same second Hermes all the time, and Ann, who writes meanwhile, has her answers."""
     said = [turn for turn in turns if turn["scenario"] == PIXELS]
     assert len({turn["starts"] for turn in said}) == 1 and {turn["state"] for turn in said} == {"up"}, said
     assert all(turn["said"].startswith("heard") for turn in said), said
     bens = [turn["said"] for turn in said if turn["turn"].startswith("Ben")]
-    assert len(bens) == 9 and all("too large for the model" in answer for answer in bens), bens
+    assert len(bens) == 9 and all("(" not in answer or LEFT_OUT in answer or FOR_NOW in answer for answer in bens), bens
     alone = [turn for turn in said if turn["turn"].startswith(("one", "and later"))]
     assert len(alone) == 6 and not [turn for turn in alone if "(" in turn["said"]], alone
     assert all(turn["requests"] == [1, 1] for turn in alone if turn["turn"].startswith("one")), alone
@@ -172,7 +172,8 @@ def test_a_jpeg_that_goes_through_its_picture_without_end_is_not_unpacked():
                                   "webp, transparent", "thin", "half as thin", "gif, a larger one behind it", "png, packed texts",
                                   "gif, very many words", "jpeg, called a png"])
 def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(source, tmp_path, kind):
-    """As its own function does it, with the Pillow it comes with, and the worst picture of each kind."""
+    """As its own function does it, with the Pillow it comes with, and the worst picture of each kind. And so much is enough for the
+    process that does it in the second Hermes, which has no more than that."""
     def run(*what, **more):
         done = subprocess.run([sys.executable, str(HERE / "unpacking.py"), kind, *what], capture_output=True, timeout=300, cwd=source, env={
             **os.environ, "HERMES_SRC": str(source), "HERMES_HOME": str(tmp_path / "home")}, **more)
@@ -180,8 +181,9 @@ def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(sou
         return done.stdout
     run(str(tmp_path / "picture"))
     seen = json.loads(run(input=(tmp_path / "picture").read_bytes()).splitlines()[-1])
-    print(kind, {name: value >> 20 for name, value in seen.items() if name != "done"})
+    print(kind, {name: value >> 20 if name in ("said", "took", "file") else value for name, value in seen.items()})
     assert seen["done"] is (kind not in ("thin", "half as thin", "gif, very many words")) and seen["took"] <= seen["said"] < 4 * seen["took"], seen
+    assert seen["apart"] == [seen["done"], seen["fails"]], seen
 
 
 def test_no_picture_is_said_to_be_smaller_than_the_pillow_of_this_hermes_opens_it():
@@ -334,6 +336,37 @@ def test_one_that_is_too_large_is_made_smaller_as_hermes_does(run):
                for turn in run["too large"])
 
 
+def test_one_that_cannot_be_made_smaller_costs_itself_and_no_other(run):
+    """The two others are there, smaller, in the same answer and in those after it."""
+    first, *later = run["one of three is spoiled"]
+    assert first["requests"] == [3, 2] and first["said"].startswith("heard") and "could not be made smaller" in first["said"]
+    assert first["said"].count(LEFT_OUT) == 1 and "2 pictures" not in first["said"]
+    assert all(turn["said"].startswith("heard") and turn["requests"][-1] == 2 and "(" not in turn["said"] for turn in later), later
+
+
+def test_hermes_asks_the_plugin_wherever_it_would_unpack_a_picture(source, tmp_path):
+    """Its agent, by the name that everything in Hermes calls that makes one smaller; and what makes a PNG of a WebP on its way in, for
+    a model on Hermes' own local server, which takes none."""
+    done = subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from dsp.second import memory, smaller
+from run_agent import AIAgent
+from agent import image_routing
+apart, asked = smaller.Apart(memory.Memory(), memory.unpacks), []
+apart.take_over(lambda messages, **how: asked.append(how) or True, lambda raw: asked.append(raw) or b"png")
+assert apart.there and AIAgent._try_shrink_image_parts_in_messages([], max_dimension=5) is True
+file = Path(sys.argv[1])
+file.write_bytes(b"RIFF" + bytes(4) + b"WEBPVP8 ")
+assert image_routing._file_to_data_url(file).startswith("data:image/webp;")
+image_routing._accepted_mimes = lambda: frozenset(["image/png"])
+assert image_routing._file_to_data_url(file) == "data:image/png;base64,cG5n"
+assert asked == [{"max_dimension": 5}, file.read_bytes()]
+""", str(tmp_path / "a.webp")], capture_output=True, text=True, timeout=300, cwd=source, env={
+        **os.environ, "PYTHONPATH": os.pathsep.join([str(source), str(HERE.parents[1])]), "HERMES_HOME": str(tmp_path / "home")})
+    assert done.returncode == 0, done.stderr[-3000:]
+
+
 def test_an_outage_of_a_few_seconds_costs_one_answer_its_pictures_and_no_more(run):
     _first, second, after = run["an outage"]
     assert second["said"].startswith("heard") and FOR_NOW in second["said"] and second["requests"][-1] == 0
@@ -359,7 +392,8 @@ def test_what_the_plugin_knows_of_hermes_is_so(source):
     assert '"on_stream_delta"' in text("hermes_cli/plugins.py")
     assert int(re.search(r"^MAX_REQUEST_BYTES = ([\d_]+)", text("gateway/platforms/api_server.py"), re.MULTILINE)[1]) == memory.MOST
     assert "def _looks_like_image_content_rejection(error_body: str)" in text("agent/message_sanitization.py")
-    # Where it unpacks pictures to make them smaller: at these two failures, and nowhere else on the way of a member's message.
+    # Where it unpacks pictures to make them smaller, which the plugin does in its place: at these two failures, and nowhere else on the
+    # way of a member's message.
     recovers = (text("agent/turn_recovery.py") + (text("agent/turn_overflow.py") if "shrink" in text("agent/turn_overflow.py") else ""))
     assert "FailoverReason.image_too_large and not _retry.image_shrink_retry_attempted" in recovers
     assert recovers.count("shrink_image_parts_in_messages(") + recovers.count("shrink_and_cache_image_parts(") <= 2

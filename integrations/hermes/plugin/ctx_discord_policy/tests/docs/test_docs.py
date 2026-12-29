@@ -149,7 +149,8 @@ def _runtime_sources() -> str:
 
 def test_readme_names_every_public_registration_and_no_change_to_hermes():
     """What the plugin registers (from the code) is named; the code assigns nothing to Hermes and touches no
-    sys.modules (the admission lint runs in tests/contract/test_lint.py as well)."""
+    sys.modules (the admission lint runs in tests/contract/test_lint.py as well). What it does in a second Hermes is named: two
+    functions of Hermes' that one file there takes the place of, and no other does."""
     sys.path.insert(0, str(ROOT))
     try:
         from dsp.instance import Instance
@@ -163,6 +164,10 @@ def test_readme_names_every_public_registration_and_no_change_to_hermes():
         assert f"`{name}`" in section, name
     assert "`policy_channel_history`" in section and "No Hermes code is changed" in section
     assert "sys.modules" not in _runtime_sources()      # Hermes' own core-override lint: tests/contract/test_lint.py
+    from dsp.second import smaller
+
+    assert f"`{smaller.METHOD}`" in section and f"`{'.'.join(smaller.AS_PNG)}`" in section
+    assert [path.name for path in sorted((ROOT / "dsp").rglob("*.py")) if "setattr(cls, METHOD" in path.read_text(encoding="utf-8")] == ["smaller.py"]
 
 
 def test_readme_names_the_reads_outside_the_published_api():
