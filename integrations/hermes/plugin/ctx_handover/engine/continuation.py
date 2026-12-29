@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -71,6 +72,11 @@ _HERMES_NAMES = frozenset({"hermes", "hermes.exe"})
 _DETACHED_PROCESS = 0x00000008
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def _number(value: object, *kinds: type) -> int | float | None:
+    """None for what the sidecar never has: somebody has changed it."""
+    return value if type(value) in kinds and (type(value) is int or math.isfinite(value)) else None
 
 
 def job_files(log_dir: Path, job_id: str) -> tuple[Path, Path]:
@@ -178,9 +184,14 @@ class Spawner:
     def _read_json(path: Path) -> dict | None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _pid(meta: dict) -> int | None:
+        """None: the sidecar is damaged. There was a child all the same."""
+        return _number(meta["pid"], int)
 
     # -- spawn ----------------------------------------------------------------------------------------
     def spawn(
@@ -236,7 +247,7 @@ class Spawner:
         with self._lock:
             recorded = self._read_json(meta_path)
             if recorded and recorded.get("pid"):
-                return ContinueResult(started=True, pid=int(recorded["pid"]), log=str(log_path), via="subprocess")
+                return ContinueResult(started=True, pid=self._pid(recorded), log=str(log_path), via="subprocess")
             argv = [*self.hermes_argv(), "chat", "--resume", session_id, "--query=" + text]
             self._ensure_log_dir()
             kwargs: dict[str, Any] = {
@@ -321,11 +332,11 @@ class Spawner:
         if not meta or not meta.get("pid"):
             return {"started": False}
         exit_code = meta.get("exit_code")
-        pid = int(meta["pid"])
+        pid = self._pid(meta)
         running: bool | None
         if exit_code is not None:
             running = False
-        elif self._windows:
+        elif self._windows or pid is None:
             running = None
         else:
             try:
@@ -333,7 +344,7 @@ class Spawner:
                 running = True
             except ProcessLookupError:
                 running = False
-            except PermissionError:
+            except (PermissionError, OverflowError):
                 running = None
         if exit_code is None and running is False:
             exit_code = self._trailer_code(log_path)  # the reaping process ended before it recorded the code
@@ -342,8 +353,8 @@ class Spawner:
             "pid": pid,
             "log": str(log_path),
             "running": running,
-            "exit_code": exit_code,
-            "started_at": meta.get("started_at"),
+            "exit_code": _number(exit_code, int),
+            "started_at": _number(meta.get("started_at"), int, float),
         }
 
     @staticmethod

@@ -316,6 +316,34 @@ def _shut(t: Trip) -> None:
     laid.mkdir()
 
 
+def _with(change):
+    """The list with something else in it. ``change`` gets what json reads of it, and may put a ``Raw`` there."""
+
+    class Raw(str):
+        """Goes into the file as it is."""
+
+    def do(t: Trip) -> None:
+        data = json.loads(_list_of(t).read_text())
+        entry = next(e for name, e in data["entries"].items() if name == "keep.txt")
+        change(data, entry, Raw)
+        raws: list[str] = []
+
+        def plain(value):
+            if isinstance(value, Raw):
+                raws.append(str(value))
+                return f"@@{len(raws) - 1}@@"
+            if isinstance(value, dict):
+                return {key: plain(v) for key, v in value.items()}
+            return [plain(v) for v in value] if isinstance(value, list) else value
+
+        text = json.dumps(plain(data))
+        for n, raw in enumerate(raws):
+            text = text.replace(f'"@@{n}@@"', raw)
+        _list_of(t).write_text(text)
+
+    return do
+
+
 LOST = {
     "prepared by 0.1.21": _of_0121,
     "gone": lambda t: _list_of(t).unlink(),
@@ -326,6 +354,22 @@ LOST = {
     "of another form": lambda t: _list_of(t).write_text("[1]"),
     "one name short": _one_short,
 }
+DAMAGED = {
+    "a size that is too large": _with(lambda data, entry, raw: entry.__setitem__(2, raw("1e1000"))),
+    "a size that is no number": _with(lambda data, entry, raw: entry.__setitem__(2, raw("NaN"))),
+    "a size that is a text": _with(lambda data, entry, raw: entry.__setitem__(2, "2")),
+    "permissions that are too large": _with(lambda data, entry, raw: entry.__setitem__(1, raw("-1e1000"))),
+    "no such hash": _with(lambda data, entry, raw: entry.__setitem__(3, "nohash:00")),
+    "a hash without a length": _with(lambda data, entry, raw: entry.__setitem__(3, "shake_128:00")),
+    "no hash": _with(lambda data, entry, raw: entry.__setitem__(3, 5)),
+    "no such kind": _with(lambda data, entry, raw: entry.__setitem__(0, "door")),
+    "one field more": _with(lambda data, entry, raw: entry.append(1)),
+    "a name with a null byte": _with(lambda data, entry, raw: data["entries"].update({"a\0b/c": entry})),
+    "a name outside": _with(lambda data, entry, raw: data["entries"].update({"../c": entry})),
+    "another index": _with(lambda data, entry, raw: data.update(staged=raw("1e1000"))),
+}
+"""Each number and each field of the list. Nobody writes that but by hand."""
+LOST |= DAMAGED
 
 
 @pytest.mark.parametrize("anew", [False, True], ids=["one run", "after a restart"])
@@ -346,10 +390,11 @@ def test_a_folder_nobody_has_a_list_of_stays(trip, monkeypatch, kind, lost, anew
     assert str(t.dest) in told, told
 
 
-@pytest.mark.parametrize("lost", ["prepared by 0.1.21", "gone", "cut off"])
+@pytest.mark.parametrize("lost", ["prepared by 0.1.21", "gone", "cut off", *DAMAGED])
 @BOTH
 def test_the_list_is_lost_after_the_folder_had_left_its_place(trip, kind, lost):
-    """The undo has moved it into the workspace, and nobody knows any more what is in it: it goes back."""
+    """★ The undo has moved it into the workspace, and nobody knows any more what is in it: it goes back. Mutants: a
+    number, a hash or a name that nobody can use ends the undo with the error of Python, at every try."""
     t = trip(kind)
     before = everything(t.dest)
     ((_, _, inverse),) = t.txn.commit_steps()

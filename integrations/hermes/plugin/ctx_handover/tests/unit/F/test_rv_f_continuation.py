@@ -66,6 +66,25 @@ def test_rv_f_l20_the_sidecar_wins_and_a_dead_child_falls_back_to_the_trailer(tm
     assert res["running"] is False and res["exit_code"] == 4, res
 
 
+@pytest.mark.parametrize("number", ["1e1000", '"x"', "[1]", "9" * 30])
+def test_a_sidecar_with_a_damaged_number_says_that_a_child_was_started(tmp_path, number):
+    """★ Nobody can tell whether it still runs, and no second one is started for the job."""
+    _write(tmp_path, pid=4242, log_text="out")
+    (sidecar,) = [path for path in tmp_path.rglob("*.json") if "4242" in path.read_text()]
+    sidecar.write_text(sidecar.read_text().replace("4242", number))
+    spawner = _spawner(tmp_path)
+    res = spawner.result(JOB)
+    assert res["started"] is True and res["running"] is None and res["started_at"] == 1.0, res
+    json.dumps(res, allow_nan=False)
+    whole = sidecar.read_text()
+    sidecar.write_text(whole.replace("1.0", "1e1000").replace("}", ', "exit_code": 1e1000}'))
+    res = spawner.result(JOB)
+    assert res["running"] is False and res["exit_code"] is None and res["started_at"] is None, res
+    sidecar.write_text(whole)
+    again = spawner.spawn("s", "go on", JOB, requested_by=None)
+    assert again.started is True and not isinstance(again.pid, float)
+
+
 def test_rv_f_l20_unknown_liveness_takes_no_trailer(tmp_path):
     """L20: where liveness cannot be told (Windows), a trailer in the log is no exit code either."""
     _write(tmp_path, pid=4242, log_text="out" + FORGED)

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.23
+
+- **A damaged number or field in the notes of a handover does not hold it up any more.** When it is in the list of what
+  the handover had put into a new folder, that folder stays, or goes back to its place, with everything in it, and the
+  message says that nothing shows any more what was put there. When it is in another note of the staging folder, the
+  handover ends, is marked `needs_attention`, and names the note; for the one about the files it was moving, the message
+  says where the files from before are, too. The undo ended with the error of Python, and when the new folder had left
+  its place by then, it did so at every try. A handover that hangs like that ends at the next try.
+- **The message says where a new folder is that is not at its place** (`.ctxh-…` beside it): when something else holds
+  the end of the handover up, when the handover ends and needs you, and when what was only prepared cannot be deleted.
+  It stayed there without a word. What the message had to say of another new folder that stays is no longer lost when
+  the handover stops after that.
+- **On Windows a new folder that is taken back is looked at like elsewhere.** The plugin asks for a link at every folder
+  on the way, not only at the last one, and a `git status` that writes the index anew is no change there either. (None of
+  this has run on Windows. It was tested on Linux with the other separator.)
+- **A project that has an entry of its own named `.ctxh-gone` goes too when nothing in it was changed.** The new folder
+  stayed, and the message called that entry new. The plugin takes a name now that the project does not have.
+- `docs/limits.md` says what the plugin cannot tell apart: other permissions of `.git/index` after git has written that
+  file anew.
+
 ## 0.1.22
 
 - **What you put into a new folder of a handover stays when the handover is taken back.** A handover, or a return, can

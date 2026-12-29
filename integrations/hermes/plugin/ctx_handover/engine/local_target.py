@@ -1365,6 +1365,9 @@ class LocalTarget:
         told = self._told_undoing(job)
         if not attention:
             attention = self._cleanup(job, discard_session=True, told=told)
+        else:  # what was prepared stays with the staging
+            with contextlib.suppress(HandoverError):
+                told += self._aside(self._txn(job, restore=True), told)
         last_error = dict(failure or {"code": "import_failed", "message": "finishing the handover failed"})
         if attention:
             last_error["needs_attention"] = attention
@@ -1381,6 +1384,12 @@ class LocalTarget:
             needs_attention=attention,
         )
         raise err
+
+    @staticmethod
+    def _aside(txn: object, said: Sequence[str], *, waits: bool = False) -> list[str]:
+        """What the user has to know of new folders that are not at their places (``WorkspaceTxn.aside``)."""
+        aside = getattr(txn, "aside", None)
+        return aside("; ".join(said), waits=waits) if callable(aside) else []
 
     def _told_undoing(self, job: JobContext) -> list[str]:
         """What the user has to know of the steps taken back so far, also in a process that died since."""
@@ -1482,6 +1491,7 @@ class LocalTarget:
         if discard_session:
             self._discard_planned(ctx)
         attention: list[dict] = []
+        txn = None
         try:
             if discard_session:
                 txn = self._txn(job, restore=True)
@@ -1490,9 +1500,14 @@ class LocalTarget:
                     told += getattr(txn, "warnings", None) or ()
         except HandoverError as exc:
             staging = self.data_dir / "staging" / job.job_id
+            said = [exc.message, *(getattr(txn, "warnings", None) or ())]
             if exc.details.get("reason") == "permissions" and exc.details.get("needs_attention") is not True:
+                if waiting := self._aside(txn, said, waits=True):
+                    exc = type(exc)("; ".join([exc.message, *waiting]), details=exc.details)
                 self.ledger.job_update(job.job_id, Role.TARGET, last_error=error_dict(exc))
-                raise
+                raise exc
+            if told is not None:
+                told += [*said[1:], *self._aside(txn, said)]
             if exc.details.get("needs_attention") is True or self.ports.materialize.only_copies(staging):
                 attention.append({"step": "discard", "error": error_dict(exc)})
                 self.ledger.event(job.job_id, Role.TARGET, "needs_attention", attention[0], epoch=self._epoch(job))
