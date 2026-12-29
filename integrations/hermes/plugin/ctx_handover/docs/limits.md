@@ -382,6 +382,15 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   It asks for a link at every folder on the way before it goes through a folder, and once more before it deletes a
   file, and can follow a link that is put in place between that question and the step. None of this has ever run on
   Windows; on Linux it was tested with the other separator and without the calls that Windows lacks.
+  While it is deleted, the plugin has a folder of its own in it: `.ctxh-gone-…`, with a mark that is drawn for every new
+  folder. When Hermes is stopped then, the next try deletes that one when it is empty. An empty folder of another name
+  that did not come with the project is yours, also `.ctxh-gone`: it stays, and what is left goes back to its place with
+  it. An empty folder that you make beside that place, under the hidden name the new folder has while it is taken back
+  (`.ctxh-…` or `.ctxh-….gone`), stays too, and the message names it. When it has the first of these names before the
+  new folder is taken back, that one stays at its place. The plugin tells yours from the new folder by the inode and by
+  the time it was made. Where the file system does not say that time and gives the same inode again, it cannot. When
+  0.1.22 had prepared the new folder, none of that is written down: then an empty `.ctxh-gone` that only its owner may
+  enter counts for the plugin's, and an empty `.ctxh-….gone` for the new folder.
   The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or
   older, or the notes about it in the staging folder are gone, damaged (also a single number in them) or cannot be
   read. A copy that was only prepared and never was at its place (`.ctxh-…` beside it) is deleted without a look, as

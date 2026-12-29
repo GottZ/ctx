@@ -18,6 +18,13 @@
   this has run on Windows. It was tested on Linux with the other separator.)
 - **A project that has an entry of its own named `.ctxh-gone` goes too when nothing in it was changed.** The new folder
   stayed, and the message called that entry new. The plugin takes a name now that the project does not have.
+- **An empty folder that you make under one of the plugin's hidden names stays, and the message names it.** When Hermes
+  was stopped while it took a new folder back, the next try deleted an empty `.ctxh-gone` in that folder, or an empty
+  `.ctxh-….gone` beside its place, also when it was yours. The plugin's own folder for the last look has a mark in its
+  name now that is drawn for every new folder, and an empty folder counts for the new one only when it has its inode and
+  was made when that one was. When Hermes was stopped right after the new folder had got its place, an empty folder with
+  the hidden name is not taken for the project any more either. (For a new folder that 0.1.22 had prepared see
+  `docs/limits.md`.)
 - **How often the conversation was summarized travels with the session**, for each part of it, where the Hermes on both
   machines keeps that number (`compression_count`). When only one of them does, the session travels as before, and the
   number starts at 0 on the machine that keeps it.

@@ -11,7 +11,7 @@ import shutil
 
 import pytest
 
-from ctx_handover.engine import materialize, newfolder
+from ctx_handover.engine import companions, materialize, newfolder
 from ctx_handover.engine.errors import ConflictError
 from ctx_handover.tests.fakes.git_fake import RecordingJournal
 
@@ -106,6 +106,143 @@ def test_one_that_somebody_made_there_is_named(trip):
     t = trip(FOLDER)
     (t.dest / NAME).mkdir()
     assert f"{NAME} (new)" in t.take_back() and (t.dest / NAME).is_dir()
+
+
+class Empty:
+    """An empty folder that somebody makes. It is held open, so that nothing else can be taken for it."""
+
+    def __init__(self, at, mode: int = 0o777):
+        at.mkdir(mode)
+        self.at, self.fd = at, os.open(at, os.O_RDONLY)
+
+    def stays(self) -> bool:
+        """Is it still there, whatever its name is now?"""
+        links = os.fstat(self.fd).st_nlink
+        os.close(self.fd)
+        return links > 0
+
+
+def _each_death(first, *, undo: bool = False, prepared=lambda t: None):
+    """The same project once more for each call at which the process has died in ``discard`` (``undo``: or before)."""
+
+    def work(t):
+        if undo:
+            _undone(t)
+        t.txn.discard()
+
+    if not undo:
+        _undone(first)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(newfolder, "os", counted := Stop())
+        work(first)
+    for at in range(1, counted.n + 1, 1 if first.kind == FOLDER or os.environ.get("CTXH_ALL_MOVES") else 7):
+        t = first.once_more(first.at.with_name(f"at{at}"), first.dest.parent.with_name(f"at{at}") / "app")
+        prepared(t)
+        t.arrive()
+        if not undo:
+            _undone(t)
+        with pytest.MonkeyPatch.context() as m, pytest.raises(KeyboardInterrupt):
+            m.setattr(newfolder, "os", Stop(at, die=True))
+            work(t)
+        t.again()
+        yield t, at
+
+
+def _lies(t):
+    """Where the new folder is."""
+    partial = t.txn.items[0].state.partial
+    return next((at for at in (partial, newfolder.going(partial), t.dest) if at.is_dir()), None)
+
+
+@pytest.mark.parametrize("listed", ["by this version", "by 0.1.22"])
+@pytest.mark.parametrize(("what", "name"), [(None, NAME), ("a folder", NAME + "-2")])
+def test_an_empty_folder_of_somebodys_with_that_name_stays(trip, own, what, name, listed):
+    """★ Wherever the process has died before he makes it. The folder of the plugin's own goes all the same: when
+    nobody has made one, nothing stays. Mutants: the name has no mark; the permissions are not asked."""
+
+    def old(t) -> None:
+        if listed != "by this version":
+            data = json.loads(_list_of(t).read_text())
+            _list_of(t).write_text(json.dumps({key: data[key] for key in ("staged", "entries")}))
+
+    made = 0
+    for t, at in _each_death(own(what) if what else trip(FOLDER), prepared=old):
+        folder = _lies(t)
+        mine = Empty(folder / name) if folder and not os.path.lexists(folder / name) else None
+        t.txn.discard()
+        if mine is None:
+            assert os.listdir(t.dest.parent) == [] and t.txn.warnings == [], at
+            continue
+        made += 1
+        assert mine.stays() and (t.dest / name).is_dir(), at
+        (told,) = t.txn.warnings
+        assert f"{t.dest} stays" in told and f"{name} (new)" in told, at
+    assert made
+
+
+@pytest.mark.parametrize("hidden", ["to be deleted", "being deleted"])
+@BOTH
+def test_an_empty_folder_of_somebodys_with_a_hidden_name_of_the_new_one_stays(trip, kind, hidden):
+    """★ The new folder goes, or stays and is named. Mutants: it counts for the one that was prepared; the new folder
+    is renamed over it."""
+    made = 0
+    for t, at in _each_death(trip(kind), undo=True):
+        partial = t.txn.items[0].state.partial
+        place = partial if hidden == "to be deleted" else newfolder.going(partial)
+        mine = None if place.is_dir() else Empty(place)
+        there = everything(t.dest) if t.dest.is_dir() else None
+        if there:
+            ((_, _, inverse),) = t.txn.commit_steps()
+            inverse()
+        t.txn.discard()
+        told = "; ".join(t.txn.warnings)
+        if mine is None:
+            assert os.listdir(t.dest.parent) == [] and told == "", at
+            continue
+        made += 1
+        assert mine.stays() and place.is_dir() and str(place) in told, at
+        if there and hidden == "to be deleted":
+            assert everything(t.dest) == there and f"{t.dest} stays, with everything in it" in told, at
+        else:
+            assert os.listdir(t.dest.parent) == [place.name], at
+    assert made
+
+
+@pytest.mark.parametrize("inode", ["any", "of the deleted one"])
+@BOTH
+def test_an_empty_folder_made_where_the_deleted_one_was_stays(trip, monkeypatch, kind, inode):
+    """★ It can have the inode of that one: ext4 gives it to the next folder, not always at once. Mutant: when it was
+    made is not asked."""
+    t = trip(kind)
+    partial = _undone(t)
+    _dies(t, monkeypatch)
+    assert os.listdir(t.dest.parent) == []
+    mine = Empty(partial)
+    if inode != "any":
+        if not companions.made(partial):
+            pytest.skip("this file system does not say when a folder was made")
+        data = json.loads(_list_of(t).read_text())
+        data["which"][0] = os.stat(partial).st_ino
+        _list_of(t).write_text(json.dumps(data))
+    t.again()
+    t.txn.discard()
+    assert mine.stays() and os.listdir(t.dest.parent) == [partial.name]
+    assert f"{partial} stays: it is not the folder any more" in "; ".join(t.txn.warnings)
+
+
+@BOTH
+def test_an_empty_folder_with_the_hidden_name_is_not_taken_for_the_project(trip, kind):
+    """★ The process died when the new folder was at its place, before it could say so. Mutant: what has the name counts
+    for what was prepared."""
+    t = trip(kind)
+    before = everything(t.dest)
+    snapshot = t.txn.snapshot()
+    snapshot["items"][0].update(final=None, committed=False)
+    t.txn = materialize.WorkspaceTxn.restore(snapshot, t.at, t.git, t.store, RecordingJournal(), cfg=t.cfg)
+    mine = Empty(t.txn.items[0].state.partial)
+    t.arrive()
+    assert t.txn.dests()[0][1] == str(t.dest) and everything(t.dest) == before
+    assert mine.stays() and sorted(os.listdir(t.dest.parent)) == [mine.at.name, "app"]
 
 
 # ---------------------------------------------------------------------------------------------------------

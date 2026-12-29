@@ -1141,9 +1141,9 @@ class WorkspaceTxn:
             final: Path | None = None
             if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
                 partial = getattr(p.state, "partial", None)
-                if p.ident is not None and partial is not None and not companions.there(partial):
+                if p.ident is not None and partial is not None:
                     final = self._fresh_landed(p)  # resumed: the rename happened in a process that died
-                    if final is None:
+                    if final is None and not companions.there(partial):
                         raise ConflictError(
                             "the copy the handover had prepared is gone", kind="partial_missing", path=str(partial)
                         )

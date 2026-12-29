@@ -367,6 +367,10 @@ DAMAGED = {
     "a name with a null byte": _with(lambda data, entry, raw: data["entries"].update({"a\0b/c": entry})),
     "a name outside": _with(lambda data, entry, raw: data["entries"].update({"../c": entry})),
     "another index": _with(lambda data, entry, raw: data.update(staged=raw("1e1000"))),
+    "a mark that is no text": _with(lambda data, entry, raw: data.update(mark=5)),
+    "a mark that leads elsewhere": _with(lambda data, entry, raw: data.update(mark="/../dir")),
+    "another folder": _with(lambda data, entry, raw: data.update(which=[1, raw("1e1000")])),
+    "half a folder": _with(lambda data, entry, raw: data.update(which=[1])),
 }
 """Each number and each field of the list. Nobody writes that but by hand."""
 LOST |= DAMAGED
