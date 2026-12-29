@@ -361,7 +361,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   read or change something in it, and when another folder lies in its place. To have looked at it is no change, and
   neither is another time of a file or a `git status` (on Windows one that writes the index anew is: the folder stays
   then, and is named). The next handover of the project goes to a new folder beside it. Delete the one you do not want.
-  A project that has an entry of its own named `.ctxh-gone` stays there too, and the message names that entry.
+  A project that has an entry of its own named `.ctxh-gone` stays there too, and the message names that entry. Only when
+  that entry is an empty folder and Hermes was stopped while the new folder was being removed, the new folder can go
+  at the next start after all, like one in which nothing was changed.
   A folder that you moved or renamed as a whole stays where it is now, and nothing is said about it. When you have put a
   link or another folder in its place, that stays too, and the message names it.
   Each file is read once more right before it is deleted. When a program that is in the folder puts something there in
@@ -370,11 +372,13 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   it came from. Not noticed is what a program writes after that into a file it still has open. No link is followed there:
   when somebody moves a folder out of the new one in that moment and puts a link in its place, nothing behind the link is
   touched, and what he has moved loses one file at most, the one that is deleted just then. What cannot be
-  deleted stays, and the message says where. On Windows the plugin goes by the path there, and can follow a link that is
-  put in place in that very moment. None of this has ever run on Windows.
+  deleted stays, and the message says where. On a disk that cannot give a file two names, a file that is made in the
+  very moment in which another one gets its name back can be replaced. On Windows the plugin goes by the path there, and
+  can follow a link that is put in place in that very moment. None of this has ever run on Windows.
   The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or older,
-  or the notes about it in the staging folder are gone, damaged or cannot be read. A copy that was only prepared and
-  never was at its place (`.ctxh-…` beside it) is deleted without a look, as before.
+  or the notes about it in the staging folder are gone, damaged or cannot be read. (Notes that somebody changed by hand
+  so that a number in them is too large for the system end the undo with the error of the system until they are
+  repaired or removed; the folder stays then too.) A copy that was only prepared and never was at its place (`.ctxh-…` beside it) is deleted without a look, as before.
   Reading takes time. In our test a folder of 10 000 files needed about a second and a half longer to go away.
 - **Single files beside the project, and files of the Hermes folder,** need a disk that can give a file two names. On
   another one the handover fails there with the error of the system (for example `PermissionError`), and replaces nothing.
