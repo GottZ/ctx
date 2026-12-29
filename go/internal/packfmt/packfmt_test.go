@@ -1280,10 +1280,23 @@ func TestVerifyLinks(t *testing.T) {
 	// file allocates does not grow with the number of lines, and the time it
 	// computes grows with that number and not with its square. Two sizes are
 	// compared with each other, not with a clock or a fixed amount. Half a byte
-	// per line is less than any slot, and less than the file itself. For 32
-	// times the lines the computing time grows at most about 32 times, and
-	// many hundred times when a line loops over the lines before it: the bound
-	// of 5 times 32 is far from both.
+	// per line is less than any slot, and less than the file itself.
+	//
+	// The time is compared twice, because a loop over the lines before a line can
+	// be expensive or cheap. The near comparison, 8 times the lines, comes first:
+	// an expensive loop still ends there, and the test is red before the far one
+	// starts. For r times the lines the computing time grows r times, and r*r
+	// times with such a loop; the bound is the geometric mean, so the test asks
+	// which of the two the growth is nearer to. Each size is measured twice and
+	// the smaller time counts: an interruption adds time to one measurement, a
+	// loop to every one.
+	//
+	// The far comparison, 256 times the lines, finds what is still small beside
+	// the reading of a line at the near sizes: a cheap loop, or one that begins
+	// behind them. There the computing time grows about 70 to 280 times without a
+	// loop and thousands of times with one; the bound is 8 times 256. The race
+	// detector makes the reading of a line dearer, so with it a cheap loop can
+	// still pass.
 	t.Run("line_feeds_only", func(t *testing.T) {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -1313,16 +1326,28 @@ func TestVerifyLinks(t *testing.T) {
 			}
 			return after.TotalAlloc - before.TotalAlloc, end - start, counted
 		}
-		const few, more, many = 1 << 10, 1 << 15, 1 << 18
-		base, short, _ := measured(few)
-		// The time first, and at a size at which the loop it is to find ends.
-		if _, long, counted := measured(more); counted && long > 5*(more/few)*short {
-			t.Fatalf("%d lines took %d ns of computing time and %d lines %d, %d times as much for %d times the lines: a line costs more the later it stands",
-				few, short, more, long, long/max(short, 1), more/few)
+		{
+			const few, many = 1 << 12, 1 << 15
+			const r = float64(many / few)
+			_, short, _ := measured(few)
+			_, long, counted := measured(many)
+			_, shortAgain, _ := measured(few)
+			_, longAgain, _ := measured(many)
+			short, long = min(short, shortAgain), min(long, longAgain)
+			if counted && float64(long) > r*math.Sqrt(r)*float64(short) {
+				t.Fatalf("%d lines took %d ns of computing time and %d lines %d, %d times as much for %d times the lines: a line costs more the later it stands",
+					few, short, many, long, long/max(short, 1), many/few)
+			}
 		}
-		grown, _, _ := measured(many)
+		const few, many = 1 << 10, 1 << 18
+		base, short, _ := measured(few)
+		grown, long, counted := measured(many)
 		if limit := base + (many-few)/2; grown > limit {
 			t.Fatalf("%d lines allocated %d bytes and %d lines %d, want at most %d: something is kept per line", few, base, many, grown, limit)
+		}
+		if counted && long > 8*(many/few)*short {
+			t.Fatalf("%d lines took %d ns of computing time and %d lines %d, %d times as much for %d times the lines: a line costs more the later it stands",
+				few, short, many, long, long/max(short, 1), many/few)
 		}
 	})
 	t.Run("many_faults_are_capped", func(t *testing.T) {
