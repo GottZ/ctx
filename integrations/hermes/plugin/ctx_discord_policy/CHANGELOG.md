@@ -9,6 +9,12 @@ when an older one runs again. No setting of the plugin changed, and what passed 
 plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
 restart the gateway, then apply.
 
+### Added
+
+- **This version brings the second Hermes for members' turns** (`member_second_hermes`; README, "Members' turns in a second Hermes").
+  It is off: while the setting is empty, none of its processes, ports, profiles or files exist on your machine, and members' turns
+  run as they always did. Parts of it are still missing, as that section says: leave the setting empty.
+
 ### Fixed
 
 - **An apply writes `false` or `true` also where the file holds `0` or `1`** at a switch the plugin sets: the seven in a member profile
