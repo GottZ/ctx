@@ -15,7 +15,7 @@
 // grammar only — "key: value" lines, "key: [a, b]" lists and the one line
 // "metadata: {…}" whose value is JSON and is read by a JSON decoder — and refuses
 // anything else: nesting, anchors, aliases, tags (!!str), multi-line scalars,
-// duplicate keys, unknown keys, keys with spaces, control characters. That is
+// duplicate keys, unknown keys, keys with spaces, raw control characters. That is
 // the whole point of a strict format, and it removes an entire attack class
 // (alias bombs, billion-laughs, implicit typing surprises) instead of
 // configuring a parser to be safe.
@@ -1049,8 +1049,8 @@ func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int, seenIde
 	}
 	id := ""
 	switch {
-	case headerHasForbidden(fm.ID) || !uuidRe.MatchString(fm.ID):
-		// id_invalid or frontmatter_invalid, reported by validateFrontmatter.
+	case !uuidRe.MatchString(fm.ID):
+		// id_invalid, reported by validateFrontmatter.
 	case fm.ID != stem:
 		out = append(out, Finding{Code: "id_mismatch", File: e.File,
 			Detail: fmt.Sprintf("frontmatter id %q, file name says %q", fm.ID, stem)})
@@ -1278,7 +1278,7 @@ func parseLink(raw []byte) (Link, string) {
 		return link, "source and target are the same block"
 	}
 	if link.CreatedAt != nil {
-		if _, ok := stamp(*link.CreatedAt); !ok {
+		if !isStamp(*link.CreatedAt) {
 			return link, "created_at " + stampDetail(*link.CreatedAt)
 		}
 	}
@@ -1430,11 +1430,11 @@ func metadataFault(raw []byte) string {
 			}
 			if top.object && top.key {
 				if top.seen[text] {
-					return fmt.Sprintf("duplicate key %q — two readers would disagree about its value", text)
+					return fmt.Sprintf("duplicate key %.100q — two readers would disagree about its value", text)
 				}
 				top.seen[text] = true
 				if len(stack) == 1 && LocalMetadataKey(text) {
-					return fmt.Sprintf("key %q belongs to the instance that wrote it and does not travel", text)
+					return fmt.Sprintf("key %.100q belongs to the instance that wrote it and does not travel", text)
 				}
 				top.key = false
 				continue

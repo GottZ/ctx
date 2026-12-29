@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -325,9 +326,9 @@ func TestVerifyBlockFiles(t *testing.T) {
 		{name: "title_of_any_size", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "c", strings.Repeat("t", 1<<20), "", "x\n")
 		}},
-		{name: "long_title_with_a_control_character", bend: func(f *fixture) {
+		{name: "long_title_with_a_line_break", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "c", `"`+strings.Repeat("t", 2001)+`\n"`, "", "x\n")
-		}, want: []string{"frontmatter_invalid"}},
+		}},
 		{name: "type_over_the_store's_length", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "c", "T", "type: "+strings.Repeat("k", 51)+"\n", "x\n")
 		}, want: []string{"type_invalid"}},
@@ -341,12 +342,12 @@ func TestVerifyBlockFiles(t *testing.T) {
 			f.files[blockPath(idB)] = block(idB, "c", "T", "type: Knowledge\n", "x\n")
 		}, want: []string{"type_invalid"}},
 		{name: "type_starting_with_a_hyphen", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "c", "T", "type: \"-x\"\n", "x\n")
+			f.files[blockPath(idB)] = block(idB, "c", "T", "type: -x\n", "x\n")
 		}, want: []string{"type_invalid"}},
 		{name: "type_with_hyphen_and_digit", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "c", "T", "type: system-meta2\n", "x\n")
 		}},
-		{name: "empty_tag", bend: func(f *fixture) {
+		{name: "nothing_between_two_commas", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "tags: [a, , b]\n", "x\n")
 		}, want: []string{"frontmatter_invalid"}},
 		{name: "block_ending_at_the_delimiter", bend: func(f *fixture) {
@@ -471,14 +472,14 @@ func TestVerifyKeepsNoHeaderOfAJudgedBlock(t *testing.T) {
 	}
 }
 
-// DEL (U+007F) is refused like the C0 and C1 controls, in the manifest's text
-// and in a block header.
+// Raw DEL (U+007F) is refused like the C0 and C1 controls, in the manifest's
+// text and in a block header.
 func TestVerifyRefusesDEL(t *testing.T) {
 	f := twoBlocks()
 	f.before = func(m *Manifest) { m.Title = "a\x7fb" }
 	wantOnly(t, verifyDir(t, f.write(t)), "manifest_text_invalid")
 	wantOnly(t, verifyDir(t, oneBlock(block(idA, "reference", "T\x7f", "", "x\n")).write(t)), "frontmatter_invalid")
-	wantOnly(t, verifyDir(t, oneBlock(block(idA, "reference", "T", "tags: [\"a\\x7f\"]\n", "x\n")).write(t)), "frontmatter_invalid")
+	wantOnly(t, verifyDir(t, oneBlock(block(idA, "reference", "T", "tags: [a\x7f]\n", "x\n")).write(t)), "frontmatter_invalid")
 }
 
 // The header carries what makes a block the same block after export and
@@ -494,7 +495,8 @@ func TestVerifyBlockTimesParentAndMetadata(t *testing.T) {
 		"parent: " + idB + "\n",
 		"parent: " + idOther + "\n", // like a link's other end, not in the pack
 		"metadata: {}\n",
-		"metadata:\n",
+		// A write that began before the block was created and ended after it.
+		"created_at: 2026-01-02T03:04:05.000002Z\nupdated_at: 2026-01-02T03:04:05.000001Z\n",
 		// A literal U+FFFD is text the store holds; a pair is a character; an
 		// escaped backslash before "ud800" is six characters of text.
 		"metadata: {\"a\":\"\ufffd\",\"b\":\"\\ufffd \\ud83e\\udded \\\\ud800\"}\n",
@@ -520,10 +522,10 @@ func TestVerifyBlockTimesParentAndMetadata(t *testing.T) {
 		{"created_no_such_day", "created_at: 2026-02-30T03:04:05Z\n", "created_at_invalid"},
 		{"created_lower_case", "created_at: 2026-01-02t03:04:05z\n", "created_at_invalid"},
 		{"updated_date_only", "updated_at: 2026-01-02\n", "updated_at_invalid"},
-		{"updated_before_created", "created_at: 2026-01-02T03:04:05.000002Z\nupdated_at: 2026-01-02T03:04:05.000001Z\n", "updated_before_created"},
 		{"parent_no_uuid", "parent: root\n", "parent_invalid"},
 		{"parent_upper_case", "parent: " + strings.ToUpper(idB) + "\n", "parent_invalid"},
 		{"parent_is_the_block", "parent: " + idA + "\n", "parent_invalid"},
+		{"metadata_without_a_value", "metadata:\n", "frontmatter_invalid"},
 		{"metadata_array", "metadata: [1]\n", "metadata_invalid"},
 		{"metadata_text", "metadata: source=docuware\n", "metadata_invalid"},
 		{"metadata_cut", `metadata: {"a":1` + "\n", "metadata_invalid"},
@@ -960,15 +962,18 @@ func TestVerifySensitivity(t *testing.T) {
 func TestVerifyRejectsHeaderControlAndBidi(t *testing.T) {
 	cases := map[string]string{
 		"title_nul":        "---\nid: " + idA + "\ncategory: reference\ntitle: \"t\\u0000x\"\n---\nx\n",
-		"title_esc":        "---\nid: " + idA + "\ncategory: reference\ntitle: \"t\\u001bx\"\n---\nx\n",
 		"category_nul":     "---\nid: " + idA + "\ncategory: \"c\\x00at\"\ntitle: T\n---\nx\n",
 		"tag_nul":          "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntags: [\"g\\x00\"]\n---\nx\n",
+		"title_esc_plain":  "---\nid: " + idA + "\ncategory: reference\ntitle: t\x1bx\n---\nx\n",
+		"title_c1_plain":   "---\nid: " + idA + "\ncategory: reference\ntitle: t\u009bx\n---\nx\n",
+		"title_tab_plain":  "---\nid: " + idA + "\ncategory: reference\ntitle: a\tb\n---\nx\n",
+		"title_tab_quoted": "---\nid: " + idA + "\ncategory: reference\ntitle: \"a\tb\"\n---\nx\n",
+		"title_del_plain":  "---\nid: " + idA + "\ncategory: reference\ntitle: a\x7fb\n---\nx\n",
+		"category_bidi":    "---\nid: " + idA + "\ncategory: c\u202e\ntitle: T\n---\nx\n",
+		"tag_bidi_quoted":  "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntags: [\"a\u202e\"]\n---\nx\n",
 		"type_esc":         "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntype: \"k\\u001b\"\n---\nx\n",
 		"sensitivity_esc":  "---\nid: " + idA + "\ncategory: reference\ntitle: T\nsensitivity: \"public\\u001b\"\n---\nx\n",
-		"title_c1_csi":     "---\nid: " + idA + "\ncategory: reference\ntitle: \"t\\u009bx\"\n---\nx\n",
-		"title_bidi":       "---\nid: " + idA + "\ncategory: reference\ntitle: \"t\\u202ex\"\n---\nx\n",
 		"title_bidi_plain": "---\nid: " + idA + "\ncategory: reference\ntitle: t\u2066x\n---\nx\n",
-		"title_tab":        "---\nid: " + idA + "\ncategory: reference\ntitle: \"a\\tb\"\n---\nx\n",
 		// Only spaces are layout: a control at the end of an unquoted value is
 		// not trimmed away before it is judged.
 		"title_ends_in_tab": "---\nid: " + idA + "\ncategory: reference\ntitle: T\t\n---\nx\n",
@@ -998,13 +1003,13 @@ func TestVerifyRejectsHeaderControlAndBidi(t *testing.T) {
 }
 
 func TestVerifyQuotedTags(t *testing.T) {
-	file := block(idA, "reference", "T", `tags: ["a, b", "say \"hi\"", plain, "&quoted", !bang]`+"\n", "x\n")
+	file := block(idA, "reference", "T", `tags: ["a, b", "say \"hi\"", plain, "&quoted", !bang, "", "back\\slash"]`+"\n", "x\n")
 	wantOnly(t, verifyDir(t, oneBlock(file).write(t)))
 	fm, _, err := ParseFrontmatter([]byte(file))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"a, b", `say "hi"`, "plain", "&quoted", "!bang"}; fmt.Sprint(fm.Tags) != fmt.Sprint(want) {
+	if want := []string{"a, b", `say "hi"`, "plain", "&quoted", "!bang", "", `back\slash`}; !slices.Equal(fm.Tags, want) {
 		t.Fatalf("tags = %q, want %q", fm.Tags, want)
 	}
 }

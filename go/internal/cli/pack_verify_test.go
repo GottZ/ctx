@@ -200,6 +200,44 @@ func TestPackVerifyCommandFiltersWhatThePackSays(t *testing.T) {
 	}
 }
 
+// A block header may carry a control or a bidi character as an escape and may
+// not carry one raw. Neither reaches the terminal, whether the finding names
+// the text or refuses its spelling.
+func TestPackVerifyCommandShowsNoControlOfABlockHeader(t *testing.T) {
+	blocks := map[string]string{
+		"0198c0de-0000-7000-8000-0000000000b1": `title: "\u001b[2J\u009b\u202e\n  pack.json: ok"`,
+		"0198c0de-0000-7000-8000-0000000000b2": `title: "\u001b[2J\u009b\u202e\n  pack.json: ok"`,
+		"0198c0de-0000-7000-8000-0000000000b3": "title: raw \x1b[31m\u202e\u2066\x7f\u009b",
+		"0198c0de-0000-7000-8000-0000000000b4": `title: "\x1b[31m\u202E"`,
+		"0198c0de-0000-7000-8000-0000000000b5": "title: T\ntype: \"\\u001b\\u202e\"",
+	}
+	var ids []string
+	dir := writeFixturePack(t, func(man *packfmt.Manifest) {
+		for id, title := range blocks {
+			ids = append(ids, id)
+			data := "---\nid: " + id + "\ncategory: \"c\\n\\u2069\"\n" + title + "\n---\nx\n"
+			blocks[id] = data
+			sum := sha256.Sum256([]byte(data))
+			man.Blocks = append(man.Blocks, packfmt.ManifestEntry{File: "blocks/" + id + ".md", SHA256: hex.EncodeToString(sum[:])})
+		}
+	})
+	for _, id := range ids {
+		if err := os.WriteFile(filepath.Join(dir, "blocks", id+".md"), []byte(blocks[id]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, errOut, err := runPackVerify(t, dir)
+	wantExit(t, err, 2)
+	for _, r := range strings.ReplaceAll(errOut, "\n", "") {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f || r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 {
+			t.Fatalf("stderr carries U+%04X: %q", r, errOut)
+		}
+	}
+	if strings.Count(errOut, "identity_collision") != 1 || strings.Count(errOut, "frontmatter_invalid") != 3 || strings.Count(errOut, "\n") != 5 {
+		t.Fatalf("want one collision, three refused headers and the summary, a line each: %q", errOut)
+	}
+}
+
 // --max-file-bytes is the caller's bound on pack.json and links.jsonl; the
 // format itself has none.
 func TestPackVerifyCommandMaxFileBytes(t *testing.T) {

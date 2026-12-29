@@ -32,6 +32,9 @@ type Frontmatter struct {
 	// Metadata is the block's metadata as one JSON object, nil for none. It
 	// holds no key that stays on its instance (LocalMetadataKey).
 	Metadata json.RawMessage
+	// noCategory and noTitle say that the header has no such line. An empty
+	// one is a value: the store takes it on an update.
+	noCategory, noTitle bool
 }
 
 // ParseFrontmatter splits a block file into its strict header and the content
@@ -81,84 +84,79 @@ func parseHeader(header string) (Frontmatter, error) {
 	if strings.ContainsRune(header, '\r') {
 		return fm, errors.New("CRLF line endings — ctx-pack/1 requires LF")
 	}
+	// Where the text of each key goes; tags is a list, metadata is JSON.
+	fields := map[string]*string{
+		"id": &fm.ID, "category": &fm.Category, "title": &fm.Title, "type": &fm.Type, "sensitivity": &fm.Sensitivity,
+		"created_at": &fm.CreatedAt, "updated_at": &fm.UpdatedAt, "parent": &fm.Parent,
+	}
 	seen := map[string]bool{}
 	for i, line := range strings.Split(header, "\n") {
 		if trimSpaces(line) == "" {
 			continue
 		}
-		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+		// The line is what a person reads in a terminal or a diff: a control
+		// (C0, DEL, C1) or a bidi override or isolate never stands in it raw.
+		if r, bad := firstHeaderControl(line); bad {
+			return fm, fmt.Errorf("line %d: a raw control or bidi character U+%04X — a category, a title, a tag or metadata carries it as an escape", i+1, r)
+		}
+		if strings.HasPrefix(line, " ") {
 			return fm, fmt.Errorf("line %d: indented line — nesting is not part of ctx-pack/1", i+1)
 		}
 		key, value, ok := strings.Cut(line, ":")
 		if !ok {
-			return fm, fmt.Errorf("line %d: %q is not a \"key: value\" line", i+1, line)
+			return fm, fmt.Errorf("line %d: %.100q is not a \"key: value\" line", i+1, line)
 		}
 		if key != strings.TrimSpace(key) || !keyRe.MatchString(key) {
-			return fm, fmt.Errorf("line %d: %q is not a plain lowercase key — no spaces before the colon, no other characters", i+1, key)
+			return fm, fmt.Errorf("line %d: %.100q is not a plain lowercase key — no spaces before the colon, no other characters", i+1, key)
 		}
-		// Only spaces are layout. A tab or another control at either end of a
-		// value stays in it and is refused as what it is.
 		value = trimSpaces(value)
 		if seen[key] {
 			return fm, fmt.Errorf("line %d: duplicate key %q", i+1, key)
 		}
 		seen[key] = true
-		var field *string
-		switch key {
-		case "id":
-			field = &fm.ID
-		case "category":
-			field = &fm.Category
-		case "title":
-			field = &fm.Title
-		case "type":
-			field = &fm.Type
-		case "sensitivity":
-			field = &fm.Sensitivity
-		case "created_at":
-			field = &fm.CreatedAt
-		case "updated_at":
-			field = &fm.UpdatedAt
-		case "parent":
-			field = &fm.Parent
-		case "metadata":
+		// A key that says nothing is left out: a second spelling of "none"
+		// would make two files of one block. An empty text says something and
+		// is written "".
+		if value == "" {
+			return fm, fmt.Errorf("line %d: %s has no value — an empty category or title is written \"\", another key is left out", i+1, key)
+		}
+		field := fields[key]
+		switch {
+		case key == "metadata":
 			// One JSON object on the line, taken as written and judged by
 			// validateFrontmatter: it is data, not a header scalar.
-			if value != "" {
-				fm.Metadata = json.RawMessage(value)
-			}
-		case "tags":
+			fm.Metadata = json.RawMessage(value)
+		case key == "tags":
 			tags, err := parseTags(value)
 			if err != nil {
 				return fm, fmt.Errorf("line %d: %w", i+1, err)
 			}
 			fm.Tags = tags
+		case field == nil:
+			return fm, fmt.Errorf("line %d: unknown key %.100q — ctx-pack/1 has id, category, title, tags, type, sensitivity, created_at, updated_at, parent, metadata", i+1, key)
+		case value[0] == '"' && key != "category" && key != "title":
+			return fm, fmt.Errorf("line %d: %s is quoted — only a category, a title and a tag ever need it", i+1, key)
 		default:
-			return fm, fmt.Errorf("line %d: unknown key %q — ctx-pack/1 has id, category, title, tags, type, sensitivity, created_at, updated_at, parent, metadata", i+1, key)
-		}
-		if field != nil {
-			text, err := scalar(value)
+			text, err := scalar(value, false)
 			if err != nil {
 				return fm, fmt.Errorf("line %d: %w", i+1, err)
 			}
 			*field = text
 		}
 	}
+	fm.noCategory, fm.noTitle = !seen["category"], !seen["title"]
 	return fm, nil
 }
 
-// parseTags accepts "[a, b]" or "[]"; entries may be double-quoted, and a comma
-// inside quotes belongs to the tag rather than splitting it.
+// parseTags reads "[a, b]"; an entry may be double-quoted, and a comma inside
+// quotes belongs to the tag rather than splitting it.
 func parseTags(v string) ([]string, error) {
-	if v == "[]" || v == "" {
-		return nil, nil
-	}
-	if !strings.HasPrefix(v, "[") || !strings.HasSuffix(v, "]") {
-		return nil, fmt.Errorf("tags %q: want a bracketed list like [a, b]", v)
+	if !strings.HasPrefix(v, "[") || !strings.HasSuffix(v, "]") || len(v) < 2 {
+		return nil, fmt.Errorf("tags %.100q: want a bracketed list like [a, b]", v)
 	}
 	inner := trimSpaces(v[1 : len(v)-1])
 	if inner == "" {
-		return nil, nil
+		return nil, errors.New("tags holds none — the key is then left out")
 	}
 	var out []string
 	var cur strings.Builder
@@ -167,14 +165,11 @@ func parseTags(v string) ([]string, error) {
 		part := trimSpaces(cur.String())
 		cur.Reset()
 		if part == "" {
-			return fmt.Errorf("tags %q: empty entry", v)
+			return fmt.Errorf("tags %.100q: nothing between two commas — an empty tag is written \"\"", v)
 		}
-		tag, err := scalar(part)
+		tag, err := scalar(part, true)
 		if err != nil {
 			return fmt.Errorf("tags: %w", err)
-		}
-		if tag == "" {
-			return fmt.Errorf("tags %q: empty entry", v)
 		}
 		out = append(out, tag)
 		return nil
@@ -199,7 +194,7 @@ func parseTags(v string) ([]string, error) {
 		}
 	}
 	if inQuote {
-		return nil, fmt.Errorf("tags %q: unterminated quote", v)
+		return nil, fmt.Errorf("tags %.100q: unterminated quote", v)
 	}
 	if err := flush(); err != nil {
 		return nil, err
@@ -208,90 +203,98 @@ func parseTags(v string) ([]string, error) {
 }
 
 // trimSpaces removes the spaces around a value. Only U+0020 is layout in a
-// header: strings.TrimSpace would also drop a tab or U+0085 at the end of a
-// value, and with it the character the header rules refuse.
+// header: strings.TrimSpace would also take a no-break space from the end of a
+// title, which is part of it.
 func trimSpaces(s string) string { return strings.Trim(s, " ") }
 
-// scalar reads one header value or one tag. A value that begins with a double
-// quote is, as a whole, a Go string literal and must decode to valid UTF-8
-// ("abc without its end, or "Hello" world, is refused: a reader that takes the
-// quote as text and one that takes it as a delimiter would disagree); anything
-// else is taken as written. A leading & or * in an UNQUOTED value is YAML anchor or alias
-// syntax, "!!" a type tag: refusing them is what makes "this is not a YAML
-// parser" true rather than a claim. A quoted value is an explicit string and
-// may start with anything; a plain "!" is legitimate.
-func scalar(value string) (string, error) {
-	if !strings.HasPrefix(value, "\"") {
-		if value != "" && (value[0] == '&' || value[0] == '*' || strings.HasPrefix(value, "!!")) {
-			return "", fmt.Errorf("value %q starts with YAML anchor/alias/tag syntax — ctx-pack/1 has none", value)
+// scalar reads one header value or one tag (inList) and refuses every spelling
+// but the one headerText gives its text. A value that begins with a double
+// quote is, as a whole, a string literal ("abc without its end, or "Hello"
+// world, is refused: a reader that takes the quote as text and one that takes
+// it as a delimiter would disagree); anything else is taken as written.
+func scalar(value string, inList bool) (string, error) {
+	text := value
+	if strings.HasPrefix(value, "\"") {
+		var err error
+		if text, err = strconv.Unquote(value); err != nil {
+			return "", fmt.Errorf("quoted value %.100s is not a string literal: %w", value, err)
 		}
-		return value, nil
+		if !utf8.ValidString(text) {
+			return "", fmt.Errorf("quoted value %.100s decodes to bytes that are not UTF-8", value)
+		}
+		if strings.ContainsRune(text, 0) {
+			return "", fmt.Errorf("quoted value %.100s carries NUL, which no text of a store does", value)
+		}
 	}
-	text, err := strconv.Unquote(value)
-	if err != nil {
-		return "", fmt.Errorf("quoted value %s is not a string literal: %w", value, err)
-	}
-	if !utf8.ValidString(text) {
-		return "", fmt.Errorf("quoted value %s decodes to bytes that are not UTF-8", value)
+	if want := headerText(text, inList); want != value {
+		return "", fmt.Errorf("value %.100s: the one spelling of this text is %.100s", value, want)
 	}
 	return text, nil
 }
 
-// validateFrontmatter applies the schema. It puts no cap on a category, a title
-// or a tag, as on the content: the caps a write meets are rules of its write
-// path, a store holds blocks beyond them, and such a block has to be a valid
-// part of a pack. What an import cannot write it says before it writes.
+// headerText is the one spelling of a category, a title or a tag (inList) in a
+// block header, so that two packs of one block have the same bytes: the text as
+// it is, or, where that would not read back as this text, between double
+// quotes with \" \\ \n \t and \u followed by four lowercase hex digits for every
+// other character firstHeaderControl names. Nothing else is escaped, so the
+// quoted form is a string literal of Go and of JSON alike.
+//
+// A leading & or * is YAML anchor or alias syntax and "!!" a type tag: such a
+// text is quoted, and refusing it raw is what makes "this is not a YAML parser"
+// true rather than a claim. A plain "!" is legitimate.
+func headerText(text string, inList bool) string {
+	_, control := firstHeaderControl(text)
+	raw := !control && text != "" && text == trimSpaces(text) &&
+		!strings.ContainsRune("\"&*", rune(text[0])) && !strings.HasPrefix(text, "!!") &&
+		(!inList || !strings.ContainsAny(text, "\"\\,"))
+	if raw {
+		return text
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range text {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case isHeaderControl(r):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// validateFrontmatter applies the schema. A category, a title and a tag are
+// what a store holds, and a store holds any text: with a line break or a tab,
+// empty, and beyond the caps a write meets, which are rules of its write path.
+// Such a block has to be a valid part of a pack. What an import cannot write it
+// says before it writes.
 func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 	var out []Finding
-	// Header fields are single-line text: a NUL or any other control character
-	// (C0, DEL, C1 U+0080–U+009F) or a bidi override/isolate
-	// (U+202A–U+202E, U+2066–U+2069) — including one smuggled in through a
-	// frontmatter escape like "\u0000" — passes the JSON wire untouched and
-	// then makes Postgres reject the row (NUL is illegal in text) or hides
-	// text direction in a reader; refuse it here with one stable code.
-	idBad := false
-	for _, f := range []struct{ field, value string }{
-		{"id", fm.ID},
-		{"category", fm.Category},
-		{"title", fm.Title},
-		{"type", fm.Type},
-		{"sensitivity", fm.Sensitivity},
-		{"created_at", fm.CreatedAt},
-		{"updated_at", fm.UpdatedAt},
-		{"parent", fm.Parent},
-		{"metadata", string(fm.Metadata)},
-	} {
-		if r, bad := firstHeaderControl(f.value); bad {
-			if f.field == "id" {
-				idBad = true
-			}
-			out = append(out, Finding{Code: "frontmatter_invalid",
-				Detail: fmt.Sprintf("%s carries a forbidden control or bidi character U+%04X", f.field, r)})
-		}
-	}
-	for i, tag := range fm.Tags {
-		if r, bad := firstHeaderControl(tag); bad {
-			out = append(out, Finding{Code: "frontmatter_invalid",
-				Detail: fmt.Sprintf("tag %d carries a forbidden control or bidi character U+%04X", i, r)})
-		}
-	}
-	if !idBad && !uuidRe.MatchString(fm.ID) {
+	if !uuidRe.MatchString(fm.ID) {
 		out = append(out, Finding{Code: "id_invalid",
-			Detail: fmt.Sprintf("%q: want a lowercase UUID (8-4-4-4-12 hex digits)", fm.ID)})
+			Detail: fmt.Sprintf("%.100q: want a lowercase UUID (8-4-4-4-12 hex digits)", fm.ID)})
 	}
-	if fm.Sensitivity != "" && levelRank(fm.Sensitivity) < 0 && !headerHasForbidden(fm.Sensitivity) {
+	if fm.Sensitivity != "" && levelRank(fm.Sensitivity) < 0 {
 		out = append(out, Finding{Code: "sensitivity_invalid",
-			Detail: fmt.Sprintf("%q: want one of %s", fm.Sensitivity, strings.Join(levels, ", "))})
+			Detail: fmt.Sprintf("%.100q: want one of %s", fm.Sensitivity, strings.Join(levels, ", "))})
 	}
-	if fm.Category == "" {
-		out = append(out, Finding{Code: "category_missing", Detail: "category is empty"})
+	if fm.noCategory {
+		out = append(out, Finding{Code: "category_missing", Detail: "the header has no category line"})
 	}
-	if fm.Title == "" {
-		out = append(out, Finding{Code: "block_title_missing", Detail: "title is empty"})
+	if fm.noTitle {
+		out = append(out, Finding{Code: "block_title_missing", Detail: "the header has no title line"})
 	}
-	if fm.Type != "" && !typeRe.MatchString(fm.Type) && !headerHasForbidden(fm.Type) {
+	if fm.Type != "" && !typeRe.MatchString(fm.Type) {
 		out = append(out, Finding{Code: "type_invalid",
-			Detail: fmt.Sprintf("%q: want a type name as the store registers them, lowercase [a-z0-9-], at most 50 characters, starting with a letter or digit", fm.Type)})
+			Detail: fmt.Sprintf("%.100q: want a type name as the store registers them, lowercase [a-z0-9-], at most 50 characters, starting with a letter or digit", fm.Type)})
 	}
 	out = append(out, validateCarried(fm)...)
 	if strings.ContainsRune(string(content), 0) {
@@ -301,31 +304,28 @@ func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 }
 
 // validateCarried judges what a block carries beside its text so that it is
-// the same block after an import: its times, its parent and its metadata.
+// the same block after an import: its times, its parent and its metadata. The
+// two times are not compared: a store stamps a write with the start of its
+// transaction, and one that began before a block was created may write it
+// after.
 func validateCarried(fm Frontmatter) []Finding {
 	var out []Finding
-	created, createdOK := stamp(fm.CreatedAt)
-	updated, updatedOK := stamp(fm.UpdatedAt)
-	if fm.CreatedAt != "" && !createdOK && !headerHasForbidden(fm.CreatedAt) {
+	if fm.CreatedAt != "" && !isStamp(fm.CreatedAt) {
 		out = append(out, Finding{Code: "created_at_invalid", Detail: stampDetail(fm.CreatedAt)})
 	}
-	if fm.UpdatedAt != "" && !updatedOK && !headerHasForbidden(fm.UpdatedAt) {
+	if fm.UpdatedAt != "" && !isStamp(fm.UpdatedAt) {
 		out = append(out, Finding{Code: "updated_at_invalid", Detail: stampDetail(fm.UpdatedAt)})
 	}
-	if createdOK && updatedOK && updated.Before(created) {
-		out = append(out, Finding{Code: "updated_before_created",
-			Detail: fmt.Sprintf("updated_at %s is before created_at %s", fm.UpdatedAt, fm.CreatedAt)})
-	}
-	if fm.Parent != "" && !headerHasForbidden(fm.Parent) {
+	if fm.Parent != "" {
 		switch {
 		case !uuidRe.MatchString(fm.Parent):
 			out = append(out, Finding{Code: "parent_invalid",
-				Detail: fmt.Sprintf("%q: want a lowercase UUID (8-4-4-4-12 hex digits)", fm.Parent)})
+				Detail: fmt.Sprintf("%.100q: want a lowercase UUID (8-4-4-4-12 hex digits)", fm.Parent)})
 		case fm.Parent == fm.ID:
 			out = append(out, Finding{Code: "parent_invalid", Detail: "a block is not its own parent"})
 		}
 	}
-	if fm.Metadata != nil && !headerHasForbidden(string(fm.Metadata)) {
+	if fm.Metadata != nil {
 		if detail := metadataFault(fm.Metadata); detail != "" {
 			out = append(out, Finding{Code: "metadata_invalid", Detail: detail})
 		}
@@ -333,44 +333,34 @@ func validateCarried(fm Frontmatter) []Finding {
 	return out
 }
 
-// stamp reads a time of a block or a link. ok is false for "" and for anything
-// but the one spelling of stampRe naming a time that exists, in the years 0001
-// to 9999.
-func stamp(value string) (time.Time, bool) {
+// isStamp reports whether value is a time of a block or a link: the one
+// spelling of stampRe, naming a time that exists, in the years 0001 to 9999.
+func isStamp(value string) bool {
 	if !stampRe.MatchString(value) {
-		return time.Time{}, false
+		return false
 	}
 	t, err := time.Parse(time.RFC3339Nano, value)
 	// Year 0000 parses and is no year PostgreSQL takes.
-	return t, err == nil && t.Year() >= 1
+	return err == nil && t.Year() >= 1
 }
 
 func stampDetail(value string) string {
-	return fmt.Sprintf("%q: want RFC 3339 in UTC, year 0001 to 9999, to the second or with a fraction of up to six digits that does not end in 0 (2026-12-11T16:00:00.25Z)", value)
+	return fmt.Sprintf("%.100q: want RFC 3339 in UTC, year 0001 to 9999, to the second or with a fraction of up to six digits that does not end in 0 (2026-12-11T16:00:00.25Z)", value)
 }
 
-// firstHeaderControl returns the first forbidden header character: a C0
-// control or DEL, a C1 control (U+0080–U+009F), or a bidi override/isolate
-// (U+202A–U+202E, U+2066–U+2069). Content is not judged here: tabs, newlines
-// and any other Unicode text are legitimate block Markdown.
+// isHeaderControl reports a character that stands in no header line raw: a C0
+// control or DEL, a C1 control (U+0080–U+009F), or a bidi override or isolate
+// (U+202A–U+202E, U+2066–U+2069). Content is not judged by it: tabs, line
+// breaks and any other Unicode text are legitimate block Markdown.
+func isHeaderControl(r rune) bool {
+	return r < 0x20 || r >= 0x7f && r <= 0x9f || r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069
+}
+
+// firstHeaderControl returns the first such character of s.
 func firstHeaderControl(s string) (rune, bool) {
-	for _, r := range s {
-		switch {
-		case r < 0x20 || r == 0x7f:
-			return r, true
-		case r >= 0x80 && r <= 0x9f:
-			return r, true
-		case r >= 0x202a && r <= 0x202e:
-			return r, true
-		case r >= 0x2066 && r <= 0x2069:
-			return r, true
-		}
+	if i := strings.IndexFunc(s, isHeaderControl); i >= 0 {
+		r, _ := utf8.DecodeRuneInString(s[i:])
+		return r, true
 	}
 	return 0, false
-}
-
-// headerHasForbidden reports whether s carries a forbidden header character.
-func headerHasForbidden(s string) bool {
-	_, bad := firstHeaderControl(s)
-	return bad
 }
