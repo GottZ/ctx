@@ -22,10 +22,11 @@ restart the gateway, then apply.
 
 ### Changed
 
-- **The second Hermes for members' turns makes each picture smaller in a process of its own** (`member_second_hermes`; README,
-  "Members' turns in a second Hermes"). That part of the plugin has been in it since 4.2.14 without an entry here. It is off: while
-  the setting is empty, the plugin starts no process, opens no port and writes no profile and no file for it, and members' turns run
-  as they always did. Parts of it are still missing, as that section says: leave the setting empty.
+- **In the second Hermes for members' turns, a picture the model's provider refuses as too large is made smaller in a process of its
+  own** (`member_second_hermes`; README, "Members' turns in a second Hermes"). That part of the plugin has been in it since 4.2.14
+  without an entry here. It is off: while the setting is empty, the plugin starts no process, opens no port and writes no profile
+  and no file for it, and members' turns run as they always did. Parts of it are still missing, as that section says: leave the
+  setting empty.
 - **What an apply wrote for a newer Hermes stays when an older one runs again**: the line `session_search.allow_cross_profile: false`,
   and the toolsets in `agent.disabled_toolsets` that the older one does not know. Until now the next apply took them out, or put back
   the `true` that had stood at the line before, which the check refuses. The profile is right for the newer Hermes when that comes back,
