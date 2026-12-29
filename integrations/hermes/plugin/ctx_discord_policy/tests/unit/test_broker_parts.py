@@ -23,6 +23,7 @@ from dsp.broker import confine, inside, keeper, launch, main, second_hermes
 from dsp.broker.runs import Runs
 from dsp.broker.settings import LEAST, OR_ZERO, Settings, read
 from dsp.broker.turns import FULL, Turn, Turns
+from dsp.second import attachments
 from fakes.broker_world import makes_sockets_elsewhere
 
 MIB = 1 << 20
@@ -563,6 +564,110 @@ def test_a_folder_is_weighed_as_the_disk_does(tmp_path):
         (tmp_path / "a" / f"empty-{number}").touch()    # they take none of the bytes, but of the disk's files
     assert keeper.weigh([str(tmp_path)])[1] == 1005
     assert keeper.weigh([str(tmp_path)], most_entries=10)[1] == 11 and keeper.weigh([str(tmp_path)], 10)[0] < 200_000
+
+
+class SetsRoomAside:
+    """A file system that has twice as much as was written ready behind the end of each file, but in folders where it was
+    told to give out one block at a time. As XFS, which the disk under a test seldom is."""
+
+    def __init__(self, monkeypatch, folder) -> None:
+        self.told, self.asked, self.block = set(), 0, os.statvfs(folder).f_bsize
+        monkeypatch.setattr(keeper.fcntl, "ioctl", self.ioctl)
+        monkeypatch.setattr(keeper, "_looked_at", self.look)
+
+    def ioctl(self, fd, call, said) -> None:
+        self.asked += 1
+        folder = os.fstat(fd).st_ino
+        if call == 0x801C581F:                          # what is set there
+            told = folder in self.told
+            struct.pack_into("=5I", said, 0, 0x1080 if told else 0x80, self.block if told else 0, 0, 7, 0)
+        elif call == 0x401C5820:                        # one flag more, one block, and the rest as it was
+            assert struct.unpack("=5I8x", said) == (0x1080, self.block, 0, 7, 0)
+            self.told.add(folder)
+        else:
+            raise OSError(errno.ENOTTY, "no such call")
+
+    def look(self, entry, _place):
+        info = entry.stat(follow_symlinks=False)
+        ahead = stat.S_ISREG(info.st_mode) and os.stat(os.path.dirname(entry.path)).st_ino not in self.told
+        return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
+                               st_blocks=info.st_blocks + (2 * info.st_size // 512 if ahead else 0))
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+def test_a_folder_is_weighed_by_what_was_written_where_the_disk_sets_room_aside(tmp_path, monkeypatch):
+    """By everybody who weighs it: the broker before a start, the keeper while it runs, the gateway for its pictures."""
+    disk, run = SetsRoomAside(monkeypatch, tmp_path), tmp_path / "run"
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    second._folder()                                    # before there is anything in it
+    (run / "hermes" / "new").mkdir()
+    (run / "hermes" / "new" / "file").write_bytes(b"x" * 300_000)
+    for has in (second_hermes.folder_room(Settings(), run, 1).has[0], keeper.weigh([str(run)])[0],
+                attachments.space(run).has):
+        assert 300_000 <= has < 400_000
+    assert {folder.stat().st_ino for folder in (run, run / "hermes", run / "hermes" / "new")} <= disk.told
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+def test_a_disk_is_told_once_and_never_of_what_lies_elsewhere(tmp_path, monkeypatch):
+    disk, own, others = SetsRoomAside(monkeypatch, tmp_path), tmp_path / "own", tmp_path / "others"
+    (own / "in").mkdir(parents=True)
+    (others / "in").mkdir(parents=True)
+    keeper.weigh([str(own)])
+    assert disk.told == {own.stat().st_ino, (own / "in").stat().st_ino} and disk.asked == 4
+    keeper.weigh([str(own)])
+    assert disk.asked == 6                              # it is only asked whether that still holds
+    (own / "link").symlink_to(others)                   # in the place of a folder, right after that was looked at
+    assert keeper.only_as_written(str(own / "link"), str(own)) and keeper.only_as_written(str(own / "link" / "in"), str(own))
+    assert not disk.told & {others.stat().st_ino, (others / "in").stat().st_ino}
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+def test_a_disk_that_cannot_be_told_is_weighed_as_it_is(tmp_path, monkeypatch):
+    """Most: they set nothing aside. Each is asked once for all that is weighed, not for every folder."""
+    asked = []
+
+    def cannot(fd, call, said):
+        asked.append(call)
+        raise OSError(errno.ENOTTY, "Inappropriate ioctl for device")
+
+    (tmp_path / "a" / "b" / "c").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "file").write_bytes(b"x" * 100_000)
+    monkeypatch.setattr(keeper.fcntl, "ioctl", cannot)
+    size, count = keeper.weigh([str(tmp_path)])
+    assert 100_000 <= size < 200_000 and count == 4 and len(asked) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+def test_what_a_growing_file_weighs_is_what_was_written(tmp_path):
+    """On the disk there is, whatever that does."""
+    keeper.weigh([str(tmp_path)])
+    (tmp_path / "below").mkdir()
+    with open(tmp_path / "below" / "grows", "wb", buffering=0) as grows:
+        for _ in range(40):
+            grows.write(os.urandom(MIB))
+        os.fsync(grows.fileno())
+        assert 40 * MIB <= keeper.weigh([str(tmp_path)])[0] < 45 * MIB
+        os.unlink(tmp_path / "below" / "grows")
+        assert keeper.weigh([str(tmp_path)])[0] < MIB
+        with subprocess.Popen(["sleep", "60"], stdin=grows) as holds:    # deleted, and open in one below this process
+            grows.close()
+            assert 40 * MIB <= keeper.unnamed() < 45 * MIB
+            holds.kill()
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fallocate") or not hasattr(os, "O_PATH"), reason="Linux")
+def test_room_behind_the_end_of_a_file_counts(tmp_path):
+    """Whoever has it keeps it from everybody else. It is not in the file's length, and neither are its holes in what it
+    takes."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    with open(tmp_path / "ahead", "wb") as ahead:
+        if libc.fallocate(ahead.fileno(), 1, ctypes.c_long(0), ctypes.c_long(8 * MIB)):        # 1: its length stays
+            pytest.skip(f"not on this disk: {os.strerror(ctypes.get_errno())}")
+    with open(tmp_path / "holes", "wb") as holes:
+        holes.truncate(1 << 40)
+        holes.write(b"x" * MIB)
+    assert (tmp_path / "ahead").stat().st_size == 0 and 9 * MIB <= keeper.weigh([str(tmp_path)])[0] < 11 * MIB
 
 
 def test_a_folder_too_deep_to_look_through_is_said_to_be(tmp_path):

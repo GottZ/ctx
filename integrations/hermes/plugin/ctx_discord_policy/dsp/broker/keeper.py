@@ -44,6 +44,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,8 @@ WEIGH = 5.0                                                         # the free s
 OTHERS_FIRST = 8                                                    # looks: see Room
 BLOCK = 4096                                                        # the least a file with something in it takes
 GIVEN_OUT = "/proc/sys/net/ipv4/ip_local_port_range"                # the first and the last port of those (Linux)
+_ATTRIBUTES = struct.Struct("=5I8s")                                # Linux' ``fsxattr``: flags, the size asked for, others
+_SAYS, _TAKES, _HANDS_ON = 0x801C581F, 0x401C5820, 0x1000           # FS_IOC_FS…XATTR: get, set; FS_XFLAG_EXTSZINHERIT
 
 
 def say(**event) -> None:
@@ -436,13 +439,46 @@ def regain(place: str, *, folder: bool = True, at: "int | None" = None, below: s
         fd = os.open(place, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=at)     # opens nothing, needs no right
         try:
             info, itself = os.fstat(fd), f"/proc/{os.getpid()}/fd/{fd}"
-            if kind(info.st_mode) and stat.S_IMODE(info.st_mode) != mode and (
-                    not below or f"{os.readlink(itself)}/".startswith(f"{os.path.realpath(below)}/")):
+            if kind(info.st_mode) and stat.S_IMODE(info.st_mode) != mode and (not below or _lies_in(itself, below)):
                 os.chmod(itself, mode)
         finally:
             os.close(fd)
     except (OSError, NotImplementedError):
         pass
+
+
+def _lies_in(itself: str, place: str) -> bool:
+    """``itself``: an open file, as the link to it in ``/proc``."""
+    return f"{os.readlink(itself)}/".startswith(f"{os.path.realpath(place)}/")
+
+
+def only_as_written(folder: str, place: str) -> bool:
+    """Have the file system set no room aside behind the end of the files in this folder as they grow. XFS does: up to
+    twice as much as was written, for as long as somebody goes on writing and some minutes more. A second Hermes would be
+    ended for room it did not fill. The scales cannot leave that room out: the disk has that much less, and one that
+    writes a byte now and then keeps it so. Told to give out one block at a time, the file system sets none aside. A
+    folder hands this on to all that is made in it; a file that had something in it before stays as it was made. Nothing
+    outside of ``place``, as with :func:`regain`.
+
+    False where the file system does not take that. Most have no need to; one that sets room aside and cannot be told has
+    it weighed with the rest."""
+    if not hasattr(os, "O_PATH"):                                   # not Linux
+        return False
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:                                                 # gone, or closed: opened when it is listed
+        return True
+    try:
+        fcntl.ioctl(fd, _SAYS, said := bytearray(_ATTRIBUTES.size))
+        flags, size, *others = _ATTRIBUTES.unpack(said)
+        block = os.fstatvfs(fd).f_bsize
+        if (not flags & _HANDS_ON or size != block) and _lies_in(f"/proc/{os.getpid()}/fd/{fd}", place):
+            fcntl.ioctl(fd, _TAKES, _ATTRIBUTES.pack(flags | _HANDS_ON, block, *others))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _confine():
@@ -488,14 +524,16 @@ class Log:
 
 def weigh(places, most: float = math.inf, most_entries: float = math.inf, beside: int = 1) -> "tuple[int, int]":
     """The bytes on disk of everything below ``places``, and how many files and folders those are; counted no further
-    than ``most`` of either. A file with two names counts twice. A folder closed to its owner is opened. Raises
-    ``OSError`` where one cannot be read all the same, or lies too deep (``TOO_DEEP``). Remembers nothing but the way down
-    to where it is, however much there is. Each folder on that way is an open file, and half of those this process may
-    have are for that, shared by the ``beside`` that weigh at a time: one folder that goes on and on down is too deep then,
-    and takes none from the others."""
+    than ``most`` of either. A file with two names counts twice, and room behind the end of a file counts like any other:
+    so the file system is told to set none aside there (:func:`only_as_written`). A folder closed to its owner is opened.
+    Raises ``OSError`` where one cannot be read all the same, or lies too deep (``TOO_DEEP``). Remembers nothing but the
+    way down to where it is, however much there is. Each folder on that way is an open file, and half of those this
+    process may have are for that, shared by the ``beside`` that weigh at a time: one folder that goes on and on down is
+    too deep then, and takes none from the others."""
     total, count, way, down = 0, 0, [], _open_files() / (2 * beside)
     try:
         for place in places:
+            told = only_as_written(place, place)
             way.append(_entries(place, place))
             while way and total <= most and count <= most_entries:
                 entry = next(way[-1], None)
@@ -509,6 +547,7 @@ def weigh(places, most: float = math.inf, most_entries: float = math.inf, beside
                 if stat.S_ISDIR(info.st_mode):
                     if len(way) >= down:
                         raise OSError(errno.ENAMETOOLONG, "too many folders, one in the other", place)
+                    told = told and only_as_written(entry.path, place)
                     way.append(_entries(entry.path, place))
     finally:
         for left in way:
