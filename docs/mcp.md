@@ -286,7 +286,10 @@ it: a value at or below the level ctx worked out changes nothing. The blocks kee
 levels and the floors of their scopes; the rerank and the synthesis go by the highest of
 the question and the blocks they send. The model-call log holds each call at the level
 it was sent at, and the call archive leaves out a call above `archive.max_sensitivity`
-(default `personal`), so by default nothing of a question raised to `credentials`.
+(default `personal`), so by default nothing of a question raised to `credentials`. The level
+does not decide what the server's own log and the access log hold: as for every query, the log line
+of the query's start carries the text of the question, and each block the query returned gets a row
+in `context_access_log` with that text.
 
 This differs from `POST /api/query`, whose field of the same name replaces the default, up
 or down ([api](api.md)). An empty string is the argument left out. Any other value that is
