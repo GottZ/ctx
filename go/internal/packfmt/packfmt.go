@@ -180,7 +180,7 @@ var (
 	manifestKeys = map[string]bool{
 		"format": true, "pack_id": true, "source": true, "name": true, "version": true,
 		"title": true, "description": true, "license": true, "ceiling": true,
-		"generated_by": true, "generated_at": true, "links_sha256": true,
+		"generated_by": true, "ctx_version": true, "generated_at": true, "links_sha256": true,
 		"manifest_sha256": true, "signature": true, "blocks": true,
 	}
 	entryKeys = map[string]bool{"file": true, "sha256": true}
@@ -218,6 +218,10 @@ type Manifest struct {
 	// Ceiling is the highest sensitivity level the export admitted.
 	Ceiling     string `json:"ceiling"`
 	GeneratedBy string `json:"generated_by"`
+	// CtxVersion is the version of the ctx that wrote the pack, as that build
+	// names itself. It is there for people: how a pack is read is decided by
+	// Format alone.
+	CtxVersion  string `json:"ctx_version"`
 	GeneratedAt string `json:"generated_at"`
 	// LinksSHA256 is the SHA-256 of links.jsonl; set exactly when the pack
 	// carries that file.
@@ -304,6 +308,7 @@ type canonicalManifest struct {
 	License     string          `json:"license"`
 	Ceiling     string          `json:"ceiling"`
 	GeneratedBy string          `json:"generated_by"`
+	CtxVersion  string          `json:"ctx_version"`
 	GeneratedAt string          `json:"generated_at"`
 	LinksSHA256 string          `json:"links_sha256"`
 	Blocks      []ManifestEntry `json:"blocks"`
@@ -335,7 +340,8 @@ func CanonicalManifest(man Manifest) ([]byte, error) {
 		Format: man.Format, PackID: man.PackID, Source: man.Source, Name: man.Name,
 		Version: man.Version, Title: man.Title, Description: man.Description,
 		License: man.License, Ceiling: man.Ceiling, GeneratedBy: man.GeneratedBy,
-		GeneratedAt: man.GeneratedAt, LinksSHA256: man.LinksSHA256, Blocks: blocks,
+		CtxVersion: man.CtxVersion, GeneratedAt: man.GeneratedAt, LinksSHA256: man.LinksSHA256,
+		Blocks: blocks,
 	}); err != nil {
 		return nil, err
 	}
@@ -618,9 +624,23 @@ func loadManifest(fsys fs.FS, top []fs.DirEntry, lim Limits) (Manifest, []Findin
 // for letter and once each, one JSON document, each block entry as it comes.
 // Nothing of the file is held beyond the manifest it builds, so the reader
 // needs no cap on the file to stay within the memory the entries take. The
-// returned detail is "" for a manifest that decoded.
+// returned detail is "" for a manifest that decoded, and for one of another
+// format.
+//
+// format is the first key, and a value other than FormatV1 ends the read right
+// there with nothing but Format set: a later number may have keys and shapes
+// this reader does not know, and judging them by the rules of ctx-pack/1 would
+// name the wrong fault. The caller compares Format.
 func decodeManifest(r io.Reader) (Manifest, string) {
 	var man Manifest
+	// Where the value of each key goes; blocks is read entry by entry.
+	fields := map[string]any{
+		"format": &man.Format, "pack_id": &man.PackID, "source": &man.Source,
+		"name": &man.Name, "version": &man.Version, "title": &man.Title,
+		"description": &man.Description, "license": &man.License, "ceiling": &man.Ceiling,
+		"generated_by": &man.GeneratedBy, "ctx_version": &man.CtxVersion, "generated_at": &man.GeneratedAt,
+		"links_sha256": &man.LinksSHA256, "manifest_sha256": &man.ManifestSHA256, "signature": &man.Signature,
+	}
 	dec := json.NewDecoder(r)
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return man, "pack.json is not one JSON object" + errText(err)
@@ -631,45 +651,20 @@ func decodeManifest(r io.Reader) (Manifest, string) {
 		if fault != "" {
 			return man, fault
 		}
-		var err error
-		switch key {
-		case "format":
-			err = dec.Decode(&man.Format)
-		case "pack_id":
-			err = dec.Decode(&man.PackID)
-		case "source":
-			err = dec.Decode(&man.Source)
-		case "name":
-			err = dec.Decode(&man.Name)
-		case "version":
-			err = dec.Decode(&man.Version)
-		case "title":
-			err = dec.Decode(&man.Title)
-		case "description":
-			err = dec.Decode(&man.Description)
-		case "license":
-			err = dec.Decode(&man.License)
-		case "ceiling":
-			err = dec.Decode(&man.Ceiling)
-		case "generated_by":
-			err = dec.Decode(&man.GeneratedBy)
-		case "generated_at":
-			err = dec.Decode(&man.GeneratedAt)
-		case "links_sha256":
-			err = dec.Decode(&man.LinksSHA256)
-		case "manifest_sha256":
-			err = dec.Decode(&man.ManifestSHA256)
-		case "signature":
-			err = dec.Decode(&man.Signature)
-		case "blocks":
-			blocks, detail := decodeEntries(dec)
-			if detail != "" {
-				return man, detail
-			}
-			man.Blocks = blocks
+		if len(seen) == 1 && key != "format" {
+			return man, fmt.Sprintf("the first key is %q, want \"format\"", key)
 		}
-		if err != nil {
+		if key == "blocks" {
+			if man.Blocks, fault = decodeEntries(dec); fault != "" {
+				return man, fault
+			}
+			continue
+		}
+		if err := dec.Decode(fields[key]); err != nil {
 			return man, key + ": " + err.Error()
+		}
+		if man.Format != FormatV1 {
+			return man, ""
 		}
 	}
 	if _, err := dec.Token(); err != nil {
@@ -828,6 +823,7 @@ func validateManifest(man Manifest) []Finding {
 	for _, f := range []struct{ key, value string }{
 		{"title", man.Title}, {"description", man.Description},
 		{"license", man.License}, {"generated_by", man.GeneratedBy},
+		{"ctx_version", man.CtxVersion},
 	} {
 		if r, bad := firstManifestForbidden(f.value); bad {
 			add("manifest_text_invalid", fmt.Sprintf("%s carries U+%04X — a control character, a line or paragraph separator, a bidi override or the replacement character", f.key, r))
@@ -841,6 +837,9 @@ func validateManifest(man Manifest) []Finding {
 	}
 	if strings.TrimSpace(man.GeneratedBy) == "" {
 		add("generator_missing", "generated_by is empty")
+	}
+	if strings.TrimSpace(man.CtxVersion) == "" {
+		add("ctx_version_missing", "ctx_version is missing or empty — a pack names the version of the ctx that wrote it")
 	}
 	if at, timeErr := time.Parse(time.RFC3339, man.GeneratedAt); timeErr != nil || !isoRe.MatchString(man.GeneratedAt) || at.Year() < 1 {
 		add("generated_at_invalid", fmt.Sprintf("%q, want RFC3339 UTC seconds in the years 0001 to 9999 (2026-12-11T16:00:00Z)", man.GeneratedAt))

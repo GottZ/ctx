@@ -40,6 +40,7 @@ func writeFixturePack(t *testing.T, mutate func(man *packfmt.Manifest)) string {
 		License:     "proprietary",
 		Ceiling:     "internal",
 		GeneratedBy: "ctx test",
+		CtxVersion:  "v5.104.0",
 		GeneratedAt: "2026-12-11T16:00:00Z",
 		Blocks:      []packfmt.ManifestEntry{{File: file, SHA256: hex.EncodeToString(sum[:])}},
 	}
@@ -124,6 +125,38 @@ func TestPackVerifyCommandFindings(t *testing.T) {
 	// The summary names an unchecked signature with findings as without.
 	if out != "" || !strings.Contains(ece.Error(), "1 findings (signature present, not checked") {
 		t.Fatalf("stdout %q, error %q", out, ece.Error())
+	}
+}
+
+// A pack of a later format is named as one, with exit 2, whatever else its
+// pack.json holds; a pack that does not say which ctx wrote it is refused by
+// the name of the missing key.
+func TestPackVerifyCommandNamesTheFormatAndTheVersion(t *testing.T) {
+	for _, c := range []struct{ name, old, new, want string }{
+		{"a_later_format", `{"format":"ctx-pack/1",`, `{"format":"ctx-pack/2","scopes":["a"],`,
+			`pack.json: format_unsupported: "ctx-pack/2", this verifier understands "ctx-pack/1"`},
+		{"no_ctx_version", `"ctx_version":"v5.104.0",`, "", "pack.json: ctx_version_missing: ctx_version is missing or empty"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := writeFixturePack(t, nil)
+			p := filepath.Join(dir, "pack.json")
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := strings.Replace(string(raw), c.old, c.new, 1)
+			if changed == string(raw) {
+				t.Fatalf("the fixture does not hold %s: %s", c.old, raw)
+			}
+			if err := os.WriteFile(p, []byte(changed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, errOut, err := runPackVerify(t, dir)
+			wantExit(t, err, 2)
+			if !strings.Contains(errOut, c.want) || strings.Contains(errOut, "unknown key") {
+				t.Fatalf("stderr = %q, want %q", errOut, c.want)
+			}
+		})
 	}
 }
 

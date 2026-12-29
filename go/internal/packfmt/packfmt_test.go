@@ -28,7 +28,7 @@ const (
 	sourceID = "6a0c1f0e-1111-5222-8333-555555555555"
 	// canonicalVectorHash is the SHA-256 of the canonical form of the vector
 	// in TestCanonicalManifestBytes, computed outside this package.
-	canonicalVectorHash = "5d87f10682a37b2dca66f4435d26d24989e683252a778e929710a986ea283c88"
+	canonicalVectorHash = "1475f57ebd22ac4e305b26d4615cbc53c5de5125510b9a1d0a39b38a5bf0701c"
 )
 
 func blockPath(id string) string { return "blocks/" + id + ".md" }
@@ -100,6 +100,7 @@ func (f *fixture) write(t *testing.T) string {
 		License:     "proprietary",
 		Ceiling:     "internal",
 		GeneratedBy: "ctx test",
+		CtxVersion:  "v5.104.0",
 		GeneratedAt: "2026-12-11T16:00:00Z",
 	}
 	for name, data := range f.files {
@@ -541,6 +542,13 @@ func TestVerifyManifestFields(t *testing.T) {
 		{"title_missing", func(m *Manifest) { m.Title = " " }, "title_missing"},
 		{"license_missing", func(m *Manifest) { m.License = "" }, "license_missing"},
 		{"generator_missing", func(m *Manifest) { m.GeneratedBy = "" }, "generator_missing"},
+		{"ctx_version_empty", func(m *Manifest) { m.CtxVersion = "" }, "ctx_version_missing"},
+		{"ctx_version_blank", func(m *Manifest) { m.CtxVersion = " " }, "ctx_version_missing"},
+		{"ctx_version_of_a_build_without_a_tag", func(m *Manifest) { m.CtxVersion = "dev" }, ""},
+		{"ctx_version_with_escape", func(m *Manifest) { m.CtxVersion = "v5\x1b" }, "manifest_text_invalid"},
+		{"ctx_version_of_two_lines", func(m *Manifest) { m.CtxVersion = "v5.104.0\nv5.105.0" }, "manifest_text_invalid"},
+		// The format caps no text field of the manifest; the caller's bound does.
+		{"ctx_version_of_any_length", func(m *Manifest) { m.CtxVersion = strings.Repeat("v", 64<<10) }, ""},
 		{"generated_at_with_offset", func(m *Manifest) { m.GeneratedAt = "2026-12-11T17:00:00+01:00" }, "generated_at_invalid"},
 		{"generated_at_no_such_time", func(m *Manifest) { m.GeneratedAt = "2026-02-30T99:99:99Z" }, "generated_at_invalid"},
 		{"generated_at_year_zero", func(m *Manifest) { m.GeneratedAt = "0000-01-01T00:00:00Z" }, "generated_at_invalid"},
@@ -586,6 +594,7 @@ func TestVerifyManifestHashCoversEveryField(t *testing.T) {
 		"license":      func(m *Manifest) { m.License = "MIT" },
 		"ceiling":      func(m *Manifest) { m.Ceiling = "personal" },
 		"generated_by": func(m *Manifest) { m.GeneratedBy = "someone" },
+		"ctx_version":  func(m *Manifest) { m.CtxVersion = "v5.104.1" },
 		"generated_at": func(m *Manifest) { m.GeneratedAt = "2026-12-12T16:00:00Z" },
 		"block order":  func(m *Manifest) { m.Blocks[0], m.Blocks[1] = m.Blocks[1], m.Blocks[0] },
 	}
@@ -612,7 +621,7 @@ func TestVerifyManifestHashCoversEveryField(t *testing.T) {
 func TestCanonicalManifestBytes(t *testing.T) {
 	man := Manifest{
 		Format: FormatV1, PackID: packID, Source: sourceID, Name: "p", Version: 3,
-		Title: "A <b> & c", License: "MIT", Ceiling: "internal", GeneratedBy: "ctx", GeneratedAt: "2026-12-11T16:00:00Z",
+		Title: "A <b> & c", License: "MIT", Ceiling: "internal", GeneratedBy: "ctx", CtxVersion: "v5.104.0", GeneratedAt: "2026-12-11T16:00:00Z",
 		ManifestSHA256: "ignored", Signature: json.RawMessage(`"ignored"`),
 		Blocks: []ManifestEntry{{File: blockPath(idA), SHA256: strings.Repeat("0", 64)}},
 	}
@@ -621,7 +630,7 @@ func TestCanonicalManifestBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := `{"format":"ctx-pack/1","pack_id":"` + packID + `","source":"` + sourceID + `","name":"p","version":3,` +
-		`"title":"A <b> & c","description":"","license":"MIT","ceiling":"internal","generated_by":"ctx",` +
+		`"title":"A <b> & c","description":"","license":"MIT","ceiling":"internal","generated_by":"ctx","ctx_version":"v5.104.0",` +
 		`"generated_at":"2026-12-11T16:00:00Z","links_sha256":"","blocks":[{"file":"blocks/` + idA + `.md","sha256":"` + strings.Repeat("0", 64) + `"}]}`
 	if string(got) != want {
 		t.Fatalf("canonical form:\n got %s\nwant %s", got, want)
@@ -632,7 +641,7 @@ func TestCanonicalManifestBytes(t *testing.T) {
 	man = Manifest{
 		Format: FormatV1, PackID: packID, Source: sourceID, Name: "docuware", Version: 7,
 		Title: "Wissen für DocuWare", Description: `Zitat: "so" \ Pfad, 日本語, 🙂, <b> & é`,
-		License: "CC-BY-4.0", Ceiling: "personal", GeneratedBy: "ctx 5.103.18", GeneratedAt: "2026-12-21T09:00:00Z",
+		License: "CC-BY-4.0", Ceiling: "personal", GeneratedBy: "ctx", CtxVersion: "v5.104.0", GeneratedAt: "2026-12-21T09:00:00Z",
 		Blocks: []ManifestEntry{{File: blockPath(idA), SHA256: strings.Repeat("0", 64)}},
 	}
 	got, err = CanonicalManifest(man)
@@ -641,7 +650,7 @@ func TestCanonicalManifestBytes(t *testing.T) {
 	}
 	want = `{"format":"ctx-pack/1","pack_id":"` + packID + `","source":"` + sourceID + `","name":"docuware","version":7,` +
 		`"title":"Wissen für DocuWare","description":"Zitat: \"so\" \\ Pfad, 日本語, 🙂, <b> & é","license":"CC-BY-4.0",` +
-		`"ceiling":"personal","generated_by":"ctx 5.103.18","generated_at":"2026-12-21T09:00:00Z","links_sha256":"",` +
+		`"ceiling":"personal","generated_by":"ctx","ctx_version":"v5.104.0","generated_at":"2026-12-21T09:00:00Z","links_sha256":"",` +
 		`"blocks":[{"file":"blocks/` + idA + `.md","sha256":"` + strings.Repeat("0", 64) + `"}]}`
 	if string(got) != want {
 		t.Fatalf("canonical form beyond ASCII:\n got %s\nwant %s", got, want)
@@ -687,6 +696,11 @@ func TestVerifyManifestIsReadOneWay(t *testing.T) {
 		{"not_json", func([]byte) []byte { return []byte(`name: x`) }, "manifest_invalid"},
 		{"version_as_text", replace(`"version": 1`, `"version": "1"`), "manifest_invalid"},
 		{"later_format", replace(`"ctx-pack/1"`, `"ctx-pack/2"`), "format_unsupported"},
+		{"later_format_with_a_new_key", replace(`"ctx-pack/1",`, `"ctx-pack/2", "scopes": [],`), "format_unsupported"},
+		{"later_format_with_other_blocks", replace(`"ctx-pack/1",`, `"ctx-pack/2", "blocks": {},`), "format_unsupported"},
+		{"later_format_then_this_one", replace(`"ctx-pack/1",`, `"ctx-pack/2", "format": "ctx-pack/1",`), "format_unsupported"},
+		{"this_format_then_a_later_one", replace(`"ctx-pack/1",`, `"ctx-pack/1", "format": "ctx-pack/2",`), "manifest_invalid"},
+		{"format_is_not_the_first_key", replace(`"format": "ctx-pack/1",`, `"title": "x", "format": "ctx-pack/1",`), "manifest_invalid"},
 		// Both would decode to U+FFFD without a word from encoding/json.
 		{"raw_byte_that_is_not_utf8", replace(`"Test pack"`, "\"Test\xffpack\""), "manifest_invalid"},
 	}
@@ -696,6 +710,81 @@ func TestVerifyManifestIsReadOneWay(t *testing.T) {
 			f.raw = c.raw
 			wantOnly(t, verifyDir(t, f.write(t)), c.want)
 		})
+	}
+}
+
+// A pack written before ctx_version was part of the format has no such key, and
+// its hash is that of the form without it. It is refused, and the finding says
+// what is missing.
+func TestVerifyRefusesAManifestWithoutCtxVersion(t *testing.T) {
+	f := twoBlocks()
+	f.before = func(m *Manifest) { m.CtxVersion = "" }
+	f.after = func(m *Manifest) {
+		canonical, err := CanonicalManifest(*m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.ManifestSHA256 = sha(strings.Replace(string(canonical), `"ctx_version":"",`, "", 1))
+	}
+	f.raw = func(raw []byte) []byte {
+		without := strings.Replace(string(raw), "  \"ctx_version\": \"\",\n", "", 1)
+		if without == string(raw) || strings.Contains(without, "ctx_version") {
+			t.Fatalf("the fixture still names ctx_version: %s", without)
+		}
+		return []byte(without)
+	}
+	rep := verifyDir(t, f.write(t))
+	wantOnly(t, rep, "ctx_version_missing", "manifest_hash_mismatch")
+	if detail := rep.Findings[0].Detail; !strings.HasPrefix(detail, "ctx_version is missing") {
+		t.Fatalf("detail = %q", detail)
+	}
+}
+
+// ctx_version says who wrote the pack and touches nothing the pack holds: under
+// two versions the manifest has two hashes, and every block id, the parent, the
+// reference by id in a text and the link are the same bytes.
+func TestCtxVersionLeavesIDsAndReferencesAsTheyAre(t *testing.T) {
+	text := "See block " + idB + " and block " + idOther + ".\n"
+	links := link(idA, idB, "") + structural(idB, idOther, "part-of", "")
+	hashes := map[string]bool{}
+	for _, version := range []string{"v5.104.0", "v6.0.0"} {
+		f := twoBlocks()
+		f.files[blockPath(idA)] = block(idA, "reference", "T", "parent: "+idOther+"\n", text)
+		f.links = &links
+		f.before = func(m *Manifest) { m.CtxVersion = version }
+		dir := f.write(t)
+		rep := verifyDir(t, dir)
+		wantOnly(t, rep)
+		if rep.PackID != packID || rep.Links != 2 {
+			t.Fatalf("%s: report %+v", version, rep)
+		}
+		read := func(name string) []byte {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		man, detail := decodeManifest(bytes.NewReader(read("pack.json")))
+		if detail != "" || man.CtxVersion != version || man.PackID != packID || man.Source != sourceID || len(man.Blocks) != 2 {
+			t.Fatalf("%s: detail %q, manifest %+v", version, detail, man)
+		}
+		hashes[man.ManifestSHA256] = true
+		for i, id := range f.order {
+			fm, content, err := ParseFrontmatter(read(man.Blocks[i].File))
+			if err != nil || man.Blocks[i].File != blockPath(id) || fm.ID != id {
+				t.Fatalf("%s: block %d is %s with id %q (%v), want %s", version, i, man.Blocks[i].File, fm.ID, err, id)
+			}
+			if id == idA && (fm.Parent != idOther || string(content) != text) {
+				t.Fatalf("%s: parent %q, content %q", version, fm.Parent, content)
+			}
+		}
+		if got := string(read("links.jsonl")); got != links {
+			t.Fatalf("%s: links %q, want %q", version, got, links)
+		}
+	}
+	if len(hashes) != 2 {
+		t.Fatal("manifest_sha256 does not depend on ctx_version")
 	}
 }
 
