@@ -39,7 +39,7 @@ from .config import (
     shorten,
     umbrella_section,
 )
-from .mcp_client import colliding_servers, collision_text, mcp_tool_name
+from .mcp_client import colliding_servers, collision_text, mcp_tool_name, mcp_tool_name_start
 
 logger = logging.getLogger(__name__)
 
@@ -824,9 +824,7 @@ def skip_warning(outcome: dict[str, Any]) -> str:
 
 
 def _failure_hint(cause: str, server: str) -> str:
-    # ``mcp_tool_name(server, "")`` is the prefix of every tool of the entry (a shortened name is
-    # matched whole).
-    if any(f"Unknown tool: {mcp_tool_name(server, tool)}" in cause for tool in ("", *CHECKPOINT_TOOLS)):
+    if f"Unknown tool: {mcp_tool_name_start(server)}" in cause:
         return (
             f"The ctx MCP server '{server}' is not connected in this Hermes: check it with "
             f"`hermes mcp test {server}`; a new session connects again."

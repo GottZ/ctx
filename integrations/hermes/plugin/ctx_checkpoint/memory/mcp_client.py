@@ -126,11 +126,12 @@ _SOURCE_LINE_RE = re.compile(
 # The keys of a source line's tail the plugin reads into the source.
 _SOURCE_LINE_KEYS = ("superseded_by",)
 _SERVER_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
-# Hermes' MCP tool names (``tools/mcp_tool_schema.py``): the characters a name part keeps, the
-# provider limit a generated name is shortened to and the hash digits that end a shortened name.
+# Hermes' MCP tool names (:func:`mcp_tool_name`): the characters a name part keeps, the provider
+# limit a generated name is shortened to and the hash digits that end a shortened name.
 _NAME_PART_RE = re.compile(r"[^A-Za-z0-9_]")
 MCP_TOOL_NAME_MAX_CHARS = 64
 MCP_TOOL_NAME_HASH_CHARS = 8
+_guessed_names: set[str] = set()  # the names mcp_tool_name warned about
 # ctx's whole answer when a key's budget is spent (``handler/ratelimit.go``, ``stage_gates.go``, ``mcp_update.go``,
 # ``mcp_archive.go``, ``blob_core.go``: ``Rate limit exceeded: max <n> <writes|reads|…> per 60 seconds``).
 _RATE_LIMIT_ANSWER_RE = re.compile(r"Rate limit exceeded: max \d+ [a-z ]+ per \d+ seconds")
@@ -282,20 +283,63 @@ def _tool_name_part(value: str) -> str:
     return _NAME_PART_RE.sub("_", str(value or ""))
 
 
-def mcp_tool_name(server: str, tool: str) -> str:
-    """The name Hermes registers ``tool`` of the MCP server entry ``server`` under, which the
-    client dispatches and the plugin tells the model (system prompt block, receipt).
+def _hermes_tool_name() -> Callable[[str, str], str] | None:
+    """The function the running Hermes names its MCP tools with (``mcp_prefixed_tool_name``), from the
+    module it keeps it in: ``tools/mcp/schema.py`` since 0.23.6, ``tools/mcp_tool_schema.py`` before;
+    None when neither has it. Not a public plugin API: ``tests/test_hermes_contract.py`` is red when
+    it is gone, and until then :func:`mcp_tool_name` builds the name itself."""
+    try:
+        from tools.mcp.schema import mcp_prefixed_tool_name
+    except Exception:
+        try:
+            from tools.mcp_tool_schema import mcp_prefixed_tool_name
+        except Exception:
+            return None
+    return mcp_prefixed_tool_name if callable(mcp_prefixed_tool_name) else None
 
-    Hermes' rule (``tools.mcp_tool_schema.mcp_prefixed_tool_name``, not a public plugin API, so
-    it is followed here and pinned against Hermes' function by the tests): every character
-    outside ``[A-Za-z0-9_]`` becomes ``_`` (``ctx-prod`` → ``mcp__ctx_prod__store``), and a name
-    over :data:`MCP_TOOL_NAME_MAX_CHARS` keeps its start and ends in ``_`` plus the first
-    :data:`MCP_TOOL_NAME_HASH_CHARS` hex digits of its SHA-256."""
+
+def _own_tool_name(server: str, tool: str) -> str:
+    """The name without Hermes' function: every character outside ``[A-Za-z0-9_]`` becomes ``_``
+    (``ctx-prod`` → ``mcp__ctx_prod__store``), and a name over :data:`MCP_TOOL_NAME_MAX_CHARS` keeps its
+    start and ends in ``_`` plus the first :data:`MCP_TOOL_NAME_HASH_CHARS` hex digits of its SHA-256.
+    For names in ASCII that is the name on every supported Hermes (pinned by the tests)."""
     full = f"mcp__{_tool_name_part(server)}__{_tool_name_part(tool)}"
     if len(full) <= MCP_TOOL_NAME_MAX_CHARS:
         return full
     suffix = "_" + hashlib.sha256(full.encode("utf-8")).hexdigest()[:MCP_TOOL_NAME_HASH_CHARS]
     return full[: MCP_TOOL_NAME_MAX_CHARS - len(suffix)] + suffix
+
+
+def mcp_tool_name(server: str, tool: str) -> str:
+    """The name the running Hermes registers ``tool`` of the MCP server entry ``server`` under, which the
+    client dispatches and the plugin tells the model (system prompt block, receipt): asked from Hermes' own
+    function (0.21.8, GottZ/ctx#965), since the name of an entry with a character outside ASCII is not the
+    same on every supported Hermes. Without that function the name is built here (:func:`_own_tool_name`);
+    for a name outside ASCII that is a guess, and a warning says so once per name. Never raises."""
+    hermes_name = _hermes_tool_name()
+    if hermes_name is not None:
+        try:
+            name = hermes_name(server, tool)
+        except Exception:
+            name = ""
+        if name and isinstance(name, str):
+            return name
+    name = _own_tool_name(server, tool)
+    if not f"{server}{tool}".isascii() and name not in _guessed_names:
+        _guessed_names.add(name)
+        logger.warning(
+            "ctx MCP: how this Hermes names the tools of mcp_servers.%s is not readable; the plugin takes %s for "
+            "its %s. Name the entry with ASCII characters only and the name is certain.",
+            server,
+            name,
+            tool,
+        )
+    return name
+
+
+def mcp_tool_name_start(server: str) -> str:
+    """What the name of every tool of the entry ``server`` starts with, whole or shortened with a hash."""
+    return f"mcp__{_tool_name_part(server)}__"[: MCP_TOOL_NAME_MAX_CHARS - MCP_TOOL_NAME_HASH_CHARS - 1]
 
 
 def colliding_servers(server: str, servers: Any) -> list[str]:
@@ -311,15 +355,27 @@ def colliding_servers(server: str, servers: Any) -> list[str]:
     ``<own>__`` starts with ``<other>__``: the same part, or the other's part followed by ``_``
     (``c-`` next to ``c``: ``mcp__c___store`` is the name of a tool ``_store`` of ``c``) or by ``__``
     (``ctx--prod`` next to ``ctx``: a tool ``prod__store`` of ``ctx``). A name with one separator
-    (``ctx-prod`` next to ``ctx``) never collides; the entry ``ctx`` next to ``ctx--prod`` neither."""
+    (``ctx-prod`` next to ``ctx``) never collides; the entry ``ctx`` next to ``ctx--prod`` neither.
+
+    Whether that tool of ``other`` and this entry's really get one name is asked from the running Hermes
+    (:func:`mcp_tool_name`): one that ends the names of an entry outside ASCII in a hash of its real name
+    keeps ``_ctx`` and ``éctx`` apart, one that does not gives them the same names. Without Hermes' function
+    the two count as colliding."""
     entries = servers.items() if isinstance(servers, dict) else ()
     own = _tool_name_part(server) + "__"
+
+    def shares_a_name(other: str) -> bool:
+        part = _tool_name_part(other) + "__"
+        return own.startswith(part) and (
+            mcp_tool_name(other, f"{own[len(part) :]}store") == mcp_tool_name(server, "store")
+        )
+
     return sorted(
         str(name)
         for name, entry in entries
         if str(name) != server
-        and own.startswith(_tool_name_part(str(name)) + "__")
         and not (isinstance(entry, dict) and entry.get("enabled") is False)
+        and shares_a_name(str(name))
     )
 
 

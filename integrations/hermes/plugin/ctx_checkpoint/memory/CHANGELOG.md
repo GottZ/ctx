@@ -6,6 +6,22 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.8] — 2026-12-29
+
+- **The tool names are those of the running Hermes** (`mcp_client.mcp_tool_name`; GottZ/ctx#965). The name Hermes
+  registers a tool of an `mcp_servers` entry under is not the same on every supported Hermes when the entry's name has a
+  character outside ASCII (`mcp___n_code__search`, or the same with a hash behind it). The plugin built the name by one
+  rule; now it asks Hermes' own function, and everything that calls or shows a name takes it from there: the dispatch,
+  the receipt, the system prompt block, the connection test, the hint of a failed checkpoint. For an entry in ASCII
+  every name stays as it was.
+- **Two entries are refused only where their tools really get one name** (`mcp_client.colliding_servers`). `_ctx` next
+  to `éctx` made the plugin unavailable on every Hermes. Now it does so only on one that names the tools of both alike.
+- **Without Hermes' function** the plugin builds the name itself, as before. For an entry in ASCII that is the name on
+  every supported Hermes, and the tests hold it. For any other a warning says that the name is a guess, and two entries
+  that could share a name are refused.
+- `mcp_server` itself still takes letters, digits, `_` and `-` only.
+- **The hint for a server that is not connected** also comes for a shortened tool name of `query`.
+
 ## [ctx_checkpoint 0.21.7] — 2026-12-27
 
 - **A long turn is searched by its beginning and its end** (`config.clip_query`, `provider.py` `_recall`; new setting

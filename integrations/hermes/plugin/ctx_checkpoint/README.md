@@ -185,7 +185,8 @@ from an earlier setup). An entry with its own `headers` or `auth`, or a stdio
 differently. Hermes registers the entry's tools with every character outside
 `A-Za-z0-9_` replaced by `_` (an entry `ctx-prod` gives `mcp__ctx_prod__store`,
 a name over 64 characters is shortened with a hash), and the plugin calls and
-names them the same way (0.13.0; before, an entry with `-` never resolved).
+names them by the name the running Hermes gives them (0.21.8: it asks Hermes for
+it; before, it built the name itself).
 Hermes keeps one registration of a tool name, so the entry is refused when
 another enabled entry can register a tool under the name of a checkpoint tool:
 both come out alike (`ctx-prod` and `ctx_prod`), or the entry's name is the
@@ -193,6 +194,8 @@ other's followed by two separators or a separator and `_` (`ctx--prod` next to
 `ctx`: a tool `prod__store` of `ctx` would be named `mcp__ctx__prod__store`).
 The other server's tools are not in `config.yaml`, so this is refused even when
 that server has no such tool; one separator (`ctx-prod` next to `ctx`) is fine.
+An entry with a character outside ASCII (`éctx` next to `_ctx`) is in the way only
+on a Hermes that gives the tools of both the same names (0.21.8).
 The connection test names the tools when the entry name is rewritten.
 
 ## Memory features (`memory: true`)
@@ -1089,6 +1092,8 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
 - **Core modules used:** `agent.memory_provider`, `agent.redact` (redaction),
   `agent.secret_scope` (profile-scoped `.env` reads, REST transport),
   `tools.registry` (MCP dispatch and the tool error envelope),
+  `tools.mcp.schema.mcp_prefixed_tool_name` (the name of an MCP tool;
+  `tools.mcp_tool_schema` on an older Hermes),
   `hermes_cli.config` (provider config), `plugins.memory.config_schema` (the
   Desktop memory form; the module Hermes asks `config_schema.py` to use) and
   `hermes_cli.mcp_config._probe_single_server` (the connection test behind
