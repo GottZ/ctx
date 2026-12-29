@@ -194,6 +194,35 @@ def gone() -> Iterator[None]:
             raise
 
 
+def seen(path: str | bytes | os.PathLike, *, follow: bool = False) -> os.stat_result | None:
+    """What lies at ``path``. None: nothing does, or can (a name that is too long for the disk). Every other error is
+    one, and not a "no" as for ``os.path.lexists``: a folder that may not be entered, or a disk that does not answer."""
+    try:
+        return os.stat(path) if follow else os.lstat(path)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
+            raise
+        return None
+
+
+def there(path: str | bytes | os.PathLike) -> bool:
+    return seen(path) is not None
+
+
+def is_folder(path: str | bytes | os.PathLike, *, follow: bool = False) -> bool:
+    found = seen(path, follow=follow)
+    return found is not None and stat.S_ISDIR(found.st_mode)
+
+
+def make_folders(path: str | bytes | os.PathLike, mode: int = 0o777) -> None:
+    """``os.makedirs`` takes one that is there for a file when it may not look at it by then: ``PermissionError``."""
+    try:
+        os.makedirs(path, mode, exist_ok=True)
+    except FileExistsError:
+        if not is_folder(path, follow=True):
+            raise
+
+
 def stamp(path: str | bytes | os.PathLike) -> Stamp | None:
     """Size, time and inode of a file; None when there is none (``gone``): a program has just ended its transaction."""
     with gone():

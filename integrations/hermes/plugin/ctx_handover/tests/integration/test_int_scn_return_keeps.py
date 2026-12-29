@@ -10,10 +10,14 @@ import shutil
 
 import pytest
 
-from ctx_handover.engine.model import Mode, Options, PlanHints, SessionRef
+from ctx_handover.engine import exchange, materialize
+from ctx_handover.engine.errors import HandoverError
+from ctx_handover.engine.model import Mode, Options, PlanHints, Role, SessionRef
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
 from ctx_handover.tests.integration._int3_helpers import arrival, run_job, session_in, surface
 from ctx_handover.tests.integration.conftest import builder
+from ctx_handover.tests.integration.harness import session_marks
+from ctx_handover.tests.unit.E.test_folders_that_are_closed import NAMED, _fixed, _refused
 
 MINE = "only on the laptop\n"
 
@@ -392,3 +396,56 @@ def test_int_a_link_on_the_way_to_the_folder_there_does_not_hide_the_way_back(on
     back = run_job(laptop, Mode.PULL, peer, SessionRef(id=tip), confirm=lambda q: "yes")
     assert back.rc == 0, back.why()
     assert (origin / "w.txt").read_text() == "edited there\n"
+
+
+@pytest.mark.parametrize("closed", ["for good", "for a moment"])
+def test_int_a_return_ends_while_the_folder_of_a_file_from_before_is_closed(online, monkeypatch, closed):
+    """The laptop stopped with a file of its own among the backups, and drops the return. When the folder of the file
+    can be read and not changed, the handover ends all the same: the session is free where it came from, and the message
+    says which folder it is and where the file lies. When the folder is open again by the next try, it goes back."""
+    server, laptop, _listener, peer = online
+    origin = laptop.home / "proj"
+    (origin / "d").mkdir(parents=True)
+    (origin / "d" / "edit.txt").write_text(MINE)
+    sid = session_in(laptop, origin, "Closed")
+    there = run_job(laptop, Mode.PUSH, peer, SessionRef(id=sid), confirm=lambda q: "yes")
+    assert there.rc == 0, there.why()
+    tip = arrival(server, there.job_id)["session_id"]
+    (server.home / "hermes-handover" / "proj" / "d" / "edit.txt").write_text("edited on the server\n")
+    sb = builder(server)
+    sb.user(tip, "work on")
+    sb.assistant(tip, "done")
+    free, moved = session_marks(server.db(), tip), []
+    steps, put = materialize.WorkspaceTxn.commit_steps, exchange.put
+
+    def closed_once(parts):
+        monkeypatch.setattr(exchange, "put", put)
+        raise _refused(origin / "d" / "edit.txt")
+
+    def stops(txn):
+        def step() -> None:
+            if not moved:
+                ((place, slot),) = [pair for item in txn.items for pair in item.state.backups]
+                os.rename(place, slot)
+                moved.append(slot)
+                if closed == "for good":
+                    _fixed(monkeypatch, origin / "d")
+                else:
+                    monkeypatch.setattr(exchange, "put", closed_once)
+            raise HandoverError("stopped here")
+
+        return [(name, step if name.startswith("c1:") else forward, inverse) for name, forward, inverse in steps(txn)]
+
+    monkeypatch.setattr(materialize.WorkspaceTxn, "commit_steps", stops)
+    back = run_job(laptop, Mode.PULL, peer, SessionRef(id=tip))
+    (slot,) = moved
+    row = laptop.ledger().job(back.job_id, Role.TARGET)
+    assert (back.row["state"], row["state"]) == ("aborted", "aborted"), back.why()
+    assert session_marks(server.db(), tip) == free and server.ledger().source_state(back.job_id)["state"] == "released"
+    told = row["last_error"]
+    if closed == "for good":
+        assert NAMED.format(origin / "d") in told["message"] and str(slot) in told["message"], told
+        assert told["needs_attention"] and slot.read_text() == MINE
+    else:
+        assert exchange.put is put and not told.get("needs_attention"), told
+        assert (origin / "d" / "edit.txt").read_text() == MINE and not slot.exists()

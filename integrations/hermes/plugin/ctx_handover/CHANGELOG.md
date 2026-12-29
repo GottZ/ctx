@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.1.22
+
+- **What you put into a new folder of a handover stays when the handover is taken back.** A handover, or a return, can
+  put the project into a new folder and fail after that, or Hermes is stopped then. The folder goes again only while it
+  holds exactly what the handover had put there, with git and without: the plugin reads what is in the files, and in
+  `.git`. When you have made, changed, moved or deleted something in it, or put another folder in its place, the whole
+  folder stays. The handover ends all the same, the session is free where it came from, and the message names the folder
+  and what is not as it was. The next handover goes to a new folder beside it. Delete the one you do not want. Until now
+  the new folder went as a whole, with everything in it.
+- It is looked at once more before anything in it is deleted. What came in between goes back to its place with the
+  folder, or to a free name beside it (`proj-handover-…`), and the message says where.
+- **A new folder that was prepared by 0.1.21 or older stays when this version takes the handover back**, and so does one
+  whose notes in the staging folder are gone or damaged: nothing shows what the handover had put there. The message says
+  so.
+- **A repository that went to a new folder, and that Hermes cannot get to when the handover is taken back, is named**,
+  like a project without git: the message says which folder it is, and to correct its permissions. The repository stayed
+  there without a word when a folder above it may not be entered, and the undo ended with the error of the system
+  (`PermissionError`) when the folder it is in may not be changed. A new folder that was closed for a moment only is
+  named too, with git and without.
+- **A folder that is open again by the time the undo stops does not end it with the error of the system.** Nothing shows
+  then what it was. The message names the file and says to try again. Nothing was lost by that, and the next try goes on
+  from there, as before.
+- **When Hermes may not use a folder while a handover puts its files there, or drops what it had only prepared, the
+  message names the folder and what to do.** That was the error of the system. For a new folder and for a single file the
+  message could also say that the copy the handover had prepared is gone, or that the destination has appeared meanwhile.
+  There it says that only where it is so now: when the system refuses the place for another reason (a full disk, a
+  read-only one), the message is that reason. What was moved goes back, as before.
+- **A handover that cannot be dropped because Hermes may not read or enter a folder waits for it.** The session stays
+  locked where it came from until the handover has ended, as before. When the other machine sent the handover,
+  `/handover status` on the receiving machine names the folder now. When the receiving machine fetched it and it failed,
+  status says on neither machine which folder it is, and `/handover logs <job>` on the receiving machine does.
+  `docs/limits.md` says when the next try comes, and which two commands help: `/handover resume <job>` once the folder
+  can be used again, and `/handover reclaim <session> --force` when it cannot.
+- **A folder that Hermes may read and enter, and not change, does not hold the end of such a handover up, as before.**
+  When a file from before has to go back there, the handover ends, unlocks the session, is marked `needs_attention`, and
+  says which folder it is and where the file lies.
+- **Files from before go back before anything of a stopped return is dropped**, also when the folder of the backups
+  could not be entered for a moment while they went back. They counted as gone then, and could go with the rest. When
+  that folder stays closed the handover waits for it.
+- **The message names what has to be changed.** A file that cannot be read is named also when a folder further up may not
+  be changed, and with the folder it is in when both can be the reason. The message named the folder first, and the file
+  only at the next try.
+
 ## 0.1.21
 
 - **Taking a return back says what to do when the permissions of a file or a folder hold it up**, in a folder without

@@ -199,7 +199,7 @@ def _folder(place: bytes) -> int:
 def _write_down(record: bytes, places: dict[bytes, int]) -> None:
     """On the disk when this returns: after a power failure a step that had moved something has its record."""
     folder = os.path.dirname(record)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    companions.make_folders(folder, 0o700)
     with open(record + b".new", "wb") as fh:
         fh.write(b"\0".join(field for name, ino in sorted(places.items()) for field in (name, b"%d" % ino)))
         fh.flush()
@@ -646,7 +646,7 @@ def take(parts: Collection[Part]) -> bytes | None:
     across = [(p, way) for p, way in ways if way != p.slot]
     for p, way in across:
         spare = _copied(p.slot)
-        if os.path.lexists(spare):
+        if companions.there(spare):
             if not same(way, spare):
                 _copy(way, spare)  # somebody wrote to it while it was copied: it is the newer
             if os.path.lexists(_half(p.slot)):  # it says that the file beside the place has to go back

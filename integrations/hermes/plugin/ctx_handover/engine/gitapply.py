@@ -46,7 +46,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import companions, exchange
+from . import companions, exchange, newfolder
 from .contracts import BlockSource
 from .errors import (
     BadRequest,
@@ -143,6 +143,8 @@ class GitApplyState:
     file gets that git writes: it writes them anew and knows only whether they can be executed."""
     proven: bool = True
     """False: a snapshot of a version before 0.1.9, which took every path the pack did not hold for deleted."""
+    laid: newfolder.Laid | Path | None = None
+    """What PREPARE has put into the new folder, or the file that says it. None: prepared by 0.1.21 or older."""
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1744,6 +1746,7 @@ def prepare_fresh(
     alternates: Path | None = None,
     claimed: bool = False,
     room: RoomCheck | None = None,
+    record: Path | None = None,
 ) -> GitApplyState:
     """Fresh mode PREPARE (DESIGN §9.5): ``partial`` (must not exist; its parent must) is created 0700, gets a new
     repository, the verified objects, refs from the pack document, remote config, HEAD, the checkout
@@ -1755,7 +1758,7 @@ def prepare_fresh(
     is never used or removed: ``ConflictError(kind=partial_exists)`` (L3-F08). A failure removes the partial.
     ``room`` (the workspace transaction's job-wide check, H11): called with the work tree's
     declared bytes before anything of it is written; it raises when the job's items together pass the cap or the
-    free space."""
+    free space. What is in the folder then is written down (``newfolder.lay``), in ``record`` when there is one."""
     git.ensure_supported()
     item = parse_item(item_pack)
     partial = Path(partial)
@@ -1815,6 +1818,8 @@ def prepare_fresh(
             git.run(
                 ["rev-list", "--objects", "--all", "--indexed-objects", "--quiet"], cwd=partial, spec=_wt_spec(partial)
             )
+        laid = newfolder.lay(partial, staged=_staged(git, partial), git=item.fmt, cancelled=cancelled)
+        kept = newfolder.keep(laid, record)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
@@ -1831,7 +1836,17 @@ def prepare_fresh(
         planned_refs=dict(item.refs),
         warnings=tuple(warnings),
         case_collisions=tuple(found),
+        laid=kept,
     )
+
+
+def _staged(git: Git, repo: Path) -> str:
+    """What is staged, as ``newfolder.Laid`` has it. When git cannot say it, it is nothing that was."""
+    try:
+        out = git.run(["ls-files", "--stage", "-v", "-z"], cwd=repo, spec=_wt_spec(repo)).stdout
+    except (HandoverError, OSError):
+        return ""
+    return hashlib.sha256(out).hexdigest()
 
 
 def _checkout(git: Git, repo: Path, item: _Item, filters: Sequence[str], cancelled: Callable[[], bool]) -> None:
@@ -2244,6 +2259,8 @@ def commit_fresh(state: GitApplyState) -> Path:
     except OSError as exc:
         if exc.errno not in _APPEARED or state.fallback is None:
             os.chmod(state.partial, 0o700)
+            if exc.errno not in _APPEARED:  # a permission: the caller says of what (``filetree.kept_out``)
+                raise
             raise ConflictError(
                 "the destination folder appeared while the handover was putting the copy in place",
                 kind="dest_appeared",
@@ -2253,6 +2270,8 @@ def commit_fresh(state: GitApplyState) -> Path:
         _rename_dir(state.partial, state.fallback)
     except OSError as exc:
         os.chmod(state.partial, 0o700)
+        if exc.errno not in _APPEARED:
+            raise
         raise ConflictError(
             "the alternative folder for the copy exists too", kind="dest_appeared", path=str(state.fallback)
         ) from exc
@@ -3457,7 +3476,8 @@ def rollback(
 ) -> str | None:
     """Inverse of ``commit`` (DESIGN §3.4 c1 inverse); idempotent. Returns what the user has to know.
     For fresh mode ``state.dest`` must be the path
-    ``commit`` returned. ``partial=True``: the forward step may have stopped anywhere (an exception or a crash in
+    ``commit`` returned, and the folder goes only while it holds what PREPARE put there (``newfolder``).
+    ``partial=True``: the forward step may have stopped anywhere (an exception or a crash in
     its middle); return mode then resets the work tree to the out-state from an index that holds every path of
     the received tree (``read-tree -u --reset``) instead of the two-way merge, which refuses half-updated files
     (``_merge_back``; what it refuses is reset as well).
@@ -3471,10 +3491,7 @@ def rollback(
     belongs to what lies at the place now: that database stays with it. The inverse takes databases away and puts them
     back itself (``_give_back``), so that it can tell for one that is opened meanwhile too."""
     if state.mode in (DestMode.FRESH, DestMode.NO_CHECKOUT):
-        if state.partial is not None and not state.partial.exists() and state.dest.is_dir():
-            os.rename(state.dest, state.partial)
-            os.chmod(state.partial, 0o700)
-        return None
+        return newfolder.undo(state, newfolder.read(state.laid), lambda repo: _staged(git, repo))
     repo = state.dest
     _refuse_gone(repo, True)
     refuse_orphaned_lock(git, repo)  # never run git against a locked index; the lock is the user's to remove
@@ -3621,6 +3638,12 @@ def discard(git: Git, state: GitApplyState) -> None:
         shutil.rmtree(state.qdir, ignore_errors=True)
 
 
+def discard_landed(git: Git, state: GitApplyState, tell: Callable[[str], None]) -> str | None:
+    """``discard`` of a new folder that has been at its place, where somebody can have worked in it
+    (``newfolder.drop``)."""
+    return newfolder.drop(state, newfolder.read(state.laid), lambda repo: _staged(git, repo), tell=tell)
+
+
 __all__ = [
     "GitApplyState",
     "GitCommandError",
@@ -3688,6 +3711,7 @@ def state_to_dict(s: GitApplyState) -> dict:
         "staged": [list(e) for e in s.staged],
         "modes": [list(m) for m in s.modes],
         "proven": s.proven,
+        "laid": newfolder.to_dict(s.laid),
     }
 
 
@@ -3722,4 +3746,5 @@ def state_from_dict(d: dict) -> GitApplyState:
         staged=tuple((str(m), str(o), str(p)) for m, o, p in d.get("staged") or ()),
         modes=tuple((str(p), int(a), int(b), int(u), int(g)) for p, a, b, u, g in d.get("modes") or ()),
         proven=d.get("proven") is True,
+        laid=newfolder.from_dict(d.get("laid")),
     )

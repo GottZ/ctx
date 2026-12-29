@@ -30,12 +30,20 @@ import os
 import shutil
 import stat
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import companions, exchange
+from . import companions, exchange, newfolder
 from .contracts import BlockSink, BlockSource
-from .errors import BadRequest, BlockCorrupt, ConflictError, InsufficientStorage, PayloadTooLarge, PolicyDenied
+from .errors import (
+    BadRequest,
+    BlockCorrupt,
+    ConflictError,
+    HandoverError,
+    InsufficientStorage,
+    PayloadTooLarge,
+    PolicyDenied,
+)
 from .gitops import (
     LeftOut,
     dec_path,
@@ -130,6 +138,9 @@ class TreeApplyState:
     replaced."""
     made: tuple[int, ...] = ()
     """When each of ``staged_meta`` was made (``companions.made``). Empty: prepared by 0.1.19 or older."""
+    laid: newfolder.Laid | Path | None = None
+    """What PREPARE has put into the new folder (fresh mode), or the file that says it. None: prepared by 0.1.21 or
+    older."""
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -680,12 +691,14 @@ def prepare_fresh(
     claimed: bool = False,
     max_bytes: int = DEFAULT_MAX_BYTES,
     room: Callable[[int, Path, int, str], None] | None = None,
+    record: Path | None = None,
 ) -> TreeApplyState:
     """Fresh mode PREPARE: build the tree in ``partial`` (created 0700; must not exist — ``claimed``: created empty
     and recorded by the caller). Something already at the path is never used or removed:
     ``ConflictError(kind=partial_exists)`` (L3-F08). Unsafe, colliding or unknown-type entries are skipped and
     reported in ``skipped``. The declared bytes of the files are checked against ``max_bytes`` and the free space
-    first (``check_room``: ``PayloadTooLarge`` | ``InsufficientStorage``, H11; ``room`` the job-wide check)."""
+    first (``check_room``: ``PayloadTooLarge`` | ``InsufficientStorage``, H11; ``room`` the job-wide check). What is in
+    the folder then is written down (``newfolder.lay``), in ``record`` when there is one."""
     entries = load_manifest(store, manifest_id, max_files=max_files)
     checked, skipped = _check_entries(entries, rules)
     partial = Path(partial)
@@ -734,6 +747,8 @@ def prepare_fresh(
             mtime = int(c.entry.get("mtime_ns") or 0)
             if mtime > 0:
                 os.utime(_join(partial, c.rel), ns=(mtime, mtime))
+        known = {_key_bytes(key): rec[3] for key, rec in fp.items() if rec[0] == "file"}
+        laid = newfolder.keep(newfolder.lay(partial, known, cancelled=cancelled), record)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
@@ -748,6 +763,7 @@ def prepare_fresh(
         fingerprint={"v": FP_VERSION, "files": fp, "held": []},
         fallback=Path(fallback) if fallback is not None else None,
         warnings=tuple(refused_warnings(Path(dest) if dest is not None else partial, skipped)),
+        laid=laid,
     )
 
 
@@ -1635,8 +1651,7 @@ def _whole(files: Iterable[Path]) -> list[Path]:
 def _refuse_moved(state: TreeApplyState) -> None:
     """The folder itself is gone, or another one has its name. Somebody has moved it, and nothing of this step belongs
     where it was."""
-    with _kept_out(state, undo=False):  # it is not gone when a folder above it may not be entered
-        there = companions.stamp(state.dest) is not None
+    there = companions.there(state.dest)  # (``PermissionError`` when a folder above it may not be entered)
     if there and not _another_folder(state):
         return
     whole = _whole(_in_backup(state))
@@ -1711,6 +1726,9 @@ def _refuse_of_before(state: TreeApplyState, still: Collection[Path]) -> None:
     _refuse_opened(state, _of_before(state, _opened(state, _finals(state)), still))
 
 
+_APPEARED = (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR, errno.EISDIR)
+
+
 def commit(state: TreeApplyState) -> dict:
     """Forward c1 step: fresh ⇒ permissions from the umask and ``rename(partial, dest)`` (``fallback`` when the
     destination appeared meanwhile); update ⇒ re-check ``(size, mtime_ns, inode)`` of every file about to be
@@ -1725,7 +1743,12 @@ def commit(state: TreeApplyState) -> dict:
     sender deleted is undone and refused (``proven``).
     Fresh mode is one rename (``fallback`` when the destination appeared; both taken ⇒
     ``ConflictError(kind=dest_appeared)`` with the partial 0700 again, L16); resuming it is the caller's (directory
-    identity)."""
+    identity). When permissions keep the step from going on, the error says so (``_kept_out``)."""
+    with _kept_out(replace(state, backups=(), held=()), undo=False):  # what is in a backup goes back when it is dropped
+        return _commit(state)
+
+
+def _commit(state: TreeApplyState) -> dict:
     if state.mode is DestMode.FRESH:
         assert state.partial is not None  # noqa: S101 - fresh states carry their partial
         os.chmod(state.partial, 0o777 & ~_umask())
@@ -1733,8 +1756,10 @@ def commit(state: TreeApplyState) -> dict:
         try:
             os.rename(state.partial, state.dest)
         except OSError as exc:
-            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR, errno.EISDIR) or state.fallback is None:
+            if exc.errno not in _APPEARED or state.fallback is None:
                 os.chmod(state.partial, 0o700)
+                if exc.errno not in _APPEARED:
+                    raise
                 raise ConflictError(
                     "the destination folder appeared while the handover was putting the copy in place",
                     kind="dest_appeared",
@@ -1743,6 +1768,8 @@ def commit(state: TreeApplyState) -> dict:
                 os.rename(state.partial, state.fallback)
             except OSError as exc2:
                 os.chmod(state.partial, 0o700)
+                if exc2.errno not in _APPEARED:
+                    raise
                 raise ConflictError(
                     "the alternative folder for the copy exists too",
                     kind="dest_appeared",
@@ -1841,93 +1868,108 @@ def commit(state: TreeApplyState) -> dict:
             told = _undo_update(state, still)
         except Exception as undo:  # the destination is half-swapped: report it, never as untouched
             raise undo_failed(exc, undo, path=state.dest) from exc
-        if told and isinstance(exc, ConflictError):
-            raise ConflictError(f"{exc.message}; {told}", details=exc.details) from exc
-        raise
+        if isinstance(exc, PermissionError):
+            exc = _refused(state, exc, undo=False) or exc
+        if told and type(exc) in (ConflictError, HandoverError):
+            raise type(exc)(f"{exc.message}; {told}", details=exc.details) from exc
+        raise exc
     return {"dest": str(state.dest), "fingerprint": state.fingerprint}
 
 
 def rollback(state: TreeApplyState) -> str | None:
-    """Inverse of ``commit`` (idempotent): fresh ⇒ rename back into the partial; update ⇒ remove swapped-in new
-    files, restore every backup, remove directories the prepare created. Returns what the user has to know."""
+    """Inverse of ``commit`` (idempotent): fresh ⇒ rename back into the partial, only while the folder holds what
+    PREPARE put there (``newfolder``); update ⇒ remove swapped-in new files, restore every backup, remove directories
+    the prepare created. Returns what the user has to know."""
     if state.mode is DestMode.FRESH:
         with _kept_out(state):
-            if state.partial is not None and companions.stamp(state.partial) is None and _is_folder(state.dest):
-                os.rename(state.dest, state.partial)
-                os.chmod(state.partial, 0o700)
-        return None
+            return newfolder.undo(state, newfolder.read(state.laid))
     told = _undo_update(state)
     try:
-        with _kept_out(state):
-            left = discard(state)
+        left = discard(state)
     except ConflictError as exc:  # the next try does not know what this one has made anew
         raise ConflictError("; ".join(filter(None, [exc.message, told])), details=exc.details) from exc
     return "; ".join(filter(None, [told, _not_deleted(left) if left else None])) or None
 
 
-def _is_folder(path: Path) -> bool:
-    """No link to one. It is not gone when a folder above it may not be entered: ``PermissionError``."""
-    with companions.gone():
-        return stat.S_ISDIR(os.lstat(path).st_mode)
-    return False
-
-
-def refuse_closed(state: TreeApplyState) -> None:
-    """Nobody can say whether ``dest`` is there when a folder above it may not be entered: ``ConflictError``."""
-    with _kept_out(state):
-        companions.stamp(state.dest)
-
-
-def _undo_update(state: TreeApplyState, still: Collection[Path] = ()) -> str | None:
-    """``_put_back``, and what to do when the permissions of a file or a folder keep it from going on. What was moved
-    before that is where the next try looks for it."""
-    with _kept_out(state):
+def _undo_update(state: TreeApplyState, still: Collection[Path] = (), *, undo: bool = True) -> str | None:
+    """``_put_back``, and what to do when the permissions of a file or a folder keep it from going on (``_refused``).
+    What was moved before that is where the next try looks for it."""
+    with _kept_out(state, undo=undo, back=True):
         return _put_back(state, still)
 
 
+def kept_out(folder: Path, *, undo: bool = False) -> contextlib.AbstractContextManager[None]:
+    """``_kept_out`` for all but an update: a project that goes to a new folder in ``folder``, or leaves it, a single
+    file, and what a step writes down in ``folder``."""
+    return _kept_out(TreeApplyState(folder, DestMode.UPDATE, None, (), (), ()), undo=undo)
+
+
 @contextlib.contextmanager
-def _kept_out(state: TreeApplyState, *, undo: bool = True) -> Iterator[None]:
-    """A ``PermissionError`` whose reason is a folder or a file (``_shut_out``) becomes a ``ConflictError`` that names
-    it and says what to do. Every other one stays what it is: to change the permissions would not help. ``undo``: it
-    needs a person in any case, else only when a run of this step has begun."""
+def _kept_out(state: TreeApplyState, *, undo: bool = True, back: bool = False) -> Iterator[None]:
+    """A ``PermissionError`` becomes an error that names what Hermes may not use and says what to do (``_refused``)."""
     try:
         yield
     except PermissionError as exc:
-        if (at := _shut_out(state, exc)) is None:
+        if (told := _refused(state, exc, undo=undo, back=back)) is None:
             raise
-        begun = True
-        with contextlib.suppress(OSError):
-            begun = undo or _begun(state)
-        told = [f"{at} cannot be read (make it readable, then try again)"]
-        if at.is_dir():
-            do = "Hermes has to be able to read, write and enter that folder: correct its permissions, then try again"
-            told = [f"the handover cannot read or change what is in {at} ({do})"]
-        with contextlib.suppress(OSError):
-            told += [_from_before(whole)] if (whole := _whole(_in_backup(state))) else []
-        raise ConflictError(
-            ", and ".join(told),
-            kind="foreign",
-            path=str(at)[:300],
-            **({"needs_attention": True} if begun else {}),
-        ) from exc
+        raise told from exc
 
 
-def _shut_out(state: TreeApplyState, exc: PermissionError) -> Path | None:
-    """The folder of the project or of the backups that Hermes may not use, or one above them that it may not enter, or
-    the file there that cannot be read. (A move to another disk is a copy; the name the file had for that is gone when
-    the move ends.)"""
+def _refused(state: TreeApplyState, exc: PermissionError, *, undo: bool, back: bool = False) -> HandoverError | None:
+    """None when to change the permissions would not help. A folder that is open again by now does not say what it was:
+    the next try does. ``undo``: a step is taken back, and nobody asks for that again, so it needs a person. Else what
+    was only prepared, or put there by half, is dropped after this, and that is tried until it works: the error is like
+    the one of the system, worth another try. ``back``: files from before are on their way back for that. What is shut
+    now needs a person then too, so that the handover ends and the session is not locked for as long as it is."""
+    names = [Path(os.fsdecode(name)) for name in (exc.filename, exc.filename2) if isinstance(name, (str, bytes))]
+    names = [path if os.path.lexists(path) else _meant(path) for path in names]
+    if shut := _shut_out(state, names):
+        do = "Hermes has to be able to read, write and enter that folder: correct its permissions, then try again"
+        told = [
+            f"the handover cannot read or change what is in {at} ({do})"
+            if at.is_dir()
+            else f"{at} cannot be read (make it readable, then try again)"
+            for at in shut
+        ]
+    elif names and exc.errno == errno.EACCES:
+        told = [
+            f"{names[0]} could not be read or changed ({exc.strerror}), and by now nothing shows why (try again; when "
+            "that does not help, another program or a rule of this machine keeps Hermes from it)"
+        ]
+    else:
+        return None
+    with contextlib.suppress(OSError):
+        told += [_from_before(whole)] if (whole := _whole(_in_backup(state))) else []
+    details = {"kind": "foreign", "reason": "permissions", "path": str((shut or names)[0])[:300]}
+    if undo or (back and shut):
+        return ConflictError(", and ".join(told), details={**details, "needs_attention": True})
+    return HandoverError(", and ".join(told), details=details)
+
+
+def _shut_out(state: TreeApplyState, names: Sequence[Path]) -> list[Path]:
+    """What keeps Hermes from the one of ``names``, or from giving the first of them the name of the second: a folder it
+    may not enter; else the file when it cannot be read, and the folder it is in (a move does not read it). When it is
+    none of these: one above them, of the project or of the backups, that it may not use. (A move to another disk is a
+    copy; the name the file had for that is gone when the move ends.)"""
     roots = [state.dest.parent if state.mode is DestMode.FRESH else state.dest]
     roots += [state.record.parent] if state.record is not None else []
-    for name in (name for name in (exc.filename, exc.filename2) if isinstance(name, (str, bytes))):
-        path = Path(os.fsdecode(name))
-        path = path if os.path.lexists(path) else _meant(path)
-        for at in (*reversed(path.parents), path):
-            inside = any(at == root or root in at.parents for root in roots)
-            if at.is_dir() and not os.access(at, os.R_OK | os.W_OK | os.X_OK if inside else os.X_OK):
-                return at
-        if inside and companions.unreadable(os.fsencode(path)):
-            return path
-    return None
+
+    def ours(at: Path) -> bool:
+        return any(at == root or root in at.parents for root in roots)
+
+    def closed(at: Path) -> bool:
+        return ours(at) and at.is_dir() and not os.access(at, os.R_OK | os.W_OK | os.X_OK)
+
+    above = [at for path in names for at in reversed(path.parents)]
+    for at in above:
+        if at.is_dir() and not os.access(at, os.X_OK):
+            return [at]
+    dark = [path for path in names if ours(path) and companions.unreadable(os.fsencode(path))]
+    near = [path.parent for path in names if closed(path.parent)]
+    far = [at for at in above if closed(at)][:1]
+    if len(names) == 1:
+        return names if closed(names[0]) else [*dark, *near] or far
+    return list(dict.fromkeys(near)) or far or dark
 
 
 def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None:
@@ -2116,7 +2158,7 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
             for p in parts:
                 place = Path(os.fsdecode(p.place))
                 remade += [folder for folder in place.parents if not os.path.lexists(folder)][-1:]
-                os.makedirs(place.parent, exist_ok=True)
+                companions.make_folders(place.parent)
             exchange.put(parts)
         except FileExistsError:
             stays |= set(finals)
@@ -2127,7 +2169,7 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
                 back[f].unlink(missing_ok=True)
     for final, waits, parked in state.held:  # with the rest of its database, under a name that goes with them
         if final in stays and final not in taken and os.path.lexists(waits):
-            parked.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            companions.make_folders(parked.parent, 0o700)
             _move(waits, parked)
             back[final] = parked
     changed = sorted((f for f in back if f in stays), key=lambda f: (f in taken, not os.path.lexists(f), f))
@@ -2199,7 +2241,7 @@ def _put_back(state: TreeApplyState, still: Collection[Path] = ()) -> str | None
             count=len(changed),
         )
     for slot in slots.values():  # a backup in a folder that may not be entered any more counted as none
-        companions.stamp(slot)
+        companions.there(slot)
     stay = _not_as_before(alike, kept) if alike or kept else None
     closed = _cannot_read(shut, whole(shut), bare=bare) if shut else None
     return "; ".join(filter(None, [_made_anew(remade) if remade else None, stay, closed, lost])) or None
@@ -2306,16 +2348,41 @@ def drop_staged(dest: Path, tag: str) -> list[Path]:
     return removed
 
 
-def discard(state: TreeApplyState) -> list[Path]:
+def _among_backups(state: TreeApplyState) -> list[Path]:
+    """What has to go back before anything is dropped. ``PermissionError`` when nobody can look: that is not nothing."""
+    return [*_tidy(state), *(slot for slot in _slots(state).values() if companions.there(slot))]
+
+
+def discard_landed(state: TreeApplyState, tell: Callable[[str], None]) -> str | None:
+    """``discard`` of a new folder that has been at its place, where somebody can have worked in it
+    (``newfolder.drop``)."""
+    return newfolder.drop(state, newfolder.read(state.laid), tell=tell)
+
+
+def discard(state: TreeApplyState, *, undo: bool = True) -> list[Path]:
     """Drop a prepared, uncommitted item (partial or staged files and created directories). A file that lies in its
     backup only goes back first (``ConflictError`` with ``needs_attention`` when it cannot). Returns the staged files
-    that could not be deleted."""
+    that could not be deleted. ``undo``: it is the last part of one (``_refused``)."""
+    with _kept_out(state, undo=undo):
+        return _discard(state, undo)
+
+
+def _discard(state: TreeApplyState, undo: bool) -> list[Path]:
     if state.mode is DestMode.FRESH:
         if state.partial is not None and state.partial.exists():
             shutil.rmtree(state.partial, ignore_errors=True)
         return []
-    if _tidy(state) or any(os.path.lexists(slot) for slot in _slots(state).values()):
-        _undo_update(state)
+    if _among_backups(state):
+        _undo_update(state, undo=undo)
+        if _among_backups(state):  # nobody could look at them for a moment, and they counted as gone
+            _undo_update(state, undo=undo)
+        if left_there := _among_backups(state):
+            raise ConflictError(
+                f"not everything from before is back: {_from_before(left_there)}",
+                kind="foreign",
+                needs_attention=True,
+                path=str(left_there[0])[:300],
+            )
     if ended := _ended(state):  # before the first of them goes
         with contextlib.suppress(OSError):  # a full disk does not keep them in the project
             ended.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2406,6 +2473,7 @@ def state_to_dict(s: TreeApplyState) -> dict:
         "folder": s.folder,
         "contents": list(s.contents),
         "made": list(s.made),
+        "laid": newfolder.to_dict(s.laid),
     }
 
 
@@ -2431,4 +2499,5 @@ def state_from_dict(d: dict) -> TreeApplyState:
         folder=int(d.get("folder") or 0),
         contents=tuple(map(str, d.get("contents") or ())),
         made=tuple(map(int, d.get("made") or ())),
+        laid=newfolder.from_dict(d.get("laid")),
     )

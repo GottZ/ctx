@@ -1,14 +1,15 @@
 """An undo that cannot go on says which file or folder it is and what to do, and one that can go on drops nothing that
 somebody has changed: what it has taken from its place is read once more before it counts as what came."""
 
+import errno
 import os
 import shutil
 from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import companions, exchange, filetree, materialize
-from ctx_handover.engine.errors import ConflictError, NotFound
+from ctx_handover.engine import companions, exchange, filetree, materialize, newfolder
+from ctx_handover.engine.errors import ConflictError, HandoverError, NotFound
 from ctx_handover.engine.ignore import IgnoreMatcher
 from ctx_handover.engine.model import ItemKind
 from ctx_handover.tests.fakes.git_fake import RecordingJournal
@@ -117,8 +118,10 @@ def test_a_backup_that_cannot_be_read_is_named(trip, tmp_path, monkeypatch, name
     assert _back(monkeypatch, TWO, t, txn) == (None, "") and _files(t) == before
 
 
-def test_another_error_while_a_log_that_waits_is_moved_is_still_one(trip, tmp_path, monkeypatch):  # noqa: F811
-    """It can be read, so to make it readable would not help."""
+@pytest.mark.parametrize("error", [errno.EPERM, errno.EACCES])
+def test_another_error_while_a_log_that_waits_is_moved_is_still_one(trip, tmp_path, monkeypatch, error):  # noqa: F811
+    """It can be read, so to make it readable would not help. When the system says that a permission was missing, that
+    can have changed since: the message says so, and names the file."""
     t = _Kinds(trip, tmp_path, FOLDER, False, {DB: "db, log"}, {}).ready(1)
     _other(t.b / DB)
     txn = t.prepare_back()
@@ -127,15 +130,21 @@ def test_another_error_while_a_log_that_waits_is_moved_is_still_one(trip, tmp_pa
 
     def refused(src, dst, *args):
         if src == waits:
-            raise PermissionError(13, "Permission denied", str(dst))
+            raise PermissionError(error, os.strerror(error), str(dst))
         return move(src, dst, *args)
 
     assert _run(monkeypatch, TWO, forward) is None
     os.rename(t.a / LOG, waits)  # as a step that stopped leaves it
     (t.a / DB).write_bytes(b"something of mine")
     monkeypatch.setattr(filetree, "_move", refused)
-    with pytest.raises(PermissionError):
-        _back(monkeypatch, TWO, t, txn)
+    if error == errno.EPERM:
+        with pytest.raises(PermissionError):
+            _back(monkeypatch, TWO, t, txn)
+    else:
+        told, _ = _back(monkeypatch, TWO, t, txn)
+        assert (
+            told is not None and " could not be read or changed (Permission denied), and by now nothing shows" in told
+        )
     monkeypatch.setattr(filetree, "_move", move)
     told, _ = _back(monkeypatch, TWO, t, txn)
     assert told is not None and told.startswith(f"{t.a / DB} was changed"), told
@@ -507,7 +516,7 @@ def test_a_return_that_has_not_begun_needs_nobody_when_a_folder_is_closed(trip, 
     t = _Kinds(trip, tmp_path, FOLDER, False, {"d/f": "here\n"}, {"d/f": "there\n"}).ready(1)
     before = _files(t)
     ((_, forward, _),) = t.prepare_back().commit_steps()
-    with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
+    with monkeypatch.context() as patch, pytest.raises(HandoverError) as err:
         _closed(patch, t.a.parent)
         forward()
     assert err.value.details["path"] == str(t.a.parent) and "needs_attention" not in err.value.details
@@ -520,7 +529,13 @@ def test_a_new_folder_whose_parent_is_closed_is_named(monkeypatch, handover_root
     dest, partial = handover_root / "new", handover_root / ".ctxh-partial"
     dest.mkdir()
     state = filetree.TreeApplyState(
-        dest=dest, mode=filetree.DestMode.FRESH, partial=partial, staged=(), backups=(), removed=()
+        dest=dest,
+        mode=filetree.DestMode.FRESH,
+        partial=partial,
+        staged=(),
+        backups=(),
+        removed=(),
+        laid=newfolder.lay(dest),
     )
     with monkeypatch.context() as patch, pytest.raises(ConflictError) as err:
         if mode == "not entered":

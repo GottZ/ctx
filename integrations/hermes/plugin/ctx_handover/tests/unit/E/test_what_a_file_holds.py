@@ -3,6 +3,7 @@ the same name when something else was in it, with the same size and the same tim
 not known to be the one the step has put there: it stays, is named, and holds up nothing but its own place."""
 
 import ast
+import errno
 import os
 import shutil
 from pathlib import Path
@@ -327,7 +328,7 @@ def test_another_error_of_the_disk_is_still_one(trip, tmp_path, monkeypatch):  #
     t, txn, _ = _came(trip, tmp_path, monkeypatch, ONE)
 
     def take(parts):
-        raise PermissionError(13, "Permission denied", str(t.a / DB))
+        raise PermissionError(errno.EPERM, "Operation not permitted", str(t.a / DB))
 
     monkeypatch.setattr(exchange, "take", take)
     with pytest.raises(PermissionError):

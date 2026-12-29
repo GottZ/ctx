@@ -309,16 +309,77 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   from there, and cannot be read (a backup, or the log of a database that was the same on both machines and goes along
   with its database), and a folder of the project or of the backups that Hermes may not read, change or enter, or one
   above them that it may not enter. The message names the one or the other: make the file readable, or correct the
-  permissions of the folder, then try again. Nothing is lost, and the next try goes on from there. A project that went to
-  a new folder is named like that too when a folder above it may not be entered, or the one it is in not be changed.
+  permissions of the folder, then try again. It names both when both can be the reason. Nothing is lost, and the next try
+  goes on from there. When the folder is open again by the time the undo stops, nothing shows what it was: the message
+  names the file and says to try again. When it says so at every try, another program has the file open, or a rule of
+  the system keeps Hermes from it. A project that went to a new folder, a repository too, is named like that when a
+  folder above it may not be entered, or the one it is in not be changed.
   When all is back and only a copy the handover had made for itself (`.notes.txt.ctxh-…`) cannot be deleted, the undo
   ends, and a warning names it.
+  A folder that Hermes may not use can also hold up a handover while it puts the files there, or while it is dropped:
+  one that was only prepared, or that Hermes was stopped in. When Hermes may read and enter the folder, and only not
+  change it, the handover ends, and the session is free where it came from. A file from before that has to go back there
+  needs you then: the handover is marked `needs_attention`, and says which folder it is and where the file lies.
+  When Hermes may not read or enter the folder, the handover waits for it, and the session stays locked where it came
+  from until the handover has ended. It waits too when the folder was closed for a moment only, and when Hermes was
+  stopped within a move, so that one of the plugin's own names has to go from the folder first. What you can do:
+  - Correct the permissions of the folder. A handover that the other machine sent ends within seconds then, as long as
+    the Hermes that sends it is still running. Until then `/handover status` on the receiving machine names the folder.
+    One that the receiving machine fetched itself tries again while it waits for the outcome (30 minutes,
+    `stall_timeout_min`). After that run `/handover resume <job>` there. The next handover and the next start of Hermes
+    on that machine do the same. For such a one status says on both machines only that it has not ended, and
+    `/handover logs <job>` on the machine that fetched it names the folder.
+  - When the folder cannot be corrected, run `/handover reclaim <session> --force` on the machine the session came from.
+    It is free there at once. The handover itself stays open, with the files from before in the staging folder of the
+    receiving machine, until the folder can be used again. `/handover cancel` and `/handover gc` do not end it earlier.
+  - A handover you had cancelled before it put anything in place waits as well, and status names the folder. The machine
+    that started it tries again before its next handover, when Hermes starts there, and with `/handover resume <job>`,
+    and that unlocks the session. When that is the machine that sends, `/handover cancel <job> --force` ends it there at
+    once, also with the folder closed.
+  An undo of files that had all arrived is not tried again, and neither are files that could not be put in place and not
+  be put back. The same goes for a handover that cannot read its own notes in the staging folder, and for a file that
+  seemed to be changed or could not be read because its folder was closed at that moment. The handover ends then, says
+  which folder or file it was and where the files from before are, and needs you.
+  Two things can stay without a word. What the handover had only prepared (`.notes.txt.ctxh-…`, or a hidden folder
+  `.ctxh-…` beside the new one) does when it is dropped while its folder may be read and not changed, or, for a new
+  folder, not be entered. And a new file of a return does when it cannot be read for a moment while the return is dropped
+  or taken back. Delete them if you do not want them. In a repository that was there before, git works on the files and
+  says itself what it could not do, and taking a return back there can still end with the error of the system.
   The undo reads what came before it takes it from its place, and once more when the files from before are back. A file
   somebody has changed in between is kept, also when its size and its time are the same, and so is one that cannot be
   read by then. The message says where it lies, at every try: move it away and try again.
   When the backup of a replaced file is gone the file that came stays, and a warning says that too. Two files cannot be
   told apart when they hold the same, have the same inode one after the other, and the file system does not say when
   they were made (some network disks): then a new one of yours counts as the one that came.
+- **A new folder of a handover that is taken back** goes only while it holds exactly what the handover had put there. The
+  plugin writes that down when it prepares the folder: every file by its content, links, folders, permissions, and in a
+  repository all of `.git`. It reads the folder again before it takes it away. One thing that is not as it was is enough
+  for the whole folder to stay: a file, a link or a folder that you made, changed, moved or deleted, also an empty
+  folder, a hidden file of a program (`.DS_Store`) or other permissions, and in a repository a commit, a branch, a stash,
+  a setting or something you staged. Nothing in it is deleted then, the handover ends, the session is free where it came
+  from, and the message names the folder and up to five things that are not as they were. The same when Hermes may not
+  read or change something in it, and when another folder lies in its place. To have looked at it is no change, and
+  neither is another time of a file or a `git status` (on Windows one that writes the index anew is: the folder stays
+  then, and is named). The next handover of the project goes to a new folder beside it. Delete the one you do not want.
+  A project that has an entry of its own named `.ctxh-gone` stays there too, and the message names that entry. Only when
+  that entry is an empty folder and Hermes was stopped while the new folder was being removed, the new folder can go
+  at the next start after all, like one in which nothing was changed.
+  A folder that you moved or renamed as a whole stays where it is now, and nothing is said about it. When you have put a
+  link or another folder in its place, that stays too, and the message names it.
+  Each file is read once more right before it is deleted. When a program that is in the folder puts something there in
+  that moment, what is left of the folder goes back to its place, or to a free name beside it (`proj-handover-…`), and
+  the message says where. What had been deleted by then is only what the handover had put there, and that is still where
+  it came from. Not noticed is what a program writes after that into a file it still has open. No link is followed there:
+  when somebody moves a folder out of the new one in that moment and puts a link in its place, nothing behind the link is
+  touched, and what he has moved loses one file at most, the one that is deleted just then. What cannot be
+  deleted stays, and the message says where. On a disk that cannot give a file two names, a file that is made in the
+  very moment in which another one gets its name back can be replaced. On Windows the plugin goes by the path there, and
+  can follow a link that is put in place in that very moment. None of this has ever run on Windows.
+  The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or older,
+  or the notes about it in the staging folder are gone, damaged or cannot be read. (Notes that somebody changed by hand
+  so that a number in them is too large for the system end the undo with the error of the system until they are
+  repaired or removed; the folder stays then too.) A copy that was only prepared and never was at its place (`.ctxh-…` beside it) is deleted without a look, as before.
+  Reading takes time. In our test a folder of 10 000 files needed about a second and a half longer to go away.
 - **Single files beside the project, and files of the Hermes folder,** need a disk that can give a file two names. On
   another one the handover fails there with the error of the system (for example `PermissionError`), and replaces nothing.
   When the handover fails after a single file beside the project got its place, that file goes again as long as it holds
@@ -326,7 +387,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   it. Two changes are not noticed: one made in place after the plugin has read the file and before it takes it away, when
   the size and the time are the same after that, and any change in the last instant before the file goes. When Hermes was
   stopped at the moment the file got its place, and you replaced it before the handover went on, the handover fails and
-  says that a file appeared at the destination: yours stays.
+  says that a file appeared at the destination: yours stays. When its folder may not be changed any more at just that
+  moment, the handover fails and names the folder, and the file stays there: delete it if you do not want it.
 - **Names the plugin needs itself.** While it moves `app.db`, or one of the files that belong to it, it gives it names
   in the same folder that no program looks for: `.app.db.ctxh-moved`, `.app.db.ctxh-kept`, `.app.db.ctxh-copy`,
   `.app.db.ctxh-part`, `..app.db.ctxh-copy.ctxh-part` and `..app.db.ctxh-moved.ctxh-part`. In a folder without git every
