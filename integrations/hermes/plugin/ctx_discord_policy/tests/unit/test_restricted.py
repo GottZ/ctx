@@ -1297,6 +1297,7 @@ def test_a_gateway_json_with_settings_is_a_problem(world, text, ok):
 
 def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, monkeypatch):
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "default_config", dict)
     monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
 
@@ -1314,6 +1315,10 @@ def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, mo
     assert all("as Hermes loads it" in found[k].text for k in ("terminal.cwd", "mcp_servers.files.command"))
     monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     assert check(world).ok, check(world).problems
+    for defaults in ({"session_search": {"allow_cross_profile": True}}, None):          # (a Hermes with that setting; one that cannot say)
+        monkeypatch.setattr(hermes_api, "default_config", lambda defaults=defaults: defaults)
+        assert [f.path for f in check(world).findings] == ["session_search.allow_cross_profile"], defaults
+    monkeypatch.setattr(hermes_api, "default_config", dict)
     monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: None)
     assert any("cannot say how it loads" in p for p in check(world).problems)
 

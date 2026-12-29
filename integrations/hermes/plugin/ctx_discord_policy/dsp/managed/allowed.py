@@ -5,7 +5,8 @@ in it either reaches that turn or does not. Each dotted key path is in one of fo
 
 * **required**: the plugin writes the value when it prepares the profile (``desired.member_wish``) and the
   path must hold exactly that value; a list the plugin writes entry by entry (``agent.disabled_toolsets``: every
-  toolset Hermes could give a member's Discord turn but the plugin's) must hold at least those entries;
+  toolset Hermes could give a member's Discord turn but the plugin's) must hold at least those entries; one that not
+  every Hermes has (``Required.where_known``) may be missing where the running Hermes does not have it;
 * **allowed**: may be there; some rules refuse particular values (``context.engine`` other than Hermes'
   compressor, a Codex app-server runtime, a provider command);
 * **locked**: never allowed, not even by the operator (``member_profile_keys``): it runs host commands, sends
@@ -45,7 +46,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to d59eeca537cb).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to be67ceb3adc1).
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ import ast
 import math
 import re
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, Optional, Union
 
 from ..plain import NotText, plain_key
@@ -110,7 +112,8 @@ class Context:
     member's Discord turn but the plugin's; empty without Hermes, None where Hermes cannot say), and Hermes' own
     speech providers (``stt_providers``, ``tts_providers``: None where Hermes cannot say, then the plugin's reviewed
     lists alone count), Hermes' ``DEFAULT_CONFIG`` (``defaults``, for what an empty value at a deliberately
-    unclassified key leaves standing, :func:`_as_absent`; empty without Hermes, None where Hermes cannot say), and what
+    unclassified key leaves standing, :func:`_as_absent`, and for the settings not every Hermes has,
+    ``Required.where_known``; empty without Hermes, None where Hermes cannot say), and what
     says why the folder ``browser.user_data_dir`` names is refused (``browser_folder``: ``restricted.browser_folder_problem``
     for the profile's home; None: the folder is not looked at)."""
     workspace: Optional[str] = None
@@ -714,6 +717,15 @@ RULES += _rules(ALLOWED, _under("agent", "agent_cache api_max_retries auto_recov
 RULES += _rules(ALLOWED, _under("agent", "audio_input_mode video_input_mode"),
                 f"{_N}: whether the member's own audio and video attachments reach the model as media or as a note",
                 "agent/media_input.py:decide_media_input_mode; gateway/run_inbound_native_media.py")
+# Hermes main 208d79e96c (after 1.1.2): for a model of a ChatGPT login (provider openai-codex), whether an agent keeps one
+# WebSocket for its requests or sends each over HTTP, as before the key. Only false turns it off (agent/codex_headers.py:
+# codex_agent_flag); no value names an address, a file, a command or a tool. The socket goes to the address, and with the
+# headers and the login, the HTTP request has, only where that address is OpenAI's own, and each agent has one of its own
+# (agent/transports/codex_websocket.py:_handshake_key, CodexSocket); the text of a request is the same. So as
+# agent.codex_request_compression above, beside it in Hermes' defaults.
+RULES += _rules(ALLOWED, "agent.codex_websocket", f"{_N}: how requests to the provider of a ChatGPT login are carried",
+                "agent/transports/codex_websocket.py:_socket_stream,_handshake_key; agent/codex_headers.py:codex_agent_flag "
+                "(main be67ceb3adc1)")
 RULES += _rules(ALLOWED, "agent.system_prompt", "the operator's text for the member's system prompt",
                 "gateway/run_config_loaders.py:183-191,307-326")
 RULES += _rules(ALLOWED, "agent.coding_context", f"{_N} for auto, focus and off: Discord is no coding surface",
@@ -1090,6 +1102,9 @@ class Required:
     # A YAML list that holds at least these names: the plugin writes its entries one by one (``member_wish``), and
     # an entry the operator adds only narrows further. Not among :func:`required_values` (single values).
     at_least: bool = False
+    # Not every Hermes has the setting: it is written, and has to be there, only where the running Hermes' own defaults
+    # name it, or where Hermes cannot say them (:func:`asked_for`). What the file holds there has to be the value everywhere.
+    where_known: bool = False
 
 
 WORKSPACE = object()       # the profile's workspace path (Context.workspace)
@@ -1129,14 +1144,41 @@ REQUIRED_VALUES: dict[Path_, Required] = {
         "plugins installed there) and load the new code into the running gateway, so members' turns would run code "
         "no operator moved there, outside the order the upgrade notes give",
         "hermes_cli/plugins_cadence.py:122-130,385-390; hermes_cli/plugins_auto_update.py:95-114"),
+    # Hermes main 08aa349033 (after 1.1.2; lines at be67ceb3adc1). Hermes reads the setting in the file of the profile that
+    # searches and in that of the profile it names, before it opens the other one's sessions, and takes its absence as true
+    # (tools/session_search_tool.py:_allows_cross_profile, _resolve_profile_db). A member's turn has no session_search
+    # (agent.disabled_toolsets above; tests/contract/test_member_profile_reach.py pins it), and in the gateway Hermes keeps a
+    # search that runs for a profile but the default one to that profile's sessions (_cross_profile_reads_confined). So nothing
+    # of a member's turn hangs on it: it is asked for all the same, so that a member profile says itself that its sessions and
+    # those of the other profiles stay apart, whatever starts in it and whoever names it. Text is no answer, "false" neither:
+    # the plugin writes the value. A ${...} reference is none either.
+    ("session_search", "allow_cross_profile"): Required(
+        False, "Hermes' session search reads no other profile's sessions from the member profile, and none of the member "
+        "profile's from another; an apply writes it, and so does `hermes -p <profile> config set "
+        "session_search.allow_cross_profile false`",
+        "tools/session_search_tool.py:_allows_cross_profile,_resolve_profile_db", where_known=True),
 }
 
 
-def required_values(workspace: str) -> dict[str, Any]:
+def asked_for(path: Path_, spec: Required, defaults: Optional[Mapping[str, Any]]) -> bool:
+    """Whether the value has to be in a member profile of the running Hermes, whose own defaults are ``defaults`` (None: it
+    cannot say them): each one but a setting this Hermes does not have (``Required.where_known``)."""
+    node: Any = defaults
+    if not spec.where_known or node is None:
+        return True
+    for key in path:
+        if not isinstance(node, Mapping) or key not in node:
+            return False
+        node = node[key]
+    return True
+
+
+def required_values(workspace: str, defaults: Optional[Mapping[str, Any]] = MappingProxyType({})) -> dict[str, Any]:
     """The single values :data:`REQUIRED_VALUES` asks for, as dotted key -> value (what ``member_wish`` writes as
-    values; a list it writes entry by entry, ``at_least``, is not among them)."""
+    values; a list it writes entry by entry, ``at_least``, is not among them), on the Hermes whose own defaults are
+    ``defaults`` (:func:`asked_for`)."""
     return {dotted(path): (workspace if spec.value is WORKSPACE else _copy(spec.value))
-            for path, spec in REQUIRED_VALUES.items() if not spec.at_least}
+            for path, spec in REQUIRED_VALUES.items() if not spec.at_least and asked_for(path, spec, defaults)}
 
 
 def _copy(value: Any) -> Any:
@@ -1763,7 +1805,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
             found = _at_least(path, None, spec, context, False)
             if found is not None:
                 out.append(found)
-        elif path not in seen_required:
+        elif path not in seen_required and asked_for(path, spec, context.defaults):
             wanted = context.workspace if spec.value is WORKSPACE else spec.value
             out.append(Finding(dotted(path), REQUIRED,
                                f"{dotted(path)} is not set (the plugin sets it to {_shown(wanted)}): {spec.why}", path))

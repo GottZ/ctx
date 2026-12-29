@@ -244,7 +244,7 @@ def test_readme_names_every_key_the_plugin_writes():
     desired = Desired(operators=("1" * 18,), general_profile="members", caps=Capabilities(),
                       servers=(Server("2" * 18, "active", "members", member_roles=("3" * 18,)),))
     keys = set(default_wish(desired, {"2" * 18}).lists) | set(default_wish(desired, {"2" * 18}).scalars)
-    member = member_wish("members", "/srv/hermes/profiles/members", ["a-skill"])
+    member = member_wish("members", "/srv/hermes/profiles/members", ["a-skill"], defaults=None)      # every key it can write
     keys |= set(member.scalars) | set(member.lists) | set(owner_wish("owner").scalars) | {"profile_routes"}
     section = _readme_section("What the plugin writes into Hermes' configuration")
     for key in keys:
@@ -300,6 +300,7 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.25": changelog[changelog.index("## 4.2.25"):changelog.index("\n## ", changelog.index("## 4.2.25"))],
         "CHANGELOG 4.2.24": changelog[changelog.index("## 4.2.24"):changelog.index("\n## ", changelog.index("## 4.2.24"))],
         "CHANGELOG 4.2.23": changelog[changelog.index("## 4.2.23"):changelog.index("\n## ", changelog.index("## 4.2.23"))],
         "CHANGELOG 4.2.20": changelog[changelog.index("## 4.2.20"):changelog.index("\n## ", changelog.index("## 4.2.20"))],

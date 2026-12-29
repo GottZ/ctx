@@ -68,24 +68,138 @@ def _turn(requests, rng, turn_id: str):
 
 
 def test_which_answer_a_turn_can_have_is_what_the_rule_says(requests):
-    """By the texts as the model wrote them, or as the plugin was shown them."""
-    rng, found = random.Random(421), {True: 0, False: 0}
+    """By the texts as the model wrote them, or as the plugin was shown them. The white space of the answer says one thing: where two
+    pieces meet without any, whether Hermes put a new line between them."""
+    rng, found, bare = random.Random(421), {True: 0, False: 0}, 0
     for number in range(6000):
         told = _turn(requests, rng, f"t{number}")
         texts, pieces = ([text for text, _shown in some] for some in told)
         shown = [[shown for _text, shown in some if shown] for some in told]
         some = texts[rng.randrange(len(texts)):]
-        whole = hooks._joined(pieces)
-        for answer in (_visible(whole), "".join(map(_visible, some)), "".join(some), _visible("".join(some)), whole + "box-1",
+        whole, *plain = hooks._joined(pieces)
+        for answer in (_visible(whole), *map(_visible, plain), "".join(map(_visible, some)), "".join(some), _visible("".join(some)), whole + "box-1",
                        "".join(map(hooks._without_thoughts, some)), "".join(rng.choices(PARTS, k=3))):
             said = requests.gave(f"t{number}", answer)
             assert (said is not None) == any(gave_rule.gave(*these, answer, CLEANERS) for these in ((texts, pieces), shown)), \
                 (told, answer)
             assert said is None or said.split() and "".join(said.split()) == "".join(answer.split()), (said, answer)
-            assert said == requests.gave(f"t{number}", "\u2003".join(answer)), (said, answer)      # (its white space says nothing)
+            spread = requests.gave(f"t{number}", "\u2003".join(answer))      # (white space everywhere: a new line where they meet)
+            if said != spread:
+                assert said.replace("\n", "") == spread.replace("\n", "") and said.count("\n") < spread.count("\n"), (said, spread)
+                bare += 1
             found[said is not None] += 1
-        assert requests.gave(f"t{number}", _visible(whole)) == (_visible(whole).strip() or None), (texts, pieces)   # Hermes' goes out
-    assert min(found.values()) > 3000, found
+        for text in (whole, *plain):                                                      # Hermes' goes out as it is
+            assert requests.gave(f"t{number}", _visible(text)) == (_visible(text).strip() or None), (texts, pieces)
+    assert min(found.values()) > 3000 and bare > 300, (found, bare)
+
+
+@pytest.mark.parametrize("seams", [("\n", "\n"), ("", ""), ("\n", ""), ("", "\n")], ids=repr)
+@pytest.mark.parametrize("beside_a_tool", [False, True])
+def test_two_pieces_without_white_space_meet_as_in_the_answer(requests, seams, beside_a_tool):
+    """With a new line, or as one word, each place for itself (Hermes main 0120fc2c4f and 47bea3ee9c: some with one, some without). Nothing
+    else of the answer's white space goes out, and no other text. Red on 4.2.24: a new line at every place."""
+    pieces = ("The  wi", "nd blew ha", "rd. \n It rained.")
+    for number, piece in enumerate(pieces[:-1]):
+        _cut_off(requests, number, piece)
+    if beside_a_tool:
+        requests.went_out("t", "8", True)
+        requests.came_back("t", "I look it up.", "8")
+    requests.went_out("t", "9", True)
+    requests.came_back("t", pieces[-1], "9")
+    reads = pieces[0] + seams[0] + pieces[1] + seams[1] + pieces[2]
+    assert requests.gave("t", reads) == reads
+    assert requests.gave("t", reads.replace("  ", "\u2003").replace(" \n ", "\n\n")) == reads
+    assert requests.gave("t", "".join(reads.split())) == "".join(pieces)
+    assert requests.gave("t", "\u2003".join("".join(reads.split()))) == "\n".join(pieces)
+    assert requests.gave("t", reads + "x") is None
+
+
+TOLD = "It was a dark night and nobody was there to look."                # more than Hermes takes for a text sent again
+
+
+@pytest.mark.parametrize("told", [True, False])
+@pytest.mark.parametrize("seam", ["\n", ""], ids=repr)
+@pytest.mark.parametrize("again", [TOLD[-32:], TOLD, TOLD[-31:]], ids=["32", "all", "31"])
+def test_what_a_piece_repeats_of_the_text_in_front_of_it_may_be_left_out(requests, again, seam, told):
+    """Hermes leaves it out where the model did not go on at the place it was cut off, from 32 characters on; the answer says whether
+    it did. Red on 4.2.24: such an answer was held back."""
+    requests.went_out("t", "0", True, 0)
+    if told:                                                                     # what the stream ended with; none that broke
+        requests.wrote("t", 0, TOLD)
+    requests.came_back("t", TOLD)
+    requests.went_out("t", "9", True)
+    requests.came_back("t", again + "A dog  barked.", "9")
+    both, once = TOLD + seam + again + "A dog  barked.", TOLD + seam + "A dog  barked."
+    assert requests.gave("t", both) == both
+    assert requests.gave("t", once) == (once if len(again) >= 32 else None)
+    assert requests.gave("t", TOLD + again[1:] + "A dog barked.") is None and requests.gave("t", once[1:]) is None
+
+
+def test_a_text_said_twice_stays_twice_where_hermes_keeps_both_also_behind_a_thought_over_two_pieces(requests):
+    for number, piece in enumerate(("A <think>da", "rk</think>" + TOLD)):
+        _cut_off(requests, number, piece)
+    requests.went_out("t", "9", True)
+    requests.came_back("t", TOLD + " A dog barked.", "9")
+    for reads in (f"A {TOLD}\n{TOLD} A dog barked.", f"A {TOLD} A dog barked."):
+        assert requests.gave("t", reads) == reads
+
+
+@pytest.mark.parametrize("repeats", [1, 2, 4])
+def test_what_is_left_out_is_the_most_a_piece_repeats_of_the_text_in_front_of_it(monkeypatch, repeats):
+    """Beside the rule written down plainly, for texts that repeat themselves."""
+    monkeypatch.setattr(hooks, "REPEATS", repeats)
+    rng, left_out = random.Random(964), 0
+    for _ in range(3000):
+        pieces, before = ["".join(rng.choices("aab", k=rng.randint(0, 9))) for _ in range(rng.randint(1, 4))], ""
+        for piece, kept in zip(pieces, hooks._once(pieces), strict=True):
+            most = max((n for n in range(repeats, len(piece) + 1) if before.endswith(piece[:n])), default=0)
+            assert kept == piece[most:], (pieces, before)
+            before, left_out = before + kept, left_out + most
+    assert left_out > 1000
+
+
+def test_the_look_for_a_repeated_text_reads_each_piece_once():
+    """Counted, not timed: the characters looked at, for texts that nearly repeat everywhere."""
+    looked = []
+
+    class Text(str):
+        def __eq__(self, other):
+            looked.append(1)
+            return str.__eq__(self, other)
+
+        def __ne__(self, other):
+            return not self == other
+
+        __hash__ = str.__hash__
+
+    class Piece(str):
+        def __getitem__(self, at):
+            return Piece(str.__getitem__(self, at))
+
+        def __iter__(self):
+            return map(Text, str.__iter__(self))
+
+        def __add__(self, other):
+            return Piece(str.__add__(self, other))
+
+        def __radd__(self, other):
+            return Piece(other + str(self))
+
+    counted = []
+    for size in (400, 1600):
+        looked.clear()
+        assert [len(piece) for piece in hooks._once([Piece(("a" * 33 + "b") * size), Piece("a" * 33 * size)])] == [34 * size, 33 * size]
+        counted.append(len(looked))
+    assert counted[1] <= 4.2 * counted[0] and counted[0] <= 6 * 34 * 400, counted
+
+
+@pytest.mark.parametrize("seam, reads", [("\n", "The wi"), ("", "The wind blew.")], ids=repr)
+def test_an_opening_tag_where_two_pieces_meet_is_read_as_in_the_answer(requests, seam, reads):
+    """One that begins a line and is never closed hides what follows it, and one in a line does not."""
+    _cut_off(requests, 0, "The wi")
+    requests.went_out("t", "9", True)
+    requests.came_back("t", "<think>nd blew.", "9")
+    assert _visible(f"The wi{seam}<think>nd blew.") == reads and requests.gave("t", reads) == reads
 
 
 def test_a_text_beside_a_tool_call_between_the_pieces_of_an_answer_does_not_hold_it_back(requests):

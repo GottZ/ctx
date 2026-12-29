@@ -512,11 +512,11 @@ def test_a_same_profile_rewrite_lets_no_one_in_before_the_restart_and_keeps_memb
 
 def test_the_discord_pages_name_every_key_the_plugin_writes_into_a_member_profile(tmp_path):
     """``/policy`` shows what the plugin sets in a member profile (``MEMBER_PROFILE_ENTRIES``): every key of the
-    configuration manager's wish for it, no other."""
+    configuration manager's wish for it, no other, on a Hermes that has every setting the plugin asks for."""
     from dsp.managed.desired import member_wish
     from dsp.ui import managed_view
 
-    wish = member_wish("members", tmp_path / "members", ["a-skill"])
+    wish = member_wish("members", tmp_path / "members", ["a-skill"], defaults={"session_search": {"allow_cross_profile": True}})
     named = [entry.split(":", 1)[0] for entry in managed_view.MEMBER_PROFILE_ENTRIES]
     assert sorted(named) == sorted(set(wish.scalars) | set(wish.lists)), named
 

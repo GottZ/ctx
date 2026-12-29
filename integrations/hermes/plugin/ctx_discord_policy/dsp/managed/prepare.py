@@ -58,7 +58,8 @@ def _wish(profile: str, home: Path, doc: Any, entry: dict) -> FileWish:
     off = toolsets_to_disable(home, plain)
     if off is None:
         off = frozenset(((entry.get("lists") or {}).get(TOOLSETS_OFF_KEY) or {}).get("added") or ())
-    return member_wish(profile, home, hermes_api.skill_names(home) or (), off, plugins_off(home, entry))
+    return member_wish(profile, home, hermes_api.skill_names(home) or (), off, plugins_off(home, entry),
+                       hermes_api.default_config())
 
 
 def plugins_off(home: Path, entry: dict) -> frozenset[str]:

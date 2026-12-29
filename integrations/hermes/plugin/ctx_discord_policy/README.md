@@ -47,8 +47,9 @@ which are those of every profile of the Hermes root, and from no other folder of
 turns Hermes' built-in memory off there (`MEMORY.md` and `USER.md` stay out of members' system prompt), turns off
 Hermes' notices about the provider account in members' chats (`display.credits_notices`) and disables every skill of
 the profile (`skills.disabled`, and again for Discord: a member who types `/<skill>` or a skill bundle's `/<name>`
-would load it). It routes members only to a profile that passes the member-profile check below, and asks Hermes' own
-toolset resolver what a turn there would get.
+would load it). Where Hermes has the setting it also keeps Hermes' session search to the profile's own sessions
+(`session_search.allow_cross_profile: false`). It routes members only to a profile that passes the member-profile check below, and asks
+Hermes' own toolset resolver what a turn there would get.
 
 Members' text and images go to the model endpoints the member profile configures: its model, its `auxiliary.*`
 tasks (compression, vision and the like) and its fallback providers. That is the provider access the profile is
@@ -113,7 +114,10 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `skills.config` itself, the speech providers' blocks): Hermes reads a switch such as `voice.grok_live.discord` with
   `bool()` or its truthy-value test, so `{enabled: false}` there is on, and the keys of a mapping where it expects a
   list, a command or a skill's variable can be what it runs or puts into the turn;
-- **the values the plugin writes are there** (above), and nothing allows them away;
+- **the values the plugin writes are there** (above), and nothing allows them away. One of them,
+  `session_search.allow_cross_profile: false`, is asked for only where the running Hermes has that setting (its main branch since
+  2026-12-28): after an update to such a Hermes the profile fails until the next Apply has written it, or you have
+  (`hermes -p <profile> config set session_search.allow_cross_profile false`, also before the update);
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each. An empty value
   (`null`, `""`, `[]`, `{}`) counts there like any other: Hermes puts it in place of the key's default (it ignores only
@@ -491,6 +495,7 @@ operator action runs.
 | | `memory.memory_enabled: false`, `memory.user_profile_enabled: false` | the profile's `MEMORY.md` and `USER.md` stay out of members' system prompt |
 | | `display.credits_notices: false` | Hermes' notices about the provider account (with a Nous provider: credits used of the cap, a spent grant, depletion) are not sent into members' chats |
 | | `plugins.auto_apply: false` | Hermes does not update the profile's plugins by itself: without the key, Hermes 1.0.4 and newer apply each update the gateway's daily check finds for the profile and load the new code into the running gateway. Update the member profile's plugins yourself (`hermes -p <profile> plugins update ctx_discord_policy`, in the order the upgrade notes give) |
+| | `session_search.allow_cross_profile: false` | only where Hermes has the setting (its main branch since 2026-12-28): its session search reads no other profile's sessions from the member profile, and none of the member profile's from another, your own profile included. Members' turns have no session search either way |
 | | `skills.disabled`, `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` or a skill bundle's `/<name>` would load it; only the first list stops Hermes' own skill `hermes-agent`) |
 | | `agent.disabled_toolsets` | every toolset Hermes could give a member's Discord turn but the plugin's own: the toolsets Hermes knows and what its resolver adds for the profile (`x_search` with xAI credentials, other plugins' toolsets, newly shipped ones), computed anew on every apply; your own entries stay |
 | | `plugins.disabled` | every plugin Hermes' default installer put into the profile that is not a quiet platform plugin (since Hermes 1.0.0 the Google model provider `google` and Hermes Mobile `hermes-mobile-app-connector`, which a new profile gets installed and enabled): Hermes' disable wins over `plugins.enabled`, so none of their code runs for members' turns. Hermes keeps them in `plugins.enabled` and `hermes doctor` notes that both lists name them: in a member profile, do not follow its advice to enable them. A member profile whose model runs through `google` (Gemini since Hermes 1.0.0) then gets no answer from it: give member profiles another provider. Your own entries stay |
@@ -1661,7 +1666,9 @@ Tested on Linux only.
   running gateway). The answer has to be, word for word, what the model said to one of the requests, or the pieces of a
   long one, and goes out as that text came back, new lines and indentation included (where two pieces of a long one meet the
   plugin has them from `on_stream_end`: with a provider that does not stream, or with `model.streaming: false`, one new line
-  stands there, or the white space the second one begins with); otherwise the member gets a note to
+  stands there, or the white space the second one begins with; where the model wrote none, the two meet as in Hermes' answer,
+  with one new line or with nothing in between, and a text the second one repeats from the end of the first stands there once
+  where it does so in Hermes' answer); otherwise the member gets a note to
   try again ("This answer could not be completed. ..."), and the log says why. The note comes instead of
   - the summary at the end of a turn that used up its rounds (`agent.max_turns`),
   - every answer of a mixture of agents,
