@@ -17,6 +17,8 @@ restart the gateway, then apply.
   `discord.history_backfill` in your default profile. `check-profile` names such a number as a finding; until now the apply left it, and
   the profile went on failing. The settings page stores a switch of the plugin over a number too. A number you put in the place of a
   switch the plugin wrote is yours: it stays when the plugin takes its entries back, and the run says so.
+- When somebody changed or removed one of the plugin's routes in `config.yaml` and an apply writes it again, the profile it leads to
+  counts as one that serves members until the gateway restarts, also when you choose another profile for them meanwhile.
 
 ### Changed
 
@@ -26,7 +28,7 @@ restart the gateway, then apply.
   and turning more off is never wrong in a member profile. The skills an apply turned off (`skills.disabled`) stay off in the same
   way while Hermes cannot list the skills of the profile. `release` and `uninstall` take all of it out, as before.
 - The finding for `session_search.allow_cross_profile` says what an apply does there on the running Hermes: it writes the line where Hermes
-  has the setting; where Hermes does not have it, it leaves what stands there unless an earlier apply wrote it. A finding for a missing
+  has the setting; where Hermes does not have it, it leaves what stands there unless an earlier apply wrote it (a line you had set yourself is yours). A finding for a missing
   value below something that is no block of settings (`memory: off`) says that an apply does not replace that.
 - The finding for a FIFO, a device or a folder in the place of a file of the profile's home, and the one for a folder the check cannot
   list, say only what the check does: it takes only regular files there.

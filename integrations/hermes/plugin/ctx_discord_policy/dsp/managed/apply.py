@@ -828,7 +828,7 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
             # Members' routes this write replaces or takes out: their former targets count as routed
             # (manage.serves_members) from now on, without a time while the route may still stand in the file (the
             # write fails, or the process ends before it is done), through a retry, until a run's write is done.
-            work["retired"] = list(work.get("retired") or ()) + retired_targets(led, default.routes, None)
+            work["retired"] = list(work.get("retired") or ()) + retired_targets(led, default.routes, None, changed_routes)
         ledger_mod.prune(work)
         intent = ledger_mod.intent(led, work)
         ledger_mod.save(data_dir, intent)

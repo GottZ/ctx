@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import hermes_api
+from ..plain import same
 from .desired import (PLUGINS_OFF_KEY, SKILLS_DISABLED_KEY, SKILLS_OFF_KEY, TOOLSETS_OFF_KEY, FileWish,
                       member_wish)
 from .reconcile import Change, reconcile
@@ -66,8 +67,10 @@ def _wish(profile: str, home: Path, doc: Any, entry: dict) -> FileWish:
     skills = hermes_api.skill_names(home)
     if skills is None:
         skills = before(SKILLS_DISABLED_KEY) | before(SKILLS_OFF_KEY)
-    return member_wish(profile, home, skills, off, plugins_off(home, entry),
-                       hermes_api.default_config(), entry.get("scalars") or {})
+    # a value that stood there when the plugin first came by is the operator's: no apply wrote it
+    written = [key for key, record in (entry.get("scalars") or {}).items()
+               if not same(record.get("previous"), {"present": True, "value": record.get("written")})]
+    return member_wish(profile, home, skills, off, plugins_off(home, entry), hermes_api.default_config(), written)
 
 
 def plugins_off(home: Path, entry: dict) -> frozenset[str]:
