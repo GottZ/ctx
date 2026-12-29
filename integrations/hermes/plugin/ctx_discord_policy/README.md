@@ -117,7 +117,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
 - **the values the plugin writes are there** (above), and nothing allows them away. One of them,
   `session_search.allow_cross_profile: false`, is asked for only where the running Hermes has that setting (its main branch since
   2026-12-28): after an update to such a Hermes the profile fails until the next Apply has written it, or you have
-  (`hermes -p <profile> config set session_search.allow_cross_profile false`, also before the update);
+  (`hermes -p <profile> config set session_search.allow_cross_profile false`, also before the update). The line an Apply wrote stays
+  when an older Hermes runs again; what somebody else wrote there an Apply on such a Hermes leaves as it is;
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each. An empty value
   (`null`, `""`, `[]`, `{}`) counts there like any other: Hermes puts it in place of the key's default (it ignores only
@@ -172,8 +173,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
 - **every file of its home that the check has Hermes read is a regular file, and the home is one Hermes reads in
   bounded time** (`config.yaml`, `.env`, `.op.env`, `SOUL.md`, `.managed`, `auth.json`, `gateway.json`,
   `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, the files under `skills/`, Hermes' copies of
-  `config.yaml` it compares the file with, the locks `auth.lock` and `config.yaml.lock`): Hermes opens them without looking at what they
-  are, and a FIFO there would stall its reading and the check with it, which runs before members' turns. Hermes also
+  `config.yaml` it compares the file with, the locks `auth.lock` and `config.yaml.lock`): the check runs before members' turns, so
+  it takes only regular files there and has Hermes read nothing of the home while a FIFO, a device or a folder is in the place of
+  one: reading that could fail or wait without end. Hermes
   walks its skill folders with links followed, reads those files whole and parses their YAML (its loader, written in
   C, ends the whole process on a document nested about 50 000 deep on Python 3.11 to 3.13) and expands YAML aliases,
   each without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a
@@ -497,7 +499,7 @@ operator action runs.
 | | `plugins.auto_apply: false` | Hermes does not update the profile's plugins by itself: without the key, Hermes 1.0.4 and newer apply each update the gateway's daily check finds for the profile and load the new code into the running gateway. Update the member profile's plugins yourself (`hermes -p <profile> plugins update ctx_discord_policy`, in the order the upgrade notes give) |
 | | `session_search.allow_cross_profile: false` | only where Hermes has the setting (its main branch since 2026-12-28): its session search reads no other profile's sessions from the member profile, and none of the member profile's from another, your own profile included. Members' turns have no session search either way |
 | | `skills.disabled`, `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` or a skill bundle's `/<name>` would load it; only the first list stops Hermes' own skill `hermes-agent`) |
-| | `agent.disabled_toolsets` | every toolset Hermes could give a member's Discord turn but the plugin's own: the toolsets Hermes knows and what its resolver adds for the profile (`x_search` with xAI credentials, other plugins' toolsets, newly shipped ones), computed anew on every apply; your own entries stay |
+| | `agent.disabled_toolsets` | every toolset Hermes could give a member's Discord turn but the plugin's own: the toolsets Hermes knows and what its resolver adds for the profile (`x_search` with xAI credentials, other plugins' toolsets, newly shipped ones), computed anew on every apply; an entry stays, also when an older Hermes runs that does not know the toolset, and so do your own |
 | | `plugins.disabled` | every plugin Hermes' default installer put into the profile that is not a quiet platform plugin (since Hermes 1.0.0 the Google model provider `google` and Hermes Mobile `hermes-mobile-app-connector`, which a new profile gets installed and enabled): Hermes' disable wins over `plugins.enabled`, so none of their code runs for members' turns. Hermes keeps them in `plugins.enabled` and `hermes doctor` notes that both lists name them: in a member profile, do not follow its advice to enable them. A member profile whose model runs through `google` (Gemini since Hermes 1.0.0) then gets no answer from it: give member profiles another provider. Your own entries stay |
 | member profile home | the folder `ctx_discord_policy/workspace` with an empty git repository | created before the `config.yaml` that names it, given back by `release` while it is unchanged; Hermes looks for the nearest git repository upwards from there, so a repository your Hermes home lies in stays out of members' turns |
 | operators' profile `config.yaml` | `approvals.approvers: []` | for a profile you choose for your own turns in a server (whole profile, as above) |
@@ -1656,11 +1658,10 @@ Tested on Linux only.
   Hermes' core-override lint finds nothing. A hook that fails blocks (`pre_tool_call`), drops
   (`pre_gateway_dispatch`) or withholds the answer (`transform_llm_output`); a failing `pre_llm_call` leaves the
   turn without the plugin's context.
-- **Your machines are not told to members.** Since 1.0.5 Hermes writes the SSH machines you opened to the agent into the
-  system prompt of every profile, whether its turns have a tool for them or not, with what it knows about them and your note. A
-  member's turn has no such tool and cannot reach them; the loaded plugin also takes that section, and the one about the computer
-  you use Hermes Desktop on, out of the system text of each request a member's turn sends to the model (`llm_request`, Hermes' own
-  middleware for plugins). A section goes up to the next heading or the end of its list. While a machine is opened, every other
+- **Your machines are not told to members.** A member's turn has no tool for the SSH machines you opened to the agent and cannot
+  reach them; the loaded plugin also takes the section that lists them, with everything said about them there, and the one about the
+  computer you use Hermes Desktop on, out of the system text of each request a member's turn sends to the model (`llm_request`,
+  Hermes' own middleware for plugins). A section goes up to the next heading or the end of its list. While a machine is opened, every other
   paragraph that names it by your note, by its user and host or by two different names goes as well, also one of the profile's own
   `SOUL.md` (the log says so once), and so does a text of the profile under one of the headings `## Connected machines` and
   `## User's computer`. While none is opened, the profile's own texts stay. The kind of system the gateway runs on and the paths

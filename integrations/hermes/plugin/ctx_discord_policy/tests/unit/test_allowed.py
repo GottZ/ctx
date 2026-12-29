@@ -806,11 +806,44 @@ def test_where_hermes_does_not_have_the_setting_nothing_is_asked_and_the_value_m
         assert paths(_searches({"allow_cross_profile": value}, defaults, unlocked)) == [(SEARCH, REQUIRED)], value
 
 
+@pytest.mark.parametrize("defaults", [*HAS_IT, None, *HAS_IT_NOT], ids=repr)
+def test_the_finding_says_what_an_apply_does_there_on_the_running_hermes(defaults):
+    """Red on 4.2.25: "an apply writes it" on every Hermes, also where it leaves the line alone, and where something that is no
+    block of settings stands above the line, which an apply does not replace."""
+    by_hand = f"`hermes -p <profile> config set {SEARCH} false`"
+    has_it = defaults is None or defaults in HAS_IT
+    for value in (True, 0, "false", None):
+        (found,) = _searches({"allow_cross_profile": value}, defaults)
+        assert found.text.endswith(f"; an apply writes it, and so does {by_hand}" if has_it else
+                                   "; the running Hermes does not have this setting, so an apply leaves it as it is, unless an "
+                                   f"earlier one wrote it: take the line out, or set it with {by_hand}"), found.text
+    block, there = " (not while session_search is no block of settings: an apply does not replace it, so take it out first)", []
+    for section in (False, 0, 7, "", "off", [], ["a"]):
+        found = {f.path: f.text for f in _searches(section, defaults)}
+        there.append(SEARCH in found)
+        assert "session_search" in found and (not has_it or found[SEARCH].endswith(by_hand + block)), (section, found)
+    assert set(there) == {has_it}
+    assert not any("not while" in f.text for section in (None, {}) for f in _searches(section, defaults))
+    assert "apply" not in allowed.why(SEARCH, REQUIRED)            # the configuration as Hermes loads it: an apply wrote the file
+
+
+@pytest.mark.parametrize("path", [p for p in allowed.REQUIRED_VALUES], ids=".".join)
+def test_no_finding_promises_a_value_below_something_an_apply_does_not_replace(path):
+    config = {**base(hermes=None), path[0]: "a text"}
+    context = Context(workspace=WS, toolsets_off=frozenset({"web"}), defaults=None)
+    found = {f.keys: f.text for f in findings(config, context=context)}
+    assert f"(not while {path[0]} is no block of settings: an apply does not replace it" in found[path], found
+    assert sum("not while" in text for text in found.values()) == sum(p[0] == path[0] for p in allowed.REQUIRED_VALUES)
+
+
 def test_the_plugin_writes_the_setting_only_where_hermes_has_it():
     for defaults in (*HAS_IT, None):
         assert allowed.required_values(WS, defaults) == {**allowed.required_values(WS), SEARCH: False}, defaults
     for defaults in HAS_IT_NOT:
         assert allowed.required_values(WS, defaults) == allowed.required_values(WS) and SEARCH not in allowed.required_values(WS)
+        # what the plugin wrote before it writes on any Hermes; what somebody else wrote there makes no difference
+        assert allowed.required_values(WS, defaults, {SEARCH: {}, "model.default": {}}) == {**allowed.required_values(WS), SEARCH: False}
+        assert allowed.required_values(WS, defaults, ["session_search"]) == allowed.required_values(WS)
     known = [path for path, spec in allowed.REQUIRED_VALUES.items() if spec.where_known]
     assert known == [("session_search", "allow_cross_profile")]                  # every other value is asked for on every Hermes
     assert "set by the plugin" in allowed.unlock_problem(SEARCH)

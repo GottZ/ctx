@@ -994,6 +994,22 @@ def test_skills_that_cannot_be_listed_are_a_problem_where_hermes_is_there(world,
     assert any("cannot list the profile's skills" in p for p in result.problems), result.problems
 
 
+def test_the_skills_stay_off_while_hermes_cannot_list_them(world, skills):
+    """Red on 4.2.25: the apply took every name of its own out, and the check refused the profile also once Hermes could list the
+    skills again."""
+    config = world.read("members")
+    world.write("members", {**config, "skills": {"disabled": ["mine"]}})
+    apply(desired(), root=world.root, now=world.now)
+    names, skills["names"] = skills["names"], None
+    assert apply(desired(), root=world.root, now=world.now).changes == []
+    assert world.read("members")["skills"]["disabled"] == ["mine", "deploy", "notes"]
+    skills["names"] = names
+    assert check(world).ok, check(world).problems
+    skills["names"] = frozenset({"notes"})                                       # one was taken out of the profile
+    apply(desired(), root=world.root, now=world.now)
+    assert world.read("members")["skills"] == {"disabled": ["mine", "notes"], "platform_disabled": {"discord": ["notes"]}}
+
+
 def test_apply_disables_every_skill_and_release_takes_back_only_its_own(world, skills):
     world.make_profile("fresh", {"model": {"default": "m"}, "skills": {"platform_disabled": {"discord": ["mine"]}}},
                        plugin=True)
@@ -1094,6 +1110,19 @@ def test_a_toolset_hermes_brings_after_the_profile_was_prepared_fails_until_the_
     assert "Hermes resolves these Discord toolsets for the profile: other_plugin" in check(world).problems
     apply(desired(), root=world.root, now=world.now)
     assert {"fresh_toolset", "other_plugin"} <= set(_off(world)) and check(world).ok
+
+
+def test_a_toolset_stays_off_when_an_older_hermes_runs_again_that_does_not_know_it(world, monkeypatch):
+    """The profile is still right for the newer Hermes. Red on 4.2.25: the apply took the name out, and the check refused the
+    profile after the next update."""
+    state = _hermes(monkeypatch)
+    state["known"].add("fresh_toolset")
+    _admit(world)
+    state["known"].discard("fresh_toolset")                               # the way back
+    assert apply(desired(), root=world.root, now=world.now).changes == [] and check(world).ok
+    assert "fresh_toolset" in _off(world)
+    state["known"].add("fresh_toolset")                                   # the update again, no apply yet
+    assert check(world).ok, check(world).problems
 
 
 def test_the_operators_entries_stay_and_release_gives_back_only_the_plugins(world, monkeypatch):
@@ -2055,9 +2084,10 @@ def test_a_file_hermes_left_core_reading_opens_that_is_no_regular_file_is_a_find
     make(home / "auth.json")
     _left_core_module(monkeypatch)
     problems = restricted.left_core_problems(home)
-    assert problems == [f"{home / 'auth.json'} is {what}, not a regular file: Hermes opens it when it reads the "
-                        "profile's home for the features that left its core, and a FIFO there stalls that reading, "
-                        "so the profile cannot be checked; make it a regular file or remove it"], problems
+    assert problems == [f"{home / 'auth.json'} is {what}, not a regular file: the check takes only regular files there, as "
+                        "reading anything else can fail or wait without end, and has Hermes read nothing of the profile's home "
+                        "for the features that left its core while it is there, so the profile cannot be checked; make it a "
+                        "regular file or remove it"], problems
 
 
 def test_a_folder_of_saved_logins_the_check_cannot_list_is_a_finding(monkeypatch, tmp_path):
@@ -2075,10 +2105,10 @@ def test_a_folder_of_saved_logins_the_check_cannot_list_is_a_finding(monkeypatch
     monkeypatch.setattr(os, "scandir", scandir)
     _left_core_module(monkeypatch)
     problems = restricted.left_core_problems(home)
-    assert problems == [f"{home / 'weixin' / 'accounts'} is a folder the check cannot list: Hermes opens a file in it "
-                        "by its name when it reads the profile's home for the features that left its core, and a FIFO "
-                        "there would stall that reading, so the profile cannot be checked; let the gateway's user list "
-                        "the folder, or remove it"], problems
+    assert problems == [f"{home / 'weixin' / 'accounts'} is a folder the check cannot list: the check cannot see "
+                        "what kind of files are in it, and has Hermes read nothing of the profile's home for the features that "
+                        "left its core until it can, so the profile cannot be checked; let the gateway's user list the folder, "
+                        "or remove it"], problems
     assert [what for _p, what in hermes_api.home_unreadable(home)] == [hermes_api.UNLISTED]
 
 
@@ -2212,8 +2242,9 @@ def test_a_file_of_the_member_home_hermes_would_open_that_is_a_fifo_ends_the_che
     monkeypatch.setattr(hermes_api, "skill_names", lambda *a, **k: asked.append("skills"))
     result = check(world)
     assert asked == [] and result.problems == (
-        f"{path} is a FIFO, not a regular file: Hermes opens it when it reads the profile's home, and a FIFO there "
-        "stalls that reading, so the profile cannot be checked; make it a regular file or remove it",), result.problems
+        f"{path} is a FIFO, not a regular file: the check takes only regular files there, as reading anything else can fail or "
+        "wait without end, and has Hermes read nothing of the profile's home while it is there, so the profile cannot be "
+        "checked; make it a regular file or remove it",), result.problems
     report = apply(desired(), root=world.root, now=world.now, dry_run=True)
     assert asked == [] and not report.checks["members"].ok and GUILD in report.pending, report.problems
     assert any(f"{path} is a FIFO" in p for p in report.problems), report.problems

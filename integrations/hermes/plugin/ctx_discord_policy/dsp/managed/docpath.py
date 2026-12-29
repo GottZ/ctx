@@ -25,6 +25,8 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Optional
 
+from ..plain import same
+
 Path_ = tuple[str, ...]
 
 ROOT_OR_GATEWAY = frozenset({"multiplex_profiles", "profile_routes"})
@@ -180,8 +182,8 @@ def merged(current: list[str], remove: Iterable[str], add: Iterable[str]) -> lis
 
 
 def same_value(a: Any, b: Any) -> bool:
-    """Equality of plain values (ruamel scalars and containers compared as plain data)."""
-    return _plain(a) == _plain(b)
+    """Equality of plain values (ruamel scalars and containers compared as plain data; ``0`` is not ``false``)."""
+    return same(_plain(a), _plain(b))
 
 
 def _plain(value: Any) -> Any:

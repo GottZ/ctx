@@ -549,9 +549,9 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
     (``hermes_api.shown``: a file name that is no UTF-8)."""
     shown = hermes_api.shown(path)
     if what == hermes_api.UNLISTED:
-        return (f"{shown} is {what}: Hermes opens a file in it by its name when it reads the profile's home{reading}, "
-                "and a FIFO there would stall that reading, so the profile cannot be checked; let the gateway's user "
-                "list the folder, or remove it")
+        return (f"{shown} is {what}: the check cannot see what kind of files are in it, and has Hermes read nothing of the "
+                f"profile's home{reading} until it can, so the profile cannot be checked; let the gateway's user list the "
+                "folder, or remove it")
     if what == hermes_api.TOO_MANY:
         return (f"{shown} holds more entries than the check looks at (more than {hermes_api.HOME_ENTRIES} with links "
                 "followed, together with plugins/ and weixin/accounts/ of the home): Hermes' skill finder and the check "
@@ -595,8 +595,9 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
         return (f"{shown} starts with more than one byte order mark: Hermes' readers drop one, two or none of them and "
                 f"read the file two ways when they read the profile's home{reading}, so the profile cannot be checked; "
                 + _remedy(path, "save it as UTF-8 with one byte order mark at most"))
-    return (f"{shown} is {what}, not a regular file: Hermes opens it when it reads the profile's home{reading}, and a "
-            "FIFO there stalls that reading, so the profile cannot be checked; make it a regular file or remove it")
+    return (f"{shown} is {what}, not a regular file: the check takes only regular files there, as reading anything else can "
+            f"fail or wait without end, and has Hermes read nothing of the profile's home{reading} while it is there, so the "
+            "profile cannot be checked; make it a regular file or remove it")
 
 
 LOADED_NOTE = (" (in the configuration as Hermes loads it: the administrator's managed overlay or an expanded ${...} "
