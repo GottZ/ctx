@@ -1277,11 +1277,17 @@ func TestVerifyLinks(t *testing.T) {
 	})
 	// A file of line feeds alone has as many lines as bytes. It is read as a
 	// stream, without a slice or a map slot per line, so what the check of the
-	// file allocates does not grow with the number of lines. Two sizes are
-	// compared with each other, not with a clock or a fixed amount: half a byte
-	// per line is less than any slot, and less than the file itself.
+	// file allocates does not grow with the number of lines, and the time it
+	// computes grows with that number and not with its square. Two sizes are
+	// compared with each other, not with a clock or a fixed amount. Half a byte
+	// per line is less than any slot, and less than the file itself. For 32
+	// times the lines the computing time grows at most about 32 times, and
+	// many hundred times when a line loops over the lines before it: the bound
+	// of 5 times 32 is far from both.
 	t.Run("line_feeds_only", func(t *testing.T) {
-		allocated := func(n int) uint64 {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		measured := func(n int) (allocated uint64, cpu int64, counted bool) {
 			t.Helper()
 			lines := strings.Repeat("\n", n)
 			dir := t.TempDir()
@@ -1289,9 +1295,11 @@ func TestVerifyLinks(t *testing.T) {
 			fsys, man := os.DirFS(dir), Manifest{LinksSHA256: sha(lines)}
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
+			start, _ := threadCPU(t)
 			// The links alone: the rest of a pack is the same for both sizes,
 			// and verifyDir's guard is for an entry that blocks.
 			_, findings, err := validateLinks(fsys, man, packLayout{links: true}, nil, Limits{})
+			end, counted := threadCPU(t)
 			runtime.ReadMemStats(&after)
 			if err != nil {
 				t.Fatal(err)
@@ -1303,10 +1311,16 @@ func TestVerifyLinks(t *testing.T) {
 			if last := findings[len(findings)-1].Detail; !strings.HasPrefix(last, want) {
 				t.Fatalf("last finding = %q, want %q", last, want)
 			}
-			return after.TotalAlloc - before.TotalAlloc
+			return after.TotalAlloc - before.TotalAlloc, end - start, counted
 		}
-		const few, many = 1 << 10, 1 << 18
-		base, grown := allocated(few), allocated(many)
+		const few, more, many = 1 << 10, 1 << 15, 1 << 18
+		base, short, _ := measured(few)
+		// The time first, and at a size at which the loop it is to find ends.
+		if _, long, counted := measured(more); counted && long > 5*(more/few)*short {
+			t.Fatalf("%d lines took %d ns of computing time and %d lines %d, %d times as much for %d times the lines: a line costs more the later it stands",
+				few, short, more, long, long/max(short, 1), more/few)
+		}
+		grown, _, _ := measured(many)
 		if limit := base + (many-few)/2; grown > limit {
 			t.Fatalf("%d lines allocated %d bytes and %d lines %d, want at most %d: something is kept per line", few, base, many, grown, limit)
 		}
