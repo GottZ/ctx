@@ -6,6 +6,261 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.8] — 2026-12-29
+
+- **The tool names are those of the running Hermes** (`mcp_client.mcp_tool_name`; GottZ/ctx#965). The name Hermes
+  registers a tool of an `mcp_servers` entry under is not the same on every supported Hermes when the entry's name has a
+  character outside ASCII (`mcp___n_code__search`, or the same with a hash behind it). The plugin built the name by one
+  rule; now it asks Hermes' own function, and everything that calls or shows a name takes it from there: the dispatch,
+  the receipt, the system prompt block, the connection test, the hint of a failed checkpoint. For an entry in ASCII
+  every name stays as it was.
+- **Two entries are refused only where their tools really get one name** (`mcp_client.colliding_servers`). `_ctx` next
+  to `éctx` made the plugin unavailable on every Hermes. Now it does so only on one that names the tools of both alike.
+- **Without Hermes' function** the plugin builds the name itself, as before. For an entry in ASCII that is the name on
+  every supported Hermes, and the tests hold it. For any other a warning says that the name is a guess, and two entries
+  that could share a name are refused.
+- `mcp_server` itself still takes letters, digits, `_` and `-` only.
+- **The hint for a server that is not connected** also comes for a shortened tool name of `query`.
+
+## [ctx_checkpoint 0.21.7] — 2026-12-27
+
+- **A long turn is searched by its beginning and its end** (`config.clip_query`, `provider.py` `_recall`; new setting
+  `prefetch_query_chars`). The recall sent the user's message to ctx without shortening it. ctx refuses a query over
+  10 KB with HTTP 400. Below that its embedding, its full-text ranking and, where they run, its translation and temporal
+  calls take longer with the text, and Hermes drops a recall after 8 seconds. Now a message over the limit goes out as
+  its beginning (about 70 %), a line with `…` and its end, cut at a space or a line break where one is near. Every read
+  of the recall takes that text, over REST and MCP: the query, the query for session digests, the search and the search
+  for insights. A warmed-up recall is still matched by the whole message.
+- **The excerpt goes out at the level of the message.** ctx raises a question that holds a credential to the level
+  `credentials`, and it knows a password by the name in front of it. The beginning and the end of a message can hold
+  the password without that name. So when ctx would raise the whole message, the line between them reads
+  `… password=left-out-of-this-excerpt …`, and ctx raises the excerpt for it. For that the plugin has a copy of ctx's
+  rules (`go/internal/sensitivity`); a credential that only a newer ctx knows is not in it.
+- **`prefetch_query_chars`**: 1000 characters by default, 200 to 2500 (2500 stay below 10 KB in any script), `0`, less
+  or `false` (not the string `"false"`) sends the whole message as before. On 60 long messages 600 characters found
+  fewer helpful blocks than 1000, and 1700 took 2.2 s longer for no measurable gain. The tools `ctx_query` and
+  `ctx_search` and the command line send what they are given.
+- **Not better by this:** the text search of `prefetch_mode: search`, which also stands in for a failed query, wants
+  every word of its text in one block. For a long turn it finds hardly anything, clipped or not.
+
+## [ctx_checkpoint 0.21.6] — 2026-12-25
+
+- **`ctx_search` says which types were not searched** (`tools.py`, `client.types_left_out`; GottZ/ctx#342). With
+  `search.leave_out_never_ranked` on, ctx leaves the types its query never ranks out of a search that names no type. It
+  says so in its answer, and the tool dropped that: an agent that looked for a saved turn or an insight read
+  `{"count": 0, "results": []}`. Now `types_left_out` and `types_note` stand in front of the rows, with hits and
+  without. The list also holds the types of `prefetch_types_exclude` when the tool sent them without being asked; without
+  `checkpoint` it would read as if the saved turns had been searched. Where ctx lists nothing, the answer is unchanged.
+- **Over MCP the client takes the object ctx answers then** (`mcp_client.py`, `_search_rows`) and keeps its
+  `types_left_out`. The rows were read from it before already, so an older plugin loses nothing on a newer ctx.
+- **`prefetch_mode: search` recalls insights again** (`provider.py`, `_with_insights`). Its search names no type, so with
+  that setting on it never found one. Where ctx says that it left `insight` out and the first search left places of
+  `max_prefetch_results`, a second search names the type; its rows stand behind the others, labelled untrusted as before.
+  It is not sent with `prefetch_untrusted: drop`, with `insight` in `prefetch_types_exclude`, or over MCP after a first
+  search of more than a second. It gets 2 seconds (through Hermes' `call_mcp` one more where Hermes does not return in
+  time), and then the first answer stands. Over MCP it takes a ctx after 5.103.105. `prefetch_mode: query` is unchanged: ctx's query never ranks an insight, and the search that stands in
+  for a failed query names no type either.
+
+## [ctx_checkpoint 0.21.5] — 2026-12-24
+
+- **A passage is searched inside its conversation** (`root_session` of `search` in both clients; `checkpoint.py`,
+  `ReadTools.session_search`, `read_path`; GottZ/ctx#343). ctx takes the root session id (5.103.89 on) and answers
+  only from the head, the manifests and the parts they list, without the full-text vectors of every saved turn. The
+  text in the system prompt and in the receipt names it for the agent, the plugin's `ctx_search` has the parameter
+  `root_session`, and `hermes ctx_checkpoint search` has `--root-session`. It is the id as the chain's metadata has it,
+  not the token of the head's title, and it always goes with `types: ["checkpoint"]`. A hit counts in the scope of the
+  head: a key that reads several scopes can meet another conversation there that has the same id. Before, the agent
+  searched the saved turns of every conversation and compared each hit with the manifests' lists.
+- **An older ctx never passes for one that kept to the conversation.** Over REST it ignores the field and answers from
+  every conversation, so the rows count as the conversation's only with the echo `filters.root_session`. Without it
+  `ctx_search` answers with a `session_note` in front of the rows and the command prints it: which hits count, and to
+  read the listed parts when none does. Over MCP the same holds unless the registered tool declares the argument and
+  took it.
+- **No refusal more on an older ctx over MCP.** The argument is sent, and named to the agent, only where the schema
+  Hermes registered the tool with has it. Elsewhere search and text are those of 0.21.4. After an update of ctx, Hermes
+  keeps the older schema until it is restarted or reloads its MCP servers; the search goes over every conversation until
+  then. A ctx set back to an older version under a running Hermes refuses the argument: once per connection to the
+  plugin's tool, at each search the agent sends itself; the text says which hits count then.
+- The root id `unknown` is never sent: every conversation without an id is saved under it. Neither is it named to the
+  agent, nor an id with a space or with characters that do not print: the client of Hermes' API server chooses the id.
+- **A failed question about the head is no "no head"** (`mcp_client.py`, `_search_text`). After a refusal of the type
+  `checkpoint` (ctx before 5.53.0) the MCP client searches without it and asks with it again when it found nothing. When
+  that ask failed (a rate limit, a timeout), the empty answer stood, and with ctx updated meanwhile and
+  `search.leave_out_never_ranked` on, a head that was there was reported as none and a new chain began over it. The
+  error is raised now, for a head and for a passage: the checkpoint fails, and a later one finds the head. That ask gets
+  all the time left of the call instead of half: at an `api_timeout` of 1 second it was never sent. With less than half a
+  second left it is not sent, as before. Other searches are unchanged.
+- **One refusal less on ctx before 5.8.0** (`_search_with`), where the schema cannot be read: its refusal of `title`
+  names `types` too, and the plugin asked with `types` once more to hear the same.
+
+## [ctx_checkpoint 0.21.4] — 2026-12-24
+
+- **The head of a chain is searched by its exact title** (`checkpoint.py`, `load_previous_head`; `exact_title` of
+  `search` in both clients; GottZ/ctx#343). The search sends ctx's field `title` (ctx 5.103.85 on) in place of the
+  title as text. ctx answers it from an index whether there is a head or not. As text, ctx looked for the title
+  first too, but where it found none, at the first checkpoint of every root, it ranked the title against
+  every checkpoint of the category.
+- **An older ctx is searched by text as before.** Over REST it ignores the field and lists other blocks: an answer
+  counts only with its echo `filters.title`, so none of the listed rows is ever taken for the head, and the list is
+  never read as "no head". Over MCP it refuses the argument; an answer with a row of another title (something between
+  Hermes and ctx dropped the argument) counts as a refusal too. The client keeps the refusal until a search by text
+  finds no head, then it asks by title again: on such a ctx a root's first checkpoint costs one or two more requests,
+  a later one none or one.
+- **Over MCP the field is not sent where the registered tool lacks it** (`__init__.py`, `_declared_arguments`;
+  `mcp_client.py`, `_search_title`). ctx's refusal is an error answer, and after three of them in a row, whoever got
+  them, Hermes pauses the entry for a minute. So the client reads the schema Hermes registered `search` with. Hermes
+  keeps that schema when ctx is updated under it, until it is restarted or reloads its MCP servers; until then the
+  search goes by text, which such a ctx answers with the block of that title.
+- **The fallbacks for an older ctx work through Hermes' tool dispatch again** (`mcp_client.py`, `_undeclared`). Since
+  0.23.2 Hermes checks a closed tool schema itself and answers `fields: not a parameter of mcp__ctx__get. The tool
+  was NOT invoked. …`; the plugin knew only ctx's own refusal. Without the `mcp_allowlist` grant the second
+  checkpoint of a session failed on ctx before 5.71.0 (`fields`) and the first one before 5.8.0 (`types`); with and
+  without the grant the recall and `ctx_query` failed before 5.36.0 (`synthesize`). One function reads both texts now, for
+  `title` as well, and only the refused names: Hermes lists the arguments the tool does take behind them.
+- **An answer that is no list of rows is no "no head"** (`_rows`, and the REST client's search by title). ctx does not
+  answer one, but something in front of it can; the chain then started anew and wrote its head over the old.
+- After an update of ctx from before 5.8.0, restart Hermes or reload its MCP servers: with the schema it kept, its
+  tool dispatch refuses `types`, and a ctx with `search.leave_out_never_ranked` on (default off) then finds no head.
+- Unchanged: on ctx before 5.8.0 a recall over MCP fails, because `types_exclude` has no fallback.
+- **Tests** register the tools with ctx's closed schemas, converted by Hermes itself, for six ctx releases
+  (`memory/tests/mcp_arguments.json`, read from the release tags).
+
+## [ctx_checkpoint 0.21.3] — 2026-12-24
+
+Hermes 1.1.0 changed how much of an MCP answer a plugin gets (NousResearch/hermes-agent `ec9175fb7fad`). Up to
+1.0.8 `call_mcp` cut every answer at 64 KB and marked it; now JSON arrives whole, and only a text that is no JSON is
+cut, at another length, and marked.
+
+- **An answer Hermes cut is recognised by what arrives, not by a length** (`mcp_client.py`, `_host_answer`). The
+  mark fails the call on every Hermes, as before; the error no longer names 64 KB, which holds only before 1.1.0. On
+  Hermes 1.1.0 a part longer than that reaches the plugin whole, so a checkpoint through `call_mcp` also passes with
+  a ctx before 5.71.0, whose `get` answers whole blocks only.
+- **A cut search answer no longer counts as "no such block"** (`_rows`). Hermes' own MCP client cuts any text over
+  2,000,000 characters in the middle, on every supported Hermes, and says so only in the text. Through the tool
+  dispatch such an answer to the head search was read as one without a row: a process that had not written the
+  root's chain itself started a new one and wrote its head over the old, so nothing named the earlier manifests
+  any more. An answer that is not JSON now fails the search, also for recall and the agent's `ctx_search`; ctx
+  answers every search as JSON. `get` and the retrieval-only `query` failed on such an answer before.
+- **Tests** ask the running Hermes what it cuts instead of reading its constant, which 1.1.0 removed; the plugin's
+  workflow runs them on a Hermes of each kind (its release pin is 1.1.0 now).
+
+## [ctx_checkpoint 0.21.2] — 2026-12-22
+
+`access provision` uses what `keyset-provision` of ctx 5.103.57 offers, and the points an independent review
+of 0.21.1 left open.
+
+- **A set names the keys it replaces** (`access_cli.py`, `_send_set`: `replace_ids`). `--replace` sent
+  `replace_label`, which deactivates every active key of the label when ctx takes the set. It now sends the ids
+  its check verified, and ctx refuses the set while the label has another active key. So a key made on
+  another machine between the check and the set stays active, and so does the key of a later run when an
+  earlier rotation reaches ctx late. The refusal names the ids of the keys in the way.
+- **The key carries the run's reference** (`client_ref`, the random id the run notes before it sends). The repeat of
+  a run whose answer was lost finds its key by it, also behind a proxy that sets its own `X-Request-ID`; the
+  audit trail is read only for a key without a reference.
+- **A set that reached ctx twice is told as such** (`_refused`). When something on the way sent the set again,
+  ctx's answer to the second one is its own 409, and the run said "nothing was created" and dropped its note while
+  the first one's key stayed active. After a 409 that names the label the run reads the list of keys once more: its
+  own key keeps the note, and the same command again replaces it. So does a list that cannot be read.
+- **An older ctx** refuses the two fields (400, unknown field) before it makes anything. The run says so and
+  sends the set as 0.21.1 did, with that version's limits (README, "An older ctx").
+- **Over MCP a chain never goes on from another scope** (`checkpoint.py`, `load_previous_head`, `_previous`).
+  0.21.1 checked the scope only where ctx listed heads of several scopes or one an access group wrote. After a
+  change to a key of another scope that still reads the old one, the first checkpoint took over the old
+  chain's manifest and fact keys; and the manifest the process wrote last was taken as parent whatever scope it lies
+  in. Now every head whose scope ctx names, and that manifest, is compared with the scope of the first
+  stored part (two more reads per checkpoint after the first of a root, four where the search misses the head).
+  Only the scope is asked for (`get_block(fields=…)` of both clients, ctx 5.71.0 on), because `call_mcp` hands a
+  plugin at most 64 KB of an answer.
+- **What an earlier version took over from another scope is dropped** (`_own_fact_hashes`, `_scope_named`). 0.21.0
+  could hang a profile's chain on an access group's; 0.21.1 kept the group's manifest as parent when the same
+  transcript was checkpointed again, and its fact keys in every later head, so those facts were never
+  stored for the profile. The keys go at the next checkpoint, the parent when that checkpoint is repeated; a
+  manifest written before keeps its link.
+- **A head recorded without a scope is not named blindly** (`status.py`, `unplaced_head`, `place_head`;
+  `../__init__.py`, `_place_recorded_head`). 0.21.0 recorded none: on `transport: rest` the prompt named such a head
+  also after the profile's key was moved to another scope, and one that a process of 0.21.0 recorded later
+  displaced a head whose scope was known. Its scope is asked for once when a session starts or is resumed and goes
+  into the record, and a head of another scope, or one ctx does not show the key, is not named.
+- **Removed**: `checkpoint._written_for_a_group`; the comparison above covers it.
+- **Tests**: `tests/test_provision_replace_ids.py`, `tests/test_chain_scope.py`; the provision suites run against a
+  fake ctx with and without the two fields; `tests/test_s3_real_ctxd.py` asks a real ctxd for each of these cases
+  and also passes against ctxd 5.103.56.
+
+## [ctx_checkpoint 0.21.1] — 2026-12-22
+
+The open review points of 0.20.0 (GottZ/ctx#600), Hermes 1.0 (GottZ/ctx#579) and the run against a
+real ctxd in CI (GottZ/ctx#599).
+
+- **The head a prompt names is the one ctx took last** (`checkpoint.py`, `ChainReceipt.published_from`;
+  `status.py`, `_published_before`). A checkpoint stamped its head after ctx's answer, and after the notice
+  about a broken head, whose receiver can hold the thread; a late answer made an earlier head count as the
+  later one. The record now keeps when the head was sent and when it was confirmed. Two spans that do not
+  overlap give the order; where they overlap and the ids differ, the id does (ctx's ids are UUIDv7: the
+  block made later has the larger one).
+- **Heads per root session and binding, in a file of their own** (`status.py`, `HEADS_FILE`,
+  `ctx_state/checkpoint-heads.state`). One root had one record, so a late outcome of binding A replaced
+  the head of binding B and B's prompt named none. A writer that did not get the lock within 2 s
+  wrote the whole outcome file from an earlier read, heads included. It now writes its outcome only; the
+  heads are written under the lock, and a checkpoint whose head is not recorded returns its receipt. What an
+  older version keeps in the outcome file stays there and is read together with the new file, the later head
+  winning: a gateway that has not restarted since the update goes on with its heads, and the ones it records
+  meanwhile are named after its restart. After a downgrade the prompt names the head from before the update.
+- **A pointer into another scope is not shown** (`known_head(scope=…)`). On `transport: rest` the record keeps
+  the scope `whoami` named: after a change to a key of another scope or tenant the earlier head, which
+  that key cannot read, is not named. A rotated key of the same scope keeps the pointer. Over MCP no
+  answer names the key's scope; there the next checkpoint replaces the head, as before.
+- **A chain lives in one scope** (`checkpoint.py`, `ChainWriter.scope`, `load_previous_head`). A profile
+  connection whose key also reads a group's write scope found the group's head under the same title and
+  continued that chain: the parent manifest and the fact keys of the group went into the profile's scope,
+  and facts the group had stored were not stored for the profile. A head of another scope is none of this
+  chain now. Over MCP the writer does not know its scope at first: where ctx lists heads of several scopes, or
+  one an access group wrote, the head is looked up again once the first part is stored, in the scope that
+  part lies in (three more reads in those sessions). A part that cannot be read then fails the checkpoint, as
+  a head that cannot does.
+- **A checkpoint works on the session it was handed under** (`provider.py`, `_Lease.config`, `.profile`,
+  `.notices`). Client, scope and category came from its snapshot, but after its waits it read the write policy
+  (`checkpoint_chain`, `checkpoint_sensitivity`, `auto_compress_extract`, `sensitivity_default`, sizes, budget)
+  and the profile tag from the instance, and its notices went to the callback of the session the instance was
+  built for since. All of these are the snapshot's now, for mirror, facts and digests too.
+- **A checkpoint of a replaced binding leaves the next binding's compaction marked** (`_pre_compress`): it
+  cleared the mark, so the session end after the next binding's compaction was digested as `end`, without the
+  manifest.
+- **A proof answered without the narrowing's echo ends the group's binding at once** (`_writing_proof`,
+  `_client_proven`). At the write client's proof it counted as a refusal that lets the store client prove the
+  group: nothing was sent through it, but the recorded status stayed `bound` until the next turn.
+- **The write limit is as old as its answer, and the base-block hook reports it too** (`narrowing.received`,
+  `base_blocks._report_write_limit`). The profile connection stamped its `whoami` answer when it reported the
+  limit, so a lower limit another reader of the key had seen meanwhile was lifted again.
+- **`hermes memory status` is not ok when `ctx_state/access` cannot be listed** (`_scan_access`), and `access
+  status` names what cannot be read.
+- **`access provision`** (`access_cli.py`): a stopped run keeps a note of its own until a `.env` line of the
+  label is written at that ctx, and the records of made keys are cleaned up per ctx server and tenant. A run
+  against another ctx loses neither any more, and a set ctx took only after a later run had looked is still
+  retired (its note was overwritten and the key stayed active for good). A 4xx
+  counts as ctx's refusal ("nothing was created") only in ctx's own form (`success: false`), the answer of a
+  proxy leaves the outcome open and keeps the note; the run without `--replace` after a rotation whose answer
+  was lost names the key in the `.env` as inactive and the new one as active, and a key of another ctx in the
+  `.env` is named as one `--replace` does not deactivate; a `.env` that cannot be replaced
+  is refused before the set is sent (every repeat made a key and deactivated the one before); after a second line
+  for the variable appeared, the message says to remove every line that sets it.
+- **One pacing state per connection Hermes opens** (`../__init__.py`, `_identity_header_of`): two profiles with the
+  same server entry and `identity_header: value_from: profile` have two connections in Hermes (its own
+  `_adopter_identity_digest`) and shared one state here, so they slowed each other down.
+- **Hermes 1.0** (GottZ/ctx#579): the root the plugin reads from `state.db` is the one Hermes' storage
+  interface gives, checked on both (`test_p5_digests.py`), with one difference on purpose: a second
+  continuation of one compacted session, which Hermes answers alone, keeps the common root, as in the running
+  process. `test_host_call_mcp.py` and `tests/e2e_real_ctx.py` run on the typed MCP store of 1.0. New
+  `tests/test_hermes_contract.py`: every name the plugin imports from Hermes, the parameters it passes and the
+  hooks it overrides are there. CI runs both suites against the reference commit and v1.0.8, and every day
+  against Hermes `main` and the latest release. On an entry with `trust: untrusted`, Hermes 1.0 asks before
+  every call, the reads included (README).
+- **A real ctxd in CI** (GottZ/ctx#599): `tests/run_real_ctxd.sh` builds ctxd, starts it in front of a throwaway
+  database and runs `tests/test_s3_real_ctxd.py`; job `real-ctxd`, on changes of the plugin and of the server
+  files it goes through, and once a day on root.
+- **Removed**: `ChainWriter._window_writes()`, which only tests called (`checkpoint.window_writes`).
+- **Tests**: each test starts without remembered `whoami` answers. A fake server on the port of an earlier
+  one got that one's answers, which made `test_a_key_of_another_server_or_profile_is_off_e4` fail now and then.
+
 ## [ctx_checkpoint 0.21.0] — 2026-12-16
 
 Hermes' prepared compaction summary (NousResearch/hermes-agent#168687).

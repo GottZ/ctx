@@ -6,7 +6,7 @@ signed routes, the conductor in its own process (``harness.FaultWorld``). Faults
 (``harness.rules_for``): lost connection before/after effect in the HTTP transport, the conductor process SIGKILLed
 before/after a call, the listener process SIGKILLed after a request took effect or inside a running operation (and
 restarted on the same port), error envelopes of the participant, the user's cancel verb from another process, a link
-that stays down. Then the test drives the job like the product (resume, janitor adoption after the 60 s stale window,
+that stays down. Then the test drives the job like the product (resume, janitor adoption of a dead owner's job,
 retries) until DONE or ABORTED and checks the three promises (``harness.assert_case``).
 
 Selection: every fault kind at least once in every phase of the job, push and pull — the call of a phase is the first

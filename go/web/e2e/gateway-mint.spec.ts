@@ -181,6 +181,10 @@ test.describe('gateway mint (W05-06)', () => {
     expect(await markerCount(page)).toBe(1)
     await page.keyboard.press('Escape')
     await expect(createDialog(page)).toHaveCount(0)
+    // Esc closes the native dialog at once; its close event, a task of its
+    // own, unmounts what is in it. Until then the key is still in the DOM, for
+    // this wait at most (the expect timeout, 10 s). After it nothing may be left.
+    await expect(page.locator('#consumer-create-title')).toHaveCount(0)
     expect(await markerCount(page)).toBe(0)
     expect(await storageDump(page)).not.toContain(REVEAL_MARKER)
   })

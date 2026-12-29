@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -26,6 +27,8 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -55,10 +58,18 @@ type BackendProvider interface {
 // peer's busy answer (design/04 §4.4, F-W10): the row carries the busy hint
 // for the answer's Retry-After (backends.Pool.ReportFailure with ClassBusy),
 // so the choice of the next turns passes it over while an equal row is free.
-// The chat walk reports nothing else to the pool. A provider without it (a
-// test fake) takes no hint.
+// Besides it the chat walk reports only a row's missing key (KeyHinter) to
+// the pool. A provider without it (a test fake) takes no hint.
 type BusyHinter interface {
 	HintBusy(backendID string, retryAfter time.Duration)
+}
+
+// KeyHinter is the optional part of a BackendProvider that learns of a row
+// refused for want of its key (backends.ClassKeyUnresolved, issue #785): the
+// pool reloads, and the turns after it carry the key. No health report: the
+// row gets no cooldown from the chat walk, as for every other failure.
+type KeyHinter interface {
+	HintKeyUnresolved(backendID string)
 }
 
 // Config carries the web-chat knobs (filled from the F1 snapshot by the handler;
@@ -72,6 +83,10 @@ type Config struct {
 	LLMTimeout         time.Duration
 	BusyTTL            time.Duration
 	Timezone           string
+	// WindowFallback is pool.external_num_ctx_fallback: the window a row that
+	// declares none counts with (windowBudget). 0 = such a row bounds no
+	// prompt.
+	WindowFallback int
 }
 
 func (c Config) withDefaults() Config {
@@ -185,7 +200,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 	if userRow.Seq == 1 {
 		_ = store.SetTitleIfDefault(ctx, e.pool, sess.ID, store.DeriveTitle(userMsg))
 	}
-	if err := sink.Event("session", map[string]any{"session_id": sess.ID, "user_seq": userRow.Seq}); err != nil {
+	if err := sink.Event("session", map[string]any{"session_id": sess.ID, "user_seq": userRow.Seq, "max_sensitivity": sessHWM}); err != nil {
 		return err
 	}
 
@@ -193,6 +208,8 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 	if err != nil {
 		return fmt.Errorf("chat: load history: %w", err)
 	}
+	asked := reqSens
+	ctx, reqSens = e.historyFloor(ctx, sess, history, apiKeyID, reqSens, sessHWM)
 	clock := e.now()
 	staged := e.exec.HasStage()
 	window, from, condensed := e.historyWindow(history)
@@ -229,28 +246,11 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 		}
 		res := so.result
 		budgetLeft -= res.CompletionTokens + so.spent
-		if serr := sink.Event("usage", map[string]any{
-			"iteration": iter, "prompt_tokens": res.PromptTokens,
-			"completion_tokens": res.CompletionTokens, "draft_accept": res.DraftAccept,
-		}); serr != nil {
-			return serr
-		}
-
 		if res.FinishReason != "tool_calls" {
-			arow, _, perr := store.AppendMessage(ctx, e.pool, sess.ID, store.NewMessage{
-				Role: "assistant", Content: res.Content, Sensitivity: turnMax,
-				Backend: so.backend.Name, Model: so.model,
-				PromptTokens: intPtr(res.PromptTokens), CompletionTokens: intPtr(res.CompletionTokens),
-				DurationMs: intPtr(int(so.durationMs)),
-			})
-			if perr != nil {
-				return fmt.Errorf("chat: persist assistant: %w", perr)
-			}
-			return sink.Event("done", map[string]any{
-				"finish_reason": doneReason(res.FinishReason),
-				"assistant_seq": arow.Seq, "iterations": iter,
-				"total_ms": e.now().Sub(start).Milliseconds(),
-			})
+			return e.finishServed(ctx, sess, so, turnMax, start, iter, iter, doneReason(res.FinishReason), sink)
+		}
+		if serr := sink.Event("usage", usageEvent(iter, so)); serr != nil {
+			return serr
 		}
 
 		// tool_calls: persist the assistant call, run each tool, append results.
@@ -258,6 +258,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 			Role: "assistant", Content: res.Content, ToolCalls: marshalToolCalls(res.ToolCalls), Sensitivity: turnMax,
 			Backend: so.backend.Name, Model: so.model,
 			PromptTokens: intPtr(res.PromptTokens), CompletionTokens: intPtr(res.CompletionTokens), DurationMs: intPtr(int(so.durationMs)),
+			Metadata: windowMeta(so.backend),
 		}); perr != nil {
 			return fmt.Errorf("chat: persist assistant tool_calls: %w", perr)
 		}
@@ -278,7 +279,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 			}); serr != nil {
 				return serr
 			}
-			outcome := e.exec.Run(ctx, sess.Scope, sess.ReadScopes, apiKeyID, call)
+			outcome := e.exec.At(required, backends.MaxSensitivity(asked, sessHWM), sess.ID).Run(ctx, sess.Scope, sess.ReadScopes, apiKeyID, call)
 			toolRow, hwm, perr := store.AppendMessage(ctx, e.pool, sess.ID, store.NewMessage{
 				Role: "tool", Content: outcome.Content, Sensitivity: outcome.Sensitivity,
 				ToolCallID: call.ID, ToolName: call.Function.Name,
@@ -298,6 +299,9 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 				// staged is the D-W6b ConfirmCard payload (nil → null for every
 				// read tool; the SPA treats null as "no card").
 				"staged": outcome.Staged,
+				// The session's level with this result: the card of a write
+				// staged before it shows the level its confirm stores at (#750).
+				"max_sensitivity": hwm,
 			}); serr != nil {
 				return serr
 			}
@@ -316,6 +320,29 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 	// tool_choice:"none" there — it emits tool syntax as plain text), with the
 	// loop's tools array plus tool_choice none on the anthropic wire (toolsFor).
 	return e.finalCall(ctx, sess, msgs, toolsEnabled, reqSens, sessHWM, turnMax, start, apiKeyID, finalReason, adm, sink)
+}
+
+// historyFloor runs the floor check of a turn's history (issue #750,
+// CheckFloor) over the whole history, as the call archive reads it: an
+// answer the window keeps can carry what a result it dropped showed, at
+// that result's level. The turn sends the results as stored (the owner's
+// decision of 2026-12-21: a warning, no block); when the check is not ok it
+// logs one WARN line and its llmlog rows are marked (withHistoryFloor). A
+// floor that cannot be read is the rule of every reader: in doubt nothing
+// goes below it, so the turn routes at credentials (the returned request
+// level; the messages it stored keep theirs).
+func (e *Engine) historyFloor(ctx context.Context, sess *store.ChatSession, history []store.ChatMessage, apiKeyID string, reqSens, sessHWM backends.Sensitivity) (context.Context, backends.Sensitivity) {
+	fc := e.exec.CheckFloor(ctx, history, sess.ReadScopes, backends.MaxSensitivity(reqSens, sessHWM))
+	if fc.State == FloorOK {
+		return ctx, reqSens
+	}
+	slog.Warn("chat: a turn sends stored tool results below today's floor of their scopes, or that floor cannot be read",
+		"session", sess.ID, "api_key_id", apiKeyID, "state", fc.State, "results", fc.Results,
+		"floor", fc.Floor, "route", fc.Route, "scopes", fc.Scopes)
+	if fc.State == FloorUnreadable {
+		reqSens = backends.SensCredentials
+	}
+	return withHistoryFloor(ctx, &fc), reqSens
 }
 
 // ownerActive resolves the session owner's tenant status fresh (the E6 per-turn
@@ -433,7 +460,7 @@ func (e *Engine) stepLease(ctx context.Context, adm llm.Admission, chain []backe
 	l, rc, admErr := e.acquireQueuedAt(ctx, adm, chain, i, iter, sink)
 	if admErr != nil {
 		b := chain[i]
-		return &stepHold{}, &streamOutcome{backend: b, model: b.ModelFor("chat").Model, err: admErr, canceled: ctx.Err() != nil, spent: spent}
+		return &stepHold{}, &streamOutcome{backend: b, model: chatModel(&b), err: admErr, canceled: ctx.Err() != nil, spent: spent}
 	}
 	return &stepHold{lease: l, runCtx: rc}, nil
 }
@@ -473,6 +500,10 @@ func withSessionAffinity(ctx context.Context, sessID string) context.Context {
 
 // hasChatModel is the walk's rule for a row it attempts at all.
 func hasChatModel(b *backends.Backend) bool { return b.ModelFor("chat").Model != "" }
+
+// chatModel is the model a turn's request to b carries, what its frames, the
+// stored message and the llmlog row name (backends.SentStreamModel).
+func chatModel(b *backends.Backend) string { return b.SentStreamModel(b.ModelFor("chat")) }
 
 // queued runs a blocking acquire with the "queued" keepalive of
 // acquireQueued.
@@ -534,6 +565,7 @@ func (e *Engine) runStream(ctx context.Context, chain []backends.Backend, msgs [
 	// the runs, it reads before the first lease.
 	arch := turnArchiveFrom(ctx).forStream(msgs, required)
 	arch.ready(ctx)
+	own := ownMessage(ctx, msgs)
 chainLoop:
 	for i := 0; i < len(chain); i++ {
 		if !hasChatModel(&chain[i]) {
@@ -549,7 +581,7 @@ chainLoop:
 		// the queue only to give the lease back unused): asked on chain[i],
 		// whose model every row of its group shares.
 		if _, left := e.budgetFor(chain[i], budgetLeft, spent); !left {
-			return streamOutcome{backend: chain[i], model: chain[i].ModelFor("chat").Model, err: errEmptyAnswer, spent: spent}
+			return streamOutcome{backend: chain[i], model: chatModel(&chain[i]), err: errEmptyAnswer, spent: spent}
 		}
 		pre, failed := e.stepLease(ctx, adm, chain, i, iter, sink, spent)
 		if failed != nil {
@@ -557,12 +589,14 @@ chainLoop:
 		}
 		b := chain[i]
 		lastBackend = b
-		model := b.ModelFor("chat").Model
+		model := chatModel(&b)
 		tools, toolsActive, choiceNone := e.toolsFor(&b, toolsEnabled, closing)
-		if serr := sink.Event("backend", map[string]any{
+		ev := map[string]any{
 			"backend": b.Name, "model": model, "trust": string(b.Trust),
 			"tools_active": toolsActive, "fallback": i > 0,
-		}); serr != nil {
+		}
+		maps.Copy(ev, windowMeta(b))
+		if serr := sink.Event("backend", ev); serr != nil {
 			pre.drop()
 			return streamOutcome{err: serr}
 		}
@@ -575,7 +609,12 @@ chainLoop:
 			return streamOutcome{backend: b, model: model, err: errEmptyAnswer, spent: spent}
 		}
 		opts := e.chatOptions(b, limit)
+		opts.OutputCeiling = e.outputCeiling(budgetLeft, spent)
 		opts.ToolChoiceNone = choiceNone
+		// The messages as this row's window holds them, whole while a healthy
+		// row behind it holds them all (window.go).
+		held := e.heldBehind(chain[i+1:], msgs, toolsEnabled, closing, budgetLeft, spent)
+		fitted, rep := e.fitRow(&b, held, msgs, own, opts, tools, sessID, iter)
 
 		// At most two runs on this row: the step, and — when it thought by the
 		// row's stage and gave no answer (noAnswer: cut in the thinking, or cut
@@ -622,7 +661,7 @@ chainLoop:
 			// The run's call context while the archive records (a fresh call
 			// id per run, its attempt on this row), and its id for the llmlog
 			// row's metadata.call_id.
-			callCtx, callID := archiveCall(runCtx, &arch, b, i, model, opts)
+			callCtx, callID := archiveCall(runCtx, &arch, b, i, model, opts, rep)
 
 			st := e.now()
 			res, err := func() (*llm.StreamResult, error) {
@@ -630,7 +669,7 @@ chainLoop:
 				// fires after ChatStream drained the stream, so the lease spans
 				// first byte to stream end.
 				defer lease.Release()
-				res, err := llm.ChatStreamBackend(callCtx, b, model, msgs, tools, opts, e.cfg.LLMTimeout,
+				res, err := llm.ChatStreamBackend(callCtx, b, model, fitted, tools, opts, e.cfg.LLMTimeout,
 					func(ev llm.StreamEvent) error {
 						started = true
 						if ev.ContentDelta != "" {
@@ -651,7 +690,7 @@ chainLoop:
 			}()
 			elapsed := e.now().Sub(st)
 			dur := elapsed.Milliseconds()
-			e.recordLLM(sessID, apiKeyID, callID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun)
+			e.recordLLM(sessID, apiKeyID, callID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun, historyFloorFrom(ctx), rep)
 			if err == nil && noAnswer(res) && opts.ThinkingOn() && !rerun {
 				slog.Warn("chat: a step that thought gave no answer — rerunning it without thinking",
 					"backend", b.Name, "iteration", iter, "finish_reason", res.FinishReason,
@@ -662,6 +701,7 @@ chainLoop:
 					return streamOutcome{backend: b, model: model, durationMs: dur, err: errEmptyAnswer, spent: spent}
 				}
 				opts.NumPredict = limit
+				opts.OutputCeiling = e.outputCeiling(budgetLeft, spent)
 				opts.ThinkingOff(b.ModelFor("chat"))
 				// Of the cut run the client saw white space at most, and a
 				// tool_call_start the SPA ignores (noAnswer): the rerun may
@@ -682,10 +722,10 @@ chainLoop:
 				return streamOutcome{backend: b, model: model, partial: partial.String(), durationMs: dur, err: err, canceled: true, spent: spent}
 			}
 			lastErr = err
-			class := backends.Classify(err, b.ProviderClass)
+			class := b.Classify(err)
 			slog.Warn("chat: stream attempt failed", "backend", b.Name, "iteration", iter,
 				"class", class.String(), "error", err)
-			e.hintBusy(b.ID, class, err)
+			e.hintPool(b.ID, class, err)
 			if !started {
 				// Failover only before the first byte reached the client: the
 				// class's Next, after a busy answer the rest the busy rule
@@ -707,14 +747,19 @@ chainLoop:
 	return streamOutcome{backend: lastBackend, err: onward.Exhausted(lastErr), spent: spent}
 }
 
-// hintBusy hands a failed attempt of row id to the provider's pool when it
-// was a busy answer (class busy; BusyHinter), with the answer's Retry-After.
-func (e *Engine) hintBusy(id string, class backends.ErrClass, err error) {
-	if class != backends.ClassBusy {
-		return
-	}
-	if h, ok := e.provider.(BusyHinter); ok {
-		h.HintBusy(id, backends.RetryAfterOf(err))
+// hintPool hands a failed attempt of row id to the provider's pool when it
+// was a busy answer (class busy; BusyHinter), with the answer's Retry-After,
+// or a refusal for want of the row's key (KeyHinter).
+func (e *Engine) hintPool(id string, class backends.ErrClass, err error) {
+	switch class {
+	case backends.ClassBusy:
+		if h, ok := e.provider.(BusyHinter); ok {
+			h.HintBusy(id, backends.RetryAfterOf(err))
+		}
+	case backends.ClassKeyUnresolved:
+		if h, ok := e.provider.(KeyHinter); ok {
+			h.HintKeyUnresolved(id)
+		}
 	}
 }
 
@@ -745,9 +790,59 @@ func (e *Engine) toolsFor(b *backends.Backend, toolsEnabled, closing bool) (tool
 	return tools, active, choiceNone
 }
 
+// answerGrace is how long an answer may still take to be stored once its client
+// has left (storeAnswer), inside the HTTP drain of a shutdown. A COMMIT that is
+// on its way when it ends gets up to 5 s more (pgxdb.WithAwaitedCommit, on every
+// request). A package var so tests can shrink it.
+var answerGrace = 10 * time.Second
+
+// storeAnswer appends m, the answer a turn ends with. The client may be gone by
+// now, and the request's context with it: the answer is stored all the same,
+// for at most answerGrace after that context ended, and the wait for a COMMIT
+// already sent. While the client is there the store has no bound of its own.
+func (e *Engine) storeAnswer(ctx context.Context, sessID string, m store.NewMessage) (*store.ChatMessage, error) {
+	sctx, stop := pgxdb.Outlive(ctx, answerGrace)
+	defer stop()
+	row, _, err := store.AppendMessage(sctx, e.pool, sessID, m)
+	return row, err
+}
+
+// finishServed ends the turn with the answer of its n-th model call. It is
+// stored before the usage and done events, and also when its client left
+// meanwhile (storeAnswer): the answer is whole and paid for, and those events
+// are for a client that is still there. iterations and reason are the done
+// event's.
+func (e *Engine) finishServed(ctx context.Context, sess *store.ChatSession, so streamOutcome, turnMax backends.Sensitivity, start time.Time, n, iterations int, reason string, sink Sink) error {
+	arow, err := e.storeAnswer(ctx, sess.ID, store.NewMessage{
+		Role: "assistant", Content: so.result.Content, Sensitivity: turnMax,
+		Backend: so.backend.Name, Model: so.model,
+		PromptTokens: intPtr(so.result.PromptTokens), CompletionTokens: intPtr(so.result.CompletionTokens),
+		DurationMs: intPtr(int(so.durationMs)), Metadata: windowMeta(so.backend),
+	})
+	if err != nil {
+		return fmt.Errorf("chat: persist assistant: %w", err)
+	}
+	if err := sink.Event("usage", usageEvent(n, so)); err != nil {
+		return err
+	}
+	return sink.Event("done", map[string]any{
+		"finish_reason": reason, "assistant_seq": arow.Seq,
+		"iterations": iterations, "total_ms": e.now().Sub(start).Milliseconds(),
+	})
+}
+
+// usageEvent is the usage event of the turn's n-th model call.
+func usageEvent(n int, so streamOutcome) map[string]any {
+	return map[string]any{
+		"iteration": n, "prompt_tokens": so.result.PromptTokens,
+		"completion_tokens": so.result.CompletionTokens, "draft_accept": so.result.DraftAccept,
+		"duration_ms": so.durationMs,
+	}
+}
+
 // finishUnserved handles an iteration that produced no usable result: a client
-// cancel persists the partial answer with a canceled marker (over a cancel-immune
-// context) and ends with a canceled done; any other error is laundered into an
+// cancel persists the partial answer with a canceled marker (storeAnswer) and
+// ends with a canceled done; any other error is laundered into an
 // error event (class + backend name only — never the raw URL-bearing error).
 func (e *Engine) finishUnserved(ctx context.Context, sess *store.ChatSession, so streamOutcome, turnMax backends.Sensitivity, start time.Time, iter int, sink Sink) error {
 	if llm.IsAdmissionError(so.err) && !so.canceled {
@@ -767,9 +862,7 @@ func (e *Engine) finishUnserved(ctx context.Context, sess *store.ChatSession, so
 		return sink.Event("error", map[string]any{"code": "empty_answer", "backend": so.backend.Name, "retryable": true})
 	}
 	if so.canceled {
-		rc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		arow, _, perr := store.AppendMessage(rc, e.pool, sess.ID, store.NewMessage{
+		arow, perr := e.storeAnswer(ctx, sess.ID, store.NewMessage{
 			Role: "assistant", Content: so.partial, Sensitivity: turnMax,
 			Backend: so.backend.Name, Model: so.model,
 			Metadata: map[string]any{"canceled": true, "iteration": iter},
@@ -808,19 +901,7 @@ func (e *Engine) finalCall(ctx context.Context, sess *store.ChatSession, msgs []
 	if !so.served {
 		return e.finishUnserved(ctx, sess, so, turnMax, start, e.cfg.MaxIterations, sink)
 	}
-	arow, _, perr := store.AppendMessage(ctx, e.pool, sess.ID, store.NewMessage{
-		Role: "assistant", Content: so.result.Content, Sensitivity: turnMax,
-		Backend: so.backend.Name, Model: so.model,
-		PromptTokens: intPtr(so.result.PromptTokens), CompletionTokens: intPtr(so.result.CompletionTokens),
-		DurationMs: intPtr(int(so.durationMs)),
-	})
-	if perr != nil {
-		return fmt.Errorf("chat: persist final assistant: %w", perr)
-	}
-	return sink.Event("done", map[string]any{
-		"finish_reason": reason, "assistant_seq": arow.Seq,
-		"iterations": e.cfg.MaxIterations, "total_ms": e.now().Sub(start).Milliseconds(),
-	})
+	return e.finishServed(ctx, sess, so, turnMax, start, e.cfg.MaxIterations+1, e.cfg.MaxIterations, reason, sink)
 }
 
 // emitChainError ends a turn whose chain did not resolve. A tenant over its
@@ -842,7 +923,9 @@ func emitNoEligible(sink Sink) error {
 }
 
 // launderError builds the error event: class code + backend NAME only. The raw
-// error (it carries the backend URL) never reaches the client (§3.5).
+// error (it carries the backend URL) never reaches the client (§3.5). A row
+// refused for want of its key reads auth here: that its api_key_ref did not
+// resolve is the operator's to know (the row's status hint, the log).
 func launderError(err error, b backends.Backend) map[string]any {
 	class := backends.Classify(err, b.ProviderClass)
 	return map[string]any{"code": class.String(), "backend": b.Name, "retryable": class.Next()}
@@ -891,7 +974,14 @@ var recordEntry = llmlog.Record
 // thinking (runStream): metadata.thinking_rerun, so the two rows of such a
 // step can be told apart. callID is the run's call archive id (none: ""),
 // stamped as metadata.call_id.
-func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool) {
+//
+// hf is the turn's FloorCheck when it was not ok (withHistoryFloor): the
+// row carries it as metadata.history_floor when row b does not take that
+// floor, or when the floor could not be read.
+//
+// rep is what the row's window took out of the messages (fitRow), counted as
+// metadata.promptguard_dropped like every other pass's.
+func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool, hf *FloorCheck, rep promptguard.Report) {
 	entry := llmlog.Entry{
 		Pipeline:            "web-chat",
 		Model:               model,
@@ -911,9 +1001,13 @@ func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Se
 	if rerun {
 		entry.Metadata["thinking_rerun"] = true
 	}
+	llm.StampBudget(&entry, rep)
 	// The bridge from the run's call archive row (#680 layer 2).
 	if callID != "" {
 		entry.Metadata["call_id"] = callID
+	}
+	if hf != nil && (hf.State == FloorUnreadable || !b.Trust.Allows(hf.Floor)) {
+		entry.Metadata["history_floor"] = hf
 	}
 	if res != nil {
 		entry.PromptTokens = res.PromptTokens
@@ -941,6 +1035,21 @@ func (e *Engine) budgetFor(b backends.Backend, budgetLeft, spent int) (int, bool
 		return 0, false
 	}
 	return e.tokenClamp(b, budgetLeft-spent), true
+}
+
+// outputCeiling is the bound over an output cap the row pins in its
+// extra_body, which replaces budgetFor's limit on the wire (issue #631,
+// llm.Options.OutputCeiling): what the turn's budget has left once a part of
+// it is spent, by the iterations before or by a run cut in the thinking. 0,
+// no bound: nothing of the budget is spent yet, or the call has none (the
+// closing call) — the row's pin then goes out as written, also above
+// cfg.MaxTokens.
+func (e *Engine) outputCeiling(budgetLeft, spent int) int {
+	left := budgetLeft - spent
+	if budgetLeft <= 0 || left >= e.cfg.CompletionBudget {
+		return 0
+	}
+	return left
 }
 
 func (e *Engine) tokenClamp(b backends.Backend, budgetLeft int) int {
@@ -1111,6 +1220,17 @@ func doneReason(finish string) string {
 
 func intPtr(v int) *int { return &v }
 
+// windowMeta is the window of row b, the num_ctx it declares, as the
+// metadata "window" of the backend event and of a stored answer: the
+// status line of the web chat reads the prompt's tokens against it. nil
+// for a row that declares none.
+func windowMeta(b backends.Backend) map[string]any {
+	if b.NumCtx <= 0 {
+		return nil
+	}
+	return map[string]any{"window": b.NumCtx}
+}
+
 // PoolProvider is the production BackendProvider over the F3 pool.
 type PoolProvider struct {
 	pool  *backends.Pool
@@ -1156,4 +1276,12 @@ var _ BusyHinter = (*PoolProvider)(nil)
 // the pool's row (a busy answer is no failure — no streak, no cooldown).
 func (p *PoolProvider) HintBusy(backendID string, retryAfter time.Duration) {
 	p.pool.ReportFailure(backendID, backends.ClassBusy, retryAfter)
+}
+
+var _ KeyHinter = (*PoolProvider)(nil)
+
+// HintKeyUnresolved is the KeyHinter of the production provider: the pool
+// reloads for the row's key (one reload at a time, backends.ReloadForKey).
+func (p *PoolProvider) HintKeyUnresolved(backendID string) {
+	p.pool.ReloadForKey(backendID)
 }

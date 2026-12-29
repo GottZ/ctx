@@ -10,7 +10,7 @@ package oai
 // cpuPrefixUnits, invalid UTF-8 among them (Delta-Review 3 R3-0: hardening 2
 // of FOLGE-P made exactly this comparison quadratic; the embeddings parse
 // compares with the same cmpKeys since the port). The bounds are FOLGE-P's
-// (parseCPURatioMax, parseCPURatioMaxUTF8, cpuGrowthMax), the oracle the
+// (parseCPURatioMax, parseCPURatioMaxUTF8, cpuPrefixParts), the oracle the
 // parse before the port (baseEmbedTop).
 
 import (
@@ -81,13 +81,9 @@ func embedCPUForms(size int) []cpuForm {
 func embedPrefixForms(size int) []cpuForm {
 	var out []cpuForm
 	for _, u := range cpuPrefixUnits {
-		var bound float64
-		if strings.ContainsRune(u.unit, 'é') {
-			bound = parseCPURatioMaxUTF8
-		}
 		p := strings.Repeat(u.unit, max((size-len(embedCPUHead)-16)/2/len(u.unit), 1))
 		body := embedCPUHead + `,"` + p + `1":0,"` + p + `2":0}`
-		out = append(out, cpuForm{"top_" + u.name, []byte(body), policyLimits{}, bound})
+		out = append(out, cpuForm{"top_" + u.name, []byte(body), policyLimits{}, 0})
 	}
 	return out
 }

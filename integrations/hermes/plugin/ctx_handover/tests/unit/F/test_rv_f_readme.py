@@ -160,6 +160,9 @@ def test_rv_f_l22_unredacted_names_every_session_file_kind():
         "hook_outputs": "hook-output",
         "terminal_output": "terminal-output",
         "native_inputs": "attached images",
+        "pruned": "originals of shortened tool results",
+        "exec_output": "script-output",
+        "subagent_output": "subagent-output",
     }
     assert set(words) == set(policy.HERMES_FILE_KINDS)
     unredacted = _section("**Unredacted:**", "**Not moved:**").split(" go to the peer as they are", 1)[0]

@@ -178,6 +178,17 @@ func TestPromoteToCanonical_RejectsBlocksWithInboundSupersedes(t *testing.T) {
 		t.Errorf("outdated target was promoted to canonical — must be rejected (inbound supersedes)")
 	}
 
+	// A block that supersedes nothing: the verdict of a cycle whose link was not
+	// written promotes no block (issue #452).
+	const alone = "00000000-0000-7000-8000-0000000000a9"
+	insertBlock(t, pool, alone, "private", "decisions", "spec alone", tLate, tLate)
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET quality_score = 0.9, lifecycle_state = 'knowledge' WHERE id = $1`, alone); err != nil {
+		t.Fatal(err)
+	}
+	if promoted, err = dream.PromoteToCanonical(ctx, pool, alone); err != nil || promoted {
+		t.Errorf("a block without a supersedes link of its own: promoted %v, %v; want not", promoted, err)
+	}
+
 	// Newer source — should be eligible (no inbound supersedes).
 	promoted, err = dream.PromoteToCanonical(ctx, pool, smNewerID)
 	if err != nil {

@@ -571,6 +571,14 @@ def _expectation(request: _Request, home: str) -> _Expectation | None:
     return _Expectation(cache_key, url, key, env_names, toolsets, label)
 
 
+def _report_write_limit(base_url: str, key: str, raw: Mapping[str, Any]) -> None:
+    """The write limit a ``whoami`` answer of the group's key names, reported to the key's entry
+    (``checkpoint.EntryState``) as the provider's proofs do: the checkpoints of this process that write
+    with the key plan below it, also when the hook saw a lower limit after they were bound."""
+    entry = _cp.entry_state(_cp.rest_entry_key(base_url, hashlib.sha256(key.encode("utf-8")).hexdigest()))
+    entry.report_write_limit(raw.get("rate_limit_write"), narrowing.answered_at(raw))
+
+
 def _prove(request: _Request, expected: _Expectation, settings: Mapping[str, Any], deadline: float) -> _Plan | None:
     """Step 4's proof on the pool: raw ``whoami`` answers judged against the expectation. ``None``: this
     binding gets no text; ``BaseBlocksUnavailable``: try again later."""
@@ -604,6 +612,7 @@ def _prove(request: _Request, expected: _Expectation, settings: Mapping[str, Any
                 return None
         client = CtxClient(url, key, timeout=verify, narrowing=narrowing.Narrowing(read=read))
         raw_narrowed = narrowing.whoami_raw(client, narrowed=True, budget_s=min(verify, _left(deadline)))
+        _report_write_limit(client.base_url, key, raw_narrowed)
     except CtxApiError as exc:
         if _refused(exc):
             _warn(

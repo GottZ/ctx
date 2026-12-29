@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
@@ -111,7 +110,7 @@ func UpsertBlob(ctx context.Context, pool *pgxpool.Pool, category, title, filena
 	// holdRequestKey): a blob written after its tenant's delete passed its
 	// scope would stay in a scope no tenant owns.
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: upsert blob"), func(tx pgx.Tx) error {
-		if err := holdRequestKey(ctx, tx); err != nil {
+		if err := holdRequestKey(ctx, tx, scope); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx,
@@ -214,18 +213,22 @@ func UpdateBlobBlockRef(ctx context.Context, pool *pgxpool.Pool, id, contextBloc
 		return nil, err
 	}
 	bm := &BlobMeta{}
-	err := pool.QueryRow(ctx,
-		`UPDATE context_blobs
-		SET context_block_id = NULLIF($2, '')::uuid
-		WHERE id = $1::uuid AND scope = ANY($3::text[])
-		RETURNING id, context_block_id, category, title, filename, mime_type, file_size,
-			COALESCE(checksum, ''), storage_type, tags, metadata, scope, created_at, updated_at`,
-		id, contextBlockID, writeScopes,
-	).Scan(
-		&bm.ID, &bm.ContextBlockID, &bm.Category, &bm.Title, &bm.Filename, &bm.MimeType,
-		&bm.FileSize, &bm.Checksum, &bm.StorageType, &bm.Tags, &bm.Metadata,
-		&bm.Scope, &bm.CreatedAt, &bm.UpdatedAt,
-	)
+	// In a bracket, so that a request that ends in its commit learns of it
+	// (pgxdb.WithAwaitedCommit).
+	err := pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "begin", Commit: "commit"}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`UPDATE context_blobs
+			SET context_block_id = NULLIF($2, '')::uuid
+			WHERE id = $1::uuid AND scope = ANY($3::text[])
+			RETURNING id, context_block_id, category, title, filename, mime_type, file_size,
+				COALESCE(checksum, ''), storage_type, tags, metadata, scope, created_at, updated_at`,
+			id, contextBlockID, writeScopes,
+		).Scan(
+			&bm.ID, &bm.ContextBlockID, &bm.Category, &bm.Title, &bm.Filename, &bm.MimeType,
+			&bm.FileSize, &bm.Checksum, &bm.StorageType, &bm.Tags, &bm.Metadata,
+			&bm.Scope, &bm.CreatedAt, &bm.UpdatedAt,
+		)
+	})
 	if pgxdb.AbsentOrMalformed(err) {
 		return nil, nil
 	}
@@ -414,48 +417,50 @@ func SearchBlobs(ctx context.Context, pool *pgxpool.Pool, readScopes []string, c
 	if err := RequireScopes(readScopes); err != nil { // T07 fail-closed (design/01 §5.4)
 		return nil, err
 	}
-	limit = ClampLimit(limit, 10, 100)
-
-	whereClauses := []string{"scope = ANY($1::text[])"}
-	args := []any{readScopes}
-	argIdx := 2
-
+	args := []any{readScopes, ClampLimit(limit, 10, 100)}
+	conds := ""
+	add := func(cond string, v any) {
+		args = append(args, v)
+		conds += fmt.Sprintf(" AND "+cond, len(args))
+	}
 	if category != "" {
-		whereClauses = append(whereClauses, fmt.Sprintf("category = $%d", argIdx))
-		args = append(args, category)
-		argIdx++
+		add("category = $%d", category)
 	}
-
 	if len(tags) > 0 {
-		whereClauses = append(whereClauses, fmt.Sprintf("tags && $%d", argIdx))
-		args = append(args, tags)
-		argIdx++
+		add("tags && $%d", tags)
 	}
-
 	if mimeType != "" {
-		whereClauses = append(whereClauses, fmt.Sprintf("mime_type = $%d", argIdx))
-		args = append(args, mimeType)
-		argIdx++
+		add("mime_type = $%d", mimeType)
 	}
+	return newestBlobs(ctx, pool, "search blobs", conds, args)
+}
 
-	args = append(args, limit)
-	limitIdx := argIdx
+// newestBlobsSQL lists the $2 blobs of the read scopes $1 that were written
+// last, those of one instant by their id. Each scope is an arm of its own, one
+// range of idx_blobs_scope_updated in its order (migration 210, issue #536), so
+// a page reads a page per scope: without the index it read and sorted every
+// blob of the read scopes (21 494 buffers over a scope of 200 000). conds are
+// further conditions on the bare columns, each led by AND.
+func newestBlobsSQL(conds string) string {
+	return `SELECT id, context_block_id, category, title, filename, mime_type, file_size,
+			COALESCE(checksum, ''), storage_type, tags, metadata, b.scope, created_at, updated_at
+		FROM (SELECT DISTINCT unnest($1::text[]) AS scope) s
+		CROSS JOIN LATERAL (
+			SELECT id, context_block_id, category, title, filename, mime_type, file_size,
+				checksum, storage_type, tags, metadata, scope, created_at, updated_at
+			FROM context_blobs
+			WHERE scope >= s.scope AND scope <= s.scope` + conds + `
+			ORDER BY scope, updated_at DESC, id DESC
+			LIMIT $2) b
+		ORDER BY updated_at DESC, id DESC
+		LIMIT $2`
+}
 
-	whereClause := strings.Join(whereClauses, " AND ")
-
-	query := fmt.Sprintf(
-		`SELECT id, context_block_id, category, title, filename, mime_type, file_size,
-			COALESCE(checksum, ''), storage_type, tags, metadata, scope, created_at, updated_at
-		FROM context_blobs
-		WHERE %s
-		ORDER BY updated_at DESC
-		LIMIT $%d`,
-		whereClause, limitIdx,
-	)
-
-	rows, err := pool.Query(ctx, query, args...)
+// newestBlobs runs newestBlobsSQL; what names the caller in an error.
+func newestBlobs(ctx context.Context, pool *pgxpool.Pool, what, conds string, args []any) ([]BlobMeta, error) {
+	rows, err := pool.Query(ctx, newestBlobsSQL(conds), args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: search blobs: %w", err)
+		return nil, fmt.Errorf("store: %s: %w", what, err)
 	}
 	defer rows.Close()
 
@@ -467,12 +472,12 @@ func SearchBlobs(ctx context.Context, pool *pgxpool.Pool, readScopes []string, c
 			&bm.FileSize, &bm.Checksum, &bm.StorageType, &bm.Tags, &bm.Metadata,
 			&bm.Scope, &bm.CreatedAt, &bm.UpdatedAt,
 		); err != nil {
-			return nil, fmt.Errorf("store: search blobs scan: %w", err)
+			return nil, fmt.Errorf("store: %s scan: %w", what, err)
 		}
 		results = append(results, bm)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: search blobs rows: %w", err)
+		return nil, fmt.Errorf("store: %s rows: %w", what, err)
 	}
 	return results, nil
 }
@@ -537,36 +542,5 @@ func ListBlobs(ctx context.Context, pool *pgxpool.Pool, readScopes []string, lim
 	if err := RequireScopes(readScopes); err != nil { // T07 fail-closed (design/01 §5.4)
 		return nil, err
 	}
-	limit = ClampLimit(limit, 50, 200)
-
-	rows, err := pool.Query(ctx,
-		`SELECT id, context_block_id, category, title, filename, mime_type, file_size,
-			COALESCE(checksum, ''), storage_type, tags, metadata, scope, created_at, updated_at
-		FROM context_blobs
-		WHERE scope = ANY($1::text[])
-		ORDER BY updated_at DESC
-		LIMIT $2`,
-		readScopes, limit,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("store: list blobs: %w", err)
-	}
-	defer rows.Close()
-
-	results := make([]BlobMeta, 0)
-	for rows.Next() {
-		bm := BlobMeta{}
-		if err := rows.Scan(
-			&bm.ID, &bm.ContextBlockID, &bm.Category, &bm.Title, &bm.Filename, &bm.MimeType,
-			&bm.FileSize, &bm.Checksum, &bm.StorageType, &bm.Tags, &bm.Metadata,
-			&bm.Scope, &bm.CreatedAt, &bm.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("store: list blobs scan: %w", err)
-		}
-		results = append(results, bm)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: list blobs rows: %w", err)
-	}
-	return results, nil
+	return newestBlobs(ctx, pool, "list blobs", "", []any{readScopes, ClampLimit(limit, 50, 200)})
 }

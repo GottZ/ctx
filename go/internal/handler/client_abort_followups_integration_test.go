@@ -10,8 +10,9 @@ package handler
 //     of #417 did not see, and stayed ERROR on a client abort.
 //   - POST /api/store (point 4): the type classification after the committed
 //     upsert waits; the client leaves. The classification runs detached and
-//     lands; a shutdown waits for it, and its own bound ends it when the
-//     database never answers.
+//     lands; a shutdown waits for it. That its own bound ends it when the
+//     database never answers is a case of
+//     TestFollowupBoundClassificationsEndInsideTheDrain.
 //   - POST /api/store/batch and manage update (point 4): the write waits
 //     inside its transaction; the client leaves; the line names the write's
 //     outcome (rolled_back), as POST /api/store does.
@@ -157,17 +158,14 @@ func typeOf(t *testing.T, pool *pgxpool.Pool, title string) string {
 	return name
 }
 
-// TestClientAbortFollowupsClassifyAfterCommit — the client leaves while the
-// classification of its committed block waits.
-func TestClientAbortFollowupsClassifyAfterCommit(t *testing.T) {
-	if testing.Short() {
-		t.Skip("integration test")
-	}
-	pool := testdb.SetupTestDB(t)
-	ctx := context.Background()
-	plain := abortKey(t, pool)
-	reg := blocktype.NewRegistry()
-	reg.Boot(ctx, pool)
+// classifyHoldStore is a store whose classification of classifyHoldTitle
+// waits for classifyHoldLock (holdClassification), with a key for its routes.
+func classifyHoldStore(t *testing.T) (pool *pgxpool.Pool, reg *blocktype.Registry, h *StoreHandler, plain string) {
+	t.Helper()
+	pool = testdb.SetupTestDB(t)
+	plain = abortKey(t, pool)
+	reg = blocktype.NewRegistry()
+	reg.Boot(context.Background(), pool)
 	if reg.Health() != blocktype.HealthOK {
 		t.Fatalf("registry boot degraded: %s", reg.Health())
 	}
@@ -178,12 +176,27 @@ func TestClientAbortFollowupsClassifyAfterCommit(t *testing.T) {
 		Pool:   config.PoolConfig{DefaultBlockSensitivity: backends.SensPublic},
 		Writes: config.WritesConfig{ConfirmTTL: 10 * time.Minute},
 	}}
-	h := NewStoreHandler(pool, cfg, reg)
+	h = NewStoreHandler(pool, cfg, reg)
 	holdClassification(t, pool)
-	body := func(title string) string {
-		raw, _ := json.Marshal(map[string]any{"category": "i453", "title": title, "content": "client abort after commit: " + title})
-		return string(raw)
+	return pool, reg, h, plain
+}
+
+// classifyHoldBody is the body of a store of classifyHoldTitle.
+func classifyHoldBody() string {
+	raw, _ := json.Marshal(map[string]any{"category": "i453", "title": classifyHoldTitle, "content": "client abort after commit: " + classifyHoldTitle})
+	return string(raw)
+}
+
+// TestClientAbortFollowupsClassifyAfterCommit — the client leaves while the
+// classification of its committed block waits. That the classification's own
+// bound ends it when the lock never goes away is
+// TestFollowupBoundClassificationsEndInsideTheDrain.
+func TestClientAbortFollowupsClassifyAfterCommit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
 	}
+	pool, reg, h, plain := classifyHoldStore(t)
+	ctx := context.Background()
 	reset := func(t *testing.T) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, `DELETE FROM context_blocks WHERE title = $1`, classifyHoldTitle); err != nil {
@@ -196,7 +209,7 @@ func TestClientAbortFollowupsClassifyAfterCommit(t *testing.T) {
 		logs := installRejectLogCapture(t)
 		srv, done := abortRoute(t, pool, h.HandleStore)
 		release := lockedTx(t, pool, `SELECT pg_advisory_xact_lock($1)`, classifyHoldLock)
-		abortAfter(t, srv.URL+"/api/store", plain, body(classifyHoldTitle), func() { waitLockWaiters(t, pool, 1) })
+		abortAfter(t, srv.URL+"/api/store", plain, classifyHoldBody(), func() { waitLockWaiters(t, pool, 1) })
 		// A classification on the request context is cancelled in the
 		// database once the server sees the client go; give that the time
 		// it takes before the lock goes away.
@@ -253,7 +266,7 @@ func TestClientAbortFollowupsClassifyAfterCommit(t *testing.T) {
 		installRejectLogCapture(t)
 		srv, done := abortRoute(t, pool, h.HandleStore)
 		release := lockedTx(t, pool, `SELECT pg_advisory_xact_lock($1)`, classifyHoldLock)
-		abortAfter(t, srv.URL+"/api/store", plain, body(classifyHoldTitle), func() { waitLockWaiters(t, pool, 1) })
+		abortAfter(t, srv.URL+"/api/store", plain, classifyHoldBody(), func() { waitLockWaiters(t, pool, 1) })
 		shut := make(chan error, 1)
 		go func() {
 			sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -273,34 +286,6 @@ func TestClientAbortFollowupsClassifyAfterCommit(t *testing.T) {
 			t.Errorf("type when Shutdown returned = %q, want audit-trail (the drain ended before the classification)", got)
 		}
 		waitDone(t, done)
-	})
-
-	t.Run("its own bound ends a classification the database never answers", func(t *testing.T) {
-		reset(t)
-		logs := installRejectLogCapture(t)
-		srv, done := abortRoute(t, pool, h.HandleStore)
-		release := lockedTx(t, pool, `SELECT pg_advisory_xact_lock($1)`, classifyHoldLock)
-		abortAfter(t, srv.URL+"/api/store", plain, body(classifyHoldTitle), func() { waitLockWaiters(t, pool, 1) })
-		begin := time.Now()
-		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := srv.Config.Shutdown(sctx); err != nil {
-			t.Fatalf("Shutdown: %v", err)
-		}
-		elapsed := time.Since(begin)
-		release()
-		waitDone(t, done)
-		// ctxd's HTTP drain (cmd/ctxd shutdownHTTPTimeout) is 15 s.
-		if elapsed > followUpTimeout+2*time.Second || elapsed >= 15*time.Second {
-			t.Errorf("Shutdown took %v, want it bounded by the follow-up bound %v inside the 15 s drain", elapsed, followUpTimeout)
-		}
-		recs := logs.withMsg("store: auto-classify failed")
-		if len(recs) != 1 {
-			t.Fatalf("want one auto-classify failure line, got %+v", logs.all())
-		}
-		if err, _ := recs[0].attrs["error"].(error); !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("classification ended with %v, want its own deadline", recs[0].attrs["error"])
-		}
 	})
 }
 

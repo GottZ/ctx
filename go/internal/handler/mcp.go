@@ -51,8 +51,8 @@ type MCPConfig struct {
 //
 // The SDK handler is wrapped in the /mcp keepalive (mcp_keepalive.go), which
 // only the query tool arms: every other request passes through unchanged. The
-// outer wrapper hands the request context to the query tool, which ends its
-// delegation with it (mcp_cancel.go).
+// outer wrapper hands the request context to the read tools, whose calls end
+// with it (mcp_cancel.go).
 func NewMCPHandler(cfg MCPConfig) http.Handler {
 	return withMCPRequestContext(withMCPKeepalive(newMCPSDKHandler(cfg)))
 }
@@ -200,7 +200,13 @@ type storeInput struct {
 type searchInput struct {
 	Query    string   `json:"query,omitempty" jsonschema:"search text"`
 	Category string   `json:"category,omitempty" jsonschema:"filter by category"`
-	Tags     []string `json:"tags,omitempty" jsonschema:"filter by tags: blocks that carry at least one of these tags"`
+	// Title (#343) is POST /api/search's field of the same name, through the
+	// same core. Absent ⇒ the call binds what it bound before the field.
+	Title string   `json:"title,omitempty" jsonschema:"only the blocks with exactly this title, whatever their type (use it without query to look a block up by its title)"`
+	// RootSession (#343) is POST /api/search's field of the same name, through
+	// the same core. Absent ⇒ the call binds what it bound before the field.
+	RootSession string   `json:"root_session,omitempty" jsonschema:"only the checkpoint blocks of this conversation, by its root session id (the root_session_id in the metadata of its checkpoint head): with query the passages that match, without it all of them; needs types [\"checkpoint\"]"`
+	Tags        []string `json:"tags,omitempty" jsonschema:"filter by tags: blocks that carry at least one of these tags"`
 	// TagsAll (#219) is POST /api/search's field of the same name, through the
 	// same core: containment beside the overlap of `tags`. Absent ⇒ the call
 	// binds exactly what it bound before the field existed.
@@ -209,7 +215,8 @@ type searchInput struct {
 	// After and IncludeContent (#206, #207) are POST /api/search's keyset
 	// cursor and the inverse of its `compact`, through the same core. Either one
 	// present switches the answer to the page object (mcp_search_page.go); a
-	// call with neither keeps the row array byte for byte.
+	// call with neither keeps the row array byte for byte, except a search that
+	// left types out (#342).
 	After          *store.SearchCursor `json:"after,omitempty" jsonschema:"page through a listing with an empty query: {} for the first page, then the next_after of the previous answer; the answer is then an object with next_after (absent on the last page), limit and results"`
 	IncludeContent bool                `json:"include_content,omitempty" jsonschema:"answer each block's full content and metadata instead of a 200-character preview; the answer is then an object with results, and a page ends early once its rows reach 64 KiB of JSON (truncated true, next_after continues with an empty query)"`
 	// Cluster is the C6 topic facet — a FIELD on the existing tool, not an
@@ -252,6 +259,8 @@ func (input searchInput) coreArgs(facetEnabled, leaveOutNeverRanked bool) search
 	return searchArgs{
 		Query:             input.Query,
 		Category:          input.Category,
+		Title:             input.Title,
+		RootSession:       input.RootSession,
 		Cluster:           input.Cluster,
 		Tags:              input.Tags,
 		TagsAll:           input.TagsAll,
@@ -325,7 +334,7 @@ func registerTools(server *mcp.Server, cfg MCPConfig) {
 	// search
 	addMCPTool(server, &mcp.Tool{
 		Name:        "search",
-		Description: "Lightweight search without LLM synthesis. Returns matching blocks with preview, at most 50 per call. With an empty query it lists the blocks of the filters newest first; pass after to page through all of them, and include_content to read their full text.",
+		Description: "Lightweight search without LLM synthesis. Returns matching blocks with preview, at most 50 per call. With an empty query it lists the blocks of the filters newest first; pass after to page through all of them, and include_content to read their full text. A search with a query and without types can leave out the block types that query never ranks, such as saved conversations and insights: the answer then names them in types_left_out, next to the rows in results. Name one in types to search it.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, mcpSearchHandler(cfg))
 
@@ -363,7 +372,7 @@ func registerTools(server *mcp.Server, cfg MCPConfig) {
 	// generic miss (the store/update tools never stage for them).
 	addMCPTool(server, &mcp.Tool{
 		Name:        "confirm",
-		Description: "Execute a staged write. A key with the confirm_writes capability gets store/update/archive calls STAGED (response carries a payload_hash); calling confirm with that hash executes the exact server-held write.",
+		Description: "Execute a staged write. A key with the confirm_writes capability gets store/update/archive calls STAGED (response carries a payload_hash); calling confirm with that hash executes the exact server-held write. If the answer is lost, call confirm with the same hash again: it executes the write, or says that it was executed.",
 	}, mcpConfirmHandler(cfg))
 
 	// W12: issue-content write tools (issue_create/issue_comment/issue_state,
@@ -698,11 +707,9 @@ func mcpQueryHandler(cfg MCPConfig) mcp.ToolHandlerFor[queryInput, any] {
 		if input.Question == "" {
 			return errResult("question is required"), nil, nil
 		}
-		// A client that disconnects ends the call, and with it the delegated
-		// pipeline below (mcp_cancel.go): no backend call and no quota for an
-		// answer nobody receives.
-		ctx, release := mcpRequestBoundContext(ctx)
-		defer release()
+		// A client that disconnects ends ctx (withClientBound), and with it the
+		// delegated pipeline below: no backend call and no quota for an answer
+		// nobody receives.
 		// From here on the call can run for minutes (backfill, embedding,
 		// rerank, synthesis) while the SDK holds the whole answer back. Keep
 		// the /mcp response alive until this handler returns; stop runs
@@ -776,7 +783,9 @@ func mcpQueryHandler(cfg MCPConfig) mcp.ToolHandlerFor[queryInput, any] {
 			return errResult("failed to parse query response"), nil, err
 		}
 		if qr.Error != "" {
-			return errResult(qr.Error), nil, nil
+			// With its code where the answer has one (a question over the
+			// synthesis window, #745); without, the plain error as before.
+			return errResultCoded(qr.ErrorCode, qr.Error), nil, nil
 		}
 		// A refusal that carries only error_code (the tenant quota gate's
 		// quota_exceeded, no_eligible_backend) must not read as an empty
@@ -877,13 +886,11 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 		// One config snapshot for the whole gate chain. MT 06-C5: per-tenant via
 		// the request context (the MCP ctx carries the resolved AuthResult, used
 		// for the scope above) — the tenant's own overrides apply, else the
-		// _global values.
-		rateLimit := 0
+		// _global values. The write limit is not in it: the chain reads the
+		// key's budget itself (requestWriteLimit).
 		var defaultSens backends.Sensitivity
 		if cfg.Cfg != nil {
-			snap := cfg.Cfg.SnapshotForRequest(ctx)
-			rateLimit = snap.Query.RateLimitWrite
-			defaultSens = snap.Pool.DefaultBlockSensitivity
+			defaultSens = cfg.Cfg.SnapshotForRequest(ctx).Pool.DefaultBlockSensitivity
 		}
 		// One registry snapshot for the gate chain AND the classify hook below —
 		// a single per-call view, never the compiled-in builtin set.
@@ -921,7 +928,7 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 			Sensitivity: input.Sensitivity,
 			Type:        input.Type,
 			Scope:       input.Scope,
-		}, defaultSens, rateLimit, RequestIDFromContext(ctx))
+		}, defaultSens, cfg.Cfg, RequestIDFromContext(ctx))
 		if rej != nil {
 			return errResultReject(rej), nil, nil
 		}
@@ -930,6 +937,7 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 		block, err := upsertStoreBlock(ctx, cfg.Pool, set, ar.ApiKeyID, input.Category, input.Title, input.Content,
 			input.Tags, res.Metadata, res.WriteScope, res.ScopeExplicit, res.Sens, input.Type, input.Supersedes)
 		if err != nil {
+			store.BookRefusedWrites(ctx, cfg.Pool, ar.ApiKeyID, err)
 			// I7/S3 and a refused supersedes declaration: same class as REST —
 			// the store decided it, this arm only renders it.
 			if rej := supersedesReject(err); rej != nil {
@@ -941,7 +949,7 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 			if rej := provenanceRejectOr(err, nil); rej != nil {
 				return errResultReject(rej), nil, nil
 			}
-			if rej := tagCapReject(err); rej != nil {
+			if rej := sizeCapReject(err); rej != nil {
 				return errResultReject(rej), nil, nil
 			}
 			// A server fault: its line names what the write left behind, as
@@ -959,16 +967,25 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 		// snapshot. MCP audit-blocks (welle promotes, ctx-system docs) used to
 		// need a follow-up SQL UPDATE — handled inline. Errors are LOGGED, not
 		// silently dropped (T4 gate: the pre-T4 `_, _, _ =` discarded a failed
-		// classification without a trace).
-		if _, err := store.ClassifyBlockAfterUpsert(ctx, cfg.Pool, set, block.ID, block.Title, block.Metadata); err != nil {
+		// classification without a trace). Temporal enrichment follows (inline,
+		// not async — MCP calls are not latency-sensitive).
+		//
+		// The block is committed: from here on the call does not end with its
+		// client. It ends no later than the afterwork of POST /api/store
+		// (HandleStore): one bound for these two, then one for the booking
+		// alone, so that they never cost it its row.
+		actx, finished := followUpContext(ctx)
+		if _, err := store.ClassifyBlockAfterUpsert(actx, cfg.Pool, set, block.ID, block.Title, block.Metadata); err != nil {
 			slog.Warn("mcp: auto-classify failed", "error", err, "block_id", block.ID)
 		}
+		_, _ = store.RefreshBlockTemporal(actx, cfg.Pool, block)
+		finished()
 
 		// H-W8: book the write, same (api_key_id, block_id, 'write') shape the
 		// REST arm books in context_store.go. This row IS the rate-limit counter
 		// — without it the gate above can never see an MCP write. Inline rather
 		// than the REST arm's fire-and-forget goroutine, matching this handler's
-		// established style (temporal enrichment below is inline too — MCP calls
+		// established style (temporal enrichment above is inline too — MCP calls
 		// are not latency-sensitive) and closing the race a detached booking
 		// would leave: back-to-back MCP writes can no longer slip past the limit
 		// while the counter is still in flight. A failed booking is logged, never
@@ -976,12 +993,11 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 		// completed write into an error result.
 		// The key gone with its tenant's delete after the write (issue #555):
 		// nothing to book on, no fault.
-		if err := store.LogAccess(ctx, cfg.Pool, ar.ApiKeyID, block.ID, "write"); err != nil && !errors.Is(err, store.ErrRequestKeyGone) {
-			logRequestError(ctx, "mcp: write log error", "error", err, "block_id", block.ID)
+		bctx, booked := followUpContext(ctx)
+		defer booked()
+		if err := store.LogAccess(bctx, cfg.Pool, ar.ApiKeyID, block.ID, "write"); err != nil && !errors.Is(err, store.ErrRequestKeyGone) {
+			logRequestError(bctx, "mcp: write log error", "error", err, "block_id", block.ID)
 		}
-
-		// Temporal enrichment (inline, not async — MCP calls are not latency-sensitive).
-		_, _ = store.RefreshBlockTemporal(ctx, cfg.Pool, block)
 
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{textContent(fmt.Sprintf("Stored: %s (id: %s, category: %s%s)", block.Title, block.ID, block.Category,
@@ -1037,7 +1053,11 @@ func mcpSearchHandler(cfg MCPConfig) mcp.ToolHandlerFor[searchInput, any] {
 		// The registry snapshot handed in is the SAME one that frames the
 		// untrusted rows (V-11) — flag and admission to retrieval can never come
 		// from two registry generations.
-		page, err := executeSearch(ctx, cfg.Pool, cfg.mcpTypeSnapshot(ctx), ar, input.coreArgs(facetEnabled, leaveOutNeverRanked))
+		args := input.coreArgs(facetEnabled, leaveOutNeverRanked)
+		if snap != nil {
+			args.WorkMemMaxKB = snap.Search.WorkMemMaxKB()
+		}
+		page, err := executeSearch(ctx, cfg.Pool, cfg.mcpTypeSnapshot(ctx), ar, args)
 		if err != nil {
 			var rejected *searchRejected
 			switch {
@@ -1151,6 +1171,13 @@ func mcpRecentHandler(cfg MCPConfig) mcp.ToolHandlerFor[recentInput, any] {
 		if errors.Is(err, store.ErrTooManyBlockGrants) { // T04-20: refuse, never read scope-only
 			return errResult(tooManyGrantsMsg), nil, nil
 		}
+		// The types the read record books (#345), read before the blocks: a
+		// caller that ended gets the base's value here (config.Store), and then
+		// the read below ends too and books nothing.
+		var snap *config.Config
+		if cfg.Cfg != nil {
+			snap = cfg.Cfg.SnapshotForRequest(ctx)
+		}
 		previews, err := store.RecentBlocks(ctx, cfg.Pool, cfg.mcpTypeSnapshot(ctx), ar.ReadScopes,
 			input.Category, input.Limit, input.Types,
 			unionExcludes(input.TypesExclude, input.BlockRolesExclude), // WF T10 alias union — see recentInput
@@ -1167,10 +1194,6 @@ func mcpRecentHandler(cfg MCPConfig) mcp.ToolHandlerFor[recentInput, any] {
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{textContent("No blocks found.")},
 			}, nil, nil
-		}
-		var snap *config.Config
-		if cfg.Cfg != nil {
-			snap = cfg.Cfg.SnapshotForRequest(ctx)
 		}
 		store.RecordBlockReads(cfg.Pool, ar.ApiKeyID, store.ActionMCPRecent, readLogIDs(snap, previews))
 
@@ -1242,8 +1265,13 @@ func resolveGrants(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult)
 			logRequestError(ctx, "block grant set exceeds the per-request bound — read refused", "error", err)
 			return nil, err
 		}
-		// fail-closed for grant visibility: proceed scope-only, never crash the read
-		slog.Warn("mcp: resolve granted block ids failed — scope-only visibility", "error", err)
+		// fail-closed for grant visibility: proceed scope-only, never crash the
+		// read. A lookup cut off with its caller is no failure of the lookup,
+		// and nothing is read on its empty answer: ctx has ended for the reads
+		// that follow as well.
+		if ctx.Err() == nil {
+			slog.Warn("mcp: resolve granted block ids failed — scope-only visibility", "error", err)
+		}
 		return []string{}, nil
 	}
 	return grants, nil

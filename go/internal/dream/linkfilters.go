@@ -23,31 +23,84 @@ var validRelationships = map[string]bool{
 // supersedesTitleSimThreshold is the pg_trgm similarity floor for V8.
 const supersedesTitleSimThreshold = 0.25
 
-// applyLinkFloor sets every Floored link (confidence assigned by the parser
-// because the model gave none — PR #12 drift forms) to the operator-configured
-// floor (dream.link_floor_confidence, default 0.9), with the write gate of the
-// link's type (gate, the router's dream.min_confidence_<type>) as the lower
-// bound, so a configured floor below a type's gate cannot turn the link into
-// a silent write-path no-op. floor <= 0 (unwired routers, tests) leaves a
-// floored link at its type's gate — with the built-in gates exactly the
-// value the parser assigned, the conservative PR-#12 semantics. Links whose
-// confidence the model actually emitted are never touched.
+// LinkFloorDefault is the registry default of dream.link_floor_confidence
+// (pinned equal by a config test) and the floor of a router built without
+// config wiring (Router.LinkFloor nil).
+const LinkFloorDefault = 0.9
+
+// applyLinkFloor gives every Floored link (the model named a type and no
+// confidence — PR #12 drift forms) the operator's confidence for such an
+// answer (dream.link_floor_confidence). It then meets the gate of the type it
+// is written with like any other link: a gate above the floor says that this
+// confidence is not enough, and drops it (issue #625). Before, the link was
+// lifted to its gate, so the answer with the least information passed a gate
+// an explicit confidence just below it did not, and at a supersedes gate of 1
+// it retired its target. Links whose confidence the model emitted are never
+// touched.
 // Pure function — no I/O, no shared state.
-func applyLinkFloor(links []Link, floor float64, gate func(rel string) float64) []Link {
-	if floor > 1 {
-		floor = 1
-	}
+func applyLinkFloor(links []Link, floor float64) []Link {
 	for i := range links {
-		if !links[i].Floored {
-			continue
+		if links[i].Floored {
+			links[i].Confidence = min(floor, 1)
 		}
-		f := gate(links[i].Relationship)
-		if floor > f {
-			f = floor
-		}
-		links[i].Confidence = f
 	}
 	return links
+}
+
+// meetsGate is the one test of a confidence against a write gate, for a link
+// and for a recurrence verdict: at least the gate and no more than 1. NaN and
+// both infinities fail it at every gate of [0,1].
+func meetsGate(confidence, gate float64) bool {
+	return confidence >= gate && confidence <= 1
+}
+
+// generatedCounts is what finishGeneratedLinks did to one answer, for the
+// llmlog row of its call.
+type generatedCounts struct {
+	downgraded int // supersedes links downgraded for their direction
+	valid      int // links the answer filter and the gates left
+	capped     int // links over MaxLinksPerCycle
+}
+
+// finishGeneratedLinks runs the post-parse steps of the generating link
+// evaluation over the links of one answer: the floor of the type-only ones,
+// the supersedes direction, the answer filter with the write gates, the hard
+// cap. shown are the candidates the prompt showed; a link to any other one is
+// no answer. The generating twin of finishDecideLinks, shared with the
+// goldbench axis links, so the bench gates what production gates.
+//
+// Each link meets the gate of the type it is written with (issue #625): a
+// supersedes link downgraded for its direction the topical gate, and so a
+// factual link between two blocks of one category, which WriteLinks writes as
+// topical (coerceCategoryFactual). The categories are the ones the cycle
+// read; WriteLinks holds a link to the same gates again (Link.gate) at the
+// type its own read of the categories gives it.
+func finishGeneratedLinks(source BlockInfo, shown []BlockInfo, links []Link, floor float64, gates WriteGates) ([]Link, generatedCounts) {
+	var n generatedCounts
+	links = applyLinkFloor(links, floor)
+	links, n.downgraded = enforceSupersedesDirection(links, source.CreatedAt, shown)
+	category := make(map[string]string, len(shown))
+	for _, c := range shown {
+		category[c.ID] = c.Category
+	}
+	for i := range links {
+		links[i].gate = gates.generating
+	}
+	valid := filterValidCandidates(links, blockIDSet(shown), func(l Link) float64 {
+		return gates.generating(coerceCategoryFactual(l.Relationship, source.Category, category[l.TargetID]))
+	})
+	n.valid = len(valid)
+	valid, n.capped = applyHardCap(valid, MaxLinksPerCycle)
+	return valid, n
+}
+
+// blockIDSet is the ids of blocks, the answer filter of an evaluation.
+func blockIDSet(blocks []BlockInfo) map[string]bool {
+	ids := make(map[string]bool, len(blocks))
+	for _, b := range blocks {
+		ids[b.ID] = true
+	}
+	return ids
 }
 
 // filterValidCandidates rejects LLM links that fail any of:
@@ -57,11 +110,11 @@ func applyLinkFloor(links []Link, floor float64, gate func(rel string) float64) 
 //   - confidence > 1.0 or NaN or ±Inf (defensive — JSON unmarshalling never
 //     yields NaN/Inf, but malformed Link slices from non-LLM sources are
 //     still rejected)
-//   - confidence below gate(type), the write gate of its type on the caller's
-//     path (WriteGates.generating or WriteGates.decided of the router)
+//   - confidence below gate(link), its write gate on the caller's path
+//     (WriteGates.generating or WriteGates.decided of the row that answered)
 //
 // Pure function — no I/O, no shared state.
-func filterValidCandidates(links []Link, candidateIDs map[string]bool, gate func(rel string) float64) []Link {
+func filterValidCandidates(links []Link, candidateIDs map[string]bool, gate func(Link) float64) []Link {
 	var valid []Link
 	for _, l := range links {
 		if !uuidPattern.MatchString(l.TargetID) {
@@ -73,10 +126,7 @@ func filterValidCandidates(links []Link, candidateIDs map[string]bool, gate func
 		if !validRelationships[l.Relationship] {
 			continue
 		}
-		if l.Confidence > 1.0 || math.IsNaN(l.Confidence) || math.IsInf(l.Confidence, 0) {
-			continue
-		}
-		if l.Confidence < gate(l.Relationship) {
+		if !meetsGate(l.Confidence, gate(l)) {
 			continue
 		}
 		valid = append(valid, l)

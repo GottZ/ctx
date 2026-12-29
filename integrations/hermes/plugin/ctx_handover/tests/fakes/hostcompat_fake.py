@@ -150,6 +150,10 @@ class FakeHost:
         self._record("load_config")
         return copy.deepcopy(self.config)
 
+    def mcp_tool_arguments(self, server: str, tool: str) -> frozenset[str] | None:
+        self._record("mcp_tool_arguments")
+        return None
+
     def grant_mcp_server(self, server: str) -> None:
         self._record("grant_mcp_server", server)
         if not isinstance(server, str) or not hostcompat.MCP_SERVER_RE.fullmatch(server):

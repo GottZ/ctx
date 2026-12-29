@@ -87,6 +87,34 @@ func TestUpdateBlockIdentityTaken(t *testing.T) {
 		}
 	})
 
+	t.Run("a key of other columns names no holder", func(t *testing.T) {
+		// The refused key and the identity of the block found list the same three
+		// values, each in the order of its own index: scope private and category
+		// elsewhere were refused, the block found has category private in scope
+		// elsewhere.
+		holder := upsert(t, "elsewhere", "elsewhere", "private")
+		other := upsert(t, "private", "elsewhere", "elsewhere")
+		src := upsert(t, "elsewhere", "free", "private")
+		data := store.UpdateBlockData{Title: strptr("elsewhere")}
+		_, _, err := store.UpdateBlock(ctx, pool, src.ID, data, []string{"private"})
+		var taken *store.BlockIdentityTakenError
+		if !errors.As(err, &taken) || taken.ConflictID != holder.ID {
+			t.Fatalf("refused rename: err = %v, want *BlockIdentityTakenError naming %s", err, holder.ID)
+		}
+		if _, _, err := store.UpdateBlock(ctx, pool, src.ID, store.UpdateBlockData{Category: strptr("private"), Scope: strptr("elsewhere")}, []string{"private"}); err != nil {
+			t.Fatalf("concurrent move of the source row: %v", err)
+		}
+		if got := store.BlockIdentityHolderForTest(ctx, pool, src.ID, data, []string{"private", "elsewhere"}, store.RefusedKeyForTest(taken)); got != "" {
+			t.Fatalf("holder read named %s (the other block is %s), want none: the refused key is %q", got, other.ID, store.RefusedKeyForTest(taken))
+		}
+		// The index the identity had before migration 210 lists its columns in
+		// another order, and its key names the holder as well.
+		legacy := "Key (category, title, scope)=(private, elsewhere, elsewhere) already exists."
+		if got := store.BlockIdentityHolderForTest(ctx, pool, src.ID, data, []string{"elsewhere"}, legacy); got != other.ID {
+			t.Fatalf("holder read named %q for the key of the former index, want %s", got, other.ID)
+		}
+	})
+
 	t.Run("holder outside the write scopes is not named", func(t *testing.T) {
 		// The store does not gate the target scope of a move (the surfaces
 		// do); the holder read must still not name a block of a scope the

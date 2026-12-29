@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,14 @@ const orCostTail = "data: {\"id\":\"gen-1\",\"model\":\"qwen/served\",\"choices\
 // provider class and returns the web-chat llmlog row (recordEntry seam, no DB).
 func streamCostRow(t *testing.T, class string) llmlog.Entry {
 	t.Helper()
+	entry, _, _ := streamRow(t, class, backends.ProtocolOpenAI, nil)
+	return entry
+}
+
+// streamRow is streamCostRow with the row's protocol and extra_body, and with
+// the outcome the turn ended in and the model the server was asked for.
+func streamRow(t *testing.T, class string, protocol backends.Protocol, extra map[string]any) (llmlog.Entry, streamOutcome, string) {
+	t.Helper()
 	var mu sync.Mutex
 	var entries []llmlog.Entry
 	orig := recordEntry
@@ -36,7 +45,11 @@ func streamCostRow(t *testing.T, class string) llmlog.Entry {
 	}
 	t.Cleanup(func() { recordEntry = orig })
 
+	var asked struct {
+		Model string `json:"model"`
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&asked)
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, sseDelta("hi")+orCostTail)
 	}))
@@ -48,6 +61,8 @@ func streamCostRow(t *testing.T, class string) llmlog.Entry {
 
 	b := streamBackend("or", srv.URL)
 	b.ProviderClass = class
+	b.Protocol = protocol
+	b.ExtraBody = extra
 	b.Locality = backends.LocalityExternal
 	b.Trust = backends.TrustNoCredentials
 
@@ -61,7 +76,24 @@ func streamCostRow(t *testing.T, class string) llmlog.Entry {
 	if len(entries) != 1 {
 		t.Fatalf("entries = %d, want 1", len(entries))
 	}
-	return entries[0]
+	return entries[0], so, asked.Model
+}
+
+// TestRunStreamNamesTheModelTheRequestCarried (#708): a row whose extra_body
+// sets model is asked for that one, an ollama row as well, which the web chat
+// streams over the openai wire. The turn's outcome (the frames and the stored
+// message) and its llmlog row name the model the server was asked for.
+func TestRunStreamNamesTheModelTheRequestCarried(t *testing.T) {
+	b := streamBackend("b", "http://h")
+	mapped := b.ModelFor("chat").Model
+	for _, protocol := range []backends.Protocol{backends.ProtocolOpenAI, backends.ProtocolOllama} {
+		for want, extra := range map[string]map[string]any{"sent": {"model": "sent"}, mapped: nil} {
+			en, so, asked := streamRow(t, backends.ProviderGeneric, protocol, extra)
+			if asked != want || en.Model != want || so.model != want {
+				t.Errorf("%s: the server was asked for %q, the row names %q, the outcome %q; want %q", protocol, asked, en.Model, so.model, want)
+			}
+		}
+	}
 }
 
 // TestRunStreamBooksOpenRouterCost (§C1): the tenant cost budget sums

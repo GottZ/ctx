@@ -123,11 +123,12 @@ func TestSingleUpdateBooksWrite(t *testing.T) {
 			t.Fatalf("MCP unchanged update: %s", r.answer)
 		}
 		check("MCP unchanged update", k, 2, 2)
-		// An update the identity check refuses rolls back with its booking.
+		// An update the identity check refuses wrote its row version before the
+		// unique index met it: rolled back, it is booked without a block.
 		if r := f.restUpdate(k, b, map[string]any{"title": "ub surface a2"}); r.status != http.StatusConflict {
 			t.Fatalf("identity clash: %d %s", r.status, r.answer)
 		}
-		check("refused update", k, 2, 2)
+		check("refused update", k, 3, 2)
 	})
 
 	t.Run("a staged update books its intent at stage time and the confirm books nothing", func(t *testing.T) {
@@ -296,7 +297,13 @@ func TestSingleUpdateBooksWrite(t *testing.T) {
 				`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'`).Scan(&waiting); err != nil {
 				t.Fatal(err)
 			}
-			if waiting >= inDB || time.Now().After(deadline) {
+			if waiting >= inDB {
+				break
+			}
+			if time.Now().After(deadline) {
+				// The statuses below would hold for writes that came one after
+				// the other as well.
+				t.Errorf("%d writes wait for the budget lock, want %d: the race did not happen", waiting, inDB)
 				break
 			}
 		}

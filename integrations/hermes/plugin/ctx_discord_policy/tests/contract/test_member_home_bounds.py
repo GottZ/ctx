@@ -152,6 +152,7 @@ def test_every_file_hermes_opens_in_the_whole_check_is_one_the_check_bounds_in_s
     has each file Hermes reads, a skill among them) is one the check bounds in size before it asks Hermes
     (``hermes_api.read_whole``): Hermes reads them whole. ``auth.lock`` is opened and never read. A file a later Hermes
     reads in addition, that the bound does not name, fails this."""
+    from dsp import manage
     from dsp import hermes_api
     from dsp.managed import restricted
 
@@ -174,7 +175,7 @@ def test_every_file_hermes_opens_in_the_whole_check_is_one_the_check_bounds_in_s
     recording[0] = True
     try:
         restricted.check("members", w.root)
-        restricted.check("members", w.root, prepared=True)
+        manage.check_member_profile("members", w.root, prepared=True)
     finally:
         recording[0] = False
         _forget_plugin_modules()

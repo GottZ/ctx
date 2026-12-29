@@ -9,17 +9,20 @@
 // Source: https://github.com/GottZ/ctx
 package topiclabel
 
+import "github.com/GottZ/ctx/internal/promptguard"
+
 // BenchSystemPromptFor baut den System-Prompt der cluster-label-Pipeline
 // inklusive Nonce-Rule (prompt.go:58).
 func BenchSystemPromptFor(lang, nonce string) string { return systemPromptFor(lang, nonce) }
 
 // BenchBuildUser baut die User-Message der cluster-label-Pipeline so, wie
 // labelOne sie sendet: mit dem Budget-Pass (labelPrompt, #733) für die
-// Sprache "de", deren System-Prompt BenchSystemPromptFor("de", …) ist. Der
+// Sprache "de", deren System-Prompt BenchSystemPromptFor("de", …) ist, an der
+// Decke der Pipeline. Der
 // interne Typ promptCore bleibt unexportiert; der Shim nimmt seine Felder
 // einzeln entgegen. "" wie in labelOne, wenn kein Titel ins Budget passt.
 func BenchBuildUser(nonce string, titles, tags, categories []string) string {
-	_, user, _, _ := labelPrompt("de", nonce, promptCore{Titles: titles, Tags: tags, Categories: categories})
+	_, user, _, _ := labelPrompt("de", nonce, promptCore{Titles: titles, Tags: tags, Categories: categories}, promptguard.BudgetClusterLabel)
 	return user
 }
 

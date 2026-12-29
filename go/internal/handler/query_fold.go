@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/rrf"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/visibility"
 )
 
@@ -89,7 +90,9 @@ const (
 
 // aggregateOverFetchLimit returns a widened internal limit when the caller's read
 // scopes actually contain at least one aggregating-type block, else the base
-// unchanged. The presence probe is ONE EXISTS query (design's "billige Prüfung")
+// unchanged. The presence probe is ONE EXISTS query over the block counters
+// (store.HasLiveBlockOfTypes, issue #536), a cheap check whatever the instance
+// holds (design's "billige Prüfung")
 // — a corpus without aggregating blocks (e.g. the eval baseline) never widens, so
 // the RRF candidate set and every downstream stage stay byte-identical. Fail-safe:
 // a probe error logs and returns the base (degrade to no over-fetch, never crash).
@@ -97,13 +100,7 @@ func (h *QueryHandler) aggregateOverFetchLimit(ctx context.Context, base int, ag
 	if len(aggTypes) == 0 || len(readScopes) == 0 {
 		return base
 	}
-	var exists bool
-	err := h.pool.QueryRow(ctx,
-		`SELECT EXISTS (
-			SELECT 1 FROM context_blocks
-			WHERE type_name = ANY($1::text[]) AND scope = ANY($2::text[]) AND NOT is_archived
-			LIMIT 1)`,
-		aggTypes, readScopes).Scan(&exists)
+	exists, err := store.HasLiveBlockOfTypes(ctx, h.pool, readScopes, aggTypes)
 	if err != nil {
 		slog.Warn("aggregate over-fetch: presence probe failed; using base limit", "error", err)
 		return base

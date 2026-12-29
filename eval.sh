@@ -662,6 +662,13 @@ except:
 #           For retrieval tests: keywords that must appear in result titles/previews
 #           Synthesis tests only: the alternative "@last-week" is no word but the
 #           check answer_names_last_week (a day of last week, in any spelling)
+#           The corpus grows under the harness, so a keyword is a fact the
+#           question asks for or a word it forces, not what the block that
+#           answered on the day of writing happens to say. I05 ("Zeig Scopes")
+#           names no store and no list: with "private,shared" it turned red when
+#           newer notes about other scopes outranked the block with the two
+#           values, and green again when the next note quoted them (#764). The
+#           values themselves are S03, B04 and I02, whose questions ask for them.
 # SOURCE_TITLES: comma-separated substrings that must appear in at least one source title
 #                (case-insensitive, INFORMATIONAL only — does not affect PASS/FAIL)
 
@@ -712,7 +719,7 @@ I01|synthesis|Zeig mir die Write Guard Thresholds|confident|0.98,0.92|DE imperat
 I02|synthesis|List all scope values|confident|private,shared|EN imperative, enum values
 I03|synthesis|Nenn die Modelle die im System laufen|confident|qwen3,embedding|DE imperative, model inventory
 I04|synthesis|Describe the RRF retrieval strategy|confident|semantic,rrf,weight|EN imperative, architecture
-I05|synthesis|Zeig Scopes|confident|private,shared|Minimal 2-word DE imperative
+I05|synthesis|Zeig Scopes|confident|scope|Minimal 2-word DE imperative
 I06|synthesis|Show me how auth works in the context store|confident|key,hash,scope|EN imperative, auth flow
 I07|synthesis|Liste alle Kategorien im Context Store auf|confident|infrastructure,learnings|DE imperative, categories
 I08|synthesis|Explain the blob storage authentication|confident|key,hash,blob|EN imperative, blob auth

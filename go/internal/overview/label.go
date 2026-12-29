@@ -45,6 +45,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/GottZ/ctx/internal/clustersql"
 )
 
 // fallbackLastResort is the terminal rung of the cascade. Deliberately a bare
@@ -104,7 +106,11 @@ func sqlStage(expr string) string {
 // sensitivity audit the tag rung fires rarely and most topics are named by
 // their categories. That is the conservative direction and it is visible —
 // not a silent degradation.
-var fallbackTagStage = `(SELECT string_agg(x.tg, ' · ' ORDER BY x.cnt DESC, x.tg)
+//
+// Tags of the same count follow each other by their bytes, here and in the
+// category stage: which three make the label, and in which order, must not
+// depend on the locale of the cluster (#525).
+var fallbackTagStage = `(SELECT string_agg(x.tg, ' · ' ORDER BY x.cnt DESC, x.tg COLLATE "C")
                  FROM (SELECT ` + sqlNorm("tg.tg") + ` AS tg, count(*) AS cnt
                          FROM unnest(n.core_blocks) AS cb
                          JOIN context_blocks b ON b.id = cb AND b.scope = n.scope
@@ -112,16 +118,16 @@ var fallbackTagStage = `(SELECT string_agg(x.tg, ' · ' ORDER BY x.cnt DESC, x.t
                          CROSS JOIN LATERAL unnest(b.tags) AS tg(tg)
                         WHERE ` + sqlNorm("tg.tg") + ` <> ''
                         GROUP BY 1
-                        ORDER BY count(*) DESC, 1
+                        ORDER BY count(*) DESC, ` + sqlNorm("tg.tg") + ` COLLATE "C"
                         LIMIT 3) x)`
 
 // fallbackCategoryStage reads the already-aggregated category_counts of the
 // node row — no second pass over context_blocks.
-var fallbackCategoryStage = `(SELECT string_agg(y.cat, ' · ' ORDER BY y.cnt DESC, y.cat)
+var fallbackCategoryStage = `(SELECT string_agg(y.cat, ' · ' ORDER BY y.cnt DESC, y.cat COLLATE "C")
                  FROM (SELECT ` + sqlNorm("key") + ` AS cat, (value)::int AS cnt
                          FROM jsonb_each(n.category_counts)
                         WHERE ` + sqlNorm("key") + ` <> ''
-                        ORDER BY (value)::int DESC, 1
+                        ORDER BY (value)::int DESC, ` + sqlNorm("key") + ` COLLATE "C"
                         LIMIT 3) y)`
 
 // fallbackTitleStage is today's map text — and repr_title was already on the
@@ -156,14 +162,27 @@ var fallbackLabelExpr = `btrim(left(COALESCE(
 // and the attempt-counter reset ride along for free (design/01 §6.3 counts it
 // as a single pass). Why the drift comparison lives HERE: core_hash is freshly
 // written one statement earlier, and the comparison
-// (label_core_hash IS DISTINCT FROM core_hash) spans two tables and is
+// (label_core_hash IS DISTINCT FROM core_hash, and the titles) spans tables and is
 // therefore not index-addressable — materializing it into label_stale is what
 // makes the W6 selection an index scan over idx_gct_label_pending instead of a
 // sequential scan over a table full of tombstones.
 //
+// Drift is either half of the name's input: another core, or another title of a
+// block whose title the model saw when it named the topic (issue #452). The
+// second is read off label_title_blocks and label_title_hash, which the name's
+// write leaves (migration 210): at most a prompt's titles per named topic, by
+// their primary key. A name from before 210 has neither and drifts with its
+// core alone.
+//
 // Why the attempt reset: a drifted core is a NEW input and therefore a
 // legitimate reason for a new attempt. Without it a topic that failed three
 // times stays unlabelled FOREVER, even after its content changed completely.
+//
+// An attempt whose name was refused leaves its input and how often it was refused
+// in label_title_hash (clustersql.RefusedLabelMark). While the core is the one of
+// that attempt a name is still owed, whatever label_core_hash says; with the same
+// titles as well it is no new input, and the attempts start again behind its
+// refusals instead of at 0 (issue #536).
 //
 // Declared as a VAR so the W5 gates can patch it and prove each guard red.
 // Production never writes to it.
@@ -172,12 +191,24 @@ UPDATE graph_cluster_topic t
    SET label          = CASE WHEN t.label_source IN ('none','fallback') THEN f.fallback_label ELSE t.label END,
        label_source   = CASE WHEN t.label_source IN ('none','fallback') THEN 'fallback' ELSE t.label_source END,
        label_built_at = CASE WHEN t.label_source IN ('none','fallback') THEN now() ELSE t.label_built_at END,
-       label_stale    = (t.label_core_hash IS DISTINCT FROM f.core_hash),
-       label_attempts = CASE WHEN t.label_core_hash IS DISTINCT FROM f.core_hash THEN 0 ELSE t.label_attempts END
+       label_stale    = f.drifted,
+       label_attempts = CASE WHEN f.drifted THEN 0 ELSE t.label_attempts END + f.refusals
   FROM (
-    SELECT n.topic_id, n.core_hash,
+    SELECT n.topic_id,
+           o.label_core_hash IS DISTINCT FROM n.core_hash
+             OR o.label_title_hash IS NOT NULL
+                AND CASE WHEN starts_with(o.label_title_hash, '` + clustersql.RefusedLabelMark + `') THEN split_part(o.label_title_hash, ':', 3) = n.core_hash
+                         ELSE o.label_title_hash IS DISTINCT FROM seen.titles END AS drifted,
+           CASE WHEN o.label_title_hash = '` + clustersql.RefusedLabelMark + `' || split_part(o.label_title_hash, ':', 2) || ':' || n.core_hash || ':' || seen.titles
+                THEN split_part(o.label_title_hash, ':', 2)::int ELSE 0 END AS refusals,
            ` + fallbackLabelExpr + ` AS fallback_label
       FROM graph_cluster_node n
+      JOIN graph_cluster_topic o ON o.topic_id = n.topic_id
+      LEFT JOIN LATERAL (
+        SELECT md5(string_agg(md5(b.title), '' ORDER BY b.id)) AS titles
+          FROM context_blocks b
+         WHERE b.id = ANY(o.label_title_blocks)
+      ) seen ON o.label_title_hash IS NOT NULL
      WHERE n.topic_id IS NOT NULL%s
   ) f
  WHERE f.topic_id = t.topic_id`

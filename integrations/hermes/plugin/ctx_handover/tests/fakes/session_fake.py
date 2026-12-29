@@ -328,6 +328,9 @@ class FakeSession:
         self._enter("discard", tip=prepared.tip_id)
         self.sessions.pop(prepared.tip_id, None)
 
+    def goal_turns(self, config):
+        return 20
+
     def write_side_state(self, db, capsule, new_tip, *, goal_max_turns=20):
         self._enter("write_side_state", new_tip=new_tip)
 

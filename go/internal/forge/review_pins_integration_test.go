@@ -275,7 +275,7 @@ func TestPushLockIsHeldThroughTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	base, _ := e.mapping(t)
-	locked, skip, err := store.TryLockPushEntity(ctx, conn, e.id(t), base)
+	locked, skip, err := store.TryLockPushEntity(ctx, conn, e.id(t), base, false)
 	if locked {
 		_, _ = store.UnlockPushEntity(ctx, conn, e.id(t))
 	}

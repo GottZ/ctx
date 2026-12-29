@@ -210,6 +210,16 @@ func TestArchiveRowsDoNotWaitForThePick(t *testing.T) {
 		seedMarkedBlocks(t, func(title, content string, age time.Duration) string {
 			return seedMigratableBlock(t, pool, title, content, "internal", age)
 		}, blocks, 40)
+		// One worker (armWorkerCap of a pool of four connections): it takes
+		// every unit a round may hold, so the refused list and the singles
+		// the probes compare are of one round. Two workers can share the
+		// units out, and a round that holds the first block alone has
+		// committed it before the second one's call, with the locking right.
+		s := NewScheduler(smallPool(t, pool, 4), config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
+		s.embedVerifySync = true
+		if n := s.armWorkerCap(); n != 1 {
+			t.Fatalf("%d workers, the case needs one", n)
+		}
 		var p pickLockProbe
 		srv := newListEmbedServer(t, func(got []string) (int, int, time.Duration) {
 			if len(got) > 1 {

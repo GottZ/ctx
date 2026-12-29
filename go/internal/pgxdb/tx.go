@@ -29,9 +29,10 @@ import (
 // This one carries only the generic case: leave, roll back, no error.
 var ErrRollback = errors.New("pgxdb: rollback requested")
 
-// rollbackGrace bounds the deferred rollback of a transaction whose own
-// context is already done. It is the budget for one ROLLBACK on an open
-// connection, not for the work that failed.
+// rollbackGrace bounds the end of a transaction whose own context is already
+// done: the deferred rollback, and a COMMIT under WithAwaitedCommit. It is the
+// budget for one ROLLBACK or COMMIT on an open connection, not for the work
+// that failed.
 const rollbackGrace = 5 * time.Second
 
 // Beginner is anything that can open a transaction: *pgxpool.Pool, *pgx.Conn
@@ -84,6 +85,70 @@ func rollbackDetached(ctx context.Context, tx pgx.Tx) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackGrace)
 	defer cancel()
 	_ = tx.Rollback(rctx)
+}
+
+type awaitedCommitKey struct{}
+
+// WithAwaitedCommit marks ctx: when it is cancelled while a bracket's COMMIT is
+// on its way, the answer to the COMMIT is waited for, at most rollbackGrace
+// longer and never past ctx's own deadline.
+// A COMMIT that is cut off on the wire may have landed, and whoever cut it
+// cannot tell, so what belongs to the write (its booking, its classification)
+// never follows. The request logger marks every request with it, whose client
+// can leave at any moment. A ctx that ends before the COMMIT is sent rolls
+// back as ever.
+func WithAwaitedCommit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, awaitedCommitKey{}, true)
+}
+
+// Outlive returns a context with ctx's values and deadline that ends grace
+// after ctx is cancelled: for the step that has to be finished once it has
+// begun, whoever asked for it. stop must run when the step is over.
+func Outlive(ctx context.Context, grace time.Duration) (out context.Context, stop context.CancelFunc) {
+	out, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	end := cancel
+	if deadline, ok := ctx.Deadline(); ok {
+		var expire context.CancelFunc
+		out, expire = context.WithDeadline(out, deadline)
+		end = func() { expire(); cancel() }
+	}
+	left := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-out.Done():
+		}
+	})
+	return out, func() { left(); end() }
+}
+
+// commit sends tx's COMMIT on ctx, or under WithAwaitedCommit on a context
+// that has its deadline and ends rollbackGrace after its cancellation.
+func commit(ctx context.Context, tx pgx.Tx) error {
+	if ctx.Value(awaitedCommitKey{}) == nil || ctx.Err() != nil {
+		return tx.Commit(ctx)
+	}
+	cctx, stop := Outlive(ctx, rollbackGrace)
+	defer stop()
+	return tx.Commit(cctx)
+}
+
+type openingKey struct{}
+
+// WithOpening returns a context for ONE write: the bracket that runs on it
+// (Write, WriteOpts) runs open in its transaction before fn, so what open does
+// is committed with the write or not at all. An error of open ends the bracket
+// as an error of fn does, unchanged. A write that runs its transaction again
+// (a lost race) runs open again, on a transaction whose predecessor was rolled
+// back. A read-only bracket does not run it.
+//
+// It is for what a write spends (a staged write's card): the caller knows it,
+// and the bracket is inside the store function it calls. The context must not
+// go on to what follows the write, whose brackets would run open once more.
+func WithOpening(ctx context.Context, open func(context.Context, pgx.Tx) error) context.Context {
+	return context.WithValue(ctx, openingKey{}, open)
 }
 
 // WriteTxOptions are the options Write opens its transaction with: READ
@@ -143,10 +208,15 @@ func WriteOpts(ctx context.Context, db Beginner, opts pgx.TxOptions, s Stages, f
 		return wrap(s.Begin, err)
 	}
 	defer rollbackDetached(ctx, tx)
+	if open, ok := ctx.Value(openingKey{}).(func(context.Context, pgx.Tx) error); ok && opts.AccessMode != pgx.ReadOnly {
+		if err := open(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if err := fn(tx); err != nil {
 		return err
 	}
-	return wrapCommit(s.Commit, tx.Commit(ctx))
+	return wrapCommit(s.Commit, commit(ctx, tx))
 }
 
 // commitError is the failed COMMIT of a bracket whose Stages name the commit.

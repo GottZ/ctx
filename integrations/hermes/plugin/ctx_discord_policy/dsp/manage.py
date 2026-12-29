@@ -17,15 +17,17 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from . import capabilities, config, hermes_api
-from .managed import docpath, restricted
-from .managed.apply import Refused, Report, apply, configuration_lock, environment, release_profiles
+from .managed import admission, checker, docpath, restricted
+from .managed.apply import Refused, Report, apply, configuration_lock, environment, opening, release_profiles
 from .managed.desired import Desired, Server, route_name
 from .managed.liveness import gateway_start
 from .managed.reconcile import own_routes
 from .managed.restricted import ProfileCheck
+from .second import front
+from .second import profiles as second_profiles
 from .store import ops
 from .store.file import OK, PolicyStore, Snapshot, StoreError, _write_atomic
 from .store.schema import GENERAL_PROFILE_KEY, PURGED_KEY, guild_defaults, validate_document
@@ -67,7 +69,7 @@ def record_bot(application_id: str, root: Optional[Path] = None) -> None:
 def known_bot(root: Optional[Path] = None) -> Optional[str]:
     path = hermes_api.plugin_data_dir(root) / BOT_FILE
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(hermes_api.read_small(path))
     except (OSError, ValueError):
         return None
     value = str(data.get("application_id") or "") if isinstance(data, dict) else ""
@@ -103,10 +105,14 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
     operators = tuple(sorted(config.operators(root or hermes_api.default_root())))
     unlocked = config.member_profile_keys(root or hermes_api.default_root())
     servers, skipped, dormant = [], {}, []
+    # Members of a profile that is switched on are routed to its front, and their turns run behind it (dsp.second).
+    fronts = {name: second_profiles.front_name(name) for name in second_profiles.chosen(root or hermes_api.default_root())}
+    general = fronts.get(general, general)
     for guild_id, guild in sorted((bot.get("guilds") or {}).items()):
         state = guild.get("state")
         profiles = guild.get("profiles") or {}
         members = profiles.get("members") or general
+        members = fronts.get(members, members)
         role = (guild.get("admission") or {}).get("member_role")
         if state not in CONFIGURED or not members:
             if state in CONFIGURED:
@@ -130,27 +136,75 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
                                         "ctx-discord-policy general-profile <profile>)")
         dormant += [server for server in servers if server.member_roles]
         servers = []
+    routed = {general, *(server.member_profile for server in servers)}
     return Plan(Desired(operators=operators, general_profile=general, servers=tuple(servers),
-                        caps=caps or capabilities.probe(), dormant=tuple(dormant), unlocked=unlocked), skipped)
+                        caps=caps or capabilities.probe(), dormant=tuple(dormant), unlocked=unlocked,
+                        behind={name: profile for profile, name in fronts.items() if name in routed}), skipped)
 
 
 # ── the member-profile check ─────────────────────────────────────────────────────────────────────────
 
-def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bool = False) -> ProfileCheck:
-    """The one door to the member-profile check (:func:`dsp.managed.restricted.check`) for every reader outside
-    the configuration manager: the runtime hook, the CLI, ``/policy`` and the settings page. It takes the
-    operator's ``member_profile_keys`` from the default profile's settings, as :func:`plan_for` does for a run of
-    the configuration manager, so no caller can check a profile without them. ``prepared``: as the profile would
+def _question(name: str, base: Path, *, prepared: bool = False, unlocked: Optional[tuple[str, ...]] = None,
+              second: bool = False) -> Any:
+    """What :mod:`dsp.managed.checker` is asked about profile ``name``, or the check itself where nothing of it need be
+    read: it is no profile a member could be routed to, or the plugin's record of it cannot be read."""
+    out = restricted.ruled_out(name, base)
+    if out is not None:
+        return out
+    record = None
+    if prepared:
+        from .managed import ledger
+
+        try:
+            record = ledger.file_entry(ledger.load(hermes_api.plugin_data_dir(base)), name)
+        except ledger.LedgerError as exc:
+            return ProfileCheck(name, (f"the plugin's record of what it wrote ({ledger.FILENAME}) {exc.reason}: no profile "
+                                       "can be prepared until it is restored",))
+    return checker.question(name, base, config.member_profile_keys(base) if unlocked is None else unlocked, record=record,
+                            second=second)
+
+
+def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bool = False,
+                         unlocked: Optional[tuple[str, ...]] = None) -> ProfileCheck:
+    """The one door to the member-profile check (:mod:`dsp.managed.checker`: a process of its own, within the operator's
+    limits) for every reader outside the configuration manager: the CLI, ``/policy`` and the settings page; the runtime
+    hook asks the same by :func:`look_at_member_profile`. It takes the
+    operator's ``member_profile_keys`` from the default profile's settings (``unlocked``: other entries), as
+    :func:`plan_for` does for a run of the configuration manager, so no caller can check a profile without them.
+    ``prepared``: as the profile would
     be once the plugin has prepared it (whether it can be chosen as a member profile at all). A check that ends in an
-    error fails for that profile (its first finding names the error), so a reader that checks several profiles (the
+    error, or at a limit, fails for that profile (its first finding says why), so a reader that checks several profiles (the
     profiles that can be chosen, the settings page) goes on with the others."""
-    base = root or hermes_api.default_root()
-    unlocked = config.member_profile_keys(base)
-    try:
-        return restricted.check(name, base, unlocked=unlocked, prepared=prepared)
-    except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for every reader of it
-        return ProfileCheck(str(name), (f"the check could not be completed ({type(exc).__name__}: "
-                                        f"{hermes_api.shown(exc)})",))
+    base = Path(root) if root is not None else hermes_api.default_root()
+    asked = _question(name, base, prepared=prepared, unlocked=unlocked)
+    if isinstance(asked, ProfileCheck):
+        return asked
+    answer = checker.ask([asked])[0]
+    return answer.prepared.check if prepared and answer.prepared is not None else answer.check
+
+
+def look_at_member_profile(name: str, root: Optional[Path], since: float, landed: Any = None) -> Any:
+    """:func:`check_member_profile` for a member's message, without waiting: a :class:`dsp.managed.checker.Answer`, or the
+    flight whose end the caller waits for the way it can (``checker.look``)."""
+    base = Path(root) if root is not None else hermes_api.default_root()
+    asked = _question(name, base)
+    if isinstance(asked, ProfileCheck):
+        return checker.Answer(None, asked)
+    return checker.look(asked, since, landed)
+
+
+def second_homes(names: Iterable[str], root: Optional[Path] = None) -> list[dict[str, Any]]:
+    """What the second Hermes of each member profile runs with (``dsp.second.home``: ``files`` and ``env``, keys among
+    them), or ``why`` it gets none: the profile fails its check, for one. Waits for the checks."""
+    base = Path(root) if root is not None else hermes_api.default_root()
+    asked = [_question(name, base, second=True) for name in names]
+    answers = iter(checker.ask([q for q in asked if not isinstance(q, ProfileCheck)]))
+    out = []
+    for question in asked:
+        answer = checker.Answer(None, question) if isinstance(question, ProfileCheck) else next(answers)
+        out.append(answer.second if answer.check.ok and answer.second else {
+            "why": answer.check.problems[0] if not answer.check.ok else "the check did not say what it would run with"})
+    return out
 
 
 @dataclass(frozen=True)
@@ -165,17 +219,20 @@ class Eligibility:
 def eligible_profiles(root: Optional[Path] = None) -> Eligibility:
     """Every profile but ``default`` (never a member profile), in Hermes' order, as a member profile: the one rule
     every chooser offers by and every setter refuses by (:func:`require_member_profile`)."""
-    base = root or hermes_api.default_root()
+    base = Path(root) if root is not None else hermes_api.default_root()
     eligible, others, ready = [], [], set()
-    for name in hermes_api.list_profiles(base):
-        if name == "default":
-            continue
-        result = check_member_profile(name, base, prepared=True)
+    names = [name for name in hermes_api.list_profiles(base) if name != "default"
+             and not front.is_one(hermes_api.profile_home(name, base))]
+    asked = [_question(name, base, prepared=True) for name in names]
+    answers = iter(checker.ask([q for q in asked if not isinstance(q, ProfileCheck)]))
+    for name, asked_of in zip(names, asked):
+        answer = None if isinstance(asked_of, ProfileCheck) else next(answers)
+        result = asked_of if answer is None else answer.prepared.check
         if not result.ok:
             others.append((name, result.problems[0], len(result.problems)))
             continue
         eligible.append(name)
-        if check_member_profile(name, base).ok:
+        if answer.check.ok:
             ready.add(name)
     return Eligibility(tuple(eligible), tuple(others), frozenset(ready))
 
@@ -201,15 +258,12 @@ def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
     write time against the gateway's start), and the former targets of such routes a run replaced or took out
     since the gateway started (``retired``). Hermes reads routes when the gateway starts, so a member profile
     changed in the store, in ``/policy`` or on the settings page keeps its members until the restart either way.
-    Empty when the ledger cannot be read."""
+    Raises ``LedgerError`` when the ledger cannot be read."""
     from .managed import ledger as ledger_mod
     from .managed.liveness import gateway_start, routed_profiles
 
     base = root or hermes_api.default_root()
-    try:
-        led = ledger_mod.load(hermes_api.plugin_data_dir(base))
-    except ledger_mod.LedgerError:
-        return frozenset()
+    led = ledger_mod.load(hermes_api.plugin_data_dir(base))
     if not led.get("routes") and not led.get("retired"):
         return frozenset()
     names = routed_profiles(led, gateway_start(base), follows_config=capabilities.probe().routes_follow_config)
@@ -218,10 +272,18 @@ def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
 
 
 def serves_members(name: str, root: Optional[Path] = None) -> bool:
-    """Whether profile ``name`` is a member profile now: named by the policy store, or still routed to by the
+    """Whether profile ``name`` is a member profile now: named by the policy store, the front of one that is (its turns run
+    in a second Hermes, ``dsp.second``), or still routed to by the
     running gateway (:func:`routed_member_profiles`). The runtime hook and the profile's own copy of the plugin
-    ask this, so a choice made in the store reaches running members the same way from every place."""
-    return name in member_profiles(root) or name in routed_member_profiles(root)
+    ask this, so a choice made in the store reaches running members the same way from every place. Raises where neither
+    names it and one of them cannot be read (a store that is damaged reads as an empty one: ``PolicyStore.read``)."""
+    named = member_profiles(root)
+    if name in named or second_profiles.behind(name, root) in named or name in routed_member_profiles(root):
+        return True
+    snapshot = store(root).read()
+    if snapshot.state not in (OK, "missing"):
+        raise StoreError(f"the policy store is {snapshot.state}")
+    return False
 
 
 def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False, **kwargs: Any) -> Report:
@@ -229,13 +291,16 @@ def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False
 
     A run that writes reads the store and the operators under the configuration lock and writes under the same
     hold: of two runs at once (the CLI and ``/policy``, or two operators), the one that writes last read the
-    store last, so a run that read the store before a pause cannot let the paused server's members back in."""
-    with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
-        snapshot = store(root).read()
-        if not snapshot.writable and snapshot.state != "missing":
-            raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
-                           "is repaired"])
-        return _planned(snapshot, bot_id, root=root, dry_run=dry_run, lock_held=not dry_run, **kwargs)
+    store last, so a run that read the store before a pause cannot let the paused server's members back in. Where a role
+    goes, Hermes is asked who gets in then without the lock, and the run starts again (:func:`.managed.admission.unlocked`)."""
+    def run() -> Report:
+        with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
+            snapshot = store(root).read()
+            if not snapshot.writable and snapshot.state != "missing":
+                raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
+                               "is repaired"])
+            return _planned(snapshot, bot_id, root=root, dry_run=dry_run, lock_held=not dry_run, **kwargs)
+    return run() if dry_run else admission.unlocked(run)
 
 
 def _planned(snapshot: Snapshot, bot_id: str, *, root: Optional[Path], dry_run: bool, **kwargs: Any) -> Report:
@@ -449,11 +514,16 @@ def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: boo
         report = _unbound_plan(s, bot_id, root)
         report.problems += uninstall_problems(report, root)
         return report
+    return admission.unlocked(lambda: _uninstall(s, bot_id, by, root, force))
+
+
+def _uninstall(s: PolicyStore, bot_id: str, by: str, root: Optional[Path], force: bool) -> Report:
     with configuration_lock(root):
         found = uninstall_problems(_unbound_plan(s, bot_id, root), root)
         if found and not force:
-            raise Refused(found + ["nothing was written; `hermes ctx-discord-policy uninstall --yes` uninstalls all "
-                                   "the same"])
+            left = "nothing was written" if admission.done_before() is None else \
+                "the servers are out of the plugin's policy by now, Hermes' configuration is as it was"
+            raise Refused(found + [f"{left}; `hermes ctx-discord-policy uninstall --yes` uninstalls all the same"])
         snapshot = s.read()
         for guild_id, guild in sorted(((snapshot.data.get("bots") or {}).get(str(bot_id)) or {})
                                       .get("guilds", {}).items()):
@@ -513,16 +583,21 @@ def uninstall_problems(plan: Report, root: Optional[Path] = None) -> list[str]:
             out.append(f"uninstall leaves the admin list discord.{name} empty, which turns Hermes' command gating "
                        f"off (everyone is an admin of the bot's commands), while Hermes lets in people besides the "
                        f"operators ({who})")
+    opens = None if out else opening(base, after, plan.changes)       # what the apply would refuse once the servers are out
+    if opens:
+        out.append(f"uninstall takes the member roles out: {opens}")
     return out
 
 
 def admitted_without_role(root: Path, doc: Any) -> list[str]:
     """Who Hermes lets into the bot without a member role written by the plugin, operators aside (the setting, and
-    the ids the plugin wrote into the admin lists as operators), by ``doc`` (the default profile's config.yaml) and
-    the environment (the default home's and the running gateway's): users on its allowlist, everyone, other bots,
-    roles in its allowlist, the members of allowed channels, pairing. Each reason as text; none: nobody but the
+    the ids the plugin wrote into the admin lists as operators), by ``doc`` (the default profile's config.yaml, as Hermes
+    loads it: ``hermes_api.as_loaded``) and the environment (the default home's and the running gateway's): users on its
+    allowlist, everyone or the members of allowed channels (Hermes says so: :func:`.managed.admission.ask`), other bots,
+    roles in its allowlist, pairing. Each reason as text; none: nobody but the
     operators and the plugin's member roles."""
-    env = admission_env(root)
+    answer = admission.ask(root, doc)
+    doc, env = hermes_api.as_loaded(doc), admission_env(root)
     operators = set(config.operators(root)) | _written_operators(root)
     out = []
     users = _discord_users(doc, env) + _env_list(env, "GATEWAY_ALLOWED_USERS")
@@ -532,10 +607,12 @@ def admitted_without_role(root: Path, doc: Any) -> list[str]:
     if strangers:
         out.append(f"{len(strangers)} user{'s' if len(strangers) != 1 else ''} on the allowlist who "
                    f"{'are' if len(strangers) != 1 else 'is'} no operator")
-    if _allow_all(doc, env) and not (_discord_users(doc, env) or _discord_roles(doc, env)):
-        # Hermes reads allow-all (Discord's or the gateway's) only while no user and no role allowlist is set
-        # (``plugins/platforms/discord/adapter.py:_is_allowed_user``), as :func:`opened_without_lists`.
-        out.append("everyone: allow_all_users")
+    if answer.unknown is not None:
+        out.append(f"perhaps everyone: Hermes cannot be asked ({answer.unknown})")
+    elif answer.everyone == hermes_api.OPEN_CHANNELS:
+        out.append("everyone in the allowed channels (allowed_channels, with no user or role allowlist)")
+    elif answer.everyone and "*" not in users:
+        out.append(f"everyone: {answer.everyone}")
     bots = [str(v) for v in _discord_values(doc, "allow_bots")] + [env.get("DISCORD_ALLOW_BOTS", "")]
     if any(b.strip().lower() not in ("", "none") for b in bots):
         out.append("other bots: allow_bots")
@@ -543,9 +620,6 @@ def admitted_without_role(root: Path, doc: Any) -> list[str]:
     if roles:
         out.append(f"the holders of {len(roles)} role{'s' if len(roles) != 1 else ''} in the allowlist that the plugin "
                    "does not manage")
-    channels = _discord_entries(doc, "allowed_channels") + _env_list(env, "DISCORD_ALLOWED_CHANNELS")
-    if channels and not users and not roles:
-        out.append("everyone in the allowed channels (allowed_channels, with no user or role allowlist)")
     pairing = _pairing(root, doc)
     if pairing:
         out.append(pairing)
@@ -558,28 +632,30 @@ def admission_env(root: Path) -> dict[str, str]:
 
 
 def opened_without_lists(doc: Any, env: dict[str, str]) -> Optional[str]:
-    """Why Hermes would let everyone in (or everyone in some channels) by ``doc`` (the default profile's
-    config.yaml) and ``env`` (:func:`admission_env`), because neither a user nor a role allowlist is left for Discord
-    (``adapter.py:_discord_message_admission``: allow-all and allowed channels count only then); None when one is
-    left, or nothing would open. Taking the last member role out must not open the bot that way."""
+    """Why everyone (or everyone in some channels) gets in by ``doc`` (the default profile's config.yaml) and ``env``
+    (:func:`admission_env`), because neither a user nor a role is left on the lists; None when one is, or nothing would open.
+    The plugin's own rule, for its unit tests: with Hermes there, Hermes is asked (:func:`dsp.managed.admission.ask`)."""
+    doc = hermes_api.as_loaded(doc)
     if _discord_users(doc, env) or _discord_roles(doc, env):
         return None
     if _allow_all(doc, env):
-        return "allow_all_users (or GATEWAY_ALLOW_ALL_USERS / DISCORD_ALLOW_ALL_USERS)"
+        return hermes_api.OPEN_TO_ALL
     if _discord_entries(doc, "allowed_channels") or _env_list(env, "DISCORD_ALLOWED_CHANNELS"):
-        return "allowed_channels (or DISCORD_ALLOWED_CHANNELS)"
+        return hermes_api.OPEN_CHANNELS
     return None
 
 
 def _discord_users(doc: Any, env: dict[str, str]) -> list[str]:
-    """Hermes' Discord user allowlist: ``allow_from`` (or ``allowed_users`` where it has none) in every place, and
+    """Hermes' Discord user allowlist: ``allow_from`` (``allowed_users`` only where that is not set) in every place, and
     ``DISCORD_ALLOWED_USERS`` (``adapter_live_gates.py:_get_allowed_users``)."""
-    return _discord_entries(doc, "allow_from") + _discord_entries(doc, "allowed_users") \
-        + _env_list(env, "DISCORD_ALLOWED_USERS")
+    key = "allow_from" if any(v is not None for v in _discord_values(doc, "allow_from")) else "allowed_users"
+    return _discord_entries(doc, key) + _env_list(env, "DISCORD_ALLOWED_USERS")
 
 
 def _discord_roles(doc: Any, env: dict[str, str]) -> set[str]:
-    return set(_discord_entries(doc, "allowed_roles")) | set(_env_list(env, "DISCORD_ALLOWED_ROLES"))
+    """The roles on Hermes' allowlist: ids only, it passes over anything else (``adapter_live_gates.py:_get_allowed_roles``)."""
+    return {role for role in {*_discord_entries(doc, "allowed_roles"), *_env_list(env, "DISCORD_ALLOWED_ROLES")}
+            if role.isdigit()}
 
 
 def _allow_all(doc: Any, env: dict[str, str]) -> bool:
@@ -615,9 +691,9 @@ def _pairing(root: Path, doc: Any) -> Optional[str]:
     for parts in _PAIRING_APPROVED:
         path = Path(root).joinpath(*parts)
         try:
-            if not path.is_file():
-                continue
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(hermes_api.read_small(path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, ValueError):
             return f"pairing: Hermes' pairing approvals ({path}) cannot be read"
         approved += len(data) if isinstance(data, (dict, list)) else 1

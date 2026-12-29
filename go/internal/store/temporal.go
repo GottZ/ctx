@@ -362,6 +362,40 @@ func RefreshBlockTemporal(ctx context.Context, pool *pgxpool.Pool, b *Block) (ap
 	return RefreshTemporal(ctx, pool, b.ID, b.Content, b.CreatedAt)
 }
 
+// FinishBlockTemporal is RefreshBlockTemporal for a write no request waits
+// for: the daily report, the distiller, a forge pull (issue #451). The
+// block is committed, so the afterwork runs on ctx's values but not its
+// cancellation, within temporalFinishTimeout, and a failure is logged, not
+// returned: the block stands, and its rows are those of the content before, or
+// none, until its next content write. A nil b is no write.
+func FinishBlockTemporal(ctx context.Context, pool *pgxpool.Pool, b *Block) {
+	if b == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), temporalFinishTimeout)
+	defer cancel()
+	if _, err := RefreshBlockTemporal(ctx, pool, b); err != nil {
+		slog.Warn("store: temporal refresh failed", "error", err, "block_id", b.ID)
+	}
+}
+
+// temporalFinishTimeout bounds FinishBlockTemporal, which the scheduler's
+// shutdown and the HTTP drain (the daily report on demand) wait for: what the
+// digest and the root map allow their type classification for the same reason.
+const temporalFinishTimeout = 5 * time.Second
+
+// RefreshMapTemporal is the temporal afterwork of a generated map, the topic
+// map and the root map (issue #451): the rows of its creation time alone. The
+// dates in a map's text are those of the titles it lists, not its own, and its
+// type is out of retrieval, so no query reads them; written like another
+// block's, they were thousands of rows (12,008 for 1,500 dates, a map at the
+// digest's cap) deleted and written again with every rewrite, 0.36 s of it
+// measured.
+func RefreshMapTemporal(ctx context.Context, pool *pgxpool.Pool, b *Block) error {
+	_, err := PopulateTemporal(ctx, pool, b.ID, b.Content, nil, b.CreatedAt)
+	return err
+}
+
 // writtenDates is what a content write hands its temporal afterwork (issue
 // #434): the content it stored, as its statement returned it, and
 // temporalExtraction of those bytes, the dates its statement wrote into
@@ -369,6 +403,15 @@ func RefreshBlockTemporal(ctx context.Context, pool *pgxpool.Pool, b *Block) (ap
 type writtenDates struct {
 	content string
 	times   []time.Time
+}
+
+// handDates hands b, as the write that stored content returned it, the dates that
+// write computed from it, for the afterwork; b names the content as the
+// statement returned it, and were it ever another, the afterwork would extract.
+func (b *Block) handDates(content string, times []time.Time) {
+	if b.Content == content {
+		b.written = &writtenDates{content: b.Content, times: times}
+	}
 }
 
 // refreshTemporal is RefreshTemporal with the dates of content given.
@@ -383,7 +426,8 @@ func refreshTemporal(ctx context.Context, pool *pgxpool.Pool, blockID, content s
 // temporalExtraction is the extraction of the store's temporal writers
 // (ExtractDates): the content writes compute a block's content_times with it
 // (UpsertBlock, UpsertBlockSupersedes, UpsertBlocks, UpdateBlock and its
-// edits, InsertChunk) and hand those dates to their afterwork
+// edits, InsertChunk, the issue tracker's and the forge pull's writes) and hand
+// those dates to their afterwork
 // (RefreshBlockTemporal); the afterwork without them (RefreshTemporal), the
 // backfill and the dream's review record extract with it themselves (the
 // dream's phase 1 calls ExtractDates on its own, validate_temporal.go). A
@@ -394,8 +438,8 @@ var temporalExtraction = ExtractDates
 
 // backfillTemporalBlock is RefreshTemporal for the backfill, which writes the
 // block's content_times as well: a block without rows was written by a path
-// that sets no content_times (the issue tracker's and the forge's inserts),
-// or by a write whose afterwork failed. The column is written by the guard
+// that sets no content_times (a binary before issue #451 for the issue tracker's
+// and the forge's inserts), or by a write whose afterwork failed. The column is written by the guard
 // itself, an UPDATE of the block row that answers contentVersionCol: it waits
 // for a content write in flight and answers for the row version it locked,
 // so the column is never written over a newer content — a plain read would

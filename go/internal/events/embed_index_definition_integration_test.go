@@ -304,10 +304,12 @@ func TestEmbedIndexDefinitionCompare_Integration(t *testing.T) {
 		cases := []struct{ class, name, deviant string }{
 			{"predicate", "idx_embedding_pending_sens_next", `CREATE INDEX idx_embedding_pending_sens_next ON context_blocks (sensitivity, created_at, id)
 				WHERE embedding_next IS NULL AND NOT is_archived`},
+			{"predicate of the releases before 212", "idx_embedding_pending_sens_next", `CREATE INDEX idx_embedding_pending_sens_next ON context_blocks (sensitivity, created_at, id)
+				WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded`},
 			{"key column", "idx_embedding_pending_next", `CREATE INDEX idx_embedding_pending_next ON context_blocks (updated_at)
 				WHERE embedding_next IS NULL AND NOT is_archived`},
 			{"column order", "idx_embedding_pending_scope_sens_next", `CREATE INDEX idx_embedding_pending_scope_sens_next ON context_blocks (sensitivity, scope, created_at, id)
-				WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded`},
+				WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked`},
 			{"operator class", hnsw, `CREATE INDEX ` + hnsw + ` ON context_blocks USING hnsw ((embedding_next::halfvec(1024)) halfvec_l2_ops)
 				WITH (m = 16, ef_construction = 128)`},
 			{"access method", hnsw, `CREATE INDEX ` + hnsw + ` ON context_blocks USING ivfflat ((embedding_next::halfvec(1024)) halfvec_cosine_ops)
@@ -322,9 +324,9 @@ func TestEmbedIndexDefinitionCompare_Integration(t *testing.T) {
 			{"serving column", hnsw, `CREATE INDEX ` + hnsw + ` ON context_blocks USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops)
 				WITH (m = 16, ef_construction = 128)`},
 			{"uniqueness", "idx_embedding_pending_scope_sens_next", `CREATE UNIQUE INDEX idx_embedding_pending_scope_sens_next ON context_blocks (scope, sensitivity, created_at, id)
-				WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded`},
+				WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked`},
 			{"collation", "idx_embedding_pending_sens_next", `CREATE INDEX idx_embedding_pending_sens_next ON context_blocks (sensitivity COLLATE "C", created_at, id)
-				WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded`},
+				WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked`},
 			{"ordering", migrationPendingIndexName, `CREATE INDEX ` + migrationPendingIndexName + ` ON context_blocks (created_at DESC)
 				WHERE embedding IS NOT NULL AND embedding_next IS NULL AND NOT is_archived`},
 			{"nulls ordering", "idx_dream_pending_next", `CREATE INDEX idx_dream_pending_next ON context_blocks (dream_checked_at ASC NULLS LAST, quality_score ASC)

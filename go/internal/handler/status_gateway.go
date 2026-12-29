@@ -12,6 +12,7 @@ import (
 	"github.com/GottZ/ctx/internal/fedhop"
 	"github.com/GottZ/ctx/internal/llmusage"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/sharedbuild"
 	"github.com/GottZ/ctx/internal/usageevents"
 )
 
@@ -136,9 +137,9 @@ func (c *StatusCollector) SetGatewayFeed(f *GatewayFeed) { c.gateway.feed.Store(
 // gatewayStatusState is the collector's gateway part: the feed and the
 // 30-second generation of the database counts (V-06-d).
 type gatewayStatusState struct {
-	feed atomic.Pointer[GatewayFeed]
-	mu   sync.Mutex // serializes generation builds (single-flight)
-	gen  atomic.Pointer[gatewayGeneration]
+	feed   atomic.Pointer[GatewayFeed]
+	builds sharedbuild.Group[*gatewayGeneration] // one build at a time, for every caller
+	gen    atomic.Pointer[gatewayGeneration]
 }
 
 // gatewayGeneration is one build of the database-backed gateway counts.
@@ -212,14 +213,25 @@ WHERE c.active
 GROUP BY 1`
 
 // gatewayGenNow returns the generation, building it when it is older than
-// gatewayGenTTL (one build at a time; a failed build keeps the old one).
+// gatewayGenTTL (one build at a time; a failed build keeps the old one, and a
+// caller that ends before the build answers with the old one).
 func (c *StatusCollector) gatewayGenNow(ctx context.Context, f *GatewayFeed) *gatewayGeneration {
-	now := time.Now()
-	if g := c.gateway.gen.Load(); g != nil && now.Sub(g.at) < gatewayGenTTL {
+	if g := c.gateway.gen.Load(); g != nil && time.Since(g.at) < gatewayGenTTL {
 		return g
 	}
-	c.gateway.mu.Lock()
-	defer c.gateway.mu.Unlock()
+	g, err := c.gateway.builds.Do(ctx, "", func(ctx context.Context) (*gatewayGeneration, error) {
+		return c.buildGatewayGen(ctx, f), nil
+	})
+	if err != nil {
+		return c.gateway.gen.Load()
+	}
+	return g
+}
+
+// buildGatewayGen builds the generation unless one landed since the caller
+// looked.
+func (c *StatusCollector) buildGatewayGen(ctx context.Context, f *GatewayFeed) *gatewayGeneration {
+	now := time.Now()
 	if g := c.gateway.gen.Load(); g != nil && now.Sub(g.at) < gatewayGenTTL {
 		return g
 	}

@@ -101,6 +101,7 @@ func (e *BatchSameBlockError) Error() string {
 type BatchItemError struct {
 	Index int
 	Err   error
+	wrote int // the items written before it, rolled back with it (refusedWrites)
 }
 
 func (e *BatchItemError) Error() string {
@@ -160,7 +161,8 @@ type BatchResult struct {
 // budget is the key's write budget, spent inside this transaction after the
 // writes (WriteBudget.spend): the items that wrote are counted (a batch whose
 // writes do not fit is refused with *WriteBudgetError and its writes roll
-// back; a batch that writes nothing is neither counted nor refused) and
+// back; a batch that writes nothing is neither counted nor refused; one that an
+// item refuses costs the writes made until then, BookRefusedWrites) and
 // booked, one 'write' row per written block, with the commit — so a batch is
 // never written without its booking, and never booked without being written.
 // nil books nothing: the confirm of a staged batch, which paid
@@ -170,10 +172,12 @@ type BatchResult struct {
 // Lock order, the same for every batch, so two batches never wait for each
 // other in opposite orders:
 //
-//  0. the request key's gate, a shared advisory lock (holdRequestKey, issue
-//     #555) — a batch whose key a tenant-delete removed, or took a scope
-//     from, writes nothing; it waits for nothing but that delete's key step,
-//     so it comes before every lock below;
+//  0. the request key's gate, a shared advisory lock (gateRequestKey, issue
+//     #555) — a batch whose key a tenant-delete removed, or took a scope the
+//     batch names from, writes nothing; it waits for nothing but that
+//     delete's key step, so it comes before every lock below. With a budget
+//     the key's writes in the window are counted here, before the locks
+//     (windowUsed, issue #593);
 //  1. the supersedes lock of every scope the batch names — written or not,
 //     an update item's current scope (read without a lock first,
 //     readBatchUpdateTargets) and the scope it moves to — EXCLUSIVE, in sorted
@@ -226,7 +230,7 @@ type BatchResult struct {
 // in 40P01. A batch that meets a cycle anyway answers the error with nothing
 // written; all-or-none holds either way.
 func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set, budget *WriteBudget) ([]BatchResult, error) {
-	prep, err := prepareBatch(items)
+	prep, err := prepareBatch(blockBoundsOf(ctx), items)
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +255,9 @@ func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, 
 		return budget.spend(ctx, tx, ids)
 	})
 	if err != nil {
+		if budget != nil {
+			BookRefusedWrites(ctx, pool, budget.APIKeyID, err)
+		}
 		batchIdentityHolder(ctx, pool, items, err)
 		return nil, err
 	}
@@ -262,19 +269,26 @@ func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, 
 	return results, nil
 }
 
-// CheckUpsertBlocks runs UpsertBlocks' transaction without its budget and
-// rolls it back: every refusal the batch would meet on the rows as they are
+// CheckUpsertBlocks runs UpsertBlocks' transaction and rolls it back: every refusal the batch would meet on the rows as they are
 // now — the supersedes declarations against each other included (two items
 // naming one target, two blocks declaring each other), which a check of one
 // item at a time cannot see. The staged MCP batch runs it, so a card never
 // promises a batch its confirm would refuse on today's rows; the confirm
-// decides again.
-func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set) error {
-	prep, err := prepareBatch(items)
+// decides again. It spends nothing of budget: a batch whose card would not fit
+// it — every item, as ReserveWriteIntents counts them — is refused before its
+// first write, and a refusal after it is booked as UpsertBlocks books one
+// (BookRefusedWrites). nil: neither.
+func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set, budget *WriteBudget) error {
+	prep, err := prepareBatch(blockBoundsOf(ctx), items)
 	if err != nil {
 		return err
 	}
 	err = writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: check block batch"), func(tx pgx.Tx, extra []string) error {
+		if budget != nil {
+			if err := budget.check(ctx, tx, len(items)); err != nil {
+				return err
+			}
+		}
 		if _, err := upsertBlocksTx(ctx, tx, items, prep, apiKeyID, types, extra, nil); err != nil {
 			return err
 		}
@@ -282,6 +296,9 @@ func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUps
 	})
 	if errors.Is(err, pgxdb.ErrRollback) {
 		return nil
+	}
+	if budget != nil {
+		BookRefusedWrites(ctx, pool, budget.APIKeyID, err)
 	}
 	batchIdentityHolder(ctx, pool, items, err)
 	return err
@@ -298,16 +315,17 @@ type batchPrep struct {
 // prepareBatch prepares every item, refusing a ParentItem that names no
 // earlier item and a parent on an update item (ErrBatchParentItem), an
 // update the store would refuse unsent (CheckUpdatePatch, no field), and a
-// tag over MaxTagBytes on either kind of item (ErrTagOverCap) — before the
+// tag over MaxTagBytes or a title over MaxTitleBytes on either kind of item
+// (ErrTagOverCap, ErrTitleOverCap) — before the
 // transaction, so the items ahead of it are not written first.
-func prepareBatch(items []BatchUpsert) (batchPrep, error) {
+func prepareBatch(bounds BlockBounds, items []BatchUpsert) (batchPrep, error) {
 	p := batchPrep{times: make([][]time.Time, len(items)), updates: make([]*blockUpdate, len(items))}
 	for i, it := range items {
 		if it.Update != nil {
 			if it.ParentID != "" || it.ParentItem != nil {
 				return batchPrep{}, &BatchItemError{Index: i, Err: ErrBatchParentItem}
 			}
-			u, err := prepareUpdate(it.Update.ID, it.Update.Data, it.Update.WriteScopes)
+			u, err := prepareUpdate(bounds, it.Update.ID, it.Update.Data, it.Update.WriteScopes)
 			if err != nil {
 				return batchPrep{}, &BatchItemError{Index: i, Err: err}
 			}
@@ -320,20 +338,22 @@ func prepareBatch(items []BatchUpsert) (batchPrep, error) {
 		if TagOverCap(it.Tags) {
 			return batchPrep{}, &BatchItemError{Index: i, Err: ErrTagOverCap}
 		}
+		if len(it.Title) > MaxTitleBytes {
+			return batchPrep{}, &BatchItemError{Index: i, Err: ErrTitleOverCap}
+		}
 		p.times[i] = temporalExtraction(it.Content)
 	}
 	return p, nil
 }
 
 // batchHold is what the lock pass of a batch learned about one item: the row
-// it holds (rowID, "" for a store item whose identity has no row yet) and
-// whether that row existed (the pre-read's answer), its no-op comparison, the
-// locked target of a supersedes item, the identity the item's block has after
-// the batch, and for an update item the identity its block has on the locked
-// row (from) and the supersedes targets a scope move locked.
+// it holds (rowID, "" for a store item whose identity has no row yet), its
+// no-op comparison, the locked target of a supersedes item, the identity the
+// item's block has after the batch, and for an update item the identity its
+// block has on the locked row (from) and the supersedes targets a scope move
+// locked.
 type batchHold struct {
 	rowID    string
-	hadRow   bool
 	match    IdenticalContent
 	target   supersedesTarget
 	identity batchIdentity
@@ -349,17 +369,32 @@ type batchIdentity struct{ scope, category, title string }
 // earlier run of the transaction asked for), the lock pass over every item
 // with its no-op decision, the writes, then the parent links. The budget is
 // the caller's, spent after this (WriteBudget.spend); a budget already used
-// up refuses the batch before its first write (refuseSpentBudget).
+// up refuses the batch before its first write (refuseSpentBudget), by a count
+// taken before the scope locks (windowUsed).
 func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep batchPrep, apiKeyID string, types *blocktype.Set, extra []string, budget *WriteBudget) ([]BatchResult, error) {
-	// The request's key before every other lock (issue #555, holdRequestKey).
-	if err := holdRequestKey(ctx, tx); err != nil {
-		return nil, err
-	}
-	current, err := readBatchUpdateTargets(ctx, tx, items)
+	// The request's key before every other lock (issue #555, gateRequestKey);
+	// a key that lost a scope is refused when the batch names it (issue #593).
+	lost, err := gateRequestKey(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
+	current, err := readBatchUpdateTargets(ctx, tx, items)
+	if len(lost) > 0 && errors.Is(err, ErrBlockNotFound) {
+		return nil, ErrRequestKeyGone // it may have gone with the lost scope (blockUpdate.refuseLost)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// The scopes an earlier run asked for are locked and not written into: the
+	// block may have left them, or a parent's chain passes there.
+	if err := lost.refuse(batchScopes(items, current, nil)...); err != nil {
+		return nil, err
+	}
 	held := batchScopes(items, current, extra)
+	used, err := windowUsed(ctx, tx, budget)
+	if err != nil {
+		return nil, err
+	}
 	for _, scope := range held {
 		if err := LockSupersedesScope(ctx, tx, scope); err != nil {
 			return nil, err
@@ -373,6 +408,12 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 		if err != nil {
 			return nil, &BatchItemError{Index: i, Err: err}
 		}
+		if items[i].Update != nil {
+			// The held row's scope: it may be another than the one read above.
+			if err := lost.refuse(h.from.scope); err != nil {
+				return nil, err
+			}
+		}
 		if first, dup := rows[h.rowID]; dup && h.rowID != "" {
 			return nil, &BatchItemError{Index: max(i, first), Err: &BatchSameBlockError{First: min(i, first)}}
 		}
@@ -382,10 +423,11 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 	if err := batchIdentityClash(items, holds); err != nil {
 		return nil, err
 	}
-	if err := refuseSpentBudget(ctx, tx, budget, holds); err != nil {
+	if err := refuseSpentBudget(ctx, tx, budget, used, holds); err != nil {
 		return nil, err
 	}
 	results := make([]BatchResult, len(items))
+	wrote := 0
 	for _, i := range order {
 		results[i].Match = holds[i].match
 		if holds[i].match.Unchanged() {
@@ -399,11 +441,16 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 			b, err = writeBatchItem(ctx, tx, items[i], prep.times[i], holds[i], apiKeyID, types)
 		}
 		if err != nil {
-			return nil, &BatchItemError{Index: i, Err: err}
+			return nil, &BatchItemError{Index: i, Err: err, wrote: wrote}
 		}
 		results[i].Block = b
+		wrote++
 	}
 	if err := linkBatchParents(ctx, tx, items, results, held); err != nil {
+		var item *BatchItemError
+		if errors.As(err, &item) {
+			item.wrote = wrote
+		}
 		return nil, err
 	}
 	return results, nil
@@ -417,7 +464,11 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 // with a parent is never a no-op: the link is part of its write.
 func lockBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, u *blockUpdate, held []string) (batchHold, error) {
 	if u != nil {
-		return lockBatchUpdate(ctx, tx, u, held)
+		h, err := lockBatchUpdate(ctx, tx, u, held)
+		if errors.Is(err, errBackInHeldScope) {
+			h, err = lockBatchUpdate(ctx, tx, u, held)
+		}
+		return h, err
 	}
 	var h batchHold
 	if it.Supersedes != "" {
@@ -425,7 +476,7 @@ func lockBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, u *blockUpdat
 		if err != nil {
 			return batchHold{}, err
 		}
-		h = batchHold{rowID: sourceID, hadRow: sourceID != "", target: tgt}
+		h = batchHold{rowID: sourceID, target: tgt}
 	} else {
 		var err error
 		if h, err = lockBatchMatch(ctx, tx, it); err != nil {
@@ -460,7 +511,7 @@ func lockBatchMatch(ctx context.Context, tx pgx.Tx, it BatchUpsert) (batchHold, 
 	err := tx.QueryRow(ctx,
 		`SELECT id::text, content_hash = encode(digest($1, 'sha256'), 'hex'), `+cols+`
 		   FROM context_blocks
-		  WHERE category = $3 AND title = $4 AND scope = $2 AND NOT is_archived
+		  WHERE `+LiveIdentitySQL("$3", "$4", "$2")+`
 		  FOR NO KEY UPDATE`,
 		args...,
 	).Scan(&id, &sameContent, &m.TagsEqual, &m.MetadataEqual, &m.SensitivityEqual, &m.TypeEqual)
@@ -471,10 +522,10 @@ func lockBatchMatch(ctx context.Context, tx pgx.Tx, it BatchUpsert) (batchHold, 
 		return batchHold{}, fmt.Errorf("store: upsert block batch: lock: %w", err)
 	}
 	if !sameContent {
-		return batchHold{rowID: id, hadRow: true}, nil
+		return batchHold{rowID: id}, nil
 	}
 	m.ID = id
-	return batchHold{rowID: id, hadRow: true, match: m}, nil
+	return batchHold{rowID: id, match: m}, nil
 }
 
 // WriteBudget is a key's write budget (query.rate_limit_write: writes per api
@@ -577,6 +628,15 @@ func (b WriteBudget) book(ctx context.Context, tx pgx.Tx, blockIDs []string, int
 	return nil
 }
 
+// CheckWriteIntents refuses n write intents that do not fit the window, by a
+// count without the budget lock: the early refusal of a stage, before its
+// card is written — a card refused after its insert has cost its pages and
+// its WAL by then, and a refused stage books nothing. ReserveWriteIntents
+// decides after it.
+func CheckWriteIntents(ctx context.Context, tx pgx.Tx, b WriteBudget, n int) error {
+	return b.check(ctx, tx, n)
+}
+
 // ReserveWriteIntents spends n writes of the budget as write INTENTS (block_id
 // NULL) in the caller's transaction: the stage of an MCP batch for a
 // confirm_writes key, which stages its card in the same transaction, so the
@@ -596,12 +656,12 @@ func ReserveWriteIntents(ctx context.Context, tx pgx.Tx, b WriteBudget, n int) e
 // of the batch may have upserted the target's identity with another type, and
 // the lock pass read it before that write (review of #389).
 func writeBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, contentTimes []time.Time, h batchHold, apiKeyID string, types *blocktype.Set) (*Block, error) {
-	u, err := prepareUpsert(it.Category, it.Title, it.Content, it.Tags, it.Metadata, it.Scope, it.ScopeExplicit, it.Sens, it.TypeName, contentTimes)
+	u, err := prepareUpsert(blockBoundsOf(ctx), it.Category, it.Title, it.Content, it.Tags, it.Metadata, it.Scope, it.ScopeExplicit, it.Sens, it.TypeName, contentTimes)
 	if err != nil {
 		return nil, err
 	}
 	if it.Supersedes == "" {
-		return u.execHeld(ctx, tx, h.hadRow)
+		return u.execHeld(ctx, tx, h.rowID)
 	}
 	tgt, err := rereadSupersedesTarget(ctx, tx, h.target, it.Scope)
 	if err != nil {
@@ -610,17 +670,35 @@ func writeBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, contentTimes
 	return u.execDeclared(ctx, tx, SupersedesDeclaration{TargetID: it.Supersedes, APIKeyID: apiKeyID, Types: types}, tgt)
 }
 
+// windowUsed counts the writes the budget's key made in the window, without
+// the budget lock — what refuseSpentBudget goes by. 0 without a budget or a
+// limit: nothing is counted.
+func windowUsed(ctx context.Context, tx pgx.Tx, budget *WriteBudget) (int, error) {
+	if budget == nil || budget.Limit <= 0 {
+		return 0, nil
+	}
+	return CheckRateLimitByAction(ctx, tx, budget.APIKeyID, "write")
+}
+
 // refuseSpentBudget is the early refusal of a batch whose key has no budget
 // left for the items that write (issue #555): after the lock pass decided
 // which items change nothing (holds[i].match.Unchanged()), before the first
-// write, the count without the budget lock (WriteBudget.check) — as a single
-// update refuses before its statement (UpdateBlockBooked). Before, such a
-// batch ran every write, its triggers and its parent links and rolled them
-// back when spend refused it. spend, under the lock after the writes, stays
-// the decision for a key with budget left; a batch that writes nothing is
-// neither counted nor refused. nil budget: nothing.
-func refuseSpentBudget(ctx context.Context, tx pgx.Tx, budget *WriteBudget, holds []batchHold) error {
-	if budget == nil {
+// write — as a single update refuses before its statement
+// (UpdateBlockBooked). Before, such a batch ran every write, its triggers and
+// its parent links and rolled them back when spend refused it. spend, under
+// the lock after the writes, stays the decision for a key with budget left; a
+// batch that writes nothing is not refused. nil budget: nothing.
+//
+// It decides by used, the count taken before the scope locks: counted here,
+// inside the section those locks serialise, the scan of the access log was a
+// second one per write that every other writer of the scope waited for (issue
+// #593, point 1: one key's 64 writers ran at 0.68 of the writes per second).
+// used may be old by the wait for the locks. Too low, the batch goes on and
+// spend refuses it; too high — bookings that left the window meanwhile — it
+// must not refuse, so a refusal is counted again first (WriteBudget.check): a
+// key at its limit pays that scan, no other does.
+func refuseSpentBudget(ctx context.Context, tx pgx.Tx, budget *WriteBudget, used int, holds []batchHold) error {
+	if budget == nil || budget.Limit <= 0 {
 		return nil
 	}
 	writes := 0
@@ -628,6 +706,9 @@ func refuseSpentBudget(ctx context.Context, tx pgx.Tx, budget *WriteBudget, hold
 		if !h.match.Unchanged() {
 			writes++
 		}
+	}
+	if used+writes <= budget.Limit {
+		return nil
 	}
 	return budget.check(ctx, tx, writes)
 }

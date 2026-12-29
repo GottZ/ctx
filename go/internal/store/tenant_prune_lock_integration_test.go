@@ -259,16 +259,17 @@ func p547Round(t *testing.T, f *p547Fixture, c p547Case, r int, free bool) (writ
 
 	pruneTr := &p547Tracer{}
 	prunePool := p547Pool(t, f.dsn, pruneTr)
+	ctx := testdb.HangGuard(t)
 	pruneDone := make(chan struct{})
 	startPrune := func() {
 		go func() {
 			defer close(pruneDone)
-			pruneErr = store.PruneTenant(context.Background(), prunePool, tenantID, store.AuditStamp{})
+			pruneErr = store.PruneTenant(ctx, prunePool, tenantID, store.AuditStamp{})
 		}()
 	}
 	writerTr := &p547Tracer{}
 	var once sync.Once
-	started := free
+	started, waited := free, free
 	if !free && w.marker != nil {
 		writerTr.before = func(pid uint32, sql string, args []any) {
 			if !w.marker(sql, args) {
@@ -277,7 +278,7 @@ func p547Round(t *testing.T, f *p547Fixture, c p547Case, r int, free bool) (writ
 			once.Do(func() {
 				started = true
 				startPrune()
-				p547WaitOn(t, f.pool, pid, pruneDone)
+				waited = p547WaitOn(t, f.pool, pid, pruneDone)
 			})
 		}
 	}
@@ -290,6 +291,9 @@ func p547Round(t *testing.T, f *p547Fixture, c p547Case, r int, free bool) (writ
 		t.Fatalf("%s round %d: the writer never reached its marker (writer: %v)", c.name, r, writerErr)
 	}
 	<-pruneDone
+	if !waited {
+		t.Errorf("%s round %d: the prune (%v) did not wait for the writer: the round crossed nothing", c.name, r, pruneErr)
+	}
 	writerPool.Close()
 	prunePool.Close()
 	return writerTr.deadlocks.Load(), pruneTr.deadlocks.Load(), writerErr, pruneErr

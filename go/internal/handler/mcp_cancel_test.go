@@ -5,10 +5,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
 )
 
 // #195: a client that disconnects while the query tool runs ends the delegated
@@ -207,4 +214,243 @@ func TestMCPQueryNoDisconnectKeepsDelegate(t *testing.T) {
 	if !strings.Contains(string(b), "made-it") {
 		t.Fatalf("body = %q; want the answer made-it", b)
 	}
+}
+
+// recvWithin waits for ch and fails the test when it does not come.
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("still waiting for %s after 5 s", what)
+	}
+	return v
+}
+
+// addMCPTool binds every tool to its client, with ReadOnlyHint or without, on
+// every protocol: the call ends when its client leaves.
+func TestMCPToolEndsWithItsClient(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		readOnly, modern bool
+	}{
+		{"read tool, default protocol", true, false},
+		{"read tool, 2026-07-28", true, true},
+		{"write tool, default protocol", false, false},
+		{"write tool, 2026-07-28", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			ended := make(chan error, 1) // ctx.Err() of the tool when it returned
+			server := mcp.NewServer(&mcp.Implementation{Name: "probe", Version: "0"}, nil)
+			// Named query, so the calls of mcpQueryCallFor reach it.
+			addMCPTool(server, &mcp.Tool{Name: "query", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: tc.readOnly}},
+				func(ctx context.Context, _ *mcp.CallToolRequest, _ queryInput) (*mcp.CallToolResult, any, error) {
+					close(started)
+					select {
+					case <-ctx.Done():
+					case <-release:
+					}
+					ended <- ctx.Err()
+					return &mcp.CallToolResult{}, nil, nil
+				})
+			h := withMCPRequestContext(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+				&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+			requestOver := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				context.AfterFunc(r.Context(), func() { close(requestOver) })
+				h.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			defer close(release) // before srv.Close, which waits for the call
+
+			body, hdr := mcpQueryCallFor(tc.modern)
+			leave := postInBackground(t, srv.URL, body, hdr)
+			recvWithin(t, started, "the call of the tool")
+			leave()
+			recvWithin(t, requestOver, "the server to see the client leave")
+
+			if err := recvWithin(t, ended, "the tool to end with its client"); err == nil {
+				t.Error("the tool returned on a live context")
+			}
+		})
+	}
+}
+
+// A notifications/cancelled ends the call of a tool with ReadOnlyHint and not
+// that of a tool without it.
+func TestMCPCancelNotificationEndsReadToolsOnly(t *testing.T) {
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "probe", Version: "0"}, nil)
+	started := make(chan struct{}, 2)
+	ended := map[string]chan error{"read": make(chan error, 1), "write": make(chan error, 1)}
+	release := make(chan struct{})
+	for name := range ended {
+		addMCPTool(server, &mcp.Tool{Name: name, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: name == "read"}},
+			func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+				started <- struct{}{}
+				select {
+				case <-ctx.Done():
+				case <-release:
+				}
+				ended[name] <- ctx.Err()
+				return &mcp.CallToolResult{}, nil, nil
+			})
+	}
+	serverT, clientT := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(ctx, serverT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "mc3", Version: "0"}, nil).Connect(ctx, clientT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	call := func(name string) (cancel context.CancelFunc) {
+		cctx, cancel := context.WithCancel(ctx)
+		go func() { _, _ = cs.CallTool(cctx, &mcp.CallToolParams{Name: name, Arguments: map[string]any{}}) }()
+		recvWithin(t, started, "the call of "+name)
+		return cancel
+	}
+	cancelWrite, cancelRead := call("write"), call("read")
+	defer cancelRead()
+	cancelWrite()
+	time.Sleep(50 * time.Millisecond) // the cancel of the write is sent before the read's
+	cancelRead()
+	if err := recvWithin(t, ended["read"], "the read tool to end"); err == nil {
+		t.Error("the read tool returned on a live context")
+	}
+	select {
+	case err := <-ended["write"]:
+		t.Errorf("the write tool was cut off: %v", err)
+	default:
+		close(release)
+		if err := recvWithin(t, ended["write"], "the write tool"); err != nil {
+			t.Errorf("the write tool ended on a dead context: %v", err)
+		}
+	}
+}
+
+// postInBackground sends one /mcp POST and returns what makes its client leave.
+func postInBackground(t *testing.T, url, body string, hdr map[string]string) (leave func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	go func() {
+		if resp, err := http.DefaultTransport.RoundTrip(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	return cancel
+}
+
+// The first read of a tenant's config after a change builds it for every
+// caller that asks meanwhile (config.Store). The client of the search that
+// started the build leaves; a caller that waits for the same build, a store
+// of the same tenant say, still gets the tenant's value and not the base's.
+func TestMCPReadToolLeavesTheConfigBuildToTheOthers(t *testing.T) {
+	config.SetRequestScopeHook(RequestTenantScope)
+	t.Cleanup(func() { config.SetRequestScopeHook(nil) })
+	tenant := &config.Config{Pool: config.PoolConfig{DefaultBlockSensitivity: backends.SensPersonal}}
+	started, release, cut := make(chan struct{}, 2), make(chan struct{}), make(chan struct{}, 2)
+	cs := config.NewStore(&config.Config{Pool: config.PoolConfig{DefaultBlockSensitivity: backends.SensPublic}})
+	cs.SetOverlay(func(ctx context.Context, _ *config.Config, _ string) (*config.Config, error) {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			cut <- struct{}{}
+			return nil, ctx.Err()
+		case <-release:
+			return tenant, nil
+		}
+	})
+	ar := &auth.AuthResult{IsValid: true, HomeScope: "private", ReadScopes: []string{"private"}}
+	other := context.WithValue(context.Background(), authResultKey, ar)
+	h := NewMCPHandler(MCPConfig{Cfg: cs})
+	requestOver, handlerReturned := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerReturned)
+		context.AfterFunc(r.Context(), func() { close(requestOver) })
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authResultKey, ar)))
+	}))
+	defer srv.Close()
+	releaseNow := sync.OnceFunc(func() { close(release) })
+	defer releaseNow() // before srv.Close, which waits for the call
+
+	// A cursor beside a query: refused right after the config is read, so the
+	// call needs no database.
+	leave := postInBackground(t, srv.URL,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"q","after":{}}}}`, nil)
+	recvWithin(t, started, "the search to read the tenant's config")
+	joined := make(chan *config.Config, 1)
+	go func() { joined <- cs.SnapshotForRequest(other) }()
+	time.Sleep(50 * time.Millisecond) // let it join; one that comes later builds its own, and the test sees less
+	leave()
+	recvWithin(t, requestOver, "the server to see the client leave")
+	select {
+	case <-cut:
+		t.Error("the build ended with the client of the search")
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseNow()
+	if got := recvWithin(t, joined, "the caller that joined the build").Pool.DefaultBlockSensitivity; got != backends.SensPersonal {
+		t.Errorf("the caller that waited for the same build got default sensitivity %q, want the tenant's %q", got, backends.SensPersonal)
+	}
+	recvWithin(t, handlerReturned, "the search")
+}
+
+// The tools whose calls end with their answer as well as with their client, by
+// name. A tool that gains ReadOnlyHint is bound to both from then on, so
+// whoever adds one says here that a cancel at any of its statements leaves
+// nothing half done, and gives it a case in TestMCPReadToolEndsWithItsClient
+// (query has its own above). A tool without the hint ends with its client only
+// up to its commit; TestMCPWriteToolEndsWithItsClientUpToItsCommit has a case
+// for each.
+func TestMCPToolsThatEndWithTheirAnswer(t *testing.T) {
+	reads, _ := mcpToolsByHint(t, MCPConfig{})
+	if want := []string{"blob_fetch", "get", "guard_list", "query", "recent", "search"}; !slices.Equal(reads, want) {
+		t.Errorf("tools with ReadOnlyHint = %v, want %v: does the new one write, book or lock on the call's context?", reads, want)
+	}
+}
+
+// mcpToolsByHint lists the server's tools, sorted, by ReadOnlyHint.
+func mcpToolsByHint(t *testing.T, cfg MCPConfig) (reads, writes []string) {
+	t.Helper()
+	ctx := context.Background()
+	serverT, clientT := mcp.NewInMemoryTransports()
+	ss, err := newMCPServer(cfg).Connect(ctx, serverT, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = ss.Close() }()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "mc1", Version: "0"}, nil).Connect(ctx, clientT, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+	for tool, err := range cs.Tools(ctx, nil) {
+		if err != nil {
+			t.Fatalf("tools/list: %v", err)
+		}
+		if tool.Annotations != nil && tool.Annotations.ReadOnlyHint {
+			reads = append(reads, tool.Name)
+		} else {
+			writes = append(writes, tool.Name)
+		}
+	}
+	slices.Sort(reads)
+	slices.Sort(writes)
+	return reads, writes
 }

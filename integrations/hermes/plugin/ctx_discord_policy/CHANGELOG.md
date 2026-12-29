@@ -2,6 +2,844 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.25
+
+The member-profile check knows two settings of Hermes' main branch. One of them it asks for: where Hermes has
+`session_search.allow_cross_profile`, a member profile passes only with `false` there. And two pieces of a long answer meet as in
+Hermes' answer. No setting of the plugin changed. On a Hermes without that setting (1.1.2 and older) what passed under 4.2.24 passes,
+but for two things an entry of `member_profile_keys` could let through: a value other than `false` at that key, and a `session_search`
+that is no block of settings (a list, a text, a number, `true` or `false`). As after every update: update the plugin in each profile,
+run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Changed
+
+- **A member profile keeps Hermes' session search to its own sessions.** On a Hermes that has the setting (its main branch since
+  2026-12-28), `check-profile` asks for `session_search.allow_cross_profile: false`. A profile without the line fails, and so does one with
+  anything else there: `true`, a text (`"false"` as well), a `${...}` reference, an empty value. No entry of `member_profile_keys` lets it
+  through. An apply writes the line, also over another value there, but it leaves a `0` as it is and does not replace a
+  `session_search` that is no block of settings. `check-profile` goes on naming these two until you have set the line by hand (a
+  `session_search` that is no block comes out first): `hermes -p <profile> config set session_search.allow_cross_profile false`.
+  After an update to such a Hermes members get no answer until the line is there. You may write it before that update: a Hermes without
+  the setting does not read it (`config set` says so and saves it), and the check passes with the line and without it. There an apply
+  writes nothing at that key: what stands there stays as it is, and where `check-profile` names it, set the line by hand.
+  Hermes reads the setting for both profiles of a search, so your own profile's session search no longer reads the sessions of the
+  member profile. Members' turns have no session search on any Hermes.
+- `agent.codex_websocket` passes with any value, as `agent.codex_request_compression` beside it: how the requests of a model of a
+  ChatGPT login are carried. A `${...}` reference is a finding there, as everywhere.
+- **A word that was cut in two is one word again.** Where the model wrote no white space between two pieces of a long answer, they meet
+  as in Hermes' answer: with a new line between them, as before on every release up to 1.1.2, or with nothing, as Hermes' main branch
+  joins most of them. This is about the answers that go out only as the model wrote them (beside an opened machine, a home channel or
+  another platform).
+- **Such an answer also goes out where a piece begins with the text the one in front of it ends with**, and Hermes' answer has that text
+  once: after a stream that broke, and with Hermes' main branch also where the model used a tool in between. Until now the member got
+  the note to try again.
+- The list of settings a member profile may carry was compared with the defaults of Hermes' main branch of 2026-12-29.
+
+## 4.2.24
+
+The member-profile check says more exactly what the entry of a provider is, the one place where a `${...}` reference may stand: an item
+of a list, a named block and a setting beside the entries count as one only where they are one. No setting of the plugin changed, and
+what passed under 4.2.23 passes but for the four forms below; no entry of `member_profile_keys` lets one of them through. As after every
+update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the
+profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **A header in `extra_headers` is an entry of a mapping of names to values.** A `${...}` reference in an item of a list there
+  (`extra_headers: ["${TOKEN}"]`) is a finding now, in the entry of every provider; 4.2.23 took the item for a header called `0`. Write
+  the header with its name (`extra_headers: {Authorization: "Bearer ${TOKEN}"}`). A header in the mapping passes as before whatever it
+  is called, a number included, and so does `extra_headers` as one text.
+- **An item of a list is the entry of a provider only in a list of entries**: `custom_providers`, `fallback_providers`, `fallback_model`
+  and the `fallback_chain` of a task. A reference in a list at `auxiliary`, `providers`, `model.aliases`, `model_aliases`, `image_gen` or
+  `video_gen` (`auxiliary: [{api_key: "${KEY}"}]`) is a finding now; 4.2.23 took the item for an entry called `0`. Write the entry with
+  its name (`auxiliary: {vision: {api_key: "${KEY}"}}`).
+- **A named block in one of these four lists is no entry.** A reference in one (`custom_providers: {corp: {api_key: "${KEY}"}}`) is a
+  finding now, whatever the block is called. Write it as an item of the list (`custom_providers: [{name: corp, api_key: "${KEY}"}]`), or
+  under `providers`. The items pass as before, and so does the one entry `custom_providers`, `fallback_providers` or `fallback_model` is
+  as a mapping.
+- **A setting that stands beside the entries in its section is none**: `free_only`, `openrouter_model`, `stream_only_base_urls` and
+  `transient_retries` in `auxiliary`; `backend`, `cloud_provider`, `model`, `provider` and `use_gateway` in `image_gen` and `video_gen`;
+  `max_parallel_requests` in `image_gen`. A reference in a mapping at one of them (`image_gen: {model: {api_key: "${KEY}"}}`) is a finding
+  whether or not the running Hermes can say its defaults, also where `member_profile_keys` names the section, and so is one in a
+  `fallback_chain` in such a mapping. With the defaults at hand 4.2.23 named those in `auxiliary`, but for the `fallback_chain`. The
+  entries (`auxiliary.<task>`, `image_gen.<provider>`, `video_gen.<provider>`) pass as before.
+- The finding for a reference also says where in `extra_headers` one may stand: as one text, or in a header of a mapping.
+
+## 4.2.23
+
+The member-profile check knows the speech setting `tts.gemini.style`, a mapping with a key in it no longer counts as an empty value,
+and a `${...}` reference passes only in the entry of a provider. No setting of the plugin changed, and what passed under 4.2.22 passes
+but for such a mapping and such a reference. As after every update: update the plugin in each profile, run `check-profile` for each
+member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **A mapping with a key in it is no empty value, also where the key holds nothing** (`{"a text": ""}`, at any depth). Until now each
+  value in it was looked at by itself, and an empty one passes at two kinds of settings; the mapping is a finding there now:
+  - at a setting left to you whose default is no block of settings (`agent.environment_hint`, `tts.gemini.persona_prompt_file`,
+    `stt.<provider>.base_url`, `mcp_servers`, `quick_commands`, ...). Its entry in `member_profile_keys` lets the mapping through;
+  - at a setting that takes only certain values: `context.engine`, `memory.provider`, `plugins.enabled`, `plugins.isolation`,
+    `security.redact_phone_numbers`, `stt.provider`, `tts.provider`, `tts.streaming.provider`, `terminal.backend`,
+    `terminal.env_type` and `display.skin`. No entry lets it through.
+
+  Where the default is a block of settings (`cron`, `curator`, ...) its keys are looked at one by one, as before; a block in it that
+  the running Hermes has no default for is a finding also where all its keys hold nothing.
+- **A `${...}` reference passes only as the `api_key`, the `base_url` or a header in `extra_headers` of a provider's entry**: `model`
+  and its aliases, `providers.<name>`, `custom_providers`, `fallback_providers`, `fallback_model`, `delegation`, `auxiliary.<task>`
+  and its `fallback_chain`, `image_gen.<name>`, `video_gen.<name>`, the blocks of Hermes' own speech providers under `stt` and `tts`,
+  and the four live engines under `voice`. A key of that name in a mapping at any other setting is none of them. `check-profile`
+  refuses a profile with a reference anywhere else, also in a mapping or a list and as a part of a text, and names the key; no entry of
+  `member_profile_keys` lets it through.
+
+### Changed
+
+- **`tts.gemini.style` is left to you in a member profile, as `tts.gemini.persona_prompt_file` beside it is.** An empty value (`""`,
+  `null`, `[]`, `{}`) passes now; 4.2.22 named it as a finding. Anything else there stays a finding, which now has a reason of its
+  own, and the entry `tts.gemini.style` in `member_profile_keys` lets it through, as before, but for a `${...}` reference.
+- The list of settings a member profile may carry was compared with the defaults of Hermes 1.1.2 and of its main branch of
+  2026-12-28. Nothing else in them needed a new entry.
+
+## 4.2.22
+
+Where the pieces of a long answer meet, a member reads the new lines, spaces and indentation the model wrote there. No setting
+changed, and every answer that passed under 4.2.21 passes. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Fixed
+
+- **A long answer that came in pieces keeps its lines and its indentation where two pieces meet.** With 4.2.21 a line of code or of a
+  list could land behind the line before it or lose its indentation there, an empty line could be lost, and a space could become a
+  new line. That was so only where an answer goes out only if every request of its turn was in the plugin's hands (README, "Safety in
+  short"). Where the model wrote no white space between two pieces, one new line stands between them, as before. With a provider
+  that does not stream, with `model.streaming: false` and with the Responses API (`codex_responses`) the pieces meet as with 4.2.21.
+- Three kinds of such an answer now go out where the member got the note to try again: one in which a thought written into the text
+  (`<think>`) begins in one piece and ends in the next one, one with a request that brought nothing and was sent again behind two or
+  more pieces, or behind one in a turn where the model also wrote a text beside a tool call, and one with a piece of nothing but
+  white space. The first and the last need a provider that streams.
+
+### Changed
+
+- In the profiles whose answers the plugin holds until they are whole (a member profile's) it also registers the hook
+  `on_stream_end`. It only listens: it notes, for a member's turn in which there is something to keep back, what the model wrote for
+  a request. In your own profiles nothing is registered for it. In a member's turn a few progress lines ("Requesting continuation
+  ...") are no longer printed on the gateway's console, and the last request of a mixture of agents is streamed to the gateway; what
+  is sent to Discord is the same.
+
+## 4.2.21
+
+A turn that is interrupted ends with one fixed text and no note to try again, a long answer is no longer held back for a tool call
+between its pieces, and the texts say in full when the note comes. No setting changed, and what passed under 4.2.20 passes. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until
+the profile passes, restart the gateway, then apply.
+
+### Fixed
+
+- **A turn that is interrupted while the model is asked ends with one fixed text, and nothing is sent for it.** Where a restart of
+  the gateway came into a member's turn, the member was told "This answer could not be completed", although the turn can go on after
+  the restart.
+- **A long answer goes out also where the model used a tool between two pieces of it** and wrote something beside the call. The
+  pieces are compared with the answer as one text.
+- Comparing an answer with what came back in its turn is faster: for 300 texts with thoughts in them it took 2 seconds or more, and
+  takes less than 50 milliseconds.
+
+### Changed
+
+- `check-profile` says for a member profile whether an answer goes out only if every request of its turn was in the plugin's hands,
+  and why: an opened machine, a home channel (by the name of its platform), or a platform beside Discord. It goes by the files, not
+  by the running gateway, and shows no id.
+- An answer that goes out under that rule is the text as it came back, white space included. The pieces of a long one are joined
+  without the white space at the ends of those that were cut off: a new line stands between two of them, or the white space the last
+  one begins with (4.2.22 keeps all of it).
+- What 4.2.20 said of that rule was not all: it also applies while a platform beside Discord is connected, and the note also comes
+  instead of Hermes' message that it stopped after many equal tool calls. README, "Safety in short", and the entry below say so now.
+- README, "Compatibility", names a line about `provides_middleware` in the log that can be ignored: the plugin works with it as
+  without it.
+
+## 4.2.20
+
+A member's turn is not told the gateway's home channels, and beside a home channel, an opened machine or another platform an answer
+goes out only if every request of its turn was in the plugin's hands. No setting changed, and what passed under 4.2.19 passes. As
+after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then
+apply.
+
+### Security
+
+- **A member's turn is not told the gateway's home channels.** Where the member writes (server, channel, topic, name) stays. README,
+  "Safety in short". Your own turns are what they were.
+- **An answer goes out only if every request of its turn was in the plugin's hands.** Otherwise the member gets a note to try again,
+  and the log says why. This holds while a machine is opened to the agent, the gateway has a home channel, or a platform beside
+  Discord is connected.
+- What names a machine opened to the agent goes wherever it stands in the prompt.
+
+### Changed
+
+- With a home channel set or a platform beside Discord connected, a member gets the note to try again where 4.2.19 gave it only
+  beside an opened machine: instead of the summary of a turn that used up its rounds (`agent.max_turns`), an answer cut off several
+  times over, and Hermes' messages about a failed provider, an empty answer or many equal tool calls. A member profile whose model is
+  a mixture of agents gives no answers then.
+- A text that is cleaned before it is sent (an unclosed thought, a tool call written as text) no longer holds the answer back.
+- Short or ordinary names of a machine (`home`, `dev`) no longer take other paragraphs along: a name counts as a word of its own, and
+  two spellings of one name count once.
+- While no machine is opened, a paragraph of the profile's own `SOUL.md` stays, whatever its heading is.
+- `check-profile` prints notes about `display.show_reasoning`, a mixture of agents, and prompt texts set in the gateway's
+  environment. None of them is a finding.
+- The plugin registers the hook `pre_api_request`, in every profile but the default one.
+
+## 4.2.19
+
+A member's turn is no longer told about the machines you opened to the agent. No setting changed, and what passed under 4.2.18
+passes. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and
+run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **The SSH machines you opened to the agent stay out of members' turns.** Hermes 1.0.5 and newer write them, with your note, into the
+  system prompt of every profile. A member's turn could not reach one, as it has no tool for that, but its model knew of them. The
+  loaded plugin now takes the section out of every request such a turn sends to the model, and withholds an answer that comes from
+  a request Hermes sends past plugins. Where Hermes names the section another way, what names one of the machines goes. README,
+  "Safety in short". Your own turns are what they were.
+
+### Changed
+
+- While a machine is opened to the agent, a member gets a note to try again instead of the summary of a turn that used up its
+  rounds (`agent.max_turns`), an answer cut off several times over, and Hermes' message about a failed provider; a member profile
+  whose model is a mixture of agents gives no answers then.
+- `check-profile` names it when machines are opened to the agent. That is no finding: the profile passes as before.
+- The plugin registers the middleware `llm_request` and the hook `post_api_request`, in every profile but the default one.
+
+## 4.2.18
+
+What Hermes main added since 1.1.1 is taken in. No setting of the plugin changed, and what passed under 4.2.17 passes. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it
+again until the profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **`dashboard.replay_coalesce_deltas` was read and stays allowed in a member profile**, with the block it is in. Hermes main
+  (03c5a0cdb689) has the new setting. It says how Hermes keeps a text its dashboard, Desktop app or terminal client missed while
+  the connection was away: its pieces as one entry, which is the default and what every value but `false` means, or each piece
+  on its own. The memory for it has the same limits either way. The gateway takes the setting once, as it starts, from the
+  profile it was started with; that of a member profile counts only for a gateway or dashboard you start in that profile. A
+  contract test pins that a turn of Hermes' agent in a member profile asks for no setting of the `dashboard` block and changes
+  nothing about what the gateway took.
+
+## 4.2.17
+
+What is not known of the gateway that starts next no longer counts as a sign that nobody would get in. No setting changed, and a member
+profile that passed `check-profile` under 4.2.16 passes; a member role is taken out in fewer cases than before ("Changed", below). As
+after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again
+until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **The last role stays where it is not known what the next gateway is started with.** With the gateway stopped, only the record of
+  the last one (`running-gateway.json`) says what its service or container gives it. 4.2.16 asked Hermes with that, and took what the
+  record did not say for "not set": where there was none, or an older one, where the gateway could not read its own environment, and
+  for a variable `config.yaml` named only since. Now the last member role stays then, and the run says why and what to do. A role goes
+  as before where another one stays on the list, which keeps everybody else out.
+- **What the last gateway was started with counts also beside a gateway without a bot.** Where Hermes' dashboard ran one for its
+  sessions, 4.2.16 asked with the environment of that one alone.
+- **A `${NAME}` in `.env` counts as one in `config.yaml` does,** also where it is named by way of another variable, and also where the
+  file sets that name itself below, or by the same line (`NAME=${NAME:-no}`): there Hermes takes what the environment gives. `.env` is
+  read for this by the parser of Hermes' own loader, as it stands and as a gateway that starts leaves it, so a byte order mark or
+  another encoding hides no line. Where the two differ in what lets people in, or where that parser gives no answer, no role goes.
+- **`.op.env` is read by both of Hermes' readers,** which differ on Hermes 0.23.2, and what the administrator's `config.yaml` sets at its
+  top level counts like what the profile's own does.
+- **Hermes' answer no longer hangs on how old `config.yaml` is while it is asked.** Hermes read its lists again in the middle of the
+  question where the file grew two seconds old just then, and a name on the users' list that Discord does not know counted once more:
+  the answer was that nobody gets in, and the last role could go. This is so since 4.2.15.
+- **What only the shell of the command line sets no longer counts for the gateway its service starts,** as a user it lets in.
+- **The administrator's folder is the one the gateway goes by.** Where only its service names it, where it is another one here, or
+  where this user may not look at it, 4.2.16 went on as if there were none. A role that only such a folder of the command line sets
+  is no other role that stays.
+- **What a secret source or `.op.env` gives is not taken for granted.** Where a source gives the gateway or this process alone
+  something that lets people in, and where `.op.env` sets a variable that `config.yaml` or `.env` names there, no role goes.
+- **On Hermes 0.23.2, a line of `.env` that one of its two readers finds and the other does not** is named, and no role goes.
+- **Files that are no files hold nothing up:** the record, Hermes' `gateway_state.json` and its pairing approvals are read without
+  waiting for what a pipe in their place would bring.
+
+### Changed
+
+- No message says any more that `running-gateway.json` can be deleted: what the gateway was started with stands nowhere else. A
+  refused run names what leads out of it: to start the gateway, to run the command where the gateway runs, to set a variable here as
+  there, or to look at each place that lets people in and take the role out by hand.
+- With the gateway stopped and no record of 4.2.17, the last member role stays also where `discord.allow_from` names a user: what the
+  next gateway is started with can take a user off the list.
+- Beside a gateway of the dashboard, a stopped bot no longer has to be started first where nothing lets everyone in.
+- A gateway that was stopped counts as stopped also after the machine was started anew.
+- Where this process sets a variable otherwise than the gateway, and `.env` names it where it lets people in, no role goes, also
+  where another one stays: what `.env` says could not be read as the gateway reads it. Set the variable here as there. A command that
+  runs in another profile than the default one takes no role out as soon as that variable is set for it or for the gateway, be it by
+  the `.env` of that profile: what Hermes gives such a line there is not known. Run it in the default profile.
+- Where a line of `.env` that lets people in takes a variable `config.yaml` sets at its top level, no role goes: Hermes has that value
+  only once it has read the line, and takes it when it reads `.env` again. Write the value itself into that line. The same holds where
+  such a line of the administrator's `.env`, or of the one in Hermes' own folder, takes a variable that is set only after it.
+
+### Corrected
+
+- 4.2.16 said more than it did. "The next gateway is asked with what the last one was started with" held only with a record of 4.2.16,
+  without a gateway of the dashboard, and for variables `config.yaml` named by then; "where the administrator's `config.yaml` cannot be
+  read, the last role stays" only where the folder itself was known here and could be looked at.
+
+### Not covered
+
+- A file changed in the moment between Hermes' answer and the write, or after it; two gateways with a bot that run on one folder at
+  once; one that is started in two ways in turn (by its service and from a shell): the record is the last one's.
+- What was changed in the environment of a service or container, in an administrator's folder the command line does not see, or in a
+  secret source, since its gateway started.
+- A command that runs another installation of Hermes than the gateway, where a `.env` stands beside one of them.
+- A file that decides who gets in, which the user of the command may read and the gateway's may not.
+- Lines of `.env` that are no proper ones and that Hermes and the plugin take differently: on Hermes 0.23.2, a variable that is set to
+  nothing and stands there again without `=`, or that is set to nothing within a value of several lines; on every version, a byte order
+  mark behind a space at the start of a file written since the gateway started.
+
+## 4.2.16
+
+That a file of the gateway is missing no longer counts as a sign that none runs. No setting changed, and what passed under 4.2.15
+passes. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and
+run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **The last role stays where the files of a running gateway are missing.** Outside the gateway's container, the command line knows
+  of it only by its files. Where its `gateway.lock` and its record (`running-gateway.json`) were both missing, or another file stood
+  in place of the lock, 4.2.15 took it for stopped, said so in `status`, and asked Hermes only for the gateway that starts next: a
+  role could go that alone kept the running one from letting everyone in. It takes a folder two containers share and files removed or
+  put back by hand while the gateway runs. Now none counts as running only where something says so: the record the last one left,
+  Hermes' `gateway_state.json` with "stopped" in it, or that file unchanged for two minutes, which a running gateway writes about
+  every minute. Else the role stays, and `status` and the run say `NOT KNOWN` and why.
+- **A gateway without a bot does not hide the bot's.** Where nobody held the lock that is there, Hermes' dashboard in another container
+  starts a gateway for its own sessions, and Hermes names that one. The plugin then asked for that one alone. Now it is not known
+  which run while another has left its record and nothing says that it has ended.
+- **The next gateway is asked with what the last one was started with.** A service or a container can set `DISCORD_ALLOW_ALL_USERS` or
+  `GATEWAY_ALLOW_ALL_USERS`, and the command line does not have it. With the gateway stopped, a pause there took the last role out, and
+  the next start let everyone in. The gateway now records what lets people in of the environment it was started with, and Hermes is
+  asked with that as well.
+- **A file that cannot be read is no empty one.** Where the administrator's `config.yaml` or `.env`, or Hermes' own `.env`, cannot
+  be read on the command line, the last role stays, too: the gateway may read it, as another user. Hermes' pairing approvals
+  count as somebody approved then, also on Python 3.14, where they were passed over.
+
+### Changed
+
+- After a gateway was ended from outside (`docker stop`) and left no record, because an older version of the plugin ran in it or its
+  bot had not connected, a run that takes the last role out is refused for two minutes; the message says to do it again then, and to
+  stop a service that keeps starting it first. With a record, or after `hermes gateway stop`, it goes on at once as before.
+- Where the command line cannot read the environment of the running gateway (it runs as another user), an apply says that it names
+  nothing of what is set only there. Before, it was silent about it.
+- On a Hermes that takes changed routes over without a restart (none released does), a server is let in only by a gateway that is
+  known to run and to serve its member profile.
+
+### Fixed
+
+- `status` no longer gives the reason of an earlier check as the last one's, where the last could not be recorded: it says "NOT
+  KNOWN", and names the earlier reason as that.
+- The report of an apply or a pause names the working directory it made for a member profile also where the profile's file needed no
+  change.
+- `status` says "no running gateway is known" of a second Hermes where it said that the gateway is not running.
+
+### Not covered
+
+- A file changed in the moment between Hermes' answer and the write, or after it; two gateways with a bot that run on one folder at
+  once, or one that left no record beside one without a bot.
+- A gateway without a record whose lock was taken away or replaced by hand while its housekeeping hangs, or takes longer than two
+  minutes.
+- What only the environment of a service or container sets, for a gateway that has stopped and left no record, or one of 4.2.15.
+- Where the gateway may neither write its record of the checks nor change the mark of the last one, `status` says so only two minutes
+  after that one.
+
+## 4.2.15
+
+Whether taking a member role out would let everyone in is asked of Hermes, no longer worked out by the plugin. No setting changed,
+and what passed under 4.2.14 passes. As after every update: update the plugin in each profile, run `check-profile` for each member
+profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **Taking members out does not let everyone in.** With `allow_all_users` or allowed channels set, Hermes lets everyone in once no
+  user and no role is on its list, so the plugin leaves the last role there and says so. It told by rules of its own whether
+  anyone else was on the list, and in some configurations Hermes counted nobody where the plugin still counted someone. Since
+  4.2.14 the gateway takes the members of a damaged member profile out by itself, so this could happen without anyone applying
+  anything. Affected is a bot with one of the two settings and no user id on the list Hermes goes by: `DISCORD_ALLOWED_USERS`
+  where the environment or `.env` sets it, else `discord.allow_from`, the administrator's before yours. Look whether
+  `discord.allowed_roles` still names a role, and name a user by id. Now the plugin has Hermes load the configuration as it would
+  be, in a process of its own, and asks Hermes' Discord adapter whether someone without a role gets in: for the gateway that runs,
+  by the environment that one has, and for the one that starts next. Where the two differ, the role goes only if nobody gets in anew
+  by either; where Hermes gives no answer, or it is not known whether a gateway runs or what it has, it stays. The apply, the message
+  to the operators and `status` say why. The withdrawal, an apply, a pause, the removals of a refused run and `uninstall` all ask this
+  way; `uninstall --yes` goes ahead all the same and names what follows.
+  The contract suite takes the members out in a running gateway in the configurations found, on every Hermes version it tests.
+- **Members are called taken out only when they are.** Where everyone gets in anyway, or an allowed channel lets them in, the
+  gateway says that instead.
+
+### Fixed
+
+- **`status` no longer says "on" while the gateway cannot record its checks.** On a full disk, or with a folder the gateway may not
+  write to, `managed.json` kept what the last good check had left there. `status` says "NOT KNOWN" then, and likewise when no
+  check has run for two minutes.
+- The texts to 4.2.14 named one of its faults too narrowly: an apply from `/policy` took the members out also in a gateway that had
+  not been restarted since they were let in. The entry below and the README say so now.
+
+### Changed
+
+- An apply, a pause or a removal that takes a role out takes a few seconds longer: it asks Hermes without holding the plugin's
+  configuration lock, then starts again under it. Other writers do not wait for Hermes, also where it hangs.
+- The gateway writes down which of its variables let people in (`running-gateway.json` in the plugin's data folder, readable by you
+  alone), because nothing outside it can read them. On the command line and the settings page a run that takes a role out goes by
+  that. While an older version of the plugin runs in the gateway (and in `/policy` with it), such a run is refused there if `.env`
+  or `config.yaml`, yours or the administrator's, was written or replaced since the gateway started: restart the gateway first.
+- That Hermes names no running gateway no longer counts as proof that none runs. While a process holds `gateway.lock`, or a gateway
+  has left its record and it is not known that it has ended, a run that takes a role out is refused, `release` waits, and `status` says
+  `gateway: NOT KNOWN` with the reason. Run the command line where the gateway runs (in its container), or use `/policy`. Once the
+  gateway has stopped, the command line goes on as before.
+- User names alone in `discord.allow_from` do not count as a list, because Hermes drops a name Discord does not know. Where
+  `allow_all_users` or allowed channels are set beside them, the last role stays.
+
+### Not covered
+
+- A file changed in the moment between Hermes' answer and the write, or after it: a user taken off the list later, or a gateway
+  started with another environment than the one that ran.
+- Two gateways that run on one folder at once.
+
+## 4.2.14
+
+What the plugin reads from the environment while the gateway runs is right again in a gateway that serves several profiles, which
+is every gateway with a member profile. No setting changed, and what passed under 4.2.13 passes. As after every update: update the
+plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
+restart the gateway, then apply.
+
+### Security
+
+- **Members are taken out when their member profile loses its `config.yaml` or the plugin.** The check that does it
+  (`withdraw_on_lost_second_line`, on by default) failed each time in a gateway that serves several profiles: it asked Hermes for
+  the environment's allowlists outside of any profile, which Hermes refuses there. The members of such a server kept their access,
+  in a profile without the plugin's checks or with Hermes' default tools. Affected is a bot whose member profile lost one of the
+  two while the gateway ran; the gateway's log then names `UnscopedSecretError` every 30 seconds. The plugin now asks for the
+  environment of a profile by its name, wherever it decides who is let in. The contract suite runs this in a gateway process that
+  Hermes itself set up for several profiles, on every Hermes version it tests.
+- **An apply from `/policy` no longer takes the last role out where that lets everybody in.** Where `allow_all_users` or allowed
+  channels are set and no user allowlist is, Hermes lets everyone in once the last role is off its list. The plugin refuses to write
+  that; in the running gateway it did not notice, because Hermes keeps a copy of the list in its own environment (below). If you
+  have such a setting and applied, paused or removed a server from Discord, look whether `discord.allowed_roles` still names a role,
+  and set `discord.allow_from`. The same guard now also sees such a setting, or a role, that comes from a `${VAR}` in `config.yaml`
+  or from the administrator's managed configuration.
+- **A check that fails is no longer silent.** `status` says "NOT WORKING" and why, until a check gets through, and it names each
+  server whose members could not be taken out, with the reason. The operators get a direct message when it begins. Before, only the
+  gateway's log said so, and `status` said "on".
+
+### Fixed
+
+- **An apply from `/policy` keeps the members it had let in.** Hermes writes `discord.allowed_roles` from `config.yaml` into its own
+  environment as `DISCORD_ALLOWED_ROLES`, when it starts and each time the file changes. The plugin, asked in the running gateway, took that for a variable the operator had set,
+  said that it "wins over config.yaml", and took the members of every server out; an apply on the command line let them in again.
+  What Hermes wrote there from `config.yaml` no longer counts as set in the environment. A variable you set in `.env`, or in the
+  environment of the service or container, counts as before.
+
+## 4.2.13
+
+Two settings Hermes main added since 4.2.12 are taken in, and three kinds of value are refused that passed before. No setting of
+the plugin changed. As after every update: update the plugin in each profile, run `check-profile` for each member profile, fix
+what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **`browser.user_data_dir` is refused in a folder Hermes hands files out of.** The folder it names holds the logins of the
+  browser on the profile's Bot Desktop, which a person opens and signs in with where the profile has no browser tool. Hermes
+  attaches a file from its media caches to an answer that names it, whatever `gateway.strict` says, and reads a member's
+  `@file:` line from the member profile's own folders; only the loaded plugin holds such an answer or line back. A folder there
+  (`cache/documents/browser`, say) passed the check. It is a finding now in `cache/`, `downloads/`, `kanban/`, `images/`,
+  `attachments/`, `composer-pastes/`, `ctx_discord_policy/` and the older `image_cache/`, `document_cache/` and the like of the
+  profile's home, of the Hermes root and of every other profile, also where one of them is a link to another disk or into the
+  browser's folder. `cache/`, `downloads/` and `kanban/` count whole, though Hermes hands out only some of what is in them.
+  Name a folder elsewhere, or remove the key: Hermes' own choice, `bot-desktop/browser-profile`, is not handed out. Not seen
+  is a kanban folder moved with `HERMES_KANBAN_HOME` or `HERMES_KANBAN_ATTACHMENTS_ROOT` in the gateway's environment: where
+  you set one of them, see for yourself that the browser's folder is not in it.
+- **`delegation.max_spawn_depth` over 1 is refused.** A member's turn has no `delegate_task`, but `/review` starts a subagent
+  without it, where your `user_allowed_commands` lets members run that command. Over 1, Hermes gives that subagent the tool,
+  whatever toolsets the profile turns off, and it starts more at your cost. At 1, Hermes' default, it starts none.
+- **An infinite number (`.inf`) in `delegation` is refused.** With `delegation.max_concurrent_children: .inf` Hermes failed in
+  each round of tool calls of a member's turn and asked the model again and again before it gave up.
+
+### Changed
+
+- **`delegation.max_tasks_per_call` and `delegation.max_cost_usd_per_call` were read and stay allowed in a member profile**, with
+  the block they are in. Hermes main (ce69b19d5a11) has the two new settings: how many tasks one `delegate_task` call may list,
+  and how much its subagents may spend before Hermes starts no more of them; `0`, the default, is no longer list than
+  `delegation.max_concurrent_children`, and no ceiling. No value of them costs you anything in a member's conversation: a turn
+  has no `delegate_task`, Hermes refuses a call the model makes all the same, and the subagent of a `/review` starts no other.
+  Contract tests pin that, and which settings of the block a turn asks for. Without `agent.disabled_toolsets` and
+  `platform_toolsets.discord`, which every member profile must hold, Hermes gives the turn the tool, and the check refuses the
+  profile.
+
+## 4.2.12
+
+What Hermes main added since 1.1.0 is taken in. No setting of the plugin changed, and what passed under 4.2.11 passes. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it
+again until the profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **`browser.real_profile_browser` is allowed in a member profile.** Hermes main (ccf7a54a5d31) has the new setting. It names
+  the browser on the host (Chrome, Chromium, Brave, Brave Origin or Edge) whose profile Hermes' browser tools work on a copy
+  of, with its logins, while `browser.use_real_profile` is on; `browser.real_profile_pin` names the profile in it. On its own
+  it turns nothing on, and like the other two it is read by the browser tools, the command line, the Desktop app and the
+  dashboard only. A member's turn has none of these tools: `agent.disabled_toolsets` and `platform_toolsets.discord`, which
+  every member profile must hold, keep them out. A contract test pins that for a member profile that names such a browser:
+  its members' turn gets no browser tool and reads none of the three settings. Without the two lists Hermes gives the turn
+  its browser tools, and the check refuses the profile. Until now the setting was a finding, even with Hermes' own empty
+  default.
+
+## 4.2.11
+
+The first layer of #738's rebuild: the check of a member profile no longer runs in the gateway. As after every update: update
+the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile
+passes, restart the gateway, then apply. The rules a profile has to pass are the same.
+
+### Security
+
+- **The check runs in a process of its own, with a limit of time and one of memory.** Whoever can write into a member
+  profile's home could make the check, and with it the gateway, read for minutes or hold a gigabyte. Each release since
+  4.2.4 named more of the files that do; what none of them named was the gateway's to pay. Now the checker's process pays, and
+  at a limit it is ended and the profile has not passed. The limits are settings, `member_check_seconds` and
+  `member_check_megabytes`, with measured defaults (README, "Limits of the check"). The bounds of 4.2.4 to 4.2.10 stay.
+- **A turn never runs unchecked, also where the check takes longer than Hermes waits for a hook.** Hermes runs a turn whose
+  `pre_llm_call` exceeds `plugins.hook_callback_timeout` (30 seconds), and skips that hook for a minute after. The check ran
+  in it. The plugin waits half of that time at most now, then ends the turn. A turn whose hook did not come to its end in time
+  all the same gets no tool, and its answer is not sent; one Hermes did not ask the hook about counts by its message, which was
+  checked before.
+- **A check that ran out of memory does not pass.** Hermes' readers take an error of one file for "nothing there": a skill
+  they could not read for want of memory would have been missing from what the profile must turn off.
+- A change of what the check reads outside the profile (the administrator's managed folder, a skill's text, a skill deeper than
+  one folder) is seen by the next message. It counted as checked for up to ten seconds.
+
+### Changed
+
+- **One function answers for the choice of a profile, `/policy`'s preview, a dry run, an apply, `check-profile` and a member's
+  message** (`dsp/managed/examine.py`). An apply has the checker write a member profile's `config.yaml`, and only while the
+  file, and what the plugin would write, are what the run recorded before; it used to write over a change made in between.
+- **One check at a time for a profile.** Everyone who asks meanwhile gets its answer. Two messages at once ran two.
+- An unchanged profile is not checked again. It was every ten seconds. The answer is reused while everything the check looked
+  at is as it was; the checker notes what that is (`dsp/managed/seen.py`), in place of a list kept by hand.
+- A message that waits for a check holds no thread of the gateway.
+- Until the gateway restarts after an update, members are checked by the version that runs, not by the one on disk.
+- `/policy` and the settings page name a profile Hermes does not know, or the default profile, without starting a check.
+
+### Added
+
+- Settings `member_check_seconds` (120) and `member_check_megabytes` (512), on the settings page too.
+
+## 4.2.10
+
+What the review of 4.2.9 left open (#738). None of it needs a member of a server: each point takes a damaged file, a full
+disk or someone who edits the files on the host. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway,
+then apply.
+
+### Security
+
+- **A profile nobody can say is for members holds its answers until they are filtered.** Hermes asks for that once, when it
+  loads a profile's plugins, and the plugin took "the policy cannot be read" for "no", and a `config.yaml` that is there and
+  cannot be read for one without its Discord row. A member profile whose Discord row was edited by hand, loaded while the
+  policy was damaged, was not held. The hold is also what makes Hermes withhold an answer whose filter fails or takes longer
+  than `plugins.hook_callback_timeout`; without it the text goes out as the model wrote it. A contract test runs a filter
+  past that limit. The price: an operators' profile loaded in such a moment answers in one piece, on every platform, until
+  the gateway restarts.
+
+### Fixed
+
+- **A full disk no longer ends an apply with a bare error of the system.** The plugin's record of what it wrote
+  (`managed.json`) could not be saved, and nothing said which profiles were written before. The error names them now, on the
+  command line and in `/policy`, with what is left to do. `release` names those it gave back, and those it could not.
+- A refused run that took members out of Hermes' allowlist and then could not save that record said that the removals could
+  not be written. It says that they are written, and that the record is not saved.
+- A damaged policy is one traceback in the log for each tool call, not two.
+- What Hermes main added since (a223631c1d15) is taken in: `plugins.system_prompt_sections_max_chars` is allowed in a member
+  profile, and `cron.proactive` falls under `cron`, which stays with the operator. Hermes asks for each skill whether it was
+  revoked, so the look lists the two files it reads for that (`cache/revoked-skills.json` and the skills hub's
+  `.hub/lock.json`) before Hermes is asked. A member profile fails for one that is no regular file, or that comes to more
+  than 32 MiB with the other files Hermes reads whole; 4.2.9 passed most of these.
+- README: what the look allows of spaces in a `.env` is a sum over the file. One row of more than 2 048 is named, and so are
+  five of 1 000.
+
+## 4.2.9
+
+What was left of #738, the list of points the checks of 4.2.5 to 4.2.8 did not settle. A member of a server reaches none of
+them: each takes someone who can write the member profile's files on the host. Run against Hermes 0.23.2, 1.0.6 to 1.0.8
+and main (0f69cbb382cc).
+
+### Security
+
+- **What the plugin has Hermes read of a profile's configuration is looked at first.** Hermes opens its files without
+  looking at what they are, and one that is no regular file keeps the reader waiting. The look of the member-profile check
+  lists `.managed` now (Hermes reads it when it first loads a home's configuration, and whenever it writes it: an apply
+  waited there with the plugin's configuration lock held), and the plugin refuses such a file, and one far too large,
+  wherever it has Hermes read or write a profile's configuration without that look: an operators' profile, the profiles
+  `release` gives back, the timer that takes members out, and the `.managed` of the bot's own home, by which Hermes says
+  whether a package manager owns it. A contract test records every file Hermes opens for the check,
+  an apply and a release, those it only asks about too, also with a `config.yaml` that does not parse.
+- **State Hermes keeps for itself is looked at by its kind.** An entry directly in a member profile's home, or in its
+  `cache/`, `bot-desktop/`, `runtime/` and `state/`, that is a FIFO, a device or a link into `/proc`, `/sys` or `/dev` is a
+  finding, whatever its name (a link to `/dev/null` is none), and so is a JSON file there of more than 32 MiB. The plugin
+  opens none of them. What Hermes reads elsewhere is not looked at (README, "What does not work").
+- **A folder of a member profile's home the check cannot list is a finding** where Hermes opens files in it by names it
+  knows: what is there cannot be looked at, and a process may open a file by its name in a folder it cannot list. 4.2.5 had
+  that for the saved Weixin logins; it holds for the home itself, the four folders above, the folders of Hermes' YAML files,
+  `plugins/`, `backups/config/`, `skills/` and what is below it now. A folder of skill bundles that cannot be listed (`HERMES_BUNDLES_DIR`) no longer
+  counts as one without bundles.
+- **What was found to cost the readers of a YAML document more than its length is a finding.** Hermes' loader, its reading
+  of `${...}` references, its reader and writer that keep comments, and the check itself took time that grew with the
+  square of some documents. Named are a number of more than 64 characters (YAML 1.1 also reads `1:20:30` as one), more than
+  1 000 keys that are numbers, a list as a key, more than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64
+  merge keys or blocks merged by them, a block with the tag of one value, more than 64 `${` in a document, folded texts (`>`) of
+  more than 1 000 lines, more than 5 000 comment lines in a row, and more than 4 MiB of text once the aliases are written
+  out. Text in quotes is no number.
+- **So is what a YAML document costs outside of its values.** A parser reads the directives of a document before the plugin
+  sees anything of it, writes the prefix of a `%TAG` line out at each tag, and Hermes' loader writes several lines to the
+  log about single values. Named are more than 64 lines that start with `%`, tags that come to more than 4 MiB of text with
+  the texts, and more than 64 anchors named like another or numbers with an exponent and no dot (`1e5`). And Hermes' writer
+  copies each block that has an anchor before it changes it, a list in one, and the comments in it, once for each of its
+  entries: blocks with an anchor may come to 100 000 values and comment lines that way, which is one list of about 300
+  entries. Values, text and warnings are counted over all YAML files of a home that Hermes reads, together.
+- **The `.env` of a member profile is bounded by what it comes to**, not only by its size: 1 000 names in 5 000 lines, and 4
+  MiB once Hermes has filled in its `${...}` references, counted over the values Hermes' own parser gives. Each line may name
+  the one before it twice, so thirty short lines could take the gateway's memory; until now the README named that as not
+  looked at. What that parser takes the square of a value for, a long row of spaces and references nothing closes, is a
+  finding before it is asked.
+- The two points above were searched for over about 5 900 forms of scalars, keys and documents and about 5 200 more made from
+  YAML's grammar, each at two lengths, a part of them up to the 1 MiB the check lets a file have, and by independent
+  readers, the last two of whom found the comments in an anchored block, the blocks of one merge key, the files counted one by
+  one and the `.env`; 4.2.8 passed all of what is named. It is a search, not a proof. The bot's own `config.yaml` is read as before.
+- **Where the policy cannot be read, every turn but an operator's is held to a member's rules** in each profile but the bot's
+  own, and gets no tool. A damaged `policy.json` reads as an empty one, so no profile counted as one for members: a turn
+  without a sender got every tool, and an answer went out as the model wrote it, where the hook before the turn had not ended
+  it already. And with the plugin's record lost, a `config.yaml` of the bot that cannot be read no longer counts as one
+  without the plugin's routes.
+- A finding shows a path shortened where its keys are very long. Every finding below such a key held it in full, and the
+  check of one file could take gigabytes of memory.
+- A check that takes longer than its result is reused for (10 seconds) no longer runs anew for every message.
+
+### Fixes
+
+- **The choice of a member profile, `plan` and the preview of `/policy` judge a profile as the apply will.** Two cases
+  passed there and were then kept out by the apply. A feature that left Hermes' core and that the profile's Discord row
+  names (`spotify`) counted as repaired by the apply, also where Hermes counts the profile as using it for another reason,
+  such as a login; Hermes is now asked about the home as the apply will leave it. And the choice prepared the file without
+  the plugin's record of what it wrote there before; both prepare it from that record now. While the record
+  (`managed.json`) cannot be read no profile can be chosen, as no apply runs then.
+- **After the member profiles are written, a run says what it did.** An apply writes them before it decides anything else
+  (since 4.2.5). Whatever stops it after that now names the profiles written before; `/policy` → Activate no longer says
+  that the routes are written where a member profile could not be and its routes were left out; Apply configuration names
+  what the run did not do; and a change that was not written is not counted as one.
+- **An error of Hermes' writer is no longer taken as proof that nothing was written.** Where a file cannot be replaced by a
+  rename, Hermes copies the new content over it and can fail after that. The plugin's record gives up what it claims in a
+  file only where the file is byte for byte the one from before, and a server counts as let in where a failed write left
+  the default profile's file changed; `release` says whether the file was changed all the same.
+- `release` gives back every profile it can, names the one it cannot, keeps the record of that one and ends with exit code 1
+  as before. Such a profile ended the release where it stood, and what had been given back by then was not recorded.
+- **Findings say what is wrong and what helps.** Two keys of one mapping that read as one (`1` and `'1'`) are named as
+  that, without the guess that the plugin is not enabled. A name of the `.env` or `.op.env` that may be allowed comes with
+  its entry (`env:<NAME>` in `member_profile_keys`). Of the copies Hermes keeps of `config.yaml` it loads one, the newest
+  good one, and compares the file with the newest one of each reason: those are looked at, the first for what it holds, the
+  others for kind and size, and the remedy is to remove them. What another copy holds no longer fails a profile, and older
+  ones no longer count toward the 4 MiB of YAML, which several applies to a large `config.yaml` could pass (4.2.7).
+- A `${...}` reference's finding no longer hides the finding of another key whose path reads the same (one that holds a
+  quotation mark, and one that holds a dot).
+
+### Correction to 4.2.5
+
+Two of the plugin's own readers of a member profile's file take one with two keys that read as one, as they do for the
+bot's own file: the one that decides whether the profile's answers may stream, and the one that decides whether the history
+tool is registered on Hermes 0.23. The first would open the stream if it read nothing. The check refuses such a profile
+either way.
+
+### Tests
+
+- The search for documents a reader takes too long over is a test: 173 forms made from YAML's grammar
+  (`tests/fakes/yaml_forms.py`), each through the look and Hermes' own readers. A form that costs more than its length and
+  that the look does not name turns it red.
+- The search for text a reader takes too long over (`tests/fakes/text_cost.py`, 4.2.8) also uses texts in which every piece
+  is another one: a list in the place of a table in the check for references passed before.
+- `tests/unit/test_look_costs.py` and `tests/contract/test_look_costs.py`: the costly documents, ordinary ones beside them,
+  and with Hermes' own readers that the look leaves none. `test_waiting_reads.py` in both suites; `test_after_first_writes.py`
+  and `test_findings_texts.py` in the unit suite.
+
+### For operators: what you see after the update
+
+As after every update: before the restart, check each member profile with the installed version (`hermes ctx-discord-policy
+check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the gateway, then apply
+once. "Upgrading from 4.2.8" in the README lists what a profile that passed before can fail on; an ordinary profile has
+none of it.
+
+## 4.2.8
+
+What the plugin does with a text a member or the model wrote takes time that grows with the length of the text and not
+faster, whatever the text consists of (part of #738). Nothing the plugin held back or rewrote before is let through now.
+Run against Hermes 0.23.2, 1.0.6 to 1.0.8 and main (7945d567ccb).
+
+Hermes gives a plugin's hook 30 seconds (`plugins.hook_callback_timeout`) and then goes on without it for a minute, for
+every member of the profile. A text that takes the plugin that long is therefore everyone's: answers are withheld for
+that minute, and a turn runs without the refusal of `pre_llm_call`.
+
+### Security
+
+- **The answer filter goes over an answer once** (`dsp/turn/answer.py`). It went over the same parts again and again, so
+  a single answer could outlast Hermes' time limit; Hermes then withheld it (nothing left unfiltered) and those of the
+  profile's other members for a minute. What the filter rewrites is unchanged, byte for byte: 8.9 million generated texts,
+  6.1 million of them every combination of the parts its patterns look for up to a given length, gave the same answer in
+  4.2.7 and now, and a test holds the filter to its rule written down plainly.
+- **The check for `@` references asks Hermes' parser about each start of a reference by itself** (`dsp/policy/hooks.py`),
+  and about the whole text only where it finds none that way, so what the check costs no longer depends on what the text
+  consists of. A form of reference only a newer Hermes knows is found as before; where the parser fails, what looks like a
+  reference counts as one, as before. A little more is held back: a reference kind a plugin registered, inside the value
+  of an `@name:` that none registered.
+
+### Fixes
+
+- The unknown `{fields}` of a server's guidance are collected in time that grows with its length (`dsp/prompts`). The
+  store's limit of 20 000 characters kept that to a tenth of a second.
+- The note of an apply that runs beside a newer installed version says to go on with `check-profile` until it passes,
+  as the README and the gateway's log line do: a finding can hide another one.
+
+### Tests
+
+- `tests/unit/test_text_cost.py` compares, for the readers of the answer, the message and the quoted history, the CPU
+  time for two lengths a factor of 16 apart (47 pieces of text, in six settings each); the contract suite does the same
+  with Hermes' own parser behind the check for references. The growth is judged, never the speed of the machine.
+
+### For operators: what you see after the update
+
+Nothing to change: no key, no default and no finding of the member-profile check is new. As after every update, and
+before the restart, check each member profile with the installed version (`hermes ctx-discord-policy check-profile
+<profile>`) and fix what it finds, then check again until it passes. Then restart the gateway, then apply once.
+
+## 4.2.7
+
+The blocks of Hermes' own speech providers are read key by key, and what 4.2.6 made of an empty value in `approvals`,
+`privacy` and `webapp` holds in every block the allowlist reads key by key (#672); with three open points of the bounds
+4.2.4 and 4.2.5 added (#731, points 2 to 4). Run against Hermes
+0.23.2, 1.0.6 to 1.0.8 and main (7945d567ccb).
+
+### Security
+
+- **The blocks of Hermes' own speech providers are read key by key** (#672, point 2). A rule per provider allowed each
+  block whole, and with it keys Hermes reads there and does not list in its `DEFAULT_CONFIG`, so no comparison of
+  defaults named them. What chooses model, voice, language and quality, and the profile's own key for the provider, stays
+  allowed. Left to the operator (`member_profile_keys`), each with its reason: an address in place of the provider's,
+  where the audio members send, or the text of a spoken answer, and the profile's key go (`stt.<provider>.base_url` for
+  openai, xai, elevenlabs and deepinfra, as `stt.gemini.base_url` since 4.2.1; `tts.<provider>.base_url`,
+  `tts.xai.streaming_url`, `tts.elevenlabs.wss_url`), and a file or folder of the host Hermes reads or fills for a spoken
+  answer (`tts.gemini.persona_prompt_file`, whose text goes into the speech instruction, `tts.neutts.ref_audio`,
+  `tts.neutts.ref_text`, `tts.piper.voices_dir`). `tts.streaming.provider` pins `auto` or one of Hermes' own providers,
+  as `tts.provider` names one.
+- **An empty value counts everywhere as Hermes merges it.** Hermes lays a profile's file over its defaults key by key:
+  `null` over a block of settings is ignored and `{}` changes nothing in one, any other value there takes the place of
+  the whole block, and an empty value at a key whose default is no block takes the place of that default. 4.2.6 read
+  `approvals`, `privacy` and `webapp` that way; now every block read key by key is (`browser` and `voice`, the open point
+  of 4.2.6, `agent`, `context`, `display`, `gateway`, `memory`, `plugins`, `providers`, `security`, `skills`, `stt`,
+  `telemetry`, `terminal`, `tts`, each speech provider's and live voice engine's block, `security.website_blocklist`) and
+  the top of the file: a key no rule reads is a finding with an empty value too, and such a block passes only as a block
+  of settings, `{}` or `null`, whatever the operator allows. At a key the plugin leaves to the operator on purpose an
+  empty value passes where it leaves Hermes' default standing, asked of the running Hermes: `cron: {}` does,
+  `security.redact_secrets: ""` does not (it turned the redaction of the profile's logs off). A contract test asks
+  Hermes' own merge about every key of its defaults.
+
+### Fixes
+
+- **A member profile whose model provider is a plugin turned off for members is a finding** (#672, point 1). Since
+  Hermes 1.0.0 Google is a plugin Hermes installs into every new profile, and 4.2.1 turns it off in a member profile:
+  a profile set to `gemini` passed, its members were let in and got no answer. The check names it, by Hermes' own table of
+  the providers that left its core, where neither a fallback nor an endpoint of the profile's own is named; the same where
+  the profile names no provider and the only credential Hermes could pick one by is Google's, and for a channel's own
+  provider (`discord.channel_overrides.<id>.provider`), for which Hermes has no fallback.
+- **An apply does not push a member profile's `config.yaml` over a bound of the check's look** (#731, point 2). The look
+  read the file on disk and the check the prepared data, so a file just under 1 MiB (or under 100 000 values, or, with
+  the other files of the home, under 4 MiB of YAML or 32 MiB) was written beyond the bound with the plugin's own entries, and the profile
+  then failed every check until someone cut the file down. The choice of a profile, `plan` and the apply now look at the
+  file as Hermes' writer would leave it; nothing is written there, and the finding says why. The good copy an apply has
+  Hermes make of the file after the write (`backups/config/`) is not counted before it, but it is part of the home's
+  4 MiB of YAML (since 4.2.5): with a `config.yaml` of about 700 KB or more, several applies that change it can still
+  take the profile over that bound. The next check then refuses the profile until older copies there are removed.
+- **The withdrawal says that an apply brings the members back** (#731, point 3). When a member profile loses its
+  `config.yaml` (one beyond a bound of the look counts as lost), the timer takes the members out, and repairing the file
+  alone lets nobody in. The log line named only the reason, and `status` did not say that the repair is not enough; the
+  log, the message to the operators, `status` and the README do now, and name the bound the file passed.
+- A key that holds a dot (`approvals: {"a.b": 1}`) has a finding path of its own (`approvals."a.b"`). It read as the
+  nested key `approvals.a.b`, so the settings page offered an entry that opened nothing; no entry can name such a key, and
+  the finding says to remove it. The same for a key that is empty, `*` or padded with spaces, and one that reads as a
+  variable of the `.env` (`env:FOO`). A finding at a key left to the operator says why it is and that it may be allowed.
+
+### Tests
+
+- The contract run names a key Hermes adds to a block read key by key at any depth (`stt.openai`, `voice.grok_live`), not
+  only in the first two levels (#672, point 3), and one a speech module of Hermes reads in a provider's block that the
+  plugin does not know. A key added inside a block the list admits as a whole was named since 4.2.3; a test now holds that
+  for every block of the tested Hermes.
+- The child process of `test_plugin_rewire.py` writes no bytecode cache (#731, point 4): version 2 of its stand-in has
+  the size and the timestamp of version 1.
+
+### For operators: what you see after the update
+
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the
+gateway, then apply once, as after every update. A member profile that passed under 4.2.6 fails only for one of the seven
+reasons "Upgrading from 4.2.6" in the README lists; the likely one is `stt.openai.base_url` or `tts.openai.base_url` of a
+speech server of your own, which one entry of `member_profile_keys` allows.
+
+## 4.2.6
+
+The plugin follows Hermes 1.0.8 and Hermes main again (the daily compatibility run of 2026-12-21, #765): every key and
+default value the two added to `DEFAULT_CONFIG` was read in Hermes' code and classified. Run against Hermes 1.0.8
+(a6a705983d) and main (77ab3783930).
+
+### Security
+
+- **Four keys Hermes main added after 1.0.8 decide approvals, account detail and the Webapp's listener. Each has a
+  rule of its own; Hermes' default passes, and nothing that would let a member profile carry more than it.**
+  - `approvals.tools` (tool rule -> `allow`, `ask` or `deny`, checked at Hermes' tool dispatch): rules that say `deny`
+    or `ask` pass, they only narrow a member's tools, and so does no rule at all (`{}`, null or absent). Every other
+    verb or value is refused, whatever the operator allows. `allow`: Hermes runs such a call as one no rule matches
+    (the strictest matching rule decides), so it adds nothing today. Any other verb, an empty rule (`""`, null, `[]`,
+    `{}`), a rule whose name is blank or no text (`true: ask`), or `approvals.tools` as anything but a mapping or null
+    (`[]`, `""`, a text, a list): Hermes refuses every call for it today, and a newer Hermes may read it. The check does
+    not parse the form of a rule's name (`tool` or `tool(argument=glob)`); Hermes refuses every call for one it cannot
+    parse. The more open choice, every rule, would let an `allow` through, which would matter once a Hermes gives
+    `allow` a meaning of its own (waiving another guard), and a verb a newer Hermes adds.
+  - `webapp.isolate_listener` passes only as `false`, empty or absent (Hermes' default is `false`), and no entry
+    opens it: `true`, for a gateway started in that profile with the Webapp on, holds the Webapp's socket in an accept
+    process of the gateway's own and makes `hermes update` stop rather than update Hermes while that gateway does not
+    confirm its pause. No routed member turn reads the key. The more open choice, every value, would let a member
+    profile carry that.
+  - `approvals.shared_chat_always` (default `true`) and `privacy.private_account_usage` (default `false`) pass with
+    every value: Hermes' default is the widest each has. Only `false` changes the first (it withholds the Always answer
+    from an exec approval in a shared chat whose approvers are narrowed); `true` or any value that is no boolean
+    changes the second (account plan, spend and resets stay out of `/usage` and `/billing` outside the owner's private
+    chat, and a member runs neither under the plugin's admin list unless `user_allowed_commands` names it). The tighter
+    choice for either would be a value the plugin writes into every member profile; it is not made here.
+- **`approvals`, `privacy` and `webapp` are read key by key**, as `browser` and `voice` since 4.2.3. A rule allowed
+  each block whole before; now a key Hermes adds to one of them is a finding until it is read, with any value, an
+  empty one included (in Hermes an empty value can take the place of the key's default): `check-profile` names it, and
+  the operator may allow it. A value at `approvals`, `privacy` or `webapp` that is neither a block of settings nor
+  null (`approvals: off`, `approvals: []`) is a finding no operator entry opens: Hermes puts it in place of all of the
+  block's defaults. The keys Hermes 0.23.2 to main had keep their class.
+- **The other new defaults, each read in Hermes' code**, keep the class of their block:
+  `compression.context_hard_ceiling_seconds` (Hermes 1.0.8: an opt-in outer limit on the wait for a compaction, `0` =
+  off); `lsp.enabled`, `false` from Hermes 1.0.8 on (its schema 60 turns language servers off once, with
+  `lsp.install_strategy: manual`; the `lsp` block acts only with a file tool a member's turn does not have);
+  `voice.gpt_live.model`, unset on main (schema 61: the model follows the credential; the Desktop's live voice, which
+  no member's turn starts); `_config_version` 60 and 61, Hermes' schema stamp.
+
+### For operators: what you see after the update
+
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the
+gateway, then apply once, as after every update. A member profile that passed under 4.2.5 fails only where its
+`approvals.tools` holds anything but rules that ask or deny for a tool named in text (or is neither a mapping nor
+null), where it sets
+`webapp.isolate_listener` to anything but `false` or an empty value, where it carries a key of `approvals`, `privacy`
+or `webapp` the plugin does not know (also with an empty value), or where one of those three is neither a block of
+settings nor null; each finding names the key.
+
 ## 4.2.5
 
 The look at a member profile's home reads each file as Hermes' readers read it, or refuses it (#731, point 1, as a

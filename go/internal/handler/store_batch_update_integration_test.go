@@ -201,41 +201,42 @@ func TestStoreBatchUpdateRefusalsWriteNothing(t *testing.T) {
 		text     string
 		restOnly bool
 		mcpOnly  bool
+		cost     int // the writes rolled back, which the refusal spends
 	}{
 		{"unknown id", sbItems(first, sbuUpdate(sbUnknownID, "content", "x")),
-			"unknown_block", "items[1]: Block not found (or not in a writable scope of this key)", false, false},
+			"unknown_block", "items[1]: Block not found (or not in a writable scope of this key)", false, false, 0},
 		{"block outside the writable scopes", sbItems(first, sbuUpdate(foreign, "content", "x")),
-			"unknown_block", "items[1]: Block not found (or not in a writable scope of this key)", false, false},
+			"unknown_block", "items[1]: Block not found (or not in a writable scope of this key)", false, false, 0},
 		{"derivative in the transaction", sbItems(first, sbuUpdate(derivative, "content", "x")),
-			"provenance_protected", "items[1]: block carries derived provenance", false, false},
+			"provenance_protected", "items[1]: block carries derived provenance", false, false, 0},
 		{"edit that does not match in the transaction", sbItems(first, sbuUpdate(target, "edits", []map[string]any{{"old": "nope", "new": "x"}})),
-			"edit_mismatch", "items[1]: edits[0]: old matches 0 times", false, false},
+			"edit_mismatch", "items[1]: edits[0]: old matches 0 times", false, false, 0},
 		{"identity taken in the transaction", sbItems(first, sbuUpdate(target, "title", "sbu-taken")),
-			"constraint", "items[1]: another active block in this scope already has this category and title", false, false},
+			"constraint", "items[1]: another active block in this scope already has this category and title", false, false, 2},
 		{"one block twice", sbItems(first, sbuUpdate(target, "content", "x"), sbuUpdate(target, "tags", []string{"t"})),
-			"constraint", "items[2]: same block as items[1] — a batch writes each block once", false, false},
+			"constraint", "items[2]: same block as items[1] — a batch writes each block once", false, false, 0},
 		{"a store item and an update item on one block", sbItems(first, sbItem("sbu-target", "y"), sbuUpdate(target, "content", "x")),
-			"constraint", "items[2]: same block as items[1] — a batch writes each block once", false, false},
+			"constraint", "items[2]: same block as items[1] — a batch writes each block once", false, false, 0},
 		{"an update onto a store item's identity", sbItems(first, sbItem("sbu-fresh", "y"), sbuUpdate(target, "title", "sbu-fresh")),
-			"constraint", "items[2]: same category, title and scope as items[1] — a batch writes each block once", false, false},
+			"constraint", "items[2]: same category, title and scope as items[1] — a batch writes each block once", false, false, 0},
 		{"reserved metadata in a merge", sbItems(first, sbuUpdate(target, "metadata_merge", md)),
-			"reserved_metadata", "items[1]: metadata:", false, false},
+			"reserved_metadata", "items[1]: metadata:", false, false, 0},
 		{"unknown type", sbItems(first, sbuUpdate(target, "type", "no-such-type")),
-			"unknown_type", "items[1]: type: unknown block type", false, false},
+			"unknown_type", "items[1]: type: unknown block type", false, false, 0},
 		{"nothing to update", sbItems(first, sbuUpdate(target)),
-			"missing_fields", "items[1]: nothing to update", false, false},
+			"missing_fields", "items[1]: nothing to update", false, false, 0},
 		{"content beside edits", sbItems(first, sbuUpdate(target, "content", "x", "edits", []map[string]any{{"old": "target", "new": "x"}})),
-			"invalid_body", "items[1]: content and edits are mutually exclusive", false, false},
+			"invalid_body", "items[1]: content and edits are mutually exclusive", false, false, 0},
 		{"a store item with edits", sbItems(first, sbItem("sbu-e", "y", "edits", []map[string]any{{"old": "y", "new": "z"}})),
-			"invalid_body", "items[1]: edits and metadata_merge belong to an update item", false, false},
+			"invalid_body", "items[1]: edits and metadata_merge belong to an update item", false, false, 0},
 		{"a scope move the key may not write", sbItems(first, sbuUpdate(target, "scope", "sbu-foreign")),
-			"scope_denied", "items[1]: Cannot set scope to requested value", true, false},
+			"scope_denied", "items[1]: Cannot set scope to requested value", true, false, 0},
 		{"a sensitivity downgrade without its confirm", sbItems(first, sbuUpdate(lowered, "sensitivity", "public")),
-			"missing_fields", "items[1]: sensitivity downgrade personal → public", true, false},
+			"missing_fields", "items[1]: sensitivity downgrade personal → public", true, false, 0},
 		{"a parent on an update item", sbItems(first, sbuUpdate(target, "content", "x", "parent_id", existing)),
-			"invalid_body", "items[1]: supersedes, parent_id and parent_item are not part of an update item", true, false},
+			"invalid_body", "items[1]: supersedes, parent_id and parent_item are not part of an update item", true, false, 0},
 		{"a scope on an MCP update item", sbItems(first, sbuUpdate(target, "scope", "private")),
-			"invalid_body", "items[1]: sensitivity, scope and supersedes are not part of an update item", false, true},
+			"invalid_body", "items[1]: sensitivity, scope and supersedes are not part of an update item", false, true, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -248,16 +249,18 @@ func TestStoreBatchUpdateRefusalsWriteNothing(t *testing.T) {
 				if status < 400 || resp["code"] != c.code || !strings.HasPrefix(fmt.Sprint(resp["error"]), c.text) {
 					t.Errorf("REST: status %d body %v; want code %s and text %q", status, resp, c.code, c.text)
 				}
-				if after := f.counts(t, k); after != before {
+				if after := f.counts(t, k); after != before.refused(c.cost) {
 					t.Errorf("REST refusal changed the store: before %+v after %+v", before, after)
 				}
 			}
 			if !c.restOnly {
+				k := f.key(t, false)
+				before := f.counts(t, k)
 				a := f.mcpCall(t, k, "store_batch", c.body)
 				if !a.IsError || a.Code != c.code || !strings.HasPrefix(a.Text, c.text) || (restText != nil && a.Text != restText) {
 					t.Errorf("MCP: %+v; want code %s and text %q (REST %q)", a, c.code, c.text, restText)
 				}
-				if after := f.counts(t, k); after != before {
+				if after := f.counts(t, k); after != before.refused(c.cost) {
 					t.Errorf("MCP refusal changed the store: before %+v after %+v", before, after)
 				}
 			}
@@ -405,19 +408,20 @@ func TestStoreBatchParent(t *testing.T) {
 	for _, tc := range []struct {
 		name, code, text string
 		body             map[string]any
+		cost             int // the writes rolled back, which the refusal spends
 	}{
 		{"a forward reference", "invalid_body", "items[1]: parent_item must name an earlier item of this batch",
-			sbItems(first, sbItem("sbp-f1", "a", "parent_item", 2), sbItem("sbp-f2", "b"))},
+			sbItems(first, sbItem("sbp-f1", "a", "parent_item", 2), sbItem("sbp-f2", "b")), 0},
 		{"a self reference", "invalid_body", "items[1]: parent_item must name an earlier item of this batch",
-			sbItems(first, sbItem("sbp-s1", "a", "parent_item", 1))},
+			sbItems(first, sbItem("sbp-s1", "a", "parent_item", 1)), 0},
 		{"both parent fields", "invalid_body", "items[1]: parent_id and parent_item are mutually exclusive",
-			sbItems(first, sbItem("sbp-b1", "a", "parent_item", 0, "parent_id", existing))},
+			sbItems(first, sbItem("sbp-b1", "a", "parent_item", 0, "parent_id", existing)), 0},
 		{"a parent in another scope", "unknown_parent", "items[1]: parent_id: no parent of this write's scope",
-			sbItems(first, sbItem("sbp-x1", "a", "parent_id", foreign))},
+			sbItems(first, sbItem("sbp-x1", "a", "parent_id", foreign)), 0},
 		{"an unknown parent", "unknown_parent", "items[1]: parent_id: no parent of this write's scope",
-			sbItems(first, sbItem("sbp-u1", "a", "parent_id", sbUnknownID))},
+			sbItems(first, sbItem("sbp-u1", "a", "parent_id", sbUnknownID)), 0},
 		{"a parent that closes a cycle", "unknown_parent", "items[1]: parent_id: no parent of this write's scope",
-			sbItems(first, sbItem("sbp-cycle-p", "p rewritten", "parent_id", c))},
+			sbItems(first, sbItem("sbp-cycle-p", "p rewritten", "parent_id", c)), 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k := f.key(t, false)
@@ -426,7 +430,7 @@ func TestStoreBatchParent(t *testing.T) {
 			if status < 400 || resp["code"] != tc.code || !strings.HasPrefix(fmt.Sprint(resp["error"]), tc.text) {
 				t.Errorf("status %d body %v; want code %s and text %q", status, resp, tc.code, tc.text)
 			}
-			if after := f.counts(t, k); after != before {
+			if after := f.counts(t, k); after != before.refused(tc.cost) {
 				t.Errorf("refusal changed the store: before %+v after %+v", before, after)
 			}
 			if got := f.content(t, existing); got != "original body" {

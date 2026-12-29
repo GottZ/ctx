@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // testSince puts a since window into the first-page URL.
@@ -22,9 +24,7 @@ var testSince = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 // errors (design/02 §5.4), as the comments at the call sites say: the
 // failure stays, the URL does not.
 func TestForgeErrorsCarryNoURL(t *testing.T) {
-	gone := httptest.NewServer(http.NotFoundHandler())
-	base := gone.URL
-	gone.Close() // every dial is refused from here on
+	base := testrefused.URL(t)
 
 	const marker = "CURSOR-MARKER-474"
 	// A redirect whose Location does not parse: net/http's error quotes the
@@ -87,9 +87,7 @@ func TestForgeErrorsCarryNoURL(t *testing.T) {
 func TestForgeErrorsKeepTheirClass(t *testing.T) {
 	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 	t.Cleanup(slow.Close)
-	gone := httptest.NewServer(http.NotFoundHandler())
-	goneURL := gone.URL
-	gone.Close()
+	goneURL := testrefused.URL(t)
 
 	c := &githubClient{http: &http.Client{}}
 	canceled, cancel := context.WithCancel(context.Background())

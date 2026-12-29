@@ -117,3 +117,17 @@ def late_worker_owner(path: str, lock_dir: str, job_id: str, marker: str, entere
     row = lg.op_by_id(st.op_id)
     lg.close()
     out.put(("done", None if row is None else row["state"]))
+
+
+def git_op_owner(path: str, locks: str, job_id: str, git_exe: str) -> None:
+    """Runs one exclusive operation that waits for a git (``git_exe``) that does not end; killed from outside."""
+    from ctx_handover.engine.gitops import SOURCE, Git
+    from ctx_handover.engine.ledger import Ledger
+    from ctx_handover.engine.ops import OpRunner
+
+    git = Git(git_exe)
+    runner = OpRunner(Ledger(Path(path)), None, lock_dir=Path(locks))
+    op = runner.start(
+        job_id, "commit", "d", lambda report: {"rc": git.run(["gc"], cwd=None, spec=SOURCE).returncode}, exclusive=True
+    )
+    runner.wait(job_id, op.op_id, 120)

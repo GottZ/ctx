@@ -40,26 +40,20 @@ def _carried(root: Path) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     entry opens them. The operator's own entries are left out on purpose (``unlocked=()``): a key they already
     allowed is still one the profile carries."""
     from .. import hermes_api, manage
-    from ..managed import allowed, restricted
+    from ..managed import allowed
 
     paths: dict[str, set[str]] = {}
     names: dict[str, set[str]] = {}
     for name in sorted(manage.member_profiles(root)):
         if not hermes_api.valid_profile_name(name) or name == "default" or not hermes_api.profile_exists(name, root):
             continue
-        home = hermes_api.profile_home(name, root)
         try:
-            if restricted.home_blocked(home):
-                continue                  # its check fails before Hermes is asked; nothing of it is read here either
-            config = hermes_api.read_config_plain(home)
-            if isinstance(config, dict):
-                raw = tuple(allowed.findings(config, context=restricted.context(home), unlocked=()))
-                for finding in raw + restricted.effective_findings(config, home, raw, unlocked=()):
-                    if finding.unlockable:
-                        paths.setdefault(_suggested(finding.path), set()).add(name)
-            for finding in restricted.env_check(home, unlocked=()):
-                if finding.unlockable:
+            # the check itself, asked without the operator's entries (a home it does not look at has no findings here)
+            for finding in manage.check_member_profile(name, root, unlocked=()).findings:
+                if finding.unlockable and finding.path.startswith(allowed.ENV_PREFIX):
                     names.setdefault(finding.path, set()).add(name)
+                elif finding.unlockable:
+                    paths.setdefault(_suggested(finding.path), set()).add(name)
         except Exception:  # noqa: BLE001 -- one profile that cannot be read suggests nothing; the others still do
             logger.warning("ctx_discord_policy: the settings carried by member profile %r could not be read", name,
                            exc_info=True)

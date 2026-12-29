@@ -173,6 +173,7 @@ func scoreTemporalQuery(runs []caseRun) (AxisResult, []CaseScore) {
 		_ = json.Unmarshal(r.c.Gold, &gold)
 		var in temporalQueryInput
 		_ = json.Unmarshal(r.c.Input, &in)
+		today, _ := time.Parse("2006-01-02", in.Today) // parsed by build before
 
 		goldSet := map[string]bool{}
 		for _, d := range gold.Dates {
@@ -180,7 +181,7 @@ func scoreTemporalQuery(runs []caseRun) (AxisResult, []CaseScore) {
 		}
 
 		cs := CaseScore{ID: r.c.ID}
-		res, err := llm.BenchParseTemporalResponse(strings.TrimSpace(firstOutput(r)), in.Query)
+		res, err := llm.BenchParseTemporalResponse(strings.TrimSpace(firstOutput(r)), in.Query, today)
 		if err != nil {
 			fn += len(goldSet)
 			perCase = append(perCase, cs)

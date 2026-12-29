@@ -29,7 +29,7 @@ def world(tmp_path, monkeypatch):
     w.install(monkeypatch, hermes_api)
     monkeypatch.setattr(config, "_reader", None)
     monkeypatch.setattr(effective, "problems", lambda desired, admitted, root: [])
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     manage.record_bot(BOT, w.root)
     manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=w.root)
     w.restart()

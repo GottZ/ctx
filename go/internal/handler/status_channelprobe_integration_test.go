@@ -75,7 +75,7 @@ func TestChannelProbeActiveGate2(t *testing.T) {
 	insertProbeCacheRow(t, ctx, pool, probeTestModel, "widget", 5)
 
 	before := time.Now()
-	row := runChannelProbe(ctx, pool, probeTestModel, []string{"private"}, []string{"knowledge"})
+	row := runChannelProbe(ctx, pool, probeTestModel, []string{"private"}, []string{"knowledge"}, 0)
 	after := time.Now()
 
 	if row == nil {
@@ -108,7 +108,7 @@ func TestChannelProbeCacheEmptyGate3(t *testing.T) {
 	insertProbeBlock(t, ctx, pool, "private", "Widget Baseline", "widget baseline retrieval fixture content")
 
 	t.Run("no_cache_row_at_all", func(t *testing.T) {
-		row := runChannelProbe(ctx, pool, probeTestModel, []string{"private"}, []string{"knowledge"})
+		row := runChannelProbe(ctx, pool, probeTestModel, []string{"private"}, []string{"knowledge"}, 0)
 		if row != nil {
 			t.Errorf("runChannelProbe = %+v, want nil (empty cache — documented skip, never an error)", row)
 		}
@@ -116,7 +116,7 @@ func TestChannelProbeCacheEmptyGate3(t *testing.T) {
 
 	t.Run("cache_row_present_but_wrong_model", func(t *testing.T) {
 		insertProbeCacheRow(t, ctx, pool, probeTestForeignModel, "widget", 5)
-		row := runChannelProbe(ctx, pool, probeTestModel, []string{"private"}, []string{"knowledge"})
+		row := runChannelProbe(ctx, pool, probeTestModel, []string{"private"}, []string{"knowledge"}, 0)
 		if row != nil {
 			t.Errorf("runChannelProbe = %+v, want nil (only a FOREIGN-model row exists — the WHERE model=$1 filter must reject it)", row)
 		}
@@ -127,7 +127,7 @@ func TestChannelProbeCacheEmptyGate3(t *testing.T) {
 // as a structural proof rather than a mock call-counter (the wave brief's
 // own suggested fallback: "die Probe hat strukturell keinen
 // Backend-Zugriff"). runChannelProbe's ENTIRE parameter surface is
-// (ctx, pool, embedModel string, scopes, visibleTypes []string) — no
+// (ctx, pool, embedModel string, scopes, visibleTypes []string, efSearch int) — no
 // embed.Client, *backends.Pool, dispatch.Admitter or any other handle
 // capable of issuing an embed/LLM wire call is threaded in anywhere along
 // its call path (verified by reading status_db.go: runChannelProbe only
@@ -138,7 +138,7 @@ func TestChannelProbeCacheEmptyGate3(t *testing.T) {
 // in TestChannelProbeCacheEmptyGate3 above.
 func TestChannelProbeNoWireCallStructuralGate3(t *testing.T) {
 	t.Log("structural proof, not a runtime assertion — see the doc comment: " +
-		"runChannelProbe(ctx context.Context, pool *pgxpool.Pool, embedModel string, scopes, visibleTypes []string) *probeRow " +
+		"runChannelProbe(ctx context.Context, pool *pgxpool.Pool, embedModel string, scopes, visibleTypes []string, efSearch int) *probeRow " +
 		"carries no embed/LLM client parameter anywhere in its signature or call graph")
 }
 
@@ -180,7 +180,7 @@ func TestChannelProbeModelFilterGate5(t *testing.T) {
 	}
 
 	// (b) end-to-end: no error, a real result, using the target model.
-	row := runChannelProbe(ctx, pool, probeTestModel, []string{"private"}, []string{"knowledge"})
+	row := runChannelProbe(ctx, pool, probeTestModel, []string{"private"}, []string{"knowledge"}, 0)
 	if row == nil {
 		t.Fatalf("runChannelProbe(target model) = nil, want a populated probeRow")
 	}

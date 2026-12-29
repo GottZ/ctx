@@ -216,7 +216,7 @@ func TestSearchSensitivityCeilingPageCost(t *testing.T) {
 					t.Fatalf("%s: cursor: %v", name, err)
 				}
 			}
-			rows, more, err := store.SearchBlocksPage(ctx, tp, nil, "", c.scopes, c.category, nil, nil, 10, true, after, nil, nil, nil, nil, ceiling)
+			rows, more, err := store.SearchBlocksPage(ctx, tp, nil, "", c.scopes, c.category, "", "", nil, nil, 10, true, after, nil, nil, nil, nil, ceiling)
 			if err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}

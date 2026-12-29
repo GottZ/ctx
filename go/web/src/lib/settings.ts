@@ -3,7 +3,7 @@
 // the client-side mirror of the known config cross-field rules. Everything
 // here is preview/UX — the server-side candidate build stays authoritative.
 
-import type { McpInstructionsView, SettingView } from './api/types'
+import type { McpInstructionsView, SettingView, TenantRow } from './api/types'
 
 /** The five rendering strategies the generic UI knows. */
 export type Widget = 'switch' | 'number' | 'select' | 'text' | 'readonly'
@@ -176,7 +176,14 @@ export function draftFor(s: SettingView): string {
 export function formatValue(v: unknown): string {
   if (Array.isArray(v)) return v.length === 0 ? '(empty)' : v.join(',')
   if (v === null || v === undefined || v === '') return '(empty)'
-  return String(v)
+  return typeof v === 'object' ? JSON.stringify(v) : String(v)
+}
+
+/** The tenant's rows on a key in one line (#597): which scope sets what, and which row holds. */
+export function tenantRowsNote(rows: TenantRow[]): string {
+  return `rows of the tenant, the strictest holds: ${rows
+    .map((r) => `${r.scope} = ${formatValue(r.value)}${r.in_effect ? ' (in effect)' : ''}`)
+    .join(' · ')}`
 }
 
 export type ParsedDraft = { ok: true; value: string | number | boolean } | { ok: false; error: string }

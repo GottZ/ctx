@@ -227,6 +227,11 @@ func TestWriteConflictOfADeadlock(t *testing.T) {
 	if err := holder.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
+	// The batch is to be the deadlock's victim: PostgreSQL ends the backend
+	// whose deadlock_timeout runs out first (as in write_conflict_surfaces).
+	if _, err := holder.Exec(ctx, `SET LOCAL deadlock_timeout = '10s'`); err != nil {
+		t.Fatalf("holder deadlock_timeout: %v", err)
+	}
 	if _, err := holder.Exec(ctx, `SELECT 1 FROM context_blocks WHERE id = $1 FOR NO KEY UPDATE`, b); err != nil {
 		t.Fatal(err)
 	}

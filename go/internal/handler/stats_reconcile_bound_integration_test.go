@@ -33,8 +33,8 @@ func TestStatsReconcileManageCorrectionsBounded(t *testing.T) {
 	drifted := statsReconcileMaxCorrections + 25
 	// Drift on drifted keys: counter rows for categories that hold no block.
 	if _, err := pool.Exec(ctx,
-		`INSERT INTO context_block_count_deltas (scope, category, is_archived, guard_status, n)
-		 SELECT $1, 'rc-' || g, false, NULL, 1 FROM generate_series(1, $2::int) g`, scope, drifted); err != nil {
+		`INSERT INTO context_block_count_deltas (scope, category, type_name, is_archived, guard_status, n)
+		 SELECT $1, 'rc-' || g, 'knowledge', false, NULL, 1 FROM generate_series(1, $2::int) g`, scope, drifted); err != nil {
 		t.Fatalf("drift: %v", err)
 	}
 

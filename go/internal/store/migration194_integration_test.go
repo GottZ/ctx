@@ -167,6 +167,13 @@ func m194Apply(t *testing.T, dsn string, body []byte, plains []string) *m194Run 
 		t.Fatal(err)
 	}
 
+	// Before the loops start: a failure here leaves none of them running.
+	var key string
+	if len(plains) > 0 {
+		if err := side.QueryRow(ctx, `SELECT id::text FROM context_api_keys ORDER BY id LIMIT 1`).Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var stop atomic.Bool
 	var maxNs atomic.Int64
 	var wg sync.WaitGroup
@@ -191,10 +198,6 @@ func m194Apply(t *testing.T, dsn string, body []byte, plains []string) *m194Run 
 	if len(plains) > 0 {
 		// A stager beside the file: StagePendingWrite of a key of the store,
 		// a new payload each time.
-		var key string
-		if err := side.QueryRow(ctx, `SELECT id::text FROM context_api_keys ORDER BY id LIMIT 1`).Scan(&key); err != nil {
-			t.Fatal(err)
-		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

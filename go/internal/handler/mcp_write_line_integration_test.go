@@ -10,9 +10,8 @@ package handler
 //
 // The MCP calls run through the production chain (RequestID, Logger, Auth,
 // NewMCPHandler) on a real httptest server over a real database. A write
-// tool's context does not end when its client leaves (go-sdk hides the
-// cancellation, mcp_cancel.go), so the tool runs to its end: the client-gone
-// case below is a write that commits after the client left. A failed write
+// tool ends with its client up to its commit (mcp_cancel.go): the client-gone
+// case below is a write that is given up while it waits. A failed write
 // is made with a trigger that raises on the fixture's rows.
 //
 //	go test -tags=integration ./internal/handler/ -run 'TestMCPWriteLine|TestWriteOutcomeFollowups' -count=1 -v
@@ -97,8 +96,17 @@ func (f *mcpLineFixture) serve(t *testing.T, ar *auth.AuthResult, reqCtx chan<- 
 // mcpToolRequest builds the tools/call POST of tool with args.
 func mcpToolRequest(t *testing.T, ctx context.Context, url, plain, tool string, args map[string]any) *http.Request {
 	t.Helper()
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": tool, "arguments": args}})
+	return mcpBodyRequest(t, ctx, url, plain, mcpToolCall(1, tool, args))
+}
+
+func mcpToolCall(id int, tool string, args map[string]any) map[string]any {
+	return map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}}
+}
+
+// mcpBodyRequest is the /mcp POST of a call, or of a batch of them.
+func mcpBodyRequest(t *testing.T, ctx context.Context, url, plain string, calls any) *http.Request {
+	t.Helper()
+	body, err := json.Marshal(calls)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,10 +265,9 @@ func TestMCPWriteLineStore(t *testing.T) {
 		}
 	})
 
-	t.Run("the client leaves while the write waits: it commits, and the line says so", func(t *testing.T) {
+	t.Run("the client leaves while the write waits: nothing is written, and the line says so", func(t *testing.T) {
 		logs := installRejectLogCapture(t)
-		reqCtx := make(chan context.Context, 1)
-		url, done := f.serve(t, nil, reqCtx)
+		url, done := f.serve(t, nil, nil)
 		release := lockedTx(t, f.pool, `LOCK TABLE context_blocks IN SHARE MODE`)
 		cctx, cancel := context.WithCancel(context.Background())
 		errc := make(chan error, 1)
@@ -276,27 +283,20 @@ func TestMCPWriteLineStore(t *testing.T) {
 		if err := <-errc; err == nil {
 			t.Fatal("client: the call was answered while the write waited")
 		}
-		// The server has seen the client go before the write may go on.
-		select {
-		case rc := <-reqCtx:
-			<-rc.Done()
-		case <-time.After(10 * time.Second):
-			t.Fatal("no request context")
-		}
+		waitDone(t, done) // the lock still held
 		release()
-		waitDone(t, done)
 		line := toolLine(t, logs)
-		id := blockIDByTitle(t, f.pool, "i453 line client gone")
-		if line.attrs["client_gone"] != true || line.attrs["write_outcome"] != writeCommitted || line.attrs["block_id"] != id {
-			t.Errorf("tool line = %+v, want client_gone=true write_outcome=committed block_id=%s", line.attrs, id)
+		if line.attrs["client_gone"] != true || line.attrs["write_outcome"] != writeRolledBack || line.attrs["block_id"] != nil {
+			t.Errorf("tool line = %+v, want client_gone=true write_outcome=rolled_back without a block", line.attrs)
 		}
-		req := requestLogOf(t, logs)
-		if statusOf(t, req) != clientClosedStatus || req.attrs["handler_status"] != int64(handlerWroteNothing) {
-			t.Errorf("request line = %+v, want 499 with handler_status 0", req.attrs)
+		var blocks int
+		if err := f.pool.QueryRow(context.Background(), `SELECT count(*)::int FROM context_blocks WHERE title = 'i453 line client gone'`).Scan(&blocks); err != nil {
+			t.Fatal(err)
 		}
-		if errs := errorLines(logs); len(errs) != 0 {
-			t.Errorf("a write that committed after its client left produced ERROR lines: %+v", errs)
+		if blocks != 0 {
+			t.Errorf("%d blocks written for a client that left before the write", blocks)
 		}
+		assertClientGone(t, logs)
 	})
 }
 

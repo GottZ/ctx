@@ -20,8 +20,9 @@ LABEL = "hermes:discord:111:members"
 VAR = "CTX_KEY_111_MEMBERS"
 
 
-@pytest.fixture
-def ctx(fake_ctx, monkeypatch, tmp_path):
+@pytest.fixture(params=[False, True], ids=["ctx", "older ctx"])
+def ctx(fake_ctx, monkeypatch, tmp_path, request):
+    fake_ctx.without_replace_ids = request.param  # before 5.103.57: the run then sends what 0.21.1 sent
     fake_ctx.add_key(secret=ADMIN_KEY, tenant="t", home="t:main", role="admin")
     ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_ADMIN": ADMIN_KEY})
     monkeypatch.setenv("CTX_ADMIN", ADMIN_KEY)
@@ -49,7 +50,15 @@ def _active(fake, label=LABEL):
 
 
 def _sent(fake, action):
-    return [r.body for r in fake.requests("/api/manage") if r.action == action]
+    """What ctx decoded; an older ctx refuses the set that names ``replace_ids`` first (400), nothing done."""
+    return [r.body for r in fake.requests("/api/manage") if r.action == action and r.status != 400]
+
+
+def _note(home):
+    """The one note of a run of *home* that sent its set and wrote no ``.env`` line."""
+    (note,) = cli._stopped_runs(str(home)).values()
+    assert note["label"] == LABEL
+    return note
 
 
 def _env(home):
@@ -134,7 +143,7 @@ def test_a_set_that_never_reached_ctx_retires_no_key_another_machine_made_since(
     real = _unsent(monkeypatch)
     assert _provision(host_a, "a_b") == 1
     monkeypatch.setattr(cli, "_manage_once", real)
-    assert not _labelled(ctx) and cli._stopped_runs(str(host_a))[LABEL].get("group") == "a_b"
+    assert not _labelled(ctx) and _note(host_a).get("group") == "a_b"
     assert _provision(host_b, other_group) == 0
     (b_key,) = _active(ctx)
     capsys.readouterr()
@@ -154,7 +163,7 @@ def test_a_lost_answer_is_tied_to_its_key_by_the_request_id_ctx_recorded(ctx, tm
     assert _provision(home, "members") == 1
     monkeypatch.setattr(cli, "_manage_once", real)
     (stopped,) = _active(ctx)
-    note = cli._stopped_runs(str(home))[LABEL]
+    note = _note(home)
     assert "id" not in note and len(note.get("request", "")) == 32, note
     assert stopped.request_id == note["request"], "the set carried the noted X-Request-ID"
     noted = [
@@ -168,10 +177,10 @@ def test_a_lost_answer_is_tied_to_its_key_by_the_request_id_ctx_recorded(ctx, tm
 
 
 def test_a_request_id_a_proxy_replaced_proves_no_key(ctx, tmp_path, monkeypatch, capsys):
-    """A proxy in front of ctx sets its own X-Request-ID: the key's create row carries another id, so the
-    lost answer's key is not tied to the run; the repeat names it with the way by hand, deactivates
-    nothing and makes nothing."""
-    ctx.keeps_request_ids = False
+    """A proxy in front of an older ctx sets its own X-Request-ID: the key's create row carries another id, so
+    the lost answer's key is not tied to the run; the repeat names it with the way by hand, deactivates
+    nothing and makes nothing. (From 5.103.57 on the key carries the run's reference: test_provision_replace_ids.)"""
+    ctx.keeps_request_ids, ctx.without_replace_ids = False, True
     home = _home(tmp_path)
     real = _lost(monkeypatch)
     assert _provision(home, "members") == 1
@@ -185,8 +194,9 @@ def test_a_request_id_a_proxy_replaced_proves_no_key(ctx, tmp_path, monkeypatch,
 
 
 def test_an_audit_trail_ctx_does_not_answer_retires_nothing(ctx, tmp_path, monkeypatch, capsys):
-    """The repeat cannot read the key's audit row (ctx answers 503): it neither retires nor rotates, and
-    sends no set; once the trail answers, the repeat goes on."""
+    """The repeat cannot read the key's audit row (an older ctx, which answers 503): it neither retires nor
+    rotates, and sends no set; once the trail answers, the repeat goes on."""
+    ctx.without_replace_ids = True
     home = _home(tmp_path)
     real = _lost(monkeypatch)
     assert _provision(home, "members") == 1

@@ -212,3 +212,10 @@ var MembershipQuery = `
 	FROM graph_cluster_member m
 	WHERE m.block_id = ANY($1::uuid[])
 	  AND ` + MemberOf("m", "$2")
+
+// RefusedLabelMark opens a graph_cluster_topic.label_title_hash that is not of the
+// titles the topic's name was read off, but of the last attempt whose answer was
+// refused: "refused:<refusals of this input>:<core_hash>:<hash of the titles>"
+// (written by topiclabel, read by overview's rebuild). label_core_hash stays the
+// one of the name.
+const RefusedLabelMark = "refused:"

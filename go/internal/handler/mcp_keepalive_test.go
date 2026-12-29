@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +15,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // shrinkHeartbeat sets the keepalive cadence and write window for one test.
@@ -655,8 +656,8 @@ func TestMCPKeepaliveRearmsAfterTickerGaveUp(t *testing.T) {
 func TestMCPKeepaliveTickerEndsWithHandler(t *testing.T) {
 	shrinkHeartbeat(t, time.Hour, time.Hour)
 
-	const requests, slack = 50, 10
-	before := runtime.NumGoroutine()
+	const requests = 50
+	base := testgoroutine.TakeSettled(time.Second)
 	for i := 0; i < requests; i++ {
 		rec := &recordingWriter{hdr: make(http.Header)}
 		var stop func()
@@ -665,14 +666,8 @@ func TestMCPKeepaliveTickerEndsWithHandler(t *testing.T) {
 		})).ServeHTTP(rec, keepalivePost())
 		defer stop()
 	}
-	var after int
-	for wait := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if after = runtime.NumGoroutine(); after <= before+slack || time.Now().After(wait) {
-			break
-		}
-	}
-	if after > before+slack {
-		t.Errorf("goroutines: %d before, %d after %d requests; the tickers outlive their handlers", before, after, requests)
+	if left := base.Left(2 * time.Second); len(left) != 0 {
+		t.Errorf("%d goroutines after %d requests; the tickers outlive their handlers, the first:\n%s", len(left), requests, left[0].Stack)
 	}
 }
 

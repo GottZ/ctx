@@ -131,6 +131,21 @@ test('operators: search results become options', async () => {
   assert.match(text(container), /search in:/)
 })
 
+test('operators: a whole number typed after the field was cleared is saved as a number', async () => {
+  const body = settingsBody()
+  const r = routes({
+    'GET /v1/settings': () => ({ ...body, values: { ...body.values, member_check_seconds: 120 },
+      keys: [...body.keys, { key: 'member_check_seconds', label: 'Longest check', help: '', kind: 'int', min: 1 }] }),
+    'PUT /v1/settings': (req) => ({ values: { ...body.values, ...req.body.values }, digest: 'digest-2', written: Object.keys(req.body.values) })
+  })
+  const { container, api } = await mount('Operators', { routes: r })
+  const field = () => $(container, '[aria-labelledby="dsp-op-member_check_seconds-label"]')
+  await type(field(), '')
+  await type(field(), '300')
+  await click(button(container, 'Save'))
+  assert.deepEqual(api.find('PUT', '/v1/settings')[0].body.values, { member_check_seconds: 300 })
+})
+
 test('operators: a 409 keeps the edits until Reload; Save sends only changed keys with the digest', async () => {
   let digest = 'digest-1'
   const r = routes({

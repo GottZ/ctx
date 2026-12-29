@@ -11,7 +11,8 @@ Without a running gateway the answer is "not in force" too: a gateway that is st
 read the file before the write.
 
 Once Hermes reloads routes live (NousResearch/hermes-agent#155908 ask 2, ``capabilities.routes_follow_config``)
-a route counts as in force a few seconds after it was written.
+a route counts as in force in a running gateway a few seconds after it was written. That one runs has to be known all the
+same: which profiles it serves is known of a named one only (:meth:`GatewayStart.serves`).
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from typing import Callable, Collection, Optional
 
 from .. import hermes_api
 
-MARGIN = 1.0              # seconds; clock granularity between our time.time() and the process start time
+MARGIN = hermes_api.MARGIN
 RELOAD_GRACE = 5.0        # seconds a live-reloading Hermes gets to pick a write up
 
 
@@ -32,6 +33,8 @@ class GatewayStart:
     started_at: Optional[float]
     served_profiles: Optional[tuple[str, ...]] = None   # from the gateway's own record; None = not published
     standalone_reason: Optional[str] = None             # why a gateway asked to multiplex runs standalone
+    # without a pid: why one may run all the same, or why the one Hermes names is not all that may (``running.unnamed``, ``beside``)
+    unnamed: Optional[str] = None
 
     @property
     def known(self) -> bool:
@@ -52,15 +55,20 @@ class GatewayStart:
 
 
 def gateway_start(root: Path) -> GatewayStart:
+    from .running import beside, unnamed
+
     pid = hermes_api.live_gateway_pid(root)
-    record = hermes_api.gateway_record(root) if pid else None
+    unsure = beside(root, pid) if pid else unnamed(root)
+    if unsure or not pid:
+        return GatewayStart(None, None, unnamed=unsure)
+    record = hermes_api.gateway_record(root)
     served = None
     reason = None
     if isinstance(record, dict) and int(record.get("pid") or 0) == pid:
         raw = record.get("served_profiles")
         served = tuple(str(p) for p in raw) if isinstance(raw, list) else None
         reason = str(record.get("multiplex_standalone_reason") or "") or None
-    return GatewayStart(pid, hermes_api.process_started_at(pid) if pid else None, served, reason)
+    return GatewayStart(pid, hermes_api.process_started_at(pid), served, reason)
 
 
 def in_force(written_at: Optional[float], start: GatewayStart, *, follows_config: bool = False,
@@ -69,10 +77,12 @@ def in_force(written_at: Optional[float], start: GatewayStart, *, follows_config
     now = now or hermes_api.now
     if written_at is None:
         return False, "the route has not been written"
-    if follows_config and now() - written_at >= RELOAD_GRACE:
-        return True, "Hermes reloads routes from config.yaml"
+    if start.unnamed:
+        return False, start.unnamed
     if start.pid is None:
         return False, "no gateway is running for the default profile; start it, then finish"
+    if follows_config and now() - written_at >= RELOAD_GRACE:
+        return True, "Hermes reloads routes from config.yaml"
     if start.started_at is None:
         return False, (f"the start time of the gateway (pid {start.pid}) cannot be read, so it is not known "
                        "whether it has the route; restart it and try again")
@@ -123,14 +133,15 @@ def routed_profiles(ledger: dict, start: GatewayStart, *, routes: Optional[Colle
     ``routes`` (None: every one): the target of each such route whose last write is in force, and the former targets
     of such routes a run replaced or took out since the gateway started (the ledger's ``retired``; a record without
     a route name counts for every route). Hermes reads routes when the gateway starts, so these hold until it
-    restarts, whatever the policy store names now."""
+    restarts, whatever the policy store names now. Where it is not known whether one runs (``start.unnamed``), it may
+    route by all of them."""
     names: set[str] = set()
     for name, record in (ledger.get("routes") or {}).items():
         entry = record.get("entry") if isinstance(record, dict) else None
         if routes is not None and name not in routes:
             continue
-        if isinstance(entry, dict) and entry.get("user_id") is None and entry.get("profile") \
-                and in_force(record.get("written_at"), start, follows_config=follows_config, now=now)[0]:
+        if isinstance(entry, dict) and entry.get("user_id") is None and entry.get("profile") and (
+                start.unnamed or in_force(record.get("written_at"), start, follows_config=follows_config, now=now)[0]):
             names.add(str(entry["profile"]))
     for record in ledger.get("retired") or ():
         if not (isinstance(record, dict) and record.get("profile")):

@@ -1,25 +1,32 @@
 <script lang="ts">
   // Block-workbench facet panel (W2): category single-select (options from
-  // manage list-categories), a free-text tag entry (overlap match), and a
+  // manage list-categories), a free-text tag entry (overlap match), a type
+  // multi-select (options from the type registry, #342), and a
   // CLIENT-SIDE scope chip over the scopes present in the loaded results. One
   // reducer state in, a NEW BlockFilters out on every change — the page reacts
   // on the reference change. Mirrors routes/graph/FilterPanel.svelte.
-  import { defaultFilters, isDefault, type BlockFilters } from '../../lib/blocks/filters'
+  import MultiSelect from '../../lib/components/MultiSelect.svelte'
+  import { isDefault, type BlockFilters } from '../../lib/blocks/filters'
   import type { CategoryCount } from '../../lib/api/blocks'
 
   let {
     filters,
     categories,
+    types,
     scopes,
     onchange,
+    onreset,
   }: {
     filters: BlockFilters
     /** Category facet options (manage list-categories, count-desc). */
     categories: CategoryCount[]
+    /** Type facet options (the registry's type names, sorted). */
+    types: string[]
     /** Scopes present in the loaded results — the client-side scope chips. */
     scopes: string[]
     /** Always emits a NEW object — the page reacts on the reference change. */
     onchange: (next: BlockFilters) => void
+    onreset: () => void
   } = $props()
 
   // Local mirror for the comma-separated tag entry; commit on change/Enter so
@@ -40,6 +47,21 @@
     onchange({ ...filters, tags })
   }
 
+  // A named type keeps its row when the registry does not list it (a link from
+  // elsewhere, a failed registry read) — or it could not be taken off again.
+  // The row stays after that too, or the keyboard focus would go with it.
+  const named = new Set<string>()
+  const typeOptions = $derived.by(() => {
+    for (const t of filters.types) named.add(t)
+    return [...new Set([...types, ...named])].sort()
+  })
+
+  function toggleType(type: string): void {
+    const has = filters.types.includes(type)
+    const next = has ? filters.types.filter((t) => t !== type) : [...filters.types, type].sort()
+    onchange({ ...filters, types: next })
+  }
+
   function pickScope(scope: string): void {
     // Toggle: clicking the active chip clears the scope facet (back to all).
     onchange({ ...filters, scope: filters.scope === scope ? '' : scope })
@@ -57,6 +79,10 @@
       {#each categories as c (c.category)}
         <option value={c.category}>{c.category} ({c.count})</option>
       {/each}
+      {#if filters.category !== '' && !categories.some((c) => c.category === filters.category)}
+        <!-- From the URL, while the list loads or without a block of it. -->
+        <option value={filters.category}>{filters.category}</option>
+      {/if}
     </select>
   </fieldset>
 
@@ -72,6 +98,20 @@
       onchange={(e) => commitTags(e.currentTarget.value)}
     />
   </fieldset>
+
+  {#if typeOptions.length > 0}
+    <!-- Nothing checked = no type named: the server's default, which can leave
+         types out of a text search. "all" names every one listed. -->
+    <MultiSelect
+      label="types"
+      none="default"
+      options={typeOptions}
+      checked={(t) => filters.types.includes(t)}
+      ontoggle={toggleType}
+      onall={() => onchange({ ...filters, types: typeOptions })}
+      onnone={() => onchange({ ...filters, types: [] })}
+    />
+  {/if}
 
   {#if scopes.length > 1}
     <fieldset>
@@ -91,7 +131,7 @@
   {/if}
 
   {#if !isDefault(filters)}
-    <button class="reset" type="button" onclick={() => onchange(defaultFilters())}>reset filters</button>
+    <button class="reset" type="button" onclick={onreset}>reset filters</button>
   {/if}
 </div>
 

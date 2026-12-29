@@ -4,7 +4,7 @@
 // beliebiges OpenAI-kompatibles Modell ab, parst mit den ctx-treuen Parsern
 // und scored gegen die Gold-Daten aus dem ctx-bench-Repo (github.com/GottZ/ctx-bench).
 //
-//	go run ./cmd/ctx-goldbench -endpoint http://host:8080 -model qwen3.5:9b -axes all
+//	go run ./cmd/ctx-goldbench -endpoint http://host:8080 -model qwen3.5:9b -trust full-trust -axes all
 //	go run ./cmd/ctx-goldbench -data /path/to/ctx-bench/data -dry-run -axes all
 //
 // Part of ctx by GottZ and Damien Moon — The memory your LLM pretends to have.
@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/goldbench"
 	"github.com/GottZ/ctx/internal/provenance"
 )
@@ -45,6 +46,8 @@ func run() error {
 		dataDir     = flag.String("data", "", "Verzeichnis der Gold-Daten (ctx-bench-Repo, Pflicht)")
 		endpoint    = flag.String("endpoint", "", "OpenAI-kompatibler Endpoint (Basis-URL oder volle /v1/chat/completions-URL)")
 		model       = flag.String("model", "", "Modellname für den Request-Body")
+		trust       = flag.String("trust", "", "Vertrauen des Endpoints wie bei einer Zeile des Backend-Pools: full-trust | no-credentials | non-personal | public (Pflicht außer bei -dry-run); ein Fall über der Stufe, die es zulässt, beendet den Lauf vor dem ersten Call")
+		sensitivity = flag.String("sensitivity", string(backends.SensCredentials), "Stufe der Fälle, die kein eigenes sensitivity tragen: public | internal | personal | credentials")
 		apiKey      = flag.String("api-key", "", "API-Key (optional; sonst env GOLDBENCH_API_KEY)")
 		axesFlag    = flag.String("axes", "all", "Achsen als CSV oder 'all'")
 		n           = flag.Int("n", 0, "Limit pro Achse (0 = alle Fälle)")
@@ -64,7 +67,7 @@ func run() error {
 		dumpOut     = flag.String("dump-outputs", "", "JSONL-Pfad für die rohen Modell-Antworten (Dump-v2: axis,id,outputs + system/user/params/usage je Request-Slot, gen; 0600; Basis für offline-Re-Scoring)")
 		specConfig  = flag.String("spec-config", "", "JSON-Objekt {algorithm,drafter_path,drafter_sha256,gamma,engine_build,target_quant,kv_cache_dtype,train_step} — strukturierte Spec-Provenienz im Report-Env (drafter_path lokal lesbar ⇒ sha256 wird selbst berechnet und gegen die Deklaration geprüft)")
 		parseLog    = flag.String("parse-englog", "", "Standalone-Modus: Engine-Stdout-Log (vLLM/SGLang, auto-erkannt) parsen und SpecStats-JSON auf stdout ausgeben; kein Bench-Lauf (Exit 2 = keine Messfenster, 3 = mehrere Boots/Format)")
-		writeGates  = flag.String("write-gates", "", "JSON-Objekt {\"dream.decide_min_confidence_link\":0.6,…}: Schreib-Gates, bei denen links-decide/recurrence-decide werten (Schlüssel = die Einstellungen dream.decide_min_confidence_{link,supersedes,recurrent}, Werte in [0,1], nicht genannte bleiben auf den Registry-Defaults; im Report-Env als write_gates gestempelt). Die generierenden Gates nimmt das Flag nicht: links/recurrence werten ohne Gate")
+		writeGates  = flag.String("write-gates", "", "JSON-Objekt {\"dream.min_confidence_topical\":0.6,…}: Schreib-Gates, bei denen links-decide/recurrence-decide werten und links/recurrence ihre …_gated-Werte bilden (Schlüssel = die Einstellungen dream.min_confidence_{topical,factual,causal,supersedes,recurrent} und dream.decide_min_confidence_{link,supersedes,recurrent}, Werte in [0,1], nicht genannte bleiben auf den Registry-Defaults; im Report-Env als write_gates gestempelt)")
 		promptsFlag = flag.String("prompts", "", "JSON-Objekt {\"dream.decideEvalSystemPrompt\":\"none-by-default\",…}: Prompt-Fassungen je Body-ID — dasselbe Objekt wie prompts eines model_map-Eintrags; links-decide, translate und synthesis senden die Fassung exakt wie die Produktion an eine Zeile mit diesem Objekt (im Report-Env als prompt_variants gestempelt). Ohne Flag: die Bodies")
 		genStamp    = flag.String("gen-stamp", "", "JSON-Objekt {engine,engine_version,image,template_sha256,model} — Engine-Stempel je Dump-Zeile (Dump-v2, Korpus-Homogenität; Pflicht mit -dump-append)")
 	)
@@ -81,6 +84,12 @@ func run() error {
 		if *model == "" {
 			return fmt.Errorf("-model fehlt (oder -dry-run nutzen)")
 		}
+		if !backends.ValidTrust(backends.Trust(*trust)) {
+			return fmt.Errorf("-trust %q: full-trust | no-credentials | non-personal | public nennen (oder -dry-run nutzen)", *trust)
+		}
+	}
+	if !backends.ValidSensitivity(backends.Sensitivity(*sensitivity)) {
+		return fmt.Errorf("-sensitivity %q: public | internal | personal | credentials nennen", *sensitivity)
 	}
 
 	key := resolveAPIKey(*apiKey)
@@ -124,6 +133,8 @@ func run() error {
 		Endpoint:      *endpoint,
 		Model:         *model,
 		APIKey:        key,
+		Trust:         backends.Trust(*trust),
+		Sensitivity:   backends.Sensitivity(*sensitivity),
 		Axes:          axes,
 		N:             *n,
 		Concurrency:   *concurrency,

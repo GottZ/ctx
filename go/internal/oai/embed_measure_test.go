@@ -19,6 +19,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/handler"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // xuLoad keeps the external XU class of host above E: n loops, each
@@ -92,7 +93,7 @@ func TestEmbedBulkContinuationUnderUrgentLoad(t *testing.T) {
 	rig.deps.Record = rig.rows.record
 	rig.router = rig.mountEmbed(oai.Embeddings(rig.deps))
 	runtime.GC()
-	before := runtime.NumGoroutine()
+	base := testgoroutine.TakeSettled(time.Second)
 	var stopLoad func()
 	e.setRespond(func(http.ResponseWriter, *http.Request, int64, []string) bool {
 		if e.hits.Load() == 1 {
@@ -139,12 +140,8 @@ func TestEmbedBulkContinuationUnderUrgentLoad(t *testing.T) {
 	}
 	reservationsEndedOnce(t, rig.limiter, 2, 0) // the warm-up and the request under test
 	noLeaseHeld(t, rig.disp, host)
-	deadlineG := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > before && time.Now().Before(deadlineG) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if after := runtime.NumGoroutine(); after > before {
-		t.Errorf("goroutines %d → %d", before, after)
+	if left := base.Left(2 * time.Second); len(left) != 0 {
+		t.Errorf("%d goroutines outlive the request, the first:\n%s", len(left), left[0].Stack)
 	}
 }
 

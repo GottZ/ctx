@@ -9,8 +9,11 @@ package digest
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/store"
@@ -84,7 +87,8 @@ func TestMapSourceGroupsCategoriesInByteOrder(t *testing.T) {
 	reg.Boot(bctx, pool)
 	types := reg.SnapshotForTenant(ctx, store.GlobalScope).DigestTypes()
 
-	src, err := pool.Query(ctx, mapSourceQuery, []string{"private", "work"}, types)
+	args := sourceArgs(t, pool, []string{"private", "work"}, types, 100)
+	src, err := pool.Query(ctx, mapSourceQuery, args...)
 	if err != nil {
 		t.Fatalf("source query: %v", err)
 	}
@@ -107,9 +111,9 @@ func TestMapSourceGroupsCategoriesInByteOrder(t *testing.T) {
 			arrived, coll, linguistic, bytesOrder)
 	}
 
-	// The plan: a sort whose every key is compared in "C".
+	// The plan: no sort of a category or a title but in "C".
 	var raw []byte
-	if err := pool.QueryRow(ctx, "EXPLAIN (VERBOSE, FORMAT JSON) "+mapSourceQuery, []string{"private", "work"}, types).Scan(&raw); err != nil {
+	if err := pool.QueryRow(ctx, "EXPLAIN (VERBOSE, FORMAT JSON) "+mapSourceQuery, args...).Scan(&raw); err != nil {
 		t.Fatalf("explain the source query: %v", err)
 	}
 	var doc []struct {
@@ -134,14 +138,31 @@ func TestMapSourceGroupsCategoriesInByteOrder(t *testing.T) {
 		}
 	}
 	walk(doc[0].Plan)
-	if len(keys) != 1 {
-		t.Fatalf("the source query's plan has %d sorts, want 1 (no index orders by bytes, so a plan without a sort takes the order of an index in the database's collation):\n%s", len(keys), raw)
+	if len(keys) == 0 {
+		t.Fatalf("the source query's plan sorts nothing, so the pairs' categories come in no promised order:\n%s", raw)
 	}
-	for _, k := range keys[0] {
-		if !strings.HasSuffix(k, `COLLATE "C"`) {
-			t.Fatalf("the source query sorts by %q in the database's collation (sort keys %v)", k, keys[0])
+	// The scopes are compared for being the pair's only; what a corpus fills
+	// with long text of any script is the category and the title.
+	for _, k := range slices.Concat(keys...) {
+		if !strings.HasSuffix(k, `COLLATE "C"`) && !strings.HasSuffix(k, ".scope") {
+			t.Fatalf("the source query sorts by %q in the database's collation (sort keys %v)", k, keys)
 		}
 	}
+}
+
+// sourceArgs are the arguments a run gives mapSourceQuery for the read window
+// scopes, reading at most lines titles per pair of scope and category.
+func sourceArgs(t *testing.T, pool *pgxpool.Pool, scopes, types []string, lines int) []any {
+	t.Helper()
+	counts, err := store.CategoryCounts(context.Background(), pool, scopes, types)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inScope, category := []string{}, []string{}
+	for _, c := range counts {
+		inScope, category = append(inScope, c.Scope), append(category, c.Category)
+	}
+	return []any{inScope, category, types, lines}
 }
 
 func equalStrings(a, b []string) bool {

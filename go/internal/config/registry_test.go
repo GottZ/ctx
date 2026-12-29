@@ -76,6 +76,21 @@ func TestRegistryStrictSet(t *testing.T) {
 		"query.rate_limit_write": true,
 		"query.rate_limit_read":  true,
 		"query.timezone":         true,
+		// #694: read as its default, a typo would run as "not set" and leave
+		// the search at the depth the operator was raising.
+		"query.ef_search": true,
+
+		// #625: a mistyped gate, or the confidence it is held against, ran at
+		// the default and wrote links the operator meant to keep out.
+		"dream.link_floor_confidence":            true,
+		"dream.min_confidence_topical":           true,
+		"dream.min_confidence_factual":           true,
+		"dream.min_confidence_causal":            true,
+		"dream.min_confidence_supersedes":        true,
+		"dream.min_confidence_recurrent":         true,
+		"dream.decide_min_confidence_link":       true,
+		"dream.decide_min_confidence_supersedes": true,
+		"dream.decide_min_confidence_recurrent":  true,
 
 		"scheduler.llmlog_retention_days": true,
 		// F4-W6 (G33) read cap: a malformed limit is an operator typo worth
@@ -298,6 +313,12 @@ func TestRegistryStrictSet(t *testing.T) {
 		// A typo'd value silently falling back to 100 would present as the
 		// operator's number while the runtime admitted another.
 		"writes.batch_max_items": true,
+		// #569: the two bounds of a block decide which writes are refused, and
+		// their 0 is a switch ("no bound"). A typo'd value silently falling
+		// back to the default would present as the operator's number while the
+		// runtime held another.
+		"writes.block_tags_max_bytes":     true,
+		"writes.block_metadata_max_bytes": true,
 		// #277: the write-log horizon decides which audit rows the janitor
 		// deletes, and its 0 is a switch ("keep every row"). A typo'd value
 		// silently falling back to 0 would present as a configured horizon
@@ -479,7 +500,7 @@ func TestRegistryTenancySet(t *testing.T) {
 		"rerank.timeout": true,
 		// the label threshold of the tenant's OWN reranked answers (like the
 		// query.* thresholds: it decides only how its answers are labelled and cut)
-		"rerank.confident_threshold": true,
+		"rerank.confident_threshold": true, "rerank.confident_model": true,
 		// graph query-time expansion tuning (all knobs)
 		"graph.enabled": true, "graph.directed": true, "graph.hop_depth": true,
 		"graph.seed_count": true, "graph.seed_score_floor": true, "graph.per_seed_cap": true,
@@ -589,8 +610,8 @@ func TestRegistryTenancySet(t *testing.T) {
 			t.Errorf("%s: non-overridable key must be %q, got %q", e.Key, TenancyGlobalOnly, e.Tenancy)
 		}
 	}
-	if got := len(overridable); got != 75 {
-		t.Errorf("tenant-overridable allowlist has %d keys, expected 75 (change it with intent)", got)
+	if got := len(overridable); got != 76 {
+		t.Errorf("tenant-overridable allowlist has %d keys, expected 76 (change it with intent)", got)
 	}
 	// The NAMED global-only keys (design 03 §3.3) — the R-SCALE6 invariant: a
 	// tenant override here would flush the process-wide embed cache / flip the

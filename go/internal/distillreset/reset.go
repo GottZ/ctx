@@ -225,9 +225,17 @@ const candidateWhere = `
 // abgeleitete Blöcke tragen eine fremde Provenienz-Kette und bleiben liegen.
 const ownRows = ` AND NOT (metadata ? '` + derived.MetadataKey + `')`
 
+// reportOrder ist die Reihenfolge des Berichts: die Bytes des Titels, wie sie
+// applyReset in Go sortiert. Ohne COLLATE "C" sortierte die Datenbank in ihrer
+// eigenen Kollation (#525): die Vorschau zeigte die Zeilen anders gereiht als
+// der Lauf, der schreibt, und auf einem Cluster mit glibc-Locale verglich
+// strcoll die Titel, bei Emoji und CJK-Erweiterungen Millisekunden je
+// Vergleich.
+const reportOrder = ` ORDER BY title COLLATE "C"`
+
 func listCandidates(ctx context.Context, pool *pgxpool.Pool, res *Result) error {
 	rows, err := pool.Query(ctx, `SELECT id::text, title FROM context_blocks`+
-		candidateWhere+ownRows+` ORDER BY title`,
+		candidateWhere+ownRows+reportOrder,
 		res.Category, res.Scope, res.FromType)
 	if err != nil {
 		return fmt.Errorf("distillreset: Kandidaten lesen: %w", err)
@@ -248,7 +256,7 @@ func listCandidates(ctx context.Context, pool *pgxpool.Pool, res *Result) error 
 // stille Auslassung.
 func loadSkipped(ctx context.Context, pool *pgxpool.Pool, res *Result) error {
 	rows, err := pool.Query(ctx, `SELECT id::text, title FROM context_blocks`+
-		candidateWhere+` AND metadata ? '`+derived.MetadataKey+`' ORDER BY title`,
+		candidateWhere+` AND metadata ? '`+derived.MetadataKey+`'`+reportOrder,
 		res.Category, res.Scope, res.FromType)
 	if err != nil {
 		return fmt.Errorf("distillreset: abgeleitete Blöcke lesen: %w", err)

@@ -9,11 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // ageLeases sets the admission instant of each held lease to now − its age,
@@ -442,7 +443,7 @@ func TestExternalBulkStarvationEndsAtTheBudget(t *testing.T) {
 			s := DefaultSettings()
 			s.ExternalMaxWait = budget
 			d, _ := newTestDispatcher(t, s, partitionPolicy(3, 1))
-			g0 := runtime.NumGoroutine()
+			base := testgoroutine.TakeSettled(time.Second)
 			stop := make(chan struct{})
 			var wg sync.WaitGroup
 			// Below E one urgent looper holds at most one of the two units
@@ -498,7 +499,9 @@ func TestExternalBulkStarvationEndsAtTheBudget(t *testing.T) {
 					t.Fatalf("XB rejects %+v, want expired 2 / predicted 0", rej)
 				}
 			}
-			waitFor(t, "no goroutine left behind", func() bool { return runtime.NumGoroutine() <= g0 })
+			if left := base.Left(3 * time.Second); len(left) != 0 {
+				t.Errorf("%d goroutines left behind, the first:\n%s", len(left), left[0].Stack)
+			}
 		})
 	}
 }

@@ -284,6 +284,7 @@ def test_local_source_release_undoes_lock(mk):
     assert e.ledger.source_state(e.job.job_id)["state"] == "released"
     st2 = e.source.start_release(e.job, "cancelled")
     assert st2.result["state"] == "released"  # idempotent
+    assert e.ledger.outbox_due(e.clock() + 1) == []  # a release, ``export --keep`` included, leaves no ctx record
 
 
 def test_local_source_list_sessions_real_db(mk):

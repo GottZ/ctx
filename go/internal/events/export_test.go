@@ -62,7 +62,7 @@ func (s *Scheduler) SetTenantlessForTest() {
 // SetClassifyForTest answers the sensitivity audit's two questions with
 // answer instead of the classify chain.
 func (s *Scheduler) SetClassifyForTest(answer func(question, title string) (bool, error)) {
-	s.classify = func(_ context.Context, _ *pgxpool.Pool, _ *backends.Pool, question, title, _, _, _ string, _ llm.Admission) (bool, error) {
+	s.classify = func(_ context.Context, _ *pgxpool.Pool, _ *backends.Pool, question, title, _, _, _ string, _ int, _ llm.Admission) (bool, error) {
 		return answer(question, title)
 	}
 }

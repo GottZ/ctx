@@ -238,7 +238,7 @@ class FakeWorkspaceTxn:
         if name in self.fail:
             raise self.fail[name]
 
-    def prepare_item(self, item, decision, pack_item: dict, *, out_row=None) -> None:
+    def prepare_item(self, item, decision, pack_item: dict, *, out_row=None, in_row=None) -> None:
         self._step(f"prepare:{item.item_id}")
         self._items.append((item.item_id, decision.dest, decision.mode))
 

@@ -37,6 +37,7 @@ const (
 type wcsAnswer struct {
 	status      int
 	code, error string
+	rest        bool // a REST surface: its status has to say the conflict as well
 }
 
 // wcsBlocksAndLinks hashes the rows of the blocks and the dream links.
@@ -89,8 +90,12 @@ func wcsDeadlock(t *testing.T, f *sbFixture, holdSQL string, holdArgs []any, sec
 	if err := holder.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got.code != "write_conflict" || (got.status != http.StatusOK && got.status != http.StatusConflict) {
-		t.Errorf("answer beside a deadlock = %+v, want write_conflict", got)
+	status := http.StatusOK
+	if got.rest {
+		status = http.StatusConflict
+	}
+	if got.code != "write_conflict" || got.status != status {
+		t.Errorf("answer beside a deadlock = %+v, want %d write_conflict", got, status)
 	}
 	if !strings.HasPrefix(got.error, wantPrefix) || !strings.Contains(got.error, writeConflictMsg) {
 		t.Errorf("message %q, want %q followed by the write_conflict wording", got.error, wantPrefix)
@@ -120,7 +125,7 @@ func TestWriteConflictSurfaces(t *testing.T) {
 	rest := func(st int, m map[string]any) wcsAnswer {
 		c, _ := m["code"].(string)
 		e, _ := m["error"].(string)
-		return wcsAnswer{status: st, code: c, error: e}
+		return wcsAnswer{status: st, code: c, error: e, rest: true}
 	}
 	stage := func(tool string, args map[string]any) string {
 		a := mcp(kc, tool, args)

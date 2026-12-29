@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,9 +52,9 @@ const (
 	fateFailed
 	// fateDeferred: nothing written, and the cycle ends after the rounds in
 	// flight — a condition that a later cycle settles (a follow-up target
-	// busy under the held tx, Q-I3; a row not checked yet against the stored
-	// vectors; the migration confirmed meanwhile; a unit taken away for
-	// interactive work).
+	// busy under the held tx, Q-I3; a row not checked yet against the
+	// migration's space; the migration confirmed or aborted meanwhile; a unit
+	// taken away for interactive work).
 	fateDeferred
 )
 
@@ -203,11 +204,6 @@ type migrateRun struct {
 	// the first refused answer no round commits, whatever it holds.
 	gate   sync.RWMutex
 	halted atomic.Bool
-	// storeMu serializes the vector writes of the rounds, so that the row
-	// checks' record of what an unchecked configuration stored
-	// (migrationRowChecks: accepts, then stored) is one step per vector and
-	// its cap holds across workers.
-	storeMu sync.Mutex
 }
 
 // stopWith records the first reason the cycle stops taking rounds.
@@ -680,11 +676,14 @@ func (s *Scheduler) migrateRoundTx(ctx context.Context, run *migrateRun, cursor 
 		if err != nil {
 			return err
 		}
-		if !unswapped {
+		deferAll := func() error {
 			for i := range rows {
 				rows[i].fate = fateDeferred
 			}
 			return errPickReleased
+		}
+		if !unswapped {
+			return deferAll()
 		}
 		if err := s.migrateRows(ctx, tx, run, rows, guarded, units); err != nil {
 			if errors.Is(err, errMigrationServedModelMismatch) {
@@ -694,15 +693,18 @@ func (s *Scheduler) migrateRoundTx(ctx context.Context, run *migrateRun, cursor 
 			}
 			return err
 		}
-		wrote := false
-		for i := range rows {
-			wrote = wrote || rows[i].fate.done()
-		}
-		if !wrote {
+		if !slices.ContainsFunc(rows, func(r migrateRow) bool { return r.fate.done() }) {
 			return errPickReleased // nothing to commit: every block goes back
 		}
 		if migrateBeforeCommitHook != nil {
 			migrateBeforeCommitHook(rows)
+		}
+		open, err := migrationOpenAtCommit(ctx, tx, run.mig.ID)
+		if err != nil {
+			return err
+		}
+		if !open {
+			return deferAll()
 		}
 		// Commit under the gate (migrateRun.gate): after a halt nothing of
 		// this round is stored.
@@ -741,6 +743,25 @@ func (s *Scheduler) migrateRoundTx(ctx context.Context, run *migrateRun, cursor 
 		return rows, tail.wrap(err)
 	}
 	return rows, nil
+}
+
+// migrationOpenAtCommit is the last statement of a round that stores: the
+// migration has not ended, and it cannot end before this transaction has. A
+// round holds its transaction over a wire call, long enough for an abort, a
+// purge and the create of the next migration; what it stored would then stand
+// beside the next one's vectors, held to a reference of another migration
+// (issue #650). An abort after this waits for the commit, so the purge or the
+// create that follows it sees the vectors. The lock conflicts with the update
+// of the row alone and is held for the commit, not over a wire call: a pause
+// or a cycle's counters wait for no more than that.
+func migrationOpenAtCommit(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
+	var open bool
+	err := tx.QueryRow(ctx, `SELECT true FROM context_embed_migrations WHERE id = $1::uuid AND status NOT IN ($2, $3, $4) FOR SHARE`,
+		id, string(embedmigration.StatusDone), string(embedmigration.StatusRolledBack), string(embedmigration.StatusAborted)).Scan(&open)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("embed-migrate: migration still open: %w", err)
+	}
+	return open, nil
 }
 
 // migratePick picks up to limit pending blocks past cursor under the
@@ -1022,12 +1043,10 @@ func (s *Scheduler) migrateList(ctx context.Context, tx pgx.Tx, run *migrateRun,
 }
 
 // storeMigratedRound stores one vector through storeMigrated (the row checks'
-// gate) under the run's store lock: migrated, or deferred when the serving
-// configuration may not store yet.
+// gate): migrated, or deferred when the serving configuration may not store
+// yet.
 func (s *Scheduler) storeMigratedRound(ctx context.Context, tx pgx.Tx, run *migrateRun, blockID string, b *backends.Backend, model string, vec []float32) (migrateFate, error) {
-	run.storeMu.Lock()
 	err := s.storeMigrated(ctx, tx, run.mig, blockID, b, model, vec)
-	run.storeMu.Unlock()
 	if errors.Is(err, errPickReleased) {
 		return fateDeferred, nil
 	}
@@ -1128,7 +1147,7 @@ func (s *Scheduler) migrateSingle(ctx context.Context, tx pgx.Tx, run *migrateRu
 		return err
 	}
 	// StoreEmbeddingNext within the pick tx (pgxdb.Execer), from a
-	// configuration checked against the stored vectors only
+	// configuration checked against the migration's space only
 	// (embed_migrate_rows.go; a configuration that may not store yet: the
 	// block waits). The serving pair (embedding/embed_model) is untouched —
 	// the live space stays byte-identical until the cutover (§4.5 option c).

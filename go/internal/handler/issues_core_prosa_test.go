@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -81,11 +82,18 @@ func TestIssueErrorProsaPerTransport(t *testing.T) {
 			mcpText:  "body exceeds 50 KB cap",
 		},
 		{
-			// The one issue class that carries a machine code on BOTH wires (I7/S3b).
+			// An issue class that carries a machine code on BOTH wires (I7/S3b).
 			name: "reserved metadata", err: store.ErrReservedMetadata,
 			restCode: http.StatusForbidden,
 			restBody: `{"code":"reserved_metadata","error":"` + store.ErrReservedMetadata.Error() + `","success":false}`,
 			mcpText:  store.ErrReservedMetadata.Error(),
+		},
+		{
+			// Coded on both wires as well, at 422 (issue #508).
+			name: "milestone", err: store.ErrIssueMilestone,
+			restCode: http.StatusUnprocessableEntity,
+			restBody: `{"code":"reserved_metadata","error":` + strconv.Quote(issueMilestoneMsg) + `,"success":false}`,
+			mcpText:  issueMilestoneMsg,
 		},
 		{
 			name: "invalid transition", err: blocktype.ErrInvalidTransition,

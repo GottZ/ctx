@@ -97,7 +97,7 @@ func TestDreamRowFixture(t *testing.T) {
 		entry.Duration = 5 * time.Second
 		r.applyChainTelemetry(entry, backends.RoleDream, backends.SensInternal, nil, nil, attempts, nil)
 		got := dreamRow(t, entry.Slimmed(false))
-		want := `{"pipeline":"dream-eval","request_system":"SYS","request_user":"USR","block_ids":["b1","b2"],"dream_version":5,"metadata":{"chain":[{"backend":"gpu-a","err_class":"ok","ms":200,"wait_ms":7}],"prompt_id":"dream.dreamSystemPrompt","prompt_version":"v5"},"attempt":1,"duration_ms":200}`
+		want := `{"pipeline":"dream-eval","request_system":"SYS","request_user":"USR","block_ids":["b1","b2"],"dream_version":5,"metadata":{"chain":[{"backend":"gpu-a","err_class":"ok","ms":200,"wait_ms":7}],"prompt_id":"dream.dreamSystemPrompt","prompt_version":"v5.1"},"attempt":1,"duration_ms":200}`
 		if got != want {
 			t.Errorf("dream-eval row\n got: %s\nwant: %s", got, want)
 		}

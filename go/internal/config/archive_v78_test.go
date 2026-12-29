@@ -61,3 +61,15 @@ func TestValidateArchiveHeaders(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateArchiveColdDir: V78 takes one absolute path or none (#698).
+func TestValidateArchiveColdDir(t *testing.T) {
+	for dir, ok := range map[string]bool{"": true, "/archive": true, "/mnt/archive/ctx": true, "archive": false, "./archive": false, "/a,/b": false} {
+		c := &Config{}
+		c.Archive.ColdDir = dir
+		issues := validateArchive(c)
+		if ok != !HasErrors(issues) {
+			t.Errorf("archive.cold_dir %q: %v", dir, issues)
+		}
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -203,7 +204,21 @@ func TestMeterLedgerOverMixedOutcomes(t *testing.T) {
 	// share: under contention its booking fails before any wire call (the
 	// meter's Abort, through close), behind it the 404 row was written to
 	// (Keep), and the second row answers (Settle).
-	outcomes := ledgerProbe(t, map[string]any{"vendor_blob": strings.Repeat("z", 1<<20)}, withDeps(func(d *oai.Deps) { d.Limiter = m }))
+	var rig *chatRig
+	outcomes := ledgerProbe(t, map[string]any{"vendor_blob": strings.Repeat("z", 1<<20)}, withDeps(func(d *oai.Deps) { d.Limiter = m }),
+		func(r *chatRig) { rig = r })
+	// Whether a request of the probe met a budget with room for its parse and
+	// none for that copy is the scheduler's choice: on two busy cores the few
+	// in service hold the budget and the others are refused before the meter.
+	// This one meets it.
+	small := []byte(chatBody("chat"))
+	rig.setSettings(func(s *oai.Settings) { s.InflightBudget = 3*int64(len(small)) + 2*s.MaxResponseBytes })
+	before := m.ends()
+	w, _ := ledgerPost(t, rig, small, false)
+	if ends := strings.Split(m.endsOf(), ",")[before:]; w.Code != http.StatusServiceUnavailable || !slices.Equal(ends, []string{"abort"}) || rig.budget.InUse() != 0 {
+		t.Errorf("a request whose copy for the first row does not fit: %d, its reservation ended %v, the budget holds %d bytes; want 503, one abort, none",
+			w.Code, ends, rig.budget.InUse())
+	}
 	if admits, ends := m.admits.Load(), m.ends(); int64(ends) != admits || admits == 0 {
 		t.Errorf("%d meter reservations admitted, %d ended (%s…)", admits, ends, fmt.Sprintf("%.200s", m.endsOf()))
 	}
@@ -212,7 +227,7 @@ func TestMeterLedgerOverMixedOutcomes(t *testing.T) {
 		kinds[k]++
 	}
 	t.Logf("FOLGEP meter ledger: %d admits, %d ends %v, %d outcome kinds", m.admits.Load(), m.ends(), kinds, len(outcomes))
-	if kinds["abort"] == 0 || kinds["settle"] == 0 {
-		t.Errorf("the probe ended no reservation by %v: every end path must be exercised", kinds)
+	if kinds["settle"] == 0 {
+		t.Errorf("the probe settled no reservation (%v): nothing in it was served", kinds)
 	}
 }

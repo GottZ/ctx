@@ -11,6 +11,7 @@ import pytest
 
 from ctx_handover.engine import filetree, gitops
 from ctx_handover.engine.errors import ConflictError, PayloadTooLarge
+from ctx_handover.engine.gitops import LeftOut
 from ctx_handover.engine.ignore import IgnoreMatcher
 from ctx_handover.engine.jsonutil import canonical_bytes
 from ctx_handover.engine.model import DestMode
@@ -42,7 +43,7 @@ def _make_tree(root: Path) -> None:
 
 def _pack(root: Path, cfg, store) -> tuple[list, list, str]:
     entries, left = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
-    return entries, left, filetree.pack_tree(entries, root, store)
+    return entries, left, filetree.pack_tree(entries, root, store, cfg=cfg)
 
 
 def _manifest(store, entries: list[dict]) -> str:
@@ -183,7 +184,7 @@ def test_filetree_update_only_if_fingerprint_matches(user_home, cfg, store, hand
     assert tree_digest(dest, exclude=()) == before
     (dest / "sub" / "c.txt").write_text("c\n")
     os.utime(dest / "sub" / "c.txt", ns=(1, 1))
-    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk")
+    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk", left=LeftOut({}, True))
     assert state.mode is DestMode.UPDATE
     filetree.commit(state)
     assert (dest / "a.txt").read_text() == "a2\n" and (dest / "new.txt").exists() and not (dest / "b.txt").exists()
@@ -196,7 +197,7 @@ def test_filetree_update_rechecks_before_replace(user_home, cfg, store, handover
     (root / "a.txt").write_text("a2\n")
     (root / "b.txt").write_text("b2\n")
     _, _, mid = _pack(root, cfg, store)
-    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk")
+    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk", left=LeftOut({}, True))
     (dest / "b.txt").write_text("typed after prepare\n")
     with pytest.raises(ConflictError):
         filetree.commit(state)
@@ -214,7 +215,7 @@ def test_filetree_update_rollback_restores_backups(user_home, cfg, store, handov
     (root / "deeper").mkdir()
     (root / "deeper" / "d.txt").write_text("d\n")
     _, _, mid = _pack(root, cfg, store)
-    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk")
+    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk", left=LeftOut({}, True))
     filetree.commit(state)
     assert (dest / "deeper" / "d.txt").exists() and not (dest / "sub" / "c.txt").exists()
     filetree.rollback(state)
@@ -248,7 +249,7 @@ def test_filetree_corrupt_block_never_lands(user_home, cfg, store, handover_root
     root.mkdir()
     (root / "a.txt").write_bytes(os.urandom(600_000))
     entries, _ = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
-    mid = filetree.pack_tree(entries, root, store)
+    mid = filetree.pack_tree(entries, root, store, cfg=cfg)
     doc = gitops.read_json_object(store, mid)
     obj = doc["entries"][0]["object"]
     store.corrupt(store.manifests([obj])[0].blocks[1])

@@ -291,8 +291,31 @@ def test_reads_name_the_owner_lookup_and_the_identity_walk():
     )
     walk = inspect.getsource(policy._IdentityWalk)
     assert "scandir" in walk and "stat(" in walk and not re.search(r"\bopen\(", walk)
-    check = inspect.getsource(policy.check_source_file)
-    assert check.index("st.st_nlink > 1") < check.index("_head(")  # the identity first, a read only after it
+    assert "before that, for a session file of Hermes, of its own folder and for an attached image of `files`" in reads
+    check = inspect.getsource(policy._judge_file)
+    assert check.index("st.st_nlink > 1") < check.index("head()")  # the identity first, a read only after it
+
+
+def test_the_page_says_what_a_second_name_and_a_quoted_marker_do(k0_lay):  # noqa: F811
+    """★ Session files are judged like the files of a project where a second name of a credential is concerned, and one
+    that belongs to another session travels when the conversation names it (the behaviour:
+    ``unit/E/test_second_names.py`` and below)."""
+    from ctx_handover.engine import hermes_files
+    from ctx_handover.engine.model import HermesPaths
+
+    plain = _between("## Safety in plain words", "## ")
+    assert "A file Hermes saved for another session of the same profile travels too, when this conversation" in plain
+    assert (
+        "not from their place, and not under a second name (hard link) in a project or in one of Hermes' own" in plain
+    )
+    unredacted = _between("**Unredacted:**", "**Not moved:**")
+    assert "All of this holds for session files too" in unredacted
+    home = k0_lay.profile
+    foreign = _write(home / "hook_outputs" / "ANOTHER" / "h.txt", "of another session\n")
+    paths = HermesPaths(home=str(home), document_cache=str(home / "cache" / "documents"))
+    pasted = f"look:\n[x truncated — 9 chars; full content saved to {foreign}]\nthere"
+    (found,) = hermes_files.discover([{"role": "user", "content": pasted}], ["MINE"], paths, k0_lay.cfg())
+    assert found.source_path == str(foreign)
 
 
 def test_ctx_record_links_every_root_id():

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/GottZ/ctx/internal/llmusage"
 	"github.com/GottZ/ctx/internal/recall"
 	"github.com/GottZ/ctx/internal/schemacontract"
+	"github.com/GottZ/ctx/internal/sharedbuild"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/topiclabel"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -217,10 +217,10 @@ type statusResponse struct {
 	// verify_report content (those live ONLY on the admin-gated manage endpoint,
 	// embed_migration_manage.go).
 	EmbedMigration *embedMigrationStatus `json:"embed_migration,omitempty"`
-	// SensitivityFloor names the sensitivity bound keys whose _global row did
-	// not take effect, or that a start did not read (issue #750,
-	// sensitivity_floor_state.go). Server-admin only, omitted while every row
-	// takes effect.
+	// SensitivityFloor names the rows on the sensitivity bound keys that did
+	// not take effect, at _global or at a tenant's scope, and the keys a start
+	// did not read (issue #750, sensitivity_floor_state.go). Server-admin
+	// only, omitted while every row takes effect.
 	SensitivityFloor *sensitivityFloorStatus `json:"sensitivity_floor,omitempty"`
 	// LLMLog is the server-admin-only llmlog write-path section (W06-1,
 	// design/06 §7): the process-wide loss counters of the async
@@ -413,6 +413,10 @@ type recallStatus struct {
 // class shifted between runs, so this reading measures a DIFFERENT object than
 // the prior one in the same (stratum,k) series — surfaced as its own flag so a
 // trend reader never treats a scope hop as a recall regression (§4.2.1).
+// query_source says which vectors were asked (recall.Run.QuerySource, issue
+// #694): "log" query vectors only, "loo" stored vectors only, "mixed" both —
+// a reading of stored vectors says nothing about how query vectors fare. On
+// an invalid row nothing was asked and it says nothing.
 type recallStratumRow struct {
 	Stratum      string   `json:"stratum"`
 	Scope        *string  `json:"scope"`
@@ -420,6 +424,7 @@ type recallStratumRow struct {
 	RecallAvg    *float64 `json:"recall_avg"`
 	RecallMin    *float64 `json:"recall_min"`
 	NQueries     int      `json:"n_queries"`
+	QuerySource  string   `json:"query_source"`
 	Valid        bool     `json:"valid"`
 	AgeMs        int64    `json:"age_ms"`
 	ScopeChanged bool     `json:"scope_changed"`
@@ -726,7 +731,7 @@ type StatusCollector struct {
 	queueDepth  queueDepthFn
 	dispatch    DispatchSource // MW12: in-memory admission-registry cheap source; nil ⇒ no dispatch section
 
-	mu      sync.Mutex // serializes the cold-start build only
+	cold    sharedbuild.Group[*cheapSnapshot] // the cold-start build only
 	rebuild atomic.Bool
 	cache   atomic.Pointer[cheapSnapshot]
 	cacheAt atomic.Int64 // unix nano of last cheap refresh
@@ -764,7 +769,7 @@ type StatusCollector struct {
 	// injection point dbStatsBuild/queueDepth already are.
 	channelProbeAt  atomic.Int64
 	channelProbe    atomic.Pointer[probeRow]
-	channelProbeRun func(ctx context.Context, pool *pgxpool.Pool, embedModel string, scopes, visibleTypes []string) *probeRow
+	channelProbeRun func(ctx context.Context, pool *pgxpool.Pool, embedModel string, scopes, visibleTypes []string, efSearch int) *probeRow
 
 	// Per-tenant 24h rollup cache (T37c, 04-W4/§4.6): the global cheapSnapshot
 	// can't carry N per-tenant-filtered rollups, so a tenant-admin's view comes
@@ -870,7 +875,7 @@ func (c *StatusCollector) Snapshot(ctx context.Context) statusResponse {
 		c.scanDBStatsAsync(cfg, dbInterval)
 	}
 
-	return c.assemble(cur, c.qs.Load(), c.dbStats.Load())
+	return c.assemble(cur, c.qs.Load(), atQueryDepth(c.dbStats.Load(), cfg.Query.EfSearch))
 }
 
 // cheapNow returns the current cheap snapshot, cold-starting it or triggering a
@@ -984,20 +989,36 @@ func (c *StatusCollector) refreshForBroadcast(ctx context.Context) statusRespons
 	if stale(c.dbStatsAt.Load(), dbInterval) {
 		c.scanDBStatsAsync(cfg, dbInterval)
 	}
-	return c.assemble(snap, c.qs.Load(), c.dbStats.Load())
+	return c.assemble(snap, c.qs.Load(), atQueryDepth(c.dbStats.Load(), cfg.Query.EfSearch))
 }
 
-// coldStart builds the first cheap snapshot under a mutex so concurrent
-// first-callers produce exactly one build.
+// cheapRefreshTimeout bounds a build of the cheap snapshot: a section whose
+// read has not answered by then is missing from it, and the snapshot degraded.
+const cheapRefreshTimeout = 10 * time.Second
+
+// coldStart builds the first cheap snapshot, once for every caller that asks
+// meanwhile. A section whose read fails is missing from a snapshot, so one
+// that was cut off because its callers have left is not kept: it would tell
+// every caller after them, until the next refresh, that the database does not
+// answer.
 func (c *StatusCollector) coldStart(ctx context.Context, cfg *config.Config) *cheapSnapshot {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cur := c.cache.Load(); cur != nil {
-		return cur // another goroutine built it while we waited
+	snap, err := c.cold.Do(ctx, "", func(ctx context.Context) (*cheapSnapshot, error) {
+		if cur := c.cache.Load(); cur != nil {
+			return cur, nil // it landed since the caller looked
+		}
+		buildCtx, cancel := context.WithTimeout(ctx, cheapRefreshTimeout)
+		defer cancel()
+		snap := c.buildCheap(buildCtx, cfg)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.cache.Store(snap)
+		c.cacheAt.Store(time.Now().UnixNano())
+		return snap, nil
+	})
+	if err != nil {
+		return &cheapSnapshot{} // ctx ended: nobody reads this caller's answer
 	}
-	snap := c.buildCheap(ctx, cfg)
-	c.cache.Store(snap)
-	c.cacheAt.Store(time.Now().UnixNano())
 	return snap
 }
 
@@ -1009,7 +1030,7 @@ func (c *StatusCollector) refreshCheapAsync() {
 	}
 	go func() {
 		defer c.rebuild.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cheapRefreshTimeout)
 		defer cancel()
 		snap := c.buildCheap(ctx, c.cfg.Snapshot()) //nolint:forbidigo // MT 06 BLIND: cold-start status rebuild reads server-global process telemetry, not tenant-scoped config.
 		c.cache.Store(snap)
@@ -1157,7 +1178,7 @@ func (c *StatusCollector) channelProbeIfDue(ctx context.Context, cfg *config.Con
 		c.channelProbe.Store(row)
 		return row
 	}
-	row := c.channelProbeRun(ctx, c.pool, model, cfg.Scheduler.ReadScopes, visible)
+	row := c.channelProbeRun(ctx, c.pool, model, cfg.Scheduler.ReadScopes, visible, cfg.Query.EfSearch)
 	c.channelProbe.Store(row)
 	c.channelProbeAt.Store(time.Now().UnixNano())
 	return row
@@ -1175,14 +1196,19 @@ func (c *StatusCollector) buildCheap(ctx context.Context, cfg *config.Config) *c
 	// default tick) — the one budget both share, since both feed one
 	// healthNotice (issues #504, #519).
 	health := HealthStatus(ctx, c.pool, c.backendPool, cfg.Dream.Enabled, blocktypeHealthValue(c.blocktypes))
+	if health.floors.unread {
+		c.dbFails.Add(1) // a read of this pass that failed, as noteDBFail counts it; the round logged it
+	}
 	// N3 doctrine ("same source, same shape" — never drift between /health
 	// and /api/status's health section): the same post-pass health.go's
 	// Health() applies, design/03 §4.6.
 	contractReport, hasReport := schemacontract.LatestReport()
 	health.SchemaContract = schemaContractHealthValue(contractReport, hasReport)
 	health.Status = foldSchemaContractStatus(health.Status, health.SchemaContract)
-	health.SensitivityFloor = sensitivityFloorHealthValue(cfg)
+	health.SensitivityFloor = sensitivityFloorHealthValue(cfg, health.floors)
 	health.Status = foldSensitivityFloorStatus(health.Status, health.SensitivityFloor)
+	health.ChatWindow = chatWindowHealthValue(cfg, c.backendPool)
+	health.Status = foldChatWindowStatus(health.Status, health.ChatWindow)
 
 	mode, throttle := c.dreams.GetDreamMode()
 	llm24h, complete := c.queryLLM24h(ctx)
@@ -1190,7 +1216,7 @@ func (c *StatusCollector) buildCheap(ctx context.Context, cfg *config.Config) *c
 	snap := &cheapSnapshot{
 		asOf:           time.Now().UTC(),
 		health:         health,
-		floor:          buildSensitivityFloorStatus(cfg),
+		floor:          buildSensitivityFloorStatus(cfg, health.floors),
 		backends:       c.backendPool.Status(), // in-memory, leak-safe admin shape
 		dreamMode:      dreamModeString(mode),
 		dreamThrottleS: int(throttle / time.Second),
@@ -1405,6 +1431,7 @@ func (c *StatusCollector) buildRecallStatus(ctx context.Context, lastRun time.Ti
 				RecallAvg:    r.RecallAvg,
 				RecallMin:    r.RecallMin,
 				NQueries:     int(r.NQueries),
+				QuerySource:  r.QuerySource,
 				Valid:        r.Valid,
 				ScopeChanged: metaBool(r.Meta, "scope_changed"),
 			}
@@ -1649,8 +1676,7 @@ func (c *StatusCollector) assemble(cheap *cheapSnapshot, qs *dream.QueueStats, d
 		// (§5 Bruchpfad 9: model/backend names + infra details go tenants nothing).
 		EmbedMigration: cheap.embedMigration,
 		// sensitivity_floor is server-admin-only and PRESENT only while a
-		// _global row on a sensitivity bound key does not take effect (issue
-		// #750); the per-tenant SnapshotForTenant never calls assemble.
+		// row on a sensitivity bound key does not take effect (issue #750); the per-tenant SnapshotForTenant never calls assemble.
 		SensitivityFloor: cheap.floor,
 		// guard_review is present on BOTH paths (guard W2): here the global
 		// aggregate from the tick; the tenant path builds its own scope-filtered

@@ -54,7 +54,10 @@ func (h *stagedHold) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Tra
 	h.mu.Unlock()
 	if hit {
 		close(h.held[i])
-		<-h.release[i]
+		select {
+		case <-h.release[i]:
+		case <-ctx.Done(): // the test has ended or stands still (testdb.HangGuard)
+		}
 	}
 	return ctx
 }
@@ -74,7 +77,7 @@ func (h *stagedHold) wait(t *testing.T, i int, done <-chan error) {
 
 func TestBatchUpdateTargetMovedTwice(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	scopes := []string{"twice-a", "twice-b", "twice-c"}
 	target := f.block(t, scopes[0], "moved twice")
 

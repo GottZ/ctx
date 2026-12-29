@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -12,12 +13,12 @@ import (
 )
 
 // ErrRequestKeyGone: the key the request authenticated with was deleted, or
-// lost a scope it granted at the authentication, while the request ran, and
-// the write wrote nothing (issue #555). The paths that delete a key row or
-// take a scope from it are the tenant-delete's key step (PruneTenant) and a
-// key edit; the handlers answer it with 401 unauthorized, without a line of
-// their own.
-var ErrRequestKeyGone = errors.New("store: the key this request authenticated with no longer exists or no longer grants its scopes; nothing was written")
+// lost a scope the write names and the key granted at the authentication,
+// while the request ran, and the write wrote nothing (issue #555). The paths
+// that delete a key row or take a scope from it are the tenant-delete's key
+// step (PruneTenant) and a key edit; the handlers answer it with 401
+// unauthorized, without a line of their own.
+var ErrRequestKeyGone = errors.New("store: the key this request authenticated with no longer exists or no longer grants the scope of the write; nothing was written")
 
 // RequestKey is what a request's context carries for its writes
 // (WithRequestKey): the key it authenticated with and the scope lists that
@@ -45,10 +46,27 @@ func WithRequestKey(ctx context.Context, key RequestKey) context.Context {
 	return context.WithValue(ctx, requestKeyCtx{}, key)
 }
 
+// WithoutRequestKey returns ctx for a run a request started and that goes on
+// after it (a forge sync): the server's own, whose writes ask for the tenant
+// they write for (HoldProjectTenant), not for the key that started it.
+func WithoutRequestKey(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestKeyCtx{}, nil)
+}
+
 // requestKey is the key WithRequestKey put into ctx; ok false for none.
 func requestKey(ctx context.Context) (RequestKey, bool) {
 	k, ok := ctx.Value(requestKeyCtx{}).(RequestKey)
 	return k, ok
+}
+
+// RequestActor is the id of the key ctx's request authenticated with, the
+// actor of what the request writes; nil for a context that carries none.
+func RequestActor(ctx context.Context) *string {
+	k, ok := requestKey(ctx)
+	if !ok {
+		return nil
+	}
+	return &k.ID
 }
 
 // requestKeyLockSQL takes the request key's gate: a SHARED transaction-level
@@ -71,28 +89,72 @@ func requestKey(ctx context.Context) (RequestKey, bool) {
 //
 // hashtext maps two keys to one lock now and then (32 bits): such a pair
 // waits for each other's key step, which is time, never a wrong answer — the
-// writer decides by its own key row (requestKeyGrantsSQL).
+// writer decides by its own key row (requestKeyListsSQL).
 const requestKeyLockSQL = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:request-key'), hashtext($1::uuid::text))`
 
-// requestKeyGrantsSQL is the writer's decision, a statement of its own after
-// the gate (a statement's snapshot is taken when it starts; under READ
-// COMMITTED one taken after the gate was granted sees a key step that
-// committed before): the key row is still there and still grants every scope
-// it granted at the authentication. A key step that held the gate before has
-// deleted the key or taken a scope from its lists; while the writer holds the
-// gate no key step can.
-const requestKeyGrantsSQL = `SELECT 1 FROM context_api_keys
- WHERE id = $1::uuid
-   AND home_scope = $2
-   AND COALESCE(allowed_scopes, '{}') @> COALESCE($3::text[], '{}')
-   AND COALESCE(write_scopes, '{}') @> COALESCE($4::text[], '{}')`
+// requestKeyListsSQL reads the key row's scope lists for the writer's
+// decision, a statement of its own after the gate (a statement's snapshot is
+// taken when it starts; under READ COMMITTED one taken after the gate was
+// granted sees a key step that committed before): no row — the key is gone;
+// a list without a scope it granted at the authentication — a key step, or a
+// key edit, took the scope from it (RequestKey.lost). While the writer holds
+// the gate no key step can change either.
+const requestKeyListsSQL = `SELECT home_scope::text, COALESCE(allowed_scopes, '{}')::text[], COALESCE(write_scopes, '{}')::text[]
+  FROM context_api_keys WHERE id = $1::uuid`
 
-// holdRequestKey is the first statement of a write transaction of a request
+// lostScopes are the scopes the request's key granted at the authentication
+// and grants no more (gateRequestKey); nil for a key that lost none.
+type lostScopes []string
+
+// lost compares the key row's lists with those the key granted at the
+// authentication, list by list: the home scope, the allowed and the write
+// scopes. A scope that left one of them is lost, whatever the others say —
+// what a write may do with a scope is the write gates' question
+// (handler.writableBlockScopes), and they answered it from the lists of the
+// authentication.
+func (k RequestKey) lost(home string, allowed, write []string) lostScopes {
+	var out lostScopes
+	add := func(s string) {
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	if k.HomeScope != home {
+		add(k.HomeScope)
+	}
+	for _, s := range k.AllowedScopes {
+		if !slices.Contains(allowed, s) {
+			add(s)
+		}
+	}
+	for _, s := range k.WriteScopes {
+		if !slices.Contains(write, s) {
+			add(s)
+		}
+	}
+	return out
+}
+
+// refuse is ErrRequestKeyGone when one of the scopes a write names is lost,
+// and nil otherwise: a write into the scopes the key still grants goes
+// through (issue #593, point 3).
+func (l lostScopes) refuse(scopes ...string) error {
+	for _, s := range scopes {
+		if slices.Contains(l, s) {
+			return ErrRequestKeyGone
+		}
+	}
+	return nil
+}
+
+// gateRequestKey is the first statement of a write transaction of a request
 // that puts a row into a scope (issue #555): it takes the request key's gate
-// (requestKeyLockSQL) and answers ErrRequestKeyGone when the key is gone or
-// no longer grants what it granted at the authentication. A context without
-// a request key holds its run's tenant instead (holdRunTenant), and nothing
-// when it carries neither.
+// (requestKeyLockSQL), answers ErrRequestKeyGone when the key is gone, and
+// returns the scopes the key lost since the authentication. The caller
+// refuses the write when it names one of them (lostScopes.refuse) — at once,
+// when it knows its scopes (holdRequestKey), or once it has read them. A
+// context without a request key holds its run's tenant instead
+// (holdRunTenant), and nothing when it carries neither; it loses no scope.
 //
 // Why the key: a tenant-delete deletes every key of the tenant, and takes the
 // tenant's scopes from every other key that names one, in its key step — the
@@ -113,31 +175,66 @@ const requestKeyGrantsSQL = `SELECT 1 FROM context_api_keys
 // gate waits for nothing but a key step, and the key step holds no scope lock
 // and no block row. A transaction takes at most one request-key gate (its
 // request's key), so no two of them are ever taken in two orders; a writer
-// of a project's forge token takes its project's tenant gate after it
-// (holdProjectTenant), always in that order.
-func holdRequestKey(ctx context.Context, tx pgx.Tx) error {
+// of a project's secrets takes its project's tenant gate after it
+// (holdProjectWriter), always in that order.
+func gateRequestKey(ctx context.Context, tx pgx.Tx) (lostScopes, error) {
 	key, ok := requestKey(ctx)
 	if !ok {
-		return holdRunTenant(ctx, tx)
+		return nil, holdRunTenant(ctx, tx)
 	}
 	b := &pgx.Batch{}
-	b.Queue(requestKeyLockSQL, key.ID)
-	b.Queue(requestKeyGrantsSQL, key.ID, key.HomeScope, key.AllowedScopes, key.WriteScopes)
+	queueKeyGate(b, key)
 	br := tx.SendBatch(ctx, b)
+	lost, err := readKeyGate(br, key)
+	if closeErr := br.Close(); err == nil {
+		err = closeErr
+	}
+	return lost, err
+}
+
+// queueKeyGate queues, in b, the two statements of a request key's gate: the
+// lock and the read of the key's lists after it. readKeyGate reads their
+// answers, in that order.
+func queueKeyGate(b *pgx.Batch, key RequestKey) {
+	b.Queue(requestKeyLockSQL, key.ID)
+	b.Queue(requestKeyListsSQL, key.ID)
+}
+
+// readKeyGate reads the answers of queueKeyGate's statements from br.
+func readKeyGate(br pgx.BatchResults, key RequestKey) (lostScopes, error) {
 	_, lockErr := br.Exec()
-	var one int
-	grantsErr := br.QueryRow().Scan(&one)
-	closeErr := br.Close()
+	var home string
+	var allowed, write []string
+	listsErr := br.QueryRow().Scan(&home, &allowed, &write)
 	switch {
 	case lockErr != nil:
-		return fmt.Errorf("store: request key gate: %w", lockErr)
-	case grantsErr == nil:
-		return closeErr
-	case pgxdb.AbsentOrMalformed(grantsErr):
-		return ErrRequestKeyGone
+		return nil, fmt.Errorf("store: request key gate: %w", lockErr)
+	case listsErr == nil:
+		return key.lost(home, allowed, write), nil
+	case pgxdb.AbsentOrMalformed(listsErr):
+		return nil, ErrRequestKeyGone
 	default:
-		return fmt.Errorf("store: request key gate: %w", grantsErr)
+		return nil, fmt.Errorf("store: request key gate: %w", listsErr)
 	}
+}
+
+// holdRequestKey is gateRequestKey for a write that knows the scopes its row
+// names before its first lock: it answers ErrRequestKeyGone when the key is
+// gone or lost one of them. A key of another tenant that a tenant-delete took
+// a scope from still writes into the scopes it kept, its own home first of
+// all (issue #593, point 3); before, every write of a request in flight was
+// refused once the key had lost any scope. A write that names no scope here
+// is refused for any lost one: a caller that does not know what its rows
+// name must not guess.
+func holdRequestKey(ctx context.Context, tx pgx.Tx, scopes ...string) error {
+	lost, err := gateRequestKey(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if len(scopes) == 0 {
+		scopes = lost
+	}
+	return lost.refuse(scopes...)
 }
 
 // requestKeyForeignKeys are the foreign keys on context_api_keys a request's

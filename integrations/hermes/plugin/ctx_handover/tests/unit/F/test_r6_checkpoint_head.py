@@ -41,4 +41,4 @@ def test_record_links_the_head_under_ctx_checkpoints_title(tmp_path, root, token
     assert ctxrecords.flush(ledger, server.call_mcp, "ctx", "handover", now=5.0) == 1
     (store,) = server.stores
     assert store["arguments"]["metadata"].get("checkpoint_head") == "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000"
-    assert server.searches[0]["arguments"]["query"] == f"Compaction checkpoint head {token}"
+    assert server.searches[0]["arguments"]["title"] == f"Compaction checkpoint head {token}"

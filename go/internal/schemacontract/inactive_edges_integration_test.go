@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/sharedbuild"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -663,53 +664,55 @@ func TestCheck_InvalidIndex_HypertableOfAnotherSchemaIsNotThisTable(t *testing.T
 	wantInactive(t, report, "index:"+scopeUpdatedIndex, SeverityBreaking, "DROP INDEX CONCURRENTLY public."+scopeUpdatedIndex)
 }
 
-// TestRunCheckSingleFlight_CallerGoneKeepsTheStoredReport: a caller that
-// goes away while the check runs (a ?refresh=1 client that timed out; the
-// pause before the second read of a leftover made that window a second
-// long) cancels the check on its own context. That says nothing about the
-// schema: the stored report, which the re-check and /api/contract serve,
-// stays, and is not replaced by an unchecked one without drifts. A deadline
-// that runs out is a check that could not run: unchecked, as before.
-func TestRunCheckSingleFlight_CallerGoneKeepsTheStoredReport(t *testing.T) {
+// TestRunCheckSingleFlight_CallerGoneLeavesTheCheck: a caller that goes away
+// while the check runs (a ?refresh=1 client that timed out, an answer that ran
+// out of time; the pause before the second read of a leftover makes that window
+// a second long) returns at once, and the check goes on without it and stores
+// its report. Only a check that does not end within sharedbuild.Linger is
+// ended, and leaves the stored report as it was.
+func TestRunCheckSingleFlight_CallerGoneLeavesTheCheck(t *testing.T) {
 	t.Setenv(EnvContractMode, "")
 	pool := testdb.SetupTestDB(t)
 	abortedBuild(t, pool, phaseWaitSnapshots)
 	saved := recheckInvalidIndexWait
 	for _, tc := range []struct {
-		name   string
-		end    func(context.Context) (context.Context, func())
-		err    error
-		stored string
-	}{
-		{"cancelled", func(ctx context.Context) (context.Context, func()) { return context.WithCancel(ctx) }, context.Canceled, StatusDrift},
-		// The deadline runs out in the pause at the latest (it is shorter
-		// than the pause).
-		{"deadline", func(ctx context.Context) (context.Context, func()) {
-			return context.WithTimeout(ctx, 300*time.Millisecond)
-		}, context.DeadlineExceeded, StatusUnchecked},
-	} {
+		name string
+		hang bool
+	}{{"the check ends", false}, {"the check hangs", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := RunCheckSingleFlight(context.Background(), pool); err != nil {
 				t.Fatalf("first check: %v", err)
 			}
-			ctx, end := tc.end(context.Background())
+			first, _ := LatestReport()
+			ctx, end := context.WithCancel(context.Background())
 			defer end()
+			ended := make(chan error, 2)
 			countSecondReads(t, func(ctx context.Context) error {
-				if errors.Is(tc.err, context.Canceled) {
-					end()
+				end()
+				if tc.hang {
+					<-ctx.Done()
 				}
-				return saved(ctx)
+				err := saved(ctx)
+				ended <- err
+				return err
 			})
-			if _, err := RunCheckSingleFlight(ctx, pool); err == nil || !errors.Is(ctx.Err(), tc.err) {
-				t.Fatalf("err=%v ctx=%v, want a failed check on %v", err, ctx.Err(), tc.err)
+			left := time.Now()
+			r, err := RunCheckSingleFlight(ctx, pool)
+			if !errors.Is(err, context.Canceled) || r.Status != StatusUnchecked {
+				t.Fatalf("status=%s err=%v, want unchecked and the caller's cancellation", r.Status, err)
 			}
-			stored, ok := LatestReport()
-			if !ok || stored.Status != tc.stored {
-				t.Fatalf("stored report: ok=%v status=%s drifts=%+v, want %s", ok, stored.Status, stored.Drifts, tc.stored)
+			if err := <-ended; (err != nil) != tc.hang {
+				t.Errorf("the pause of the check ended with %v after its caller had gone", err)
 			}
-			if tc.stored == StatusDrift {
-				wantInactive(t, stored, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
+			if took := time.Since(left); tc.hang && took < sharedbuild.Linger {
+				t.Errorf("the check was ended after %v, want it to go on for %v", took, sharedbuild.Linger)
 			}
+			waitCheckOver(t)
+			stored, _ := LatestReport()
+			if kept := stored.CheckedAt.Equal(first.CheckedAt); kept != tc.hang {
+				t.Errorf("the report from before the check was kept: %v, want %v", kept, tc.hang)
+			}
+			wantInactive(t, stored, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
 		})
 	}
 }

@@ -36,12 +36,12 @@ import (
 var wantIdentities = []prompts.Identity{
 	{ID: "dream.dailySynthesisPromptIntl", Version: "2026-07-31", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "dream.dailySynthesisSystemPrompt", Version: "2026-07-31", Owner: "github.com/GottZ/ctx/internal/dream"},
-	{ID: "dream.decideEvalSystemPrompt", Version: "2026-09-20", Owner: "github.com/GottZ/ctx/internal/dream"},
-	{ID: "dream.decideRecurrenceSystemPrompt", Version: "2026-09-20", Owner: "github.com/GottZ/ctx/internal/dream"},
-	{ID: "dream.dreamSystemPrompt", Version: "v5", Owner: "github.com/GottZ/ctx/internal/dream"},
+	{ID: "dream.decideEvalSystemPrompt", Version: "2026-12-21", Owner: "github.com/GottZ/ctx/internal/dream"},
+	{ID: "dream.decideRecurrenceSystemPrompt", Version: "2026-12-21", Owner: "github.com/GottZ/ctx/internal/dream"},
+	{ID: "dream.dreamSystemPrompt", Version: "v5.1", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "dream.guardVerdictSystemPrompt", Version: "2026-12-16", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "dream.keywordSystemPrompt", Version: "2026-12-10", Owner: "github.com/GottZ/ctx/internal/dream"},
-	{ID: "dream.recurrenceSystemPrompt", Version: "2026-05-06", Owner: "github.com/GottZ/ctx/internal/dream"},
+	{ID: "dream.recurrenceSystemPrompt", Version: "2026-12-21", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "dream.temporalValidationPrompt", Version: "2026-04-24", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "events.distillSystemPrompt", Version: "2026-08-30", Owner: "github.com/GottZ/ctx/internal/events"},
 	{ID: "llm.classifySystemPrompt", Version: "2026-06-13", Owner: "github.com/GottZ/ctx/internal/llm"},
@@ -60,7 +60,7 @@ var wantIdentities = []prompts.Identity{
 // reason wantIdentities is.
 var wantVariants = []prompts.Identity{
 	{ID: "dream.dailySynthesisSystemPrompt", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/dream", Variant: "plain-prose"},
-	{ID: "dream.decideEvalSystemPrompt", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/dream", Variant: "none-by-default"},
+	{ID: "dream.decideEvalSystemPrompt", Version: "2026-12-21", Owner: "github.com/GottZ/ctx/internal/dream", Variant: "none-by-default"},
 	{ID: "events.distillSystemPrompt", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/events", Variant: "source-language"},
 	{ID: "llm.systemPromptV52", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/llm", Variant: "plain-text"},
 	{ID: "llm.translationSystemPrompt", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/llm", Variant: "copy-identifiers"},

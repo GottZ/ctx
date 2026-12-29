@@ -16,7 +16,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -227,7 +226,7 @@ func TestForeignLoadWaitCutsAtHourBoundary(t *testing.T) {
 // suspected after two rounds of 3 running against 0 held, and on the
 // artificial clock the ticker crosses two hour boundaries — its sleep is cut
 // at each one, so the boundary rounds land ON 10:00:00 and 11:00:00, well
-// inside grace — after which the hour-10 rollup read is due once grace past
+// inside grace — after which the hour-10 read of ctx's calls is due once grace past
 // 11:00 and the hour is evaluated: engine Δ 110 against ctx 100 ⇒
 // suspected_hourly. The interval is 7 s so that neither boundary is a
 // multiple of it from the start: the cut, not arithmetic luck, hits them.
@@ -258,11 +257,11 @@ func TestForeignLoadTickerHourlyHeadless(t *testing.T) {
 				defer mu.Unlock()
 				return clock
 			}
-			d.hourlySum = func(_ context.Context, hour time.Time, _ []string) (int64, error) {
+			d.hourlyCalls = func(_ context.Context, hour time.Time) (map[string]int64, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				reads = append(reads, hour.Format("15:04")+" read at "+clock.Format("15:04:05"))
-				return 100, nil
+				return map[string]int64{s.origin(t): 100}, nil
 			}
 		})
 
@@ -297,7 +296,7 @@ func TestForeignLoadTickerHourlyHeadless(t *testing.T) {
 		tk.step.wake(t)
 	}
 	tk.headless(t)
-	t.Logf("boundary rounds %v, cut waits %v, rollup reads %v, rounds %d", boundaries, cuts, reads, s.hits.Load())
+	t.Logf("boundary rounds %v, cut waits %v, reads %v, rounds %d", boundaries, cuts, reads, s.hits.Load())
 	if strings.Join(boundaries, ",") != "10:00:00,11:00:00" {
 		t.Fatalf("rounds landed on the boundaries %v, want 10:00:00 and 11:00:00", boundaries)
 	}
@@ -305,7 +304,7 @@ func TestForeignLoadTickerHourlyHeadless(t *testing.T) {
 		t.Fatalf("waits cut at the hour %v, want 09:59:58+2s and 10:59:58+2s", cuts)
 	}
 	if strings.Join(reads, ";") != "10:00 read at 11:00:14" {
-		t.Fatalf("rollup reads %v, want exactly one, of hour 10, in the first round at least grace (9s) past 11:00", reads)
+		t.Fatalf("reads %v, want exactly one, of hour 10, in the first round at least grace (9s) past 11:00", reads)
 	}
 	r := tk.row(t)
 	if r.Hourly == nil || !r.Hourly.Hour.Equal(flClock(t, "10:00:00")) || r.Hourly.EngineRequests != 110 || r.Hourly.CtxRequests != 100 || !r.SuspectedHourly {
@@ -338,21 +337,14 @@ func TestForeignLoadTickerStopsWithContext(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Status.ForeignLoadTimeout = 30 * time.Second
 
-	// settle drops the keep-alive connections of both ends (their goroutines
-	// are the transport's, not the ticker's) and waits until the count is at
-	// most limit, or 3 s.
-	settle := func(limit int) int {
+	// drop lets go of the keep-alive connections of both ends: their
+	// goroutines are the transport's, not the ticker's.
+	drop := func() {
 		foreignLoadClients.For(false).CloseIdleConnections()
 		srv.CloseClientConnections()
-		n := runtime.NumGoroutine()
-		for deadline := time.Now().Add(3 * time.Second); n > limit && time.Now().Before(deadline); n = runtime.NumGoroutine() {
-			time.Sleep(10 * time.Millisecond)
-		}
-		return n
 	}
-	settle(runtime.NumGoroutine())
-	time.Sleep(50 * time.Millisecond)
-	before := runtime.NumGoroutine()
+	drop()
+	base := testgoroutine.TakeSettled(time.Second)
 
 	bp := backends.NewPool(nil, nil)
 	bp.SeedSnapshotForTest([]backends.Backend{flTickMarked("a", srv.URL)})
@@ -383,7 +375,7 @@ func TestForeignLoadTickerStopsWithContext(t *testing.T) {
 		t.Fatal("round 2 never reached /metrics")
 	}
 	step.next(t) // the ticker is back in its wait
-	running := runtime.NumGoroutine()
+	running := len(base.New(testgoroutine.Dump()))
 
 	stop := time.Now()
 	cancel()
@@ -413,10 +405,13 @@ func TestForeignLoadTickerStopsWithContext(t *testing.T) {
 	if n := logs.count("WARN status: foreign load probe failed"); n != 0 {
 		t.Fatalf("%d probe-failed WARNs — a shutdown is not an engine failure", n)
 	}
-	after := settle(before)
-	t.Logf("goroutines before=%d running=%d after=%d, round in flight ended %v after the stop", before, running, after, ended)
-	if after > before {
-		t.Fatalf("goroutines after the stop %d > before the start %d — the ticker or its round leaked", after, before)
+	left := base.Left(3*time.Second, drop)
+	t.Logf("goroutines of the ticker: running %d, after the stop %d, round in flight ended %v after the stop", running, len(left), ended)
+	if running == 0 {
+		t.Error("no goroutine of the running ticker counted: the count sees nothing")
+	}
+	if len(left) != 0 {
+		t.Fatalf("%d goroutines after the stop — the ticker or its round leaked, the first:\n%s", len(left), left[0].Stack)
 	}
 	if col.cache.Load() != nil {
 		t.Fatal("a status snapshot was built — the gate must run without a single status read")

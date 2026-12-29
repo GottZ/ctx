@@ -17,4 +17,10 @@ describe('summarize', () => {
   it('an empty option list never claims "all"', () => {
     expect(summarize(0, 0)).toBe('0/0')
   })
+  it('names the empty selection when that is the state without a filter', () => {
+    expect(summarize(0, 7, 'default')).toBe('default')
+    expect(summarize(2, 7, 'default')).toBe('2/7')
+    // 'all' would claim a state the caller did not name: 7 named types are 7/7.
+    expect(summarize(7, 7, 'default')).toBe('7/7')
+  })
 })

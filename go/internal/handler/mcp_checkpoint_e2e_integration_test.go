@@ -21,7 +21,7 @@
 //	  CTX_E2E_SERVER=before-342 /path/to/venv/bin/python -I \
 //	  integrations/hermes/plugin/ctx_checkpoint/tests/e2e_real_ctx.py
 //
-// The driver writes a chain under its own two root ids into that database. A
+// The driver writes a chain under its own three root ids into that database. A
 // checkout from #290 on also has this Go test: with this driver and both plugin
 // directories copied into it, the Go command there with CTX_E2E_SERVER set
 // starts the older handler on a fresh test database instead.

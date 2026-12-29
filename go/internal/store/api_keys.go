@@ -45,10 +45,14 @@ type ApiKey struct {
 	// ScopeNarrowing is the key's scope_narrowing (migration 198, Achse 02
 	// C-2): "optional" (every existing key) or "required" — a required key
 	// answers nothing without a per-request narrowing but GET /api/whoami.
-	ScopeNarrowing string     `json:"scope_narrowing"`
-	Active         bool       `json:"active"`
-	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
+	ScopeNarrowing string `json:"scope_narrowing"`
+	// ClientRef is the reference the creator of the key sent with it
+	// (keyset-provision client_ref, migration 209): how a caller whose answer
+	// was lost finds the key it made. Absent on a key without one.
+	ClientRef  string     `json:"client_ref,omitempty"`
+	Active     bool       `json:"active"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
 }
 
 // ErrWriteScopeNotAllowed is returned by the mint/update paths when a requested
@@ -109,7 +113,11 @@ func validateWriteScopes(homeScope string, allowedScopes, writeScopes []string) 
 // required key: an optional one gets the column default, so the mint paths
 // keep working on a database before 198 (the migration tests mint keys on
 // older schemas).
-func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string, allowedScopes, writeScopes []string, tenantID, role, scopeNarrowing string) (ApiKey, string, error) {
+//
+// clientRef is the caller's own reference (keyset-provision, migration 209),
+// "" for none; like scopeNarrowing the INSERT names its column only when there
+// is one.
+func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string, allowedScopes, writeScopes []string, tenantID, role, scopeNarrowing, clientRef string) (ApiKey, string, error) {
 	if label == "" {
 		return ApiKey{}, "", fmt.Errorf("api_keys: label is required")
 	}
@@ -176,12 +184,19 @@ func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string,
 	// principal back with it, no rights-less orphan row. Linking a new key to
 	// an EXISTING principal (second key of a person) is a later, explicit flow
 	// (Achse 05 key selector / 04 SSO onboarding) — never an implicit default.
-	// scope_narrowing (198): named only for a required key (see above).
+	// scope_narrowing (198) and client_ref (209): named only for a required
+	// key and for one with a reference (see above).
 	cols, vals := "", ""
 	args := []any{label, keyHash, homeScope, allowedScopes, writeScopes, tenantID, role}
+	optional := func(col, val string) {
+		args = append(args, val)
+		cols, vals = cols+", "+col, vals+fmt.Sprintf(", $%d", len(args))
+	}
 	if scopeNarrowing == auth.ScopeNarrowingRequired {
-		cols, vals = ", scope_narrowing", ", $8"
-		args = append(args, scopeNarrowing)
+		optional("scope_narrowing", scopeNarrowing)
+	}
+	if clientRef != "" {
+		optional("client_ref", clientRef)
 	}
 	var row ApiKey
 	err := q.QueryRow(ctx,
@@ -196,7 +211,7 @@ func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string,
 	if err != nil {
 		return ApiKey{}, "", fmt.Errorf("api_keys: insert: %w", err)
 	}
-	row.ScopeNarrowing = scopeNarrowing
+	row.ScopeNarrowing, row.ClientRef = scopeNarrowing, clientRef
 
 	return row, plaintext, nil
 }
@@ -219,7 +234,7 @@ func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string,
 // it mints are exactly as before. Owner / quota-gated mints are separate paths
 // that pass their own role through the shared primitive.
 func CreateApiKey(ctx context.Context, pool *pgxpool.Pool, label, homeScope string, allowedScopes []string, tenantID string) (*ApiKey, string, error) {
-	key, plaintext, err := insertApiKeyTx(ctx, pool, label, homeScope, allowedScopes, nil, tenantID, "member", auth.ScopeNarrowingOptional)
+	key, plaintext, err := insertApiKeyTx(ctx, pool, label, homeScope, allowedScopes, nil, tenantID, "member", auth.ScopeNarrowingOptional, "")
 	if err != nil {
 		return nil, "", err
 	}
@@ -299,7 +314,7 @@ func MintKeyWithQuota(ctx context.Context, pool *pgxpool.Pool, label, homeScope 
 			}
 
 			var err error
-			key, plaintext, err = insertApiKeyTx(ctx, tx, label, homeScope, allowedScopes, writeScopes, tenantID, role, scopeNarrowing)
+			key, plaintext, err = insertApiKeyTx(ctx, tx, label, homeScope, allowedScopes, writeScopes, tenantID, role, scopeNarrowing, "")
 			return err
 		}); err != nil {
 		return ApiKey{}, "", err
@@ -333,7 +348,7 @@ func MintOwnerKey(ctx context.Context, q pgxdb.Rower, label, homeScope string, a
 	// Owner keys mint with empty write_scopes (nil): an owner's home_scope IS the
 	// tenant's first scope and covers the bootstrap corpus; explicit write_scopes
 	// are a later, per-key concern via api-key-update.
-	return insertApiKeyTx(ctx, q, label, homeScope, allowedScopes, nil, tenantID, "owner", auth.ScopeNarrowingOptional)
+	return insertApiKeyTx(ctx, q, label, homeScope, allowedScopes, nil, tenantID, "owner", auth.ScopeNarrowingOptional, "")
 }
 
 // ListApiKeys returns API key rows ordered by created_at desc, scoped to one
@@ -348,7 +363,7 @@ func ListApiKeys(ctx context.Context, pool *pgxpool.Pool, tenantFilter string, a
 		tenantArg = &tenantFilter
 	}
 	rows, err := pool.Query(ctx,
-		`SELECT id, label, home_scope, allowed_scopes, write_scopes, scope_narrowing, tenant_role, active, last_used_at, created_at
+		`SELECT id, label, home_scope, allowed_scopes, write_scopes, scope_narrowing, coalesce(client_ref, ''), tenant_role, active, last_used_at, created_at
 		 FROM context_api_keys
 		 WHERE ($1::uuid IS NULL OR tenant_id = $1::uuid)
 		   AND (NOT $2::boolean OR active)
@@ -362,7 +377,7 @@ func ListApiKeys(ctx context.Context, pool *pgxpool.Pool, tenantFilter string, a
 	var keys []ApiKey
 	for rows.Next() {
 		var k ApiKey
-		if err := rows.Scan(&k.ID, &k.Label, &k.HomeScope, &k.AllowedScopes, &k.WriteScopes, &k.ScopeNarrowing, &k.TenantRole, &k.Active, &k.LastUsedAt, &k.CreatedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.Label, &k.HomeScope, &k.AllowedScopes, &k.WriteScopes, &k.ScopeNarrowing, &k.ClientRef, &k.TenantRole, &k.Active, &k.LastUsedAt, &k.CreatedAt); err != nil {
 			return nil, fmt.Errorf("api_keys: scan: %w", err)
 		}
 		keys = append(keys, k)
@@ -716,9 +731,9 @@ func UpdateApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 				        scope_narrowing = COALESCE($7::text, scope_narrowing),
 				        updated_at      = now()
 				  WHERE id = $1::uuid AND ($4::boolean OR tenant_id = $5::uuid)
-				  RETURNING id, label, home_scope, allowed_scopes, write_scopes, scope_narrowing, tenant_role, active, last_used_at, created_at`,
+				  RETURNING id, label, home_scope, allowed_scopes, write_scopes, scope_narrowing, coalesce(client_ref, ''), tenant_role, active, last_used_at, created_at`,
 				id, role, active, isServerAdmin, tenantArg, wsArg, scopeNarrowing,
-			).Scan(&row.ID, &row.Label, &row.HomeScope, &row.AllowedScopes, &row.WriteScopes, &row.ScopeNarrowing, &row.TenantRole, &row.Active, &row.LastUsedAt, &row.CreatedAt)
+			).Scan(&row.ID, &row.Label, &row.HomeScope, &row.AllowedScopes, &row.WriteScopes, &row.ScopeNarrowing, &row.ClientRef, &row.TenantRole, &row.Active, &row.LastUsedAt, &row.CreatedAt)
 			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					// The row vanished post-resolve (impossible under the lock):

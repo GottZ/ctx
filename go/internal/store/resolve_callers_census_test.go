@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 const storeImportPath = "github.com/GottZ/ctx/internal/store"
@@ -83,7 +85,7 @@ func censusWalk(t *testing.T, refs func(rel string, f *ast.File) []token.Pos) ma
 	fset := token.NewFileSet()
 	found := map[string][]int{}
 	parsed := map[string]bool{}
-	err := filepath.WalkDir(root, func(file string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(file string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

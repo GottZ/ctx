@@ -39,8 +39,13 @@
     "pages": 0,
     "project_id": "33333333-3333-3333-3333-333333333333",
     "prs_skipped": 0,
+    "pull_failed": 0,
     "pull_skipped": 0,
+    "push_failed": 0,
+    "push_left": 0,
+    "push_refused": 0,
     "push_skipped": 0,
+    "push_waiting": 0,
     "pushed": 0,
     "running": false
   },

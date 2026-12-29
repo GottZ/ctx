@@ -20,9 +20,13 @@ from . import __version__, capabilities, config, hermes_api, manage
 from .managed import apply as apply_mod
 from .managed import effective, ledger
 from .managed.liveness import gateway_start
+from .second import front as second_front
+from .second import needs as second_needs
+from .second import profiles as second_profiles
 from .store import migrate, ops
 from .store.file import StoreError
 from .store.schema import SchemaError, snowflake
+from .turn import notes as turn_notes
 
 EVERYONE = "everyone"
 
@@ -122,7 +126,9 @@ def _status(args: argparse.Namespace) -> int:
     caps = capabilities.probe()
     print("Hermes capabilities: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in caps.as_dict().items()))
     start = gateway_start(root)
-    if start.pid is None:
+    if start.unnamed:
+        print(f"gateway: NOT KNOWN: {start.unnamed}")
+    elif start.pid is None:
         print("gateway: not running")
     else:
         when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(start.started_at)) if start.started_at else "?"
@@ -130,6 +136,8 @@ def _status(args: argparse.Namespace) -> int:
         print(f"gateway: pid {start.pid}, started {when}; serves: {served}"
               + (f"; standalone: {start.standalone_reason}" if start.standalone_reason else ""))
     for line in _withdrawal_lines(root):
+        print(line)
+    for line in second_needs.lines(root, start.pid):
         print(line)
     try:
         bot_id = _bot(args)
@@ -161,17 +169,35 @@ def _withdrawal_lines(root: Path) -> list[str]:
     (``dsp.managed.withdraw``), and the servers it took out."""
     from .managed import withdraw
 
+    says = "members out when their member profile loses the plugin: "
+    keep = "until a check gets through, the members of such a server keep their access"
+    unreadable = None
     try:
         led = ledger.load(hermes_api.plugin_data_dir(root))
-    except ledger.LedgerError:
-        led = {}
+    except ledger.LedgerError as exc:
+        led, unreadable = {}, exc.reason
     # The check runs in the gateway: its timer records which version it is and in which process (it is the version
     # the gateway started with: Hermes wires the bot's platform handler once per connection, not on a plugin update).
     start = gateway_start(root)
     running = ledger.running_check(led, __version__, start.pid, start.started_at)
+    trouble = ledger.check_trouble(led) if running else {}
+    # what the record says of the last check is of an earlier one where that could not be recorded, or none ran
+    outdated = running and not ledger.record_holds(hermes_api.plugin_data_dir(root), 4 * withdraw.INTERVAL)
     restart = "after the next gateway restart" if start.pid is not None else "once the gateway starts"
     if not config.setting(root, withdraw.SETTING):
         state = f"off ({withdraw.SETTING})"
+    elif unreadable:
+        state = f"NOT WORKING: the plugin's record {ledger.FILENAME} {unreadable}; {keep}"
+    elif start.unnamed:
+        state = f"NOT KNOWN: {start.unnamed}"
+    elif outdated:
+        before = f". The last one recorded failed ({trouble['failed']})" if "failed" in trouble else ""
+        state = (f"NOT KNOWN: the gateway's last check could not be recorded in {ledger.FILENAME} (is the disk full, or the "
+                 f"plugin's folder not the gateway's to write?), or none ran for {4 * withdraw.INTERVAL:.0f} s; {keep}. The "
+                 f"gateway's log has the reason{before}")
+    elif "failed" in trouble:
+        state = (f"NOT WORKING: the gateway's last check failed ({trouble['failed']}); {keep}. It checks every "
+                 f"{withdraw.INTERVAL:.0f} s, and its log has the details")
     elif ledger.armed(led, __version__) and running:
         state = (f"on (the gateway checks every {withdraw.INTERVAL:.0f} s and after members' messages; not under "
                  "plugins.isolation: host)")
@@ -181,7 +207,10 @@ def _withdrawal_lines(root: Path) -> list[str]:
         state = "on from the next apply of this version"
     else:
         state = f"on from the next apply of this version, {restart}"
-    lines = [f"members out when their member profile loses the plugin: {state}"]
+    lines = [says + state]
+    left = "not taken out at the last check recorded" if outdated else "NOT taken out, its members are still let in"
+    lines += [f"  server {guild_id}: {left}: {why}"
+              for guild_id, why in sorted(trouble.get("left", {}).items())]
     for guild_id, record in sorted(ledger.withdrawn(led).items()):
         if guild_id in ledger.let_in(led):
             continue                     # recorded before a write that did not happen (yet): not taken out
@@ -189,16 +218,32 @@ def _withdrawal_lines(root: Path) -> list[str]:
         when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(at)) \
             if isinstance(at, (int, float)) and not isinstance(at, bool) else "?"
         lines.append(f"  server {guild_id}: taken out {when}: member profile {record.get('profile')}: "
-                     f"{record.get('reason')}; an apply lets its members in again once the profile passes its check")
+                     f"{record.get('reason')}. {withdraw.BACK_IN}")
     return lines
 
 
 def _profile_check(args: argparse.Namespace) -> int:
-    result = manage.check_member_profile(args.name, _root())
-    print(f"{args.name}: " + ("passes" if result.ok else "fails"))
+    root = _root()
+    behind = second_profiles.behind(args.name, root)
+    name = behind or args.name                     # a front is checked with the profile behind it
+    result = manage.check_member_profile(name, root)
+    print(f"{name}: " + ("passes" if result.ok else "fails"))
     for problem in result.problems:
         print(f"  {problem}")
-    return 0 if result.ok else 1
+    for note in turn_notes.notes(name, root):
+        print(f"  note: {note}")
+    if not second_profiles.switched_on(name, root):
+        return 0 if result.ok else 1
+    found = second_needs.stops(root) + second_front.problems(name, root)
+    if result.ok:
+        made = manage.second_homes([name], root)[0]
+        found += [made["why"]] if "why" in made else []
+    print(f"{name} in a second Hermes ({second_profiles.SETTING}): " + ("ready" if not found else "not ready"))
+    for problem in found:
+        print(f"  {problem}")
+    for note in second_needs.notes(root):
+        print(f"  note: {note}")
+    return 0 if result.ok and not found else 1
 
 
 # ── migration from 3.x ───────────────────────────────────────────────────────────────────────────────
@@ -328,7 +373,13 @@ def _uninstall(args: argparse.Namespace) -> int:
 
 
 def _release(args: argparse.Namespace) -> int:
-    return _run(lambda: manage.release(root=_root(), dry_run=args.dry_run), "")
+    left: list[str] = []
+
+    def release() -> apply_mod.Report:
+        report = manage.release(root=_root(), dry_run=args.dry_run)
+        left.extend(report.problems)
+        return report
+    return _run(release, "") or (1 if left else 0)       # a profile that was not given back is no success for a script
 
 
 def _export(args: argparse.Namespace) -> int:

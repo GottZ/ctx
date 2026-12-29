@@ -1,10 +1,11 @@
 // block-workbench read client (W1). The /blocks route reads the corpus through
 // the scope-gated POST /api/search + POST /api/manage {list-meta} actions (NOT
-// admin). searchBlocks builds the search body (query/category/tags/compact/limit);
+// admin). searchBlocks builds the search body (query/category/tags/types/compact/limit);
 // listMeta drives the A–Z navigation. Block detail reuses getBlock/BlockDetail
 // from lib/graph/api so W3 shares one type.
 
 import { apiFetch } from '../api'
+import type { listTypes } from './types-registry'
 import {
   getBlock,
   type BlockDetail,
@@ -28,6 +29,8 @@ export interface SearchRequest {
   query: string
   category?: string
   tags?: string[]
+  /** Block types to search; unset = the server's default (#342). */
+  types?: string[]
   /** compact=true → preview + content_length (server default true). */
   compact?: boolean
   limit?: number
@@ -77,6 +80,7 @@ export interface BlocksApi {
   search: typeof searchBlocks
   listMeta: typeof listMeta
   listCategories: typeof listCategories
+  listTypes: typeof listTypes
   get: typeof getBlock
 }
 
@@ -158,7 +162,8 @@ export interface BlockDeleteApi {
   del: typeof deleteBlock
 }
 
-export function searchBlocks(req: SearchRequest): Promise<SearchResponse> {
+/** POST /api/search. Aborting the signal ends the search on the server too. */
+export function searchBlocks(req: SearchRequest, signal?: AbortSignal): Promise<SearchResponse> {
   // Build the body verbatim: query is always sent; the optional fields only
   // when set (the server applies its own defaults — compact=true, limit=10 —
   // for anything omitted). limit is clamped to the server's MAX-50 ceiling so
@@ -166,6 +171,7 @@ export function searchBlocks(req: SearchRequest): Promise<SearchResponse> {
   const body: SearchRequest = { query: req.query }
   if (req.category !== undefined) body.category = req.category
   if (req.tags !== undefined) body.tags = req.tags
+  if (req.types !== undefined) body.types = req.types
   if (req.compact !== undefined) body.compact = req.compact
   if (req.limit !== undefined) body.limit = Math.min(req.limit, MAX_SEARCH_LIMIT)
   // W7 keyset cursor: forward it verbatim so the server resumes the NEXT page
@@ -175,6 +181,7 @@ export function searchBlocks(req: SearchRequest): Promise<SearchResponse> {
   return apiFetch<SearchResponse>('/api/search', {
     method: 'POST',
     body: JSON.stringify(body),
+    signal,
   })
 }
 

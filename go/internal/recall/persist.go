@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
@@ -139,6 +141,38 @@ func DeleteOlderThan(ctx context.Context, q pgxdb.Execer, retentionDays int) (in
 		return 0, fmt.Errorf("recall: retention delete: %w", err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// LastRun reports how long ago the rows of the last run were written, by the
+// database's clock; false = there are none.
+func LastRun(ctx context.Context, pool *pgxpool.Pool) (time.Duration, bool, error) {
+	var seconds *float64
+	if err := pool.QueryRow(ctx,
+		`SELECT (SELECT EXTRACT(EPOCH FROM clock_timestamp() - ran_at)::float8
+		           FROM context_recall_runs ORDER BY ran_at DESC LIMIT 1)`).Scan(&seconds); err != nil {
+		return 0, false, fmt.Errorf("recall: last run: %w", err)
+	}
+	if seconds == nil {
+		return 0, false, nil
+	}
+	return time.Duration(*seconds * float64(time.Second)), true, nil
+}
+
+// LastStratum is the one of strata that was measured last, "" if none was. A row
+// in the future, after the database's clock was set back, does not count: it
+// would name the same stratum at every start until the clock comes to it.
+func LastStratum(ctx context.Context, pool *pgxpool.Pool, strata ...string) (string, error) {
+	var last *string
+	if err := pool.QueryRow(ctx,
+		`SELECT (SELECT stratum FROM context_recall_runs
+		          WHERE stratum = ANY($1) AND ran_at <= clock_timestamp()
+		          ORDER BY ran_at DESC LIMIT 1)`, strata).Scan(&last); err != nil {
+		return "", fmt.Errorf("recall: last stratum: %w", err)
+	}
+	if last == nil {
+		return "", nil
+	}
+	return *last, nil
 }
 
 // LatestByStratum returns the newest row per (stratum, scope, k), newest

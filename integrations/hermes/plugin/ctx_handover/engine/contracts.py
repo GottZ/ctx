@@ -40,6 +40,11 @@ from .model import (
     SessionRef,
 )
 
+OWNER_DIED = "janitor_owner_died"
+"""``start_release``: the janitor's reason, for a source whose conductor is gone. A hold that has an owner again by the
+time the operation runs stays as it is, and the operation fails (a later release runs again). Not the ``owner_died``
+with which a conductor that took over a dead one's job aborts it: that one is the owner, and means it."""
+
 
 @runtime_checkable
 class Reporter(Protocol):

@@ -23,6 +23,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -91,6 +92,74 @@ func TestWebhookInboxW13_Debounce_Integration(t *testing.T) {
 	// A second drain with no pending rows fires nothing.
 	if again, err := DrainWebhookInbox(ctx, pool, 500, ft.fn); err != nil || again != 0 {
 		t.Fatalf("empty re-drain: triggered=%d err=%v, want 0 nil", again, err)
+	}
+}
+
+// The deliveries of a project whose last sync failed wait for its backoff and
+// then start one sync together, and those of another project do not wait for
+// them (issue #509).
+func TestWebhookInboxWaitsForTheBackoff_Integration(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	limited, other := inboxProvision(t, pool, "w13lim"), inboxProvision(t, pool, "w13oth")
+	backoff := func(in string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE context_projects SET backoff_until = now() + $2::interval WHERE id = $1::uuid`, limited.ID, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliver := func(p *store.ProjectRow, id string) {
+		t.Helper()
+		if _, err := store.InsertWebhookEvent(ctx, pool, p.ID, id, "issues", json.RawMessage(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ft := &fakeTrigger{}
+	drain := func() {
+		t.Helper()
+		if _, err := DrainWebhookInbox(ctx, pool, 2, ft.fn); err != nil { // a batch the waiting ones fill
+			t.Fatal(err)
+		}
+	}
+	backoff("30 minutes")
+	for _, id := range []string{"a", "b", "c"} {
+		deliver(limited, id)
+		drain()
+	}
+	deliver(other, "d")
+	drain()
+	if ft.hits[limited.ID] != 0 || ft.hits[other.ID] != 1 {
+		t.Errorf("during the backoff: %d syncs of the project in it and %d of the other, want 0 and 1", ft.hits[limited.ID], ft.hits[other.ID])
+	}
+	backoff("-1 second")
+	if _, err := DrainWebhookInbox(ctx, pool, 500, ft.fn); err != nil {
+		t.Fatal(err)
+	}
+	if ft.hits[limited.ID] != 1 {
+		t.Errorf("after the backoff: %d syncs for the three deliveries, want 1", ft.hits[limited.ID])
+	}
+
+	// Another forge and another token end the backoff: what failed is mended.
+	for i, mend := range []func() error{
+		func() error {
+			_, _, err := store.UpdateProject(ctx, pool, limited.ID, nil, json.RawMessage(`{"kind":"github","owner":"w13lim","repo":"other"}`), "")
+			return err
+		},
+		func() error {
+			return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return store.SetProjectToken(ctx, tx, limited.ID, "forge.token.x") })
+		},
+	} {
+		backoff("30 minutes")
+		deliver(limited, "mended-"+string(rune('a'+i)))
+		drain()
+		if err := mend(); err != nil {
+			t.Fatal(err)
+		}
+		before := ft.hits[limited.ID]
+		drain()
+		if before != i+1 || ft.hits[limited.ID] != i+2 {
+			t.Errorf("mended %d: %d syncs before and %d after it, want %d and %d", i, before, ft.hits[limited.ID], i+1, i+2)
+		}
 	}
 }
 

@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional
 
 from .. import hermes_api, manage
 from ..managed.apply import Refused, Report
-from ..managed.ledger import LedgerError
+from ..managed.ledger import LedgerError, LedgerNotSaved
 from ..managed.restricted import ProfileCheck
 from ..store.file import StoreError
 from ..store.schema import GENERAL_PROFILE_KEY, SchemaError
@@ -34,6 +34,7 @@ MEMBER_PROFILE_ENTRIES = ("platform_toolsets.discord: [ctx_discord_policy, no_mc
                           "terminal.cwd: the profile's own empty folder ctx_discord_policy/workspace",
                           "memory.memory_enabled: false", "memory.user_profile_enabled: false",
                           "display.credits_notices: false", "plugins.auto_apply: false",
+                          "session_search.allow_cross_profile: false (where Hermes has the setting)",
                           "skills.disabled: every skill of the profile",
                           "skills.platform_disabled.discord: every skill of the profile",
                           "agent.disabled_toolsets: every toolset Hermes could add but the plugin's",
@@ -50,6 +51,10 @@ def problem_text(exc: BaseException) -> str:
         text = f"Hermes' configuration can't be read or written: {exc}"
     elif isinstance(exc, StoreError):
         text = f"the policy file can't be written: {exc}"
+    elif isinstance(exc, LedgerNotSaved):
+        text = (f"the plugin's record of what it wrote into Hermes' configuration (managed.json in its plugin-data "
+                f"directory on the host) {exc.reason}. Next step: the operator fixes that on the host (a full disk?), "
+                "then the action is run again")
     elif isinstance(exc, LedgerError):
         text = (f"the plugin's record of what it wrote into Hermes' configuration (managed.json in its plugin-data "
                 f"directory on the host) {exc.reason}, so nothing is changed. Next step: the operator restores it "

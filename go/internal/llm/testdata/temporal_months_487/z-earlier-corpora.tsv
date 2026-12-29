@@ -1,0 +1,291 @@
+# Holdout of the bare month (issue #487), z-earlier-corpora: every question of the earlier corpora that names a month and that no rule answered, asked on 2026-11-22, with the earlier review's expectation where it wrote one; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+z-001	2026-11-22	G	What changed since the March release?	NONE	NIL
+z-002	2026-11-22	G	What changed since the May update?	NONE	NIL
+z-003	2026-11-22	G	Did it work until the May release?	NONE	NIL
+z-004	2026-11-22	F	Was erwartet uns im März?	W:2027-03-01..2027-03-31	NIL
+z-005	2026-11-22	F	Was steht im Mai an?	W:2027-05-01..2027-05-31	NIL
+z-006	2026-11-22	G	Was kostet der Server im März?	W:2027-03-01..2027-03-31 | NONE	NIL
+z-007	2026-11-22	F	Was ändert sich im Juni?	W:2027-06-01..2027-06-30	NIL
+z-008	2026-11-22	F	Was geschah im Mai?	W:2026-05-01..2026-05-31	NIL
+z-009	2026-11-22	F	Was passierte im Juni?	W:2026-06-01..2026-06-30	NIL
+z-010	2026-11-22	F	Was lief im Februar?	W:2026-02-01..2026-02-28	NIL
+z-011	2026-11-22	F	Was war im März?	W:2026-03-01..2026-03-31	NIL
+z-012	2026-11-22	F	Was hat sich im März geändert?	W:2026-03-01..2026-03-31	NIL
+z-013	2026-11-22	F	Was haben wir im Mai veröffentlicht?	W:2026-05-01..2026-05-31	NIL
+z-014	2026-11-22	F	Was steht im Mai an, und was im Juni?	W:2027-05-01..2027-05-31;W:2027-06-01..2027-06-30	NIL
+z-015	2026-11-22	F	Was ist im Juni?	W:2027-06-01..2027-06-30	NIL
+z-016	2026-11-22	F	Was ist im Dezember geplant?	W:2026-12-01..2026-12-31	NIL
+z-017	2026-11-22	F	Was kommt im Januar?	W:2027-01-01..2027-01-31	NIL
+z-018	2026-11-22	F	Was gilt im März?	W:2027-03-01..2027-03-31	NIL
+z-019	2026-11-22	F	Was haben wir im Juni vor?	W:2027-06-01..2027-06-30	NIL
+z-020	2026-11-22	F	Was hatten wir im Juni vor?	W:2026-06-01..2026-06-30	NIL
+z-021	2026-11-22	F	Was ist im Oktober passiert?	W:2026-10-01..2026-10-31	NIL
+z-022	2026-11-22	F	Welche Releases gab es im September?	W:2026-09-01..2026-09-30	NIL
+z-023	2026-11-22	F	Was hatten wir im Dezember entschieden?	W:2025-12-01..2025-12-31	NIL
+z-024	2026-11-22	F	Was wurde im Dezember beschlossen?	W:2025-12-01..2025-12-31	NIL
+z-025	2026-11-22	F	Welche Server sind im Juli ausgefallen?	W:2026-07-01..2026-07-31	NIL
+z-026	2026-11-22	F	Weißt du noch, was wir im August besprochen hatten?	W:2026-08-01..2026-08-31	NIL
+z-027	2026-11-22	F	Wer verstand im Oktober noch die Retry-Logik?	W:2026-10-01..2026-10-31	NIL
+z-028	2026-11-22	F	Wir schrieben im Juni einen Migrationsplan, wo liegt der?	W:2026-06-01..2026-06-30	NIL
+z-029	2026-11-22	F	Welche Entscheidung fiel im März zum Schema?	W:2026-03-01..2026-03-31	NIL
+z-030	2026-11-22	F	Welche Migrationen hatten wir im Februar zurückgerollt?	W:2026-02-01..2026-02-28	NIL
+z-031	2026-11-22	F	Wurde im Mai das Embedding-Modell gewechselt?	W:2026-05-01..2026-05-31	NIL
+z-032	2026-11-22	F	Wurden im April die Keys rotiert?	W:2026-04-01..2026-04-30	NIL
+z-033	2026-11-22	F	Was haben wir im Januar migriert?	W:2026-01-01..2026-01-31	NIL
+z-034	2026-11-22	F	Was ist im Dezember schiefgelaufen?	W:2025-12-01..2025-12-31	NIL
+z-035	2026-11-22	F	Was ging im Dezember live?	W:2025-12-01..2025-12-31	NIL
+z-036	2026-11-22	F	Welche Features sind im Dezember released worden?	W:2025-12-01..2025-12-31	NIL
+z-037	2026-11-22	F	Was gab's im Oktober Neues?	W:2026-10-01..2026-10-31	NIL
+z-038	2026-11-22	F	Was wird im Dezember released?	W:2026-12-01..2026-12-31	NIL
+z-039	2026-11-22	F	Welche Migrationen werden im Januar eingespielt?	W:2027-01-01..2027-01-31	NIL
+z-040	2026-11-22	F	Was haben wir im Dezember vor?	W:2026-12-01..2026-12-31	NIL
+z-041	2026-11-22	G	Was haben wir für März geplant?	W:2027-03-01..2027-03-31 | NONE	NIL
+z-042	2026-11-22	F	Was ist für März geplant?	W:2027-03-01..2027-03-31	NIL
+z-043	2026-11-22	F	Ist das Upgrade für Februar geplant?	W:2027-02-01..2027-02-28	NIL
+z-044	2026-11-22	F	Sollen wir im April auf PG 19 gehen?	W:2027-04-01..2027-04-30	NIL
+z-045	2026-11-22	F	Werden wir im Mai die Lizenz verlängern?	W:2027-05-01..2027-05-31	NIL
+z-046	2026-11-22	F	Wir wollen im Juni refactoren, was muss vorher passieren?	W:2027-06-01..2027-06-30	NIL
+z-047	2026-11-22	F	Was kommt im Dezember auf uns zu?	W:2026-12-01..2026-12-31	NIL
+z-048	2026-11-22	F	Was ist im Januar fällig?	W:2027-01-01..2027-01-31	NIL
+z-049	2026-11-22	F	Welche Zertifikate laufen im Februar ab?	W:2027-02-01..2027-02-28	NIL
+z-050	2026-11-22	F	Welche Lizenzen laufen im Dezember aus?	W:2026-12-01..2026-12-31	NIL
+z-051	2026-11-22	F	Was steht im Oktober an?	W:2027-10-01..2027-10-31	NIL
+z-052	2026-11-22	F	Was werden wir im April angehen?	W:2027-04-01..2027-04-30	NIL
+z-053	2026-11-22	F	Wann wird im Mai das Audit durchgeführt?	W:2027-05-01..2027-05-31	NIL
+z-054	2026-11-22	F	Wer hat im Dezember Bereitschaft?	W:2026-12-01..2026-12-31	NIL
+z-055	2026-11-22	F	Welche Deadlines liegen im Januar?	W:2027-01-01..2027-01-31	NIL
+z-056	2026-11-22	F	What happened in October?	W:2026-10-01..2026-10-31	NIL
+z-057	2026-11-22	F	Which releases shipped in September?	W:2026-09-01..2026-09-30	NIL
+z-058	2026-11-22	F	What had we decided in December?	W:2025-12-01..2025-12-31	NIL
+z-059	2026-11-22	F	What was decided in December?	W:2025-12-01..2025-12-31	NIL
+z-060	2026-11-22	F	Which servers went down in July?	W:2026-07-01..2026-07-31	NIL
+z-061	2026-11-22	F	Was latency high in August?	W:2026-08-01..2026-08-31	NIL
+z-062	2026-11-22	F	Was retrieval broken in June?	W:2026-06-01..2026-06-30	NIL
+z-063	2026-11-22	F	Was rollback needed in March?	W:2026-03-01..2026-03-31	NIL
+z-064	2026-11-22	F	Tell me what we shipped in May.	W:2026-05-01..2026-05-31	NIL
+z-065	2026-11-22	F	Do you remember what we discussed in April?	W:2026-04-01..2026-04-30	NIL
+z-066	2026-11-22	F	Did we upgrade Postgres in February?	W:2026-02-01..2026-02-28	NIL
+z-067	2026-11-22	F	What changed in January?	W:2026-01-01..2026-01-31	NIL
+z-068	2026-11-22	F	What broke in December?	W:2025-12-01..2025-12-31	NIL
+z-069	2026-11-22	F	What went live in December?	W:2025-12-01..2025-12-31	NIL
+z-070	2026-11-22	F	Which features were released in December?	W:2025-12-01..2025-12-31	NIL
+z-071	2026-11-22	F	Were there any incidents in October?	W:2026-10-01..2026-10-31	NIL
+z-072	2026-11-22	F	Was there a release in September?	W:2026-09-01..2026-09-30	NIL
+z-073	2026-11-22	F	What are we doing in December?	W:2026-12-01..2026-12-31	NIL
+z-074	2026-11-22	F	What will we migrate in January?	W:2027-01-01..2027-01-31	NIL
+z-075	2026-11-22	F	Which certificates expire in February?	W:2027-02-01..2027-02-28	NIL
+z-076	2026-11-22	F	What is planned for March?	W:2027-03-01..2027-03-31	NIL
+z-077	2026-11-22	F	Is the upgrade scheduled for April?	W:2027-04-01..2027-04-30	NIL
+z-078	2026-11-22	F	Are we going to upgrade in May?	W:2027-05-01..2027-05-31	NIL
+z-079	2026-11-22	F	We want to refactor in June, what needs to happen first?	W:2027-06-01..2027-06-30	NIL
+z-080	2026-11-22	F	What's coming up in December?	W:2026-12-01..2026-12-31	NIL
+z-081	2026-11-22	F	What's due in January?	W:2027-01-01..2027-01-31	NIL
+z-082	2026-11-22	F	Which licenses run out in December?	W:2026-12-01..2026-12-31	NIL
+z-083	2026-11-22	F	What's on the agenda for October?	W:2027-10-01..2027-10-31	NIL
+z-084	2026-11-22	F	What awaits us in March?	W:2027-03-01..2027-03-31	NIL
+z-085	2026-11-22	F	What will we tackle in April?	W:2027-04-01..2027-04-30	NIL
+z-086	2026-11-22	F	When is the audit in May?	W:2027-05-01..2027-05-31	NIL
+z-087	2026-11-22	F	Who has on-call duty in December?	W:2026-12-01..2026-12-31	NIL
+z-088	2026-11-22	F	Which deadlines fall in January?	W:2027-01-01..2027-01-31	NIL
+z-089	2026-11-22	F	Are we shipping in February?	W:2027-02-01..2027-02-28	NIL
+z-090	2026-11-22	F	welche commits wurden im october gepusht	W:2026-10-01..2026-10-31	NIL
+z-091	2026-11-22	F	Was haben wir im December released?	W:2025-12-01..2025-12-31	NIL
+z-092	2026-11-22	F	Was hatten wir im August gerollbackt?	W:2026-08-01..2026-08-31	NIL
+z-093	2026-11-22	F	Wer hat im September das Schema gedroppt?	W:2026-09-01..2026-09-30	NIL
+z-094	2026-11-22	F	Haben wir im Juli die API gebreakt?	W:2026-07-01..2026-07-31	NIL
+z-095	2026-11-22	F	Was wurde im Mai gedeprecated?	W:2026-05-01..2026-05-31	NIL
+z-096	2026-11-22	F	welche features sind im juni gelauncht worden	W:2026-06-01..2026-06-30	NIL
+z-097	2026-11-22	F	Welche Embeddings wurden im März recomputed?	W:2026-03-01..2026-03-31	NIL
+z-098	2026-11-22	F	Wann haben wir im Februar released?	W:2026-02-01..2026-02-28	NIL
+z-099	2026-11-22	F	Was steht im December an?	W:2026-12-01..2026-12-31	NIL
+z-100	2026-11-22	F	Wann wird im January migriert?	W:2027-01-01..2027-01-31	NIL
+z-101	2026-11-22	F	Was shippen wir im März?	W:2027-03-01..2027-03-31	NIL
+z-102	2026-11-22	F	Wir wollen im April das Embedding upgraden, was blockt?	W:2027-04-01..2027-04-30	NIL
+z-103	2026-11-22	G	Werden wir im Mai auf Go 1.27 bumpen?	W:2027-05-01..2027-05-31 | NONE	NIL
+z-104	2026-11-22	F	Wann releasen wir im Februar?	W:2027-02-01..2027-02-28	NIL
+z-105	2026-11-22	G	May I delete the old embeddings?	NONE	NIL
+z-106	2026-11-22	G	The migration may fail on large tables - how do we guard against that?	NONE	NIL
+z-107	2026-11-22	G	It may be a race condition, how do I debug that?	NONE	NIL
+z-108	2026-11-22	G	How do I march through all blocks in a category?	NONE	NIL
+z-109	2026-11-22	G	Was meint August mit Dream-Modus?	NONE	NIL
+z-110	2026-11-22	G	Is there a may-flag for optional fields?	NONE	NIL
+z-111	2026-11-22	F	What was im Februar los?	W:2026-02-01..2026-02-28	NIL
+z-112	2026-11-22	G	Requests since 2024 may time out	NONE	NIL
+z-113	2026-11-22	F	Was ist im Mai schiefgelaufen?	W:2026-05-01..2026-05-31	NIL
+z-114	2026-11-22	G	Was lief zwischen 2024 und März 2025?	NONE	NIL
+z-115	2026-11-22	G	Was kam nach 2025 Oktober?	NONE	NIL
+z-116	2026-11-22	F	was geschah im Mai	W:2026-05-01..2026-05-31	NIL
+z-117	2026-11-22	F	was war im März	W:2026-03-01..2026-03-31	NIL
+z-118	2026-11-22	F	reviews im April	W:2026-04-01..2026-04-30	NIL
+z-119	2026-11-22	F	was passierte im Juni	W:2026-06-01..2026-06-30	NIL
+z-120	2026-11-22	F	was lief im Februar	W:2026-02-01..2026-02-28	NIL
+z-121	2026-11-22	G	Was haben wir am 15. März besprochen?	NONE	NIL
+z-122	2026-11-22	G	Was lief zwischen Juni 2024 und 2026?	NONE	NIL
+z-123	2026-11-22	F	Welche Releases sind im März erschienen?	W:2026-03-01..2026-03-31	NIL
+z-124	2026-11-22	F	Was ist im März schiefgelaufen?	W:2026-03-01..2026-03-31	NIL
+z-125	2026-11-22	F	Was fehlte im März?	W:2026-03-01..2026-03-31	NIL
+z-126	2026-11-22	F	Was änderte sich im März?	W:2026-03-01..2026-03-31	NIL
+z-127	2026-11-22	F	Was hatten wir im März entschieden?	W:2026-03-01..2026-03-31	NIL
+z-128	2026-11-22	F	Was ging im Oktober schief?	W:2026-10-01..2026-10-31	NIL
+z-129	2026-11-22	F	Was kam im September raus?	W:2026-09-01..2026-09-30	NIL
+z-130	2026-11-22	F	Was war im August mit dem Backup?	W:2026-08-01..2026-08-31	NIL
+z-131	2026-11-22	F	Was wurde im Juli repariert?	W:2026-07-01..2026-07-31	NIL
+z-132	2026-11-22	F	Welche Tickets wurden im Januar geschlossen?	W:2026-01-01..2026-01-31	NIL
+z-133	2026-11-22	F	Was brachte das Update im Februar?	W:2026-02-01..2026-02-28	NIL
+z-134	2026-11-22	F	Was stand im Juni im Changelog?	W:2026-06-01..2026-06-30	NIL
+z-135	2026-11-22	F	Was wussten wir im April über das Speicherleck?	W:2026-04-01..2026-04-30	NIL
+z-136	2026-11-22	F	Wurde im Mai schon auf PG18 migriert?	W:2026-05-01..2026-05-31	NIL
+z-137	2026-11-22	F	Im Oktober hatte der Dream noch eine andere Schwelle, oder?	W:2026-10-01..2026-10-31	NIL
+z-138	2026-11-22	F	Was hatte Damien im September vorgeschlagen?	W:2026-09-01..2026-09-30	NIL
+z-139	2026-11-22	F	Was ist im Dezember aufgefallen?	W:2025-12-01..2025-12-31	NIL
+z-140	2026-11-22	F	Was gab's im Januar für Releases?	W:2026-01-01..2026-01-31	NIL
+z-141	2026-11-22	F	Wann wurde im März das Embedding getauscht	W:2026-03-01..2026-03-31	NIL
+z-142	2026-11-22	G	Was wurde zwischen März und Mai alles umgebaut?	W:2026-03-01..2026-05-31 | NONE	NIL
+z-143	2026-11-22	F	Was bewirkte der Patch im August?	W:2026-08-01..2026-08-31	NIL
+z-144	2026-11-22	F	Hatten wir im Juli nicht schon mal das Problem?	W:2026-07-01..2026-07-31	NIL
+z-145	2026-11-22	F	Im Dezember wurden die Backups verschlüsselt, oder?	W:2025-12-01..2025-12-31	NIL
+z-146	2026-11-22	F	Welche Blöcke wurden im Oktober archiviert?	W:2026-10-01..2026-10-31	NIL
+z-147	2026-11-22	F	Was werden wir im Dezember veröffentlichen?	W:2026-12-01..2026-12-31	NIL
+z-148	2026-11-22	G	Könnten wir im Januar auf Go 1.26 gehen?	W:2027-01-01..2027-01-31 | NONE	NIL
+z-149	2026-11-22	F	Was kommt im Februar?	W:2027-02-01..2027-02-28	NIL
+z-150	2026-11-22	F	Wird das Upgrade im Januar eingespielt?	W:2027-01-01..2027-01-31	NIL
+z-151	2026-11-22	F	Gibt es im März eine neue Version?	W:2027-03-01..2027-03-31	NIL
+z-152	2026-11-22	F	Was ist im April fällig?	W:2027-04-01..2027-04-30	NIL
+z-153	2026-11-22	F	Was liegt im Dezember an?	W:2026-12-01..2026-12-31	NIL
+z-154	2026-11-22	F	Was sollten wir im Januar priorisieren?	W:2027-01-01..2027-01-31	NIL
+z-155	2026-11-22	G	Könnte man den Umzug auf Februar legen?	W:2027-02-01..2027-02-28 | NONE	NIL
+z-156	2026-11-22	F	Was ist der Plan für Dezember?	W:2026-12-01..2026-12-31	NIL
+z-157	2026-11-22	F	Wie viel RAM brauchen wir im Januar?	W:2027-01-01..2027-01-31	NIL
+z-158	2026-11-22	F	Wird im Dezember noch was zusammengeführt?	W:2026-12-01..2026-12-31	NIL
+z-159	2026-11-22	F	Ist für Juni ein Hardware-Upgrade vorgesehen?	W:2027-06-01..2027-06-30	NIL
+z-160	2026-11-22	F	wann kommt das update im märz	W:2027-03-01..2027-03-31	NIL
+z-161	2026-11-22	F	Which migrations ran in March?	W:2026-03-01..2026-03-31	NIL
+z-162	2026-11-22	G	What had we planned for October before the outage?	W:2026-10-01..2026-10-31 | NONE	NIL
+z-163	2026-11-22	F	What have we shipped in September?	W:2026-09-01..2026-09-30	NIL
+z-164	2026-11-22	F	What changed in August?	W:2026-08-01..2026-08-31	NIL
+z-165	2026-11-22	F	When we upgraded in July, what broke?	W:2026-07-01..2026-07-31	NIL
+z-166	2026-11-22	F	What did we learn in June?	W:2026-06-01..2026-06-30	NIL
+z-167	2026-11-22	F	Which tickets got closed in January?	W:2026-01-01..2026-01-31	NIL
+z-168	2026-11-22	F	What went wrong in December?	W:2025-12-01..2025-12-31	NIL
+z-169	2026-11-22	F	What was released in February?	W:2026-02-01..2026-02-28	NIL
+z-170	2026-11-22	F	What were the results of the bench in October?	W:2026-10-01..2026-10-31	NIL
+z-171	2026-11-22	G	What was decided between March and May?	W:2026-03-01..2026-05-31 | NONE	NIL
+z-172	2026-11-22	F	which version did we run in april	W:2026-04-01..2026-04-30	NIL
+z-173	2026-11-22	F	What issues were opened in November?	W:2026-11-01..2026-11-30	NIL
+z-174	2026-11-22	F	Didn't we already rotate keys in May?	W:2026-05-01..2026-05-31	NIL
+z-175	2026-11-22	F	We'd switched embedders in March, right?	W:2026-03-01..2026-03-31	NIL
+z-176	2026-11-22	F	Are we going to migrate in December?	W:2026-12-01..2026-12-31	NIL
+z-177	2026-11-22	F	What's coming in March?	W:2027-03-01..2027-03-31	NIL
+z-178	2026-11-22	F	Will the keys be rotated in January?	W:2027-01-01..2027-01-31	NIL
+z-179	2026-11-22	F	What's due in February?	W:2027-02-01..2027-02-28	NIL
+z-180	2026-11-22	F	What's the plan for December?	W:2026-12-01..2026-12-31	NIL
+z-181	2026-11-22	F	Will there be a release in January?	W:2027-01-01..2027-01-31	NIL
+z-182	2026-11-22	G	Could we move the upgrade to March?	W:2027-03-01..2027-03-31 | NONE	NIL
+z-183	2026-11-22	F	what's happening in april	W:2027-04-01..2027-04-30	NIL
+z-184	2026-11-22	F	Will the old API be removed in June?	W:2027-06-01..2027-06-30	NIL
+z-185	2026-11-22	F	Must the cert be renewed in December?	W:2026-12-01..2026-12-31	NIL
+z-186	2026-11-22	F	Can we expect the fix in February?	W:2027-02-01..2027-02-28	NIL
+z-187	2026-11-22	F	Haben wir im Oktober das Schema gerefactored?	W:2026-10-01..2026-10-31	NIL
+z-188	2026-11-22	F	Welche Branches wurden im September gelöscht und welche gerebased?	W:2026-09-01..2026-09-30	NIL
+z-189	2026-11-22	F	Wurde im März das Model gefinetuned?	W:2026-03-01..2026-03-31	NIL
+z-190	2026-11-22	F	Was wird im Dezember gesunsettet?	W:2026-12-01..2026-12-31	NIL
+z-191	2026-11-22	F	Wer hat im August den Key geleakt?	W:2026-08-01..2026-08-31	NIL
+z-192	2026-11-22	F	Wann haben wir im Juli auf qwen gewitcht?	W:2026-07-01..2026-07-31	NIL
+z-193	2026-11-22	F	Wir sollten im Januar das Monitoring aufsetzen und alerts tunen	W:2027-01-01..2027-01-31	NIL
+z-194	2026-11-22	F	Haben wir im Juni das Caching getuned?	W:2026-06-01..2026-06-30	NIL
+z-195	2026-11-22	F	Wer hat im Mai das Dashboard gebuildet?	W:2026-05-01..2026-05-31	NIL
+z-196	2026-11-22	F	Werden wir im März auf die neue API migraten?	W:2027-03-01..2027-03-31	NIL
+z-197	2026-11-22	F	Was haben wir im April gebencht?	W:2026-04-01..2026-04-30	NIL
+z-198	2026-11-22	F	Haben wir im Januar die Certs renewed?	W:2026-01-01..2026-01-31	NIL
+z-199	2026-11-22	F	Wird im Februar gesharded?	W:2027-02-01..2027-02-28	NIL
+z-200	2026-11-22	G	Was haben wir im März 2024 entschieden?	W:2024-03-01..2024-03-31 | NONE	NIL
+z-201	2026-11-22	G	What happened in December 2025?	W:2025-12-01..2025-12-31 | NONE	NIL
+z-202	2026-11-22	G	May I use the admin key from CI?	NONE	NIL
+z-203	2026-11-22	G	What does Project March cover?	NONE	NIL
+z-204	2026-11-22	G	Welcher Branch ist der August-Release-Branch?	NONE	NIL
+z-205	2026-11-22	G	How do I march the iterator forward in Go?	NONE	NIL
+z-206	2026-11-22	G	Wie konfiguriere ich den March-Exporter?	NONE	NIL
+z-207	2026-11-22	G	Was ist das April-Flag in der Config?	NONE	NIL
+z-208	2026-11-22	G	may the scheduler run two dreams in parallel	NONE	NIL
+z-209	2026-11-22	G	Was hat Jan Mai im Review angemerkt?	NONE	NIL
+z-210	2026-11-22	F	Im März haben wir den Embedder getauscht – was planen wir für Juni?	W:2026-03-01..2026-03-31;W:2027-06-01..2027-06-30	NIL
+z-211	2026-11-22	F	Was lief im Oktober schief und was ist für Dezember geplant?	W:2026-10-01..2026-10-31;W:2026-12-01..2026-12-31	NIL
+z-212	2026-11-22	F	In August we migrated, in January we will upgrade again	W:2026-08-01..2026-08-31;W:2027-01-01..2027-01-31	NIL
+z-213	2026-11-22	F	Was hatten wir im September vor und was haben wir im Oktober tatsächlich gemacht?	W:2026-09-01..2026-09-30;W:2026-10-01..2026-10-31	NIL
+z-214	2026-11-22	G	Was wurde am 3. November entschieden und was steht am 4. Dezember an?	D:2026-11-03;D:2026-12-04 | NONE	NIL
+z-215	2026-11-22	G	Welche Releases gab es im März 2024, und welche kommen im März?	W:2024-03-01..2024-03-31;W:2027-03-01..2027-03-31 | NONE	NIL
+z-216	2026-11-22	F	Haben wir im Mai gebencht und benchen wir im Februar wieder?	W:2026-05-01..2026-05-31;W:2027-02-01..2027-02-28	NIL
+z-217	2026-11-22	F	Was haben wir im November gemacht und was machen wir im Dezember?	W:2026-11-01..2026-11-30;W:2026-12-01..2026-12-31	NIL
+z-218	2026-11-22	F	Was war im Januar und was wird im Januar?	W:2026-01-01..2026-01-31;W:2027-01-01..2027-01-31	NIL
+z-219	2026-11-22	F	What did we decide in October and what will we decide in December?	W:2026-10-01..2026-10-31;W:2026-12-01..2026-12-31	NIL
+z-220	2026-11-22	G	Was wurde 2023 eingeführt und was wird im März abgeschafft?	W:2023-01-01..2023-12-31;W:2027-03-01..2027-03-31 | NONE	NIL
+z-221	2026-11-22	G	Was lief zwischen März und Mai, was läuft zwischen Januar und März?	W:2026-03-01..2026-05-31;W:2027-01-01..2027-03-31 | NONE	NIL
+z-222	2026-11-22	F	Wir haben im Juni angefangen und wollen im Februar fertig sein	W:2026-06-01..2026-06-30;W:2027-02-01..2027-02-28	NIL
+z-223	2026-11-22	G	Nach Mai fragen?	NONE	NIL
+z-224	2026-11-22	G	after may I ask what's new	NONE	NIL
+z-225	2026-11-22	G	Before March madness starts	NONE	NIL
+z-226	2026-11-22	G	Was wurde im März 2024 geändert?	NONE	NIL
+z-227	2026-11-22	F	What did we ship in August and September?	W:2026-08-01..2026-08-31;W:2026-09-01..2026-09-30 | W:2026-08-01..2026-09-30	NIL
+z-228	2026-11-22	G	Welche Bugs gab es im Oktober 2025 und welche gibt es jetzt?	W:2025-10-01..2025-10-31 | W:2025-10-01..2025-10-31;D:2026-11-22 | NONE	NIL
+z-229	2026-11-22	G	Was steht in der May-Studie zu Embeddings?	NONE	NIL
+z-230	2026-11-22	G	Hat August Müller die Migration reviewt?	NONE	NIL
+z-231	2026-11-22	G	Wo ist das Dokument von Frau März?	NONE	NIL
+z-232	2026-11-22	F	Was hat Frau Mai im Mai präsentiert?	W:2026-05-01..2026-05-31	NIL
+z-233	2026-11-22	G	Ask August Müller about the migration	NONE	NIL
+z-234	2026-11-22	G	Did April Jones approve the PR?	NONE	NIL
+z-235	2026-11-22	G	What did June Carter write in the RFC?	NONE	NIL
+z-236	2026-11-22	F	Im August gab es drei Ausfälle	W:2026-08-01..2026-08-31	NIL
+z-237	2026-11-22	F	Was war im Mai mit dem Cluster?	W:2026-05-01..2026-05-31	NIL
+z-238	2026-11-22	F	Wann kommt Herr Müller im August wieder?	W:2027-08-01..2027-08-31	NIL
+z-239	2026-11-22	G	Did August bring any outages?	NONE | W:2026-08-01..2026-08-31	NIL
+z-240	2026-11-22	G	Was passierte am 10. und 12. März 2026?	NONE	NIL
+z-241	2026-11-22	G	Mai Tai Rezept?	NONE	NIL
+z-242	2026-11-22	G	How does the April Tag release naming work?	NONE	NIL
+z-243	2026-11-22	F	In May we had three outages	W:2026-05-01..2026-05-31	NIL
+z-244	2026-11-22	F	What happened in August?	W:2026-08-01..2026-08-31	NIL
+z-245	2026-11-22	G	Was war am 15. März?	NONE	NIL
+z-246	2026-11-22	G	Was ist am 3. Dezember geplant?	NONE	NIL
+z-247	2026-11-22	G	What happened on May 1st?	NONE	NIL
+z-248	2026-11-22	G	Was ist am 15. Januar geplant?	NONE	NIL
+z-249	2026-11-22	G	Was ist im März 2026 passiert?	NONE	NIL
+z-250	2026-11-22	F	What did we ship in October?	W:2026-10-01..2026-10-31	NIL
+z-251	2026-11-22	F	Was ist im Dezember passiert?	W:2025-12-01..2025-12-31	NIL
+z-252	2026-11-22	G	May I ask how the API rate limit works?	NONE	NIL
+z-253	2026-11-22	G	Who is Theresa May?	NONE	NIL
+z-254	2026-11-22	G	How do armies march in formation?	NONE	NIL
+z-255	2026-11-22	G	Who is Brian May?	NONE	NIL
+z-256	2026-11-22	G	Which features may break the build?	NONE	NIL
+z-257	2026-11-22	G	How do I march through the list in Python?	NONE	NIL
+z-258	2026-11-22	G	Wie spielt man March Madness Brackets?	NONE	NIL
+z-259	2026-11-22	G	Neujahrsempfang am 2. Januar?	NONE	NIL
+z-260	2026-11-22	F	im März	W:2026-03-01..2026-03-31	NIL
+z-261	2026-11-22	G	Ab Mai lief es besser	NONE	NIL
+z-262	2026-11-22	G	Teams until 2024 march on	NONE	NIL
+z-263	2026-11-22	G	Anfang März	NONE	NIL
+z-264	2026-11-22	G	Mitte April	NONE	NIL
+z-265	2026-11-22	G	Ende Februar	NONE	NIL
+z-266	2026-11-22	G	Ende März	NONE	NIL
+z-267	2026-11-22	G	Anfang Januar	NONE	NIL
+z-268	2026-11-22	G	Beginn Juni	NONE	NIL
+z-269	2026-11-22	G	August 2024	NONE	NIL
+z-270	2026-11-22	G	März 2025	NONE	NIL
+z-271	2026-11-22	G	January 2026	NONE	NIL
+z-272	2026-11-22	G	Dezember 2030	NONE	NIL
+z-273	2026-11-22	G	Ende März 2025	NONE	NIL
+z-274	2026-11-22	G	Anfang Januar 2024	NONE	NIL
+z-275	2026-11-22	G	Mitte Juni 2025	NONE	NIL
+z-276	2026-11-22	F	im März war es kalt	W:2026-03-01..2026-03-31	NIL
+z-277	2026-11-22	G	am 15. März 2024	NONE	NIL
+z-278	2026-11-22	G	März 2015	NONE	NIL
+z-279	2026-11-22	G	im März 2024	NONE	NIL
+z-280	2026-11-22	G	in March 2024	NONE	NIL
+z-281	2026-11-22	G	was war Ende März 2025	NONE	NIL
+z-282	2026-11-22	G	// März 2024	NONE	NIL
+z-283	2026-11-22	G	Was muss vor März erledigt sein?	NONE	NIL
+z-284	2026-11-22	G	zwischen 2024 und März 2026	NONE	NIL
+z-285	2026-11-22	G	zwischen März 2024 und Mai 2024	NONE	NIL
+z-286	2026-11-22	G	Was muss vor März erledigt werden?	NONE	NIL
+z-287	2026-11-22	G	What is due before March?	NONE	NIL
+z-288	2026-11-22	G	Was hat Tom nach August gesagt?	NONE	NIL

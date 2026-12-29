@@ -125,7 +125,9 @@ class CtxServerDouble:
         rows = [
             {"id": b["id"], "title": b["title"], "category": b["category"], "type": "checkpoint", "untrusted": True}
             for b in self.blocks.values()
-            if args["query"] in b["title"] and tags <= set(b["tags"])
+            if args.get("title", b["title"]) == b["title"]
+            and args.get("query", "") in b["title"]
+            and tags <= set(b["tags"])
         ]
         return {"result": json.dumps(rows[: int(args.get("limit") or 10)])}
 

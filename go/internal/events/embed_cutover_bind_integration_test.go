@@ -20,11 +20,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvec "github.com/pgvector/pgvector-go"
@@ -327,23 +329,23 @@ func TestEmbedCutoverBindsTheCosineSettings(t *testing.T) {
 		if stamped != 3 {
 			t.Errorf("rows stamped with %s by the first confirm = %d, want 3", migFromModel, stamped)
 		}
-		// The audit rows the stamps left say what wrote them: the value is
-		// unchanged, the swap stamped the row (issue #651, point 8).
-		var vias []string
-		rows, err := pool.Query(ctx, `SELECT DISTINCT COALESCE(metadata->>'via', '') FROM context_settings_audit
-			WHERE entity_type = 'setting' AND action = 'set' AND old_value = new_value`)
+		// The audit rows the stamps left are of a kind of their own and say
+		// what wrote them and for which model (issue #651, point 8): the
+		// value is unchanged. The type rows with thresholds of their own
+		// (the shipped issue row) are stamped in the same transaction.
+		rows, err := pool.Query(ctx, `SELECT entity_type || ' ' || action || ' ' || COALESCE(metadata->>'via', '') || ' ' || COALESCE(metadata->>'embed_model', ''), count(*)
+			FROM context_settings_audit WHERE entity_type IN ('setting', 'block_type') AND old_value = new_value GROUP BY 1`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for rows.Next() {
-			var v string
-			if err := rows.Scan(&v); err != nil {
-				t.Fatal(err)
-			}
-			vias = append(vias, v)
+		kinds := map[string]int{}
+		var kind string
+		var n int
+		if _, err := pgx.ForEachRow(rows, []any{&kind, &n}, func() error { kinds[kind] = n; return nil }); err != nil {
+			t.Fatal(err)
 		}
-		if rows.Close(); len(vias) != 1 || vias[0] != firstSwitchAuditVia {
-			t.Errorf("audit rows of the first confirm's stamps with an unchanged value: via %q, want only %q", vias, firstSwitchAuditVia)
+		if want := map[string]int{"setting stamp cutover " + migFromModel: 3, "block_type stamp cutover " + migFromModel: 1}; !maps.Equal(kinds, want) {
+			t.Errorf("audit rows with an unchanged value after the first confirm = %v, want %v", kinds, want)
 		}
 	})
 	t.Run("a value written under the new model applies to it", func(t *testing.T) {

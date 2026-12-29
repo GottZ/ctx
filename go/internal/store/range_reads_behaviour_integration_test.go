@@ -176,9 +176,9 @@ func TestRangeReadsReleaseDecidesAtOneInstant(t *testing.T) {
 		}
 	}
 	// The second memo was released once and parked again: its hold (Hold for
-	// two attempts) ends three seconds from now.
+	// released once) ends three seconds from now.
 	const hold = 10 * time.Second
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_failures SET attempts = 2, first_seen = now() - make_interval(secs => $2)
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_failures SET releases = 1, first_seen = now() - make_interval(secs => $2)
 		WHERE block_id = $1::uuid`, ids[1], (hold - 3*time.Second).Seconds()); err != nil {
 		t.Fatal(err)
 	}

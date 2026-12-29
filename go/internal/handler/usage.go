@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/keyquota"
@@ -97,9 +96,11 @@ type UsageHandler struct {
 
 	// gens are the consumers list's rollup generations, one per view (""
 	// = the server-admin's view of every consumer, else the tenant id),
-	// at most usageGenerationTTL old (V-06-f); genMu serializes builds.
-	genMu sync.Mutex
-	gens  map[string]*usageGeneration
+	// at most usageGenerationTTL old (V-06-f). genSlot, a semaphore of one,
+	// guards them and lets one build run at a time; the wait for it ends with
+	// the caller.
+	genSlot chan struct{}
+	gens    map[string]*usageGeneration
 }
 
 // usageGeneration is one rollup batch of the consumers list.
@@ -113,7 +114,7 @@ type usageGeneration struct {
 // NewUsageHandler returns the handler; meter and limits may be nil (no live
 // part, no data tiers).
 func NewUsageHandler(pool *pgxpool.Pool, meter UsageMeter, limits UsageLimitTiers) *UsageHandler {
-	return &UsageHandler{pool: pool, meter: meter, limits: limits, now: time.Now, gens: map[string]*usageGeneration{}}
+	return &UsageHandler{pool: pool, meter: meter, limits: limits, now: time.Now, genSlot: make(chan struct{}, 1), gens: map[string]*usageGeneration{}}
 }
 
 // usageUUID is the textual form of a consumer id the routes accept (format
@@ -314,8 +315,12 @@ type usageConsumerEntry struct {
 // generation returns the rollup batch of key ("" = server-admin), built at
 // most once per usageGenerationTTL for the same consumer set (V-06-f).
 func (h *UsageHandler) generation(ctx context.Context, key string, ids []string) (*usageGeneration, error) {
-	h.genMu.Lock()
-	defer h.genMu.Unlock()
+	select {
+	case h.genSlot <- struct{}{}:
+		defer func() { <-h.genSlot }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	now := h.now()
 	if g := h.gens[key]; g != nil && now.Sub(g.at) < usageGenerationTTL && len(g.ids) == len(ids) {
 		same := true

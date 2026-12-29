@@ -4,7 +4,6 @@ package store_test
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"testing"
 
@@ -138,32 +137,5 @@ func TestConfigScopeOwnedScopes(t *testing.T) {
 	}
 	if len(got) != 1 || !slices.Equal(got["cown:alpha"], []string{"cown:alpha", "cown:zeta"}) {
 		t.Errorf("ConfigScopeOwnedScopes = %v, want only cown:alpha -> [cown:alpha cown:zeta]", got)
-	}
-}
-
-// TestSettingScopesWithRow names the scopes holding a row on the key, and
-// only those.
-func TestSettingScopesWithRow(t *testing.T) {
-	pool := testdb.SetupTestDB(t)
-	ctx := context.Background()
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpsertSetting(ctx, tx, "pool.scope_sensitivity_floor", "swr:one", []byte(`"{}"`), nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpsertSetting(ctx, tx, "rerank.enabled", "swr:two", []byte(`true`), nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	got, err := store.SettingScopesWithRow(ctx, pool, "pool.scope_sensitivity_floor", []string{"swr:one", "swr:two", "swr:none"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !maps.Equal(got, map[string]bool{"swr:one": true}) {
-		t.Errorf("SettingScopesWithRow = %v, want only swr:one", got)
 	}
 }

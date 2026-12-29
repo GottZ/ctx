@@ -346,7 +346,7 @@ func TestArchivePipelineDistillListedTenant(t *testing.T) {
 	if len(a.nonces) != 1 || len(in.Items) != len(ids) {
 		t.Fatalf("nonces %v, items %d: want one nonce and the %d items", a.nonces, len(in.Items), len(ids))
 	}
-	sys, usr, shown, _, err := distillBuildPromptWith(in.Items, distillSystemPrompt, a.nonces[0])
+	sys, usr, shown, _, err := distillBuildPromptWith(in.Items, distillSystemPrompt, a.nonces[0], in.Budget)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestArchivePipelineDistillListedTenant(t *testing.T) {
 	// every variant's budget pass, rendered from the same inputs and nonce.
 	want := slices.Clone(shown.blockIDs)
 	for name, body := range distillVariants {
-		_, _, vs, _, verr := distillBuildPromptWith(in.Items, body, a.nonces[0])
+		_, _, vs, _, verr := distillBuildPromptWith(in.Items, body, a.nonces[0], in.Budget)
 		if verr != nil {
 			t.Fatalf("variant %s: %v", name, verr)
 		}

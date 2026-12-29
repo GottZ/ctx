@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // The generating eval and recurrence builders became pure functions for the
@@ -16,7 +17,8 @@ import (
 // were rendered by the builders BEFORE that change (origin/root 8af22df1),
 // whose own random nonce was replaced by the fixed one below afterwards;
 // each case must render byte for byte the same with the fixed nonce handed
-// in.
+// in — but for the supersedes line of the two system prompts, which
+// 2026-12-21 turned round (turnedRound).
 
 const archiveGoldenNonce = "0123456789abcdef"
 
@@ -42,15 +44,19 @@ func archiveGoldenRecurrence() recurrenceCandidate {
 }
 
 func TestDreamBuildersAreByteEqualToTheBuildersBeforeTheNonceParameter(t *testing.T) {
-	es, eu := buildEvalPromptWith(archiveGoldenNonce, archiveGoldenSource(), archiveGoldenCandidates())
-	rs, ru := buildRecurrencePromptWith(archiveGoldenNonce, archiveGoldenSource(), archiveGoldenRecurrence())
+	es, eu := buildEvalPromptWith(archiveGoldenNonce, archiveGoldenSource(), archiveGoldenCandidates(), promptguard.BudgetDreamEval)
+	rs, ru, _ := buildRecurrencePromptWith(archiveGoldenNonce, archiveGoldenSource(), archiveGoldenRecurrence(), promptguard.BudgetDreamEval)
 	for name, got := range map[string]string{"eval.system": es, "eval.user": eu, "recurrence.system": rs, "recurrence.user": ru} {
 		want, err := os.ReadFile(filepath.Join("testdata", "archive-golden", name+".txt"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got != string(want) {
-			t.Errorf("%s differs from the builder before the change:\n got %q\nwant %q", name, got, want)
+		text := string(want)
+		if strings.HasSuffix(name, ".system") {
+			text = turnedRound(t, text)
+		}
+		if got != text {
+			t.Errorf("%s differs from the builder before the change:\n got %q\nwant %q", name, got, text)
 		}
 	}
 }

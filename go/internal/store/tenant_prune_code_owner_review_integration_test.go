@@ -16,7 +16,6 @@
 package store_test
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -24,19 +23,21 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// keyStepHold stops a prune right before the first statement of its key step:
-// it has marked the tenant offboarding and read its scope names.
+// keyStepHold stops a prune right before the first statement of its key step,
+// its turn (issue #619): it has marked the tenant offboarding and read its
+// scope names, and holds nothing another delete waits for.
 func keyStepHold() *pruneHold {
-	return newPruneHold(func(sql string) bool {
-		return strings.Contains(sql, "hashtext(id::text) AS h FROM context_api_keys")
-	})
+	return newPruneHold(isPruneTurn)
 }
+
+func isPruneTurn(sql string) bool { return strings.Contains(sql, "ctx:tenant-delete-turn") }
 
 func TestSecondTenantDeleteLeavesTheNextOwnersKeys(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "keytwice", 1)
 	f.block(t, scopes[0], "keytwice seed")
 
@@ -101,7 +102,7 @@ func TestSecondTenantDeleteLeavesTheNextOwnersKeys(t *testing.T) {
 // its scopes and would never prune this one.
 func TestAssignRefusesATenantWhoseDeleteHasBegun(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "lateassign", 1)
 	f.block(t, scopes[0], "lateassign seed")
 
@@ -142,7 +143,7 @@ func TestAssignRefusesATenantWhoseDeleteHasBegun(t *testing.T) {
 // and the next delete prunes the scope.
 func TestTenantDeleteStopsAtAScopeItNeverRead(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "latescope", 1)
 	f.block(t, scopes[0], "latescope seed")
 
@@ -189,7 +190,7 @@ func TestTenantDeleteStopsAtAScopeItNeverRead(t *testing.T) {
 // registry trigger of migration 176).
 func TestTenantDeleteByAnIDInCapitalsTakesItsQueuedReconciles(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "capsid", 1)
 	f.block(t, scopes[0], "capsid seed")
 	if _, err := f.pool.Exec(ctx, `INSERT INTO context_block_types (name, scope, display_name, builtin, is_default, config)
@@ -260,16 +261,17 @@ func TestTenantPruneBoundHoldsAfterTheTwentiethRound(t *testing.T) {
 	}
 }
 
-// An operator sets the tenant's status back to active while its delete runs
-// (tenant-update): a server run holds the tenant's gate again and writes.
-// The delete's closing round waits for that write — it takes the gate as the
-// first step did — and then does not finish over a tenant whose door is open
+// The tenant's status is set back to active while its delete runs, past
+// UpdateTenant, which refuses it (an instance of an older version, SQL): a
+// server run holds the tenant's gate again and writes.
+// The delete's closing round waits for that write — it takes the gate
+// exclusively — and then does not finish over a tenant whose door is open
 // again: the tenant row stays, and the next delete takes the run's row.
 // Before, the delete answered success beside the open write, which then
 // committed into a scope no tenant owned.
 func TestTenantDeleteDoesNotFinishOverAStatusSetBack(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "setback", 1)
 	f.block(t, scopes[0], "setback seed")
 
@@ -277,7 +279,7 @@ func TestTenantDeleteDoesNotFinishOverAStatusSetBack(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- store.PruneTenant(ctx, pruneHoldPool(t, f.dsn, h), tenantID, store.AuditStamp{}) }()
 	waitPruneHeld(t, h, done)
-	if _, err := store.UpdateTenant(ctx, f.pool, tenantID, "active", ""); err != nil {
+	if _, err := f.pool.Exec(ctx, `UPDATE context_tenants SET status = 'active' WHERE id = $1::uuid`, tenantID); err != nil {
 		t.Fatal(err)
 	}
 	// A run's write: the gate first, then a row in the tenant's scope.
@@ -328,7 +330,7 @@ func TestTenantDeleteDoesNotFinishOverAStatusSetBack(t *testing.T) {
 // NULL — "scope <> ALL(NULL)" is unknown for every row and counted none).
 func TestTenantDeleteStopsAtAScopeOfATenantThatOwnedNone(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tn, err := store.CreateTenant(ctx, f.pool, "nonescope", "nonescope")
 	if err != nil {
 		t.Fatal(err)

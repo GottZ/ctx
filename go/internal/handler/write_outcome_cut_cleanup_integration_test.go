@@ -8,9 +8,9 @@ package handler
 // of a done migration in one labeled bracket (events.CleanupEmbedMigration:
 // pgxdb.Write with a commit label) and takes writeOutcome: a COMMIT whose
 // answer is cut off says unknown — the held commit lands, the anchor is gone.
-// Its bracket writes no row, only DDL, so the commit is held through an event
-// trigger that marks each DDL statement of the handlers' connections in a
-// table that carries the fixture's hold trigger.
+// Its bracket is DDL and, since issue #693, the stamp in the migration's row;
+// the commit is held through an event trigger that marks each DDL statement of
+// the handlers' connections in a table that carries the fixture's hold trigger.
 //
 //	go test -tags=integration ./internal/handler/ -run 'TestWriteOutcomeCutEmbedMigrationCleanup' -count=1 -v
 
@@ -57,8 +57,8 @@ func TestWriteOutcomeCutEmbedMigrationCleanup(t *testing.T) {
 	var id string
 	if err := f.direct.QueryRow(ctx,
 		`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status,
-		        total_blocks, verify_started_at, verify_report)
-		 VALUES ($1, $2, $3, 'verifying', 0, now(), $4::jsonb) RETURNING id::text`,
+		        total_blocks, verify_started_at, verify_report, reference_text, reference_vector)
+		 VALUES ($1, $2, $3, 'verifying', 0, now(), $4::jsonb, 'text', `+emcReferenceSQL+`) RETURNING id::text`,
 		emcFromModel, emcToModel, emcBackendName,
 		`{"result":"green","to_model":"`+emcToModel+`","completeness":{"result":"green","visibility_loss":0}}`,
 	).Scan(&id); err != nil {

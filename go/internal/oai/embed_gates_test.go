@@ -608,6 +608,9 @@ func TestEmbeddingResponseReserved(t *testing.T) {
 	})
 	rig := newEmbedRig(t, []backends.Backend{e.row("spark-embed", backends.ProtocolOpenAI, 10)}, 33, 1)
 	rig.setSettings(func(s *oai.Settings) { s.InflightBudget = budget; s.EmbeddingMaxFloats = int64(count) * dims })
+	// Two collections: the first only moves what the pools hold to their
+	// victim caches, which are heap until the second.
+	runtime.GC()
 	runtime.GC()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -677,10 +680,22 @@ func TestEmbeddingResponseReserved(t *testing.T) {
 	if first.status != http.StatusOK || first.n < count*dims*2 {
 		t.Fatalf("first: status %d, %d bytes", first.status, first.n)
 	}
-	over := live.Load() - base
-	reserved := uint64(count*dims*oai.EmbedFloatBytes + oai.EmbedEncodeBuffer)
+	// The lower of the heap before and after the request is the baseline: what
+	// an earlier test left behind may go while the request runs, and the growth
+	// read too small by that much, once below zero, which an unsigned
+	// difference showed as 2^64 (issue #779).
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&ms)
+	base = min(base, ms.HeapAlloc)
+	over := int64(live.Load()) - int64(base)
+	vectors := int64(count * dims * oai.EmbedFloatBytes)
+	reserved := vectors + oai.EmbedEncodeBuffer
 	t.Logf("live heap peak %d MiB over a baseline of %d MiB (reserve %d MiB + %d MiB slack, budget %d MiB); HeapAlloc peak incl. garbage %d MiB; answer %d MiB streamed",
-		over>>20, base>>20, reserved>>20, slack>>20, budget>>20, (peak.Load()-base)>>20, first.n>>20)
+		over>>20, base>>20, reserved>>20, slack>>20, budget>>20, (int64(peak.Load())-int64(base))>>20, first.n>>20)
+	if !raceEnabled && over < vectors { // the short answer of the race form passes between two samples
+		t.Errorf("live heap peak %d MiB over the baseline, less than the %d MiB of vectors the request holds: the samples missed it", over>>20, vectors>>20)
+	}
 	// Bounded by the request's own reserve plus the decode transient of one
 	// block — twice the vectors would not fit (Fremd-Review 1 F-5).
 	if over > reserved+slack {

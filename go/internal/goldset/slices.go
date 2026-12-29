@@ -46,8 +46,9 @@ type SessionWindow struct {
 	From, To     time.Time
 	ReportIDs    []string
 	ReportTitles []string
-	// Digest is the first report's body, the only text a model gets to see.
-	Digest string
+	// Digest is the first report's body, the only text a model gets to see,
+	// and DigestID that report's block.
+	Digest, DigestID string
 }
 
 // PoolRef renders the window as a resolvable construction reference.
@@ -106,7 +107,7 @@ func windowOf(kind, label string, from, to time.Time, byDay map[string][]Session
 			w.ReportIDs = append(w.ReportIDs, r.ID)
 			w.ReportTitles = append(w.ReportTitles, r.Title)
 			if w.Digest == "" {
-				w.Digest = r.Content
+				w.Digest, w.DigestID = r.Content, r.ID
 			}
 		}
 	}
@@ -291,6 +292,10 @@ type Pool struct {
 	Titles  []string
 	GoldIDs []string
 	Size    int
+	// ShownIDs are the blocks a prompt over the pool shows something of: those
+	// carrying one of Titles (and the tag), and for a cluster every member, its
+	// label being written from them.
+	ShownIDs []string
 }
 
 // TagPools draws aggregating sources from the corpus TAGS.
@@ -314,9 +319,10 @@ func (d *DB) TagPools(ctx context.Context, seed int64, limit, minBlocks, sampleT
 		  GROUP BY tag
 		  HAVING count(DISTINCT id) >= $2
 		)
-		SELECT tag, n, titles FROM agg
-		ORDER BY md5(tag || $3::text)
-		LIMIT $4`, sampleTitles, minBlocks, fmt.Sprint(seed), limit)
+		SELECT tag, n, titles,
+		       ARRAY(SELECT s.id::text FROM tagged s WHERE s.tag = p.tag AND s.title = ANY (p.titles)) AS shown
+		FROM (SELECT tag, n, titles FROM agg ORDER BY md5(tag || $3::text) LIMIT $4) p
+		ORDER BY md5(tag || $3::text)`, sampleTitles, minBlocks, fmt.Sprint(seed), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +330,7 @@ func (d *DB) TagPools(ctx context.Context, seed int64, limit, minBlocks, sampleT
 	var out []Pool
 	for rows.Next() {
 		var p Pool
-		if err := rows.Scan(&p.Label, &p.Size, &p.Titles); err != nil {
+		if err := rows.Scan(&p.Label, &p.Size, &p.Titles, &p.ShownIDs); err != nil {
 			return nil, err
 		}
 		p.Ref = "tag:" + p.Label
@@ -342,7 +348,8 @@ func (d *DB) ClusterPools(ctx context.Context, minMembers, sampleTitles int) ([]
 		       coalesce(nullif(tp.label, ''), n.repr_title) AS label,
 		       array_agg(b.id::text ORDER BY b.id) AS ids,
 		       (array_agg(b.title ORDER BY b.id))[1:$1] AS titles,
-		       count(*)::int AS n
+		       count(*)::int AS n,
+		       ARRAY(SELECT m.block_id::text FROM graph_cluster_member m WHERE m.cluster_id = n.cluster_id) AS shown
 		FROM graph_cluster_node n
 		JOIN graph_cluster_member gm ON gm.cluster_id = n.cluster_id
 		JOIN context_blocks b ON b.id = gm.block_id
@@ -361,7 +368,7 @@ func (d *DB) ClusterPools(ctx context.Context, minMembers, sampleTitles int) ([]
 	for rows.Next() {
 		var p Pool
 		var id string
-		if err := rows.Scan(&id, &p.Label, &p.GoldIDs, &p.Titles, &p.Size); err != nil {
+		if err := rows.Scan(&id, &p.Label, &p.GoldIDs, &p.Titles, &p.Size, &p.ShownIDs); err != nil {
 			return nil, err
 		}
 		p.Ref = "cluster:" + id

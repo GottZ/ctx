@@ -91,9 +91,29 @@ func TestBackfillArmPace(t *testing.T) {
 		}
 	})
 
-	t.Run("shared_backend_failure_holds_every_tenant", func(t *testing.T) {
+	t.Run("a_shared_backend_that_fails_one_tenant_serves_the_others", func(t *testing.T) {
 		p := paceOf("a", "b", "c")
 		p.record("a", backfillFailedShared, at(2*time.Second))
+		if p.due("a", at(5*time.Second), iv) {
+			t.Fatal("the tenant whose block the shared backend failed is due again within the interval")
+		}
+		if !p.due("b", at(5*time.Second), iv) || !p.due("c", at(5*time.Second), iv) {
+			t.Fatal("one tenant's failure on a shared backend holds the others")
+		}
+		p.record("b", backfillEmbedded, at(6*time.Second))
+		// The same tenant again, and another one only after a success between.
+		p.record("a", backfillFailedShared, at(13*time.Second))
+		p.record("b", backfillEmbedded, at(14*time.Second))
+		p.record("c", backfillFailedShared, at(15*time.Second))
+		if !p.due("b", at(16*time.Second), iv) {
+			t.Fatal("two failures with a success between them hold a tenant neither came from")
+		}
+	})
+
+	t.Run("a_shared_backend_that_fails_two_tenants_holds_every_tenant", func(t *testing.T) {
+		p := paceOf("a", "b", "c")
+		p.record("a", backfillFailedShared, at(time.Second))
+		p.record("b", backfillFailedShared, at(2*time.Second))
 		if _, ok := p.nextDue(at(5*time.Second), iv); ok {
 			t.Fatal("a tenant is due while a shared backend hold runs")
 		}
@@ -102,6 +122,11 @@ func TestBackfillArmPace(t *testing.T) {
 		}
 		if i, ok := p.nextDue(at(12*time.Second), iv); !ok || i != 0 {
 			t.Fatalf("nextDue after the shared hold = %d, %v, want 0, true", i, ok)
+		}
+		// Still down: the next tenant's failure alone holds the arm again.
+		p.record("c", backfillFailedShared, at(13*time.Second))
+		if _, ok := p.nextDue(at(14*time.Second), iv); ok {
+			t.Fatal("a backend that is still down is probed again within the interval")
 		}
 	})
 

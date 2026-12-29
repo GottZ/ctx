@@ -16,6 +16,7 @@ import {
   mutabilityNote,
   parseDraft,
   selectOptions,
+  tenantRowsNote,
   widgetFor,
 } from './settings'
 
@@ -146,6 +147,18 @@ describe('formatValue', () => {
     expect(formatValue(['a', 'b'])).toBe('a,b')
     expect(formatValue('')).toBe('(empty)')
     expect(formatValue(0.5)).toBe('0.5')
+    expect(formatValue({ 'acme:main': 'credentials' })).toBe('{"acme:main":"credentials"}')
+  })
+})
+
+describe('tenantRowsNote', () => {
+  it('names each scope with its value and marks the row in effect', () => {
+    expect(
+      tenantRowsNote([
+        { scope: 'acme:main', value: 100, in_effect: false },
+        { scope: 'acme:side', value: 1, in_effect: true },
+      ]),
+    ).toBe('rows of the tenant, the strictest holds: acme:main = 100 · acme:side = 1 (in effect)')
   })
 })
 

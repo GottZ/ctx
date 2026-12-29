@@ -2,6 +2,7 @@ package store
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -45,6 +46,10 @@ func TestSearchTypesExclude(t *testing.T) {
 		got := SearchTypesExclude(tc.set, tc.on, tc.query, tc.types, tc.exclude)
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+		// What the rule added is the exclusion without the request's own list.
+		if left := SearchTypesLeftOut(tc.set, tc.on, tc.query, tc.types, tc.exclude); !slices.Equal(append(slices.Clone(tc.exclude), left...), tc.want) {
+			t.Errorf("%s: left out %v beside the request's %v, want %v together", tc.name, left, tc.exclude, tc.want)
 		}
 	}
 	// The request's list is never written to.

@@ -70,7 +70,7 @@ type ProbeSpec struct {
 	Scopes       []string  // scope arm: [scope] for a stratum, all scopes for the pseudo-stratum "all"
 	VisibleTypes []string  // per-scope type allowlist (SnapshotForTenant, §4.2.1)
 	K            int
-	EfSearch     int           // ANN-leg hnsw.ef_search; 0 = pgvector default 40
+	EfSearch     int           // ANN-leg hnsw.ef_search; 0 = the connection's value
 	Epsilon      float64       // tie tolerance of the recall definition
 	Timeout      time.Duration // per-leg statement_timeout (min of rest budget and leg_timeout_ms)
 }

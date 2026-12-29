@@ -6,6 +6,10 @@
 // PUT    /api/settings/{key}  set a DB override (validated BEFORE persist)
 // DELETE /api/settings/{key}  remove the override (revert to env/default)
 //
+// The three single-key routes take ?scope= on the settings of which the
+// strictest row of a tenant holds for the whole tenant (settings_scope.go), and
+// DELETE the confirm of a PUT as ?confirm_sensitivity_downgrade=true.
+//
 // All routes are admin-gated (Auth → RequireAdmin, mounted in server.go; the
 // negative probe in settings_test.go was red against the ungated chain).
 //
@@ -20,6 +24,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -90,15 +95,16 @@ const ingressMissingText = "the model API cannot be enabled before its federatio
 // MountSettings mounts the /api/settings routes behind RequireAdminOrTenantAdmin
 // (03-W5): a tenant-admin manages its OWN tenant scope, an operator manages
 // _global; a member or unauthenticated caller still gets 403. The gate only
-// ADMITS — the handler scopes every read/write to mutationScope/readScopes, so the
+// ADMITS — the handler scopes every read/write to mutationScope/readScopes (or
+// to the scope of its own tenant an owner names, SettingsHandler.level), so the
 // looser gate never leaks a foreign tenant's config (the §4.1a fail-closed
 // order). ONE function used by server.go and the gate tests, so the 403 probe
 // exercises exactly the chain production mounts.
 func MountSettings(r chi.Router, h *SettingsHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireAdminOrTenantAdmin)
-		r.Get("/api/settings", h.HandleList)
-		r.Get("/api/settings/{key}", h.HandleGet)
+		r.With(EndsWithAnswer).Get("/api/settings", h.HandleList)
+		r.With(EndsWithAnswer).Get("/api/settings/{key}", h.HandleGet)
 		r.Put("/api/settings/{key}", h.HandlePut)
 		r.Delete("/api/settings/{key}", h.HandleDelete)
 	})
@@ -126,13 +132,21 @@ type settingView struct {
 	// the audit floor nothing is sent on it, and a default sensitivity holds
 	// credentials and goes on sending at that level, until it is fixed.
 	Refused *refusedView `json:"refused,omitempty"`
+	// TenantRows is set on the settings.TenantWide keys alone, while the
+	// tenant holds rows on the key: the row at each of its scopes, of which
+	// the strictest holds for the whole tenant (issue #597), so its owner sees
+	// which one that is (tenantRows). Value and Source are then those in
+	// effect.
+	TenantRows []tenantRowView `json:"tenant_rows,omitempty"`
 }
 
 // refusedView says which rows of the caller's view did not take effect, by
 // scope and never by value (a row that does not take effect when built by
-// itself), and whether the generation is that of a start that did not read
-// the settings (settings.SettingsUnread; then Scopes can be empty: the rows
-// are readable, the generation did not read them, and a reload lifts it).
+// itself, and on a floor one of the tenant's other rows,
+// settings.TenantView.Unread), and whether the generation is that of a start
+// that did not read the settings (settings.SettingsUnread; then Scopes can be
+// empty: the rows are readable, the generation did not read them, and a
+// reload lifts it).
 type refusedView struct {
 	Scopes         []string `json:"scopes"`
 	SettingsUnread bool     `json:"settings_unread"`
@@ -264,20 +278,40 @@ func (h *SettingsHandler) loadOverrideMap(r *http.Request, scopes []string) (map
 // refused (a start that did not read the settings) stops the caller's sends
 // on the scope floor and the audit floor while the caller's own generation,
 // built from its rows, holds no refusal (and on the two default
-// sensitivities the values the rows set).
-func (h *SettingsHandler) refusedViewOf(r *http.Request, c *config.Config, key string, rows []store.SettingOverride, rs []string, ws string) *refusedView {
+// sensitivities the values the rows set). unread are the scopes of the
+// tenant's rows that stop its sends on a floor (settings.TenantView.Unread).
+func (h *SettingsHandler) refusedViewOf(r *http.Request, c *config.Config, key string, rows []store.SettingOverride, rs []string, ws string, unread []string) *refusedView {
 	var base *config.Config
 	if config.MergesByMax(key) {
 		base = h.cfg.Snapshot() //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global generation, every tenant's lower bound on a MergeMax key (issue #750), never in place of the caller's.
 	}
 	baseRefused := base != nil && base.RowRefused(key)
-	if !c.RowRefused(key) && !baseRefused {
+	if !c.RowRefused(key) && !baseRefused && len(unread) == 0 {
 		return nil
 	}
 	return &refusedView{
-		Scopes:         h.refusedScopes(r, key, rows, rs, ws, ""),
+		Scopes:         addScopes(h.refusedScopes(r, key, rows, rs, ws, ""), unread),
 		SettingsUnread: settings.SettingsUnread(c) || (baseRefused && settings.SettingsUnread(base)),
 	}
+}
+
+// addScopes is scopes with those of more it does not hold yet.
+func addScopes(scopes, more []string) []string {
+	for _, s := range more {
+		if !slices.Contains(scopes, s) {
+			scopes = append(scopes, s)
+		}
+	}
+	return scopes
+}
+
+// allowsShared is the opt-in of the tenant of the write scope ws to the
+// shared secrets; at _global there is none to read.
+func (h *SettingsHandler) allowsShared(r *http.Request, ws string) (bool, error) {
+	if ws == store.GlobalScope {
+		return false, nil
+	}
+	return store.TenantAllowsSharedSecrets(r.Context(), h.pool, ws)
 }
 
 // refusedScopes lists the scopes of the rows on key (but skip) that do not
@@ -334,6 +368,7 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := h.cfg.SnapshotForRequest(r.Context()) // effective tenant>global view (03-W5 §4.5)
+	reader := h.reader(r, settingsLevel{})
 
 	infos := config.Keys()
 	views := make([]settingView, 0, len(infos))
@@ -343,18 +378,29 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 			internalError(w, r.Context(), "settings: read instructions base failed", err)
 			return
 		}
+		v, value, err := h.shown(r, reader, c, info, settingsLevel{}, overrides)
+		if err != nil {
+			internalError(w, r.Context(), "settings: read a value for the list failed", err)
+			return
+		}
+		shownRows, err := reader.tenantRows(info.Key, v, value)
+		if err != nil {
+			internalError(w, r.Context(), "settings: read the tenant of the home scope failed", err)
+			return
+		}
 		views = append(views, settingView{
 			Key:          info.Key,
 			EnvVar:       info.EnvVar,
 			Type:         info.Type,
 			Mutability:   info.Mutability,
-			Value:        renderEffective(c, info, overrides),
-			Source:       apiSource(c.Source(info.Key)),
+			Value:        value,
+			Source:       apiSource(v.Config.Source(info.Key)),
 			Default:      info.Default,
 			Sensitive:    info.Sensitive,
 			Desc:         info.Desc,
 			Instructions: instr,
-			Refused:      h.refusedViewOf(r, c, info.Key, rows, rs, mutationScope(ar)),
+			Refused:      h.refusedViewOf(r, c, info.Key, rows, rs, mutationScope(ar), v.Unread),
+			TenantRows:   shownRows,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "settings": views})
@@ -368,24 +414,44 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 		h.unknownKey(w, key)
 		return
 	}
-	ar := AuthResultFromContext(r.Context())
-	rs := readScopes(ar)
-	overrides, rows, err := h.loadOverrideMap(r, rs)
+	lv, ok := h.level(w, r, key)
+	if !ok {
+		return
+	}
+	overrides, rows, err := h.loadOverrideMap(r, lv.read)
 	if err != nil {
 		internalError(w, r.Context(), "settings: load overrides failed", err)
 		return
 	}
 	// Audit reads the history of the LEVEL one writes (mutationScope): a tenant-admin
 	// its own scope, an operator _global (§4.5). The trigger spiegelt the scope.
-	audit, err := store.ListSettingAudit(r.Context(), h.pool, key, mutationScope(ar), auditLimit)
+	audit, err := store.ListSettingAudit(r.Context(), h.pool, key, lv.write, auditLimit)
 	if err != nil {
 		internalError(w, r.Context(), "settings: load audit failed", err)
 		return
 	}
-	c := h.cfg.SnapshotForRequest(r.Context()) // effective tenant>global view (03-W5 §4.5)
+	c := h.generation(r, lv) // effective tenant>global view (03-W5 §4.5)
 	instr, err := h.instructionsView(r, c, info.Key)
 	if err != nil {
 		internalError(w, r.Context(), "settings: read instructions base failed", err)
+		return
+	}
+	reader := h.reader(r, lv)
+	v, value, err := h.shown(r, reader, c, info, lv, overrides)
+	if err != nil {
+		internalError(w, r.Context(), "settings: read the value failed", err)
+		return
+	}
+	shownRows, err := reader.tenantRows(key, v, value)
+	if err != nil {
+		internalError(w, r.Context(), "settings: read the tenant of the home scope failed", err)
+		return
+	}
+	if audit, err = reader.history(key, audit); err != nil {
+		internalError(w, r.Context(), "settings: read the tenant of the home scope failed", err)
+		return
+	}
+	if !h.stillNamed(w, r, lv) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -395,13 +461,14 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 			EnvVar:       info.EnvVar,
 			Type:         info.Type,
 			Mutability:   info.Mutability,
-			Value:        renderEffective(c, info, overrides),
-			Source:       apiSource(c.Source(info.Key)),
+			Value:        value,
+			Source:       apiSource(v.Config.Source(info.Key)),
 			Default:      info.Default,
 			Sensitive:    info.Sensitive,
 			Desc:         info.Desc,
 			Instructions: instr,
-			Refused:      h.refusedViewOf(r, c, info.Key, rows, rs, mutationScope(ar)),
+			Refused:      h.refusedViewOf(r, c, info.Key, rows, lv.read, lv.write, v.Unread),
+			TenantRows:   shownRows,
 		},
 		"audit": audit,
 	})
@@ -461,20 +528,19 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	// the tenant's gated _global fallback. allowShared is read at the tenant scope
 	// (operator never needs it — _global resolution ignores it).
 	ar := AuthResultFromContext(r.Context())
-	ws := mutationScope(ar)
-	rs := readScopes(ar)
+	lv, ok := h.level(w, r, key)
+	if !ok {
+		return
+	}
+	ws, rs := lv.write, lv.read
 	if code, msg := h.tenantWriteBlock(info, ws, raw); msg != "" {
 		writeJSON(w, code, map[string]any{"success": false, "error": msg})
 		return
 	}
-	allowShared := false
-	if ws != store.GlobalScope {
-		var serr error
-		allowShared, serr = store.TenantAllowsSharedSecrets(r.Context(), h.pool, ws)
-		if serr != nil {
-			internalError(w, r.Context(), "settings: shared-secrets opt-in check failed", serr)
-			return
-		}
+	allowShared, err := h.allowsShared(r, ws)
+	if err != nil {
+		internalError(w, r.Context(), "settings: shared-secrets opt-in check failed", err)
+		return
 	}
 
 	if info.Sensitive {
@@ -506,47 +572,43 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	_, baseIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, baseRows, rs, ws, allowShared)
-	warnings := append(newWarnings(candIssues, baseIssues), shippedCopyWarning(key, raw)...)
-	warnings = append(warnings, heldByGlobalFloor(key, raw, ws, candidate)...)
-	warnings = append(warnings, h.refusedRowWarning(r, candidate, key, baseRows, rs, ws)...)
+	base, baseIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, baseRows, rs, ws, allowShared)
+	reader := h.reader(r, lv)
+	warnings := append([]string{}, newWarnings(reader.issues(candIssues), baseIssues)...)
+	warnings = append(warnings, shippedCopyWarning(key, raw)...)
 
 	// Previous effective value + source, masked, BEFORE the swap. The override
 	// map is precedence-aware so a tenant's own ref name shows, not _global's.
 	prevOverrides := overrideMapByPrecedence(baseRows, rs)
-	prev := h.cfg.SnapshotForRequest(r.Context()) // pre-swap effective tenant>global view (03-W5 §4.5)
-	previous := map[string]any{
-		"value":  renderEffective(prev, info, prevOverrides),
-		"source": apiSource(prev.Source(key)),
-	}
-
-	// Guarded sensitivity defaults (F3 §3.5): LOWERING needs an explicit
-	// confirm (downgradeGuard).
-	if info.Guard == "sensitivity-downgrade" {
-		lowered, refusal := downgradeGuard(r, key, raw, prev, candidate, body.ConfirmSensitivityDowngrade)
-		if refusal != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal})
-			return
-		}
-		warnings = append(warnings, lowered...)
-	}
-
-	displaced, err := h.writeSetting(r, key, normalized, ws)
+	own := h.generation(r, lv) // pre-swap effective tenant>global view (03-W5 §4.5)
+	prev, prevValue, err := h.shown(r, reader, own, info, lv, prevOverrides)
 	if err != nil {
-		internalError(w, r.Context(), "settings: persist failed", err)
+		internalError(w, r.Context(), "settings: read the previous value failed", err)
 		return
 	}
-	if displaced != nil {
-		// A cosine of another model's space left the row (issue #651,
-		// point 2): named, since the row holds one value per scope. After a
-		// rollback the key falls back as for any row of another model — to
-		// the next scope's row written under that model, else to the
-		// environment value or the default — not to the default alone
-		// (issue #660, point 7).
-		warnings = append(warnings, fmt.Sprintf(
-			"replaced %s = %s, written under the embedding model %s: it counted only while that model serves; after a rollback to it this scope has no value for it, and the key falls back to the next scope's value written under that model, else to the environment value or the default — write it again then",
-			key, string(displaced.Value), displaced.Model))
+	previous := map[string]any{
+		"value":  prevValue,
+		"source": apiSource(prev.Config.Source(key)),
 	}
+	warnings = append(warnings, h.refusedRowWarning(r, candidate, key, baseRows, rs, ws, prev.Unread)...)
+
+	// Guarded sensitivity defaults (F3 §3.5): LOWERING needs an explicit
+	// confirm (downgradeGuard), from what the rows of the written level set, as
+	// for a DELETE (removalGuard): the rows this request read, not a generation
+	// from before one of them was written, nor the credentials a start that did
+	// not read the settings holds in their place (issue #750).
+	if refusal := downgradeGuard(r, info, raw, base, body.ConfirmSensitivityDowngrade); refusal != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal + confirmCommand("set "+key+" "+raw, lv)})
+		return
+	}
+
+	lv.guarded, lv.seen = info.Guard == guardSensitivityDowngrade, baseRows
+	displaced, err := h.writeSetting(r, key, normalized, lv)
+	if err != nil {
+		writeSettingError(w, r, "settings: persist failed", err)
+		return
+	}
+	warnings = append(warnings, displacedWarning(key, displaced)...)
 	if err := h.reload(r); err != nil {
 		// Persisted but not live — never report that as plain success.
 		internalError(w, r.Context(), "settings: persisted but reload failed", err)
@@ -554,17 +616,26 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// reload Replaced the _global base and wiped the tenant cache, so this
-	// SnapshotForRequest rebuilds the caller's generation with the fresh row.
-	now := h.cfg.SnapshotForRequest(r.Context())
+	// read rebuilds the shown generation with the fresh row.
 	nowOverrides := prevOverrides
 	nowOverrides[key] = normalized
-	if warnings == nil {
-		warnings = []string{}
+	v, value, err := h.shown(r, reader, h.generation(r, lv), info, lv, nowOverrides)
+	if err != nil {
+		// As for a failed reload: the value in effect is not known.
+		internalError(w, r.Context(), "settings: persisted but the value in effect could not be read", err)
+		return
 	}
+	now := v.Config
+	effect, err := h.effectWarnings(r, reader, info, raw, lv, base, candidate, v)
+	if err != nil {
+		internalError(w, r.Context(), "settings: persisted but the scopes of the caller's tenant could not be read", err)
+		return
+	}
+	warnings = append(warnings, effect...)
 	resp := map[string]any{
 		"success":  true,
 		"key":      key,
-		"value":    renderEffective(now, info, nowOverrides),
+		"value":    value,
 		"source":   apiSource(now.Source(key)),
 		"previous": previous,
 		"warnings": warnings,
@@ -573,59 +644,201 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// displacedWarning: a cosine of another model's space left the row (issue
+// #651, point 2): named, since the row holds one value per scope. After a
+// rollback the key falls back as for any row of another model — to the next
+// scope's row written under that model, else to the environment value or the
+// default — not to the default alone (issue #660, point 7).
+func displacedWarning(key string, displaced *store.DisplacedSetting) []string {
+	if displaced == nil {
+		return nil
+	}
+	return []string{fmt.Sprintf(
+		"replaced %s = %s, written under the embedding model %s: it counted only while that model serves; after a rollback to it this scope has no value for it, and the key falls back to the next scope's value written under that model, else to the environment value or the default — write it again then",
+		key, string(displaced.Value), displaced.Model)}
+}
+
 // downgradeGuard is the guard of a guard:"sensitivity-downgrade" key (F3
-// §3.5): a value below the current effective one (prev) needs the confirm
-// flag; refusal is the 422 text without it. The value is already type-valid
-// (the candidate build passed), so the rank comparison is sound; raising
-// stays free. With the flag the write is logged, and the warning names what
-// takes effect (cand): a tenant's value does not go below the _global value
-// (config.MergeMax, issue #750; heldByGlobalFloor names it), so nothing may
-// have been lowered, and then there is no such warning. In a start that did
-// not read the settings (settings.SettingsUnread) prev holds credentials in
-// place of the value the rows set, and the refusal and the warning say so
-// without naming a row.
-func downgradeGuard(r *http.Request, key, raw string, prev, cand *config.Config, confirmed bool) (warnings []string, refusal string) {
-	curVal, _ := config.RenderValue(prev, key)
-	curSens := backends.Sensitivity(fmt.Sprint(curVal))
-	newSens := backends.Sensitivity(raw)
-	if newSens.Rank() >= curSens.Rank() {
-		return nil, ""
+// §3.5): a value below the current one at the written level (own, what that
+// level's rows set) needs the confirm flag; refusal is the 422 text without it. The
+// value is already type-valid (the candidate build passed), so the rank
+// comparison is sound; raising stays free. With the flag the write is logged,
+// and downgradeWarning names what takes effect. On a settings.TenantWide key
+// own is the level's value and not the one the tenant's other rows hold: the
+// guard is about what this row protects.
+func downgradeGuard(r *http.Request, info config.KeyInfo, raw string, own *config.Config, confirmed bool) (refusal string) {
+	key := info.Key
+	curSens, newSens, lowers := lowersSensitivity(info, raw, own)
+	switch {
+	case !lowers:
+		return ""
+	case confirmed:
+		slog.Warn("settings: confirmed sensitivity default downgrade",
+			"key", key, "from", string(curSens), "to", string(newSens),
+			"request_id", RequestIDFromContext(r.Context()))
+		return ""
+	case own.RowRefused(key):
+		// The current value is credentials because a settings row on the
+		// key does not take effect (config.MergeMax, issue #750), not
+		// because anyone set it.
+		return fmt.Sprintf(
+			"validation: %s: the current value is %s because a settings row on the key does not take effect; writing %s %s once that row is fixed — repeat with \"confirm_sensitivity_downgrade\": true",
+			key, curSens, newSens, loweringMeans(key))
 	}
-	unread := prev.RowRefused(key) && settings.SettingsUnread(prev)
-	if !confirmed {
-		if unread {
-			// A start that did not read the settings (issue #750): the
-			// generation holds credentials in place of whatever the rows set,
-			// which may be credentials as well (the block default's default,
-			// an operator's row); it does not know which.
-			return nil, fmt.Sprintf(
-				"validation: %s: the current value is %s: the settings were not read at start, and this generation holds %s in place of the value the rows set; writing %s can mark new unclassified content as eligible for lower-trust backends once a reload reads the settings — repeat with \"confirm_sensitivity_downgrade\": true",
-				key, curSens, curSens, newSens)
-		}
-		if prev.RowRefused(key) {
-			// The current value is credentials because a settings row on the
-			// key does not take effect (config.MergeMax, issue #750), not
-			// because anyone set it.
-			return nil, fmt.Sprintf(
-				"validation: %s: the current value is %s because a settings row on the key does not take effect; writing %s marks new unclassified content as eligible for lower-trust backends once that row is fixed — repeat with \"confirm_sensitivity_downgrade\": true",
-				key, curSens, newSens)
-		}
-		return nil, fmt.Sprintf(
-			"validation: %s: lowering %s → %s marks new unclassified content as eligible for lower-trust backends — repeat with \"confirm_sensitivity_downgrade\": true",
-			key, curSens, newSens)
+	return fmt.Sprintf(
+		"validation: %s: lowering %s → %s %s — repeat with \"confirm_sensitivity_downgrade\": true",
+		key, curSens, newSens, loweringMeans(key))
+}
+
+// loweringMeans is what a lower value of a guarded key does: the two defaults
+// are the level of what states none, the audit floor the lowest level a verdict
+// can give a block.
+func loweringMeans(key string) string {
+	if key == settings.AuditMinKey {
+		return "lets an audit classify blocks lower and so make them eligible for lower-trust backends"
 	}
-	slog.Warn("settings: confirmed sensitivity default downgrade",
-		"key", key, "from", string(curSens), "to", string(newSens),
-		"request_id", RequestIDFromContext(r.Context()))
-	effVal, _ := config.RenderValue(cand, key)
-	if effSens := backends.Sensitivity(fmt.Sprint(effVal)); effSens.Rank() < curSens.Rank() {
-		if unread {
-			return []string{fmt.Sprintf("sensitivity default lowered %s → %s (confirmed); %s was held in place of the value the rows set, since the settings were not read at start",
-				curSens, effSens, curSens)}, ""
-		}
-		return []string{fmt.Sprintf("sensitivity default lowered %s → %s (confirmed)", curSens, effSens)}, ""
+	return "marks new unclassified content as eligible for lower-trust backends"
+}
+
+// confirmCommand names the command that confirms the write a guard refused, as
+// it was sent: the web settings page shows the refusal and has no way to
+// confirm (web/src/lib/settings.ts), so the parameter of the API alone led
+// nowhere from there.
+func confirmCommand(write string, lv settingsLevel) string {
+	scope := ""
+	if lv.tenant != "" {
+		scope = " --scope " + lv.write
 	}
-	return nil, ""
+	return fmt.Sprintf(" (the settings page cannot confirm it, the CLI does: ctx settings %s%s --confirm-sensitivity-downgrade)", write, scope)
+}
+
+// guardSensitivityDowngrade is the registry's guard of a key whose value is not
+// lowered without a confirm.
+const guardSensitivityDowngrade = "sensitivity-downgrade"
+
+// lowersSensitivity reports whether raw, written on a
+// guard:"sensitivity-downgrade" key, is below the value own holds.
+func lowersSensitivity(info config.KeyInfo, raw string, own *config.Config) (from, to backends.Sensitivity, lowers bool) {
+	if info.Guard != guardSensitivityDowngrade {
+		return "", "", false
+	}
+	cur, _ := config.RenderValue(own, info.Key)
+	from, to = backends.Sensitivity(fmt.Sprint(cur)), backends.Sensitivity(raw)
+	return from, to, to.Rank() < from.Rank()
+}
+
+// removal is what a DELETE at a level changes there: the configurations built
+// from rows, the level's, with and without the one it removes, as a PUT's
+// candidate is, and rest, the rows that stay. found is false without a row.
+type removal struct {
+	before, after *config.Config
+	rows, rest    []store.SettingOverride
+	found         bool
+}
+
+func (h *SettingsHandler) removalOf(r *http.Request, key string, lv settingsLevel) (removal, error) {
+	rows, err := store.LoadSettingOverridesMulti(r.Context(), h.pool, lv.read)
+	if err != nil {
+		return removal{}, err
+	}
+	rm := removal{rows: rows, rest: slices.DeleteFunc(slices.Clone(rows), func(row store.SettingOverride) bool { return row.Key == key && row.Scope == lv.write })}
+	rm.found = len(rm.rest) < len(rows)
+	rm.before, _ = settings.BuildFromRowsScoped(r.Context(), h.pool, rows, lv.read, lv.write, false)
+	rm.after, _ = settings.BuildFromRowsScoped(r.Context(), h.pool, rm.rest, lv.read, lv.write, false)
+	return rm, nil
+}
+
+// removalGuard is downgradeGuard for a DELETE: where the level at the row's
+// scope is below the one before once the row is gone (the scope's other rows,
+// the environment or the default give it then), the removal needs the confirm
+// (settingsLevel.confirmed); refusal is the 422 text without it. A row that
+// does not take effect holds its scope at credentials, so removing it lowers
+// that, and where another such row stays, the level without this one is not
+// known.
+func removalGuard(r *http.Request, info config.KeyInfo, lv settingsLevel, rm removal) (refusal string) {
+	level, _ := config.RenderValue(rm.after, info.Key)
+	from, to, lowers := lowersSensitivity(info, fmt.Sprint(level), rm.before)
+	unknown := rm.found && rm.after.RowRefused(info.Key)
+	switch {
+	case !lowers && !unknown:
+		return ""
+	case lv.confirmed:
+		slog.Warn("settings: confirmed sensitivity default downgrade",
+			"key", info.Key, "from", string(from), "to", string(to), "removed_at", lv.write,
+			"request_id", RequestIDFromContext(r.Context()))
+		return ""
+	case unknown:
+		return fmt.Sprintf(
+			"validation: %s: without the row at %s the level there is up to a settings row that does not take effect, and can be lower once that row is fixed — repeat with ?%s=true",
+			info.Key, lv.write, confirmParam)
+	}
+	why := ""
+	if rm.before.RowRefused(info.Key) {
+		why = " (held because a settings row on the key does not take effect)"
+	}
+	return fmt.Sprintf(
+		"validation: %s: removing the row at %s lowers the level there from %s%s to %s, which makes content eligible for lower-trust backends — repeat with ?%s=true",
+		info.Key, lv.write, from, why, to, confirmParam)
+}
+
+// removalWarnings says after a DELETE what the value in effect fell to, and
+// which rows that stay do not take effect. v is what holds now (inEffect).
+func (h *SettingsHandler) removalWarnings(r *http.Request, info config.KeyInfo, lv settingsLevel, rm removal, v settings.TenantView) []string {
+	level, _ := config.RenderValue(rm.after, info.Key)
+	return append(loweredInEffect(info, fmt.Sprint(level), lv, rm.before, rm.after, v),
+		h.refusedRowWarning(r, rm.after, info.Key, rm.rest, lv.read, lv.write, v.Unread)...)
+}
+
+// downgradeWarning names the value that takes effect (took) after a confirmed
+// downgrade (downgradeGuard, removalGuard): a tenant's value does not go below the _global
+// value (config.MergeMax, issue #750; heldByGlobalFloor names it), nor below
+// the tenant's rows at its other scopes (heldByTenantRows), so nothing may
+// have been lowered, and then there is no such warning.
+func downgradeWarning(info config.KeyInfo, raw string, own, took *config.Config) []string {
+	curSens, _, lowers := lowersSensitivity(info, raw, own)
+	effVal, _ := config.RenderValue(took, info.Key)
+	effSens := backends.Sensitivity(fmt.Sprint(effVal))
+	if !lowers || effSens.Rank() >= curSens.Rank() {
+		return nil
+	}
+	return []string{fmt.Sprintf("%s lowered %s → %s (confirmed)", info.Key, curSens, effSens)}
+}
+
+// effectWarnings names what a write of raw at lv changed in effect, and what
+// keeps it from holding: own is the level's generation before the write, cand
+// the candidate, v what holds after it (inEffect). An error means that the
+// scopes the caller knows (settingReader.knows) could not be read.
+func (h *SettingsHandler) effectWarnings(r *http.Request, s *settingReader, info config.KeyInfo, raw string, lv settingsLevel, own, cand *config.Config, v settings.TenantView) ([]string, error) {
+	held, err := s.heldByGlobalFloor(info.Key, raw, lv.write, cand, tookEffect(info.Key, lv, cand, v))
+	if err != nil {
+		return nil, err
+	}
+	byRows, err := h.heldByTenantRows(r, s, info.Key, raw, lv, v)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Concat(loweredInEffect(info, raw, lv, own, cand, v), held, byRows), nil
+}
+
+// loweredInEffect is downgradeWarning for what a write at lv changed in effect
+// (tookEffect). Beside a row of the tenant on a floor that cannot be read
+// nothing was lowered: nothing is sent, and v holds the scope's own value
+// (settings.TenantView.Unread); refusedRowWarning says so.
+func loweredInEffect(info config.KeyInfo, raw string, lv settingsLevel, own, cand *config.Config, v settings.TenantView) []string {
+	if settings.TenantWide(info.Key) && lv.write != store.GlobalScope && len(v.Unread) > 0 {
+		return nil
+	}
+	return downgradeWarning(info, raw, own, tookEffect(info.Key, lv, cand, v))
+}
+
+// tookEffect is the configuration that holds what a write at lv changed: the
+// written level's, cand, and on a settings.TenantWide key at a tenant's scope
+// what holds beside the tenant's other rows (inEffect).
+func tookEffect(key string, lv settingsLevel, cand *config.Config, v settings.TenantView) *config.Config {
+	if settings.TenantWide(key) && lv.write != store.GlobalScope {
+		return v.Config
+	}
+	return cand
 }
 
 // shippedCopyWarning: a PUT of mcp.instructions whose text equals a shipped
@@ -650,17 +863,19 @@ func shippedCopyWarning(key, raw string) []string {
 // counts, so the candidate's source can be the _global row while the written
 // one is refused (issue #758: a level or a form the binary cannot read). The
 // written row is then built alone through the same path, and refused unless
-// it takes effect by itself.
+// it takes effect by itself. The reason is that build's: the candidate's can
+// be about the operator's row, and quote a scope of another tenant from it.
 func (h *SettingsHandler) writeRefused(r *http.Request, candidate *config.Config, candIssues []config.Issue,
 	key string, value json.RawMessage, rs []string, ws string, allowShared bool) (string, bool) {
-	if !appliedFromDB(candidate.Source(key)) {
-		return issueFor(candIssues, key), true
-	}
+	applied := appliedFromDB(candidate.Source(key))
 	if !config.MergesByMax(key) {
+		if !applied {
+			return issueFor(candIssues, key), true
+		}
 		return "", false
 	}
 	alone, aloneIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, upsertRow(nil, key, value, ws), rs, ws, allowShared)
-	if alone.RowRefused(key) || !appliedFromDB(alone.Source(key)) {
+	if !applied || alone.RowRefused(key) || !appliedFromDB(alone.Source(key)) {
 		return issueFor(aloneIssues, key), true
 	}
 	return "", false
@@ -675,41 +890,52 @@ func (h *SettingsHandler) writeRefused(r *http.Request, candidate *config.Config
 // answer's value is the effective one and not the one written. Accepted
 // rather than refused: the row is the tenant's own value, and it takes effect
 // as written where the operator lowers its value later. The levels named are
-// what GET /api/settings shows the same caller as the effective value.
-func heldByGlobalFloor(key, raw, writeScope string, cand *config.Config) []string {
+// what GET /api/settings shows the same caller as the effective value: a level
+// that is higher in took, what took effect, is one a row of the tenant at
+// another scope holds, and heldByTenantRows names that; a scope the caller does
+// not know (knows) is not named, as no answer says that the operator floors
+// it. An error means that the caller's scopes could not be read.
+func (s *settingReader) heldByGlobalFloor(key, raw, writeScope string, cand, took *config.Config) ([]string, error) {
 	if !config.MergesByMax(key) || writeScope == store.GlobalScope || cand.RowRefused(key) {
 		// A refused row leaves the value unknown (a scalar holds credentials
 		// for it): refusedRowWarning says so, this would call it _global's.
-		return nil
+		return nil, nil
 	}
 	v, _ := config.RenderValue(cand, key)
+	t, _ := config.RenderValue(took, key)
 	effective, isFloor := v.(config.ScopeFloor)
 	if !isFloor {
 		level := backends.Sensitivity(fmt.Sprint(v))
-		if level.Rank() <= backends.Sensitivity(raw).Rank() {
-			return nil
+		if level.Rank() <= backends.Sensitivity(raw).Rank() || backends.Sensitivity(fmt.Sprint(t)).Rank() > level.Rank() {
+			return nil, nil
 		}
 		return []string{fmt.Sprintf(
 			"%s: the _global value (the operator's row, else the default) is a lower bound, a tenant's value only raises it: stays %s",
-			key, level)}
+			key, level)}, nil
 	}
 	var written map[string]string
-	if json.Unmarshal([]byte(raw), &written) != nil {
-		return nil // the candidate build accepted it, so this does not happen
-	}
+	_ = json.Unmarshal([]byte(raw), &written) // the candidate build accepted it
 	var held []string
 	for scope, level := range written {
-		if e, ok := effective[scope]; ok && e.Rank() > backends.Sensitivity(level).Rank() {
+		e, ok := effective[scope]
+		if !ok || e.Rank() <= backends.Sensitivity(level).Rank() || t.(config.ScopeFloor)[scope] != e {
+			continue
+		}
+		known, err := s.knows(scope)
+		if err != nil {
+			return nil, err
+		}
+		if known {
 			held = append(held, fmt.Sprintf("%s stays %s", scope, e))
 		}
 	}
 	if len(held) == 0 {
-		return nil
+		return nil, nil
 	}
 	slices.Sort(held)
 	return []string{fmt.Sprintf(
 		"%s: the floor the operator set at _global is a lower bound, a tenant's floor only raises it: %s",
-		key, strings.Join(held, ", "))}
+		key, strings.Join(held, ", "))}, nil
 }
 
 // refusedRowWarning: the written row takes effect (writeRefused passed),
@@ -718,12 +944,16 @@ func heldByGlobalFloor(key, raw, writeScope string, cand *config.Config) []strin
 // (B4 of the check of #762, issue #750). Said at the write, naming the
 // scopes and never the value: nothing is sent on the scope floor or the
 // audit floor, and a default sensitivity holds credentials and goes on
-// sending at that level, until that row is fixed.
-func (h *SettingsHandler) refusedRowWarning(r *http.Request, cand *config.Config, key string, rows []store.SettingOverride, rs []string, ws string) []string {
-	if !cand.RowRefused(key) {
-		return nil
+// sending at that level, until that row is fixed. unread are the scopes of the
+// tenant's rows on a floor that do not take effect
+// (settings.TenantView.Unread); the one written now is not one of them any
+// more.
+func (h *SettingsHandler) refusedRowWarning(r *http.Request, cand *config.Config, key string, rows []store.SettingOverride, rs []string, ws string, unread []string) []string {
+	var scopes []string
+	if cand.RowRefused(key) {
+		scopes = h.refusedScopes(r, key, rows, rs, ws, ws)
 	}
-	scopes := h.refusedScopes(r, key, rows, rs, ws, ws)
+	scopes = addScopes(scopes, slices.DeleteFunc(slices.Clone(unread), func(s string) bool { return s == ws }))
 	if len(scopes) == 0 {
 		return nil
 	}
@@ -764,7 +994,9 @@ func (h *SettingsHandler) addInstructionsAfterWrite(r *http.Request, c *config.C
 
 // HandleDelete implements DELETE /api/settings/{key} — remove the override,
 // revert to env/default. The response carries the post-revert effective
-// value (masked for sensitive keys, §3.4).
+// value (masked for sensitive keys, §3.4). On a guard:"sensitivity-downgrade"
+// key a removal that lowers the value needs the confirm (removalGuard), and
+// warnings says what the value in effect fell to.
 func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	key := chi.URLParam(r, "key")
 	info, ok := config.KeyByName(key)
@@ -773,12 +1005,15 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ws := mutationScope(AuthResultFromContext(r.Context()))
+	lv, ok := h.level(w, r, key)
+	if !ok {
+		return
+	}
 	// Removing the _global override falls back to the env/default value: for
 	// a guard:"federation-ingress" key that is "on" when CTX_GATEWAY_ENABLED
 	// says so, which is the same as a PUT true (F-W8). A tenant scope never
 	// holds a row of the global-only key, its delete changes nothing.
-	if info.Guard == config.GuardFederationIngress && ws == store.GlobalScope && !h.ingress.Registered() {
+	if info.Guard == config.GuardFederationIngress && lv.write == store.GlobalScope && !h.ingress.Registered() {
 		if base, _ := config.FromEnv(); base != nil {
 			if v, ok := config.RenderValue(base, key); ok && v == true {
 				writeJSON(w, http.StatusConflict, map[string]any{"success": false,
@@ -788,9 +1023,28 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	found, err := h.deleteSetting(r, key, ws)
+	// Every row of the four sensitivity keys counts, so what a removal changes
+	// is read from the rows that stay; the scope floor has no confirm.
+	lv.guarded = info.Guard == guardSensitivityDowngrade
+	var rm removal
+	if config.MergesByMax(key) {
+		var err error
+		if rm, err = h.removalOf(r, key, lv); err != nil {
+			internalError(w, r.Context(), "settings: load overrides failed", err)
+			return
+		}
+	}
+	if lv.guarded {
+		lv.seen = rm.rows
+		if refusal := removalGuard(r, info, lv, rm); refusal != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal + confirmCommand("unset "+key, lv)})
+			return
+		}
+	}
+
+	found, err := h.deleteSetting(r, key, lv)
 	if err != nil {
-		internalError(w, r.Context(), "settings: delete failed", err)
+		writeSettingError(w, r, "settings: delete failed", err)
 		return
 	}
 	if !found {
@@ -803,12 +1057,22 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := h.cfg.SnapshotForRequest(r.Context()) // post-revert effective view (03-W5 §4.5)
+	v, value, err := h.shown(r, h.reader(r, lv), h.generation(r, lv), info, lv, nil) // post-revert effective view (03-W5 §4.5): the next layer's value
+	if err != nil {
+		internalError(w, r.Context(), "settings: deleted but the value in effect could not be read", err)
+		return
+	}
+	c := v.Config
 	resp := map[string]any{
 		"success": true,
 		"key":     key,
-		"value":   renderEffective(c, info, nil), // post-revert: source is env/default
+		"value":   value,
 		"source":  apiSource(c.Source(key)),
+	}
+	if config.MergesByMax(key) {
+		if warnings := h.removalWarnings(r, info, lv, rm, v); len(warnings) > 0 {
+			resp["warnings"] = warnings
+		}
 	}
 	h.addInstructionsAfterWrite(r, c, key, resp)
 	writeJSON(w, http.StatusOK, resp)
@@ -850,14 +1114,19 @@ func (h *SettingsHandler) checkSecretRef(r *http.Request, key, raw string, ar *a
 }
 
 // writeSetting persists one override in an attributed transaction (the 051
-// triggers emit audit + NOTIFY atomically with the row). scope is mutationScope(ar)
-// — operator _global or the tenant's own scope, NEVER the request body.
+// triggers emit audit + NOTIFY atomically with the row) at lv.write — operator
+// _global or the tenant's own scope, or the scope of its tenant ?scope= names
+// (level), NEVER the request body.
 //
 // A write of mcp.instructions also records, in the row's metadata, which
 // shipped wording was current when the text was written (#315): the base the
 // settings view compares the newest shipped wording against after an update.
-func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.RawMessage, scope string) (*store.DisplacedSetting, error) {
+func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.RawMessage, lv settingsLevel) (*store.DisplacedSetting, error) {
+	scope := lv.write
 	return attributedTx(r.Context(), h.pool, func(tx pgx.Tx) (*store.DisplacedSetting, error) {
+		if err := lv.hold(r.Context(), tx, key); err != nil {
+			return nil, err
+		}
 		if key == mcpInstructionsKey {
 			history := mcpInstructionsHistory()
 			meta, _ := json.Marshal(map[string]int{mcpInstructionsBaseField: history[len(history)-1].ID})
@@ -874,12 +1143,45 @@ func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.R
 	})
 }
 
-// deleteSetting removes one override in an attributed transaction. scope is
-// mutationScope(ar) — a tenant-admin deletes only its own row, never _global.
-func (h *SettingsHandler) deleteSetting(r *http.Request, key, scope string) (bool, error) {
+// deleteSetting removes one override in an attributed transaction, the one at
+// lv.write — a tenant-admin deletes only its own row, its owner one at a scope
+// of the tenant as well, neither _global.
+func (h *SettingsHandler) deleteSetting(r *http.Request, key string, lv settingsLevel) (bool, error) {
 	return attributedTx(r.Context(), h.pool, func(tx pgx.Tx) (bool, error) {
-		return store.DeleteSetting(r.Context(), tx, key, scope, actorID(r))
+		if err := lv.hold(r.Context(), tx, key); err != nil {
+			return false, err
+		}
+		return store.DeleteSetting(r.Context(), tx, key, lv.write, actorID(r))
 	})
+}
+
+// scopeLeftTenantMsg is the 409 of a write at a scope that stopped belonging
+// to its tenant while the request ran (store.ErrScopeLeftTenant).
+const scopeLeftTenantMsg = "the scope was given to another tenant, or taken from its tenant, while the request ran; nothing was written"
+
+// settingChangedMsg is the 409 of a guarded write beside another one
+// (store.ErrSettingChanged).
+const settingChangedMsg = "the setting changed while the request ran; nothing was written — read it and repeat the request"
+
+// writeSettingError answers a failed writeSetting or deleteSetting: 409 for a
+// row of a tenant whose delete has begun, for one at a scope that left its
+// tenant meanwhile, for one whose guard read rows that changed since
+// (settingsLevel.hold) and for one PostgreSQL ended as a deadlock's victim
+// (writeConflictReject: the one transaction is rolled back whole, so the same
+// request can be sent again), else a fault.
+func writeSettingError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	if rej := writeConflictReject(err); rej != nil {
+		writeJSONReject(w, rej)
+		return
+	}
+	switch {
+	case errors.Is(err, store.ErrSettingChanged):
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": settingChangedMsg})
+	case errors.Is(err, store.ErrScopeLeftTenant):
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": scopeLeftTenantMsg})
+	case !refuseTenantOffboarding(w, err):
+		internalError(w, r.Context(), msg, err)
+	}
 }
 
 // actorID extracts the acting key id for audit attribution.
@@ -1012,7 +1314,7 @@ func (h *SettingsHandler) tenantWriteBlock(info config.KeyInfo, ws, raw string) 
 		return 0, ""
 	}
 	if v, ok := config.RenderValue(h.cfg.Snapshot(), info.Key); ok && v == true { //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global value a tenant write would override (toward-off guard), never a tenant generation.
-		return http.StatusForbidden, fmt.Sprintf("%s: the server admin set it true for every tenant — only a server admin switches it back", info.Key)
+		return http.StatusForbidden, fmt.Sprintf("%s: the server admin set it true for every tenant — only a server admin switches it back, at _global", info.Key)
 	}
 	return 0, ""
 }

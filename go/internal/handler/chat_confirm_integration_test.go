@@ -29,6 +29,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
@@ -126,7 +127,7 @@ func TestChatStageConfirm(t *testing.T) {
 
 	var stagedHash string
 	t.Run("chat write is ALWAYS staged (default-confirm by birth)", func(t *testing.T) {
-		staged, reject, err := runner.StageWrite(authedCtx(), "test", "w6b-block", "chat staged content", []string{"b", "a"}, nil)
+		staged, reject, err := runner.StageWrite(authedCtx(), chat.StageLevel{}, "test", "w6b-block", "chat staged content", []string{"b", "a"}, nil)
 		if err != nil || reject != "" {
 			t.Fatalf("stage: err=%v reject=%q", err, reject)
 		}
@@ -160,7 +161,7 @@ func TestChatStageConfirm(t *testing.T) {
 	})
 
 	t.Run("cookie-only confirm is 401 (D1-m4 header-auth only)", func(t *testing.T) {
-		staged, reject, err := runner.StageWrite(authedCtx(), "test", "w6b-cookie-block", "cookie probe", nil, nil)
+		staged, reject, err := runner.StageWrite(authedCtx(), chat.StageLevel{}, "test", "w6b-cookie-block", "cookie probe", nil, nil)
 		if err != nil || reject != "" {
 			t.Fatalf("stage: err=%v reject=%q", err, reject)
 		}
@@ -188,7 +189,7 @@ func TestChatStageConfirm(t *testing.T) {
 
 	t.Run("gate violation rejects before anything is staged", func(t *testing.T) {
 		before := openCount()
-		staged, reject, err := runner.StageWrite(authedCtx(), "test", "w6b-oversize", strings.Repeat("x", 50*1024+1), nil, nil)
+		staged, reject, err := runner.StageWrite(authedCtx(), chat.StageLevel{}, "test", "w6b-oversize", strings.Repeat("x", 50*1024+1), nil, nil)
 		if err != nil {
 			t.Fatalf("stage: %v", err)
 		}

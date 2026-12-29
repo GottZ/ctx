@@ -71,7 +71,9 @@ def test_validation_probe_records_every_declared_hook_and_tool(hermes, tmp_path)
     recorded, error = plugin_validate._run_capability_probe(tree, manifest)
     hermes.write_report("validation-probe", {"recorded": recorded, "error": error})
     assert recorded is not None, error
-    assert sorted(recorded["hooks"]) == sorted(manifest["provides_hooks"])
+    # The probe registers as the default profile does, which leaves the requests of its turns alone (dsp.policy.hooks).
+    assert sorted([*recorded["hooks"], "pre_api_request", "post_api_request", "on_stream_end"]) == sorted(manifest["provides_hooks"])
+    assert not recorded["middleware"] and manifest["provides_middleware"] == ["llm_request"]
     assert sorted(recorded["tools"]) == sorted(manifest["provides_tools"])
     assert "ctx-discord-policy" in recorded["commands"]
 
@@ -214,7 +216,7 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in (
                 "hermes_constants", "hermes_cli", "hermes_yaml", "gateway", "agent", "tools", "plugins", "toolsets",
-                "model_tools", "speech", "providers"):
+                "model_tools", "speech", "providers", "tui_gateway"):
             for alias in node.names:
                 if not {f"{node.module}:{alias.name}", node.module, f"{node.module}.{alias.name}"} & published:
                     unpublished.add(f"{node.module}.{alias.name}")
@@ -224,6 +226,21 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
                            "hermes_cli.tools_config._get_platform_tools", "gateway.profile_routing",
                            "hermes_cli.config_effective._effective", "hermes_cli.managed_scope.load_managed_env",
                            "hermes_cli.env_loader._parse_dotenv_file",
+                           "tui_gateway.launch_profile_policy.owner_secret_scope",
+                           "tui_gateway.launch_profile_policy.capture_launch_env",
+                           "hermes_cli.env_loader.has_nonblank_dotenv_value",
+                           "hermes_cli.env_loader.get_secret_source_values",
+                           "gateway.config_loader.bridged_allow_all_users",
+                           "gateway.bridged_env.BRIDGED_ENV_MARKER_PREFIX", "gateway.bridged_env.bridged_env_digest",
+                           "gateway.run.load_gateway_config_for_runner", "gateway.run._profile_runtime_scope",
+                           "hermes_cli.managed_scope.get_managed_dir", "hermes_cli.managed_scope._DEFAULT_MANAGED_DIR",
+                           "gateway.run_sessions_only.running_gateway_is_sessions_only",
+                           "plugins.platforms.discord.adapter.DiscordAdapter",
+                           "hermes_cli.plugins._resolve_hook_callback_timeout",
+                           "agent.agent_runtime_helpers.strip_think_blocks",
+                           "hermes_cli.plugins.discover_plugins", "hermes_cli.plugins.get_plugin_manager",
+                           "hermes_cli.fallback_config.get_fallback_chain",
+                           "hermes_cli.runtime_provider_custom.named_custom_provider_config_path",
                            "hermes_cli.tools_config._get_plugin_toolset_keys", "toolsets.TOOLSETS",
                            "speech.transcription.settings.BUILTIN_STT_PROVIDERS",
                            "speech.command_provider.BUILTIN_TTS_PROVIDERS",

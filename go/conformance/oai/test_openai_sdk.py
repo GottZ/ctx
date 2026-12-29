@@ -54,6 +54,7 @@ CASES = [
     ("invalid_api_key", openai.AuthenticationError, 401, "invalid_request_error", "invalid_api_key", "false", 2, 1,
      {"www-authenticate": 'Bearer realm="ctx"'}),
     ("request_too_large", openai.APIStatusError, 413, "invalid_request_error", "request_too_large", "false", 2, 1, {}),
+    ("request_timeout", openai.APIStatusError, 408, "invalid_request_error", "request_timeout", "true", 1, 2, {}),
     ("rate_limit_no_retry", openai.RateLimitError, 429, "rate_limit_error", "rate_limit_exceeded", "false", 2, 1, {}),
     ("internal_error", openai.InternalServerError, 503, "service_unavailable_error", "internal_error", "false", 2, 1,
      {}),

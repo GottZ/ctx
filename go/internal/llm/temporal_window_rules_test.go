@@ -477,7 +477,7 @@ func TestParseTemporalResponse_BisAnswersOfBothForms(t *testing.T) {
 			TemporalDate{Ref: "bis März 2015", Date: "2026-11-21", End: ptrStr("2015-03-01"), Dir: "range"}},
 	}
 	for _, c := range cases {
-		tr, err := parseTemporalResponse(c.raw, "Was galt bis März 2015?")
+		tr, err := parseTemporalResponse(c.raw, "Was galt bis März 2015?", parserDay)
 		if err != nil || tr == nil || len(tr.Dates) != 1 {
 			t.Fatalf("%s: %+v, %v", c.raw, tr, err)
 		}

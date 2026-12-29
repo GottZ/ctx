@@ -117,6 +117,18 @@ describe('buildRenderItems', () => {
     expect(tool.result?.ok).toBe(true)
   })
 
+  it('puts the level a confirm stored on the card it was confirmed on (#750)', () => {
+    const card = (metadata?: Record<string, unknown>) => {
+      const items = buildRenderItems([
+        { seq: 1, role: 'assistant', content: '', sensitivity: 'public', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ctx_store', arguments: '{}' } }] },
+        { seq: 2, role: 'tool', tool_call_id: 'c1', tool_name: 'ctx_store', sensitivity: 'public', content: '{"staged":{"sensitivity":"internal"}}', metadata },
+      ] as unknown as ChatMessage[])
+      return items.flatMap((i) => (i.kind === 'tool' ? [i.result?.staged] : []))[0]
+    }
+    expect(card({ stored_sensitivity: 'personal' })?.stored).toBe('personal')
+    expect(card()?.stored).toBeUndefined()
+  })
+
   it('reconstructs a staged ctx_update payload with the update form fields (D-W6c)', () => {
     const staged = {
       payload_hash: 'b'.repeat(64),

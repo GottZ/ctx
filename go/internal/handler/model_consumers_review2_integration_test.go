@@ -383,9 +383,11 @@ func TestModelConsumerR2CreateTiers(t *testing.T) {
 		{"admin dup label", f.hOff, f.admin, map[string]any{"tenant_id": f.a.id, "label": "r2-c-1"}, 409, ""},
 		{"admin label 101", f.hOff, f.admin, map[string]any{"tenant_id": f.a.id, "label": strings.Repeat("x", 101)}, 400, ""},
 		{"admin desc 1001", f.hOff, f.admin, map[string]any{"tenant_id": f.a.id, "description": strings.Repeat("x", 1001)}, 400, ""},
-		{"admin case-variant Kind", f.hOff, f.admin, map[string]any{"tenant_id": f.a.id, "Kind": "ctx-peer"}, 200, ""},
-		{"ta SS case-variant Kind", f.hOn, ta, map[string]any{"Kind": "ctx-peer"}, 403, ar},
-		{"ta SS case-variant FAIR_WEIGHT", f.hOn, ta, map[string]any{"FAIR_WEIGHT": 9}, 403, ar},
+		// A known field in another letter case is an unknown field (issue #536),
+		// whoever sends it: it neither sets the value nor slips past the tier.
+		{"admin case-variant Kind", f.hOff, f.admin, map[string]any{"tenant_id": f.a.id, "Kind": "ctx-peer"}, 400, ""},
+		{"ta SS case-variant Kind", f.hOn, ta, map[string]any{"Kind": "ctx-peer"}, 400, ""},
+		{"ta SS case-variant FAIR_WEIGHT", f.hOn, ta, map[string]any{"FAIR_WEIGHT": 9}, 400, ""},
 	}
 	for _, r := range rows {
 		d := map[string]any{}

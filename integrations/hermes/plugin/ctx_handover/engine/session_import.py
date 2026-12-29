@@ -887,6 +887,9 @@ def discard(db, prepared: PreparedInfo) -> None:
 # Side state (DESIGN §6.3)
 # ---------------------------------------------------------------------------------------------------------
 
+GOAL_MAX_TURNS = 20
+"""Hermes' own default before v1.0.4 (250 since then)."""
+
 _GOAL_WAIT_CLEAR = {
     "waiting_on_pid": None,
     "waiting_on_session": None,
@@ -897,9 +900,10 @@ _GOAL_WAIT_CLEAR = {
 }
 
 
-def side_state_values(capsule: Mapping, *, goal_max_turns: int = 20) -> dict[str, dict]:
-    """The target's goal/heartbeat/loop JSON: always ``paused`` [R22, SEC 4.5]; goal ``max_turns`` capped and
-    wait barriers cleared; loop ``route`` (the source's chat route) removed."""
+def side_state_values(capsule: Mapping, *, goal_max_turns: int = GOAL_MAX_TURNS) -> dict[str, dict]:
+    """The target's goal/heartbeat/loop JSON: always ``paused`` [R22, SEC 4.5]; goal ``max_turns`` capped at
+    ``goal_max_turns`` (this host's ``goals.max_turns``), wait barriers and the timer of a goal that wakes itself
+    cleared; loop ``route`` (the source's chat route) removed."""
     state = capsule.get("state_meta") if isinstance(capsule.get("state_meta"), Mapping) else {}
     out: dict[str, dict] = {}
     goal = state.get("goal")
@@ -912,6 +916,8 @@ def side_state_values(capsule: Mapping, *, goal_max_turns: int = 20) -> dict[str
         except (TypeError, ValueError):
             g["max_turns"] = int(goal_max_turns)
         g.update(_GOAL_WAIT_CLEAR)
+        if g.get("next_blocker_check_at"):  # v1.0.3 and later; an older Hermes does not know the field
+            g["next_blocker_check_at"] = 0.0
         out["goal"] = g
     heartbeat = state.get("heartbeat")
     if isinstance(heartbeat, Mapping):
@@ -925,7 +931,14 @@ def side_state_values(capsule: Mapping, *, goal_max_turns: int = 20) -> dict[str
     return out
 
 
-def write_side_state(db, capsule: dict, new_tip: str, *, goal_max_turns: int = 20) -> None:
+def goal_turns(config: Mapping) -> int:
+    """The turns this host gives a goal (``goals.max_turns``), or ``GOAL_MAX_TURNS`` when it says nothing usable."""
+    goals = config.get("goals") if isinstance(config, Mapping) else None
+    turns = goals.get("max_turns") if isinstance(goals, Mapping) else None
+    return turns if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0 else GOAL_MAX_TURNS
+
+
+def write_side_state(db, capsule: dict, new_tip: str, *, goal_max_turns: int = GOAL_MAX_TURNS) -> None:
     """Commit step c4: write the paused drivers under the new tip id."""
     for key, value in side_state_values(capsule, goal_max_turns=goal_max_turns).items():
         db.set_meta(f"{key}:{new_tip}", json.dumps(value, ensure_ascii=False, sort_keys=True))

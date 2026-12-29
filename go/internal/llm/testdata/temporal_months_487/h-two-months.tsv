@@ -1,0 +1,20 @@
+# Holdout of the bare month (issue #487), h-two-months: two months in a question; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+h-001	2026-11-22	F	Was war im März und was im April?	W:2026-03-01..2026-03-31;W:2026-04-01..2026-04-30	NIL
+h-002	2026-11-22	F	Was lief im Oktober schief und was ist für Dezember geplant?	W:2026-10-01..2026-10-31;W:2026-12-01..2026-12-31	NIL
+h-003	2026-11-22	F	What did we ship in August and September?	W:2026-08-01..2026-08-31;W:2026-09-01..2026-09-30 | W:2026-08-01..2026-09-30	NIL
+h-004	2026-11-22	F	Was haben wir im März und April gemacht?	W:2026-03-01..2026-03-31;W:2026-04-01..2026-04-30 | W:2026-03-01..2026-04-30	NIL
+h-005	2026-11-22	F	In August we migrated, in January we will upgrade again	W:2026-08-01..2026-08-31;W:2027-01-01..2027-01-31	NIL
+h-006	2026-11-22	F	Was war im Januar und was wird im Januar?	W:2026-01-01..2026-01-31;W:2027-01-01..2027-01-31	NIL
+h-007	2026-11-22	F	Incidents im Mai, Juni und Juli	W:2026-05-01..2026-05-31;W:2026-06-01..2026-06-30;W:2026-07-01..2026-07-31 | W:2026-05-01..2026-07-31	NIL
+h-008	2026-11-22	F	Did it break in May or in June?	W:2026-05-01..2026-05-31;W:2026-06-01..2026-06-30	NIL
+h-009	2026-11-22	F	Haben wir im Mai gebencht und benchen wir im Februar wieder?	W:2026-05-01..2026-05-31;W:2027-02-01..2027-02-28	NIL
+h-010	2026-11-22	F	Vergleiche die Ausfälle im März mit denen im Juni	W:2026-03-01..2026-03-31;W:2026-06-01..2026-06-30 | NONE	NIL
+h-011	2026-11-22	F	Was war im März, also im März nach dem Umzug?	W:2026-03-01..2026-03-31 | NONE	NIL
+h-012	2026-11-22	G	Was lief zwischen März und Mai?	NONE | W:2026-03-01..2026-05-31	NIL
+h-013	2026-11-22	G	What was decided between March and May?	NONE | W:2026-03-01..2026-05-31	NIL
+h-014	2026-11-22	G	Was haben wir im März im Vergleich zu April geschafft?	NONE | W:2026-03-01..2026-03-31;W:2026-04-01..2026-04-30	NIL
+h-015	2026-11-22	G	How did we do in June compared to May?	NONE | W:2026-06-01..2026-06-30;W:2026-05-01..2026-05-31	NIL
+h-016	2026-11-22	G	Was haben wir im November und Dezember gemacht?	NONE | W:2025-11-01..2025-12-31 | W:2025-11-01..2025-11-30;W:2025-12-01..2025-12-31	NIL
+h-017	2026-11-22	G	Vor 2025 nutzten wir Ollama, im März Spark, stimmt das?	NONE | U:2024-12-31 | U:2024-12-31;W:2026-03-01..2026-03-31	NIL

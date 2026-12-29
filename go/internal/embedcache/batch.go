@@ -52,7 +52,7 @@ func EmbedBatchOn(ctx context.Context, b *backends.Backend, role string, texts [
 	if abort := llmlog.AbortClass(run); abort != "" {
 		return nil, WireAttempt{Backend: bb.Name, Class: abort, Ms: elapsed, WaitMs: waitMs}, werr
 	}
-	class := backends.Classify(werr, bb.ProviderClass)
+	class := bb.Classify(werr)
 	if report != nil && class.Reports() {
 		// As on the walks (F-W10): a 429's Retry-After sets the cooldown, a
 		// busy peer's busy hint is a mark, not a failure.

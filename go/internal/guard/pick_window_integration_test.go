@@ -440,6 +440,11 @@ type pickRunStats struct {
 	relocks, lostInWindow               int
 }
 
+// mostLockedByOthers is how many waiting blocks the other transactions of
+// concurrentPicks can hold while one run picks: each other run up to limit
+// blocks of every checked type (its step 1), each writer one.
+func mostLockedByOthers(runs, types, limit, writers int) int { return (runs-1)*types*limit + writers }
+
 // TestGuardPickConcurrentRuns: two and four guard picks side by side on
 // real connections, over many rounds, while writers archive, re-type, edit
 // and re-embed waiting blocks and write new ones, VACUUM runs every few
@@ -448,8 +453,14 @@ type pickRunStats struct {
 // verdicts and commits. No block is in two open batches, every block a run
 // takes waits (checked under the run's lock), a run that went through
 // step 2 takes only blocks step 1 kept, no statement fails, the deadlock
-// counter does not move, no run stays empty while many blocks wait, and in
-// the end no block waits.
+// counter does not move, no run finds nothing in step 1 while more blocks
+// wait than the others can hold, and in the end no block waits.
+//
+// A pick may still come back empty while many blocks wait: between the two
+// steps the kept blocks are not locked, and other runs can take every one of
+// them (pickPendingOf). How often that happens to one run in a row is a
+// matter of luck, so it is logged and not judged (issue #632: ten times in a
+// row, once, in a run of the CI).
 func TestGuardPickConcurrentRuns(t *testing.T) {
 	for _, runs := range []int{2, 4} {
 		t.Run(fmt.Sprintf("%d_runs", runs), func(t *testing.T) {
@@ -464,9 +475,11 @@ func concurrentPicks(t *testing.T, runs int) {
 	// through the window while the backlog lasts, and the writers keep
 	// putting checked blocks back into it.
 	const (
-		perType = 400
-		limit   = 10
-		churn   = 15 * time.Second
+		numTypes   = 3
+		perType    = 400
+		limit      = 10
+		numWriters = 2
+		churn      = 15 * time.Second
 	)
 	f := newWindowFixture(t, perType)
 	ctx := context.Background()
@@ -503,7 +516,8 @@ func concurrentPicks(t *testing.T, runs int) {
 		fails   []string
 		waiting atomic.Int64
 		stop    atomic.Bool
-		churnOn atomic.Bool
+		churnOn atomic.Bool // the writers write on
+		drain   atomic.Bool // the writers are done: no block starts to wait any more
 	)
 	fail := func(format string, args ...any) {
 		mu.Lock()
@@ -544,6 +558,7 @@ func concurrentPicks(t *testing.T, runs int) {
 		}
 	}()
 	// Two writers through the production write paths.
+	var writing sync.WaitGroup
 	var actions, writerTimeouts atomic.Int64
 	writeOne := func(rng *rand.Rand) error {
 		id := f.all[rng.Intn(len(f.all))]
@@ -594,10 +609,10 @@ func concurrentPicks(t *testing.T, runs int) {
 			return store.StoreEmbedding(ctx, writers, b.ID, "q360", v)
 		}
 	}
-	for w := 0; w < 2; w++ {
-		bg.Add(1)
+	for w := 0; w < numWriters; w++ {
+		writing.Add(1)
 		go func(seed int64) {
-			defer bg.Done()
+			defer writing.Done()
 			rng := rand.New(rand.NewSource(seed))
 			for churnOn.Load() {
 				err := writeOne(rng)
@@ -626,7 +641,7 @@ func concurrentPicks(t *testing.T, runs int) {
 		go func(k int) {
 			defer rw.Done()
 			st := &stats[k]
-			streak, quietRounds := 0, 0
+			streak := 0
 			for {
 				conn, err := runPool.Acquire(ctx)
 				if err != nil {
@@ -640,6 +655,13 @@ func concurrentPicks(t *testing.T, runs int) {
 					fail("run %d begin: %v", k, err)
 					return
 				}
+				var since string
+				if err := tx.QueryRow(ctx, `SELECT pg_current_snapshot()::text`).Scan(&since); err != nil {
+					_ = tx.Rollback(ctx)
+					conn.Release()
+					fail("run %d snapshot: %v", k, err)
+					return
+				}
 				bs, err := pickPending(ctx, tx, f.types, limit)
 				if err != nil {
 					_ = tx.Rollback(ctx)
@@ -650,7 +672,8 @@ func concurrentPicks(t *testing.T, runs int) {
 				taken := ids(bs)
 				st.picks++
 				st.taken += len(taken)
-				if kept := tr.keptOf(conn.Conn()); kept != nil {
+				kept := tr.keptOf(conn.Conn())
+				if kept != nil {
 					st.relocks++
 					st.lostInWindow += len(kept) - len(taken)
 					for _, id := range taken {
@@ -673,6 +696,18 @@ func concurrentPicks(t *testing.T, runs int) {
 						fail("run %d recheck: %v", k, err)
 					} else if n != len(taken) {
 						fail("run %d took %d blocks, %d of them wait under its lock", k, len(taken), n)
+					}
+				}
+				if len(taken) == 0 && kept == nil {
+					// Step 1 locked nothing. A block that waited in this row
+					// version before the pick and still does was in its reach
+					// all along: only another transaction's lock keeps it out.
+					var left int
+					if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM context_blocks WHERE `+guardPendingWhere("$1")+`
+						AND pg_visible_in_snapshot(xmin::text::xid8, $2::pg_snapshot)`, f.types, since).Scan(&left); err != nil {
+						fail("run %d count after an empty step 1: %v", k, err)
+					} else if most := mostLockedByOthers(runs, numTypes, limit, numWriters); left > most {
+						fail("run %d: step 1 locked nothing while %d blocks waited unchanged, more than the %d the other runs and the writers can hold", k, left, most)
 					}
 				}
 				time.Sleep(time.Duration(rand.Intn(3)) * time.Millisecond)
@@ -699,20 +734,10 @@ func concurrentPicks(t *testing.T, runs int) {
 				} else {
 					streak = 0
 				}
-				if churnOn.Load() {
-					continue
-				}
-				// After the churn: go on until three rounds in a row took
-				// nothing and nothing waits.
-				if len(taken) == 0 {
-					quietRounds++
-				} else {
-					quietRounds = 0
-				}
-				if quietRounds >= 3 && waiting.Load() == 0 {
-					return
-				}
-				if stop.Load() {
+				// After the last write: go on until nothing waits, a block in
+				// another run's open batch included. No block starts to wait
+				// any more, so nothing waiting is final.
+				if drain.Load() && len(taken) == 0 && countWaiting() == 0 || stop.Load() {
 					return
 				}
 			}
@@ -720,6 +745,11 @@ func concurrentPicks(t *testing.T, runs int) {
 	}
 	time.Sleep(churn)
 	churnOn.Store(false)
+	// A writer ends the action it is in, and that can make a block wait
+	// again: the runs drain once the last one has returned (issue #369: with
+	// the runs gone first, one block of each writer was left).
+	writing.Wait()
+	drain.Store(true)
 	done := make(chan struct{})
 	go func() { rw.Wait(); close(done) }()
 	select {
@@ -742,9 +772,6 @@ func concurrentPicks(t *testing.T, runs int) {
 			k, st.picks, st.taken, st.empty, (runs+1)*limit, st.emptyStreakMax, st.relocks, st.lostInWindow)
 		if st.taken == 0 {
 			fail("run %d took nothing in %d picks", k, st.picks)
-		}
-		if st.emptyStreakMax >= 10 {
-			fail("run %d took nothing %d times in a row while more than %d blocks waited", k, st.emptyStreakMax, (runs+1)*limit)
 		}
 	}
 	t.Logf("%d runs: windows %d, VACUUM %d, writer actions %d (lock timeouts %d), deadlocks %d -> %d, waiting at the end %d",

@@ -31,7 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fakes.hermes_homes import PLUGIN, install_plugin
+from fakes.hermes_homes import PLUGIN, gateway_ended, install_plugin
 
 OP, MEMBER, STRANGER, ROLE_HOLDER = ("910000000000000001", "910000000000000002", "910000000000000003",
                                      "910000000000000004")
@@ -88,8 +88,9 @@ def install_in(home: Path) -> None:
 
 
 def _forget_plugin_modules() -> None:
-    for key in [k for k in sys.modules if k == "dsp" or k.startswith("dsp.")]:
-        sys.modules.pop(key, None)
+    from contract.conftest import forget_the_plugin
+
+    forget_the_plugin()
 
 
 def _write(path: Path, text: str) -> None:
@@ -188,17 +189,18 @@ def build_world(hermes, tmp_path, monkeypatch, *, member_role: str = GUILD, extr
         assert first.admitted == [] and GUILD in first.pending        # no role before a restart
         second = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
         assert second.admitted == [GUILD], second.pending
+        gateway_ended(root)
         _forget_plugin_modules()
     return _hermes_objects(root)
 
 
-def _hermes_objects(root: Path) -> World:
+def _hermes_objects(root: Path, config=None) -> World:
     from gateway.config import Platform, load_gateway_config
     from gateway.platforms.helpers import MessageDeduplicator
     from gateway.run import GatewayRunner
     from plugins.platforms.discord.adapter import DiscordAdapter
 
-    config = load_gateway_config()
+    config = config if config is not None else load_gateway_config()
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = config
     adapter = DiscordAdapter(config.platforms[Platform.DISCORD])

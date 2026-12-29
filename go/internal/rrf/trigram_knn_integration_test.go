@@ -131,11 +131,15 @@ func vw4CTE(t *testing.T, file, query, strip string) (string, []any) {
 func vw4InstalledCTE(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string) (string, []any) {
 	t.Helper()
 	var def string
+	var overloads int
 	if err := pool.QueryRow(ctx,
-		`SELECT pg_get_functiondef(p.oid) FROM pg_proc p
+		`SELECT pg_get_functiondef(p.oid), count(*) OVER () FROM pg_proc p
 		 JOIN pg_namespace n ON n.oid = p.pronamespace
-		 WHERE p.proname = 'ctx_rrf' AND n.nspname = 'public'`).Scan(&def); err != nil {
+		 WHERE p.proname = 'ctx_rrf' AND n.nspname = 'public' LIMIT 1`).Scan(&def, &overloads); err != nil {
 		t.Fatalf("pg_get_functiondef(ctx_rrf): %v", err)
+	}
+	if overloads != 1 {
+		t.Fatalf("%d functions public.ctx_rrf: which one a caller runs, and which body this lifts, is open", overloads)
 	}
 	return vw4LiftCTE(t, "the installed ctx_rrf", def, query, "")
 }
@@ -935,6 +939,11 @@ func TestVW4TrigramInnerTiebreak(t *testing.T) {
 		len(sims), tie, len(sims)-tie+1, len(sims), vw4Cap)
 
 	stmt, args := vw4InstalledCTE(t, ctx, base, q)
+	// The rank's own tiebreak: its input comes ordered by (dist, id) from the
+	// inner LIMIT, so no plan of today shows its absence. It is read instead.
+	if want := "ROW_NUMBER() OVER (ORDER BY knn.dist, knn.id)"; !strings.Contains(stmt, want) {
+		t.Errorf("the trigram arm ranks without %q: a tie's ranks are then the input order's", want)
+	}
 	for _, rpc := range testdb.RandomPageCosts {
 		t.Run("random_page_cost="+rpc, func(t *testing.T) {
 			pool := testdb.WithRandomPageCost(t, base, rpc)

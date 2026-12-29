@@ -12,6 +12,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -81,16 +82,22 @@ func turnArchiveFrom(ctx context.Context) *turnArchive {
 // older tool results, and how many older ones it left out — then the
 // messages the turn appended (the model's tool calls, the tool results, the
 // closing call's prompt). renderMessages renders the messages of the call
-// from them.
+// from them. Zone names the zone where Timezone is "Local", which the prompt
+// shows as it is and another host reads as its own (callarchive.ZoneName).
 type chatInputs struct {
 	Clock              time.Time  `json:"clock"`
 	Timezone           string     `json:"timezone"`
+	Zone               string     `json:"zone,omitempty"`
 	ToolsStaged        bool       `json:"tools_staged"`
 	HistoryBudgetChars int        `json:"history_budget_chars"`
 	Condensed          bool       `json:"condensed"`
 	Dropped            int        `json:"dropped"`
 	History            []inputMsg `json:"history"`
 	Turn               []inputMsg `json:"turn"`
+	// WindowBudget is the rune budget fitWindow cut the messages of the call
+	// to, where the window of the row did not hold them (#745); absent where
+	// it did, and the call sent them whole.
+	WindowBudget int `json:"window_budget,omitempty"`
 }
 
 // inputMsg is one message of the inputs: a stored one (tool_calls as
@@ -135,6 +142,9 @@ func renderMessages(in chatInputs) []llm.ChatMsg {
 		w.ProviderBlocks = m.ProviderBlocks
 		out = append(out, w)
 	}
+	if in.WindowBudget > 0 {
+		out, _ = fitWindow(out, len(in.History), in.WindowBudget)
+	}
 	return out
 }
 
@@ -149,8 +159,10 @@ type streamCall struct {
 	base     *callBase
 }
 
-// callBase is what the calls of one runStream share.
+// callBase is what the calls of one runStream share. in are the inputs
+// before they are marshalled, for a run whose row got the messages cut.
 type callBase struct {
+	in       chatInputs
 	inputs   json.RawMessage
 	blockIDs []string
 	scopes   []string
@@ -167,13 +179,21 @@ func (ta *turnArchive) forStream(msgs []llm.ChatMsg, required backends.Sensitivi
 // when ready read nothing (the archive did not admit the call, or the call
 // cannot name every block and scope its prompt shows) or recording is off
 // by now. It reads nothing itself: never under the run's lease.
-func (sc *streamCall) call() *callarchive.Call {
+//
+// rep is the verdict of the run's window pass (fitRow): a run whose messages
+// it cut names the budget in its inputs, so they render the call again.
+func (sc *streamCall) call(rep promptguard.Report) *callarchive.Call {
 	if sc.base == nil || !callarchive.Enabled() {
 		return nil
 	}
 	c := callarchive.NewCall("web-chat")
 	c.Group = sc.ta.group
 	c.Inputs = sc.base.inputs
+	if rep.Cut() {
+		in := sc.base.in
+		in.WindowBudget = rep.Budget
+		c.Inputs = callarchive.MarshalInputs(in)
+	}
 	c.BlockIDs = sc.base.blockIDs
 	c.Scopes = sc.base.scopes
 	c.Sensitivity = string(sc.required)
@@ -204,8 +224,8 @@ func (sc *streamCall) ready(ctx context.Context) {
 // run's call context while the archive records (sc.call) and its attempt on
 // row b at index i of the walk (llm.StreamAttempt), and the call's id for the
 // llmlog row's metadata.call_id ("" for none).
-func archiveCall(runCtx context.Context, sc *streamCall, b backends.Backend, i int, model string, opts llm.Options) (context.Context, string) {
-	c := sc.call()
+func archiveCall(runCtx context.Context, sc *streamCall, b backends.Backend, i int, model string, opts llm.Options, rep promptguard.Report) (context.Context, string) {
+	c := sc.call(rep)
 	if c == nil {
 		return runCtx, ""
 	}
@@ -246,6 +266,9 @@ func (ta *turnArchive) prepare(ctx context.Context, msgs []llm.ChatMsg) *callBas
 		return nil
 	}
 	in := ta.base
+	if z := callarchive.ZoneName(in.Timezone); z != in.Timezone {
+		in.Zone = z
+	}
 	in.History = make([]inputMsg, 0, len(ta.history)-in.Dropped)
 	for _, m := range ta.history[in.Dropped:] {
 		in.History = append(in.History, storedInput(m))
@@ -255,6 +278,7 @@ func (ta *turnArchive) prepare(ctx context.Context, msgs []llm.ChatMsg) *callBas
 		in.Turn[i] = turnInput(m)
 	}
 	return &callBase{
+		in:       in,
 		inputs:   callarchive.MarshalInputs(in),
 		blockIDs: ids,
 		scopes:   callarchive.SortedSet(append(scopes, ta.owner.HomeScope)...),
@@ -323,7 +347,10 @@ func storedToolBlocks(msgs []store.ChatMessage) ([]string, bool) {
 // ("id"), the target of a staged ctx_update ("staged"."target_id"; a staged
 // ctx_store shows the model's own text and no block), and none for an error
 // ("error"). Any other form, and an id that is no uuid, is false: the
-// result's blocks are not known.
+// result's blocks are not known. The ids come back in the database's text
+// form, the key of every map of block scopes: the target of a staged update
+// is a full id as the model wrote it (store.ResolveBlockID returns one
+// verbatim), upper case included.
 func toolResultBlocks(content string) ([]string, bool) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(content), &top); err != nil {
@@ -369,10 +396,12 @@ func toolResultBlocks(content string) ([]string, bool) {
 	if !known {
 		return nil, false
 	}
-	for _, id := range ids {
-		if _, err := uuid.Parse(id); err != nil {
+	for i, id := range ids {
+		u, err := uuid.Parse(id)
+		if err != nil {
 			return nil, false
 		}
+		ids[i] = u.String()
 	}
 	return ids, true
 }

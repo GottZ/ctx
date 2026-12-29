@@ -95,7 +95,7 @@ func TestBlockCounts_ReconcileAgainstInFlightWriter(t *testing.T) {
 		t.Fatal("the reconcile waited for the in-flight writer")
 	}
 	active := "active"
-	want := []store.BlockCountDrift{{Scope: s, Category: "learnings", GuardStatus: &active, Counted: 1, Actual: 0}}
+	want := []store.BlockCountDrift{{Scope: s, Category: "learnings", Type: "knowledge", GuardStatus: &active, Counted: 1, Actual: 0}}
 	if !reflect.DeepEqual(res.Corrections, want) {
 		t.Fatalf("corrections = %+v, want %+v", res.Corrections, want)
 	}

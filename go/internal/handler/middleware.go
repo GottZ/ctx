@@ -68,6 +68,9 @@ const (
 	// never both: each door refuses a context the other one filled
 	// (design/01 §4.2 stage 0 and its counterpart in Auth).
 	consumerAuthKey contextKey = "consumer_auth"
+	// askingKeyKey carries the AuthResult of the key a request runs for when
+	// its own AuthResult is not that key's (askingKey).
+	askingKeyKey contextKey = "asking_key"
 )
 
 // RequestIDFromContext extracts the request ID from the context.
@@ -84,6 +87,18 @@ func AuthResultFromContext(ctx context.Context) *auth.AuthResult {
 		return ar
 	}
 	return nil
+}
+
+// askingKey is the AuthResult of the key a request runs for. That is the
+// request's own, but for a request a handler makes under a narrower AuthResult
+// it builds itself (chatQueryRunner: the session's scopes, no tenant), which
+// keeps the key's beside it. What a tenant sets for all of its keys is asked of
+// this one (callerFloor); what the request may read never is.
+func askingKey(ctx context.Context) *auth.AuthResult {
+	if ar, ok := ctx.Value(askingKeyKey).(*auth.AuthResult); ok {
+		return ar
+	}
+	return AuthResultFromContext(ctx)
 }
 
 // ConsumerAuthFromContext extracts the ConsumerAuth of a model-key request
@@ -227,12 +242,16 @@ type responseWriter struct {
 	// it fails. nil for a writer built outside Logger.
 	reqCtx context.Context
 	// serverDeadline: a write, a flush or a read of the request body failed
-	// on a deadline of the connection while reqCtx was still alive. net/http
+	// on a deadline of the connection while reqCtx was still alive, or the
+	// answer's write deadline ended the request's reads (answer_deadline.go). net/http
 	// then cancels reqCtx exactly as for a client that left, but it was the
 	// server's own deadline (http.Server.WriteTimeout or ReadTimeout, a
 	// stream's SetWriteDeadline window) that ended the request. Atomic: a
 	// stream's heartbeat writes from a goroutine of its own.
 	serverDeadline atomic.Bool
+	// deadline follows the connection's write deadline for the reads that end
+	// with their answer (answer_deadline.go).
+	deadline answerDeadline
 	// verdict is clientGone's answer, fixed by Logger when the handler
 	// returned (issue #453): net/http then cancels reqCtx with the same plain
 	// cancellation a client that leaves causes (server.go: w.cancelCtx after
@@ -437,7 +456,8 @@ func (rw *responseWriter) Unwrap() http.ResponseWriter {
 // (responseWriter.clientGone, issue #417) is logged with status 499
 // (StatusClientClosedRequest) and the status the handler wrote into the dead
 // connection as handler_status — 0 when it wrote nothing (issue #453);
-// nothing reached the client. Every other
+// nothing reached the client. A request whose read the answer's write deadline
+// ended (answer_deadline.go) carries answer_deadline=true. Every other
 // request keeps its line byte for byte. The writer travels in the request
 // context, so a handler's error line can ask the same question
 // (logRequestError).
@@ -445,11 +465,13 @@ func Logger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK, reqCtx: r.Context(), start: start}
-		inner := r.WithContext(pgxdb.WithAcquireWaitNoter(context.WithValue(r.Context(), requestLogKey{}, rw), rw))
+		rw.deadline.at = serverWriteDeadline(r, start)
+		inner := r.WithContext(pgxdb.WithAwaitedCommit(pgxdb.WithAcquireWaitNoter(context.WithValue(r.Context(), requestLogKey{}, rw), rw)))
 		if r.Body != nil && r.Body != http.NoBody {
 			inner.Body = &requestBody{ReadCloser: r.Body, rw: rw}
 		}
 
+		defer rw.leaveDeadline()
 		next.ServeHTTP(rw, inner)
 		left := rw.settle()
 
@@ -463,6 +485,9 @@ func Logger(next http.Handler) http.Handler {
 			if w := rw.waitedFor(); w != "" {
 				log, gone = slog.Warn, append(gone, "waited_for", w)
 			}
+		}
+		if rw.deadline.readEnded() {
+			gone = append(gone, "answer_deadline", true)
 		}
 		log("http request", append([]any{
 			"method", r.Method,
@@ -801,6 +826,26 @@ func SecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// BlockBounds puts the instance's bounds on a block's tags and metadata
+// (writes.block_tags_max_bytes, writes.block_metadata_max_bytes; issue #569)
+// into the context of every request, where the store's block writes read them
+// (store.WithBlockBounds). The settings are global-only, so the base snapshot
+// is the value whoever asks; one snapshot holds for the whole request.
+func BlockBounds(cfg ConfigStore) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(store.WithBlockBounds(r.Context(), BlockBoundsOf(cfg))))
+		})
+	}
+}
+
+// BlockBoundsOf is the two settings as they stand: for BlockBounds, and for the
+// forge's pull, which cuts at the metadata's (store.CapForgeMeta).
+func BlockBoundsOf(cfg ConfigStore) store.BlockBounds {
+	writes := cfg.Snapshot().Writes //nolint:forbidigo // MT 06 OWNER: two global-only keys, read before the request has a tenant.
+	return store.BlockBounds{TagsBytes: writes.BlockTagsMaxBytes, MetadataBytes: writes.BlockMetadataMaxBytes}
 }
 
 // MaxBodySize limits the request body to maxBytes. Returns 413 if exceeded.

@@ -14,7 +14,7 @@ Was Spark down on the weekend?	["am Wochenende|2026-11-21..2026-11-22|past"] wee
 Was Damien off from Monday to Wednesday?	["from monday to wednesday?|2026-11-16..2026-11-18|range"] linear=0.60,weekday=0.40
 Was CI red last Friday?	["Friday|2026-11-20..|past"] linear=0.60,weekday=0.40
 Was it deployed on Monday?	["Monday|2026-11-16..|past"] linear=0.60,weekday=0.40
-What was im Februar los?	nil
+What was im Februar los?	nil	fixed	["im februar|2026-02-01..2026-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was it am Montag?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was Damien am Montag da?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40	disputed	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40	German words with a "Was" that may be "War" mistyped; a question of both languages reads its "was" as no past
 Was ist am Montag geplant?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40	fixed	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40	read by hand

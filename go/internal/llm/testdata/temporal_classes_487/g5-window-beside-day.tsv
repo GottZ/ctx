@@ -1,0 +1,11 @@
+# Holdout of issue #487, g5-window-beside-day: the weekend beside a day it starts on (point 5); written with its expectations and hashed before any rule changed (2026-12-22T15:01:28Z, sha256 of the source list 008837051fdb0f7c).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule; @H the hour of that date, no mark not judged.
+g5-001	2026-11-22	F	What broke last night, and what happened over the weekend?	D:2026-11-21@23;W:2026-11-21..2026-11-22	D:2026-11-21@23
+g5-002	2026-11-22	F	Was lief gestern Abend schief, und was war am Wochenende los?	D:2026-11-21@19;W:2026-11-21..2026-11-22	D:2026-11-21@19
+g5-003	2026-11-22	F	What failed yesterday evening, and who was on call at the weekend?	D:2026-11-21@19;W:2026-11-21..2026-11-22	D:2026-11-21@19
+g5-004	2026-11-22	F	Was ist letzte Nacht passiert, und was wurde am Wochenende deployed?	D:2026-11-21@23;W:2026-11-21..2026-11-22	D:2026-11-21@23
+g5-005	2026-11-25	G	What broke last night, and what happened over the weekend?	D:2026-11-24@23;W:2026-11-21..2026-11-22	D:2026-11-24@23;W:2026-11-21..2026-11-22
+g5-006	2026-11-22	G	What broke last night at the weekend?	D:2026-11-21@23	D:2026-11-21@23
+g5-007	2026-11-22	G	What broke last night, and what is planned for the weekend?	D:2026-11-21@23;W:2026-11-28..2026-11-29	D:2026-11-21@23;W:2026-11-28..2026-11-29
+g5-008	2026-11-25	G	Was lief gestern Abend schief, und was ist am Wochenende geplant?	D:2026-11-24@19;W:2026-11-28..2026-11-29	D:2026-11-24@19;W:2026-11-28..2026-11-29

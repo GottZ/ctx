@@ -1,0 +1,25 @@
+# Holdout of issue #487, g2-reduced-relative: a relative clause without its pronoun before the verb of the main clause (point 2); written with its expectations and hashed before any rule changed (2026-12-22T15:01:28Z, sha256 of the source list 008837051fdb0f7c).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule; @H the hour of that date, no mark not judged.
+g2-001	2026-11-22	F	Will the server we repaired on Monday be restarted on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+g2-002	2026-11-22	F	Will the bug we found on Tuesday be fixed on Thursday?	D:2026-11-17;D:2026-11-26	D:2026-11-17;D:2026-11-19
+g2-003	2026-11-22	F	Can the job you stopped on Friday be resumed on Monday?	D:2026-11-20;D:2026-11-23	D:2026-11-20;D:2026-11-16
+g2-004	2026-11-25	F	Should the branch she merged on Monday be deployed on Friday?	D:2026-11-23;D:2026-11-27	D:2026-11-23;D:2026-11-20
+g2-005	2026-11-25	F	The ticket we opened on Thursday will be closed on Friday.	D:2026-11-19;D:2026-11-27	D:2026-11-19;D:2026-11-20
+g2-006	2026-11-25	F	The report he wrote on Sunday is due on Saturday.	D:2026-11-22;D:2026-11-28	D:2026-11-22;D:2026-11-21
+g2-007	2026-11-22	F	Will the feature they shipped on Wednesday be rolled back on Tuesday?	D:2026-11-18;D:2026-11-24	D:2026-11-18;D:2026-11-17
+g2-008	2026-11-22	F	Could the node I drained on Thursday be used on Wednesday?	D:2026-11-19;D:2026-11-25	D:2026-11-19;D:2026-11-18
+g2-009	2026-11-25	F	The patch we tested on Tuesday must be released on Thursday.	D:2026-11-24;D:2026-11-26	D:2026-11-24;D:2026-11-19
+g2-010	2026-11-25	F	Will the dashboard you built on Saturday be shown on Monday?	D:2026-11-21;D:2026-11-30	D:2026-11-21;D:2026-11-23
+g2-011	2026-11-22	F	The disk we ordered on Friday should arrive on Wednesday.	D:2026-11-20;D:2026-11-25	D:2026-11-20;D:2026-11-18
+g2-012	2026-11-22	F	May the build we froze on Monday be published on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-17
+g2-013	2026-11-22	G	Was the server we repaired on Monday restarted on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+g2-014	2026-11-22	G	Did the bug we fixed on Tuesday come back on Thursday?	D:2026-11-17;D:2026-11-19	D:2026-11-17;D:2026-11-19
+g2-015	2026-11-25	G	Is this the PR you merged on Tuesday?	D:2026-11-24	D:2026-11-24
+g2-016	2026-11-25	G	The bug we had on Monday was fixed on Tuesday.	D:2026-11-23;D:2026-11-24	D:2026-11-23;D:2026-11-24
+g2-017	2026-11-22	G	Which of the tickets we closed on Monday were reopened on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+g2-018	2026-11-25	G	Will the server we repaired on Monday hold?	D:2026-11-23	D:2026-11-23
+g2-019	2026-11-22	G	The feature we ship on Friday will be tested on Thursday.	D:2026-11-27;D:2026-11-26	D:2026-11-27;D:2026-11-26
+g2-020	2026-11-25	G	Will we restart the server on Friday?	D:2026-11-27	D:2026-11-27
+g2-021	2026-11-22	G	Has the disk we ordered on Monday arrived on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+g2-022	2026-11-25	G	The tickets we have to close on Monday will be listed on Friday.	D:2026-11-30;D:2026-11-27	D:2026-11-30;D:2026-11-27

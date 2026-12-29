@@ -11,8 +11,9 @@
 //     actually offer (max over the discovered endpoints) minus the completion
 //     reserve. It enters promptguard.ChainRuneBudget as a normal window, so
 //     the min() over the chain still holds: a small fixed member next to an
-//     AUTO one keeps sizing the prompt, which is correct — the prompt must
-//     survive every failover leg.
+//     AUTO one keeps sizing the prompt — it must survive every failover leg —
+//     unless it has no room for the question, or for one source beside it
+//     while another member has (forQuestion, #745); then it is left out.
 //  2. CONSTRAIN — after the prompt exists, its measured size decides WHICH
 //     providers may serve it. OpenRouter's routing does not filter on prompt
 //     size (it filters output-side on max_tokens), so ctx does the input side
@@ -105,7 +106,8 @@ func planAutoWindows(ctx context.Context, chain []backends.Backend, role string,
 		if spec.Model == "" {
 			continue
 		}
-		eps, ok := backends.DefaultEndpointCache().Endpoints(ctx, *b, spec.Model, ttl)
+		// The model the request asks the router for: its providers serve it.
+		eps, ok := backends.DefaultEndpointCache().Endpoints(ctx, *b, b.SentChatModel(spec), ttl)
 		if !ok || len(eps) == 0 {
 			continue
 		}
@@ -121,6 +123,63 @@ func planAutoWindows(ctx context.Context, chain []backends.Backend, role string,
 		plan.auto[i] = m
 	}
 	return plan
+}
+
+// holding leaves out of chain the members whose planned window does not hold
+// least runes, the shortest prompt the caller would send them (#745), with
+// the plan of the members that stay. fallback is the window of a member
+// without one; the caller has refused a member that has neither
+// (promptguard.ChainRuneBudget). largest is the largest window among the
+// members left out.
+func (p autoPlan) holding(chain []backends.Backend, fallback, least int) (kept []backends.Backend, plan autoPlan, largest int) {
+	kept = chain[:0:0]
+	for i := range chain {
+		w := p.windows[i]
+		if w <= 0 {
+			w = fallback
+		}
+		if least > promptguard.RuneBudget(w) {
+			slog.Info("llm: the shortest prompt of this request does not fit a row's window, the row is left out of it",
+				"backend", chain[i].Name, "window", w, "prompt_runes", least)
+			largest = max(largest, w)
+			continue
+		}
+		kept = append(kept, chain[i])
+		plan.windows = append(plan.windows, p.windows[i])
+		plan.auto = append(plan.auto, p.auto[i])
+	}
+	return kept, plan, largest
+}
+
+// forQuestion leaves out of THIS request's chain the members whose window does
+// not hold the system prompt and the question (fixed runes), as the gateway
+// passes over a row its prompt does not fit (#721, #745). Such a row bounded
+// the budget of the whole chain before, and one small fallback row refused a
+// question the first row holds. The sources are cut to the smallest of the
+// rows that stay; with none left the question is refused (bare: the runes
+// without it, overWindowError).
+//
+// source is the shortest rendering of the first source, 0 without one: a row
+// that holds the question and not one source beside it would take every source
+// from the rows that hold them, so it is left out as well while one of those
+// stays.
+func (p autoPlan) forQuestion(chain []backends.Backend, fallback, fixed, bare, source int) ([]backends.Backend, autoPlan, error) {
+	kept, plan, largest := p.holding(chain, fallback, fixed)
+	if len(kept) == 0 {
+		return nil, plan, overWindowError(largest, bare)
+	}
+	if withSource, sourcePlan, _ := plan.holding(kept, fallback, fixed+source); len(withSource) > 0 {
+		return withSource, sourcePlan, nil
+	}
+	return kept, plan, nil
+}
+
+// AutoWindow is the window a question plans an openrouter-class row with that
+// declares none: its best provider's less the completion reserve
+// (planAutoWindows, the resolution every question runs), 0 where discovery is
+// off (ttl 0) or names none. For backend-test, which shows it (#708).
+func AutoWindow(ctx context.Context, b *backends.Backend, role string, ttl time.Duration) int {
+	return planAutoWindows(ctx, []backends.Backend{*b}, role, SynthesisOptions(0), ttl).windows[0]
 }
 
 // constrain applies the per-request provider constraint to the chain: AUTO

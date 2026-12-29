@@ -3,6 +3,7 @@ package backends
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -29,7 +30,15 @@ import (
 // (GHSA 2026-10-31 §1) nor carry a granted one to a host of its own choosing
 // (§B). Errors must be value-free (store.ResolveSecret contract). The pool
 // never persists the resolved value — it lives in the in-memory snapshot only.
+// An error that answers the question — there is no key under the ref — wraps
+// ErrNoKey; any other means the lookup got no answer (the database refused it
+// in passing).
 type SecretResolver func(ctx context.Context, name, scope, host string) (string, error)
+
+// ErrNoKey marks a SecretResolver error that is an answer: the row's ref has
+// no usable key until somebody writes one or starts the server with another
+// master key (Backend.KeyAbsent).
+var ErrNoKey = errors.New("no key under the ref")
 
 // ExclusionReason names why one backend did not make a chain. Reasons go to
 // slog and the admin-gated status surface ONLY — client errors stay generic
@@ -71,6 +80,16 @@ type healthState struct {
 	// error class: a later request-specific failure (a bad request of an
 	// attempt already running on the row) neither ends nor stretches it.
 	sitOutUntil time.Time
+	// The books of the reloads started for the row's missing key
+	// (ReloadForKey): keyReloads counts them since the start of the process,
+	// keyTries those that ended without the key since the row last had it,
+	// and keyRetryAt is when the next may start.
+	keyReloads int
+	keyTries   int
+	keyRetryAt time.Time
+	// keyCooled marks a cooldown that a ClassKeyUnresolved failure set: the
+	// reload that brings the key ends it (publish).
+	keyCooled bool
 }
 
 // Profile is one row of context_disable_profiles (092, Web-UX U01-W1): a named,
@@ -131,7 +150,7 @@ type Pool struct {
 	// reloadSlot serializes Reload (one slot): a reload that started reading
 	// earlier stores its snapshot before a later one starts reading, so the
 	// later read is always the one that stays. Unserialized, a reload that
-	// read before a cutover's commit (a ClassAuth self-heal, a handler
+	// read before a cutover's commit (a ReloadForKey, a handler
 	// mutation) could store after the cutover's synchronous reload and bring
 	// the pre-flip model_map back until the next reload. A slot rather than a
 	// mutex: a reload waits for it only as long as its own context (PR #638
@@ -141,6 +160,9 @@ type Pool struct {
 
 	healthM sync.Mutex
 	health  map[string]*healthState // key = Backend.ID
+	// keyReloading is true while a reload started for a missing key runs
+	// (ReloadForKey: one at a time).
+	keyReloading bool
 
 	// loops are the rows that proved to lead back to this instance
 	// (MarkSelfLoop): out of every chain while a mark holds. Lock-free reads.
@@ -203,17 +225,44 @@ var reloadAfterRowsHook func()
 
 // Reload loads context_backends, resolves api_key_refs in-memory and swaps
 // the snapshot atomically. Triggers: boot, NOTIFY (entity=context_backends),
-// synchronous after every backend-* mutation, and ClassAuth self-heal (P2).
-// A failed reload keeps the previous snapshot active (settings.Reload
-// doctrine); a failed secret resolution keeps the BACKEND (keyless) so the
-// 401→ClassAuth→Reload self-heal path stays reachable.
-func (p *Pool) Reload(ctx context.Context) error {
+// synchronous after every backend-* mutation, and a row refused for want of
+// its key (ReloadForKey). A failed reload keeps the previous snapshot active
+// (settings.Reload doctrine); a failed secret resolution keeps the BACKEND
+// (keyless, KeyUnresolved): its next refusal at call time starts a reload.
+func (p *Pool) Reload(ctx context.Context) error { return p.reload(ctx, false) }
+
+// reload is Reload. forKey marks the one a row's missing key started
+// (runKeyReload): it books the rows it leaves without theirs (publish), and
+// for the other rows a lookup without an answer changes nothing — a row keeps
+// the key, or the answer that there is none, it had for the same ref, scope
+// and host. One tenant's refusal would otherwise take the key of another's
+// row when that row's lookup fails in passing at this moment. A reload after
+// a write leaves such a row without its key, as before: the write may be the
+// one that revoked it, and the row's next refusal looks again.
+func (p *Pool) reload(ctx context.Context, forKey bool) (err error) {
 	select {
 	case p.reloadSlot <- struct{}{}:
 	case <-ctx.Done():
 		return fmt.Errorf("backends: reload: waiting for the reload before it: %w", ctx.Err())
 	}
-	defer func() { <-p.reloadSlot }()
+	defer func() {
+		if err != nil && forKey {
+			// Nothing published. Booked while the slot is held: the rows are
+			// the ones this reload read beside, no other's.
+			p.healthM.Lock()
+			p.bookMissingKeys(p.snap.Load().backends)
+			p.healthM.Unlock()
+		}
+		<-p.reloadSlot
+	}()
+	var before map[string]*Backend
+	if forKey {
+		cur := p.snap.Load().backends
+		before = make(map[string]*Backend, len(cur))
+		for i := range cur {
+			before[cur[i].ID] = &cur[i]
+		}
+	}
 
 	// The rows, the disable profiles and the embedding model register come
 	// from one database snapshot (PR #638 review): read one after the other,
@@ -252,7 +301,6 @@ func (p *Pool) Reload(ctx context.Context) error {
 		embedProfiles, err = loadEmbedProfiles(ctx, q)
 		return err
 	}
-	var err error
 	if b, ok := p.q.(pgxdb.Beginner); ok {
 		err = pgxdb.WriteOpts(ctx, b, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 			pgxdb.Stages{Begin: "backends: load: begin", Commit: "backends: load: commit"},
@@ -268,6 +316,7 @@ func (p *Pool) Reload(ctx context.Context) error {
 		warnUnresolvedPrompts(slog.Default(), b)
 		if b.APIKeyRef != "" {
 			if p.secrets == nil {
+				b.KeyAbsent = true
 				slog.Warn("backends: no secret resolver configured — backend stays keyless",
 					"backend", b.Name, "api_key_ref", b.APIKeyRef)
 			} else if key, err := p.secrets(ctx, b.APIKeyRef, b.Scope, b.Host); err != nil {
@@ -282,9 +331,18 @@ func (p *Pool) Reload(ctx context.Context) error {
 					return fmt.Errorf("backends: reload: secret of %s: %w", b.Name, cerr)
 				}
 				// Error is value-free by the resolver contract. Keep the
-				// backend: a 401 at call time triggers the reload self-heal.
-				slog.Error("backends: secret resolution failed — backend stays keyless",
-					"backend", b.Name, "api_key_ref", b.APIKeyRef, "error", err)
+				// backend: a refusal at call time starts a reload (ReloadForKey).
+				b.KeyAbsent = errors.Is(err, ErrNoKey)
+				if prev := before[b.ID]; prev != nil && !b.KeyAbsent && prev.APIKeyRef == b.APIKeyRef && prev.Scope == b.Scope && prev.Host == b.Host {
+					b.APIKey, b.KeyAbsent = prev.APIKey, prev.KeyAbsent
+				}
+				if b.APIKey != "" {
+					slog.Warn("backends: secret lookup got no answer — backend keeps the key it had",
+						"backend", b.Name, "api_key_ref", b.APIKeyRef, "error", err)
+				} else {
+					slog.Error("backends: secret resolution failed — backend stays keyless",
+						"backend", b.Name, "api_key_ref", b.APIKeyRef, "error", err)
+				}
 			} else {
 				b.APIKey = key
 			}
@@ -293,7 +351,7 @@ func (p *Pool) Reload(ctx context.Context) error {
 	}
 
 	v := p.version.Add(1)
-	p.snap.Store(&snapshot{
+	snap := &snapshot{
 		backends:      loaded,
 		profiles:      profiles,
 		disabledBy:    buildDisabledBy(profiles, memberships),
@@ -302,7 +360,8 @@ func (p *Pool) Reload(ctx context.Context) error {
 		embedProfiles: embedProfiles,
 		version:       v,
 		loadedAt:      time.Now(),
-	})
+	}
+	p.publish(snap, forKey)
 	slog.Info("backends: snapshot reloaded", "version", v,
 		"backends", len(loaded), "profiles", len(profiles), "embed_models", len(embedProfiles))
 	p.retainLoops(loaded)
@@ -583,11 +642,12 @@ func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
 
 // specStrict is the part of a model_map entry a stored row's read
 // (ReadModelMap) keeps strict: model and params, as they always were. The
-// fields added after them — thinking, prompts — are dropped when their JSON
-// has the wrong type, instead of failing the row: a release without them
+// fields added after them — thinking, prompts, gates — are dropped when their
+// JSON has the wrong type, instead of failing the row: a release without them
 // ignored them, so a value written with psql past the validation took nothing
 // down then and must not now. A dropped prompts sends the row's calls the
-// body, the wording every row can answer. A new optional entry field is read
+// body, the wording every row can answer; dropped gates leave its answers at
+// the settings' gates. A new optional entry field is read
 // in readSpecTolerant the way these are.
 type specStrict struct {
 	Model  string         `json:"model"`
@@ -628,6 +688,10 @@ func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map
 		if err != nil && dropped != nil {
 			spec, err = readSpecTolerant(v, func(field string, err error) { dropped(role, field, err) })
 		}
+		var gate *WriteGateError
+		if errors.As(err, &gate) {
+			return nil, fmt.Errorf("role %q: %w", role, gate)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("role %q: neither string nor {model,params} object", role)
 		}
@@ -636,8 +700,8 @@ func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map
 	return out, nil
 }
 
-// readSpecTolerant reads the entry v into a ModelSpec with a thinking or a
-// prompts of the wrong JSON type dropped (reported to dropped) instead of
+// readSpecTolerant reads the entry v into a ModelSpec with a thinking, a
+// prompts or a gates of the wrong JSON type (or no write gate) dropped (reported to dropped) instead of
 // failing it. model and params are decoded from v's own bytes into
 // specStrict — the same key matching as the full decode, a repeated key in
 // another letter case read as on a release without the optional fields — and
@@ -664,6 +728,14 @@ func readSpecTolerant(v json.RawMessage, dropped func(field string, err error)) 
 		dropped("prompts", err)
 	} else {
 		spec.Prompts = picks.Prompts
+	}
+	var gates struct {
+		Gates WriteGateOverrides `json:"gates"`
+	}
+	if err := json.Unmarshal(v, &gates); err != nil {
+		dropped("gates", err)
+	} else {
+		spec.Gates = gates.Gates
 	}
 	return spec, nil
 }
@@ -738,11 +810,44 @@ func (p *Pool) Chain(role string, required Sensitivity, tenant string) ([]Backen
 // enabled, an active disable-profile, trust — and the order are the one
 // definition both share, so a gate added here holds for a pinned chain too.
 func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, member func(*Backend, string) bool) ([]Backend, error) {
-	snap := p.snap.Load()
 	now := time.Now()
+	eligible, excluded := p.eligible(p.snap.Load(), now, role, required, tenant, member)
+	if len(eligible) == 0 {
+		err := &ErrNoEligibleBackend{Role: role, Required: required, Excluded: excluded}
+		slog.Warn("backends: empty chain", "role", role, "required", string(required),
+			"excluded", fmt.Sprintf("%+v", excluded))
+		return nil, err
+	}
 
-	var eligible []Backend
-	var excluded []ExclusionReason
+	marks := p.routeMarks(eligible, now)
+	for i := range eligible {
+		// The copy in the chain carries what the walk's balance reads
+		// (Balanced): the cooldown that sorts it, the sit-out in its group
+		// and the busy hint of its last busy answer.
+		eligible[i].Route = marks[eligible[i].ID]
+		eligible[i].Route.Pooled = true
+		eligible[i].Route.pool = p
+	}
+	cooled := func(id string) bool { return marks[id].Cooled }
+	sort.SliceStable(eligible, func(i, j int) bool {
+		ci, cj := cooled(eligible[i].ID), cooled(eligible[j].ID)
+		if ci != cj {
+			return !ci // not-cooled first
+		}
+		if eligible[i].Priority != eligible[j].Priority {
+			return eligible[i].Priority > eligible[j].Priority
+		}
+		return eligible[i].Name < eligible[j].Name
+	})
+	return eligible, nil
+}
+
+// eligible applies the gates of chainWhere to one snapshot: the rows that
+// pass them, as copies in the snapshot's order and without a RouteMark, and
+// the reasons of the rows of the routing table that do not.
+func (p *Pool) eligible(snap *snapshot, now time.Time, role string, required Sensitivity, tenant string,
+	member func(*Backend, string) bool,
+) (eligible []Backend, excluded []ExclusionReason) {
 	for i := range snap.backends {
 		b := &snap.backends[i]
 		switch {
@@ -777,34 +882,25 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 			eligible = append(eligible, *b)
 		}
 	}
-	if len(eligible) == 0 {
-		err := &ErrNoEligibleBackend{Role: role, Required: required, Excluded: excluded}
-		slog.Warn("backends: empty chain", "role", role, "required", string(required),
-			"excluded", fmt.Sprintf("%+v", excluded))
-		return nil, err
-	}
+	return eligible, excluded
+}
 
-	marks := p.routeMarks(eligible, now)
-	for i := range eligible {
-		// The copy in the chain carries what the walk's balance reads
-		// (Balanced): the cooldown that sorts it, the sit-out in its group
-		// and the busy hint of its last busy answer.
-		eligible[i].Route = marks[eligible[i].ID]
-		eligible[i].Route.Pooled = true
-		eligible[i].Route.pool = p
+// ChainRows are the rows Chain(role, required, tenant) resolves to, for a
+// caller that reads what a call would walk: the windows a prompt budget is
+// derived from before the prompt is built (llm.PromptRows, #745), and /health
+// for the windows of the synthesis chain (#708). In no order
+// and with the cooldown alone in their RouteMark (Chain walks those rows
+// last), so nothing to walk, and without the log line Chain writes for an
+// empty chain: the call that follows resolves the chain itself and reports
+// that.
+func (p *Pool) ChainRows(role string, required Sensitivity, tenant string) []Backend {
+	now := time.Now()
+	rows, _ := p.eligible(p.snap.Load(), now, role, required, tenant, (*Backend).HasRole)
+	marks := p.routeMarks(rows, now)
+	for i := range rows {
+		rows[i].Route.Cooled = marks[rows[i].ID].Cooled
 	}
-	cooled := func(id string) bool { return marks[id].Cooled }
-	sort.SliceStable(eligible, func(i, j int) bool {
-		ci, cj := cooled(eligible[i].ID), cooled(eligible[j].ID)
-		if ci != cj {
-			return !ci // not-cooled first
-		}
-		if eligible[i].Priority != eligible[j].Priority {
-			return eligible[i].Priority > eligible[j].Priority
-		}
-		return eligible[i].Name < eligible[j].Name
-	})
-	return eligible, nil
+	return rows
 }
 
 // isSelfLooped is selfLooped (hop.go) as one bool, for the gates of Chain
@@ -921,6 +1017,9 @@ func (p *Pool) TrustCeilings(role string) TrustCeilings {
 // model no global caller can reach, and a query response could echo a foreign
 // tenant's model name. A tenant-aware variant would need the tenant as a
 // parameter and is deliberately NOT this function.
+//
+// For a chat role it is the model the request would carry (SentChatModel),
+// as the answer of a question that was sent names it.
 func (p *Pool) PrimaryModel(role string) string {
 	snap := p.snap.Load()
 	best := -1
@@ -931,7 +1030,12 @@ func (p *Pool) PrimaryModel(role string) string {
 			continue
 		}
 		if b.Priority > best {
-			if m := b.ModelFor(role).Model; m != "" {
+			spec := b.ModelFor(role)
+			m := spec.Model
+			if slices.Contains(ChatRoles, role) {
+				m = b.SentChatModel(spec)
+			}
+			if m != "" {
 				best = b.Priority
 				model = m
 			}
@@ -985,6 +1089,13 @@ const failBackoffCap = 10 * time.Minute
 // sets the row's busy hint for its Retry-After (busyHintFor) and nothing
 // else — no streak, no cooldown, no sit-out, no error class (design/04
 // §4.4, F-W10).
+//
+// A refusal for want of the row's key (ClassKeyUnresolved) also starts a
+// reload of the pool (ReloadForKey), and its cooldown lasts until the next
+// one may start (keyCooldown). One that comes in when the snapshot has the
+// key already — an attempt of the same burst, sent before the reload — is
+// dropped: it says nothing about the row as it is now, and its cooldown would
+// keep a healed row behind the others.
 func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.Duration) {
 	if !class.Reports() {
 		// A loop or a cancel says nothing about the row (ErrClass.Reports):
@@ -993,11 +1104,18 @@ func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.D
 	}
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
-	h, ok := p.health[backendID]
-	if !ok {
-		h = &healthState{}
-		p.health[backendID] = h
+	if class == ClassKeyUnresolved {
+		// Under healthM, as the swap of the snapshot (publish): a reload that
+		// brings the key comes before this look, or it ends the cooldown set
+		// below.
+		if b, ok := p.rowByID(backendID); ok {
+			if !b.KeyUnresolved() {
+				return
+			}
+			p.startKeyReload(&b)
+		}
 	}
+	h := p.healthOf(backendID)
 	if class == ClassBusy {
 		h.busyUntil = time.Now().Add(busyHintFor(retryAfter))
 		return
@@ -1009,11 +1127,16 @@ func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.D
 		h.sitOutUntil = h.lastErrAt.Add(sitOutFor(h.consecutiveFails))
 	}
 	cd := class.Cooldown(retryAfter)
+	if class == ClassKeyUnresolved {
+		h.cooldownUntil, h.keyCooled = keyCooldown(h, h.lastErrAt), true
+		return
+	}
 	if h.consecutiveFails >= 3 && cd > 0 {
 		cd = max(cd, min(2*cd, failBackoffCap))
 	}
 	if cd > 0 {
 		h.cooldownUntil = time.Now().Add(cd)
+		h.keyCooled = false
 	}
 }
 
@@ -1022,14 +1145,11 @@ func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.D
 func (p *Pool) ReportSuccess(backendID string) {
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
-	h, ok := p.health[backendID]
-	if !ok {
-		h = &healthState{}
-		p.health[backendID] = h
-	}
+	h := p.healthOf(backendID)
 	h.consecutiveFails = 0
 	h.cooldownUntil = time.Time{}
 	h.sitOutUntil = time.Time{}
+	h.keyCooled = false
 	h.lastOK = time.Now()
 	// A self-loop mark is not touched here: a 2xx answer that names this
 	// instance is the proof itself, and its take-back reads the answer
@@ -1070,6 +1190,10 @@ type BackendStatus struct {
 	// admin should act on (F-W4: HintAnswersAsCtxInstance); omitted when none.
 	// Codes only — no instance id, no URL.
 	Hints []string `json:"hints,omitempty"`
+	// KeyReloads counts the pool reloads started since the start of the
+	// process because the row was refused for want of its key (ReloadForKey);
+	// omitted when none. HintKeyUnresolved says whether it lacks the key now.
+	KeyReloads int `json:"key_reloads,omitempty"`
 	// SharesLoad names per role of the row the other routable rows of its
 	// scope with the same priority and the same model for that role: they
 	// share the role's load with it (balance.md). FixedOrder names per role
@@ -1183,6 +1307,7 @@ func (p *Pool) Status() []BackendStatus {
 				s.EffectiveState = "cooldown"
 				s.CooldownRemaining = int(time.Until(h.cooldownUntil).Seconds())
 			}
+			s.KeyReloads = h.keyReloads
 			// The hint asks for the row to be registered as ctx — a ctx row
 			// already is one (F-W5).
 			if h.peerInstance != "" && b.ProviderClass != ProviderCtx {
@@ -1192,6 +1317,9 @@ func (p *Pool) Status() []BackendStatus {
 		if left, out := p.selfLooped(b, now); out {
 			s.Hints = append(s.Hints, HintSelfLoop)
 			s.SelfLoopRemaining = int(left.Seconds())
+		}
+		if b.KeyUnresolved() {
+			s.Hints = append(s.Hints, HintKeyUnresolved)
 		}
 		out = append(out, s)
 	}

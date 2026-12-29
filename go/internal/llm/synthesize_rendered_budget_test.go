@@ -112,8 +112,8 @@ func TestSynthesisQuestionOverTheBudgetIsRefused(t *testing.T) {
 	question := strings.Repeat(`"`, 2500) // 15 000 runes as GuardText renders it
 	_, err := Synthesize(testPrincipalCtx(), nil, bpool, nil, budgetSettings(0), backends.SensPublic,
 		question, budgetSources(3), nil, "", "", testAdmission(t, dispatch.ClassInteractive))
-	if !errors.Is(err, promptguard.ErrRuleOverBudget) {
-		t.Errorf("err = %v, want promptguard.ErrRuleOverBudget", err)
+	if !errors.Is(err, promptguard.ErrRuleOverBudget) || !errors.Is(err, ErrQuestionOverBudget) {
+		t.Errorf("err = %v, want ErrQuestionOverBudget over promptguard.ErrRuleOverBudget", err)
 	}
 	if body := rec.lastBody(); body != "" {
 		t.Errorf("the backend got a prompt of %d runes against a budget of %d", wirePromptRunes(t, body), promptguard.RuneBudget(window))
@@ -191,7 +191,7 @@ func escapedRun(user, marker string) int {
 // W02-4 sentence and a date line of three references. 58 115 runes, 61 875
 // at the escape density of the live corpus's 90th percentile
 // (promptguard/budget.go). Sized
-// with short titles and a question of QuestionReserve before (39 287 of the
+// with short titles and a question of 4 000 runes before (39 287 of the
 // old 40 000; review of #743): categories at their cap alone left the last
 // source cut. It goes red the day a cap or the count grows without the
 // budget.

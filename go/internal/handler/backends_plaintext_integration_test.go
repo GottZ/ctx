@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/modelkey"
 	"github.com/GottZ/ctx/internal/sealbox"
 	"github.com/GottZ/ctx/internal/store"
@@ -227,6 +228,25 @@ func TestBackendPlaintextModelKeyConfirm(t *testing.T) {
 		wantConfirm(t, "tenant create without confirm", rec.Code, rec.Body.String())
 		rec = ph.doRaw(ph.ten, spec("tenant-peer", "http://peer.example.com", "tenant-peer-key", map[string]any{"confirm_plaintext_credential": true}))
 		wantOK(t, "tenant create with confirm", rec.Code, rec.Body.String(), true)
+	})
+	t.Run("a_secret_that_is_not_read_is_no_clearance", func(t *testing.T) {
+		// The database gives no answer about the secret: whether the row would
+		// send a model key in plain text is not known, so the check fails.
+		for _, step := range []struct {
+			sql     string
+			refused bool
+		}{
+			{`ALTER TABLE context_secrets RENAME TO context_secrets_away`, true},
+			{`ALTER TABLE context_secrets_away RENAME TO context_secrets`, false},
+		} {
+			if _, err := ph.pool.Exec(ph.ctx, step.sql); err != nil {
+				t.Fatal(err)
+			}
+			isKey, err := ph.h.plaintextModelKey(ph.ctx, &backends.Backend{Host: "http://10.0.0.5:8077", APIKeyRef: "peer-key"}, store.GlobalScope)
+			if (err != nil) != step.refused || isKey == step.refused {
+				t.Errorf("after %s: a model key %t, %v — want an error %t", step.sql, isKey, err, step.refused)
+			}
+		}
 	})
 	t.Run("log_is_plaintext_free", func(t *testing.T) {
 		logs := logBuf.String()

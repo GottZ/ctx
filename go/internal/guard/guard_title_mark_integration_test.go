@@ -21,6 +21,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -146,7 +147,7 @@ func TestGuardCheckFollowsTheText(t *testing.T) {
 		}, true},
 		{"forge push rename", func(t *testing.T, pool *pgxpool.Pool) string { return newIssue(t, pool, "i452 pushed") },
 			func(t *testing.T, pool *pgxpool.Pool, id string) {
-				if err := store.FinalizePushCreateIssue(context.Background(), pool, id, 77, "h", []byte(`{}`), nil); err != nil {
+				if err := store.FinalizePushCreateIssue(context.Background(), pool, uuid.Nil.String(), id, 77, "h", []byte(`{}`), nil, func(*store.Block) string { return "h" }); err != nil {
 					t.Fatalf("finalize push create: %v", err)
 				}
 			}, true},

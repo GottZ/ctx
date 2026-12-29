@@ -16,13 +16,14 @@ from pathlib import Path
 
 import pytest
 
-from ctx_plugin.checkpoint import ChainWriter, _ChainRun
-from ctx_plugin.client import store_action, store_block_id
+from ctx_plugin.checkpoint import ChainWriter, _ChainRun, window_writes
+from ctx_plugin.client import CtxApiError, store_action, store_block_id
 from ctx_plugin.mcp_client import McpClient
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "mcp_answers.json").read_text(encoding="utf-8"))
 WRITE = FIXTURE["write"]
 BLOCK_ID = FIXTURE["get"]["sample_id"]
+SCOPE = "private"
 
 
 def _render(template: str) -> str:
@@ -42,13 +43,14 @@ def _get_answer() -> str:
         "content": WRITE["changed_content"],
         "metadata": WRITE["metadata"],
         "type": WRITE["type"],
+        "scope": SCOPE,
     }
     assert set(values) == set(FIXTURE["get"]["keys"]), "the sample answer must carry exactly the pinned keys"
     return json.dumps(values, indent=2, ensure_ascii=False)
 
 
 def _search_answer() -> str:
-    row = {"id": BLOCK_ID, "title": WRITE["title"], "category": WRITE["category"], "type": WRITE["type"]}
+    row = {key: WRITE[key] for key in ("title", "category", "type")} | {"id": BLOCK_ID, "scope": SCOPE}
     assert set(row) == set(FIXTURE["search"]["row_keys"]), "the sample row must carry exactly the pinned keys"
     return json.dumps([row], indent=2, ensure_ascii=False)
 
@@ -104,7 +106,7 @@ def test_a_no_change_answer_is_a_noop_on_the_existing_block():
 def test_the_chain_writer_counts_each_store_answer_once(form):
     client, _calls = _client({"store": _render(FIXTURE["store"][form])})
     writer = ChainWriter(client=client, category=WRITE["category"])
-    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=writer._window_writes())
+    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
     block_id = writer._store(
         "head", run, title=WRITE["title"], content=WRITE["content"], metadata=WRITE["metadata"], tags=WRITE["tags"]
     )
@@ -113,10 +115,14 @@ def test_the_chain_writer_counts_each_store_answer_once(form):
 
 
 def test_the_head_lookup_reads_search_and_get_answers():
-    """search finds the head by its title, get yields manifest, fact hashes and checkpoint id."""
+    """search finds the head by its title and names its scope, so the lookup waits for the scope of the run
+    (0.21.2); in that scope get yields manifest, fact hashes and checkpoint id."""
     client, calls = _client({"search": _search_answer(), "get": _get_answer()})
     writer = ChainWriter(client=client, category=WRITE["category"])
-    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=writer._window_writes())
+    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
+    assert writer.load_previous_head(WRITE["title"], run) == (None, [], "") and run.scope_in_doubt
+    calls.clear()
+    run.scope = SCOPE
     manifest_id, fact_hashes, checkpoint_id = writer.load_previous_head(WRITE["title"], run)
     meta = WRITE["metadata"]
     assert (manifest_id, fact_hashes, checkpoint_id) == (
@@ -128,27 +134,48 @@ def test_the_head_lookup_reads_search_and_get_answers():
     assert calls[0][0] == "mcp__ctx__search"
     assert search_args["category"] == WRITE["category"]
     assert search_args["tags"] == FIXTURE["search"]["tags"]
-    assert search_args["query"] == FIXTURE["search"]["query"]
+    assert search_args["title"] == FIXTURE["search"]["query"] and "query" not in search_args
     assert search_args["types"] == FIXTURE["search"]["types"]
     assert calls[1] == ("mcp__ctx__get", {"id": BLOCK_ID})
 
 
+@pytest.mark.parametrize("text", ["null", "[]"])
+def test_a_search_answer_without_rows_is_no_match(text):
+    client, _calls = _client({"search": text})
+    assert client.search("head") == {"success": True, "results": [], "count": 0}
+
+
+def test_a_search_answer_that_is_not_json_fails_the_search_without_echoing_it():
+    """ctx answers every search as JSON: a text that does not parse was cut on the way (0.21.3)."""
+    whole = _search_answer()
+    cut = whole[: len(whole) // 2] + "\n\n... [MCP RESULT TRUNCATED] ...\n\n" + whole[-9:]
+    client, _calls = _client({"search": cut})
+    with pytest.raises(CtxApiError, match="the answer is not JSON") as raised:
+        client.search("head")
+    assert WRITE["title"] not in str(raised.value)
+
+
 def test_the_head_lookup_falls_back_on_the_refusal_of_a_server_before_342():
-    """A server before GottZ/ctx#342 answers the types with the fixture's refusal: the lookup searches
-    again without them and still finds the head; the next lookup does not send them again."""
+    """A server before GottZ/ctx#342 takes no ``title`` and answers the types with the fixture's refusal: the
+    lookup searches again without them and still finds the head; the next lookup does not send them again."""
     calls: list = []
 
     def dispatch(name, args):
         calls.append((name, args))
         tool = name.rsplit("__", 1)[-1]
+        if tool == "search" and "title" in args:
+            text = 'validating "arguments": validating root: unexpected additional properties ["title"]'
+            return json.dumps({"error": text}, ensure_ascii=False)
         if tool == "search" and "types" in args:
             return json.dumps({"error": FIXTURE["search"]["types_refused"]}, ensure_ascii=False)
         return _hermes_result({"search": _search_answer(), "get": _get_answer()}[tool])
 
     client = McpClient(dispatch)
     writer = ChainWriter(client=client, category=WRITE["category"])
-    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=writer._window_writes())
+    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
+    run.scope = SCOPE
     assert writer.load_previous_head(WRITE["title"], run)[0] == WRITE["metadata"]["latest_manifest_id"]
     assert writer.load_previous_head(WRITE["title"], run)[0] == WRITE["metadata"]["latest_manifest_id"]
     searches = [args for name, args in calls if name == "mcp__ctx__search"]
-    assert [args.get("types") for args in searches] == [FIXTURE["search"]["types"], None, None]
+    assert ["title" in args for args in searches] == [True, False, False, False]
+    assert [args.get("types") for args in searches[1:]] == [FIXTURE["search"]["types"], None, None]

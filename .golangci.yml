@@ -343,13 +343,15 @@ linters:
         # them: it imports the standard library and internal/httpx (the Origin
         # definition; httpx brings internal/ssrfguard) and nothing else, so a
         # bench tool that sends through it links neither the command tree nor
-        # another server package. Tests are included.
+        # another server package. Tests are included; internal/testtree is the
+        # walk of the source tree for their census, standard library only.
         clientkey-leaf:
           files:
             - "**/go/internal/clientkey/**"
           allow:
             - "$gostd"
             - "github.com/GottZ/ctx/internal/httpx$"
+            - "github.com/GottZ/ctx/internal/testtree$"
 
         # internal/federation (F-W9, design/04 §4.5–§4.7): the ingress policy
         # of the model API — PeerIngress, ResolvePolicy, ScanRaise,

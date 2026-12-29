@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/callarchive/cold"
 	"github.com/GottZ/ctx/internal/overview"
 	"github.com/GottZ/ctx/internal/provenance"
 )
@@ -33,6 +34,7 @@ func TestParseArgs(t *testing.T) {
 		{[]string{"-health"}, modeHealth},
 		{[]string{"-secret-decrypt"}, modeSecretDecrypt},
 		{[]string{overview.WorkerCommand}, modeOverviewWorker},
+		{[]string{cold.WorkerCommand}, modeCallArchivePack},
 		// Everything else is refused, never ignored into a boot.
 		{[]string{"--bogus"}, modeUsageError},
 		{[]string{""}, modeUsageError},
@@ -43,6 +45,7 @@ func TestParseArgs(t *testing.T) {
 		{[]string{"-health", "extra"}, modeUsageError},
 		{[]string{"-secret-decrypt", ""}, modeUsageError},
 		{[]string{overview.WorkerCommand, "x"}, modeUsageError},
+		{[]string{cold.WorkerCommand, "2026-12-10"}, modeUsageError},
 	}
 	for _, tc := range cases {
 		if got := parseArgs(tc.args); got != tc.want {
@@ -94,8 +97,9 @@ func TestAnswerArgs(t *testing.T) {
 }
 
 // TestUsageNamesEveryOperatorMode keeps the help honest: every argument an
-// operator can pass is in the usage text. The overview worker is the one
-// deliberate exception (internal IPC of the scheduler).
+// operator can pass is in the usage text. The overview worker and the
+// packing process of the call archive are the deliberate exceptions (internal
+// IPC of the server).
 func TestUsageNamesEveryOperatorMode(t *testing.T) {
 	names := make([]string, 0, len(argModes))
 	for arg := range argModes {
@@ -103,8 +107,8 @@ func TestUsageNamesEveryOperatorMode(t *testing.T) {
 	}
 	slices.Sort(names)
 	for _, arg := range names {
-		if arg == overview.WorkerCommand || arg == "-version" || arg == "version" || arg == "-help" || arg == "-h" {
-			continue // the worker is hidden; the alternate spellings share their line
+		if arg == overview.WorkerCommand || arg == cold.WorkerCommand || arg == "-version" || arg == "version" || arg == "-help" || arg == "-h" {
+			continue // the two are hidden; the alternate spellings share their line
 		}
 		if !strings.Contains(usageText, " "+arg+" ") {
 			t.Errorf("usage text does not name %q", arg)

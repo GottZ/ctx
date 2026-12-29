@@ -602,21 +602,24 @@ def test_a_key_inside_a_longer_bound_value_is_masked_whole():
     ],
 )
 def test_rules_stay_linear_on_pathological_input(unit):
-    """Four times a pathological input takes about four times as long (no rescans)."""
+    """Four times a pathological input takes about four times the work (no rescans).
 
-    def timed(n):
-        text = unit * n
-        best = float("inf")
-        for _ in range(3):
-            start = time.perf_counter()
-            cp._redact_checkpoint_secrets(text)
-            best = min(best, time.perf_counter() - start)
-        return best
+    The work is the CPU time of this thread: a wall clock counts the time the host gave to others
+    as well, and the ratio went over 8 on a loaded one (GottZ/ctx#369). The two sizes take turns, so a
+    phase of slow CPU time meets both; what is compared is the best of each."""
 
-    timed(500)  # warm the regex cache
-    small, large = timed(10_000), timed(40_000)
+    def cost(text):
+        start = time.thread_time()
+        cp._redact_checkpoint_secrets(text)
+        return time.thread_time() - start
+
+    cost(unit * 500)  # warm the regex cache
+    small_text, large_text = unit * 10_000, unit * 40_000
+    small = large = float("inf")
+    for _ in range(3):
+        small, large = min(small, cost(small_text)), min(large, cost(large_text))
     # Four times the input: linear takes about 4x, quadratic 16x; 8 separates them with room for noise.
-    assert large < max(small, 0.005) * 8, f"{unit!r}: {small:.4f}s -> {large:.4f}s"
+    assert large < small * 8, f"{unit!r}: {small:.4f}s -> {large:.4f}s of CPU time"
 
 
 # -- error texts of the chain, the facts, the mirror and the digests (#301) ----------------

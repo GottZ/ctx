@@ -152,7 +152,7 @@ func TestEmptyWindow_TwoTenants_NoForeignPick_Integration(t *testing.T) {
 	if err != nil || q.PickableNow != 0 || q.NeverDreamed != 0 {
 		t.Fatalf("QueueDepth(empty window) = %+v, err %v; want zeros", q, err)
 	}
-	if restamped, skipped, err := dream.RestampBackoff(ctx, pool, window, linkable, backoff); err != nil || restamped != 0 || skipped != 0 {
+	if restamped, skipped, err := dream.RestampBackoff(ctx, pool, window, linkable, backoff, dream.ClaimTTL(0)); err != nil || restamped != 0 || skipped != 0 {
 		t.Fatalf("RestampBackoff(empty window) = %d/%d, err %v; want 0/0", restamped, skipped, err)
 	}
 

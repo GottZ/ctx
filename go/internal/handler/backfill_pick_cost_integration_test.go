@@ -79,6 +79,7 @@ func seedPickCost(t *testing.T, pool *pgxpool.Pool, from, n int) {
 	// part B; without a vector, which puts the stale rows in the unembedded
 	// set as well), so the stale branches of every pick have the same rows
 	// they cannot return as the unembedded ones.
+	var inserts []testdb.Statement
 	for _, g := range []struct {
 		scope, sens string
 		sign, share int // sign: older (-1) or younger (+1) than S; share: 2 = half of n
@@ -93,15 +94,13 @@ func seedPickCost(t *testing.T, pool *pgxpool.Pool, from, n int) {
 		{costLifted, "public", +1, 1, true},
 		{costForeign, "public", +1, 1, true},
 	} {
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding_stale, created_at, updated_at)
+		inserts = append(inserts, testdb.Statement{SQL: `INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding_stale, created_at, updated_at)
 			 SELECT 'learnings', 'bpc ' || $2 || ' ' || $3::int || ' ' || $6::boolean || ' ' || i, 'pending row ' || i, $1, $2, $6,
 			        timestamptz '2026-01-01' + $3::int * make_interval(secs => i / 1000.0), now()
 			   FROM generate_series($4::int + 1, $5::int) i`,
-			g.scope, g.sens, g.sign, from/g.share, n/g.share, g.stale); err != nil {
-			t.Fatalf("seed %s/%s: %v", g.scope, g.sens, err)
-		}
+			Args: []any{g.scope, g.sens, g.sign, from / g.share, n / g.share, g.stale}})
 	}
+	testdb.ExecSideBySide(t, pool, inserts)
 	if _, err := pool.Exec(ctx, `ANALYZE context_blocks`); err != nil {
 		t.Fatalf("analyze: %v", err)
 	}

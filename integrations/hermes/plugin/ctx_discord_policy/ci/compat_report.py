@@ -9,12 +9,18 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
     ``vMAJOR.MINOR.PATCH`` tags of non-draft, non-prerelease releases count, ordered by publication
     (Hermes also publishes calendar-named tags such as ``v2026.9.24``; ordering by version would pick those).
 
-``summarize ARTIFACTS --expect main,v1.2.3 --refs-result R --out report.json [--summary FILE]``
-    Reads, per ref, ``compat-<ref>/junit.xml`` (every contract test) and sorts every finding into one category:
+``summarize ARTIFACTS --expect main,v1.2.3 --refs-result R --out report.json [--summary FILE] [--parts parts.json]``
+    Reads, per ref, ``compat-<ref>/junit.xml`` (every contract test), or with ``--parts``
+    ``compat-<ref>/<part>/junit.xml`` for each part of the suite the file names (``tests/contract/parts.json``: a job
+    runs one), where a part without results is a finding of its own; and sorts every finding into one category:
     ``security`` (a failed or skipped contract test of the protection: Hermes' own gates on the configuration the
     plugin writes, the plugin's hooks on real Hermes, the install scan, a Hermes configuration key the
     member-profile allowlist does not classify), ``comfort`` (a failed test of
     ``/policy`` or the settings page), ``infrastructure`` (no refs, a ref whose job produced no test results).
+    A skipped contract test is a finding because it checked nothing on that ref: a skip cannot say whether the ref
+    lacks the case or Hermes renamed what the test looks for. So a contract test does not skip on a ref this run
+    tests where the property it holds can be stated there; it asserts what that Hermes does instead. The contract
+    job of a pull request counts the same way (``hermes-ctx-discord-policy.yml``).
 
 ``issues report.json --repo OWNER/NAME [--run-url URL] [--label L] [--title-prefix T] [--dry-run]``
     One issue per category with a fixed title (``--title-prefix`` in front of it; ``--label`` on every issue
@@ -131,7 +137,27 @@ def _finding(category: str, ref: str, key: str, text: str) -> dict:
     return {"category": category, "ref": ref, "key": key, "text": text}
 
 
-def summarize(artifacts: Path, expect: list[str], refs_result: str = "success") -> dict:
+def _read_results(directory: Path, ref: str, part: str, findings: list[dict]) -> list[dict]:
+    """The test cases of one contract job's ``junit.xml``; a job without readable results is a finding."""
+    junit = directory / part / "junit.xml"
+    key, named = (f":{part}", f" (part {part})") if part else ("", "")
+    if not junit.is_file():
+        findings.append(_finding("infrastructure", ref, f"no-results{key}",
+                                 f"the contract job{named} produced no test results (checkout, environment or runner)"))
+        return []
+    try:
+        tests = read_junit(junit)
+    except ET.ParseError as exc:
+        findings.append(_finding("infrastructure", ref, f"junit{key}", f"unreadable test results{named}: {exc}"))
+        return []
+    if not tests:
+        findings.append(_finding("infrastructure", ref, f"no-tests{key}",
+                                 f"the contract run{named} collected no tests"))
+    return tests
+
+
+def summarize(artifacts: Path, expect: list[str], refs_result: str = "success",
+              parts: Iterable[str] = ("",)) -> dict:
     findings: list[dict] = []
     refs: dict[str, dict] = {}
     if refs_result != "success" or not expect:
@@ -142,7 +168,6 @@ def summarize(artifacts: Path, expect: list[str], refs_result: str = "success") 
             findings.append(_finding("infrastructure", "-", f"ref:{ref}", "a ref name outside the expected form"))
             continue
         directory = artifacts / f"compat-{ref}"
-        junit = directory / "junit.xml"
         entry = {"tests": [], "hermes_sha": ""}
         refs[ref] = entry
         for path in sorted(directory.rglob("contract-*.json")) if directory.is_dir() else []:
@@ -150,17 +175,8 @@ def summarize(artifacts: Path, expect: list[str], refs_result: str = "success") 
                 entry["hermes_sha"] = json.loads(path.read_text(encoding="utf-8")).get("hermes_sha", "") or ""
             except (OSError, ValueError, AttributeError):
                 pass
-        if not junit.is_file():
-            findings.append(_finding("infrastructure", ref, "no-results",
-                                     "the contract job produced no test results (checkout, environment or runner)"))
-            continue
-        try:
-            entry["tests"] = read_junit(junit)
-        except ET.ParseError as exc:
-            findings.append(_finding("infrastructure", ref, "junit", f"unreadable test results: {exc}"))
-            continue
-        if not entry["tests"]:
-            findings.append(_finding("infrastructure", ref, "no-tests", "the contract run collected no tests"))
+        for part in parts:
+            entry["tests"] += _read_results(directory, ref, part, findings)
         for case in entry["tests"]:
             if case["state"] == "passed":
                 continue
@@ -200,7 +216,8 @@ def render_summary(report: dict) -> str:
 
 def cmd_summarize(args: argparse.Namespace) -> int:
     expect = [r for r in (args.expect or "").split(",") if r]
-    report = summarize(args.artifacts, expect, args.refs_result)
+    parts = list(json.loads(args.parts.read_text(encoding="utf-8"))) if args.parts else [""]
+    report = summarize(args.artifacts, expect, args.refs_result, parts)
     args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     text = render_summary(report)
     if args.summary:
@@ -363,6 +380,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     summ.add_argument("--refs-result", default="success")
     summ.add_argument("--out", type=Path, required=True)
     summ.add_argument("--summary", type=Path)
+    summ.add_argument("--parts", type=Path, help="the parts of the contract suite, each run by a job of its own")
     iss = sub.add_parser("issues")
     iss.add_argument("report", type=Path)
     iss.add_argument("--repo", required=True)

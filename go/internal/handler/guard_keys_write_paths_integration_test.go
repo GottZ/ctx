@@ -34,6 +34,7 @@
 //	ingest_block_mode                     POST /api/ingest               IdenticalContentMatch, UpsertBlock
 //	ingest_chunk_mode                     POST /api/ingest (source_id)   InsertChunk
 //	manage_update_*, mcp_update_*         manage update, MCP update      UpdateBlock (updateMetadataExpr)
+//	update_and_ingest_the_same_content    the same two and POST /api/ingest  UpdateBlock, UpsertBlock
 //	staged_update_confirmed_over_mcp      MCP update + MCP confirm       UpdateBlock
 //	staged_store_confirmed                MCP store + HTTP/MCP confirm   UpsertBlock
 //	chat_staged_confirmed_over_http       chat stage runner + /api/confirm  UpdateBlock, UpsertBlock
@@ -59,6 +60,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -123,6 +125,7 @@ const (
 	gkManageMergeSet    = "gk-manage-merge-set"
 	gkManageMergeNull   = "gk-manage-merge-null"
 	gkManageMetaContent = "gk-manage-meta-content"
+	gkSameContent       = "gk-same-content"
 	gkMCPUpdateMeta     = "gk-mcp-update-meta"
 	gkMCPUpdateMerge    = "gk-mcp-update-merge"
 	gkStagedUpdate      = "gk-staged-update"
@@ -135,7 +138,7 @@ const (
 
 var gkPairScopes = []string{
 	gkRestSame, gkRestChanged, gkRestBatch, gkMCPStore, gkMCPBatch, gkIngestBlock,
-	gkManageMeta, gkManageMergeSet, gkManageMergeNull, gkManageMetaContent,
+	gkManageMeta, gkManageMergeSet, gkManageMergeNull, gkManageMetaContent, gkSameContent,
 	gkMCPUpdateMeta, gkMCPUpdateMerge, gkStagedUpdate, gkStagedStore, gkChatStaged,
 }
 
@@ -601,6 +604,35 @@ func TestGuardKeysWritePaths(t *testing.T) {
 		checkKept(t, fb, "mu-meta-content", true)
 	})
 
+	// A content sent with the text the block holds is no content change: the
+	// check mark stays (finding L1 of the check of PR #794).
+	t.Run("update_and_ingest_the_same_content", func(t *testing.T) {
+		fb := flagged[gkSameContent]
+		k := keyIn(t, gkSameContent, store.DefaultTenantID, false)
+		manage(t, k, "update", fb[0].id, map[string]any{"metadata": gkForged("mu-same"), "content": f.content(t, fb[0].id)})
+		checkKept(t, fb[0], "mu-same", false)
+		mcpOK(t, k, "update", map[string]any{"id": fb[0].id, "metadata_merge": gkForged("mcpu-same"), "content": f.content(t, fb[0].id)})
+		checkKept(t, fb[0], "mcpu-same", false)
+		// The content alone, single and as a batch's item: nothing changes, so
+		// nothing is written and the key's budget is not spent.
+		before := f.counts(t, k)
+		manage(t, k, "update", fb[0].id, map[string]any{"content": f.content(t, fb[0].id)})
+		if status, resp := f.rest(t, k, sbItems(sbuUpdate(fb[0].id, "content", f.content(t, fb[0].id)))); status != http.StatusOK ||
+			resp["items"].([]any)[0].(map[string]any)["action"] != "noop" {
+			t.Errorf("a batch item with the block's own content: %d %v, want a noop", status, resp)
+		}
+		if after := f.counts(t, k); after != before {
+			t.Errorf("two updates that change nothing: counts %+v, were %+v", after, before)
+		}
+		checkKept(t, fb[0], "mcpu-same", false)
+		ids := restIngest(t, k, map[string]any{"category": "learnings", "title": titleOf(t, fb[1].id), "content": f.content(t, fb[1].id),
+			"metadata": gkForged("ingest-same")})
+		if ids[0] != fb[1].id {
+			t.Fatalf("the ingest of the flagged block's identity wrote %s, want %s", ids[0], fb[1].id)
+		}
+		checkKept(t, fb[1], "ingest-same", false)
+	})
+
 	t.Run("mcp_update_metadata", func(t *testing.T) {
 		fb := flagged[gkMCPUpdateMeta][0]
 		k := keyIn(t, fb.scope, store.DefaultTenantID, false)
@@ -643,14 +675,14 @@ func TestGuardKeysWritePaths(t *testing.T) {
 		k := keyIn(t, gkChatStaged, store.DefaultTenantID, false)
 		runner := &chatStageRunner{pool: f.pool, cfg: f.cfg, blocktypes: f.reg}
 
-		staged, reject, err := runner.StageUpdate(k.ctx, fb[0].id, nil, nil, nil, nil, gkForged("chat-update"))
+		staged, reject, err := runner.StageUpdate(k.ctx, chat.StageLevel{}, fb[0].id, nil, nil, nil, nil, gkForged("chat-update"))
 		if err != nil || reject != "" || staged == nil {
 			t.Fatalf("chat StageUpdate: err=%v reject=%q", err, reject)
 		}
 		httpConfirm(t, k, staged.PayloadHash)
 		checkKept(t, fb[0], "chat-update", false)
 
-		staged, reject, err = runner.StageWrite(k.ctx, "learnings", titleOf(t, fb[1].id), f.content(t, fb[1].id)+" (rewritten)", nil, gkForged("chat-store"))
+		staged, reject, err = runner.StageWrite(k.ctx, chat.StageLevel{}, "learnings", titleOf(t, fb[1].id), f.content(t, fb[1].id)+" (rewritten)", nil, gkForged("chat-store"))
 		if err != nil || reject != "" || staged == nil {
 			t.Fatalf("chat StageWrite: err=%v reject=%q", err, reject)
 		}

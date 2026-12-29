@@ -20,6 +20,10 @@ needs it, so a second run on the same directory would delete the files of a run 
 second run stops at configuration with a usage error naming the base temp directory. The lock ends with the run
 (also when the process dies); the small lock file stays.
 
+``CTXH_SHARD=<i>/<n>`` runs part ``i`` (1 to n) of the selected tests: every n-th test in collection order. The parts of
+one ``n`` are complete and disjoint by construction, whatever tests are added or renamed; that the workflows run all of
+them is checked by ``tests/unit/test_shards.py``.
+
 Fixtures
 --------
 ``user_home``     the isolated ``$HOME`` (Path)
@@ -42,6 +46,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -287,6 +292,28 @@ def _restore(template: Path, target: Path) -> None:
     finally:
         dst.close()
         image.close()
+
+
+def shard_of(value: str) -> tuple[int, int]:
+    """``(part, parts)`` of a ``CTXH_SHARD`` value; anything but ``<i>/<n>`` with 1 <= i <= n is a usage error: a part
+    that ran everything, or nothing, would look like a green run."""
+    match = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", value)
+    if match is None or int(match.group(1)) > int(match.group(2)):
+        raise pytest.UsageError(f"CTXH_SHARD must be <i>/<n> with 1 <= i <= n, not {value!r}")
+    return int(match.group(1)), int(match.group(2))
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Keep one part of what the other hooks selected (module docstring)."""
+    value = os.environ.pop("CTXH_SHARD", "")  # a part of this run, not of a run that one of its tests starts
+    if not value:
+        return
+    part, parts = shard_of(value)
+    drop = [item for n, item in enumerate(items) if n % parts != part - 1]
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = [item for n, item in enumerate(items) if n % parts == part - 1]
 
 
 _BASETEMP_LOCK = pytest.StashKey[int]()

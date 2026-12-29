@@ -8,10 +8,13 @@ import (
 // judgeInputs are the inputs of buildRerankJudgePromptWith that the call
 // archive keeps (#680): the query and each judged document as the builder
 // reads it (category, title, the whole content — the builder cuts it at
-// RerankContentLimit), with its id and scope for the reader.
+// RerankContentLimit), with its id and scope for the reader, and the rune
+// budget the call's rows gave the prompt's pass (#745; a row from before it,
+// without the key, was rendered at the judge's ceiling).
 type judgeInputs struct {
-	Query string     `json:"query"`
-	Docs  []judgeDoc `json:"docs"`
+	Query  string     `json:"query"`
+	Docs   []judgeDoc `json:"docs"`
+	Budget int        `json:"budget"`
 }
 
 type judgeDoc struct {
@@ -31,11 +34,11 @@ type judgeDoc struct {
 // the prompt (#733), so the row names every one of them (BlockIDs): the
 // llmlog row names the documents the judge was shown, and a hard delete of a
 // left-out document must take the archive row that holds its text too.
-func judgeArchive(nonce, query string, docs []SearchResult) *llm.Archive {
+func judgeArchive(nonce, query string, docs []SearchResult, budget int) *llm.Archive {
 	if !callarchive.Enabled() {
 		return nil
 	}
-	in := judgeInputs{Query: query, Docs: make([]judgeDoc, len(docs))}
+	in := judgeInputs{Query: query, Docs: make([]judgeDoc, len(docs)), Budget: budget}
 	scopes := make([]string, len(docs))
 	ids := make([]string, len(docs))
 	for i, d := range docs {

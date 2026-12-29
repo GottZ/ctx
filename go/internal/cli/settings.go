@@ -4,6 +4,7 @@
 //	ctx settings get <key>    # single key + source + recent audit rows
 //	ctx settings set <key> <value>   # or: echo '0.7' | ctx settings set <key>
 //	ctx settings unset <key>  # drop the override, revert to env/default
+//	ctx settings unset <key> --scope <scope>   # the row at another scope of the tenant
 //	ctx settings get mcp.instructions --text base   # one text, raw, for diff
 //
 // Every subcommand parses the response envelope: success:false (422
@@ -20,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -41,6 +43,41 @@ type settingRow struct {
 	// Instructions is the server's comparison of mcp.instructions with the
 	// wording ctx ships (#315); nil on every other key.
 	Instructions *instructionsRow `json:"instructions"`
+	// TenantRows are the rows the tenant keeps on a key of which the strictest
+	// row holds for the whole tenant (#597); nil on every other key.
+	TenantRows []tenantRow `json:"tenant_rows"`
+	// Refused names the rows that do not take effect (#750): value and source
+	// are then not what the settings hold.
+	Refused *struct {
+		Scopes []string `json:"scopes"`
+	} `json:"refused"`
+}
+
+// tenantRow mirrors the server's tenantRowView.
+type tenantRow struct {
+	Scope    string `json:"scope"`
+	Value    any    `json:"value"`
+	InEffect bool   `json:"in_effect"`
+}
+
+// tenantRowLines are the lines of `settings get` (TTY) for the tenant's rows,
+// and for the scopes whose row does not take effect, which are not among them.
+func tenantRowLines(s settingRow) []string {
+	var out []string
+	if len(s.TenantRows) > 0 {
+		out = append(out, "  tenant rows (the strictest holds for the whole tenant; --scope addresses one):")
+		for _, r := range s.TenantRows {
+			line := fmt.Sprintf("    %s = %s", r.Scope, renderCell(r.Value))
+			if r.InEffect {
+				line += "  (in effect)"
+			}
+			out = append(out, line)
+		}
+	}
+	if s.Refused != nil && len(s.Refused.Scopes) > 0 {
+		out = append(out, "  refused:    the row at "+strings.Join(s.Refused.Scopes, ", ")+" does not take effect; value and source are not what the settings hold")
+	}
+	return out
 }
 
 // shippedRow mirrors config.ShippedInstructions on the wire.
@@ -180,7 +217,8 @@ func settingsCmd(getClient func() (*Client, error)) *cobra.Command {
   ctx settings get rerank.blend_weight
   ctx settings set rerank.blend_weight 0.7
   echo '0.7' | ctx settings set rerank.blend_weight
-  ctx settings unset rerank.blend_weight`,
+  ctx settings unset rerank.blend_weight
+  ctx settings unset query.rate_limit_write --scope acme:side   # tenant owner or server admin`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runSettingsList(getClient)
 		},
@@ -192,17 +230,40 @@ func settingsCmd(getClient func() (*Client, error)) *cobra.Command {
 			return runSettingsList(getClient)
 		},
 	})
+	// rowQuery is the ?scope= of a call with --scope, and the confirm of an
+	// unset (the one of a set goes in its body). The flag is sent when it was
+	// given: an empty one (an unset variable in a script) is the server's to
+	// refuse and not the caller's own row.
+	rowQuery := func(cmd *cobra.Command, confirmRemoval bool) string {
+		q := url.Values{}
+		if f := cmd.Flags().Lookup("scope"); f.Changed {
+			q.Set("scope", f.Value.String())
+		}
+		if confirmRemoval {
+			q.Set("confirm_sensitivity_downgrade", "true")
+		}
+		if len(q) == 0 {
+			return ""
+		}
+		return "?" + q.Encode()
+	}
+	addScope := func(cmd *cobra.Command) {
+		cmd.Flags().String("scope", "",
+			"The row at this scope of the tenant instead of the key's own level (tenant owner or server admin; "+
+				"query.rate_limit_write, pool.scope_sensitivity_floor, pool.llm_audit_min_sensitivity, archive.opt_out)")
+	}
 	var text string
 	getCmd := &cobra.Command{
 		Use:   "get <key>",
 		Short: "Show one key with source and recent audit entries",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSettingsGet(getClient, args[0], text)
+			return runSettingsGet(getClient, args[0], rowQuery(cmd, false), text)
 		},
 	}
 	getCmd.Flags().StringVar(&text, "text", "",
 		"mcp.instructions only: print one text raw — value, current, base or a shipped id")
+	addScope(getCmd)
 	cmd.AddCommand(getCmd)
 	var confirmDowngrade bool
 	setCmd := &cobra.Command{
@@ -219,20 +280,26 @@ func settingsCmd(getClient func() (*Client, error)) *cobra.Command {
 			if value == "" {
 				return fmt.Errorf("usage: ctx settings set <key> <value>  (or pipe the value via stdin)")
 			}
-			return runSettingsSet(getClient, args[0], value, confirmDowngrade)
+			return runSettingsSet(getClient, args[0], rowQuery(cmd, false), value, confirmDowngrade)
 		},
 	}
 	setCmd.Flags().BoolVar(&confirmDowngrade, "confirm-sensitivity-downgrade", false,
 		"Confirm LOWERING a guarded pool.default_*_sensitivity key (F3 §3.5)")
+	addScope(setCmd)
 	cmd.AddCommand(setCmd)
-	cmd.AddCommand(&cobra.Command{
+	var confirmRemoval bool
+	unsetCmd := &cobra.Command{
 		Use:   "unset <key>",
 		Short: "Remove the override — the key reverts to env/default",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSettingsUnset(getClient, args[0])
+			return runSettingsUnset(getClient, args[0], rowQuery(cmd, confirmRemoval))
 		},
-	})
+	}
+	unsetCmd.Flags().BoolVar(&confirmRemoval, "confirm-sensitivity-downgrade", false,
+		"Confirm removing a row that LOWERS a guarded sensitivity (pool.default_*_sensitivity, pool.llm_audit_min_sensitivity)")
+	addScope(unsetCmd)
+	cmd.AddCommand(unsetCmd)
 	return cmd
 }
 
@@ -276,7 +343,8 @@ func printSettingsTable(rows []settingRow) {
 	_ = w.Flush()
 }
 
-// renderCell flattens one value for the table; slices join with commas.
+// renderCell flattens one value for the table; slices join with commas, a map
+// (a scope floor) is its JSON.
 func renderCell(v any) string {
 	if list, ok := v.([]any); ok {
 		parts := make([]string, 0, len(list))
@@ -285,15 +353,20 @@ func renderCell(v any) string {
 		}
 		return strings.Join(parts, ",")
 	}
+	if m, ok := v.(map[string]any); ok {
+		if b, err := json.Marshal(m); err == nil {
+			return string(b)
+		}
+	}
 	return fmt.Sprintf("%v", v)
 }
 
-func runSettingsGet(getClient func() (*Client, error), key, text string) error {
+func runSettingsGet(getClient func() (*Client, error), key, query, text string) error {
 	c, err := getClient()
 	if err != nil {
 		return err
 	}
-	resp, _, err := c.Do(http.MethodGet, "/api/settings/"+key, nil)
+	resp, _, err := c.Do(http.MethodGet, "/api/settings/"+key+query, nil)
 	if err != nil {
 		return err
 	}
@@ -342,6 +415,9 @@ func runSettingsGet(getClient func() (*Client, error), key, text string) error {
 		if s.Instructions != nil {
 			printInstructions(s.Instructions)
 		}
+		for _, line := range tenantRowLines(s) {
+			fmt.Println(line)
+		}
 		if len(payload.Audit) > 0 {
 			fmt.Println("  audit:")
 			for _, a := range payload.Audit {
@@ -368,7 +444,7 @@ func compactRaw(raw json.RawMessage) string {
 	return string(raw)
 }
 
-func runSettingsSet(getClient func() (*Client, error), key, value string, confirmDowngrade bool) error {
+func runSettingsSet(getClient func() (*Client, error), key, query, value string, confirmDowngrade bool) error {
 	c, err := getClient()
 	if err != nil {
 		return err
@@ -377,7 +453,7 @@ func runSettingsSet(getClient func() (*Client, error), key, value string, confir
 	if confirmDowngrade {
 		body["confirm_sensitivity_downgrade"] = true
 	}
-	resp, _, err := c.Do(http.MethodPut, "/api/settings/"+key, body)
+	resp, _, err := c.Do(http.MethodPut, "/api/settings/"+key+query, body)
 	if err != nil {
 		return err
 	}
@@ -409,12 +485,12 @@ func runSettingsSet(getClient func() (*Client, error), key, value string, confir
 	})
 }
 
-func runSettingsUnset(getClient func() (*Client, error), key string) error {
+func runSettingsUnset(getClient func() (*Client, error), key, query string) error {
 	c, err := getClient()
 	if err != nil {
 		return err
 	}
-	resp, _, err := c.Do(http.MethodDelete, "/api/settings/"+key, nil)
+	resp, _, err := c.Do(http.MethodDelete, "/api/settings/"+key+query, nil)
 	if err != nil {
 		return err
 	}
@@ -423,15 +499,19 @@ func runSettingsUnset(getClient func() (*Client, error), key string) error {
 	}
 	return renderOrJSON(resp, func(resp []byte) error {
 		var payload struct {
-			Key    string `json:"key"`
-			Value  any    `json:"value"`
-			Source string `json:"source"`
+			Key      string   `json:"key"`
+			Value    any      `json:"value"`
+			Source   string   `json:"source"`
+			Warnings []string `json:"warnings"`
 		}
 		if err := json.Unmarshal(resp, &payload); err != nil {
 			PrintJSON(resp)
 			return err
 		}
 		fmt.Printf("%s reverted to %v (%s)\n", payload.Key, renderCell(payload.Value), payload.Source)
+		for _, warn := range payload.Warnings {
+			Errorf("warning: %s", warn)
+		}
 		return nil
 	})
 }

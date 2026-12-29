@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -232,6 +233,10 @@ type StreamResult struct {
 type StreamError struct {
 	Code    string // provider code, number or string ("502", "server_error")
 	Message string
+	// OverWindow is error.over_window as it came (nil: none): the window a
+	// ctx gateway's refusal of the prompt names (backends.NamedWindow, #732
+	// point 5), read only for a ctx row.
+	OverWindow json.RawMessage
 }
 
 // ProviderErrorType exposes the provider's error type string to the failover
@@ -241,6 +246,10 @@ type StreamError struct {
 // them onto the classes the equivalent status codes get. OpenRouter's
 // numeric codes match nothing there and keep their stop-the-chain default.
 func (e *StreamError) ProviderErrorType() string { return e.Code }
+
+// NamedWindow exposes error.over_window to backends.NamedWindow, as
+// ProviderErrorType exposes the code.
+func (e *StreamError) NamedWindow() json.RawMessage { return e.OverWindow }
 
 func (e *StreamError) Error() string {
 	if e.Code != "" {
@@ -267,6 +276,60 @@ type openAIStreamRequest struct {
 	Reasoning        *reasoningOption `json:"reasoning,omitempty"`
 }
 
+// answeredToolCalls is msgs as a server that keeps OpenAI's rules takes them:
+// every tool call has an id, and the tool messages right behind the call's
+// message answer each one. OpenAI refuses a history without that with a 400,
+// and such a history stays with its session: a turn whose client left while a
+// tool ran has stored the call and no result, and every later turn sends it.
+// Nothing is taken out, what is missing is added:
+//
+//   - a call nothing answered gets orphanToolResult, behind the results that
+//     are there;
+//   - a call without an id (llama.cpp streams calls without one, and the
+//     parser here tolerates it) gets one, and the tool messages without an id
+//     behind it take those in order, as the harness appended them.
+//
+// The anthropic wire repairs both in the form of its own blocks
+// (anthropicMessages). msgs is not written to: the next row of the chain gets
+// it, on whichever wire.
+func answeredToolCalls(msgs []ChatMsg) []ChatMsg {
+	out := make([]ChatMsg, 0, len(msgs))
+	var open, nameless []string // the last calls without an answer yet; the ids given here no result has taken
+	given := 0
+	answerOpen := func() {
+		for _, id := range open {
+			out = append(out, ChatMsg{Role: "tool", Content: orphanToolResult, ToolCallID: id})
+		}
+		open, nameless = nil, nil
+	}
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			if m.ToolCallID == "" && len(nameless) > 0 {
+				m.ToolCallID, nameless = nameless[0], nameless[1:]
+			}
+			if i := slices.Index(open, m.ToolCallID); i >= 0 {
+				open = slices.Delete(open, i, i+1)
+			}
+			out = append(out, m)
+			continue
+		}
+		answerOpen()
+		m.ToolCalls = slices.Clone(m.ToolCalls)
+		for i := range m.ToolCalls {
+			c := &m.ToolCalls[i]
+			if c.ID == "" {
+				given++
+				c.ID = fmt.Sprintf("ctxcall_%d", given)
+				nameless = append(nameless, c.ID)
+			}
+			open = append(open, c.ID)
+		}
+		out = append(out, m)
+	}
+	answerOpen()
+	return out
+}
+
 // buildStreamBody marshals the request. Deliberately absent fields:
 // tool_choice ("none" emits tool syntax as plain text, "required" is not
 // enforced — E4/E5; "no more tools" means omitting the tools array) and
@@ -274,12 +337,13 @@ type openAIStreamRequest struct {
 // anyway). TopP/TopK/MinP/NumCtx are not part of the openai wire — parity
 // with chatOpenAI, sampling parity comes from the server start profile.
 // extraBody entries are merged last and win on key collision (F3's escape
-// hatch: OpenRouter provider/zdr objects, per-backend reasoning override);
-// ChatStream then runs the OpenRouter ZDR force on top (applyOpenAIBodyExtras).
+// hatch: OpenRouter provider/zdr objects, per-backend reasoning override),
+// an output cap among them only up to opts.OutputCeiling; ChatStream then runs
+// the OpenRouter ZDR force on top (applyOpenAIBodyExtras).
 func buildStreamBody(model string, msgs []ChatMsg, tools []ToolDef, opts Options, extraBody map[string]any) ([]byte, error) {
 	req := openAIStreamRequest{
 		Model:         model,
-		Messages:      msgs,
+		Messages:      answeredToolCalls(msgs),
 		Stream:        true,
 		StreamOptions: streamOptions{IncludeUsage: true},
 		MaxTokens:     opts.NumPredict,
@@ -313,6 +377,7 @@ func buildStreamBody(model string, msgs []ChatMsg, tools []ToolDef, opts Options
 	for k, v := range extraBody {
 		m[k] = v
 	}
+	clampOutputCap(m, opts.OutputCeiling)
 	return json.Marshal(m)
 }
 
@@ -396,12 +461,10 @@ func ChatStream(ctx context.Context, b backends.Backend, model string,
 	}
 
 	res, err := parseSSEStream(resp.Body, onEvent, opts.traceIsNoAnswer())
+	archiveStreamEnd(resp.Body, err)
 	if err != nil {
 		return nil, err
 	}
-	// The stream was read to its end ([DONE], or its end of file after a
-	// finish reason): the call archive's copy holds it whole (#680).
-	httpx.StreamEnded(resp.Body)
 	// Provider provenance is an openrouter-class contract, exactly as on the
 	// non-streaming wire (chatOpenAI): local /v1 servers echo an id and a
 	// model string too, but only OpenRouter's model may legitimately differ
@@ -414,6 +477,21 @@ func ChatStream(ctx context.Context, b backends.Backend, model string,
 		res.ProviderRequestID = ""
 	}
 	return res, nil
+}
+
+// archiveStreamEnd tells the call archive's copy of body that its reader,
+// which returned err, read the stream to its end (#680): to [DONE] or
+// message_stop, to its end of file after the stop reason (err nil), or to
+// the provider's error (StreamError: an error object, or the finish reason
+// "error"), behind which no reader reads.
+// Without the word such a row says response_complete by whether the end of
+// the body came with the last read. Any other error is no end: a stream
+// that broke off, a frame ctx could not read, a caller that stopped it.
+func archiveStreamEnd(body io.Reader, err error) {
+	var ended *StreamError
+	if err == nil || errors.As(err, &ended) {
+		httpx.StreamEnded(body)
+	}
 }
 
 // --- SSE parsing ---.
@@ -467,8 +545,9 @@ type timingsBody struct {
 }
 
 type streamErrorBody struct {
-	Code    json.RawMessage `json:"code"`
-	Message string          `json:"message"`
+	Code       json.RawMessage `json:"code"`
+	Message    string          `json:"message"`
+	OverWindow json.RawMessage `json:"over_window"`
 }
 
 func (b *streamErrorBody) toStreamError() *StreamError {
@@ -476,7 +555,7 @@ func (b *streamErrorBody) toStreamError() *StreamError {
 	if code == "null" {
 		code = ""
 	}
-	return &StreamError{Code: code, Message: b.Message}
+	return &StreamError{Code: code, Message: b.Message, OverWindow: b.OverWindow}
 }
 
 // pendingToolCall accumulates one tool call across its deltas.

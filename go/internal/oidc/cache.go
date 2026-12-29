@@ -13,8 +13,9 @@
 //     rotates less often, the discovery URL is typically static).
 //   - Negative caching is disabled: non-200 responses are never stored.
 //     A transient 500 must not block logins for a full TTL.
-//   - singleflight de-duplicates concurrent cache misses for the same key,
-//     so a login storm cannot thundering-herd the IdP.
+//   - Concurrent cache misses for the same key share one fetch, so a login
+//     storm cannot thundering-herd the IdP. The fetch runs on a context of its
+//     own (sharedbuild): a login that is given up does not fail the others.
 //   - http.Client is injectable (Options.Client) for httptest.
 //
 // Added over the port source: a hard response body cap (fail-closed against
@@ -29,9 +30,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/sharedbuild"
 )
 
 // Default TTLs and timeout — single source, callers pass empty Options
@@ -53,7 +53,9 @@ const (
 type Options struct {
 	// Client is used for all HTTP calls. Default: client with
 	// DefaultFetchTimeout. Injection point for httptest AND for a
-	// hardened transport (e.g. ssrfguard dial control) at wiring time.
+	// hardened transport (e.g. ssrfguard dial control) at wiring time. Its
+	// Timeout bounds a fetch, not the context of a caller that waits for it
+	// (sharedbuild).
 	Client *http.Client
 	// DiscoveryTTL is the cache lifetime for discovery documents.
 	DiscoveryTTL time.Duration
@@ -62,7 +64,7 @@ type Options struct {
 }
 
 // Cache is a TTL cache for OIDC discovery documents and JWKS bodies.
-// Thread-safe; singleflight collapses concurrent misses into one fetch.
+// Thread-safe; concurrent misses collapse into one fetch.
 type Cache struct {
 	client       *http.Client
 	discoveryTTL time.Duration
@@ -71,7 +73,7 @@ type Cache struct {
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
 
-	sf singleflight.Group
+	flight sharedbuild.Group[[]byte]
 
 	// now is the clock, injectable in tests (TTL expiry without sleeping).
 	now func() time.Time
@@ -120,12 +122,11 @@ func (c *Cache) fetchCached(ctx context.Context, key, url string, ttl time.Durat
 		return body, nil
 	}
 
-	// singleflight: concurrent cache misses for the same key collapse into
-	// exactly one upstream call. shared=true is not a security concern —
-	// every caller receives the same immutable []byte.
-	v, err, _ := c.sf.Do(key, func() (any, error) {
-		// After acquiring the flight: re-check whether someone filled the
-		// cache between our lookup and sf.Do (lookup/Do race).
+	// Concurrent cache misses for the same key collapse into exactly one
+	// upstream call. Every caller receives the same immutable []byte.
+	return c.flight.Do(ctx, key, func(ctx context.Context) ([]byte, error) {
+		// Re-check whether someone filled the cache between our lookup and
+		// this fetch (lookup/Do race).
 		if body, ok := c.lookup(key); ok {
 			return body, nil
 		}
@@ -137,10 +138,6 @@ func (c *Cache) fetchCached(ctx context.Context, key, url string, ttl time.Durat
 		c.store(key, body, ttl)
 		return body, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return v.([]byte), nil
 }
 
 // lookup checks the cache. Returns (body, true) on a fresh hit; expired

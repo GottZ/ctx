@@ -92,9 +92,16 @@ func CountWebhookEventsSince(ctx context.Context, pool *pgxpool.Pool, projectID 
 // one pending event. That distinct set IS the debounce: N events of one project
 // in a batch collapse to ONE returned project id ⇒ one sync trigger (§4.4). The
 // events are marked done before the trigger fires (they are non-authoritative
-// triggers, §5.3; a lost trigger is re-driven by the next delivery or the
-// periodic sync, and syncs are idempotent), so the row locks are released
+// triggers, §5.3; a lost trigger is re-driven by the next delivery or a sync
+// somebody starts, and syncs are idempotent), so the row locks are released
 // promptly rather than held across StartSync's goroutine launch.
+//
+// The deliveries of a project whose last sync failed stay pending until its
+// backoff_until has passed (issue #509), and then start one sync together. Each
+// started one before, whose first request went into the forge's rate limit again,
+// for every project that shares the token. A sync somebody starts does not wait,
+// and another forge or another token of the project ends the backoff
+// (UpdateProject, SetProjectToken).
 func DrainPendingWebhookEvents(ctx context.Context, pool *pgxpool.Pool, limit int) ([]string, error) {
 	if limit <= 0 {
 		limit = 100
@@ -104,8 +111,9 @@ func DrainPendingWebhookEvents(ctx context.Context, pool *pgxpool.Pool, limit in
 		pgxdb.Stages{Begin: "webhook: drain begin", Commit: "webhook: drain commit"},
 		func(tx pgx.Tx) error {
 			rows, err := tx.Query(ctx,
-				`SELECT id, project_id::text FROM context_webhook_events
+				`SELECT id, project_id::text FROM context_webhook_events e
 				  WHERE processed_at IS NULL
+				    AND NOT EXISTS (SELECT 1 FROM context_projects p WHERE p.id = e.project_id AND p.backoff_until > now())
 				  ORDER BY received_at
 				  LIMIT $1
 				  FOR UPDATE SKIP LOCKED`, limit)
@@ -155,32 +163,40 @@ func DrainPendingWebhookEvents(ctx context.Context, pool *pgxpool.Pool, limit in
 // EvictWebhookEvents deletes processed deliveries older than retention (the
 // Janitor arm; Config webhook.retention, default 14d). retention<=0 is a no-op
 // (kept forever — operator opt-out, same convention as llmlog/webchat retention).
-// The DELETE is driven by idx_webhook_done (received_at partial WHERE processed_at
-// IS NOT NULL) — never a Seq-Scan. Returns the number of rows evicted.
+// The rows are found by idx_webhook_done (received_at partial WHERE processed_at
+// IS NOT NULL) — never a Seq-Scan. Returns the number of rows evicted. A row
+// somebody holds is left to him: only the delete of its project or its tenant
+// takes one, and takes a project's rows in another order (issue #619).
 func EvictWebhookEvents(ctx context.Context, pool *pgxpool.Pool, retention time.Duration) (int, error) {
 	if retention <= 0 {
 		return 0, nil
 	}
 	tag, err := pool.Exec(ctx,
-		`DELETE FROM context_webhook_events
-		  WHERE processed_at IS NOT NULL
-		    AND received_at < now() - make_interval(secs => $1::double precision)`, retention.Seconds())
+		`DELETE FROM context_webhook_events WHERE id IN (
+		   SELECT id FROM context_webhook_events
+		    WHERE processed_at IS NOT NULL
+		      AND received_at < now() - make_interval(secs => $1::double precision)
+		      FOR UPDATE SKIP LOCKED)`, retention.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("webhook: evict: %w", err)
 	}
 	return int(tag.RowsAffected()), nil
 }
 
-// LockProjectForSecret takes the request's gate (holdRequestKey) and the
-// project row, and answers whether the project still exists. The webhook-secret
-// lifecycle calls it before it writes or deletes the secret: every writer of a
-// project's secret takes the gate, then the project row, then the secret row
-// (LockForgeTarget, dropsForgeToken, DeleteProject), so a project delete and a
-// secret write queue on the project row. Before, the lifecycle took the
-// secret row and then the project row, the opposite of DeleteProject — a
-// rotation and a delete of the same project ended in a deadlock.
+// LockProjectForSecret takes the request's gate and the project tenant's gate
+// (holdProjectWriter: a tenant whose delete has begun is ErrTenantOffboarding)
+// and then the project row, and answers whether the project still exists. The
+// webhook-secret lifecycle calls it before it writes or deletes the secret:
+// every writer of a project's secret takes the two gates, then the project
+// row, then the secret row (LockForgeTarget, dropsForgeToken, DeleteProject),
+// so a project delete and a secret write queue on the project row. Before,
+// the lifecycle took the secret row and then the project row, the opposite of
+// DeleteProject — a rotation and a delete of the same project ended in a
+// deadlock —, and until issue #619 it took no tenant gate: a server-admin's
+// rotation or deactivation met the key step of the tenant's delete in one
+// where the foreign keys of a deleted key fire for the secrets first.
 func LockProjectForSecret(ctx context.Context, tx pgx.Tx, projectID string) (bool, error) {
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdProjectWriter(ctx, tx, projectID); err != nil {
 		return false, err
 	}
 	var one int

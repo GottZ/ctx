@@ -9,9 +9,10 @@ package dispatch
 import (
 	"context"
 	"errors"
-	"runtime"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 func r2Settings(maxWait time.Duration) Settings {
@@ -116,20 +117,13 @@ func TestWaitBudgetExpiryCancelsRunCtx(t *testing.T) {
 	defer holder.Release()
 	parent := r2DoneCtx{Context: xctx(context.Background(), "c1", "tenant-b"), done: make(chan struct{})}
 	defer close(parent.done)
-	time.Sleep(20 * time.Millisecond)
-	before := runtime.NumGoroutine()
+	base := testgoroutine.TakeSettled(time.Second)
 	for i := 0; i < 20; i++ {
 		if _, _, err := d.Acquire(parent, externalReq()); !errors.Is(err, ErrWaitExpired) {
 			t.Fatal(err)
 		}
 	}
-	deadline := time.Now().Add(time.Second)
-	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	// Only growth is a leak: goroutines of earlier tests in the package (waiters
-	// ending at their budget, reapers of closed dispatchers) may exit meanwhile.
-	if after := runtime.NumGoroutine(); after > before {
-		t.Fatalf("goroutines %d → %d after 20 expiries under a live non-stdlib parent ctx (runCtx not canceled)", before, after)
+	if left := base.Left(time.Second); len(left) != 0 {
+		t.Fatalf("%d goroutines after 20 expiries under a live non-stdlib parent ctx (runCtx not canceled), the first:\n%s", len(left), left[0].Stack)
 	}
 }

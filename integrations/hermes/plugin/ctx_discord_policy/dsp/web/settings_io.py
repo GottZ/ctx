@@ -47,6 +47,15 @@ KEYS: dict[str, dict[str, Any]] = {
                 "allowlist by itself within about 30 seconds and messages the operators; an apply lets the members "
                 "in again once the profile passes its check. Off: nothing is written then, and members' turns run "
                 "without the plugin's checks until an operator acts."},
+    "member_check_seconds": {
+        "label": "Longest check of a member profile (seconds)", "kind": "int", "min": 1,
+        "help": "The check runs in a process of its own. One that takes longer is ended, and the profile does not pass: its "
+                "members' messages are dropped. Raise it where the host is slow; check-profile says when a check took too "
+                "long."},
+    "member_check_megabytes": {
+        "label": "Most memory for the check of a member profile (MiB)", "kind": "int", "min": 1,
+        "help": "What that process may take for data. A check that needs more is ended, and the profile does not pass. An "
+                "ordinary profile fits into 144."},
     "frame_prompt": {"label": "Operator frame", "kind": "frame", "max_length": HARD_PROMPT_LIMIT,
                      "help": "Placed before every server's guidance. Empty: the built-in neutral frame."},
     "member_search": {"label": "Member search", "kind": "choice",
@@ -117,7 +126,10 @@ def normalise(raw: Mapping[str, Any]) -> dict[str, Any]:
             out[key] = value if isinstance(value, bool) else default
         elif isinstance(default, int):
             ok = isinstance(value, int) and not isinstance(value, bool)
-            out[key] = max(0, min(value, HARD_PROMPT_LIMIT)) if ok else default
+            if key == "guild_prompt_max_chars":
+                out[key] = max(0, min(value, HARD_PROMPT_LIMIT)) if ok else default
+            else:                                           # the limits of the check, as config.setting reads them
+                out[key] = value if ok and value >= 1 else default
         else:
             out[key] = value if isinstance(value, str) else default
     out["member_search"] = member_search_of(raw)
@@ -204,6 +216,10 @@ def validate(values: Any) -> dict[str, Any]:
         elif key == "guild_prompt_max_chars":
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HARD_PROMPT_LIMIT:
                 raise SettingsError(key, f"The guidance limit must be a whole number from 0 to {HARD_PROMPT_LIMIT}.")
+            clean[key] = value
+        elif key in ("member_check_seconds", "member_check_megabytes"):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise SettingsError(key, "A limit of the check is a whole number from 1 on.")
             clean[key] = value
         elif key in ("notify_operators", "withdraw_on_lost_second_line"):
             if not isinstance(value, bool):

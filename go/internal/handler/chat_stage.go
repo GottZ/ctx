@@ -13,6 +13,7 @@
 package handler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,14 +21,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/chat"
-	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 )
+
+// stageOriginChat is the origin of a stage of the web chat (PendingWrite.Origin).
+const stageOriginChat = "chat"
 
 type chatStageRunner struct {
 	pool       *pgxpool.Pool
@@ -39,7 +43,11 @@ type chatStageRunner struct {
 // request context flows from HandleStream through the engine into the tools);
 // a missing identity is an infrastructural error, never a silent default
 // (fail-closed, the T07 pattern).
-func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, content string, tags []string, metadata map[string]any) (*chat.StagedWrite, string, error) {
+//
+// level is what the conversation adds to the write's own level (issue #750):
+// the block ends at the higher of the two, a new one and one the write
+// overwrites alike (store.SensitivityWrite.Floor). The card says which.
+func (s *chatStageRunner) StageWrite(ctx context.Context, level chat.StageLevel, category, title, content string, tags []string, metadata map[string]any) (*chat.StagedWrite, string, error) {
 	ar := AuthResultFromContext(ctx)
 	if ar == nil || !ar.IsValid {
 		return nil, "", errors.New("chat stage: no resolved auth identity")
@@ -56,27 +64,36 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 		set = s.blocktypes.SnapshotForRequest(ctx)
 	}
 	var defaultSens backends.Sensitivity
-	var rateLimit int
 	var ttl time.Duration
 	if s.cfg != nil {
 		snap := s.cfg.SnapshotForRequest(ctx)
 		defaultSens = snap.Pool.DefaultBlockSensitivity
-		rateLimit = snap.Query.RateLimitWrite
 		ttl = snap.Writes.ConfirmTTL
 	}
 
-	// The chat tool carries no scope/type/sensitivity input (storeToolDef):
-	// scope resolves to the key's home_scope, sensitivity to the settings
-	// default + detector, type stays auto-classify — the model steers none.
+	// The chat tool carries no scope/type input (storeToolDef): scope resolves
+	// to the key's home_scope, type stays auto-classify — the model steers
+	// neither. The gates' sensitivity is the settings default + detector; the
+	// conversation's comes on top of it below.
 	res, rej := runStageWriteGates(ctx, s.pool, set, ar, storeRequest{
 		Category: category,
 		Title:    title,
 		Content:  content,
 		Tags:     tags,
 		Metadata: metadata,
-	}, defaultSens, rateLimit, reqID)
+	}, defaultSens, s.cfg, reqID)
 	if rej != nil {
 		return nil, rej.Msg, nil
+	}
+	stored, err := store.LiveBlockLevel(ctx, s.pool, category, title, res.WriteScope)
+	if err != nil {
+		logRequestError(ctx, "chat: stage store base read failed", "error", err, "request_id", reqID)
+		return nil, "", err
+	}
+	// What the card shows beside the model's text (chat.StagedWrite.TargetSensitivity).
+	shown := cmp.Or(stored, backends.SensPublic)
+	if res.Sens.Detector {
+		shown = backends.SensCredentials
 	}
 
 	cw := store.CanonicalWrite{
@@ -90,6 +107,8 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 		Sensitivity:       string(res.Sens.Value),
 		SensitivityManual: res.Sens.Manual,
 		SensitivityDetect: res.Sens.Detector,
+		SensitivityFloor:  string(level.Floor()),
+		ChatSession:       level.Session,
 	}
 	hash, canonical, err := cw.PayloadHash()
 	if err != nil {
@@ -98,8 +117,13 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 	}
 	// The write intent is booked with the card, in the stage's transaction
 	// (stageWithIntent), as the update stage does (issue #519).
-	pw, err := stageWithIntent(ctx, s.pool, updateWriteBudget(ctx, s.cfg, ar), func(q pgxdb.Rower) (*store.PendingWrite, error) {
-		return store.StagePendingWrite(ctx, q, ar.ApiKeyID, res.WriteScope, "store", "chat", canonical, hash, ttl)
+	budget, err := updateWriteBudget(ctx, s.pool, s.cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "chat: stage write budget read error", "error", err, "request_id", reqID)
+		return nil, "", err
+	}
+	pw, err := stageWithIntent(ctx, s.pool, budget, 1, func(tx pgx.Tx) (*store.PendingWrite, error) {
+		return store.StagePendingWriteTx(ctx, tx, ar.ApiKeyID, res.WriteScope, "store", stageOriginChat, canonical, hash, ttl)
 	})
 	if rej := updateBudgetReject(err); rej != nil {
 		return nil, rej.Msg, nil
@@ -108,21 +132,57 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 		return nil, rej.Msg, nil // the key was deleted while the request ran (issue #555)
 	}
 	if err != nil {
-		logRequestError(ctx, "chat: stage pending write failed", "error", err, "write_outcome", statementOutcome(err), "request_id", reqID)
+		logRequestError(ctx, "chat: stage pending write failed", "error", err, "write_outcome", writeOutcome(err), "request_id", reqID)
 		return nil, "", err
 	}
 
-	return &chat.StagedWrite{
-		PayloadHash:    hash,
-		Op:             "store",
-		Scope:          res.WriteScope,
-		Category:       category,
-		Title:          title,
-		Sensitivity:    string(res.Sens.Value),
-		ContentPreview: previewOf(content),
-		ContentChars:   len(content),
-		ExpiresAt:      pw.ExpiresAt,
-	}, "", nil
+	card := &chat.StagedWrite{
+		PayloadHash:       hash,
+		Op:                "store",
+		Scope:             res.WriteScope,
+		Category:          category,
+		Title:             title,
+		ContentPreview:    previewOf(content),
+		ContentChars:      len(content),
+		ExpiresAt:         pw.ExpiresAt,
+		TargetSensitivity: string(shown),
+	}
+	setCardLevel(card, res.Sens.OwnLevel(stored), level)
+	return card, "", nil
+}
+
+// setCardLevel puts the level of a staged write on its card: own is the level
+// the write has without the conversation it was written from (issue #750). A
+// higher level the model named counts as the write's own.
+func setCardLevel(card *chat.StagedWrite, own backends.Sensitivity, level chat.StageLevel) {
+	if level.Named != "" {
+		own = backends.MaxSensitivity(own, level.Named)
+	}
+	with := backends.MaxSensitivity(own, level.Floor())
+	card.Sensitivity = string(with)
+	if with != own {
+		card.SensitivityWithout = string(own)
+	}
+}
+
+// stagedFloor is the level the confirm of the staged write cw leaves its block
+// at at least (issue #750), and the one place that decides it: for a write
+// staged in the web chat the higher of the level its card bound and the level
+// its conversation has reached since, credentials where one of the two is not
+// known (a card of a release before the floor, a conversation that was
+// deleted). "" for every other write: no other surface has a conversation.
+func stagedFloor(ctx context.Context, pool *pgxpool.Pool, pw *store.PendingWrite, cw store.CanonicalWrite) (backends.Sensitivity, error) {
+	if pw.Origin != stageOriginChat {
+		return "", nil
+	}
+	if cw.ChatSession == "" {
+		return backends.SensCredentials, nil
+	}
+	now, err := store.SessionLevel(ctx, pool, cw.ChatSession)
+	if err != nil {
+		return "", err
+	}
+	return backends.MaxSensitivity(backends.Sensitivity(cw.SensitivityFloor), now), nil
 }
 
 // StageUpdate implements chat.StageRunner for field-level updates (D-W6c).
@@ -132,7 +192,11 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 // CanonicalWrite.BaseUpdatedAt. Deliberately NO credentials detector: the
 // update EXECUTE path (store.UpdateBlock, REST parity) applies none either —
 // the staged card must promise exactly what the confirm will do (D1-M2).
-func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, title, content *string, tags []string, metadata map[string]any) (*chat.StagedWrite, string, error) {
+//
+// level raises the block to the level of the conversation and never lowers it
+// (issue #750, StageWrite), whichever of the fields the update names: the model
+// wrote each of them from that conversation.
+func (s *chatStageRunner) StageUpdate(ctx context.Context, level chat.StageLevel, id string, category, title, content *string, tags []string, metadata map[string]any) (*chat.StagedWrite, string, error) {
 	ar := AuthResultFromContext(ctx)
 	if ar == nil || !ar.IsValid {
 		return nil, "", errors.New("chat stage: no resolved auth identity")
@@ -200,8 +264,9 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		return nil, "Block not found (or not in a writable scope of this key)", nil
 	}
 	// No card for an update of a derivative, which the confirm cannot execute
-	// (issue #275, the MCP update stage's check).
-	if rej := derivativeTargetReject(block); rej != nil {
+	// (issue #275, the MCP update stage's check), or that would leave the
+	// block over its bounds (issue #569).
+	if rej := cmp.Or(derivativeTargetReject(block), sizeCapReject(store.CheckUpdateBounds(ctx, block, data))); rej != nil {
 		return nil, rej.Msg, nil
 	}
 
@@ -216,14 +281,22 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		Metadata:      metadata,
 		UpdateFields:  fields,
 		BaseUpdatedAt: block.UpdatedAt.UTC().Format(time.RFC3339Nano),
+
+		SensitivityFloor: string(level.Floor()),
+		ChatSession:      level.Session,
 	}
 	hash, canonical, err := cw.PayloadHash()
 	if err != nil {
 		slog.Error("chat: canonicalize staged update failed", "error", err, "request_id", reqID)
 		return nil, "", err
 	}
-	pw, err := stageWithIntent(ctx, s.pool, updateWriteBudget(ctx, s.cfg, ar), func(q pgxdb.Rower) (*store.PendingWrite, error) {
-		return store.StagePendingWrite(ctx, q, ar.ApiKeyID, block.Scope, "update", "chat", canonical, hash, ttl)
+	budget, err := updateWriteBudget(ctx, s.pool, s.cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "chat: stage write budget read error", "error", err, "request_id", reqID)
+		return nil, "", err
+	}
+	pw, err := stageWithIntent(ctx, s.pool, budget, 1, func(tx pgx.Tx) (*store.PendingWrite, error) {
+		return store.StagePendingWriteTx(ctx, tx, ar.ApiKeyID, block.Scope, "update", stageOriginChat, canonical, hash, ttl)
 	})
 	if rej := updateBudgetReject(err); rej != nil {
 		return nil, rej.Msg, nil
@@ -232,7 +305,7 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		return nil, rej.Msg, nil // the key was deleted while the request ran (issue #555)
 	}
 	if err != nil {
-		logRequestError(ctx, "chat: stage pending update failed", "error", err, "write_outcome", statementOutcome(err), "request_id", reqID)
+		logRequestError(ctx, "chat: stage pending update failed", "error", err, "write_outcome", writeOutcome(err), "request_id", reqID)
 		return nil, "", err
 	}
 
@@ -256,7 +329,7 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 	if title != nil {
 		cardTitle = *title
 	}
-	return &chat.StagedWrite{
+	card := &chat.StagedWrite{
 		PayloadHash:    hash,
 		Op:             "update",
 		Scope:          block.Scope,
@@ -270,7 +343,9 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		// The card above carries the target's category/title/scope: the
 		// tool outcome inherits the target's sensitivity (§9h).
 		TargetSensitivity: block.Sensitivity,
-	}, "", nil
+	}
+	setCardLevel(card, backends.Sensitivity(block.Sensitivity), level)
+	return card, "", nil
 }
 
 // previewOf bounds the card preview (display only — the authoritative payload

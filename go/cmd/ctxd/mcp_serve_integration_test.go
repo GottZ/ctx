@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +25,7 @@ import (
 	"github.com/GottZ/ctx/internal/cli"
 	"github.com/GottZ/ctx/internal/ingest"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testrefused"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -426,19 +426,16 @@ func TestMCPServeUnreachableAndRestart_Integration(t *testing.T) {
 		t.Skip("integration test")
 	}
 	router, _, key := mcpBodyCapRouter(t)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	start := func(l net.Listener) *httptest.Server {
+	port := testrefused.Reserve(t) // the port is the test's while no server is on it
+	addr := port.Addr()
+	start := func() *httptest.Server {
 		s := httptest.NewUnstartedServer(router)
 		_ = s.Listener.Close()
-		s.Listener = l
+		s.Listener = port.Listen(t)
 		s.Start()
 		return s
 	}
-	srv := start(l)
+	srv := start()
 	proxy := proxySession(t, "http://"+addr, key, nil)
 	search := map[string]any{"query": "anything"}
 	if res := call(t, proxy, "search", search); res.IsError {
@@ -456,11 +453,7 @@ func TestMCPServeUnreachableAndRestart_Integration(t *testing.T) {
 		t.Errorf("tools/list while the server is down: %v", err)
 	}
 
-	l2, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("listen again on %s: %v", addr, err)
-	}
-	srv2 := start(l2)
+	srv2 := start()
 	t.Cleanup(srv2.Close)
 	if res := call(t, proxy, "search", search); res.IsError {
 		t.Errorf("search after the restart: %q", resultText(res))

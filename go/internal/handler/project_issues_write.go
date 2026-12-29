@@ -142,7 +142,12 @@ func (h *ProjectIssuesHandler) writeRateBlocked(w http.ResponseWriter, r *http.R
 		return false
 	}
 	ctx := r.Context()
-	limit := h.cfg.SnapshotForRequest(ctx).Query.RateLimitWrite
+	limit, err := requestWriteLimit(ctx, h.pool, h.cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "project-issues: write budget read error", "error", err, "request_id", RequestIDFromContext(ctx))
+		writeInternal(w)
+		return true
+	}
 	if limit <= 0 {
 		return false
 	}
@@ -188,6 +193,7 @@ func (h *ProjectIssuesHandler) HandleCreate(w http.ResponseWriter, r *http.Reque
 		Title: p.Title, Content: p.Content, Tags: p.Tags, Metadata: p.Metadata,
 	}, p.Status)
 	if err != nil {
+		store.BookRefusedWrites(ctx, h.pool, env.ApiKeyID, err)
 		writeIssueWriteError(w, "issue-create", err, reqID)
 		return
 	}
@@ -229,6 +235,7 @@ func (h *ProjectIssuesHandler) HandlePatch(w http.ResponseWriter, r *http.Reques
 		Title: p.Title, Content: p.Content, Tags: p.Tags, Metadata: p.Metadata, Status: p.Status,
 	})
 	if err != nil {
+		store.BookRefusedWrites(ctx, h.pool, env.ApiKeyID, err)
 		writeIssueWriteError(w, "issue-update", err, reqID)
 		return
 	}
@@ -266,6 +273,7 @@ func (h *ProjectIssuesHandler) HandleCommentCreate(w http.ResponseWriter, r *htt
 		Author: p.Author, Content: p.Content, Metadata: p.Metadata,
 	})
 	if err != nil {
+		store.BookRefusedWrites(ctx, h.pool, env.ApiKeyID, err)
 		writeIssueWriteError(w, "issue-comment-create", err, reqID)
 		return
 	}

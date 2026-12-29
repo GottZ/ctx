@@ -11,15 +11,18 @@
 
 import { toApiError, type ApiError } from '../api'
 import { deleteSession, getSession, listSessions } from './api'
+import { floorKey } from './status'
 import { streamTurn } from './stream'
 import type {
   BackendEvent,
   ChatMessage,
   ChatSessionListItem,
   DoneEvent,
+  FloorCheck,
   StreamRequest,
   ToolCallEvent,
   ToolResultEvent,
+  UsageEvent,
 } from './types'
 
 /** One tool invocation assembled live from tool_call + tool_result events. */
@@ -50,11 +53,25 @@ export class ChatStore {
   loadingSession = $state(false)
   streaming = $state(false)
 
-  // Live turn state — rendered below the persisted messages while streaming.
+  // Live turn state — rendered below the persisted messages, from the first
+  // event until the stored turn has replaced it: a turn that failed, or whose
+  // session could not be read again, stays in view (issue #750).
   liveAssistant = $state('')
   liveTools = $state<LiveTool[]>([])
+  /** The level the turn in view has put the session at, as its events name it. */
+  liveLevel = $state('public')
   liveBackend = $state<BackendEvent | null>(null)
+  /** The turn's finished calls, each with the window of the backend that answered it. */
+  liveUsage = $state<(UsageEvent & Pick<BackendEvent, 'window'>)[]>([])
   done = $state<DoneEvent | null>(null)
+
+  /**
+   * The open session's floor check (issue #750): stored tool results the next
+   * turn sends below today's floor of their scopes. floorSent is the floorKey
+   * of a warning the user sent past; the status line mutes it while it holds.
+   */
+  floor = $state<FloorCheck | null>(null)
+  floorSent = $state<string | null>(null)
 
   /**
    * The turn is waiting in the dispatcher queue (MW8 `queued` SSE keepalive):
@@ -80,6 +97,7 @@ export class ChatStore {
   loadError = $state<ApiError | null>(null)
 
   #ctrl: AbortController | null = null
+  #floorPending: string | null = null
   // CSRF-Synchronizer-Getter (ex Bearer-Key-Getter, OAuth R4): Auth fährt als
   // Session-Cookie mit, der Stream-POST braucht nur noch den X-CSRF-Token.
   #csrf: () => string | null
@@ -105,18 +123,24 @@ export class ChatStore {
     }
   }
 
-  /** Open a session: load its full message history. A 404 clears the selection. */
+  /**
+   * Open a session: load its full message history. A 404 clears the selection.
+   * A turn sent while it loads wins: its live part belongs to the session that
+   * was open.
+   */
   async selectSession(id: string): Promise<void> {
     if (this.streaming) return
     this.loadingSession = true
     this.turnError = null
     this.cancelSaturation()
-    this.#clearLive()
     try {
       const detail = await getSession(id)
+      if (this.streaming) return
       this.currentId = id
       this.messages = detail.messages
+      this.floor = detail.floor_check ?? null
       this.loadError = null
+      this.#clearLive()
     } catch (err) {
       const e = toApiError(err)
       if (e.code === 'not_found') {
@@ -135,6 +159,7 @@ export class ChatStore {
     if (this.streaming) return
     this.currentId = null
     this.messages = []
+    this.floor = null
     this.turnError = null
     this.cancelSaturation()
     this.#clearLive()
@@ -167,6 +192,9 @@ export class ChatStore {
 
     const req: StreamRequest = { message, ...opts }
     if (this.currentId) req.session_id = this.currentId
+    // Sending is the decision over a shown warning: no dialog, no block. It
+    // counts once the server took the turn (the session event).
+    this.#floorPending = this.floor && this.floor.state !== 'ok' ? floorKey(this.currentId, this.floor) : null
 
     // Drop any lingering optimistic message (e.g. a prior saturated turn we kept
     // in view) before appending this one — idempotent, avoids a duplicate bubble.
@@ -203,9 +231,9 @@ export class ChatStore {
     this.liveQueued = false
     // Stream ended. Keep the partial in view on an `error` event (turnError) or
     // a mid-stream `saturated` event (saturation); otherwise reload the
-    // persisted truth (server seq/sensitivity/tool_calls are authoritative).
-    if (this.turnError === null && this.saturation === null && this.currentId) {
-      await this.#reloadCurrent()
+    // persisted truth (server seq/sensitivity/tool_calls are authoritative),
+    // and keep the live turn where that read fails.
+    if (this.turnError === null && this.saturation === null && this.currentId && (await this.#reloadCurrent(this.currentId))) {
       this.#clearLive()
     }
     this.streaming = false
@@ -220,12 +248,14 @@ export class ChatStore {
     if (last) await this.send(last.text, last.opts)
   }
 
-  /** Give up on a saturated turn: clear the notice, timer and pending message. */
+  /** Give up on a saturated turn: clear the notice, timer, pending message and live part. */
   cancelSaturation(): void {
     this.#clearSatTimer()
-    this.saturation = null
     this.#lastTurn = null
+    if (this.saturation === null) return
+    this.saturation = null
     this.messages = this.messages.filter((m) => m.seq !== OPTIMISTIC_SEQ)
+    this.#clearLive()
   }
 
   /**
@@ -274,6 +304,8 @@ export class ChatStore {
     switch (name) {
       case 'session':
         this.currentId = (data as { session_id: string }).session_id
+        this.liveLevel = (data as { max_sensitivity?: string }).max_sensitivity ?? 'public'
+        if (this.#floorPending) this.floorSent = this.#floorPending
         break
       case 'queued':
         // MW8 dispatcher-queue keepalive (design/03 §4.4): the acquire is
@@ -296,8 +328,12 @@ export class ChatStore {
       case 'tool_result': {
         const e = data as ToolResultEvent
         this.liveTools = this.liveTools.map((t) => (t.id === e.id ? { ...t, result: e } : t))
+        this.liveLevel = e.max_sensitivity ?? this.liveLevel
         break
       }
+      case 'usage':
+        this.liveUsage = [...this.liveUsage, { ...(data as UsageEvent), window: this.liveBackend?.window }]
+        break
       case 'done':
         this.done = data as DoneEvent
         break
@@ -314,23 +350,29 @@ export class ChatStore {
         }
         break
       }
-      // tool_call_start / usage / unknown: ignored (forward-compat, §3.5).
+      // tool_call_start / unknown: ignored (forward-compat, §3.5).
     }
   }
 
-  async #reloadCurrent(): Promise<void> {
-    if (!this.currentId) return
+  /** Read the open session again; false: it could not be read. */
+  async #reloadCurrent(id: string): Promise<boolean> {
     try {
-      this.messages = (await getSession(this.currentId)).messages
+      const detail = await getSession(id)
+      this.messages = detail.messages
+      this.floor = detail.floor_check ?? null
+      return true
     } catch (err) {
       this.loadError = toApiError(err)
+      return false
     }
   }
 
   #clearLive(): void {
     this.liveAssistant = ''
     this.liveTools = []
+    this.liveLevel = 'public'
     this.liveBackend = null
+    this.liveUsage = []
     this.liveQueued = false
     this.done = null
   }

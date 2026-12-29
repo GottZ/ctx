@@ -1,7 +1,10 @@
 package pgxdb
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -56,6 +59,20 @@ func AbsentOrMalformed(err error) bool {
 // duplicate belongs to the table, not to the driver.
 func UniqueViolation(err error) bool {
 	return hasCode(err, "23505")
+}
+
+// Fault reports whether err is what a statement or its transaction failed with
+// for a cause outside the code that ran it: an answer of the server, a
+// connection that broke or was closed, or the end of the caller's context. An
+// error the code decided on what it read (a store's own sentinel) is none.
+func Fault(err error) bool {
+	var (
+		pgErr  *pgconn.PgError
+		netErr net.Error
+	)
+	return errors.As(err, &pgErr) || errors.As(err, &netErr) || pgconn.SafeToRetry(err) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, pgx.ErrTxClosed)
 }
 
 // SerializationConflict reports a deadlock (40P01) or a serialization failure

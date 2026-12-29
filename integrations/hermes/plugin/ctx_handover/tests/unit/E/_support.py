@@ -109,6 +109,41 @@ def apply_fresh(git, store, item: dict, dest: Path, cfg: PolicyConfig, *, rules=
     return gitapply.commit(git, state, item)
 
 
+def windows_listings(monkeypatch) -> None:
+    """``os.scandir`` as Windows has it: there ``DirEntry.stat`` answers 0 for the file, the device and its names."""
+    real = os.scandir
+
+    class Entry:
+        def __init__(self, entry):
+            self._entry = entry
+
+        def __getattr__(self, name):
+            return getattr(self._entry, name)
+
+        def stat(self, *, follow_symlinks=True):
+            st = self._entry.stat(follow_symlinks=follow_symlinks)
+            times = {f"st_{t}time{unit}": getattr(st, f"st_{t}time{unit}") for t in "amc" for unit in ("", "_ns")}
+            return os.stat_result((st.st_mode, 0, 0, 0, *st[4:]), times)
+
+    class Listing:
+        def __init__(self, path):
+            self._it = real(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._it.close()
+
+        def __iter__(self):
+            return map(Entry, self._it)
+
+    def scandir(path="."):  # Windows has no listing by descriptor (``shutil.rmtree`` here): that one stays as it is
+        return real(path) if isinstance(path, int) else Listing(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
 def status_records(raw: bytes) -> list[bytes]:
     """Records of ``status --porcelain=v2 -z`` (a rename record keeps its original path joined to it)."""
     parts = raw.split(b"\x00")

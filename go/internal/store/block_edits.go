@@ -42,6 +42,30 @@ func TagOverCap(tags []string) bool {
 // before the cap, a caller added later) meets this instead of the index's 54000.
 var ErrTagOverCap = fmt.Errorf("store: a tag exceeds %d bytes", MaxTagBytes)
 
+// btreeEntryBytes is the most an entry of a B-tree index takes: a third of an
+// 8 kB page (BTMaxItemSize), the maximum the 54000 of a longer one names.
+const btreeEntryBytes = 2704
+
+// MaxTitleBytes is what an entry of the identity's index (blockIdentityIndex)
+// has left for a title, in bytes of UTF-8, beside the longest scope, category
+// and type: the rest of the entry is its header (8), the scope (varchar(50), 4
+// bytes a character at most), the category (varchar(100)), the type's name (50
+// ASCII characters, blocktype's nameFormat) and the id (16), each with its length
+// word and the padding before it, and the padding of the whole. PostgreSQL
+// compresses a long value of an entry, so a longer title may still fit; the
+// limit counts without that, as MaxTagBytes does. TestTitleCapIsTheIndexs holds
+// it to the index.
+const MaxTitleBytes = btreeEntryBytes - 8 - (3 + 4 + 4*50) - (3 + 4 + 4*100) - (3 + 4) - (1 + 50) - 16 - 7
+
+// ErrTitleOverCap is the store's own refusal of a title over MaxTitleBytes, for
+// every statement that writes a caller's title: prepareUpsert, prepareUpdate and
+// InsertChunk. The request gates refuse at 500 bytes; this is for the writers
+// behind no gate. A title the index refuses is a server error of the write, and
+// one that got into the table while no such index stood fails the start that
+// builds it (issue #536, nameLongTitles). The issue verbs and the pull of a forge
+// hold their titles to MaxTagBytes, which fits beside their short category.
+var ErrTitleOverCap = fmt.Errorf("store: the title exceeds %d bytes", MaxTitleBytes)
+
 // MaxContentEdits is the most edits one update may carry. The edits apply
 // while the update holds the block's row lock and a pooled connection, and
 // each one scans and copies the content once, so the count bounds that hold
@@ -96,7 +120,7 @@ var ErrEditedContentTooLarge = errors.New("the content would exceed 50KB")
 // CheckUpdatePatch refuses the field combinations an update cannot mean:
 // content beside edits, metadata beside metadata_merge, an empty edit list or
 // one longer than MaxContentEdits, an edit with an empty old (it would match
-// at every position) or without new.
+// at every position) or without new, a sensitivity beside the server's floor.
 // nil = admissible. The update surfaces call it before they resolve the block
 // and answer its message as a 400; UpdateBlock calls it again, so a surface
 // cannot reach the statement past it.
@@ -106,6 +130,9 @@ func CheckUpdatePatch(d UpdateBlockData) error {
 	}
 	if d.Metadata != nil && d.MetadataMerge != nil {
 		return errors.New("metadata and metadata_merge are mutually exclusive — send a replacement object or a merge, not both")
+	}
+	if d.Sensitivity != nil && d.SensitivityFloor != "" {
+		return errors.New("a sensitivity and a sensitivity floor are mutually exclusive")
 	}
 	if d.Edits != nil && len(d.Edits) == 0 {
 		return errors.New("edits: the list is empty — send at least one edit")
@@ -293,11 +320,19 @@ func applyEditsAndDates(content string, edits []ContentEdit) (string, []time.Tim
 	return edited, temporalExtraction(edited), nil
 }
 
+// typeName is the type the update names, "" for none.
+func (d UpdateBlockData) typeName() string {
+	if d.Type == nil {
+		return ""
+	}
+	return *d.Type
+}
+
 // updateMetadataExpr builds the one assignment of the metadata column an
 // update makes ("" = it makes none) and appends its arguments. Exactly one
-// assignment per column is legal in SQL, so the replacement or the merge, the
-// guard_checked_at strip of a content write and the sensitivity_audit of a
-// confirmed downgrade compose into a single expression. auditArg is the index
+// assignment per column is legal in SQL, so the replacement or the merge and
+// the sensitivity_audit of a confirmed downgrade compose into a single
+// expression. auditArg is the index
 // in args of the audit entry's argument (-1 without a sensitivity): an update
 // that names a sensitivity decides the entry under its row lock
 // (sensitivityPlan) and binds NULL when there is none, which leaves the rest
@@ -306,32 +341,36 @@ func applyEditsAndDates(content string, edits []ContentEdit) (string, []time.Tim
 // The caller's document and merge carry no guard_ key (stripGuardKeys, issue
 // #238): the replacement keeps the stored guard keys on top
 // (keptGuardKeysSQL), the merge does not name them, so an update neither sets
-// nor removes one — whether the content changes or not. A content write still
-// drops guard_checked_at, which puts the block up for a check of its new
-// vector.
+// nor removes one. guard_checked_at included: a title or a content that
+// changed drops it with the vector (InvalidateEmbeddingTx, execHeld), which
+// puts the block up for a check of its new vector, and one sent with the text
+// the row already holds leaves it, as an upsert of an identical content does
+// (identicalMetadataSQL). Before, every content sent dropped it, and a block a
+// person kept came up for review again, with its LLM verdict, for the text
+// they had kept.
 //
 // The merge (issue #406) reads the column of the row the statement locked:
 // (stored || set) - removed. A NULL metadata merges as {}.
-func updateMetadataExpr(data UpdateBlockData, contentSent bool, args []any) (string, []any, int) {
+//
+// Neither reaches ctx's keys of an issue or a comment, and an update that makes
+// a block one takes them off it (keptIssueKeysSQL).
+func updateMetadataExpr(data UpdateBlockData, args []any) (string, []any, int) {
 	metaExpr := ""
 	switch {
 	case data.Metadata != nil:
 		metaExpr = keptGuardKeysSQL("metadata", fmt.Sprintf("$%d::jsonb", len(args)+1))
-		if contentSent {
-			// The replacement AND the guard_checked_at strip in one expression.
-			metaExpr += " - 'guard_checked_at'"
-		}
 		args = append(args, stripGuardKeys(data.Metadata))
 	case data.MetadataMerge != nil:
 		set, drop := splitMetadataMerge(stripGuardKeys(data.MetadataMerge))
 		metaExpr = fmt.Sprintf("(COALESCE(metadata, '{}'::jsonb) || $%d::jsonb) - $%d::text[]", len(args)+1, len(args)+2)
 		args = append(args, set, drop)
-		if contentSent {
-			metaExpr = "(" + metaExpr + ") - 'guard_checked_at'"
-		}
-	case contentSent:
-		// No explicit metadata update — strip guard_checked_at from existing metadata.
-		metaExpr = "metadata - 'guard_checked_at'"
+	}
+	typeName := data.typeName()
+	if metaExpr == "" && isIssueDomain(typeName) {
+		metaExpr = "COALESCE(metadata, '{}'::jsonb)"
+	}
+	if metaExpr != "" {
+		metaExpr = keptIssueKeysSQL(metaExpr, typeName)
 	}
 	if data.Sensitivity == nil {
 		return metaExpr, args, -1

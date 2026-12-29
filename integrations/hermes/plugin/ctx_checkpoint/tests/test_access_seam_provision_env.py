@@ -27,8 +27,9 @@ VAR = "CTX_KEY_111_MEMBERS"
 WAIT_S = 10.0  # the most a barrier waits: a run that never reaches it fails the test, it does not hang
 
 
-@pytest.fixture
-def ctx(fake_ctx, monkeypatch, tmp_path):
+@pytest.fixture(params=[False, True], ids=["ctx", "older ctx"])
+def ctx(fake_ctx, monkeypatch, tmp_path, request):
+    fake_ctx.without_replace_ids = request.param  # before 5.103.57: the run then sends what 0.21.1 sent
     fake_ctx.add_key(secret=ADMIN_KEY, tenant="t", home="t:main", role="admin")
     ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_ADMIN": ADMIN_KEY})
     monkeypatch.setenv("CTX_ADMIN", ADMIN_KEY)
@@ -40,6 +41,13 @@ def _home(root, profile="members"):
     home = root / "profiles" / profile
     home.mkdir(parents=True, exist_ok=True)
     return home
+
+
+def _note(home):
+    """The one note of a run of *home* that sent its set and wrote no ``.env`` line."""
+    (note,) = cli._stopped_runs(str(home)).values()
+    assert note["label"] == LABEL
+    return note
 
 
 def _provision(home, *extra):
@@ -142,9 +150,9 @@ def test_a_variable_set_twice_in_the_env_is_named_and_the_run_can_be_repeated(ct
     rc = _provision(home)
     monkeypatch.setattr(cli, "_manage_once", real)
     out = capsys.readouterr().out
-    assert rc == 1 and VAR in out and "keep one" in out and "again" in out, out
+    assert rc == 1 and VAR in out and f"remove every line that sets {VAR}" in out and "again" in out, out
     (made,) = _active(ctx)
-    assert cli._stopped_runs(str(home))[LABEL].get("id") == made.id
+    assert _note(home).get("id") == made.id
     assert _provision(home) == 1 and "nothing was sent" in capsys.readouterr().out
     assert made.active and len([key for key in ctx.keys.values() if key.label == LABEL]) == 1
     (home / ".env").write_text("KEEP=1\n", encoding="utf-8")
@@ -180,4 +188,4 @@ def test_an_error_of_hermes_writer_of_its_own_counts_as_a_stopped_run(ctx, tmp_p
     out = capsys.readouterr().out
     assert "RuntimeError" in out and "again" in out, out
     (made,) = _active(ctx)
-    assert cli._stopped_runs(str(home))[LABEL].get("id") == made.id
+    assert _note(home).get("id") == made.id

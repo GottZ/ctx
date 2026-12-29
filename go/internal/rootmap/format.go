@@ -329,7 +329,9 @@ func writeCapBlock(b *strings.Builder, in Input, p phrases) {
 // only computed_at and last_attempt_at appear, both of which describe the
 // partition instead of the moment of rendering. That is the precondition for
 // content idempotency — a "generated_at" or an age in hours would make every
-// cycle a write.
+// cycle a write. The two move with every rebuild as well, so the comparison
+// leaves them out (sameButTimes, headTimes): a stored map names the rebuild
+// that last changed it, not the last one.
 func writeHead(b *strings.Builder, in Input, c Coverage, p phrases) {
 	fmt.Fprintf(b, p.headLine,
 		in.FormatVersion, in.Scope,
@@ -373,6 +375,24 @@ func headParts(in Input, p phrases) []string {
 		parts = append(parts, p.unstableIdentity)
 	}
 	return parts
+}
+
+// headTimes reads back the times headParts printed into a map's text, in the
+// wording p; nil for one the text does not name. Where the cap block above the
+// head prints one after the same words, it is the same time.
+func headTimes(text string, p phrases) (computed, attempt *time.Time) {
+	after := func(marker string) *time.Time {
+		_, rest, ok := strings.Cut(text, marker)
+		if !ok || len(rest) < len(tsLayout) {
+			return nil
+		}
+		t, err := time.Parse(tsLayout, rest[:len(tsLayout)])
+		if err != nil {
+			return nil
+		}
+		return &t
+	}
+	return after(p.clusterState), after(p.lastAttempt)
 }
 
 // labelSources reports which label provenances the topic lines carry (D0/D1/D2).

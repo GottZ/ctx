@@ -267,17 +267,20 @@ func TestPushAdvanceOffItsListedBaseLeavesTheDecisionToThePull(t *testing.T) {
 	})
 }
 
-// TestPushMilestoneOnlyEditLeavesTheCandidates: a local edit of the milestone
-// alone — a field the push never sends — is listed, gets no wire write and is
-// advanced with the base its listing read (push.go, the empty-patch branch):
-// the mapping then holds the block's projection, carries no flag, and no run
-// lists it again.
+// TestPushMilestoneOnlyEditLeavesTheCandidates: a block whose milestone alone
+// differs from its base — a field the push never sends; a local edit from
+// before the local writers refused it (store.ErrIssueMilestone, issue #508) —
+// is listed, gets no wire write and is advanced with the base its listing read
+// (push.go, the empty-patch branch): the mapping then holds the block's
+// projection, carries no flag, and no run lists it again.
 func TestPushMilestoneOnlyEditLeavesTheCandidates(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 	proj := enablePush(seedIFProject(t, pool, "i486milestone"))
 	issueID, _ := i452Pulled(t, pool, proj, false)
-	i452Edit(t, ctx, pool, proj.Scope, issueID, store.IssueUpdate{Metadata: map[string]any{"milestone": "v9"}})
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"milestone": "v9"}', updated_at = now() WHERE id = $1::uuid`, issueID); err != nil {
+		t.Fatal(err)
+	}
 	if cands, err := store.ListIssuePushCandidates(ctx, pool, proj.ID, 10); err != nil || len(cands) != 1 {
 		t.Fatalf("precondition: %d candidates after the milestone edit (err %v), want 1", len(cands), err)
 	}

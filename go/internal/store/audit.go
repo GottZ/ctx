@@ -58,6 +58,9 @@ var auditEntities = map[string]auditEntity{
 	// model_recording (#575, WriteRecordingAudit): one row per read of a
 	// recording's content — a server-admin's reads, server-admin only.
 	"model_recording": {serverAdminOnly: true},
+	// call_archive_adopt (#698, internal/callarchive/cold): one row per file that
+	// ctx-callarchive adopt entered in the catalog, and per directory it took over.
+	"call_archive_adopt": {serverAdminOnly: true},
 }
 
 // AuditEntities lists the served entity types, sorted.

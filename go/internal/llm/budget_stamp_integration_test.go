@@ -50,7 +50,7 @@ func TestChainCallRowCarriesTheBudgetVerdict(t *testing.T) {
 	} {
 		id := fmt.Sprintf("00000000-0000-7000-8000-%012d", i+1)
 		if _, err := llm.ClassifyBlockBool(context.Background(), pool, bpool, llm.QuestionCredentials, "title", tc.content, id, "private",
-			integrationAdmission(t)); err != nil {
+			0, integrationAdmission(t)); err != nil {
 			t.Fatalf("case %d: ClassifyBlockBool: %v", i, err)
 		}
 		waitForPipelineRows(t, pool, "sensitivity-audit", i+1)

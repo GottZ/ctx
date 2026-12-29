@@ -153,6 +153,11 @@ export interface SearchResponse {
    * Absent on old servers ⇒ treated as null (no more pages).
    */
   next_after?: SearchCursor | null
+  /**
+   * The filters that ran. `types_exclude` holds the types the server left out
+   * of a text search that names none (search.leave_out_never_ranked, #342).
+   */
+  filters?: { types_exclude?: string[] | null }
 }
 
 export interface SearchResult {

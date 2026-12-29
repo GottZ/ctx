@@ -9,15 +9,17 @@ package oai
 // a host load of 9–15 in 4 of the runs of -count=200 (bau report) — while
 // without it the parse stays at 0.75 or less on keys of ASCII and escapes,
 // under parseCPURatioMaxUTF8 on keys of literal UTF-8 (Delta-Review 2 F-3),
-// and grows linearly with a prefix two keys share, of invalid UTF-8 too
+// and is linear in a prefix two keys share, of invalid UTF-8 too
 // (Delta-Review 3 R3-0). Every plain `go test` runs it, the CI in its
 // integration job (no -race) on every push and pull request.
 //
-// Not under coverage (Delta-Review 2 F-2): the nightly and the dispatched
-// integration job run with -covermode=atomic, which instruments this
-// package's parse and not the oracle in the test file — the ratio measures
-// the instrumentation there (up to 5.5 against 2, 4 of 4 runs red), not the
-// parse. The gate skips itself then, with the reason in the skip.
+// The gate against the base does not run under coverage (Delta-Review 2 F-2):
+// the nightly and the dispatched integration job run with -covermode=atomic,
+// which instruments this package's parse and not the oracle in the test file
+// — the ratio measures the instrumentation there (up to 5.5 against 2, 4 of 4
+// runs red), not the parse. It skips itself then, with the reason in the
+// skip. The gate of the shared prefix compares the parse with itself and runs
+// there too.
 //
 // A form that exceeds a bound is measured again (Delta-Review 4 R4-1,
 // gateForm): up to cpuPasses passes of the same rounds, and the gate fails
@@ -30,12 +32,12 @@ package oai
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // TestParseCPUAgainstTheBase is the gate at 256 KiB per form (the effect is
@@ -70,44 +72,82 @@ func TestParseCPUAgainstTheBase(t *testing.T) {
 // among others, on the top level, a message and a part. Hardening 2's run
 // copy scanned the rest of the shared bytes for a backslash at every invalid
 // byte: 8.2 s for one 1 MiB request over the route, 11 min for 8 MiB, where
-// the parse before it took 44 ms and 0.42 s. Each form is parsed at
-// cpuPrefixBytes and at 4 × (interleaved with the base parse at 4 ×, the
-// minimum of the rounds each): the cost grows at most cpuGrowthMax × — linear
-// 4, quadratic 16 — and stays within the form's bound against the base.
+// the parse before it took 44 ms and 0.42 s. gatePrefixForms holds the cost
+// of each form to a linear one, at every size of cpuPrefixSizes.
 func TestParseCPUIsLinearInASharedPrefix(t *testing.T) {
-	skipUnderCoverage(t)
-	small, large := prefixForms(cpuPrefixBytes), prefixForms(4*cpuPrefixBytes)
-	for i, s := range small {
-		l := large[i]
-		n, o := newParse(l.body, l.l), baseParse(l.body, l.l)
+	for _, f := range prefixForms(cpuPrefixSizes()[0]) {
+		n, o := newParse(f.body, f.l), baseParse(f.body, f.l)
 		if n.stage != o.stage || n.code != o.code {
-			t.Fatalf("form %s: new %s %q, base %s %q", l.name, n.stage, n.code, o.stage, o.code)
+			t.Fatalf("form %s: new %s %q, base %s %q", f.name, n.stage, n.code, o.stage, o.code)
 		}
-		gateForm(t, l.name, func(pass int) []string {
-			minS, minL, minB := time.Duration(1<<62), time.Duration(1<<62), time.Duration(1<<62)
-			for range 7 {
-				runtime.GC() // the base parse's garbage of the round before is not marked during this one
-				t0 := time.Now()
-				_ = newParse(s.body, s.l)
-				minS = min(minS, time.Since(t0))
-				t0 = time.Now()
-				_ = newParse(l.body, l.l)
-				minL = min(minL, time.Since(t0))
-				t0 = time.Now()
-				_ = baseParse(l.body, l.l)
-				minB = min(minB, time.Since(t0))
+	}
+	gatePrefixForms(t, prefixForms, func(f cpuForm) string {
+		n := newParse(f.body, f.l)
+		return n.stage + "/" + n.code
+	})
+}
+
+// gatePrefixForms holds the prefix forms to a cost that is linear in the
+// prefix: one parse of a body costs as much as cpuPrefixParts parses of the
+// same form at a cpuPrefixParts-th of its size. Both sides read as many bytes
+// of the same kind with the same code, so the machine weighs on both alike,
+// and what counts is the processor time of the thread (threadCPU), so a wait
+// for the processor does not count. A linear cost comes to 1, one quadratic
+// in the prefix to cpuPrefixParts, and a form fails where it is nearer to the
+// second: above the square root. Measured on two cores: 0.52 to 1.92, beside
+// eight busy loops on the same two 0.52 to 1.81 (by the wall clock 0.09 to
+// 6.80 there); 23 and more with a scan of the rest at every invalid byte.
+//
+// Until 2026-12-24 the gate took the time at 256 KiB against the one at 64 KiB
+// (4 linear, 16 quadratic, at most 8), and against the base parse's (at most 2
+// or 4). How two different programs compare is a property of the processor,
+// though: with two top-level keys of raw surrogates the chat parse took 0.88
+// to 1.18 × the base parse on the runners of thirty nights, and 2.53 or 2.54 ×
+// in each of three passes on the one that turned the gate red, with the cost
+// growing 4.0 × for 4 × the body. And on a busy core the smaller parse ran
+// between two turns of other processes while the larger one waited for some
+// (up to 37 × for 4 × the body beside eight busy loops).
+//
+// The bound against the base parse also found a quadratic cost with a small
+// factor, which shows at the largest body now, and a dear but linear one,
+// which this gate does not judge: TestParseCPUAgainstTheBase,
+// TestEmbedInputCPUAgainstTheBase and the two route tests of a shared invalid
+// prefix find it where it is in the decoder or on the forms they have, and
+// nothing finds one that is only on raw surrogates or stray continuation
+// bytes.
+//
+// The first form over the bound ends the gate: a cost that is not linear
+// takes minutes on the forms after it.
+func gatePrefixForms(t *testing.T, forms func(size int) []cpuForm, parse func(f cpuForm) string) {
+	t.Helper()
+	runtime.LockOSThread() // threadCPU is this thread's
+	defer runtime.UnlockOSThread()
+	for _, size := range cpuPrefixSizes() {
+		parts := forms(size / cpuPrefixParts)
+		for i, whole := range forms(size) {
+			part := parts[i]
+			runtime.GC() // what the form before left behind is not marked during this one
+			gateForm(t, fmt.Sprintf("%s@%d", whole.name, len(whole.body)), func(pass int) []string {
+				c0 := threadCPU(t)
+				answer := parse(whole)
+				c1 := threadCPU(t)
+				for range cpuPrefixParts {
+					if a := parse(part); a != answer {
+						t.Fatalf("form %s: the parse answers %q at %d B and %q at %d B", whole.name, answer, len(whole.body), a, len(part.body))
+					}
+				}
+				one, all := c1-c0, threadCPU(t)-c1
+				ratio := float64(one) / float64(max(all, 1))
+				t.Logf("CPU prefix form=%s bytes=%d/%d answer=%s one=%v parts=%v ratio=%.2f pass=%d", whole.name, len(whole.body), len(part.body), answer, one, all, ratio, pass)
+				if limit := math.Sqrt(cpuPrefixParts); ratio > limit {
+					return []string{fmt.Sprintf("one parse of %d B takes %v, %.2f × the %v of %d parses of %d B (at most %g ×: the cost is not linear in the shared prefix)", len(whole.body), one, ratio, all, cpuPrefixParts, len(part.body), limit)}
+				}
+				return nil
+			})
+			if t.Failed() {
+				return
 			}
-			growth, ratio := float64(minL)/float64(max(minS, 1)), float64(minL)/float64(max(minB, 1))
-			t.Logf("FOLGEP cpu prefix form=%s bytes=%d/%d answer=%s/%s new=%v/%v growth=%.2f base=%v ratio=%.2f pass=%d", l.name, len(s.body), len(l.body), n.stage, n.code, minS, minL, growth, minB, ratio, pass)
-			var over []string
-			if growth > cpuGrowthMax {
-				over = append(over, fmt.Sprintf("the parse takes %v at %d B and %v at %d B, %.2f × for 4 × the body (at most %d ×: the cost is not linear)", minS, len(s.body), minL, len(l.body), growth, cpuGrowthMax))
-			}
-			if ratio > l.bound() {
-				over = append(over, fmt.Sprintf("the parse takes %v, %.2f × the base parse's %v (at most %g ×)", minL, ratio, minB, l.bound()))
-			}
-			return over
-		})
+		}
 	}
 }
 

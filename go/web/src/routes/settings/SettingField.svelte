@@ -8,6 +8,7 @@
     isEditable,
     mutabilityNote,
     selectOptions,
+    tenantRowsNote,
     typeHint,
     widgetFor,
   } from '../../lib/settings'
@@ -152,6 +153,10 @@
     <p class="hint">takes a secret <em>name</em> (create it via <code>ctx secrets set</code>), never the value</p>
   {:else if note}
     <p class="hint">{note}</p>
+  {/if}
+
+  {#if setting.tenant_rows}
+    <p class="hint">{tenantRowsNote(setting.tenant_rows)}</p>
   {/if}
 
   {#if error}

@@ -1,3 +1,21 @@
+<script module lang="ts">
+  /**
+   * What a failed confirm leaves of the card. A lost answer (status 0) or a
+   * server fault is no verdict on it: the server spends it only together with
+   * its write, so asking again executes the write or says that it was executed.
+   */
+  export function phaseAfterFailure(status: number): 'open' | 'failed' {
+    return status === 0 || status >= 500 ? 'open' : 'failed'
+  }
+
+  /**
+   * The level a confirm answered, by payload hash: what the block is stored at,
+   * whatever the conversation does later (issue #750). Outside the card,
+   * because the stored turn brings a new one in the place of the live one.
+   */
+  export const storedAt = $state<Record<string, string>>({})
+</script>
+
 <script lang="ts">
   // Write-confirmation card (F6-C6 D-W6b, design 06 §3.8 pending_action line):
   // the human-in-the-loop mechanism of the chat harness. Rendered for every
@@ -8,17 +26,25 @@
   // (confirm_ttl) and the retention ticker evicts it — no discard endpoint.
   import { toApiError } from '../../lib/api'
   import { confirmWrite } from '../../lib/chat/api'
+  import { cardLevel } from '../../lib/chat/status'
   import type { StagedWriteInfo } from '../../lib/chat/types'
 
-  let { staged }: { staged: StagedWriteInfo } = $props()
+  // conversation is the level the chat has reached (conversationLevel).
+  let { staged, conversation }: { staged: StagedWriteInfo; conversation: string } = $props()
 
   type Phase = 'open' | 'confirming' | 'confirmed' | 'dismissed' | 'failed'
-  let phase = $state<Phase>('open')
+  let acted = $state<Phase>('open')
+  // A card the server kept the stored level of was confirmed (issue #750).
+  const phase = $derived(acted === 'open' && staged.stored ? 'confirmed' : acted)
   let resultText = $state('')
 
   // D-W6c: the card carries both forms — a staged NEW block (op 'store') and
   // a staged field-level update (op 'update', with the hash-bound field list).
   const isUpdate = $derived(staged.op === 'update')
+
+  // The level the block is stored at (issue #750).
+  const at = $derived(cardLevel(staged, conversation))
+  const level = $derived(storedAt[staged.payload_hash] ?? staged.stored ?? at.level)
 
   const expiry = $derived.by(() => {
     if (!staged.expires_at) return 'never expires'
@@ -27,19 +53,22 @@
   })
 
   async function confirm(): Promise<void> {
-    phase = 'confirming'
+    acted = 'confirming'
+    resultText = ''
     try {
       const res = await confirmWrite(staged.payload_hash)
       resultText = `${isUpdate ? 'updated' : 'saved'}: ${res.block.title} (${res.block.id.slice(0, 8)}…)`
-      phase = 'confirmed'
+      if (res.block.sensitivity) storedAt[staged.payload_hash] = res.block.sensitivity
+      acted = 'confirmed'
     } catch (err) {
-      resultText = toApiError(err).message
-      phase = 'failed'
+      const e = toApiError(err)
+      resultText = e.message
+      acted = phaseAfterFailure(e.status)
     }
   }
 
   function dismiss(): void {
-    phase = 'dismissed'
+    acted = 'dismissed'
   }
 </script>
 
@@ -51,13 +80,16 @@
   </div>
   <div class="meta">
     <span>scope <b>{staged.scope}</b></span>
-    {#if staged.sensitivity}<span>sensitivity <b>{staged.sensitivity}</b></span>{/if}
+    {#if level}<span>sensitivity <b>{level}</b></span>{/if}
     {#if isUpdate && staged.update_fields?.length}
       <span>changes <b>{staged.update_fields.join(', ')}</b></span>
     {/if}
     {#if staged.content_chars > 0}<span>{staged.content_chars} chars</span>{/if}
     <span class="hash" title={staged.payload_hash}>{staged.payload_hash.slice(0, 12)}…</span>
   </div>
+  {#if at.without && level !== at.without}
+    <div class="raised">The level of this conversation; without it the block would be at <b>{at.without}</b>.</div>
+  {/if}
   {#if staged.content_preview}
     <pre class="preview">{staged.content_preview}</pre>
   {/if}
@@ -70,8 +102,9 @@
       <button class="no" type="button" disabled={phase === 'confirming'} onclick={dismiss}>Dismiss</button>
       <span class="expiry">{expiry}</span>
     </div>
+    {#if resultText}<div class="result err-text" role="alert">✗ {resultText}</div>{/if}
   {:else if phase === 'confirmed'}
-    <div class="result ok-text" role="status">✓ {resultText}</div>
+    <div class="result ok-text" role="status">✓ {resultText || 'saved'}</div>
   {:else if phase === 'dismissed'}
     <div class="result dim" role="status">dismissed — the stage {expiry === 'never expires' ? 'stays pending' : expiry}</div>
   {:else}
@@ -130,6 +163,9 @@
   .meta b {
     color: var(--text-dim);
     font-weight: var(--fw-semibold);
+  }
+  .raised {
+    color: var(--text-dim);
   }
   .hash {
     margin-left: auto;

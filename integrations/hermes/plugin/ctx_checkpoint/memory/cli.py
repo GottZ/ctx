@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from . import access_cli
-from .client import CtxApiError, CtxClient, store_action, store_block_id
+from .client import SESSION_NOTE, CtxApiError, CtxClient, of_session, store_action, store_block_id
 from .config import (
     CATEGORY_MEMORY,
     CATEGORY_USER,
@@ -133,9 +133,9 @@ def _client(config: dict[str, Any]) -> CtxClient | None:
 
 
 def _types_exclude(args, config: dict[str, Any]) -> list[str]:
-    """``prefetch_types_exclude``, or nothing with ``--all-types`` or with ``--type`` (named types are
-    what the caller asked for)."""
-    if getattr(args, "all_types", False) or getattr(args, "type", None):
+    """``prefetch_types_exclude``, or nothing with ``--all-types``, ``--type`` or ``--root-session`` (named
+    types are what the caller asked for)."""
+    if getattr(args, "all_types", False) or getattr(args, "type", None) or getattr(args, "root_session", None):
         return []
     return list(config.get("prefetch_types_exclude") or [])
 
@@ -155,10 +155,11 @@ def _parse_memory_file(path: Path) -> list[str]:
     return [text for text in ("\n".join(entry).strip() for entry in entries) if text]
 
 
-def _hit_line(item: dict[str, Any]) -> str:
+def _hit_line(item: dict[str, Any], *, scope: bool = False) -> str:
     marker = f"{UNTRUSTED_LABEL} " if item.get("untrusted") is True else ""
     btype = f" <{item['type']}>" if item.get("type") else ""
-    line = f"- {marker}[{item.get('category')}] {item.get('title')}{btype}  (id: {item.get('id')})"
+    where = f", scope: {item['scope']}" if scope and item.get("scope") else ""
+    line = f"- {marker}[{item.get('category')}] {item.get('title')}{btype}  (id: {item.get('id')}{where})"
     note = untrusted_origin_note(untrusted_origin(item))
     return f"{line}\n  {note}" if note else line
 
@@ -292,20 +293,27 @@ def cmd_search(args, home: Path, config: dict[str, Any]) -> int:
     client = _client(config)
     if client is None:
         return 1
+    root = getattr(args, "root_session", None)
+    if root == "":
+        print("✗ --root-session needs the root session id of a saved conversation")
+        return 1
     resp = client.search(
         args.text,
         category=args.category or None,
         tags=args.tag or None,
         types=getattr(args, "type", None) or None,
         types_exclude=_types_exclude(args, config) or None,
+        **({"root_session": root} if root else {}),
     )
     if not resp.get("success"):
         print(f"✗ {_error(config, resp.get('error') or 'search failed')}")
         return 1
     results = resp.get("results") or []
+    if root and not of_session(resp, root):
+        print(f"Note: {SESSION_NOTE}")
     print(f"{resp.get('count', len(results))} result(s):")
     for item in results:
-        print(_hit_line(item))
+        print(_hit_line(item, scope=bool(root)))
     return 0
 
 
@@ -390,6 +398,12 @@ def register_cli(subparser) -> None:
         "--type",
         action="append",
         help="Only blocks of this type, e.g. checkpoint (repeatable; prefetch_types_exclude does not apply)",
+    )
+    p_search.add_argument(
+        "--root-session",
+        metavar="ID",
+        help="Only the saved turns (type checkpoint) of one conversation: root_session_id in the metadata of its "
+        "checkpoint head",
     )
     p_search.set_defaults(func=ctx_command)
 

@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // nonceScopes maps every production function that references NewNonce to the
@@ -48,6 +50,7 @@ var nonceScopes = map[string]string{
 	"goldbench.axisClusterLabel":      "bench: one case",
 	"goldbench.axisLinksDecide":       "bench: one case = one decide series, as production sends it",
 	"goldbench.axisRecurrenceDecide":  "bench: one case",
+	"dream.BenchEvalShown":            "bench: one prompt build that is counted, never sent (#745)",
 }
 
 // takesNonce are the builders that must NOT draw a nonce: they render one
@@ -134,7 +137,7 @@ func TestNewNonceCallSitesHaveAKnownScope(t *testing.T) {
 		}
 		return nil
 	}
-	if err := filepath.WalkDir(root, walk); err != nil {
+	if err := testtree.WalkDir(root, walk); err != nil {
 		t.Fatal(err)
 	}
 	names := make([]string, 0, len(found))

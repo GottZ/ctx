@@ -121,10 +121,14 @@ func classifyBlock(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 		return "", nil
 	}
 
+	update := classifyUpdateSQL
+	if isIssueDomain(name) {
+		update = classifyIssueUpdateSQL
+	}
 	flags := set.ClassifyMetadataFlags()
 	args := []any{name, blockID, flags, classifyInputs(flags, title, metadata)}
 	if origin != nil {
-		err := pool.QueryRow(ctx, classifyUpdateSQL+` RETURNING `+untrustedOriginCol, args...).Scan(origin)
+		err := pool.QueryRow(ctx, update+` RETURNING `+untrustedOriginCol, args...).Scan(origin)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil // nothing applied, as below
 		}
@@ -133,7 +137,7 @@ func classifyBlock(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 		}
 		return name, nil
 	}
-	tag, err := pool.Exec(ctx, classifyUpdateSQL, args...)
+	tag, err := pool.Exec(ctx, update, args...)
 	if err != nil {
 		return "", fmt.Errorf("store: classify block: %w", err)
 	}
@@ -163,6 +167,9 @@ func ClassifyWrittenBlock(ctx context.Context, pool *pgxpool.Pool, set *blocktyp
 	var origin string
 	name, err := classifyBlock(ctx, pool, set, b.ID, b.Title, b.Metadata, &origin)
 	if name != "" {
+		if isIssueDomain(name) && !isIssueDomain(b.TypeName) {
+			b.Metadata = stripIssueKeys(b.Metadata)
+		}
 		b.TypeName = name
 		b.UntrustedOrigin = origin
 	}
@@ -171,7 +178,15 @@ func ClassifyWrittenBlock(ctx context.Context, pool *pgxpool.Pool, set *blocktyp
 
 // classifyUpdateSQL writes the verdict $1 on block $2 while it is an auto
 // block that holds the inputs $4 (classifyInputs) under the flag keys $3.
-const classifyUpdateSQL = `UPDATE context_blocks SET type_name = $1
+const classifyUpdateSQL = `UPDATE context_blocks SET type_name = $1` + classifyWhereSQL
+
+// classifyIssueUpdateSQL is classifyUpdateSQL for a verdict of the issue
+// domain, which a registry whose rows classify into it can give: a block that
+// becomes one brings none of ctx's keys along, its caller wrote them, and one
+// that is one already keeps its own (keptIssueKeysSQL).
+var classifyIssueUpdateSQL = `UPDATE context_blocks SET type_name = $1, metadata = ` + keptIssueKeysSQL("metadata", IssueTypeName) + classifyWhereSQL
+
+const classifyWhereSQL = `
 	  WHERE id = $2::uuid AND type_source = 'auto'
 	    AND ` + classifyInputsSQL + ` = $4::jsonb`
 

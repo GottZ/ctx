@@ -165,7 +165,7 @@ func TestRunWaitsForTheMigrationCycle_Integration(t *testing.T) {
 	case <-time.After(60 * time.Second):
 		t.Fatalf("the second round never reached its commit (wire calls %v)", srv.recorded())
 	}
-	s.Wait()
+	s.Wait(ctx)
 	waited := time.Now().UnixNano()
 
 	if done := hookDone.Load(); done == 0 || waited < done {

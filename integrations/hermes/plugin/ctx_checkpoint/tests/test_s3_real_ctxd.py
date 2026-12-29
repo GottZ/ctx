@@ -236,11 +236,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         owner.seen.append((self.command, self.path, action, self.headers.get(nar.HEADER_READ_SCOPES, "")))
         owner.bodies.append(parsed)
         target = urllib.parse.urlsplit(owner.target)
-        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=60)
-        conn.request(self.command, self.path, body=data, headers=headers)
-        answer = conn.getresponse()
-        raw = answer.read()
-        if action and action == owner.drop_answer_of:
+        for _ in range(2 if action and action == owner.send_twice else 1):  # the client gets the last answer
+            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=60)
+            conn.request(self.command, self.path, body=data, headers=headers)
+            answer = conn.getresponse()
+            raw = answer.read()
+        if action and action == owner.drop_answer_of and answer.status == 200:
             # ctx has done the work; the client never hears of it (a connection lost after the commit)
             owner.dropped.append((answer.status, raw.decode("utf-8", "replace")))
             conn.close()
@@ -268,13 +269,19 @@ class Proxy(_Serve):
     handler = _ProxyHandler
 
     def __init__(
-        self, *, strip_response_echo: bool = False, strip_request_narrowing: bool = False, drop_answer_of: str = ""
+        self,
+        *,
+        strip_response_echo: bool = False,
+        strip_request_narrowing: bool = False,
+        drop_answer_of: str = "",
+        send_twice: str = "",
     ) -> None:
         super().__init__()
         self.target = URL
         self.strip_response_echo = strip_response_echo
         self.strip_request_narrowing = strip_request_narrowing
         self.drop_answer_of = drop_answer_of  # a /api/manage action whose answer is never passed on
+        self.send_twice = send_twice  # a /api/manage action sent again, as a proxy that retries does
         self.seen: list[tuple[str, str, str, str]] = []
         self.bodies: list[Any] = []
         self.dropped: list[tuple[int, str]] = []
@@ -796,6 +803,53 @@ def test_every_route_the_plugin_uses_carries_the_echo(world, host):
     assert status == 200 and head.get(nar.HEADER_NARROWED) == f"{scopes['kA']};", (status, body)
 
 
+def test_a_search_by_exact_title_is_answered_with_its_echo(world):
+    """GottZ/ctx#343: the head of a chain is searched by ``title``; the client takes only an answer that echoes it."""
+    scopes = world["scopes"]
+    client = CtxClient(
+        URL,
+        world["keys"]["members"],
+        timeout=30,
+        narrowing=nar.Narrowing(read=(scopes["membersA"],), write=scopes["membersA"]),
+    )
+    title = "Compaction checkpoint head s3-exact-title"
+    stored = client.store(category="learnings", title=title, content=f"a head {PROBE}", tags=["checkpoint-head"])
+    client.store(category="learnings", title=f"{title}-2", content=f"another head {PROBE}", tags=["checkpoint-head"])
+    asked = {"category": "learnings", "tags": ["checkpoint-head"], "limit": 10, "exact_title": True}
+    found = client.search(title, **asked)
+    assert [row["id"] for row in found["results"]] == [stored["block"]["id"]] and found["filters"]["title"] == title
+    none = client.search(f"{title}-none", **asked)
+    assert not none["results"] and none["filters"]["title"] == f"{title}-none"
+    assert not client._no_title_field
+
+
+def test_a_passage_is_searched_inside_its_conversation(world):
+    """GottZ/ctx#343: ``root_session`` with the raw id of the chain's metadata. ctx counts the parts the manifests list,
+    and echoes the field; the id of another conversation finds nothing of this one."""
+    scopes = world["scopes"]
+    client = CtxClient(
+        URL,
+        world["keys"]["members"],
+        timeout=30,
+        narrowing=nar.Narrowing(read=(scopes["membersA"],), write=scopes["membersA"]),
+    )
+    roots, receipts = ("s3/passage 1 — raw", "s3/passage 2 — raw"), []
+    for root in roots:
+        turns = [{"role": "user", "content": f"{PROBE} harbour {root[-7]}"}, {"role": "assistant", "content": "noted"}]
+        receipts.append(
+            cp.ChainWriter(client=client).write(turns, root_session_id=root, session_id=root, budget_s=60.0)
+        )
+    for root, receipt in zip(roots, receipts, strict=True):
+        found = client.search(f"{PROBE} harbour", category="compaction-checkpoints", root_session=root)
+        assert [row["id"] for row in found["results"]] == receipt.part_ids and client_mod.of_session(found, root), found
+        assert {row["scope"] for row in found["results"]} == {scopes["membersA"]}
+    everywhere = client.search(f"{PROBE} harbour", types=["checkpoint"])
+    assert {row["id"] for row in everywhere["results"]} >= {part for r in receipts for part in r.part_ids}
+    assert not client_mod.of_session(everywhere, roots[0])
+    none = client.search(f"{PROBE} harbour", root_session="s3/passage")
+    assert not none["results"] and client_mod.of_session(none, "s3/passage")
+
+
 def test_routes_and_actions_outside_the_list_are_refused_narrowed(world, host):
     scopes, key = world["scopes"], world["keys"]["members"]
     seen = {}
@@ -927,6 +981,95 @@ def test_group_capture_writes_only_its_write_scope_and_follows_the_write_budget(
         assert status == 200 and block.get("scope") == scopes["membersA"], (block_id, body)
         assert {"server:discord:111", "group:members"} <= set(block.get("tags") or []), block.get("tags")
     _note("chain", {"writes": len(answers), "receipt": str(receipt)[:200]})
+
+
+def test_a_profile_connection_that_reads_a_groups_scope_keeps_a_chain_of_its_own(world, host, monkeypatch, tmp_path):
+    """A group writes the chain of a session; an operator whose key also reads the group's scope goes on with
+    that session on the profile's connection (GottZ/ctx#600). ctx's search shows the operator both heads:
+    the operator's chain starts without the group's manifest and then continues itself."""
+    scopes, owner = world["scopes"], world["owner"]
+    _settings(world["homes"]["members"], "    restricted_allow: [recall, capture]\n")
+    monkeypatch.setattr(_PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    group = _member_provider(world, _member_fields(world, capture=True))
+    group.on_pre_compress(_messages(tag="grp"), require_checkpoint=True)
+    data = {"label": "s3-operator", "home_scope": scopes["main"], "allowed_scopes": [scopes["membersA"]]}
+    made = must(manage(owner, {"action": "api-key-create", "data": data}), "operator key")
+    host.secrets.set_base({"CTX_BASE_URL": URL, "CTX_KEY": str(made["api_key"])})
+    operator = Provider(config={"transport": "rest", "memory": True})
+    operator.initialize("s3-session", hermes_home=str(tmp_path), platform="cli", agent_context="primary")
+    assert operator._active and operator._group is None and operator._home_scope == scopes["main"]
+    chain = []
+    for tag in ("one", "two"):
+        operator.on_pre_compress(_messages(tag=tag), require_checkpoint=True)
+        chain.append(operator._last_chain_receipt)
+    rows = operator._client.search(cp.head_title_for("s3-session"), tags=["checkpoint-head"], types=["checkpoint"])
+    assert {row["scope"] for row in rows["results"]} == {scopes["main"], scopes["membersA"]}, "guard: both are found"
+    assert chain[0].parent_manifest_id is None and chain[1].parent_manifest_id == chain[0].manifest_id
+    assert chain[1].head_id == chain[0].head_id and chain[1].lookup == "server"
+
+
+class _Mcp:
+    """Hermes' dispatch of the ctx MCP entry, straight to ctxd's ``/mcp``, with a key that can be swapped."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+    def __call__(self, name: str, args: Mapping[str, Any], **_kwargs: Any) -> str:
+        params = {"name": name.rsplit("__", 1)[-1], "arguments": args}
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}).encode()
+        request = urllib.request.Request(URL + "/mcp", data=body, method="POST")  # noqa: S310 — CTX_S3_URL, http
+        headers = {"X-Context-Key": self.key, "Content-Type": "application/json"}
+        headers |= {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"}
+        for header, value in headers.items():
+            request.add_header(header, value)
+        with _OPENER.open(request, timeout=60) as answer:
+            raw = answer.read().decode()
+        if not raw.lstrip().startswith("{"):  # an event stream: the last event is the answer
+            raw = [line[5:] for line in raw.splitlines() if line.startswith("data:")][-1]
+        parsed = json.loads(raw)
+        if "error" in parsed:
+            return json.dumps({"error": str(parsed["error"])})
+        text = "".join(part.get("text", "") for part in parsed["result"]["content"])
+        return json.dumps({"error": text} if parsed["result"].get("isError") else {"result": text})
+
+
+def test_over_mcp_a_key_of_another_scope_starts_a_chain_of_its_own(world, host, monkeypatch, tmp_path):
+    """The key of the MCP entry is replaced by one that writes to another scope, first one that reads the old
+    scope and then one that does not. ctx names a block's scope in ``search`` and ``get``: neither chain
+    goes on from the manifest of the scope before, in a new process and in the one that wrote it."""
+    scopes, owner = world["scopes"], world["owner"]
+    monkeypatch.setattr(_PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    monkeypatch.setattr(_PKG, "_effective_config", lambda: {"mcp_servers": {"ctx": {"url": URL + "/mcp"}}})
+
+    def key(label: str, home: str, *allowed: str) -> str:
+        data = {"label": label, "home_scope": scopes[home], "allowed_scopes": [scopes[name] for name in allowed]}
+        return str(must(manage(owner, {"action": "api-key-create", "data": data}), label)["api_key"])
+
+    def scope_of(block_id: str, reader: str) -> str:
+        return must(manage(reader, {"action": "get", "id": block_id}), block_id)["block"]["scope"]
+
+    def session() -> Any:
+        provider = Provider(config={"transport": "mcp", "memory": True}, dispatch=mcp)
+        provider.initialize("s3-mcp-session", hermes_home=str(tmp_path), platform="cli", agent_context="primary")
+        assert provider._active
+        return provider
+
+    def checkpoint(provider: Any, tag: str) -> Any:
+        provider.on_pre_compress(_messages(tag=tag), require_checkpoint=True)
+        return provider._last_chain_receipt
+
+    mcp = _Mcp(key("s3-mcp-main", "main"))
+    provider = session()
+    first, second = checkpoint(provider, "a"), checkpoint(session(), "b")
+    assert (first.parent_manifest_id, second.parent_manifest_id) == (None, first.manifest_id)
+    assert scope_of(second.head_id, owner) == scopes["main"]
+    mcp.key = key("s3-mcp-moved", "kB", "main")  # reads the old scope
+    third, fourth = checkpoint(session(), "c"), checkpoint(session(), "d")
+    assert (third.parent_manifest_id, fourth.parent_manifest_id) == (None, third.manifest_id)
+    assert {scope_of(r.head_id, world["keys"]["w-kB"]) for r in (third, fourth)} == {scopes["kB"]}
+    mcp.key = key("s3-mcp-apart", "modsA")  # reads neither; the process still holds its own last manifest
+    fifth = checkpoint(provider, "e")
+    assert fifth.parent_manifest_id is None and scope_of(fifth.head_id, world["keys"]["w-modsA"]) == scopes["modsA"]
 
 
 def test_group_without_fields_in_a_restricted_profile_sends_nothing(world, host):
@@ -1077,6 +1220,13 @@ def _pending(home: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
+def _note_of(home: Path, label: str) -> dict[str, Any]:
+    """The one note of a run of *home* that sent its set and wrote no ``.env`` line."""
+    [note] = _pending(home).values()
+    assert note["label"] == label
+    return note
+
+
 def _provision_via(host, monkeypatch, url: str) -> None:
     """``provision`` of this thread reads the ctx URL *url* (the profile's CTX_BASE_URL)."""
     host.secrets.set_base({"CTX_BASE_URL": url})
@@ -1091,14 +1241,29 @@ def provisioning(world, host, monkeypatch):
     return host
 
 
+@pytest.fixture(scope="module")
+def takes_replace_ids(world) -> bool:
+    """Whether this ctxd knows ``replace_ids`` and ``client_ref`` (5.103.57 on); an older one may be tested too
+    (``CTX_S3_CTXD`` of run_real_ctxd.sh)."""
+    spec = {"label": "s3-probe", "home_scope": "Not A Scope", "client_ref": "r"}
+    status, body, _ = manage(world["owner"], {"action": "keyset-provision", "data": {"scopes": [], "keys": [spec]}})
+    assert status == 400, body
+    return "unknown field" not in str(body.get("error"))
+
+
+def _sets(bodies: list[Any]) -> list[Mapping[str, Any]]:
+    """The one key of every ``keyset-provision`` among *bodies*."""
+    return [b["data"]["keys"][0] for b in bodies if isinstance(b, dict) and b.get("action") == "keyset-provision"]
+
+
 def test_two_first_runs_of_one_label_race_and_ctx_refuses_the_second(world, provisioning, monkeypatch):
     """Two machines with a profile of the same name provision the same group at once: both list the
-    tenant's keys before either sends (a barrier after api-key-list), both send keyset-provision without
-    replace_label; ctx's tenant lock lets one through and answers the other 409 with the labels; that
+    tenant's keys before either sends (a barrier after api-key-list), both send a keyset-provision that
+    replaces no key; ctx's tenant lock lets one through and answers the other 409 with the labels; that
     run names them and writes no .env line."""
     label = nar.expected_label("discord", SERVER_A, "racer")
     homes = [_home(world, "racer", "m1"), _home(world, "racer", "m2")]
-    barrier = threading.Barrier(2, timeout=20)
+    barrier, checked = threading.Barrier(2, timeout=20), threading.local()
     real = cli._manage_once
     sent: list[Mapping[str, Any]] = []
 
@@ -1106,7 +1271,8 @@ def test_two_first_runs_of_one_label_race_and_ctx_refuses_the_second(world, prov
         if payload.get("action") == "keyset-provision":
             sent.append(dict(payload))  # before the call: ctx's 409 raises out of it
         answer = real(url, key, payload)
-        if payload.get("action") == "api-key-list":
+        if payload.get("action") == "api-key-list" and not getattr(checked, "done", False):
+            checked.done = True  # the check; the refused run lists the keys once more
             barrier.wait()
         return answer
 
@@ -1129,7 +1295,7 @@ def test_two_first_runs_of_one_label_race_and_ctx_refuses_the_second(world, prov
     texts = {i: out.text(ident) for i, (_rc, ident) in results.items()}
     rcs = sorted(rc for rc, _ident in results.values())
     assert rcs == [0, 1], (results, texts)
-    assert len(sent) == 2 and all(k.get("replace_label") is False for p in sent for k in p["data"]["keys"]), sent
+    assert sent and not any(k.get("replace_label") or k.get("replace_ids") for k in _sets(sent)), sent
     loser = next(i for i, (rc, _ident) in results.items() if rc == 1)
     winner = 1 - loser
     assert f"an active key of the tenant already carries the label {label}" in texts[loser], texts[loser]
@@ -1185,27 +1351,33 @@ def _stopped_by_a_lost_answer(world, monkeypatch, host, name: str) -> tuple[Path
     _provision_via(host, monkeypatch, URL)
     assert rc == 1 and "no clear answer from ctx" in out, out
     assert dropped and dropped[0][0] == 200, f"ctx committed the set: {dropped}"
-    note = _pending(home).get(label) or {}
-    assert set(note) == {"sent", "group", "request"}, f"a run whose answer was lost notes no key id: {note}"
+    note = _note_of(home, label)
+    assert "id" not in note and note["request"], f"a run whose answer was lost notes no key id: {note}"
     [orphan] = _label_keys(world, label)
     return home, label, orphan
 
 
-def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctx_s_audit_trail(world, provisioning, monkeypatch):
+def test_a_run_that_lost_its_answer_is_repeated_by_its_note(world, provisioning, monkeypatch, takes_replace_ids):
+    """The key carries the run's request id as its client_ref; at an older ctx its audit row does."""
     home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "lost")
-    note = _pending(home)[label]
+    note = _note_of(home, label)
     made_by = cli._made_by_request(URL, world["owner"], orphan["id"])
     _note("request_id_against_the_note", {"audit_request_id": made_by, "note_request": note["request"]})
     assert made_by == note["request"], "ctx keeps the set's X-Request-ID in the key's create row"
+    assert orphan.get("client_ref") == (note["request"] if takes_replace_ids else None), orphan
     with proxy() as fwd:
         _provision_via(provisioning, monkeypatch, fwd.url)
         rc, out = _provision(home, SERVER_A, "lost", "lost")
         bodies = [
             b for b in fwd.bodies if isinstance(b, dict) and b.get("action") in ("api-key-update", "keyset-provision")
         ]
+        audits = [row for row in fwd.seen if row[1].startswith("/api/audit")]
     assert rc == 0, out
     assert bodies[0] == {"action": "api-key-update", "data": {"id": orphan["id"], "active": False}}, bodies
-    assert bodies[1]["action"] == "keyset-provision" and bodies[1]["data"]["keys"][0]["replace_label"] is False
+    assert len(audits) == (0 if takes_replace_ids else 1), audits
+    assert not any(k.get("replace_label") or k.get("replace_ids") for k in _sets(bodies)) and len(_sets(bodies)) == (
+        1 if takes_replace_ids else 2
+    )
     new_key = _env_value(home, "CTX_KEY_111_LOST")
     assert new_key and _pending(home) == {}
     [active] = _label_keys(world, label)
@@ -1219,7 +1391,8 @@ def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctx_s_audit_trai
 def test_a_note_whose_request_made_no_key_explains_none_and_it_is_replaced_by_hand(world, provisioning, monkeypatch):
     home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "stale")
     pending = _pending(home)
-    pending[label]["request"] = "0" * 32  # another request than the one that made the key
+    for note in pending.values():
+        note["request"] = "0" * 32  # another request than the one that made the key
     (home / "ctx_state" / cli.PENDING_FILE).write_text(json.dumps(pending), encoding="utf-8")
     with proxy() as fwd:
         _provision_via(provisioning, monkeypatch, fwd.url)
@@ -1254,11 +1427,90 @@ def test_a_run_whose_env_line_failed_is_repeated_by_the_key_id_it_noted(world, p
     rc, out = _provision(home, SERVER_A, "idnote", "idnote")
     assert rc == 1 and "could not be written" in out, out
     [orphan] = _label_keys(world, label)
-    assert _pending(home)[label].get("id") == orphan["id"]
+    assert _note_of(home, label).get("id") == orphan["id"]
     rc, out = _provision(home, SERVER_A, "idnote", "idnote")
     assert rc == 0 and f"key {orphan['id']} of a run that stopped before its .env line: deactivated" in out, out
     [active] = _label_keys(world, label)
     assert active["id"] != orphan["id"] and _env_value(home, "CTX_KEY_111_IDNOTE")
+
+
+def test_a_rotation_replaces_the_key_it_verified_and_no_other(world, provisioning, monkeypatch, takes_replace_ids):
+    """Between the check of a rotation and its set a key of the label is made by hand. ctx refuses the set and
+    both keys stay active. An older ctx is told the label only: it deactivates both, and the run said so."""
+    home, label = _home(world, "byhand"), nar.expected_label("discord", SERVER_A, "byhand")
+    assert _provision(home, SERVER_A, "byhand", "byhand")[0] == 0
+    [own] = _label_keys(world, label)
+    data = {"label": label, "home_scope": own["home_scope"], "allowed_scopes": []}
+    real, by_hand = cli._manage_once, []
+
+    def meanwhile(url: str, key: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        answer = real(url, key, payload)
+        if payload.get("action") == "api-key-list" and not by_hand:
+            made = must(manage(world["owner"], {"action": "api-key-create", "data": data}), "a key by hand")
+            by_hand.append(made["id"])
+        return answer
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "_manage_once", meanwhile)
+        rc, out = _provision(home, SERVER_A, "byhand", "byhand", "--replace")
+    active = {key["id"] for key in _label_keys(world, label)}
+    if takes_replace_ids:
+        assert rc == 1 and active == {own["id"], *by_hand} and by_hand[0] in out, out
+        assert "nothing was created and no key replaced" in out and _pending(home) == {}, out
+    else:
+        assert rc == 0 and not active & {own["id"], *by_hand} and "every active key of the label" in out, out
+
+
+@pytest.mark.parametrize("extra", [(), ("--replace",)], ids=["first run", "rotation"])
+def test_a_set_sent_twice_on_the_way_is_told_as_the_run_s_own(
+    world, provisioning, monkeypatch, takes_replace_ids, extra
+):
+    """A proxy sends the set again: ctx takes the first and refuses the second for the key the first made. (An
+    older ctx replaces that key at a rotation and answers the second one's.)"""
+    name = "twice" if extra else "twicefirst"
+    home, label = _home(world, name), nar.expected_label("discord", SERVER_A, name)
+    if extra:
+        assert _provision(home, SERVER_A, name, name)[0] == 0
+    with proxy(send_twice="keyset-provision") as fwd:
+        _provision_via(provisioning, monkeypatch, fwd.url)
+        rc, out = _provision(home, SERVER_A, name, name, *extra)
+    _provision_via(provisioning, monkeypatch, URL)
+    [made] = _label_keys(world, label)
+    if takes_replace_ids or not extra:
+        assert rc == 1 and made["id"] in out and "nothing was created" not in out, out
+        assert _note_of(home, label)["id"] == made["id"]
+        rc, out = _provision(home, SERVER_A, name, name, *extra)
+    assert rc == 0, out
+    [active] = _label_keys(world, label)
+    status, who, _ = call("GET", "/api/whoami", _env_value(home, f"CTX_KEY_111_{name.upper()}"))
+    assert status == 200 and who["api_key_id"] == active["id"] and _pending(home) == {}
+
+
+def test_a_rotation_ctx_takes_late_leaves_the_key_of_the_next_one(world, provisioning, monkeypatch, takes_replace_ids):
+    """The set of a rotation arrives after the next rotation wrote its line. An older ctx deactivates that key
+    (README, "An older ctx")."""
+    home, label = _home(world, "belated"), nar.expected_label("discord", SERVER_A, "belated")
+    assert _provision(home, SERVER_A, "belated", "belated")[0] == 0
+    real, late = cli._manage_once, []
+
+    def held(url: str, key: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        spec = payload["data"]["keys"][0] if payload.get("action") == "keyset-provision" else {}
+        if spec and not late and ("client_ref" in spec) == takes_replace_ids:
+            late.append(dict(payload))
+            raise cli._client.CtxApiError("connection error: timed out")
+        return real(url, key, payload)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "_manage_once", held)
+        assert _provision(home, SERVER_A, "belated", "belated", "--replace")[0] == 1
+        assert _provision(home, SERVER_A, "belated", "belated", "--replace")[0] == 0
+    [good] = _label_keys(world, label)
+    status, body, _ = manage(world["owner"], late[0])
+    [active] = _label_keys(world, label)
+    if takes_replace_ids:
+        assert status == 409 and body["labels"] == [label] and active["id"] == good["id"], body
+    else:
+        assert status == 200 and active["id"] != good["id"], body
 
 
 # -- S3 final: the guard verdict in the answer of a narrowed write ------------------------------------

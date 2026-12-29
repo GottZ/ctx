@@ -15,7 +15,7 @@ import (
 )
 
 // Issue #733, the static budget check of distill (V24 in config). It charged
-// rows_per_call x max_row_runes plus promptguard.RuleReserve (400), while the
+// rows_per_call x max_row_runes plus a rule reserve of 400 runes, while the
 // budget pass of distillBuildPromptWith charges the whole system prompt (body
 // and rule, 2 062 runes; 2 272 for the variant source-language), each chunk's
 // markup and Assemble's separator. So V24 accepted max_row_runes up to 4 720 at
@@ -94,9 +94,8 @@ func v24Largest(accepts func(int) bool) int {
 }
 
 // TestDistillBudgetReservesCoverTheRendering holds V24's two reserves to what
-// distillBuildPromptWith renders, the way TestRuleReserveCoversRule holds
-// promptguard.RuleReserve to Rule. It goes red the day the body, a variant
-// (a new one included) or the markup of a chunk grows past its reserve.
+// distillBuildPromptWith renders. It goes red the day the body, a variant (a
+// new one included) or the markup of a chunk grows past its reserve.
 //
 // The system part is read off the rendering of the body and of every variant.
 // The markup is read off a rendered chunk at its widest: the largest part
@@ -107,7 +106,7 @@ func v24Largest(accepts func(int) bool) int {
 func TestDistillBudgetReservesCoverTheRendering(t *testing.T) {
 	quote := v24Prose(derived.MinQuoteRunes)
 	for _, b := range v24Bodies() {
-		system, _, _, rep, err := distillBuildPromptWith(v24Items(1, derived.MinQuoteRunes, 1), b.body, dvNonce)
+		system, _, _, rep, err := distillBuildPromptWith(v24Items(1, derived.MinQuoteRunes, 1), b.body, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			t.Fatalf("%s: %v", b.name, err)
 		}
@@ -136,7 +135,7 @@ func TestDistillBudgetReservesCoverTheRendering(t *testing.T) {
 	for _, chunk := range []int{1, math.MaxInt, math.MinInt} {
 		items := v24Items(maxRows, 1, 1)
 		items[maxRows-1].Text, items[maxRows-1].Origin.ChunkIndex = quote, chunk
-		_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+		_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			t.Fatalf("chunk %d: %v", chunk, err)
 		}
@@ -181,7 +180,7 @@ func TestDistillBudgetCheckAcceptsNoCutProse(t *testing.T) {
 		}
 		items := v24Items(rows, maxRunes, math.MinInt)
 		for _, b := range v24Bodies() {
-			_, _, shown, rep, err := distillBuildPromptWith(items, b.body, dvNonce)
+			_, _, shown, rep, err := distillBuildPromptWith(items, b.body, dvNonce, promptguard.BudgetDistill)
 			switch {
 			case err != nil:
 				t.Errorf("rows %d x %d runes, %s: %v", rows, maxRunes, b.name, err)

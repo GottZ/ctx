@@ -1,4 +1,5 @@
-"""GottZ/ctx#342: the head search of a handover record names the checkpoint type.
+"""GottZ/ctx#342: the head search of a handover record names the checkpoint type, also where the title is searched as
+text (a ctx server before the field ``title``, GottZ/ctx#343; ``test_i343_head_title.py`` has the search by title).
 
 ctx may leave the types that retrieval never ranks (``checkpoint`` among them) out of a search that names no type, so
 the search for ctx_checkpoint's head sends ``types=["checkpoint"]``. A ctx server before #342 refuses that over MCP —
@@ -20,6 +21,7 @@ from ctx_handover.engine import ctxrecords
 FIXTURE = Path(__file__).resolve().parents[4] / "ctx_checkpoint" / "memory" / "tests" / "mcp_answers.json"
 REFUSED = json.loads(FIXTURE.read_text(encoding="utf-8"))["search"]["types_refused"]
 UNKNOWN_ARG = 'validating "arguments": validating root: unexpected additional properties ["types"]'
+UNKNOWN_TITLE = UNKNOWN_ARG.replace("types", "title")
 ROOT = "20261118_120000_i342"
 TITLE = f"Compaction checkpoint head {ROOT}"
 HEAD_ID = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0342"
@@ -31,11 +33,15 @@ ROWS = [
 
 class Ctx:
     """``call_mcp`` of a ctx server: ``refuses`` answers a search with ``types`` (``None`` = takes them);
-    ``drops_never_ranked`` leaves checkpoint rows out of a search without ``types`` (the later step of #342)."""
+    ``drops_never_ranked`` leaves checkpoint rows out of a search without ``types`` (the later step of #342).
+    ``takes_title``: the server has the search field ``title`` (#343); one that refuses the type is older."""
 
-    def __init__(self, *, refuses: str | None = None, drops_never_ranked: bool = False) -> None:
+    def __init__(
+        self, *, refuses: str | None = None, drops_never_ranked: bool = False, takes_title: bool = False
+    ) -> None:
         self.refuses = refuses
         self.drops_never_ranked = drops_never_ranked
+        self.takes_title = takes_title
         self.searches: list[dict] = []
 
     def call_mcp(self, server: str, tool: str, arguments: dict | None = None, timeout: float = 30) -> dict:
@@ -43,9 +49,11 @@ class Ctx:
         args = dict(arguments or {})
         self.searches.append(args)
         types = args.get("types")
+        if "title" in args and not self.takes_title:
+            return {"ok": False, "error": UNKNOWN_TITLE}
         if types and self.refuses is not None:
             return {"ok": False, "error": self.refuses}
-        rows = [r for r in ROWS if r["title"] == args.get("query")]
+        rows = [r for r in ROWS if r["title"] == args.get("title", args.get("query"))]
         if types:
             rows = [r for r in rows if r["type"] in types]
         elif self.drops_never_ranked:
@@ -55,20 +63,22 @@ class Ctx:
 
 @pytest.fixture(autouse=True)
 def _fresh_process_memory():
-    remembered = getattr(ctxrecords, "_types_refused", {})
+    remembered = getattr(ctxrecords, "_older_servers", {})
     remembered.clear()
     yield
     remembered.clear()
 
 
 def _types_sent(ctx: Ctx) -> list:
-    return [args.get("types") for args in ctx.searches]
+    """The types of each search of the title as text."""
+    return [args.get("types") for args in ctx.searches if "query" in args]
 
 
 def test_the_head_search_names_the_checkpoint_type():
     ctx = Ctx()
     assert ctxrecords._checkpoint_head(ctx.call_mcp, "ctx", ROOT, 5.0) == HEAD_ID
-    assert ctx.searches == [{"query": TITLE, "tags": ["checkpoint-head"], "limit": 5, "types": ["checkpoint"]}]
+    args = {"category": "compaction-checkpoints", "tags": ["checkpoint-head"], "limit": 5, "types": ["checkpoint"]}
+    assert ctx.searches == [{"title": TITLE, **args}, {"query": TITLE, **args}]
 
 
 @pytest.mark.parametrize("refusal", [REFUSED, UNKNOWN_ARG], ids=["not-retrieval-visible", "unknown-argument"])
@@ -79,7 +89,7 @@ def test_an_older_server_is_searched_without_the_type_once_per_process(refusal):
     assert _types_sent(ctx) == [["checkpoint"], None, None]
     # Another server of the same process is asked with the type.
     assert ctxrecords._checkpoint_head(Ctx().call_mcp, "other", ROOT, 5.0) == HEAD_ID
-    assert ctxrecords._types_refused == {"ctx": True}
+    assert ctxrecords._older_servers == {"ctx": ctxrecords._BY_TEXT_UNTYPED, "other": ctxrecords._BY_TEXT}
 
 
 @pytest.mark.parametrize(
@@ -92,16 +102,20 @@ def test_an_older_server_is_searched_without_the_type_once_per_process(refusal):
     ],
 )
 def test_any_other_failure_finds_no_head_and_is_not_remembered(error):
-    ctx = Ctx(refuses=error)
+    ctx = Ctx(refuses=error, takes_title=True)
+    assert ctxrecords._checkpoint_head(ctx.call_mcp, "ctx", ROOT, 5.0) is None
+    assert len(ctx.searches) == 1 and "title" in ctx.searches[0], "no search as text"
+    assert ctxrecords._older_servers == {}
+    ctx.takes_title = False
     assert ctxrecords._checkpoint_head(ctx.call_mcp, "ctx", ROOT, 5.0) is None
     assert _types_sent(ctx) == [["checkpoint"]], "no search without the type"
-    assert ctxrecords._types_refused == {}
+    assert ctxrecords._older_servers == {"ctx": ctxrecords._BY_TEXT}
 
 
 @pytest.mark.parametrize(
     "ctx",
-    [Ctx(), Ctx(drops_never_ranked=True), Ctx(refuses=REFUSED)],
-    ids=["with-342", "after-the-later-step", "before-342"],
+    [Ctx(takes_title=True), Ctx(), Ctx(drops_never_ranked=True), Ctx(refuses=REFUSED)],
+    ids=["with-343", "with-342", "after-the-later-step", "before-342"],
 )
 def test_the_record_finds_the_head_on_every_server(ctx):
     assert ctxrecords._checkpoint_head(ctx.call_mcp, "ctx", ROOT, 5.0) == HEAD_ID
@@ -115,7 +129,7 @@ def test_a_head_search_without_the_type_misses_the_head_after_the_later_step():
 
 def test_a_miss_after_a_remembered_refusal_lets_the_next_record_ask_with_the_type():
     """A search without the type that finds no head drops the memory: the next record asks with the type again. On a
-    server before #342 that costs one refused call after such a record. After an update to a server that leaves
+    server before #342 that costs two refused calls after such a record. After an update to a server that leaves
     checkpoints out of a search without a type, the record that missed is the only one without the link when the
     update came after a lookup had finished and left the memory set, as arranged here, and one flusher runs; an
     update between a lookup's refused search and its search without the type costs the next record the link too."""
@@ -124,13 +138,13 @@ def test_a_miss_after_a_remembered_refusal_lets_the_next_record_ask_with_the_typ
     assert ctxrecords._checkpoint_head(old.call_mcp, "ctx", "20261118_120000_headless", 5.0) is None
     assert ctxrecords._checkpoint_head(old.call_mcp, "ctx", ROOT, 5.0) == HEAD_ID
     assert _types_sent(old) == [["checkpoint"], None, None, ["checkpoint"], None]
-    assert ctxrecords._types_refused == {"ctx": True}
+    assert ctxrecords._older_servers == {"ctx": ctxrecords._BY_TEXT_UNTYPED}
 
     old.refuses, old.drops_never_ranked = None, True
     assert ctxrecords._checkpoint_head(old.call_mcp, "ctx", ROOT, 5.0) is None, "the one record without the link"
     assert ctxrecords._checkpoint_head(old.call_mcp, "ctx", ROOT, 5.0) == HEAD_ID
     assert _types_sent(old)[-2:] == [None, ["checkpoint"]]
-    assert ctxrecords._types_refused == {}
+    assert ctxrecords._older_servers == {"ctx": ctxrecords._BY_TEXT}
 
 
 def test_a_failure_of_the_search_without_the_type_keeps_the_memory():
@@ -143,7 +157,7 @@ def test_a_failure_of_the_search_without_the_type_keeps_the_memory():
         return {"ok": False, "error": "read rate limit exceeded"}
 
     assert ctxrecords._checkpoint_head(failing, "ctx", ROOT, 5.0) is None
-    assert ctxrecords._types_refused == {"ctx": True}
+    assert ctxrecords._older_servers == {"ctx": ctxrecords._BY_TEXT_UNTYPED}
 
 
 class _Clock:
@@ -168,13 +182,12 @@ def test_the_search_without_the_type_gets_what_is_left_of_the_timeout(monkeypatc
         return ctx.call_mcp(server, tool, arguments, timeout)
 
     assert ctxrecords._checkpoint_head(timed, "ctx", ROOT, 2.0) == HEAD_ID
-    assert timeouts[0] == (["checkpoint"], 2.0)
-    assert timeouts[1][0] is None and timeouts[1][1] == pytest.approx(1.6)
-    ctxrecords._types_refused.clear()
-    timeouts.clear()
-    clock.now += 0.0
-    assert ctxrecords._checkpoint_head(timed, "ctx", ROOT, 1.2) is None
-    assert [t for t, _ in timeouts] == [["checkpoint"]], "0.8 s left: below a call's minimum, no second search"
+    assert timeouts == [(["checkpoint"], 2.0), (["checkpoint"], pytest.approx(1.6)), (None, pytest.approx(1.2))]
+    for timeout, sent in ((1.6, 2), (1.2, 1)):
+        ctxrecords._older_servers.clear()
+        timeouts.clear()
+        assert ctxrecords._checkpoint_head(timed, "ctx", ROOT, timeout) is None
+        assert len(timeouts) == sent, "0.8 s left: below a call's minimum, no further search"
 
 
 def test_through_flush_with_the_default_budget_the_upgrade_costs_one_link(tmp_path):
@@ -205,17 +218,17 @@ def test_through_flush_with_the_default_budget_the_upgrade_costs_one_link(tmp_pa
     assert ledger.outbox_due(float("inf"), 1000) == [], "every row is delivered, none is left claimed or due"
 
 
-def test_records_without_a_head_on_an_older_server_cost_two_and_one_searches_in_turn():
-    """The cost the disclosure names: on a server before #342, a record whose root has no head costs the refused search
-    and the one without the type (the refusal is remembered), the next costs the search without the type alone (it
-    finds no head and drops the memory), and so on. A lookup does not drop the memory it set itself."""
+def test_records_without_a_head_on_an_older_server_cost_the_refused_searches_every_other_time():
+    """The cost the disclosure names: on a server before #342, a record whose root has no head costs the two refused
+    searches (the title, the type) and the one without either (the refusal is remembered), the next costs the last one
+    alone (it finds no head and drops the memory), and so on. A lookup does not drop the memory it set itself."""
     ctx = Ctx(refuses=REFUSED)
     searches = []
     for n in range(4):
         before = len(ctx.searches)
         assert ctxrecords._checkpoint_head(ctx.call_mcp, "ctx", f"20261118_120000_headless{n}", 5.0) is None
         searches.append(len(ctx.searches) - before)
-    assert searches == [2, 1, 2, 1]
+    assert searches == [3, 1, 3, 1]
     assert _types_sent(ctx) == [["checkpoint"], None, None, ["checkpoint"], None, None]
 
 
@@ -225,7 +238,7 @@ def test_a_flush_searches_before_it_stores(tmp_path):
     from ctx_handover.tests.fakes.surfaces_fake import FakeOutboxLedger
     from ctx_handover.tests.unit.F.test_ctxrecords import _data
 
-    ctx = Ctx()
+    ctx = Ctx(takes_title=True)
     calls: list[str] = []
 
     def call_mcp(server, tool, arguments=None, timeout=30):

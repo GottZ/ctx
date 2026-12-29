@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // TestRunPerimeterExit pins the CLI-level gate of design/05 §4.7 (M-W7),
@@ -13,15 +15,7 @@ import (
 // group/other-readable directory ⇒ exit 1 — and it fails BEFORE any DB
 // connection or file creation (no empty O_EXCL corpse).
 func TestRunPerimeterExit(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := os.MkdirTemp(cwd, ".perimeter-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	base := testtree.Scratch(t)
 
 	t.Run("group bits", func(t *testing.T) {
 		if err := os.Chmod(base, 0o750); err != nil {
@@ -37,6 +31,29 @@ func TestRunPerimeterExit(t *testing.T) {
 		}
 		if _, err := os.Stat(out); !os.IsNotExist(err) {
 			t.Fatalf("no file may be created on perimeter failure (stat err=%v)", err)
+		}
+	})
+	t.Run("group bits behind a symlink and ..", func(t *testing.T) {
+		from := filepath.Join(base, "from")
+		sub := filepath.Join(base, "open", "sub")
+		for _, d := range []string{from, sub} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(filepath.Dir(sub), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(sub, filepath.Join(from, "link")); err != nil {
+			t.Fatal(err)
+		}
+		out := from + "/link/../x.json" // lands in open, not in from
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"-out", out}, &stdout, &stderr); code != 1 {
+			t.Fatalf("exit=%d, want 1; stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "perimeter") {
+			t.Fatalf("stderr must name the perimeter: %s", stderr.String())
 		}
 	})
 	t.Run("/tmp", func(t *testing.T) {

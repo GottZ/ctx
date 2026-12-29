@@ -18,27 +18,36 @@ import (
 // while every stored vector carries the model's label, so the guard and
 // every other decision on an absolute cosine take that model's values. A
 // store with a vector of another model or without a label is refused: its
-// serving model moves with a confirm or a rollback.
+// serving model moves with a confirm or a rollback. Vectors that tenants' own
+// embed rows wrote under another model stay with --confirm-tenant-embed-rows
+// (issue #706).
 func embedMigrationServingCmd(getClient func() (*Client, error)) *cobra.Command {
-	return &cobra.Command{
+	var tenantRows bool
+	cmd := &cobra.Command{
 		Use:   "serving <model>",
 		Short: "Name the serving embedding model of a store whose vectors are all of it, or that holds none yet (a new installation)",
 		Long: "Name a registered model with a calibration the serving one, before the store holds any vector or while every stored\n" +
 			"vector carries the model's label: from then on the duplicate guard and every other decision on an absolute cosine use\n" +
 			"its values, and backend and vector writes are held to it. Refused while a vector of another model or without a label is\n" +
-			"stored, while embedding_next or embedding_old holds one, while centroids are stored without any vector, while a re-embed\n" +
-			"migration is active or names another model, while another model serves, for a model without a calibration (calibrate\n" +
-			"it first), and while an enabled embed row embeds with another model; every enabled row that embeds with it embeds one\n" +
-			"fixed text first. The check reads every block that holds a vector while block writes wait. The answer shows the\n" +
-			"thresholds that decide while it serves, and what the guard decided before with the values then in effect (kept as it\n" +
-			"is). Run it again to see the thresholds: for a model that serves already nothing is probed, locked or written. Refused\n" +
-			"as well while an environment variable sets query.semantic_floor or recall_check.epsilon.",
+			"stored (one that an enabled embed row of the block's own tenant wrote stays with --confirm-tenant-embed-rows), while\n" +
+			"embedding_next or embedding_old holds one, while a re-embed migration is active or names another model, while another\n" +
+			"model serves, for a model without a calibration (calibrate it first), while an enabled embed row embeds with another\n" +
+			"model, while an environment variable sets query.semantic_floor or recall_check.epsilon on this ctxd or on another one\n" +
+			"connected to the database, and beside a ctxd of an older release. Every enabled row that embeds with the model embeds\n" +
+			"one fixed text first. The check reads every block that holds a vector while block writes wait. The centroids of the\n" +
+			"cluster arm are deleted; the next overview rebuild of each tenant builds them again. The answer shows the thresholds\n" +
+			"that decide while the model serves, and what the guard decided before with the values then in effect (kept as it is).\n" +
+			"Run it again to see the thresholds: for a model that serves already nothing is probed, locked or written.",
 		Example: `  ctx admin embed-migration register harrier-oss-v1-0.6b --family harrier --native-dims 1024 --stored-dims 1024 ...
   ctx admin embed-migration calibrate harrier-oss-v1-0.6b --file harrier-calibration.json
   ctx admin embed-migration serving harrier-oss-v1-0.6b`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resp, err := emPost(getClient, "serving", map[string]any{"model_key": args[0]})
+			data := map[string]any{"model_key": args[0]}
+			if tenantRows {
+				data["confirm_tenant_embed_rows"] = true
+			}
+			resp, err := emPost(getClient, "serving", data)
 			if err != nil {
 				return err
 			}
@@ -47,6 +56,9 @@ func embedMigrationServingCmd(getClient func() (*Client, error)) *cobra.Command 
 			})
 		},
 	}
+	cmd.Flags().BoolVar(&tenantRows, "confirm-tenant-embed-rows", false,
+		"vectors of another model that tenants' own embed rows wrote may stay; the guard leaves those blocks unchecked")
+	return cmd
 }
 
 // renderEmbedServing shows the answer of embed-migration-serving: the model,
@@ -83,6 +95,12 @@ func renderEmbedServing(out io.Writer, resp []byte) error {
 		} `json:"cosine_settings"`
 		Probed  []string `json:"probed_backends"`
 		Vectors int64    `json:"stored_vectors"`
+		Tenants []struct {
+			Scope   string `json:"scope"`
+			Model   string `json:"model"`
+			Vectors int64  `json:"vectors"`
+		} `json:"tenant_vectors"`
+		NextSteps []string `json:"next_steps"`
 		Kept    struct {
 			ArchivedDups int64 `json:"archived_dups"`
 			Flagged      int64 `json:"flagged"`
@@ -162,12 +180,19 @@ func renderEmbedServing(out io.Writer, resp []byte) error {
 	if r.Changed {
 		renderServingKept(&b, r.Vectors, r.Kept.ArchivedDups, r.Kept.Flagged)
 	}
+	for _, t := range r.Tenants {
+		fmt.Fprintf(&b, "stored vectors of %s in %s: %d, written by the tenant's own row; the guard leaves their blocks unchecked (ctx guard stats, pending_other_model)\n",
+			sanitizeTerminal(t.Model), sanitizeTerminal(t.Scope), t.Vectors)
+	}
 	switch {
 	case !r.Changed:
 	case len(r.Probed) > 0:
 		fmt.Fprintf(&b, "probed: %s (each answered a fixed text with the register row's length)\n", sanitizeTerminal(strings.Join(r.Probed, ", ")))
 	default:
 		b.WriteString("probed: none — no enabled row embeds with it yet; every embed call holds its answer against the register row's length\n")
+	}
+	for _, step := range r.NextSteps {
+		fmt.Fprintf(&b, "next: %s\n", sanitizeTerminal(step))
 	}
 	_, err := io.WriteString(out, b.String())
 	return err
@@ -178,7 +203,7 @@ func renderEmbedServing(out io.Writer, resp []byte) error {
 // decided before with the values then in effect.
 func renderServingKept(b *strings.Builder, vectors, archivedDups, flagged int64) {
 	if vectors > 0 {
-		fmt.Fprintf(b, "stored vectors: %d, every one of the model (the naming moves none of them)\n", vectors)
+		fmt.Fprintf(b, "stored vectors: %d of the model (the naming moves none of them)\n", vectors)
 	}
 	if archivedDups > 0 || flagged > 0 {
 		fmt.Fprintf(b, "decided by the guard before the naming, with the values then in effect, and kept as decided: %d archived as duplicates, "+

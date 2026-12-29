@@ -396,7 +396,9 @@ func stampFields() []stampField {
 		{"migrations_max", func(s DumpStamp) string { return strconv.Itoa(s.MigrationsMax) }},
 		{ConditionFieldPostFusionStages, func(s DumpStamp) string { return canonicalJSON(s.PostFusionStages) }},
 		{"instance_kind", func(s DumpStamp) string { return s.InstanceKind }},
-		{"hnsw.ef_search", func(s DumpStamp) string { return s.EfSearch }},
+		// The depth without the marker of where it was set: 100 from the
+		// database and 100 from query.ef_search search alike.
+		{"hnsw.ef_search", func(s DumpStamp) string { depth, _, _ := strings.Cut(s.EfSearch, " "); return depth }},
 	}
 }
 

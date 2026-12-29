@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/GottZ/ctx/internal/callarchive/cold"
 	"github.com/GottZ/ctx/internal/overview"
 	"github.com/GottZ/ctx/internal/provenance"
 )
@@ -47,15 +48,17 @@ const (
 	modeHealth
 	modeSecretDecrypt
 	modeOverviewWorker
+	modeCallArchivePack
 	modeUsageError
 )
 
 // argModes maps the one argument of every mode. The version and help spellings
 // follow Go's flag convention (one dash or two) plus the bare word the issue
-// asks for; the three older modes keep the single spelling their callers use —
+// asks for; the other modes keep the single spelling their callers use —
 // the compose healthcheck (`/ctx -health`), break-glass.sh
-// (`-secret-decrypt`) and the scheduler's re-exec of its own binary
-// (overview.WorkerCommand, events.rebuildViaWorker).
+// (`-secret-decrypt`) and the re-execs of the own binary
+// (overview.WorkerCommand, events.rebuildViaWorker; cold.WorkerCommand,
+// cold.Worker).
 var argModes = map[string]argMode{
 	"--version":            modeVersion,
 	"-version":             modeVersion,
@@ -66,11 +69,13 @@ var argModes = map[string]argMode{
 	"-health":              modeHealth,
 	"-secret-decrypt":      modeSecretDecrypt,
 	overview.WorkerCommand: modeOverviewWorker,
+	cold.WorkerCommand:     modeCallArchivePack,
 }
 
 // usageText is the help (stdout) and the tail of every usage error (stderr).
-// The overview worker is deliberately absent: it is the scheduler's internal
-// IPC, not an operator's command.
+// The overview worker and the packing process of the call archive are
+// deliberately absent: they are the server's internal IPC, not an operator's
+// commands.
 const usageText = `usage: ctxd                   start the daemon; configuration comes from the environment (docs/operations.md)
        ctxd --version         print the build version (the value GET /health reports) and exit
        ctxd --help            print this help and exit
@@ -137,6 +142,10 @@ func dispatchArgs(args []string) {
 		// Hidden overview-rebuild worker (E-A, design/05 §4.7), see
 		// overviewworker.go.
 		os.Exit(overviewWorkerMode())
+	case modeCallArchivePack:
+		// Hidden packing process of the call archive (#698), see
+		// callarchivepack.go.
+		os.Exit(callArchivePackMode())
 	default:
 		os.Exit(answerArgs(mode, args, os.Stdout, os.Stderr))
 	}

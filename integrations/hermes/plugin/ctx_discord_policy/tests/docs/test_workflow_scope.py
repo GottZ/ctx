@@ -1,9 +1,9 @@
 """The plugin's workflows, and what the README and the manifest say about what they test.
 
-Four files of the plugin live outside its directory: the two workflow files and the banner, also in the 2:1 format
-of Hermes' plugin catalog. The workflow has to run when any of them changes (a test of the plugin guards the
-upstream workflow file), the private-value scan has to cover each of them, and the scan has to run again when a
-pull request's text is edited. Where the
+Five files of the plugin live outside its directory: the three workflow files and the banner, also in the 2:1 format
+of Hermes' plugin catalog. The suites and the private-value scan have to run when any of them changes (tests of the
+plugin guard the workflow files), and the scan has to cover each of them. An edit of a pull request's title or body
+starts the scan, which reads them, and nothing else. Where the
 README or the manifest describes testing (main does not block, Linux only, when the self-check runs), it says
 what the code and the workflows do.
 """
@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_GLOB = "integrations/hermes/plugin/ctx_discord_policy/**"
 OUTSIDE = {
     ".github/workflows/hermes-ctx-discord-policy.yml",
+    ".github/workflows/hermes-ctx-discord-policy-scan.yml",
     ".github/workflows/hermes-ctx-discord-policy-upstream.yml",
     "integrations/hermes/assets/ctx_discord_policy.webp",
     "integrations/hermes/assets/ctx_discord_policy_card.webp",
@@ -41,10 +42,31 @@ def _repo() -> Path:
     raise AssertionError(f".github/workflows/hermes-ctx-discord-policy.yml not found above {ROOT}")
 
 
-def _workflow() -> dict:
-    data = _load_yaml((_repo() / ".github" / "workflows" / "hermes-ctx-discord-policy.yml").read_text(encoding="utf-8"))
+def _workflow(name: str = "hermes-ctx-discord-policy.yml") -> dict:
+    data = _load_yaml((_repo() / ".github" / "workflows" / name).read_text(encoding="utf-8"))
     data["on"] = data.pop("on", None) or data.pop(True)  # YAML 1.1 reads the key `on` as true
     return data
+
+
+def _commands(run: str) -> list[list[str]]:
+    """The commands of a step's ``run`` text as bash reads them, each split into words: a comment is none, a line that
+    ends in a backslash goes on in the next. A control operator (``||``, ``;``, ``|``, ``&``) hides the exit status of
+    the command before it from the job, so none may stand in the text."""
+    commands, begun = [], ""
+    for line in run.splitlines():
+        if not begun and line.lstrip().startswith("#"):
+            continue
+        if line.endswith("\\"):
+            begun += line[:-1] + " "
+            continue
+        lexer = shlex.shlex(begun + line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        begun, words = "", list(lexer)
+        if words:
+            commands.append(words)
+    hiding = [words for words in commands if any(set(word) <= set("|&;()") for word in words if word)]
+    assert not begun and not hiding, hiding or begun
+    return commands
 
 
 def test_the_outside_files_exist():
@@ -52,20 +74,68 @@ def test_the_outside_files_exist():
     assert all((repo / path).is_file() for path in OUTSIDE), [p for p in OUTSIDE if not (repo / p).is_file()]
 
 
-def test_the_workflow_runs_for_every_file_of_the_plugin():
-    triggers = _workflow()["on"]
-    for event in ("push", "pull_request"):
-        assert set(triggers[event]["paths"]) == {PLUGIN_GLOB} | OUTSIDE, event
-    assert set(triggers["pull_request"]["types"]) == {"opened", "synchronize", "reopened", "edited"}
+SUITES, SCAN = "hermes-ctx-discord-policy.yml", "hermes-ctx-discord-policy-scan.yml"
 
 
-def test_the_scan_covers_every_file_of_the_plugin():
-    steps = _workflow()["jobs"]["scan"]["steps"]
-    run = next(step["run"] for step in steps if "ci/private_scan.py" in step.get("run", ""))
-    argv = shlex.split(run)
-    also = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--also"}
-    assert also == OUTSIDE, also
-    assert "--text-env" in argv and "PR_TEXT" in argv
+def test_the_suites_and_the_scan_run_for_every_file_of_the_plugin():
+    for name in (SUITES, SCAN):
+        triggers = _workflow(name)["on"]
+        for event in ("push", "pull_request"):
+            assert set(triggers[event]["paths"]) == {PLUGIN_GLOB} | OUTSIDE, (name, event)
+            assert triggers[event]["branches"] == ["root"], (name, event)
+        assert {"opened", "synchronize", "reopened"} <= set(triggers["pull_request"]["types"]), name
+
+
+def test_an_edited_title_or_body_starts_the_scan_and_nothing_else():
+    """71 of 162 runs on pull requests repeated every suite on the same commit because a title or a body had changed.
+    The scan alone reads them. No job of the two workflows has a condition: GitHub reports a skipped job as passed, and
+    on the same commit it takes the place of a failed one of its name."""
+    folder = _repo() / ".github" / "workflows"
+    plugin = sorted(path.name for path in folder.glob("hermes-ctx-discord-policy*.yml"))
+    assert {f".github/workflows/{name}" for name in plugin} == {path for path in OUTSIDE if path.endswith(".yml")}
+    edited = [name for name in plugin if "edited" in (_workflow(name)["on"].get("pull_request") or {}).get("types", [])]
+    reads = [name for name in plugin if "github.event.pull_request" in (folder / name).read_text(encoding="utf-8")]
+    assert edited == reads == [SCAN]
+    jobs = {name: _workflow(name)["jobs"] for name in (SUITES, SCAN)}
+    assert not [(name, job) for name in jobs for job, spec in jobs[name].items() if "if" in spec or "needs" in spec]
+    names = [spec["name"] for name in jobs for spec in jobs[name].values()]
+    assert len(names) == len(set(names)), names         # one name, one result on a commit
+    assert _workflow(SUITES)["name"] != _workflow(SCAN)["name"]     # the groups are keyed by it: one name, and an
+    assert "github.workflow }}-" in _workflow(SUITES)["concurrency"]["group"]       # edit would cancel the suites
+
+
+def test_every_scan_of_a_pull_request_reads_everything():
+    """A run of it replaces the result of the one before it on the same commit: a run that read less (the text alone
+    after an edit) could replace a finding with a pass. It reads the whole history, nothing in the job can hide a
+    finding or turn it off for an event, and only a run on the same commit cancels it: a cancelled scan is no failure
+    to ``gh pr checks``, and the suites beside it may have passed."""
+    workflow = _workflow(SCAN)
+    assert workflow["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"}
+    [job] = workflow["jobs"].values()
+    assert set(job) == {"name", "runs-on", "timeout-minutes", "permissions", "steps"}, set(job)
+    checkout, _python, scan = job["steps"]
+    assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0}
+    assert set(scan) == {"name", "env", "run"} and set(checkout) == {"uses", "with"}
+    assert workflow["defaults"]["run"]["shell"] == "bash" and job["permissions"] == {"contents": "read"}
+    assert scan["env"] == {
+        "DSP_PRIVATE_SCAN_KEY": "${{ secrets.DSP_PRIVATE_SCAN_KEY }}",
+        "PR_TEXT": "${{ github.event.pull_request.title }}\n${{ github.event.pull_request.body }}"}
+    [argv] = _commands(scan["run"])
+    assert argv[:4] == ["python", "ci/private_scan.py", "--text-env", "PR_TEXT"], argv
+    assert argv[4::2] == ["--also"] * len(OUTSIDE) and set(argv[5::2]) == OUTSIDE, argv
+
+
+def test_the_unit_job_leaves_no_test_out():
+    """Its two parts are one file and everything without that file."""
+    job = _workflow()["jobs"]["unit"]
+    assert set(job["strategy"]["matrix"]) == {"python", "part"}
+    one, others = (part["tests"] for part in job["strategy"]["matrix"]["part"])
+    assert (ROOT / one).is_file() and others == f"--ignore={one}"
+    run = next(step["run"] for step in job["steps"] if "pytest -q" in step.get("run", ""))
+    assert run == ('python -m pytest -q -rfEs --durations=20 --basetemp="$RUNNER_TEMP/pytest-unit" '
+                   "${{ matrix.part.tests }}")
 
 
 def _readme() -> str:
@@ -83,12 +153,48 @@ def test_the_readme_says_main_does_not_block_where_the_workflow_lets_it_pass():
     assert "does not block" in row and "daily run" in row, row
 
 
+def test_the_contract_job_counts_findings_as_the_daily_run_does():
+    """#765: a contract test that skipped on every current Hermes passed the pull request of 4.2.5 and was reported as
+    a security finding every night after it. The contract job runs the daily run's own count over its results
+    (``ci/compat_report.py``: a skipped contract test is a finding), on every ref but the oldest supported release,
+    which the daily run does not test. Its step is the two commands and nothing beside them that could hide how one
+    ended (the review of #792: a command commented out, or followed by ``|| true``, went unseen)."""
+    workflow = _workflow()
+    job = workflow["jobs"]["contract"]
+    oldest = "v" + _manifest()["requires_hermes"].removeprefix(">=")
+    refs = job["strategy"]["matrix"]["ref"]
+    assert oldest in refs and len(refs) > 1, refs
+    tests = next(step for step in job["steps"] if step.get("name") == "Contract tests")
+    out = tests["env"]["CONTRACT_OUT"].removeprefix("${{ github.workspace }}/")
+    assert "--junitxml=$CONTRACT_OUT/compat-$HERMES_REF/junit.xml" in _commands(tests["run"])[-1]
+    count = next(step for step in job["steps"] if "ci/compat_report.py" in step.get("run", ""))
+    assert count["if"] == f"${{{{ matrix.ref != '{oldest}' }}}}", count["if"]
+    assert "continue-on-error" not in count and count["env"]["HERMES_REF"] == "${{ matrix.ref }}"
+    assert workflow["defaults"]["run"]["shell"] == "bash" and "shell" not in count    # bash -e: a failure ends the step
+    report = "$RUNNER_TEMP/report.json"
+    assert _commands(count["run"]) == [
+        ["python3", "ci/compat_report.py", "summarize", f"$GITHUB_WORKSPACE/{out}", "--expect", "$HERMES_REF",
+         "--out", report],
+        ["python3", "ci/compat_report.py", "verdict", report]]
+    assert job["steps"].index(tests) < job["steps"].index(count)
+
+
+def test_the_compatibility_table_names_the_refs_of_every_change_and_calls_no_pinned_one_the_latest():
+    """The contract job's refs are pinned in the workflow; which releases are the latest changes without it (v1.0.6
+    stood there as the latest release when v1.0.8 was out)."""
+    table = _readme().split("## Compatibility", 1)[1].split("\n## ", 1)[0]
+    rows = [[cell.strip(" `") for cell in line.split("|")[1:-1]] for line in table.splitlines() if line.startswith("| ")]
+    notes = {ref: note for ref, tested, note in rows if "on every change" in tested}
+    assert set(notes) == set(_workflow()["jobs"]["contract"]["strategy"]["matrix"]["ref"]), notes
+    assert not [ref for ref, note in notes.items() if "latest" in note], notes
+
+
 def test_platforms_without_a_test_run_are_named_in_the_readme():
     """The manifest lists macOS and Windows; every job of the plugin's workflows runs on Linux."""
     repo = _repo()
     runners = set()
-    for name in ("hermes-ctx-discord-policy.yml", "hermes-ctx-discord-policy-upstream.yml"):
-        jobs = _load_yaml((repo / ".github" / "workflows" / name).read_text(encoding="utf-8"))["jobs"]
+    for path in (path for path in OUTSIDE if path.endswith(".yml")):
+        jobs = _load_yaml((repo / path).read_text(encoding="utf-8"))["jobs"]
         runners |= {job["runs-on"] for job in jobs.values()}
     assert runners == {"ubuntu-latest"}, runners
     untested = {"macos": "macOS", "windows": "Windows"}

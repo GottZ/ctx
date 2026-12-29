@@ -269,17 +269,24 @@ func ensureN8NDatabase(t *testing.T, pool *pgxpool.Pool) {
 	})
 }
 
-// stageBackup copies backup.sh and the library it sources into a temporary
-// directory, next to an .env for the test container: the dumps land in that
+// stageBackup stages backup.sh (stageScript): the dumps land in the
 // directory's backups/, and no backup.d hook of the checkout runs.
 func stageBackup(t *testing.T, db string) string {
+	t.Helper()
+	return stageScript(t, "backup.sh", db)
+}
+
+// stageScript copies script and the libraries it sources into a temporary
+// directory, next to an .env for the test container.
+func stageScript(t *testing.T, script, db string) string {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatalf("repository root: %v", err)
 	}
 	dir := t.TempDir()
-	for _, rel := range []string{"backup.sh", filepath.Join("scripts", "lib", "db-container.sh")} {
+	lib := filepath.Join("scripts", "lib")
+	for _, rel := range []string{script, filepath.Join(lib, "db-container.sh"), filepath.Join(lib, "call-archive.sh")} {
 		data, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
@@ -305,9 +312,15 @@ func stageBackup(t *testing.T, db string) string {
 // added to its environment. It returns the exit code and the combined output.
 func runBackup(t *testing.T, dir, cid string, extra ...string) (int, string) {
 	t.Helper()
+	return runScript(t, []string{filepath.Join(dir, "backup.sh")}, dir, cid, extra...)
+}
+
+// runScript is runBackup for a staged script with its arguments (args).
+func runScript(t *testing.T, args []string, dir, cid string, extra ...string) (int, string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", filepath.Join(dir, "backup.sh"))
+	cmd := exec.CommandContext(ctx, "bash", args...)
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
@@ -326,7 +339,7 @@ func runBackup(t *testing.T, dir, cid string, extra ...string) (int, string) {
 	if err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
-			t.Fatalf("run backup.sh: %v\n%s", err, out)
+			t.Fatalf("run %v: %v\n%s", args, err, out)
 		}
 		code = ee.ExitCode()
 	}
@@ -453,15 +466,15 @@ func restoreDump(t *testing.T, pool *pgxpool.Pool, dsn, cid, dump string) *pgxpo
 	return restored
 }
 
-// needBackupTools skips where backup.sh cannot run at all: it drives the
-// database container with the docker CLI and needs bash. CI's runners have
+// needBackupTools skips where backup.sh and coverage.sh cannot run at all: they
+// drive the database container with the docker CLI and need bash. CI's runners have
 // both; a test image that reaches the docker socket only through the
 // testcontainers library (the test server's) has no CLI.
 func needBackupTools(t *testing.T) {
 	t.Helper()
 	for _, tool := range []string{"docker", "bash"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("backup.sh needs %s on PATH: %v", tool, err)
+			t.Skipf("the script needs %s on PATH: %v", tool, err)
 		}
 	}
 }

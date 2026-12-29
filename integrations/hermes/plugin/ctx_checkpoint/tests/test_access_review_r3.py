@@ -782,8 +782,7 @@ def test_a_checkpoint_records_its_head_under_its_own_root_and_home(world, monkey
     first = _joined(t1, box).split("`")[1]
     assert first != second
     assert _st.known_head(str(home), "s-1", binding=binding) == first, _st.read_state(str(home)).get("heads")
-    heads = _st.read_state(str(other)).get("heads") or {}
-    assert {root: entry["head_id"] for root, entry in heads.items()}.get("s-2") == second, heads
+    assert _st.known_head(str(other), "s-2", binding=binding) == second, _st.read_state(str(other)).get("heads")
 
 
 # -- the sweep: the manifest cache belongs to one binding -----------------------------------------

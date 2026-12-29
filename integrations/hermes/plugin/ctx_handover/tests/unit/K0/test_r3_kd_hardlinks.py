@@ -107,7 +107,10 @@ def test_l9_hardlink_to_a_credential_file_of_the_home_is_refused(lay, rel):
     assert lay.check(alias) == SECRET, rel
 
 
-@pytest.mark.parametrize("rel", [".env", "auth.json", "mcp-tokens/github.json", "pairing/peer.json"])
+@pytest.mark.parametrize(
+    "rel",
+    [".env", "auth.json", "mcp-tokens/github.json", "pairing/peer.json", "proxy_token", ".codex/auth.json"],
+)
 def test_l9_hardlink_to_a_hermes_credential_is_never_released(lay, rel):
     """★ A hard link to a credential store of the active Hermes home is ``hermes`` — R19: never transferable, also not
     with ``--include-secret`` on the name in the workspace. Before the fix: allowed."""

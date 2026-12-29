@@ -25,14 +25,17 @@ def _isolated_hermes_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_entry_states():
-    """Each test starts with the server-entry states of a fresh process (GottZ/ctx#299): the test
-    modules load the plugin under names of their own, each copy with its own registry."""
+def _fresh_process_state():
+    """Each test starts with the server-entry states (GottZ/ctx#299) and the remembered ``whoami`` answers of
+    a fresh process: the test modules load the plugin under names of their own, each copy with its own
+    registries. An answer is kept 60 s per base URL and key; the fake ctx of a later test can get the port
+    of an earlier one, and with it the answer its key gave there (GottZ/ctx#600)."""
 
     def reset() -> None:
         for name, module in list(sys.modules.items()):
-            if name.endswith(".memory.checkpoint") and callable(getattr(module, "reset_entry_states", None)):
-                module.reset_entry_states()
+            for owner, forget in ((".memory.checkpoint", "reset_entry_states"), (".memory.narrowing", "reset_proofs")):
+                if name.endswith(owner) and callable(getattr(module, forget, None)):
+                    getattr(module, forget)()
 
     reset()
     yield

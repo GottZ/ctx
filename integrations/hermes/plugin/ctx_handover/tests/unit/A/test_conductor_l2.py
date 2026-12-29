@@ -7,6 +7,7 @@ Fault-injection world of ``apis_fake`` with ``FakePlanning`` delegating to the r
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from pathlib import Path
 
@@ -32,6 +33,18 @@ def _ctx(h: Harness) -> dict:
         if isinstance((e["data"] or {}).get("ctx"), dict):
             out.update(e["data"]["ctx"])
     return out
+
+
+def test_the_first_message_has_what_both_machines_said(tmp_path, clock):
+    """``commands`` writes it before the job goes on. With ``--yes`` nothing is asked, so it is the only place that says
+    before anything moves that the other machine has an old plugin."""
+    for options in (Options(yes=True), Options(yes=True, dry_run=True)):
+        h = Harness(tmp_path / str(options.dry_run), clock, options=options)
+        real = h.world.target.hello
+        h.world.target.hello = lambda real=real: dataclasses.replace(real(), name="server", plugin_version="0.1.8")
+        with contextlib.suppress(Cancelled):
+            h.conductor().run_until_negotiated()
+        assert _ctx(h)["presend"]["older_plugin"] == {"name": "server", "version": "0.1.8"}
 
 
 def _proposals(h: Harness) -> None:

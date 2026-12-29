@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // pipeNet is an in-process network for a synctest bubble (issue #756): each
@@ -236,7 +237,7 @@ func TestHealthCandidateAfterAFastFailureGetsTheRest(t *testing.T) {
 	up := slowBackend(t, 0, nil)
 	next := operatorRow("i519-fastfail-2", slowBackend(t, 300*time.Millisecond, nil), backends.RoleSynthesis)
 	h := roundHandler(brokenPool(t), seededBackends(operatorRow("i519-fastfail-e", up, backends.RoleEmbed, backends.RoleDream),
-		operatorRow("i519-fastfail-1", closedPortHost(t), backends.RoleSynthesis), next))
+		operatorRow("i519-fastfail-1", testrefused.URL(t), backends.RoleSynthesis), next))
 	logs := installRejectLogCapture(t)
 	got := askHealth(h, 0)
 	waitHealthRounds(t)

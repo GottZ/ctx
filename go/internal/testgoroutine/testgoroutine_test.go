@@ -136,3 +136,24 @@ func TestTakeSettledAndSettle(t *testing.T) {
 		t.Fatalf("Settle with one goroutine that stays: %v, want just %d", ids(own), stays)
 	}
 }
+
+// TestLeft: what the test started since the baseline and has not ended by max
+// is returned; what ends meanwhile, by itself or because of each, is not, and
+// neither is what was there before.
+func TestLeft(t *testing.T) {
+	before, stays, kept := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer close(before)
+	defer close(stays)
+	spawn(before, nil)
+	b := TakeSettled(time.Second)
+	go func() { time.Sleep(30 * time.Millisecond) }()
+	spawn(kept, nil)
+	var once sync.Once
+	if left := b.Left(time.Second, func() { once.Do(func() { close(kept) }) }); len(left) != 0 {
+		t.Fatalf("Left = %v, want none: one ends by itself, one with each", ids(left))
+	}
+	leak := spawn(stays, nil)
+	if left := b.Left(50 * time.Millisecond); len(left) != 1 || left[0].ID != leak {
+		t.Fatalf("Left with a goroutine that stays: %v, want just %d", ids(left), leak)
+	}
+}

@@ -149,11 +149,15 @@ func GraphOverview(ctx context.Context, pool *pgxpool.Pool, p OverviewParams, re
 	// Per-scope meta rows (B-W5, migration 088): freshness is the newest
 	// rebuild among the CALLER's scopes — never an unscoped row pick, which
 	// would leak a foreign partition's computed_at as our own (B1-m1). No
-	// matching row (never built) leaves computedAt zero — not an error.
+	// matching row (never built) leaves computedAt zero — not an error. A
+	// failed statement is one: a request that ends here has not read its graph
+	// and must not be booked (bookGraphRead).
 	var computedAtP *time.Time
-	_ = pool.QueryRow(ctx,
+	if err := pool.QueryRow(ctx,
 		`SELECT max(computed_at) FROM graph_overview_meta WHERE scope = ANY($1)`,
-		readScopes).Scan(&computedAtP)
+		readScopes).Scan(&computedAtP); err != nil {
+		return nil, fmt.Errorf("store: overview freshness: %w", err)
+	}
 	if computedAtP != nil {
 		computedAt = *computedAtP
 	}
@@ -240,13 +244,15 @@ var overviewNodesTopicSQL = `
 	ORDER BY n.size DESC, n.topic_id
 	LIMIT $3`
 
-// overviewNodesLegacySQL is the pre-W3 shape, byte-identical to what it was.
+// overviewNodesLegacySQL is the pre-W3 shape. scope_mix is in byte order, not
+// in the database's collation: the root map prints it, and its text must not
+// depend on the locale of the cluster (#525).
 var overviewNodesLegacySQL = `
 	SELECT n.cluster_id::text,
 	       sum(n.size)::int                                                         AS visible_size,
 	       (array_agg(n.repr_block_id ORDER BY n.repr_quality DESC, n.repr_block_id))[1]::text AS repr_id,
 	       (array_agg(n.repr_title    ORDER BY n.repr_quality DESC, n.repr_block_id))[1]       AS repr_title,
-	       array_agg(DISTINCT n.scope ORDER BY n.scope)                             AS scope_mix
+	       array_agg(DISTINCT n.scope COLLATE "C" ORDER BY n.scope COLLATE "C")     AS scope_mix
 	FROM graph_cluster_node n
 	WHERE ` + clustersql.NodeVisible("n", "$1") + `
 	GROUP BY n.cluster_id
@@ -548,17 +554,5 @@ func LogGraphOverviewAccess(ctx context.Context, pool *pgxpool.Pool, apiKeyID st
 	if err != nil {
 		return fmt.Errorf("store: overview access metadata: %w", err)
 	}
-	var keyID any // NULL-safe: empty key id must not break the uuid cast
-	if apiKeyID != "" {
-		keyID = apiKeyID
-	}
-	if _, err := pool.Exec(ctx,
-		`INSERT INTO context_access_log (api_key_id, block_id, action, metadata, principal_id)
-		 VALUES ($1::uuid, NULL, 'graph-overview', $2::jsonb,
-		         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))`,
-		keyID, meta,
-	); err != nil {
-		return fmt.Errorf("store: log graph overview access: %w", err)
-	}
-	return nil
+	return bookGraphRead(ctx, pool, apiKeyID, "graph-overview", meta)
 }

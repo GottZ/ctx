@@ -58,21 +58,34 @@ import (
 // backend was invisible to it (§C2). TenantID stays empty on purpose: in the
 // query handler it only switches on block grants (and the per-tenant dispatch
 // cap), and every other chat tool reads scope-only without grants — a set
-// TenantID would make ctx_query see more than ctx_search/ctx_get.
+// TenantID would make ctx_query see more than ctx_search/ctx_get. The floor
+// rows of the key's tenant bind the query all the same: they are asked of the
+// key itself, which stays in the context beside the injected one (askingKey).
+//
+// The query goes out at the level of its text (chat.QueryRunner), and at no
+// less than pool.default_query_sensitivity, the level of a question that names
+// none: a sensitivity in the body replaces that default, up or down.
 type chatQueryRunner struct {
 	handler http.Handler // queryHandler.HandleQuery, scheduler-wrapped
+	cfg     ConfigStore  // the default level of a question; nil (unit tests): none
 }
 
-func (q *chatQueryRunner) RunQuery(ctx context.Context, scope string, readScopes []string, query string, limit int) (chat.QueryResult, error) {
+func (q *chatQueryRunner) RunQuery(ctx context.Context, scope string, readScopes []string, level backends.Sensitivity, query string, limit int) (chat.QueryResult, error) {
 	apiKeyID := ""
-	if ar := AuthResultFromContext(ctx); ar != nil {
+	if ar := askingKey(ctx); ar != nil {
 		apiKeyID = ar.ApiKeyID
+		ctx = context.WithValue(ctx, askingKeyKey, ar)
 	}
 	injected := &auth.AuthResult{ApiKeyID: apiKeyID, HomeScope: scope, ReadScopes: readScopes, IsValid: true}
 	ctx = context.WithValue(ctx, authResultKey, injected)
 
+	levels := []backends.Sensitivity{level}
+	if q.cfg != nil {
+		levels = append(levels, q.cfg.SnapshotForRequest(ctx).Pool.DefaultQuerySensitivity)
+	}
 	body, _ := json.Marshal(map[string]any{
 		"query": query, "limit": limit, "synthesize": false, "include_content": true,
+		"sensitivity": backends.MaxSensitivity(levels...),
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/api/query", io.NopCloser(bytes.NewReader(body)))
 	if err != nil {
@@ -164,7 +177,7 @@ func NewChatHandler(pool *pgxpool.Pool, cfg ConfigStore, backendPool *backends.P
 		pool:        pool,
 		cfg:         cfg,
 		provider:    provider,
-		queryRunner: &chatQueryRunner{handler: queryHandler},
+		queryRunner: &chatQueryRunner{handler: queryHandler, cfg: cfg},
 		blocktypes:  blocktypes,
 		admitter:    admitter,
 		inflight:    map[string]int{},
@@ -185,7 +198,7 @@ func (h *ChatHandler) turnExecutor(ctx context.Context, cfg *config.Config) *cha
 		set = h.blocktypes.SnapshotForRequest(ctx)
 	}
 	return chat.NewExecutor(h.pool, h.queryRunner, cfg.WebChat.ToolResultMaxChars).WithStage(h.stageRunner).
-		WithSearchTypes(set, cfg.Search.LeaveOutNeverRanked).WithFloor(h.toolFloor(cfg))
+		WithSearchTypes(set, cfg.Search.LeaveOutNeverRanked).WithSearchWorkMemMax(cfg.Search.WorkMemMaxKB()).WithFloor(h.toolFloor(cfg))
 }
 
 // toolFloor is the floor of the blocks a tool result carries (issue #750):
@@ -344,6 +357,7 @@ func (h *ChatHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		HistoryBudgetChars: wc.HistoryBudgetChars,
 		LLMTimeout:         wc.LLMTimeout,
 		Timezone:           tzName(cfg.Query.Timezone),
+		WindowFallback:     cfg.Pool.ExternalNumCtxFallback,
 	}
 	exec := h.turnExecutor(r.Context(), cfg)
 	engine := chat.NewEngine(h.pool, h.provider, exec, engineCfg, h.admitter)
@@ -469,8 +483,9 @@ func (h *ChatHandler) HandleListSessions(w http.ResponseWriter, r *http.Request)
 }
 
 // HandleGetSession returns one session + its messages (full tool-result
-// contents). Gated by read_scopes ⊆ caller (§3.1) → 404 on miss. Pagination is
-// additive: ?after_seq=N&limit=M (default = all).
+// contents) and the floor check of the whole history (floorChecker). Gated by
+// read_scopes ⊆ caller (§3.1) → 404 on miss. Pagination is additive:
+// ?after_seq=N&limit=M (default = all).
 func (h *ChatHandler) HandleGetSession(w http.ResponseWriter, r *http.Request) {
 	ar := AuthResultFromContext(r.Context())
 	if ar == nil || !ar.IsValid {
@@ -491,12 +506,41 @@ func (h *ChatHandler) HandleGetSession(w http.ResponseWriter, r *http.Request) {
 	afterSeq := atoiDefault(r.URL.Query().Get("after_seq"), 0)
 	limit := atoiDefault(r.URL.Query().Get("limit"), 0)
 	msgs, err := store.ListMessages(r.Context(), h.pool, sess.ID, afterSeq, limit)
+	checker, route := h.floorChecker(r.Context(), sess)
+	all := msgs
+	if err == nil && (afterSeq > 0 || limit > 0) {
+		// A page: the rest of the history is read only where one of its
+		// results can be below the floor (issue #750), so that a page costs
+		// its own size and not the session's.
+		all = nil
+		if checker.MayBeBelow(r.Context(), sess.ReadScopes, route) {
+			all, err = store.ListMessages(r.Context(), h.pool, sess.ID, 0, 0)
+		}
+	}
 	if err != nil {
 		logRequestError(r.Context(), "chat: list messages", "error", err, "request_id", RequestIDFromContext(r.Context()))
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "internal error"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "session": viewOf(*sess), "messages": messageViewsOf(msgs)})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "session": viewOf(*sess), "messages": messageViewsOf(msgs),
+		"floor_check": checker.CheckFloor(r.Context(), all, sess.ReadScopes, route)})
+}
+
+// floorChecker is what reads a session's stored tool results against today's
+// floor (issue #750, chat.FloorCheck) for the status line of the web chat, and
+// the level it reads them for: the next turn sends the history at max(request, session high-water mark),
+// the request's level being pool.default_query_sensitivity, the one a turn
+// without a sensitivity takes (HandleStream); the floor is the one a new
+// tool result of that turn is raised to (toolFloor).
+func (h *ChatHandler) floorChecker(ctx context.Context, sess *store.ChatSession) (*chat.Executor, backends.Sensitivity) {
+	route := sess.MaxSensitivity
+	var floor chat.FloorFunc
+	if h.cfg != nil {
+		cfg := h.cfg.SnapshotForRequest(ctx)
+		route = backends.MaxSensitivity(route, cfg.Pool.DefaultQuerySensitivity)
+		floor = h.toolFloor(cfg)
+	}
+	return chat.NewExecutor(h.pool, nil, 0).WithFloor(floor), route
 }
 
 // HandleDeleteSession hard-deletes a session (messages cascade) within the

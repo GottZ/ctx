@@ -5,9 +5,7 @@ package events
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -22,8 +20,8 @@ import (
 // TestArchivePipelineDistillNamesEveryBlockItsInputsHold (#716 round 2, the
 // class sweep of P6; the bot's "additional comment" on distill_extract.go):
 // a distill call's inputs are its whole group of items, so that the builder
-// renders the prompt again; the prompt budget can leave a block's items out
-// of every rendering. The row names every block whose text its inputs hold,
+// renders the prompt again; an item shorter than one quote is left out of
+// every rendering. The row names every block whose text its inputs hold,
 // not only the shown ones: a hard delete of a left-out block takes the row,
 // which holds that block's text. The llmlog row stays the egress trace and
 // names the shown blocks.
@@ -32,13 +30,11 @@ func TestArchivePipelineDistillNamesEveryBlockItsInputsHold(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ids := arcEVDistillBlocks(t, pool, 4)
 
-	// Four items of about 12 000 runes each against the 24 000 of
-	// promptguard.BudgetDistill: Assemble keeps the first, cuts the second
-	// and drops the last two (the last part goes first). V24 keeps a group of
-	// prose inside the budget (5 × 4 000 by default fits); a real group gets
-	// here when its rows grow as their marker tokens are neutralised, and this
-	// source hands one out directly.
-	long := strings.Repeat(a8Body, 12000/len([]rune(a8Body))+1)
+	// One item of prose and three shorter than one quote
+	// (derived.MinQuoteRunes), which distill.min_row_runes lets in at 1. The
+	// prompt budget leaves no item out any more: the group is sized to it
+	// (distillGroupSize, #745).
+	texts := []string{a8Body, "kurz 1", "kurz 2", "kurz 3"}
 	served := false
 	src := &fakeDistillSource{
 		sessions: []distillsource.Ref{{Session: dfRoot, Watermark: 100}},
@@ -52,7 +48,7 @@ func TestArchivePipelineDistillNamesEveryBlockItsInputsHold(t *testing.T) {
 			items := make([]distillsource.Item, 0, len(ids))
 			for i, id := range ids {
 				items = append(items, distillsource.Item{
-					Text:        fmt.Sprintf("[%d] %s", i, long),
+					Text:        texts[i],
 					Attrs:       []promptguard.Attr{{Name: "block", Value: id}, {Name: "chunk", Value: "1"}},
 					Origin:      distillsource.Origin{BlockID: id, ChunkIndex: 1, Role: "user"},
 					Sensitivity: backends.SensCredentials,
@@ -66,7 +62,9 @@ func TestArchivePipelineDistillNamesEveryBlockItsInputsHold(t *testing.T) {
 		a, _ := a8AnswerFromPrompt(a8Request{System: sys, User: usr})
 		return a
 	})
-	s := a8Scheduler(pool, a8Config(), src, a8Pool(be.srv.URL))
+	cfg := a8Config()
+	cfg.Distill.MinRowRunes = 1
+	s := a8Scheduler(pool, cfg, src, a8Pool(be.srv.URL))
 	rec := arcEVRecorder(t, pool, arcEVPolicy(distillPipeline, backends.SensCredentials, store.DefaultTenantID))
 
 	s.distillOnce(ctx, dfNoDemand)
@@ -90,7 +88,7 @@ func TestArchivePipelineDistillNamesEveryBlockItsInputsHold(t *testing.T) {
 	}
 	shown := map[string]bool{}
 	for _, body := range append([]string{distillSystemPrompt}, variantBodies()...) {
-		_, _, sh, _, err := distillBuildPromptWith(in.Items, body, a.nonces[0])
+		_, _, sh, _, err := distillBuildPromptWith(in.Items, body, a.nonces[0], in.Budget)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,7 +97,7 @@ func TestArchivePipelineDistillNamesEveryBlockItsInputsHold(t *testing.T) {
 		}
 	}
 	if len(shown) == len(ids) {
-		t.Fatalf("premise: every rendering shows all %d blocks; the budget left none out", len(ids))
+		t.Fatalf("premise: every rendering shows all %d blocks; none was left out", len(ids))
 	}
 	if !slices.Equal(arcEVSorted(a.blockIDs), arcEVSorted(held)) {
 		t.Errorf("block_ids %v, want every block the inputs hold %v (shown: %v)", a.blockIDs, held, shown)

@@ -24,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 // requestKeyWriters runs writers of the key key in flight, until stop is
@@ -40,7 +41,7 @@ type requestKeyWriters struct {
 
 func (w *requestKeyWriters) start(t *testing.T, f *p547Fixture, key string, scopes []string, stop <-chan struct{}) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	ar, err := auth.Authenticate(ctx, f.pool, key)
 	if err != nil || !ar.IsValid {
 		t.Fatalf("authenticate before the delete: %+v, %v", ar, err)
@@ -103,13 +104,13 @@ func (w *requestKeyWriters) start(t *testing.T, f *p547Fixture, key string, scop
 // ErrRequestKeyGone.
 func TestTenantPruneBesideRequestsInFlight(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
 	// 10 runs in the suite; the evidence run of issue #555 took 50
 	// (CTX_P555_RUNS=50).
 	runs, seed := envInt("CTX_P555_RUNS", 10), envInt("CTX_P555_SEED", 300)
 	var written, refused int64
 	var took time.Duration
 	for run := range runs {
+		ctx := testdb.HangGuard(t)
 		tenantID, scopes, key := pruneWritersTenant(t, f, fmt.Sprintf("rk%02d", run), 3)
 		pruneWritersSeed(t, f, scopes, seed)
 		stop := make(chan struct{})
@@ -170,12 +171,11 @@ func envInt(name string, def int) int {
 //     requests of the same key).
 func TestRequestKeyHoldLockPairs(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
 	// 20 rounds per pair in the suite (the first pair takes about 5 s a
 	// round); the evidence run of issue #555 took 200 (CTX_P555_PAIR_ROUNDS=200).
 	rounds := envInt("CTX_P555_PAIR_ROUNDS", 20)
 	deadlock := func(err error) bool { return err != nil && pgxdb.SerializationConflict(err) }
-	authed := func(t *testing.T, key string) (context.Context, string) {
+	authed := func(ctx context.Context, t *testing.T, key string) (context.Context, string) {
 		ar, err := auth.Authenticate(ctx, f.pool, key)
 		if err != nil || !ar.IsValid {
 			t.Fatalf("authenticate: %v", err)
@@ -198,13 +198,14 @@ func TestRequestKeyHoldLockPairs(t *testing.T) {
 		var refusals int64
 		var longest time.Duration
 		for r := range rounds {
+			ctx := testdb.HangGuard(t)
 			tenantID, scopes, key1 := pruneWritersTenant(t, f, fmt.Sprintf("kp%03d", r), 2)
 			_, key2, err := store.CreateApiKey(ctx, f.pool, "second key", scopes[0], scopes, tenantID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			c1, id1 := authed(t, key1)
-			c2, id2 := authed(t, key2)
+			c1, id1 := authed(ctx, t, key1)
+			c2, id2 := authed(ctx, t, key2)
 			target := f.block(t, scopes[0], "kp seed a")
 			f.block(t, scopes[1], "kp seed b")
 			same0 := f.block(t, scopes[0], "kp same 0")
@@ -298,8 +299,9 @@ func TestRequestKeyHoldLockPairs(t *testing.T) {
 	})
 
 	t.Run("writer × AssignTenantScope", func(t *testing.T) {
+		ctx := testdb.HangGuard(t)
 		tenantID, scopes, key := pruneWritersTenant(t, f, "ka", 1)
-		c, id := authed(t, key)
+		c, id := authed(ctx, t, key)
 		for r := range rounds {
 			eb, ea := both(func() error {
 				_, err := store.UpsertBlocks(c, f.pool, []store.BatchUpsert{
@@ -317,8 +319,9 @@ func TestRequestKeyHoldLockPairs(t *testing.T) {
 	})
 
 	t.Run("block batch × scope move", func(t *testing.T) {
+		ctx := testdb.HangGuard(t)
 		_, scopes, key := pruneWritersTenant(t, f, "km", 2)
-		c, id := authed(t, key)
+		c, id := authed(ctx, t, key)
 		mover := f.block(t, scopes[0], "km moved")
 		for r := range rounds {
 			to := scopes[(r+1)%2]

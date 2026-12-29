@@ -1,6 +1,8 @@
 package schemacontract
 
 import (
+	"maps"
+	"slices"
 	"testing"
 )
 
@@ -16,6 +18,7 @@ func snapshotOf(m Manifest) LiveSnapshot {
 		Extensions:  map[string]LiveExtension{},
 		Tables:      m.Tables,
 		Indexes:     m.Indexes,
+		Constraints: m.Constraints,
 		Functions:   m.Functions,
 		Triggers:    m.Triggers,
 		Rules:       m.Rules,
@@ -319,6 +322,47 @@ func TestDiff_ExtensionAboveMinimum_NoDrift(t *testing.T) {
 	}
 }
 
+// TestUndeclaredExtensions: an installed extension of no manifest is a note with
+// its version, whatever else stands; a declared one at or above its minimum and
+// the companion its vendor's image creates are none. No drift comes of either.
+func TestUndeclaredExtensions(t *testing.T) {
+	m := Embedded()
+	live := snapshotOf(m)
+	live.Extensions["timescaledb_toolkit"] = LiveExtension{Version: "1.26.0"}
+	if notes := notesOf(m, live); notes != nil {
+		t.Errorf("declared extensions and the companion: notes %+v, want none", notes)
+	}
+	for name := range m.Extensions {
+		live.Extensions[name] = LiveExtension{Version: "99.1-dev"} // after ALTER EXTENSION UPDATE
+	}
+	if notes := notesOf(m, live); notes != nil {
+		t.Errorf("declared extensions updated: notes %+v, want none", notes)
+	}
+
+	// Enough of them that the order of a map does not pass for the sorted one.
+	var want []Note
+	for _, ext := range [][2]string{
+		{"amcheck", "1.5"}, {"btree_gin", "1.3"}, {"dblink", "1.2"}, {"pageinspect", "1.13"},
+		{"pg_buffercache", "1.6"}, {"pg_stat_statements", "1.12"}, {"unaccent", "1.1"},
+	} {
+		live.Extensions[ext[0]] = LiveExtension{Version: ext[1]}
+		want = append(want, Note{Class: ClassUndeclaredExtension, Object: "extension:" + ext[0], Detail: "version " + ext[1] + " installed, not declared by ctx"})
+	}
+	if notes := notesOf(m, live); !slices.Equal(notes, want) {
+		t.Errorf("notes = %+v, want %+v", notes, want)
+	}
+	if drifts := Diff(m, live); len(drifts) != 0 {
+		t.Errorf("an undeclared extension is a drift: %+v", drifts)
+	}
+
+	// Without its parent a companion is an extension like any other.
+	m.Extensions = maps.Clone(m.Extensions) // Embedded shares its maps
+	delete(m.Extensions, "timescaledb")
+	if notes := notesOf(m, live); !slices.ContainsFunc(notes, func(n Note) bool { return n.Object == "extension:timescaledb_toolkit" }) {
+		t.Errorf("notes = %+v, want timescaledb_toolkit named where timescaledb is not declared", notes)
+	}
+}
+
 func TestCompareVersions(t *testing.T) {
 	cases := []struct {
 		a, b string
@@ -397,5 +441,14 @@ func TestDiff_RestoreHashIsTheDeclaredDefinition(t *testing.T) {
 		Triggers: map[string]TriggerSpec{"t.trg_a": {DefHash: "built"}, "t.trg_b": {DefHash: ""}}}
 	if drifts := Diff(m, live); len(drifts) != 2 {
 		t.Errorf("an empty live hash against an object without restore_hash: drifts %+v, want 2", drifts)
+	}
+}
+
+// TestDiff_ConstraintsOfAMissingTable: a table that is gone is one finding, not
+// one for each of its constraints beside it.
+func TestDiff_ConstraintsOfAMissingTable(t *testing.T) {
+	m := Manifest{Tables: map[string]TableSpec{"a": {}}, Constraints: map[string]ConstraintSpec{"a.a_check": {DefHash: "x"}}}
+	if drifts := Diff(m, LiveSnapshot{}); len(drifts) != 1 || drifts[0].Object != "table:a" {
+		t.Errorf("drifts %+v, want the table alone", drifts)
 	}
 }

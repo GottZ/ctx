@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"weak"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -382,5 +384,31 @@ func TestNULGuardScansABodyThatEndsInAnError(t *testing.T) {
 	_, _, got, ran := nulGuardServe(t, guard, http.MethodPost, "/api/store", cut(body))
 	if !ran || string(got) != body {
 		t.Errorf("a truncated body without a NUL: ran=%v, the handler read %q, want it as it came", ran, got)
+	}
+}
+
+// TestReplayedBodyDropsWhatWasRead (second review of #553): the guard reads a
+// body into chunks and hands them on; a chunk the handler has read is free
+// while the rest is still being read. A 64 MB body whose chunks stayed would
+// be held twice, by the guard and by the handler that keeps what it read.
+func TestReplayedBodyDropsWhatWasRead(t *testing.T) {
+	body, held := func() (*replayBody, weak.Pointer[byte]) {
+		first := make([]byte, 1<<20)
+		return &replayBody{chunks: [][]byte{first, []byte("the rest")}, rest: http.NoBody}, weak.Make(&first[0])
+	}()
+	if _, err := io.ReadFull(body, make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		runtime.GC()
+		if held.Value() == nil {
+			break
+		}
+	}
+	if held.Value() != nil {
+		t.Error("the first chunk is still held after it was read")
+	}
+	if rest, err := io.ReadAll(body); err != nil || string(rest) != "the rest" {
+		t.Errorf("the rest of the body: %q, %v", rest, err)
 	}
 }

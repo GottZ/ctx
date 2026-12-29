@@ -1,0 +1,31 @@
+# Holdout of the bare month (issue #487), j-not-bare: a year, a day, a place in the month, a span, an edge, a habit; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+j-001	2026-11-22	G	Was war im März 2024?	NONE | W:2024-03-01..2024-03-31	NIL
+j-002	2026-11-22	G	What happened in December 2025?	NONE | W:2025-12-01..2025-12-31	NIL
+j-003	2026-11-22	G	Was war im März letzten Jahres?	NONE | W:2025-03-01..2025-03-31	NIL
+j-004	2026-11-22	G	What broke in June last year?	NONE | W:2025-06-01..2025-06-30	NIL
+j-005	2026-11-22	G	Was haben wir letztes Jahr im August gemacht?	NONE | W:2025-08-01..2025-08-31	NIL
+j-006	2026-11-22	G	Was war im Mai vor zwei Jahren?	NONE | W:2024-05-01..2024-05-31	NIL
+j-007	2026-11-22	G	Was war Ende März?	NONE | W:2026-03-22..2026-03-31 | D:2026-03-31	NIL
+j-008	2026-11-22	G	Was lief Anfang April?	NONE | D:2026-04-01 | W:2026-04-01..2026-04-10	NIL
+j-009	2026-11-22	G	was geschah Mitte Mai	NONE | D:2026-05-15	NIL
+j-010	2026-11-22	G	What happened at the end of March?	NONE | D:2026-03-31	NIL
+j-011	2026-11-22	G	Was war am 15. März?	NONE | D:2026-03-15	NIL
+j-012	2026-11-22	G	What happened on May 1st?	NONE | D:2026-05-01	NIL
+j-013	2026-11-22	G	Was war im März 24?	NONE | W:2024-03-01..2024-03-31	NIL
+j-014	2026-11-22	G	Was passiert jedes Jahr im Dezember?	NONE	NIL
+j-015	2026-11-22	G	Was läuft immer im Januar?	NONE	NIL
+j-016	2026-11-22	G	What do we do every March?	NONE	NIL
+j-017	2026-11-22	G	Was hat sich seit dem Umbau im März geändert?	NONE	NIL
+j-018	2026-11-22	G	Was kam nach dem Release im Mai?	NONE	NIL
+j-019	2026-11-22	G	What changed since the outage in June?	NONE	NIL
+j-020	2026-11-22	G	Was lief vor dem Umzug im April?	NONE	NIL
+j-021	2026-11-22	G	What did we do after the freeze in August?	NONE	NIL
+j-022	2026-11-22	G	Was muss vor März erledigt sein?	NONE	NIL
+j-023	2026-11-22	G	Wie lief es im Dezember bis Januar?	NONE	W:2026-11-22..2027-01-31
+j-024	2026-11-22	G	Was hat sich von März auf April geändert?	NONE	NIL
+j-025	2026-11-22	G	Wann verschieben wir den Umzug auf Februar?	NONE	NIL
+j-026	2026-11-22	G	Is it a March or an April issue?	NONE	NIL
+j-027	2026-11-22	G	Was steht im August/September an?	NONE	NIL
+j-028	2026-11-22	G	What were March's numbers?	NONE | W:2026-03-01..2026-03-31	NIL

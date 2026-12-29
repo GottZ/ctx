@@ -67,7 +67,14 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 // was never visible against. No production caller needs this — main.go's
 // boot path and every other test keep calling RunMigrations.
 func RunMigrationsUpTo(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error {
-	return runMigrations(ctx, pool, migrations.FS, maxVersion, migrationLockWait)
+	if err := runMigrations(ctx, pool, migrations.FS, maxVersion, migrationLockWait); err != nil {
+		return err
+	}
+	// An index too many costs its writes, not the start; the daemon tries again.
+	if _, err := dropRetired(ctx, pool, maxVersion); err != nil {
+		slog.Warn("not dropped by this start", "error", err)
+	}
+	return nil
 }
 
 // The migration lock (issue #398). Several ctxd instances on one database
@@ -259,13 +266,48 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, maxVersi
 			continue
 		}
 		if err != nil {
-			return err
+			return nameLongTitles(ctx, pool, err)
 		}
 
 		slog.Info("migration applied", "version", m.version, "file", m.filename)
 	}
 
 	return nil
+}
+
+// longTitlesNamed is how many blocks nameLongTitles names; it counts the others.
+const longTitlesNamed = 10
+
+// nameLongTitles adds to err the live blocks with a title over MaxTitleBytes when
+// err is a block's entry too long for an index (54000 on context_blocks): the
+// error names the index and the place of a row version, and nobody finds a block
+// by that (issue #536). Their titles have to be shortened by hand: no start gets
+// past them. Any other err is returned as it is.
+func nameLongTitles(ctx context.Context, q pgxdb.Querier, err error) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "54000" || pgErr.TableName != "context_blocks" {
+		return err
+	}
+	rows, qerr := q.Query(ctx, `SELECT id::text, scope, octet_length(title), count(*) OVER () FROM context_blocks
+		 WHERE NOT is_archived AND octet_length(title) > $1 ORDER BY octet_length(title) DESC, id LIMIT $2`, MaxTitleBytes, longTitlesNamed)
+	if qerr != nil {
+		return fmt.Errorf("%w (looking for the block: %w)", err, qerr)
+	}
+	var id, scope string
+	var size, all int
+	var named []string
+	if _, qerr := pgx.ForEachRow(rows, []any{&id, &scope, &size, &all}, func() error {
+		named = append(named, fmt.Sprintf("%s in scope %s (%d bytes)", id, scope, size))
+		return nil
+	}); qerr != nil {
+		return fmt.Errorf("%w (looking for the block: %w)", err, qerr)
+	}
+	if len(named) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: the title of a block is too long for the index. Blocks with a title over %d bytes: %d (%s). "+
+		"Shorten theirs (UPDATE context_blocks SET title = left(title, 500) WHERE id = '<id>') and start again",
+		err, MaxTitleBytes, all, strings.Join(named, ", "))
 }
 
 // ensureMigrationsTable creates the tracking table. CREATE TABLE IF NOT EXISTS

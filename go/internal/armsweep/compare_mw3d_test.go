@@ -711,6 +711,16 @@ func TestCompareRefusesDivergingGUCs(t *testing.T) {
 		}
 	})
 
+	// Issue #694: the stamp names where a depth was set. A store that moves the
+	// same depth from the database to query.ef_search searches as before.
+	t.Run("hnsw.ef_search, one depth set in two places", func(t *testing.T) {
+		in := newCampaign(t, dumpOpts{}, dumpOpts{}).input()
+		in.Cond.Stamp.EfSearch = "40 (query.ef_search)"
+		if _, err := armsweep.Compare(in); err != nil {
+			t.Fatalf("Compare refused one depth against itself: %v", err)
+		}
+	})
+
 	t.Run("hnsw.max_scan_tuples", func(t *testing.T) {
 		c := newCampaign(t, dumpOpts{scanTuples: intp(40000)}, dumpOpts{})
 		_, err := armsweep.Compare(c.input())

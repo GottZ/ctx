@@ -154,8 +154,12 @@ type epProbe struct {
 	jitAtCheck  []string // jit in the transaction at each check
 	efAtCommit  string
 	jitAtCommit string
-	libAtBegin  int // rows of pg_settings for hnsw.ef_search right after BEGIN
-	t           *testing.T
+	// gin_fuzzy_search_limit at each statement of the second candidate
+	// source and before the commit (issue #783).
+	ginLimitAtSource []string
+	ginLimitAtCommit string
+	libAtBegin       int // rows of pg_settings for hnsw.ef_search right after BEGIN
+	t                *testing.T
 }
 
 const epHNSWBlocksSQL = `SELECT pg_stat_get_xact_blocks_fetched('idx_embedding_hnsw'::regclass)`
@@ -181,10 +185,24 @@ type epProbeTx struct {
 }
 
 func (tx *epProbeTx) Commit(ctx context.Context) error {
-	if err := tx.Tx.QueryRow(ctx, `SELECT current_setting('hnsw.ef_search'), current_setting('jit')`).Scan(&tx.p.efAtCommit, &tx.p.jitAtCommit); err != nil {
+	if err := tx.Tx.QueryRow(ctx, `SELECT current_setting('hnsw.ef_search'), current_setting('jit'), current_setting('gin_fuzzy_search_limit')`).
+		Scan(&tx.p.efAtCommit, &tx.p.jitAtCommit, &tx.p.ginLimitAtCommit); err != nil {
 		tx.p.t.Fatalf("probe commit: %v", err)
 	}
 	return tx.Tx.Commit(ctx)
+}
+
+// Query notes the sample size the second candidate source runs with and
+// passes every statement through.
+func (tx *epProbeTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if strings.Contains(sql, "ctx_guard_keys(") {
+		var limit string
+		if err := tx.Tx.QueryRow(ctx, `SELECT current_setting('gin_fuzzy_search_limit')`).Scan(&limit); err != nil {
+			tx.p.t.Fatalf("probe gin_fuzzy_search_limit: %v", err)
+		}
+		tx.p.ginLimitAtSource = append(tx.p.ginLimitAtSource, limit)
+	}
+	return tx.Tx.Query(ctx, sql, args...)
 }
 
 // QueryRow measures checkBlock's statement (the one that selects

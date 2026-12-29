@@ -250,8 +250,8 @@ Was liegt am Montag an?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Was ist für Montag geplant?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Was haben wir am Montag vor?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Was habe ich am Freitag vor?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
-Was erwartet uns im März?	nil
-Was steht im Mai an?	nil
+Was erwartet uns im März?	nil	fixed	["im märz|2027-03-01..2027-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was steht im Mai an?	nil	fixed	["im mai|2027-05-01..2027-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was gilt ab Montag?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Was ist am Wochenende los?	["am Wochenende|2026-11-28..2026-11-29|future"] weekday=1.00
 Was passiert am Montag?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
@@ -285,16 +285,16 @@ Was heißt das für Freitag?	["Freitag|2026-11-27..|future"] linear=0.60,weekday
 Was gehört am Montag dazu?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Was brauchen wir am Freitag?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
 Was fehlt am Montag?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
-Was ändert sich im Juni?	nil
+Was ändert sich im Juni?	nil	fixed	["im juni|2027-06-01..2027-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was Neues am Montag?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Was los am Freitag?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
 Was war am Montag?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was gab es am Freitag?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Was lief am Dienstag?	["Dienstag|2026-11-17..|past"] linear=0.60,weekday=0.40
-Was geschah im Mai?	nil
-Was passierte im Juni?	nil
-Was lief im Februar?	nil
-Was war im März?	nil
+Was geschah im Mai?	nil	fixed	["im mai|2026-05-01..2026-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was passierte im Juni?	nil	fixed	["im juni|2026-06-01..2026-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was lief im Februar?	nil	fixed	["im februar|2026-02-01..2026-02-28|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was war im März?	nil	fixed	["im märz|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was ist am Montag passiert?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was haben wir am Montag besprochen?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was haben wir am Montag im Meeting besprochen?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
@@ -307,7 +307,7 @@ Was wurde am Montag entschieden?	["Montag|2026-11-16..|past"] linear=0.60,weekda
 Was wurde am Montag beschlossen?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was wurde am Freitag deployed?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Was hat sich am Montag verändert?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
-Was hat sich im März geändert?	nil
+Was hat sich im März geändert?	nil	fixed	["im märz|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was hatten wir am Montag vereinbart?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was machten wir am Freitag?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Was sagten sie am Montag?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
@@ -318,7 +318,7 @@ Was ist am Wochenende kaputtgegangen?	["am Wochenende|2026-11-21..2026-11-22|pas
 Was ist am Montag schiefgelaufen?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was wurde am Montag gelöscht?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was ist am Freitag erschienen?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
-Was haben wir im Mai veröffentlicht?	nil
+Was haben wir im Mai veröffentlicht?	nil	fixed	["im mai|2026-05-01..2026-05-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was hat Damien am Montag gesagt?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Was hat GottZ am Freitag gefixt?	["Freitag|2026-11-20..|past"] linear=0.60,weekday=0.40
 Was hat sich seit Montag getan?	["seit montag getan?|2026-11-16..2026-11-22|range"] linear=0.80,month=0.20
@@ -470,7 +470,7 @@ Was steht von Montag bis Freitag an?	["von montag bis freitag an?|2026-11-23..20
 Was lief von Montag bis Freitag?	["von montag bis freitag?|2026-11-16..2026-11-20|range"] linear=0.60,weekday=0.40
 Was ist von Freitag bis Montag geplant?	["von freitag bis montag geplant?|2026-11-27..2026-11-30|range"] linear=0.60,weekday=0.40
 Was haben wir von Freitag bis Montag gemacht?	["von freitag bis montag gemacht?|2026-11-13..2026-11-16|range"] linear=0.60,weekday=0.40
-Was steht im Mai an, und was im Juni?	nil
+Was steht im Mai an, und was im Juni?	nil	fixed	["im mai|2027-05-01..2027-05-31|range","im juni|2027-06-01..2027-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was ist am Montag und was am Dienstag?	["Montag|2026-11-23..|future","Dienstag|2026-11-24..|future"] linear=0.60,weekday=0.40
 Hey, was ist am Montag?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Ok, was steht am Freitag an?	["Freitag|2026-11-27..|future"] linear=0.60,weekday=0.40
@@ -486,9 +486,9 @@ Was ich wissen will: was ist am Montag?	["Montag|2026-11-23..|future"] linear=0.
 Weißt du noch, was wir am Montag besprochen haben?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Weißt du, was wir am Montag besprechen?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Wann ist der nächste Release, was steht am Montag an?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
-Was ist im Juni?	nil
-Was ist im Dezember geplant?	nil
-Was kommt im Januar?	nil
-Was gilt im März?	nil
-Was haben wir im Juni vor?	nil
-Was hatten wir im Juni vor?	nil
+Was ist im Juni?	nil	fixed	["im juni|2027-06-01..2027-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was ist im Dezember geplant?	nil	fixed	["im dezember|2026-12-01..2026-12-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was kommt im Januar?	nil	fixed	["im januar|2027-01-01..2027-01-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was gilt im März?	nil	fixed	["im märz|2027-03-01..2027-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was haben wir im Juni vor?	nil	fixed	["im juni|2027-06-01..2027-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was hatten wir im Juni vor?	nil	fixed	["im juni|2026-06-01..2026-06-30|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)

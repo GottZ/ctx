@@ -1,6 +1,10 @@
 <script lang="ts" module>
-  /** Trigger summary: 'all' when every option is on, else 'on/total'. */
-  export function summarize(on: number, total: number): string {
+  /**
+   * Trigger summary: 'all' when every option is on, else 'on/total'. With
+   * `none` an empty selection is the unfiltered state and reads that word.
+   */
+  export function summarize(on: number, total: number, none?: string): string {
+    if (none !== undefined) return on === 0 ? none : `${on}/${total}`
     return total > 0 && on >= total ? 'all' : `${on}/${total}`
   }
 </script>
@@ -21,6 +25,7 @@
     onall,
     onnone,
     ononly,
+    none,
     option,
   }: {
     label: string
@@ -34,6 +39,9 @@
     onnone?: () => void
     /** Per-row "only" isolation — omit to hide the buttons. */
     ononly?: (opt: string) => void
+    /** What the trigger reads while nothing is checked — for a filter whose
+     *  empty selection means "not filtered"; omit when unchecked = hidden. */
+    none?: string
     /** Row label content (swatches etc.); defaults to the option text. */
     option?: Snippet<[string]>
   } = $props()
@@ -43,7 +51,7 @@
   let triggerEl = $state<HTMLButtonElement>()
 
   const onCount = $derived(options.filter((o) => checked(o)).length)
-  const filtered = $derived(onCount < options.length)
+  const filtered = $derived(none === undefined ? onCount < options.length : onCount > 0)
 
   function onDocPointerdown(e: PointerEvent): void {
     if (open && rootEl && !rootEl.contains(e.target as Node)) open = false
@@ -74,7 +82,7 @@
     onclick={() => (open = !open)}
   >
     <span class="lbl">{label}</span>
-    <span class="sum">{summarize(onCount, options.length)}</span>
+    <span class="sum">{summarize(onCount, options.length, none)}</span>
     <span class="caret" aria-hidden="true">▾</span>
   </button>
 

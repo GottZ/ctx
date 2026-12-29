@@ -12,7 +12,8 @@
 // per-scope local sequence stamped as a "#L<seq>" title prefix so the partial
 // unique index uq_context_category_title_scope (005) can never 23505 two issues
 // of the same human title. The local sequence lives in metadata.local_seq
-// (allocated under a per-scope pg_advisory_xact_lock) — NOT in a counter column:
+// (allocated under a per-scope pg_advisory_xact_lock, written by ctx alone:
+// issueCtxKeys) — NOT in a counter column:
 // the context_forge_repos.local_seq counter of design §3.5 belongs to the forge
 // wave I-F/M080, which does not ship here, and this wave adds no table/column.
 //
@@ -26,11 +27,14 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/derived"
@@ -61,6 +65,10 @@ var (
 	ErrIssueScope = errors.New("store: issue scope not writable")
 	// ErrIssueBody — the body exceeds the persistence cap.
 	ErrIssueBody = errors.New("store: issue body exceeds cap")
+	// ErrIssueTitle — the title of an issue, or the author a comment's title is
+	// built with, is longer than MaxTagBytes. The unique index on the title
+	// refused it once the row was written, a server fault to the caller.
+	ErrIssueTitle = fmt.Errorf("store: title or author exceeds %d bytes", MaxTagBytes)
 	// ErrCommentParentRequired — a comment write carried no parent (a comment is
 	// a required-parent block; creating one orphaned is the §9.1a orphan case).
 	ErrCommentParentRequired = errors.New("store: comment requires a parent issue")
@@ -83,7 +91,27 @@ var (
 	// guard-resolve both answer 403. Client-creatable and client-unremovable is
 	// a class this store must not have.
 	ErrReservedMetadata = errors.New("store: 'provenance' is the derived layer's metadata key — not client-writable")
+	// ErrIssueMilestone — the write would set, change or remove the milestone
+	// of an issue (metadata.milestone, issue #508). The pull writes it and the
+	// push never sends it: a local milestone was accepted, recorded as the
+	// base by the next push and undone by the next remote edit, without a
+	// conflict. A write that leaves the milestone as it is passes, so a caller
+	// may send back the document it read.
+	ErrIssueMilestone = errors.New("store: an issue's milestone comes from the forge — a local write cannot set, change or remove it")
 )
+
+// milestoneChangedCol is the RETURNING column by which every local write that
+// can reach an issue's metadata answers ErrIssueMilestone: true when the
+// written row is an issue and its milestone is not the one it had (old/new in
+// RETURNING, PostgreSQL 18; old is NULL for a new row, whose milestone was
+// none). An absent key, null and the empty string are one, no milestone; any
+// other value is compared as JSON, so 5 is not "5" (the projection reads
+// strings alone and would see none). The write has happened when it answers
+// true, so its caller ends the transaction with the error.
+// PullCreateIssueBlock and PullUpdateIssueBlock, the forge's writers, do not
+// read it.
+const milestoneChangedCol = `('` + IssueTypeName + `' IN (COALESCE(old.type_name, new.type_name), new.type_name)
+	AND COALESCE(NULLIF(old.metadata->'milestone', 'null'), '""') <> COALESCE(NULLIF(new.metadata->'milestone', 'null'), '""'))`
 
 // rejectReservedMetadata is the one guard behind ErrReservedMetadata, sharing
 // its predicate with the handler gate through derived.HasProvenance.
@@ -122,7 +150,7 @@ type IssueFields struct {
 
 // IssueUpdate is the by-id PATCH shape (nil = leave unchanged). Title is the new
 // HUMAN title; the "#L<seq>" prefix is preserved. Metadata is JSONB-merged onto
-// the existing metadata (so local_seq/forge fields survive a partial update).
+// the existing metadata, without ctx's own keys (issueCtxKeys).
 type IssueUpdate struct {
 	Title    *string
 	Content  *string
@@ -131,12 +159,50 @@ type IssueUpdate struct {
 	Status   *string
 }
 
+// checkCaps refuses an update whose body, title or tags are over their caps.
+func (u IssueUpdate) checkCaps() error {
+	switch {
+	case u.Content != nil && len(*u.Content) > maxIssueBodyBytes:
+		return ErrIssueBody
+	case u.Title != nil && len(*u.Title) > MaxTagBytes:
+		return ErrIssueTitle
+	case TagOverCap(u.Tags):
+		return ErrTagOverCap
+	}
+	return nil
+}
+
+// bounded is what the update writes into the tags and the metadata of its row,
+// over arguments it appends to args. The metadata is merged, without the
+// guard's keys (issue #238) and without issueCtxKeys, so the row, an issue or
+// a comment, keeps its own.
+func (u IssueUpdate) bounded(args []any) (boundedWrite, []any) {
+	var w boundedWrite
+	if u.Tags != nil {
+		args = append(args, u.Tags)
+		w.tags = fmt.Sprintf("$%d::text[]", len(args))
+	}
+	if u.Metadata != nil {
+		args = append(args, stripIssueKeys(stripGuardKeys(u.Metadata)))
+		w.metadata = fmt.Sprintf("context_blocks.metadata || $%d::jsonb", len(args))
+	}
+	return w, args
+}
+
+// commentAuthorDefault is the author of a comment that names none.
+const commentAuthorDefault = "anon"
+
 // CommentFields carries the fields of a comment create. There is deliberately
 // NO scope field: the comment ALWAYS inherits the parent issue's scope (§5.2).
 type CommentFields struct {
 	Author   string
 	Content  string
 	Metadata map[string]any
+	// ForgeCommentID is the forge's id of a comment the pull brings, noted in
+	// the metadata with Truncated, whether Content is the start of a longer
+	// body; 0 for a local one.
+	ForgeCommentID int64
+	Truncated      bool
 }
 
 // scopeIn reports whether scope is in the allowed set.
@@ -149,23 +215,64 @@ func scopeIn(scope string, allowed []string) bool {
 	return false
 }
 
-// nextLocalSeq allocates the next per-scope (issues) or per-parent (comments)
-// local sequence under a pg_advisory_xact_lock, serialising concurrent creates
-// so two writers never pick the same number. The lock is transaction-scoped
-// (released at commit/rollback). It reads MAX(metadata.local_seq) over the
-// relevant rows INCLUDING archived ones — numbers are monotone, never reused.
-func nextLocalSeq(ctx context.Context, tx pgx.Tx, lockKey, whereClause string, whereArg any) (int, error) {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
-		return 0, fmt.Errorf("issue seq: advisory lock: %w", err)
+// maxLocalSeq is the highest number that counts: PostgreSQL's largest integer,
+// the type the numbers were counted in before their key was ctx's
+// (issueCtxKeys). ctx gave none above it, so one that is there, or one that is
+// no whole number from 1 up, is what a caller wrote then.
+const maxLocalSeq = math.MaxInt32
+
+// numbering is one sequence of numbers: a scope's issues or an issue's comments.
+type numbering struct {
+	lock            string // the name of its advisory lock
+	where           string // its rows, with $1 = arg
+	arg             any
+	category, scope string // of the block that takes the number
+	title           func(seq int) string
+}
+
+// nextLocalSeq allocates the next number of n and the title that carries it,
+// under a pg_advisory_xact_lock, serialising concurrent creates so two writers
+// never pick the same number. The lock is transaction-scoped (released at
+// commit/rollback). The number follows the highest metadata.local_seq over the
+// relevant rows, INCLUDING archived ones, without what ctx never gave
+// (maxLocalSeq).
+//
+// It is the first of that run whose title no active block has: any write may
+// store a block under category issue or comment, and two issues share a number
+// after one was moved here from another scope. Where the run has no room, the
+// highest number standing at the top, the next lower gap gives it.
+func nextLocalSeq(ctx context.Context, tx pgx.Tx, n numbering) (seq int, title string, err error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, n.lock); err != nil {
+		return 0, "", fmt.Errorf("issue seq: advisory lock: %w", err)
 	}
-	var seq int
-	q := fmt.Sprintf(`SELECT COALESCE(MAX((metadata->>'local_seq')::int), 0) + 1
-	     FROM context_blocks
-	     WHERE %s AND jsonb_typeof(metadata->'local_seq') = 'number'`, whereClause)
-	if err := tx.QueryRow(ctx, q, whereArg).Scan(&seq); err != nil {
-		return 0, fmt.Errorf("issue seq: max: %w", err)
+	// The CASE keeps the cast from a value that is no number; OFFSET 0 has it
+	// evaluated once per row, not once per condition on v.
+	numbers := fmt.Sprintf(`SELECT v FROM (
+		SELECT CASE WHEN jsonb_typeof(metadata->'`+localSeqKey+`') = 'number' THEN (metadata->'`+localSeqKey+`')::numeric END AS v
+		  FROM context_blocks WHERE %s OFFSET 0) AS stored
+		 WHERE v BETWEEN 1 AND %d AND v = trunc(v)`, n.where, maxLocalSeq)
+	first, last := 0, maxLocalSeq // the numbers of the run
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(v), 0)::bigint + 1 FROM (`+numbers+`) AS given`, n.arg).Scan(&first); err != nil {
+		return 0, "", fmt.Errorf("issue seq: max: %w", err)
 	}
-	return seq, nil
+	for {
+		for seq := first; seq <= last; seq++ {
+			title := n.title(seq)
+			var taken bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_blocks
+				WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`)`, n.category, title, n.scope).Scan(&taken); err != nil {
+				return 0, "", fmt.Errorf("issue seq: title: %w", err)
+			}
+			if !taken {
+				return seq, title, nil
+			}
+		}
+		if err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT v::bigint + 1, COALESCE(after::bigint - 1, %d)
+			  FROM (SELECT v, lead(v) OVER (ORDER BY v) AS after FROM (SELECT 0 AS v UNION ALL `+numbers+`) AS given) AS run
+			 WHERE v < $2 AND (after IS NULL OR after > v + 1) ORDER BY v DESC LIMIT 1`, maxLocalSeq), n.arg, first-1).Scan(&first, &last); err != nil {
+			return 0, "", fmt.Errorf("issue seq: no number is free: %w", err)
+		}
+	}
 }
 
 // issueCols is the shared RETURNING/SELECT projection for issue rows: the
@@ -229,43 +336,57 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if len(f.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
 	}
+	if len(f.Title) > MaxTagBytes {
+		return nil, ErrIssueTitle
+	}
 	if TagOverCap(f.Tags) {
 		return nil, ErrTagOverCap
 	}
 	// The request's key, the first lock of the caller's transaction (issue
 	// #555, holdRequestKey; issueTx and the forge's apply open it for this).
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, f.Scope); err != nil {
 		return nil, err
 	}
-	seq, err := nextLocalSeq(ctx, tx, "ctx-issue-seq:"+f.Scope,
-		"scope = $1 AND type_name = '"+IssueTypeName+"'", f.Scope)
+	seq, title, err := nextLocalSeq(ctx, tx, numbering{
+		lock: "ctx-issue-seq:" + f.Scope, where: "scope = $1 AND type_name = '" + IssueTypeName + "'", arg: f.Scope,
+		category: IssueTypeName, scope: f.Scope,
+		title: func(seq int) string { return fmt.Sprintf("#L%d %s", seq, f.Title) },
+	})
 	if err != nil {
 		return nil, err
 	}
-	meta := stripGuardKeys(f.Metadata) // the guard's keys are not the caller's (issue #238)
+	meta := stripIssueKeys(stripGuardKeys(f.Metadata)) // not the caller's (issueCtxKeys, issue #238)
 	if meta == nil {
 		meta = map[string]any{}
 	}
-	meta["local_seq"] = seq
+	meta[localSeqKey] = seq
 	tags := f.Tags
 	if tags == nil {
 		tags = []string{}
 	}
-	title := fmt.Sprintf("#L%d %s", seq, f.Title)
+	if err := blockBoundsOf(ctx).check(blockSizes{}, sizesOf(tags, meta)); err != nil {
+		return nil, err
+	}
 	var status any
 	if f.Status != "" {
 		status = f.Status
 	}
+	times := temporalExtraction(f.Content)
 	row := tx.QueryRow(ctx, `
 		INSERT INTO context_blocks
-		  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status)
-		VALUES ($1, $2, $3, $4, $5, $6, '`+IssueTypeName+`', 'manual', $7)
-		RETURNING `+issueScanCols,
-		IssueTypeName, tags, title, f.Content, meta, f.Scope, status)
-	b, err := scanIssue(row)
+		  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status, content_times)
+		VALUES ($1, $2, $3, $4, $5, $6, '`+IssueTypeName+`', 'manual', $7, $8::timestamptz[])
+		RETURNING `+issueScanCols+`, `+milestoneChangedCol,
+		IssueTypeName, tags, title, f.Content, meta, f.Scope, status, times)
+	var milestone bool
+	b, err := scanIssue(row, &milestone)
 	if err != nil {
 		return nil, fmt.Errorf("store: insert issue: %w", blockIdentityTaken(err))
 	}
+	if milestone {
+		return nil, ErrIssueMilestone
+	}
+	b.handDates(f.Content, times)
 	return b, nil
 }
 
@@ -287,6 +408,9 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	if len(f.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
 	}
+	if len(f.Author) > MaxTagBytes {
+		return nil, ErrIssueTitle
+	}
 	// Resolve the parent scope + title prefix + local_seq under FOR SHARE (the
 	// scope must not change between here and the child insert/PutBlockParent).
 	var parentScope, parentTitle string
@@ -303,37 +427,46 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 		return nil, ErrLinkScopeViolation
 	}
 
-	seq, err := nextLocalSeq(ctx, tx, "ctx-comment-seq:"+parentID,
-		"parent_id = $1::uuid AND type_name = '"+CommentTypeName+"'", parentID)
-	if err != nil {
-		return nil, err
-	}
 	author := strings.TrimSpace(f.Author)
 	if author == "" {
-		author = "anon"
+		author = commentAuthorDefault
 	}
 	prefix := parentTitle
 	if m := issuePrefixRe.FindStringSubmatch(parentTitle); m != nil {
 		prefix = m[1]
 	}
-	meta := stripGuardKeys(f.Metadata) // the guard's keys are not the caller's (issue #238)
+	seq, title, err := nextLocalSeq(ctx, tx, numbering{
+		lock: "ctx-comment-seq:" + parentID, where: "parent_id = $1::uuid AND type_name = '" + CommentTypeName + "'", arg: parentID,
+		category: CommentTypeName, scope: parentScope,
+		title: func(seq int) string { return fmt.Sprintf("%s.cL%d %s", prefix, seq, author) },
+	})
+	if err != nil {
+		return nil, err
+	}
+	meta := stripIssueKeys(stripGuardKeys(f.Metadata)) // not the caller's (issueCtxKeys, issue #238)
 	if meta == nil {
 		meta = map[string]any{}
 	}
-	meta["local_seq"] = seq
+	meta[localSeqKey] = seq
+	if f.ForgeCommentID != 0 {
+		meta[forgeCommentIDKey], meta[ForgeTruncated] = f.ForgeCommentID, f.Truncated
+	}
 	if _, ok := meta["author"]; !ok {
 		meta["author"] = author
 	}
-	title := fmt.Sprintf("%s.cL%d %s", prefix, seq, author)
+	if err := blockBoundsOf(ctx).check(blockSizes{}, sizesOf(nil, meta)); err != nil {
+		return nil, err
+	}
 
 	// Insert the comment in the PARENT's scope (never the request scope), then
 	// set parent_id via PutBlockParent (re-validates the invariant, §5.2).
+	times := temporalExtraction(f.Content)
 	row := tx.QueryRow(ctx, `
 		INSERT INTO context_blocks
-		  (category, tags, title, content, metadata, scope, type_name, type_source)
-		VALUES ($1, '{}', $2, $3, $4, $5, '`+CommentTypeName+`', 'manual')
+		  (category, tags, title, content, metadata, scope, type_name, type_source, content_times)
+		VALUES ($1, '{}', $2, $3, $4, $5, '`+CommentTypeName+`', 'manual', $6::timestamptz[])
 		RETURNING `+issueScanCols,
-		CommentTypeName, title, f.Content, meta, parentScope)
+		CommentTypeName, title, f.Content, meta, parentScope, times)
 	b, err := scanIssue(row)
 	if err != nil {
 		return nil, fmt.Errorf("store: insert comment: %w", blockIdentityTaken(err))
@@ -341,6 +474,7 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	if err := PutBlockParent(ctx, tx, b.ID, parentID, writableScopes); err != nil {
 		return nil, err // ErrLinkScopeViolation on any scope/existence breach
 	}
+	b.handDates(f.Content, times)
 	return b, nil
 }
 
@@ -438,18 +572,24 @@ func ListIssues(ctx context.Context, pool *pgxpool.Pool, q IssueListQuery) ([]Wo
 // the state set is type config) so an invalid transition yields a blocktype
 // error the handler maps to 422. The block must be writable (scope ∈
 // writableScopes) — a foreign/absent id ⇒ ErrIssueNotFound (no oracle). Title
-// keeps its "#L<seq>" prefix; metadata is JSONB-merged (local_seq survives);
+// keeps its "#L<seq>" prefix; metadata is JSONB-merged (issueCtxKeys survive);
 // a title or content that now differs from the stored one invalidates the
 // vector (InvalidateEmbeddingTx: it stays searchable, marked stale, until the
 // scheduler re-embeds the block) — one sent unchanged does not (issue #236).
 // A title change onto the identity of an archived derivative writes nothing
-// and returns ErrProvenanceProtected (guardIdentityMove).
+// and returns ErrProvenanceProtected (guardIdentityMove); so does a change of
+// an issue's milestone, with ErrIssueMilestone.
 func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, set *blocktype.Set, writableScopes []string) (*Block, error) {
 	// I7/S3b, ahead of the lookup: this is the one client-supplied metadata map
 	// in the tree that is MERGED (`metadata = metadata || $n::jsonb`) rather
 	// than replaced, so the key would survive on a row it was never written to.
 	if err := rejectReservedMetadata(u.Metadata); err != nil {
 		return nil, err
+	}
+	// Before the lookup locks the row, as UpdateBlock's writers do.
+	var times []time.Time
+	if u.Content != nil {
+		times = temporalExtraction(*u.Content)
 	}
 	var typeName, curStatus, curTitle, scope string
 	// The type restriction is part of the lookup, exactly as in GetIssue
@@ -482,43 +622,14 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 	if !scopeIn(scope, writableScopes) {
 		return nil, ErrIssueNotFound // uniform no-oracle: not writable = not found
 	}
-	if u.Content != nil && len(*u.Content) > maxIssueBodyBytes {
-		return nil, ErrIssueBody
-	}
-	if TagOverCap(u.Tags) {
-		return nil, ErrTagOverCap
+	if err := u.checkCaps(); err != nil {
+		return nil, err
 	}
 
-	set2 := setClauseBuilder{}
-	if u.Status != nil && *u.Status != curStatus {
-		if set == nil {
-			return nil, fmt.Errorf("store: update issue: type registry not available for transition check")
-		}
-		if err := set.ValidateTransition(typeName, curStatus, *u.Status); err != nil {
-			return nil, err // blocktype sentinel → handler 422
-		}
-		set2.bind("workflow_status = %s", *u.Status)
+	set2, err := issueUpdateSet(u, set, typeName, curStatus, curTitle, times)
+	if err != nil {
+		return nil, err
 	}
-	if u.Title != nil {
-		prefix := ""
-		if m := issueTitlePrefixRe.FindStringSubmatch(curTitle); m != nil {
-			prefix = m[1] + " "
-		}
-		set2.bind("title = %s", prefix+*u.Title)
-	}
-	if u.Content != nil {
-		set2.bind("content = %s", *u.Content)
-	}
-	if u.Tags != nil {
-		set2.bind("tags = %s", u.Tags)
-	}
-	if u.Metadata != nil {
-		set2.bind("metadata = metadata || %s::jsonb", stripGuardKeys(u.Metadata)) // issue #238
-	}
-	if len(set2.clauses) == 0 {
-		return nil, fmt.Errorf("store: update issue: no fields to update")
-	}
-	set2.addLiteral("updated_at = now()")
 
 	// The RETURNING redacts against writableScopes, the set the lookup above
 	// already checked — a subset of the caller's read scopes, so the
@@ -538,13 +649,21 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		movedCol = ", " + identityMovedCol
 		extra = append(extra, &moved)
 	}
-	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d RETURNING %s, %s%s`,
-		strings.Join(set2.clauses, ", "), idIdx, issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, movedCol)
+	bounds := blockBoundsOf(ctx) // issue #569
+	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d%s RETURNING %s, %s, %s%s`,
+		strings.Join(set2.clauses, ", "), idIdx, bounds.fitsSQL(set2.bounded), issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, milestoneChangedCol, movedCol)
 	set2.args = append(set2.args, id, writableScopes)
-	var textChanged bool
-	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged}, extra...)...)
+	var textChanged, milestone bool
+	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged, &milestone}, extra...)...)
+	if errors.Is(err, pgx.ErrNoRows) { // the lookup holds the row: only the bounds are left to refuse it
+		w, args := u.bounded([]any{id})
+		err = cmp.Or(bounds.refusal(ctx, tx, w, `id = $1`, args...), err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("store: update issue: %w", blockIdentityTaken(err))
+	}
+	if milestone {
+		return nil, ErrIssueMilestone
 	}
 	if moved {
 		if err := guardIdentityMove(ctx, tx, b); err != nil {
@@ -557,7 +676,52 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		}
 		dropInvalidatedMarks(b)
 	}
+	if u.Content != nil {
+		b.handDates(*u.Content, times)
+	}
 	return b, nil
+}
+
+// issueUpdateSet is the SET list of UpdateIssueBlock: u's fields over an issue
+// or comment of typeName that stands at curStatus and carries curTitle; times
+// are the dates of the content it sends.
+func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curTitle string, times []time.Time) (setClauseBuilder, error) {
+	set2 := setClauseBuilder{}
+	if u.Status != nil && *u.Status != curStatus {
+		if set == nil {
+			return set2, fmt.Errorf("store: update issue: type registry not available for transition check")
+		}
+		if err := set.ValidateTransition(typeName, curStatus, *u.Status); err != nil {
+			return set2, err // blocktype sentinel → handler 422
+		}
+		set2.bind("workflow_status = %s", *u.Status)
+	}
+	var textChanged []string
+	if u.Title != nil {
+		prefix := ""
+		if m := issueTitlePrefixRe.FindStringSubmatch(curTitle); m != nil {
+			prefix = m[1] + " "
+		}
+		set2.bind("title = %s", prefix+*u.Title)
+		textChanged = append(textChanged, fmt.Sprintf("title IS DISTINCT FROM $%d", len(set2.args)))
+	}
+	if u.Content != nil {
+		set2.bind("content = %s", *u.Content)
+		textChanged = append(textChanged, fmt.Sprintf("content IS DISTINCT FROM $%d", len(set2.args)))
+		set2.bind("content_times = %s::timestamptz[]", times)
+	}
+	set2.bounded, set2.args = u.bounded(set2.args)
+	if u.Tags != nil {
+		set2.addLiteral("tags = " + set2.bounded.tags)
+	}
+	if u.Metadata != nil {
+		set2.addLiteral("metadata = " + endedTextMarksSQL(set2.bounded.metadata, textChanged))
+	}
+	if len(set2.clauses) == 0 {
+		return set2, fmt.Errorf("store: update issue: no fields to update")
+	}
+	set2.addLiteral("updated_at = now()")
+	return set2, nil
 }
 
 // setClauseBuilder assembles a parametrised SET list for the dynamic issue
@@ -566,6 +730,7 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 type setClauseBuilder struct {
 	clauses []string
 	args    []any
+	bounded boundedWrite // what the clauses write into the tags and the metadata
 }
 
 func (b *setClauseBuilder) bind(tmpl string, arg any) {

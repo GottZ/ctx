@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/goldset"
 )
 
@@ -31,11 +32,26 @@ type slicesOpts struct {
 	maxGold     int
 }
 
-// job is one candidate: a rendered prompt plus the case it becomes if the
-// answer survives the filter.
+// job is one candidate: a rendered prompt, the blocks it shows, plus the case
+// it becomes if the answer survives the filter.
 type job struct {
 	prompt string
+	shows  []string
 	proto  goldset.Case
+}
+
+// generate is runGeneration on the levels of the blocks the jobs show
+// (common.levels).
+func (c *common) generate(ctx context.Context, client *goldset.ChatClient, slice string, jobs []job, o slicesOpts) (cases []goldset.Case, calls, shape, redaction int, err error) {
+	var ids []string
+	for i := range jobs {
+		ids = append(ids, jobs[i].shows...)
+	}
+	levels, _, err := c.levels(ctx, ids)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	return runGeneration(ctx, client, slice, jobs, levels, o.concurrency, o.n)
 }
 
 // runGeneration is the shared LLM phase. Order is restored after the parallel
@@ -44,8 +60,17 @@ type job struct {
 // endpoint is production serving.
 //
 // A refused redirect stops it (refusalStop) and is its error: it is the
-// configuration of the -backend row, which every call meets alike (#459).
-func runGeneration(ctx context.Context, client *goldset.ChatClient, slice string, jobs []job, conc, want int) (cases []goldset.Case, calls, shape, redaction int, err error) {
+// configuration of the -backend row, which every call meets alike (#459). A
+// job that shows a block above the backend's trust ends it before the first
+// call.
+func runGeneration(ctx context.Context, client *goldset.ChatClient, slice string, jobs []job, levels goldset.Levels, conc, want int) (cases []goldset.Case, calls, shape, redaction int, err error) {
+	of := make([]backends.Sensitivity, len(jobs))
+	for i := range jobs {
+		of[i] = levels.Of(jobs[i].shows...)
+	}
+	if err := client.Admit(of...); err != nil {
+		return nil, 0, 0, 0, err
+	}
 	ctx, stop := newRefusalStop(ctx)
 	defer stop.cancel()
 	if conc > maxConcurrency {
@@ -71,7 +96,7 @@ func runGeneration(ctx context.Context, client *goldset.ChatClient, slice string
 					continue // drain: the run ends with the refusal
 				}
 				j := jobs[i]
-				ans, err := client.Ask(ctx, systemFor(slice), j.prompt, 160, 0.3)
+				ans, err := client.Ask(ctx, of[i], systemFor(slice), j.prompt, 160, 0.3)
 				if stop.record(err) {
 					continue
 				}
@@ -316,7 +341,7 @@ func cmdSess(c *common, o slicesOpts, spanLen int) error {
 			construction++
 			continue
 		}
-		jobs = append(jobs, job{prompt: goldset.SessPrompt(w), proto: goldset.Case{
+		jobs = append(jobs, job{prompt: goldset.SessPrompt(w), shows: []string{w.DigestID}, proto: goldset.Case{
 			Slice: goldset.SliceSess, GoldIDs: gold, Origin: "session-window",
 			PoolRef: w.PoolRef(), SourceTitle: w.Label,
 		}})
@@ -327,7 +352,7 @@ func cmdSess(c *common, o slicesOpts, spanLen int) error {
 		return nil
 	}
 	start := time.Now()
-	cases, calls, shape, redaction, err := runGeneration(ctx, p.client, goldset.SliceSess, jobs, o.concurrency, o.n)
+	cases, calls, shape, redaction, err := c.generate(ctx, p.client, goldset.SliceSess, jobs, o)
 	if err != nil {
 		return err
 	}
@@ -355,7 +380,7 @@ func cmdMH(c *common, o slicesOpts) error {
 	construction := len(drawn) - len(links)
 	jobs := make([]job, 0, len(links))
 	for _, l := range links {
-		jobs = append(jobs, job{prompt: goldset.MHPrompt(l), proto: goldset.Case{
+		jobs = append(jobs, job{prompt: goldset.MHPrompt(l), shows: []string{l.Source.ID, l.Target.ID}, proto: goldset.Case{
 			Slice: goldset.SliceMH, GoldIDs: l.GoldIDs(), Origin: "dream-bridge",
 			PoolRef: l.PoolRef(),
 		}})
@@ -366,7 +391,7 @@ func cmdMH(c *common, o slicesOpts) error {
 		return nil
 	}
 	start := time.Now()
-	cases, calls, shape, redaction, err := runGeneration(ctx, p.client, goldset.SliceMH, jobs, o.concurrency, o.n)
+	cases, calls, shape, redaction, err := c.generate(ctx, p.client, goldset.SliceMH, jobs, o)
 	if err != nil {
 		return err
 	}
@@ -394,7 +419,7 @@ func cmdGlob(c *common, o slicesOpts, minBlocks, sampleTitles int) error {
 	}
 	jobs := make([]job, 0, len(pools))
 	for _, pool := range pools {
-		jobs = append(jobs, job{prompt: goldset.GlobPrompt(pool, goldset.GlobAspects[0]), proto: goldset.Case{
+		jobs = append(jobs, job{prompt: goldset.GlobPrompt(pool, goldset.GlobAspects[0]), shows: pool.ShownIDs, proto: goldset.Case{
 			Slice: goldset.SliceGlob, Origin: "tag-aggregate",
 			PoolRef: pool.Ref, SourceTitle: pool.Label,
 		}})
@@ -404,7 +429,7 @@ func cmdGlob(c *common, o slicesOpts, minBlocks, sampleTitles int) error {
 		return nil
 	}
 	start := time.Now()
-	cases, calls, shape, redaction, err := runGeneration(ctx, p.client, goldset.SliceGlob, jobs, o.concurrency, o.n)
+	cases, calls, shape, redaction, err := c.generate(ctx, p.client, goldset.SliceGlob, jobs, o)
 	if err != nil {
 		return err
 	}
@@ -440,7 +465,7 @@ func cmdGlobKonstr(c *common, o slicesOpts, minMembers, sampleTitles int) error 
 		// with the SAME gold, which is a formulation variation and is declared
 		// as one.
 		for _, aspect := range goldset.GlobAspects {
-			jobs = append(jobs, job{prompt: goldset.GlobPrompt(pool, aspect), proto: goldset.Case{
+			jobs = append(jobs, job{prompt: goldset.GlobPrompt(pool, aspect), shows: pool.ShownIDs, proto: goldset.Case{
 				Slice: goldset.SliceGlobKonstr, GoldIDs: pool.GoldIDs, Origin: "cluster-aggregate",
 				PoolRef: pool.Ref, SourceTitle: pool.Label,
 			}})
@@ -452,7 +477,7 @@ func cmdGlobKonstr(c *common, o slicesOpts, minMembers, sampleTitles int) error 
 		return nil
 	}
 	start := time.Now()
-	cases, calls, shape, redaction, err := runGeneration(ctx, p.client, goldset.SliceGlobKonstr, jobs, o.concurrency, o.n)
+	cases, calls, shape, redaction, err := c.generate(ctx, p.client, goldset.SliceGlobKonstr, jobs, o)
 	if err != nil {
 		return err
 	}

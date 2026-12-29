@@ -41,8 +41,9 @@ const (
 	// and does not import store).
 	AuditViaGateway AuditVia = "gateway"
 	// ViaCutover: the stamps the first switch of a re-embed cutover puts on
-	// the settings rows of a cosine-scale key (events.bindFirstSwitch, issue
-	// #651 point 8): the value stays, the audit row says what wrote it.
+	// the settings rows of a cosine-scale key and on the type rows with a
+	// guard threshold (events.bindFirstSwitch, issue #651 point 8): the value
+	// stays, the audit row (action "stamp") says what wrote it.
 	ViaCutover AuditVia = "cutover"
 )
 

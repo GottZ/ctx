@@ -260,7 +260,7 @@ func (s *Scheduler) embedMigrationCycle(ctx context.Context, router *dream.Route
 	if err := floor(ctx, router, cfg); err != nil {
 		return false, err
 	}
-	// The rows that supply the vectors, checked against the stored ones
+	// The rows that supply the vectors, checked against the migration's space
 	// (embed_migrate_rows.go).
 	if msg, ok := s.checkMigrationRows(ctx, router, mig); !ok {
 		s.pauseMigrationModelGuard(ctx, mig, msg)
@@ -648,9 +648,9 @@ func (s *Scheduler) ensureMigrationPendingIndex(ctx context.Context, id string) 
 // migrationUnswapped reports whether migration id exists and has not been
 // confirmed (status neither done nor rolled_back): the embedding_next pair
 // and the runtime indexes are still those of this migration. A pause or an
-// abort after the cycle read the row is not checked here — the arm's writes
-// stay where they were before (the _next pair of the migration); only the
-// swap moves the columns under the cycle.
+// abort after the cycle read the row is not checked here — only the swap moves
+// the columns under the cycle; a round that stores looks for an abort before
+// its commit (migrationOpenAtCommit).
 func migrationUnswapped(ctx context.Context, db pgxdb.Rower, id string) (bool, error) {
 	var unswapped bool
 	if err := db.QueryRow(ctx,

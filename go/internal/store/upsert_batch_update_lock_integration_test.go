@@ -75,9 +75,19 @@ func ublBatch(items []store.BatchUpsert) ublParty {
 
 func ublUpdate(id string, data store.UpdateBlockData, scopes []string) ublParty {
 	return func(ctx context.Context, pool *pgxpool.Pool) error {
-		_, _, err := store.UpdateBlock(ctx, pool, id, data, scopes)
-		return err
+		return ublSingle(ctx, pool, id, data, scopes)
 	}
+}
+
+// ublSingle is one UpdateBlock. A block it does not find it answers with no
+// block and no error (the surfaces turn that into their 404), which is a
+// refusal here, not a write.
+func ublSingle(ctx context.Context, pool *pgxpool.Pool, id string, data store.UpdateBlockData, scopes []string) error {
+	b, _, err := store.UpdateBlock(ctx, pool, id, data, scopes)
+	if err == nil && b == nil {
+		return store.ErrBlockNotFound
+	}
+	return err
 }
 
 func ublDelete(id string, scopes []string) ublParty {
@@ -142,9 +152,12 @@ func ublOpen(t *testing.T, gate pgx.Tx) {
 // party waits for (a scope lock, holding no row), not only that it waits.
 func ublWaitOn(t *testing.T, pool *pgxpool.Pool, name, want string) {
 	t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); ; {
+	deadline := time.Now().Add(20 * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline.Add(time.Second))
+	defer cancel()
+	for {
 		var event string
-		err := pool.QueryRow(context.Background(),
+		err := pool.QueryRow(ctx,
 			`SELECT COALESCE(wait_event, '') FROM pg_stat_activity
 			  WHERE application_name = $1 AND datname = current_database() AND wait_event_type = 'Lock'`, name).Scan(&event)
 		switch {
@@ -642,7 +655,7 @@ func (tr *ublTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Tra
 		return ctx
 	}
 	var event string
-	if err := tr.monitor.QueryRow(context.Background(),
+	if err := tr.monitor.QueryRow(ctx, // the round's: a monitor that hangs ends with it
 		`SELECT COALESCE(max(wait_event), '') FROM pg_stat_activity
 		  WHERE application_name = $1 AND datname = current_database() AND wait_event_type = 'Lock'`, tr.other).Scan(&event); err != nil {
 		return ctx
@@ -713,7 +726,7 @@ func ublTwoUpdates(rd ublRound, who string, head bool, ids ...string) ublParty {
 	}
 	return func(ctx context.Context, pool *pgxpool.Pool) error {
 		for _, id := range ids {
-			if _, _, err := store.UpdateBlock(ctx, pool, id, store.UpdateBlockData{Content: ubuPtr(content(id))}, rd.ws); err != nil {
+			if err := ublSingle(ctx, pool, id, store.UpdateBlockData{Content: ubuPtr(content(id))}, rd.ws); err != nil {
 				return err
 			}
 		}

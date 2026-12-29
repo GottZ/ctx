@@ -3055,7 +3055,7 @@ function createPolicyUI(deps) {
         return h(K.ListRow, { key: k, title: h('span', { id: 'dsp-op-' + k + '-label' }, textOf(k, 'label')), description: textOf(k, 'help'),
           action: h(TextInput, { value: v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)), disabled: ro || typeof v === 'object',
             'aria-labelledby': 'dsp-op-' + k + '-label',
-            onChange: function (e) { setKey(k, typeof v === 'number' && /^-?[0-9]+$/.test(e.target.value) ? Number(e.target.value) : e.target.value) } }),
+            onChange: function (e) { setKey(k, (info.kind === 'int' || typeof v === 'number') && /^-?[0-9]+$/.test(e.target.value) ? Number(e.target.value) : e.target.value) } }),
           below: errors[k] ? h('p', { style: S.error }, '✕ ' + errors[k]) : null })
       }),
       h(K.ListRow, {

@@ -215,3 +215,42 @@ func TestDigestGrantWindow_LookupErrorFailsClosed(t *testing.T) {
 	}
 	s5AssertNoForeign(t, "topic map", topic)
 }
+
+// TestDigestReportsTheMapItWrote (#525): the route tells who is wired
+// (the scheduler, OnMapWritten) which topic map a request wrote and over which
+// window, the clamped one the map was read over; a request that wrote none
+// reports none.
+func TestDigestReportsTheMapItWrote(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ar := s5Seed(t, pool)
+	ctx := context.Background()
+	reg := blocktype.NewRegistry()
+	bctx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	reg.Boot(bctx, pool)
+
+	for _, mode := range []string{"full", "off"} {
+		cfg := wdDigestConfig()
+		cfg.Digest.Mode = mode
+		h := NewDigestHandler(pool, reg, staticConfigStore{cfg: cfg})
+		var reported []string
+		h.OnMapWritten(func(id string, window []string) { reported = append([]string{id}, window...) })
+		req := httptest.NewRequest(http.MethodPost, "/api/digest", strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		h.HandleDigest(rec, req.WithContext(context.WithValue(req.Context(), authResultKey, ar)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("digest.mode=%s: POST /api/digest = %d: %s", mode, rec.Code, rec.Body.String())
+		}
+		var want []string
+		if mode == "full" {
+			var id string
+			if err := pool.QueryRow(ctx, `SELECT id::text FROM context_blocks WHERE title = $1`, "topic-map-"+s5HomeScope).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			want = []string{id, s5HomeScope}
+		}
+		if !slices.Equal(reported, want) {
+			t.Errorf("digest.mode=%s reported %q, want %q (id, then the window)", mode, reported, want)
+		}
+	}
+}

@@ -105,7 +105,10 @@ func TestStreamEndedMarksTheCopyWhole(t *testing.T) {
 // of it has returned from the connection and not been copied yet stopped
 // reading there — the row holds exactly the bytes copied before the close,
 // with that count, and the read still hands the caller its bytes: the
-// stream itself is not touched.
+// stream itself is not touched. The body's lock is free at that point (a
+// read that held it from before it waited on the connection would keep the
+// close waiting for as long as the read waits); a held one fails the test
+// here, before the close that would wait for it.
 func TestCloseDuringARead(t *testing.T) {
 	tap := &fakeTap{}
 	withTap(t, tap)
@@ -126,7 +129,13 @@ func TestCloseDuringARead(t *testing.T) {
 		t.Fatalf("first read %q, %v", buf[:n], err)
 	}
 	closed := make(chan struct{})
+	body := resp.Body.(*tapBody)
 	hook := func() {
+		if !body.mu.TryLock() {
+			t.Error("the read holds the body's lock before its copy: a close would wait for the read")
+			return
+		}
+		body.mu.Unlock()
 		go func() {
 			_ = resp.Body.Close()
 			close(closed)
@@ -147,10 +156,11 @@ func TestCloseDuringARead(t *testing.T) {
 	}
 }
 
-// TestCloseEndsAWaitingRead (#680 layer 2): the body's lock is not held
-// while a read waits on the connection — a close from another goroutine
+// TestCloseEndsAWaitingRead (#680 layer 2): a close from another goroutine
 // ends a read that waits for bytes that do not come, and the row says what
-// was read before.
+// was read before. That holds because the close closes the connection before
+// it takes the body's lock; whether the waiting read holds that lock does not
+// show here (TestCloseDuringARead).
 func TestCloseEndsAWaitingRead(t *testing.T) {
 	tap := &fakeTap{}
 	withTap(t, tap)

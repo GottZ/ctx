@@ -318,7 +318,7 @@ func derivedSweepContains(ids []string, id string) bool {
 
 func derivedSweepPick(t *testing.T, pool *pgxpool.Pool, scope string) []string {
 	t.Helper()
-	blocks, err := store.PickClassifyCandidates(context.Background(), pool, scope, "", 500)
+	blocks, err := store.PickClassifyCandidates(context.Background(), pool, scope, store.ClassifyCursor{}, 500)
 	if err != nil {
 		t.Fatalf("pick classify candidates: %v", err)
 	}

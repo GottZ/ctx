@@ -13,6 +13,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -30,11 +31,11 @@ func TestDistillRowNamesTheBlocksItsSentPromptCarried(t *testing.T) {
 		t.Skip("integration test")
 	}
 	items, dropped := dvDroppingItems(t)
-	_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	_, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs, promptguard.BudgetDistill)
 	variantIDs := builds["source-language"].shown.blockIDs
 	pick := map[string]string{promptDistill.ID: "source-language"}
 
@@ -51,7 +52,7 @@ func TestDistillRowNamesTheBlocksItsSentPromptCarried(t *testing.T) {
 		s := &Scheduler{pool: pool, backendPool: bpool, distillBreak: &distillBreaker{}, dispatcher: d}
 		res := &distillExtractResult{rejects: map[string]int{}, g3: map[string]int{}}
 		tick := distillTick{opts: distillCallOpts{numPredict: 1536, timeout: 5 * time.Second, breakerFailures: 3, breakerCooldown: time.Minute}}
-		s.distillOneCall(context.Background(), tick, items, res, &distillRuneMeter{})
+		s.distillOneCall(context.Background(), tick, items, promptguard.BudgetDistill, res, &distillRuneMeter{})
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := llmlog.Settle(ctx, pool); err != nil {

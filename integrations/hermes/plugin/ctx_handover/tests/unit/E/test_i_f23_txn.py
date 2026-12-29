@@ -147,7 +147,7 @@ def test_i_f23_txn_tree_conflict_outside_the_roots(git, user_home, tmp_path, cfg
     src.mkdir()
     (src / "n.md").write_text("from source\n")
     entries, _ = filetree.scan(src, IgnoreMatcher.for_tree(src, ()), cfg)
-    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store)}
+    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store, cfg=cfg)}
     dest = user_home / "notes"
     dest.mkdir()
     (dest / "n.md").write_text("mine\n")
@@ -180,7 +180,7 @@ def test_i_f23_txn_fresh_dest_taken_at_commit_never_falls_back_beside_it(git, us
     src.mkdir()
     (src / "a.md").write_text("a\n")
     entries, _ = filetree.scan(src, IgnoreMatcher.for_tree(src, ()), cfg)
-    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store)}
+    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store, cfg=cfg)}
     dest = user_home / "origin"
 
     txn = _txn(tmp_path, git, store, cfg)
@@ -208,7 +208,7 @@ def test_i_f23_txn_fresh_dest_under_the_roots_keeps_the_sibling(git, user_home, 
     src.mkdir()
     (src / "a.md").write_text("a\n")
     entries, _ = filetree.scan(src, IgnoreMatcher.for_tree(src, ()), cfg)
-    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store)}
+    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store, cfg=cfg)}
     dest = handover / "team" / "proj"
 
     txn = _txn(tmp_path, git, store, cfg)
@@ -232,7 +232,7 @@ def test_i_f23_txn_uses_the_configured_workspace_root(git, user_home, tmp_path, 
     src.mkdir()
     (src / "n.md").write_text("from source\n")
     entries, _ = filetree.scan(src, IgnoreMatcher.for_tree(src, ()), cfg)
-    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store)}
+    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store, cfg=cfg)}
     dest = user_home / "notes"
     dest.mkdir()
     (dest / "n.md").write_text("mine\n")
@@ -260,7 +260,7 @@ def test_i_f23_txn_docker_layout_falls_back_into_the_reserved_directory(git, tmp
     src.mkdir()
     (src / "n.md").write_text("from source\n")
     entries, _ = filetree.scan(src, IgnoreMatcher.for_tree(src, ()), cfg)
-    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store)}
+    titem = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store, cfg=cfg)}
     dest = tmp_path / "srv" / "notes"
     dest.mkdir(parents=True)
     (dest / "n.md").write_text("mine\n")

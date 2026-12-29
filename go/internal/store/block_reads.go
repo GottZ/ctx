@@ -58,7 +58,7 @@ const (
 	blockReadMaxQueuedRows = 65536
 	// blockReadInsertTimeout bounds one insert statement. The caller has long
 	// returned; this is background bookkeeping. The clock starts when the
-	// statement leaves the queue.
+	// statement leaves the queue. bookGraphRead (graph.go) has the same bound.
 	blockReadInsertTimeout = 5 * time.Second
 	// blockReadLossWarnInterval throttles the loss WARN to one line per
 	// interval, process-wide; every line carries the totals since start.

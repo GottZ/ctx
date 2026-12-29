@@ -31,8 +31,8 @@ from ctx_handover.tests.conftest import PLUGIN_ROOT, require_upstream, upstream_
 LAYERS: dict[str, int] = {
     **dict.fromkeys(("model", "errors"), 0),
     **dict.fromkeys(("contracts", "jsonutil", "ids", "paths", "ignore", "settings"), 1),
-    **dict.fromkeys(("policy", "session_hash", "blocks", "ledger", "crypto", "hostcompat"), 2),
-    **dict.fromkeys(("gitops", "hermes_files", "ops", "continuation", "ctxrecords"), 3),
+    **dict.fromkeys(("policy", "session_hash", "blocks", "ledger", "crypto", "hostcompat", "companions"), 2),
+    **dict.fromkeys(("gitops", "hermes_files", "ops", "continuation", "ctxrecords", "exchange", "newfolder"), 3),
     **dict.fromkeys(
         (
             "gitpack",
@@ -304,6 +304,10 @@ def _public_api(root: Path) -> frozenset[str]:
     return frozenset(entry for group in data["groups"] for entry in group["entries"])
 
 
+LATER_PUBLIC = {"hermes_cli.version_info.hermes_user_agent"}
+"""Names Hermes lists as public since v0.23.3 only; the plugin falls back where the call fails."""
+
+
 def test_public_imports_only():
     """Every Hermes import in ``hostcompat`` is in main's ``hermes_cli/data/plugin_api.json``, and the validator's
     own private-import and private-attribute passes report nothing for the plugin."""
@@ -312,6 +316,7 @@ def test_public_imports_only():
     hermes = hermes_names()
     tree = ast.parse((PLUGIN_ROOT / HERMES_IMPORTER).read_text(encoding="utf-8"))
     seen: list[str] = []
+    later = LATER_PUBLIC if importlib.util.find_spec("persistence_assembly") is None else frozenset()
     for node in ast.walk(tree):
         pairs: list[tuple[str, str]] = []
         if isinstance(node, ast.Import):
@@ -326,6 +331,8 @@ def test_public_imports_only():
                 # where it exists, and that checkout's plugin_api.json is the one that judges it
                 continue
             target = f"{module}.{name}" if name else module
+            if target in later:
+                continue  # the same: a newer Hermes lists it, and there it is judged
             public = target in api or f"{module}:{name}" in api or (module in api and not name.startswith("_"))
             assert public, f"{target} is not in plugin_api.json"
             seen.append(target)
@@ -333,7 +340,7 @@ def test_public_imports_only():
 
     from hermes_cli.plugin_validate_private_imports import private_attribute_findings, private_import_findings
 
-    assert private_import_findings(PLUGIN_ROOT) == []
+    assert [f for f in private_import_findings(PLUGIN_ROOT) if not any(name in str(f) for name in later)] == []
     assert private_attribute_findings(PLUGIN_ROOT) == []
 
 
@@ -453,18 +460,18 @@ def test_checker_plugin_root_may_import_any_engine_module(tmp_path):
 
 
 def test_layer_table_covers_interfaces_modules():
-    """The table holds exactly the 45 engine modules of INTERFACES §1 plus ``settings`` (contract V22), by cluster
-    (guards typos)."""
+    """The table holds exactly the 45 engine modules of INTERFACES §1 plus ``settings`` (contract V22) and
+    ``companions`` (0.1.12), ``exchange`` (0.1.13), ``newfolder`` (0.1.22), by cluster (guards typos)."""
     by_cluster = {
         "K0": {"model", "errors", "contracts", "jsonutil", "ids", "paths", "ignore", "policy", "hostcompat"}
         | {"settings"},
         "B": {"session_hash", "session_export", "session_import", "lock", "hermes_files"},
         "D": {"collector", "refine", "plan", "pathmap", "envfacts", "note"},
-        "E": {"gitops", "gitpack", "gitapply", "filetree", "materialize"},
+        "E": {"gitops", "gitpack", "gitapply", "filetree", "materialize", "companions", "exchange", "newfolder"},
         "C": {"blocks", "crypto", "pairing", "wire", "server", "remote", "bundle"},
         "A": {"ledger", "ops", "local_source", "local_target", "participant", "conductor", "jobs"},
         "F": {"commands", "surfaces", "progress", "agent_tool", "ctxrecords", "continuation"},
     }
     expected = set().union(*by_cluster.values())
     assert set(LAYERS) == expected
-    assert len(expected) == 46
+    assert len(expected) == 49

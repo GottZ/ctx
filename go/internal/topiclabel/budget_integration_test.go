@@ -164,3 +164,70 @@ func TestClusterLabelWithoutRoomQuiescesTheTopic(t *testing.T) {
 		t.Errorf("calls %d, quiesced %d; want no call and the topic quiesced", chat.calls, st.Quiesced)
 	}
 }
+
+// TestClusterLabelPromptFitsTheLargestWindow (#745): the label prompt is
+// held to the largest window of the digest rows below the pipeline's
+// ceiling; a smaller row beside it cuts nothing more. Base: 24 titles of 500 runes went out at 13 700 runes to a row
+// that holds 7 372.
+func TestClusterLabelPromptFitsTheLargestWindow(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	const scope, window = "w745label", 4096
+	var core []string
+	for i := range 24 {
+		core = append(core, w6Block(t, pool, scope, fmt.Sprintf("T%02d ", i)+labelText(labelKinds["prose"], 496), "internal", 7450+i))
+	}
+	w6Topic(t, pool, scope, core)
+	row := func(id string, w int) backends.Backend {
+		return backends.Backend{ID: id, Name: id, Host: "http://unused", Trust: backends.TrustFull, Enabled: true, NumCtx: w,
+			Roles: []string{backends.RoleDigest}, ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}}
+	}
+	runes, calls := 0, 0
+	d := w6Deps(pool, &fakeChat{}, func(d *Deps) {
+		d.Backends = backends.NewPool(nil, nil)
+		d.Backends.SeedSnapshotForTest([]backends.Backend{row("smaller", 1024), row("row", window)})
+		d.Cfg.PromptMaxTitles = len(core)
+		d.Chat = func(_ context.Context, _ Deps, _ backends.Sensitivity, s, u string, _ []string, _ *llm.Archive, rep promptguard.Report) (string, string, error) {
+			calls++
+			runes = labelRunes(s, u)
+			if rep.Budget != promptguard.RuneBudget(window) || rep.Dropped == 0 {
+				t.Errorf("report %+v, want titles left out at the window's budget of %d", rep, promptguard.RuneBudget(window))
+			}
+			return `{"label":"Verbund Übersicht"}`, "fake-model", nil
+		}
+	})
+	if st := Run(context.Background(), d, []string{scope}); calls != 1 || st.Labeled != 1 {
+		t.Fatalf("calls %d, stats %+v; want one call and the topic labelled", calls, st)
+	}
+	if runes > promptguard.RuneBudget(window) {
+		t.Errorf("%d runes in the prompt, the largest window holds %d", runes, promptguard.RuneBudget(window))
+	}
+}
+
+// TestClusterLabelWithoutRoomOnASmallWindowIsAFailedAttempt (#745): a core
+// that has a prompt at the pipeline's ceiling and none on the window of its
+// row is not quiesced: that would take the topic out for good because of the
+// pool. It is booked like the failed call the row answered the whole prompt
+// with: stale and one attempt, so it is labelled when a row holds it at one of
+// its next tries.
+func TestClusterLabelWithoutRoomOnASmallWindowIsAFailedAttempt(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	const scope = "w745label-small"
+	topic := w6Topic(t, pool, scope, []string{w6Block(t, pool, scope, "Verbund Speicher", "internal", 7480)})
+	chat := &fakeChat{}
+	run := func(window int) Stats {
+		return Run(context.Background(), w6Deps(pool, chat, func(d *Deps) {
+			d.Backends = backends.NewPool(nil, nil)
+			d.Backends.SeedSnapshotForTest([]backends.Backend{{ID: "row", Name: "row", Host: "http://unused", Trust: backends.TrustFull,
+				Enabled: true, NumCtx: window, Roles: []string{backends.RoleDigest}, ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}}})
+		}), []string{scope})
+	}
+	if st := run(256); chat.calls != 0 || st.Failed != 1 || st.Quiesced != 0 {
+		t.Fatalf("a window of 256 tokens: %d calls, %+v; want no call, one failed attempt", chat.calls, st)
+	}
+	if row := w6State(t, pool, topic); !row.stale || row.attempts != 1 {
+		t.Errorf("topic %+v; want it stale with one attempt", row)
+	}
+	if st := run(32768); chat.calls != 1 || st.Labeled != 1 {
+		t.Errorf("a window that holds it: %d calls, %+v; want it labelled", chat.calls, st)
+	}
+}

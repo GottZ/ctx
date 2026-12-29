@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -231,8 +232,15 @@ func TestRecordTenantSwitch(t *testing.T) {
 // TestRecordPruneBesideTheWriter is acceptance 4 of #677: the tenant's
 // delete runs while calls of the tenant are recorded; afterwards no row
 // names one of its scopes, and the control tenant's rows are all there.
+//
+// Each caller lets the recorder settle after every burst of calls. Callers
+// on a clock (one call every 2 ms) filled the queue whenever the delete took
+// longer than a second: the inserts wait for it, and the recorder drops what
+// finds no room, as it is meant to. Bounded this way, all callers together
+// never have more than half a queue waiting, on a host of any speed.
 func TestRecordPruneBesideTheWriter(t *testing.T) {
-	f := newFixture(t, record.Options{Slots: 2})
+	const callers, burst = 4, 32
+	f := newFixture(t, record.Options{Slots: 2, MaxQueue: 2 * callers * burst})
 	tt := f.tenant(t, "arch-pt", "arch-pt1", "arch-pt2")
 	c := f.tenant(t, "arch-pc", "arch-pc1")
 	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{tt: true, c: true} })
@@ -244,33 +252,48 @@ func TestRecordPruneBesideTheWriter(t *testing.T) {
 	if n := f.rows(t, `scopes && ARRAY['arch-pt1','arch-pt2']`); n != 20 {
 		t.Fatalf("before the prune: %d rows of the tenant, want 20", n)
 	}
+	// A row the recorder never settles ends the callers with its error.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	var made atomic.Int64
 	var control atomic.Int64
-	for w := range 4 {
+	for w := range callers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; !stop.Load(); i++ {
-				if w == 3 {
+				if w == callers-1 {
 					f.call(t, "guard-verdict", "arch-pc1")
 					control.Add(1)
 				} else {
 					f.call(t, "dream-eval", []string{"arch-pt1", "arch-pt2"}[i%2])
 					made.Add(1)
 				}
-				// Paced like the store's prune-beside-writers test: the
-				// queue is not what this test is about.
-				time.Sleep(2 * time.Millisecond)
+				if i%burst == burst-1 {
+					if err := f.rec.Settle(ctx); err != nil {
+						t.Error(err)
+						return
+					}
+				}
 			}
 		}()
 	}
-	time.Sleep(50 * time.Millisecond)
+	// The callers of the tenant are at work before the delete starts and
+	// after it has ended.
+	more := func(n int64) {
+		for from := made.Load(); made.Load() < from+n && !t.Failed(); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	more(callers)
+	before := made.Load()
 	if err := store.PruneTenant(context.Background(), f.pool, tt, store.AuditStamp{}); err != nil {
 		t.Fatalf("PruneTenant: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	beside := made.Load() - before
+	more(callers)
 	stop.Store(true)
 	wg.Wait()
 	f.settle(t)
@@ -283,10 +306,7 @@ func TestRecordPruneBesideTheWriter(t *testing.T) {
 	if n := f.rows(t, `scopes = ARRAY['arch-pc1']`); int64(n) != control.Load() {
 		t.Errorf("control tenant: %d rows, want %d (one per call)", n, control.Load())
 	}
-	if made.Load() == 0 {
-		t.Error("no call of the pruned tenant ran beside the prune")
-	}
-	t.Logf("calls of the pruned tenant during the run: %d; stats %+v", made.Load(), f.rec.Stats())
+	t.Logf("calls of the pruned tenant during the run: %d, %d of them beside the prune; stats %+v", made.Load(), beside, f.rec.Stats())
 }
 
 // TestRecordDatabaseGone is acceptance 6 of #677 for the database: with the
@@ -446,6 +466,28 @@ func TestRecordBudgetAndRetention(t *testing.T) {
 	}
 }
 
+// TestJanitorRetentionPastADuration is #698 point 5: a retention of more
+// days than a time.Duration holds keeps every row. The product used to wrap
+// from 106752 days on, the cutoff lay in the future, and the run dropped
+// every chunk, the newest included.
+func TestJanitorRetentionPastADuration(t *testing.T) {
+	f := newFixture(t, record.Options{})
+	a := f.tenant(t, "arch-rd", "arch-rd1")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
+	f.insertOld(t, 40*24*time.Hour, 1, 10, "arch-rd1")
+	f.call(t, "guard-verdict", "arch-rd1")
+	f.settle(t)
+	for _, days := range []int{106751, 106752, math.MaxInt} {
+		f.setPolicy(func(p *record.Policy) { p.RetentionDays = days })
+		if err := f.rec.Janitor(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if n, s := f.rows(t, `true`), f.rec.Stats(); n != 2 || s.ChunksDropped != 0 {
+			t.Fatalf("archive.retention_days %d: %d rows, %d chunks dropped; want both rows and none dropped", days, n, s.ChunksDropped)
+		}
+	}
+}
+
 func (f *fixture) sum(t *testing.T, where string) int64 {
 	t.Helper()
 	var n int64
@@ -542,20 +584,33 @@ func TestRecordClearOfATenant(t *testing.T) {
 	if n := f.rows(t, `scopes = ARRAY['arch-cl1']`); n != 1 {
 		t.Fatalf("after the opt-out %d rows of the tenant, want its one old row (the opt-out deletes nothing)", n)
 	}
-	n, err := store.ClearCallArchive(context.Background(), f.pool, []string{"arch-cl1"})
-	if err != nil || n != 1 || f.rows(t, `true`) != 1 || f.rows(t, `scopes = ARRAY['arch-cl2']`) != 1 {
-		t.Errorf("clear: %d (err %v), %d rows left, want 1 deleted and B's row kept", n, err, f.rows(t, `true`))
+	n, err := store.ClearCallArchive(context.Background(), f.pool, store.ArchiveClear{Scopes: []string{"arch-cl1"}})
+	if err != nil || n.Rows != 1 || f.rows(t, `true`) != 1 || f.rows(t, `scopes = ARRAY['arch-cl2']`) != 1 {
+		t.Errorf("clear: %d (err %v), %d rows left, want 1 deleted and B's row kept", n.Rows, err, f.rows(t, `true`))
 	}
 }
 
 // insertOld puts n rows of pipeline into the archive at created_at = ago
 // before now, with the writer's shape and stored_bytes each (the writer
-// stamps a call's start, never a past day: old rows need a fixture).
+// stamps a call's start, never a past day: old rows need a fixture). The
+// counters of the insert (pg_stat_all_tables, what a janitor run compares)
+// are flushed when it returns (#698 point 16): a session can keep them back
+// for seconds, and a run that sees them only at its second look reads the
+// chunk again.
 func (f *fixture) insertOld(t *testing.T, ago time.Duration, n, stored int, scope string) {
 	t.Helper()
-	if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_call_archive (created_at, call_id, pipeline, scopes, request_z, stored_bytes)
+	ctx := context.Background()
+	conn, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `INSERT INTO context_call_archive (created_at, call_id, pipeline, scopes, request_z, stored_bytes)
 	  SELECT now() - $1::interval, uuidv7(), 'dream-eval', ARRAY[$4::text], decode(repeat(md5(g::text), 24), 'hex'), $3
 	    FROM generate_series(1, $2) g`, ago.String(), n, stored, scope); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_stat_force_next_flush()`); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -572,11 +627,13 @@ func TestJanitorReadsYoungAndChangedChunks(t *testing.T) {
 		p.Tenants = map[string]bool{a: true}
 		p.RetentionDays, p.MaxBytes = 0, 100<<30
 	})
+	// The writer's first row measures the table (ensureMeasured), here while
+	// it is empty: the janitor's first run finds every chunk unread.
+	f.call(t, "guard-verdict", "arch-jc1")
+	f.settle(t)
 	f.insertOld(t, 10*24*time.Hour, 100, 1000, "arch-jc1")
 	f.insertOld(t, 20*24*time.Hour, 100, 1000, "arch-jc1")
 	f.insertOld(t, 40*24*time.Hour, 50, 1000, "arch-jc-old")
-	f.call(t, "guard-verdict", "arch-jc1")
-	f.settle(t)
 	total := f.sum(t, `true`)
 
 	if err := f.rec.Janitor(ctx); err != nil {
@@ -595,7 +652,7 @@ func TestJanitorReadsYoungAndChangedChunks(t *testing.T) {
 
 	// A clear in the oldest chunk moves its counters: a later run reads it
 	// again and the sum follows.
-	if _, err := store.ClearCallArchive(ctx, f.pool, []string{"arch-jc-old"}); err != nil {
+	if _, err := store.ClearCallArchive(ctx, f.pool, store.ArchiveClear{Scopes: []string{"arch-jc-old"}}); err != nil {
 		t.Fatal(err)
 	}
 	want := total - 50*1000

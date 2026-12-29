@@ -32,6 +32,7 @@ import (
 	"github.com/GottZ/ctx/internal/handler"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // externalWaiting is the number of external waiters on host.
@@ -277,7 +278,7 @@ func TestStreamLeakProbe(t *testing.T) {
 	clock := &acqClock{}
 	rig := newChatRig(t, []backends.Backend{u.row("spark", backends.TrustFull, 10)}, 41, 1, withStreamSettings, withAcqClock(clock))
 	srv := serveHTTP(t, rig.router)
-	baseTotal, baseRoute := runtime.NumGoroutine(), routeGoroutines()
+	base, baseRoute := testgoroutine.TakeSettled(3*time.Second), routeGoroutines()
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
@@ -315,20 +316,15 @@ func TestStreamLeakProbe(t *testing.T) {
 	if !waitFor(3*time.Second, func() bool { return routeGoroutines() <= baseRoute }) {
 		t.Errorf("route goroutines %d after the streams, %d before", routeGoroutines(), baseRoute)
 	}
-	// The whole count, the gate's ±0 (Fremd-Review 1 F-3): once every
+	// Everything the test started (Fremd-Review 1 F-3): once every
 	// connection is closed — the client's, the route server's and the
 	// route's own keep-alive connections to the engine — nothing may be
 	// left, net/http frames included. Closed on every poll: a dial the
 	// transport finished after its request was canceled lands in the idle
 	// pool late (net/http keeps such a connection), and is no leak of the
 	// route.
-	if !waitFor(3*time.Second, func() bool {
-		srv.CloseClientConnections()
-		u.srv.CloseClientConnections()
-		runtime.GC()
-		return runtime.NumGoroutine() <= baseTotal
-	}) {
-		t.Errorf("goroutines %d after the streams and closed connections, %d before", runtime.NumGoroutine(), baseTotal)
+	if left := base.Left(3*time.Second, srv.CloseClientConnections, u.srv.CloseClientConnections); len(left) != 0 {
+		t.Errorf("%d goroutines outlive the streams and their closed connections, the first:\n%s", len(left), left[0].Stack)
 	}
 	// Under clock.mu: acqClock.Acquire appends under it, and a late acquire
 	// can still return here (Delta-Review 4 F4-4: 5 of 1 000 -race runs
@@ -337,8 +333,8 @@ func TestStreamLeakProbe(t *testing.T) {
 	returned := len(clock.returned)
 	clock.mu.Unlock()
 	acquires := returned + int(clock.tries.Load())
-	t.Logf("200 streams: %d acquires, %d wire, %d settled, %d kept, %d aborted, %d rejected; route goroutines %d → %d, all goroutines %d → %d (connections closed)",
-		acquires, u.hits.Load(), l.settles.Load(), l.keeps.Load(), l.aborts.Load(), l.rejects.Load(), baseRoute, routeGoroutines(), baseTotal, runtime.NumGoroutine())
+	t.Logf("200 streams: %d acquires, %d wire, %d settled, %d kept, %d aborted, %d rejected; route goroutines %d → %d",
+		acquires, u.hits.Load(), l.settles.Load(), l.keeps.Load(), l.aborts.Load(), l.rejects.Load(), baseRoute, routeGoroutines())
 }
 
 // smallBufListener shrinks the send buffer of every accepted connection, so

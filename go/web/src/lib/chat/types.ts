@@ -55,11 +55,22 @@ export interface ChatMessage {
   created_at: string
 }
 
+// Source: chat.FloorCheck (floor_check.go, issue #750): the stored tool
+// results the next turn sends below today's floor of their scopes.
+export interface FloorCheck {
+  state: 'ok' | 'below' | 'unreadable'
+  results?: number
+  floor?: Sensitivity
+  route: Sensitivity
+  scopes?: string[]
+}
+
 // Source: GET /api/chat/sessions/{id} (HandleGetSession).
 export interface ChatSessionDetailResponse {
   success: true
   session: ChatSessionView
   messages: ChatMessage[]
+  floor_check?: FloorCheck
 }
 
 // Source: POST /api/chat/stream request body (streamRequest).
@@ -85,6 +96,7 @@ export interface BackendEvent {
   trust: string
   tools_active: boolean
   fallback: boolean
+  window?: number // the row's declared num_ctx
 }
 export interface DeltaEvent {
   text: string
@@ -121,7 +133,14 @@ export interface StagedWriteInfo {
   scope: string
   category: string
   title: string
+  // The level the confirm leaves the block at, as of the stage;
+  // sensitivity_without is the level it would have without the conversation,
+  // absent when that raised nothing (issue #750).
   sensitivity: string
+  sensitivity_without?: string
+  // Not of the card: metadata.stored_sensitivity of the stored tool message,
+  // the level its confirm stored the block at (render.ts).
+  stored?: string
   content_preview: string
   content_chars: number
   expires_at: string | null
@@ -142,19 +161,21 @@ export interface ToolResultEvent {
   summary: string
   blocks: ToolResultBlock[] | null
   staged?: StagedWriteInfo | null
+  max_sensitivity?: Sensitivity // the session's level with this result
 }
 
 // Source: POST /api/confirm (handler/confirm.go, D-W6b; op since D-W6c).
 export interface ConfirmResponse {
   success: true
   op?: string // 'store' | 'update'
-  block: { id: string; title: string; category: string; scope: string }
+  block: { id: string; title: string; category: string; scope: string; sensitivity?: string }
 }
 export interface UsageEvent {
   iteration: number
   prompt_tokens: number
   completion_tokens: number
   draft_accept: number
+  duration_ms?: number // the served run, admission to stream end
 }
 export interface DoneEvent {
   finish_reason: 'stop' | 'tool_limit' | 'budget' | 'length' | 'canceled'

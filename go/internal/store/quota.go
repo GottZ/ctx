@@ -88,7 +88,7 @@ func UpsertTenantQuota(ctx context.Context, pool *pgxpool.Pool, scope string, q 
 	}
 	err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
 		// The request's key first (issue #555, holdRequestKey): the row names a scope.
-		if err := holdRequestKey(ctx, tx); err != nil {
+		if err := holdRequestKey(ctx, tx, scope); err != nil {
 			return err
 		}
 		if err := stampAudit(ctx, tx, stamp); err != nil {

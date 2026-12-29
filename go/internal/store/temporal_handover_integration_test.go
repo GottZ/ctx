@@ -56,11 +56,10 @@ func i434ContentTimes(t *testing.T, id string, q interface {
 }
 
 // TestTemporalHandoverBackfillExtractsItself: the backfill writes the blocks
-// no afterwork wrote rows for — one of the issue tracker, whose insert sets no
-// content_times, and one of an internal writer that upserts without an
-// afterwork (digest, dream, distill, root map) — from the extraction of the
-// content it read: once per block, the content_times and the rows of that
-// extraction.
+// no afterwork wrote rows for — one of the issue tracker without content_times,
+// as a binary before issue #451 left it, and one whose afterwork did not
+// run — from the extraction of the content it read: once per block, the
+// content_times and the rows of that extraction.
 func TestTemporalHandoverBackfillExtractsItself(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -78,18 +77,15 @@ func TestTemporalHandoverBackfillExtractsItself(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert issue: %v", err)
 	}
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET content_times = NULL WHERE id = $1`, issue.ID); err != nil {
+		t.Fatal(err)
+	}
 	const internal = "Digest of the week, 12.06.2031."
 	written, err := store.UpsertBlock(ctx, pool, "index", "i434 internal", internal, nil, nil, "private", true, store.SensitivityWrite{}, "")
 	if err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
-	if got := i434ContentTimes(t, issue.ID, pool); len(got) != 0 {
-		t.Fatalf("the issue insert set content_times %v; the backfill case needs a block without them", got)
-	}
-	if got := count(issueBody); got != 0 {
-		t.Fatalf("the issue insert extracted %d times", got)
-	}
-	before := count(internal)
+	beforeIssue, before := count(issueBody), count(internal)
 
 	if _, err := store.BackfillTemporal(ctx, pool); err != nil {
 		t.Fatalf("backfill: %v", err)
@@ -98,7 +94,7 @@ func TestTemporalHandoverBackfillExtractsItself(t *testing.T) {
 		b       *store.Block
 		content string
 		before  int
-	}{{issue, issueBody, 0}, {written, internal, before}} {
+	}{{issue, issueBody, beforeIssue}, {written, internal, before}} {
 		if got := count(c.content) - c.before; got != 1 {
 			t.Errorf("%s: the backfill extracted its content %d times, want 1", c.b.Title, got)
 		}
@@ -163,6 +159,16 @@ func TestTemporalHandoverWritesExtractOnce(t *testing.T) {
 		content string
 		run     func(content string) (*store.Block, error)
 	}
+	// The writers of the issue tracker and of the forge pull run in a
+	// transaction of their caller.
+	inTx := func(f func(tx pgx.Tx) (*store.Block, error)) (b *store.Block, err error) {
+		err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			b, err = f(tx)
+			return err
+		})
+		return b, err
+	}
+	var issue, comment string
 	repl := "on 2031-09-10"
 	for _, w := range []write{
 		{"UpsertBlock", "Upserted on 2031-01-02.", func(c string) (*store.Block, error) {
@@ -185,6 +191,44 @@ func TestTemporalHandoverWritesExtractOnce(t *testing.T) {
 		}},
 		{"InsertChunk", "Chunk on 2031-07-08.", func(c string) (*store.Block, error) {
 			return store.InsertChunk(ctx, pool, source, 0, "i434", "chunk", c, nil, nil, "private")
+		}},
+		{"InsertIssueBlock", "Issue due on 2031-10-01.", func(c string) (*store.Block, error) {
+			b, err := inTx(func(tx pgx.Tx) (*store.Block, error) {
+				return store.InsertIssueBlock(ctx, tx, store.IssueFields{Scope: "private", Title: "i434", Content: c}, scopes)
+			})
+			if err == nil {
+				issue = b.ID
+			}
+			return b, err
+		}},
+		{"UpdateIssueBlock", "Issue moved to 2031-10-02.", func(c string) (*store.Block, error) {
+			return inTx(func(tx pgx.Tx) (*store.Block, error) {
+				return store.UpdateIssueBlock(ctx, tx, issue, store.IssueUpdate{Content: &c}, nil, scopes)
+			})
+		}},
+		{"InsertCommentBlock", "Comment about 2031-10-03.", func(c string) (*store.Block, error) {
+			b, err := inTx(func(tx pgx.Tx) (*store.Block, error) {
+				return store.InsertCommentBlock(ctx, tx, issue, store.CommentFields{Content: c}, scopes)
+			})
+			if err == nil {
+				comment = b.ID
+			}
+			return b, err
+		}},
+		{"PullCreateIssueBlock", "Pulled issue due on 2031-10-04.", func(c string) (*store.Block, error) {
+			return inTx(func(tx pgx.Tx) (*store.Block, error) {
+				return store.PullCreateIssueBlock(ctx, tx, "private", store.ForgeIssueContent{Number: 434, Title: "i434", Body: c})
+			})
+		}},
+		{"PullUpdateIssueBlock", "Pulled issue moved to 2031-10-05.", func(c string) (*store.Block, error) {
+			return inTx(func(tx pgx.Tx) (*store.Block, error) {
+				return store.PullUpdateIssueBlock(ctx, tx, issue, store.ForgeIssueContent{Number: 435, Title: "i434", Body: c})
+			})
+		}},
+		{"PullUpdateCommentBlock", "Pulled comment about 2031-10-06.", func(c string) (*store.Block, error) {
+			return inTx(func(tx pgx.Tx) (*store.Block, error) {
+				return store.PullUpdateCommentBlock(ctx, tx, comment, c, false)
+			})
 		}},
 	} {
 		t.Run(w.name, func(t *testing.T) {

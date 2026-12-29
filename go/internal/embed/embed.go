@@ -404,7 +404,7 @@ func embedOllama[T floatElem](ctx context.Context, client *http.Client, hop fedh
 		return decodeRawOllama[T](resp, httpx.CapBody(resp.Body, limit), limit, len(in.texts), ra.dims)
 	}
 	var result ollamaEmbedResponse[T]
-	if err := json.NewDecoder(httpx.CapBody(resp.Body, limit)).Decode(&result); err != nil {
+	if err := httpx.DecodeAnswer(resp.Body, limit, &result); err != nil {
 		return nil, 0, fmt.Errorf("embed: decode: %w", err)
 	}
 
@@ -457,7 +457,7 @@ func embedOpenAI[T floatElem](ctx context.Context, client *http.Client, hop fedh
 		}
 	} else {
 		var result openAIEmbedResponse[T]
-		if err := json.NewDecoder(httpx.CapBody(resp.Body, limit)).Decode(&result); err != nil {
+		if err := httpx.DecodeAnswer(resp.Body, limit, &result); err != nil {
 			return nil, 0, fmt.Errorf("embed: decode: %w", err)
 		}
 		vecs, err = alignVectors(result.Data, len(in.texts), func(i int) (int, []T) {

@@ -25,11 +25,16 @@ before and those the write was letting in.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
+import os
+import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
+from .. import hermes_api
 from ..store.file import _write_atomic
 
 SCHEMA = 1
@@ -52,8 +57,14 @@ ARMED_AFTER = "armed_after"
 # at once; the bot's platform handler, which starts the timer, is wired anew from the new version only where the
 # update reaches the running gateway on Hermes 1.0.4 or newer, else once per connection: until the gateway restarts,
 # the timer that acts can be the version the gateway started with. ``status`` compares this with the running gateway
-# (:func:`running_check`).
+# (:func:`running_check`). Beside them ``failed`` or ``left``, where something kept the timer's last check from taking
+# members out (:func:`check_trouble`).
 RUNNING_CHECK = "running_check"
+# An empty file beside the ledger whose time is that of the timer's last check with nothing left to record: what the
+# ledger says of it holds. It takes no room, so it can be touched on a full disk, where the ledger cannot be written;
+# a check that could not record what it met takes it away, or sets it back where the folder keeps it; where it can do
+# neither, its time runs out (:func:`record_holds`).
+CHECKED = "withdraw-checked"
 # ``admission``: ``{guild: {"roles": [...], "channels": [...]}}``, the member roles and conversation channels an
 # apply wrote into Hermes' Discord allowlist for each server it let in (``apply``: the record of the run, widened by
 # the one before in the intent of a write). The policy store names what is wanted, this what was applied: they differ
@@ -69,11 +80,11 @@ def empty() -> dict[str, Any]:
 
 def load(directory: Path) -> dict[str, Any]:
     path = Path(directory) / FILENAME
-    if not path.is_file():
-        return empty()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        data = json.loads(hermes_api.read_small(path, limit=sys.maxsize))
+    except (FileNotFoundError, NotADirectoryError):
+        return empty()
+    except (OSError, ValueError) as exc:             # also what Python 3.14 calls no file: one this user may not look at
         raise LedgerError(f"{path} cannot be read ({exc}); nothing is changed until it is restored (from a backup, "
                           "or by repairing its JSON). Do not delete it: without it the plugin no longer owns what it "
                           "wrote, and cannot take its member roles out of Hermes' allowlist",
@@ -87,7 +98,11 @@ def load(directory: Path) -> dict[str, Any]:
 
 
 def save(directory: Path, data: dict[str, Any]) -> None:
-    _write_atomic(Path(directory) / FILENAME, data)
+    path = Path(directory) / FILENAME
+    try:
+        _write_atomic(path, data)
+    except OSError as exc:
+        raise LedgerNotSaved(f"{path} cannot be saved ({exc})", reason=f"cannot be saved ({exc.strerror or exc})") from exc
 
 
 class LedgerError(RuntimeError):
@@ -96,6 +111,17 @@ class LedgerError(RuntimeError):
     def __init__(self, message: str, *, reason: str = "") -> None:
         super().__init__(message)
         self.reason = reason or message
+
+    def add(self, note: str) -> None:
+        """``note`` after both texts."""
+        self.args = (str(self) + note,)
+        self.reason += note
+
+
+class LedgerNotSaved(LedgerError):
+    """The ledger could not be written (a full disk). The one on disk still holds: it claims at least what the files have
+    of the plugin (an apply saves its intent before it writes, a release only gives back), so the next run goes on from
+    there and nothing has to be restored."""
 
 
 def file_entry(ledger: dict[str, Any], profile: str) -> dict[str, Any]:
@@ -162,6 +188,41 @@ def running_check(ledger: dict[str, Any], version: str, pid: Optional[int], star
         return stamped_start is None and started_at is None
     return isinstance(stamped_start, (int, float)) and not isinstance(stamped_start, bool) \
         and abs(float(stamped_start) - float(started_at)) < START_TOLERANCE
+
+
+def checked(directory: Path, recorded: bool) -> None:
+    """The timer's check is through, and the ledger says what it met (``recorded``) or could not be made to
+    (:data:`CHECKED`)."""
+    path = Path(directory) / CHECKED
+    with contextlib.suppress(OSError):
+        if recorded:
+            path.touch()
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        except OSError:
+            os.utime(path, (0, 0))
+
+
+def record_holds(directory: Path, within: float) -> bool:
+    """Whether the ledger says what the timer's last check met: there was one in the last ``within`` seconds that recorded
+    it."""
+    try:
+        return time.time() - (Path(directory) / CHECKED).stat().st_mtime < within
+    except OSError:
+        return False
+
+
+def check_trouble(ledger: dict[str, Any]) -> dict[str, Any]:
+    """What kept the last check of the timer :data:`RUNNING_CHECK` names from taking members out: ``failed``, why it did not
+    get through, or ``left``, ``{guild id: why}`` of the servers it could not take out. ``{}``: nothing."""
+    value = ledger.get(RUNNING_CHECK)
+    value = value if isinstance(value, dict) else {}
+    failed, left = value.get("failed"), value.get("left")
+    return {**({"failed": str(failed)} if failed else {}),
+            **({"left": {str(g): str(why) for g, why in left.items()}} if left and isinstance(left, dict) else {})}
 
 
 def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:

@@ -179,6 +179,7 @@ func TestMigration205BesideTheArchiveWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = long.Rollback(ctx) }() // every way out: the pool's close waits for its connection
 	if err := insert204(ctx, long, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -195,44 +196,47 @@ func TestMigration205BesideTheArchiveWriter(t *testing.T) {
 	}
 	_ = long.Rollback(ctx)
 
-	// An insert that commits after 1 s: the ALTER waits for it, and an
-	// insert started while the ALTER waits finishes after it.
+	// An insert that is still open: the ALTER waits for it, and an insert
+	// started while the ALTER waits waits behind it, until the first commits.
+	// waiting is how many statements like like wait for a lock (a
+	// migration's statement is its file, whose head names it).
+	waiting := func(like string) int {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM pg_stat_activity
+		  WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1`, like).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
 	short, err := pool.Begin(ctx) //nolint:forbidigo // test: a transaction held open on purpose
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = short.Rollback(ctx) }()
 	if err := insert204(ctx, short, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	migDone := make(chan time.Duration, 1)
-	migErr := make(chan error, 1)
-	start = time.Now()
-	go func() {
-		err := store.RunMigrationsUpTo(ctx, pool, m205)
-		migDone <- time.Since(start)
-		migErr <- err
-	}()
-	time.Sleep(300 * time.Millisecond)
-	behind := make(chan time.Duration, 1)
-	go func() {
-		s := time.Now()
-		if err := insert204(ctx, pool, time.Now()); err != nil {
-			t.Errorf("the insert behind the ALTER: %v", err)
-		}
-		behind <- time.Since(s)
-	}()
-	time.Sleep(700 * time.Millisecond)
+	migrated := make(chan error, 1)
+	go func() { migrated <- store.RunMigrationsUpTo(ctx, pool, m205) }()
+	waitFor(t, 10*time.Second, "the ALTER waiting for the open insert", func() bool { return waiting(`%205_call_archive_request_headers.sql%`) == 1 })
+	behind := make(chan error, 1)
+	go func() { behind <- insert204(ctx, pool, time.Now()) }()
+	waitFor(t, 2*time.Second, "the insert waiting behind the ALTER", func() bool { return waiting(`%INSERT INTO context_call_archive%`) == 1 })
+	select {
+	case err := <-migrated:
+		t.Fatalf("205 ended beside the open insert: %v", err)
+	case err := <-behind:
+		t.Fatalf("the insert behind the ALTER ended before it: %v", err)
+	default:
+	}
 	if err := short.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	mig := <-migDone
-	if err := <-migErr; err != nil {
+	if err := <-migrated; err != nil {
 		t.Fatalf("205 after the insert committed: %v", err)
 	}
-	b := <-behind
-	t.Logf("205 beside an insert committed after 1 s: applied after %s; an insert started 300 ms after the migration waited %s", mig.Round(time.Millisecond), b.Round(time.Millisecond))
-	if mig < 900*time.Millisecond || b < 500*time.Millisecond {
-		t.Errorf("the ALTER did not wait for the open insert (%s) or the insert behind it did not wait (%s)", mig, b)
+	if err := <-behind; err != nil {
+		t.Errorf("the insert behind the ALTER: %v", err)
 	}
 	if c := columns205(t, ctx, pool); c != 4 {
 		t.Errorf("%d of the 4 columns", c)

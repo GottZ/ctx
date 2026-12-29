@@ -97,7 +97,7 @@ func TestEmbedMigrationConfirmHoldsTheStoredSpace(t *testing.T) {
 	if err := store.StoreEmbeddingNext(ctx, pool, b.ID, emcToModel, next); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1,
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1, referenced_count = 1,
 		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestEmbedMigrationConfirmHoldsRowsToToBackend(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2,
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2, referenced_count = 2,
 		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestEmbedMigrationConfirmHoldsARowToToBackendOnTheFixedText(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2,
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2, referenced_count = 2,
 		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestEmbedMigrationConfirmHoldsARowThatSeesNoStoredBlock(t *testing.T) {
 	if err := store.StoreEmbeddingNext(ctx, pool, b.ID, emcToModel, next); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1,
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1, referenced_count = 1,
 		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
 		t.Fatal(err)
 	}
@@ -404,4 +404,57 @@ func TestEmbedMigrationConfirmHoldsARowThatSeesNoStoredBlock(t *testing.T) {
 		return
 	}
 	t.Errorf("endpoint_probes = %v, want an entry for public-row", ps)
+}
+
+// TestEmbedMigrationConfirmHoldsToBackendToTheReference (issue #536): to_backend
+// is the only row and may see no stored block (the one there is is longer than the
+// checks send), so nothing compared its answers of today with the space the
+// migration was created in. The confirm embeds the text of the space reference on
+// it and compares with the vector stored at the create.
+func TestEmbedMigrationConfirmHoldsToBackendToTheReference(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	h := emcHandler(pool)
+	emcSeedModels(t, pool)
+	good := spaceEndpoint(t, 2)
+	emcSeedBackendAt(t, pool, good)
+	emcNextIndexes(t, pool)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}))
+	b, err := store.UpsertBlock(ctx, pool, "learnings", "a long block", strings.Repeat("too long for the checks ", 500), nil, nil, "private", true, store.SensitivityWrite{}, "knowledge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec := make([]float32, 1024)
+	vec[0] = 1
+	if err := store.StoreEmbedding(ctx, pool, b.ID, emcFromModel, vec); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreEmbeddingNext(ctx, pool, b.ID, emcToModel, vec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1, referenced_count = 1,
+		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
+		t.Fatal(err)
+	}
+	move := func(url string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE context_backends SET base_url = $1, updated_at = now() WHERE name = $2`, url, emcBackendName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	move(spaceEndpoint(t, 5))
+	rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "space reference") || !strings.Contains(rec.Body.String(), emcBackendName) {
+		t.Fatalf("confirm with to_backend in another space than the reference = %d %s, want 400 naming the row", rec.Code, rec.Body.String())
+	}
+	move(good)
+	m := mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+	p, _ := m["endpoint_probe"].(map[string]any)
+	if c, _ := p["reference_cosine"].(float64); c < 0.999 || p["stored_block"] != nil {
+		t.Errorf("confirm endpoint_probe = %v, want the reference at cosine 1 and no stored block", p)
+	}
 }

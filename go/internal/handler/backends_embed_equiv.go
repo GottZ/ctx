@@ -14,6 +14,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -97,12 +98,12 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 	for _, s := range embedEquivSamples {
 		refVec, err := h.admittedEmbed(ctx, *ref, s.text, s.prefix)
 		if err != nil {
-			failure = "reference " + ref.Name + ": " + backends.Classify(err, ref.ProviderClass).String()
+			failure = "reference " + ref.Name + ": " + ref.Classify(err).String()
 			break
 		}
 		candVec, err := h.admittedEmbed(ctx, *cand, s.text, s.prefix)
 		if err != nil {
-			failure = "candidate: " + backends.Classify(err, cand.ProviderClass).String()
+			failure = "candidate: " + cand.Classify(err).String()
 			break
 		}
 		cos := cosine32(refVec, candVec)
@@ -137,7 +138,7 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 				"reference": ref.Name,
 				"ref_model": ref.Model,
 				"model":     cand.Model,
-				// The prefixes both sides were probed under (provenEquivalentTo).
+				// The prefixes both sides were probed under (embedmigration.ProvenEquivalentTo).
 				"ref_prefixes": prefixDigestOf(ref, ref.Model),
 				"prefixes":     prefixDigestOf(cand, cand.Model),
 				"min_cosine":   minCos,
@@ -229,20 +230,18 @@ func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec,
 		// caller named a tenant scope — never unconditionally _global (GHSA
 		// 2026-10-31 §1), and a tenant scope reaches _global only for the
 		// origin of an operator row that already carries the ref (§B).
+		cand.APIKeyRef = *spec.APIKeyRef // without its key the candidate's 401 is key_unresolved, as the row's
 		if box := h.sealboxOrNil(); box != nil {
 			if scopes, err := store.BackendSecretScopes(ctx, h.pool, cand.Scope, *spec.APIKeyRef, cand.Host); err == nil {
-				for _, s := range scopes {
-					if plaintext, err := store.ResolveRefSecret(ctx, h.pool, box, *spec.APIKeyRef, s); err == nil {
-						if armed && plaintextModelKeyValue(cand.Host, plaintext) {
-							if !spec.ConfirmPlaintextCredential {
-								clear(plaintext)
-								return nil, plaintextModelKeyRefusal
-							}
-							slog.Warn("backends: confirmed plaintext model-key transport", "backend", cand.Name, "scope", s, "probe", true)
+				if plaintext, s, err := store.ResolveBackendSecret(ctx, h.pool, box, *spec.APIKeyRef, scopes); err == nil {
+					if armed && plaintextModelKeyValue(cand.Host, plaintext) {
+						if !spec.ConfirmPlaintextCredential {
+							clear(plaintext)
+							return nil, plaintextModelKeyRefusal
 						}
-						cand.APIKey = string(plaintext)
-						break
+						slog.Warn("backends: confirmed plaintext model-key transport", "backend", cand.Name, "scope", s, "probe", true)
 					}
+					cand.APIKey = string(plaintext)
 				}
 			}
 		}
@@ -287,10 +286,10 @@ func embedModelOf(b *backends.Backend) string {
 	return embedModelFor(b, backends.RoleEmbed)
 }
 
-// prefixDigestOf is prefixDigest of model's register row in b's snapshot.
+// prefixDigestOf is embedmigration.PrefixDigest of model's register row in b's snapshot.
 func prefixDigestOf(b *backends.Backend, model string) string {
 	prof, _ := b.EmbedProfile(model)
-	return prefixDigest(prof)
+	return embedmigration.PrefixDigest(prof)
 }
 
 // embedModelFor resolves the model a call under one embed role would use on b

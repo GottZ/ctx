@@ -96,7 +96,7 @@ def test_ctxrecords_record_shape_and_checkpoint_head(tmp_path):
     ):
         assert needle in content, needle
     assert len(content.encode("utf-8")) <= ctxrecords.RECORD_MAX_BYTES
-    assert server.searches and server.searches[0]["arguments"]["query"] == f"Compaction checkpoint head {ROOT_A}"
+    assert server.searches and server.searches[0]["arguments"]["title"] == f"Compaction checkpoint head {ROOT_A}"
 
 
 def test_ctxrecords_detect_and_never_raise(tmp_path):

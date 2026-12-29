@@ -266,7 +266,7 @@ func TestArchiveWiresAreByteEqual(t *testing.T) {
 			}
 			before := len(f.rows(t, "query-translate"))
 			if _, err := llm.TranslateQuery(owner(f.a, "al-a1"), f.pool, seedPool(row), nil, "al-a1",
-				backends.SensInternal, "Wie spät ist es?", "", integrationAdmission(t)); err != nil {
+				backends.SensInternal, "Wie spät ist es?", "", 0, integrationAdmission(t)); err != nil {
 				t.Fatalf("TranslateQuery: %v", err)
 			}
 			f.settle(t)
@@ -331,10 +331,10 @@ func TestArchiveQueryCallsAreTheCallersTenants(t *testing.T) {
 	now := time.Date(2026, 12, 18, 10, 30, 0, 0, time.UTC)
 	call := func(ctx context.Context) {
 		t.Helper()
-		if _, err := llm.TranslateQuery(ctx, f.pool, p, nil, "al-a1", backends.SensPersonal, "Was war gestern?", "", integrationAdmission(t)); err != nil {
+		if _, err := llm.TranslateQuery(ctx, f.pool, p, nil, "al-a1", backends.SensPersonal, "Was war gestern?", "", 0, integrationAdmission(t)); err != nil {
 			t.Fatalf("TranslateQuery: %v", err)
 		}
-		if _, err := llm.NormalizeTemporal(ctx, f.pool, p, nil, "al-a1", backends.SensPersonal, "Was war gestern?", now, "", integrationAdmission(t)); err != nil {
+		if _, err := llm.NormalizeTemporal(ctx, f.pool, p, nil, "al-a1", backends.SensPersonal, "Was war gestern?", now, "", 0, integrationAdmission(t)); err != nil {
 			t.Fatalf("NormalizeTemporal: %v", err)
 		}
 	}
@@ -516,7 +516,7 @@ func TestArchiveClassifyInputsRenderThePrompt(t *testing.T) {
 	const title, content = "Zugang <Router>", "Der Router lauscht auf 10.0.0.1.\nZweite Zeile & mehr."
 	id := f.block(t, "al-a2", title, content)
 	if _, err := llm.ClassifyBlockBool(context.Background(), f.pool, p, llm.QuestionCredentials, title, content, id, "al-a2",
-		integrationAdmission(t)); err != nil {
+		0, integrationAdmission(t)); err != nil {
 		t.Fatalf("ClassifyBlockBool: %v", err)
 	}
 	f.settle(t)

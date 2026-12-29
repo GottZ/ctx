@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -364,7 +365,23 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 		return "", nil
 	}
 
-	userPrompt := buildDailyPrompt(date, decisions, dreamLinks, structLinks, newBlocks, guardQueue)
+	// The level is internal (E6) raised to the floor of the report's scope
+	// (issue #750): every title and category the prompt shows is of a block
+	// of that scope, and a tenant that floors the scope above internal keeps
+	// them off a backend below its floor. The caller's router carries the
+	// floor (the scheduler's tenantRouter, the handler's request fold).
+	required := r.FloorSens(backends.SensInternal, scope)
+	in := dailyInputs{Language: r.Language, Date: date, Decisions: decisions, DreamLinks: dreamLinks, StructLinks: structLinks,
+		NewBlocks: newBlocks, GuardQueue: guardQueue,
+		Budget: r.promptBudget(backends.RoleDigest, required, promptguard.BudgetDailyReport)}
+	userPrompt, shownBlocks, rep := buildDailyPrompt(in)
+	if userPrompt == "" {
+		return "", fmt.Errorf("dream: synthesize report: no line of the day fits the prompt budget (%d runes)", in.Budget)
+	}
+	if rep.Cut() {
+		slog.Warn("dream: daily report prompt over its budget, lines left out",
+			"scope", scope, "date", date, "left_out", rep.Dropped, "structural_links", len(structLinks), "budget", in.Budget)
+	}
 
 	sysPrompt, sysPromptID := dailySynthesisPromptFor(r.Language)
 	// nil block ids on purpose: the row is about the report block this run is
@@ -373,6 +390,7 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// block_ids column, an empty one as an empty array; they are not the same
 	// row, so the daily-synthesis entry is constructed WITHOUT the field.
 	entry := newDreamEntry("dream-daily-synthesis", sysPrompt, userPrompt, nil, sysPromptID)
+	llm.StampBudget(entry, rep)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	// The call archive (#680): the prompt shows the titles of the new blocks
 	// of the report's scope and counts; the scope's tenant, read before the
@@ -381,10 +399,7 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// the row is as sensitive as the chain's internal or the most sensitive
 	// title.
 	if callarchive.Enabled() { // the copies only while the archive records
-		ctx = archiveCall(ctx, "dream-daily-synthesis", sysPromptID,
-			dailyInputs{Language: r.Language, Date: date, Decisions: decisions, DreamLinks: dreamLinks, StructLinks: structLinks,
-				NewBlocks: newBlocks, GuardQueue: guardQueue},
-			"", archiveScopes(scope), dailyBlockIDs(newBlocks), dailyArchiveSensitivity(r, scope, newBlocks), entry)
+		ctx = archiveCall(ctx, "dream-daily-synthesis", sysPromptID, in, "", archiveScopes(scope), dailyBlockIDs(newBlocks), dailyArchiveSensitivity(r, scope, newBlocks), entry)
 	}
 
 	variants := dailySynthesisVariants(sysPromptID)
@@ -400,13 +415,6 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// but a corruptor: the "Tagesbericht <date>" body comes back as a JSON
 	// envelope with a made-up key. It stays plain unconditionally — the
 	// pipeline's JSON-mode setting has nothing to decide here.
-	//
-	// The level is internal (E6) raised to the floor of the report's scope
-	// (issue #750): every title and category the prompt shows is of a block
-	// of that scope, and a tenant that floors the scope above internal keeps
-	// them off a backend below its floor. The caller's router carries the
-	// floor (the scheduler's tenantRouter, the handler's request fold).
-	required := r.FloorSens(backends.SensInternal, scope)
 	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDigest, required,
 		sysPrompt, userPrompt, opts, DailySynthesisTimeout)
 	entry.Duration = time.Since(start)
@@ -441,6 +449,12 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 		return "", fmt.Errorf("dream: synthesize report: %w", err)
 	}
 
+	// The date rows of the report, as after every content write (issue #451): a
+	// report of a day written again kept the rows of its first text. Last, on
+	// every way out: a client that leaves meanwhile must not cost the report its
+	// lifecycle and type, which end with ctx.
+	defer store.FinishBlockTemporal(ctx, pool, block)
+
 	// lifecycle_state is not handled by the Welle-44 hook (which only sets
 	// type_name). Set it explicitly so /api/query consumers can
 	// distinguish synthesis output from generic learnings blocks.
@@ -465,11 +479,12 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 		return "", fmt.Errorf("dream: synthesize report: classify block: %w", err)
 	}
 
-	// M103: deterministic fact-anchor — the report enumerates its sources, so
-	// persist report→source references edges without an LLM in the loop.
+	// M103: deterministic fact-anchor — the report enumerates its sources (the
+	// new blocks its prompt showed), so persist report→source references edges
+	// without an LLM in the loop.
 	// Non-fatal: the report block stands on its own; a link failure must not
 	// discard a finished synthesis (decoupled like the scheduler's cleanup).
-	linkCount, err := writeReportSourceLinks(ctx, pool, r.TypeSet(ctx), typeName, block.ID, scope, newBlocks)
+	linkCount, err := writeReportSourceLinks(ctx, pool, r.TypeSet(ctx), typeName, block.ID, scope, shownBlocks)
 	if err != nil {
 		slog.Error("dream: report source links failed", "block_id", block.ID, "error", err)
 	}
@@ -792,56 +807,127 @@ func clampField(s string) string {
 // relationships, link classes, origins, categories and block titles are all
 // foreign text, and a newline in any of them used to forge an extra item line
 // (design 04 §2.3-b).
-func buildDailyPrompt(date string, decisions []dailyDecisionStat, dreamLinks []dailyDreamLinkStat, structLinks []dailyStructuralLinkStat, newBlocks []dailyNewBlock, guardQueue *dailyGuardStat) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Datum: %s\n", date)
-
-	if len(decisions) > 0 {
-		b.WriteString("\nDecisions (write-log):\n")
-		for _, d := range decisions {
-			fmt.Fprintf(&b, "- %s: %d\n", clampField(d.Decision), d.Count)
-		}
+//
+// The prompt is held to in.Budget (promptguard.BudgetDailyReport, or what the
+// largest window of the call's rows holds below it) by promptguard.Fit over
+// its lines, each left out whole or shown whole (#745). The structural link
+// classes go first, the rarest first: a tenant's own block types name classes
+// without a bound, and a report over all of them had no bound either. A LIMIT
+// in the statement would cut every report at a number; the pass leaves a line
+// out only where the prompt has no room for it, and says how many it left out.
+// Then the new blocks, the oldest first, the dream links and the decisions.
+// blocks are the new blocks whose lines the prompt shows; the user prompt is
+// "" when it has no room for a single line.
+func buildDailyPrompt(in dailyInputs) (user string, blocks []dailyNewBlock, rep promptguard.Report) {
+	decisions := dailySection{title: "\nDecisions (write-log):\n"}
+	for _, d := range in.Decisions {
+		decisions.add("- %s: %d\n", clampField(d.Decision), d.Count)
 	}
-
-	if len(dreamLinks) > 0 {
-		b.WriteString("\nDream-Links 24h:\n")
-		for _, d := range dreamLinks {
-			fmt.Fprintf(&b, "- %s: %d\n", clampField(d.Relationship), d.Count)
-		}
+	dreamLinks := dailySection{title: "\nDream-Links 24h:\n"}
+	for _, d := range in.DreamLinks {
+		dreamLinks.add("- %s: %d\n", clampField(d.Relationship), d.Count)
 	}
-
 	// Structural facts after the dream section (GD2): the origin split shows
 	// what is pipeline self-description (system) vs sync/operator activity.
-	if len(structLinks) > 0 {
-		b.WriteString("\nStructural-Links 24h:\n")
-		for _, s := range structLinks {
-			fmt.Fprintf(&b, "- %s (%s): %d\n", clampField(s.LinkClass), clampField(s.Origin), s.Count)
-		}
+	structLinks := dailySection{title: "\nStructural-Links 24h:\n"}
+	for _, s := range in.StructLinks {
+		structLinks.add("- %s (%s): %d\n", clampField(s.LinkClass), clampField(s.Origin), s.Count)
 	}
-
-	if len(newBlocks) > 0 {
-		b.WriteString("\nNeue Blocks 24h:\n")
-		for _, nb := range newBlocks {
-			fmt.Fprintf(&b, "- [%s] %s\n", clampField(nb.Category), clampField(promptTitle(nb.Title)))
-		}
+	newBlocks := dailySection{title: "\nNeue Blocks 24h:\n"}
+	for _, nb := range in.NewBlocks {
+		newBlocks.add("- [%s] %s\n", clampField(nb.Category), clampField(promptTitle(nb.Title)))
 	}
-
 	// Guard review-queue STAND after the activity sections (guard W2): the
 	// open queue is a state of the corpus, not a window event — it closes the
-	// report so an unworked queue is named every day it stays open.
-	if guardQueue != nil && guardQueue.total() > 0 {
-		b.WriteString("\nGuard-Review offen (Stand heute):\n")
-		if guardQueue.NeedsReview > 0 {
-			fmt.Fprintf(&b, "- needs_review: %d\n", guardQueue.NeedsReview)
+	// report so an unworked queue is named every day it stays open. Its four
+	// lines are the pipeline's own text and always shown.
+	queue := dailySection{title: "\nGuard-Review offen (Stand heute):\n"}
+	if g := in.GuardQueue; g != nil && g.total() > 0 {
+		if g.NeedsReview > 0 {
+			queue.add("- needs_review: %d\n", g.NeedsReview)
 		}
-		if guardQueue.NearDuplicate > 0 {
-			fmt.Fprintf(&b, "- near_duplicate: %d\n", guardQueue.NearDuplicate)
+		if g.NearDuplicate > 0 {
+			queue.add("- near_duplicate: %d\n", g.NearDuplicate)
 		}
-		if guardQueue.PossibleDuplicate > 0 {
-			fmt.Fprintf(&b, "- possible_duplicate: %d\n", guardQueue.PossibleDuplicate)
+		if g.PossibleDuplicate > 0 {
+			queue.add("- possible_duplicate: %d\n", g.PossibleDuplicate)
 		}
-		fmt.Fprintf(&b, "- ältester Eintrag: %d Tage\n", guardQueue.OldestDays)
+		queue.add("- ältester Eintrag: %d Tage\n", g.OldestDays)
 	}
 
-	return b.String()
+	head := fmt.Sprintf("Datum: %s\n", in.Date)
+	fixed := dailySystemRunes(in.Language) + utf8.RuneCountInString(head+queue.render(len(queue.lines)))
+	keep := []*dailySection{&decisions, &dreamLinks, &newBlocks, &structLinks} // the last one gives way first
+	var items []promptguard.Item
+	for _, s := range keep {
+		if len(s.lines) > 0 {
+			fixed += utf8.RuneCountInString(s.title)
+		}
+		for _, l := range s.lines {
+			items = append(items, promptguard.Item{Shown: l, Render: func(text string) string { return text },
+				Floor: utf8.RuneCountInString(l)}) // whole or not at all
+		}
+	}
+	note := func(n int) string { return fmt.Sprintf("\n(%d weitere Zeilen ohne Platz ausgelassen)\n", n) }
+	fitted, rep := promptguard.Fit(fixed, items, in.Budget)
+	if rep.Err == nil && rep.Dropped > 0 {
+		fitted, rep = promptguard.Fit(fixed+utf8.RuneCountInString(note(len(items))), items, in.Budget)
+	}
+	if rep.Err != nil || (len(items) > 0 && rep.Dropped == len(items)) {
+		return "", nil, rep
+	}
+	i := 0
+	for _, s := range keep {
+		for range s.lines {
+			if !fitted[i].Dropped {
+				s.shown++ // the kept lines are a prefix (promptguard.Fit)
+			}
+			i++
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(head)
+	for _, s := range []*dailySection{&decisions, &dreamLinks, &structLinks, &newBlocks} {
+		b.WriteString(s.render(s.shown))
+	}
+	if rep.Dropped > 0 {
+		b.WriteString(note(rep.Dropped))
+	}
+	b.WriteString(queue.render(len(queue.lines)))
+	return b.String(), in.NewBlocks[:newBlocks.shown], rep
+}
+
+// dailySection is one section of the daily prompt: its title, its lines and
+// how many of them the prompt shows.
+type dailySection struct {
+	title string
+	lines []string
+	shown int
+}
+
+func (s *dailySection) add(format string, args ...any) {
+	s.lines = append(s.lines, fmt.Sprintf(format, args...))
+}
+
+// render is the section with its first n lines, "" without one.
+func (s *dailySection) render(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return s.title + strings.Join(s.lines[:n], "")
+}
+
+// dailySystemRunes is the length of the longest system prompt a row of the
+// daily report's call can get: the body of the language or one of its
+// variants.
+func dailySystemRunes(lang string) int {
+	body, id := dailySynthesisPromptFor(lang)
+	longest := utf8.RuneCountInString(body)
+	if v := dailySynthesisVariants(id); v != nil {
+		for _, s := range v.Systems {
+			longest = max(longest, utf8.RuneCountInString(s))
+		}
+	}
+	return longest
 }

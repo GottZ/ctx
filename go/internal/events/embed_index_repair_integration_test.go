@@ -92,11 +92,28 @@ func toastBlocks(t *testing.T, pool *pgxpool.Pool) int64 {
 	return n
 }
 
+// flushStats makes every session of pool hand over the table statistics it
+// has gathered. An idle session keeps them for up to 10 s; those of the
+// fixture's writes would otherwise arrive in whatever window is measured
+// then (issue #369: "the cycle read 22 TOAST blocks", the 22 the seed wrote).
+func flushStats(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+	for _, c := range pool.AcquireAllIdle(ctx) {
+		_, err := c.Exec(ctx, `SELECT pg_stat_force_next_flush()`)
+		c.Release()
+		if err != nil {
+			t.Fatalf("flush the session's statistics: %v", err)
+		}
+	}
+}
+
 // measuredCycles runs n migration cycles on a fresh probe scheduler and
 // returns the TOAST block accesses on context_blocks they caused.
 func measuredCycles(t *testing.T, pool *pgxpool.Pool, n int) int64 {
 	t.Helper()
 	s, closeProbe := probeScheduler(t, pool)
+	flushStats(t, pool)
 	before := toastBlocks(t, pool)
 	for i := 0; i < n; i++ {
 		runVerifyCycle(t, pool, s, verifyTestCfg())

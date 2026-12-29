@@ -91,8 +91,8 @@ func m182Exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 // pool of its own whose notice handler collects the WARNINGs of the DO
 // block; with reltuples > 0 it first sets the row estimate of context_blocks
 // in the same transaction (the threshold reads it). While the file is open
-// it holds, a second connection reads context_blocks and a third writes it,
-// each with a short timeout.
+// it holds, a second connection reads context_blocks and a third writes it;
+// m18xWaits tells whether each waited for the file's lock.
 func m182Apply(t *testing.T, dsn string, other *pgxpool.Pool, body []byte, reltuples float64) m182Run {
 	t.Helper()
 	ctx := context.Background()
@@ -141,14 +141,8 @@ func m182Apply(t *testing.T, dsn string, other *pgxpool.Pool, body []byte, reltu
 	if run.modes, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
 		t.Fatal(err)
 	}
-	rctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	var n int
-	run.readerWaited = other.QueryRow(rctx, `SELECT count(*) FROM context_blocks WHERE title LIKE 'm182 %'`).Scan(&n) != nil
-	cancel()
-	wctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	_, werr := other.Exec(wctx, `UPDATE context_blocks SET updated_at = updated_at WHERE title = 'm182 checked'`)
-	run.writerWaited = werr != nil
-	cancel()
+	run.readerWaited = m18xWaits(t, other, `SELECT count(*) FROM context_blocks WHERE title LIKE 'm182 %'`, "context_blocks", "AccessShareLock")
+	run.writerWaited = m18xWaits(t, other, `UPDATE context_blocks SET updated_at = updated_at WHERE title = 'm182 checked'`, "context_blocks", "RowExclusiveLock")
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

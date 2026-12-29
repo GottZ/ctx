@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -24,6 +25,7 @@ import (
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/redact"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -101,16 +103,27 @@ func keywordOptions() llm.Options {
 // The prompt carries only the source block, so the chain resolves at its
 // effective sensitivity (design 03 §2.2, dream row).
 func GenerateKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, block *BlockInfo) ([]string, error) {
-	userPrompt := buildKeywordPrompt(block.Title, block.Content)
+	userPrompt, rep := keywordPrompt(block.Title, block.Content,
+		r.promptBudget(backends.RoleDream, block.Sensitivity, promptguard.BudgetDreamEval))
 	opts := keywordOptions()
 
 	var lastErr error
+	tries := KeywordsMaxRetries
+	switch {
+	case userPrompt == "":
+		// No row's window holds even a floor of the content: no attempt, the
+		// deterministic path below takes the block.
+		tries = 0
+		lastErr = fmt.Errorf("dream: the keyword prompt does not fit its budget (%d runes)", rep.Budget)
+	case rep.Cut():
+		slog.Warn("dream: keyword prompt cut to its budget", "block_id", block.ID, "budget", rep.Budget)
+	}
 	// Longest valid-but-short keyword list seen across the attempts; feeds
 	// the deterministic fill once the retries are exhausted.
 	var bestShort []string
 	// The attempts of one block are one group in the call archive (#680).
 	ctx = archiveSeries(ctx)
-	for attempt := 1; attempt <= KeywordsMaxRetries; attempt++ {
+	for attempt := 1; attempt <= tries; attempt++ {
 		// Honour parent cancellation between retries.
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -120,10 +133,11 @@ func GenerateKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, block 
 		// call id goes on it (#680); nothing else of the row changes.
 		entry := newDreamEntry("dream-keywords", keywordSystemPrompt, userPrompt, []string{block.ID},
 			promptKeywords)
+		llm.StampBudget(entry, rep)
 		callCtx := ctx
 		if callarchive.Enabled() { // the inputs only while the archive records
 			callCtx = archiveCall(ctx, "dream-keywords", promptKeywords,
-				keywordInputs{Title: block.Title, Content: block.Content}, "",
+				keywordInputs{Title: block.Title, Content: block.Content, Budget: rep.Budget}, "",
 				archiveScopes(block.Scope), []string{block.ID}, block.Sensitivity, entry)
 		}
 
@@ -216,7 +230,7 @@ func GenerateKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, block 
 	if len(fallback) < MinKeywords {
 		// Even the deterministic path found nothing meaningful — park the block
 		// as before (12h) so the scheduler stops burning cycles on it.
-		return nil, fmt.Errorf("dream: keyword generation failed after %d attempts: %w", KeywordsMaxRetries, lastErr)
+		return nil, fmt.Errorf("dream: keyword generation failed after %d attempts: %w", tries, lastErr)
 	}
 	return fallback, nil
 }
@@ -275,18 +289,38 @@ func fillKeywords(title, content string, llmKeywords []string) []string {
 // escapes every "<" it contains. What GuardText adds over the pre-H5 escaping
 // is the token half — the Anthropic turn markers and the ChatML openers, which
 // carry no XML metacharacter and used to reach the model contiguous.
+//
+// It renders at the ceiling of the dream role (keywordPrompt takes the
+// budget).
 func buildKeywordPrompt(title, content string) string {
+	user, _ := keywordPrompt(title, content, promptguard.BudgetDreamEval)
+	return user
+}
+
+// keywordPrompt is buildKeywordPrompt at a budget, with the verdict of its
+// budget pass. At its input caps the prompt renders below the ceiling
+// promptguard.BudgetDreamEval, so the pass cuts the content only where the
+// budget of the call's rows is smaller (promptBudget, #745); "" when it has
+// no room for the content at all.
+func keywordPrompt(title, content string, budget int) (string, promptguard.Report) {
 	truncated := content
 	if len(truncated) > MaxContentLen {
 		truncated = truncate(truncated, MaxContentLen)
 	}
-	var b strings.Builder
-	b.WriteString("<block>\nTitle: ")
-	b.WriteString(promptguard.GuardText(promptTitle(title)))
-	b.WriteString("\n\nContent: ")
-	b.WriteString(promptguard.GuardText(truncated))
-	b.WriteString("\n</block>")
-	return b.String()
+	head := "<block>\nTitle: " + promptguard.GuardText(promptTitle(title)) + "\n\nContent: "
+	const tail = "\n</block>"
+	fitted, rep := promptguard.Fit(utf8.RuneCountInString(keywordSystemPrompt)+utf8.RuneCountInString(head)+utf8.RuneCountInString(tail),
+		[]promptguard.Item{{
+			Ref:    "content",
+			Shown:  truncated,
+			Render: promptguard.GuardText,
+			Marker: redact.Truncated,
+			Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
+		}}, budget)
+	if rep.Err != nil || fitted[0].Dropped {
+		return "", rep
+	}
+	return head + promptguard.GuardText(fitted[0].Text) + tail, rep
 }
 
 // Format tokens of parseKeywords, persisted in context_llm_log.metadata.

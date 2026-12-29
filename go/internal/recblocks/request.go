@@ -40,55 +40,53 @@ func (b *builder) routedRequest(rt string, body []byte) bool {
 	}
 	switch rt {
 	case opChat:
-		return b.chatRequest(o)
+		return b.chatRequest(o, body)
 	case opEmbed:
-		return b.embedRequest(o)
+		return b.embedRequest(o, body)
 	case opRerank:
-		return b.rerankRequest(o)
+		return b.rerankRequest(o, body)
 	}
 	return false
 }
 
 // chatRequest: an object with an array "messages".
-func (b *builder) chatRequest(o object) bool {
-	v, ok := o.get("messages")
-	if !ok {
+func (b *builder) chatRequest(o object, body []byte) bool {
+	v, ok := o.get(keyMessages)
+	if !ok || !isArray(v) {
 		return false
 	}
-	msgs, ok := parseArray(v)
-	if !ok {
-		return false
-	}
-	for i, m := range msgs {
+	walkArray(v, func(i int, m []byte) bool {
 		addr := "request/messages/" + strconv.Itoa(i)
 		b.message(addr, addr, m)
-	}
-	if t, ok := o.get("tools"); ok {
+		return true
+	})
+	if t, ok := o.get(keyTools); ok {
 		b.jsonBlock("request/tools", t, true)
 	}
-	b.params(o, "messages", "tools")
+	b.params(body, "messages", "tools")
 	return true
 }
 
 // embedRequest: an object with "input".
-func (b *builder) embedRequest(o object) bool {
-	in, ok := o.get("input")
+func (b *builder) embedRequest(o object, body []byte) bool {
+	in, ok := o.get(keyInput)
 	if !ok {
 		return false
 	}
 	const addr = "request/input"
 	if s, ok := decodeString(in); ok {
 		b.text(Block{Address: addr, Kind: kindText}, s)
-	} else if elems, ok := parseArray(in); !ok {
+	} else if !isArray(in) {
 		b.jsonBlock(addr, in, true)
-	} else if allNumbers(elems) {
+	} else if allNumbers(in) {
 		b.tokens(addr, in)
 	} else {
-		for i, e := range elems {
+		walkArray(in, func(i int, e []byte) bool {
 			b.embedInput(addr+"/"+strconv.Itoa(i), e)
-		}
+			return true
+		})
 	}
-	b.params(o, "input")
+	b.params(body, "input")
 	return true
 }
 
@@ -99,11 +97,7 @@ func (b *builder) embedInput(addr string, e []byte) {
 		b.text(Block{Address: addr, Kind: kindText}, s)
 		return
 	}
-	if isNumber(e) {
-		b.tokens(addr, e)
-		return
-	}
-	if elems, ok := parseArray(e); ok && allNumbers(elems) {
+	if isNumber(e) || isArray(e) && allNumbers(e) {
 		b.tokens(addr, e)
 		return
 	}
@@ -116,9 +110,9 @@ func (b *builder) tokens(addr string, raw []byte) {
 }
 
 // rerankRequest: an object with "query" and/or "documents".
-func (b *builder) rerankRequest(o object) bool {
-	q, hasQ := o.get("query")
-	d, hasD := o.get("documents")
+func (b *builder) rerankRequest(o object, body []byte) bool {
+	q, hasQ := o.get(keyQuery)
+	d, hasD := o.get(keyDocuments)
 	if !hasQ && !hasD {
 		return false
 	}
@@ -128,26 +122,26 @@ func (b *builder) rerankRequest(o object) bool {
 	if hasD {
 		b.documents(d)
 	}
-	b.params(o, "query", "documents")
+	b.params(body, "query", "documents")
 	return true
 }
 
 func (b *builder) documents(d []byte) {
-	docs, ok := parseArray(d)
-	if !ok {
+	if !isArray(d) {
 		b.jsonBlock("request/documents", d, true)
 		return
 	}
-	for i, doc := range docs {
+	walkArray(d, func(i int, doc []byte) bool {
 		addr := "request/documents/" + strconv.Itoa(i)
 		if o, ok := parseObject(doc); ok {
-			if s, ok := o.str("text"); ok {
+			if s, ok := o.str(keyText); ok {
 				b.text(Block{Address: addr, Kind: kindText}, s)
-				continue
+				return true
 			}
 		}
 		b.textOrJSON(addr, doc)
-	}
+		return true
+	})
 }
 
 // textOrJSON appends a string value as text, any other as raw JSON.
@@ -159,36 +153,42 @@ func (b *builder) textOrJSON(addr string, v []byte) {
 	b.jsonBlock(addr, v, true)
 }
 
-// params appends the request's remaining top-level members — all but skip —
-// as one object: keys sorted ascending, each key and value as written,
-// compact; the last occurrence of a key named twice. None remaining: none.
-func (b *builder) params(o object, skip ...string) {
-	last := make(map[string]member, len(o))
-	for _, m := range o {
-		if !slices.Contains(skip, m.key) {
-			last[m.key] = m
+// param is one member params writes: its decoded key, and where the member's
+// key and value stand in the body.
+type param struct {
+	key         []byte
+	rawKey, val span
+}
+
+// params appends the request's remaining top-level members — all of body's
+// but skip — as one object: keys sorted ascending, each key and value as
+// written, compact; the last occurrence of a key named twice. None
+// remaining: none.
+func (b *builder) params(body []byte, skip ...string) {
+	n := 0
+	walkObject(body, func(_, _ span) { n++ })
+	ps := make([]param, 0, n)
+	walkObject(body, func(rawKey, val span) {
+		k, _ := decodeString(rawKey.of(body))
+		if !slices.Contains(skip, string(k)) {
+			ps = append(ps, param{key: k, rawKey: rawKey, val: val})
 		}
-	}
-	if len(last) == 0 {
+	})
+	if len(ps) == 0 {
 		return
 	}
-	keys := make([]string, 0, len(last))
-	for k := range last {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	var buf bytes.Buffer
-	buf.WriteByte('{')
-	for i, k := range keys {
-		if i > 0 {
-			buf.WriteByte(',')
+	slices.SortStableFunc(ps, func(x, y param) int { return bytes.Compare(x.key, y.key) })
+	out := append(make([]byte, 0, len(body)), '{') // never more than the body holds
+	for i, p := range ps {
+		if i+1 < len(ps) && bytes.Equal(p.key, ps[i+1].key) {
+			continue // a later occurrence of the key wins
 		}
-		buf.Write(last[k].rawKey)
-		buf.WriteByte(':')
-		buf.Write(last[k].val)
+		if len(out) > 1 {
+			out = append(out, ',')
+		}
+		out = append(append(append(out, p.rawKey.of(body)...), ':'), p.val.of(body)...)
 	}
-	buf.WriteByte('}')
-	b.jsonBlock("request/params", buf.Bytes(), true)
+	b.jsonBlock("request/params", append(out, '}'), true)
 }
 
 // msgMeta is what every content block of one message carries.
@@ -208,23 +208,23 @@ func (b *builder) message(base, textAddr string, raw []byte) {
 		b.jsonBlock(base, raw, true)
 		return
 	}
-	m := msgMeta{role: o.text("role"), name: o.text("name"), kind: kindText}
+	m := msgMeta{role: o.text(keyRole), name: o.text(keyName), kind: kindText}
 	if m.role == "tool" || m.role == "function" {
-		m.kind, m.toolCallID = kindToolResult, o.text("tool_call_id")
+		m.kind, m.toolCallID = kindToolResult, o.text(keyToolCallId)
 	}
 	if r, ok := reasoningOf(o); ok {
 		b.text(Block{Address: base + "/reasoning", Kind: kindText, Role: m.role, Name: "reasoning"}, r)
 	}
-	if c, ok := o.get("content"); ok && !isNull(c) {
+	if c, ok := o.get(keyContent); ok && !isNull(c) {
 		b.content(base, textAddr, c, m)
 	}
-	if r, ok := o.str("refusal"); ok {
+	if r, ok := o.str(keyRefusal); ok {
 		b.text(Block{Address: base + "/refusal", Kind: kindText, Role: m.role, Name: "refusal"}, r)
 	}
-	if tc, ok := o.get("tool_calls"); ok && !isNull(tc) {
+	if tc, ok := o.get(keyToolCalls); ok && !isNull(tc) {
 		b.toolCalls(base, m.role, tc)
 	}
-	if fc, ok := o.get("function_call"); ok && !isNull(fc) {
+	if fc, ok := o.get(keyFunctionCall); ok && !isNull(fc) {
 		b.functionCall(base+"/function_call", m.role, fc)
 	}
 }
@@ -238,8 +238,8 @@ func (b *builder) functionCall(addr, role string, raw []byte) {
 		b.text(blk, raw)
 		return
 	}
-	blk.Name = o.text("name")
-	args, ok := o.get("arguments")
+	blk.Name = o.text(keyName)
+	args, ok := o.get(keyArguments)
 	if !ok {
 		b.text(blk, raw)
 		return
@@ -254,10 +254,10 @@ func (b *builder) functionCall(addr, role string, raw []byte) {
 // reasoningOf is a message's or a delta's reasoning: "reasoning_content",
 // else "reasoning", when it is a string.
 func reasoningOf(o object) ([]byte, bool) {
-	if s, ok := o.str("reasoning_content"); ok {
+	if s, ok := o.str(keyReasoningContent); ok {
 		return s, true
 	}
-	return o.str("reasoning")
+	return o.str(keyReasoning)
 }
 
 // content decomposes a message's content: a string, or an array of parts.
@@ -266,15 +266,15 @@ func (b *builder) content(base, textAddr string, c []byte, m msgMeta) {
 		b.text(Block{Address: textAddr, Kind: m.kind, Role: m.role, Name: m.name, ToolCallID: m.toolCallID}, s)
 		return
 	}
-	parts, ok := parseArray(c)
-	if !ok {
+	if !isArray(c) {
 		b.add(Block{Address: textAddr, Kind: kindJSON, Role: m.role, Name: m.name, ToolCallID: m.toolCallID,
 			Translatable: true, Inline: true}, c)
 		return
 	}
-	for j, p := range parts {
+	walkArray(c, func(j int, p []byte) bool {
 		b.part(base+"/content/"+strconv.Itoa(j), p, m)
-	}
+		return true
+	})
 }
 
 // part decomposes one content part.
@@ -282,9 +282,9 @@ func (b *builder) part(addr string, raw []byte, m msgMeta) {
 	blk := Block{Address: addr, Role: m.role, Name: m.name, ToolCallID: m.toolCallID}
 	o, ok := parseObject(raw)
 	if ok {
-		switch o.text("type") {
+		switch o.text(keyType) {
 		case "text":
-			if s, ok := o.str("text"); ok {
+			if s, ok := o.str(keyText); ok {
 				blk.Kind = m.kind
 				b.text(blk, s)
 				return
@@ -308,10 +308,10 @@ func (b *builder) part(addr string, raw []byte, m msgMeta) {
 // a URL string is its raw JSON, not inline.
 func (b *builder) imagePart(blk Block, o object, raw []byte) {
 	blk.Kind = kindImage
-	url, ok := o.str("image_url")
+	url, ok := o.str(keyImageUrl)
 	if !ok {
-		if io, isObj := o.obj("image_url"); isObj {
-			url, ok = io.str("url")
+		if io, isObj := o.obj(keyImageUrl); isObj {
+			url, ok = io.str(keyUrl)
 		}
 	}
 	if !ok {
@@ -326,15 +326,15 @@ func (b *builder) imagePart(blk Block, o object, raw []byte) {
 // audioPart: the base64 data, the media type from the format field.
 func (b *builder) audioPart(blk Block, o object, raw []byte) {
 	blk.Kind = kindAudio
-	a, ok := o.obj("input_audio")
+	a, ok := o.obj(keyInputAudio)
 	if !ok {
 		b.add(blk, raw)
 		return
 	}
-	if f, ok := a.str("format"); ok && len(f) > 0 && len("audio/")+len(f) <= maxMediaTypeLen {
+	if f, ok := a.str(keyFormat); ok && len(f) > 0 && len("audio/")+len(f) <= maxMediaTypeLen {
 		blk.MediaType = "audio/" + string(f)
 	}
-	if d, ok := a.str("data"); ok {
+	if d, ok := a.str(keyData); ok {
 		b.add(blk, d)
 		return
 	}
@@ -344,8 +344,8 @@ func (b *builder) audioPart(blk Block, o object, raw []byte) {
 // filePart: the raw part, the media type from a data URL in file.file_data.
 func (b *builder) filePart(blk Block, o object, raw []byte) {
 	blk.Kind = kindFile
-	if f, ok := o.obj("file"); ok {
-		if d, ok := f.str("file_data"); ok {
+	if f, ok := o.obj(keyFile); ok {
+		if d, ok := f.str(keyFileData); ok {
 			blk.MediaType, _ = dataURLMediaType(d)
 		}
 	}
@@ -371,14 +371,14 @@ func dataURLMediaType(s []byte) (string, bool) {
 
 // toolCalls decomposes a message's tool calls at base/tool_calls/{k}.
 func (b *builder) toolCalls(base, role string, v []byte) {
-	calls, ok := parseArray(v)
-	if !ok {
+	if !isArray(v) {
 		b.jsonBlock(base+"/tool_calls", v, true)
 		return
 	}
-	for k, c := range calls {
+	walkArray(v, func(k int, c []byte) bool {
 		b.toolCall(base+"/tool_calls/"+strconv.Itoa(k), role, c)
-	}
+		return true
+	})
 }
 
 // toolCall: the function's arguments — decoded when they are a JSON string,
@@ -391,14 +391,14 @@ func (b *builder) toolCall(addr, role string, raw []byte) {
 		b.text(blk, raw)
 		return
 	}
-	blk.ToolCallID = o.text("id")
-	fn, ok := o.obj("function")
+	blk.ToolCallID = o.text(keyId)
+	fn, ok := o.obj(keyFunction)
 	if !ok {
 		b.text(blk, raw)
 		return
 	}
-	blk.Name = fn.text("name")
-	args, ok := fn.get("arguments")
+	blk.Name = fn.text(keyName)
+	args, ok := fn.get(keyArguments)
 	if !ok {
 		b.text(blk, raw)
 		return

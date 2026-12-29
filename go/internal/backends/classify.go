@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -27,7 +28,7 @@ const (
 	ClassGateway              // 502/503/504 → next, 30s
 	ClassRateLimit            // 429 → next, Retry-After|60s, cap 5m
 	ClassBilling              // 402 → next, 1h, error log
-	ClassAuth                 // 401/403 → next, 15m, error log + pool reload (secret rotation self-heal)
+	ClassAuth                 // 401/403 → next, 15m, error log
 	ClassBadRequest           // 400/404/413 → next, NO cooldown (request-specific)
 	ClassNoProviders          // OpenRouter config-permanent → next, 1h, error log
 	ClassTimeout              // attempt deadline, parent alive → STOP (unless pool.failover_on_timeout)
@@ -47,6 +48,12 @@ const (
 	// federation_depth) of any provider class → next, NO cooldown, no health
 	// report. Any other 508 is an unknown 5xx (gateway). Appended.
 	ClassLoop
+
+	// ClassKeyUnresolved: ClassAuth's answer to a call that went out without
+	// the row's key, because its api_key_ref did not resolve at the last
+	// reload → next, and the pool reloads; its cooldown lasts until the next
+	// such reload may start (Pool.ReloadForKey, keyCooldown, issue #785). Only Backend.Classify gives it: it takes the row. Appended.
+	ClassKeyUnresolved
 )
 
 // String renders the class for slog/status output.
@@ -82,6 +89,8 @@ func (c ErrClass) String() string {
 		return "model_mismatch"
 	case ClassLoop:
 		return "loop"
+	case ClassKeyUnresolved:
+		return "key_unresolved"
 	default:
 		return "unknown"
 	}
@@ -92,7 +101,7 @@ func (c ErrClass) String() string {
 // settings flip pool.failover_on_timeout (P2) overrides at the call site.
 func (c ErrClass) Next() bool {
 	switch c {
-	case ClassTransport, ClassGateway, ClassRateLimit, ClassBilling, ClassAuth, ClassBadRequest, ClassNoProviders:
+	case ClassTransport, ClassGateway, ClassRateLimit, ClassBilling, ClassAuth, ClassKeyUnresolved, ClassBadRequest, ClassNoProviders:
 		return true
 	case ClassModelMismatch:
 		// The answer was refused before it was used, and every row holds its
@@ -222,7 +231,7 @@ func classify(err error, providerClass string) ErrClass {
 	}
 	var se *httpx.StatusError
 	if errors.As(err, &se) {
-		if providerClass == ProviderOpenRouter && isNoProvidersBody(se.Body) {
+		if providerClass == ProviderOpenRouter && isNoProvidersBody(se.ErrorText()) {
 			return ClassNoProviders
 		}
 		// A ctx peer's error code wins over the status, with the same
@@ -353,7 +362,7 @@ var gatewayCodeClasses = map[string]ErrClass{
 	"invalid_api_key":        ClassAuth,
 	"permission_denied":      ClassAuth,
 	"peer_instance_mismatch": ClassAuth,
-	// 400, 404, 405, 413 — request-specific
+	// 400, 404, 405, 408, 413 — request-specific
 	"upstream_rejected":          ClassBadRequest,
 	"context_length_exceeded":    ClassBadRequest,
 	"unsupported_parameter":      ClassBadRequest,
@@ -362,6 +371,7 @@ var gatewayCodeClasses = map[string]ErrClass{
 	"not_found":                  ClassBadRequest,
 	"method_not_allowed":         ClassBadRequest,
 	"request_too_large":          ClassBadRequest,
+	"request_timeout":            ClassBadRequest,
 	"invalid_json":               ClassBadRequest,
 	"missing_required_parameter": ClassBadRequest,
 	"invalid_type":               ClassBadRequest,
@@ -412,6 +422,92 @@ func ctxAnswerClass(providerClass, body string) (ErrClass, bool) {
 		return ClassOK, false
 	}
 	return GatewayCodeClass(ProviderCtx, bodyErrorCode(body))
+}
+
+// maxNamedWindow is the largest window a row can declare (num_ctx is an
+// INTEGER column): a larger value names no window of any instance.
+const maxNamedWindow = math.MaxInt32
+
+// windowNamer is implemented by llm.StreamError: error.over_window of an
+// error event inside an HTTP-200 stream, as it came.
+type windowNamer interface {
+	NamedWindow() json.RawMessage
+}
+
+// NamedWindow is the window a ctx row's refusal of the prompt names
+// (#732 point 5): error.over_window in the envelope of its answer — the
+// body of an error status, or the error event of a stream — which a ctx
+// gateway sends with the window answer of its walk: the prompt fits no
+// window up to and including that one, shown by an engine's refusal, the
+// check before the call or the window its own ctx row named. 0 means none:
+// a row of another provider class (its answer is not ctx's word), an answer
+// without the key (a ctx instance before #732 point 5, or a refusal that was
+// decided at no known window), and a value that is no window — not a JSON
+// integer, not positive, or larger than any row can declare. The caller
+// reads it only for a refusal the window rule binds.
+func NamedWindow(err error, providerClass string) int {
+	if providerClass != ProviderCtx {
+		return 0
+	}
+	var raw json.RawMessage
+	var se *httpx.StatusError
+	var wn windowNamer
+	switch {
+	case errors.As(err, &se):
+		raw = bodyOverWindow(se.Body)
+	case errors.As(err, &wn):
+		raw = wn.NamedWindow()
+	}
+	var n int64
+	if len(raw) == 0 || json.Unmarshal(raw, &n) != nil || n <= 0 || n > maxNamedWindow {
+		return 0
+	}
+	return int(n)
+}
+
+// bodyOverWindow reads error.over_window from an error body in the OpenAI
+// envelope, token by token: a wire client keeps 1 KiB of an error body
+// (httpx.StatusError.Body), and a relayed upstream text can cut the
+// envelope before its end, so the member is read where it stands — a ctx
+// gateway writes it first — as long as the body up to it and one token
+// after it are whole (a value the cut ended in is not read). nil: no
+// member, or the body is no envelope up to it.
+func bodyOverWindow(body string) json.RawMessage {
+	dec := json.NewDecoder(strings.NewReader(body))
+	if !enterObject(dec, "error") || !enterObject(dec, "over_window") {
+		return nil
+	}
+	var raw json.RawMessage
+	if dec.Decode(&raw) != nil {
+		return nil
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil
+	}
+	return raw
+}
+
+// enterObject reads an object's opening brace and its members up to the
+// key, skipping the values before it; false when the object ends first or
+// the input is cut or malformed before the key.
+func enterObject(dec *json.Decoder, key string) bool {
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return false
+	}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if k, ok := t.(string); ok && k == key {
+			return true
+		}
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return false
+		}
+	}
+	return false
 }
 
 // bodyErrorCode reads error.code from an error body in the OpenAI envelope

@@ -1,7 +1,7 @@
 // The serving model of a store on the manage surface (issues #669 and #702):
 // embed-migration-serving names a registered, calibrated model the serving
 // one while no vector is stored, or while every stored vector carries the
-// model's label (embedmigration.NameServing), so an installation on another
+// model's label or is a tenant's own (embedmigration.NameServing), so an installation on another
 // model than qwen3-embedding-8b decides with its own values, not with the
 // ones ctx ships — from the first vector on, or from the naming on when a
 // block came first. Server-admin like the rest of the embed-migration family:
@@ -23,6 +23,7 @@ import (
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/events"
+	"github.com/GottZ/ctx/internal/instances"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -30,6 +31,10 @@ import (
 // embedModelServingData is the req.Data of embed-migration-serving.
 type embedModelServingData struct {
 	ModelKey string `json:"model_key"`
+	// ConfirmTenantEmbedRows is the operator's statement that vectors of
+	// another model that tenants' own embed rows wrote may stay
+	// (embedmigration.ErrNameServingTenantVectors), as on the confirm.
+	ConfirmTenantEmbedRows bool `json:"confirm_tenant_embed_rows"`
 }
 
 // errNameServingRowsOff refuses a model an enabled _global embed row does
@@ -46,15 +51,24 @@ var errNameServingRowsOff = errors.New("embed-migration-serving: an enabled _glo
 var errNameServingProbe = errors.New("embed-migration-serving: a row that embeds with the model does not answer it as its register row says")
 
 // errNameServingCosineEnv refuses a naming while an environment variable of
-// this instance sets a cosine-scale key (config.CosineEnvOverrides), as the
-// confirm does (events.ErrConfirmCosineEnv): such a value is bound to no
+// this instance (config.CosineEnvOverrides) or of another one connected to
+// the database (package instances) sets a cosine-scale key, as the confirm
+// does (events.ErrConfirmCosineEnv): such a value is bound to no
 // model, and once one is named a value of its space belongs in a settings row
 // stamped with it.
 var errNameServingCosineEnv = errors.New("embed-migration-serving: an environment variable sets a cosine of the embedding model's space, bound to no model — " +
 	"write the value as a setting (ctx settings set <key> <value>: it is bound to the serving model) and remove the variable on every instance, then name the model")
 
+// errNameServingOlderInstance refuses a naming beside a ctxd of a release that
+// does not say what it is (package instances, issues #706 and #651), as the
+// confirm does (events.ErrConfirmOlderInstance): its guard batch does not take
+// the round lock, and one of a release before the serving model decides with
+// the values of before on the vectors of the model named here.
+var errNameServingOlderInstance = errors.New("embed-migration-serving: another ctxd of an older release is connected to this database — " +
+	"its guard may decide with the values of before the naming; stop it, then name the model (a session a lost host left behind ends with SELECT pg_terminate_backend(<pid>))")
+
 // errNameServingArmsBusy is events.ErrCutoverArmsBusy in the naming's words.
-var errNameServingArmsBusy = errors.New("embed-migration-serving: a round of the embed arms still held its blocks when the wait for it ended — nothing was written and no new round started meanwhile; run it again")
+var errNameServingArmsBusy = errors.New("embed-migration-serving: a round of the embed arms or a guard batch still held its blocks when the wait for it ended — nothing was written and no new round started meanwhile; run it again")
 
 // servingProbeText is what the naming embeds on each row that embeds with
 // the model: a fixed document that carries no block's content.
@@ -109,19 +123,22 @@ const servingGuardKeptSQL = `SELECT
 	  FROM ` + store.BlockCountRowsSQL + ` c`
 
 // handleEmbedMigrationServing names the serving model of a store without
-// vectors, or of one whose vectors all carry the model's label. It checks
+// vectors, or of one whose vectors all carry the model's label (or are a
+// tenant's own, with confirm_tenant_embed_rows). It checks
 // first without a lock (embedmigration.CheckNameServing), so a refusal comes
 // with its own reason before any wire call; a model that serves already is
 // only shown — nothing is probed, locked or written. Then it refuses an
-// environment value of a cosine-scale key, probes every enabled _global row
+// environment value of a cosine-scale key and an instance of an older release
+// (servingInstancesFit), probes every enabled _global row
 // that embeds with the model (servingProbes), and runs
-// embedmigration.NameServing in one transaction after the embed arms' rounds
-// (events.HoldEmbedArmRounds) and the lock on context_backends, with the
-// embed rows checked under that lock. It answers the values that decide while
+// embedmigration.NameServing in one transaction after the locks it wants held
+// (holdForNaming), with the embed rows checked under them. It answers the values that decide while
 // the model serves: its calibration and every type and settings row that
 // sets a cosine, with whether it counts; and, when it wrote, the vectors of
-// the model it found (stored_vectors) and what the guard decided before with
-// the values then in effect (guard_decisions_kept). The register's NOTIFY
+// the model it found (stored_vectors), those tenants' rows wrote under
+// another (tenant_vectors), the centroids it deleted (centroids_cleared, with
+// next_steps) and what the guard decided before with the values then in
+// effect (guard_decisions_kept). The register's NOTIFY
 // reloads the settings of every instance; the guard and every write read the
 // pointer in their own transaction.
 func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *http.Request, req manageRequest) {
@@ -135,7 +152,7 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "embed-migration-serving: model_key is required"})
 		return
 	}
-	res, err := embedmigration.CheckNameServing(ctx, h.pool, d.ModelKey)
+	res, err := embedmigration.CheckNameServing(ctx, h.pool, d.ModelKey, d.ConfirmTenantEmbedRows)
 	var probed []string
 	var types []embedServingTypeRow
 	var sets []embedServingSettingRow
@@ -145,22 +162,18 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 	case !res.Changed:
 		types, sets, err = servingValuesRead(ctx, h.pool, d.ModelKey)
 	default:
-		if vars := config.CosineEnvOverrides(); len(vars) > 0 {
-			err = fmt.Errorf("%w (%s)", errNameServingCosineEnv, strings.Join(vars, ", "))
+		if err = servingInstancesFit(ctx, h.pool); err != nil {
 			break
 		}
 		if probed, err = h.servingProbes(ctx, d.ModelKey); err != nil {
 			break
 		}
 		err = pgxdb.Write(ctx, h.pool, pgxdb.Stages{Begin: "embed serving: begin", Commit: "embed serving: commit"}, func(tx pgx.Tx) error {
-			if err := events.HoldEmbedArmRounds(ctx, tx); err != nil {
+			err := holdForNaming(ctx, tx)
+			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-				return fmt.Errorf("embed serving: lock context_backends: %w", err)
-			}
-			var err error
-			if res, err = embedmigration.NameServing(ctx, tx, d.ModelKey, func(tx pgx.Tx) error {
+			if res, err = embedmigration.NameServing(ctx, tx, d.ModelKey, d.ConfirmTenantEmbedRows, func(tx pgx.Tx) error {
 				off, err := embedRowsOffSpace(ctx, tx, d.ModelKey)
 				if err != nil {
 					return err
@@ -183,21 +196,22 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 			}
 			return nil
 		})
+		err = embedmigration.NameLockHolders(ctx, h.pool, err)
 	}
 	if err != nil {
 		switch {
 		case errors.Is(err, embedmigration.ErrServingModelNotRegistered):
 			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": err.Error()})
-		case errors.Is(err, events.ErrCutoverArmsBusy):
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": errNameServingArmsBusy.Error()})
 		case errors.Is(err, embedmigration.ErrNameServingNotCalibrated),
 			errors.Is(err, embedmigration.ErrNameServingOtherNamed),
 			errors.Is(err, embedmigration.ErrNameServingMigrationActive),
 			errors.Is(err, embedmigration.ErrNameServingMigrationNames),
 			errors.Is(err, embedmigration.ErrNameServingVectorsOfAnother),
 			errors.Is(err, embedmigration.ErrNameServingMigrationColumns),
-			errors.Is(err, embedmigration.ErrNameServingCentroidsAlone),
+			errors.Is(err, embedmigration.ErrNameServingTenantVectors),
+			errors.Is(err, errNameServingArmsBusy),
 			errors.Is(err, errNameServingCosineEnv),
+			errors.Is(err, errNameServingOlderInstance),
 			errors.Is(err, errNameServingRowsOff),
 			errors.Is(err, errNameServingProbe):
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
@@ -217,12 +231,63 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 	if res.Changed {
 		resp["probed_backends"] = probed
 		resp["stored_vectors"] = res.Vectors
+		if len(res.TenantVectors) > 0 {
+			resp["tenant_vectors"] = res.TenantVectors
+		}
+		resp["centroids_cleared"] = res.CentroidsCleared
+		resp["next_steps"] = nonNilSteps(events.CentroidNextSteps("the naming", res.CentroidsCleared))
 		resp["guard_decisions_kept"] = kept
 	}
 	if res.Unreadable != nil {
 		resp["calibration_unreadable"] = res.Unreadable.Error()
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// holdForNaming takes what embedmigration.NameServing wants held before it: the
+// rounds and guard batches in flight ended, the stamp gate, the backend rows;
+// then it looks at the other instances once more, since the probes and the
+// wait leave time for one to start.
+func holdForNaming(ctx context.Context, tx pgx.Tx) error {
+	if err := events.HoldEmbedArmRounds(ctx, tx); err != nil {
+		return namingArmsBusy(err)
+	}
+	if err := embedmigration.HoldStamps(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("embed serving: lock context_backends: %w", embedmigration.LockWait("context_backends", embedmigration.ModeShareRowExclusive, err))
+	}
+	return servingInstancesFit(ctx, tx)
+}
+
+// namingArmsBusy puts events.ErrCutoverArmsBusy into the naming's words and
+// keeps the lock wait in it, by which the answer names the holder.
+func namingArmsBusy(err error) error {
+	var wait *embedmigration.LockWaitError
+	if errors.Is(err, events.ErrCutoverArmsBusy) && errors.As(err, &wait) {
+		return fmt.Errorf("%w: %w", errNameServingArmsBusy, wait)
+	}
+	return err
+}
+
+// servingInstancesFit refuses a naming while a value of a cosine-scale key
+// comes from the environment of this instance or of another one connected to
+// the database, and beside an instance of an older release.
+func servingInstancesFit(ctx context.Context, q pgxdb.Querier) error {
+	if vars := config.CosineEnvOverrides(); len(vars) > 0 {
+		return fmt.Errorf("%w (%s)", errNameServingCosineEnv, strings.Join(vars, ", "))
+	}
+	o, err := instances.ReadOthers(ctx, q)
+	switch {
+	case err != nil:
+		return fmt.Errorf("embed-migration-serving: %w", err)
+	case len(o.CosineEnv) > 0:
+		return fmt.Errorf("%w (%s)", errNameServingCosineEnv, strings.Join(o.CosineEnv, "; "))
+	case len(o.Older) > 0:
+		return fmt.Errorf("%w (%s)", errNameServingOlderInstance, strings.Join(o.Older, "; "))
+	}
+	return nil
 }
 
 // servingProbes embeds servingProbeText on every enabled _global row whose

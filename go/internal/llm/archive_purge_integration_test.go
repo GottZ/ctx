@@ -46,7 +46,7 @@ func TestArchivePurgeOfABlocklessHomeScopeTakesTheQueryRows(t *testing.T) {
 		Trust: backends.TrustFull, Enabled: true, Roles: []string{backends.RoleTranslate}})
 	// al-a2 is a scope of the listed tenant A without a block.
 	if _, err := llm.TranslateQuery(owner(f.a, "al-a2"), f.pool, p, nil, "al-a2", backends.SensPersonal,
-		"Wie lautet das Passwort von Alice?", "", integrationAdmission(t)); err != nil {
+		"Wie lautet das Passwort von Alice?", "", 0, integrationAdmission(t)); err != nil {
 		t.Fatalf("TranslateQuery: %v", err)
 	}
 	f.settle(t)

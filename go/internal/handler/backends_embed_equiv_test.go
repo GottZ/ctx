@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/sealbox"
 )
 
 // equivTestPool seeds a snapshot with ONE local reference embed backend.
@@ -44,7 +47,11 @@ func stubEquivProbe(t *testing.T, base, cand []float32) {
 func equivRequest(t *testing.T, bp *backends.Pool, body map[string]any) map[string]any {
 	t.Helper()
 	h := NewManageHandler(nil, nil, nil, bp, nil, nil, nil, nil)
-	h.SetAdmitter(dispatch.New(nil, dispatch.DefaultSettings()))
+	// No master key, whatever the environment has: there is no database.
+	h.openBox = func() (*sealbox.Box, error) { return nil, errors.New("no sealbox in this test") }
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close) // its goroutine logs, into whatever a later test captures
+	h.SetAdmitter(d)
 	jsonBody, err := json.Marshal(body)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -123,6 +130,28 @@ func TestEmbedEquivalenceDivergent(t *testing.T) {
 	minCos, _ := resp["min_cosine"].(float64)
 	if minCos >= backends.EmbedEquivalenceThreshold {
 		t.Errorf("min_cosine = %v, expected below threshold %v", minCos, backends.EmbedEquivalenceThreshold)
+	}
+}
+
+// TestEmbedEquivalenceDraftWithoutItsKey (review of #807): a draft whose
+// api_key_ref does not resolve is called without the key, and its refusal
+// reads key_unresolved, as that of the saved row tested by its id; a draft
+// that names no ref reads auth.
+func TestEmbedEquivalenceDraftWithoutItsKey(t *testing.T) {
+	orig := embedEquivProbe
+	embedEquivProbe = func(_ context.Context, b backends.Backend, _ string, _ embed.Prefix) ([]float32, error) {
+		if b.Host == "http://ref:8081" {
+			return []float32{1, 0}, nil
+		}
+		return nil, &httpx.StatusError{Code: http.StatusUnauthorized}
+	}
+	t.Cleanup(func() { embedEquivProbe = orig })
+	for ref, want := range map[string]string{"no-such-key": "candidate: key_unresolved", "": "candidate: auth"} {
+		body := unsavedEquivBody()
+		body["data"].(map[string]any)["api_key_ref"] = ref
+		if resp := equivRequest(t, equivTestPool(), body); resp["verified"] != false || resp["failure"] != want {
+			t.Errorf("api_key_ref %q: %v, want %q", ref, resp, want)
+		}
 	}
 }
 

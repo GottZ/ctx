@@ -699,10 +699,13 @@ class CtxRest:
         rows = [
             {"id": b["id"], "title": b["title"], "category": b["category"], "type": b["type"]}
             for b in self.blocks.values()
-            if body["query"] in b["title"] and tags <= set(b["tags"] or [])
+            if body.get("title", b["title"]) == b["title"]
+            and body.get("query", "") in b["title"]
+            and tags <= set(b["tags"] or [])
         ]
         rows = rows[: int(body.get("limit") or 10)]
-        return {"success": True, "results": rows, "count": len(rows)}
+        filters = {"title": body["title"]} if "title" in body else {}
+        return {"success": True, "results": rows, "count": len(rows), "filters": filters}
 
     def _get(self, body: dict) -> dict:
         for b in self.blocks.values():

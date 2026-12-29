@@ -580,8 +580,12 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("close() did not return after the writer was released")
 	}
-	if n := relayRuns(); n != 0 {
-		t.Fatalf("%d goroutines in the relay's run after close(), want 0", n)
+	// The writer's last act in run is to say that it is done; on a busy core it
+	// stands in run a moment longer (issue #369).
+	for deadline := time.Now().Add(5 * time.Second); relayRuns() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines in the relay's run after close(), want 0", relayRuns())
+		}
 	}
 	if strings.Contains(rec.Body.String(), `"parked"`) {
 		t.Fatal("the parked record was written after close()")

@@ -23,6 +23,8 @@ import (
 	"reflect"
 	"strconv"
 	"unsafe"
+
+	"github.com/GottZ/ctx/internal/httpx"
 )
 
 // errSurplusEmbeddings: the answer has an entry past the inputs.
@@ -93,6 +95,9 @@ func decodeRawAnswer(resp *http.Response, r io.Reader, limit int64, v any) error
 	if err != nil {
 		return fmt.Errorf("embed: decode: %w", err)
 	}
+	// The object is read to its closing brace: the call archive's copy holds
+	// the answer whole, whether or not v takes it.
+	httpx.AnswerRead(resp.Body)
 	if err := json.Unmarshal(doc, v); err != nil {
 		return fmt.Errorf("embed: decode: %w", err)
 	}

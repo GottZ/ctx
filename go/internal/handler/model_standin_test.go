@@ -34,6 +34,10 @@ type modelStandIn struct {
 	runCtx          int            // ollama: /api/ps context_length of a loaded model
 	maxModelLen     map[string]int // openai: /v1/models max_model_len
 	propsNCtx       map[string]int // openai: /props?model= n_ctx
+	// aliases maps an alias to the served id it stands for (openai: a
+	// llama.cpp router's preset). Requests by it are answered, /v1/models
+	// lists it, and /props names the id as model_alias, as the router does.
+	aliases map[string]string
 
 	// requireKey, when set, answers 401 to every request without
 	// "Authorization: Bearer <requireKey>", as a keyed engine does.
@@ -125,6 +129,9 @@ func (m *modelStandIn) route(w http.ResponseWriter, r *http.Request) {
 		standInWrite(w, map[string]any{"error": "unauthorized"})
 		return
 	}
+	if id := m.aliases[req.Model]; id != "" {
+		req.Model = id
+	}
 	switch m.protocol + " " + r.Method + " " + r.URL.Path {
 	case "ollama POST /api/show":
 		name, ok := m.known(m.chat, req.Model)
@@ -178,21 +185,34 @@ func (m *modelStandIn) route(w http.ResponseWriter, r *http.Request) {
 		}
 		standInWrite(w, map[string]any{"embeddings": [][]float64{standInVector()}, "prompt_eval_count": 1})
 	case "openai GET /v1/models":
+		aliasesOf := func(id string) []string {
+			out := []string{}
+			for a, target := range m.aliases {
+				if target == id {
+					out = append(out, a)
+				}
+			}
+			return out
+		}
 		var data []map[string]any
 		for name := range m.chat {
-			e := map[string]any{"id": name, "object": "model"}
+			e := map[string]any{"id": name, "object": "model", "aliases": aliasesOf(name)}
 			if n := m.maxModelLen[name]; n > 0 {
 				e["max_model_len"] = n
 			}
 			data = append(data, e)
 		}
 		for name := range m.embed {
-			data = append(data, map[string]any{"id": name, "object": "model"})
+			data = append(data, map[string]any{"id": name, "object": "model", "aliases": aliasesOf(name)})
 		}
 		standInWrite(w, map[string]any{"object": "list", "data": data})
 	case "openai GET /props":
 		if n := m.propsNCtx[req.Model]; n > 0 {
-			standInWrite(w, map[string]any{"default_generation_settings": map[string]any{"n_ctx": n}, "total_slots": 1})
+			props := map[string]any{"default_generation_settings": map[string]any{"n_ctx": n}, "total_slots": 1}
+			if len(m.aliases) > 0 {
+				props["model_alias"] = req.Model
+			}
+			standInWrite(w, props)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)

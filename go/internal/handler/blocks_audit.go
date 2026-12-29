@@ -15,14 +15,16 @@ import (
 )
 
 // AuditController is the scheduler surface the blocks-* maintenance actions
-// consume (DreamController pattern): the G41 sensitivity LLM audit and the G40
-// credentials pattern classify. Status carries only in-memory run state; the
+// consume (DreamController pattern): the G41 sensitivity LLM audit, the G40
+// credentials pattern classify and the date pass (#451). Status carries only in-memory run state; the
 // pending/per-source counts come from the DB here.
 type AuditController interface {
 	StartSensitivityAudit(dryRun bool, limit int) error
 	SensitivityAuditStatus() events.AuditStatus
 	StartCredentialsClassify(dryRun bool, limit int) error
 	CredentialsClassifyStatus() events.ClassifyStatus
+	StartBlockDates(dryRun bool, limit int) error
+	BlockDatesStatus() events.DatesStatus
 }
 
 // handleBlocksAuditStart launches a run. data: {"dry_run":bool,"limit":int} —

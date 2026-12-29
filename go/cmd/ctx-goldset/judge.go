@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/goldset"
 )
 
@@ -146,6 +147,18 @@ func judgeLLM(c *common, o judgeOpts) error {
 	judge, err := goldset.NewChatJudge(be, o.model, time.Duration(o.timeoutSec)*time.Second)
 	if err != nil {
 		return err
+	}
+
+	ids := make([]string, len(cells))
+	for i := range cells {
+		ids[i] = cells[i].BlockID
+	}
+	levels, question, err := c.levels(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range cells {
+		cells[i].Level = backends.MaxSensitivity(question, levels.Of(cells[i].BlockID))
 	}
 
 	base := o.out

@@ -1,0 +1,18 @@
+# Holdout of the bare month (issue #487), l-requests: requests; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+l-001	2026-11-22	F	Zeig mir alle Incidents im Juni	W:2026-06-01..2026-06-30	NIL
+l-002	2026-11-22	F	Show me the incidents in June	W:2026-06-01..2026-06-30	NIL
+l-003	2026-11-22	F	List all releases in October	W:2026-10-01..2026-10-31	NIL
+l-004	2026-11-22	F	Finde die Entscheidungen im März	W:2026-03-01..2026-03-31	NIL
+l-005	2026-11-22	F	Summarize our progress in May	W:2026-05-01..2026-05-31	NIL
+l-006	2026-11-22	F	Zeig mir, was wir im August gemacht haben	W:2026-08-01..2026-08-31	NIL
+l-007	2026-11-22	F	Liste alle Deploys im September auf	W:2026-09-01..2026-09-30	NIL
+l-008	2026-11-22	F	Can you show me the incidents in June?	W:2026-06-01..2026-06-30	NIL
+l-009	2026-11-22	G	Erinnere mich im März an das Zertifikat	NONE | W:2027-03-01..2027-03-31	NIL
+l-010	2026-11-22	G	Remind me in March to renew the certificate	NONE | W:2027-03-01..2027-03-31	NIL
+l-011	2026-11-22	G	Schedule the upgrade in March	NONE | W:2027-03-01..2027-03-31	NIL
+l-012	2026-11-22	G	Plan the migration in May	NONE | W:2027-05-01..2027-05-31	NIL
+l-013	2026-11-22	G	Lass uns im Januar darüber reden	NONE | W:2027-01-01..2027-01-31	NIL
+l-014	2026-11-22	G	Let's talk about it in February	NONE | W:2027-02-01..2027-02-28	NIL
+l-015	2026-11-22	G	Trag im April den Urlaub ein	NONE | W:2027-04-01..2027-04-30	NIL

@@ -19,8 +19,9 @@ LABEL = "hermes:discord:111:members"
 VAR = "CTX_KEY_111_MEMBERS"
 
 
-@pytest.fixture
-def ctx(fake_ctx, monkeypatch, tmp_path):
+@pytest.fixture(params=[False, True], ids=["ctx", "older ctx"])
+def ctx(fake_ctx, monkeypatch, tmp_path, request):
+    fake_ctx.without_replace_ids = request.param  # before 5.103.57: the run then sends what 0.21.1 sent
     fake_ctx.add_key(secret=ADMIN_KEY, tenant="t", home="t:main", role="admin")
     ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_ADMIN": ADMIN_KEY})
     monkeypatch.setenv("CTX_ADMIN", ADMIN_KEY)
@@ -48,7 +49,8 @@ def _active(fake, label=LABEL):
 
 
 def _sets(fake):
-    return [r.body for r in fake.requests("/api/manage") if r.action == "keyset-provision"]
+    """What ctx decoded; an older ctx refuses the set that names ``replace_ids`` first (400), nothing done."""
+    return [r.body for r in fake.requests("/api/manage") if r.action == "keyset-provision" and r.status != 400]
 
 
 def _env(home):
@@ -237,7 +239,7 @@ def test_a_rotation_whose_answer_was_lost_and_whose_repeat_ctx_refused_is_repeat
 
     def refused(url, key, payload):
         if payload.get("action") == "keyset-provision":
-            raise cli._client.CtxApiError("HTTP 429: tenant key quota exceeded", status=429)
+            raise cli._client.CtxApiError("HTTP 429: tenant key quota exceeded", status=429, from_ctx=True)
         return real(url, key, payload)
 
     monkeypatch.setattr(cli, "_manage_once", lost)

@@ -18,7 +18,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +30,7 @@ import (
 	"github.com/GottZ/ctx/internal/keyquota"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // noL1 keeps L1 out of the way of a test about L0: every reservation fits.
@@ -339,7 +339,8 @@ func TestL1LeaksNothing(t *testing.T) {
 	if a := send(consumers[0], "warm", nil); a.status != http.StatusOK {
 		t.Fatalf("warm-up: %d %s", a.status, a.body)
 	}
-	before := settledGoroutines(engine)
+	engine.CloseClientConnections()
+	base := testgoroutine.TakeSettled(10 * time.Second)
 	warmed := int64(1) // the warm-up request of consumers[0]
 	type tally struct{ admitted, refused, tokens int64 }
 	tallies := make([]tally, len(consumers))
@@ -439,36 +440,17 @@ func TestL1LeaksNothing(t *testing.T) {
 			r.Abort()
 		}
 	}
-	after := settledGoroutines(engine)
-	t.Logf("%d requests: admitted by exit (success, engine error, refuse, panic in plan, cancel in plan, cancel on the wire, panic after the wire) %v, on the bulk lane %d, refused by L1 %d; reservation %d tokens; goroutines before %d, after %d",
-		requests, modes, flexAdmitted, refused, reservation, before, after)
-	if after > before {
-		buf := make([]byte, 1<<20)
-		t.Errorf("goroutines %d after the run, %d before:\n%s", after, before, buf[:runtime.Stack(buf, true)])
+	// The engine's connections are closed on every look: a dial a canceled
+	// request started can finish after the first close, and net/http then parks
+	// that connection in its idle pool (seen in 9 of 200 runs under load). A
+	// goroutine of a request that never ended is not a connection.
+	left := base.Left(10*time.Second, engine.CloseClientConnections)
+	t.Logf("%d requests: admitted by exit (success, engine error, refuse, panic in plan, cancel in plan, cancel on the wire, panic after the wire) %v, on the bulk lane %d, refused by L1 %d; reservation %d tokens; %d goroutines left",
+		requests, modes, flexAdmitted, refused, reservation, len(left))
+	for _, g := range left {
+		t.Errorf("a goroutine outlives the run:\n%s", g.Stack)
 	}
 	if refused == 0 || flexAdmitted == 0 || modes[l1Panic] == 0 || modes[l1CancelWire] == 0 || modes[l1PanicWire] == 0 {
 		t.Errorf("the run did not exercise every exit and L1: refused %d, modes %v", refused, modes)
 	}
-}
-
-// settledGoroutines closes every connection the engine holds and returns the
-// goroutine count once it has not changed for 100 ms (at most 10 s). It
-// closes again on every look: a dial a canceled request started can finish
-// after the first close, and net/http then parks that connection in its idle
-// pool (seen in 9 of 200 runs under load: one persistConn read and write loop
-// plus the engine's conn, 5 → 8). A goroutine of a request that never ended
-// is not a connection and stays counted.
-func settledGoroutines(engine *httptest.Server) int {
-	engine.CloseClientConnections()
-	n, stable := runtime.NumGoroutine(), 0
-	for deadline := time.Now().Add(10 * time.Second); stable < 5 && time.Now().Before(deadline); {
-		time.Sleep(20 * time.Millisecond)
-		engine.CloseClientConnections()
-		if m := runtime.NumGoroutine(); m == n {
-			stable++
-		} else {
-			n, stable = m, 0
-		}
-	}
-	return n
 }

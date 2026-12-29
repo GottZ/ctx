@@ -1,5 +1,10 @@
 package store
 
+import (
+	"regexp"
+	"strings"
+)
+
 // Test hook for the C6 plan gate (design/03 §6.6).
 //
 // The gate has to EXPLAIN the statement PRODUCTION runs — a retyped copy would
@@ -28,3 +33,33 @@ var ListMetaPageForTest = listMeta
 
 // ListMetaSQLForTest exposes ListMeta's statement builder for its cost gate.
 var ListMetaSQLForTest = listMetaSQL
+
+// SearchForTest is the search behind SearchBlocks and SearchBlocksPage, for the
+// parameters of the statement builder.
+var SearchForTest = searchBlocks
+
+// RunSearchBlocksForTest runs a search statement and scans its rows, under
+// whatever planner settings the connection has. Production never calls it.
+var RunSearchBlocksForTest = runSearchBlocks
+
+// SearchRanksOverIndexesForTest says which searches run under searchRankedPlan.
+var SearchRanksOverIndexesForTest = searchRanksOverIndexes
+
+// RankedStatementBeforeForTest turns a statement of such a search into the one
+// it was before: the two text conditions, the predicate of the full-text
+// indexes beside them, the type filter over the plain list and the type
+// exclusion as NOT. bare leaves the predicate out. It returns "" for any other statement.
+func RankedStatementBeforeForTest(sql string, bare bool) string {
+	if strings.Count(sql, rankedFullTextSQL(2)) != 1 {
+		return ""
+	}
+	before := `(ts_de @@ plainto_tsquery('german', $2) OR ts_en @@ plainto_tsquery('english', $2))`
+	if !bare {
+		before += " AND " + hardFTSDenyConjunct
+	}
+	sql = strings.Replace(sql, rankedFullTextSQL(2), before, 1)
+	sql = strings.ReplaceAll(sql, "::text[] || array_fill(NULL::text, ARRAY[100]))", "::text[])")
+	return rankedExcludeRe.ReplaceAllString(sql, "NOT (type_name = ANY($$$1::text[]))")
+}
+
+var rankedExcludeRe = regexp.MustCompile(`\(type_name = ANY\(\$(\d+)::text\[\]\)\) IS NOT TRUE`)

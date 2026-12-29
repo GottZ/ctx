@@ -40,7 +40,11 @@ type OverviewController interface {
 
 // ManageHandler handles POST /api/manage.
 type ManageHandler struct {
-	pool            *pgxpool.Pool
+	pool *pgxpool.Pool
+	// ownsHome is administersHome over pool, for the actions that write at the
+	// caller's home scope (manageAction.configuresHome). A test without a
+	// database replaces it.
+	ownsHome        func(http.ResponseWriter, *http.Request) bool
 	cfg             ConfigStore
 	dreamController DreamController
 	backendPool     *backends.Pool
@@ -88,6 +92,9 @@ type ManageHandler struct {
 	// overview feeds overview-rebuild-start (A2-Gate der Scharfschaltung).
 	// Wired via SetOverviewController (server.go); nil ⇒ the action answers 503.
 	overview OverviewController
+	// archivePacker feeds call-archive-offload and -apply (#698). Wired via
+	// SetCallArchivePacker when archive.cold_dir is set; nil ⇒ 503.
+	archivePacker CallArchivePacker
 	// modelAliases / aliasCeilings feed the model-alias-* actions (W02-04):
 	// the registry gets a Trigger after every committed write, the getter
 	// yields the setting-bound policy ceilings. Wired via SetModelAliases
@@ -171,7 +178,11 @@ func (h *ManageHandler) guardCheckTypes() []string {
 // is the synchronous post-write config reload for gaming-mode (F3-P6).
 func NewManageHandler(pool *pgxpool.Pool, cfg ConfigStore, dreamController DreamController, backendPool *backends.Pool, auditController AuditController, settingsReload func(context.Context) error, quota *backends.QuotaAccountant, blocktypes *blocktype.Registry) *ManageHandler {
 	return &ManageHandler{pool: pool, cfg: cfg, dreamController: dreamController, backendPool: backendPool, auditController: auditController, settingsReload: settingsReload, quota: quota, blocktypes: blocktypes,
-		dreamQueue: newDreamQueueCache(dream.QueueDepth)}
+		dreamQueue: newDreamQueueCache(dream.QueueDepth),
+		ownsHome: func(w http.ResponseWriter, r *http.Request) bool {
+			_, ok := administersHome(w, r, pool)
+			return ok
+		}}
 }
 
 type manageRequest struct {
@@ -603,9 +614,7 @@ func (h *ManageHandler) handleListMeta(w http.ResponseWriter, r *http.Request, a
 	var after *store.ListMetaCursor
 	if len(req.After) > 0 && string(req.After) != "null" {
 		after = &store.ListMetaCursor{}
-		dec := json.NewDecoder(strings.NewReader(string(req.After)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(after); err != nil {
+		if err := decodeExact(req.After, after); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"success": false, "error": "after must be the next_after of a previous list-meta answer",
 			})
@@ -820,7 +829,12 @@ func (h *ManageHandler) handleUpdate(w http.ResponseWriter, r *http.Request, ar 
 	}
 
 	// Issue #519: the update is a write of the key's budget (update_budget.go).
-	block, _, err := store.UpdateBlockBooked(ctx, h.pool, resolvedID, data, writableBlockScopes(ar), updateWriteBudget(ctx, h.cfg, ar))
+	budget, err := updateWriteBudget(ctx, h.pool, h.cfg, ar)
+	if err != nil {
+		writeJSONReject(w, writeLimitReject(ctx, err, reqID))
+		return
+	}
+	block, _, err := store.UpdateBlockBooked(ctx, h.pool, resolvedID, data, writableBlockScopes(ar), budget)
 	if rej := updateBudgetReject(err); rej != nil {
 		writeJSONReject(w, rej)
 		return
@@ -1051,40 +1065,47 @@ func (h *ManageHandler) handleGuardStats(w http.ResponseWriter, r *http.Request,
 	// in its last committed run; per process, like the log lines they replace
 	// as the only trace.
 	deferredSinceStart, deferredLastRun := guard.DeferredVerdicts()
-	// verdict_last_pass_at, verdict_skipped_passes: when this process's
-	// verdict pass last started, and how many passes in a row it has skipped
-	// since for interactive demand (issue #673, guard.VerdictPasses) — per
-	// process, like deferred_verdicts. null before the first pass.
-	verdictLast, verdictSkipped := guard.VerdictPasses()
-	var verdictLastAt *time.Time
-	if !verdictLast.IsZero() {
-		at := verdictLast.UTC()
-		verdictLastAt = &at
-	}
 	resp := map[string]any{
-		"action":                 "guard-stats",
-		"success":                true,
-		"total_blocks":           stats.TotalBlocks,
-		"active":                 stats.Active,
-		"clean":                  stats.Clean,
-		"needs_review":           stats.NeedsReview,
-		"near_duplicate":         stats.NearDuplicate,
-		"unchecked":              stats.Unchecked,
-		"archived_dups":          stats.ArchivedDups,
-		"verdict_archived":       stats.VerdictArchived,
-		"verdict_exhausted":      stats.VerdictExhausted,
-		"verdict_waiting":        stats.VerdictWaiting,
-		"write_log_entries":      stats.WriteLogEntries,
-		"dirty_since":            dirtySince,
-		"last_guard_at":          stats.LastGuardAt,
-		"pending_count":          pending,
-		"pending_other_model":    otherModel,
-		"verdict_last_pass_at":   verdictLastAt,
-		"verdict_skipped_passes": verdictSkipped,
+		"action":              "guard-stats",
+		"success":             true,
+		"total_blocks":        stats.TotalBlocks,
+		"active":              stats.Active,
+		"clean":               stats.Clean,
+		"needs_review":        stats.NeedsReview,
+		"near_duplicate":      stats.NearDuplicate,
+		"unchecked":           stats.Unchecked,
+		"archived_dups":       stats.ArchivedDups,
+		"verdict_archived":    stats.VerdictArchived,
+		"verdict_exhausted":   stats.VerdictExhausted,
+		"verdict_waiting":     stats.VerdictWaiting,
+		"write_log_entries":   stats.WriteLogEntries,
+		"dirty_since":         dirtySince,
+		"last_guard_at":       stats.LastGuardAt,
+		"pending_count":       pending,
+		"pending_other_model": otherModel,
 		"deferred_verdicts": map[string]any{
 			"since_start": deferredSinceStart,
 			"last_run":    deferredLastRun,
 		},
+	}
+	// verdict_last_pass_at, verdict_skipped_passes: when a verdict pass last
+	// started on this store, in this process or announced by another ctxd
+	// (null before the first since this one started), and how many passes in
+	// a row this process has skipped since its own last one for interactive
+	// demand (issues #673 and #691, guard.VerdictPasses). Only a
+	// server-admin's answer carries them (issue #691): they speak of the
+	// instances, not of the caller's read scopes, and a growing count of
+	// skipped passes tells whoever reads it that somebody's requests keep
+	// the instance busy.
+	if ar.IsAdmin {
+		verdictLast, verdictSkipped := guard.VerdictPasses()
+		var verdictLastAt *time.Time
+		if !verdictLast.IsZero() {
+			at := verdictLast.UTC()
+			verdictLastAt = &at
+		}
+		resp["verdict_last_pass_at"] = verdictLastAt
+		resp["verdict_skipped_passes"] = verdictSkipped
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

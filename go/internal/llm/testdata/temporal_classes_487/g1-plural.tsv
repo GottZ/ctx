@@ -1,0 +1,31 @@
+# Holdout of issue #487, g1-plural: a plural noun behind a determiner in a clause that shares the past of the one before it (point 1); written with its expectations and hashed before any rule changed (2026-12-22T15:01:28Z, sha256 of the source list 008837051fdb0f7c).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule; @H the hour of that date, no mark not judged.
+g1-001	2026-11-22	F	The job ran on Monday and the release notes on Tuesday?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-24
+g1-002	2026-11-22	F	The build failed on Thursday and the smoke tests on Friday?	D:2026-11-19;D:2026-11-20	D:2026-11-19;D:2026-11-27
+g1-003	2026-11-22	F	The database crashed on Monday and the worker nodes on Tuesday?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-24
+g1-004	2026-11-22	F	The API went down on Wednesday and the background jobs on Friday.	D:2026-11-18;D:2026-11-20	D:2026-11-18;D:2026-11-27
+g1-005	2026-11-25	F	The report arrived on Friday and the test results on Monday?	D:2026-11-20;D:2026-11-23	D:2026-11-20;D:2026-11-23
+g1-006	2026-11-25	F	The invoice was sent on Thursday and the payment details on Tuesday?	D:2026-11-19;D:2026-11-24	D:2026-11-19;D:2026-12-01
+g1-007	2026-11-25	F	The frontend shipped on Saturday and the API docs on Monday.	D:2026-11-21;D:2026-11-23	D:2026-11-21;D:2026-11-30
+g1-008	2026-11-25	F	Did the migration run on Friday and the integration tests on Tuesday?	D:2026-11-20;D:2026-11-24	D:2026-11-20;D:2026-12-01
+g1-009	2026-11-22	F	The parser broke on Tuesday and the error logs on Wednesday?	D:2026-11-17;D:2026-11-18	D:2026-11-17;D:2026-11-25
+g1-010	2026-11-22	F	The router died on Monday, the access points on Thursday.	D:2026-11-16;D:2026-11-19	D:2026-11-16;D:2026-11-26
+g1-011	2026-11-25	F	The main site failed on Sunday and the mirror servers on Monday?	D:2026-11-22;D:2026-11-23	D:2026-11-22;D:2026-11-30
+g1-012	2026-11-25	F	The changelog landed on Thursday and the security fixes on Friday?	D:2026-11-19;D:2026-11-20	D:2026-11-19;D:2026-11-20
+g1-013	2026-11-22	F	The disk failed on Friday and the nightly backups on Saturday?	D:2026-11-20;D:2026-11-21	D:2026-11-20;D:2026-11-21
+g1-014	2026-11-22	F	Support answered on Tuesday and the vendor tickets on Thursday were closed.	D:2026-11-17;D:2026-11-19	D:2026-11-17;D:2026-11-19
+g1-015	2026-11-22	G	The cluster died on Saturday and the vendor comes on Tuesday.	D:2026-11-21;D:2026-11-24	D:2026-11-21;D:2026-11-24
+g1-016	2026-11-22	G	The deploy failed on Friday and the hotfix ships on Monday.	D:2026-11-20;D:2026-11-23	D:2026-11-20;D:2026-11-23
+g1-017	2026-11-25	G	The old host died on Monday and the new server starts on Friday.	D:2026-11-23;D:2026-11-27	D:2026-11-23;D:2026-11-27
+g1-018	2026-11-25	G	We merged it on Tuesday and the team reviews the docs on Thursday.	D:2026-11-24;D:2026-11-26	D:2026-11-24;D:2026-11-26
+g1-019	2026-11-25	G	The certificate expired on Sunday and the admin updates it on Friday.	D:2026-11-22;D:2026-11-27	D:2026-11-22;D:2026-11-27
+g1-020	2026-11-22	G	The build broke on Thursday and the release goes live on Tuesday.	D:2026-11-19;D:2026-11-24	D:2026-11-19;D:2026-11-24
+g1-021	2026-11-22	G	The audit ended on Wednesday and the auditor presents the findings on Monday.	D:2026-11-18;D:2026-11-23	D:2026-11-18;D:2026-11-23
+g1-022	2026-11-25	G	The outage hit us on Saturday and the contract ends on Monday.	D:2026-11-21;D:2026-11-30	D:2026-11-28;D:2026-11-30
+g1-023	2026-11-25	G	The test run failed on Tuesday and the maintenance window opens on Saturday.	D:2026-11-24;D:2026-11-28	D:2026-11-24;D:2026-11-28
+g1-024	2026-11-22	G	The heating broke on Friday and the technician returns on Wednesday.	D:2026-11-20;D:2026-11-25	D:2026-11-20;D:2026-11-25
+g1-025	2026-11-22	G	The switch died on Tuesday and she replaces it on Thursday.	D:2026-11-17;D:2026-11-26	D:2026-11-17;D:2026-11-26
+g1-026	2026-11-25	G	The parser crashed on Monday and the next sprint begins on Tuesday.	D:2026-11-23;D:2026-12-01	D:2026-11-23;D:2026-12-01
+g1-027	2026-11-22	G	The smoke tests ran on Friday and the job runs again on Monday.	D:2026-11-20;D:2026-11-23	D:2026-11-20;D:2026-11-23
+g1-028	2026-11-25	G	The vendor called on Friday and the new contract runs from Monday.	D:2026-11-20;D:2026-11-30 | F:2026-11-30	D:2026-11-20;D:2026-11-30

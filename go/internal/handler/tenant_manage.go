@@ -574,6 +574,10 @@ func (h *ManageHandler) handleTenantUpdate(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "tenant not found"})
 		return
 	}
+	if errors.Is(err, store.ErrTenantDeleteRunning) {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": tenantDeleteRunningMsg})
+		return
+	}
 	if err != nil {
 		writeAdminFailure(w, r, "manage: tenant-update failed", err, statementOutcome(err), "update tenant failed")
 		return
@@ -605,13 +609,21 @@ const tenantDeleteIncompleteMsg = "delete tenant failed: the tenant is offboardi
 // tenantOffboardingMsg answers a write that was to add something to a tenant
 // whose delete has begun (store.ErrTenantOffboarding, issues #555, #593): a
 // scope, a project or the re-init of one, a project-provision re-run, a key, a
-// model consumer or its reactivation — and a write to one of its projects'
-// forge token: a forge PATCH, a project delete, forge-token-set (issue #619).
+// model consumer or its reactivation — and a write to the sealed secrets of
+// one of its projects: a forge PATCH, a project delete, forge-token-set, the
+// webhook secret's rotation or deactivation (issue #619).
 const tenantOffboardingMsg = "the tenant is being deleted; it takes nothing new"
 
+// tenantDeleteRunningMsg answers a tenant-update that names a status other
+// than offboarding while a delete of the tenant runs
+// (store.ErrTenantDeleteRunning, issue #593).
+const tenantDeleteRunningMsg = "a delete of the tenant is running: its status stays offboarding until that delete has ended; nothing was changed"
+
 // tenantDeleteStatusSetBackMsg answers a tenant-delete that stopped because
-// the tenant's status was set back while it ran (store.ErrTenantStatusSetBack):
-// the tenant is not offboarding then, which tenantDeleteIncompleteMsg says.
+// the tenant's status was set back while it ran (store.ErrTenantStatusSetBack)
+// by something other than tenant-update, which refuses that
+// (tenantDeleteRunningMsg): an instance of an older version, or SQL. The
+// tenant is not offboarding then, which tenantDeleteIncompleteMsg says.
 const tenantDeleteStatusSetBackMsg = "delete tenant failed: the tenant's status was changed while the delete ran, so the tenant is not offboarding — " +
 	"what is left of its keys, sessions and OAuth tokens authenticates again — and part of its data is deleted; run tenant-delete again to finish it"
 
@@ -637,6 +649,17 @@ const tenantDeleteStatusSetBackMsg = "delete tenant failed: the tenant's status 
 // its own transaction) and no model or write budget. A variable for tests.
 var tenantDeleteDeadline = 2 * time.Hour
 
+// tenantDeleteSpec is the optional data of `manage tenant-delete`. Unknown fields are
+// refused: a misspelt as_of must not become a delete up to now, and nor must one without
+// a value.
+type tenantDeleteSpec struct {
+	// AsOf: when the delete ran first, for one that is run again on a database
+	// restored from a dump (store.PruneTenant).
+	AsOf givenTime `json:"as_of"`
+}
+
+const tenantDeleteHelp = "data is optional and takes as_of alone (RFC 3339, never null: the as_of of the same delete's first run, on a database restored from a dump) — unknown fields are refused"
+
 func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, req manageRequest) {
 	if req.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "id required"})
@@ -653,6 +676,15 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "the default tenant cannot be deleted"})
 		return
 	}
+	var spec tenantDeleteSpec
+	if len(req.Data) > 0 && decodeExact(req.Data, &spec) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": tenantDeleteHelp})
+		return
+	}
+	var asOf []time.Time
+	if spec.AsOf.at != nil {
+		asOf = append(asOf, *spec.AsOf.at)
+	}
 	// The delete runs to its end whatever the client does (issue #555), as a
 	// confirmed purge does: a client that gave up (the CLI's 120 s, a proxy's
 	// read timeout) cancelled the batch in flight and left the tenant
@@ -668,7 +700,11 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 	// as actor (PruneTenant pins the channel; migration 160).
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), tenantDeleteDeadline)
 	defer cancel()
-	err = store.PruneTenant(dctx, h.pool, req.ID, auditStamp(r, ar))
+	err = store.PruneTenant(dctx, h.pool, req.ID, auditStamp(r, ar), asOf...)
+	if errors.Is(err, store.ErrAsOfAhead) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": asOfAhead})
+		return
+	}
 	if errors.Is(err, store.ErrTenantNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "tenant not found"})
 		return
@@ -687,7 +723,21 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": msg})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "deleted": req.ID})
+	body := map[string]any{"success": true, "deleted": req.ID, "cold_archives": store.TenantColdArchives(dctx, h.pool, id.String())}
+	at, scopes := store.TenantDeletedAsOf(dctx, h.pool, id.String())
+	if at != nil {
+		body["as_of"] = at
+	}
+	// The names of the scopes too: on a database restored from a dump that does not have
+	// the tenant, a clear of each stands in for this delete, and nothing else knows them.
+	about := []any{"tenant_id", id.String(), "scopes", scopes, "as_of", at, "request_id", RequestIDFromContext(r.Context())}
+	if spec.AsOf.at != nil {
+		left := store.TenantLeftByAsOf(dctx, h.pool, id.String())
+		body["left_by_as_of"] = left
+		about = append(about, "left_by_as_of", left)
+	}
+	slog.Info("manage: tenant deleted", about...)
+	writeJSON(w, http.StatusOK, body)
 }
 
 // Cross-tenant grant manage-actions (MT T17, Achse 02-V4; design/02 §V4). The

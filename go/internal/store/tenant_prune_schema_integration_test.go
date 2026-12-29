@@ -41,6 +41,7 @@ import (
 	"github.com/GottZ/ctx/internal/overview"
 	"github.com/GottZ/ctx/internal/recall"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 // tpsClass is what the prune owes a column.
@@ -127,6 +128,17 @@ var tpsColumns = map[string]tpsEntry{
 	"context_recall_runs.scope":   {tpsDrained, "a recall measurement of a scope of the tenant; /api/status lists the latest per (stratum, scope, k) (handler/status.go:1368), so the next owner of the name would show it"},
 	"context_call_archive.scopes": {tpsDrained, "the recorded wire of the tenant's model calls (#677): prompts with its blocks in them, and their builder inputs"},
 	"context_write_log.scope":     {tpsDrained, "the guard's and the dream's decisions with the blocks' titles; the daily report counts a scope's decisions of the day by scope (dream/synthesize_report.go:419), so the next owner's report would count the tenant's"},
+	// The files of the call archive and the erasure orders (migration 216,
+	// #698): the record of what a deletion still has to reach in a file, which
+	// has to outlive the tenant. The server admin's report alone reads them,
+	// never a tenant; an order takes only rows as old as itself, so the next
+	// owner of the name writes none of them.
+	"context_call_archive_cold.scopes":              {tpsKept, "the index of a file: rows per scope name, no content; the delete's orders name the file until it is rewritten without them"},
+	"context_call_archive_cold.tenants":             {tpsKept, "the index of a file: rows per tenant id, no content"},
+	"context_call_archive_cold.rows_without_scope":  {tpsNotCtxScope, "a count of rows"},
+	"context_call_archive_cold.rows_without_tenant": {tpsNotCtxScope, "a count of rows"},
+	"context_call_archive_erasures.scopes":          {tpsKept, "an erasure order: the scope names a deletion took, up to its time"},
+	"context_call_archive_erasures.tenant_id":       {tpsKept, "an erasure order: the tenant whose data went"},
 	// Graph overview: written only by the overview run.
 	"graph_cluster_node.scope":                  {tpsDrained, "graph aggregate of the tenant's blocks"},
 	"graph_cluster_member.scope":                {tpsDrained, "graph aggregate of the tenant's blocks"},
@@ -296,6 +308,8 @@ func tpsChecks(t *testing.T, cols []tpsColumn) []tpsCheck {
 			pred = col + " && p.tps_scopes"
 		case "uuid":
 			pred = col + " = p.tps_tenant"
+		case "jsonb": // an object whose keys are scope names or tenant ids
+			pred = col + " ?| (p.tps_scopes || p.tps_tenant::text)"
 		case "text", "varchar", "bpchar":
 			pred = col + "::text = ANY (p.tps_scopes)"
 		default:
@@ -550,6 +564,13 @@ func tpsFill(t *testing.T, f *p547Fixture, o *tpsOwner, defaultBlock string) {
 		VALUES ($1::uuid, $2::uuid, 'query', 'tps', jsonb_build_object('score', 0.5, 'scope', $3::text, 'source', 'agent'),
 		        (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))`, o.keyID, b1, s0); err != nil {
 		t.Fatalf("access log: %v", err)
+	}
+	// A file of the call archive with a row of the owner (no release writes the
+	// catalog yet, testdb.PutColdFile), and the erasure order of a clear.
+	part := map[string]int{"T": 1, "C": 2}[o.label]
+	testdb.PutColdFile(t, pool, testdb.ColdFile{Day: time.Now(), Part: part, Scopes: map[string]map[string]int64{s0: {o.tenant: 1}}})
+	if _, err := store.ClearCallArchive(ctx, pool, store.ArchiveClear{TenantID: o.tenant, Scopes: []string{s0}}); err != nil {
+		t.Fatalf("clear: %v", err)
 	}
 	// The call archive (#677): its one writer is the recorder at a model
 	// call's tap (callarchive/record, whose integration tests prune through

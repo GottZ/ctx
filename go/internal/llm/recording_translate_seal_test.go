@@ -19,6 +19,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // sealLogBuffer captures the process's log lines for the test's duration.
@@ -67,9 +68,6 @@ func TestRecordingTranslateSealsBackendAnswers(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv.URL
 	}
-	gone := httptest.NewServer(http.NotFoundHandler())
-	goneURL := gone.URL
-	gone.Close()
 	row := func(name, host string, priority int) backends.Backend {
 		r := recordingRow(name, backends.TrustFull, backends.LocalityLocal, 32768)
 		r.Host, r.Priority = host, priority
@@ -77,7 +75,7 @@ func TestRecordingTranslateSealsBackendAnswers(t *testing.T) {
 	}
 	pool := backends.NewPool(nil, nil)
 	pool.SeedSnapshotForTest([]backends.Backend{
-		row("gone", goneURL, 40),
+		row("gone", testrefused.URL(t), 40),
 		row("busy", echo(0, http.StatusServiceUnavailable), 30),
 		row("fault", echo(1, http.StatusInternalServerError), 20),
 		row("after", echo(2, http.StatusOK), 10),
@@ -119,7 +117,7 @@ func TestRecordingTranslateSealsBackendAnswers(t *testing.T) {
 // the backend's body.
 func TestSealedErrorKeepsWhatTheWalkReads(t *testing.T) {
 	orig := fmt.Errorf("llm: %w", &httpx.StatusError{Code: http.StatusTooManyRequests, Body: "slow down: password=Tr0ub4dor", RetryAfter: 240 * time.Second})
-	err := sealWireError(orig, "")
+	err := sealWireError(orig, &backends.Backend{})
 	if got := retryAfterOf(err); got != 240*time.Second {
 		t.Errorf("Retry-After of the sealed 429: %s, want 4m0s (the cooldown reads it)", got)
 	}
@@ -133,7 +131,7 @@ func TestSealedErrorKeepsWhatTheWalkReads(t *testing.T) {
 	if !errors.As(err, &se) || se.Body != "" || se.Code != http.StatusTooManyRequests {
 		t.Errorf("the status error the sealed one reaches: %+v, want status 429 and no body", se)
 	}
-	deadline := sealWireError(fmt.Errorf("llm: request failed: %w", context.DeadlineExceeded), "")
+	deadline := sealWireError(fmt.Errorf("llm: request failed: %w", context.DeadlineExceeded), &backends.Backend{})
 	if !errors.Is(deadline, context.DeadlineExceeded) || backends.Classify(deadline, "") != backends.ClassTimeout {
 		t.Errorf("a sealed deadline: %v (%s), want a timeout that is still context.DeadlineExceeded", deadline, backends.Classify(deadline, ""))
 	}

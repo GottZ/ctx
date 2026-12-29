@@ -21,9 +21,10 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
-// retryAlloc is the least TotalAlloc of five requests of inputs to the
+// retryAlloc is the least that one of five requests of inputs allocates, to the
 // credentials alias at E = 1 (a block per input) on leanEmbedEngine, or on
 // retryEmbedEngine when retry is set — with the calls the engine dropped
 // per request. Each request starts after two collections, with net/http's
@@ -55,18 +56,16 @@ func retryAlloc(t *testing.T, inputs []string, retry bool) (best uint64, dropped
 	const runs = 5
 	best = ^uint64(0)
 	for range runs {
-		runtime.GC()
-		runtime.GC()
-		var m0, m1 runtime.MemStats
-		runtime.ReadMemStats(&m0)
-		req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
+		runtime.GC() // with the one Own begins with: the pools are empty
 		w := httptest.NewRecorder()
-		rig.router.ServeHTTP(w, req)
-		runtime.ReadMemStats(&m1)
+		got := testalloc.Own(func() {
+			req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
+			rig.router.ServeHTTP(w, req)
+		}, wireFrames...).Bytes
 		if w.Code != http.StatusOK {
 			t.Fatalf("retry %v: %d %s", retry, w.Code, w.Body.String())
 		}
-		best = min(best, m1.TotalAlloc-m0.TotalAlloc)
+		best = min(best, uint64(got))
 	}
 	if aborts != nil {
 		dropped = aborts.Load() / runs

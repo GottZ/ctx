@@ -89,6 +89,7 @@ class _Ctx:
                 {key: block[key] for key in ("id", "title", "category", "tags", "type")}
                 for block in self.blocks.values()
                 if block["category"] == args.get("category", block["category"])
+                and args.get("title", block["title"]) == block["title"]
                 and str(args.get("query") or "") in block["title"]
                 and set(args.get("tags") or []) <= set(block["tags"])
                 and (not args.get("types") or block["type"] in args["types"])
@@ -273,7 +274,9 @@ class _Timeline(logging.Handler):
 def timeline():
     events: list = []
     handler = _Timeline(events)
-    log = logging.getLogger("agent.prepared_compaction")
+    # The logger of Hermes' module itself: its name is the module's path, which Hermes changed
+    # (agent/prepared_compaction.py, from the main of 2026-12-26 on agent/compaction/prepared_compaction.py).
+    log = pc.logger
     level = log.level
     log.addHandler(handler)
     log.setLevel(logging.INFO)

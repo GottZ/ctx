@@ -7,6 +7,7 @@ package main
 // of the stop grace sum.
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"sync"
@@ -59,4 +60,4 @@ func TestGatewayStopOutlastsTheFinalUsageFlush(t *testing.T) {
 
 type noWait struct{}
 
-func (noWait) Wait() {}
+func (noWait) Wait(context.Context) {}

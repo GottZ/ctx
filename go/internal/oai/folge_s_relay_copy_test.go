@@ -11,10 +11,11 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 func TestRelayOversizeChunksKeepTheirBytes(t *testing.T) {
@@ -126,31 +127,53 @@ func TestFrameLineWritesTheLineAsItIs(t *testing.T) {
 // TestRelayOversizeGrowthBooksWhatItAllocates (Fremd-Review F2): k
 // oversize chunks that grow one by one make the relay's oversize buffers
 // grow; every buffer made is booked in full, so the booking covers the
-// allocations (a net booking of the growth covered 1/220 of them).
+// allocations (a net booking of the growth covered 1/220 of them), and they
+// grow by doubling, so what is made stays a small multiple of what is held.
+//
+// Two things are the test's, not the scheduler's. Each chunk is put while the
+// writer holds the one before it, so both buffers grow, and in the same steps
+// in every run. And every size is a multiple of the allocator's page: a buffer
+// of any other size takes up to 8 KiB more of the heap than was asked for, and
+// how many such buffers there were hung on when the writer let go of a chunk
+// (2026-12-24: 1274880 B booked, 1294720 B allocated, 19456 of the difference
+// rounding).
 func TestRelayOversizeGrowthBooksWhatItAllocates(t *testing.T) {
-	took := make(chan struct{}, 1)
-	rl := newStreamRelay(time.Time{}, make([]byte, 64), func([]byte) error { took <- struct{}{}; return nil }, make(chan struct{}), nil, drainMeter{}, nil)
+	holds, letGo := make(chan struct{}), make(chan struct{})
+	write := func([]byte) error { holds <- struct{}{}; <-letGo; return nil }
+	rl := newStreamRelay(time.Time{}, make([]byte, 64), write, make(chan struct{}), nil, drainMeter{}, nil)
 	var booked int64
 	rl.book = func(n int64) bool { booked += n; return true }
-	const k = 200
+	const k, page = 26, 8 << 10
+	const smallest = 2 * page
 	chunks := make([][]byte, k)
 	for i := range chunks {
-		chunks[i] = relayChunk(uint64(i), 16<<10+i<<10)
+		chunks[i] = relayChunk(uint64(i), smallest+i*page)
 	}
-	runtime.GC()
-	var a, b runtime.MemStats
-	runtime.ReadMemStats(&a)
-	for _, c := range chunks {
-		if err := rl.put(c); err != nil {
-			t.Fatalf("put %d B: %v", len(c), err)
+	alloc := testalloc.Own(func() { // put on this goroutine, the writer on its own
+		for i, c := range chunks {
+			if err := rl.put(c); err != nil {
+				t.Fatalf("put %d B: %v", len(c), err)
+			}
+			if i > 0 {
+				letGo <- struct{}{} // of the chunk before this one
+			}
+			<-holds
 		}
-		<-took
-	}
-	runtime.ReadMemStats(&b)
+	}, testalloc.Frame((*streamRelay).run)).Bytes
+	letGo <- struct{}{}
 	rl.wait()
-	alloc := int64(b.TotalAlloc - a.TotalAlloc)
-	t.Logf("FOLGE-S F2: %d oversize chunks of 16 KiB … %d KiB: booked %d B, allocated %d B", k, 16+k-1, booked, alloc)
-	if booked+16<<10 < alloc {
-		t.Errorf("the oversize buffers booked %d B and allocated %d B, want the booking to cover the allocation (every buffer made booked in full)", booked, alloc)
+	t.Logf("FOLGE-S F2: %d oversize chunks of %d … %d KiB: booked %d B, allocated %d B", k, smallest>>10, len(chunks[k-1])>>10, booked, alloc)
+	for i, buf := range rl.bigs {
+		if cap(buf) < len(chunks[k-2]) {
+			t.Errorf("oversize buffer %d ended at %d B, want both grown to the last chunks (%d B)", i, cap(buf), len(chunks[k-2]))
+		}
+	}
+	if alloc-booked >= smallest {
+		t.Errorf("the oversize buffers booked %d B and allocated %d B, want the booking to cover the allocation (every buffer made booked in full; the smallest is %d B)", booked, alloc, smallest)
+	}
+	// Doubling: the buffers one slot had add up to less than twice its last
+	// one, and that one is less than twice the chunk it was made for.
+	if limit := int64(len(rl.bigs) * 4 * len(chunks[k-1])); booked >= limit {
+		t.Errorf("the oversize buffers booked %d B for chunks of up to %d B, want less than %d B (each new buffer at least twice the one it replaces)", booked, len(chunks[k-1]), limit)
 	}
 }

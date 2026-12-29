@@ -21,7 +21,7 @@ func chatToolQuery(t *testing.T, bpool *backends.Pool, acc *backends.QuotaAccoun
 	h := NewQueryHandler(brokenPool(t), st, bpool, acc, blocktype.NewRegistry(), snapshotTestAdmitter(t))
 	qr := &chatQueryRunner{handler: http.HandlerFunc(h.HandleQuery)}
 	caller := &auth.AuthResult{ApiKeyID: "019e0011-aaaa-7000-9000-000000000001", HomeScope: "caller-home", ReadScopes: []string{scope}, IsValid: true}
-	_, err := qr.RunQuery(context.WithValue(context.Background(), authResultKey, caller), scope, []string{scope}, query, 5)
+	_, err := qr.RunQuery(context.WithValue(context.Background(), authResultKey, caller), scope, []string{scope}, backends.SensPersonal, query, 5)
 	return err
 }
 

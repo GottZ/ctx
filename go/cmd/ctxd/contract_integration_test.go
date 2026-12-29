@@ -35,6 +35,10 @@ const contractBootHelperEnv = "CTX_TEST_CONTRACT_BOOT_HELPER"
 // *pgxpool.Pool across the process boundary.
 const contractBootHelperDSNEnv = "CTX_TEST_CONTRACT_BOOT_DSN"
 
+// contractBootHelperBuildEnv, when set, boots the helper with
+// contract.build_indexes on.
+const contractBootHelperBuildEnv = "CTX_TEST_CONTRACT_BOOT_BUILD"
+
 // TestSchemaContractBootHelperProcess is not a test: it is the child body
 // of the G1 Helper-Process probe (pattern:
 // cmd/ctxd/overviewworker_priority_linux_test.go's
@@ -61,7 +65,7 @@ func TestSchemaContractBootHelperProcess(t *testing.T) {
 	}
 	defer pool.Close()
 
-	cfgStore := config.NewStore(&config.Config{})
+	cfgStore := config.NewStore(&config.Config{Contract: config.ContractConfig{BuildIndexes: os.Getenv(contractBootHelperBuildEnv) != ""}})
 	schemaContractBoot(ctx, pool, cfgStore)
 	fmt.Println("schemaContractBoot returned") // unreachable on the enforce+breaking exit path
 	os.Exit(0)
@@ -179,6 +183,25 @@ func TestSchemaContractBoot_Warn_LogsButBoots(t *testing.T) {
 	}
 }
 
+// TestSchemaContractBoot_LogsEachNoteOnce: the start names an extension ctx does
+// not declare in one INFO line, in every mode, and none of them ends for it.
+func TestSchemaContractBoot_LogsEachNoteOnce(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	if _, err := pool.Exec(context.Background(), `CREATE EXTENSION pageinspect VERSION '1.13'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{schemacontract.ModeWarn, schemacontract.ModeEnforce, schemacontract.ModeOff} {
+		out, exitCode := runContractBootHelper(t, dsn, mode)
+		if exitCode != 0 || !strings.Contains(out, "schemaContractBoot returned") {
+			t.Errorf("mode %s: exit code %d, want a start\noutput:\n%s", mode, exitCode, out)
+		}
+		const line = `INFO contract: note class=undeclared_extension object=extension:pageinspect detail="version 1.13 installed, not declared by ctx"`
+		if n := strings.Count(out, line); n != 1 || strings.Count(out, "contract: note") != 1 {
+			t.Errorf("mode %s: the note's line stands %d times, want once and no other note\noutput:\n%s", mode, n, out)
+		}
+	}
+}
+
 // TestSchemaContractBoot_RecheckTicker_FlipsWithoutRestart is design/03 §7
 // W03-3 Gate 3's re-check probe: boot on a clean (drift-free) database
 // stores an ok report; a drift is THEN induced at the running
@@ -214,4 +237,88 @@ func TestSchemaContractBoot_RecheckTicker_FlipsWithoutRestart(t *testing.T) {
 	}
 	last, _ := schemacontract.LatestReport()
 	t.Fatalf("LatestReport never flipped to drift within the recheck window — status stayed %q; the re-check ticker did not run (rot against boot-only)", last.Status)
+}
+
+// TestSchemaContractBoot_ARecheckBehindALockEndsTheOk: a re-check that waits
+// for a table of ctx has no end of its own, and nothing replaced the ok of
+// before it, however long the lock stood.
+func TestSchemaContractBoot_ARecheckBehindALockEndsTheOk(t *testing.T) {
+	t.Setenv(schemacontract.EnvContractMode, schemacontract.ModeWarn)
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	schemaContractBoot(ctx, pool, config.NewStore(&config.Config{Contract: config.ContractConfig{RecheckInterval: time.Second}}))
+
+	// Every report from now on is one of LatestReport: wait for the status.
+	wait := func(want string) schemacontract.Report {
+		t.Helper()
+		deadline := time.Now().Add(time.Minute)
+		for {
+			r, ok := schemacontract.LatestReport()
+			if ok && r.Status == want {
+				return r
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("status %s after a minute, want %s: %+v", r.Status, want, r)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	wait(schemacontract.StatusOK)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	stale := wait(schemacontract.StatusUnchecked)
+	if stale.AgeSeconds < 3 || !strings.Contains(stale.Stale, "has not ended") {
+		t.Errorf("age %d s, stale %q; want at least three pauses, and the check that waits named", stale.AgeSeconds, stale.Stale)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fresh := wait(schemacontract.StatusOK); fresh.Stale != "" || !fresh.CheckedAt.After(stale.CheckedAt) {
+		t.Errorf("behind the lock: %+v, want the report of a new check", fresh)
+	}
+}
+
+// TestContractRecheckTicker_TurnedOnWhileItRuns: with contract.recheck_interval 0
+// no re-check is due and a report counts at any age; turned on, the very first
+// one can be the one that waits behind a lock.
+func TestContractRecheckTicker_TurnedOnWhileItRuns(t *testing.T) {
+	t.Setenv(schemacontract.EnvContractMode, schemacontract.ModeWarn)
+	poll := defaultContractRecheckPollWhileOff
+	defaultContractRecheckPollWhileOff = 200 * time.Millisecond
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := schemacontract.RunCheckSingleFlight(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(archiveConfig(t, map[string]string{"contract.recheck_interval": "0"}))
+	ended := startContractRecheckTicker(ctx, pool, cfgStore)
+	t.Cleanup(func() { cancel(); <-ended; defaultContractRecheckPollWhileOff = poll })
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.Replace(archiveConfig(t, map[string]string{"contract.recheck_interval": "1"})); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		if r, _ := schemacontract.LatestReport(); r.Status == schemacontract.StatusUnchecked {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("status %s, age %d s after a minute behind the lock, want unchecked", r.Status, r.AgeSeconds)
+		}
+	}
 }

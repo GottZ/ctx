@@ -7,6 +7,7 @@ the construct it was justified for, so a new finding at another place fails the 
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 
@@ -33,11 +34,19 @@ JUSTIFIED = {
     ),
 }
 _FINDING = re.compile(r"([a-z_]+) \(([^():]+):(\d+)\)")
+_PRIVATE = "private core imports "
+_IMPORT = re.compile(r"\S+\.py:\d+ (\w+(?:\.\w+)*)")
+#: Names Hermes lists as public since v0.23.3: the validator of an older one calls them private, and there the plugin
+#: does without them (``hostcompat.hermes_version`` falls back to the version of the distribution).
+LATER_PUBLIC = {"hermes_cli.version_info.hermes_user_agent"}
 
 
 def _justify(warning: str) -> list[str]:
     """Problems with one warning line (empty = fully justified)."""
     prefix = "security scan caution: "
+    if warning.startswith(_PRIVATE) and importlib.util.find_spec("persistence_assembly") is None:
+        names = _IMPORT.findall(warning)
+        return [] if names and set(names) <= LATER_PUBLIC else [f"unjustified private import: {warning!r}"]
     if not warning.startswith(prefix):
         return [f"unjustified warning: {warning!r}"]
     problems = []

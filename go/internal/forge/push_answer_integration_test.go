@@ -40,6 +40,8 @@ func TestAPushAnswerWithoutAStampIsLogged(t *testing.T) {
 func TestAPushWhoseRecordFailsToCommitCountsTheWrite(t *testing.T) {
 	e := i491Setup(t, "prc", "", fakeIssue{Title: "Crane", Body: "forge body"})
 	ctx := context.Background()
+	// Before the trigger below: the edit writes the mapping too (migration 213).
+	e.edit(t, store.IssueUpdate{Content: str("body edited locally")})
 	for _, q := range []string{
 		`CREATE FUNCTION i509_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'i509: the commit is refused'; END $$`,
 		`CREATE CONSTRAINT TRIGGER i509_refuse_commit AFTER UPDATE ON context_project_sync_map
@@ -49,7 +51,6 @@ func TestAPushWhoseRecordFailsToCommitCountsTheWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	e.edit(t, store.IssueUpdate{Content: str("body edited locally")})
 	res, err := NewPusher(e.pool, e.reg.SnapshotForTenant).PushProject(ctx, e.proj, e.gh.client(), e.gh.repo(), alwaysAllow)
 	if err == nil {
 		t.Fatal("the push returned no error although its record's COMMIT failed")

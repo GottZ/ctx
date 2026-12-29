@@ -109,6 +109,9 @@ func (c *StatusCollector) SnapshotForTenant(ctx context.Context, scope string, r
 	be := []backends.BackendStatus{}
 	for _, s := range c.backendPool.Status() {
 		if backends.VisibleTo(scopeByID[s.ID], scope) {
+			if scopeByID[s.ID] != scope {
+				s = s.WithoutKeyState()
+			}
 			be = append(be, s)
 		}
 	}

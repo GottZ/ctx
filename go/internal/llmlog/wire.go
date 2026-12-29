@@ -34,4 +34,15 @@ type WireAttempt struct {
 	// had. With it a fallback reads off the chain: the first row got its
 	// variant, the next one the body.
 	PromptVariant string `json:"prompt_variant,omitempty"`
+	// Sent and Status are for the caller of a chat walk that has to know which
+	// attempts a model can have read (ChainCall.OnWalk); metadata.chain does not
+	// carry them. Sent: the attempt's last request was written whole — not where
+	// nobody listens, or where the client refuses the server's certificate.
+	// Status is that of the answer the attempt failed with, 0 for any other end.
+	// Dropped: an earlier request of the attempt was written whole and got no
+	// answer, so httpx.DoRetryOnce asked once more; Sent and Status say nothing
+	// of that one.
+	Sent    bool `json:"-"`
+	Dropped bool `json:"-"`
+	Status  int  `json:"-"`
 }

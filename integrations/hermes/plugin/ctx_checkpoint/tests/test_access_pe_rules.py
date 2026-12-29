@@ -512,9 +512,10 @@ def test_provision_sends_only_what_ctx_decodes(admin):
     (call,) = [r.body for r in fake.requests("/api/manage") if r.action == "keyset-provision"]
     assert set(call) == {"action", "data"} and set(call["data"]) == {"scopes", "keys"}
     (spec,) = call["data"]["keys"]
-    assert set(spec) == {"label", "home_scope", "allowed_scopes", "write_scopes", "scope_narrowing", "replace_label"}
+    rights = {"home_scope", "allowed_scopes", "write_scopes", "scope_narrowing"}
+    assert set(spec) == {"label", *rights, "replace_ids", "client_ref"}
     assert spec["label"] == LABEL and spec["scope_narrowing"] == "required" and spec["write_scopes"] == []
-    assert spec["replace_label"] is False and spec["home_scope"] in call["data"]["scopes"]  # a first run
+    assert spec["replace_ids"] == [] and spec["home_scope"] in call["data"]["scopes"]  # a first run
     assert spec["allowed_scopes"][1:] == ["t:d111-extra"]
     assert all(cli.SCOPE_NAME.match(name) for name in call["data"]["scopes"])
 

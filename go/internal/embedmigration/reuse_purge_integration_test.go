@@ -25,6 +25,7 @@ import (
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgvector/pgvector-go"
 )
 
 // seedTerminalMigration inserts a terminal context_embed_migrations row so
@@ -81,7 +82,7 @@ func TestCreate_ReuseExisting_RequiresAbortedLastMigration(t *testing.T) {
 
 	params := embedmigration.CreateParams{
 		FromModel: "qwen3-embedding-8b", ToModel: "to-model-reuse",
-		ToBackend: "backend-reuse", ReuseExisting: true,
+		ToBackend: "backend-reuse", ReuseExisting: true, Reference: testReference(1),
 	}
 	resetRows := func() {
 		if _, err := pool.Exec(ctx, `DELETE FROM context_embed_migrations`); err != nil {
@@ -134,6 +135,9 @@ func TestCreate_ReuseExisting_RequiresAbortedLastMigration(t *testing.T) {
 	t.Run("reuse_after_aborted_allowed", func(t *testing.T) {
 		defer resetRows()
 		seedTerminalMigration(t, pool, "qwen3-embedding-8b", "to-model-reuse", "aborted", 5)
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET reference_text = 'x', reference_vector = $1`, pgvector.NewVector(axisVec(1))); err != nil {
+			t.Fatal(err)
+		}
 		id, err := embedmigration.Create(ctx, pool, params, abundantDisk)
 		if err != nil {
 			t.Fatalf("Create error = %v, want success (reuse after aborted)", err)

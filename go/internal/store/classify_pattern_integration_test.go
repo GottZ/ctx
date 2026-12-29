@@ -66,7 +66,13 @@ func detectorKind(t *testing.T, pool *pgxpool.Pool, id string) (kind string, pre
 
 func classifyPickIDs(t *testing.T, pool *pgxpool.Pool, scope, afterID string, limit int) []string {
 	t.Helper()
-	blocks, err := store.PickClassifyCandidates(context.Background(), pool, scope, afterID, limit)
+	after := store.ClassifyCursor{ID: afterID}
+	if afterID != "" {
+		if err := pool.QueryRow(context.Background(), `SELECT created_at FROM context_blocks WHERE id = $1`, afterID).Scan(&after.CreatedAt); err != nil {
+			t.Fatalf("cursor of %s: %v", afterID, err)
+		}
+	}
+	blocks, err := store.PickClassifyCandidates(context.Background(), pool, scope, after, limit)
 	if err != nil {
 		t.Fatalf("pick classify candidates: %v", err)
 	}

@@ -84,6 +84,10 @@ type seedBackend struct {
 	Think         *bool  `json:"think,omitempty"`
 	Trust         string `json:"trust,omitempty"`
 	ProviderClass string `json:"provider_class,omitempty"`
+	// ConfirmPlaintextCredential lets a ctx model key (ctxm_) of this leg
+	// travel to a plain http:// host: backend-create's own field (B24), which
+	// neither the window probe nor the create does without.
+	ConfirmPlaintextCredential bool `json:"confirm_plaintext_credential,omitempty"`
 }
 
 // seedSpec is the whole input document (design/02 §3).
@@ -381,17 +385,27 @@ func seedRowFor(in seedBackend, defaultName string, roles []string, label string
 	}
 
 	row := seedRow{name: name, roles: roles, payload: payload}
+	row.addCredential(in)
+	return row, nil
+}
+
+// addCredential plans the leg's key: the secret the row names, the value to
+// seal under it when the spec carries one, and the confirm the server asks
+// for a ctx model key on a plain http:// host.
+func (r *seedRow) addCredential(in seedBackend) {
 	switch {
 	case in.APIKeyRef != "":
-		row.secretName = in.APIKeyRef
+		r.secretName = in.APIKeyRef
 	case in.APIKey != "":
-		row.secretName = name + "-key"
-		row.secretValue = in.APIKey
+		r.secretName = r.name + "-key"
+		r.secretValue = in.APIKey
 	}
-	if row.secretName != "" {
-		payload["api_key_ref"] = row.secretName
+	if r.secretName != "" {
+		r.payload["api_key_ref"] = r.secretName
 	}
-	return row, nil
+	if in.ConfirmPlaintextCredential {
+		r.payload[plaintextConfirmField] = true
+	}
 }
 
 // seedWhoami is the identity subset the seed gate needs. admin==true is the
@@ -659,11 +673,17 @@ func seedChatWindow(c *Client, missing []seedRow, res *seedResult, askWindow ask
 		if errors.As(err, &refused) {
 			// The create would refuse the row for the same reason: no window
 			// given by hand gets it written.
-			return fmt.Errorf("%s: %w. Nothing was written to the pool", r.name, err)
+			return fmt.Errorf("%s: %w. In a SeedSpec that field goes on this leg. Nothing was written to the pool", r.name, err)
 		}
 		if err != nil {
 			return fmt.Errorf("%s: the context window of %s could not be read: %w. Give it with --num-ctx <tokens> "+
 				"(shorthand) or \"num_ctx\" in the chat leg of the SeedSpec. Nothing was written to the pool", r.name, model, err)
+		}
+		if a.Window.Reason == windowNoAPI {
+			// Named before anybody is asked for a window: a row with this base
+			// URL answers no question whatever window it declares (#708).
+			return fmt.Errorf("%s: %s does not answer for %s: %s. Nothing was written to the pool",
+				r.name, r.payload["base_url"], model, describeWindowGap(model, a))
 		}
 		if a.Window.Tokens == 0 && a.Window.Fallback > 0 {
 			Errorf("%s: no context window from its server (%s); pool.external_num_ctx_fallback (%d tokens) plans it",

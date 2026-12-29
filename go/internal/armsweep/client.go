@@ -175,12 +175,13 @@ func (c *Client) MigrationsMax(ctx context.Context) (int, error) {
 }
 
 // EfSearchEffective reads hnsw.ef_search off the status surface — the value the
-// MEASURED instance's backends run under, marked "(default)" when it is the
-// compiled-in one (handler/status_db.go:422-455).
+// MEASURED instance's searches run at, marked "(default)" when it is the
+// compiled-in one and "(query.ef_search)" when that setting gives it
+// (handler/status_db.go hnswRow, issue #694).
 //
-// Read from the instance rather than from a ctx setting because no ctx setting
-// drives it on the query path: the arm statement sets iterative_scan and
-// max_scan_tuples per call (142:216-220) and leaves ef_search to the server. It
+// Read from the status surface rather than from the setting: at 0, the
+// setting's default, the value is the server's (the arm statement sets
+// iterative_scan and max_scan_tuples per call, 142:216-220, not ef_search). It
 // is stamped so a campaign whose halves ran under different ANN windows can be
 // refused instead of compared (design/05 §4.4b, F-23).
 func (c *Client) EfSearchEffective(ctx context.Context) (string, error) {

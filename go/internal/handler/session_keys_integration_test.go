@@ -30,17 +30,19 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// skServer stands up the R6 routes exactly as server.go mounts them: login
-// public, keys/select-key INSIDE the Auth group (so the CSRF gate is probed
-// through the REAL middleware chain).
+// skServer stands up the R6 routes exactly as server.go mounts them: login and
+// refresh public, keys/select-key INSIDE the Auth group (so the CSRF gate is
+// probed through the REAL middleware chain).
 func skServer(pool *pgxpool.Pool) *httptest.Server {
 	sessH := NewSessionHandler(pool)
 	whoH := NewWhoamiHandler(pool, nil)
 	r := chi.NewRouter()
 	r.Post("/auth/login", sessH.HandleLogin)
+	r.Post("/auth/refresh", sessH.HandleRefresh)
 	r.Group(func(r chi.Router) {
 		r.Use(Auth(pool))
 		r.Get("/api/whoami", whoH.HandleWhoami)
@@ -214,4 +216,134 @@ func TestSessionKeysR6_Integration(t *testing.T) {
 	if resp, body := asDo(t, http.MethodGet, srv.URL+"/api/whoami", "", withSess2); resp.StatusCode != http.StatusOK || body["tenant_slug"] != "sk-y" {
 		t.Fatalf("session after foreign-key attempt: got %d/%v, want 200/sk-y (intact)", resp.StatusCode, body["tenant_slug"])
 	}
+}
+
+// skBrowser is a signed-in browser: its cookies and its CSRF token.
+type skBrowser struct {
+	url           string
+	csrf          string
+	session, auth *http.Cookie
+}
+
+// post sends the browser's cookies along and keeps the ones a 200 sets.
+func (b *skBrowser) post(t *testing.T, path, body string) *http.Response {
+	t.Helper()
+	resp, answer := asDo(t, http.MethodPost, b.url+path, body, func(r *http.Request) {
+		for _, c := range []*http.Cookie{b.session, b.auth} {
+			if c != nil {
+				r.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
+			}
+		}
+		r.Header.Set("X-CSRF-Token", b.csrf)
+	})
+	if resp.StatusCode == http.StatusOK {
+		b.session, b.auth = cookieByName(resp, sessionCookieName), cookieByName(resp, refreshCookieName)
+		if csrf, ok := answer["csrf_token"].(string); ok {
+			b.csrf = csrf
+		}
+	}
+	return resp
+}
+
+// The choice of a key is no sign-in: a session that makes it, for the key it is
+// on or for another one of its principal, ends 90 days after the sign-in as one
+// that never does. Who signs in again starts anew, whatever cookies come along.
+func TestSelectingAKeyKeepsTheStartOfTheSignIn(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	var principal string
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO context_principals (display_name) VALUES ('sk-person') RETURNING id::text`).Scan(&principal); err != nil {
+		t.Fatal(err)
+	}
+	key := "aa22" + strings.Repeat("ef", 30)
+	_, own := otSeedTenantKey(t, pool, "sk-x", "sk-scope-x", key, principal)
+	_, other := otSeedTenantKey(t, pool, "sk-y", "sk-scope-y", "bb33"+strings.Repeat("ef", 30), principal)
+	srv := skServer(pool)
+	defer srv.Close()
+	login := func(t *testing.T) *skBrowser {
+		b := &skBrowser{url: srv.URL}
+		if resp := b.post(t, "/auth/login", `{"api_key":"`+key+`"}`); resp.StatusCode != http.StatusOK {
+			t.Fatalf("login: %d", resp.StatusCode)
+		}
+		return b
+	}
+	choose := func(keyID string) (path, body string) {
+		return "/api/session/select-key", `{"api_key_id":"` + keyID + `"}`
+	}
+
+	for _, tc := range []struct {
+		name     string
+		every    int // days between two of the requests below, none for 0
+		request  func(day int) (path, body string)
+		signedIn int // the last day a refresh succeeds
+	}{
+		{"no choice", 0, nil, 85},
+		{"its own active key", 20, func(int) (string, string) { return choose(own) }, 85},
+		{"one key and the other", 20, func(day int) (string, string) {
+			if day%40 == 0 {
+				return choose(own)
+			}
+			return choose(other)
+		}, 85},
+		{"a new sign-in on day 60", 60, func(day int) (string, string) {
+			if day > 60 {
+				return choose(own)
+			}
+			return "/auth/login", `{"api_key":"` + key + `"}`
+		}, 145},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, last := login(t), 0
+			for day := 5; day <= 200; day += 5 {
+				if _, err := pool.Exec(ctx, `UPDATE context_access_tokens SET created_at = created_at - interval '5 days',
+					expires_at = expires_at - interval '5 days', revoked_at = revoked_at - interval '5 days'`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.EvictExpiredOAuthTokens(ctx, pool); err != nil {
+					t.Fatal(err)
+				}
+				if resp := b.post(t, "/auth/refresh", `{}`); resp.StatusCode != http.StatusOK {
+					break
+				}
+				last = day
+				if tc.every != 0 && day%tc.every == 0 {
+					path, body := tc.request(day)
+					if resp := b.post(t, path, body); resp.StatusCode != http.StatusOK {
+						t.Fatalf("day %d: %s: %d", day, path, resp.StatusCode)
+					}
+				}
+			}
+			if last != tc.signedIn {
+				t.Errorf("the last refresh that succeeds is on day %d, want day %d", last, tc.signedIn)
+			}
+		})
+	}
+
+	// With the lifetimes a deployment has that sets none. The last access token
+	// may outlive the 90 days by its hour, but it gets no new ones.
+	t.Run("the last hour and the end", func(t *testing.T) {
+		b := login(t)
+		began := func(ago string) {
+			if _, err := pool.Exec(ctx, `UPDATE context_access_tokens SET created_at = now() - $2::interval
+				WHERE refresh_family = (SELECT refresh_family FROM context_web_sessions WHERE id = $1)`, b.session.Value, ago); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path, body := choose(other)
+		began("2159 hours")
+		for _, p := range [][2]string{{"/auth/refresh", `{}`}, {path, body}} {
+			if resp := b.post(t, p[0], p[1]); resp.StatusCode != http.StatusOK {
+				t.Fatalf("an hour before the end: %s: %d, want 200", p[0], resp.StatusCode)
+			}
+		}
+		began("2160 hours")
+		resp := b.post(t, path, body)
+		if resp.StatusCode != http.StatusUnauthorized || len(resp.Cookies()) != 0 {
+			t.Errorf("a choice at the end: %d with %d cookies, want 401 and none", resp.StatusCode, len(resp.Cookies()))
+		}
+		if resp := b.post(t, "/auth/refresh", `{}`); resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("a refresh at the end: %d, want 401", resp.StatusCode)
+		}
+	})
 }

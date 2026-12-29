@@ -139,57 +139,65 @@ func TestBackfillReleaseTenantDryRunReadsItsOwnMemos(t *testing.T) {
 	}
 
 	for _, rpc := range testdb.RandomPageCosts {
-		for _, mode := range []string{"auto", "force_generic_plan"} {
-			t.Run(fmt.Sprintf("random_page_cost=%s plan_cache_mode=%s", rpc, mode), func(t *testing.T) {
-				capture := &relCapture{prefix: "SELECT count(*)"}
-				cfg, err := pgxpool.ParseConfig(dsn)
-				if err != nil {
-					t.Fatal(err)
-				}
-				cfg.MaxConns = 1
-				cfg.ConnConfig.RuntimeParams["random_page_cost"] = rpc
-				cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = mode
-				cfg.ConnConfig.Tracer = capture
-				actor, err := pgxpool.NewWithConfig(ctx, cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer actor.Close()
-				dry, err := store.ReleaseBackfillMemos(ctx, actor, relDryRun(own))
-				if err != nil || dry.Counted != int64(len(parked)) {
-					t.Fatalf("tenant dry run: %+v %v, want counted %d", dry, err, len(parked))
-				}
-				capture.mu.Lock()
-				sql, args := capture.sql, capture.args
-				capture.mu.Unlock()
-				if sql == "" {
-					t.Fatal("no count statement captured")
-				}
-				var raw string
-				if err := actor.QueryRow(ctx, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `+sql, args...).Scan(&raw); err != nil {
-					t.Fatalf("explain: %v", err)
-				}
-				var plans []struct {
-					Plan map[string]any `json:"Plan"`
-				}
-				if err := json.Unmarshal([]byte(raw), &plans); err != nil || len(plans) != 1 {
-					t.Fatalf("parse plan: %v", err)
-				}
-				var p relPlan
-				hit, _ := plans[0].Plan["Shared Hit Blocks"].(float64)
-				read, _ := plans[0].Plan["Shared Read Blocks"].(float64)
-				p.buffers = int(hit + read)
-				relWalk(plans[0].Plan, &p)
-				t.Logf("tenant dry run, %d own pending blocks (3 parked) next to %d memos of another tenant: %d buffer accesses, sequential scans on %v", 30, foreign, p.buffers, p.seqOn)
-				for _, rel := range p.seqOn {
-					if rel == "context_embed_failures" || rel == "context_blocks" {
-						t.Errorf("the tenant's count scans %s sequentially — its cost grows with the other tenants' memos", rel)
+		for _, c := range []struct {
+			plan    string
+			explain func(*testing.T, *pgxpool.Pool, string, ...any) testdb.PlanCost
+		}{{"custom", testdb.ExplainCustom}, {"generic", testdb.ExplainGeneric}} {
+			// The wire class reads the pending blocks next to the parked ones, the
+			// oversize class these alone (migration 212).
+			for _, class := range []struct {
+				name store.EmbedFailureClass
+				want int
+			}{{store.EmbedFailureOversize, len(parked)}, {store.EmbedFailureWire, 0}} {
+				t.Run(fmt.Sprintf("%s, random_page_cost=%s, %s plan", class.name, rpc, c.plan), func(t *testing.T) {
+					capture := &relCapture{prefix: "SELECT count(*)"}
+					cfg, err := pgxpool.ParseConfig(dsn)
+					if err != nil {
+						t.Fatal(err)
 					}
-				}
-				if p.buffers > 600 {
-					t.Errorf("the tenant's count read %d buffers, want at most 600 for 30 own pending blocks", p.buffers)
-				}
-			})
+					cfg.MaxConns = 1
+					cfg.ConnConfig.RuntimeParams["random_page_cost"] = rpc
+					cfg.ConnConfig.Tracer = capture
+					actor, err := pgxpool.NewWithConfig(ctx, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer actor.Close()
+					dryRun := relDryRun(own)
+					dryRun.Class = class.name
+					dry, err := store.ReleaseBackfillMemos(ctx, actor, dryRun)
+					if err != nil || dry.Counted != int64(class.want) {
+						t.Fatalf("tenant dry run: %+v %v, want counted %d", dry, err, class.want)
+					}
+					capture.mu.Lock()
+					sql, args := capture.sql, capture.args
+					capture.mu.Unlock()
+					if sql == "" {
+						t.Fatal("no count statement captured")
+					}
+					// An EXPLAIN of the statement itself is planned with its
+					// arguments whatever plan_cache_mode says; the generic plan
+					// is a prepared statement's (review of #542).
+					cost := c.explain(t, actor, sql, args...)
+					var plans []struct {
+						Plan map[string]any `json:"Plan"`
+					}
+					if err := json.Unmarshal([]byte(cost.Plan), &plans); err != nil || len(plans) != 1 {
+						t.Fatalf("parse plan: %v", err)
+					}
+					p := relPlan{buffers: int(cost.Buffers)}
+					relWalk(plans[0].Plan, &p)
+					t.Logf("tenant dry run, %d own pending blocks (3 parked) next to %d memos of another tenant: %d buffer accesses, sequential scans on %v", 30, foreign, p.buffers, p.seqOn)
+					for _, rel := range p.seqOn {
+						if rel == "context_embed_failures" || rel == "context_blocks" {
+							t.Errorf("the tenant's count scans %s sequentially — its cost grows with the other tenants' memos", rel)
+						}
+					}
+					if p.buffers > 300 {
+						t.Errorf("the tenant's count read %d buffers, want at most 300 for 30 own pending blocks", p.buffers)
+					}
+				})
+			}
 		}
 	}
 }

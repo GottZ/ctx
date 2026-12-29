@@ -2,8 +2,9 @@ package oai
 
 import (
 	"encoding/json"
-	"runtime"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // Every turn of one conversation keys alike; another conversation, another
@@ -47,13 +48,7 @@ func TestConversationAffinityAllocatesNoMessageCopy(t *testing.T) {
 	if key == "" || allocs > 4 {
 		t.Fatalf("key %q, %v allocations per call, want at most 4", key, allocs)
 	}
-	var ms1, ms2 runtime.MemStats
-	runtime.ReadMemStats(&ms1)
-	for i := 0; i < 10; i++ {
-		_ = conversationAffinity("c1", msgs)
-	}
-	runtime.ReadMemStats(&ms2)
-	if per := (ms2.TotalAlloc - ms1.TotalAlloc) / 10; per > 4096 {
+	if per := testalloc.Own(func() { _ = conversationAffinity("c1", msgs) }).Bytes; per > 4096 {
 		t.Fatalf("%d bytes allocated per call, want no copy of the 256 KiB message", per)
 	}
 }

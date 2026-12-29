@@ -114,7 +114,7 @@ def test_materialize_assess_trees(git, user_home, tmp_path, cfg, store, handover
     root.mkdir()
     (root / "a.txt").write_text("a\n")
     entries, _ = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
-    mid = filetree.pack_tree(entries, root, store)
+    mid = filetree.pack_tree(entries, root, store, cfg=cfg)
     dest = handover_root / "tree"
     fp = filetree.commit(
         filetree.prepare_fresh(store, mid, handover_root / ".ctxh-t", cfg.platform_rules(), dest=dest)
@@ -139,7 +139,7 @@ def test_workspace_txn_commit_steps_and_inverse(git, user_home, tmp_path, stagin
     troot.mkdir()
     (troot / "n.md").write_text("note\n")
     entries, _ = filetree.scan(troot, IgnoreMatcher.for_tree(troot, ()), cfg)
-    titem = {"item_id": "x1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, troot, store)}
+    titem = {"item_id": "x1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, troot, store, cfg=cfg)}
     journal = RecordingJournal()
     txn = materialize.WorkspaceTxn("01JOB0000000000000000ABCDEF", tmp_path / "txn", git, store, journal, cfg=cfg)
     txn.prepare_item(_item(ItemKind.GIT_REPO, src.root), _decision("w0", handover_root / "proj" / "app"), gitem)
@@ -220,7 +220,7 @@ def test_sec_extra_file_not_into_existing_dir(git, user_home, tmp_path, cfg, sto
         local_choice=False,
     )
     assert verdict.conflict is not None and verdict.conflict.kind == "remote_extra"
-    pitem = {"item_id": "e1", **filetree.pack_file(src_file, store)}
+    pitem = {"item_id": "e1", **filetree.pack_file(src_file, store, cfg=cfg)}
     txn = materialize.WorkspaceTxn(
         "01JOB00000000000000000ABCDEF", tmp_path / "txn", git, store, RecordingJournal(), cfg=cfg
     )
@@ -252,7 +252,7 @@ def test_extra_file_identical_is_skipped(git, user_home, tmp_path, cfg, store, h
     src_file.write_text("same\n")
     dest = handover_root / "todo.txt"
     dest.write_text("same\n")
-    pitem = {"item_id": "e1", **filetree.pack_file(src_file, store)}
+    pitem = {"item_id": "e1", **filetree.pack_file(src_file, store, cfg=cfg)}
     txn = materialize.WorkspaceTxn(
         "01JOB00000000000000000SAMEXX", tmp_path / "txn", git, store, RecordingJournal(), cfg=cfg
     )

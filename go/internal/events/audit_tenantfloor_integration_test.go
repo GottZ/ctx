@@ -83,7 +83,7 @@ func TestAuditTenantFloor_Integration(t *testing.T) {
 	// live corpus carries 475 times. Everything this probe asserts is about what
 	// the POLICY does with that answer.
 	s.classify = func(_ context.Context, _ *pgxpool.Pool, _ *backends.Pool,
-		_, _, _, _, _ string, _ llm.Admission) (bool, error) {
+		_, _, _, _, _ string, _ int, _ llm.Admission) (bool, error) {
 		return false, nil
 	}
 

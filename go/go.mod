@@ -1,7 +1,7 @@
 // ctx by GottZ and Damien Moon — Go monolith: ctx CLI + ctxd daemon (MPL-2.0).
 module github.com/GottZ/ctx
 
-go 1.27.0
+go 1.27.2
 
 require (
 	charm.land/bubbletea/v2 v2.1.0

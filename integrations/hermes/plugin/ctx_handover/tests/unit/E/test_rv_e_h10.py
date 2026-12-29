@@ -16,7 +16,7 @@ from ctx_handover.tests.unit.E._support import LINUX
 
 def _scan_pack(root: Path, cfg, store) -> str:
     entries, _ = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
-    return filetree.pack_tree(entries, root, store)
+    return filetree.pack_tree(entries, root, store, cfg=cfg)
 
 
 def _landed(user_home, cfg, store, handover_root) -> tuple[Path, Path, dict]:

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -230,7 +231,11 @@ func (c *StatusCollector) buildGuardGenInto(ctx context.Context) {
 		// The build already logged its own reason; count it so the tick's success
 		// stamp (status.go stampLiveness) sees this read failed too — dropping the
 		// generation keeps the SECTION honest, the counter keeps the TICK honest.
-		c.dbFails.Add(1)
+		// A build that its request cut off (a cancellation, where a refresh runs
+		// into its timeout) says nothing about the database.
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			c.dbFails.Add(1)
+		}
 		return
 	}
 	c.guardGen.Store(gen)

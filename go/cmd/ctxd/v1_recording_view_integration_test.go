@@ -76,6 +76,8 @@ type recViewEngine struct {
 	// gateV1 holds the gateway's own requests (not the translations).
 	gateV1 atomic.Pointer[chan struct{}]
 	v1Hits atomic.Int64
+	// failV1, when not 0, answers the gateway's requests with this status.
+	failV1 atomic.Int64
 	// fail, when not 0, answers a translation with this status and an error
 	// body that quotes the call's user message (a validation error echoing
 	// its input).
@@ -97,6 +99,11 @@ func newRecViewEngine(t *testing.T) *recViewEngine {
 				case <-*g:
 				case <-r.Context().Done():
 				}
+			}
+			if status := e.failV1.Load(); status != 0 {
+				w.WriteHeader(int(status))
+				_, _ = io.WriteString(w, `{"error":{"message":"no","type":"invalid_request_error"}}`)
+				return
 			}
 			_, _ = io.WriteString(w, v1ChatAnswer)
 			return

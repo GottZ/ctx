@@ -1,8 +1,11 @@
 package pgxdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -82,5 +85,31 @@ func TestAbsentOrMalformedIsTheUnionOfBoth(t *testing.T) {
 	}
 	if !AbsentOrMalformed(pgx.ErrNoRows) || MalformedUUID(pgx.ErrNoRows) {
 		t.Error("ErrNoRows must be absent-or-malformed but NOT malformed")
+	}
+}
+
+func TestFault(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"a decision of the code", errors.New("the block changed"), false},
+		{"no row", pgx.ErrNoRows, false},
+		{"an answer of the server", pgErr("40P01"), true},
+		{"the client left", context.Canceled, true},
+		{"the caller's deadline", context.DeadlineExceeded, true},
+		{"the connection broke", io.ErrUnexpectedEOF, true},
+		{"the connection was reset", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, true},
+		{"a transaction that is over", pgx.ErrTxClosed, true},
+	} {
+		if got := Fault(tc.err); got != tc.want {
+			t.Errorf("%s: Fault = %v, want %v", tc.name, got, tc.want)
+		}
+		if tc.err != nil && Fault(fmt.Errorf("store: %w", tc.err)) != tc.want {
+			t.Errorf("%s: another answer once it is wrapped", tc.name)
+		}
 	}
 }

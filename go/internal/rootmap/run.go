@@ -13,10 +13,11 @@
 //   - The map never outgrows its budget, and never the 50 KB public write cap
 //     (BP-5). The old topic map lives at 80.103 characters purely because the
 //     digest bypasses that cap — the new one refuses instead.
-//   - The map never writes bytes it already wrote (§4.2 step 6). Every
+//   - The map never writes what it already says (§4.2 step 6). Every
 //     content-changing upsert invalidates the embedding and rewrites TOAST
-//     pages; identical text is a no-op, which is only decidable because rule R3
-//     keeps the wall clock out of the rendered text.
+//     pages; a text that differs from the stored one in the times of the
+//     partition alone is a no-op (sameButTimes, issue #369), which is only
+//     decidable because rule R3 keeps the wall clock out of the rendered text.
 
 package rootmap
 
@@ -116,8 +117,8 @@ type Config struct {
 	// German tag keeps the frozen legacy German; every other tag renders English.
 	//
 	// A flip rewrites each root map exactly once and then goes quiet again: the
-	// content comparison below is on bytes, so the new wording is a single write
-	// per scope, not a per-cycle one.
+	// content comparison below sees the new wording once, so it is a single
+	// write per scope, not a per-cycle one.
 	Language string
 }
 
@@ -180,16 +181,22 @@ func Run(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, cfg Config
 		return Result{Title: title}, err
 	}
 
-	// Content idempotency. The comparison is on bytes, which is only meaningful
-	// because no wall clock reaches the text (R3) — generated_at lives in
-	// metadata, where a no-op write never happens to begin with.
+	// Content idempotency: the map is left alone when it says the same, the
+	// times of the partition aside (sameButTimes) — generated_at lives in
+	// metadata, where a no-op write never happens to begin with. A map whose
+	// classification failed is written all the same: the hook below is what
+	// takes it out of retrieval, and it runs on a write only. A type set by hand
+	// stands, the hook would not touch it.
+	md := metadataFor(in, rendered, cfg, homeScope)
 	old, found, err := store.MapBlockContent(ctx, pool, BlockCategory, title, homeScope)
 	if err != nil {
 		return Result{Title: title}, err
 	}
-	if found && old == rendered.Text {
+	want, matched := set.Classify(title, md)
+	unclassified := matched && old.TypeSource == "auto" && old.TypeName != want
+	if found && !unclassified && sameButTimes(in, old.Content) {
 		return Result{Skipped: true, Reason: "unchanged", Title: title,
-			Length: len(rendered.Text), Text: rendered.Text}, nil
+			Length: len(old.Content), Text: old.Content}, nil
 	}
 
 	// SensitivityWrite without Manual/Detector: the INSERT stamps `internal`
@@ -200,7 +207,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, cfg Config
 	// confirm-gated operation, and this write must never perform one silently.
 	block, err := store.UpsertBlock(ctx, pool, BlockCategory, title, rendered.Text,
 		[]string{"index", "root-map", homeScope, "auto-generated"},
-		metadataFor(in, rendered, cfg, homeScope),
+		md,
 		homeScope, true, store.SensitivityWrite{Value: backends.SensInternal}, "")
 	if err != nil {
 		return Result{Title: title}, fmt.Errorf("rootmap: upsert map: %w", err)
@@ -213,13 +220,35 @@ func Run(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, cfg Config
 	// classifyFollowUpTimeout (issue #453).
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), classifyFollowUpTimeout)
 	_, err = store.ClassifyBlockAfterUpsert(cctx, pool, set, block.ID, block.Title, block.Metadata)
-	cancel()
 	if err != nil {
 		slog.Warn("rootmap: classify failed", "error", err, "block_id", block.ID)
 	}
+	if err := store.RefreshMapTemporal(cctx, pool, block); err != nil {
+		slog.Warn("rootmap: date rows failed", "error", err, "block_id", block.ID)
+	}
+	cancel()
 
 	return Result{Written: true, BlockID: block.ID, Title: title,
 		Length: len(rendered.Text), Text: rendered.Text}, nil
+}
+
+// sameButTimes reports whether old, the stored text, is what in renders, the
+// times of the partition aside: in is rendered with the times old names, and
+// the two are compared byte for byte. Every rebuild computes the partition
+// anew and stamps it, so with the times in the comparison each one wrote the
+// map, also when no cluster had changed (issue #369). A text that names a time
+// where in has none, or the other way round, is another text ("never built",
+// a first attempt); a time in a title or a label is part of its line and
+// compares as it stands.
+func sameButTimes(in Input, old string) bool {
+	computed, attempt := headTimes(old, phrasesFor(in.Language))
+	f := &in.Freshness
+	if (computed == nil) != (f.ComputedAt == nil) || (attempt == nil) != (f.LastAttemptAt == nil) {
+		return false
+	}
+	f.ComputedAt, f.LastAttemptAt = computed, attempt
+	r, err := Render(in)
+	return err == nil && r.Text == old
 }
 
 // validateConfig refuses a configuration that could only produce a wrong
@@ -525,8 +554,8 @@ func metadataFor(in Input, r Rendered, cfg Config, homeScope string) map[string]
 		// The normalized primary subtag of the scaffolding language, so a
 		// consumer can branch without parsing prose. NOT a FormatVersion bump:
 		// the line structure is unchanged, only the words. Note the arrival
-		// time — metadata rides along with a CONTENT write (the byte comparison
-		// above returns early when the text matches), so an existing German or
+		// time — metadata rides along with a CONTENT write (Run returns early
+		// when the text matches, sameButTimes), so an existing German or
 		// untagged map only gains this key on its next rewrite.
 		"language": mapLanguage(in.Language),
 	}

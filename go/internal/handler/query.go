@@ -405,11 +405,12 @@ const (
 // window up to target and a DirFrom date the window from target on (issue
 // #463): every date inside earns the full gravity,
 // so "seit März 2024" rewards 2025 and 2026 like March 2024, and "bis März
-// 2015" rewards what lies before its end instead of today. A window whose
-// start or End does not parse, or whose End lies before its start (only an
-// LLM answer can carry one), keeps the day of target as before — with an
-// unparsable start that is the zero time (plus an hour), which no content
-// date is near.
+// 2015" rewards what lies before its end instead of today. A date with End
+// and no start, or with an End before its start, is no window (only an LLM
+// answer carries either; what is no day never gets here, llm.datedReferences)
+// and keeps the day of target as before — without a start that is the zero
+// time (plus an hour), which no content date is near: "seit dem Umbau" moves
+// no block, for nothing tells which dates lie behind the rebuild.
 func linearGravityParams(d llm.TemporalDate, target time.Time, boostWeight float64) rrf.GravityParams {
 	p := rrf.GravityParams{
 		TargetDate:  target,
@@ -591,6 +592,22 @@ func applyTemporalGravity(ctx context.Context, pool *pgxpool.Pool, results []rrf
 	return results
 }
 
+// uncalibratedRerank holds the pairs of a rerank model and the model of
+// rerank.confident_model warnUncalibratedRerank has named in this process.
+var uncalibratedRerank sync.Map
+
+// warnUncalibratedRerank says once per model that its answers are labelled
+// without rerank.confident_threshold, which was measured for another one
+// (issue #764): the label falls back to the fusion's scale by itself, and
+// only the operator can measure the new model.
+func warnUncalibratedRerank(model, calibrated string) {
+	if _, named := uncalibratedRerank.LoadOrStore([2]string{model, calibrated}, true); named {
+		return
+	}
+	slog.Warn("rerank.confident_threshold was measured for another cross-encoder and is not read for this one: answers are labelled by the query.* thresholds on the score before the reranker; measure the model, then set rerank.confident_threshold and rerank.confident_model",
+		"model", model, "rerank.confident_model", calibrated)
+}
+
 // sourceResponse is a single source in the query response.
 type sourceResponse struct {
 	ID               string   `json:"id"`
@@ -635,7 +652,8 @@ type sourceResponse struct {
 	UntrustedOrigin string `json:"untrusted_origin,omitempty"`
 	// RerankRelevance is the cross-encoder's relevance of the source
 	// (rrf.SearchResult.RerankRelevance): the value the confidence label
-	// reads when a cross-encoder ranked the answer (llm.ClassifySources).
+	// reads when a cross-encoder rerank.confident_model names ranked the
+	// answer (llm.ClassifySources).
 	// Absent for a source it did not score.
 	RerankRelevance *float64 `json:"rerank_relevance,omitempty"`
 }
@@ -893,6 +911,21 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Step 2e (#745): a question no synthesis row can hold beside the prompt's
+	// own text is refused here, before any work and before the keepalive
+	// commits a 200, so its 400 travels. What only the finished source set
+	// decides (a source that raises the required sensitivity off the one row
+	// that holds the question) is answered after the synthesis, with the same
+	// body.
+	if req.Synthesize == nil || *req.Synthesize {
+		if err := llm.CheckSynthesisQuestion(h.backendPool, cfg.SynthesisSettings(), querySens, query, ar.HomeScope); err != nil {
+			slog.Warn("query refused: the question does not fit the synthesis prompt", "error", err,
+				"over_window", llm.OverWindow(err), "query_bytes", len(query), "request_id", requestID)
+			writeQueryOverWindow(w, err)
+			return
+		}
+	}
+
 	// Clamp limit: 1-MaxPromptSources, default 5. The upper bound is named in
 	// internal/llm because it is half of the synthesis prompt's worst case
 	// (MaxPromptSources x MaxBlockChars) and the H12 budget gate reads it there.
@@ -945,7 +978,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		slog.Info("non-english heuristic matched, translating",
 			"request_id", requestID,
 		)
-		translatedQuery, err := llm.TranslateQuery(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, querySens, query, ar.ApiKeyID, h.admission())
+		translatedQuery, err := llm.TranslateQuery(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, querySens, query, ar.ApiKeyID, cfg.Pool.ExternalNumCtxFallback, h.admission())
 		if err != nil {
 			// Fail-open (design 03 §2.4 translate row) — covers the empty
 			// chain (trust/profile/disabled) AND exhausted attempts alike,
@@ -992,7 +1025,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		// non-deterministic half of this stage, and the pin exists to remove
 		// exactly that variance from a sweep run.
 		var err error
-		temporalResult, err = llm.NormalizeTemporal(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, querySens, originalQuery, now, ar.ApiKeyID, h.admission())
+		temporalResult, err = llm.NormalizeTemporal(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, querySens, originalQuery, now, ar.ApiKeyID, cfg.Pool.ExternalNumCtxFallback, h.admission())
 		if err != nil {
 			slog.Warn("temporal LLM fallback failed, no temporal expansion available",
 				"error", err,
@@ -1006,6 +1039,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			slog.Info("temporal normalization (LLM fallback)",
 				"dates", temporalResult.Dates,
 				"fts_terms", temporal,
+				"answer_cut", temporalResult.Cut,
 				"request_id", requestID,
 			)
 		}
@@ -1032,8 +1066,8 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 
 	// Step 4: Embed the search query with query prefix. Cached by (hash(prefix||text), model) —
 	// repeated queries (debug sessions, recurring lookups) serve from cache in a single UPDATE.
-	// The chain resolves with the query sensitivity; empty/exhausted chain
-	// keeps today's semantics: query 500, embed is health-mandatory.
+	// The chain resolves with the query sensitivity; an empty chain is the
+	// no_eligible_backend of the synthesis step, an exhausted one stays a 500.
 	//
 	// The tenant quota gates this chain like synthesis and chat (GHSA
 	// 2026-10-31 §4): an exhausted call budget or a cost budget under block is
@@ -1041,7 +1075,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// before the synthesis path's commit, so it is a real 429 — unless a
 	// keepalive:true request already got its first keepalive byte, #220); an
 	// external_off degrade that
-	// empties the chain is the no-eligible 500 below. The gate runs before the
+	// empties the chain is the no-eligible 503 below. The gate runs before the
 	// embed cache, so a budget-exhausted tenant gets no cached vector either —
 	// the call budget is a coarse foreground limit, not a wire-call meter.
 	embChain, err := h.backendPool.Chain(backends.RoleEmbed, querySens, ar.HomeScope)
@@ -1058,6 +1092,11 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		slog.Error("embedding failed: no eligible backend", "error", err, "request_id", requestID)
+		var noElig *backends.ErrNoEligibleBackend
+		if errors.As(err, &noElig) {
+			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, req.Sensitivity))
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "embedding failed"})
 		return
 	}
@@ -1327,7 +1366,9 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// Independence: graph runs whether or not the reranker is on, so an A/B
 	// sweep can isolate the graph effect from the rerank effect. When graph is
 	// on but the reranker is off there is no LLM noise-filter behind the
-	// synthetic neighbors — warn once, then proceed.
+	// synthetic neighbors, and a neighbor a single topical link brings in is
+	// usually behind the answer's cut (issue #499) — one WARN per query, then
+	// proceed.
 	if graphCfg.Enabled {
 		if !rerankCfg.Enabled {
 			slog.Warn("graph expansion active without reranker noise-filter",
@@ -1428,6 +1469,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// over the synthesis chain (up to 15). Both fail open — on error or empty
 	// chain the pre-rerank order is kept (the judge is a configuration
 	// alternative, not a failover target).
+	synthSettings := cfg.SynthesisSettings()
 	if rerankCfg.Enabled {
 		if h.backendPool.RoleConfiguredFor(backends.RoleRerank, ar.HomeScope) {
 			maxDocs := rerankCfg.MaxDocs
@@ -1466,6 +1508,10 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 				} else if booked {
 					if rerr == nil {
 						results = reranked
+						if !cfg.Rerank.CalibratedFor(model) {
+							synthSettings.RerankUncalibrated = true
+							warnUncalibratedRerank(model, cfg.Rerank.ConfidentModel)
+						}
 					} else {
 						slog.Warn("rerank failed, using original order",
 							"error", rerr, "request_id", requestID)
@@ -1480,7 +1526,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			required := rerankRequired(querySens, results, rrf.RerankMaxDocs)
-			results, err = rrf.Rerank(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, required, originalQuery, results, ar.ApiKeyID, h.admission())
+			results, err = rrf.Rerank(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, required, originalQuery, results, ar.ApiKeyID, cfg.Pool.ExternalNumCtxFallback, h.admission())
 			if err != nil {
 				// Rerank logged the failure and kept the input order; a
 				// wait the client gave up is marked for the 499 line, as at
@@ -1578,7 +1624,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// variance. The label is the one the synthesis gives the same sources
 	// (llm.ClassifySources on the final scores, issue #528).
 	if req.Synthesize != nil && !*req.Synthesize {
-		go h.logAccess(ar, results, query, selectorDec, accessSourceFor(armRanks))
+		go h.logAccess(ar, results, query, embedQuery, selectorDec, accessSourceFor(armRanks))
 		slog.Info("query pipeline complete (retrieval-only)",
 			"source_count", len(sources),
 			"translated", translated,
@@ -1588,7 +1634,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		resp := queryResponse{
 			Success:             true,
 			Sources:             withTitleFloorScore(buildSourceResponses(sources, supersedesMap, retrievalSnippetRunes(req.IncludeContent, cfg.Query.MaxSourceRunes, len(sources))), results),
-			Confidence:          llm.ClassifySources(sources, cfg.SynthesisSettings()),
+			Confidence:          llm.ClassifySources(sources, synthSettings),
 			Translated:          translated,
 			ActivatedDimWeights: activatedDimWeights(temporalResult),
 		}
@@ -1644,7 +1690,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			"source_count", len(results),
 			"request_id", requestID,
 		)
-		go h.logAccess(ar, results, query, selectorDec, accessSourceAgent)
+		go h.logAccess(ar, results, query, embedQuery, selectorDec, accessSourceAgent)
 		writeJSON(w, http.StatusOK, queryResponse{
 			Success:             true,
 			Answer:              llm.NoRelevantReplacement,
@@ -1664,7 +1710,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	if temporalResult != nil {
 		temporalDates = temporalResult.Dates
 	}
-	synthResult, err := llm.Synthesize(ctx, h.pool, h.backendPool, h.quota, cfg.SynthesisSettings(), querySens, originalQuery, sources, temporalDates, ar.ApiKeyID, ar.HomeScope, h.admission())
+	synthResult, err := llm.Synthesize(ctx, h.pool, h.backendPool, h.quota, synthSettings, querySens, originalQuery, sources, temporalDates, ar.ApiKeyID, ar.HomeScope, h.admission())
 	if err != nil {
 		logRequestError(ctx, "synthesis failed",
 			"error", err,
@@ -1692,15 +1738,17 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusTooManyRequests, rejectionBody())
 			return
 		}
-		// Empty chain: generic client error — role + required sensitivity are
-		// tenant-own information, the per-backend exclusion reasons (trust,
-		// gaming, disabled) are topology disclosure and stay in slog/admin.
 		var noElig *backends.ErrNoEligibleBackend
 		if errors.As(err, &noElig) {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"success": false, "error_code": "no_eligible_backend",
-				"role": noElig.Role, "required_sensitivity": string(noElig.Required),
-			})
+			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, req.Sensitivity))
+			return
+		}
+		// A question the synthesis prompt cannot hold beside the rest of it
+		// (#745), where step 2e could not tell yet: the 200 is committed on
+		// this path (commit above), so the client reads the body alone, as for
+		// the 429 and 503 above.
+		if errors.Is(err, llm.ErrQuestionOverBudget) {
+			writeQueryOverWindow(w, err)
 			return
 		}
 		// In heartbeat mode the 200 is already committed -> success:false in body.
@@ -1709,7 +1757,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 9: Access log (async, non-blocking).
-	go h.logAccess(ar, results, query, selectorDec, accessSourceAgent)
+	go h.logAccess(ar, results, query, embedQuery, selectorDec, accessSourceAgent)
 
 	// Step 10: Build response.
 	respSources := withTitleFloorScore(buildSourceResponses(synthResult.Sources, supersedesMap, 0), results)
@@ -1740,6 +1788,21 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	)
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// queryOverWindowCode is the error_code of a question that fits the window of
+// no row that can serve its synthesis.
+const queryOverWindowCode = "query_over_window"
+
+// writeQueryOverWindow answers such a question: a 400 with its own code and
+// over_window, the largest window in tokens the question does not fit, as the
+// /v1 routes name it in error.over_window. A shorter question is the remedy,
+// or synthesize:false, whose path builds no prompt.
+func writeQueryOverWindow(w http.ResponseWriter, err error) {
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"success": false, "error": "Query too long for synthesis",
+		"error_code": queryOverWindowCode, "over_window": llm.OverWindow(err),
+	})
 }
 
 // Access-log provenance (B-W2). "agent" is the value every production query
@@ -1892,7 +1955,13 @@ func selectorInstrumented(dec rrf.SelectorDecision) bool {
 // the live corpus is exactly what an access log is for — but they are
 // LABELLED, so a later G-REAL selection over real traffic can exclude the
 // sweep instead of silently mixing synthetic reads into its statistics.
-func (h *QueryHandler) logAccess(ar *auth.AuthResult, results []rrf.SearchResult, queryText string, dec rrf.SelectorDecision, source string) {
+//
+// embeddedText is the text the query embed was called with. Where it is not
+// the question as it was asked (a translated question), the row names it as
+// metadata.embedded_text: the embed cache keeps the question's vector under
+// that text, and the recall check finds it there (recall.SampleLogQueries,
+// issue #694).
+func (h *QueryHandler) logAccess(ar *auth.AuthResult, results []rrf.SearchResult, queryText, embeddedText string, dec rrf.SelectorDecision, source string) {
 	if ar == nil || ar.ApiKeyID == "" || len(results) == 0 {
 		return
 	}
@@ -1910,8 +1979,12 @@ func (h *QueryHandler) logAccess(ar *auth.AuthResult, results []rrf.SearchResult
 			"source": source,
 		}
 		if r.RerankRelevance != nil {
-			// The value the confidence label read (llm.ClassifySources).
+			// The value the confidence label read (llm.ClassifySources), or
+			// would read of a model it is calibrated for.
 			metadata["rerank_relevance"] = math.Round(*r.RerankRelevance*10000) / 10000
+		}
+		if embeddedText != queryText {
+			metadata["embedded_text"] = embeddedText
 		}
 		if withSelector {
 			metadata["sel_mode"] = dec.Mode
@@ -2791,7 +2864,7 @@ func reportRerankOutcome(pool *backends.Pool, chain []backends.Backend, served *
 	if rerr == nil {
 		pool.ReportSuccess(b.ID)
 	} else {
-		pool.ReportFailure(b.ID, backends.Classify(rerr, b.ProviderClass), 0)
+		pool.ReportFailure(b.ID, b.Classify(rerr), 0)
 	}
 	return b, true
 }

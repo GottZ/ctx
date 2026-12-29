@@ -405,6 +405,95 @@ func TestArchiveWebChatInputsRenderACondensedHistory(t *testing.T) {
 	}
 }
 
+// TestArchiveWebChatInputsRenderACallCutToTheWindow (#745): a turn whose
+// tool results outgrow the row's window goes out cut, within the window; its
+// inputs name the budget and render exactly the messages on the wire, and the
+// row still names every block the turn's results showed. The stored messages
+// stay whole. Base: the second and third call of the turn went out over the
+// window.
+func TestArchiveWebChatInputsRenderACallCutToTheWindow(t *testing.T) {
+	const window = 8192
+	f := newChatArch(t)
+	var blocks, answers []string
+	for i := range 2 {
+		id := seedBlock(t, f.pool, "wc-a1", "Long "+strings.Repeat("x", i+1), strings.Repeat("long content ", 550), backends.SensInternal)
+		blocks = append(blocks, id)
+		answers = append(answers, sseToolCall("c1", "ctx_get", `{"id":"`+id+`"}`))
+	}
+	eng, _ := f.engine(t, chat.Config{WindowFallback: window}, append(answers, sseContent("both say the same"))...)
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1"})
+	runTurn(t, eng, sess, "what do the two blocks say?")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 {
+		t.Fatalf("%d rows, want 3", len(rows))
+	}
+	budgets := make([]int, len(rows))
+	for i, r := range rows {
+		renderedIsWire(t, r)
+		var in struct {
+			WindowBudget int `json:"window_budget"`
+		}
+		if err := json.Unmarshal(r.inputs, &in); err != nil {
+			t.Fatal(err)
+		}
+		budgets[i] = in.WindowBudget
+		var body struct {
+			Messages []struct{ Content string } `json:"messages"`
+		}
+		if err := json.Unmarshal(r.req, &body); err != nil {
+			t.Fatal(err)
+		}
+		runes := 0
+		for _, m := range body.Messages {
+			runes += len([]rune(m.Content))
+		}
+		if limit := (window - 2048) * 9 / 5; runes > limit {
+			t.Errorf("call %d: %d runes of messages, the window holds %d beside the answer", i+1, runes, limit)
+		}
+	}
+	if budgets[0] != 0 || budgets[2] == 0 {
+		t.Errorf("window budgets in the inputs %v, want none on the first call and one on the last", budgets)
+	}
+	if last := rows[2]; !slices.Equal(last.blockIDs, callarchive.SortedSet(blocks...)) {
+		t.Errorf("the last call names %v, want both blocks %v", last.blockIDs, blocks)
+	}
+	var shortest int
+	if err := f.pool.QueryRow(context.Background(), `SELECT min(length(content)) FROM context_chat_messages WHERE session_id = $1::uuid AND role = 'tool'`, sess.ID).Scan(&shortest); err != nil {
+		t.Fatal(err)
+	}
+	if shortest < 7000 {
+		t.Errorf("a stored tool result has %d characters: the cut reached the session", shortest)
+	}
+}
+
+// TestArchiveWebChatClosingCallKeepsTheTurn (#745): the closing call of a turn
+// appends a user message of its own behind the question. On a small window the
+// older turn goes, not the question and not the result the turn gathered.
+func TestArchiveWebChatClosingCallKeepsTheTurn(t *testing.T) {
+	f := newChatArch(t)
+	id := seedBlock(t, f.pool, "wc-a1", "Long", strings.Repeat("long content ", 550), backends.SensInternal)
+	eng, _ := f.engine(t, chat.Config{WindowFallback: 8600, MaxIterations: 1},
+		sseContent("noted"), sseToolCall("c1", "ctx_get", `{"id":"`+id+`"}`), sseContent("it says so"))
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1"})
+	runTurn(t, eng, sess, "an older turn "+strings.Repeat("y", 6000))
+	runTurn(t, eng, sess, "what does the block say?")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 {
+		t.Fatalf("%d rows, want 3", len(rows))
+	}
+	closing := rows[2]
+	renderedIsWire(t, closing)
+	wire := string(closing.req)
+	if !strings.Contains(wire, "Tool budget exhausted") || strings.Contains(wire, "an older turn") {
+		t.Errorf("premise: the closing call, without the older turn; it shows the older turn: %v", strings.Contains(wire, "an older turn"))
+	}
+	if !strings.Contains(wire, "what does the block say?") || !strings.Contains(wire, "long content") || strings.Contains(wire, "does not fit this model") {
+		t.Errorf("the closing call lost the question or a part of the result the turn gathered")
+	}
+}
+
 // TestArchiveWebChatNamesTheBlocksOfEveryReadTool: the results of ctx_query,
 // ctx_search and ctx_recent, as the executor writes them, name their blocks
 // to the archive: the closing run of a turn that called all three names
@@ -440,6 +529,95 @@ func TestArchiveWebChatNamesTheBlocksOfEveryReadTool(t *testing.T) {
 	}
 	for _, r := range rows {
 		renderedIsWire(t, r)
+	}
+}
+
+// updateStage stages an update without storing it; its card names the target
+// as the chat's stage runner does (handler.chatStageRunner): resolved by
+// store.ResolveBlockID, which returns a full id as the model wrote it.
+type updateStage struct {
+	pool  *pgxpool.Pool
+	scope string
+}
+
+func (s updateStage) StageWrite(context.Context, chat.StageLevel, string, string, string, []string, map[string]any) (*chat.StagedWrite, string, error) {
+	return nil, "not part of this test", nil
+}
+
+func (s updateStage) StageUpdate(ctx context.Context, _ chat.StageLevel, id string, _, title, _ *string, _ []string, _ map[string]any) (*chat.StagedWrite, string, error) {
+	resolved, _, err := store.ResolveBlockID(ctx, s.pool, id, []string{s.scope}, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	return &chat.StagedWrite{Op: "update", Scope: s.scope, Title: *title, TargetID: resolved, TargetSensitivity: string(backends.SensInternal)}, "", nil
+}
+
+// TestArchiveWebChatStagedUpdateInAnotherSpelling is #741 point 9: a model
+// that writes the id of a staged ctx_update in upper case costs neither the
+// turn's next call nor the session's later ones their rows. The rows name
+// the block and its scope.
+func TestArchiveWebChatStagedUpdateInAnotherSpelling(t *testing.T) {
+	f := newChatArch(t)
+	id := seedBlock(t, f.pool, "wc-a2", "Card", "the block the card changes", backends.SensInternal)
+	llmSrv := &fakeLLM{responses: []fakeResp{
+		{sse: sseToolCall("c1", "ctx_update", `{"id":"`+strings.ToUpper(id)+`","title":"New title"}`)},
+		{sse: sseContent("staged")},
+		{sse: sseContent("you are welcome")},
+	}}
+	srv := httptest.NewServer(llmSrv.handler())
+	t.Cleanup(srv.Close)
+	exec := chat.NewExecutor(f.pool, &fakeQuery{}, 8000).WithStage(updateStage{pool: f.pool, scope: "wc-a2"})
+	eng := chat.NewEngine(f.pool, trustProvider{chain: []backends.Backend{fullTrustBackend("wc", srv.URL)}}, exec, chat.Config{}, testAdmitter(t))
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1", "wc-a2"})
+	runTurn(t, eng, sess, "rename the card")
+	runTurn(t, eng, sess, "thanks")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 || llmSrv.hitCount() != 3 {
+		t.Fatalf("%d rows of %d backend calls, want a row for each of three", len(rows), llmSrv.hitCount())
+	}
+	for i, r := range rows[1:] {
+		if !slices.Equal(r.blockIDs, []string{id}) || !slices.Equal(r.scopes, []string{"wc-a1", "wc-a2"}) {
+			t.Errorf("row %d after the staged update names %v over %v, want [%s] over [wc-a1 wc-a2]", i+1, r.blockIDs, r.scopes, id)
+		}
+	}
+}
+
+// TestArchiveWebChatGetInAnotherSpelling: a model that writes the id of a
+// ctx_get in upper case gets the block at the block's own level. The level
+// was looked up by the id as the model wrote it, found none and read as
+// credentials: the session stayed there, and an archive that records up to
+// personal lost every row of it from the next call on.
+func TestArchiveWebChatGetInAnotherSpelling(t *testing.T) {
+	f := newChatArch(t)
+	f.setPolicy(backends.SensPersonal)
+	id := seedBlock(t, f.pool, "wc-a2", "Card", "the block the model reads", backends.SensInternal)
+	llmSrv := &fakeLLM{responses: []fakeResp{
+		{sse: sseToolCall("c1", "ctx_get", `{"id":"`+strings.ToUpper(id)+`"}`)},
+		{sse: sseContent("read it")},
+		{sse: sseContent("you are welcome")},
+	}}
+	srv := httptest.NewServer(llmSrv.handler())
+	t.Cleanup(srv.Close)
+	eng := chat.NewEngine(f.pool, trustProvider{chain: []backends.Backend{fullTrustBackend("wc", srv.URL)}},
+		chat.NewExecutor(f.pool, &fakeQuery{}, 8000), chat.Config{}, testAdmitter(t))
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1", "wc-a2"})
+	runTurn(t, eng, sess, "read the card")
+	runTurn(t, eng, sess, "thanks")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 || llmSrv.hitCount() != 3 {
+		t.Fatalf("%d rows of %d backend calls, want a row for each of three (stats %+v)", len(rows), llmSrv.hitCount(), f.rec.Stats())
+	}
+	for i, r := range rows {
+		if r.sensitivity != string(backends.SensInternal) {
+			t.Errorf("row %d is at %q, want the block's internal", i, r.sensitivity)
+		}
+	}
+	for i, r := range rows[1:] {
+		if !slices.Equal(r.blockIDs, []string{id}) {
+			t.Errorf("row %d names %v, want the block it shows", i+1, r.blockIDs)
+		}
 	}
 }
 

@@ -1,8 +1,6 @@
 package handler
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -50,9 +48,7 @@ const backfillReleaseHelp = "data payload required: exactly one of block_id (a u
 func (h *ManageHandler) handleEmbedBackfillRelease(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, req manageRequest) {
 	ctx := r.Context()
 	var spec backfillReleaseSpec
-	dec := json.NewDecoder(bytes.NewReader(req.Data))
-	dec.DisallowUnknownFields()
-	if len(req.Data) == 0 || dec.Decode(&spec) != nil || dec.More() ||
+	if len(req.Data) == 0 || decodeExact(req.Data, &spec) != nil ||
 		spec.Limit < 0 || (spec.ConfirmMemos != nil && *spec.ConfirmMemos < 0) ||
 		(spec.BlockID != "" && !uuidRe.MatchString(spec.BlockID)) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": backfillReleaseHelp})

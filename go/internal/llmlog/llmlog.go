@@ -215,32 +215,67 @@ func EvictBodies(ctx context.Context, pool *pgxpool.Pool, retentionDays int) (in
 	if pool == nil || retentionDays <= 0 {
 		return 0, nil
 	}
-	tag, err := pool.Exec(ctx,
-		`UPDATE context_llm_log
-		SET request_system = NULL, request_user = NULL, response_content = NULL
-		WHERE created_at < now() - make_interval(days => $1)
-		  AND (request_system IS NOT NULL
-		       OR request_user IS NOT NULL
-		       OR response_content IS NOT NULL)`,
-		retentionDays,
-	)
+	evicted, err := evictByDay(ctx, pool, "context_llm_log", logBodyHeld, evictLogBodies, retentionDays)
 	if err != nil {
-		return 0, fmt.Errorf("llmlog: evict bodies: %w", err)
+		return evicted, fmt.Errorf("llmlog: evict bodies: %w", err)
 	}
 	// A schema before migration 197 (or after its way back) has no
 	// recordings: nothing to evict there.
 	var present bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('context_llm_recordings') IS NOT NULL`).Scan(&present); err != nil {
-		return tag.RowsAffected(), fmt.Errorf("llmlog: evict recording bodies: %w", err)
+		return evicted, fmt.Errorf("llmlog: evict recording bodies: %w", err)
 	}
 	if !present {
-		return tag.RowsAffected(), nil
+		return evicted, nil
 	}
-	rec, err := pool.Exec(ctx, evictRecordingBodies, retentionDays)
+	recorded, err := evictByDay(ctx, pool, "context_llm_recordings", recordingBodyHeld, evictRecordingBodies, retentionDays)
 	if err != nil {
-		return tag.RowsAffected(), fmt.Errorf("llmlog: evict recording bodies: %w", err)
+		return evicted + recorded, fmt.Errorf("llmlog: evict recording bodies: %w", err)
 	}
-	return tag.RowsAffected() + rec.RowsAffected(), nil
+	return evicted + recorded, nil
+}
+
+// logBodyHeld is the condition of a log row that still has a body.
+const logBodyHeld = `(request_system IS NOT NULL OR request_user IS NOT NULL OR response_content IS NOT NULL)`
+
+// evictLogBodies clears the bodies of the log rows written in [$1, $2).
+const evictLogBodies = `UPDATE context_llm_log
+		SET request_system = NULL, request_user = NULL, response_content = NULL
+		WHERE created_at >= $1 AND created_at < $2
+		  AND ` + logBodyHeld
+
+// evictByDay runs clearing, a statement over the rows of table written in
+// [$1, $2), for each day from the oldest row that still has a body (held) to the
+// horizon, each in a transaction of its own: after the retention was lowered the
+// first run works off every day between the old and the new horizon, and as one
+// statement it held the row locks and the WAL of all of them (issue #536). The
+// rows stay when their bodies go, so the oldest row of all is no start: from it
+// every run sent a statement for each day of the history. It returns how many
+// rows it cleared, also beside an error.
+func evictByDay(ctx context.Context, pool *pgxpool.Pool, table, held, clearing string, retentionDays int) (int64, error) {
+	var oldest *time.Time
+	var horizon time.Time
+	if err := pool.QueryRow(ctx, `SELECT (SELECT created_at FROM `+table+`
+		 WHERE `+held+` AND created_at < now() - make_interval(days => $1) ORDER BY created_at LIMIT 1), now() - make_interval(days => $1)`,
+		retentionDays).Scan(&oldest, &horizon); err != nil {
+		return 0, err
+	}
+	var cleared int64
+	if oldest == nil {
+		return 0, nil
+	}
+	for from := *oldest; from.Before(horizon); from = from.Add(24 * time.Hour) {
+		to := from.Add(24 * time.Hour)
+		if to.After(horizon) {
+			to = horizon
+		}
+		tag, err := pool.Exec(ctx, clearing, from, to)
+		if err != nil {
+			return cleared, err
+		}
+		cleared += tag.RowsAffected()
+	}
+	return cleared, nil
 }
 
 // writer is the per-pool insert queue: Record appends, at most

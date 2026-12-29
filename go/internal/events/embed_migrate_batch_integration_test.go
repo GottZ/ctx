@@ -83,14 +83,6 @@ func newListEmbedServer(t *testing.T, answer func(blocks []string) (int, int, ti
 	t.Helper()
 	ls := &listEmbedServer{okFor: map[string]int{}, answer: answer}
 	ls.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := ls.inflight.Add(1)
-		defer ls.inflight.Add(-1)
-		for {
-			m := ls.maxInflight.Load()
-			if n <= m || ls.maxInflight.CompareAndSwap(m, n) {
-				break
-			}
-		}
 		var req struct {
 			Input json.RawMessage `json:"input"`
 		}
@@ -100,6 +92,18 @@ func newListEmbedServer(t *testing.T, answer func(blocks []string) (int, int, ti
 			var one string
 			_ = json.Unmarshal(req.Input, &one)
 			inputs = []string{one}
+		}
+		if asksReference(inputs[0]) { // the check of the row, no call of a round
+			_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": [][]float32{migReferenceVec()}, "prompt_eval_count": 3})
+			return
+		}
+		n := ls.inflight.Add(1)
+		defer ls.inflight.Add(-1)
+		for {
+			m := ls.maxInflight.Load()
+			if n <= m || ls.maxInflight.CompareAndSwap(m, n) {
+				break
+			}
 		}
 		blocks := make([]string, len(inputs))
 		for i, in := range inputs {
@@ -610,6 +614,9 @@ func TestEmbedMigrateBatchedReview_Integration(t *testing.T) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			dims, delay := embed.TargetDims, 3*time.Second
+			if asksReference(req.Input) {
+				delay = 0
+			}
 			if strings.Contains(req.Input, "blk-001") {
 				dims, delay = 4096, 100*time.Millisecond
 			}

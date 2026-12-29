@@ -229,6 +229,27 @@ func TestContextLengthDetectorFixtures(t *testing.T) {
 		// A validation error that echoes the client's input: prose that
 		// happens to read like a refusal is not one.
 		{"echoed_input", `{"detail":[{"type":"string_type","loc":["body","messages",0,"content"],"msg":"Input should be a valid string","input":{"text":"my prompt is too long, and longer than the context length you allow"}}]}`, oai.CodeUpstreamRejected},
+		// The same with a text that is an engine's wording to the letter
+		// (#732): only what the server wrote itself counts. FastAPI's own
+		// 422 list, answered as a 400; SGLang's 400, which prints the list
+		// into its message (body of FastAPI 0.168.4 and its handler);
+		// vLLM's, one line per entry; and a body whose echo is cut by the
+		// 1 KiB the client reads of it.
+		{"echoed_wording_fastapi", `{"detail":[{"type":"string_type","loc":["body","messages",0,"content"],"msg":"Input should be a valid string","input":{"text":"why does it say the prompt is longer than the context length"}}]}`, oai.CodeUpstreamRejected},
+		{"echoed_wording_sglang", `{"object":"error","message":"1 validation error:\n  {'type': 'string_type', 'loc': ('body', 'messages', 0, 'content'), 'msg': 'Input should be a valid string', 'input': {'text': 'why does it say the prompt is longer than the context length'}}\n\n  File \"http_server.py\", line 25, in c\n    POST /v1/chat/completions [{'type': 'string_type', 'loc': ('body', 'messages', 0, 'content'), 'msg': 'Input should be a valid string', 'input': {'text': 'why does it say the prompt is longer than the context length'}}]","type":"Bad Request","param":null,"code":400}`, oai.CodeUpstreamRejected},
+		{"echoed_wording_vllm", `{"error":{"message":"1 validation error:\n  {'type': 'string_type', 'loc': 'body.messages.0.content', 'msg': 'Input should be a valid string', 'input': 'code context_length_exceeded, maximum context length is what?'}","type":"Bad Request","param":"body.messages.0.content","code":400}}`, oai.CodeUpstreamRejected},
+		{"echoed_wording_cut", `{"detail":[{"type":"string_type","loc":["body","messages",0,"content"],"msg":"Input should be a valid string","input":{"text":"why does it say the prompt is longer than the context length` + strings.Repeat(" and", 400) + `"}}]}`, oai.CodeUpstreamRejected},
+		// The server's own words where a relay puts them: the provider's
+		// body as a string under OpenRouter's error.metadata.raw, an object
+		// as Mistral's message, and a refusal longer than the 1 KiB.
+		{"openrouter_raw", `{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"object\":\"error\",\"message\":\"This model's maximum context length is 32768 tokens.\",\"code\":400}","provider_name":"p"}}}`, oai.CodeContextLengthExceeded},
+		{"mistral_message_object", `{"object":"error","message":{"detail":"Prompt contains 40000 tokens, over the model's maximum context length of 32768"},"type":"invalid_request_error"}`, oai.CodeContextLengthExceeded},
+		// Words that only look like an echo or like JSON: OpenAI names the
+		// parameter input in its embeddings refusal, and a worker process
+		// writes its address in brackets before the engine's sentence.
+		{"openai_invalid_input", `{"error":{"message":"Invalid 'input': maximum context length is 32768 tokens.","type":"invalid_request_error","param":null,"code":null}}`, oai.CodeContextLengthExceeded},
+		{"worker_prefix", `{"detail":"[address=127.0.0.1:1234, pid=7] The decoder prompt (length 40000) is longer than the maximum model length of 32768."}`, oai.CodeContextLengthExceeded},
+		{"refusal_cut", `{"error":{"code":400,"message":"This model's maximum context length is 32768 tokens. ` + strings.Repeat("Shorten it. ", 200) + `"}}`, oai.CodeContextLengthExceeded},
 	} {
 		t.Run(f.engine, func(t *testing.T) {
 			u := newUpstream(t, answerSGLang)

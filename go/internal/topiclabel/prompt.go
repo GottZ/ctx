@@ -163,12 +163,13 @@ func renderTitleLine(t string) string {
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The system prompt and
 // everything of the user message but the title lines are fixed; each title
 // counts as its line as rendered (renderTitleLine), and promptguard.Fit holds
-// the whole to promptguard.BudgetClusterLabel, from the last title in the
-// order loadCore reads the core. graph_overview.label_prompt_max_titles has no
+// the whole to budget, from the last title in the order loadCore reads the
+// core: promptguard.BudgetClusterLabel, or what the largest window of the
+// rows that serve the call holds below it (#745). graph_overview.label_prompt_max_titles has no
 // upper bound, and 24 titles at the write path's 500-rune cap rendered
 // 13 689 runes of prose and 19 929 of ChatML openers. A cut the budget gives
 // a title ends in the truncation marker.
-func labelPrompt(lang, nonce string, core promptCore) (system, user string, shown promptCore, rep promptguard.Report) {
+func labelPrompt(lang, nonce string, core promptCore, budget int) (system, user string, shown promptCore, rep promptguard.Report) {
 	system = systemPromptFor(lang, nonce)
 	shown = promptCore{Tags: core.Tags, Categories: core.Categories}
 	fixed := utf8.RuneCountInString(system) + utf8.RuneCountInString(buildUser(nonce, shown))
@@ -182,7 +183,7 @@ func labelPrompt(lang, nonce string, core promptCore) (system, user string, show
 			Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
 		}
 	}
-	fitted, rep := promptguard.Fit(fixed, items, promptguard.BudgetClusterLabel)
+	fitted, rep := promptguard.Fit(fixed, items, budget)
 	if rep.Err != nil {
 		return system, "", shown, rep
 	}

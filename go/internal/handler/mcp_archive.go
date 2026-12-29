@@ -80,11 +80,13 @@ func mcpArchiveHandler(cfg MCPConfig) mcp.ToolHandlerFor[archiveInput, any] {
 func mcpStageArchive(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, input archiveInput) (*mcp.CallToolResult, any, error) {
 	reqID := RequestIDFromContext(ctx)
 	var ttl time.Duration
-	rateLimit := 0
 	if cfg.Cfg != nil {
-		snap := cfg.Cfg.SnapshotForRequest(ctx)
-		ttl = snap.Writes.ConfirmTTL
-		rateLimit = snap.Query.RateLimitWrite
+		ttl = cfg.Cfg.SnapshotForRequest(ctx).Writes.ConfirmTTL
+	}
+	rateLimit, err := requestWriteLimit(ctx, cfg.Pool, cfg.Cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "mcp: stage archive write budget read error", "error", err, "request_id", reqID)
+		return classInternal.errResult("stage failed: internal error"), nil, nil
 	}
 	if rateLimit > 0 {
 		writeCount, err := store.CheckRateLimit(ctx, cfg.Pool, ar.ApiKeyID)
@@ -128,18 +130,21 @@ func mcpStageArchive(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, in
 	}
 	noteToolBlock(ctx, resolvedID)
 	pw, err := store.StagePendingWrite(ctx, cfg.Pool, ar.ApiKeyID, block.Scope, store.OpArchive, "mcp", canonical, hash, ttl)
-	noteToolStaged(ctx, err, false)
+	noteToolStaged(ctx, err)
 	if rej := requestKeyGoneReject(err); rej != nil {
 		return errResultReject(rej), nil, nil // the key was deleted while the request ran (issue #555)
 	}
 	if err != nil {
-		logRequestError(ctx, "mcp: stage pending archive failed", "error", err, "write_outcome", statementOutcome(err), "request_id", reqID)
+		logRequestError(ctx, "mcp: stage pending archive failed", "error", err, "write_outcome", writeOutcome(err), "request_id", reqID)
 		return classInternal.errResult("stage failed: could not persist the staged write"), nil, nil
 	}
 	// Gap-C6-a: charge the write budget at INTENT, as the store and blob stage
 	// arms do — executeConfirm books nothing. Logged, never fatal.
-	if err := store.LogAccess(ctx, cfg.Pool, ar.ApiKeyID, "", "write"); err != nil {
-		logRequestError(ctx, "mcp: staged archive log error", "error", err, "request_id", reqID)
+	// The card is committed: its booking does not end with the client.
+	bctx, booked := followUpContext(ctx)
+	defer booked()
+	if err := store.LogAccess(bctx, cfg.Pool, ar.ApiKeyID, "", "write"); err != nil {
+		logRequestError(bctx, "mcp: staged archive log error", "error", err, "request_id", reqID)
 	}
 
 	expiry := "never (writes.confirm_ttl = 0)"

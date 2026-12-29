@@ -136,16 +136,21 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 				Refused *osRefused `json:"refused"`
 			} `json:"settings"`
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
-			t.Fatal(err)
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/settings: status %d, body %s (%v)", rec.Code, rec.Body.String(), err)
 		}
+		listed := false
 		for _, s := range list.Settings {
+			listed = listed || s.Key == floorKey
 			if s.Key == floorKey && s.Refused == nil {
 				t.Errorf("GET /api/settings: %s carries no refused field", floorKey)
 			}
 			if s.Key != floorKey && s.Refused != nil {
 				t.Errorf("GET /api/settings: %s carries refused %+v without a refused row", s.Key, s.Refused)
 			}
+		}
+		if !listed {
+			t.Errorf("GET /api/settings: no %s in a list of %d", floorKey, len(list.Settings))
 		}
 
 		// A valid tenant write beside it: 200, and a warning that names the
@@ -173,6 +178,41 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 		}
 		if got := osStatusFloor(t, f, f.api.cfg); got != `{"refused":[{"key":"pool.scope_sensitivity_floor","scope":"_global"}],"settings_unread":false}` {
 			t.Errorf("/api/status sensitivity_floor = %s", got)
+		}
+	})
+
+	// A tenant's own row that cannot be read, no generation of the tenant
+	// built: its sends stand and so do the passes over every scope, and up to
+	// 5.103.123 the log alone said so. A row beside it that can be read, and an
+	// unreadable one on another key, do not count.
+	t.Run("unreadable_tenant_row", func(t *testing.T) {
+		f := lbSetup(t)
+		f.setFloor(t, f.admin, map[string]string{tfrFloored: string(backends.SensInternal)}, tfrHome)
+		if st, fl := osHealth(t, f, f.api.cfg); st != "ok" || fl != "ok" {
+			t.Fatalf("premise: /health over readable tenant rows is %s, %s", st, fl)
+		}
+		if got := osStatusFloor(t, f, f.api.cfg); got != "" {
+			t.Fatalf("premise: /api/status carries sensitivity_floor %s over readable tenant rows", got)
+		}
+		lbBreakRow(t, f, floorKey, tfrHome, `"{\"`+tfrFloored+`\":\"bogus\"}"`)
+		if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_settings (key, scope, value) VALUES
+			('pool.default_block_sensitivity', $1, '"bogus"'), ('pool.llm_audit_min_sensitivity', $1, '"internal"'), ('rerank.enabled', $1, '"bogus"')`, tfrOther); err != nil {
+			t.Fatal(err)
+		}
+		cs := bootStore(t, f, false, true)
+		if st, fl := osHealth(t, f, cs); st != "degraded" || fl != "unreadable" {
+			t.Errorf("/health is %s with sensitivity_floor %q, want degraded, unreadable", st, fl)
+		}
+		if got, want := osStatusFloor(t, f, cs), `{"refused":[{"key":"pool.default_block_sensitivity","scope":"`+tfrOther+`"},{"key":"pool.scope_sensitivity_floor","scope":"`+tfrHome+`"}],"settings_unread":false}`; got != want {
+			t.Errorf("/api/status sensitivity_floor = %s, want %s", got, want)
+		}
+		// Fixed by hand, past the API: the next look sees it.
+		if _, err := f.pool.Exec(context.Background(), `UPDATE context_settings SET value = CASE key WHEN $1 THEN '"{}"'::jsonb ELSE '"internal"'::jsonb END
+			WHERE key IN ($1, 'pool.default_block_sensitivity') AND scope <> '_global'`, floorKey); err != nil {
+			t.Fatal(err)
+		}
+		if st, fl := osHealth(t, f, cs); st != "ok" || fl != "ok" {
+			t.Errorf("/health after the rows were fixed is %s, %s; want ok, ok", st, fl)
 		}
 	})
 
@@ -235,8 +275,9 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 		if st, fl := osHealth(t, f, cs); st != "degraded" || fl != "unreadable" {
 			t.Errorf("/health after an unread start is %s with sensitivity_floor %q, want degraded, unreadable", st, fl)
 		}
-		want := `{"refused":[{"key":"pool.default_query_sensitivity","scope":"_global"},{"key":"pool.default_block_sensitivity","scope":"_global"},` +
-			`{"key":"pool.scope_sensitivity_floor","scope":"_global"},{"key":"pool.llm_audit_min_sensitivity","scope":"_global"}],"settings_unread":true}`
+		// No scope: the start read no row, so it can name none.
+		want := `{"refused":[{"key":"pool.default_query_sensitivity"},{"key":"pool.default_block_sensitivity"},` +
+			`{"key":"pool.scope_sensitivity_floor"},{"key":"pool.llm_audit_min_sensitivity"}],"settings_unread":true}`
 		if got := osStatusFloor(t, f, cs); got != want {
 			t.Errorf("/api/status sensitivity_floor after an unread start = %s, want %s", got, want)
 		}

@@ -204,6 +204,70 @@ func TestDistillBudgetDropsOnlyTheOffendingOverride(t *testing.T) {
 	}
 }
 
+// TestDistillBudgetWithdrawsOnlyTheOverrideThatFailsAlone: V24 puts its issue
+// on both keys of the coupling, so a stored pair that breaks the budget names
+// both. The build tries each alone on the rest of the generation first and
+// withdraws only the one that breaks the budget there; both go only when each
+// holds alone and their pair does not (#733, review of #740). Base: a stored
+// rows_per_call of 4, valid beside the default cap, was withdrawn with a
+// max_row_runes of 5 500, and the build ran with 5 and 4 000.
+func TestDistillBudgetWithdrawsOnlyTheOverrideThatFailsAlone(t *testing.T) {
+	type want struct {
+		applied bool
+		value   int
+	}
+	for _, tc := range []struct {
+		name      string
+		env       map[string]string
+		rows, cap want
+	}{
+		// 4 x (4 000 + 152) + 2 300 = 18 908 alone; 5 x (5 500 + 152) +
+		// 2 300 = 30 560 alone; the pair 24 908, all against 24 000.
+		{"one fails alone", nil, want{true, 4}, want{false, 4000}},
+		// On an env base of 1 row at 1 000 runes: 5 rows alone 8 060, 5 000
+		// runes alone 7 452, the pair 28 060.
+		{"only the pair fails", map[string]string{"CTX_DISTILL_ROWS_PER_CALL": "1", "CTX_DISTILL_MAX_ROW_RUNES": "1000"},
+			want{false, 1}, want{false, 1000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetBuildEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			rows, maxRowRunes := "4", "5500"
+			if tc.env != nil {
+				rows, maxRowRunes = "5", "5000"
+			}
+			c, issues := Build([]Override{
+				{Key: "distill.rows_per_call", Value: rows},
+				{Key: "distill.max_row_runes", Value: maxRowRunes},
+				{Key: "rerank.blend_weight", Value: "0.7"},
+			}, nil)
+			if HasErrors(issues) {
+				t.Fatalf("the override layer produced errors: %v", issues)
+			}
+			for _, k := range []struct {
+				key  string
+				want want
+				got  int
+			}{
+				{"distill.rows_per_call", tc.rows, c.Distill.RowsPerCall},
+				{"distill.max_row_runes", tc.cap, c.Distill.MaxRowRunes},
+			} {
+				if applied := c.Source(k.key) == SourceSettings; applied != k.want.applied || k.got != k.want.value {
+					t.Errorf("%s: applied %v, value %d; want applied %v, value %d (%v)", k.key, applied, k.got, k.want.applied, k.want.value, issues)
+				}
+				if c.RowRefused(k.key) == k.want.applied {
+					t.Errorf("%s: refused %v, want %v", k.key, c.RowRefused(k.key), !k.want.applied)
+				}
+			}
+			if c.Source("rerank.blend_weight") != SourceSettings {
+				t.Errorf("the unrelated override rerank.blend_weight was withdrawn: %v", issues)
+			}
+		})
+	}
+}
+
 // TestDistillCounterFloors is V25. Two readings of zero are kept apart on
 // purpose, and this table is where that separation is stated: the sizing keys
 // have no safe zero (each would be a second, silent off-switch that renders as

@@ -524,6 +524,18 @@ func runBackendsStep(c *Client, ask backendsAsk) backendsOutcome {
 	if err != nil {
 		return backendsStepDegraded(err)
 	}
+	// A pool init finds — seeded before #701, or by hand — can hold a chat row
+	// without a window: it is asked here, as a first seed asks it. Before the
+	// seed: that one names such a row as unserved and ends the run, with the
+	// missing row written and this one left for a second run (#708).
+	if row, found := poolRowForRole(rows, backends.RoleSynthesis); found &&
+		!windowSettled(row.NumCtx, row.ProviderClass, 0) && row.Protocol != string(backends.ProtocolAnthropic) {
+		if declareChatWindow(c, ask, row) {
+			if rows, err = backendsStepPool(c); err != nil {
+				return backendsStepDegraded(err)
+			}
+		}
+	}
 	if missing := missingSeedRoles(rows); len(missing) > 0 {
 		spec, err := askSeedSpec(ask, missing)
 		if err != nil {
@@ -541,16 +553,6 @@ func runBackendsStep(c *Client, ask backendsAsk) backendsOutcome {
 		// rows that were just written.
 		if rows, err = backendsStepPool(c); err != nil {
 			return backendsStepDegraded(err)
-		}
-	}
-	// A pool init finds — seeded before #701, or by hand — can hold a chat row
-	// without a window: it is asked here, as a first seed asks it.
-	if row, found := poolRowForRole(rows, backends.RoleSynthesis); found &&
-		!windowSettled(row.NumCtx, row.ProviderClass, 0) && row.Protocol != string(backends.ProtocolAnthropic) {
-		if declareChatWindow(c, ask, row) {
-			if rows, err = backendsStepPool(c); err != nil {
-				return backendsStepDegraded(err)
-			}
 		}
 	}
 	return probeSeedRoles(c, rows)
@@ -669,17 +671,13 @@ func askSeedSpec(ask backendsAsk, missing []string) (seedSpec, error) {
 		}
 		embed.Protocol = askEmbedProtocol(ask, string(backends.ProtocolOllama))
 		if answerIsYes(ask.line("  ? Does the embedding host need an API key? [y/N]: ")) {
-			v, err := ask.secret("  ? Embedding API key (not echoed): ")
-			if err != nil {
+			if err := askHostKey(ask, &embed, "  ? Embedding API key (not echoed): "); err != nil {
 				return seedSpec{}, err
 			}
-			embed.APIKey = v
 		}
-		v, err := ask.secret("  ? Anthropic API key (not echoed): ")
-		if err != nil {
+		if err := askHostKey(ask, &chat, "  ? Anthropic API key (not echoed): "); err != nil {
 			return seedSpec{}, err
 		}
-		chat.APIKey = v
 		return seedSpec{Chat: chat, Embed: embed}, nil
 	}
 	// A server that serves only an embedding model (llama.cpp with
@@ -688,29 +686,46 @@ func askSeedSpec(ask backendsAsk, missing []string) (seedSpec, error) {
 		embed.Host = h
 		embed.Protocol = askEmbedProtocol(ask, protocol)
 		if answerIsYes(ask.line("  ? Does the chat host need an API key? [y/N]: ")) {
-			v, err := ask.secret("  ? Chat API key (not echoed): ")
-			if err != nil {
+			if err := askHostKey(ask, &chat, "  ? Chat API key (not echoed): "); err != nil {
 				return seedSpec{}, err
 			}
-			chat.APIKey = v
 		}
 		if answerIsYes(ask.line("  ? Does the embedding host need an API key? [y/N]: ")) {
-			v, err := ask.secret("  ? Embedding API key (not echoed): ")
-			if err != nil {
+			if err := askHostKey(ask, &embed, "  ? Embedding API key (not echoed): "); err != nil {
 				return seedSpec{}, err
 			}
-			embed.APIKey = v
 		}
 		return seedSpec{Chat: chat, Embed: embed}, nil
 	}
 	if answerIsYes(ask.line("  ? Does the host need an API key? [y/N]: ")) {
-		v, err := ask.secret("  ? API key (not echoed): ")
-		if err != nil {
+		if err := askHostKey(ask, &chat, "  ? API key (not echoed): "); err != nil {
 			return seedSpec{}, err
 		}
-		chat.APIKey, embed.APIKey = v, v
+		// One host, one key, one confirm for both rows.
+		embed.APIKey, embed.ConfirmPlaintextCredential = chat.APIKey, chat.ConfirmPlaintextCredential
 	}
 	return seedSpec{Chat: chat, Embed: embed}, nil
+}
+
+// askHostKey reads the API key of a leg's host. A ctx model key for a plain
+// http:// host is asked a confirm of its own, default no: ctxd neither probes
+// nor stores such a row without one (B24), and init is where the operator can
+// give it (#708).
+func askHostKey(ask backendsAsk, leg *seedBackend, question string) error {
+	key, err := ask.secret(question)
+	if err != nil {
+		return err
+	}
+	leg.APIKey = key
+	if !modelkey.PlainHTTP(leg.Host) || !modelkey.HasPrefix(key) {
+		return nil
+	}
+	fmt.Println(indentHint(leg.Host + " is plain http:// and this is a ctx model key (ctxm_): every call would carry it unencrypted"))
+	if !answerIsYes(ask.line("  ? Send the key unencrypted? [y/N]: ")) {
+		return fmt.Errorf("a ctx model key goes to %s only with your confirm — give the host as https://, nothing was written", leg.Host)
+	}
+	leg.ConfirmPlaintextCredential = true
+	return nil
 }
 
 // askEmbedProtocol asks the embedding host's protocol, def for the empty line.
@@ -772,7 +787,7 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 				continue
 			}
 			if want.role == backends.RoleSynthesis && res.Window != nil &&
-				!windowSettled(res.Window.Declared, row.ProviderClass, res.Window.Fallback) {
+				!res.Window.settled(row.ProviderClass) {
 				parts = append(parts, fmt.Sprintf("%s: %s (no window)", want.label, row.Name))
 				hints = append(hints, noWindowHint(row, *res.Window))
 				worse(backendsBroken)
@@ -781,7 +796,7 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 			if want.role == backends.RoleSynthesis && res.Window != nil {
 				// The prompt budget refuses when ANY member of the chain has no
 				// window, not only its head (promptguard.ChainRuneBudget).
-				if others := windowlessChainRows(rows, row, res.Window.Fallback); len(others) > 0 {
+				if others := windowlessChainRows(c, rows, row, res.Window.Fallback); len(others) > 0 {
 					parts = append(parts, fmt.Sprintf("%s: %s (a chain row without a window)", want.label, row.Name))
 					for _, o := range others {
 						hints = append(hints, noWindowHint(o, windowAnswer{}))
@@ -806,13 +821,20 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 
 // windowlessChainRows are the serving _global synthesis rows besides head
 // that declare no window where nothing resolves one: every question walks a
-// chain they are members of, and the budget refuses the whole chain.
-func windowlessChainRows(rows []backendRow, head backendRow, fallback int) []backendRow {
+// chain they are members of, and the budget refuses the whole chain. An
+// openrouter-class row is asked for its window per request, as head is; one
+// whose probe fails is not named for it.
+func windowlessChainRows(c *Client, rows []backendRow, head backendRow, fallback int) []backendRow {
 	var out []backendRow
 	for _, r := range rows {
 		if r.ID == head.ID || r.Scope != backends.GlobalScope || !r.servingEligible() || !r.hasRole(backends.RoleSynthesis) ||
-			r.Protocol == string(backends.ProtocolAnthropic) || windowSettled(r.NumCtx, r.ProviderClass, fallback) {
+			r.Protocol == string(backends.ProtocolAnthropic) || windowSettled(r.NumCtx, "", fallback) {
 			continue
+		}
+		if r.ProviderClass == backends.ProviderOpenRouter {
+			if a, err := probeWindow(c, r.ID, nil); err != nil || a.Window.settled(r.ProviderClass) {
+				continue
+			}
 		}
 		out = append(out, r)
 	}
@@ -830,7 +852,10 @@ type rowProbe struct {
 
 // rowModel is one entry of models (handler modelCheck).
 type rowModel struct {
-	Model        string   `json:"model"`
+	Model string `json:"model"`
+	// Replaces are the model_map names the row's extra_body.model replaced on
+	// the wire.
+	Replaces     []string `json:"replaces"`
 	Roles        []string `json:"roles"`
 	Check        string   `json:"check"`
 	Served       *bool    `json:"served"`
@@ -859,10 +884,15 @@ func modelPart(m *rowModel) string {
 func modelHint(row backendRow, m *rowModel) string {
 	if m.Served != nil && !*m.Served {
 		h := fmt.Sprintf("%s (%s) does not serve %s", row.Name, row.BaseURL, m.Model)
+		where := "model_map"
+		if len(m.Replaces) > 0 {
+			where = "extra_body.model"
+			h += fmt.Sprintf(", which the row's extra_body.model asks for instead of %s", strings.Join(m.Replaces, ", "))
+		}
 		if len(m.ServedModels) > 0 {
 			h += " — it serves: " + sanitizeTerminal(strings.Join(m.ServedModels, ", "))
 		}
-		return h + fmt.Sprintf(". Point the row at the server of that model (`ctx backends update %s '{\"base_url\":\"…\"}'`) or name a served one in its model_map", row.ID)
+		return h + fmt.Sprintf(". Point the row at the server of that model (`ctx backends update %s '{\"base_url\":\"…\"}'`) or name a served one in its %s", row.ID, where)
 	}
 	return fmt.Sprintf("%s (%s) answered the request for %s with %s — `ctx backends test %s` shows every check",
 		row.Name, row.BaseURL, m.Model, m.Check, row.ID)
@@ -875,8 +905,16 @@ func noWindowHint(row backendRow, w windowAnswer) string {
 	if w.Tokens > 0 {
 		n = strconv.Itoa(w.Tokens)
 	}
-	return fmt.Sprintf("%s declares no context window — every question it is asked ends in `synthesis failed`: "+
-		"`ctx backends update %s '{\"num_ctx\":%s}'`", row.Name, row.ID, n)
+	why := ""
+	if w.Auto != nil {
+		// An openrouter-class row reads its providers' windows per request.
+		why = ", and no provider window was found for it"
+		if w.Auto.Reason == "off" {
+			why = ", and reading its providers' is off (pool.openrouter_window_ttl is 0)"
+		}
+	}
+	return fmt.Sprintf("%s declares no context window%s — every question it is asked ends in `synthesis failed`: "+
+		"`ctx backends update %s '{\"num_ctx\":%s}'`", row.Name, why, row.ID, n)
 }
 
 func probeBackendRow(c *Client, row backendRow) (rowProbe, error) {

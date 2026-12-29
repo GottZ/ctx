@@ -14,6 +14,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -91,7 +92,7 @@ func TestGuardVerdictShare_SteadyInflowLeavesTheDeferredItsTurn(t *testing.T) {
 		}
 		var waiting int
 		if err := pool.QueryRow(context.Background(), `SELECT count(*)::int FROM context_blocks WHERE guard_status = 'needs_review' AND NOT is_archived
-			AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')`).Scan(&waiting); err != nil {
+			AND NOT `+store.GuardVerdictPersonSQL("metadata")).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		// Round 0 gave one of its ten places to N; from then on the inflow
@@ -166,15 +167,11 @@ func TestGuardVerdictShare_ThePick(t *testing.T) {
 			want(100, len(fresh), len(deferred))
 
 			// Fewer deferred blocks than their share: the fresh fill up.
-			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = ANY($1::uuid[])`, deferred[1:]); err != nil {
-				t.Fatal(err)
-			}
+			gvKeep(t, pool, deferred[1:]...)
 			deferred = deferred[:1]
 			want(8, 7, 1)
 			// No fresh block waits: the deferred have the pick.
-			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = ANY($1::uuid[])`, fresh); err != nil {
-				t.Fatal(err)
-			}
+			gvKeep(t, pool, fresh...)
 			fresh = nil
 			want(8, 0, 1)
 		})

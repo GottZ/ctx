@@ -2,6 +2,7 @@ package overview
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -184,6 +185,95 @@ func SweepStaleRuns(ctx context.Context, pool *pgxpool.Pool, rebuildTimeout time
 		return 0, fmt.Errorf("overview: sweeping stale run journal rows: %w", err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// runEnd is when a run of the journal ended, the instant the interval of the
+// rebuild arm counts from (issue #838). A run that did not end counts from its
+// beginning: it is under way, or its process died, and then finished_at is when
+// SweepStaleRuns found the row.
+const runEnd = `CASE WHEN skip_reason = 'killed' THEN started_at ELSE COALESCE(finished_at, started_at) END`
+
+// LastRun reports how long ago the last run of any partition was, by the
+// database's clock; false = the journal has none. Below zero the run lies in the
+// future: the clock was set back.
+func LastRun(ctx context.Context, pool *pgxpool.Pool) (time.Duration, bool, error) {
+	var seconds float64
+	err := pool.QueryRow(ctx, `
+		SELECT EXTRACT(EPOCH FROM clock_timestamp() - `+runEnd+`)::float8
+		  FROM graph_overview_run ORDER BY started_at DESC LIMIT 1`).Scan(&seconds)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("overview: last run of the journal: %w", err)
+	}
+	return time.Duration(seconds * float64(time.Second)), true, nil
+}
+
+// LongestWaiting returns the index of the partition (the scopes of one rebuild,
+// Options.ScopeFilter) whose last rebuild attempt is longest ago, the first one
+// that never had one before all others.
+//
+// Two records say when that was, and the younger counts. The journal has the
+// runs, a killed one among them, for graph_overview.run_retention only.
+// graph_overview_meta has the last attempt of each scope for good, one that
+// stopped before the run (StampAttempt) included, but not one whose process died.
+//
+// A record in the future, after the database's clock was set back, does not
+// count: its partition would come last until the clock comes to it.
+func LongestWaiting(ctx context.Context, pool *pgxpool.Pool, partitions [][]string) (int, error) {
+	attempts := map[string]time.Time{}
+	var scope string
+	var at time.Time
+	rows, err := pool.Query(ctx, `
+		SELECT scope, last_attempt_at FROM graph_overview_meta WHERE last_attempt_at <= clock_timestamp()`)
+	if err == nil {
+		_, err = pgx.ForEachRow(rows, []any{&scope, &at}, func() error {
+			attempts[scope] = at
+			return nil
+		})
+	}
+	if err != nil {
+		return 0, fmt.Errorf("overview: last attempt per scope: %w", err)
+	}
+
+	keys := make([]int64, len(partitions))
+	last := make([]time.Time, len(partitions))
+	for i, scopes := range partitions {
+		keys[i] = lockKeyForScopes(scopes)
+		for _, sc := range scopes {
+			if at := attempts[sc]; at.After(last[i]) {
+				last[i] = at
+			}
+		}
+	}
+	var i int
+	rows, err = pool.Query(ctx, `
+		SELECT k.i - 1, r.at
+		  FROM unnest($1::bigint[]) WITH ORDINALITY AS k(key, i)
+		  CROSS JOIN LATERAL (
+		        SELECT `+runEnd+` AS at FROM graph_overview_run
+		         WHERE scope_key = k.key AND `+runEnd+` <= clock_timestamp()
+		         ORDER BY started_at DESC LIMIT 1) r`, keys)
+	if err == nil {
+		_, err = pgx.ForEachRow(rows, []any{&i, &at}, func() error {
+			if at.After(last[i]) {
+				last[i] = at
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		return 0, fmt.Errorf("overview: last run per partition: %w", err)
+	}
+
+	longest := 0
+	for i := range last {
+		if last[i].Before(last[longest]) {
+			longest = i
+		}
+	}
+	return longest, nil
 }
 
 // runPurgeBatch deckelt eine Purge-Transaktion. Muster design/01 §4.8: die

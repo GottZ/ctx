@@ -10,6 +10,7 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -51,6 +52,13 @@ func ubuWorld(t *testing.T) (*pgxpool.Pool, map[string]string) {
 		t.Fatalf("declare b supersedes t: %v", err)
 	}
 	ids["b"] = b.ID
+	// A failed embed of each block: a write that changes a block's text takes
+	// its memo away, one that does not leaves it.
+	for _, id := range ids {
+		if err := store.RecordEmbedFailure(ctx, pool, id, store.EmbedFailureWire, "seeded", time.Hour, 24*time.Hour); err != nil {
+			t.Fatalf("embed memo: %v", err)
+		}
+	}
 	if err := pgxWriteFn(ctx, pool, func(tx pgx.Tx) error {
 		return store.PutStructuralLink(ctx, tx, store.StructuralLink{SourceID: ids["a"], TargetID: ids["c"], LinkClass: "references"}, []string{"ubd-s1"})
 	}); err != nil {
@@ -72,8 +80,9 @@ func pgxWriteFn(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) 
 }
 
 // ubuSnapshot is every block (all columns but ids and times, the uuid
-// references as titles), every dream and structural link (endpoints as
-// titles) and the vector backfill queue, in one JSON document.
+// references as titles; what the vector backfill picks is in them), every
+// dream and structural link (endpoints as titles) and the backfill's memos of
+// failed embeds, in one JSON document.
 func ubuSnapshot(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	var doc string
@@ -94,7 +103,10 @@ func ubuSnapshot(t *testing.T, pool *pgxpool.Pool) string {
 		     JOIN context_blocks s ON s.id = l.source_block_id JOIN context_blocks g ON g.id = l.target_block_id),
 		  'structural_links', (SELECT jsonb_agg(jsonb_build_object('s', s.title, 't', g.title, 'class', l.link_class, 'scope', l.scope)
 		     ORDER BY s.title, g.title) FROM context_structural_links l
-		     JOIN context_blocks s ON s.id = l.source_block_id JOIN context_blocks g ON g.id = l.target_block_id))::text`,
+		     JOIN context_blocks s ON s.id = l.source_block_id JOIN context_blocks g ON g.id = l.target_block_id),
+		  'embed_failures', (SELECT jsonb_agg(jsonb_build_object('block', b.title, 'class', f.last_class, 'attempts', f.attempts,
+		       'due', f.next_attempt_at <= now()) ORDER BY b.title)
+		     FROM context_embed_failures f JOIN context_blocks b ON b.id = f.block_id))::text`,
 	).Scan(&doc); err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
@@ -157,6 +169,10 @@ func TestUpsertBlocksUpdateItemsMatchSingleUpdates(t *testing.T) {
 	snap := ubuSnapshot(t, batched)
 	if !strings.Contains(snap, `"scope": "ubd-s2"`) || strings.Contains(snap, `"rel": "supersedes"`) {
 		t.Fatalf("the move did not happen as the probe expects:\n%s", snap)
+	}
+	// And the memos tell the changed texts (a, c) from the others.
+	if a, same := strings.Contains(snap, `"block": "a"`), strings.Contains(snap, `"block": "same"`); a || !same {
+		t.Fatalf("the embed memos after the updates: of the changed block %v, of the unchanged %v; want false and true:\n%s", a, same, snap)
 	}
 }
 
@@ -268,6 +284,7 @@ func TestUpsertBlocksUpdateMoveLocksTheTargetScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = probe.Rollback(ctx) }()
 	if _, err := probe.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
 		t.Fatal(err)
 	}
@@ -368,6 +385,8 @@ func TestUpsertBlocksUpdateInterrupted(t *testing.T) {
 // pass reached it (the batch waits for the first scope's lock meanwhile). The
 // lock pass does not find the block in the scope it locked, and the batch runs
 // again: it reads the new scope, locks it in order and writes the block there.
+// Another transaction holds the new scope's lock meanwhile, and the second run
+// waits for it: a run that wrote without it would come through at once.
 func TestUpsertBlocksUpdateFollowsAMovedBlock(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -384,8 +403,9 @@ func TestUpsertBlocksUpdateFollowsAMovedBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	actor := ubActor(t, dsn, "ubf-batch", nil)
-	done := make(chan error, 1)
+	done, ended := make(chan error, 1), make(chan struct{})
 	go func() {
+		defer close(ended)
 		_, err := store.UpsertBlocks(ctx, actor, []store.BatchUpsert{
 			ubuUpdate(x, store.UpdateBlockData{Content: ubuPtr("written after the move")}, "ubf-s1", "ubf-s2"),
 		}, "ubf", nil, nil)
@@ -395,7 +415,20 @@ func TestUpsertBlocksUpdateFollowsAMovedBlock(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET scope = 'ubf-s2' WHERE id = $1`, x); err != nil {
 		t.Fatal(err)
 	}
+	next, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = next.Rollback(ctx) }()
+	var nextPID uint32
+	if err := next.QueryRow(ctx, `SELECT pg_backend_pid() FROM (SELECT pg_advisory_xact_lock(hashtext('ctx:supersedes:' || 'ubf-s2'))) l`).Scan(&nextPID); err != nil {
+		t.Fatal(err)
+	}
 	if err := gate.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	testdb.WaitBlockedBy(t, pool, nextPID, ended, "the batch's second run", "advisory")
+	if err := next.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := ubAwait(t, "ubf-batch", done); err != nil {
@@ -408,4 +441,71 @@ func TestUpsertBlocksUpdateFollowsAMovedBlock(t *testing.T) {
 	if scope != "ubf-s2" || content != "written after the move" {
 		t.Fatalf("block in %s with %q; want the batch's content in ubf-s2", scope, content)
 	}
+}
+
+// TestUpsertBlocksUpdateRefusesAForeignBlockInEachOfItsReads (review of #550):
+// the store refuses an update item whose block lies outside the item's write
+// scopes in both of its reads, and each is seen here without the other:
+//
+//   - the first read, before any lock: another transaction holds the lock of
+//     the block's scope, and the batch answers without waiting for it;
+//   - the lock pass: the block leaves the write scopes after the first read,
+//     while the batch waits for its scope's lock.
+//
+// The handler's gate before them has its own test
+// (TestStoreBatchUpdateRefusesAForeignBlockWhereItIsRead).
+func TestUpsertBlocksUpdateRefusesAForeignBlockInEachOfItsReads(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	hold := func(t *testing.T, scope string) pgx.Tx {
+		t.Helper()
+		ctx := context.Background()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback(ctx) })
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:supersedes:' || $1))`, scope); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	batch := func(ctx context.Context, name, id string) <-chan error {
+		actor := ubActor(t, dsn, name, nil)
+		done := make(chan error, 1)
+		go func() {
+			_, err := store.UpsertBlocks(ctx, actor, []store.BatchUpsert{
+				ubuUpdate(id, store.UpdateBlockData{Content: ubuPtr("by the batch")}, "ubx-own"),
+			}, "ubx", nil, nil)
+			done <- err
+		}()
+		return done
+	}
+	refused := func(t *testing.T, name, id string, done <-chan error) {
+		t.Helper()
+		if err := ubAwait(t, name, done); !errors.Is(err, store.ErrBlockNotFound) {
+			t.Errorf("batch: %v, want ErrBlockNotFound", err)
+		}
+		var content string
+		if err := pool.QueryRow(context.Background(), `SELECT content FROM context_blocks WHERE id = $1`, id).Scan(&content); err != nil || content == "by the batch" {
+			t.Errorf("the block holds %q (%v), want its own content", content, err)
+		}
+	}
+	t.Run("the first read", func(t *testing.T) {
+		id := ubSeed(t, pool, "ubx-foreign", "foreign")
+		hold(t, "ubx-foreign")
+		refused(t, "ubx-first", id, batch(testdb.HangGuard(t), "ubx-first", id))
+	})
+	t.Run("the lock pass", func(t *testing.T) {
+		id := ubSeed(t, pool, "ubx-own", "leaving")
+		gate := hold(t, "ubx-own")
+		done := batch(testdb.HangGuard(t), "ubx-second", id)
+		ubWaitForLockWait(t, pool, "ubx-second")
+		if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET scope = 'ubx-away' WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, "ubx-second", id, done)
+	})
 }

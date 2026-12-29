@@ -106,6 +106,11 @@ func TestClassifyEmbedError_OpenAICodeContextLengthExceeded(t *testing.T) {
 		{"500 echoing the code", http.StatusInternalServerError, gateway, EmbedFailureWire},
 		{"400 without a marker", http.StatusBadRequest, `{"error":{"message":"bad","type":"invalid_request_error","param":"input","code":"upstream_rejected"}}`, EmbedFailureWire},
 		{"llama.cpp 400", http.StatusBadRequest, `{"error":{"code":400,"message":"request (33177 tokens) exceeds the available context size (32768 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":33177,"n_ctx":32768}}`, EmbedFailureOversize},
+		// A block whose text holds a marker, echoed by a server that refused
+		// the request for another reason: not too long, and never parked as
+		// such (#732).
+		{"400 echoing the block (FastAPI)", http.StatusBadRequest, `{"detail":[{"type":"list_type","loc":["body","input"],"msg":"Input should be a valid list","input":"the code context_length_exceeded means the prompt is too long"}]}`, EmbedFailureWire},
+		{"400 echoing the block (SGLang)", http.StatusBadRequest, `{"object":"error","message":"1 validation error:\n  {'type': 'list_type', 'loc': ('body', 'input'), 'msg': 'Input should be a valid list', 'input': 'the code context_length_exceeded means the prompt is too long'}","type":"Bad Request","param":null,"code":400}`, EmbedFailureWire},
 	}
 	for _, tc := range cases {
 		class, msg := ClassifyEmbedError(fmt.Errorf("embed: %w", &httpx.StatusError{Code: tc.code, Body: tc.body}))

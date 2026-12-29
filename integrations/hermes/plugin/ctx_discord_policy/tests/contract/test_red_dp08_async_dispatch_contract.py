@@ -8,12 +8,12 @@ member-profile check runs. Hermes runs a synchronous callback inline and awaits 
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
 
 from contract.test_with_plugin import _store_activate, loaded  # noqa: F401  (fixture)
 from contract.test_without_plugin import event_for, message
+from fakes import checker_here
 
 SLOW = 0.5
 
@@ -28,18 +28,9 @@ def test_the_member_profiles_copy_decides_off_the_loop_on_hermes_dispatch(loaded
             or "member_profile_ok" in getattr(cb, "__globals__", {})]
     assert ours, callbacks
     namespace = ours[0].__globals__                       # the loaded copy's hooks module, as Hermes imported it
-    original = namespace["manage"].check_member_profile
-
     seen = []
-
-    def slow(name, root=None, **kw):
-        seen.append(name)
-        time.sleep(SLOW)
-        return original(name, root, **kw)
-
-    # plumbing (by hand): a check that takes SLOW seconds, in the copy Hermes loaded
-    monkeypatch.setattr(namespace["manage"], "check_member_profile", slow)
-    namespace["_CHECKS"].clear()
+    # plumbing (by hand): a check that takes SLOW seconds longer, in the copy Hermes loaded
+    checker_here.slow_down(monkeypatch, namespace["checker"], SLOW, seen)
     event = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 290, "hello"))
     assert event.source.profile == "members"
 

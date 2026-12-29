@@ -40,6 +40,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 // gatedOf reads whether blockID's mapping is behind the push gate.
@@ -176,16 +178,26 @@ func TestTheGatedListPagesOnceThroughWhileGatesOpen(t *testing.T) {
 		t.Fatalf("resolve remote: %d %s", code, raw)
 	}
 	// The other mappings in bulk: issue blocks like the pulled one, each
-	// mapped, not gated.
+	// mapped, not gated. The blocks come first and the mappings after an
+	// ANALYZE, not both in one statement: the trigger of a mapping (migration
+	// 213) reads its block by id with a plan made once, and a plan made while
+	// the table is all but empty scans the table, here once per mapping.
+	var blocks []testdb.Statement
+	for part := range 4 {
+		blocks = append(blocks, testdb.Statement{SQL: `
+			INSERT INTO context_blocks (category, title, content, metadata, scope, type_name, workflow_status)
+			SELECT b.category, '#' || g || ' bulk', 'bulk body ' || g, b.metadata, b.scope, b.type_name, b.workflow_status
+			  FROM context_blocks b, generate_series(2, $2::int) g WHERE b.id = $1::uuid AND g % 4 = $3::int`,
+			Args: []any{src, mappings, part}})
+	}
+	testdb.ExecSideBySide(t, e.pool, blocks)
+	if _, err := e.pool.Exec(ctx, `ANALYZE context_blocks`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := e.pool.Exec(ctx, `
-		WITH nb AS (
-		  INSERT INTO context_blocks (category, title, content, metadata, scope, type_name, workflow_status)
-		  SELECT b.category, '#' || g || ' bulk', 'bulk body ' || g, b.metadata, b.scope, b.type_name, b.workflow_status
-		    FROM context_blocks b, generate_series(2, $3::int) g WHERE b.id = $1::uuid
-		  RETURNING id, title)
 		INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash, forge_updated_at, synced_at, metadata)
-		SELECT $2::uuid, 'issue', split_part(substr(nb.title, 2), ' ', 1)::bigint + 10, nb.id, md5(nb.id::text), now(), now(), '{"base_fields":{"body":"x"}}'::jsonb FROM nb`,
-		src, proj.ID, mappings); err != nil {
+		SELECT $1::uuid, 'issue', split_part(substr(b.title, 2), ' ', 1)::bigint + 10, b.id, md5(b.id::text), b.updated_at, b.updated_at, '{"base_fields":{"body":"x"}}'::jsonb
+		  FROM context_blocks b WHERE b.scope = $2 AND b.title LIKE '#% bulk'`, proj.ID, proj.Scope); err != nil {
 		t.Fatalf("bulk mappings: %v", err)
 	}
 	if _, err := e.pool.Exec(ctx, `

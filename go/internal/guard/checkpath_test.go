@@ -50,7 +50,7 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 	// blockD is missing from the answer: index.
 
 	exactStmt := `\+ 0\s+LIMIT 1`
-	for _, step := range []struct {
+	for i, step := range []struct {
 		id    string
 		match string
 	}{
@@ -59,6 +59,9 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 		{blockC, exactStmt},
 		{blockD, `FROM ctx_guard_check\(`},
 	} {
+		if i > 0 {
+			expectNoSwapWaits(mock)
+		}
 		expectSavepoint(mock, step.id)
 		index := step.match != exactStmt
 		if index {
@@ -70,6 +73,7 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 				AddRow("clean", 0.1, (*string)(nil), (*string)(nil), (*string)(nil), false, false))
 		if index {
 			expectIndexPlanOff(mock)
+			expectSecondSource(mock, step.id, search.ExactMaxCandidates)
 		}
 		expectApplyDecisionClean(mock)
 		expectAuditFetch(mock, step.id)
@@ -110,8 +114,9 @@ func TestRunGuardBatch_RefusesSearchOutsideTheRange(t *testing.T) {
 }
 
 // TestRunGuardBatch_ExactLimitZeroReadsNoCircles (#381): with
-// guard.exact_max_candidates 0 every block is checked through the index and
-// the batch does not read the block counters at all.
+// guard.exact_max_candidates 0 every block is checked through the index alone
+// (no second candidate source, issue #783) and the batch does not read the
+// block counters at all.
 func TestRunGuardBatch_ExactLimitZeroReadsNoCircles(t *testing.T) {
 	mock := newMockPool(t)
 	defer mock.Close()
@@ -129,7 +134,7 @@ func TestRunGuardBatch_ExactLimitZeroReadsNoCircles(t *testing.T) {
 	mock.ExpectExec(`^` + regexp.QuoteMeta(guardSearchSQL) + `$`).
 		WithArgs("800").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))
-	expectFullBlockSuccess(mock, blockA)
+	expectBlockSuccess(mock, blockA, 0)
 	mock.ExpectCommit()
 	expectGuardStateUpdate(mock)
 

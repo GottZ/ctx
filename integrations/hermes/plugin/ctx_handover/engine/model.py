@@ -655,6 +655,8 @@ class MapRow:
     repo_identity: str | None = None
     state: dict | None = None
     last_job_id: str = ""
+    at: float | None = None
+    """When this host's ledger wrote the row (set by the ledger)."""
 
 
 # ---------------------------------------------------------------------------------------------------------

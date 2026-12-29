@@ -168,7 +168,7 @@ test.describe('board DnD — 409 rollback + wire re-read (U08)', () => {
     })
 
     await gotoArea(page, '/board?scope=acme:main')
-    expect(board.count()).toBe(1) // initial load
+    await expect.poll(() => board.count()).toBe(1) // initial load; the shell stands before the board asks
 
     const open = page.locator('[data-board-column][data-status="open"]')
     const review = page.locator('[data-board-column][data-status="review"]')

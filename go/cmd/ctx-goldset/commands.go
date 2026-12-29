@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/goldset"
 )
 
@@ -82,7 +83,8 @@ type qOpts struct {
 
 // cmdQ generates the content-derived questions. This is the ONE point in the
 // axis where block content reaches a model, so the endpoint is verified on-prem
-// before the first call and its identity goes into the stamp (§4.5).
+// before the first call and its identity goes into the stamp (§4.5). A block
+// goes out on its effective level, as from the server (common.levels).
 func cmdQ(c *common, o qOpts) error {
 	ctx := context.Background()
 	g, err := c.guard()
@@ -114,8 +116,17 @@ func cmdQ(c *common, o qOpts) error {
 		return err
 	}
 
+	ids := make([]string, len(blocks))
+	for i := range blocks {
+		ids[i] = blocks[i].ID
+	}
+	levels, _, err := c.levels(ctx, ids)
+	if err != nil {
+		return err
+	}
+
 	start := time.Now()
-	cases, calls, rejected, err := generateQuestions(ctx, client, blocks, o.concurrency)
+	cases, calls, rejected, err := generateQuestions(ctx, client, blocks, levels, o.concurrency)
 	if err != nil {
 		return err
 	}
@@ -148,8 +159,16 @@ func cmdQ(c *common, o qOpts) error {
 
 // generateQuestions runs the frozen prompt over the blocks. Order is restored
 // after the parallel phase so the raw file is deterministic in block order.
-// A refused redirect stops it (refusalStop) and is its error.
-func generateQuestions(ctx context.Context, client *goldset.ChatClient, blocks []goldset.Block, conc int) ([]goldset.Case, int, int, error) {
+// A refused redirect stops it (refusalStop) and is its error, and a block above
+// the backend's trust ends it before the first call.
+func generateQuestions(ctx context.Context, client *goldset.ChatClient, blocks []goldset.Block, levels goldset.Levels, conc int) ([]goldset.Case, int, int, error) {
+	of := make([]backends.Sensitivity, len(blocks))
+	for i := range blocks {
+		of[i] = levels.Of(blocks[i].ID)
+	}
+	if err := client.Admit(of...); err != nil {
+		return nil, 0, 0, err
+	}
 	ctx, stop := newRefusalStop(ctx)
 	defer stop.cancel()
 	type result struct {
@@ -170,7 +189,7 @@ func generateQuestions(ctx context.Context, client *goldset.ChatClient, blocks [
 					continue // drain: the run ends with the refusal
 				}
 				b := blocks[i]
-				ans, err := client.Ask(ctx, goldset.GQSystem(), goldset.GQPrompt(b), 160, 0.3)
+				ans, err := client.Ask(ctx, of[i], goldset.GQSystem(), goldset.GQPrompt(b), 160, 0.3)
 				if stop.record(err) {
 					continue
 				}

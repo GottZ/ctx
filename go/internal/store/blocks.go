@@ -163,6 +163,17 @@ type SensitivityWrite struct {
 	// unaffected — who writes does not change because what was written scanned
 	// positive.
 	Derived bool `json:"-"`
+
+	// Floor is a level the block must not be left below, "" for none (issue
+	// #750): the level of the web-chat conversation the text was written
+	// from. A new block takes the higher of Value and Floor; the write over a
+	// block that is there raises its level to Floor and never lowers it, also
+	// where Value alone changes nothing there (a default). A level Floor
+	// decides has sensitivity_source='derived' without being the derived
+	// layer's badge (Derived): it was folded from what the conversation read,
+	// so the LLM audit, which re-decides 'default' levels from the text alone,
+	// does not take it back. Set by the server only, like Derived.
+	Floor backends.Sensitivity `json:"-"`
 }
 
 // untrustedOf resolves retrieval.untrusted of one type name against the
@@ -374,8 +385,9 @@ type GuardStats struct {
 	// (GuardVerdictExhaustedSQL); NeedsReview includes them.
 	VerdictExhausted int `json:"verdict_exhausted"`
 	// VerdictWaiting counts the blocks that still wait for the LLM verdict
-	// (issue #673): needs_review, not exhausted, no person's resolution. It
-	// reads the flag, the attempts and the resolution only, so it includes
+	// (issue #673): needs_review, not exhausted, not left to a person
+	// (GuardVerdictPersonSQL). It reads the flag, the attempts and what is
+	// left to a person only, so it includes
 	// the blocks inside a retry pause and those the pass cannot take yet (no
 	// current vector, a vector of another model than the serving one, a type
 	// whose check is off). NeedsReview includes them.
@@ -401,11 +413,8 @@ func ClampLimit(limit, defaultVal, maxVal int) int {
 // CONFLICT target is partial on NOT is_archived. The integration gates in
 // blocks_identical_match_integration_test.go pin this predicate through
 // IdenticalContentMatch.
-const identicalContentWhere = `content_hash = encode(digest($1, 'sha256'), 'hex')
-		   AND NOT is_archived
-		   AND scope = $2
-		   AND category = $3
-		   AND title = $4`
+var identicalContentWhere = `content_hash = encode(digest($1, 'sha256'), 'hex')
+		   AND ` + LiveIdentitySQL("$3", "$4", "$2")
 
 // guardVerdictSQL is the duplicate guard's part of the metadata document doc:
 // every key with the guard_ prefix (the decision applyDecision writes, the
@@ -488,9 +497,8 @@ func keptGuardKeysSQL(stored, incoming string) string {
 //     says (session_id, project, agent_type of `ctx persist --hook`).
 //   - The stored guard verdict on top: a request cannot forge or reset it.
 //     Wiping it would put the block back into the guard queue for an
-//     unchanged vector, and a block a person KEPT through guard-resolve could
-//     then be archived by the re-check (operations.md, "A guard-resolve
-//     trace").
+//     unchanged vector, and a block a person KEPT through guard-resolve would
+//     be flagged again although its text is the one they kept.
 //
 // stored is a column reference and incoming an already-typed jsonb
 // expression; both are code-owned SQL text, never input. A stored document
@@ -586,8 +594,9 @@ func (m IdenticalContent) Changed() []string {
 // UpsertBlock would WRITE for them on this row, not against the raw request:
 //
 //   - tags as given (nil = empty; the array order is part of the stored value);
-//   - metadata after the credentials detector, through identicalMetadataSQL —
-//     the very expression UpsertBlock assigns on identical content;
+//   - metadata after the credentials detector, through identicalMetadataSQL
+//     and keptIssueKeysSQL — the very expression UpsertBlock assigns on
+//     identical content;
 //   - sensitivity through sensConflict: equal unless the conflict clause would
 //     fire AND produce another value or source (a downgrade is not applied, so
 //     it changes nothing);
@@ -639,12 +648,17 @@ func identicalContentCompare(content, scope, category, title string,
 	args := []any{content, scope, category, title, tags, md}
 
 	sensEqual := "true"
-	if applies, op, source := sensConflict(sens); applies {
+	if floor := sens.floorOver(); floor != "" {
+		sensEqual = "NOT " + floorDecidesSQL(floor)
+	} else if applies, op, source := sensConflict(sens); applies {
 		args = append(args, string(sens.Value), source)
 		v, s := len(args)-1, len(args)
 		sensEqual = fmt.Sprintf(
 			`NOT (%s %s %s AND (sensitivity IS DISTINCT FROM $%d::text OR sensitivity_source IS DISTINCT FROM $%d::text))`,
 			sensRankSQL(fmt.Sprintf("$%d::text", v)), op, sensRankSQL("sensitivity"), v, s)
+		if floor := sensFloor(sens.Floor); floor != "" {
+			sensEqual += " AND NOT " + floorDecidesSQL(floor)
+		}
 	}
 	typeEqual := "true"
 	if typeName != "" {
@@ -653,7 +667,7 @@ func identicalContentCompare(content, scope, category, title string,
 			`(type_name IS NOT DISTINCT FROM $%d::text AND type_source IS NOT DISTINCT FROM 'manual')`, len(args))
 	}
 	return `COALESCE(tags, '{}') = $5::text[],
-		        COALESCE(metadata, '{}'::jsonb) = ` + identicalMetadataSQL("metadata", "$6::jsonb") + `,
+		        COALESCE(metadata, '{}'::jsonb) = ` + keptIssueKeysSQL(identicalMetadataSQL("metadata", "$6::jsonb"), typeName) + `,
 		        ` + sensEqual + `,
 		        ` + typeEqual, args
 }
@@ -799,8 +813,9 @@ func foreignProvenanceClaim(ctx context.Context, q pgxdb.Rower, category, title,
 // layer's server-path badge opens the gate. The gate has two halves, and each
 // decides on the rows the write actually meets:
 //
-//   - the CONFLICT half is the WHERE of the upsert's own DO UPDATE
-//     (provenanceGateSQL). PostgreSQL evaluates it on the conflicting row
+//   - the CONFLICT half is the WHERE of the upsert's own DO UPDATE, and of
+//     the UPDATE that takes its place over a row the pre-read holds (execHeld;
+//     provenanceGateSQL). PostgreSQL evaluates it on the conflicting row
 //     after locking it, in its latest committed version — also on a row
 //     another transaction created while this statement waited for it on the
 //     unique index, a row no read before the statement can see. A false WHERE
@@ -876,13 +891,13 @@ func provenanceWriter(sens SensitivityWrite, metadata map[string]any) (provenanc
 	return writer, true
 }
 
-// conflictRowDerivedSQL is the provenance test on the row an upsert's DO UPDATE
-// meets: qualified, because EXCLUDED is in scope there as well, and COALESCEd
+// conflictRowDerivedSQL is the provenance test on the row an upsert writes
+// over: qualified, because EXCLUDED is in scope in a DO UPDATE as well, and COALESCEd
 // for the reason notDerivedSQL is — a NULL metadata holds no provenance key.
 const conflictRowDerivedSQL = `COALESCE(context_blocks.metadata ? '` + derived.MetadataKey + `', false)`
 
 // provenanceGateSQL is the CONFLICT half of the gate (see provenanceWriter):
-// the WHERE of the upsert's DO UPDATE, with the writer's identity appended to
+// the WHERE of an upsert over a row, in both forms, with the writer's identity appended to
 // args. A write that may replace no derivative updates only a row without
 // provenance; a badged writer also its own (arm, stratum), read as TEXT for the
 // reason provenanceIdentity gives.
@@ -929,14 +944,14 @@ func guardInsertPath(ctx context.Context, tx pgx.Tx, writer provenanceIdentity, 
 // validates the name against the registry snapshot (422 on unknown) — this
 // layer trusts its caller like it does for sensitivity levels.
 func UpsertBlock(ctx context.Context, pool *pgxpool.Pool, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string) (*Block, error) {
-	u, err := prepareUpsert(category, title, content, tags, metadata, scope, scopeExplicit, sens, typeName, temporalExtraction(content))
+	u, err := prepareUpsert(blockBoundsOf(ctx), category, title, content, tags, metadata, scope, scopeExplicit, sens, typeName, temporalExtraction(content))
 	if err != nil {
 		return nil, err
 	}
 	var b *Block
 	if err := pgxdb.Write(ctx, pool, pgxdb.At("store: upsert block"), func(tx pgx.Tx) error {
 		// A request's key first (issue #555, holdRequestKey).
-		if err := holdRequestKey(ctx, tx); err != nil {
+		if err := holdRequestKey(ctx, tx, scope); err != nil {
 			return err
 		}
 		var err error
@@ -954,11 +969,21 @@ func UpsertBlock(ctx context.Context, pool *pgxpool.Pool, category, title, conte
 // transaction — UpsertBlock's own, or UpsertBlockSupersedes', which composes
 // the supersedes declaration into the same transaction (issue #197).
 type upsertStatement struct {
-	query                  string
-	args                   []any
+	query string
+	args  []any
+	// overHeld is the same write over a row the transaction holds, by its id
+	// (heldArgs[0]); see execHeld.
+	overHeld               string
+	heldArgs               []any
 	writer                 provenanceIdentity
 	badged                 bool
 	category, title, scope string
+	typeName               string // the type the write names, "" for none
+	// bounds is the request's (issue #569), which the statement holds a
+	// write over a row to; sent is their refusal of a new row, nil for one
+	// that fits.
+	bounds BlockBounds
+	sent   error
 	// written is the content the statement stores and its content_times,
 	// handed to the afterwork with the block (issue #434).
 	written writtenDates
@@ -968,11 +993,15 @@ type upsertStatement struct {
 // contentTimes is temporalExtraction(content), which the caller computes
 // before it opens the write's transaction: on a large content it takes
 // milliseconds, and inside the transaction it would extend the hold of the
-// rows it locked. A tag over MaxTagBytes refuses the write here
-// (ErrTagOverCap), for every caller.
-func prepareUpsert(category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) (upsertStatement, error) {
+// rows it locked. A tag over MaxTagBytes and a title over MaxTitleBytes refuse
+// the write here (ErrTagOverCap, ErrTitleOverCap), for every caller; bounds are held by the statement and
+// by execHeld.
+func prepareUpsert(bounds BlockBounds, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) (upsertStatement, error) {
 	if TagOverCap(tags) {
 		return upsertStatement{}, ErrTagOverCap
+	}
+	if len(title) > MaxTitleBytes {
+		return upsertStatement{}, ErrTitleOverCap
 	}
 	if tags == nil {
 		tags = []string{}
@@ -1013,34 +1042,17 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	// on every client write, but guard_checked_at: the next guard batch
 	// re-checks the new vector, and its verdict replaces the keys it writes.
 	metadata = stripGuardKeys(metadata)
+	if isIssueDomain(typeName) {
+		metadata = stripIssueKeys(metadata) // over a row the statement does it (keptIssueKeysSQL)
+	}
 	insertCols := "category, tags, title, content, metadata, scope"
 	insertVals := "$1, $2, $3, $4, $5::jsonb, $6"
 	args := []any{category, tags, title, content, metadata, scope}
 
-	setClauses := []string{
-		"content = EXCLUDED.content",
-		"tags = EXCLUDED.tags",
-		"metadata = CASE WHEN context_blocks.content = EXCLUDED.content THEN " +
-			identicalMetadataSQL("context_blocks.metadata", "EXCLUDED.metadata") +
-			" ELSE " + keptGuardKeysSQL("context_blocks.metadata", "EXCLUDED.metadata") + " - 'guard_checked_at' END",
-		"updated_at = now()",
-	}
-	if scopeExplicit {
-		setClauses = append(setClauses, "scope = EXCLUDED.scope")
-	}
-	if sens.Value != "" {
-		applies, op, source := sensConflict(sens)
+	if value, source := sens.inserted(); value != "" {
 		insertCols += ", sensitivity, sensitivity_source"
 		insertVals += ", $7, $8"
-		args = append(args, string(sens.Value), source)
-		if applies {
-			upgrades := fmt.Sprintf("%s %s %s",
-				sensRankSQL("EXCLUDED.sensitivity"), op, sensRankSQL("context_blocks.sensitivity"))
-			setClauses = append(setClauses,
-				fmt.Sprintf("sensitivity = CASE WHEN %s THEN EXCLUDED.sensitivity ELSE context_blocks.sensitivity END", upgrades),
-				fmt.Sprintf("sensitivity_source = CASE WHEN %s THEN '%s' ELSE context_blocks.sensitivity_source END", upgrades, source),
-			)
-		}
+		args = append(args, string(value), source)
 	}
 
 	if typeName != "" {
@@ -1051,9 +1063,6 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 		insertCols += ", type_name, type_source"
 		insertVals += fmt.Sprintf(", $%d, 'manual'", len(args)+1)
 		args = append(args, typeName)
-		setClauses = append(setClauses,
-			"type_name = EXCLUDED.type_name",
-			"type_source = 'manual'")
 	}
 
 	// content_times is derived from the content this statement stores
@@ -1066,34 +1075,127 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	insertCols += ", content_times"
 	insertVals += fmt.Sprintf(", $%d::timestamptz[]", len(args)+1)
 	args = append(args, contentTimes)
-	setClauses = append(setClauses, "content_times = EXCLUDED.content_times")
 
-	// The WHERE of the DO UPDATE is the conflict half of the S3 gate (see
-	// provenanceWriter): it decides on the conflicting row as the statement
+	// The WHERE over the row, here and in overHeld below, is the conflict half
+	// of the S3 gate (see provenanceWriter): it decides on the row as the statement
 	// locked it, so a row that is not admitted is neither written nor
 	// returned. The metadata it reads the writer's identity from is the one
 	// the statement writes (after the detector above).
+	//
+	// The request's bounds (issue #569) are the condition beside it: a write
+	// they refuse is a row the statement leaves as it is (fitsSQL).
 	writer, badged := provenanceWriter(sens, metadata)
+	setClauses, bounded := upsertOverRow(func(column string) string { return "EXCLUDED." + column }, scopeExplicit, sens, typeName)
 	gate, args := provenanceGateSQL(writer, badged, args)
-
-	// The last RETURNING column is the statement's own answer to "did this
-	// write replace the content of an existing row" (issue #281): old.* is the
-	// conflicting row before the update and NULL on an insert (PostgreSQL 18),
-	// so it is true only on the conflict branch with a different content —
-	// whatever the pre-read in exec saw.
 	query := fmt.Sprintf(`INSERT INTO context_blocks (%s)
 		VALUES (%s)
 		ON CONFLICT (category, title, scope) WHERE NOT is_archived DO UPDATE SET
 			%s
 		WHERE %s
-		RETURNING id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
-		          (old.id IS NOT NULL AND old.content IS DISTINCT FROM new.content)`,
-		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate)
+		RETURNING %s`,
+		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate+bounds.fitsSQL(bounded), upsertReturning)
+
+	// The same write over a row the transaction holds (execHeld): what the
+	// SET list reads of the write are parameters of this statement, numbered as
+	// it asks for them, because PostgreSQL refuses one a statement never names.
+	heldArgs := []any{nil} // the row's id, known once it is held
+	sent := map[string]struct {
+		cast  string
+		value any
+	}{
+		"content": {"text", content}, "tags": {"text[]", tags}, "metadata": {"jsonb", metadata}, "scope": {"text", scope},
+		"sensitivity": {"text", string(sens.Value)}, "type_name": {"text", typeName}, "content_times": {"timestamptz[]", contentTimes},
+	}
+	param := map[string]string{}
+	setClauses, bounded = upsertOverRow(func(column string) string {
+		if _, ok := param[column]; !ok {
+			heldArgs = append(heldArgs, sent[column].value)
+			param[column] = fmt.Sprintf("$%d::%s", len(heldArgs), sent[column].cast)
+		}
+		return param[column]
+	}, scopeExplicit, sens, typeName)
+	gate, heldArgs = provenanceGateSQL(writer, badged, heldArgs)
+	overHeld := fmt.Sprintf(`UPDATE context_blocks SET
+			%s
+		WHERE id = $1::uuid AND %s
+		RETURNING %s`,
+		strings.Join(setClauses, ",\n\t\t\t"), gate+bounds.fitsSQL(bounded), upsertReturning)
 	return upsertStatement{
-		query: query, args: args, writer: writer, badged: badged,
-		category: category, title: title, scope: scope,
+		query: query, args: args, overHeld: overHeld, heldArgs: heldArgs, writer: writer, badged: badged,
+		category: category, title: title, scope: scope, typeName: typeName,
+		bounds: bounds, sent: bounds.check(blockSizes{}, sizesOf(tags, metadata)),
 		written: writtenDates{content: content, times: contentTimes},
 	}, nil
+}
+
+// upsertReturning is what both forms of an upsert answer. The first column
+// after the block's is the statement's own answer to "did this write replace
+// the content of an existing row" (issue #281): old.* is the row before the
+// update and NULL on an insert (PostgreSQL 18), so it is true only for a row
+// that was there with a different content, whatever the pre-read in exec saw.
+// The last one is milestoneChangedCol.
+const upsertReturning = `id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
+		          (old.id IS NOT NULL AND old.content IS DISTINCT FROM new.content), ` + milestoneChangedCol
+
+// upsertOverRow is the SET list of an upsert over a row that is there, and
+// what it writes into the bounded columns. sent names a column of what the
+// write sends: EXCLUDED's, or a parameter.
+func upsertOverRow(sent func(column string) string, scopeExplicit bool, sens SensitivityWrite, typeName string) ([]string, boundedWrite) {
+	metadata := upsertMetadataSQL(sent("content"), sent("metadata"), typeName)
+	set := []string{
+		"content = " + sent("content"),
+		"tags = " + sent("tags"),
+		"metadata = " + metadata,
+		"updated_at = now()",
+	}
+	if scopeExplicit {
+		set = append(set, "scope = "+sent("scope"))
+	}
+	if floor := sens.floorOver(); floor != "" {
+		for _, a := range floorAssignments(floor) {
+			set = append(set, a.col+" = "+a.expr)
+		}
+	} else if applies, op, source := sensConflict(sens); applies {
+		upgrades := fmt.Sprintf("%s %s %s", sensRankSQL(sent("sensitivity")), op, sensRankSQL("context_blocks.sensitivity"))
+		set = append(set,
+			fmt.Sprintf("sensitivity = CASE WHEN %s THEN %s ELSE context_blocks.sensitivity END", upgrades, sent("sensitivity")),
+			fmt.Sprintf("sensitivity_source = CASE WHEN %s THEN '%s' %sELSE context_blocks.sensitivity_source END", upgrades, source, sens.heldSQL()))
+	}
+	if typeName != "" {
+		set = append(set, "type_name = "+sent("type_name"), "type_source = 'manual'")
+	}
+	set = append(set, "content_times = "+sent("content_times"))
+	return set, boundedWrite{tags: sent("tags"), metadata: metadata}
+}
+
+// upsertMetadataSQL is the metadata an upsert writes over a row: merged into the
+// stored document when the content is the stored one, in its place otherwise
+// (prepareUpsert says why), with ctx's keys of an issue as the row holds them.
+// content, metadata and typeName are what the write sends.
+func upsertMetadataSQL(content, metadata, typeName string) string {
+	return keptIssueKeysSQL("CASE WHEN context_blocks.content = "+content+" THEN "+
+		identicalMetadataSQL("context_blocks.metadata", metadata)+
+		" ELSE "+keptGuardKeysSQL("context_blocks.metadata", metadata)+" - 'guard_checked_at' END", typeName)
+}
+
+// refused is the reason the statement left the row it met as it is: the
+// request's bounds, or the S3 gate, which goes first. The statement holds the
+// row either way.
+func (u upsertStatement) refused(ctx context.Context, tx pgx.Tx) error {
+	if u.bounds == (BlockBounds{}) {
+		return ErrProvenanceProtected
+	}
+	gate, args := provenanceGateSQL(u.writer, u.badged, slices.Clone(u.args[:6])) // category, tags, title, content, metadata, scope
+	err := u.bounds.refusal(ctx, tx, boundedWrite{tags: "$2::text[]", metadata: upsertMetadataSQL("$4", "$5::jsonb", u.typeName)},
+		LiveIdentitySQL("$1", "$3", "$6")+` AND `+gate, args...)
+	var bound *BlockBoundError
+	switch {
+	case errors.As(err, &bound):
+		return err
+	case err != nil && !errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("store: upsert block: %w", err)
+	}
+	return ErrProvenanceProtected
 }
 
 // exec is the in-transaction half of UpsertBlock: pre-read, the INSERT half of
@@ -1120,8 +1222,8 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	// das Clear gehören in EINE Tx" (design §7).
 	//
 	// Whether the content changed and whether the S3 gate admits the conflict
-	// row are the upsert statement's own answers (its last RETURNING column
-	// and the WHERE of its DO UPDATE, see prepareUpsert), not the pre-read's
+	// row are the upsert statement's own answers (a RETURNING column of
+	// upsertReturning and its WHERE, see prepareUpsert), not the pre-read's
 	// (issue #281 for the first). A row the pre-read does not see takes no
 	// lock: another writer's first create of the identity that commits after
 	// this SELECT sends the upsert down the conflict branch on a row this read
@@ -1134,10 +1236,11 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	// predicate of the ON CONFLICT target. Two things hang on it: a row it
 	// sees stays the row the upsert conflicts with (nobody can archive, move,
 	// rename or delete it meanwhile), so the gate's INSERT half — the probe
-	// for an archived claim — is skipped only when the upsert cannot insert;
-	// and the block row is locked before the statement's BEFORE INSERT
-	// triggers take theirs (trg_block_embed_excluded's advisory locks), the
-	// order every conflicting write has always had.
+	// for an archived claim — is skipped only when the upsert cannot insert,
+	// and the write goes to that row by its id (execHeld);
+	// and the block row is locked before the statement's BEFORE triggers take
+	// theirs (trg_block_embed_excluded's advisory locks), the order every
+	// conflicting write has always had.
 	//
 	// FOR NO KEY UPDATE, the lock the upsert's own UPDATE takes (it changes no
 	// key column): it holds off every UPDATE and DELETE as FOR UPDATE did, and
@@ -1146,42 +1249,63 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	// lock first (lockSupersedesPair, lockBatchMatch) and hold it while they
 	// wait for their next row; under FOR UPDATE a guard run that held that row
 	// and inserted an audit row naming this block waited for them in turn.
-	hadRow := false
+	rowID := ""
 	if err := tx.QueryRow(ctx,
-		`SELECT true FROM context_blocks
-		 WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived
+		`SELECT id::text FROM context_blocks
+		 WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`
 		 FOR NO KEY UPDATE`,
 		category, title, scope,
-	).Scan(&hadRow); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	).Scan(&rowID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("store: upsert block: pre-read: %w", err)
 	}
-	return u.execHeld(ctx, tx, hadRow)
+	return u.execHeld(ctx, tx, rowID)
 }
 
 // execHeld is exec after its pre-read: the caller's transaction holds the
-// identity row FOR NO KEY UPDATE under the pre-read's predicate (or found none,
-// hadRow false) — exec's own pre-read, or the locked comparison of a block
+// identity row rowID FOR NO KEY UPDATE under the pre-read's predicate (or found
+// none, rowID "") — exec's own pre-read, or the locked comparison of a block
 // batch (lockBatchMatch), which takes the same lock with the same predicate.
-func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (*Block, error) {
-	if !hadRow {
-		if err := guardInsertPath(ctx, tx, u.writer, u.badged, u.category, u.title, u.scope); err != nil {
-			return nil, err
-		}
+//
+// Over a held row the write is an UPDATE of it by its id (overHeld), not the
+// INSERT … ON CONFLICT (issue #525). An INSERT runs the BEFORE INSERT
+// triggers on the row it proposes before it meets the conflict, and one of them
+// computes both full-text vectors (migration 178) — thrown away with the
+// proposal; the DO UPDATE then computed them again for a changed content, and
+// for an unchanged one they were computed for nothing. The row is the one the
+// INSERT would conflict with: while it is held nobody can archive, move,
+// rename or delete it. Without a row the INSERT stays, with its conflict branch
+// for one another writer creates meanwhile.
+func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, rowID string) (*Block, error) {
+	if rowID != "" {
+		args := slices.Clone(u.heldArgs)
+		args[0] = rowID
+		return u.write(ctx, tx, u.overHeld, args)
 	}
+	if err := guardInsertPath(ctx, tx, u.writer, u.badged, u.category, u.title, u.scope); err != nil {
+		return nil, err
+	}
+	if u.sent != nil {
+		return nil, u.sent
+	}
+	return u.write(ctx, tx, u.query, u.args)
+}
 
+// write runs one of the two forms of the upsert and what follows a content it
+// replaced.
+func (u upsertStatement) write(ctx context.Context, tx pgx.Tx, query string, args []any) (*Block, error) {
 	b := &Block{}
-	var contentReplaced bool
-	if err := tx.QueryRow(ctx, u.query, u.args...).Scan(
+	var contentReplaced, milestone bool
+	if err := tx.QueryRow(ctx, query, args...).Scan(
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
-		&contentReplaced,
+		&contentReplaced, &milestone,
 	); err != nil {
-		// No row: the conflict branch met a row the S3 gate does not admit
-		// (the WHERE of the DO UPDATE). It is the only way this statement
-		// returns none — an insert always returns its row, and no BEFORE
-		// trigger on context_blocks skips one.
+		// No row: the write met a row the S3 gate or the request's bounds do
+		// not admit (the WHERE over the row, in both forms). It is the only way
+		// either returns none — an insert always returns its row, and
+		// no BEFORE trigger on context_blocks skips one.
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrProvenanceProtected
+			return nil, u.refused(ctx, tx)
 		}
 		// An explicit type on the conflict row of a comment or an issue
 		// (trg_block_retype, issue #280).
@@ -1189,6 +1313,9 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 			return nil, ErrRetypeBound
 		}
 		return nil, fmt.Errorf("store: upsert block: %w", err)
+	}
+	if milestone {
+		return nil, ErrIssueMilestone
 	}
 
 	// Only a REAL content change on an existing row invalidates the vector.
@@ -1340,9 +1467,14 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     UNTIL content changes" (design §4.4); this IS the content-change
 //     path. Without the delete, a block shrunk below the token limit
 //     stayed parked forever — no code path ever revisited it.
-//     Migration-scoped memos (migration_id NOT NULL) are untouched: those
-//     belong to a specific migration's bookkeeping, not the regular
-//     backfill, and are the migration worker's (W04-4+) concern.
+//     A re-embed migration's memo of the block (migration_id NOT NULL) goes
+//     with it, whatever became of the migration: it is a finding about the
+//     old text as well. Kept, it held the block out of the running
+//     migration, and the confirm parked the new text by it, so a block
+//     shortened meanwhile stayed without a vector until its next change.
+//     The migration's worker writes that memo under the block's lock, which
+//     it holds from its pick on, so no memo of the old text comes after
+//     this delete, and the confirm copies the memos behind the same lock.
 //     A caller_timeout memo of a block that was still pending is kept with
 //     its attempts, and its cut moves to the change (next_attempt_at =
 //     now()), issue #240 part 4: the memo says the block did not fit the
@@ -1355,6 +1487,19 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     takes every caller_timeout block. A caller_timeout memo of a block that
 //     has been embedded since is a leftover and is deleted, as is every
 //     other class.
+//   - The dream's cooldown (dream_cooldown_until, issue #452): it is the wait
+//     after a cycle over the old text, or the claim of a worker that dreams it
+//     now. The new text was in no cycle, so it is due at once; what a cycle in
+//     flight still finds is bound to the text it picked (dream.WriteLinks,
+//     dream.SetDreamCooldown). dream_checked_at stays: the pick orders the due
+//     blocks by it, so the block takes its place by its last cycle, not ahead
+//     of the others. dream_eval_count stays as well: the cooldown after the
+//     new text's cycle is that of a block with its history.
+//   - The sensitivity audit's stamp of an attempt without a verdict
+//     (sensitivity_audited_at while sensitivity_source is 'default',
+//     MarkAuditAttempt; issue #452): the retry cooldown it starts is about the
+//     old text. On a classified block the column is the time of its verdict,
+//     which a text change leaves as it leaves the classification.
 //   - Derived results of the text (issue #452): the dream's keywords
 //     (dream_keywords, dream_keywords_generated_at) are generated from the
 //     title and the content and reused by every later cycle, so they are
@@ -1366,7 +1511,9 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     write does not run this function, so a re-checked block stays checked.
 //     A person's guard-resolve verdict (keep) is a verdict on the old vector
 //     as well: the change puts the block up for a check again, as a content
-//     change always did, and metadata.guard_resolution stays as the trace.
+//     change always did, and metadata.guard_resolution stays as the trace,
+//     by which that check flags the block at most and never archives it
+//     (issue #481).
 //     The LLM verdict's keys (GuardVerdictTextKeysSQL: the verdict, and the
 //     count, pause and reason of the wait for it) describe the old text and
 //     go with the mark: the new text is judged afresh, without the old
@@ -1376,9 +1523,9 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     no new TOAST value). A document that carries the mark is rebuilt without
 //     it — one more metadata value per change, a new TOAST value when the
 //     document is large. That happens where the write's own statement did not
-//     strip the mark already: a title-only UpdateBlock, an UpdateIssueBlock of
-//     the title or body, the push rename; UpdateBlock and UpsertBlock strip it
-//     for a content write, PullUpdateIssueBlock in its metadata expression.
+//     strip the mark already: an UpdateBlock, an UpdateIssueBlock of the title
+//     or body, the push rename; UpsertBlock strips it for a content change,
+//     PullUpdateIssueBlock in its metadata expression.
 //
 // This is the pgxdb.Execer-parameterized primitive (same pattern as
 // StoreEmbedding): it does NOT own a transaction, so a caller that needs the
@@ -1388,8 +1535,8 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 // pull updates and the forge push rename — each when its statement reports
 // that the title or the content changed (issue #236). The block row comes before the memo row, the order the
 // backfill takes them in as well: the caller's write took the block row before
-// this call, which releases the memo first and then marks the block. Kept as ONE implementation so future
-// extensions of the invalidation (e.g. a migration-scoped memo delete) land in
+// this call, which releases the memos first and then marks the block. Kept as ONE implementation so
+// extensions of the invalidation (the delete of a migration's memo was one) land in
 // every writer automatically, never just one.
 //
 // The serving pair is kept only while both stale-pick indexes of migration 173
@@ -1413,6 +1560,9 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 // a vector: the duplicate guard neither checks nor matches a stale one, and
 // the dream candidates, the cluster centroids and the /status channel probe
 // read visible types only.
+//
+// A write that sets the metadata itself ends the guard's marks in its own
+// expression (endedTextMarksSQL), so the document is written once.
 func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) error {
 	// The memo first: the block row, which the caller's write already holds,
 	// still shows whether the block was pending before this change. Only
@@ -1424,13 +1574,15 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		 kept AS (
 		   UPDATE context_embed_failures SET next_attempt_at = now()
 		    WHERE block_id = $1 AND migration_id IS NULL AND last_class = $2
-		      AND (SELECT pending FROM was))
+		      AND (SELECT pending FROM was)),
+		 migrations AS (
+		   DELETE FROM context_embed_failures WHERE block_id = $1 AND migration_id IS NOT NULL)
 		 DELETE FROM context_embed_failures
 		  WHERE block_id = $1 AND migration_id IS NULL
 		    AND NOT (last_class = $2 AND (SELECT pending FROM was))`,
 		blockID, string(EmbedFailureCallerTimeout),
 	); err != nil {
-		return fmt.Errorf("store: invalidate embedding: release backfill memo: %w", err)
+		return fmt.Errorf("store: invalidate embedding: release embed memos: %w", err)
 	}
 	if _, err := q.Exec(ctx,
 		`WITH r AS (SELECT `+StaleIndexesReady+` AS keep)
@@ -1441,7 +1593,9 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		     embedding_next = NULL, embed_model_next = NULL,
 		     embed_excluded = NOT embed_excluded,
 		     dream_keywords = NULL, dream_keywords_generated_at = NULL,
-		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_waits', 'guard_verdict_retry_at', 'guard_verdict_deferred']
+		     dream_cooldown_until = NULL,
+		     sensitivity_audited_at = CASE WHEN sensitivity_source <> 'default' THEN sensitivity_audited_at END,
+		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_waits', 'guard_verdict_window_waits', 'guard_verdict_retry_at', 'guard_verdict_deferred']
 		                     THEN metadata - 'guard_checked_at' - `+GuardVerdictTextKeysSQL+` ELSE metadata END
 		 FROM r
 		 WHERE id = $1`,
@@ -1450,6 +1604,19 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		return fmt.Errorf("store: invalidate embedding: %w", err)
 	}
 	return nil
+}
+
+// endedTextMarksSQL is doc, the metadata an update of a block writes, without the
+// guard's marks where the update changes the text they are about: one of
+// changed, the update's conditions on the row as it was. InvalidateEmbeddingTx
+// drops them behind such an update; where the update writes the document
+// anyway, that was a second whole copy of it (issue #452). Without a text the
+// update names, doc stays as it is.
+func endedTextMarksSQL(doc string, changed []string) string {
+	if len(changed) == 0 {
+		return doc
+	}
+	return `CASE WHEN ` + strings.Join(changed, " OR ") + ` THEN (` + doc + `) - 'guard_checked_at' - ` + GuardVerdictTextKeysSQL + ` ELSE ` + doc + ` END`
 }
 
 // dropInvalidatedMarks removes from a write's answer the metadata keys
@@ -1838,6 +2005,10 @@ type UpdateBlockData struct {
 	// confirm; the store applies.
 	Sensitivity                 *string `json:"sensitivity,omitempty"`
 	ConfirmSensitivityDowngrade bool    `json:"confirm_sensitivity_downgrade,omitempty"`
+	// SensitivityFloor raises the block to this level and never lowers it, as
+	// SensitivityWrite.Floor does for an upsert; "" for none. Not together with
+	// Sensitivity. Set by the server only (issue #750).
+	SensitivityFloor backends.Sensitivity `json:"-"`
 	// Type re-types the block (WF T10): type_source becomes 'manual', which
 	// permanently overrides the auto-classifier (T4 semantics — the classify
 	// hook only touches type_source='auto' rows). The handler validates the
@@ -1876,9 +2047,29 @@ type UpdateBlockData struct {
 var ErrBlockChanged = errors.New("store: update block: the block changed since the update was staged")
 
 // blockIdentityIndex is the partial unique index that makes (category, title,
-// scope) the identity of an ACTIVE block (113_baseline.sql, the fold of
-// 005_scope_unique.sql: WHERE NOT is_archived).
-const blockIdentityIndex = "uq_context_category_title_scope"
+// scope) the identity of an ACTIVE block (migration 210: scope, then category
+// and title by their bytes, WHERE NOT is_archived). legacyBlockIdentityIndex is
+// the one it replaced, in the database's collation; it stands until a start of a
+// release with migration 210, or its daemon, has dropped it, and while both
+// stand PostgreSQL may name either as the one a write violates.
+const (
+	blockIdentityIndex       = "uq_blocks_identity"
+	legacyBlockIdentityIndex = "uq_context_category_title_scope"
+)
+
+// LiveIdentitySQL is the condition for the active block of an identity, on the
+// bare columns of context_blocks: category, title and scope are the statement's
+// expressions for the three. Category and title are compared by their bytes,
+// as blockIdentityIndex holds them, and only a statement that says so reads
+// that index: one descent, whatever the size of the corpus and whatever the
+// title's script. A plain title = $n asks for the database's collation, and the
+// one index left for it is the trigram index of the title, whose scan grows
+// with the corpus (1 503 buffers at 400 000 blocks). The rows are the same:
+// equality under a deterministic collation is byte equality, and a database's
+// default collation is deterministic.
+func LiveIdentitySQL(category, title, scope string) string {
+	return `scope = ` + scope + ` AND category COLLATE "C" = ` + category + ` AND title COLLATE "C" = ` + title + ` AND NOT is_archived`
+}
 
 // BlockIdentityTakenError is the refusal of a by-id update that would give a
 // block the (category, title, scope) of another active block (issue #227), and
@@ -1897,7 +2088,7 @@ const blockIdentityIndex = "uq_context_category_title_scope"
 type BlockIdentityTakenError struct {
 	ConflictID string
 	// refusedKey is the DETAIL of the 23505, PostgreSQL's own statement of the
-	// key it refused ("Key (category, title, scope)=(…) already exists.").
+	// key it refused ("Key (scope, category, title)=(…) already exists.").
 	refusedKey string
 }
 
@@ -1908,16 +2099,26 @@ func (e *BlockIdentityTakenError) Error() string {
 	return "store: update block: block " + e.ConflictID + " already has this category and title in this scope"
 }
 
-// blockIdentityViolation reports the 23505 of blockIdentityIndex and of no
+// blockIdentityViolation reports the 23505 of the identity's index and of no
 // other constraint, with the error's DETAIL (the refused key): a unique
 // violation elsewhere is not a collision this layer can explain, and it stays
 // the caller's server fault.
 func blockIdentityViolation(err error) (refusedKey string, ok bool) {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == blockIdentityIndex {
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" &&
+		(pgErr.ConstraintName == blockIdentityIndex || pgErr.ConstraintName == legacyBlockIdentityIndex) {
 		return pgErr.Detail, true
 	}
 	return "", false
+}
+
+// titleOverIndex reports the 54000 of the identity's index: the entry of a live
+// block is too long for it. The writers that send a title refuse one before
+// (ErrTitleOverCap); this is for a title from before the index that becomes live
+// again or gets a longer category or scope.
+func titleOverIndex(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "54000" && pgErr.ConstraintName == blockIdentityIndex
 }
 
 // blockIdentityTaken turns the 23505 of blockIdentityIndex into
@@ -1967,10 +2168,10 @@ func blockIdentityHolder(ctx context.Context, pool *pgxpool.Pool, id string, dat
 	var holder, category, title, scope string
 	if err := pool.QueryRow(ctx,
 		`SELECT id::text, category, title, scope FROM context_blocks
-		  WHERE category = COALESCE($2::text, (SELECT category FROM context_blocks WHERE id = $1))
-		    AND title    = COALESCE($3::text, (SELECT title    FROM context_blocks WHERE id = $1))
-		    AND scope    = COALESCE($4::text, (SELECT scope    FROM context_blocks WHERE id = $1))
-		    AND NOT is_archived
+		  WHERE `+LiveIdentitySQL(
+			`COALESCE($2::text, (SELECT category FROM context_blocks WHERE id = $1))`,
+			`COALESCE($3::text, (SELECT title FROM context_blocks WHERE id = $1))`,
+			`COALESCE($4::text, (SELECT scope FROM context_blocks WHERE id = $1))`)+`
 		    AND id <> $1
 		    AND scope = ANY($5::text[])
 		  LIMIT 1`,
@@ -1978,7 +2179,11 @@ func blockIdentityHolder(ctx context.Context, pool *pgxpool.Pool, id string, dat
 	).Scan(&holder, &category, &title, &scope); err != nil {
 		return ""
 	}
-	if !strings.Contains(refusedKey, "=("+category+", "+title+", "+scope+")") {
+	// With the columns of the index that refused (blockIdentityIndex or
+	// legacyBlockIdentityIndex): the values alone also match an identity that
+	// has them in other columns.
+	if !strings.Contains(refusedKey, "(scope, category, title)=("+scope+", "+category+", "+title+")") &&
+		!strings.Contains(refusedKey, "(category, title, scope)=("+category+", "+title+", "+scope+")") {
 		return ""
 	}
 	return holder
@@ -2020,16 +2225,22 @@ const identityMovedCol = `(old.category, old.title, old.scope) IS DISTINCT FROM 
 // The block's own row cannot answer the probe: UpdateBlock's WHERE excludes a
 // derivative, an issue verb writes only issues and comments, and a client
 // cannot write provenance (S3b: reservedMetadataReject, rejectReservedMetadata).
+//
+// The refusal falls on a written row, so it is told apart from the ones that
+// fall before a statement (errMovedOntoDerivative, refusedWrites).
 func guardIdentityMove(ctx context.Context, tx pgx.Tx, b *Block) error {
 	claimed, err := ProvenanceClaimed(ctx, tx, b.Category, b.Title, b.Scope)
 	if err != nil {
 		return fmt.Errorf("store: update block: %w", err)
 	}
 	if claimed {
-		return ErrProvenanceProtected
+		return errMovedOntoDerivative
 	}
 	return nil
 }
+
+// errMovedOntoDerivative is guardIdentityMove's ErrProvenanceProtected.
+var errMovedOntoDerivative = fmt.Errorf("%w (the identity it would move onto)", ErrProvenanceProtected)
 
 // UpdateBlock updates specific fields of a block. The block must live in one of
 // the caller's write-eligible scopes (home_scope ∪ shared-if-allowed).
@@ -2065,12 +2276,15 @@ func UpdateBlock(ctx context.Context, pool *pgxpool.Pool, id string, data Update
 // updateBlock is UpdateBlock with the key's write budget spent in the
 // update's transaction (UpdateBlockBooked, issue #519); nil books nothing.
 func updateBlock(ctx context.Context, pool *pgxpool.Pool, id string, data UpdateBlockData, writeScopes []string, budget *WriteBudget) (*Block, bool, error) {
-	u, err := prepareUpdate(id, data, writeScopes)
+	u, err := prepareUpdate(blockBoundsOf(ctx), id, data, writeScopes)
 	if err != nil {
 		return nil, false, err
 	}
 	b := &Block{}
 	found, needsReEmbed, err := runBlockUpdate(ctx, pool, b, u, budget)
+	if budget != nil {
+		BookRefusedWrites(ctx, pool, budget.APIKeyID, err)
+	}
 	var taken *BlockIdentityTakenError
 	if errors.As(err, &taken) {
 		taken.ConflictID = blockIdentityHolder(ctx, pool, id, data, writeScopes, taken.refusedKey)
@@ -2110,6 +2324,9 @@ type blockUpdate struct {
 	// moved, the archived-claim probe runs right after the statement
 	// (guardIdentityMove).
 	identitySent bool
+	// metadataSent says the query returns milestoneChangedCol after that (the
+	// update names the metadata): a change of an issue's milestone is refused.
+	metadataSent bool
 	// edits is nil unless the update carries edits (issue #406); the content
 	// they produce fills args[contentArg] once the row is held.
 	edits *contentEditPlan
@@ -2119,6 +2336,11 @@ type blockUpdate struct {
 	// moveScopes is nil unless the update names a scope (a possible scope
 	// move); then it carries the caller's write scopes.
 	moveScopes []string
+	// bounds is the request's, held on the tags and the metadata the caller
+	// names (bounded; issue #569): the audit entry of a confirmed downgrade
+	// is ctx's, and an update of another field leaves both as they are.
+	bounds  BlockBounds
+	bounded boundedWrite
 	// idIdx, scopeIdx and pinIdx are the $n of the id, the write scopes and
 	// the ExpectUpdatedAt pin (0 = no pin) in args.
 	idIdx, scopeIdx, pinIdx int
@@ -2130,14 +2352,17 @@ type updateAssignment struct{ col, expr string }
 // prepareUpdate builds the statement of a by-id update: its SET list, its
 // WHERE (the id within the write scopes, live, not a derivative, and the
 // ExpectUpdatedAt pin) and its RETURNING. It writes nothing.
-func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (blockUpdate, error) {
+func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeScopes []string) (blockUpdate, error) {
 	if err := CheckUpdatePatch(data); err != nil {
 		return blockUpdate{}, fmt.Errorf("store: update block: %w", err)
 	}
 	if TagOverCap(data.Tags) {
 		return blockUpdate{}, ErrTagOverCap
 	}
-	u := blockUpdate{id: id, data: data, writeScopes: writeScopes}
+	if data.Title != nil && len(*data.Title) > MaxTitleBytes {
+		return blockUpdate{}, ErrTitleOverCap
+	}
+	u := blockUpdate{id: id, data: data, writeScopes: writeScopes, bounds: bounds}
 	args := []any{}
 	argIdx := 1
 
@@ -2146,15 +2371,15 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 		args = append(args, *data.Category)
 		argIdx++
 	}
+	var textChanged []string
 	if data.Title != nil {
 		u.assign = append(u.assign, updateAssignment{"title", fmt.Sprintf("$%d", argIdx)})
+		textChanged = append(textChanged, fmt.Sprintf("title IS DISTINCT FROM $%d", argIdx))
 		args = append(args, *data.Title)
 		argIdx++
 	}
-	// contentSent is presence, not difference: it keys the guard_checked_at
-	// strip below, which this statement has to decide before it has seen the
-	// old row. Whether the embed input changed is read off the row instead
-	// (see the RETURNING clause).
+	// contentSent is presence, not difference. Whether the embed input changed
+	// is read off the row instead (see the RETURNING clause).
 	//
 	// Edits are a content write as well; their argument is the content they
 	// resolve to, which exists only once the row is held, so the slot is
@@ -2170,6 +2395,7 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 		u.assign = append(u.assign,
 			updateAssignment{"content", fmt.Sprintf("$%d", argIdx)},
 			updateAssignment{"content_times", fmt.Sprintf("$%d::timestamptz[]", argIdx+1)})
+		textChanged = append(textChanged, fmt.Sprintf("content IS DISTINCT FROM $%d", argIdx))
 		if data.Edits != nil {
 			u.edits = &contentEditPlan{edits: data.Edits, arg: len(args), writeScopes: writeScopes}
 			args = append(args, nil, nil)
@@ -2180,16 +2406,20 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	}
 	if data.Tags != nil {
 		u.assign = append(u.assign, updateAssignment{"tags", fmt.Sprintf("$%d", argIdx)})
+		u.bounded.tags = fmt.Sprintf("$%d::text[]", argIdx)
 		args = append(args, data.Tags)
 		argIdx++
 	}
 	var metaExpr string
 	var auditArg int
 	before := len(args)
-	metaExpr, args, auditArg = updateMetadataExpr(data, u.contentSent, args)
+	metaExpr, args, auditArg = updateMetadataExpr(data, args)
 	argIdx += len(args) - before
 	if metaExpr != "" {
-		u.assign = append(u.assign, updateAssignment{"metadata", metaExpr})
+		u.assign = append(u.assign, updateAssignment{"metadata", endedTextMarksSQL(metaExpr, textChanged)})
+	}
+	if u.metadataSent = data.Metadata != nil || data.MetadataMerge != nil; u.metadataSent {
+		u.bounded.metadata = metaExpr
 	}
 	if data.Scope != nil {
 		u.assign = append(u.assign, updateAssignment{"scope", fmt.Sprintf("$%d", argIdx)})
@@ -2207,6 +2437,7 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 		args = append(args, *data.Sensitivity)
 		argIdx++
 	}
+	u.assign = append(u.assign, floorAssignments(sensFloor(data.SensitivityFloor))...) // not beside a Sensitivity (CheckUpdatePatch)
 	if data.Type != nil {
 		// Handler has validated the name against the registry (WF T10).
 		u.assign = append(u.assign,
@@ -2231,11 +2462,9 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	argIdx++
 	args = append(args, writeScopes)
 	u.scopeIdx = argIdx
-	pinSQL := ""
 	if data.ExpectUpdatedAt != nil {
 		args = append(args, *data.ExpectUpdatedAt)
 		u.pinIdx = len(args)
-		pinSQL = fmt.Sprintf(" AND updated_at = $%d", len(args))
 	}
 
 	// I7 / S3, second door (design D-01 §4.3.1): update-by-id reaches the same
@@ -2271,21 +2500,24 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	//
 	// An update that names a field of the identity returns one more: whether
 	// the identity actually moved (identityMovedCol), which decides the
-	// archived-claim probe (guardIdentityMove). An update that names none runs
-	// the statement it always ran.
+	// archived-claim probe (guardIdentityMove). One that names the metadata
+	// returns whether an issue's milestone changed (milestoneChangedCol). An
+	// update that names neither runs the statement it always ran.
 	u.identitySent = data.Category != nil || data.Title != nil || data.Scope != nil
 	movedCol := ""
 	if u.identitySent {
 		movedCol = ",\n\t\t           " + identityMovedCol
 	}
+	if u.metadataSent {
+		movedCol += ",\n\t\t           " + milestoneChangedCol
+	}
 	u.query = fmt.Sprintf(
 		`UPDATE context_blocks SET %s
-		 WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived
-		   AND `+notDerivedSQL+`%s
+		 WHERE %s%s
 		 RETURNING id, category, tags, title, content, %s, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
 		           `+untrustedOriginCol+`,
 		           (old.title IS DISTINCT FROM new.title OR old.content IS DISTINCT FROM new.content)%s`,
-		strings.Join(setClauses, ", "), u.idIdx, u.scopeIdx, pinSQL, guardRedactedMetadataSQL(fmt.Sprintf("$%d", u.scopeIdx)), movedCol,
+		strings.Join(setClauses, ", "), u.rowSQL(), bounds.fitsSQL(u.bounded), guardRedactedMetadataSQL(fmt.Sprintf("$%d", u.scopeIdx)), movedCol,
 	)
 	u.args = args
 	if data.Scope != nil {
@@ -2385,16 +2617,20 @@ func runBlockUpdate(ctx context.Context, pool *pgxpool.Pool, b *Block, u blockUp
 		// move into another; one whose key the tenant-delete's key step
 		// removed writes nothing. Taken first, no lock cycle runs through
 		// that step (a booking's foreign key would otherwise take the key's
-		// row after the block's).
-		if err := holdRequestKey(ctx, tx); err != nil {
+		// row after the block's). A key that lost a scope is refused once
+		// the update holds its block's row (refuseLost).
+		lost, err := gateRequestKey(ctx, tx)
+		if err != nil {
 			return err
 		}
 		var held updateHold
 		if scopeMove {
-			var err error
 			if held.targets, held.missed, err = lockSupersedesSource(ctx, tx, u.id, u.moveScopes); err != nil {
 				return err
 			}
+		}
+		if err := u.refuseLost(ctx, tx, lost); err != nil {
+			return err
 		}
 		if ok, err := u.edits.resolve(ctx, tx, u.id, u.args); !ok {
 			return cmp.Or(err, pgxdb.ErrRollback) // a miss writes nothing, as below
@@ -2436,6 +2672,36 @@ func runBlockUpdate(ctx context.Context, pool *pgxpool.Pool, b *Block, u blockUp
 	return true, needsReEmbed, nil
 }
 
+// refuseLost answers ErrRequestKeyGone for an update of a request whose key
+// lost a scope since the authentication (gateRequestKey) when the update's
+// block lies in that scope or moves into it. The block's row is locked for
+// the read, so the scope the update writes into is the one compared; it is
+// the row the update locks first anyway, and on a scope move the lock pass
+// before this holds it already. A block that is not there is refused too: it
+// may have gone with the scope the key lost. Nothing for a key that lost
+// none, the ordinary update.
+func (u blockUpdate) refuseLost(ctx context.Context, tx pgx.Tx, lost lostScopes) error {
+	if len(lost) == 0 {
+		return nil
+	}
+	if u.data.Scope != nil {
+		if err := lost.refuse(*u.data.Scope); err != nil {
+			return err
+		}
+	}
+	var scope string
+	err := tx.QueryRow(ctx,
+		`SELECT scope::text FROM context_blocks WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived FOR NO KEY UPDATE`,
+		u.id, u.writeScopes).Scan(&scope)
+	if pgxdb.AbsentOrMalformed(err) {
+		return ErrRequestKeyGone
+	}
+	if err != nil {
+		return fmt.Errorf("store: update block: scope: %w", err)
+	}
+	return lost.refuse(scope)
+}
+
 // updateHold is what the lock pass of a by-id update holds before its
 // statement: the targets of the block's supersedes links (a scope move), and
 // whether the pass missed the block (lockSupersedesSource).
@@ -2459,7 +2725,7 @@ var errUpdateMiss = errors.New("store: update block: no row")
 // its content-change path). A statement that finds no row answers
 // errUpdateMiss.
 func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held updateHold) (swept int, needsReEmbed bool, err error) {
-	var moved bool
+	var moved, milestone bool
 	dest := []any{
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
@@ -2468,7 +2734,15 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 	if u.identitySent {
 		dest = append(dest, &moved)
 	}
+	if u.metadataSent {
+		dest = append(dest, &milestone)
+	}
 	err = tx.QueryRow(ctx, u.query, u.args...).Scan(dest...)
+	if errors.Is(err, pgx.ErrNoRows) && u.fits(ctx, tx, &err) {
+		// Another writer changed the row between the statement and the
+		// question; held now, it takes the update.
+		err = tx.QueryRow(ctx, u.query, u.args...).Scan(dest...)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, errUpdateMiss
 	}
@@ -2480,6 +2754,9 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 		// statement changed one: it entered a write scope in between,
 		// unlocked (archiveSupersedesSource; issue #284). Run again.
 		return 0, false, errSupersedesSourceChanged
+	}
+	if milestone {
+		return 0, false, ErrIssueMilestone
 	}
 	if moved {
 		if err := guardIdentityMove(ctx, tx, b); err != nil {
@@ -2525,12 +2802,34 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 	return swept, needsReEmbed, nil
 }
 
+// fits asks, for a statement that found no row, whether the row is there and
+// over the request's bounds (issue #569): *err is then their refusal. It
+// answers true when the row, which it holds from here on, fits after all.
+// A row the update may not write — another scope's, archived, a derivative's,
+// one off its pin — is no row here either, and *err stays the miss.
+func (u blockUpdate) fits(ctx context.Context, tx pgx.Tx, err *error) bool {
+	if u.bounds.fitsSQL(u.bounded) == "" {
+		return false
+	}
+	// changedSQL names every argument of the statement, as PostgreSQL asks of
+	// the arguments it is given; it is never NULL.
+	*err = u.bounds.refusal(ctx, tx, u.bounded, u.rowSQL()+` AND (`+u.changedSQL()+`) IS NOT NULL FOR NO KEY UPDATE`, u.args...)
+	return *err == nil
+}
+
 // blockUpdateError is runBlockUpdate's answer to an error of its statement
 // other than a miss: a taken identity and a bound retype are the caller's
 // refusals, anything else a fault.
 func blockUpdateError(err error) error {
+	var bound *BlockBoundError
+	if errors.As(err, &bound) {
+		return err
+	}
 	if refusedKey, ok := blockIdentityViolation(err); ok {
 		return &BlockIdentityTakenError{refusedKey: refusedKey}
+	}
+	if titleOverIndex(err) {
+		return ErrTitleOverCap
 	}
 	if retypeBound(err) {
 		return ErrRetypeBound
@@ -2726,12 +3025,12 @@ func sensitivityCeilingSQL(levelsArg string) string {
 //
 // set is the caller's block-type registry snapshot; it fills
 // BlockPreview.Untrusted per row (V-11). nil ⇒ the field stays absent.
-func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string) ([]BlockPreview, error) {
+func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, opts ...SearchOption) ([]BlockPreview, error) {
 	rows, _, err := searchBlocks(ctx, pool, set, searchParams{
 		Query: query, ReadScopes: readScopes, Category: category, Tags: tags,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster,
-	})
+	}.with(opts))
 	return rows, err
 }
 
@@ -2748,18 +3047,26 @@ func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, q
 // carries every one of them. nil/empty = no filter. SearchBlocks has no such
 // argument; its one caller (the chat ctx_search tool) offers no such field.
 //
+// title (#343) is the exact-title filter: only the blocks with exactly this
+// title. "" = no filter. SearchBlocks has no such argument either.
+//
+// rootSession (#343) is the root-session filter: only the checkpoint blocks of
+// this conversation, by its stored vectors and, for a block that has none,
+// by those the statement computes (searchRootSessionSQL).
+// "" = no filter; CheckRootSession says which types it goes with.
+//
 // sens is the optional sensitivity ceiling. nil is the statement this
 // function ran before the feature, argument for argument — the unfiltered
 // route is untouched. Set, the ceiling and the scope floor are bind parameters
 // of the SAME statement, so the page (its `limit`, its keyset `after`, its
 // probe row) is decided by the database.
-func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling) (rows []BlockPreview, more bool, err error) {
+func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category, title, rootSession string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling, opts ...SearchOption) (rows []BlockPreview, more bool, err error) {
 	return searchBlocks(ctx, pool, set, searchParams{
-		Query: query, ReadScopes: readScopes, Category: category, Tags: tags, TagsAll: tagsAll,
+		Query: query, ReadScopes: readScopes, Category: category, Title: title, RootSession: rootSession, Tags: tags, TagsAll: tagsAll,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster, ProbeNext: true,
 		Sensitivity: sens,
-	})
+	}.with(opts))
 }
 
 // searchBlocks runs one search statement; see SearchBlocksPage for `more`.
@@ -2767,11 +3074,22 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 	if err := RequireScopes(p.ReadScopes); err != nil { // T07 fail-closed (design/01 §5.4)
 		return nil, false, err
 	}
+	if p.RootSession != "" { // #343: the blocks of one session, by a statement of its own
+		return searchRootSession(ctx, pool, set, p)
+	}
+	// A full-text search over never-ranked types reads a block titled exactly
+	// like its text first (#343); without one it goes on below as before.
+	if p.Title == "" {
+		if rows, found, err := searchTitleFirst(ctx, pool, set, p); err != nil || found {
+			return rows, false, err
+		}
+	}
 	sql, args, customPlan, err := searchStatement(ctx, pool, p) // issue #237: the browse walk while its index stands
 	if err != nil {
 		return nil, false, err
 	}
-	if customPlan {
+	ranked := searchRanksOverIndexes(p)
+	if customPlan || ranked {
 		// searchBlocksSQL's statement under a sensitivity ceiling, planned
 		// with its parameters on every execution (CustomPlanMode): which way
 		// into the table is cheap depends on the levels the ceiling admits
@@ -2780,9 +3098,19 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 		// first page (search_sensitivity_ceiling_cost_integration_test.go).
 		// The ceiling's walks (ceilingWalk) read one range per arm whatever
 		// the parameters are and are sent as every other statement.
+		// The full-text search over the ranked types is planned so as well:
+		// its way depends on the word and on the scopes (searchRankedPlan).
 		args = append([]any{CustomPlanMode(pool)}, args...)
 	}
-	rows, err := runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
+	var rows []BlockPreview
+	switch {
+	case p.Title != "":
+		rows, err = runSearchTitle(ctx, pool, set, sql, args, p.Compact)
+	case ranked:
+		rows, err = runSearchRanked(ctx, pool, set, sql, args, p)
+	default:
+		rows, err = runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -2801,6 +3129,8 @@ type searchParams struct {
 	Query           string
 	ReadScopes      []string
 	Category        string
+	Title           string // #343: only the blocks with exactly this title (searchTitleSQL); empty = no filter
+	RootSession     string // #343: only the checkpoint blocks of this root session (searchRootSessionSQL); empty = no filter
 	Tags            []string
 	TagsAll         []string // #219: rows that carry every one of these tags; empty = no filter
 	Limit           int
@@ -2816,6 +3146,26 @@ type searchParams struct {
 	// ProbeNext asks the browse path for one row past the page
 	// (SearchBlocksPage). Inert on the full-text path.
 	ProbeNext bool
+	// WorkMemMaxKB is SearchWorkMemMax; nil = no bound.
+	WorkMemMaxKB *int64
+}
+
+// SearchOption is a setting of a search that is no filter: it changes how the
+// rows are read and never which.
+type SearchOption func(*searchParams)
+
+// SearchWorkMemMax bounds how far a full-text search over the ranked types
+// raises work_mem over the server's value (search.work_mem_max,
+// searchRankedPlan), in kB: 0 never raises it, nil sets no bound.
+func SearchWorkMemMax(kB *int64) SearchOption {
+	return func(p *searchParams) { p.WorkMemMaxKB = kB }
+}
+
+func (p searchParams) with(opts []SearchOption) searchParams {
+	for _, opt := range opts {
+		opt(&p)
+	}
+	return p
 }
 
 // searchBlocksSQL composes the browse/FTS statement and its arguments. Pure —
@@ -2846,11 +3196,16 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 	argIdx := 2
 
 	hasQuery := query != ""
+	ranked := hasQuery && impliesHardFTSDeny(types, typesExclude)
 	if hasQuery {
-		whereClauses = append(whereClauses, fmt.Sprintf(
-			`(ts_de @@ plainto_tsquery('german', $%d) OR ts_en @@ plainto_tsquery('english', $%d))`,
-			argIdx, argIdx,
-		))
+		if ranked {
+			whereClauses = append(whereClauses, rankedFullTextSQL(argIdx))
+		} else {
+			whereClauses = append(whereClauses, fmt.Sprintf(
+				`(ts_de @@ plainto_tsquery('german', $%d) OR ts_en @@ plainto_tsquery('english', $%d))`,
+				argIdx, argIdx,
+			))
+		}
 		args = append(args, query)
 		argIdx++
 		// C2-2 / OPS-W1 review A2: the two FTS GIN indexes are PARTIAL since
@@ -2865,7 +3220,8 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 		// Scan) against 1 432.
 		//
 		// So when the caller's own opt-in already implies the index predicate,
-		// the statement DECLARES it as constant text. Redundant by construction
+		// the statement DECLARES it as constant text, beside each of the two
+		// text conditions (rankedFullTextSQL). Redundant by construction
 		// — it never removes a row the type filter would have kept
 		// (impliesHardFTSDeny, partial_fts_optin.go) — and it consumes no
 		// $-index, so the FTS ORDER BY at $2 and the grant array stay in place.
@@ -2873,9 +3229,6 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 		// Scan the review measured (721 → 8 304): deny-listed blocks stay
 		// browseable (the D5 asymmetry above), and whether that trade holds at
 		// corpus scale is a D-01/D-05 decision, not a statement detail.
-		if impliesHardFTSDeny(types, typesExclude) {
-			whereClauses = append(whereClauses, hardFTSDenyConjunct)
-		}
 	}
 
 	if category != "" {
@@ -2902,13 +3255,23 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 	// 035-line partial index (WHERE type_name != 'knowledge') covers
 	// non-knowledge filter values by predicate implication; the unfiltered
 	// default view stays the knowledge-dominated browse path.
+	// A full-text search over the ranked types must not imply a predicate by
+	// its list (rankedTypesSQL).
 	if len(types) > 0 {
-		whereClauses = append(whereClauses, fmt.Sprintf("type_name = ANY($%d::text[])", argIdx))
+		only := "type_name = ANY($%d::text[])"
+		if ranked {
+			only = rankedTypesSQL
+		}
+		whereClauses = append(whereClauses, fmt.Sprintf(only, argIdx))
 		args = append(args, types)
 		argIdx++
 	}
 	if len(typesExclude) > 0 {
-		whereClauses = append(whereClauses, fmt.Sprintf("NOT (type_name = ANY($%d::text[]))", argIdx))
+		exclude := "NOT (type_name = ANY($%d::text[]))"
+		if ranked {
+			exclude = rankedExcludeSQL
+		}
+		whereClauses = append(whereClauses, fmt.Sprintf(exclude, argIdx))
 		args = append(args, typesExclude)
 		argIdx++
 	}
@@ -3060,8 +3423,8 @@ const (
 // runSearchBlocks executes a statement built by searchBlocksSQL and scans it
 // into the preview rows. Split from the builder purely so the builder stays
 // pure; the scan shape is unchanged.
-func runSearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, sql string, args []any, compact bool) ([]BlockPreview, error) {
-	rows, err := pool.Query(ctx, sql, args...)
+func runSearchBlocks(ctx context.Context, db pgxdb.Querier, set *blocktype.Set, sql string, args []any, compact bool) ([]BlockPreview, error) {
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: search blocks: %w", err)
 	}
@@ -3272,8 +3635,8 @@ func GetStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string) (*St
 const ListMetaMaxRows = 10000
 
 // ListMetaCursor is a position in the list-meta order (category, title,
-// scope): the last row of the previous page. (category, title, scope) is
-// unique among the non-archived rows (uq_context_category_title_scope), so
+// scope, each by its bytes): the last row of the previous page. (category,
+// title, scope) is unique among the non-archived rows (blockIdentityIndex), so
 // the order is total and a page boundary skips or repeats no row. The cursor
 // is a position only — any three strings are one — and carries no filter or
 // scope: each page applies the read scopes and type filters of its own
@@ -3326,29 +3689,45 @@ func listMeta(ctx context.Context, pool *pgxpool.Pool, readScopes []string, type
 
 // listMetaSQL composes ListMeta's statement: the page plus one probe row.
 // Pure, like searchBlocksSQL, so a cost gate can EXPLAIN the statement
-// production runs. scope is the tie-break that makes the order total; before
-// #212 rows of one (category, title) in two scopes came in no defined order.
+// production runs. The order is that of the bytes, scope as the tie-break that
+// makes it total: the same pages on every database, and the order in which
+// blockIdentityIndex holds the blocks of a scope. Each read scope is one range
+// of that index from the cursor on, at most a page of it, and the index answers
+// alone (it carries the type and the id); the rows of the page are read by
+// their ids. So a page costs the read scopes' ranges and never a block of
+// another scope, however many lie between two of the reader's. The scope is
+// stated as a range for the reason statsSQL gives.
 func listMetaSQL(readScopes []string, types []string, typesExclude []string, after *ListMetaCursor, page int) (string, []any) {
-	q := `SELECT id, title, category, tags, scope, type_name, lifecycle_state, type_source, updated_at
-		 FROM context_blocks
-		 WHERE scope = ANY($1::text[]) AND NOT is_archived`
 	args := []any{readScopes}
+	arm := ""
 	if len(types) > 0 {
 		args = append(args, types)
-		q += fmt.Sprintf(` AND type_name = ANY($%d::text[])`, len(args))
+		arm += fmt.Sprintf(` AND type_name = ANY($%d::text[])`, len(args))
 	}
 	if len(typesExclude) > 0 {
 		args = append(args, typesExclude)
-		q += fmt.Sprintf(` AND NOT (type_name = ANY($%d::text[]))`, len(args))
+		arm += fmt.Sprintf(` AND NOT (type_name = ANY($%d::text[]))`, len(args))
 	}
 	if after != nil && (after.Category != "" || after.Title != "" || after.Scope != "") {
 		args = append(args, after.Category, after.Title, after.Scope)
-		q += fmt.Sprintf(` AND (category, title, scope) > ($%d, $%d, $%d)`, len(args)-2, len(args)-1, len(args))
+		c, t, sc := len(args)-2, len(args)-1, len(args)
+		arm += fmt.Sprintf(` AND (category COLLATE "C", title COLLATE "C") >= ($%d, $%d)
+			      AND (s.scope COLLATE "C" > $%d OR (category COLLATE "C", title COLLATE "C") <> ($%d, $%d))`, c, t, sc, c, t)
 	}
 	// The limit stays a literal, as it was: a bind parameter would leave a
 	// generic plan to guess the row count. page is the caller's int, never
 	// request input.
-	q += fmt.Sprintf(` ORDER BY category, title, scope LIMIT %d`, page+1)
+	q := fmt.Sprintf(`SELECT b.id, b.title, b.category, b.tags, b.scope, b.type_name, b.lifecycle_state, b.type_source, b.updated_at
+		 FROM (SELECT x.id FROM (SELECT DISTINCT unnest($1::text[]) AS scope) s
+			CROSS JOIN LATERAL (
+			    SELECT id, category, title, scope FROM context_blocks
+			     WHERE scope >= s.scope AND scope <= s.scope AND NOT is_archived%[1]s
+			     ORDER BY scope, category COLLATE "C", title COLLATE "C"
+			     LIMIT %[2]d) x
+			ORDER BY x.category COLLATE "C", x.title COLLATE "C", x.scope COLLATE "C"
+			LIMIT %[2]d) p
+		 JOIN context_blocks b ON b.id = p.id
+		 ORDER BY b.category COLLATE "C", b.title COLLATE "C", b.scope COLLATE "C"`, arm, page+1)
 	return q, args
 }
 
@@ -3397,7 +3776,9 @@ const ActionBlobWrite = "blob-write"
 // blobID may be empty. A blob write books its row BEFORE the upsert runs, as
 // an INTENT: the expensive work must cost budget even when it ends in a
 // constraint violation, and the id it would carry is not known yet. The caller
-// fills it in afterwards via AttributeAccessBlob, addressing the returned id.
+// fills it in afterwards via AttributeAccessBlob, addressing the returned id, or
+// takes the row back (TakeBackAccess) when the write ends with nothing stored
+// for a cause that is not the request's.
 //
 // principal_id is derived from the acting key in SQL exactly as in LogAccess.
 func LogAccessRef(ctx context.Context, pool *pgxpool.Pool, apiKeyID, blobID, action string) (string, error) {
@@ -3406,17 +3787,30 @@ func LogAccessRef(ctx context.Context, pool *pgxpool.Pool, apiKeyID, blobID, act
 		blob = &blobID
 	}
 	var logID string
-	err := pool.QueryRow(ctx,
-		`INSERT INTO context_access_log (api_key_id, blob_id, action, metadata, principal_id)
-		 VALUES ($1::uuid, $2::uuid, $3, '{}'::jsonb,
-		         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))
-		 RETURNING id::text`,
-		apiKeyID, blob, action,
-	).Scan(&logID)
+	// In a bracket, so that a request that ends in the commit learns the id of
+	// the row (pgxdb.WithAwaitedCommit): without it nobody can take it back.
+	err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`INSERT INTO context_access_log (api_key_id, blob_id, action, metadata, principal_id)
+			 VALUES ($1::uuid, $2::uuid, $3, '{}'::jsonb,
+			         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))
+			 RETURNING id::text`,
+			apiKeyID, blob, action,
+		).Scan(&logID)
+	})
 	if err != nil {
 		return "", fmt.Errorf("store: log access ref: %w", requestKeyGoneOr(err))
 	}
 	return logID, nil
+}
+
+// TakeBackAccess removes an intent booked by LogAccessRef whose write ended with
+// nothing stored. By primary key, like the attribution.
+func TakeBackAccess(ctx context.Context, pool *pgxpool.Pool, logID string) error {
+	if _, err := pool.Exec(ctx, `DELETE FROM context_access_log WHERE id = $1::uuid`, logID); err != nil {
+		return fmt.Errorf("store: take back access: %w", err)
+	}
+	return nil
 }
 
 // AttributeAccessBlob attaches a blob id to an access log row booked earlier by
@@ -3618,12 +4012,12 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 	// The exhausted and the waiting blocks are needs_review: the statement
 	// reads the waiting blocks of the read scopes (idx_guard_status), not the
 	// store — under guard.verdict=llm the queue the verdict pass works off.
-	// Waiting reads the flag, the attempts and a person's resolution only
+	// Waiting reads the flag, the attempts and what is left to a person only
 	// (GuardStats.VerdictWaiting), not the rest of the pick's predicate.
 	if err := pool.QueryRow(ctx, `SELECT
 			count(*) FILTER (WHERE `+GuardVerdictExhaustedSQL("metadata")+`)::int,
 			count(*) FILTER (WHERE NOT (`+GuardVerdictExhaustedSQL("metadata")+`)
-			                   AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution'))::int
+			                   AND NOT `+GuardVerdictPersonSQL("metadata")+`)::int
 		  FROM context_blocks
 		WHERE guard_status = 'needs_review' AND NOT is_archived AND scope = ANY($1::text[])`, readScopes).
 		Scan(&gs.VerdictExhausted, &gs.VerdictWaiting); err != nil {
@@ -3692,7 +4086,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 	} else if err = pool.QueryRow(ctx, query, id, writeScopes).Scan(dest...); errors.Is(err, pgx.ErrNoRows) {
 		// Not a live block: 'keep' on a block the guard's LLM verdict
 		// archived brings it back (keepVerdictArchive) — a person's
-		// correction of the verdict, which the verdict never revisits.
+		// correction of the verdict, after which the guard never archives it.
 		found, err = keepVerdictArchive(ctx, pool, id, writeScopes, dest...)
 	} else if err != nil {
 		err = fmt.Errorf("store: guard resolve: %w", err)
@@ -3715,10 +4109,10 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 var ErrGuardKeepTwin = errors.New("store: guard resolve keep: a live block holds the archived block's category and title")
 
 // keepVerdictArchive is 'keep' for a block the guard's LLM verdict archived
-// (guard_status archived_verdict, guard.ApplyVerdict): the
-// block is live again, active, with the person's trace (guard_resolution keep)
-// that the verdict pass never overrides. Its supersedes links count again, so
-// their targets are reconciled — in the lock order of a declaration: the
+// (guard_status archived_verdict, guard.ApplyVerdict): the block is live
+// again, active, with the person's trace (guard_resolution keep), by which the
+// guard never archives it again (issue #481). Its supersedes links count again,
+// so their targets are reconciled — in the lock order of a declaration: the
 // scope's supersedes lock exclusive first, then the block and its targets in
 // id order, then the statement and the reconcile. A cosine archive or a
 // person's (archived_dup) is not brought back here: found=false as before.
@@ -3769,6 +4163,9 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 		}
 		if pgxdb.UniqueViolation(err) {
 			return ErrGuardKeepTwin
+		}
+		if titleOverIndex(err) {
+			return ErrTitleOverCap
 		}
 		if err != nil {
 			return err
@@ -4063,7 +4460,11 @@ func GuardResolveBatch(ctx context.Context, pool *pgxpool.Pool, ids []string, re
 		return nil, nil, err
 	}
 	if !archive {
-		resolved, skipped = keepVerdictArchives(ctx, pool, resolved, skipped, writeScopes)
+		// The list is committed: the blocks after it are not left out for a
+		// client that has gone, whose call would have ended half done.
+		kctx, stop := pgxdb.Outlive(ctx, followUp)
+		defer stop()
+		resolved, skipped = keepVerdictArchives(kctx, pool, resolved, skipped, writeScopes)
 	}
 	return resolved, skipped, nil
 }
@@ -4073,10 +4474,16 @@ func GuardResolveBatch(ctx context.Context, pool *pgxpool.Pool, ids []string, re
 // (keepVerdictArchive, one transaction per block — each is independent), so a
 // tenant can take back a whole page of the guard list's archived_dup view at
 // once (review M2 of #635). A live twin keeps the id skipped as
-// "live_twin"; an error keeps it skipped as before, logged.
+// "live_twin"; an error keeps it skipped as before, logged. Once ctx is over
+// the ids left stay skipped, in one line.
 func keepVerdictArchives(ctx context.Context, pool *pgxpool.Pool, resolved []Block, skipped []GuardSkip, writeScopes []string) ([]Block, []GuardSkip) {
 	kept := skipped[:0:0]
-	for _, sk := range skipped {
+	for i, sk := range skipped {
+		if err := ctx.Err(); err != nil {
+			slog.Warn("store: guard resolve batch: keep of verdict archives given up", "ids_left", len(skipped)-i, "error", err)
+			kept = append(kept, skipped[i:]...)
+			break
+		}
 		if sk.Reason != "already_archived" {
 			kept = append(kept, sk)
 			continue

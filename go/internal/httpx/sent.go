@@ -31,6 +31,25 @@ type SentRequest struct {
 	Method string
 	Target string
 	Header [][2]string
+	// HeadCut: the client returned before net/http had written the head in
+	// full — a backend that answered before it read the request, or a
+	// connection that died under the write —, so Header lacks the fields
+	// after the last one it holds (#698 point 22). HTTP/1.1 only: over HTTP/2
+	// every field is reported before the frame that carries them is written.
+	HeadCut bool
+	// Answer is what the backend answered this request with when that answer
+	// is not the attempt's own: the redirect the client followed to the next
+	// request (or refused to follow, for an attempt that failed on it). nil
+	// for the request the attempt's answer belongs to, and for one without
+	// an answer (#698 point 23).
+	Answer *HopAnswer
+}
+
+// HopAnswer is the status and every header (responseHeaders) of a redirect
+// the client followed. Its body is read by nobody: the client closes it.
+type HopAnswer struct {
+	Status int
+	Header [][2]string
 }
 
 // sentLog collects the requests one attempt writes. The trace hooks run on
@@ -38,22 +57,37 @@ type SentRequest struct {
 // writer), the request boundaries on the caller's: everything is under mu,
 // and take ends the log when the client returned — a hook that fires after
 // it (a backend that answers before it read the request, and a write loop
-// that lags behind that answer) changes nothing that was handed on.
+// that lags behind that answer) changes nothing that was handed on, and the
+// entry it would have filled says so (SentRequest.HeadCut).
 type sentLog struct {
 	mu    sync.Mutex
-	reqs  []SentRequest
+	reqs  []*sentEntry
 	taken bool
 }
 
-// begin opens the entry of one request the client hands to its transport:
-// the first one, and each hop of a followed redirect.
-func (l *sentLog) begin(method, target string) {
+// sentEntry is one request of the log; whole once its head was written.
+type sentEntry struct {
+	SentRequest
+	whole bool
+}
+
+// sentHop is one request the client hands to its transport: the first one,
+// and each hop of a followed redirect. Each has a trace of its own, so a
+// field the write loop reports late lands on the request it belongs to.
+type sentHop struct {
+	log *sentLog
+	cur *sentEntry // the hop's last write, under log.mu
+}
+
+// begin opens the entry of one request the client hands to its transport.
+func (l *sentLog) begin(method, target string) *sentHop {
+	h := &sentHop{log: l, cur: &sentEntry{SentRequest: SentRequest{Method: method, Target: target}}}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.taken {
-		return
+	if !l.taken {
+		l.reqs = append(l.reqs, h.cur)
 	}
-	l.reqs = append(l.reqs, SentRequest{Method: method, Target: target})
+	return h
 }
 
 // field appends one written header field. The first field of a request on
@@ -61,41 +95,62 @@ func (l *sentLog) begin(method, target string) {
 // while the open entry already holds fields is the same request written
 // again on another connection (the transport's own retry of a request on a
 // reused connection that died), and gets an entry of its own.
-func (l *sentLog) field(name string, values []string) {
+func (h *sentHop) field(name string, values []string) {
+	l := h.log
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.taken {
 		return
 	}
-	if len(l.reqs) == 0 {
-		l.reqs = append(l.reqs, SentRequest{})
-	}
-	cur := &l.reqs[len(l.reqs)-1]
-	if (name == "Host" || name == ":authority") && len(cur.Header) > 0 {
-		l.reqs = append(l.reqs, SentRequest{Method: cur.Method, Target: cur.Target})
-		cur = &l.reqs[len(l.reqs)-1]
+	if (name == "Host" || name == ":authority") && len(h.cur.Header) > 0 {
+		h.cur = &sentEntry{SentRequest: SentRequest{Method: h.cur.Method, Target: h.cur.Target}}
+		l.reqs = append(l.reqs, h.cur)
 	}
 	for _, v := range values {
-		cur.Header = append(cur.Header, [2]string{name, v})
+		h.cur.Header = append(h.cur.Header, [2]string{name, v})
+	}
+}
+
+// headWritten marks the hop's last write as written in full.
+func (h *sentHop) headWritten() {
+	h.log.mu.Lock()
+	defer h.log.mu.Unlock()
+	if !h.log.taken {
+		h.cur.whole = true
+	}
+}
+
+// answered keeps the redirect the hop's request was answered with.
+func (h *sentHop) answered(status int, header [][2]string) {
+	h.log.mu.Lock()
+	defer h.log.mu.Unlock()
+	if !h.log.taken {
+		h.cur.Answer = &HopAnswer{Status: status, Header: header}
 	}
 }
 
 // take ends the log and returns the requests that wrote at least one header
 // field (a request whose connection never came wrote nothing), each HTTP/2
-// list in its fixed order (SentRequest).
-func (l *sentLog) take() []SentRequest {
+// list in its fixed order (SentRequest). answered: the client returned an
+// answer, which is the last request's and the attempt's own.
+func (l *sentLog) take(answered bool) []SentRequest {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.taken = true
+	if n := len(l.reqs); answered && n > 0 {
+		l.reqs[n-1].Answer = nil
+	}
 	var out []SentRequest
 	for _, r := range l.reqs {
 		if len(r.Header) == 0 {
 			continue
 		}
 		if strings.HasPrefix(r.Header[0][0], ":") {
-			sortHTTP2Fields(r.Header)
+			sortHTTP2Fields(r.Header) // HTTP/2: the list is whole, whether or not its frame is
+		} else {
+			r.HeadCut = !r.whole
 		}
-		out = append(out, r)
+		out = append(out, r.SentRequest)
 	}
 	l.reqs = nil
 	return out
@@ -119,18 +174,11 @@ func sortHTTP2Fields(h [][2]string) {
 	})
 }
 
-// request returns req carrying the log's trace in its context; the trace is
-// composed with one the caller put there (httptrace.WithClientTrace).
-func (l *sentLog) request(req *http.Request) *http.Request {
-	return req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-		WroteHeaderField: l.field,
-	}))
-}
-
 // client returns a copy of c whose transport opens an entry for every
 // request it is handed: the client calls it once per hop, so a followed
-// redirect's request gets its method and target. The copy shares c's
-// transport, its pools and its redirect rule.
+// redirect's request gets its method and target, its own header fields and
+// the redirect's answer. The copy shares c's transport, its pools and its
+// redirect rule.
 func (l *sentLog) client(c *http.Client) *http.Client {
 	cc := *c
 	rt := c.Transport
@@ -146,7 +194,16 @@ type sentLogTransport struct {
 	log *sentLog
 }
 
+// RoundTrip hands r on with the hop's trace in its context, composed with
+// one the caller put there (httptrace.WithClientTrace).
 func (t sentLogTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	t.log.begin(r.Method, r.URL.RequestURI())
-	return t.rt.RoundTrip(r)
+	h := t.log.begin(r.Method, r.URL.RequestURI())
+	resp, err := t.rt.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+		WroteHeaderField: h.field,
+		WroteHeaders:     h.headWritten,
+	})))
+	if err == nil && resp.StatusCode/100 == 3 {
+		h.answered(resp.StatusCode, responseHeaders(resp.Header))
+	}
+	return resp, err
 }

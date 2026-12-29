@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // The model POST census of the call archive (issue #677). The archive taps
@@ -45,7 +47,7 @@ func TestModelPostsGoThroughTheTap(t *testing.T) {
 	fset := token.NewFileSet()
 	posts := map[string]int{}
 	taps := map[string]int{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -170,7 +172,7 @@ func TestDoRetryOnceCallersNameAWire(t *testing.T) {
 	root := moduleRoot(t)
 	used := map[string][]string{}
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

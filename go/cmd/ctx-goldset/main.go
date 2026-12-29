@@ -264,14 +264,18 @@ func defaultGoldDir() string {
 }
 
 func (c *common) open(ctx context.Context) (*goldset.DB, error) {
-	dsn := c.dsn
-	if dsn == "" {
-		var err error
-		if dsn, err = dsnFromProcessEnv(); err != nil {
-			return nil, err
-		}
+	dsn, err := c.dsnOrEnv()
+	if err != nil {
+		return nil, err
 	}
 	return goldset.Open(ctx, dsn)
+}
+
+func (c *common) dsnOrEnv() (string, error) {
+	if c.dsn != "" {
+		return c.dsn, nil
+	}
+	return dsnFromProcessEnv()
 }
 
 // dsnFromProcessEnv builds the read-only DSN from the CONTEXT_DB_* process

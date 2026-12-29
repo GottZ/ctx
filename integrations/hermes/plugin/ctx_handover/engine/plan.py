@@ -80,6 +80,7 @@ from .model import (
     EnvFacts,
     FinalPlan,
     GitInfo,
+    Hello,
     Include,
     ItemKind,
     ItemRole,
@@ -97,11 +98,12 @@ from .model import (
 from .paths import PlatformRules, check_rel, under_any
 from .policy import (
     PolicyConfig,
+    SourceCheckCache,
     Verdict,
     check_extra,
+    check_session_file,
     check_source_file,
     is_denied_name,
-    is_hermes_protected,
 )
 
 # ---------------------------------------------------------------------------------------------------------
@@ -299,6 +301,7 @@ class _Builder:
         self.home = _real(str(cfg.home))
         own = [str(p) for p in (cfg.hermes_home, cfg.hermes_root) if p is not None and str(p) != ""]
         self.homes = collector.HomeRule.for_host(str(cfg.home), cfg, own_hermes=own, real=_real)
+        self.session_files = SourceCheckCache()  # one plan, one look at the credential files
 
     # -- bookkeeping -------------------------------------------------------------------------------------
     def refuse(self, path: str, why: str) -> None:
@@ -460,19 +463,15 @@ class _Builder:
         if rejected is not None:  # refused by the session-file discovery (W040): named, never an item
             self.deny(d, _WHY_BY_REASON.get(rejected, "hermes"))
             return
-        kind = d.hermes_kind
-        p = Path(d.path)
+        verdict = check_session_file(Path(d.path), d.hermes_kind or "", self.cfg, cache=self.session_files)
         try:
-            st = os.lstat(p)
+            d.size = os.lstat(d.path).st_size
         except OSError:
-            self.deny(d, "missing")
-            return
-        if kind is None or is_hermes_protected(p, self.cfg, session_file_kind=kind) or not stat.S_ISREG(st.st_mode):
-            self.deny(d, "hermes")
-            return
-        d.size = st.st_size
-        if st.st_size > self.cfg.max_hermes_file_bytes:
+            verdict = Verdict(False, "missing")
+        if verdict.reason == "size":
             self.over_limit(d)
+        elif not verdict.allowed:
+            self.deny(d, _why(verdict))
 
     # -- merges ------------------------------------------------------------------------------------------
     def suggested_path(self, raw: object, origin: Origin, reason: str, *, explicit: bool = False) -> _Draft | None:
@@ -1558,11 +1557,31 @@ PRESEND_KEYS = (
     "context_unknown",
     "include_refused",
     "include_refused_more",
+    "older_plugin",
 )
 """The keys of ``presend_summary`` the surfaces read (W125, R30 ``workspace_excluded``, R32 ``context_over``, R36
 ``workspace``, M37 ``outside_items``/``outside_more``, H15 ``repos_left``/``repos_left_more``, M12
-``context_unknown``, L3-F24 ``include_refused``/``include_refused_more``); ``item_list``, ``items`` and
-``extras_outside_workspace`` come on top."""
+``context_unknown``, L3-F24 ``include_refused``/``include_refused_more``, ``older_plugin``); ``item_list``, ``items``
+and ``extras_outside_workspace`` come on top."""
+
+
+KEEPS_WHAT_IS_NOT_SENT = (0, 1, 9)
+"""The first version that says what it still has and did not send, and that keeps, as the receiver, what it is not told
+was deleted (CHANGELOG 0.1.9)."""
+
+
+def older_plugin(final: FinalPlan, hellos: Iterable[Hello | None]) -> dict | None:
+    """``{"name", "version"}`` of a machine whose plugin is older than that, when a folder travels, or a proposed one
+    that the answer can take along; else None."""
+    folders = {ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR}
+    if not any(i.kind in folders and i.include is not Include.NO for i in final.plan.items):
+        return None
+    for hello in hellos:
+        version = _clean(hello.plugin_version, 32) if hello is not None else ""
+        numbers = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+        if numbers and tuple(int(n) for n in numbers.groups()) < KEEPS_WHAT_IS_NOT_SENT:
+            return {"name": _clean(hello.name, 64), "version": version}
+    return None
 
 
 def include_refused(final: FinalPlan, include: Iterable[str], limit: int = PRESEND_PATHS_MAX) -> tuple[list[dict], int]:
@@ -1593,6 +1612,7 @@ def presend_summary(
     target_facts: EnvFacts | None = None,
     source_facts: EnvFacts | None = None,
     include: Iterable[str] = (),
+    hellos: Iterable[Hello | None] = (),
 ) -> dict:
     """The summary every first progress message carries (DESIGN §8.7, SEC 5.8, W125), keyed as the surfaces read
     it (``PRESEND_KEYS``; ``include`` additive — the job's local ``--include`` and ``--include-secret`` paths):
@@ -1621,7 +1641,9 @@ def presend_summary(
       window is unknown (no ``context_length`` there), so R32 cannot be checked; None when the window is known or
       no target is known yet;
     * ``include_refused``/``include_refused_more`` (L3-F24): the paths of ``include`` the plan refused, ``{"path",
-      "why"}`` (``include_refused``: at most ``PRESEND_PATHS_MAX``), and how many more — empty without ``include``.
+      "why"}`` (``include_refused``: at most ``PRESEND_PATHS_MAX``), and how many more — empty without ``include``;
+    * ``older_plugin``: ``{"name", "version"}`` when one of the two machines (``hellos``) has a plugin that can delete
+      files in a folder the project goes back to (``older_plugin``), else None.
 
     ``items`` and ``extras_outside_workspace`` are the layer-1 names of ``items_count`` and ``outside_workspace``,
     kept with the same values for readers that have not moved yet."""
@@ -1656,6 +1678,7 @@ def presend_summary(
         "context_unknown": context_unknown(final, target_facts=target_facts, source_facts=source_facts),
         "include_refused": refused,
         "include_refused_more": refused_more,
+        "older_plugin": older_plugin(final, hellos),
         "item_list": [
             {"item_id": i.item_id, "kind": i.kind.value, "path": i.source_path, "size": i.size_estimate}
             for i in included

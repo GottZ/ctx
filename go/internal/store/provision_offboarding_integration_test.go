@@ -98,8 +98,16 @@ func TestProvisionProjectRefusesATenantWhoseDeleteHasBegun(t *testing.T) {
 			}()
 			waitPruneHeld(t, h, done)
 
-			again, err := store.ProvisionProject(ctx, f.pool, pp)
+			// Bounded: a re-run that waited for the held delete would wait for
+			// the release below.
+			rctx, cancel := context.WithTimeout(ctx, testdb.CommitHoldBound)
+			again, err := store.ProvisionProject(rctx, f.pool, pp)
+			late := rctx.Err() != nil
+			cancel()
 			release()
+			if late {
+				t.Errorf("the re-run did not answer within %s beside the held delete", testdb.CommitHoldBound)
+			}
 			if !errors.Is(err, store.ErrTenantOffboarding) {
 				provisioned, project := false, false
 				if again != nil {
@@ -151,15 +159,15 @@ func TestProvisionProjectReadsTheTenantOfTheProjectItReturns(t *testing.T) {
 	ph := keyStepHold()
 	held, prunePool := pruneHoldPool(t, f.dsn, h), pruneHoldPool(t, f.dsn, ph)
 	release, releasePrune := releaseOnCleanup(t, h), releaseOnCleanup(t, ph)
-	type answer struct {
-		res *store.ProvisionResult
-		err error
-	}
-	answered := make(chan answer, 1)
+	// A re-run that does not answer is cancelled before the pools close: a
+	// pool's Close waits for its connections.
+	rctx, cancelRerun := context.WithCancel(ctx)
+	t.Cleanup(cancelRerun)
+	answered := make(chan provisionAnswer, 1)
 	done := make(chan error, 1)
 	go func() {
-		res, err := store.ProvisionProject(ctx, held, pp)
-		answered <- answer{res, err}
+		res, err := store.ProvisionProject(rctx, held, pp)
+		answered <- provisionAnswer{res, err}
 		done <- err
 	}()
 	waitPruneHeld(t, h, done)
@@ -172,7 +180,7 @@ func TestProvisionProjectReadsTheTenantOfTheProjectItReturns(t *testing.T) {
 	waitPruneHeld(t, ph, pruned)
 
 	release()
-	a := <-answered
+	a := waitProvisionAnswer(t, answered, "its project probe was released")
 	if !errors.Is(a.err, store.ErrTenantOffboarding) {
 		provisioned, project := false, ""
 		if a.res != nil && a.res.Project != nil {
@@ -203,6 +211,19 @@ func (a provisionAnswer) String() string {
 		tenant = a.res.Project.TenantID
 	}
 	return fmt.Sprintf("provisioned=%v tenant=%s", a.res.Provisioned, tenant)
+}
+
+// waitProvisionAnswer receives the re-run's answer, or fails the test when
+// none comes within testdb.CommitHoldBound after what it waited for.
+func waitProvisionAnswer(t *testing.T, answered <-chan provisionAnswer, after string) provisionAnswer {
+	t.Helper()
+	select {
+	case a := <-answered:
+		return a
+	case <-time.After(testdb.CommitHoldBound):
+		t.Fatalf("the re-run did not answer within %s after %s", testdb.CommitHoldBound, after)
+		return provisionAnswer{}
+	}
 }
 
 // provisionBeside runs ProvisionProject on a pool of its own and delivers the
@@ -277,13 +298,8 @@ func TestProvisionProjectWaitsForAnUncommittedMark(t *testing.T) {
 	if err := mark.Commit(ctx); err != nil {
 		t.Fatalf("commit mark: %v", err)
 	}
-	select {
-	case a := <-answered:
-		if !errors.Is(a.err, store.ErrTenantOffboarding) {
-			t.Errorf("re-run after the mark committed: %s, want ErrTenantOffboarding", a)
-		}
-	case <-time.After(testdb.CommitHoldBound):
-		t.Fatal("the re-run did not answer after the mark committed")
+	if a := waitProvisionAnswer(t, answered, "the mark committed"); !errors.Is(a.err, store.ErrTenantOffboarding) {
+		t.Errorf("re-run after the mark committed: %s, want ErrTenantOffboarding", a)
 	}
 }
 
@@ -320,12 +336,7 @@ func TestProvisionProjectBesideTheClosingRoundProvisionsAfresh(t *testing.T) {
 	if perr := waitPruneEnd(t, done); perr != nil {
 		t.Errorf("delete: %v", perr)
 	}
-	select {
-	case a := <-answered:
-		if a.err != nil || !a.res.Provisioned || a.res.Tenant.ID == first.Tenant.ID {
-			t.Errorf("re-run beside the last round: %s, want a fresh provision (old tenant %s)", a, first.Tenant.ID)
-		}
-	case <-time.After(testdb.CommitHoldBound):
-		t.Fatal("the re-run did not answer after the last round")
+	if a := waitProvisionAnswer(t, answered, "the last round"); a.err != nil || !a.res.Provisioned || a.res.Tenant.ID == first.Tenant.ID {
+		t.Errorf("re-run beside the last round: %s, want a fresh provision (old tenant %s)", a, first.Tenant.ID)
 	}
 }

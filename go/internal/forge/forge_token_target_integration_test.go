@@ -81,7 +81,7 @@ func TestAForgeTokenIsNotSentToAnotherForge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, dropped, err := store.UpdateProject(ctx, pool, proj.ID, nil, raw)
+		_, dropped, err := store.UpdateProject(ctx, pool, proj.ID, nil, raw, "")
 		if err != nil {
 			t.Fatalf("update project: %v", err)
 		}

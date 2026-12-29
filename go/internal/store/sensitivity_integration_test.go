@@ -163,7 +163,7 @@ func TestSensitivityAudit_Integration(t *testing.T) {
 	})
 
 	t.Run("no-verdict cooldown removes and re-admits", func(t *testing.T) {
-		if err := store.MarkAuditAttempt(ctx, pool, defaultID); err != nil {
+		if err := store.MarkAuditAttempt(ctx, pool, defaultID, blockContentMD5(t, pool, defaultID), blockTitleMD5(t, pool, defaultID)); err != nil {
 			t.Fatalf("mark attempt: %v", err)
 		}
 		sens, source, auditedAt := blockSensState(t, pool, defaultID)

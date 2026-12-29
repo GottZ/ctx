@@ -16,7 +16,6 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -27,6 +26,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/provenance"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // swapStore is a minimal ConfigStore whose generation can be swapped without
@@ -73,7 +73,7 @@ func healthTestPool(embedHost, chatHost, dreamHost string) *backends.Pool {
 			Trust: backends.TrustFull, Roles: []string{backends.RoleEmbed}},
 		{ID: "c", Name: "needle-backend-chat", Host: chatHost, Enabled: true,
 			Model: "needle-chat-model-g14", APIKey: "sk-needle-chat-0123456789abcdefg",
-			Trust: backends.TrustFull, Roles: []string{backends.RoleSynthesis}},
+			Trust: backends.TrustFull, Roles: []string{backends.RoleSynthesis}, NumCtx: 32768},
 		{ID: "d", Name: "needle-backend-dream", Host: dreamHost, Enabled: true,
 			Model: "needle-dream-model-g14", APIKey: "sk-needle-dream-0123456789abcdef",
 			Trust: backends.TrustFull, Roles: []string{backends.RoleDream}},
@@ -112,19 +112,6 @@ func healthNeedles(bp *backends.Pool) []string {
 	return out
 }
 
-// closedPortHost reserves a loopback port and closes it again: connecting
-// fails with an immediate refusal — the deterministic ping-error fixture.
-func closedPortHost(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return "http://" + addr
-}
-
 // assertHealthBody enforces the full shape contract on a raw body: exactly
 // the two fields {status, services}, status from the fixed vocabulary,
 // service keys from the fixed role set, service values only ok|error — and
@@ -142,6 +129,7 @@ func assertHealthBody(t *testing.T, body []byte, needles []string) {
 		BlocktypeRegistry string            `json:"blocktype_registry"`
 		SchemaContract    string            `json:"schema_contract"`
 		SensitivityFloor  string            `json:"sensitivity_floor"`
+		ChatWindow        string            `json:"chat_window"`
 		Version           string            `json:"version"`
 	}
 	if err := dec.Decode(&resp); err != nil {
@@ -174,6 +162,12 @@ func assertHealthBody(t *testing.T, body []byte, needles []string) {
 	case "ok", "unreadable":
 	default:
 		t.Errorf("sensitivity_floor %q outside the fixed vocabulary", resp.SensitivityFloor)
+	}
+	// Issue #708: chat_window is name-free, ok|undeclared.
+	switch resp.ChatWindow {
+	case "ok", "undeclared":
+	default:
+		t.Errorf("chat_window %q outside the fixed vocabulary", resp.ChatWindow)
 	}
 	// FOLGE-X (LOOP Queue 72): version names the build — a release tag, a
 	// module version, a VCS revision or "dev" (provenance.BuildVersion),
@@ -242,7 +236,7 @@ func TestHealthCarriesBuildVersion(t *testing.T) {
 	st := &swapStore{}
 	st.p.Store(healthTestConfig())
 	rec := httptest.NewRecorder()
-	NewHealthHandler(brokenPool(t), st, healthTestPool(closedPortHost(t), closedPortHost(t), closedPortHost(t)), nil).
+	NewHealthHandler(brokenPool(t), st, healthTestPool(testrefused.URL(t), testrefused.URL(t), testrefused.URL(t)), nil).
 		Health(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	var resp struct {
 		Version string `json:"version"`
@@ -304,7 +298,7 @@ func TestHealthShapeInvariant(t *testing.T) {
 	})
 
 	t.Run("backends down", func(t *testing.T) {
-		down := closedPortHost(t)
+		down := testrefused.URL(t)
 		st := &swapStore{}
 		st.p.Store(healthTestConfig())
 

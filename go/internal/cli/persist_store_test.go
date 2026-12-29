@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // persistHookStdin is a SubagentStop payload carrying three marker blocks.
@@ -188,9 +190,7 @@ func TestPersistHookStopsAfterTruncatedKeyWideRejection(t *testing.T) {
 // TestPersistHookUnreachableIsSilent keeps the transport-error branch as it
 // was: nothing printed, no error.
 func TestPersistHookUnreachableIsSilent(t *testing.T) {
-	srv := httptest.NewServer(http.NotFoundHandler())
-	url := srv.URL
-	srv.Close()
+	url := testrefused.URL(t)
 	getClient := func() (*Client, error) {
 		return &Client{BaseURL: url, Key: "test-key", HTTPClient: &http.Client{}}, nil
 	}

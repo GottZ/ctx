@@ -15,6 +15,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/ingest"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // `ctx ingest` reported a refused or failed batch on stderr and still exited
@@ -346,9 +347,7 @@ func TestIngestExitStatusPerFailurePath(t *testing.T) {
 				defer srv.Close()
 				url = srv.URL
 			} else {
-				srv := httptest.NewServer(http.NotFoundHandler())
-				url = srv.URL
-				srv.Close()
+				url = testrefused.URL(t)
 			}
 
 			stderr, err := runIngestCmd(t, url, vault, "--category", "limits")

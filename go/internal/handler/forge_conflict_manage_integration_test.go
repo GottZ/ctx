@@ -56,7 +56,7 @@ func newFCMEnv(t *testing.T) *fcmEnv {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
 	reg := blocktype.NewRegistry()
-	e := &fcmEnv{pool: pool, reg: reg, applier: forge.NewApplier(pool, reg.SnapshotForTenant), slugA: "fcm-a"}
+	e := &fcmEnv{pool: pool, reg: reg, applier: forge.NewApplier(pool, reg.SnapshotForTenant, func() int { return 0 }), slugA: "fcm-a"}
 	e.h = NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil)
 	e.h.SetForgeResolver(forge.NewResolver(pool, reg.SnapshotForTenant))
 

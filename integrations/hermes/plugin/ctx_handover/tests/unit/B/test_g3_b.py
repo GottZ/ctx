@@ -285,9 +285,9 @@ def test_g3b_f10_terminal_output_without_k0_kind_is_named_not_dropped(
 ):
     """Until K0 knows the kind, discovery refuses the file with a reason (``hermes``) instead of failing the whole
     discovery or silently dropping it — the plan and the note name it as not transferred."""
-    import ctx_handover.engine.hermes_files as mod
+    from ctx_handover.engine import policy
 
-    monkeypatch.setattr(mod, "HERMES_FILE_KINDS", tuple(k for k in HERMES_FILE_KINDS if k != hf.TERMINAL_OUTPUT))
+    monkeypatch.setattr(policy, "HERMES_FILE_KINDS", tuple(k for k in HERMES_FILE_KINDS if k != hf.TERMINAL_OUTPUT))
     rejected: list[tuple[str, str]] = []
     found = hf.discover(
         terminal_session["rows"],

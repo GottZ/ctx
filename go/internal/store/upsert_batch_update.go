@@ -99,6 +99,12 @@ func (u *blockUpdate) changedSQL() string {
 	return string(sb)
 }
 
+// rowSQL is the statement's condition on the row it may write: the id within
+// the write scopes, live, not a derivative, at the ExpectUpdatedAt pin.
+func (u *blockUpdate) rowSQL() string {
+	return fmt.Sprintf("id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived\n\t\t   AND ", u.idIdx, u.scopeIdx) + notDerivedSQL + u.pinSQL()
+}
+
 // pinSQL is the ExpectUpdatedAt condition of the statement, "" without a pin.
 func (u *blockUpdate) pinSQL() string {
 	if u.pinIdx == 0 {
@@ -170,7 +176,7 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 			return batchHold{}, fmt.Errorf("store: upsert block batch: compare update target: %w", err)
 		}
 	}
-	h := batchHold{rowID: rowID, hadRow: true, identity: ident, from: ident}
+	h := batchHold{rowID: rowID, identity: ident, from: ident}
 	if u.data.Scope != nil {
 		h.identity.scope = *u.data.Scope
 	}
@@ -201,8 +207,11 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 // at another updated_at (ErrBlockChanged). A live, writable block found in a
 // scope the batch holds came there between the lock and this read — moved
 // twice, the second move into a held scope committing in between (issue
-// #555): the batch runs again too (a scopesToLockError naming no new scope),
-// and finds it where it is.
+// #555): errBackInHeldScope, and the lock pass looks for it once more.
+//
+// The scopesToLockError names the scopes this run held as well: the next run
+// reads the block's scope anew, and would otherwise not lock the one the
+// block has left (issue #369).
 func batchUpdateMiss(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []string) error {
 	var scope string
 	var notDerived bool
@@ -219,12 +228,19 @@ func batchUpdateMiss(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 	case !notDerived:
 		return ErrProvenanceProtected
 	case !slices.Contains(held, scope):
-		return &scopesToLockError{scopes: []string{scope}}
+		return &scopesToLockError{scopes: append([]string{scope}, held...)}
 	case u.data.ExpectUpdatedAt != nil && !updatedAt.Equal(*u.data.ExpectUpdatedAt):
 		return ErrBlockChanged
 	}
-	return &scopesToLockError{}
+	return errBackInHeldScope
 }
+
+// errBackInHeldScope: the lock of an update item missed its block, which is in
+// a scope the batch holds the supersedes lock of all the same. No scope move
+// takes it out of there any more (a move takes the lock of the scope it moves
+// from), so the same statement finds it now (lockBatchItem). Should it miss
+// again, the batch runs again.
+var errBackInHeldScope = fmt.Errorf("%w and is back in a scope the batch holds", errSupersedesSourceChanged)
 
 // writeBatchUpdate writes an update item whose row the lock pass holds,
 // through UpdateBlock's transaction half (execHeld): the edits were resolved

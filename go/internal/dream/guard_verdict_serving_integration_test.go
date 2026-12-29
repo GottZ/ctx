@@ -74,9 +74,7 @@ func gvSeedAt(t *testing.T, pool *pgxpool.Pool, sim float64) {
 	if n := gvRead(t, pool, gvNew); n.status != "needs_review" {
 		t.Fatalf("fixture: N after the batch = %+v, want needs_review", n)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, gvOld); err != nil {
-		t.Fatal(err)
-	}
+	gvKeep(t, pool, gvOld)
 }
 
 func TestGuardVerdictServingModel(t *testing.T) {

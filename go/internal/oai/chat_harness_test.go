@@ -311,6 +311,8 @@ type chatRig struct {
 	// recStage is the recording stage behind the rig's door (issue #571,
 	// withRecordings); nil mounts none.
 	recStage *oai.RecordingStage
+	// stopDaemon ends the lifecycle a test bound the recording stage to.
+	stopDaemon context.CancelFunc
 }
 
 // acceptPeerBinder is the PeerIngress binder of the harnesses whose subject

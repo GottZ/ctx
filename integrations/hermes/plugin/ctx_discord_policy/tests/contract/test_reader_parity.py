@@ -179,31 +179,151 @@ def test_red_two_keys_hermes_keeps_apart_fail_the_copy_the_check_compares(api, t
     assert api.read_config_plain(home) is None
 
 
-def test_red_a_name_only_one_of_hermes_env_readers_reads_is_a_finding(api, tmp_path, monkeypatch):
-    """A profile's ``.env`` as the secret scope reads it and as the loader of a process's environment reads it: two
-    tokenizers on 0.23.2 (executed: ``'DISCORD_BOT_TOKEN'=x`` is the name ``'DISCORD_BOT_TOKEN'`` to the first and
-    ``DISCORD_BOT_TOKEN`` to the second), one from 1.0.4 on. The check takes the findings of both. Red on 4.2.4 where
-    they differ: an operator's entry for the odd name passed the platform's credential."""
-    from agent.secret_scope import load_env_file
-    from hermes_cli.env_loader import _parse_dotenv_file
+# A member profile's .env that names the platform's credential in ways Hermes' readers of the file may take apart: on
+# 0.23.2 the secret scope splits lines itself and the loader of a process's environment is python-dotenv, so each of
+# these but the first is the credential to one of them only (executed); from 1.0.4 on both go through
+# ``hermes_cli.dotenv_parser`` (``env_loader._parse_dotenv_file``, ``profile_env.load_env_file``) and read them alike.
+ENV_DOCUMENTS = {
+    "as Hermes writes it": "DISCORD_BOT_TOKEN=x\n",
+    "a quoted name": "'DISCORD_BOT_TOKEN'=x\n",
+    "a tab after export": "export\tDISCORD_BOT_TOKEN=x\n",
+    "two byte order marks": "\ufeff\ufeffDISCORD_BOT_TOKEN=x\n",
+    "a line inside another name's value": 'NOTE="a\nDISCORD_BOT_TOKEN=x\n"\n',
+}
 
-    from dsp.managed import restricted
 
-    home = tmp_path / "members"
-    home.mkdir()
+def test_red_a_credential_hermes_takes_from_a_members_env_is_a_finding_however_it_reads_the_file(
+        api, hermes, tmp_path, monkeypatch):
+    """What Hermes makes of the profile's ``.env``, asked where it uses the file, not how it splits it: the secret
+    scope of a routed member's turn (``build_profile_secret_scope``) and the environment of a process that runs in the
+    profile (``resolve_home_dotenv``, what ``load_hermes_dotenv`` publishes). A platform's credential in either is a
+    locked finding with every name of the file allowed by the operator, and one Hermes takes from neither is none.
+    So this holds, and is checked, on a Hermes whose two readers part (0.23.2) and on one with a single tokenizer (from
+    1.0.4 on), and also for a later Hermes that parts them again; through 4.2.6 it skipped where they read alike, which
+    the daily run counts as a protection not checked (#765). Red on 4.2.4 where they part: the check read the file as
+    the secret scope does."""
+    from agent.secret_scope import build_profile_secret_scope
+    from hermes_cli.env_loader import resolve_home_dotenv
+
+    from dsp.managed import allowed, restricted
+
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "root"))
-    (home / ".env").write_text("'DISCORD_BOT_TOKEN'=x\n", encoding="utf-8")
-    scope = set(load_env_file(home / ".env"))
-    process = {name for name, value in _parse_dotenv_file(home / ".env") if value is not None}
-    found = {f.path for f in restricted.env_check(home, unlocked=("env:'DISCORD_BOT_TOKEN'",))}
-    if scope == process:
-        assert found == {f"env:{name}" for name in scope} - {"env:'DISCORD_BOT_TOKEN'"}, found
-        pytest.skip(f"this Hermes reads the .env with one tokenizer ({sorted(scope)})")
-    assert "env:DISCORD_BOT_TOKEN" in found, (scope, process, found)
+    monkeypatch.delenv("HERMES_MANAGED_DIR", raising=False)
+    credential = "DISCORD_BOT_TOKEN"
+    seen, wrong = {}, {}
+    for number, (name, text) in enumerate(ENV_DOCUMENTS.items()):
+        home = tmp_path / f"members-{number}"
+        home.mkdir()
+        (home / ".env").write_text(text, encoding="utf-8")
+        turn, process = set(build_profile_secret_scope(home)), set(resolve_home_dotenv(home))
+        entries = tuple(f"env:{n}" for n in sorted(turn | process | {credential}))
+        found = {(f.path, f.kind) for f in restricted.env_check(home, unlocked=entries)}
+        seen[name] = {"turn": credential in turn, "process": credential in process}
+        if found != ({(f"env:{credential}", allowed.LOCKED)} if credential in turn | process else set()):
+            wrong[name] = (sorted(turn), sorted(process), sorted(found))
+    hermes.write_report("env-readers", {"credential_read_by": seen})
+    assert seen["as Hermes writes it"] == {"turn": True, "process": True}, seen      # the case shows something
+    assert not wrong, wrong
 
 
 # Constructs both read alike: the look and the check see what Hermes' reader sees (no finding where Hermes loads the
 # file within the bounds, the same data where the check reads content). Green on 4.2.4 and 4.2.5.
+GATE = "DISCORD_ALLOW_ALL_USERS"
+_NAMES = [GATE, GATE, GATE, "A", "B", "B", "XV", "exportA", "export", f"'{GATE}'", f'"{GATE}"', "'A'", "DISCORD_ALLOW_ANY", "DISCORD_ALLOWED_USERS"]
+_BEFORE = ["", "", "", "export ", "export\t", "  ", "\t", "\u00a0", "\x0c", "\u2028", "export\u00a0", "export export ", "# "]
+_EQUALS = ["=", "=", "=", " = ", "\t=", "=\u00a0", "", ":", "\u00a0="]
+_VALUES = ["${XV}", "${XV}", "${A}", "${B}", "${XV:-no}", "${A:-no}", "${A:-${XV}}", "$XV", "${ XV }", "${exportA}", "true", "", "${env:XV}",
+           "${DISCORD_ALLOW_ANY}", "${export}", "J\u00fcrgen"]
+_AROUND = ["%s", "%s", '"%s"', "'%s'", '"%s', "'%s", '"\n%s"', "'a\n%s'", '"\\"%s"', "%s # c", '"a=\n%s"', '"\nB=%s"', "x\\\n%s", "\x0c%s", "a\u2028%s",
+           "\x00%s", "a\x85%s", '"%s"tail', "%s\x0b", '"%s \n B=1"']
+_ENDS = ["\n", "\n", "\n", "\r\n", "\r", "\n\n", "\u2028", "\x0b", "\x85", " \n", ""]
+_CODES = {"plain": str.encode, "a mark": lambda text: b"\xef\xbb\xbf" + text.encode(), "two marks": lambda text: b"\xef\xbb\xbf" * 2 + text.encode(),
+          "UTF-16": lambda text: text.encode("utf-16"), "UTF-16, the other way": lambda text: b"\xfe\xff" + text.encode("utf-16-be"),
+          "UTF-32": lambda text: text.encode("utf-32"), "Latin-1": lambda text: text.encode("latin-1", "replace"),
+          "UTF-8 and Latin-1": lambda text: text.encode() + b"# \xfc", "a NUL": lambda text: b"\0" + text.encode()}
+
+
+ORDINARY = [line.replace("GATE", "DISCORD_ALLOWED_USERS") for line in (
+    "GATE=1,2", 'GATE="1, 2"', "GATE='1'", "GATE=1 # me", 'GATE="1" # me', "GATE=", "GATE=''", "# GATE=1", "export GATE=1", "GATE = 1", "  GATE=1",
+    "GATE=1\r", "GATE=J\u00fcrgen", "B=1\nGATE=${B}", "GATE=${NOT_SET}", 'A="x\ny"\nGATE=1')]
+
+
+def _dotenvs(rng: random.Random, count: int):
+    """``.env`` files a person could write or a program could save, and many no one would: what they set, and how it is written."""
+    for code in _CODES.values():
+        for text in (f"{GATE}=${{XV}}\n", f"\u00a0{GATE}=${{XV}}\n", f"XV=${{XV:-no}}\n{GATE}=${{XV}}\n", f"{GATE}=${{XV}}\nXV=no\n", f"{GATE}=true"):
+            yield code(text)
+    for _ in range(count):
+        yield rng.choice([str.encode] * 6 + list(_CODES.values()))("".join(
+            rng.choice(_BEFORE) + rng.choice(_NAMES) + rng.choice(_EQUALS) + rng.choice(_AROUND) % rng.choice(_VALUES) + rng.choice(_ENDS)
+            for _ in range(rng.randint(1, 4))))
+
+
+@pytest.mark.parametrize("folder", ["the profile's", "Hermes' own"])
+def test_red_a_dotenv_says_to_the_plugin_what_it_says_to_a_gateway_that_starts(
+        api, hermes, tmp_path, monkeypatch, folder, seed=917, count=1500):
+    """A gateway writes ``.env`` anew where it has to, reads it, and fills ``${NAME}`` in from the lines above or from what its
+    service gives it. Each variable by which that lets somebody in is one the plugin knows of, and what it takes for set is what
+    the gateway will have; or the plugin says that it cannot tell. Red before: a byte order mark, UTF-16, a NUL, a line of a value over
+    several, a name the file sets itself below or by the same line, and one that begins like a gate's. The one in Hermes' own folder
+    fills in what is not set: the environment goes before its lines, and Hermes itself reads its values where it is asked."""
+    from hermes_cli.env_loader import _parse_dotenv_file, _resolve_dotenv_assignments, _sanitize_env_file_if_needed
+
+    varied = ("XV", "A", "B", "exportA", "DISCORD_ALLOW_ANY")
+    for name in (*varied, GATE, "DISCORD_ALLOWED_USERS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("discord: {allow_from: '${B}'}\n", encoding="utf-8")
+    started, own = tmp_path / "started", folder == "Hermes' own"
+    monkeypatch.setattr(api, "project_root", lambda: tmp_path / "hermes")
+    if own:
+        (tmp_path / ".env").write_text("TOKEN=x\n", encoding="utf-8")
+    tally, missed = {"files": 0, "by the environment": 0, "not known": 0}, []
+    for data in _dotenvs(random.Random(seed), count):
+        tally["files"] += 1
+        if not own:
+            (tmp_path / ".env").write_bytes(data)
+        started.write_bytes(data)
+        _sanitize_env_file_if_needed(started)
+        lines = _parse_dotenv_file(started)
+
+        def counts(environment, lines=lines):
+            values = _resolve_dotenv_assignments(lines, environment, override=not own)
+            return {name: " ".join(value.split()) for name, value in values.items() if value and value.strip() and (name == "B" or api.is_gate(name))}
+
+        takes = {name for name in varied if any(counts({name: value}) != counts({}) for value in ("true", "", "x"))}
+        tally["by the environment"] += bool(takes)
+        try:
+            way = api.named_on_the_way(tmp_path, ("B",), [(str(tmp_path / "hermes" / ".env"), data)] if own else [])
+            view = api.views(tmp_path, None, (), False, ("B",), None, way)[-1]
+        except api.HermesUnavailable:
+            tally["not known"] += 1
+            continue
+        found = {name: " ".join(value.split()) for name, value in {**view.counts(("B",)), **(view.dotenv or {})}.items() if value.strip()}
+        if {name for name in takes if not way.get(name) and not (own and name == "B")} or not own and found != counts({}):
+            missed.append((data, sorted(takes), way, found, counts({})))
+    hermes.write_report(f"dotenv-parity-{'hermes' if own else 'profile'}", {**tally, "missed": len(missed)})
+    assert not missed, f"{len(missed)} of {tally}: {missed[:4]}"
+    assert tally["by the environment"] > tally["files"] / 10 and tally["not known"] < tally["files"] * 0.6, tally
+    for text in ORDINARY:                                   # what people write is known: the plugin does not call for help over nothing
+        (tmp_path / ".env").write_text(f"# mine\n{text}\nTOKEN=a#b\n", encoding="utf-8")
+        api.views(tmp_path, None, (), False, ("B",), None, api.named_on_the_way(tmp_path, ("B",), []))
+
+
+def test_a_name_a_dotenv_sets_twice_is_what_it_was_at_the_line_that_takes_it(api, tmp_path, monkeypatch):
+    """The random files above hold too few of these: with only the last line of each name read, all of them passed."""
+    from hermes_cli.env_loader import _parse_dotenv_file, _resolve_dotenv_assignments
+
+    for name in ("XV", "A", GATE):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("{}\n", encoding="utf-8")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(f"A=${{XV}}\n{GATE}=${{A}}\nA=no\n", encoding="utf-8")
+    assert _resolve_dotenv_assignments(_parse_dotenv_file(dotenv), {"XV": "true"}, override=True)[GATE] == "true"
+    assert api.named_on_the_way(tmp_path, (), []) == {"XV": True}
+
+
 SAME = {
     "YAML 1.1 booleans and null": "agent:\n  a: yes\n  b: no\n  c: on\n  d: off\n  e: ~\n  f: y\n",
     "octal and sexagesimal": "agent:\n  mode: 0755\n  time: 1:20\n  big: 0x1F\n",

@@ -34,7 +34,9 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -370,8 +372,9 @@ func TestBW2MeasurementResponse(t *testing.T) {
 // Gate (e): access-log provenance
 // ---------------------------------------------------------------------------.
 
-// bw2Sources waits for the ASYNC access-log rows of one query and returns
-// their metadata.source values (logAccess runs in its own goroutine).
+// bw2Sources waits for the ASYNC access-log rows of one query, one per result,
+// and returns their metadata.source values (logAccess runs in its own
+// goroutine).
 func bw2Sources(t *testing.T, pool *pgxpool.Pool, queryText string) []string {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -395,13 +398,13 @@ func bw2Sources(t *testing.T, pool *pgxpool.Pool, queryText string) []string {
 			}
 		}
 		rows.Close()
-		if len(out) > 0 {
+		if len(out) >= bw2Blocks {
 			return out
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no context_access_log row for %q within 10s", queryText)
+			t.Fatalf("%d context_access_log rows for %q within 10s, want one per result (%d)", len(out), queryText, bw2Blocks)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -474,40 +477,56 @@ func TestBW2NoFlagIsByteIdentical(t *testing.T) {
 	}
 }
 
-// bw2Rollbacks reads the per-database rolled-back transaction counter. The
-// test database is exclusive to this test (testdb hands out one DATABASE per
-// test), and nothing on the query path rolls back — except the measurement
-// transaction, which ALWAYS does, because it is read-only and never commits.
-// That makes this counter a direct census of "how many transactions did the
-// seam open".
-func bw2Rollbacks(t *testing.T, pool *pgxpool.Pool) int64 {
+// bw2Rollbacks reads the per-database rolled-back transaction counter once
+// everything the queries before it started is over. The test database is
+// exclusive to this test (testdb hands out one DATABASE per test), and nothing
+// on the query path rolls back — except the measurement transaction, which
+// ALWAYS does, because it is read-only and never commits. That makes this
+// counter a direct census of "how many transactions did the seam open".
+//
+// A query leaves two writes behind that run after its answer: its access log
+// (one row for each of the bw2Blocks results) and the llm_log rows of its wire
+// calls. And a backend reports its counters when it likes — at most once a
+// second, an idle one after ten seconds — but at its exit at the latest,
+// before it leaves pg_stat_activity. So both writes are waited for, the pool
+// gives up its connections, and the counter is read when no other backend is
+// left: it is exact then, in both directions, without a settle window.
+func bw2Rollbacks(t *testing.T, pool *pgxpool.Pool, queries ...string) int64 {
 	t.Helper()
+	ctx := context.Background()
+	for _, q := range queries {
+		bw2Sources(t, pool, q)
+	}
+	settle, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := llmlog.Settle(settle, pool); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	pool.Reset()
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var others int
+		if err := conn.QueryRow(ctx,
+			`SELECT count(*)::int FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`).Scan(&others); err != nil {
+			t.Fatalf("read pg_stat_activity: %v", err)
+		}
+		if others == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d backends of the test database still run after 20s", others)
+		}
+	}
 	var n int64
-	if err := pool.QueryRow(context.Background(),
+	if err := conn.QueryRow(ctx,
 		`SELECT xact_rollback FROM pg_stat_database WHERE datname = current_database()`).Scan(&n); err != nil {
 		t.Fatalf("read xact_rollback: %v", err)
 	}
 	return n
-}
-
-// bw2WaitRollbacks waits for the counter to reach want and then re-checks
-// after a settle window. Postgres flushes backend statistics on an interval
-// (~1s), so the counter LAGS — it never invents transactions. Both directions
-// therefore need the settle: waiting proves "at least want happened", the
-// re-check proves "and not more".
-func bw2WaitRollbacks(t *testing.T, pool *pgxpool.Pool, want int64) {
-	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for bw2Rollbacks(t, pool) < want {
-		if time.Now().After(deadline) {
-			t.Fatalf("xact_rollback stuck at %d, want %d", bw2Rollbacks(t, pool), want)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	time.Sleep(2500 * time.Millisecond) // stats flush interval + margin
-	if got := bw2Rollbacks(t, pool); got != want {
-		t.Fatalf("xact_rollback = %d, want exactly %d", got, want)
-	}
 }
 
 // TestBW2TransactionCensus is the statement-counter half of gate (f): without
@@ -518,7 +537,7 @@ func bw2WaitRollbacks(t *testing.T, pool *pgxpool.Pool, want int64) {
 // same Querier) is TestBW2StatementCounts in internal/rrf.
 //
 // RED against HEAD: the flagged request took the ordinary path, so the counter
-// never moved and the wait failed with `xact_rollback stuck at 0, want 1`.
+// never moved from 0, want 1.
 func TestBW2TransactionCensus(t *testing.T) {
 	pool := bw2Setup(t)
 	h := bw2Handler(t, pool, bw2NewBackend(t))
@@ -527,22 +546,27 @@ func TestBW2TransactionCensus(t *testing.T) {
 
 	// Three ordinary requests first: if any of them opened a transaction, the
 	// final exact-count assertion below could not come out at base+1.
+	var plain []string
 	for i := 0; i < 3; i++ {
+		q := fmt.Sprintf("%s no flag %d", bw2GoldenQuery, i)
 		if rec := bw2Do(t, h, bw2UserKeyID, false,
-			fmt.Sprintf(`{"query":"%s no flag %d","synthesize":false}`, bw2GoldenQuery, i)); rec.Code != http.StatusOK {
+			fmt.Sprintf(`{"query":"%s","synthesize":false}`, q)); rec.Code != http.StatusOK {
 			t.Fatalf("no-flag request %d: status %d, body %s", i, rec.Code, rec.Body.String())
 		}
+		plain = append(plain, q)
 	}
-	time.Sleep(2500 * time.Millisecond)
-	if got := bw2Rollbacks(t, pool); got != base {
+	if got := bw2Rollbacks(t, pool, plain...); got != base {
 		t.Fatalf("three flag-free requests moved xact_rollback %d → %d; the ordinary path must open no transaction", base, got)
 	}
 
+	flagged := bw2GoldenQuery + " flagged"
 	if rec := bw2Do(t, h, bw2AdminKeyID, true,
-		`{"query":"`+bw2GoldenQuery+` flagged","synthesize":false,"arm_ranks":true}`); rec.Code != http.StatusOK {
+		`{"query":"`+flagged+`","synthesize":false,"arm_ranks":true}`); rec.Code != http.StatusOK {
 		t.Fatalf("flagged request: status %d, body %s", rec.Code, rec.Body.String())
 	}
-	bw2WaitRollbacks(t, pool, base+1)
+	if got := bw2Rollbacks(t, pool, flagged); got != base+1 {
+		t.Fatalf("the flagged request moved xact_rollback %d → %d, want exactly one transaction", base, got)
+	}
 }
 
 // ---------------------------------------------------------------------------

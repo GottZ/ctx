@@ -201,6 +201,10 @@ func newEchoEmbed(t *testing.T) *echoEmbed {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Echo-Key", key)
 		_, _ = w.Write(out)
+		// The end of an answer without a length comes in a write of its own;
+		// here it always comes after the reader has the answer.
+		w.(http.Flusher).Flush()
+		time.Sleep(5 * time.Millisecond)
 	}))
 	t.Cleanup(e.srv.Close)
 	return e

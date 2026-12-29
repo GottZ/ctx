@@ -17,10 +17,11 @@ Export-Shims (`bench_exports.go` in `internal/dream`, `internal/llm`,
 # Voller Lauf gegen ein Modell
 go run ./cmd/ctx-goldbench \
   -endpoint https://api.example.com -model my-model \
+  -trust public -sensitivity public \
   -axes all -concurrency 8 -out report.json -md report.md
 
 # Schneller Teil-Lauf: 25 Fälle pro Achse, zwei Achsen
-go run ./cmd/ctx-goldbench -endpoint http://127.0.0.1:8080 -model qwen3.5:9b \
+go run ./cmd/ctx-goldbench -endpoint http://127.0.0.1:8080 -model qwen3.5:9b -trust full-trust \
   -axes rerank,synthesis -n 25
 
 # Datenvalidierungs-Smoke ohne HTTP
@@ -32,6 +33,8 @@ go run ./cmd/ctx-goldbench -dry-run -axes all
 | `-data` | `bench/goldbench/data` (Repo-Root) | Verzeichnis der Gold-Dateien (`<achse>.jsonl`) |
 | `-endpoint` | — | OpenAI-kompatible Basis-URL oder volle `/v1/chat/completions`-URL |
 | `-model` | — | Modellname im Request-Body |
+| `-trust` | — | Vertrauen des Endpoints wie bei einer Zeile des Backend-Pools (`full-trust`, `no-credentials`, `non-personal`, `public`); Pflicht außer bei `-dry-run`. Liegt ein Fall über der Stufe, die es zulässt, endet der Lauf vor dem ersten Call und sendet nichts |
+| `-sensitivity` | `credentials` | Stufe der Fälle, die kein eigenes Feld `sensitivity` tragen. Der Bench kennt weder Block noch Scope eines Falls, also sagt der Betreiber, was der Datensatz ist: der anonymisierte aus ctx-bench ist `public`, einer aus eigenen Blöcken nicht |
 | `-api-key` | env `GOLDBENCH_API_KEY` | Bearer-Token (optional) |
 | `-axes` | `all` | CSV-Achsenliste oder `all` |
 | `-n` | `0` | Limit pro Achse (0 = alle; Sampling deterministisch per Seed) |
@@ -42,7 +45,7 @@ go run ./cmd/ctx-goldbench -dry-run -axes all
 | `-seed` | `20260812` | Case-Sampling + OpenAI-`seed`-Feld |
 | `-timeout` | `120` | HTTP-Timeout pro Call (Sekunden) |
 | `-verbose` | `false` | per-Case-Ergebnisse in den JSON-Report |
-| `-write-gates` | — | JSON-Objekt aus Einstellungs-Schlüssel → Wert in [0,1] (`dream.decide_min_confidence_link`, `_supersedes`, `_recurrent`): die Schreib-Gates, bei denen `links-decide` und `recurrence-decide` werten; nicht genannte bleiben auf den Registry-Defaults, gestempelt als `write_gates` im Report-Env. Die generierenden Gates (`dream.min_confidence_<typ>`) lehnt das Flag ab — `links` und `recurrence` werten die geparste Antwort ohne Gate; ihre Konfidenzen stehen im `-dump-outputs`-Dump |
+| `-write-gates` | — | JSON-Objekt aus Einstellungs-Schlüssel → Wert in [0,1] (`dream.min_confidence_{topical,factual,causal,supersedes,recurrent}`, `dream.decide_min_confidence_{link,supersedes,recurrent}`): die Schreib-Gates, bei denen `links-decide` und `recurrence-decide` werten und `links` und `recurrence` ihre `…_gated`-Werte bilden; nicht genannte bleiben auf den Registry-Defaults, gestempelt als `write_gates` im Report-Env. Die Primärmetrik von `links` und `recurrence` liest kein Gate |
 | `-prompts` | — | JSON-Objekt Body-ID → Fassung, dasselbe Objekt wie `prompts` eines `model_map`-Eintrags (`dream.decideEvalSystemPrompt`, `llm.translationSystemPrompt`, `llm.systemPromptV52` — die Bodies, die eine Achse sendet): `links-decide`, `translate` und `synthesis` senden die Fassung exakt wie die Produktion an eine Zeile mit diesem Objekt; gestempelt als `prompt_variants` (Name, Version) im Report-Env. Ein Body ohne Achse oder eine unbekannte Fassung bricht ab |
 
 ## Achsen
@@ -54,8 +57,8 @@ go run ./cmd/ctx-goldbench -dry-run -axes all
 | `keywords` | dream-keywords (`internal/dream/keywords.go`) | Recall der Gold-Keywords (Substring beidseitig) |
 | `tagging` | **prospective pipeline** (kein ctx-Pendant) | wie keywords, gegen `gold.tags` |
 | `title` | **prospective pipeline** (kein ctx-Pendant) | Token-F1, Constraint ≤120 Zeichen |
-| `links` | dream-eval (`internal/dream/evaluate.go` + `parse.go`) | 1.0 exakt (target,type) / 0.5 target / 0; + Typ-Konfusionsmatrix |
-| `recurrence` | dream-recurrence (`internal/dream/recurrence.go`) | 3-Klassen-Accuracy; + FP-Rate auf none |
+| `links` | dream-eval (`internal/dream/evaluate.go` + `parse.go`) | 1.0 exakt (target,type) / 0.5 target / 0; + Typ-Konfusionsmatrix; daneben `link_score_gated`, `link_precision(_gated)`, `link_recall(_gated)`: was bei den Schreib-Gates geschrieben würde |
+| `recurrence` | dream-recurrence (`internal/dream/recurrence.go`) | 3-Klassen-Accuracy; + FP-Rate auf none; `accuracy_gated`: der Verdict bei den Schreib-Gates |
 | `sensitivity` | sensitivity-audit (`internal/llm/classify.go`, 2 Calls/Fall) | Accuracy beider Fragen; kritisch: FN-Rate auf Positiven |
 | `cluster-label` | topiclabel (`internal/topiclabel/`) | Constraint-Pass (parseLabel); informativ Token-F1 |
 | `rerank` | query-rerank-judge (`internal/rrf/rerank.go`) | nDCG@15 (binäre Relevanz); + Score-Separation |

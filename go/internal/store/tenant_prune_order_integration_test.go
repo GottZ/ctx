@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 func TestTenantPruneLocksScopesInByteOrder(t *testing.T) {
@@ -45,6 +46,7 @@ func TestTenantPruneLocksScopesInByteOrder(t *testing.T) {
 		t.Skip("the database's collation orders these scope names as bytes do: no pair to cross")
 	}
 	for r := range 3 {
+		ctx := testdb.HangGuard(t)
 		sx, sy := fmt.Sprintf("%s%d", x, r), fmt.Sprintf("%s%d", y, r)
 		tenantID := f.tenant(t, fmt.Sprintf("po-%d", r), sx, sy)
 		f.block(t, sx, fmt.Sprintf("po x %d", r))
@@ -54,6 +56,7 @@ func TestTenantPruneLocksScopesInByteOrder(t *testing.T) {
 		var once sync.Once
 		batchDone := make(chan struct{})
 		var batchErr error
+		var waited bool // the batch waited for the prune
 		tr := &p547Tracer{}
 		tr.before = func(pid uint32, sql string, _ []any) {
 			if !strings.Contains(sql, "ctx:supersedes:") || locks.Add(1) != 2 {
@@ -67,7 +70,7 @@ func TestTenantPruneLocksScopesInByteOrder(t *testing.T) {
 						{Category: "learnings", Title: "po w y", Content: "w", Scope: sy, ScopeExplicit: true},
 					}, "", f.set, nil)
 				}()
-				p547WaitOn(t, f.pool, pid, batchDone)
+				waited = p547WaitOn(t, f.pool, pid, batchDone)
 			})
 		}
 		cfg, err := pgxpool.ParseConfig(f.dsn)
@@ -80,8 +83,14 @@ func TestTenantPruneLocksScopesInByteOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		pruneErr := store.PruneTenant(ctx, prunePool, tenantID, store.AuditStamp{})
+		if locks.Load() < 2 {
+			t.Fatalf("round %d: the prune ended at its scope lock %d: %v", r, locks.Load(), pruneErr)
+		}
 		<-batchDone
 		prunePool.Close()
+		if !waited {
+			t.Errorf("round %d: the batch (%v) did not wait for the prune: the test crossed nothing", r, batchErr)
+		}
 		if pruneErr != nil || batchErr != nil || tr.deadlocks.Load() != 0 {
 			t.Fatalf("round %d over %q, %q: prune %v, batch %v, 40P01 in the prune %d — want both through",
 				r, sx, sy, pruneErr, batchErr, tr.deadlocks.Load())

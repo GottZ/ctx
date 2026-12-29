@@ -12,12 +12,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/modelalias"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // parseAllocSlack is what one parse may allocate whatever its body: the
@@ -122,18 +122,11 @@ func allocForms(size int) []allocForm {
 	}
 }
 
-// allocatedBy is the heap f allocates (the least of three runs: a run can
-// catch a runtime allocation of its own).
+// allocatedBy is the heap f allocates on its goroutine once the pools it uses
+// are filled: a run before the measured one fills them.
 func allocatedBy(f func()) uint64 {
-	best := ^uint64(0)
-	var a, b runtime.MemStats
-	for range 3 {
-		runtime.ReadMemStats(&a)
-		f()
-		runtime.ReadMemStats(&b)
-		best = min(best, b.TotalAlloc-a.TotalAlloc)
-	}
-	return best
+	f()
+	return uint64(testalloc.Own(f).Bytes)
 }
 
 // TestParseAllocationIsBoundedByTheReservation (P-1, P-2, P-3): every form

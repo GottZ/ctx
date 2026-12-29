@@ -283,33 +283,99 @@ def test_new_turn_rearms_idle_timer_and_end_cancels(tmp_path, monkeypatch):
 # -- Segment counter + root stability over restart -----------------------------------------------
 
 
-def _make_state_db(home: Path):
-    from hermes_state import SessionDB
+class _HostSessions:
+    """The session store of a profile home as Hermes writes and walks it: its storage interface
+    (``persistence_assembly``, the public way since Hermes 1.0.0), or ``hermes_state.SessionDB`` before."""
 
-    db = SessionDB(home / "state.db")
-    db.create_session("R-root", "desktop")
-    db.end_session("R-root", "compression")
-    db.create_session("C-child", "desktop", parent_session_id="R-root")
-    db.end_session("C-child", "compression")
-    db.create_session("G-grandchild", "desktop", parent_session_id="C-child")
-    db.create_session("B-branch", "desktop", parent_session_id="C-child", model_config={"_branched_from": "C-child"})
-    db.create_session("N-new", "desktop")
+    def __init__(self, home: Path) -> None:
+        try:
+            from persistence_assembly import open_persistence, profile_scope
+        except ImportError:
+            from hermes_state import SessionDB
+
+            self._db, self._store = SessionDB(home / "state.db"), None
+        else:
+            self._db, self._store = None, open_persistence(profile_scope(home=home))
+
+    def add(self, session_id: str, source: str = "desktop", **fields) -> None:
+        if self._store is None:
+            self._db.create_session(session_id, source, **fields)
+        else:
+            from persistence.conversation.sessions import NewSession
+
+            self._store.sessions.create(NewSession(session_id=session_id, source=source, **fields))
+
+    def end(self, session_id: str, reason: str) -> None:
+        self._db.end_session(session_id, reason) if self._store is None else self._store.sessions.end(
+            session_id, reason
+        )
+
+    def lineage(self, session_id: str) -> list[str]:
+        if self._store is None:
+            return self._db.get_compression_lineage(session_id)
+        return [str(sid) for sid in self._store.lineage.lineage(session_id)]
+
+    def close(self) -> None:
+        (self._db if self._store is None else self._store).close()
+
+
+def _make_state_db(home: Path) -> _HostSessions:
+    db = _HostSessions(home)
+    db.add("R-root")
+    db.end("R-root", "compression")
+    db.add("C-child", parent_session_id="R-root")
+    db.end("C-child", "compression")
+    db.add("G-grandchild", parent_session_id="C-child")
+    db.add("B-branch", parent_session_id="C-child", model_config={"_branched_from": "C-child"})
+    db.add("N-new")
     return db
 
 
 def test_lineage_root_matches_host_contract(tmp_path):
+    """The plugin reads ``state.db`` itself (read-only, without opening Hermes' store): its walk gives the root
+    Hermes' own lineage walk gives, for a continuation at any depth and for every kind of child that is
+    none — a branch, a delegate, a reset fork, a tool run, a child of a session that ended otherwise."""
     home = tmp_path / "profiles" / "default"
     home.mkdir(parents=True)
     db = _make_state_db(home)
+    db.add("D-delegate", parent_session_id="C-child", model_config={"_delegate_from": "C-child"})
+    db.add("F-reset", parent_session_id="C-child", model_config={"_reset_from": "C-child"})
+    db.add("T-tool", "tool", parent_session_id="C-child")
+    db.end("N-new", "user_exit")
+    db.add("P-plain", parent_session_id="N-new")
+    db.end("G-grandchild", "compression")
+    # Compression copies the parent's config: a marker that names another session says nothing here.
+    db.add("K-copied", parent_session_id="G-grandchild", model_config={"_branched_from": "R-root"})
+    sessions = ("R-root", "C-child", "G-grandchild", "K-copied", "N-new", "P-plain")
+    forks = ("B-branch", "D-delegate", "F-reset", "T-tool")
     try:
-        for sid in ("R-root", "C-child", "G-grandchild", "B-branch", "N-new"):
-            assert dg.resolve_lineage_root(str(home), sid) == db.get_compression_lineage(sid)[0], sid
+        host = {sid: db.lineage(sid)[0] for sid in (*sessions, *forks)}
     finally:
         db.close()
-    assert dg.resolve_lineage_root(str(home), "G-grandchild") == "R-root"
-    assert dg.resolve_lineage_root(str(home), "B-branch") == "B-branch"
+    assert {sid: dg.resolve_lineage_root(str(home), sid) for sid in host} == host
+    assert host["K-copied"] == "R-root" and all(host[sid] == sid for sid in (*forks, "P-plain"))
     assert dg.resolve_lineage_root(str(home), "missing") == ""
     assert dg.resolve_lineage_root(str(tmp_path / "nohome"), "G-grandchild") == ""
+
+
+def test_a_second_continuation_of_one_session_keeps_the_root_the_running_process_has(tmp_path):
+    """Two sessions can continue one compacted session (a stale client beside the live one). Hermes' lineage
+    follows the older of them and answers the younger one alone; the plugin's root stays the common one, as
+    in the process that ran the compaction (``on_session_switch``, reason ``compression``), so a restart
+    does not move the younger session to a chain of its own."""
+    home = tmp_path / "profiles" / "default"
+    home.mkdir(parents=True)
+    db = _make_state_db(home)
+    db.end("G-grandchild", "compression")
+    db.add("X-older", parent_session_id="G-grandchild")
+    time.sleep(0.01)
+    db.add("Y-younger", parent_session_id="G-grandchild")
+    try:
+        assert db.lineage("X-older")[0] == "R-root" and db.lineage("Y-younger") == ["Y-younger"]
+    finally:
+        db.close()
+    assert dg.resolve_lineage_root(str(home), "X-older") == "R-root"
+    assert dg.resolve_lineage_root(str(home), "Y-younger") == "R-root"
 
 
 def test_root_stable_after_restart_chain_dedupe_and_segments(tmp_path, monkeypatch):

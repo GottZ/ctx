@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // The call-site census of the call archive (issue #680, acceptance 1). The
@@ -315,7 +317,7 @@ func scanOutbound(t *testing.T, root string) map[string]int {
 	t.Helper()
 	fset := token.NewFileSet()
 	found := map[string]int{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -410,7 +412,7 @@ func scanRetryCallers(t *testing.T, root string) map[string]int {
 	t.Helper()
 	fset := token.NewFileSet()
 	found := map[string]int{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -618,7 +620,7 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 		}
 	}
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

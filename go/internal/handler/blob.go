@@ -254,8 +254,11 @@ type blobActionFunc func(*BlobHandler, http.ResponseWriter, *http.Request, *auth
 // direction. adminTier now starts at tierUnset (context_manage.go) and
 // enforceBlobActionTier refuses that value; the tier gate below is what makes
 // an omission visible, not the type system.
+//
+// reads marks an action that only reads (manageAction.reads).
 type blobAction struct {
 	tier   adminTier
+	reads  bool
 	handle blobActionFunc
 }
 
@@ -268,9 +271,9 @@ type blobAction struct {
 // exists so a future blob action can be gated in the row that declares it,
 // NOT to re-cut today's permissions (that would be a separate, arguable wave).
 var blobActions = map[string]blobAction{
-	"stats":  {tier: tierOpen, handle: (*BlobHandler).handleBlobStats},
-	"get":    {tier: tierOpen, handle: (*BlobHandler).handleBlobGet},
-	"list":   {tier: tierOpen, handle: (*BlobHandler).handleBlobList},
+	"stats":  {tier: tierOpen, reads: true, handle: (*BlobHandler).handleBlobStats},
+	"get":    {tier: tierOpen, reads: true, handle: (*BlobHandler).handleBlobGet},
+	"list":   {tier: tierOpen, reads: true, handle: (*BlobHandler).handleBlobList},
 	"delete": {tier: tierOpen, handle: (*BlobHandler).handleBlobDelete},
 }
 
@@ -344,6 +347,11 @@ func (h *BlobHandler) handleBlobManage(w http.ResponseWriter, r *http.Request, a
 	}
 	if !enforceBlobActionTier(w, action.tier, authResult) {
 		return
+	}
+	if action.reads {
+		bound, unbind := withAnswerDeadline(ctx)
+		defer unbind()
+		r = r.WithContext(bound)
 	}
 	action.handle(h, w, r, authResult, req)
 }

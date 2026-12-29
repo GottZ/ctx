@@ -136,10 +136,8 @@ func parseModelAliasSpec(data json.RawMessage) (*modelAliasSpec, map[string]json
 		sort.Strings(unknown)
 		return nil, nil, fmt.Errorf("invalid data: unknown field %q", unknown[0])
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
 	var s modelAliasSpec
-	if err := dec.Decode(&s); err != nil {
+	if err := decodeExact(data, &s); err != nil {
 		return nil, nil, fmt.Errorf("invalid data: %w", err)
 	}
 	return &s, keys, nil

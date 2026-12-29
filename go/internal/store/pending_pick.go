@@ -18,8 +18,12 @@ package store
 // first, so no row of another class or scope is visited, with two
 // exceptions: the Dead filter of a Shared branch (rows of a floored-out scope,
 // unbound picks only), and the rows of the branch's own class that the
-// failure-memo predicate leaves out (backoff, parked), which stay pending and
-// are filtered as before. A block of a type that is never embedded is out of
+// failure-memo predicate leaves out for a backoff, which stay pending and
+// are filtered as before. A parked block is out of the unembedded branches'
+// indexes (embed_parked, migration 212, issue #536), and a parked block that is
+// stale as well (a re-embed migration was confirmed while it waited for its
+// vector and does not take it) is filtered in the stale branch by the marker,
+// without a look at its memo. A block of a type that is never embedded is out of
 // the unembedded branches' indexes (embed_excluded, issue #291); one whose
 // marker the reconcile has not set yet, and a stale one, is filtered by the
 // type predicate. All four slices are
@@ -59,20 +63,41 @@ const EmbedPendingPredicate = `(embedding IS NULL OR embedding_stale) AND NOT is
 // idx_embedding_pending_sens (with NOT is_archived): a block without a vector
 // whose type is not never-embedded (issue #291, migration 175; the marker is
 // set from the type registry by trg_block_embed_excluded and the reconcile
-// ReconcileEmbedExcluded). On a database where the two indexes still carry
-// migration 171's predicate the conjunct is a row filter, and the pick is
-// correct at its cost before 175.
-const UnembeddedPendingPredicate = `embedding IS NULL AND NOT embed_excluded`
+// ReconcileEmbedExcluded) and whose embedding is not parked (issue #536,
+// migration 212; the marker follows the block's memo by the triggers of that
+// file). On a database where the two indexes still carry the predicate of an
+// earlier migration (171, 175) the conjunct they do not know is a row filter,
+// and the pick is correct at its cost before.
+const UnembeddedPendingPredicate = `embedding IS NULL AND NOT embed_excluded AND NOT embed_parked`
 
-// UnembeddedSensIndexMarkedReady holds while idx_embedding_pending_sens has
-// the definition of migration 175 (valid, ready, the deparsed form the
-// migration adopts), the condition under which a count of the unembedded
-// set without the never-embedded blocks reads that index instead of walking
-// them (the /status backlog). Before the out-of-band build of a large corpus
-// the index still carries migration 171's predicate.
-const UnembeddedSensIndexMarkedReady = `EXISTS (SELECT 1 FROM pg_index
+// ParkedUnembeddedPredicate is what UnembeddedPendingPredicate leaves out of
+// the blocks without a vector for their park, on idx_blocks_embed_parked.
+const ParkedUnembeddedPredicate = `embed_parked AND embedding IS NULL AND NOT embed_excluded`
+
+// UnembeddedSensIndexMarkedReady holds while idx_embedding_pending_sens leaves
+// the never-embedded blocks out (valid, ready, the definition of migration 212
+// or of 175) and idx_blocks_embed_parked stands, the condition under which a
+// count of the unembedded set without the never-embedded blocks reads these
+// two instead of walking them (the /status backlog). Before that the first one
+// may still carry migration 171's predicate.
+var UnembeddedSensIndexMarkedReady = `(EXISTS (SELECT 1 FROM pg_index
 		WHERE indexrelid = to_regclass('public.idx_embedding_pending_sens') AND indisvalid AND indisready
-		  AND pg_get_indexdef(indexrelid) = 'CREATE INDEX idx_embedding_pending_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))')`
+		  AND pg_get_indexdef(indexrelid) IN ('` + pendingSensIndex.def + `', '` + pendingSensIndex.was + `'))
+		AND ` + parkedIndexReady + `)`
+
+// UnembeddedSensIndexHoldsParked holds while idx_embedding_pending_sens has the
+// definition of migration 175, which leaves the never-embedded blocks out and
+// holds the parked ones: a count of both reads it alone (the /status backlog
+// before a start has built idx_blocks_embed_parked, or where
+// contract.build_indexes is off).
+var UnembeddedSensIndexHoldsParked = `EXISTS (SELECT 1 FROM pg_index
+		WHERE indexrelid = to_regclass('public.idx_embedding_pending_sens') AND indisvalid AND indisready
+		  AND pg_get_indexdef(indexrelid) = '` + pendingSensIndex.was + `')`
+
+// parkedIndexReady holds while idx_blocks_embed_parked stands.
+var parkedIndexReady = `EXISTS (SELECT 1 FROM pg_index
+		WHERE indexrelid = to_regclass('public.idx_blocks_embed_parked') AND indisvalid AND indisready
+		  AND pg_get_indexdef(indexrelid) = '` + parkedIndex.def + `')`
 
 // The partial indexes the stale branches of PendingPickSQL read (migration
 // 173, WHERE embedding_stale AND NOT is_archived), one per branch shape like
@@ -189,10 +214,10 @@ func PendingPickSQL(cols string, newestFirst bool, failurePredicate string) stri
 		UNION ALL` +
 		pair(UnembeddedPendingPredicate, "") + `
 		UNION ALL` +
-		shared("embedding_stale", `
+		shared("embedding_stale AND NOT embed_parked", `
 		WHERE `+StaleSensIndexReady) + `
 		UNION ALL` +
-		pair("embedding_stale", `
+		pair("embedding_stale AND NOT embed_parked", `
 		WHERE `+StaleScopeSensIndexReady) + `
 	) c
 	ORDER BY pick_at ` + dir + `, pick_id ` + dir + `

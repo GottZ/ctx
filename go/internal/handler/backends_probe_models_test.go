@@ -10,11 +10,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // probeTestAnswer is the part of a backend-test answer these tests read —
@@ -25,6 +28,7 @@ type probeTestAnswer struct {
 	Checks    map[string]string `json:"checks"`
 	Models    []struct {
 		Model        string   `json:"model"`
+		Replaces     []string `json:"replaces"`
 		Kind         string   `json:"kind"`
 		Roles        []string `json:"roles"`
 		Check        string   `json:"check"`
@@ -32,13 +36,14 @@ type probeTestAnswer struct {
 		ServedModels []string `json:"served_models"`
 	} `json:"models"`
 	Window *struct {
-		Declared     int      `json:"declared"`
-		Tokens       int      `json:"tokens"`
-		Source       string   `json:"source"`
-		Reason       string   `json:"reason"`
-		Limit        int      `json:"limit"`
-		Fallback     int      `json:"fallback"`
-		ServedModels []string `json:"served_models"`
+		Declared     int         `json:"declared"`
+		Tokens       int         `json:"tokens"`
+		Source       string      `json:"source"`
+		Reason       string      `json:"reason"`
+		Limit        int         `json:"limit"`
+		Fallback     int         `json:"fallback"`
+		ServedModels []string    `json:"served_models"`
+		Auto         *autoWindow `json:"auto"`
 	} `json:"window"`
 	Probe   string `json:"probe"`
 	Model   string `json:"model"`
@@ -255,14 +260,14 @@ func TestWindowlessSynthesisWarning(t *testing.T) {
 }
 
 func TestEmbedCheckNamesCtxsOwnRefusal(t *testing.T) {
-	if got := embedCheck(nil, ""); got != "ok" {
+	if got := embedCheck(nil, &backends.Backend{}); got != "ok" {
 		t.Errorf("nil: %q", got)
 	}
 	short := errors.New("embed: embedding too short: got 384, need >= 1024")
-	if got := embedCheck(short, ""); got != "error: server_fault: embed: embedding too short: got 384, need >= 1024" {
+	if got := embedCheck(short, &backends.Backend{}); got != "error: server_fault: embed: embedding too short: got 384, need >= 1024" {
 		t.Errorf("own refusal: %q", got)
 	}
-	if got := embedCheck(errAdmitterNotWired, ""); got != "error: dispatch admitter not wired" {
+	if got := embedCheck(errAdmitterNotWired, &backends.Backend{}); got != "error: dispatch admitter not wired" {
 		t.Errorf("no admitter: %q", got)
 	}
 }
@@ -368,10 +373,7 @@ func TestBackendTestModelsRunsWhenTheRootAnswersWithAStatus(t *testing.T) {
 		t.Errorf("plain test: %+v, want the root's verdict alone", got)
 	}
 
-	dead := httptest.NewServer(http.NotFoundHandler())
-	deadURL := dead.URL
-	dead.Close()
-	got = probeManage(t, standInPool(chatRow("dead", deadURL, backends.ProtocolOpenAI, "qwen3")), nil,
+	got = probeManage(t, standInPool(chatRow("dead", testrefused.URL(t), backends.ProtocolOpenAI, "qwen3")), nil,
 		map[string]any{"action": "backend-test", "id": "dead", "data": map[string]any{"probe": "models"}})
 	if got.Reachable || len(got.Models) != 0 || got.Checks["base_url"] != "error: unreachable" {
 		t.Errorf("dead host: %+v, want unreachable and no model request", got)
@@ -469,5 +471,223 @@ func TestBackendTestWindowOfAnUnsavedSpecCarriesItsHeaders(t *testing.T) {
 	defer mu.Unlock()
 	if len(seen) != before {
 		t.Errorf("the refused probe sent %v", seen[before:])
+	}
+}
+
+// #708 point 3: a row whose extra_body sets model sends that one with every
+// chat, and the probes send it too. The answer names the model the request
+// carried, with the model_map names it replaced, reads that model's window
+// and holds the server's list against it — before, it named the model_map's
+// model for a request that carried another.
+func TestBackendTestNamesTheModelExtraBodySends(t *testing.T) {
+	srv := newModelStandIn(t, "openai", []string{"qwen4"}, []string{"embed"})
+	srv.maxModelLen["qwen4"] = 32768
+	row := chatRow("chat", srv.URL(), backends.ProtocolOpenAI, "qwen3")
+	row.ModelMap[backends.RoleDream] = backends.ModelSpec{Model: "qwen3-dream"}
+	row.Roles = append(row.Roles, backends.RoleEmbed)
+	row.ModelMap[backends.RoleEmbed] = backends.ModelSpec{Model: "embed"}
+	row.ExtraBody = map[string]any{"model": "qwen4"}
+	lost := row
+	lost.ID, lost.Name, lost.ExtraBody = "lost", "lost", map[string]any{"model": "qwen5"}
+	bp := standInPool(row, lost)
+
+	got := probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "models"}})
+	if len(got.Models) != 2 {
+		t.Fatalf("models = %+v, want one chat for the five chat roles and one embedding", got.Models)
+	}
+	chat, emb := got.Models[0], got.Models[1]
+	if chat.Model != "qwen4" || chat.Check != "ok" || len(chat.Roles) != 5 || !slices.Equal(chat.Replaces, []string{"qwen3", "qwen3-dream"}) {
+		t.Errorf("chat entry = %+v, want qwen4 in place of qwen3 and qwen3-dream", chat)
+	}
+	if emb.Model != "embed" || emb.Check != "ok" || emb.Replaces != nil {
+		t.Errorf("embed entry = %+v: extra_body reaches no embedding request", emb)
+	}
+	if got.Checks["model_qwen4"] != "ok" || got.Checks["model_qwen3"] != "" {
+		t.Errorf("checks = %v, want the sent model's key", got.Checks)
+	}
+	if got.Window == nil || got.Window.Tokens != 32768 {
+		t.Errorf("window = %+v, want qwen4's", got.Window)
+	}
+
+	got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "chat"}})
+	if got.Checks["model_qwen4"] != "ok" || got.Checks["model_qwen3"] != "" {
+		t.Errorf("probe chat: checks = %v, want the sent model's key", got.Checks)
+	}
+	got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "window"}})
+	if got.Model != "qwen4" || got.Window == nil || got.Window.Tokens != 32768 {
+		t.Errorf("probe window: %+v, want qwen4 and its window", got)
+	}
+	got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "lost", "data": map[string]any{"probe": "models"}})
+	if m := got.Models[0]; m.Model != "qwen5" || m.Served == nil || *m.Served {
+		t.Errorf("unserved: %+v, want qwen5 named as not served", m)
+	}
+
+	// The pipelines' ollama wire sends no extra_body: the model_map's name
+	// stands. The web chat streams to the row over the openai wire and sends
+	// it: its model is the one the server does not have.
+	ollama := newModelStandIn(t, "ollama", []string{"qwen3:latest"}, nil)
+	ollama.runCtx = 4096
+	o := chatRow("o", ollama.URL(), backends.ProtocolOllama, "qwen3")
+	o.ExtraBody = map[string]any{"model": "qwen4"}
+	got = probeManage(t, standInPool(o), nil, map[string]any{"action": "backend-test", "id": "o", "data": map[string]any{"probe": "models"}})
+	if len(got.Models) != 2 || got.Models[0].Model != "qwen3" || got.Models[0].Check != "ok" || got.Models[0].Replaces != nil {
+		t.Fatalf("ollama: %+v, want the model_map's qwen3 for the pipelines", got.Models)
+	}
+	if m := got.Models[1]; m.Model != "qwen4" || !slices.Equal(m.Roles, []string{backends.RoleChat}) || m.Served == nil || *m.Served ||
+		!slices.Equal(m.Replaces, []string{"qwen3"}) {
+		t.Errorf("ollama: %+v, want the web chat's qwen4, not served", m)
+	}
+}
+
+// #708 point 4: a row that names a llama.cpp router model by an alias is
+// listed, its window is the model's, and a failed request of it is not
+// called "not served".
+func TestBackendTestKnowsAModelByItsAlias(t *testing.T) {
+	router := newModelStandIn(t, "openai", []string{"Qwen4-35B-A3B"}, []string{"harrier-oss-v1-0.6b"})
+	router.propsNCtx["Qwen4-35B-A3B"] = 24576
+	router.aliases = map[string]string{"chat": "Qwen4-35B-A3B", "embedder": "harrier-oss-v1-0.6b"}
+	bp := standInPool(chatRow("chat", router.URL(), backends.ProtocolOpenAI, "chat"),
+		chatRow("wrong-kind", router.URL(), backends.ProtocolOpenAI, "embedder"))
+
+	got := probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "models"}})
+	if len(got.Models) != 1 || got.Models[0].Check != "ok" {
+		t.Fatalf("fixture: the alias must be answered: %+v", got.Models)
+	}
+	if got.Window == nil || got.Window.Tokens != 24576 || got.Window.Source != backends.WindowSourceLlamaCpp {
+		t.Errorf("window = %+v, want the router's 24576 for the alias", got.Window)
+	}
+	got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "wrong-kind", "data": map[string]any{"probe": "models"}})
+	if m := got.Models[0]; m.Check == "ok" || m.Served == nil || !*m.Served {
+		t.Errorf("%+v: a model listed by its alias is served; its chat failed for another reason", m)
+	}
+}
+
+// #708 point 5: a base_url with a wrong path answers 404 to every request.
+// Where the window would have to be given by hand, the window probe sends the
+// one-token chat first and names that (no_api); a server that only lacks the
+// window endpoints answers the chat and keeps http_status_404, and so does
+// one whose chat fails for another reason, with the reason in check.
+func TestBackendTestWindowTellsAWrongPathFromMissingEndpoints(t *testing.T) {
+	chatOnly := func(status int) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],` +
+				`"usage":{"prompt_tokens":5,"completion_tokens":1}}`))
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	openai := newModelStandIn(t, "openai", []string{"qwen3"}, nil)
+	ollama := newModelStandIn(t, "ollama", []string{"qwen3:latest"}, nil)
+	window := func(cfg ConfigStore, base, protocol string, numCtx int) probeTestAnswer {
+		return probeManage(t, standInPool(), cfg, map[string]any{"action": "backend-test", "data": map[string]any{
+			"probe": "window", "base_url": base, "protocol": protocol, "num_ctx": numCtx,
+			"model_map": map[string]any{"default": map[string]any{"model": "qwen3"}}}})
+	}
+	for _, c := range []struct {
+		name, base, protocol, reason, check string
+	}{
+		{"openai_wrong_path", openai.URL() + "/v1", "openai", "no_api", "error: bad_request"},
+		{"ollama_wrong_path", ollama.URL() + "/api", "ollama", "no_api", "error: bad_request"},
+		{"no_window_endpoint", chatOnly(http.StatusOK).URL, "openai", "http_status_404", "ok"},
+		{"no_window_endpoint_and_a_refused_key", chatOnly(http.StatusUnauthorized).URL, "openai", "http_status_404", "error: auth"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := window(nil, c.base, c.protocol, 0)
+			if got.Window == nil || got.Window.Tokens != 0 || got.Window.Reason != c.reason || got.Check != c.check {
+				t.Errorf("window %+v, check %q — want reason %q, check %q", got.Window, got.Check, c.reason, c.check)
+			}
+		})
+	}
+
+	// Nobody has to give a window: no chat is sent.
+	before := len(openai.seen())
+	floor := config.NewStore(&config.Config{Pool: config.PoolConfig{ExternalNumCtxFallback: 8192}})
+	for _, got := range []probeTestAnswer{window(nil, openai.URL()+"/v1", "openai", 8192), window(floor, openai.URL()+"/v1", "openai", 0)} {
+		if got.Window == nil || got.Window.Reason != "http_status_404" || got.Check != "" {
+			t.Errorf("a declared or planned window needs no chat: %+v, check %q", got.Window, got.Check)
+		}
+	}
+	for _, r := range openai.seen()[before:] {
+		if strings.HasPrefix(r, "POST") {
+			t.Errorf("sent %q", r)
+		}
+	}
+}
+
+// An openrouter-class row that declares no window gets one per request, from
+// its best provider. The probe's answer says which, and says so where there is
+// none: with the discovery off or empty, the row refuses every question
+// (#708: the backends page showed "per request" for both).
+func TestBackendTestNamesTheWindowPerRequest(t *testing.T) {
+	const twoProviders = `{"data":{"context_length":262144,"endpoints":[` +
+		`{"provider_name":"small","context_length":32768},{"provider_name":"big","context_length":131072}]}}`
+	for _, tc := range []struct {
+		name      string
+		endpoints map[string]string // model → discovery answer; absent = 404
+		extraBody map[string]any
+		ttl       int
+		numCtx    int
+		want      *autoWindow
+	}{
+		{"the best provider", map[string]string{"a/b": twoProviders}, nil, 3600, 0, &autoWindow{Tokens: 131072 - llm.AutoWindowOutputFloor}},
+		{"discovery off", map[string]string{"a/b": twoProviders}, nil, 0, 0, &autoWindow{Reason: "off"}},
+		{"no provider named", map[string]string{"a/b": `{"data":{"endpoints":[]}}`}, nil, 3600, 0, &autoWindow{Reason: "no_provider_window"}},
+		{"discovery fails", nil, nil, 3600, 0, &autoWindow{Reason: "no_provider_window"}},
+		{"the model extra_body asks for", map[string]string{"c/d": twoProviders}, map[string]any{"model": "c/d"}, 3600, 0, &autoWindow{Tokens: 131072 - llm.AutoWindowOutputFloor}},
+		{"a declared window", map[string]string{"a/b": twoProviders}, nil, 3600, 65536, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backends.DefaultEndpointCache().ResetForTest()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if model, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v1/models/"), "/endpoints"); ok {
+					if body, known := tc.endpoints[model]; known {
+						_, _ = w.Write([]byte(body))
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+			}))
+			t.Cleanup(srv.Close)
+			row := chatRow("or", srv.URL, backends.ProtocolOpenAI, "a/b")
+			row.ProviderClass, row.ExtraBody, row.NumCtx = backends.ProviderOpenRouter, tc.extraBody, tc.numCtx
+			cfg := config.NewStore(&config.Config{Pool: config.PoolConfig{OpenRouterWindowTTL: tc.ttl}})
+			for _, probe := range []string{"window", "models"} {
+				got := probeManage(t, standInPool(row), cfg, map[string]any{"action": "backend-test", "id": "or", "data": map[string]any{"probe": probe}})
+				if got.Window == nil || (got.Window.Auto == nil) != (tc.want == nil) || (tc.want != nil && *got.Window.Auto != *tc.want) {
+					t.Errorf("probe %s: window %+v, want auto %+v", probe, got.Window, tc.want)
+				}
+			}
+		})
+	}
+	// An unsaved spec has none: its key would make the discovery cache back off
+	// for a row of the pool with the same host and model.
+	backends.DefaultEndpointCache().ResetForTest()
+	var discovered atomic.Int32
+	draft := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/endpoints") {
+			discovered.Add(1)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(draft.Close)
+	unsaved := probeManage(t, standInPool(), config.NewStore(&config.Config{Pool: config.PoolConfig{OpenRouterWindowTTL: 3600}}),
+		map[string]any{"action": "backend-test", "data": map[string]any{"probe": "window", "base_url": draft.URL, "protocol": "openai",
+			"provider_class": "openrouter", "model_map": map[string]any{"default": map[string]any{"model": "a/b"}}}})
+	if unsaved.Window == nil || unsaved.Window.Auto != nil || discovered.Load() != 0 {
+		t.Errorf("an unsaved spec: %+v after %d discovery requests, want none of both", unsaved.Window, discovered.Load())
+	}
+	// Any other class has no window per request.
+	generic := newModelStandIn(t, "openai", []string{"m"}, nil)
+	got := probeManage(t, standInPool(chatRow("g", generic.URL(), backends.ProtocolOpenAI, "m")), nil,
+		map[string]any{"action": "backend-test", "id": "g", "data": map[string]any{"probe": "window"}})
+	if got.Window == nil || got.Window.Auto != nil {
+		t.Errorf("a generic row: %+v", got.Window)
 	}
 }

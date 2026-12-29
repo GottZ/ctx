@@ -13,6 +13,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // wireRecorder is a dual-protocol chat stub. It records the request path +
@@ -106,7 +107,7 @@ func TestTranslateQueryWirePath(t *testing.T) {
 	for _, tc := range wireCases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := newWireRecorder(t, "database status")
-			got, err := TranslateQuery(testPrincipalCtx(), nil, translatePool(rec.backend(tc.protocol)), nil, "", backends.SensPersonal, "wie ist der status der datenbank", "", testAdmission(t, dispatch.ClassInteractive))
+			got, err := TranslateQuery(testPrincipalCtx(), nil, translatePool(rec.backend(tc.protocol)), nil, "", backends.SensPersonal, "wie ist der status der datenbank", "", 0, testAdmission(t, dispatch.ClassInteractive))
 			if err != nil {
 				t.Fatalf("TranslateQuery: %v", err)
 			}
@@ -125,7 +126,7 @@ func TestNormalizeTemporalWirePath(t *testing.T) {
 	for _, tc := range wireCases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := newWireRecorder(t, temporalJSON)
-			res, err := NormalizeTemporal(testPrincipalCtx(), nil, translatePool(rec.backend(tc.protocol)), nil, "", backends.SensPersonal, "what happened yesterday", now, "", testAdmission(t, dispatch.ClassInteractive))
+			res, err := NormalizeTemporal(testPrincipalCtx(), nil, translatePool(rec.backend(tc.protocol)), nil, "", backends.SensPersonal, "what happened yesterday", now, "", 0, testAdmission(t, dispatch.ClassInteractive))
 			if err != nil {
 				t.Fatalf("NormalizeTemporal: %v", err)
 			}
@@ -195,7 +196,7 @@ func TestChatJSONWirePath(t *testing.T) {
 func TestChatChainWirePathFollowsEachLinksProtocol(t *testing.T) {
 	rec := newWireRecorder(t, "rescued")
 	chain := []backends.Backend{
-		{ID: "p", Name: "primary", Host: deadURL(t), Protocol: backends.ProtocolOllama,
+		{ID: "p", Name: "primary", Host: testrefused.URL(t), Protocol: backends.ProtocolOllama,
 			Model: "m", Trust: backends.TrustFull, Enabled: true, Roles: []string{backends.RoleSynthesis}},
 		{ID: "f", Name: "fallback", Host: rec.srv.URL, Protocol: backends.ProtocolOpenAI,
 			Model: "m", Trust: backends.TrustFull, Enabled: true, Roles: []string{backends.RoleSynthesis}},

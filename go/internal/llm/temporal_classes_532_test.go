@@ -27,13 +27,22 @@ import (
 // least the number of questions it had right when issue #532's pull request
 // landed (holdout532Floor). Right is holdout532Right.
 func TestRules_HoldoutOfIssue532(t *testing.T) {
-	files, err := filepath.Glob("testdata/temporal_classes_532/*.tsv")
+	checkHoldout(t, "temporal_classes_532", "5a28c475", holdout532Floor)
+}
+
+// checkHoldout is the gate of a holdout in the form of issue #532's: every
+// file of testdata/dir, the last column the rules' answer at the commit base.
+// No question right at base may be wrong now, and each file keeps at least
+// floor of its questions right.
+func checkHoldout(t *testing.T, dir, base string, floor map[string]int) {
+	t.Helper()
+	files, err := filepath.Glob("testdata/" + dir + "/*.tsv")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no holdout: %v", err)
 	}
 	type tally struct{ n, base, now int }
 	var report strings.Builder
-	report.WriteString("file/kind: questions / right at 5a28c475 / right now\n")
+	report.WriteString("file/kind: questions / right at " + base + " / right now\n")
 	for _, file := range files {
 		name := strings.TrimSuffix(filepath.Base(file), ".tsv")
 		byKind := map[string]*tally{}
@@ -67,8 +76,8 @@ func TestRules_HoldoutOfIssue532(t *testing.T) {
 				c.now += b2i(nowOK)
 			}
 			if baseOK && !nowOK {
-				t.Errorf("%s:%d %s %q: answered right at 5a28c475, wrong now: base %s, now %s, expected %s",
-					file, line, col[0], col[3], col[5], now, col[4])
+				t.Errorf("%s:%d %s %q: answered right at %s, wrong now: base %s, now %s, expected %s",
+					file, line, col[0], col[3], base, col[5], now, col[4])
 			}
 		}
 		if err := sc.Err(); err != nil {
@@ -87,15 +96,15 @@ func TestRules_HoldoutOfIssue532(t *testing.T) {
 			c := byKind[k]
 			fmt.Fprintf(&report, "%s/%s: %d / %d / %d\n", name, k, c.n, c.base, c.now)
 		}
-		floor, ok := holdout532Floor[name]
+		least, ok := floor[name]
 		if !ok {
-			t.Errorf("%s: no floor in holdout532Floor", name)
+			t.Errorf("%s: no floor", name)
 		}
-		if got := byKind["total"].now; got < floor {
-			t.Errorf("%s: right now %d, fewer than the %d of issue #532's pull request", name, got, floor)
+		if got := byKind["total"].now; got < least {
+			t.Errorf("%s: right now %d, fewer than its floor %d", name, got, least)
 		}
 	}
-	t.Logf("holdout of #532:\n%s", report.String())
+	t.Logf("holdout %s:\n%s", dir, report.String())
 }
 
 // holdout532Floor is, per class of the holdout of issue #532, the number of

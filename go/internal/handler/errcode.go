@@ -121,7 +121,8 @@ var (
 	// classReservedMetadata — the write carries the derived layer's provenance
 	// key in its own metadata (I7/S3, second half). 403, and deliberately NOT a
 	// silent strip: a client that believes it wrote provenance and got a 200
-	// would be told a lie about the block's standing.
+	// would be told a lie about the block's standing. 422 for a changed
+	// milestone of an issue (issueMilestoneReject), through rejectStatus.
 	classReservedMetadata = rejectClass{http.StatusForbidden, "reserved_metadata"}
 	// classUnknownAction — the dispatcher has no handler for `action`.
 	classUnknownAction = rejectClass{http.StatusBadRequest, "unknown_action"}
@@ -155,9 +156,9 @@ var (
 	// one class whose remedy is to send the SAME write again: nothing about
 	// the payload or the row refuses it. The only class that says so.
 	classWriteConflict = rejectClass{http.StatusConflict, "write_conflict"}
-	// classConstraint — the payload violates a DB integrity constraint. The
-	// only class whose status varies per case (409 uniqueness, else 422), so
-	// its call sites use rejectStatus.
+	// classConstraint — the payload violates a DB integrity constraint. Its
+	// status varies per case (409 uniqueness, else 422), so its call sites use
+	// rejectStatus.
 	classConstraint = rejectClass{http.StatusUnprocessableEntity, "constraint"}
 	// classRateLimit — the key's write budget for this surface is exhausted.
 	classRateLimit = rejectClass{http.StatusTooManyRequests, "rate_limit"}
@@ -192,8 +193,9 @@ func (r *writeReject) prefixed(prefix string) *writeReject {
 	return &writeReject{Status: r.Status, Code: r.Code, Msg: prefix + r.Msg}
 }
 
-// rejectStatus is reject for the one class whose HTTP status depends on the
-// concrete violation (classConstraint: 409 for uniqueness, 422 otherwise).
+// rejectStatus is reject for a class whose HTTP status depends on the
+// concrete violation (classConstraint: 409 for uniqueness, 422 otherwise;
+// classReservedMetadata: 422 for an issue's milestone, 403 otherwise).
 // The code stays the class's — that is the point of splitting status off.
 func (c rejectClass) rejectStatus(status int, msg string) *writeReject {
 	return &writeReject{Status: status, Code: c.code, Msg: msg}

@@ -2,7 +2,6 @@ package export
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/llmlogexport"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 func TestEscapeTerminal(t *testing.T) {
@@ -101,91 +101,8 @@ func TestAdmittedSQLMatchesList(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
-// TestGitTreeRoot: the nearest directory at or above dir with a .git entry
-// (a directory, or a worktree's file), and "" when there is none up to the
-// filesystem root. The tree under t.TempDir() decides the found cases
-// wherever the temp dir lies. The "none" case used to rely on no .git above
-// the temp dir, which holds under /tmp (CI) and not where go/gates.sh puts
-// it (under the repo, so the walk found the checkout); it now walks the
-// same tree through an lstat that shows nothing outside it and must run to
-// the filesystem root and answer "".
-func TestGitTreeRoot(t *testing.T) {
-	base := t.TempDir()
-	mk := func(p string) string {
-		t.Helper()
-		full := filepath.Join(base, p)
-		if err := os.MkdirAll(full, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		return full
-	}
-	repo := mk("repo")
-	mk("repo/.git")
-	deep := mk("repo/a/b")
-	wt := mk("wt")
-	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: /elsewhere\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	inWT := mk("wt/x")
-	plain := mk("plain/c")
-
-	for _, c := range []struct{ dir, want string }{
-		{deep, repo},
-		{repo, repo},
-		{inWT, wt}, // a worktree's .git is a file
-	} {
-		got, err := GitTreeRoot(c.dir)
-		if err != nil {
-			t.Fatalf("GitTreeRoot(%s): %v", c.dir, err)
-		}
-		if got != c.want {
-			t.Fatalf("GitTreeRoot(%s) = %q, want %q", c.dir, got, c.want)
-		}
-	}
-
-	// No .git up to the root: outside base the view shows nothing.
-	var asked []string
-	onlyBase := func(p string) (fs.FileInfo, error) {
-		asked = append(asked, p)
-		if !strings.HasPrefix(p, base+string(filepath.Separator)) {
-			return nil, fs.ErrNotExist
-		}
-		return os.Lstat(p)
-	}
-	got, err := gitTreeRoot(plain, onlyBase)
-	if err != nil || got != "" {
-		t.Fatalf("gitTreeRoot(%s) without a .git up to the root = %q, %v; want \"\"", plain, got, err)
-	}
-	root := base
-	for filepath.Dir(root) != root {
-		root = filepath.Dir(root)
-	}
-	if len(asked) == 0 || asked[len(asked)-1] != filepath.Join(root, ".git") {
-		t.Fatalf("the walk stopped at %v, want it to end at %s", asked, filepath.Join(root, ".git"))
-	}
-}
-
-// localDir is a 0700 directory under the working directory: outside the
-// shared temp roots, so the perimeter of llmlogexport lets it through.
-func localDir(t *testing.T) string {
-	t.Helper()
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := os.MkdirTemp(cwd, ".ctxarc-test-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(d) })
-	if err := os.Chmod(d, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return d
-}
-
 func TestCheckTarget(t *testing.T) {
-	d := localDir(t)
+	d := testtree.Scratch(t)
 	// The test's own git tree: a .git in d, the target one level below. It
 	// does not depend on the checkout this test runs in.
 	if err := os.Mkdir(filepath.Join(d, ".git"), 0o700); err != nil {
@@ -198,13 +115,13 @@ func TestCheckTarget(t *testing.T) {
 
 	t.Run("suffix", func(t *testing.T) {
 		for _, p := range []string{filepath.Join(sub, "x.jsonl"), filepath.Join(sub, Suffix), filepath.Join(sub, "x.ctxarc.zst")} {
-			if err := CheckTarget(p, true); !errors.Is(err, ErrSuffix) {
+			if err := CheckTarget(p, Suffix, true); !errors.Is(err, ErrSuffix) {
 				t.Fatalf("%s: want ErrSuffix, got %v", p, err)
 			}
 		}
 	})
 	t.Run("git tree refused", func(t *testing.T) {
-		err := CheckTarget(filepath.Join(sub, "x.ctxarc"), false)
+		err := CheckTarget(filepath.Join(sub, "x.ctxarc"), Suffix, false)
 		if !errors.Is(err, ErrGitTree) {
 			t.Fatalf("want ErrGitTree, got %v", err)
 		}
@@ -213,7 +130,7 @@ func TestCheckTarget(t *testing.T) {
 		}
 	})
 	t.Run("git tree allowed by the switch", func(t *testing.T) {
-		if err := CheckTarget(filepath.Join(sub, "x.ctxarc"), true); err != nil {
+		if err := CheckTarget(filepath.Join(sub, "x.ctxarc"), Suffix, true); err != nil {
 			t.Fatalf("with intoGitTree: %v", err)
 		}
 	})
@@ -225,8 +142,22 @@ func TestCheckTarget(t *testing.T) {
 		}
 		// The link lies under /tmp, but resolves into d: the perimeter
 		// judges the resolved path, the git check both.
-		if err := CheckTarget(filepath.Join(link, "x.ctxarc"), false); !errors.Is(err, ErrGitTree) {
+		if err := CheckTarget(filepath.Join(link, "x.ctxarc"), Suffix, false); !errors.Is(err, ErrGitTree) {
 			t.Fatalf("want ErrGitTree through the symlink, got %v", err)
+		}
+	})
+	t.Run("git tree behind a symlink and ..", func(t *testing.T) {
+		outside := t.TempDir()
+		inner := filepath.Join(sub, "inner")
+		if err := os.Mkdir(inner, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(inner, filepath.Join(outside, "link")); err != nil {
+			t.Fatal(err)
+		}
+		// outside/link/.. is sub, inside d's tree, and not outside.
+		if err := CheckTarget(outside+"/link/../x.ctxarc", Suffix, false); !errors.Is(err, ErrGitTree) {
+			t.Fatalf("want ErrGitTree, got %v", err)
 		}
 	})
 	t.Run("perimeter: group bits", func(t *testing.T) {
@@ -237,7 +168,7 @@ func TestCheckTarget(t *testing.T) {
 		if err := os.Chmod(open, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := CheckTarget(filepath.Join(open, "x.ctxarc"), true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+		if err := CheckTarget(filepath.Join(open, "x.ctxarc"), Suffix, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
 			t.Fatalf("want ErrExportPerimeter, got %v", err)
 		}
 	})
@@ -252,20 +183,20 @@ func TestCheckTarget(t *testing.T) {
 		if err := os.Chmod(tmp, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := CheckTarget(filepath.Join(tmp, "x.ctxarc"), true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+		if err := CheckTarget(filepath.Join(tmp, "x.ctxarc"), Suffix, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
 			t.Fatalf("want ErrExportPerimeter, got %v", err)
 		}
 	})
 }
 
 func TestCreateFileModeAndExcl(t *testing.T) {
-	d := localDir(t)
+	d := testtree.Scratch(t)
 	if err := os.Mkdir(filepath.Join(d, ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	target := filepath.Join(d, "a.ctxarc")
 
-	if f, err := CreateFile(target, false); err == nil {
+	if f, err := CreateFile(target, Suffix, false); err == nil {
 		_ = f.Close()
 		t.Fatal("CreateFile inside a git tree must fail without intoGitTree")
 	}
@@ -273,7 +204,7 @@ func TestCreateFileModeAndExcl(t *testing.T) {
 		t.Fatalf("a refused target must not be created (stat: %v)", err)
 	}
 
-	f, err := CreateFile(target, true)
+	f, err := CreateFile(target, Suffix, true)
 	if err != nil {
 		t.Fatalf("first create: %v", err)
 	}
@@ -291,7 +222,7 @@ func TestCreateFileModeAndExcl(t *testing.T) {
 		t.Fatalf("mode %04o, want 0600", st.Mode().Perm())
 	}
 
-	if f2, err := CreateFile(target, true); err == nil {
+	if f2, err := CreateFile(target, Suffix, true); err == nil {
 		_ = f2.Close()
 		t.Fatal("second create must fail (O_EXCL)")
 	} else if !errors.Is(err, os.ErrExist) {
@@ -303,5 +234,58 @@ func TestCreateFileModeAndExcl(t *testing.T) {
 	}
 	if string(got) != "first" {
 		t.Fatalf("the existing file was touched: %q", got)
+	}
+}
+
+// TestCreateFileChecksWhereTheFileLands is #698 point 13 at the .ctxarc
+// target: with a symlink before "..", the check and the create name the same
+// directory.
+func TestCreateFileChecksWhereTheFileLands(t *testing.T) {
+	d, err := filepath.EvalSymlinks(testtree.Scratch(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := filepath.Join(d, "from")
+	other := filepath.Join(d, "other")
+	for _, p := range []string{from, filepath.Join(other, "sub")} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(other, "sub"), filepath.Join(from, "link")); err != nil {
+		t.Fatal(err)
+	}
+	path := from + "/link/../x.ctxarc" // no Join: it would cut the link away
+	target := filepath.Join(other, "x.ctxarc")
+
+	if err := os.Chmod(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckTarget(path, Suffix, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+		t.Errorf("CheckTarget with %s at 0755: want ErrExportPerimeter, got %v", other, err)
+	}
+	if f, err := CreateFile(path, Suffix, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+		if err == nil {
+			_ = f.Close()
+		}
+		t.Errorf("CreateFile with %s at 0755: want ErrExportPerimeter, got %v", other, err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("a refused target was created (lstat: %v)", err)
+	}
+
+	if err := os.Chmod(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := CreateFile(path, Suffix, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if f.Name() != target {
+		t.Errorf("Name() = %s, want %s (cmd/ctx-callarchive removes a failed export by it)", f.Name(), target)
+	}
+	if _, err := os.Lstat(target); err != nil {
+		t.Error(err)
 	}
 }

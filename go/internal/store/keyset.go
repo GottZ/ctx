@@ -39,6 +39,17 @@ type KeysetKey struct {
 	// ReplaceLabel deactivates, in the same transaction, the tenant's active
 	// keys that carry Label, before the set's keys are counted and minted.
 	ReplaceLabel bool
+	// ReplaceIDs are the ids of the keys of Label the caller verified (issue
+	// #601): the set deactivates these and no other, and is refused while the
+	// label has another active key. Each is a UUID (the handler checks) and a
+	// key of the tenant with Label; one that is inactive already counts as
+	// replaced. Empty: no key of the label may be active. Not read beside
+	// ReplaceLabel.
+	ReplaceIDs []string
+	// ClientRef is the caller's own reference, stored on the key (migration
+	// 209) and listed by ListApiKeys; ctx compares it with nothing. Empty:
+	// none.
+	ClientRef string
 }
 
 // KeysetScope is one scope of the set's scope list: created by this call, or
@@ -68,20 +79,34 @@ type Keyset struct {
 // one answer, so the call is no oracle for other tenants' scopes.
 var ErrKeysetScopeOutsideTenant = errors.New("store: not a scope of this tenant")
 
-// ErrKeysetLabelProtected: replace_label names a label an active owner, admin
-// or server-admin key of the tenant carries. The set's keys are member keys;
-// replacing such a key would revoke it past the owner rules of api-key-delete
-// (only an owner revokes an owner key, never the last one; only a
-// server-admin revokes a server-admin key). Refused, whoever calls.
-var ErrKeysetLabelProtected = errors.New("store: replace_label names an active key that is not a member key")
+// ErrKeysetLabelProtected: replace_label or replace_ids would deactivate an
+// active owner, admin or server-admin key of the tenant. The set's keys are
+// member keys; replacing such a key would revoke it past the owner rules of
+// api-key-delete (only an owner revokes an owner key, never the last one; only
+// a server-admin revokes a server-admin key). Refused, whoever calls.
+var ErrKeysetLabelProtected = errors.New("store: the set would replace an active key that is not a member key")
 
 // ErrKeysetLabelTaken: a key of the set without replace_label carries a label
-// an active key of the tenant already carries. Two active keys of one label
-// would leave a client that binds a key by its label (whoami.label) to either
-// of them; a set that means to take a label over names replace_label. A
-// deactivated key of the label does not count (a set after a revoke goes
-// through). Refused, whoever calls; nothing of the set is written.
+// that an active key of the tenant, which its replace_ids does not name,
+// already carries. Two active keys of one label would leave a client that
+// binds a key by its label (whoami.label) to either of them; a set that means
+// to take a label over names replace_label, or the keys it verified in
+// replace_ids. A deactivated key of the label does not count (a set after a
+// revoke goes through). Refused, whoever calls; nothing of the set is written.
 var ErrKeysetLabelTaken = errors.New("store: an active key of the tenant already carries the label")
+
+// KeysetReplaceIDRefusal: replace_ids of the set's key with Label names ID,
+// which is no key of the tenant with that label. Another label's key, another
+// tenant's and an unknown id are one answer, so the call is no oracle for
+// other tenants' keys. Nothing of the set is written.
+type KeysetReplaceIDRefusal struct {
+	Label string
+	ID    string
+}
+
+func (e *KeysetReplaceIDRefusal) Error() string {
+	return "store: replace_ids names a key that is not one of the tenant with the label: " + e.ID
+}
 
 // KeysetLabelRefusal names every label of the set an ErrKeysetLabelTaken is
 // about, sorted — the caller's own labels, never a key's value.
@@ -137,16 +162,19 @@ func (e *KeysetQuotaError) Unwrap() error {
 //     from it under the lock. Absent ⇒ ErrTenantNotFound, offboarding ⇒
 //     ErrTenantOffboarding.
 //  2. A key without replace_label may not carry a label an active key of the
-//     tenant carries (KeysetLabelRefusal, ErrKeysetLabelTaken) — checked
-//     before anything of the set is written; a deactivated key does not count.
+//     tenant carries that its replace_ids does not name (KeysetLabelRefusal,
+//     ErrKeysetLabelTaken), and every id of replace_ids is a key of the tenant
+//     with the label (KeysetReplaceIDRefusal) — checked before anything of the
+//     set is written; a deactivated key does not count.
 //  3. Every scope of the list is the tenant's (kept) or nobody's (created);
 //     every scope a key names is the tenant's or created by the set
 //     (ErrKeysetScopeOutsideTenant otherwise). The tenant's scope count plus
 //     the new ones may not pass max_scopes (KeysetQuotaError). The new
 //     scopes' groups of migration 176 are locked in sorted order before the
 //     one INSERT of all of them.
-//  4. replace_label: the tenant's active keys with a replaced label are
-//     deactivated — all member keys, or ErrKeysetLabelProtected.
+//  4. The tenant's active keys with a label of replace_label, and those
+//     replace_ids names, are deactivated — all member keys, or
+//     ErrKeysetLabelProtected.
 //  5. The tenant's active keys (after 4) plus the set may not pass max_keys.
 //  6. Each key through insertApiKeyTx, the one INSERT path of a key: its own
 //     principal, role member, the audit row of the stamp.
@@ -171,6 +199,9 @@ func ProvisionKeyset(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 			if err := keysetLabelsTakenTx(ctx, tx, tenantID, keys); err != nil {
 				return err
 			}
+			if err := keysetReplaceIDsTx(ctx, tx, tenantID, keys); err != nil {
+				return err
+			}
 			listed, err := keysetScopesTx(ctx, tx, tenantID, scopes, keys, maxScopes)
 			if err != nil {
 				return err
@@ -184,7 +215,7 @@ func ProvisionKeyset(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 			minted := make([]MintedKey, 0, len(keys))
 			for i, k := range keys {
 				key, plain, err := insertApiKeyTx(ctx, tx, k.Label, k.HomeScope,
-					nonNilScopes(k.AllowedScopes), nonNilScopes(k.WriteScopes), tenantID, "member", k.ScopeNarrowing)
+					nonNilScopes(k.AllowedScopes), nonNilScopes(k.WriteScopes), tenantID, "member", k.ScopeNarrowing, k.ClientRef)
 				if err != nil {
 					// The index, not the label: a failure line names no
 					// value of the request (adminWriteFailed).
@@ -335,32 +366,45 @@ func keysetScopesTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes []st
 	return listed, nil
 }
 
+// The statements on the labels of a set compare label under COLLATE "C", the
+// form idx_api_keys_tenant_label (migration 209, active keys) is built on, so
+// each reads the keys of these labels and not every key of the tenant (issue
+// #598). Equality is bytewise either way: the database's collation is
+// deterministic.
+
 // keysetLabelsTakenSQL lists, sorted bytewise (COLLATE "C", the same order on
 // every database), the labels of a set that an active key of the tenant
-// already carries.
+// already carries, the keys of $3 left out. $3 is an array, never NULL: an id
+// compared with a NULL array is unknown, and every taken label would pass.
 const keysetLabelsTakenSQL = `SELECT coalesce(array_agg(DISTINCT label::text COLLATE "C" ORDER BY label::text COLLATE "C"), '{}'::text[])
   FROM context_api_keys
- WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])`
+ WHERE tenant_id = $1::uuid AND active AND label COLLATE "C" = ANY($2::text[]) AND id <> ALL($3::uuid[])`
 
 // keysetLabelsTakenTx refuses the set when a key of it without replace_label
-// carries a label an active key of the tenant already carries
-// (ErrKeysetLabelTaken, every such label named). It reads under the tenant
-// lock, which every key write of the tenant takes first, so a key of the
-// label committed by a concurrent set or api-key-create is seen; and it runs
-// before the set writes anything. Without it two runs of one set — two
-// machines, a repeated first run — would leave two active keys of one label.
+// carries a label that an active key of the tenant already carries and that
+// the set does not name in replace_ids (ErrKeysetLabelTaken, every such label
+// named). It reads under the tenant lock, which every key write of the tenant
+// takes first, so a key of the label committed by a concurrent set or
+// api-key-create is seen; and it runs before the set writes anything. Without
+// it two runs of one set — two machines, a repeated first run — would leave
+// two active keys of one label.
+//
+// The ids of the whole set are left out at once: one named under another
+// label than its own hides its label here and is refused by
+// keysetReplaceIDsTx.
 func keysetLabelsTakenTx(ctx context.Context, tx pgx.Tx, tenantID string, keys []KeysetKey) error {
-	var labels []string
+	labels, ids := []string{}, []string{}
 	for _, k := range keys {
 		if !k.ReplaceLabel {
 			labels = append(labels, k.Label)
+			ids = append(ids, k.ReplaceIDs...)
 		}
 	}
 	if len(labels) == 0 {
 		return nil
 	}
 	var taken []string
-	if err := tx.QueryRow(ctx, keysetLabelsTakenSQL, tenantID, labels).Scan(&taken); err != nil {
+	if err := tx.QueryRow(ctx, keysetLabelsTakenSQL, tenantID, labels, ids).Scan(&taken); err != nil {
 		return fmt.Errorf("store: keyset label check: %w", err)
 	}
 	if len(taken) > 0 {
@@ -369,9 +413,69 @@ func keysetLabelsTakenTx(ctx context.Context, tx pgx.Tx, tenantID string, keys [
 	return nil
 }
 
+// keysetReplaceIDsSQL is the first pair of a label ($2) and an id ($3, in the
+// order of the call) that is no key of the tenant.
+const keysetReplaceIDsSQL = `SELECT q.label, q.id::text
+  FROM unnest($2::text[], $3::uuid[]) WITH ORDINALITY AS q(label, id, ord)
+ WHERE NOT EXISTS (SELECT 1 FROM context_api_keys k WHERE k.id = q.id AND k.tenant_id = $1::uuid AND k.label = q.label)
+ ORDER BY q.ord LIMIT 1`
+
+// keysetReplaceIDsTx refuses the set when an id of replace_ids is not a key of
+// the tenant with the label of the set's key that names it
+// (KeysetReplaceIDRefusal): the caller verified something else than what the
+// set would deactivate. The key may be inactive — somebody deactivated it
+// after the caller's check, and the set needs no more.
+func keysetReplaceIDsTx(ctx context.Context, tx pgx.Tx, tenantID string, keys []KeysetKey) error {
+	labels, ids := keysetReplaceIDs(keys)
+	if len(ids) == 0 {
+		return nil
+	}
+	var ref KeysetReplaceIDRefusal
+	err := tx.QueryRow(ctx, keysetReplaceIDsSQL, tenantID, labels, ids).Scan(&ref.Label, &ref.ID)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("store: keyset replace_ids check: %w", err)
+	}
+	return &ref
+}
+
+// keysetReplaceIDs is every id the set's replace_ids name, each beside the
+// label of the key that names it.
+func keysetReplaceIDs(keys []KeysetKey) (labels, ids []string) {
+	for _, k := range keys {
+		if k.ReplaceLabel {
+			continue
+		}
+		for _, id := range k.ReplaceIDs {
+			labels, ids = append(labels, k.Label), append(ids, id)
+		}
+	}
+	return labels, ids
+}
+
+// keysetProtectedSQL is the first of the labels that an active key of the
+// tenant carries which is no member key or a server-admin key.
+const keysetProtectedSQL = `SELECT min(label) FROM context_api_keys
+  WHERE tenant_id = $1::uuid AND active AND label COLLATE "C" = ANY($2::text[])
+    AND (tenant_role <> 'member' OR is_admin)`
+
+// keysetReplaceLabelsSQL and keysetReplaceKeysSQL deactivate the tenant's
+// active keys of a list of labels, and those of a list of ids.
+const (
+	keysetReplaceLabelsSQL = `UPDATE context_api_keys SET active = false, updated_at = now()
+  WHERE tenant_id = $1::uuid AND active AND label COLLATE "C" = ANY($2::text[])`
+	keysetReplaceKeysSQL = `UPDATE context_api_keys SET active = false, updated_at = now()
+  WHERE tenant_id = $1::uuid AND active AND id = ANY($2::uuid[])`
+)
+
 // keysetReplaceTx deactivates the tenant's active keys whose label a key of
-// the set replaces (replace_label), after checking under the tenant lock that
-// each of them is a member key that is no server-admin key.
+// the set replaces (replace_label) and those the set names (replace_ids),
+// after checking under the tenant lock that each of them is a member key that
+// is no server-admin key. The check goes by label for both: after
+// keysetLabelsTakenTx the active keys of a label with replace_ids are the
+// named ones.
 func keysetReplaceTx(ctx context.Context, tx pgx.Tx, tenantID string, keys []KeysetKey) error {
 	var labels []string
 	for _, k := range keys {
@@ -379,25 +483,26 @@ func keysetReplaceTx(ctx context.Context, tx pgx.Tx, tenantID string, keys []Key
 			labels = append(labels, k.Label)
 		}
 	}
-	if len(labels) == 0 {
+	idLabels, ids := keysetReplaceIDs(keys)
+	if len(labels)+len(ids) == 0 {
 		return nil
 	}
 	var protected *string
-	if err := tx.QueryRow(ctx,
-		`SELECT min(label) FROM context_api_keys
-		  WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])
-		    AND (tenant_role <> 'member' OR is_admin)`,
-		tenantID, labels).Scan(&protected); err != nil {
+	if err := tx.QueryRow(ctx, keysetProtectedSQL, tenantID, append(idLabels, labels...)).Scan(&protected); err != nil {
 		return fmt.Errorf("store: keyset replace check: %w", err)
 	}
 	if protected != nil {
 		return &KeysetRefusal{Err: ErrKeysetLabelProtected, Subject: *protected}
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE context_api_keys SET active = false, updated_at = now()
-		  WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])`,
-		tenantID, labels); err != nil {
-		return fmt.Errorf("store: keyset replace: %w", err)
+	if len(labels) > 0 {
+		if _, err := tx.Exec(ctx, keysetReplaceLabelsSQL, tenantID, labels); err != nil {
+			return fmt.Errorf("store: keyset replace: %w", err)
+		}
+	}
+	if len(ids) > 0 {
+		if _, err := tx.Exec(ctx, keysetReplaceKeysSQL, tenantID, ids); err != nil {
+			return fmt.Errorf("store: keyset replace by id: %w", err)
+		}
 	}
 	return nil
 }

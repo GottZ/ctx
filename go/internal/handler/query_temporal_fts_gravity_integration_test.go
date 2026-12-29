@@ -59,16 +59,22 @@ type ftsGravityQuestion struct {
 	named, namedDay string
 }
 
-func TestQueryTemporalFTSExpansionAfterGravity(t *testing.T) {
-	pool := testdb.SetupTestDB(t)
+// ftsGravityNow is the day the questions of the two tests are asked on.
+var ftsGravityNow = time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+// ftsGravityCorpus writes the blocks of the tests and returns the pool, the
+// visible types, the vector every question is asked with, and the date each
+// block names (zero for none).
+func ftsGravityCorpus(t *testing.T) (pool *pgxpool.Pool, visible []string, queryVec []float32, dates map[string]time.Time) {
+	t.Helper()
+	pool = testdb.SetupTestDB(t)
 	ctx := context.Background()
 	reg := blocktype.NewRegistry()
 	reg.Boot(ctx, pool)
 	if reg.Health() != blocktype.HealthOK {
 		t.Fatalf("registry boot degraded: %s", reg.Health())
 	}
-	visible := reg.Snapshot().VisibleTypes()
-	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	visible = reg.Snapshot().VisibleTypes()
 	day := func(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
 
 	type seed struct {
@@ -124,7 +130,7 @@ func TestQueryTemporalFTSExpansionAfterGravity(t *testing.T) {
 		}
 		return v
 	}
-	dates := make(map[string]time.Time, len(seeds))
+	dates = make(map[string]time.Time, len(seeds))
 	for i, s := range seeds {
 		b, err := store.UpsertBlock(ctx, pool, "learnings", fmt.Sprintf("fts487g block %03d", i), s.content,
 			nil, nil, ftsGravityScope, true, store.SensitivityWrite{}, "knowledge")
@@ -136,8 +142,13 @@ func TestQueryTemporalFTSExpansionAfterGravity(t *testing.T) {
 		}
 		dates[b.ID] = s.date
 	}
-	queryVec := vector()
+	return pool, visible, vector(), dates
+}
 
+func TestQueryTemporalFTSExpansionAfterGravity(t *testing.T) {
+	pool, visible, queryVec, dates := ftsGravityCorpus(t)
+	ctx := context.Background()
+	now := ftsGravityNow
 	questions := []ftsGravityQuestion{
 		// The review's seven questions, whose words hit no block.
 		{"Was kam nach 2024-03-15?", "2024-03-15 OR 2024-03", "2024-03-15"},
@@ -238,6 +249,76 @@ func TestQueryTemporalFTSExpansionAfterGravity(t *testing.T) {
 	if err := replacementImproves(queryPathDiffers, queryPathBetter); err != nil {
 		t.Error(err)
 	}
+}
+
+// TestQueryTemporalFTSExpansionOfAYearWindow measures, on the same corpus and
+// by the same rule, the expansion of a closed window a year is an edge of
+// (issue #487): "seit 2025" and "zwischen 2024 und 2025" expand to the days
+// and months of their edges, January and December of the years, which no
+// question names. Measured against no expansion, the years the question
+// names, and every year of the window; the query path keeps the present form
+// unless a variant brings fewer in-window blocks in no question and more in
+// at least one.
+func TestQueryTemporalFTSExpansionOfAYearWindow(t *testing.T) {
+	pool, visible, queryVec, dates := ftsGravityCorpus(t)
+	ctx := context.Background()
+	variants := []string{"base", "none", "named", "years"}
+	var report strings.Builder
+	report.WriteString("question | window | question-word hits in/out | in-window in top 10 after gravity: base / none / named / years\n")
+	sum, worse, better := map[string]int{}, map[string]int{}, map[string]int{}
+	for _, q := range []struct{ query, named string }{
+		{"Was hat sich seit 2024 geändert?", "2024"},
+		{"Was hat sich seit 2025 geändert?", "2025"},
+		{"Was hat sich seit 2026 geändert?", "2026"},
+		{"Was lief von 2024 bis 2025?", "2024 OR 2025"},
+		{"Was kam nach 2024 und vor 2026?", "2024 OR 2026"},
+		{"What changed between 2024 and 2025?", "2024 OR 2025"},
+		{"Deploy Suche seit 2024", "2024"},
+		{"Deploy Suche seit 2025", "2025"},
+		{"Deploy Suche seit 2026", "2026"},
+		{"Deploy Suche von 2024 bis 2025", "2024 OR 2025"},
+		{"Deploy Suche nach 2024 und vor 2026", "2024 OR 2026"},
+		{"search deploy since 2025", "2025"},
+		{"search deploy between 2024 and 2025", "2024 OR 2025"},
+	} {
+		tr := llm.NormalizeTemporalRules(q.query, ftsGravityNow)
+		if tr == nil || len(tr.Dates) != 1 || tr.Dates[0].End == nil {
+			t.Fatalf("%q: the rules derive no closed window: %+v", q.query, tr)
+		}
+		d := tr.Dates[0]
+		from, _ := time.Parse("2006-01-02", d.Date)
+		to, _ := time.Parse("2006-01-02", *d.End)
+		inWindow := func(id string) bool {
+			bd := dates[id]
+			return !bd.IsZero() && !bd.Before(from) && !bd.After(to)
+		}
+		var years []string
+		for y := from.Year(); y <= to.Year(); y++ {
+			years = append(years, fmt.Sprint(y))
+		}
+		terms := map[string]string{"base": llm.TemporalToFTSExpansion(tr.Dates), "none": "", "named": q.named, "years": strings.Join(years, " OR ")}
+		counts := map[string]int{}
+		for _, v := range variants {
+			counts[v] = inWindowTop10(t, ctx, pool, queryVec, q.query, terms[v], visible, tr, inWindow)
+			sum[v] += counts[v]
+			if counts[v] < counts["base"] {
+				worse[v]++
+			}
+			if counts[v] > counts["base"] {
+				better[v]++
+			}
+		}
+		hin, hout := questionWordHits(t, ctx, pool, q.query, inWindow)
+		fmt.Fprintf(&report, "%s | %s..%s | %d/%d | %d / %d / %d / %d | %q\n", q.query, d.Date, *d.End, hin, hout,
+			counts["base"], counts["none"], counts["named"], counts["years"], terms["base"])
+	}
+	for _, v := range variants {
+		fmt.Fprintf(&report, "sum %s: %d (fewer than base in %d questions, more in %d)\n", v, sum[v], worse[v], better[v])
+		if v != "base" && worse[v] == 0 && better[v] > 0 {
+			t.Errorf("the expansion %q brings fewer in-window blocks than the query path's in no question and more in %d: it should replace it", v, better[v])
+		}
+	}
+	t.Logf("in-window blocks among the first ten after the gravity:\n%s", report.String())
 }
 
 // TestReplacementImproves: a replacement of the base form that ties it in

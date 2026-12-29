@@ -10,7 +10,9 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/auth"
@@ -65,4 +67,47 @@ func TestSettingsArchiveOptOut_Integration(t *testing.T) {
 	// The server-admin itself may.
 	put(op, "archive.opt_out", `{"value":false}`, http.StatusOK)
 	put(ta, "archive.opt_out", `{"value":false}`, http.StatusOK)
+
+	// archive.tenants names every recording tenant (#698 point 18): a
+	// tenant-admin reads its own id there, or nothing, on both read routes;
+	// the server-admin reads the list.
+	const listed, other, unlisted = "019f0000-0000-7000-8000-0000000000a1", "019f0000-0000-7000-8000-0000000000b2", "019f0000-0000-7000-8000-0000000000c3"
+	put(op, "archive.tenants", `{"value":"`+other+`, `+listed+`"}`, http.StatusOK)
+	in, out := tenantAdmin("tenanta"), tenantAdmin("tenanta")
+	in.TenantID, out.TenantID = listed, unlisted
+	for _, c := range []struct {
+		name string
+		who  *auth.AuthResult
+		want string
+	}{{"the server-admin", op, other + ", " + listed}, {"a listed tenant's admin", in, listed}, {"another tenant's admin", out, ""}} {
+		var one struct {
+			Setting struct{ Value any } `json:"setting"`
+		}
+		var all struct {
+			Settings []struct {
+				Key   string
+				Value any
+			} `json:"settings"`
+		}
+		for path, into := range map[string]any{"/api/settings/archive.tenants": &one, "/api/settings": &all} {
+			rec := api.as(c.who).do(t, http.MethodGet, path, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s as %s: %d %s", path, c.name, rec.Code, rec.Body.String())
+			}
+			if c.who != op && strings.Contains(rec.Body.String(), other) {
+				t.Errorf("GET %s as %s names another tenant", path, c.name)
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), into); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if one.Setting.Value != c.want {
+			t.Errorf("%s reads %v, want %q", c.name, one.Setting.Value, c.want)
+		}
+		for _, s := range all.Settings {
+			if s.Key == "archive.tenants" && s.Value != c.want {
+				t.Errorf("%s reads %v in the list, want %q", c.name, s.Value, c.want)
+			}
+		}
+	}
 }

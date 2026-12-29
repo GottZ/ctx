@@ -50,8 +50,8 @@ const (
 	c22Rows   = 100000
 
 	// The two conjuncts under test, spelled as the production statements carry
-	// them (blocks.go FTS branch / issues_read.go).
-	c22SearchRemove = ` AND type_name NOT IN ('checkpoint','system-meta')`
+	// them (blocks.go FTS branch, twice there / issues_read.go).
+	c22SearchDeny  = `type_name NOT IN ('checkpoint','system-meta')`
 	c22IssueRemove  = `AND b.type_name NOT IN ('checkpoint','system-meta')`
 
 	// The index predicate in PostgreSQL's normal form (pinned identically by
@@ -306,7 +306,7 @@ func c22AboveGuardGates(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 		const searchArgs = "('{" + c22Scope + "}','" + c22Needle + "','{knowledge,reference}','{}',20)"
 		planProd, costProd := c22GenericPlan(t, ctx, pool, "above A2 production (generic)", "c22_above_n2", searchSig, stmt, searchArgs)
 		planBare, costBare := c22GenericPlan(t, ctx, pool, "above A2 without conjunct (generic)", "c22_above_n2_bare",
-			searchSig, c22Strip(t, "above A2 strip", stmt, c22SearchRemove), searchArgs)
+			searchSig, c22StripSearch(t, "above A2 strip", stmt), searchArgs)
 		c22AssertNoRegression(t, "above A2", planProd, costProd, planBare, costBare)
 
 		// (2) Issue FTS.
@@ -319,6 +319,16 @@ func c22AboveGuardGates(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 			issueSig, c22Strip(t, "above A3 strip", store.IssueSearchUpdatedSQL, c22IssueRemove), issueArgs)
 		c22AssertNoRegression(t, "above A3", planIssue, costIssue, planIssueBare, costIssueBare)
 	})
+}
+
+// c22StripSearch is a search statement without the index predicate it declares.
+func c22StripSearch(t *testing.T, label, stmt string) string {
+	t.Helper()
+	bare := store.RankedStatementBeforeForTest(stmt, true)
+	if bare == "" {
+		t.Fatalf("%s: the statement does not declare the index predicate:\n%s", label, stmt)
+	}
+	return bare
 }
 
 // c22AssertNoRegression is the above-branch criterion: with a FULL index the
@@ -383,7 +393,7 @@ func c22SearchBlocksGates(t *testing.T, ctx context.Context, pool *pgxpool.Pool)
 	// plan. This is what makes A2-1/A2-2 a measurement instead of a coincidence.
 	t.Run("A2_without_the_conjunct_the_index_drops_out", func(t *testing.T) {
 		stmt, _ := optIn([]string{"knowledge", "reference"}, nil)
-		stripped := c22Strip(t, "A2 strip", stmt, c22SearchRemove)
+		stripped := c22StripSearch(t, "A2 strip", stmt)
 		plan, cost := c22GenericPlan(t, ctx, pool, "A2 stripped (generic)", "c22_n2_strip", sig, stripped,
 			"('{"+c22Scope+"}','"+c22Needle+"','{knowledge,reference}','{}',20)")
 		if c22UsesFTSIndex(plan) {
@@ -398,7 +408,7 @@ func c22SearchBlocksGates(t *testing.T, ctx context.Context, pool *pgxpool.Pool)
 		stmt, _ := store.SearchBlocksSQLForTest(store.SearchBlocksParams{
 			Query: c22Needle, ReadScopes: []string{c22Scope}, Limit: 50, Compact: true,
 		})
-		if strings.Contains(stmt, c22SearchRemove) {
+		if strings.Contains(stmt, c22SearchDeny) {
 			t.Fatalf("unfiltered browse statement declares the deny conjunct — result set would change:\n%s", stmt)
 		}
 		rows, err := store.SearchBlocks(ctx, pool, nil, c22Needle, []string{c22Scope}, "", nil, 50, true, nil, nil, nil, nil, nil)
@@ -421,7 +431,7 @@ func c22SearchBlocksGates(t *testing.T, ctx context.Context, pool *pgxpool.Pool)
 	// the conjunct would empty the result set.
 	t.Run("A2_opt_in_for_a_deny_type_stays_out", func(t *testing.T) {
 		stmt, _ := optIn([]string{"checkpoint"}, nil)
-		if strings.Contains(stmt, c22SearchRemove) {
+		if strings.Contains(stmt, c22SearchDeny) {
 			t.Fatalf("types=[checkpoint] declares the deny conjunct — the result set collapses to empty:\n%s", stmt)
 		}
 		rows, err := store.SearchBlocks(ctx, pool, nil, c22Needle, []string{c22Scope}, "", nil, 50, true, nil, nil,
@@ -450,7 +460,7 @@ func c22SearchBlocksGates(t *testing.T, ctx context.Context, pool *pgxpool.Pool)
 			{"typesExclude=[checkpoint,system-meta]", nil, []string{"checkpoint", "system-meta"}},
 		} {
 			stmt, args := optIn(tc.types, tc.exclude)
-			stripped := c22Strip(t, tc.name, stmt, c22SearchRemove)
+			stripped := c22StripSearch(t, tc.name, stmt)
 			got := c22IDs(t, ctx, pool, tc.name+" (production)", stmt, args...)
 			want := c22IDs(t, ctx, pool, tc.name+" (stripped)", stripped, args...)
 			if len(want) == 0 {

@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import hostcompat
+from . import hostcompat, materialize
 from . import settings as settings_mod
 from .conductor import Conductor, PollPolicy, error_from, unexpected
 from .contracts import JobContext, Reporter, SourceAPI, TargetAPI
@@ -909,6 +909,7 @@ class JobRunner:
         self._before_job = before_job
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
+        self._recovering: set[str] = set()
         self._owners: dict[str, tuple[str, int]] = {}
         self._ctxs: dict[str, object] = {}
         self._sides: dict[str, Callable[[str], str | None]] = {}
@@ -959,6 +960,9 @@ class JobRunner:
             exporter = self._exporter(src_api) if target.peer_verified else None
             if exporter is not None:  # V13: the verified exporter is the job's peer (return trip, workspace map)
                 target.source_peer_id, target.peer_name = exporter.peer_id, exporter.name
+            else:
+                manifest = getattr(src_api, "manifest", None) or {}
+                target.exporter_id = (manifest.get("exporter") or {}).get("instance_id")
             self._record_origin(row["job_id"], src_api)
         return src_api, tgt_api
 
@@ -1190,20 +1194,36 @@ class JobRunner:
         finally:
             self._release(job_id)
             with self._lock:
-                self._threads.pop(job_id, None)
-                self._ctxs.pop(job_id, None)
-                self._sides.pop(job_id, None)
-                self._pairs.pop(job_id, None)
+                self._pairs.pop(job_id, None)  # every run composes its participants afresh
+                if self._threads.get(job_id) in (None, threading.current_thread()):  # else a resume waits for this run
+                    self._threads.pop(job_id, None)
+                    self._recovering.discard(job_id)
+                    self._ctxs.pop(job_id, None)
+                    self._sides.pop(job_id, None)
 
     def _spawn(self, job_id: str, how: str) -> threading.Thread:
+        """One worker per job. A ``resume`` that meets the janitor's ``recover`` of the same job (it starts with the
+        first use of a process, right after a crash at once) runs after it; every other request that finds a worker is
+        served by that one."""
         with self._lock:
-            thread = self._threads.get(job_id)
-            if thread is not None and thread.is_alive():
-                return thread
+            before = self._threads.get(job_id)
+            if before is not None and before.is_alive():
+                if how != "resume" or job_id not in self._recovering:
+                    return before
+            else:
+                before = None
+            if how == "recover":
+                self._recovering.add(job_id)
+            else:
+                self._recovering.discard(job_id)
             ctx = contextvars.copy_context()
-            thread = threading.Thread(
-                target=ctx.run, args=(self._run, job_id, how), name=f"ctxh-job-{short(job_id)}", daemon=True
-            )
+
+            def work() -> None:
+                if before is not None:
+                    before.join()
+                self._run(job_id, how)
+
+            thread = threading.Thread(target=ctx.run, args=(work,), name=f"ctxh-job-{short(job_id)}", daemon=True)
             self._threads[job_id] = thread
         thread.start()
         return thread
@@ -1776,10 +1796,39 @@ def _gc_store(ledger: Ledger, store, interval_s: float) -> int | str | None:
         return f"error:{type(exc).__name__}"
 
 
-def gc_job(ledger: Ledger, job_id: str, *, data_dir: Path, store=None) -> None:
+def only_copy_of(ledger: Ledger, job_id: str, data_dir: Path) -> list[str]:
+    """What only the staging folder of a handover that did not finish here still has of the destination's files
+    (``needs_attention``): a line per file, with the place it was moved away from while the journal knows it. Asked at
+    the folder, not at the job's mark: a file somebody put back is no longer in it."""
+    return list(_only_copies(ledger, job_id, data_dir))
+
+
+def _only_copies(ledger: Ledger, job_id: str, data_dir: Path) -> dict[str, Path]:
+    """The lines of ``only_copy_of`` and the file each is about."""
+    row = ledger.job(job_id, Role.TARGET)
+    staging = Path(data_dir) / "staging" / job_id
+    if row is not None and row["state"] == "committed":
+        return {}  # what is left there are the versions this handover replaced
+    found = materialize.only_copies(staging)
+    if not found and row is not None and isinstance(row["last_error"], dict) and row["last_error"].get(_MARK):
+        found = materialize.unknown_entries(staging)
+    if not found:
+        return {}
+    origins = materialize.backup_origins(_journal_ctx(ledger, job_id, Role.TARGET).get("ws_snapshot"))
+    return {f"{p} (was {origins[str(p)]})" if str(p) in origins else str(p): Path(p) for p in found}
+
+
+_MARK = "needs_attention"
+
+
+def gc_job(ledger: Ledger, job_id: str, *, data_dir: Path, store=None, force: bool = False) -> list[str]:
     """``/handover gc --job``: blocks, staging (incl. quarantine), report, continuation files and journal of a
     finished job (SEC 6.3). The block store releases first — it finds the job's objects through ``job_objects``,
-    which ``purge_job`` removes."""
+    which ``purge_job`` removes.
+
+    A job whose staging folder has the only copy of files of this machine (``only_copy_of``) stays as it is:
+    ``InvalidState`` with ``reason=only_copy`` and the files in ``details.files``. With ``force`` they are deleted, and
+    their names are returned; when one cannot be deleted, the job stays and the same error names what is still there."""
     for role in (Role.CONDUCTOR, Role.SOURCE, Role.TARGET):
         row = ledger.job(job_id, role)
         if row is not None and row["state"] not in (
@@ -1806,13 +1855,37 @@ def gc_job(ledger: Ledger, job_id: str, *, data_dir: Path, store=None) -> None:
             reason="active",
             state=src["state"],
         )
+    kept = _only_copies(ledger, job_id, Path(data_dir))
+    only = list(kept)
+    if only and not force:
+        raise InvalidState(
+            f"handover {short(job_id)} stopped half way and could not be undone, and only its folder still has these "
+            f"files of yours: {materialize.files_named(only)}. Put back what you need, then run this again; "
+            f"/handover gc --job {short(job_id)} --force deletes them",
+            reason="only_copy",
+            state=_MARK,
+            files=only,
+        )
     if store is not None and callable(getattr(store, "release_job", None)):
         store.release_job(job_id, keep=False)
     shutil.rmtree(Path(data_dir) / "staging" / job_id, ignore_errors=True)
+    still = [line for line, path in kept.items() if os.path.lexists(path)]
+    if still:
+        gone = [line for line, path in kept.items() if not os.path.lexists(path)]
+        raise InvalidState(
+            f"the folder of handover {short(job_id)} could not be deleted, these files are still there: "
+            f"{materialize.files_named(still)}"
+            + (f"; deleted, the only copy of: {materialize.files_named(gone)}" if gone else "")
+            + ". Check the rights of that folder, then run this again",
+            reason="only_copy",
+            state=_MARK,
+            files=still,
+        )
     for path in (Path(data_dir) / "reports" / f"{job_id}.md", *_continuation_files(Path(data_dir) / "logs", job_id)):
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
     ledger.purge_job(job_id)
+    return only
 
 
 def _target_session(ack: dict | None, arrived: str | None) -> dict | None:
@@ -1858,13 +1931,14 @@ def _flush(ctx) -> Callable[[Ledger], object] | None:
     if server is None:
         return None
     category = str(settings["ctx_category"])
+    heads = ctxrecords.head_category(config, hostcompat.state_db_path().parent)
 
     def flush(ledger: Ledger) -> object:
         # the operator's grant (``mcp_allowlist``) is read at flush time, like ``/handover setup`` writes it: without
         # it ``call_mcp`` refuses, and every refusal would count as a failed attempt with backoff (review L21)
         if not ctxrecords.allowed(hostcompat.load_config(), server):
             return 0
-        return ctxrecords.flush(ledger, ctx.call_mcp, server, category, ledger.now())
+        return ctxrecords.flush(ledger, ctx.call_mcp, server, category, ledger.now(), checkpoint_category=heads)
 
     return flush
 

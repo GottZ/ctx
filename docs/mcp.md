@@ -18,7 +18,7 @@ tool section says so.
 | Server name | `ctx` |
 | Instructions | sent with `initialize` (and `server/discover`), the one text every connecting agent gets before it has read any documentation. By default the text ctx ships: ctx is the agent's memory across sessions; before it answers from memory or starts work it looks things up (`search` for a lightweight lookup, `query` for a synthesized answer); what should outlast the session it saves with `store`, its source in `metadata.source`. An operator can switch it off or replace it (`mcp.instructions_enabled`, `mcp.instructions`, see [operations](operations.md#mcp-instructions-mcpinstructions_enabled-and-mcpinstructions)); a change reaches the next connecting agent without a restart. Clients decide whether they show it to the model — Claude Code does (it cuts server instructions after 2,048 characters, 4,096 since 2.1.296), Hermes does not |
 | Authentication | the same API key as the HTTP API, as `X-Context-Key: <key>` or `Authorization: Bearer <key>`; remote clients such as claude.ai use OAuth 2.1 with PKCE — register one with `ctx mcp add <label>` ([architecture](architecture.md)); `/authorize` is a consent screen that names the client and the address the browser returns to, warns about self-registered (DCR) clients unless they return to a known connector callback (static allowlist or `CTX_OAUTH_REDIRECT_EXTRA`) and needs an explicit consent tick next to the key; a refresh token is issued only to clients registered with the `refresh_token` grant (DCR default: both grants; `ctx mcp add` clients always get it) |
-| Request size | the body is capped at 1 MB before the MCP layer reads it — for `store_batch` that is the bound on all its items together; `store`, `store_batch` (per item), `update` and the issue tools cap content at 50 KB; they and `blob_store` cap each tag at 2000 bytes of UTF-8 (`Tag exceeds 2000 bytes`; issue #569 — a longer tag failed at the tags' index and answered `internal`). `store`, `store_batch` (the item named, `items[i]: `) and `blob_store` refuse a longer tag with code `size_cap`; `update` and `issue_create` answer the message without a code, like their content cap. A card staged before the cap with a longer tag is refused at `confirm` with `size_cap` behind the `confirmed … not executed, … the stage token is consumed: ` prefix |
+| Request size | the body is capped at 1 MB before the MCP layer reads it — for `store_batch` that is the bound on all its items together; `store`, `store_batch` (per item), `update` and the issue tools cap content at 50 KB; they and `blob_store` cap each tag at 2000 bytes of UTF-8 (`Tag exceeds 2000 bytes`; issue #569 — a longer tag failed at the tags' index and answered `internal`). `store`, `store_batch` (the item named, `items[i]: `) and `blob_store` refuse a longer tag with code `size_cap`; `update` and `issue_create` answer the message without a code, like their content cap. A card staged before the cap with a longer tag is refused at `confirm` with `size_cap` behind the `confirmed … not executed, … the stage token is consumed: ` prefix. What one block may hold in its tags and in its metadata is bounded as on the HTTP API (`writes.block_tags_max_bytes`, `writes.block_metadata_max_bytes`; [api](api.md)): `store`, `store_batch`, `update`, `issue_create` and `issue_comment` refuse a write that takes a block over a bound with code `size_cap` and `tags: …` or `metadata: the block would hold <n> bytes, at most <m> are allowed (…)` |
 | Scope | every tool acts within the scopes the key may read or write ([multi-tenancy](multi-tenancy.md)); a key without a resolved tenant identity is refused |
 
 A minimal client configuration (Claude Code):
@@ -125,17 +125,17 @@ table and the SQLSTATE into their text).
 Which errors carry a code is a property of each tool's write path: `store`,
 `blob_store` and `blob_link` code every rejection; `update` codes the verdict of
 its gate chain, the identity collision (`constraint`, see [`update`](#update)) and
-a refused edit (`edit_mismatch`, `size_cap`), and, when it stages, `provenance_protected` for a target that carries the derived
+a refused edit (`edit_mismatch`, `size_cap`), tags or metadata over the block's bounds (`size_cap`), and, when it stages, `provenance_protected` for a target that carries the derived
 layer's provenance (no card is issued for an update the confirm cannot execute);
 `archive` codes `provenance_protected` and, when it stages,
 `rate_limit`; `confirm` codes the claim verdict, the identity collision of a
 confirmed update and `size_cap` for a card staged before the tag cap with a longer
-tag (issue #569); the issue tools code
-`reserved_metadata` and the identity collision (`constraint`, issue #275); the read tools and the guard tools never code, except for the one class below. Every write tool
+tag or whose metadata passes the block's bound (issue #569); the issue tools code
+`reserved_metadata`, the identity collision (`constraint`, issue #275) and tags or metadata over the block's bounds (`size_cap`); the read tools and the guard tools never code, except for the one class below. Every write tool
 (`store`, `store_batch`, `update`, `archive`, `guard_resolve`, the issue tools) can answer `write_conflict` for a write that lost to concurrent
 writes of its rows and wrote nothing (issue #547; the same call can be sent again); every tool that puts a row into a
 scope (`store`, `store_batch`, `blob_store`, the issue tools) and every stage answers `unauthorized` when the key the
-call authenticated with was deleted, or lost a scope, while it ran — a tenant it belongs to or names is being deleted — and nothing was written (issue #555); and any tool can
+call authenticated with was deleted, or lost a scope the call names, while it ran — a tenant it belongs to or names is being deleted — and nothing was written (issue #555; `confirm` too, for a card in such a scope); and any tool can
 additionally answer `internal` for a server fault (below).
 
 **Server faults.** A panic while a tool call runs — in its handler or anywhere below it
@@ -186,6 +186,34 @@ The record says the text came from an agent session (tool output, a transcript, 
 it survives later re-types and edits, no update can set or clear it, and a block that never left
 such a type carries neither the field nor the line.
 
+**A client that leaves.** A call of a read-only tool (`query`, `search`, `get`, `recent`,
+`guard_list`, `blob_fetch`) ends with its client: when the client closes the connection, the
+server cancels the running statement or backend call, as on the REST routes, and gives the
+database connection back. A call that still waits for a connection stops waiting. This holds on
+every protocol version. The load of the tenant's settings and block types after a change goes on
+as long as another call waits for it, and for 5 seconds after the last one. `get`, `search` and `recent` book no
+[read record](#the-read-record-of-get-search-and-recent) for a call that was cut off in a read.
+Every other tool ends with its client as well, but only up to the commit of its write, like the same
+write over REST: a write that waits, for a lock or for a database that does not answer, is given up,
+nothing of it is stored and nothing is booked on the key's write budget. A `COMMIT` that is on its way is waited for, up to 5 seconds, and what
+belongs to a committed write (its booking, its type, its dates) is done without the client, so a
+client that gives up does not cut a write from its booking; only behind a database that takes longer
+than that over a `COMMIT`, or longer than 10 seconds over what follows it, can a write land without them. To know what became of the write, read the
+block; for a [`confirm`](#confirm), send it again: a staged write is spent only together with its write,
+so the same hash executes the write, or answers that it was executed. A `guard_resolve` with `keep`
+brings each block the guard's verdict archived back in a transaction of its own; those of a call whose
+client leaves between them are still done, for up to 10 seconds. A `notifications/cancelled`
+reaches a call only from the same batch, since every POST stands alone here, and does not stop such
+a tool once it runs.
+
+**An answer that can no longer be written.** Every answer has a write deadline, 120 seconds after
+the request (`WriteTimeout`); `query` moves it ahead while it runs, so it has none in practice. A
+call of a read-only tool ends at that deadline like one whose client left: nobody can receive its
+answer any more, so its statement does not run on. The client sees its connection close then. The
+statement that authenticates the call runs on, since it writes the key's `last_used_at`. A call of
+any other tool runs on past it while its client is there
+([operations](operations.md#reads-end-with-their-answer)).
+
 ## Retrieval
 
 ### query
@@ -230,11 +258,9 @@ retrieved but never entered the synthesis prompt. A source another block superse
 ends its line with ` superseded_by:<uuid>` (only a question with a date returns a block
 whose supersedes is declared or confirmed; see `store`).
 
-The call ends with its client: a client that closes the connection while the
-pipeline runs cancels it, as on `POST /api/query`, so no further backend call or
-quota is spent on an answer that can no longer be delivered. This holds on every
-protocol version. Only `query` is bound to the connection this way; the other
-tools are not.
+The call [ends with its client](#results-and-errors): a client that closes the
+connection while the pipeline runs cancels it, as on `POST /api/query`, so no further
+backend call or quota is spent on an answer that can no longer be delivered.
 
 With `synthesize: false` the tool passes `synthesize` and `include_content` to
 `POST /api/query` under the same names and skips the synthesis step, as that route
@@ -257,6 +283,8 @@ Lightweight search without an LLM call. Read-only.
 | `query` | string | | search text |
 | `category` | string | | filter by category |
 | `tags` | string[] | | blocks that carry at least one of these tags |
+| `title` | string | | only the blocks with exactly this title, whatever their type; use it without `query` to look a block up |
+| `root_session` | string | | only the checkpoint blocks of one saved conversation, by its root session id; needs `types: ["checkpoint"]` |
 | `tags_all` | string[] | | blocks that carry all of these tags; with `tags` both apply (all of these, and at least one of those) |
 | `limit` | integer | | maximum results (default 10, max 50) |
 | `after` | object | | page a listing with an empty `query`: `{}` for the first page, then the `next_after` of the previous answer |
@@ -271,9 +299,25 @@ ranks (`checkpoint`, `system-meta`): the tool returns their blocks without a typ
 so naming one narrows the answer to them. With the server's settings key
 `search.leave_out_never_ranked` on (default off), a search with a `query` and without
 `types` leaves out every type `query` never ranks (`checkpoint`, `system-meta` and the
-derived layers `insight` and `catalog` on a stock registry), and the answer does not say
-so; naming the type is then the only way to find such blocks by text. A listing (empty
-`query`) keeps every type. A client that looks for its checkpoint blocks
+derived layers `insight` and `catalog` on a stock registry); naming the type is then the
+only way to find such blocks by text. The answer of such a search says so in its text,
+the part every client shows its model, with rows and without. The text is then an object
+instead of the array:
+
+```json
+{
+  "limit": 10,
+  "types_left_out": ["catalog", "checkpoint", "insight", "system-meta"],
+  "note": "Not searched: the block types in types_left_out. To search one of them, name it in types.",
+  "results": []
+}
+```
+
+It says what was not searched, not that a block of these types matches: ctx did not look.
+A search that names `types` answers the array, and so does every search with the key off; a
+type the call excludes itself is not listed. A program that parses the text takes the rows
+from the array or from `results`. A listing (empty `query`) keeps every type. A client that
+looks for its checkpoint blocks
 (a checkpoint head, a passage of a saved transcript) names `checkpoint`. Unlike
 `POST /api/search`, where an unknown name matches nothing, an unknown name is an error
 here; a type that another tenant registered for itself is unknown. Older ctx servers
@@ -293,9 +337,26 @@ can go on until it reaches them. The narrowing keeps a row that carries no `type
 server older than that field answers, so it is not a strict type filter either;
 `ctx_handover` takes such a row as the checkpoint head when its title is the head's
 title. **Answer:** a JSON array of compact
-rows — `id`, `category`, `tags`, `title`, `content_preview`, `content_length`, `scope`,
+rows (or the object above, or the page object below) — `id`, `category`, `tags`, `title`, `content_preview`, `content_length`, `scope`,
 `sensitivity`, `type`, `lifecycle_state`, `type_source`, `untrusted`, `score`,
 `created_at`, `updated_at` (empty fields are omitted).
+
+**Exact title.** `title` answers the blocks with exactly this title (compared by its
+bytes), next to the other filters. A `query` whose `types` names only types that `query`
+never ranks looks for a block titled exactly like the query text first: if there is one,
+it is the whole answer, otherwise the search ranks its matches as before. Several
+categories or scopes can hold one title; then all of those blocks come back, newest
+first. The rules are those of `POST /api/search`, see **Exact title on `/api/search`** in
+[api](api.md). A server from before the field answers a call with `title` with a schema
+error that names it as an unexpected additional property.
+
+**One conversation.** `root_session` with `types: ["checkpoint"]` searches the saved
+blocks of one conversation: with a `query` the passages that match, without one all
+blocks, newest first. Its value is `root_session_id` in the metadata of the checkpoint
+head. Without `types: ["checkpoint"]` the call is an error that says so. The rules are
+those of `POST /api/search`, see **One conversation on `/api/search`** in
+[api](api.md). A server from before the field answers with the same kind of schema
+error as for `title`.
 
 **Limit.** One call answers at most 50 rows, as on `POST /api/search`. A `limit` above
 that is lowered to 50, and the answer says so (below).
@@ -332,12 +393,14 @@ empty `query` and page through them.
 **The page object.** A call with `after` or `include_content` answers one JSON object
 instead of the array: `next_after` (absent on the last page and always with a
 `query`), `limit` (the effective page size), `requested_limit` (the `limit` sent, only
-when it was lowered), `truncated` (only when the 64 KiB bound ended the page), and
-`results`, the rows. A call with neither keeps the array byte for byte; when its
-`limit` was lowered or more rows follow, the same `next_after`, `limit` and
-`requested_limit` ride beside the array in the result's `_meta`, under the key
-`ctx/search_page` — not in `structuredContent`, which a client may take for the result
-itself. A client that reads only the text never sees them.
+when it was lowered), `truncated` (only when the 64 KiB bound ended the page),
+`types_left_out` and `note` (only when the search left types out on its own, see above),
+and `results`, the rows. A call with neither keeps the array byte for byte, unless the
+search left types out: then its text is this object as well. When the `limit` of such a
+call was lowered, more rows follow or nothing was found with types left out, the
+same `next_after`, `limit`, `requested_limit` and `types_left_out` ride beside the
+text in the result's `_meta`, under the key `ctx/search_page` — not in `structuredContent`, which a client may take for the result
+itself. Next to an array, a client that reads only the text never sees them.
 
 ### get
 
@@ -602,7 +665,9 @@ booking run in the update's transaction under the key's lock (the lock a batch t
 two updates at the edge of the window get exactly what is left, and an update that does
 not fit writes nothing and answers `isError: true`, code `rate_limit`, `Rate limit
 exceeded: max <n> writes per 60 seconds`. An update whose fields already hold what it
-sends costs nothing. A staged update pays at stage time, in the stage's transaction, as
+sends costs nothing, and so does one refused for a block's bounds; a refusal that only
+the written row can give (a title another block has, an issue's milestone) costs one
+write ([api](api.md#the-write-budget-of-a-single-update)). A staged update pays at stage time, in the stage's transaction, as
 every staged write does; its `confirm` books nothing.
 
 **Edits and a metadata merge (issue #406).** `edits` changes part of the content
@@ -629,7 +694,9 @@ when the edits left it as it was), the dates are extracted anew, and the guard
 checks the block again.
 
 `metadata_merge` sets and removes single keys without resending the object; it is
-shallow (a nested object is replaced whole). A `provenance` key in it is refused
+shallow (a nested object is replaced whole). A merge that would leave the block with
+more metadata than `writes.block_metadata_max_bytes` is refused with `size_cap`,
+unless the object does not grow by it. A `provenance` key in it is refused
 with `reserved_metadata`, set or `null`, as in `metadata`. `content` with `edits`
 and `metadata` with `metadata_merge` are refused, as are an empty `edits` list and one of
 more than 100 edits (the edits apply while the update holds the block's row lock;
@@ -731,7 +798,29 @@ Execute a staged write.
 | `payload_hash` | string | required | the `payload_hash` a staged call returned |
 
 Only meaningful for `confirm_writes` keys; for every other key each hash is unknown.
-A hash is bound to the key that staged it and expires. **Answer:**
+A hash is bound to the key that staged it and expires.
+
+**A lost answer.** The staged write is spent in the transaction of the write it executes, so
+it is spent exactly when the write is stored. A client that does not know what became of its
+`confirm` (the connection broke, the server restarted, the answer was a fault) sends the same
+hash again, and the answer decides it:
+
+| Answer to the same hash | What holds |
+|---|---|
+| `Confirmed and …` | the write was still open, and this call executed it |
+| `no confirmable staged write for this payload_hash: if this key staged it, it was confirmed and its write was executed, so do not stage it again (…)` | an earlier call executed the write |
+| `… its confirm was refused and nothing of it is written — stage the corrected write` | an earlier call was refused and its answer was lost |
+| `… it expired at <time> and nothing of it is written — stage the write again` | the write was never executed |
+
+A second call while the first is still writing waits for it. The same payload staged again
+has the same hash: while the write is open that only extends it, and after its end it is a new
+staged write, for which the answers hold from then on. A hash that is unknown, that another
+key staged or that is older than `writes.confirm_retention` answers like an executed one: whether
+another key staged it is not disclosed. `confirmed … failed to execute: internal error` is a fault
+and spends nothing; the same hash can be confirmed again. `POST /api/confirm` answers the same,
+the second to fourth row with 404.
+
+**Answer:**
 `Confirmed and stored: …` / `Confirmed and updated: <title> (id: <uuid>, category: <category>)` /
 `Confirmed and archived: <title> (id: <uuid>, category: <category>)`,
 for a staged [`store_batch`](#store_batch)
@@ -750,7 +839,8 @@ A card staged before the tag cap (2000 bytes, issue #569) that carries a longer 
 is refused after the hash was spent as well, and nothing of it is written: code
 `size_cap`, `Tag exceeds 2000 bytes` behind the op's
 `confirmed … not executed, … the stage token is consumed: ` prefix (for a batch
-after `items[<k>]: `).
+after `items[<k>]: `). So is a staged `store` whose metadata fits the block's bound
+alone but not merged into what the block of the same content holds by then.
 
 ## Issues
 
@@ -771,7 +861,7 @@ under [`get`](#get)).
 | `title` | string | required | issue title; the `#L<seq>` prefix is added automatically |
 | `content` | string | | body in Markdown, at most 50 KB |
 | `tags` | string[] | | tags |
-| `metadata` | object | | metadata (e.g. labels) |
+| `metadata` | object | | metadata (e.g. labels), without the keys that are [ctx's](api.md#issue-corpus) (`local_seq`, the forge sync's notes): they are dropped |
 | `status` | string | | initial workflow status; must be a valid entry status for the issue type (default from type policy) |
 
 Writes the key's home scope.
@@ -783,7 +873,7 @@ Writes the key's home scope.
 | `issue_id` | string | required | UUID of the parent issue, in a scope the key may write |
 | `content` | string | | comment in Markdown, at most 50 KB |
 | `author` | string | | author label (default `anon`) |
-| `metadata` | object | | metadata |
+| `metadata` | object | | metadata, without ctx's keys as above |
 
 The comment inherits the issue's scope.
 

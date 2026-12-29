@@ -62,7 +62,7 @@ func StoreSSOState(ctx context.Context, pool *pgxpool.Pool, purpose string, data
 
 // ConsumeSSOState atomically consumes one state row (single use): DELETE …
 // RETURNING guarantees that of two racing callbacks exactly one gets the row
-// — same HA-safe pattern as TakeOAuthCode. id is the COOKIE value (row id),
+// — same HA-safe pattern as takeOAuthCode. id is the COOKIE value (row id),
 // never the URL `state` param. A miss returns (nil, nil) and deliberately
 // does not distinguish unknown/replayed id, wrong purpose, or expiry — the
 // caller answers with one generic reject, no oracle for which check failed.

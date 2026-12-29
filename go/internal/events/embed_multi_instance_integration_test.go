@@ -44,7 +44,9 @@ func miRouter(t *testing.T) *dream.Router {
 // so a goroutine can run it.
 func miCycle(t *testing.T, s *Scheduler, cfg *config.Config) error {
 	t.Helper()
-	return s.runEmbedMigrationCycle(context.Background(), miRouter(t), cfg)
+	router := miRouter(t)
+	trustMigrationRowForTest(t, s.pool, s, router.Pool.Snapshot()[0])
+	return s.runEmbedMigrationCycle(context.Background(), router, cfg)
 }
 
 // createPlainIndexT builds a managed runtime index with its production DDL

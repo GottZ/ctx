@@ -319,7 +319,7 @@ func TestTranslateQueryFollowsTheRow(t *testing.T) {
 	second.Priority = 50
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{first, second})
-	got, err := TranslateQuery(context.Background(), nil, bpool, nil, "", backends.SensInternal, "Wie geht das", "", testAdmission(t, dispatch.ClassInteractive))
+	got, err := TranslateQuery(context.Background(), nil, bpool, nil, "", backends.SensInternal, "Wie geht das", "", 0, testAdmission(t, dispatch.ClassInteractive))
 	if err != nil || got != "ok" {
 		t.Fatalf("TranslateQuery = %q, %v", got, err)
 	}

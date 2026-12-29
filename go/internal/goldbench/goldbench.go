@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/jsonl"
 )
@@ -55,6 +56,9 @@ type Case struct {
 	LabelQuality string          `json:"label_quality"`
 	Source       string          `json:"source"`
 	License      string          `json:"license"`
+	// Sensitivity ist die Stufe des Falltexts (public | internal | personal |
+	// credentials); leer gilt Config.Sensitivity.
+	Sensitivity backends.Sensitivity `json:"sensitivity,omitempty"`
 }
 
 // Config steuert einen Benchmark-Lauf. Die Felder spiegeln die CLI-Flags von
@@ -121,14 +125,23 @@ type Config struct {
 	// verifiziert. nil = kein Stempel (v4-Protokoll-Lauf).
 	SpecConfig *SpecConfig
 	// WriteGates sind die Schreib-Gates, bei denen die Decide-Achsen werten
+	// und die Achsen links und recurrence ihre …_gated-Werte bilden
 	// (-write-gates, ParseWriteGates): eine Messung mit anderen Werten als den
-	// Registry-Defaults, ohne den Quelltext zu ändern. nil = die eingebauten
+	// Registry-Defaults, im Report-Env gestempelt. nil = die eingebauten
 	// Gates (dream.DefaultWriteGates), kein Stempel im Report.
 	WriteGates *dream.WriteGates
 	// PromptVariants sind die Prompt-Fassungen (-prompts, ParsePromptVariants):
 	// Body-ID → Fassung, dasselbe Objekt wie prompts eines model_map-Eintrags.
 	// nil = jede Achse sendet den Body, kein Stempel im Report.
 	PromptVariants map[string]string
+	// Trust ist das Vertrauen des Endpoints und Sensitivity die Stufe der
+	// Fälle, die keine eigene tragen (leer = credentials, wie ein Block ohne
+	// Einstufung). Der Endpoint ist keine Zeile des Backend-Pools und die Fälle
+	// sind keine Blöcke der Datenbank, also nennt beides der Betreiber; die
+	// Regel ist die jedes anderen Aufrufs (backends.Trust.Allows): liegt ein
+	// Fall darüber, endet der Lauf vor dem ersten Call (ErrAboveTrust).
+	Trust       backends.Trust
+	Sensitivity backends.Sensitivity
 }
 
 // GenStamp ist der Engine-Stempel eines Dump-Records (design/02 §3.3 `gen`).

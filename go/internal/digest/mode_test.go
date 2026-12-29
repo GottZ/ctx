@@ -43,7 +43,7 @@ func TestStubTextShape(t *testing.T) {
 		if !strings.Contains(text, "root-map-private") {
 			t.Errorf("%q: stub does not name its successor:\n%s", lang, text)
 		}
-		if !strings.Contains(text, "ctx search index query:root-map") {
+		if !strings.Contains(text, "ctx search index tags_all:root-map,private ") {
 			t.Errorf("%q: stub gives no way to FIND the successor — the whole reason it is not an archival:\n%s", lang, text)
 		}
 		if !strings.Contains(text, "ctx get <") {
@@ -75,7 +75,7 @@ func TestStubTextShape(t *testing.T) {
 func TestStubTextLanguage(t *testing.T) {
 	const frozenDE = "Diese Karte wurde abgelöst.\n" +
 		"Die Wurzel-Map dieses Scopes heißt: root-map-private\n" +
-		"  ctx search index query:root-map    ·    ctx get <id aus der Trefferliste>\n" +
+		"  ctx search index tags_all:root-map,private    ·    ctx get <id aus der Trefferliste>\n" +
 		"Sie gliedert nach Themen-Clustern (Louvain über den Dream-Graphen) statt nach\n" +
 		"Kategorien und ist auf ~15 KB gedeckelt. Erzeugt am Overview-Rebuild-Zyklus.\n"
 

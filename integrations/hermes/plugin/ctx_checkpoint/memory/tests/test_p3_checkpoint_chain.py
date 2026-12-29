@@ -1078,7 +1078,7 @@ def test_wire_payload_of_real_client(monkeypatch):
         body = json.loads(req.data) if req.data else None
         sent.append({"url": req.full_url, "body": body, "timeout": timeout})
         if req.full_url.endswith("/api/search"):
-            return _Resp({"success": True, "results": []})
+            return _Resp({"success": True, "filters": {"title": body["title"]}, "results": []})
         n["i"] += 1
         return _Resp({"success": True, "block": {"id": f"019f6000-0000-7000-8000-{n['i']:012d}"}})
 
@@ -1087,7 +1087,7 @@ def test_wire_payload_of_real_client(monkeypatch):
     r = w.write([{"role": "user", "content": "wire"}], root_session_id="r1", session_id="r1", budget_s=20)
     assert [s["url"].rsplit("/", 1)[1] for s in sent] == ["search", "search", "store", "store", "store"]
     assert sent[0]["body"] == {
-        "query": "Compaction checkpoint head r1",
+        "title": "Compaction checkpoint head r1",  # 0.21.4: the exact title, never ranked
         "category": CHAIN_CAT,
         "tags": ["checkpoint-head"],  # 0.6.1: only heads, parts share the checkpoint type
         "types": ["checkpoint"],

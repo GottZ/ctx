@@ -1,0 +1,111 @@
+"""What Hermes takes to make a picture smaller, as a process of its own: ``python unpacking.py <kind>`` prints as JSON what the plugin
+says of it before (``said``), and by how much this process then grew at the most (``took``), in bytes. The pictures are small
+files, and what is in them comes out large again when it is written anew: the worst there is (``KINDS``)."""
+
+from __future__ import annotations
+
+import base64
+import importlib
+import io
+import json
+import os
+import re
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [os.environ["HERMES_SRC"], str(HERE.parents[1])]
+WIDE, HIGH = 8128, 4096         # above what the provider is said to take, so that Hermes begins
+KINDS = {"png, transparent": ("RGBA", "PNG", {"anew": 1}), "png": ("RGB", "PNG", {"anew": 1}), "gif": ("P", "GIF", {}),
+         "jpeg": ("RGB", "JPEG", {"quality": 10}), "jpeg, four colours": ("CMYK", "JPEG", {"quality": 1}),
+         "jpeg, in passes": ("CMYK", "JPEG", {"quality": 1, "progressive": True, "subsampling": 0}),
+         "webp": ("RGB", "WEBP", {"quality": 1, "method": 0}), "webp, transparent": ("RGBA", "WEBP", {"lossless": True, "quality": 0})}
+
+
+KINDS.update({"thin": ("RGBA", "PNG", {"thin": 8}), "half as thin": ("RGB", "PNG", {"thin": 40}),
+              # What is large in these is not the picture: one behind it, what is packed beside it, what is said before it.
+              "gif, a larger one behind it": ("P", "GIF", {"behind": (16_000, 10_000)}), "png, packed texts": ("RGB", "PNG", {"texts": 60}),
+              "gif, very many words": ("P", "GIF", {"words": 1_500_000}),
+              "jpeg, called a png": ("RGB", "JPEG", {"quality": 8, "all": True})})
+
+
+def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
+    """Noise that comes again and again."""
+    from PIL import Image
+
+    if how.pop("anew", 0):                              # every row is the one above and a bit: small in a file that says it so
+        high, each, rows = HIGH, len(mode), zlib.compressobj(9)
+        wide = min(WIDE, 32_500 // each)                # a row further back than that it cannot refer to
+        row = b"\2" + bytes(65 + n % 127 for n in os.urandom(wide * each))
+        out = b"".join([*(rows.compress(row * 64) for _ in range(high // 64)), rows.flush()])
+        return b"\x89PNG\r\n\x1a\n" + b"".join(
+            struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data)) for name, data in (
+                (b"IHDR", struct.pack(">IIBBBBB", wide, high, 8, {3: 2, 4: 6}[each], 0, 0, 0)), (b"IDAT", out), (b"IEND", b"")))
+    if how.pop("all", False):                           # noise that never comes again: a PNG of it is no smaller
+        Image.frombytes(mode, (WIDE, HIGH), os.urandom(WIDE * HIGH * len(mode))).save(out := io.BytesIO(), kind, **how)
+        return out.getvalue()
+    if behind := how.pop("behind", None):
+        Image.new(mode, behind).save(out := io.BytesIO(), kind)
+        first = picture(mode, kind, {})
+        return first[:-1] + out.getvalue()[out.getvalue().index(b"\x2c"):]
+    if texts := how.pop("texts", 0):                    # each a mebibyte of letters, and one that makes them take four times that
+        Image.new(mode, (WIDE, 128)).save(out := io.BytesIO(), kind)
+        text = zlib.compress("\U0001f600".encode() + b"a" * ((1 << 20) - 9), 9)
+        parts = [b"iTXt" + b"k%d" % n + b"\0\1\0\0\0" + text for n in range(texts)]
+        return out.getvalue()[:33] + b"".join(struct.pack(">I", len(part) - 4) + part + struct.pack(">I", zlib.crc32(part))
+                                              for part in parts) + out.getvalue()[33:]
+    if words := how.pop("words", 0):
+        Image.new(mode, (WIDE, 128)).save(out := io.BytesIO(), kind)
+        begins = out.getvalue().index(b"\x2c")
+        return out.getvalue()[:begins] + b"\x21\xfe" + b"\2ab" * words + b"\0" + out.getvalue()[begins:]
+    if thin := how.pop("thin", 0):
+        Image.frombytes(mode, (thin, HIGH * 4), os.urandom(thin * HIGH * 16)).save(out := io.BytesIO(), kind)
+        return out.getvalue()
+    tile = Image.frombytes(mode, (side, side), os.urandom(side * side * len(Image.new(mode, (1, 1)).tobytes())))
+    whole, out = Image.new(mode, (WIDE, HIGH)), io.BytesIO()
+    if mode == "P":
+        whole.putpalette(os.urandom(768))
+    for x in range(0, WIDE, side):
+        whole.paste(tile, (x, 0))
+    row = whole.crop((0, 0, WIDE, side))
+    for y in range(side, HIGH, side):
+        whole.paste(row, (0, y))
+    whole.save(out, kind, **how)
+    return out.getvalue()
+
+
+def size(what: str) -> int:
+    return int(re.search(what + r":\s+(\d+) kB", Path("/proc/self/status").read_text())[1]) << 10
+
+
+def shrink():
+    """Hermes' own function, wherever this one has it."""
+    for name in ("conversation_compression_image_shrink", "compaction.conversation_compression_image_shrink", "conversation_compression"):
+        try:
+            return importlib.import_module(f"agent.{name}").try_shrink_image_parts_in_messages
+        except (ImportError, AttributeError):
+            continue
+    raise SystemExit("this Hermes makes pictures smaller elsewhere")
+
+
+if __name__ == "__main__":
+    from dsp.second import memory
+
+    if len(sys.argv) > 2:                               # made in another process: this one is to grow by what Hermes does alone
+        Path(sys.argv[2]).write_bytes(picture(*KINDS[sys.argv[1]]))
+        raise SystemExit
+    data = sys.stdin.buffer.read()
+    called = "png" if "called a png" in sys.argv[1] else KINDS[sys.argv[1]][1].lower()
+    url = "data:image/%s;base64,%s" % (called, base64.b64encode(data).decode())
+    messages, smaller = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}], shrink()
+    import tools.vision_tools  # noqa: F401 -- not part of what a picture takes
+
+    from PIL import Image
+
+    said, before = memory.unpacks(url.encode()), size("VmSize")
+    assert Image.core.get_block_size() == memory.BLOCK and memory._beginning(data)[:2] == Image.open(io.BytesIO(data)).size
+    assert smaller.__name__ == memory.SHRINKS
+    done = smaller(messages, max_dimension=8000)
+    print(json.dumps({"said": said, "took": size("VmPeak") - before, "done": done, "file": len(data)}))

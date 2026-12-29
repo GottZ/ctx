@@ -107,7 +107,7 @@ def test_rv_e_h11_tree_update_byte_cap(user_home, hermes_home, cfg, store, hando
     entries, _ = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
     dest = handover_root / "tree"
     st = filetree.prepare_fresh(
-        store, filetree.pack_tree(entries, root, store), handover_root / ".ctxh-f", LINUX, dest=dest
+        store, filetree.pack_tree(entries, root, store, cfg=cfg), handover_root / ".ctxh-f", LINUX, dest=dest
     )
     fp = filetree.commit(st)["fingerprint"]
     with pytest.raises(PayloadTooLarge):
@@ -127,7 +127,7 @@ def test_rv_e_h11_tree_update_cap_via_txn(git, user_home, hermes_home, tmp_path,
     entries, _ = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
     dest = handover_root / "tree"
     st = filetree.prepare_fresh(
-        store, filetree.pack_tree(entries, root, store), handover_root / ".ctxh-f", LINUX, dest=dest
+        store, filetree.pack_tree(entries, root, store, cfg=cfg), handover_root / ".ctxh-f", LINUX, dest=dest
     )
     fp = filetree.commit(st)["fingerprint"]
     row = MapRow(local_path=str(dest), peer_id="p", remote_path=str(root), direction="in", state={"tree": fp})
@@ -149,7 +149,7 @@ def test_rv_e_h11_extra_file_byte_cap(git, user_home, hermes_home, tmp_path, sto
     cfg = make_cfg(user_home, hermes_home, max_total_bytes=1024)
     src = user_home / "big.bin"
     src.write_bytes(b"\x01" * 4096)
-    pitem = {"item_id": "e1", **filetree.pack_file(src, store)}
+    pitem = {"item_id": "e1", **filetree.pack_file(src, store, cfg=cfg)}
     txn = _txn(git, store, tmp_path, cfg)
     with pytest.raises(PayloadTooLarge):
         txn.prepare_item(

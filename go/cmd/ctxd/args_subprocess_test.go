@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/callarchive/cold"
 	"github.com/GottZ/ctx/internal/overview"
 	"github.com/GottZ/ctx/internal/provenance"
 )
@@ -223,12 +224,14 @@ func TestCommandLineNeverBoots(t *testing.T) {
 		{"argument after a mode", []string{"--version", "extra"}, 2, usageAnswer(`"extra"`)},
 		// The modes the repository's own callers start: the compose
 		// healthcheck (`/ctx -health`), break-glass.sh (`-secret-decrypt`) and
-		// the scheduler's re-exec (`overview-rebuild-worker`). Each must still
+		// the re-execs of the own binary (`overview-rebuild-worker`,
+		// `call-archive-pack-worker`). Each must still
 		// land in its mode — here each mode's own failure on a bare
 		// environment, which names the mode — and never in a boot.
 		{"-health", []string{"-health"}, 1, stderrNames("health check failed")},
 		{"-secret-decrypt", []string{"-secret-decrypt"}, 1, stderrNames("secret-decrypt:")},
 		{"overview worker", []string{overview.WorkerCommand}, 1, stderrNames("overview-worker: options:")},
+		{"call archive packer", []string{cold.WorkerCommand}, 1, stderrNames("call-archive-pack-worker: options:")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -40,6 +40,8 @@ func TestClassifyCatalog(t *testing.T) {
 		{"unknown 5xx is gateway", statusErr(599, "weird"), ProviderGeneric, ClassGateway},
 		{"unknown 4xx is bad request", statusErr(418, "teapot"), ProviderGeneric, ClassBadRequest},
 		{"openrouter no providers", statusErr(404, `{"error":{"message":"No allowed providers are available for the selected model."}}`), ProviderOpenRouter, ClassNoProviders},
+		{"openrouter 400 echoing the client's words", statusErr(400, `{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"detail\":[{\"msg\":\"Input should be a valid string\",\"input\":\"why are no allowed providers listed\"}]}"}}}`), ProviderOpenRouter, ClassBadRequest},
+		{"openrouter no providers behind a relay", statusErr(404, `{"error":{"message":"Provider returned error","code":404,"metadata":{"raw":"{\"error\":{\"message\":\"No allowed providers are available for the selected model.\"}}"}}}`), ProviderOpenRouter, ClassNoProviders},
 		{"no-providers body needs openrouter class", statusErr(404, "No allowed providers are available"), ProviderGeneric, ClassBadRequest},
 		{"attempt deadline", context.DeadlineExceeded, ProviderGeneric, ClassTimeout},
 		{"parent canceled", context.Canceled, ProviderGeneric, ClassCanceled},

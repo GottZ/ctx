@@ -31,7 +31,10 @@ func (b *Backend) EquivalenceProvenAs(model string) (ref string, ok bool) {
 // from_model, also where the row had an alias before) the next write of such
 // a row brings a proof for the model it has, or names the proven model
 // again; a row that served from_model before the confirm holds its proof
-// again after the rollback. The flag without a proof object is a server-
+// again after the rollback. A row that names the model differently under its
+// two embed roles — one the proven name, one the model itself — has one proof
+// for two names (issue #653, point 2): it is written with the proven name
+// under both. The flag without a proof object is a server-
 // admin's statement of its own (handler checkEmbedEquivalenceClaim) and is
 // read as before: there is no model to bind it to.
 func unboundEquivalenceProof(b *Backend) []FieldError {
@@ -49,7 +52,7 @@ func unboundEquivalenceProof(b *Backend) []FieldError {
 		if _, ok := b.EquivalenceProvenAs(m); !ok {
 			errs = append(errs, FieldError{"roles", fmt.Sprintf(
 				"role %s embeds with %q, but the equivalence proof on this external backend was measured for %q (against %v) — a proof holds for the model it names; "+
-					"re-run the equivalence probe (backend-test probe embed-equivalence) for %q, or serve %q again",
+					"re-run the equivalence probe (backend-test probe embed-equivalence) for %q, or serve %q under this role (one proof covers both embed roles when both name its model)",
 				role, m, measured, proof["ref_model"], m, measured)})
 		}
 	}

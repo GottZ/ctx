@@ -70,7 +70,7 @@ func TestClassifyBlockBoolNeverLeavesTheLocalityBorder(t *testing.T) {
 	// db is nil on purpose: an empty chain must return BEFORE any llmlog write.
 	got, err := ClassifyBlockBool(context.Background(), nil, p,
 		"Does this block contain credentials?", "Titel", "geheimer Inhalt", "11111111-1111-1111-1111-111111111111", "private",
-		testAdmission(t, dispatch.ClassBackground))
+		0, testAdmission(t, dispatch.ClassBackground))
 
 	// The load-bearing half FIRST: no wire contact at all.
 	if n := hits.Load(); n != 0 {

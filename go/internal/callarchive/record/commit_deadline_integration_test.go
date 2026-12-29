@@ -16,12 +16,27 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/record"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// insertDeadline is the insert timeout of the tests below: short, so that a
-// held insert passes it soon, and long beside what an insert takes before
-// its INSERT or its COMMIT (a few milliseconds).
+// insertDeadline is the insert timeout the tests below begin with: short, so
+// that a held insert passes it soon. What an insert takes before its INSERT or
+// its COMMIT is a few milliseconds here and up to the host elsewhere: an
+// insert given up before the statement the test holds is made again with
+// twice the time (untilHeld).
 const insertDeadline = time.Second
+
+// untilHeld runs try, on a fixture of its own each time, until it held the
+// insert at its statement (issue #369: "no COMMIT was held" on a loaded host).
+func untilHeld(t *testing.T, try func(d time.Duration) (held bool)) {
+	t.Helper()
+	for d := insertDeadline; !try(d); d *= 2 {
+		if d > 30*time.Second {
+			t.Fatalf("no insert reached the held statement within its deadline of %s", d)
+		}
+		t.Logf("the insert passed its deadline of %s before the held statement", d)
+	}
+}
 
 // TestInsertHeldPastTheDeadline holds a row's insert past the writer's
 // deadline (#775), before its COMMIT (a lock holds the INSERT; the COMMIT
@@ -32,29 +47,39 @@ const insertDeadline = time.Second
 // back, and a row nobody can tell about counts as failed.
 func TestInsertHeldPastTheDeadline(t *testing.T) {
 	t.Run("before the commit", func(t *testing.T) {
-		f := newFixture(t, record.Options{InsertTimeout: insertDeadline})
-		a := f.tenant(t, "dl-a", "dl-a1")
-		f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
-		ctx := context.Background()
-		lock, err := f.pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = lock.Rollback(ctx) }()
-		if _, err := lock.Exec(ctx, `LOCK TABLE context_call_archive IN SHARE MODE`); err != nil {
-			t.Fatal(err)
-		}
-		f.call(t, "guard-verdict", "dl-a1")
-		f.waitingOn(t, "INSERT INTO context_call_archive%")
-		// The writer gives the row up at its deadline while the lock still
-		// holds the INSERT; pgx cancels the statement as it closes the
-		// connection.
-		f.settle(t)
-		if err := lock.Rollback(ctx); err != nil {
-			t.Fatal(err)
-		}
-		f.noBackendRuns(t, "INSERT INTO context_call_archive%")
-		f.wantFailedAndAbsent(t)
+		untilHeld(t, func(d time.Duration) bool {
+			f := newFixture(t, record.Options{InsertTimeout: d})
+			a := f.tenant(t, "dl-a", "dl-a1")
+			f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
+			ctx := context.Background()
+			lock, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = lock.Rollback(ctx) }()
+			if _, err := lock.Exec(ctx, `LOCK TABLE context_call_archive IN SHARE MODE`); err != nil {
+				t.Fatal(err)
+			}
+			f.call(t, "guard-verdict", "dl-a1")
+			for began := time.Now(); !f.waits(t, "INSERT INTO context_call_archive%"); time.Sleep(10 * time.Millisecond) {
+				if f.rec.Stats().Failed > 0 {
+					return false
+				}
+				if time.Since(began) > d+testdb.CommitHoldBound {
+					t.Fatalf("no insert waits for the lock and none failed: %+v", f.rec.Stats())
+				}
+			}
+			// The writer gives the row up at its deadline while the lock still
+			// holds the INSERT; pgx cancels the statement as it closes the
+			// connection.
+			f.settle(t)
+			if err := lock.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.noBackendRuns(t, "INSERT INTO context_call_archive%")
+			f.wantFailedAndAbsent(t)
+			return true
+		})
 	})
 
 	t.Run("the COMMIT never reaches the database", func(t *testing.T) {
@@ -62,18 +87,12 @@ func TestInsertHeldPastTheDeadline(t *testing.T) {
 		// sent, and the end of the connection is lost on the way: the
 		// database keeps the transaction open, idle, until its idle limit
 		// ends it. The writer waits for that answer, not for a clock.
-		f, hold := heldFixture(t, holdCommitAndOrphan)
-		f.call(t, "guard-verdict", "dl-b1")
-		hold.wait(t)
-		f.settle(t)
+		f := heldCall(t, holdCommitAndOrphan)
 		f.wantFailedAndAbsent(t)
 	})
 
 	t.Run("after the commit", func(t *testing.T) {
-		f, hold := heldFixture(t, holdAnswer)
-		f.call(t, "guard-verdict", "dl-b1")
-		hold.wait(t)
-		f.settle(t)
+		f := heldCall(t, holdAnswer)
 		s := f.rec.Stats()
 		inflight, committed := record.BudgetForTest(f.rec, "guard-verdict")
 		rows, stored := f.rows(t, `true`), f.sum(t, `true`)
@@ -87,10 +106,7 @@ func TestInsertHeldPastTheDeadline(t *testing.T) {
 		// The database committed, and from the deadline on no connection of
 		// the writer's pool reaches it: nobody can tell, and the row counts
 		// as failed, as before #775 (the table holds it all the same).
-		f, hold := heldFixture(t, holdAnswerThenDown)
-		f.call(t, "guard-verdict", "dl-b1")
-		hold.wait(t)
-		f.settle(t)
+		f := heldCall(t, holdAnswerThenDown)
 		s := f.rec.Stats()
 		inflight, committed := record.BudgetForTest(f.rec, "guard-verdict")
 		if rows := f.rows(t, `true`); rows != 1 || s.Recorded != 0 || s.Failed != 1 || inflight != 0 || committed != 0 {
@@ -100,16 +116,34 @@ func TestInsertHeldPastTheDeadline(t *testing.T) {
 	})
 }
 
+// heldCall makes one call of tenant dl-b's scope dl-b1 whose row's COMMIT a
+// commitHold of mode held past the insert's deadline, and returns its
+// fixture once the writer is done with the row.
+func heldCall(t *testing.T, mode holdMode) (f *fixture) {
+	t.Helper()
+	untilHeld(t, func(d time.Duration) (held bool) {
+		var hold *commitHold
+		f, hold = heldFixture(t, mode, d)
+		f.call(t, "guard-verdict", "dl-b1")
+		if !hold.wait(t, func() bool { return f.rec.Stats().Failed > 0 }) {
+			return false
+		}
+		f.settle(t)
+		return true
+	})
+	return f
+}
+
 // heldFixture is a fixture whose recorder writes through a pool with a
-// commitHold of mode (insert timeout insertDeadline), for a call of tenant
-// dl-b's scope dl-b1.
-func heldFixture(t *testing.T, mode holdMode) (*fixture, *commitHold) {
+// commitHold of mode (insert timeout d), for a call of tenant dl-b's scope
+// dl-b1.
+func heldFixture(t *testing.T, mode holdMode, d time.Duration) (*fixture, *commitHold) {
 	t.Helper()
 	f := newFixture(t, record.Options{})
 	a := f.tenant(t, "dl-b", "dl-b1")
 	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
 	held, hold := commitHoldPool(t, f.pool.Config().ConnString(), mode)
-	f.rec = record.New(record.Options{Pool: held, InsertTimeout: insertDeadline, Policy: func() record.Policy { return *f.pol.Load() }})
+	f.rec = record.New(record.Options{Pool: held, InsertTimeout: d, Policy: func() record.Policy { return *f.pol.Load() }})
 	record.Install(f.rec)
 	return f, hold
 }
@@ -181,21 +215,24 @@ type commitHold struct {
 	orphans   []net.Conn
 }
 
-// wait waits until the COMMIT was held and ended at the insert's deadline.
-func (h *commitHold) wait(t *testing.T) {
+// wait waits until the COMMIT was held and ended at the insert's deadline;
+// false: the writer gave the row up (failed) before its COMMIT.
+func (h *commitHold) wait(t *testing.T, failed func() bool) bool {
 	t.Helper()
-	select {
-	case <-h.held:
-	case <-time.After(10 * time.Second):
-		t.Fatal("no COMMIT was held")
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for !h.cut.Load() {
-		if time.Now().After(deadline) {
-			t.Fatal("the held COMMIT did not end at the insert's deadline: the test did not hold the insert past it")
+	for deadline := time.Now().Add(testdb.CommitHoldBound); !h.cut.Load(); time.Sleep(5 * time.Millisecond) {
+		over := failed()
+		select {
+		case <-h.held:
+		default:
+			if over { // read before held: a row whose COMMIT is held fails after it
+				return false
+			}
 		}
-		time.Sleep(5 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatalf("no COMMIT was held to the insert's deadline within %s", testdb.CommitHoldBound)
+		}
 	}
+	return true
 }
 
 var errDown = errors.New("commit hold: the database is out of reach")

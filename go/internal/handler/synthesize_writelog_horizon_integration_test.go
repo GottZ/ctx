@@ -272,6 +272,17 @@ func TestHandleDailyBackfillGateStopsAtTheEvictionBoundary(t *testing.T) {
 		t.Errorf("the report of the last 24 hours beside the boundary %s: status %d (%v), want 200 no_activity",
 			boundary.Format(time.RFC3339), code, body)
 	}
+	// A window that starts at the boundary lost nothing: the retention deleted
+	// the rows before it. (A gate that refused it survived the tests, review
+	// of #548.)
+	atStart := start.AddDate(0, 0, 1)
+	if _, err := pool.Exec(ctx, `UPDATE context_guard_state SET write_log_evicted_before = $1 WHERE id = true`, atStart); err != nil {
+		t.Fatal(err)
+	}
+	if code, body = horizonPost(t, h, cfg, scope, after, 0); code != http.StatusOK || body["reason"] != "no_activity" {
+		t.Errorf("the window that starts at the boundary %s (date %s): status %d (%v), want 200 no_activity",
+			atStart.Format(time.RFC3339), after, code, body)
+	}
 	// A boundary the handler cannot read (the way back of migration 194
 	// dropped it) refuses every backfill.
 	if _, err := pool.Exec(ctx, `ALTER TABLE context_guard_state DROP COLUMN write_log_evicted_before`); err != nil {

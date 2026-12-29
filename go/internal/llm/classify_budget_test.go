@@ -82,7 +82,7 @@ func TestClassifyBlockWithoutRoomMakesNoCall(t *testing.T) {
 		Trust: backends.TrustFull, Locality: backends.LocalityLocal, Enabled: true, Roles: []string{backends.RoleClassify},
 	}})
 	_, err := ClassifyBlockBool(context.Background(), nil, bpool, QuestionCredentials, strings.Repeat("<|", 6000), "content",
-		"00000000-0000-7000-8000-000000000733", "private", testAdmission(t, dispatch.ClassBackground))
+		"00000000-0000-7000-8000-000000000733", "private", 0, testAdmission(t, dispatch.ClassBackground))
 	if !errors.Is(err, ErrClassifyParse) {
 		t.Errorf("err %v, want the no-verdict class (ErrClassifyParse)", err)
 	}
@@ -110,5 +110,41 @@ func TestClassifyBudgetCutKeepsTheFloor(t *testing.T) {
 	}
 	if user, rep := classifyPrompt(QuestionCredentials, title+"t", content); user != "" || rep.Dropped != 1 {
 		t.Errorf("one rune less: user %d runes, report %+v; want no block", utf8.RuneCountInString(user), rep)
+	}
+}
+
+// TestClassifyAsksOnlyARowThatHoldsTheBlock (#745): the audit prompt goes
+// whole to a row whose window holds it, whatever stands before that row, and
+// is not cut to a smaller one: with none left there is no call and no verdict
+// (the block stays credentials, the run goes on). A block the small row holds
+// goes to it. Base: every prompt went to the first row.
+func TestClassifyAsksOnlyARowThatHoldsTheBlock(t *testing.T) {
+	small, big := newBudgetRecorder(t), newBudgetRecorder(t)
+	row := func(rec *budgetRecorder, window, prio int) backends.Backend {
+		b := budgetBackend(rec.srv.URL, window)
+		b.ID, b.Name, b.Priority, b.Roles = "w"+itoa(window), "w"+itoa(window), prio, []string{backends.RoleClassify}
+		return b
+	}
+	audit := func(content string, fallback int, rows ...backends.Backend) error {
+		_, err := ClassifyBlockBool(context.Background(), nil, questionPool(rows), QuestionCredentials, "title", content,
+			"00000000-0000-7000-8000-000000000745", "private", fallback, testAdmission(t, dispatch.ClassBackground))
+		return err
+	}
+	long := strings.Repeat("prose ", 1200) // 7 200 runes: whole at the ceiling, over the 7 372 of a window of 4 096 with its frame
+	_ = audit(long, 0, row(small, 4096, 2), row(big, 393216, 1)) // the stub's answer is no verdict
+	if small.lastBody() != "" || !strings.Contains(big.lastBody(), long) {
+		t.Errorf("small row asked: %v, the block whole on the large row: %v; want it there alone, whole", small.lastBody() != "", strings.Contains(big.lastBody(), long))
+	}
+	for name, err := range map[string]error{
+		"declared": audit(long, 0, row(small, 4096, 2), row(small, 2048, 1)),
+		"fallback": audit(long, 4096, row(small, 0, 1)),
+	} {
+		if !errors.Is(err, ErrClassifyNoRoom) || small.lastBody() != "" {
+			t.Errorf("%s: err %v, asked %v; want no call and no verdict", name, err, small.lastBody() != "")
+		}
+	}
+	_ = audit("short", 0, row(small, 4096, 2), row(big, 393216, 1))
+	if small.lastBody() == "" {
+		t.Error("a block the first row holds did not go to it")
 	}
 }

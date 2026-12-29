@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/embedmigration"
@@ -59,6 +60,10 @@ type pendingBlock struct {
 	// exact is set by prepareChecks: the block's candidate circle is small
 	// enough to be checked exactly (candidateCircle.exact, issue #381).
 	exact bool
+	// secondBudget is set by prepareChecks: the budget of the second
+	// candidate source of a check through the index (secondsource.go, issue
+	// #783), 0 for none. A block checked exactly does not read it.
+	secondBudget int
 	// llmVerdict is set by prepareChecks from Search.LLMVerdict: the check
 	// runs with no duplicate threshold (verdictNoArchive), so a match at or
 	// above the review threshold is needs_review and waits for the verdict
@@ -400,7 +405,7 @@ func relockKept(ctx context.Context, tx pgx.Tx, stmts pickStatements, kept []loc
 	return blocks, nil
 }
 
-// guardBindLockSQL is the batch's first statement, taken before the serving
+// guardBindLockSQL is the batch's first table lock, taken before the serving
 // binding is read (BindServing) so that the binding holds for the whole
 // batch: the lock the batch's writes take anyway, as a vector write takes it
 // before it reads the pointer (store.servingSpaceLockSQL). Both commands
@@ -414,9 +419,21 @@ func relockKept(ctx context.Context, tx pgx.Tx, stmts pickStatements, kept []loc
 // bound itself to no model and decided its blocks with the values of before
 // after the commit. Readers of context_blocks and other batches do not wait
 // for it; a holder of SHARE or stronger (a naming, a swap, CREATE INDEX or
-// CREATE TRIGGER of a migration) waits for the batch's commit, and a batch
-// that starts meanwhile waits here, holding no row.
+// CREATE TRIGGER of a migration) waits for the batch's commit. The batch asks
+// for it NOWAIT (bindBatch): beside such a holder it does nothing and comes
+// back (ErrHeldBack), so it never stands in line with the round lock in hand.
+// A naming or a swap of a release with the round lock does not meet a batch
+// here: it waits for those in flight on that lock, before it asks for the
+// table.
 const guardBindLockSQL = `LOCK TABLE context_blocks IN ROW EXCLUSIVE MODE`
+
+// ErrHeldBack is a batch that did nothing: a swap of a re-embed migration or
+// a naming of the serving model holds the round lock or waits for it
+// (embedmigration.RoundMayStart, issue #706), or another session holds the
+// writes of context_blocks (an index build of a migration, say). The blocks
+// wait and are decided by a later batch, with the vectors and the thresholds
+// in effect then.
+var ErrHeldBack = errors.New("guard: held back — a swap of a re-embed migration or a naming of the serving model runs or waits to, or another session holds the writes of context_blocks")
 
 // lastGuardAtSQL stamps the end of a committed guard run. It is the guard's
 // only write of context_guard_state left (issue #341, migration 181); the
@@ -544,6 +561,16 @@ func RunGuardBatch(ctx context.Context, pool interface {
 // it leaves every block it picked waiting, counts them as deferred — the
 // scheduler comes back once per tick and decides once a calibration is
 // written — and stamps no last_guard_at, since it did not check.
+//
+// A batch holds the round lock from its first statement to its commit (issue
+// #706): beside a swap or a naming that holds it or waits for it the run does
+// nothing (ErrHeldBack, also beside a session that holds the writes of
+// context_blocks), and one that begins to wait while the batch checks
+// ends the batch after the block in hand — what it decided commits, the
+// blocks it did not get to count as deferred. Without it a naming waited for
+// the whole batch on the table, with every writer of blocks behind it, and
+// ended at its lock_timeout beside a store of 300 000 blocks (16 to 24 s per
+// batch) in most tries, a confirm and a rollback alike.
 func RunGuardBatchDeferring(ctx context.Context, pool interface {
 	pgxdb.Beginner
 	pgxdb.Execer
@@ -575,6 +602,7 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		processed int
 		deferred  int64
 		waiting   int64 // left for a calibration of the serving model, or a type set that reloaded
+		left      int64 // not reached: the batch ended early for a swap or a naming
 	)
 	err := pgxdb.Write(ctx, pool, pgxdb.Stages{
 		Begin:  "guard: begin tx",
@@ -606,11 +634,11 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		// pick takes only blocks of the pointed model, and only those are
 		// candidates (checkBlock): every check of the batch compares vectors
 		// of the space the thresholds belong to.
-		if _, err := tx.Exec(ctx, guardBindLockSQL); err != nil {
-			return fmt.Errorf("guard: lock context_blocks: %w", err)
-		}
+		//
+		// The round lock before all of it (issue #706), and neither lock
+		// waited for: a batch that cannot start holds nothing.
 		var err error
-		if set, err = BindServing(ctx, tx, set); err != nil {
+		if set, err = bindBatch(ctx, tx, set); err != nil {
 			return err
 		}
 		labels := set.GuardServingLabels()
@@ -634,7 +662,7 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 			return err
 		}
 
-		if processed, deferred, err = checkBlocks(ctx, tx, blocks, set, 0); err != nil || deferred == 0 {
+		if processed, deferred, left, err = checkBlocks(ctx, tx, blocks, set, 0, false); err != nil || deferred == 0 || left > 0 {
 			return err
 		}
 		// Deferred blocks stay at the front of the next pick (issue #547):
@@ -648,8 +676,8 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 			return err
 		}
 		blocks = append(blocks, more...)
-		n, d, err := checkBlocks(ctx, tx, more, set, processed)
-		processed, deferred = processed+n, deferred+d
+		n, d, l, err := checkBlocks(ctx, tx, more, set, processed, true)
+		processed, deferred, left = processed+n, deferred+d, l
 		return err
 	})
 
@@ -671,9 +699,30 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 	}
 
 	if len(blocks) > 0 {
-		slog.Info("guard: batch complete", "processed", processed, "total_pending", len(blocks))
+		slog.Info("guard: batch complete", "processed", processed, "total_pending", len(blocks), "left_for_a_swap", left)
 	}
-	return processed, deferred, nil
+	return processed, deferred + left, nil
+}
+
+// bindBatch takes the locks a batch holds from its start to its end — the
+// round lock, then guardBindLockSQL, both without waiting (ErrHeldBack) — and
+// binds set to the serving model it reads under them.
+func bindBatch(ctx context.Context, tx pgx.Tx, set *blocktype.Set) (*blocktype.Set, error) {
+	start, err := embedmigration.RoundMayStart(ctx, tx)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("guard: %w", err)
+	case !start:
+		return nil, ErrHeldBack
+	}
+	if _, err := tx.Exec(ctx, guardBindLockSQL+` NOWAIT`); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+			return nil, ErrHeldBack
+		}
+		return nil, fmt.Errorf("guard: lock context_blocks: %w", err)
+	}
+	return BindServing(ctx, tx, set)
 }
 
 // savepointName builds a PG-safe SAVEPOINT identifier from a block UUID.
@@ -731,10 +780,29 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 	sameScopeOnly := set.GuardSameScopeOnly(block.typeName)
 	mode := set.GuardMode(block.typeName)
 	result, err := checkBlockOf(ctx, tx, blockID, dup, review, set.GuardCandidateTypes(), sameScopeOnly, block.exact, set.GuardServingLabels())
+	if err == nil && !block.exact {
+		result, err = checkSecondSource(ctx, tx, result, set.GuardCandidateTypes(), sameScopeOnly, set.GuardServingLabels(), block.secondBudget)
+	}
 	if err != nil {
 		slog.Error("guard: check block failed", "block_id", blockID, "error", err)
 		rollbackToSavepoint(ctx, tx, sp)
 		return blockFailed
+	}
+
+	// A block a person kept is not archived because its text changed: the
+	// keep was given on another text, so the new one is checked, and what
+	// would archive it (or flag it possible_duplicate) puts it up for review
+	// (issue #481). Read under the pick's row lock.
+	if result.Decision == "near_duplicate" {
+		var kept bool
+		if err := tx.QueryRow(ctx, keptByPersonSQL, blockID).Scan(&kept); err != nil {
+			slog.Error("guard: read the person's resolution failed", "block_id", blockID, "error", err)
+			rollbackToSavepoint(ctx, tx, sp)
+			return blockFailed
+		}
+		if kept {
+			result.Decision = "needs_review"
+		}
 	}
 
 	var supersedesTargets []string
@@ -789,6 +857,11 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 	)
 	return blockProcessed
 }
+
+// keptByPersonSQL: a person resolved the block with guard-resolve keep, the
+// last resolution it got (the trace stays through every change of the block,
+// store.keptGuardKeysSQL).
+const keptByPersonSQL = `SELECT metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep' FROM context_blocks WHERE id = $1::uuid`
 
 // claimArchive takes what an archive verdict needs before applyDecision
 // archives blockID, none of it with a wait: the pair claim against the matched
@@ -1044,30 +1117,6 @@ func rollbackToSavepoint(ctx context.Context, tx pgx.Tx, sp string) {
 // guardCheckSourceExactModel exactly. nil runs the five parameter statements
 // of before.
 func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool, labels []string) (*GuardResult, error) {
-	var (
-		decision      string
-		topSimilarity float64
-		matchedID     *string
-		matchedTitle  *string
-		matchedScope  *string
-		isCrossScope  bool
-	)
-
-	// supersedesPair rides on the same statement (issue #197): a match that is
-	// the other end of a PINNED supersedes link with the checked block — a
-	// writer's declaration, or a dream guess an operator confirmed — is not a
-	// duplicate finding. A correction and its predecessor are near-identical
-	// by construction, and the guard alone cannot tell which of the two
-	// stands: it archived the NEWER statement against the older one. The link
-	// tells it. Both directions, two primary-key probes; a dream guess
-	// (unpinned) changes nothing here. The check stays top-1: the pair is
-	// recorded clean, and a second, unrelated near-duplicate behind the
-	// predecessor is not looked for. Since migration 201 a block another
-	// block supersedes is no candidate, except for the block that supersedes
-	// it (guardNotSupersededSQL): the checked block still meets its own
-	// predecessor here, and the pair rule still decides it — through a pinned
-	// link also when another block supersedes the predecessor as well.
-	var supersedesPair bool
 	stmt := guardCheckExactSQL
 	if labels != nil {
 		stmt = guardCheckExactModelSQL
@@ -1085,8 +1134,7 @@ func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDupli
 	if labels != nil {
 		args = append(args, labels)
 	}
-	err := tx.QueryRow(ctx, stmt, args...).
-		Scan(&decision, &topSimilarity, &matchedID, &matchedTitle, &matchedScope, &isCrossScope, &supersedesPair)
+	result, err := scanCheck(tx.QueryRow(ctx, stmt, args...), blockID, thresholdDuplicate, thresholdReview)
 	if err != nil {
 		return nil, fmt.Errorf("guard: ctx_guard_check: %w", err)
 	}
@@ -1095,21 +1143,35 @@ func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDupli
 			return nil, fmt.Errorf("guard: index plan end: %w", err)
 		}
 	}
-	if supersedesPair {
-		decision = "clean"
-	}
+	return result, nil
+}
 
-	return &GuardResult{
-		BlockID:            blockID,
-		Decision:           decision,
-		Similarity:         topSimilarity,
-		MatchedID:          matchedID,
-		MatchedTitle:       matchedTitle,
-		IsCrossScope:       isCrossScope,
-		ThresholdDuplicate: thresholdDuplicate,
-		ThresholdReview:    thresholdReview,
-		SupersedesPair:     supersedesPair,
-	}, nil
+// scanCheck reads the answer of a guardCheckSQL statement about blockID.
+//
+// supersedesPair rides on the same statement (issue #197): a match that is
+// the other end of a PINNED supersedes link with the checked block — a
+// writer's declaration, or a dream guess an operator confirmed — is not a
+// duplicate finding. A correction and its predecessor are near-identical
+// by construction, and the guard alone cannot tell which of the two
+// stands: it archived the NEWER statement against the older one. The link
+// tells it. Both directions, two primary-key probes; a dream guess
+// (unpinned) changes nothing here. The check stays top-1: the pair is
+// recorded clean, and a second, unrelated near-duplicate behind the
+// predecessor is not looked for. Since migration 201 a block another
+// block supersedes is no candidate, except for the block that supersedes
+// it (guardNotSupersededSQL): the checked block still meets its own
+// predecessor here, and the pair rule still decides it — through a pinned
+// link also when another block supersedes the predecessor as well.
+func scanCheck(row pgx.Row, blockID string, thresholdDuplicate, thresholdReview float64) (*GuardResult, error) {
+	r := &GuardResult{BlockID: blockID, ThresholdDuplicate: thresholdDuplicate, ThresholdReview: thresholdReview}
+	var matchedScope *string
+	if err := row.Scan(&r.Decision, &r.Similarity, &r.MatchedID, &r.MatchedTitle, &matchedScope, &r.IsCrossScope, &r.SupersedesPair); err != nil {
+		return nil, err
+	}
+	if r.SupersedesPair {
+		r.Decision = "clean"
+	}
+	return r, nil
 }
 
 // FlaggedSQL returns the derived table every reader of the review queue's age

@@ -91,8 +91,8 @@ var identityPrefixes = []string{"github:", "git-root:", "manual:"}
 func MountProject(r chi.Router, h *ProjectHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireMember)
-		r.Get("/api/project", h.HandleList)
-		r.Get("/api/project/{id}", h.HandleGet)
+		r.With(EndsWithAnswer).Get("/api/project", h.HandleList)
+		r.With(EndsWithAnswer).Get("/api/project/{id}", h.HandleGet)
 	})
 	r.Group(func(r chi.Router) {
 		r.Use(RequireAdminOrTenantAdmin)
@@ -278,10 +278,35 @@ func (h *ProjectHandler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 type projectPatchRequest struct {
 	DisplayName *string         `json:"display_name"`
 	Forge       json.RawMessage `json:"forge"`
+	// ForgeHistory says whether the forge the request sets holds the issues
+	// the project has synced so far (issue #619).
+	ForgeHistory store.ForgeHistory `json:"forge_history"`
 }
 
 // forbiddenPatchKeys are rejected 422 (server-managed / immutable, §3.1/§4.2).
 var forbiddenPatchKeys = []string{"scope", "tenant_id", "webhook_secret_ref"}
+
+// readForgeHistory reads forge_history of a PATCH body into req; a non-empty
+// answer is the 422's message.
+func (req *projectPatchRequest) readForgeHistory(raw map[string]json.RawMessage) string {
+	v, ok := raw["forge_history"]
+	if !ok {
+		return ""
+	}
+	var h store.ForgeHistory
+	if err := json.Unmarshal(v, &h); err != nil || h != store.ForgeHistoryKeep && h != store.ForgeHistoryNew {
+		return `forge_history must be "keep" or "new"`
+	}
+	if len(req.Forge) == 0 {
+		return "forge_history says what the forge of the same request holds; send forge with it"
+	}
+	req.ForgeHistory = h
+	return ""
+}
+
+// projectSyncRunningMsg answers a PATCH with forge_history while a sync of the
+// project runs (store.ErrProjectSyncRunning).
+const projectSyncRunningMsg = "a sync of the project is running; nothing was changed, send the request again when it has ended"
 
 // HandlePatch implements PATCH /api/project/{id} — display_name/forge only,
 // tenant-admin of the owning tenant. A forbidden key ⇒ 422 (webhook_secret_ref
@@ -336,10 +361,18 @@ func (h *ProjectHandler) HandlePatch(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Forge = forge
 	}
+	if msg := req.readForgeHistory(raw); msg != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": msg})
+		return
+	}
 
-	updated, tokenDropped, err := store.UpdateProject(ctx, h.pool, row.ID, req.DisplayName, req.Forge)
+	updated, tokenDropped, err := store.UpdateProject(ctx, h.pool, row.ID, req.DisplayName, req.Forge, req.ForgeHistory)
 	if err != nil {
 		if refuseTenantOffboarding(w, err) {
+			return
+		}
+		if errors.Is(err, store.ErrProjectSyncRunning) {
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": projectSyncRunningMsg})
 			return
 		}
 		internalError(w, ctx, "project: patch error", err)
@@ -393,8 +426,9 @@ func (h *ProjectHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 
 // refuseTenantOffboarding answers 409 for a write to a project whose tenant's
 // delete has begun (store.ErrTenantOffboarding: the project tenant's gate of
-// the forge PATCH, the delete and forge-token-set) and reports whether it
-// did. Nothing was written; the delete removes the project.
+// the forge PATCH, the delete, forge-token-set, the webhook-secret lifecycle,
+// a conflict resolution and a stamp reset) and reports whether it did. Nothing
+// was written; the delete removes the project.
 func refuseTenantOffboarding(w http.ResponseWriter, err error) bool {
 	if !errors.Is(err, store.ErrTenantOffboarding) {
 		return false

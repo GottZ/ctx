@@ -14,13 +14,13 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"runtime"
 	"testing"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // blockAcquirer leases every block from a real dispatcher (pass-through
@@ -200,17 +200,14 @@ func TestStreamedEncodingNeverHoldsTheAnswer(t *testing.T) {
 		if err := writeEmbeddings(&size, a); err != nil {
 			t.Fatal(err)
 		}
-		var ms0, ms1 runtime.MemStats
 		const runs = 5
-		runtime.GC()
-		runtime.ReadMemStats(&ms0)
-		for range runs {
-			if err := writeEmbeddings(io.Discard, a); err != nil {
-				t.Fatal(err)
+		perRun := uint64(testalloc.Own(func() {
+			for range runs {
+				if err := writeEmbeddings(io.Discard, a); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		runtime.ReadMemStats(&ms1)
-		perRun := (ms1.TotalAlloc - ms0.TotalAlloc) / runs
+		}).Bytes) / runs
 		t.Logf("base64=%v: answer %d bytes, allocated %d bytes per answer (%.1f %%)", b64, size.n, perRun, 100*float64(perRun)/float64(size.n))
 		// The whole JSON would be ≥ 100 % of the answer; the stream holds the
 		// encoder buffer and one item's encoding at a time.

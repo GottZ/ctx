@@ -15,7 +15,7 @@ import type {
   BackendSpec,
   BackendTestResult,
 } from '../../../lib/api/types'
-import type { ConfirmFlags } from '../../../lib/api/backends'
+import type { BackendProbe, ConfirmFlags } from '../../../lib/api/backends'
 import type { BackendDraft } from '../../../lib/backends'
 import { PoolModel } from './pool.svelte'
 
@@ -51,7 +51,7 @@ interface Call {
   id?: string
   spec?: BackendSpec
   confirm?: ConfirmFlags
-  probe?: boolean
+  probe?: BackendProbe
   order?: string[]
   expected?: Record<string, number>
 }
@@ -95,8 +95,8 @@ function fakeApi(
       if (err) return Promise.reject(err)
       return Promise.resolve({ success: true, deleted: id })
     },
-    test: (id: string, probeChat = false): Promise<BackendTestResult> => {
-      const err = gate({ m: 'test', id, probe: probeChat })
+    test: (id: string, probe: BackendProbe = 'models'): Promise<BackendTestResult> => {
+      const err = gate({ m: 'test', id, probe })
       if (err) return Promise.reject(err)
       return Promise.resolve({ success: true, reachable: true, latency_ms: 5, checks: {} })
     },

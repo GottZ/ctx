@@ -28,7 +28,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -92,15 +91,20 @@ func run(args []string, stderr io.Writer) int {
 			opts.Pipelines = append(opts.Pipelines, p)
 		}
 	}
+	// Ein Wert ohne einen Eintrag („,“) wäre kein Filter: der Export läse jede
+	// Pipeline, wo einzelne verlangt sind (wie ctx-callarchive, #698 Punkt 14).
+	if *pipelines != "" && len(opts.Pipelines) == 0 {
+		return fail("-pipeline", fmt.Errorf("%q nennt keinen Eintrag", *pipelines))
+	}
 
 	// Perimeter ZUERST — vor jeder DB-Verbindung (fail-closed); die Datei
 	// selbst entsteht erst nach erfolgreichem Verbindungsaufbau, damit ein
 	// Config-/DB-Fehler keine leere O_EXCL-Leiche hinterlässt.
-	if err := llmlogexport.CheckExportDir(filepath.Dir(*outPath)); err != nil {
+	if _, err := llmlogexport.CheckExportTarget(*outPath); err != nil {
 		return fail("perimeter", err)
 	}
 	if *summary != "" {
-		if err := llmlogexport.CheckExportDir(filepath.Dir(*summary)); err != nil {
+		if _, err := llmlogexport.CheckExportTarget(*summary); err != nil {
 			return fail("perimeter (-summary)", err)
 		}
 	}

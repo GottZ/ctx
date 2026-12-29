@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -75,4 +76,15 @@ func TestC3ALabelAnActiveKeyCarriesRefusesTheSet(t *testing.T) {
 		`SELECT count(*) FROM context_api_keys WHERE tenant_id = $1::uuid AND label = $2 AND active`, w.tenantID, label).Scan(&n); err != nil || n != 1 {
 		t.Errorf("%d active key(s) with the label (err %v), want 1", n, err)
 	}
+
+	// The column holds 100 characters, and PostgreSQL cuts blanks past them off
+	// without an error: with a blank behind it the label would pass the check
+	// and be stored as the one an active key carries.
+	long := strings.Repeat("l", 100)
+	w.provision(t, w.owner, nil, c3Key(long, "members", nil, nil, "required")).must(t, "a label of 100 characters")
+	scopes, labels = w.state(t)
+	if r := w.provision(t, w.owner, nil, c3Key(long+" ", "members", nil, nil, "required")); r.status != http.StatusBadRequest {
+		t.Errorf("the label with a blank behind it: HTTP %d %s, want 400", r.status, r.raw)
+	}
+	w.wantUnchanged(t, "after the label with a blank", scopes, labels)
 }

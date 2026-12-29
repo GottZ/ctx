@@ -1,12 +1,12 @@
 package ingest
 
 import (
-	"math"
 	"math/rand/v2"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
+
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // Issue #316: block-mode ingest upserts by (category, title, scope), so two
@@ -378,36 +378,33 @@ func TestChunk_TenthCounterPassesLimitWithOneByteOfRoom(t *testing.T) {
 
 // numberRepeated remembers per path where to go on: m chunks with one title
 // cost O(m), not O(m²) — a chat export holds thousands of "## User" sections.
-// The bound is on the growth from 1000 to 8000 chunks (linear 8, quadratic
-// 64), so it holds under -race and coverage alike.
+// Every counter it tries builds the title it looks up, so the allocations it
+// makes count the tries, whatever else the host does meanwhile: a clock here
+// measured a growth of 25 to 56 for the linear form under load (issue #369).
+// From 250 to 2000 chunks linear is 8, quadratic 64.
 func TestNumberRepeatedGrowsLinearly(t *testing.T) {
-	cost := func(m int) time.Duration {
-		best := time.Duration(math.MaxInt64)
-		for range 5 {
-			paths := make([]string, m)
-			for i := range paths {
-				paths[i] = "User"
-			}
-			taken := map[string]int{buildTitle("f", "User"): m}
-			start := time.Now()
-			numberRepeated("f", paths, taken)
-			best = min(best, time.Since(start))
-			if want := "User (" + itoa(m) + ")"; paths[m-1] != want {
-				t.Fatalf("last of %d chunks has heading path %q, want %q", m, paths[m-1], want)
-			}
+	testalloc.EveryAllocation(t)
+	frame := testalloc.Frame(numberRepeated)
+	cost := func(m int) int64 {
+		paths := make([]string, m)
+		for i := range paths {
+			paths[i] = "User"
 		}
-		return best
-	}
-	const passes = 3
-	for pass := 1; pass <= passes; pass++ {
-		small, large := cost(1000), cost(8000)
-		ratio := float64(large) / float64(small)
-		t.Logf("pass %d: %v for 1000 chunks with one title, %v for 8000 — growth %.1f (linear 8, quadratic 64)", pass, small, large, ratio)
-		if ratio < 22 {
-			return
+		taken := map[string]int{buildTitle("f", "User"): m}
+		n, _ := testalloc.In(t, frame, func() struct{} { numberRepeated("f", paths, taken); return struct{}{} })
+		if want := "User (" + itoa(m) + ")"; paths[m-1] != want {
+			t.Fatalf("last of %d chunks has heading path %q, want %q", m, paths[m-1], want)
 		}
+		return n.Objects
 	}
-	t.Errorf("numbering grows by 22 or more from 1000 to 8000 chunks with one title in each of %d passes, want linear", passes)
+	small, large := cost(250), cost(2000)
+	t.Logf("%d allocations for 250 chunks with one title, %d for 2000 — growth %.1f (linear 8, quadratic 64)", small, large, float64(large)/float64(small))
+	if small < 250 {
+		t.Fatalf("%d allocations for 250 chunks: the measurement does not see the tries", small)
+	}
+	if large >= 16*small {
+		t.Errorf("numbering 2000 chunks with one title allocates %d times, 250 of them %d times: want a linear growth (8)", large, small)
+	}
 }
 
 // plainTitles is what the file's titles were before #316: section heading

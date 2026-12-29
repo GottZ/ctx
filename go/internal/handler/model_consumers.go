@@ -339,15 +339,7 @@ func decodeConsumerPayload(raw json.RawMessage, v any) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		raw = json.RawMessage("{}")
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err := d.Decode(v); err != nil {
-		return err
-	}
-	if d.More() {
-		return errors.New("trailing data after the payload")
-	}
-	return nil
+	return decodeExact(raw, v)
 }
 
 // consumerSensitivities is the prompt_sensitivity vocabulary (161 CHECK).
@@ -969,9 +961,7 @@ func (h *ManageHandler) handleModelConsumerUpdate(w http.ResponseWriter, r *http
 	access := accessOf(ar)
 	cur, err := store.GetConsumer(r.Context(), h.pool, u.id, access, time.Now())
 	if err == nil {
-		// Always read: the tiers compare it when the patch names it, and the
-		// answer's fallback below names it when the patch does not.
-		err = h.readRecordBodies(r, []*store.ModelConsumer{&cur})
+		err = h.readRecordBodies(r, []*store.ModelConsumer{&cur}) // the tiers below compare it
 	}
 	if err != nil {
 		writeConsumerStoreError(w, r, err, "model-consumer-update")
@@ -1008,17 +998,14 @@ func (h *ManageHandler) handleModelConsumerUpdate(w http.ResponseWriter, r *http
 		}
 		return u.checkModels(snap, locked)
 	}
+	// The written row names the switch as it stands under the update's lock —
+	// not as read above, where a switch in between would be missed: it is
+	// what freshConsumerView answers when its re-read fails (issue #574).
+	u.patch.ReadRecordBodies = true
 	c, err := store.UpdateConsumerChecked(r.Context(), h.pool, u.id, access, u.patch, check, auditStamp(r, ar))
 	if err != nil {
 		writeConsumerStoreError(w, r, err, "model-consumer-update")
 		return
-	}
-	if u.patch.RecordBodies == nil {
-		// The update neither read nor wrote the switch (store
-		// ModelConsumer.RecordBodies): the written row carries it as read
-		// above, never an unread false — freshConsumerView falls back to
-		// that row when its re-read fails.
-		c.RecordBodies = cur.RecordBodies
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "consumer": h.freshConsumerView(r, ar, pol, c, nil)})
 }

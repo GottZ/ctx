@@ -238,6 +238,12 @@ class StoreTestDB:
     def update_system_prompt(self, session_id: str, system_prompt: str | None) -> None:
         self.store.sessions.update_system_prompt(session_id, system_prompt)
 
+    def touch_session_activity(
+        self, session_id: str, ts: float | None = None, *, description: str | None = None, **stamp: Any
+    ) -> None:
+        """The heartbeat of a running turn; ``stamp`` takes ``turn_started_at`` where Hermes keeps it."""
+        self.store.sessions.touch_activity(session_id, ts, description=description, **stamp)
+
     def set_session_pinned(self, session_id: str, pinned: bool) -> bool:
         return bool(self.store.sessions.set_pinned(session_id, bool(pinned)))
 

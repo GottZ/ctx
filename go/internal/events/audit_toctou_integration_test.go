@@ -65,7 +65,7 @@ func TestAuditContentSwap_Integration(t *testing.T) {
 	// re-pick in the same drain would see a stable row.
 	var once sync.Once
 	s.classify = func(_ context.Context, _ *pgxpool.Pool, _ *backends.Pool,
-		_, _, _, _, _ string, _ llm.Admission) (bool, error) {
+		_, _, _, _, _ string, _ int, _ llm.Admission) (bool, error) {
 		once.Do(func() {
 			if _, err := pool.Exec(ctx,
 				`UPDATE context_blocks SET content = $2 WHERE id = $1`,

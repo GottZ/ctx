@@ -48,9 +48,19 @@ func (f *fakeForge) ListCommentsSince(context.Context, RepoRef, time.Time, strin
 func (f *fakeForge) ListCommentsPage(context.Context, string) (CommentPage, error) {
 	return CommentPage{}, nil
 }
+func (f *fakeForge) ListIssuesNewest(context.Context, RepoRef) (IssuePage, error) {
+	return IssuePage{}, nil
+}
+func (f *fakeForge) ListIssueComments(context.Context, RepoRef, int64) (CommentPage, error) {
+	return CommentPage{}, nil
+}
 
 // Push methods (I-H) — no-op spies for the I-F/I-G sync tests (which never push:
 // push_enabled defaults false). The dedicated push gates use pushSpyForge.
+func (f *fakeForge) RepositoryID(context.Context, RepoRef) (string, error) {
+	return "", nil
+}
+func (f *fakeForge) Author(context.Context, RepoRef) (int64, error) { return 0, nil }
 func (f *fakeForge) CreateIssue(context.Context, RepoRef, IssueCreate) (int64, *time.Time, error) {
 	return 0, nil, nil
 }

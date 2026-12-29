@@ -86,6 +86,7 @@ var auditClassification = []auditedTable{
 			"last_used_at": "per-request bookkeeping of ctx_auth_by_id (B-06-1)",
 			"created_at":   "insert time; the audit row carries its own created_at",
 			"updated_at":   "bookkeeping time the store writes next to an audited change",
+			"client_ref":   "the creator's own reference (migration 209), written once with the key; decides no access",
 		},
 		updTrig: "trg_api_keys_audit_upd",
 	},
@@ -463,6 +464,7 @@ var auditColumnProbes = map[string]auditProbeSet{
 			"last_used_at": "now() - interval '1 minute'",
 			"created_at":   "created_at - interval '1 minute'",
 			"updated_at":   "updated_at - interval '1 minute'",
+			"client_ref":   "COALESCE(client_ref, '') || 'p'",
 		},
 	},
 	"context_tenant_quota": {
@@ -668,6 +670,9 @@ func TestAuditClassificationPerColumn(t *testing.T) {
 		t.Fatalf("read 198: %v", err)
 	}
 	kaExecInTx(ctx, t, pool, string(m198Body))
+	// 209 (issue #601) adds client_ref to the key, outside its audit; it needs
+	// only the key table.
+	kaExecInTx(ctx, t, pool, m209Body(t))
 
 	otherTenant := freshTenant(t, ctx, pool, "ka-pin-other")
 	var otherPrincipal string

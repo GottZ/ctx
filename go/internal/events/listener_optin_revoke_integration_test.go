@@ -5,7 +5,7 @@
 // key in its snapshot. Revoking the opt-in is a tenant-scope settings write;
 // the listener's tenant branch only dropped the tenant's config generation,
 // so the key stayed in the snapshot until an unrelated backend/secret write,
-// a reconnect, a 401 self-heal or a restart. The branch now reloads the pool.
+// a reconnect or a restart. The branch now reloads the pool.
 //
 //	go test -tags=integration ./internal/events/ -run TestListenerOptInRevokeReloadsPool -count=1 -v
 package events

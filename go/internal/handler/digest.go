@@ -20,7 +20,15 @@ type DigestHandler struct {
 	pool       *pgxpool.Pool
 	blocktypes *blocktype.Registry
 	cfg        ConfigStore
+	// mapWritten hears of the topic map a request wrote and the read window it
+	// was written over (OnMapWritten); nil tells nobody.
+	mapWritten func(mapID string, window []string)
 }
+
+// OnMapWritten sets who hears of a topic map a request wrote: the scheduler,
+// whose background digest writes the same row over the tenant's own window
+// (events.Scheduler.DigestMapWritten). Set at boot, before the first request.
+func (h *DigestHandler) OnMapWritten(f func(mapID string, window []string)) { h.mapWritten = f }
 
 // NewDigestHandler creates a new DigestHandler. blocktypes feeds the T4
 // topic-map classify hook (registry snapshot, never the compiled-in set); cfg
@@ -60,7 +68,12 @@ func (h *DigestHandler) HandleDigest(w http.ResponseWriter, r *http.Request) {
 	// without a bucket while its read-only sibling GET /api/graph/overview has
 	// carried one for waves. 0 = disabled, same convention as everywhere else.
 	// The WRITE budget, deliberately — the read surfaces pass RateLimitRead.
-	if rateLimitBlocked(w, ctx, h.pool, authResult.ApiKeyID, "digest", "digest: rate limit check error", "digest runs", cfg.Query.RateLimitWrite) {
+	limit, err := requestWriteLimit(ctx, h.pool, h.cfg, authResult)
+	if err != nil {
+		writeJSONReject(w, writeLimitReject(ctx, err, reqID))
+		return
+	}
+	if rateLimitBlocked(w, ctx, h.pool, authResult.ApiKeyID, "digest", "digest: rate limit check error", "digest runs", limit) {
 		return
 	}
 
@@ -82,6 +95,7 @@ func (h *DigestHandler) HandleDigest(w http.ResponseWriter, r *http.Request) {
 	// Run digest. The request path resolves the policy overlay against the
 	// caller's own tenant (HomeScope) — the same scope it writes the topic-map
 	// under (T12: tenant key == write scope on the request path).
+	ctx = store.WithoutBlockBounds(ctx) // ctx's own documents (issue #569)
 	res, err := digest.RunDigest(ctx, h.pool, h.blocktypes, cfg.Digest.Mode, cfg.Dream.Language, authResult.HomeScope, authResult.HomeScope, window)
 	if err != nil {
 		logRequestError(ctx, "digest: run error", "error", err, "request_id", reqID)
@@ -89,6 +103,10 @@ func (h *DigestHandler) HandleDigest(w http.ResponseWriter, r *http.Request) {
 			"success": false, "error": "Digest generation failed",
 		})
 		return
+	}
+
+	if res.MapID != "" && h.mapWritten != nil {
+		h.mapWritten(res.MapID, window)
 	}
 
 	// Root map (W-D). A failure here does not fail the request: the topic map

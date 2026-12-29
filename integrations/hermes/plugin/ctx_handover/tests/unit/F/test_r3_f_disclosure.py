@@ -93,7 +93,8 @@ def test_r3_f_m33_writes_name_every_destination_outside_allow_roots():
 
     Red before the change: "workspace copies under `allow_roots`" without exceptions; the earlier-delivery case
     nowhere."""
-    src = inspect.getsource(local_target.LocalTarget.negotiate)
+    target = local_target.LocalTarget
+    src = inspect.getsource(target.negotiate) + inspect.getsource(target._map_rows)
     assert "map_out(" in src and "map_in(" in src and "return-mapping" in src and "local_choice" in src
     writes = _between("**Writes:**", "**Commands:**")
     for part in (

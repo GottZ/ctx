@@ -23,6 +23,7 @@ from ctx_handover.engine import plan as planning
 from ctx_handover.engine import session_import as real_session_import
 from ctx_handover.engine.errors import NotFound, PolicyDenied
 from ctx_handover.engine.jsonutil import canonical_bytes, doc_id, object_id, object_manifest, sha256_hex, to_wire
+from ctx_handover.engine.materialize import AN_OLDER_ONE, ANOTHER_COPY, same_state
 from ctx_handover.engine.model import (
     CapsuleInfo,
     ContinueResult,
@@ -270,6 +271,10 @@ def discard(db, prepared):
         pass
 
 
+def goal_turns(config):
+    return 20
+
+
 def write_side_state(db, capsule, new_tip, *, goal_max_turns=20):
     db.set_meta(f"goal:{new_tip}", json.dumps({"status": "paused"}))
 
@@ -437,6 +442,10 @@ class PackStandIn:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
+    @staticmethod
+    def older_in_state(row, ack):
+        return None
+
     def pack_plan_item(
         self,
         item,
@@ -451,6 +460,12 @@ class PackStandIn:
         extra_ignore=(),
         hermes_home=None,
         cancelled=lambda: False,
+        cache=None,
+        since=None,
+        checked_out=None,
+        copy_of=None,
+        folder=None,
+        packed_at=None,
     ):
         from ctx_handover.engine.policy import check_source_file
 
@@ -556,7 +571,7 @@ class WorkspaceTxn:
     def map_states(self) -> dict:
         return {k: {"tree": {"v": 1, "files": {}}} for k in self.items}
 
-    def prepare_item(self, item, decision, pack_item, *, out_row) -> None:
+    def prepare_item(self, item, decision, pack_item, *, out_row, in_row=None) -> None:
         partial = self.staging / "partial" / item.item_id
         partial.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(partial, 0o700)
@@ -690,7 +705,15 @@ def target_ports(txn_cls=WorkspaceTxn):
         envfacts=SimpleNamespace(probe=probe, delta=delta),
         gitops=SimpleNamespace(GitProbe=GitProbe),
         hermes_files=SimpleNamespace(target_path=target_path),
-        materialize=SimpleNamespace(assess=assess, WorkspaceTxn=txn_cls),
+        materialize=SimpleNamespace(
+            assess=assess,
+            WorkspaceTxn=txn_cls,
+            older_out_state=lambda *_: {},
+            only_copies=lambda _staging: [],
+            same_state=same_state,
+            ANOTHER_COPY=ANOTHER_COPY,
+            AN_OLDER_ONE=AN_OLDER_ONE,
+        ),
         note=SimpleNamespace(compose=compose, case_collision_texts=real_note.case_collision_texts),
         pathmap=SimpleNamespace(
             choose_dest=choose_dest, choose_all=choose_all, fallback_dest=fallback_dest, map_cwd=map_cwd
@@ -706,6 +729,7 @@ def target_ports(txn_cls=WorkspaceTxn):
             unhide=unhide,
             hide=hide,
             discard=discard,
+            goal_turns=goal_turns,
             write_side_state=write_side_state,
             clear_side_state=clear_side_state,
             side_state_values=real_session_import.side_state_values,

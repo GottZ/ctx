@@ -295,13 +295,13 @@ type supersedesTarget struct {
 // source that locks the target first (id order), or two stores declaring each
 // other, wait instead of deadlocking.
 func UpsertBlockSupersedes(ctx context.Context, pool *pgxpool.Pool, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, decl SupersedesDeclaration) (*Block, error) {
-	u, err := prepareUpsert(category, title, content, tags, metadata, scope, scopeExplicit, sens, typeName, temporalExtraction(content))
+	u, err := prepareUpsert(blockBoundsOf(ctx), category, title, content, tags, metadata, scope, scopeExplicit, sens, typeName, temporalExtraction(content))
 	if err != nil {
 		return nil, err
 	}
 	var b *Block
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: upsert block declaring supersedes"), func(tx pgx.Tx) error {
-		if err := holdRequestKey(ctx, tx); err != nil { // before the scope lock (issue #555)
+		if err := holdRequestKey(ctx, tx, scope); err != nil { // before the scope lock (issue #555)
 			return err
 		}
 		if err := LockSupersedesScope(ctx, tx, scope); err != nil {
@@ -412,7 +412,7 @@ func lockSupersedesPair(ctx context.Context, tx pgx.Tx, category, title, scope, 
 	var sourceID string
 	if err := tx.QueryRow(ctx,
 		`SELECT id::text FROM context_blocks
-		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived
+		  WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`
 		  FOR NO KEY UPDATE`,
 		category, title, scope).Scan(&sourceID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return supersedesTarget{}, "", fmt.Errorf("store: supersedes: lock source: %w", err)

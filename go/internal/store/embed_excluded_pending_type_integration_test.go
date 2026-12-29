@@ -38,8 +38,10 @@ func isMarkPending(sql string) bool {
 
 // markForm names the form of a traced mark statement: "193" for the
 // statements on the range of name and scope, "before193" for the scope's
-// range of idx_embedding_pending_scope_sens.
+// range of idx_embedding_pending_scope_sens. The left check's stale half is on
+// name and scope in either form (migration 210) and tells nothing.
 func markForm(sql string) string {
+	sql, _, _ = strings.Cut(sql, "OR EXISTS")
 	switch {
 	case strings.Contains(sql, "(type_name, scope, id) >") || strings.Contains(sql, "(type_name, scope) >="):
 		return "193"

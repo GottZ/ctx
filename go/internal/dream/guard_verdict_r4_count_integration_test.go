@@ -16,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 const (
@@ -45,15 +46,12 @@ func TestGuardVerdictR4_F2_OnlyARequestAModelMayHaveGotCounts(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv.URL
 	}
-	refused := httptest.NewServer(nil)
-	refusedURL := refused.URL
-	refused.Close()
 	for _, tc := range []struct {
 		name    string
 		url     string
 		counted bool
 	}{
-		{"connection refused", refusedURL, false},
+		{"connection refused", testrefused.URL(t), false},
 		{"401", status(401), false},
 		{"403", status(403), false},
 		{"404", status(404), false},

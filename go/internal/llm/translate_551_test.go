@@ -242,7 +242,7 @@ func translateAnswer(t *testing.T, query, content string) string {
 	}))
 	t.Cleanup(srv.Close)
 	b := backends.Backend{Host: srv.URL, Protocol: backends.ProtocolOllama, Model: "m"}
-	got, err := TranslateQuery(testPrincipalCtx(), nil, translatePool(b), nil, "t", backends.SensPersonal, query, "", testAdmission(t, dispatch.ClassInteractive))
+	got, err := TranslateQuery(testPrincipalCtx(), nil, translatePool(b), nil, "t", backends.SensPersonal, query, "", 0, testAdmission(t, dispatch.ClassInteractive))
 	if err != nil {
 		t.Fatalf("TranslateQuery(%q): %v", query, err)
 	}

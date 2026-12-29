@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/goldset"
 )
 
@@ -30,18 +31,19 @@ func redirectingBackend(t *testing.T) (*goldset.ChatClient, *atomic.Int32, *atom
 		http.Redirect(w, r, other.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
 	}))
 	t.Cleanup(home.Close)
-	return &goldset.ChatClient{URL: home.URL + "/v1/chat/completions", Model: "m", HTTP: &http.Client{}}, &homeSeen, &otherSeen
+	return &goldset.ChatClient{URL: home.URL + "/v1/chat/completions", Model: "m", Trust: backends.TrustFull, HTTP: &http.Client{}}, &homeSeen, &otherSeen
 }
 
 func TestGenerationStopsOnARefusedRedirect(t *testing.T) {
 	const n, conc = 40, 2
 	t.Run("g-q", func(t *testing.T) {
 		client, homeSeen, otherSeen := redirectingBackend(t)
+		levels := goldset.Levels{} // unknown counts as credentials, which a full-trust backend may receive
 		blocks := make([]goldset.Block, n)
 		for i := range blocks {
 			blocks[i] = goldset.Block{ID: fmt.Sprintf("%08d-block", i), Title: "t", Content: "private content"}
 		}
-		cases, _, _, err := generateQuestions(context.Background(), client, blocks, conc)
+		cases, _, _, err := generateQuestions(context.Background(), client, blocks, levels, conc)
 		if err == nil || len(cases) != 0 {
 			t.Fatalf("generateQuestions = %d cases, err %v; want the refusal and no cases", len(cases), err)
 		}
@@ -54,11 +56,12 @@ func TestGenerationStopsOnARefusedRedirect(t *testing.T) {
 	})
 	t.Run("slices", func(t *testing.T) {
 		client, homeSeen, otherSeen := redirectingBackend(t)
+		levels := goldset.Levels{} // unknown counts as credentials, which a full-trust backend may receive
 		jobs := make([]job, n)
 		for i := range jobs {
 			jobs[i] = job{prompt: "private prompt", proto: goldset.Case{Slice: goldset.SliceMH}}
 		}
-		cases, _, _, _, err := runGeneration(context.Background(), client, goldset.SliceMH, jobs, conc, n)
+		cases, _, _, _, err := runGeneration(context.Background(), client, goldset.SliceMH, jobs, levels, conc, n)
 		if err == nil || len(cases) != 0 {
 			t.Fatalf("runGeneration = %d cases, err %v; want the refusal and no cases", len(cases), err)
 		}

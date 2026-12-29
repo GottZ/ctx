@@ -559,18 +559,21 @@ func relDue(t *testing.T, pool *pgxpool.Pool, blockID string) bool {
 
 // TestEmbedBackfillReleaseHoldsATenantAdminsRepeat: a tenant-admin's release
 // of an oversize memo whose block is parked again is held for
-// embed_backfill.release_hold, doubling with each such park; a server-admin
-// is not held and resets the count, and so does a change of the block's
-// content.
+// embed_backfill.release_hold, doubling with each such park up to
+// embed_backfill.backoff_cap; a server-admin is not held and resets the count,
+// and so does a change of the block's content. The holds are hours, and one
+// passes by the memo's first_seen moving back: with a live hold of 600 ms a
+// slow runner saw it pass before the dry run that expects it (review of
+// #542).
 func TestEmbedBackfillReleaseHoldsATenantAdminsRepeat(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	f := newRelFixture(t)
 	ctx := context.Background()
-	const hold = 600 * time.Millisecond
+	const hold, holdCap = time.Hour, 3 * time.Hour
 	cfg := config.Defaults()
-	cfg.EmbedBackfill.ReleaseHold = hold
+	cfg.EmbedBackfill.ReleaseHold, cfg.EmbedBackfill.BackoffCap = hold, holdCap
 	f.mh = NewManageHandler(f.pool, staticConfigStore{cfg: cfg}, nil, nil, nil, nil, nil, nil)
 	tn, err := store.CreateTenant(ctx, f.pool, "rel-h", "rel-h")
 	if err != nil {
@@ -614,25 +617,42 @@ func TestEmbedBackfillReleaseHoldsATenantAdminsRepeat(t *testing.T) {
 	if got := attempts(); got != 2 {
 		t.Fatalf("after the release and the park: %d attempts, want 2 (the row of the release)", got)
 	}
-	body := dry(admin)
-	until, _ := time.Parse(time.RFC3339Nano, fmt.Sprint(body["held_until"]))
-	if body["counted"] != float64(0) || body["held"] != float64(1) || until.IsZero() {
-		t.Fatalf("tenant-admin's repeat inside the hold: %v, want counted 0, held 1 and held_until", body)
+	// held asserts a held repeat of the tenant-admin whose hold lasts want
+	// from its last release.
+	held := func(when string, want time.Duration) {
+		t.Helper()
+		body := dry(admin)
+		until, _ := time.Parse(time.RFC3339Nano, fmt.Sprint(body["held_until"]))
+		if body["counted"] != float64(0) || body["held"] != float64(1) || until.IsZero() {
+			t.Fatalf("%s: tenant-admin's repeat inside the hold: %v, want counted 0, held 1 and held_until", when, body)
+		}
+		if got := until.Sub(f.releasedAt(t, id)); (got - want).Abs() > time.Second { // held_until may be cut to the second
+			t.Errorf("%s: the hold lasts %v from the release, want %v", when, got, want)
+		}
 	}
+	// pass lets a hold of d go by.
+	pass := func(d time.Duration) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE context_embed_failures SET first_seen = first_seen - make_interval(secs => $2)
+			WHERE block_id = $1::uuid AND migration_id IS NULL`, id, d.Seconds()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held("after the first park", hold)
 	if b := dry(relServerAdmin); b["counted"] != float64(1) || b["held"] != float64(0) {
 		t.Errorf("server-admin's dry run: %v, want counted 1, held 0 (never held)", b)
 	}
-	time.Sleep(time.Until(until) + 50*time.Millisecond)
-	release(admin) // the hold has passed
+	pass(hold)
+	release(admin)
 	park()
-	body = dry(admin)
-	until2, _ := time.Parse(time.RFC3339Nano, fmt.Sprint(body["held_until"]))
-	if body["held"] != float64(1) || attempts() != 3 {
-		t.Fatalf("after the second park: %v with %d attempts, want held 1 with 3", body, attempts())
+	if got := attempts(); got != 3 {
+		t.Fatalf("after the second park: %d attempts, want 3", got)
 	}
-	if got, prev := until2.Sub(f.releasedAt(t, id)), hold; got < 2*prev-50*time.Millisecond {
-		t.Errorf("the second hold lasts %v from the release, want twice the first (%v)", got, 2*prev)
-	}
+	held("after the second park", 2*hold)
+	pass(2 * hold)
+	release(admin)
+	park()
+	held("after the third park, twice the second hold and over the cap", holdCap)
 
 	// A server-admin's release resets the count: the next park is a first one.
 	release(relServerAdmin)

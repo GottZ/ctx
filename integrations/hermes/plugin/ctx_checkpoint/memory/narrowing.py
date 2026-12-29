@@ -134,9 +134,9 @@ class _Proof:
 
 
 class _Answer(dict):
-    """A raw ``whoami`` answer as :func:`whoami_raw` returns it: a plain mapping, which also knows when
-    the server gave it (``answered_at``, ``time.monotonic()``) — a remembered answer keeps the time of
-    its request (:func:`answered_at`)."""
+    """A raw ``whoami`` answer as :func:`whoami_raw` and :func:`received` return it: a plain mapping, which
+    also knows when the server gave it (``answered_at``, ``time.monotonic()``) — a remembered answer keeps
+    the time of its request (:func:`answered_at`)."""
 
     __slots__ = ("answered_at",)
 
@@ -145,9 +145,15 @@ class _Answer(dict):
         self.answered_at = at
 
 
+def received(answer: Mapping[str, Any]) -> Mapping[str, Any]:
+    """*answer*, a ``whoami`` answer that has just come back, stamped with now (:func:`answered_at`): what is
+    read off it later, after a wait, is still as old as the answer."""
+    return _Answer(answer, time.monotonic())
+
+
 def answered_at(answer: Any) -> float | None:
-    """When the server gave a raw answer of :func:`whoami_raw` (``time.monotonic()``); None for any
-    other mapping."""
+    """When the server gave a raw answer of :func:`whoami_raw` or :func:`received` (``time.monotonic()``);
+    None for any other mapping."""
     return answer.answered_at if isinstance(answer, _Answer) else None
 
 
@@ -415,6 +421,7 @@ __all__ = [
     "evaluate",
     "expected_label",
     "key_digest",
+    "received",
     "reset_proofs",
     "whoami_raw",
 ]

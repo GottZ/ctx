@@ -69,6 +69,12 @@ var ErrEndpointNotStoredSpace = errors.New("embedmigration: a row that supplies 
 	"it answers to_model with another model, quantization or prefix than the rows that stored the vectors; fix or disarm the row. " +
 	"If its vectors are stored already (an instance used it before the check), abort the migration, purge and create it again")
 
+// ErrEndpointOffReference refuses a confirm one of whose rows embeds the text of
+// the migration's space reference below backends.EmbedEquivalenceThreshold
+// against the vector stored with it (issue #536).
+var ErrEndpointOffReference = errors.New("embedmigration: a row that supplies the migration's vectors answers in another space than the migration's space reference, which its stored vectors were held to — " +
+	"it answers to_model with another model, quantization or prefix than to_backend did at the create; fix or disarm the row")
+
 // ErrEndpointProbeFailed refuses a create whose endpoint probe could not be
 // made (the target does not answer the new name, the reference fails): a
 // migration that cannot show its target tells the models apart is not started.
@@ -115,6 +121,13 @@ type EndpointProbe struct {
 	// without any block's content instead (TargetOnText), at the confirm and
 	// in the status of a migration that stored; nil elsewhere.
 	TargetCosine *float64 `json:"target_cosine,omitempty"`
+	// ReferenceCosine: the row's vector of the text of the migration's space
+	// reference against the vector stored with it (reference.go), at the confirm
+	// and in the status. The other two compare with a stored block, which the row
+	// has to be allowed to see, or with what to_backend answers today: with no
+	// block to see and no second row, nothing held to_backend to the migration's
+	// own space. nil for a migration without a reference.
+	ReferenceCosine *float64 `json:"reference_cosine,omitempty"`
 	// TargetOnText: TargetCosine compares the fixed text, not StoredBlock.
 	TargetOnText bool `json:"-"`
 	// TargetID, TargetHost, TargetProtocol and TargetKeyRef are the row the
@@ -193,16 +206,18 @@ func (p *EndpointProbe) Refuse(sameWeights bool) error {
 		}
 		return fmt.Errorf("%w (%s: %s at cosine %.5f against to_backend's vector of it)", ErrEndpointNotStoredSpace, p.Target, on, *p.TargetCosine)
 	}
-	if sameWeights {
-		if p.Cosine != nil && !p.Distinct {
-			return nil
-		}
+	switch {
+	case sameWeights && (p.Cosine == nil || p.Distinct):
 		return fmt.Errorf("%w (%s: %s)", ErrEndpointNotSameWeights, p.Target, p.Verdict)
+	case !sameWeights && !p.Distinct:
+		return fmt.Errorf("%w (%s: %s)", ErrEndpointServesOneModel, p.Target, p.Verdict)
 	}
-	if p.Distinct {
-		return nil
+	// Last: an endpoint that answers every name with one model is off the
+	// reference too, and the answers above say what is wrong with it.
+	if p.ReferenceCosine != nil && !SameSpace(*p.ReferenceCosine) {
+		return fmt.Errorf("%w (%s: cosine %.5f)", ErrEndpointOffReference, p.Target, *p.ReferenceCosine)
 	}
-	return fmt.Errorf("%w (%s: %s)", ErrEndpointServesOneModel, p.Target, p.Verdict)
+	return nil
 }
 
 // ProbeEndpoint runs the probe: the text under targetModel on target (must

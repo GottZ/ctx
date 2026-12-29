@@ -116,7 +116,8 @@ type OverviewMetaState struct {
 // neither coverage nor gap.
 //
 // modularity/resolution come from the newest SUCCESSFUL row (scope as the
-// deterministic tiebreak) — a skip stamp carries neither. The cap reason
+// deterministic tiebreak, by bytes: the map's text must not depend on the
+// locale of the cluster, #525) — a skip stamp carries neither. The cap reason
 // deliberately skips 'advisory-lock': that is CONTENTION (another instance is
 // building this very partition successfully), not a freeze, and must never
 // render a cap line (design/02 §3.1 point 3).
@@ -134,17 +135,17 @@ SELECT (SELECT max(computed_at) FROM live),
        (SELECT COALESCE(sum(node_n), 0)::int FROM live),
        (SELECT COALESCE(sum(candidate_n), 0)::int FROM live),
        COALESCE((SELECT l.modularity FROM live l WHERE l.computed_at IS NOT NULL
-                  ORDER BY l.computed_at DESC, l.scope LIMIT 1), 0)::float8,
+                  ORDER BY l.computed_at DESC, l.scope COLLATE "C" LIMIT 1), 0)::float8,
        COALESCE((SELECT l.resolution FROM live l WHERE l.computed_at IS NOT NULL
-                  ORDER BY l.computed_at DESC, l.scope LIMIT 1), 0)::float8,
+                  ORDER BY l.computed_at DESC, l.scope COLLATE "C" LIMIT 1), 0)::float8,
        COALESCE((SELECT l.skip_reason FROM live l
                   WHERE l.skip_reason IS NOT NULL AND l.skip_reason <> 'advisory-lock'
-                  ORDER BY l.last_attempt_at DESC NULLS LAST, l.skip_reason LIMIT 1), ''),
+                  ORDER BY l.last_attempt_at DESC NULLS LAST, l.skip_reason COLLATE "C" LIMIT 1), ''),
        EXISTS (SELECT 1 FROM live l WHERE l.skip_reason = 'advisory-lock'),
        EXISTS (SELECT 1 FROM live l WHERE l.super_n IS NOT NULL),
        (SELECT COALESCE(sum(super_n), 0)::int FROM live),
        COALESCE((SELECT l.super_resolution FROM live l WHERE l.super_n IS NOT NULL AND l.super_n > 0
-                  ORDER BY l.computed_at DESC NULLS LAST, l.scope LIMIT 1), 0)::float8`
+                  ORDER BY l.computed_at DESC NULLS LAST, l.scope COLLATE "C" LIMIT 1), 0)::float8`
 
 // overviewStaleScopesSQL names the rows overviewMetaSQL excluded — a meta row
 // that reports mass for a partition with no cluster rows left.
@@ -154,7 +155,7 @@ SELECT m.scope
  WHERE m.scope = ANY($1::text[])
    AND (m.cluster_n > 0 OR m.node_n > 0)
    AND NOT EXISTS (SELECT 1 FROM graph_cluster_node n WHERE n.scope = m.scope)
- ORDER BY m.scope`
+ ORDER BY m.scope COLLATE "C"`
 
 // OverviewMeta reads the liveness state of the caller's partitions. Two small
 // queries over one row per scope — O(scope), independent of corpus and cluster
@@ -409,7 +410,7 @@ func MapBlockLength(ctx context.Context, pool *pgxpool.Pool, category, title, sc
 	var n int
 	err := pool.QueryRow(ctx,
 		`SELECT COALESCE((SELECT length(content)::int FROM context_blocks
-		    WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived LIMIT 1), 0)`,
+		    WHERE `+LiveIdentitySQL("$1", "$2", "$3")+` LIMIT 1), 0)`,
 		category, title, scope).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("store: map block length: %w", err)
@@ -417,28 +418,32 @@ func MapBlockLength(ctx context.Context, pool *pgxpool.Pool, category, title, sc
 	return n, nil
 }
 
-// MapBlockContent reads the current text of a map block — the input of the
-// content-idempotency check (design/02 §4.2 step 6). A cycle that renders the
-// same bytes must NOT write: every content-changing upsert invalidates the
-// embedding and rewrites the TOAST pages, and at the target scale that is a
-// recurring cost for no information.
+// MapBlock is a stored map as MapBlockContent reads it: its text, its type and
+// who set the type (type_source).
+type MapBlock struct{ Content, TypeName, TypeSource string }
+
+// MapBlockContent reads the current text of a map block and its type — the
+// input of the content-idempotency check (design/02 §4.2 step 6). A cycle that
+// renders the same map must NOT write: every content-changing upsert
+// invalidates the embedding and rewrites the TOAST pages, and at the target
+// scale that is a recurring cost for no information.
 //
 // Scoped by the WRITE scope (the block's own), not by a read window: this asks
 // about one specific artefact the caller owns, and the (category, title, scope)
-// triple is exactly the upsert conflict key. Missing block ⇒ ("", false, nil).
-func MapBlockContent(ctx context.Context, pool *pgxpool.Pool, category, title, scope string) (string, bool, error) {
-	var content string
+// triple is exactly the upsert conflict key. Missing block ⇒ (MapBlock{}, false, nil).
+func MapBlockContent(ctx context.Context, pool *pgxpool.Pool, category, title, scope string) (MapBlock, bool, error) {
+	var m MapBlock
 	err := pool.QueryRow(ctx,
-		`SELECT content FROM context_blocks
-		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived
-		  LIMIT 1`, category, title, scope).Scan(&content)
+		`SELECT content, type_name, type_source FROM context_blocks
+		  WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`
+		  LIMIT 1`, category, title, scope).Scan(&m.Content, &m.TypeName, &m.TypeSource)
 	switch {
 	case err == nil:
-		return content, true, nil
+		return m, true, nil
 	case errors.Is(err, pgx.ErrNoRows):
-		return "", false, nil
+		return MapBlock{}, false, nil
 	default:
-		return "", false, fmt.Errorf("store: map block content: %w", err)
+		return MapBlock{}, false, fmt.Errorf("store: map block content: %w", err)
 	}
 }
 

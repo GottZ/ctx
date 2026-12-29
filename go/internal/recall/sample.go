@@ -8,11 +8,13 @@
 package recall
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -22,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/embedcache"
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // Log-sampling mechanics (§4.2.2): the access-log read is a BOUNDED backward
@@ -219,47 +222,127 @@ func scopeOwners(ctx context.Context, pool *pgxpool.Pool, scopes []string) (map[
 // consumer that already filters (goldset/db.go:141); IS DISTINCT FROM because
 // metadata is nullable and its DEFAULT '{}' has no 'source' key either — a
 // plain <> would drain the real queries this sampler exists for.
-func SampleLogQueries(ctx context.Context, pool *pgxpool.Pool, model, queryPrefix string, limit int) ([][]float32, error) {
+//
+// A row names the text that was embedded where it is not the question as it was
+// asked (metadata.embedded_text, handler logAccess): query.translate sends a
+// German question to the embedder in English, and the cache keeps its vector
+// under the English text. Rows written before issue #694 do not carry it.
+//
+// The second value is the cache key of each vector, in the same order.
+func SampleLogQueries(ctx context.Context, pool *pgxpool.Pool, model, queryPrefix string, limit int) ([][]float32, [][]byte, error) {
 	if model == "" || limit <= 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	rows, err := pool.Query(ctx,
-		`SELECT query_text FROM context_access_log
-		 WHERE action = 'query' AND query_text IS NOT NULL
-		   AND created_at > now() - make_interval(days => $1)
-		   AND metadata->>'source' IS DISTINCT FROM 'armsweep'
-		 ORDER BY created_at DESC`,
-		logWindowDays,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("recall: log stream: %w", err)
-	}
-	defer rows.Close()
-
 	seen := make(map[string]struct{})
 	var vecs [][]float32
-	for rows.Next() {
-		var text string
-		if err := rows.Scan(&text); err != nil {
-			return nil, fmt.Errorf("recall: scan query_text: %w", err)
-		}
+	keys := [][]byte{} // never NULL: the cache fill compares against it
+	take := func(text string) error {
 		if _, dup := seen[text]; dup {
-			continue
+			return nil
 		}
 		seen[text] = struct{}{}
-		vec, hit, err := embedcache.PeekByHash(ctx, pool, embedcache.HashKey(embed.PrefixQuery, queryPrefix, text), model)
+		key := embedcache.HashKey(embed.PrefixQuery, queryPrefix, text)
+		vec, hit, err := embedcache.PeekByHash(ctx, pool, key, model)
 		if err != nil {
-			return nil, fmt.Errorf("recall: peek %q-class hash: %w", "query", err)
+			return fmt.Errorf("recall: peek %q-class hash: %w", "query", err)
+		}
+		if hit {
+			vecs = append(vecs, vec)
+			keys = append(keys, key)
+		}
+		return nil
+	}
+	// A cursor, not a stream the loop leaves early: closing a half-read
+	// result still reads the rest of the window over the wire.
+	err := pgxdb.Read(ctx, pool, pgxdb.At("recall: log sample"), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DECLARE recall_log NO SCROLL CURSOR FOR
+			SELECT COALESCE(metadata->>'embedded_text', query_text) FROM context_access_log
+			 WHERE action = 'query' AND query_text IS NOT NULL
+			   AND created_at > now() - make_interval(days => `+strconv.Itoa(logWindowDays)+`)
+			   AND metadata->>'source' IS DISTINCT FROM 'armsweep'
+			 ORDER BY created_at DESC`); err != nil {
+			return fmt.Errorf("recall: log stream: %w", err)
+		}
+		for {
+			rows, err := tx.Query(ctx, `FETCH `+strconv.Itoa(logMaxDistinct)+` FROM recall_log`)
+			if err != nil {
+				return fmt.Errorf("recall: log rows: %w", err)
+			}
+			texts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return fmt.Errorf("recall: log rows: %w", err)
+			}
+			for _, text := range texts {
+				if err := take(text); err != nil {
+					return err
+				}
+				if len(vecs) >= limit || len(seen) >= logMaxDistinct {
+					return nil
+				}
+			}
+			if len(texts) < logMaxDistinct {
+				return nil
+			}
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return vecs, keys, nil
+}
+
+// SampleQueries collects up to limit query vectors: the logged questions first
+// (SampleLogQueries), and where they are fewer, other entries of
+// context_embed_cache, newest use first (issue #694). An index can answer
+// stored vectors well and lose neighbours of query vectors, which carry the
+// model's query instruction, so a stored vector is the last choice of the
+// check, not the second.
+//
+// Only the query and the dream's keyword embeds write the cache, both on the
+// query side; documents go to the block row. A keyword is a search of its own
+// (the dream's candidate search). The constructed questions of an armsweep,
+// which the log sample leaves out, are in the cache too: here they stand in
+// for stored vectors, never for a logged question. An entry counts only when
+// its key is that of its text under queryPrefix, so a vector made under
+// another prefix is left out — and with it a text longer than the preview the
+// cache keeps. Bounded like the log sample, and touch-free for PeekByHash's
+// reasons.
+func SampleQueries(ctx context.Context, pool *pgxpool.Pool, model, queryPrefix string, limit int) ([][]float32, error) {
+	vecs, keys, err := SampleLogQueries(ctx, pool, model, queryPrefix, limit)
+	if err != nil || model == "" || len(vecs) >= limit {
+		return vecs, err
+	}
+	rows, err := pool.Query(ctx,
+		`SELECT text_hash, text_preview FROM context_embed_cache
+		 WHERE model = $1 AND NOT (text_hash = ANY($2::bytea[]))
+		 ORDER BY last_access DESC, text_hash
+		 LIMIT $3`,
+		model, keys, logMaxDistinct)
+	if err != nil {
+		return nil, fmt.Errorf("recall: cached queries: %w", err)
+	}
+	type entry struct {
+		Key  []byte
+		Text string
+	}
+	entries, err := pgx.CollectRows(rows, pgx.RowToStructByPos[entry])
+	if err != nil {
+		return nil, fmt.Errorf("recall: cached queries: %w", err)
+	}
+	for _, e := range entries {
+		if len(vecs) >= limit {
+			break
+		}
+		if !bytes.Equal(e.Key, embedcache.HashKey(embed.PrefixQuery, queryPrefix, e.Text)) {
+			continue
+		}
+		vec, hit, err := embedcache.PeekByHash(ctx, pool, e.Key, model)
+		if err != nil {
+			return nil, fmt.Errorf("recall: cached queries: %w", err)
 		}
 		if hit {
 			vecs = append(vecs, vec)
 		}
-		if len(vecs) >= limit || len(seen) >= logMaxDistinct {
-			break
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("recall: log rows: %w", err)
 	}
 	return vecs, nil
 }
@@ -362,27 +445,38 @@ func SampleLOO(ctx context.Context, pool *pgxpool.Pool, scopes, visibleTypes []s
 			break
 		}
 	}
-	// Boundary clustering left gaps: walk forward from the last pick.
-	last := *minID
-	if len(out) > 0 {
-		last = out[len(out)-1].ID
+	// Boundary clustering left gaps: walk forward from every pick, a row of
+	// each in turn, until its next row is a pick already. The first pick is
+	// the window's first row, so together the walks reach every row: where ids
+	// lie in clusters (a bulk import), most rows stand between two picks, and
+	// a walk from the last pick alone never saw them.
+	walks := make([]string, 0, n)
+	for _, s := range out {
+		walks = append(walks, s.ID)
 	}
-	for len(out) < n {
-		s, err := pick(">", last)
-		if err != nil {
-			return nil, err
+	for len(out) < n && len(walks) > 0 {
+		on := walks[:0]
+		for _, last := range walks {
+			if len(out) >= n {
+				break
+			}
+			s, err := pick(">", last)
+			if err != nil {
+				return nil, err
+			}
+			if s == nil {
+				continue // the window's end
+			}
+			if _, dup := picked[s.ID]; dup {
+				continue // where the next pick's walk began
+			}
+			picked[s.ID] = struct{}{}
+			out = append(out, *s)
+			on = append(on, s.ID)
 		}
-		if s == nil {
-			break // window exhausted — fewer than n rows exist
-		}
-		last = s.ID
-		if _, dup := picked[s.ID]; dup {
-			continue
-		}
-		picked[s.ID] = struct{}{}
-		out = append(out, *s)
+		walks = on
 	}
-	return out, nil
+	return out, nil // fewer than n: the window holds no more
 }
 
 // interpolateUUIDs returns n boundary UUIDs linearly interpolated between lo

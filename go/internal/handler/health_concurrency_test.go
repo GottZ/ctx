@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // healthProbeDelay is how long each slow fake backend takes to answer. It is
@@ -114,7 +115,7 @@ func TestHealthProbesSharedHostOnce(t *testing.T) {
 		var hits atomic.Int32
 		shared := slowBackend(t, 0, &hits)
 		snap := []backends.Backend{
-			operatorRow("down", closedPortHost(t), backends.RoleEmbed),
+			operatorRow("down", testrefused.URL(t), backends.RoleEmbed),
 			operatorRow("shared", shared, backends.RoleEmbed, backends.RoleSynthesis),
 		}
 		resp := HealthStatus(context.Background(), brokenPool(t), seededBackends(snap...), false, "ok")

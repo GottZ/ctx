@@ -681,6 +681,30 @@ def test_a_forward_commit_step_that_needs_attention_keeps_the_staging(env):
     assert env.db.get_session(prepared.tip_id) is not None and env.hidden(prepared.tip_id)
 
 
+def test_what_an_inverse_tells_is_in_the_message(env, monkeypatch):
+    """A folder that somebody had moved was made anew for the files from before (``filetree.rollback``)."""
+    from ctx_handover.tests.unit.A.standins import WorkspaceTxn
+
+    env.prepared()
+    WorkspaceTxn.fail["c3:hermes_files"] = RuntimeError("no room")
+    steps = WorkspaceTxn.commit_steps
+
+    def commit_steps(txn):
+        def tells(inverse):
+            def run():
+                inverse()
+                txn.warnings = [*(getattr(txn, "warnings", None) or ()), "/proj/up was gone"]
+
+            return run
+
+        return [(name, forward, tells(inverse)) for name, forward, inverse in steps(txn)]
+
+    monkeypatch.setattr(WorkspaceTxn, "commit_steps", commit_steps)
+    st = env.wait(env.target.start_commit(env.job))
+    assert "/proj/up was gone" in st.error["message"], st.error
+    assert "/proj/up was gone" in env.ledger.job(env.job.job_id, Role.TARGET)["last_error"]["message"]
+
+
 # ---------------------------------------------------------------------------------------------------------
 # N55 — the source title of an export; N05 — paused drivers in the note
 # ---------------------------------------------------------------------------------------------------------

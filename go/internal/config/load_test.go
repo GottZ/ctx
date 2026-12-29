@@ -277,6 +277,7 @@ func TestFromSourcesStrictMalformedErrors(t *testing.T) {
 	for _, key := range []string{
 		"server.db_port", "graph_overview.label_batch",
 		"query.rate_limit_write", "query.rate_limit_read",
+		"dream.min_confidence_topical", "dream.decide_min_confidence_supersedes", "dream.link_floor_confidence",
 	} {
 		_, issues := cfgFrom(t, map[string]string{key: "not_a_number"})
 		is := issueFor(issues, key)

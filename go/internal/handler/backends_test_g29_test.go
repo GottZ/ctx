@@ -63,6 +63,26 @@ func TestBackendTestOpenRouterDetails(t *testing.T) {
 	}
 }
 
+// TestBackendTestOpenRouterCountsTheSentModel: a row whose extra_body sets
+// model asks OpenRouter for that one, so its ZDR endpoints are the ones that
+// decide (#708) — the model_map's has two, the sent one has one.
+func TestBackendTestOpenRouterCountsTheSentModel(t *testing.T) {
+	srv := orTestServer(t)
+	bp := backends.NewPool(nil, nil)
+	bp.SeedSnapshotForTest([]backends.Backend{{
+		ID: "0190-or", Name: "openrouter", Host: srv.URL,
+		Protocol: backends.ProtocolOpenAI, ProviderClass: backends.ProviderOpenRouter,
+		Trust: backends.TrustNoCredentials, Locality: backends.LocalityExternal,
+		Roles:     []string{backends.RoleSynthesis},
+		ModelMap:  map[string]backends.ModelSpec{"default": {Model: "qwen/qwen3.6-27b"}},
+		ExtraBody: map[string]any{"model": "qwen/qwen3-32b"}, Enabled: true,
+	}})
+	rec := manageReqWithPool(t, adminAR(), bp, map[string]any{"action": "backend-test", "id": "0190-or"})
+	if !strings.Contains(rec.Body.String(), `"zdr_endpoints":1`) {
+		t.Errorf("want the sent model's one endpoint: %s", rec.Body.String())
+	}
+}
+
 // TestBackendTestGenericNoOpenRouterBlock: a generic backend reports no
 // openrouter detail object — the checks are provider-class-bound.
 func TestBackendTestGenericNoOpenRouterBlock(t *testing.T) {

@@ -16,10 +16,14 @@ import json
 import os
 import pathlib
 import re
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -36,13 +40,29 @@ def _envelope(code, etype, message="m"):
     return {"error": {"message": message, "type": etype, "param": None, "code": code}}
 
 
+class _Server(ThreadingHTTPServer):
+    """The server of every fake. Its listen queue is socket.SOMAXCONN (128 or
+    more, by the C library Python was built with), not socketserver's 5; ctxd's
+    is net.core.somaxconn. measure.py retry-after opens 16 connections at
+    once: a queue of 5 dropped some of them, their handshake came again a
+    second later, and once more than 5 handshakes were open the kernel
+    answered with SYN cookies. A cookie is good for the client's first segment
+    only. When that one (urllib's request head) was dropped by the full queue
+    and the second one (its body) was not, the kernel reset the connection,
+    and the tool reported a ConnectionResetError no handler had caused
+    (#937)."""
+
+    request_queue_size = socket.SOMAXCONN
+
+
 class Fake:
     """A fake ctx. mode: off | on | door-first | proxy-unset | house-errors |
     bad-chat | retry-ok | retry-bad | slow-prefill | cut | heap |
     no-ratelimit | reasoning | reasoning-stream | no-www-auth |
     rerank-ascending | create-no-key | proxy-ok | proxy-wrong | no-rerank |
     prefill-refused | retry-max | retry-proxy | retry-proxy-only |
-    retry-json-house | retry-html-door | moved.
+    retry-json-house | retry-html-door | retry-reset | retry-closed |
+    retry-short | moved.
 
     In mode moved every request first meets a redirect within the origin
     (302 to the same path under /moved on this server), and /moved/… answers
@@ -106,7 +126,7 @@ class Fake:
             def do_POST(self):
                 fake.route(self, "POST", self._body())
 
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv = _Server(("127.0.0.1", 0), H)
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 
@@ -193,6 +213,8 @@ class Fake:
                 return h._send(429, {"success": False, "error": "rate limited"}, {"Retry-After": "5"})
             if kind == "html-door":
                 return h._send(429, b"Too Many Requests", {"x-should-retry": "true", "Retry-After": "60"}, ctype="text/plain")
+            if kind in ("reset", "closed", "short"):
+                return _cut(h, kind)
             return h._send(200, _chat())
         if self.mode in ("retry-ok", "retry-bad", "retry-max"):
             if bearer != f"Bearer {KEY}":
@@ -263,12 +285,16 @@ PROXY_429_HTML = (b"<html>\r\n<head><title>429 Too Many Requests</title></head>\
 # The answer per request number n (n % len) of the FOLGE-W retry modes:
 # proxy = PROXY_429_HTML, ctx = the door's 429 (envelope, Retry-After 5,
 # x-should-retry), house = a JSON 429 without envelope and x-should-retry,
-# html-door = a non-JSON 429 WITH x-should-retry and Retry-After 60, ok = 200.
+# html-door = a non-JSON 429 WITH x-should-retry and Retry-After 60, ok = 200;
+# reset, closed, short = no whole answer (_cut).
 RETRY_MIX = {
     "retry-proxy": ("proxy", "ctx", "ok"),
     "retry-proxy-only": ("proxy", "ok"),
     "retry-json-house": ("house", "ok"),
     "retry-html-door": ("html-door", "ok"),
+    "retry-reset": ("reset", "ctx", "ok"),
+    "retry-closed": ("closed", "ctx", "ok"),
+    "retry-short": ("short", "ctx", "ok"),
 }
 
 # The answer per request number n (n % len) to a streamed chat in the heap
@@ -288,6 +314,22 @@ def _chat():
             "choices": [{"index": 0, "finish_reason": "stop", "logprobs": None,
                          "message": {"role": "assistant", "content": "hi", "refusal": None}}],
             "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}}
+
+
+def _cut(h, kind):
+    """End the connection without a whole answer: reset = a RST, closed = a FIN
+    before any byte, short = a 429 that ends within its body."""
+    h.close_connection = True
+    if kind == "short":
+        h.send_response(429)
+        h.send_header("Content-Length", "100")
+        h.end_headers()
+        h.wfile.write(b'{"error"')
+    if kind == "reset":
+        # Linger 0 makes the close a RST; the descriptor is closed here, past
+        # the server's own shutdown, which would send a FIN first.
+        h.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        os.close(h.connection.detach())
 
 
 def _stream(h, fake=None):
@@ -487,13 +529,15 @@ def _fl_row(**kv):
     over it."""
     row = {"target": "http://spark:30000", "probe": "q4_batch", "backends": ["spark-chat"], "running": 0, "active": 0,
            "held": 0, "held_weight": 0, "delta": 0, "suspected": False, "since": None, "suspected_hourly": False,
-           "hourly": None, "probe_error": None, "probed_at": "2026-12-19T10:00:00Z"}
+           "hourly": None, "hourly_current": False, "probe_error": None, "probed_at": "2026-12-19T10:00:00Z"}
     row.update(kv)
     return row
 
 
 _PARTITION_OK = [{"name": "spark-chat", "limits": {"internal_reserved_slots": 4, "abort_settle_ms": {"stream": 500}}}]
 _UNMEASURED = {"running": None, "active": None, "held": None, "held_weight": None, "delta": None}
+_PASS_THROUGH = {"held": None, "held_weight": None, "delta": None,
+                 "hourly": {"hour": "2026-12-19T08:00:00Z", "engine_requests": 40, "ctx_requests": 40}}
 
 
 @pytest.mark.parametrize("fake,foreign,backends,want_rc,needle", [
@@ -509,15 +553,19 @@ _UNMEASURED = {"running": None, "active": None, "held": None, "held_weight": Non
     ("on", [_fl_row(probe_error="unreachable", **_UNMEASURED)], _PARTITION_OK, 1, "probe_error unreachable"),
     ("on", [_fl_row(probed_at=None, **_UNMEASURED)], _PARTITION_OK, 1, "no probe round has landed"),
     ("on", [_fl_row(held=None, held_weight=None, delta=None)], _PARTITION_OK, 1, "no hour is evaluated"),
-    ("on", [_fl_row(held=None, held_weight=None, delta=None,
-                    hourly={"hour": "2026-12-19T09:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 0, "PASS"),
-    ("on", [_fl_row(held=None, held_weight=None, delta=None, probed_at="2026-12-19T10:00:04.123456789Z",
-                    hourly={"hour": "2026-12-19T08:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 0, "PASS"),
-    # A failing rollup read leaves the last evaluated hour in place: one
-    # older than the hour before the last round's is no current verdict.
-    ("on", [_fl_row(held=None, held_weight=None, delta=None,
-                    hourly={"hour": "2026-12-19T07:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 1,
-     "the last evaluated hour, 2026-12-19T07:00:00Z, is older"),
+    # A pass-through target has the hourly verdict only, and it counts while
+    # the server says its hour is the newest one that could have a verdict:
+    # 08:00 is that at 10:00:04, before the read of 09:00 is due, and not
+    # half an hour later, when that read fails or 09:00 could not be compared
+    # (points 2 and 3 of the review of #742: no hour is computed here, so
+    # neither the grace nor ctxd's time zone is guessed). A server that does
+    # not say it gave no verdict either.
+    ("on", [_fl_row(probed_at="2026-12-19T10:00:04.123456789Z", hourly_current=True, **_PASS_THROUGH)], _PARTITION_OK, 0, "PASS"),
+    ("on", [_fl_row(probed_at="2026-12-19T10:30:00Z", hourly_current=False, **_PASS_THROUGH)], _PARTITION_OK, 1,
+     "the last evaluated hour, 2026-12-19T08:00:00Z, is not the newest one"),
+    ("on", [_fl_row(probed_at="2026-12-19T15:45:04+05:45", hourly_current=True, **_PASS_THROUGH)], _PARTITION_OK, 0, "PASS"),
+    ("on", [{k: v for k, v in _fl_row(**_PASS_THROUGH).items() if k != "hourly_current"}], _PARTITION_OK, 1,
+     "the last evaluated hour, 2026-12-19T08:00:00Z, is not the newest one"),
     ("on", [_fl_row(), _fl_row(target="http://spark2:30000", probe_error="timeout", **_UNMEASURED)], _PARTITION_OK, 1,
      "not measured on http://spark2:30000 (probe_error timeout;"),
     # A suspicion outranks a missing measurement: it is the finding.
@@ -757,6 +805,65 @@ def test_measure_retry_after_ctx_shaped_429_is_judged(fake):
     assert (got.get("ctx_429"), got.get("proxy_429")) == (10, 0), f"{fake.mode} hidden as proxy: {got}"
 
 
+@pytest.mark.parametrize("fake,name", [
+    ("retry-reset", "ConnectionResetError"),
+    ("retry-closed", "RemoteDisconnected"),
+    ("retry-short", "IncompleteRead"),
+], indirect=["fake"])
+def test_measure_retry_after_counts_a_cut_connection(fake, name):
+    """#937: a connection the other side cuts under the flood is a result, not
+    the end of the measurement: it counts in no_answer and under its error's
+    name in status, the answers beside it are judged as ever (30 requests: 10
+    cut, 10 ctx, 10 × 200), and the run is no pass, since a client turned
+    away like that may not learn when to come back. RED before #937: the first cut connection
+    ended the run, with none of the numbers (a cut within the body even
+    without the JSON line)."""
+    rc, got, last, out = _retry(fake, 30)
+    assert rc == 1 and got.get("ok") is False, f"{fake.mode} passed: {rc} {last!r}\n{out}"
+    assert got.get("status") == {name: 10, "429": 10, "200": 10} and got.get("no_answer") == 10, f"{fake.mode}: {got}\n{out}"
+    assert (got.get("ctx_429"), got.get("retry_after"), got.get("violations")) == (10, [5], []), f"{fake.mode}: {got}"
+    assert got.get("share_429") == pytest.approx(10 / 20), f"share_429 is ctx's 429 over ctx's answers: {got}"
+    assert "10 of 30 requests got no whole answer" in (got.get("error") or ""), f"{fake.mode} must say why: {got}"
+
+
+@pytest.mark.parametrize("error,name", [
+    (urllib.error.URLError(ConnectionRefusedError(111, "refused")), "ConnectionRefusedError"),
+    (urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")), "SSLEOFError"),
+    (urllib.error.URLError(socket.gaierror(-2, "Name or service not known")), None),
+    (urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed")), None),
+    (urllib.error.URLError("refused a redirect"), None),
+    (TimeoutError("timed out"), None),
+], ids=["refused", "tls-eof", "dns", "certificate", "redirect", "timeout"])
+def test_measure_retry_after_tells_a_cut_from_a_wrong_setup(error, name):
+    """#937: only a connection the other side cut is counted; what no flood
+    causes (a wrong name, certificate or redirect) and a timeout end the run at
+    once with their own text, as before."""
+    assert _module(MEASURE)._cut_by(error) == name
+
+
+@pytest.mark.parametrize("server", [lambda: Fake("retry-ok").srv, lambda: _serve(None)[0]], ids=["Fake", "_serve"])
+def test_a_flood_fits_the_queue_of_a_fake(server):
+    """#937: a fake takes the connections of a whole flood (retry-after's
+    default --concurrency) before it accepts the first of them. Nobody accepts
+    here, so a queue that is too short leaves a connection without an answer
+    however long it waits. RED with socketserver's 5."""
+    flood = _module(MEASURE)._parser().parse_args(
+        ["retry-after", "--base-url", "", "--key-env", "", "--model", ""]).concurrency
+    srv = server()
+    srv.shutdown()
+    conns = []
+    try:
+        for i in range(flood):
+            try:
+                conns.append(socket.create_connection(srv.server_address, timeout=5))
+            except TimeoutError:
+                pytest.fail(f"connection {i + 1} of {flood} found the listen queue full")
+    finally:
+        for c in conns:
+            c.close()
+        srv.server_close()
+
+
 # ── #432: the keys go only to the origin of --base-url ──────────────────────
 
 def _serve(handle):
@@ -776,7 +883,7 @@ def _serve(handle):
 
         do_POST = do_GET
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv = _Server(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 

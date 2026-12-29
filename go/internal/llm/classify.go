@@ -80,8 +80,12 @@ var ErrClassifyParse = errors.New("llm: classify answer is no verdict")
 
 // ErrClassifyNoRoom is the block that does not fit the audit's prompt budget
 // even with its content cut to classifyMinContentRunes: a title so long that
-// the budget cannot hold it. No call is made, so there is no verdict for the
-// block, the same as for an answer that is none (it stays credentials).
+// the budget cannot hold it. Or no classify row's window holds the block's
+// prompt (#745): it is not cut to a smaller window, because a verdict of
+// "internal" on less of the block than every other audit reads would open it
+// to backends the part nobody read may not go to. No call is made, so there
+// is no verdict for the block, the same as for an answer that is none (it
+// stays credentials).
 var ErrClassifyNoRoom = fmt.Errorf("%w: the block does not fit the audit's prompt budget", ErrClassifyParse)
 
 // classifyAnswer is the strict wire shape. The pointer distinguishes a
@@ -144,13 +148,14 @@ const (
 	// the wording the model was tuned on is unchanged; only its POSITION moves
 	// (inside the block, where foreign text belongs).
 	classifyTitleLabel = "Titel: "
-
-	// classifyMinContentRunes is the least content a block the budget cuts
-	// keeps before the marker; below it the audit is not asked
-	// (ErrClassifyNoRoom). The floor the synthesis pass keeps, marker
-	// included (minSourceContentRunes).
-	classifyMinContentRunes = minSourceContentRunes - len(classifyTruncSuffix)
 )
+
+// classifyMinContentRunes is the least content a block the budget cuts keeps
+// before the marker; below it the audit is not asked (ErrClassifyNoRoom). The
+// floor the synthesis pass keeps, marker included (minSourceContentRunes):
+// the marker counted in runes, as the floor is (#745), not in bytes, which
+// gives the same number only while the marker is ASCII.
+var classifyMinContentRunes = minSourceContentRunes - utf8.RuneCountInString(classifyTruncSuffix)
 
 // buildClassifyUser assembles the user message for one audit question.
 //
@@ -217,9 +222,10 @@ func classifyPrompt(question, title, content string) (string, promptguard.Report
 // block content, which is potential credentials by definition — no floor
 // lookup, no trust shortcut. LocalOnly drops external rows even if a psql
 // edit smuggled one past the 422 validation (defense in depth). scope is the
-// block's scope, the scope of the call archive's row (#680).
+// block's scope, the scope of the call archive's row (#680). windowFallback
+// is pool.external_num_ctx_fallback (ChainCall.WindowFallback).
 func ClassifyBlockBool(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
-	question, title, content, blockID, scope string, adm Admission,
+	question, title, content, blockID, scope string, windowFallback int, adm Admission,
 ) (bool, error) {
 	user, budget := classifyPrompt(question, title, content)
 	if user == "" {
@@ -249,8 +255,14 @@ func ClassifyBlockBool(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		// block is unclassified, its content may be anything.
 		Archive: &Archive{Inputs: classifyInputs{Question: question, Title: title, Content: content},
 			Scopes: []string{scope}},
-		Budget: budget,
+		Budget:         budget,
+		WindowFallback: windowFallback,
 	}.Do(ctx, db, adm)
+	if errors.Is(err, ErrPromptOverWindow) {
+		slog.Warn("sensitivity audit: no classify row's window holds the block, no verdict",
+			"block_id", blockID, "prompt_runes", budget.Runes, "largest_window", OverWindow(err))
+		return false, ErrClassifyNoRoom
+	}
 	if err != nil {
 		return false, err
 	}

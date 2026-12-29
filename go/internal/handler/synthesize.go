@@ -149,6 +149,9 @@ func (h *SynthesizeHandler) dailyRouter(ctx context.Context) *dream.Router {
 		// report is scoped by its explicit scope argument), which is precisely
 		// why the flag must arrive resolved rather than be looked up from it.
 		Devmode: h.devmode(ctx),
+		// The operator's window for a row that declares none, from the same
+		// generation: it bounds the report's prompt (dream.Router.promptBudget).
+		WindowFallback: h.windowFallback(ctx),
 	}
 }
 
@@ -244,6 +247,15 @@ func (h *SynthesizeHandler) devmode(ctx context.Context) bool {
 	return h.cfg.SnapshotForRequest(ctx).Tenant.Devmode
 }
 
+// windowFallback resolves pool.external_num_ctx_fallback for this request; 0
+// (a row without a window says nothing) without a config store.
+func (h *SynthesizeHandler) windowFallback(ctx context.Context) int {
+	if h.cfg == nil {
+		return 0
+	}
+	return h.cfg.SnapshotForRequest(ctx).Pool.ExternalNumCtxFallback
+}
+
 // HandleDaily triggers a single daily synthesis run for the caller's
 // home_scope. Returns the new block_id (or empty string + ok=true when there
 // was no activity in the last 24h). An empty digest chain stays a generic
@@ -312,6 +324,7 @@ func (h *SynthesizeHandler) HandleDaily(w http.ResponseWriter, r *http.Request) 
 		day = parsed
 	}
 
+	ctx = store.WithoutBlockBounds(ctx) // the report is ctx's own document (issue #569)
 	router := h.dailyRouter(ctx)
 	floor, err := h.dailyFloor(ctx, scope)
 	if err != nil {

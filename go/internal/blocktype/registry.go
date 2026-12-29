@@ -14,7 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/sync/singleflight"
+
+	"github.com/GottZ/ctx/internal/sharedbuild"
 )
 
 // Health values reported by Registry.Health for the /health field
@@ -68,8 +69,9 @@ type Registry struct {
 	// dedups storage, not computation). A build is keyed by its tenant's slot
 	// AND the stamps it starts from (flightKey): a read that starts after a
 	// Reload or an InvalidateTenant starts a build of its own instead of
-	// joining one that read the rows before them (issue #754).
-	flight singleflight.Group
+	// joining one that read the rows before them (issue #754). A build ends
+	// sharedbuild.Linger after its last caller has left.
+	flight sharedbuild.Group[*Set]
 
 	// slotSeq numbers the tenant slots, so a flight key names one slot: a
 	// Reload swaps in a new map, and an invalidation takes a slot out, and a
@@ -239,19 +241,22 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 	// so a build that read the count it left reads the written rows.
 	m := r.tenants.Load()
 	sl := r.slot(m, tenantScope)
-	// A build that leaves no set in its slot (it failed, panicked or was
-	// overtaken) does not keep the slot it added (tenantSlot); an overtaken
-	// build's slot is out of the map already or in a map a Reload swapped
-	// out, and then this does nothing.
-	defer func() {
-		if sl.entry.Load() == nil {
-			m.CompareAndDelete(tenantScope, sl)
-		}
-	}()
 	g := r.baseGen.Load()
 	b := r.base.Load()
 	k := sl.inval.Load()
-	res, err, _ := r.flight.Do(flightKey(sl, g, k), func() (any, error) {
+	// The build does not end with the caller that started it, and a caller
+	// whose ctx ends first answers with the base alone (config.Store, same
+	// reason).
+	set, err := r.flight.Do(ctx, tenantScope+" "+flightKey(sl, g, k), func(ctx context.Context) (*Set, error) {
+		// A build that leaves no set in its slot (it failed, panicked or was
+		// overtaken) does not keep the slot (tenantSlot); an overtaken
+		// build's slot is out of the map already or in a map a Reload swapped
+		// out, and then this does nothing.
+		defer func() {
+			if sl.entry.Load() == nil {
+				m.CompareAndDelete(tenantScope, sl)
+			}
+		}()
 		if e := sl.entry.Load(); e != nil && e.gen == g && e.inval == k {
 			return e.set, nil // another flight built it while we queued
 		}
@@ -279,14 +284,14 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 	// would mask a poisoned tenant overlay — e.g. a pre-existing row that the
 	// GA6 reservedGraphClasses guard now rejects on load (M105 preflights the
 	// deploy, but psql can still plant one afterwards).
-	if err != nil || res == nil {
-		if err != nil {
+	if err != nil || set == nil {
+		if err != nil && ctx.Err() == nil { // an ended caller has not seen the build fail
 			slog.Warn("blocktype: tenant set build failed — serving base (self-healing, retried on next access)",
 				"tenant", tenantScope, "err", err)
 		}
 		return base
 	}
-	return res.(*Set)
+	return set
 }
 
 // buildTenant is the build of a tenant's set; a package var as a test seam

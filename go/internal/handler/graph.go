@@ -232,7 +232,9 @@ func (h *GraphHandler) HandleAll(w http.ResponseWriter, r *http.Request) {
 	cfgSnap := h.cfg.SnapshotForRequest(ctx)
 
 	// Same "graph" action bucket as ego — a load-all IS a graph read.
-	if rateLimitBlocked(w, ctx, h.pool, authResult.ApiKeyID, "graph", "graph: read rate limit check error", "graph reads", cfgSnap.Query.RateLimitRead) {
+	readOver, blocked := graphReadBlocked(w, ctx, h.pool, authResult.ApiKeyID, "graph", "graph: read rate limit check error", cfgSnap.Query.RateLimitRead)
+	defer readOver()
+	if blocked {
 		return
 	}
 
@@ -257,6 +259,8 @@ func (h *GraphHandler) HandleAll(w http.ResponseWriter, r *http.Request) {
 	// Best effort, same bucket as ego (focus "" = load-all in the metadata).
 	if err := store.LogGraphAccess(ctx, h.pool, authResult.ApiKeyID, "", 0, params.Limit, len(result.Nodes), len(result.StructEdges)); err != nil {
 		logRequestError(ctx, "graph: access log error", "error", err, "request_id", reqID)
+	} else {
+		readOver() // its row counts from here on
 	}
 
 	// C2 (§4.2, Linse 2 / B5): /api/graph/all is the SECOND fetch site, not an
@@ -287,7 +291,9 @@ func (h *GraphHandler) HandleEgo(w http.ResponseWriter, r *http.Request) {
 	// Read rate limit check (0 = disabled) — own action bucket "graph". MT
 	// 06-C5: per-tenant via the request context (tenant's own RateLimitRead
 	// override, else _global).
-	if rateLimitBlocked(w, ctx, h.pool, authResult.ApiKeyID, "graph", "graph: read rate limit check error", "graph reads", cfgSnap.Query.RateLimitRead) {
+	readOver, blocked := graphReadBlocked(w, ctx, h.pool, authResult.ApiKeyID, "graph", "graph: read rate limit check error", cfgSnap.Query.RateLimitRead)
+	defer readOver()
+	if blocked {
 		return
 	}
 
@@ -330,6 +336,8 @@ func (h *GraphHandler) HandleEgo(w http.ResponseWriter, r *http.Request) {
 	// Best effort: a failed audit insert must not fail a completed read.
 	if err := store.LogGraphAccess(ctx, h.pool, authResult.ApiKeyID, result.Focus, params.Hops, params.Limit, len(result.Nodes), len(result.StructEdges)); err != nil {
 		logRequestError(ctx, "graph: access log error", "error", err, "request_id", reqID)
+	} else {
+		readOver() // its row counts from here on
 	}
 
 	// C2 (§4.2): the annotation runs on BOTH arms — the SQL path above and the

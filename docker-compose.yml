@@ -121,6 +121,7 @@ services:
       # didn't hurt (graph+ce-bw0.5 R@20 0.811, best overall).
       CTX_RERANK_BLEND_WEIGHT: ${CTX_RERANK_BLEND_WEIGHT:-0.5}
       CTX_RERANK_CONFIDENT_THRESHOLD: ${CTX_RERANK_CONFIDENT_THRESHOLD:-}
+      CTX_RERANK_CONFIDENT_MODEL: ${CTX_RERANK_CONFIDENT_MODEL:-}
 
       # ── graph.* (16) ──
       # Dream-graph expansion (Wave 1). Post-RRF stage that 1-hop-expands the top
@@ -309,7 +310,7 @@ services:
       CTX_CLUSTER_CENTROID_ANN_THRESHOLD: ${CTX_CLUSTER_CENTROID_ANN_THRESHOLD:-}
       CTX_CLUSTER_CENTROID_EF_SEARCH: ${CTX_CLUSTER_CENTROID_EF_SEARCH:-}
 
-      # ── query.* (10) ──
+      # ── query.* (11) ──
       CTX_SCORE_THRESHOLD: ${CTX_SCORE_THRESHOLD:-}
       CTX_CONFIDENT_THRESHOLD: ${CTX_CONFIDENT_THRESHOLD:-}
       CTX_PROMPT_VERSION: ${CTX_PROMPT_VERSION:-}
@@ -320,6 +321,7 @@ services:
       CTX_LOW_CONFIDENCE_MAX_SOURCES: ${CTX_LOW_CONFIDENCE_MAX_SOURCES:-}
       CTX_MAX_SOURCE_RUNES: ${CTX_MAX_SOURCE_RUNES:-}
       CTX_QUERY_TRANSLATE: ${CTX_QUERY_TRANSLATE:-}
+      CTX_QUERY_EF_SEARCH: ${CTX_QUERY_EF_SEARCH:-}
 
       # ── scheduler.* (4) ──
       # Scheduler ReadScopes (comma-separated). Background guard/digest/dream
@@ -384,10 +386,17 @@ services:
       CTX_WEBCHAT_CONCURRENT_TURNS: ${CTX_WEBCHAT_CONCURRENT_TURNS:-}
       CTX_WEBCHAT_SESSION_RETENTION: ${CTX_WEBCHAT_SESSION_RETENTION:-}
 
-      # ── writes.* (3) ──
+      # ── archive.* (1) ── (the rest of archive.* is settings-only)
+      # A directory of this container; it needs a volume (docs/operations.md,
+      # "Packing a day into a file").
+      CTX_ARCHIVE_COLD_DIR: ${CTX_ARCHIVE_COLD_DIR:-}
+
+      # ── writes.* (5) ──
       CTX_WRITES_CONFIRM_TTL: ${CTX_WRITES_CONFIRM_TTL:-}
       CTX_WRITES_CONFIRM_RETENTION: ${CTX_WRITES_CONFIRM_RETENTION:-}
       CTX_WRITES_BATCH_MAX_ITEMS: ${CTX_WRITES_BATCH_MAX_ITEMS:-}
+      CTX_WRITES_BLOCK_TAGS_MAX_BYTES: ${CTX_WRITES_BLOCK_TAGS_MAX_BYTES:-}
+      CTX_WRITES_BLOCK_METADATA_MAX_BYTES: ${CTX_WRITES_BLOCK_METADATA_MAX_BYTES:-}
 
       # ── dispatch.* (16) ──
       CTX_DISPATCH_ENABLED: ${CTX_DISPATCH_ENABLED:-}
@@ -410,6 +419,7 @@ services:
       # ── contract.* (2) ──
       CTX_CONTRACT_MODE: ${CTX_CONTRACT_MODE:-}
       CTX_CONTRACT_RECHECK_INTERVAL: ${CTX_CONTRACT_RECHECK_INTERVAL:-}
+      CTX_CONTRACT_BUILD_INDEXES: ${CTX_CONTRACT_BUILD_INDEXES:-}
 
       # ── status.* (6) ──
       CTX_STATUS_CHANNEL_PROBE_INTERVAL: ${CTX_STATUS_CHANNEL_PROBE_INTERVAL:-}
@@ -561,8 +571,9 @@ services:
       # ── mcp.* (1) ──
       CTX_MCP_READ_LOG_TYPES: ${CTX_MCP_READ_LOG_TYPES:-}
 
-      # ── search.* (1) ──
+      # ── search.* (2) ──
       CTX_SEARCH_LEAVE_OUT_NEVER_RANKED: ${CTX_SEARCH_LEAVE_OUT_NEVER_RANKED:-}
+      CTX_SEARCH_WORK_MEM_MAX: ${CTX_SEARCH_WORK_MEM_MAX:-}
 
       # ── guard.* (5) ──
       CTX_GUARD_EF_SEARCH: ${CTX_GUARD_EF_SEARCH:-}

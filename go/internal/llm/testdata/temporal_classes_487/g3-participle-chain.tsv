@@ -1,0 +1,19 @@
+# Holdout of issue #487, g3-participle-chain: a chain of coordinated participles and its one auxiliary (point 3); written with its expectations and hashed before any rule changed (2026-12-22T15:01:28Z, sha256 of the source list 008837051fdb0f7c).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule; @H the hour of that date, no mark not judged.
+g3-001	2026-11-22	F	Will it be fixed and deployed and reviewed and merged on Monday?	D:2026-11-23	D:2026-11-16
+g3-002	2026-11-22	F	Will the patch be tested and signed and released on Tuesday?	D:2026-11-24	D:2026-11-24
+g3-003	2026-11-25	F	Must the report be written, checked and approved on Friday?	D:2026-11-27	D:2026-11-27
+g3-004	2026-11-25	F	Should the image be built and scanned and pushed and deployed on Thursday?	D:2026-11-26	D:2026-11-19
+g3-005	2026-11-22	F	Can the ticket be reviewed and updated and closed on Wednesday?	D:2026-11-25	D:2026-11-25
+g3-006	2026-11-25	F	It will be merged and tagged and shipped on Monday.	D:2026-11-30	D:2026-11-23
+g3-007	2026-11-22	F	Will the server be patched and rebooted or replaced or removed on Friday?	D:2026-11-27	D:2026-11-20
+g3-008	2026-11-25	F	The data will be exported and cleaned and imported and verified on Saturday.	D:2026-11-28	D:2026-11-28
+g3-009	2026-11-22	F	Will it be fixed on Monday and tested on Tuesday and deployed on Wednesday?	D:2026-11-23;D:2026-11-24;D:2026-11-25	D:2026-11-16;D:2026-11-17;D:2026-11-18
+g3-010	2026-11-22	G	Was it fixed and deployed and reviewed and merged on Monday?	D:2026-11-16	D:2026-11-16
+g3-011	2026-11-22	G	It has been tested and signed and released on Tuesday.	D:2026-11-17	D:2026-11-24
+g3-012	2026-11-25	G	We fixed and deployed and reviewed it on Monday.	D:2026-11-23	D:2026-11-23
+g3-013	2026-11-25	G	Who built and scanned and pushed the image on Friday?	D:2026-11-20	D:2026-11-20
+g3-014	2026-11-22	G	The build failed and crashed and stopped on Thursday.	D:2026-11-19	D:2026-11-19
+g3-015	2026-11-25	G	Did they fix and test and merge it on Monday?	D:2026-11-23	D:2026-11-23
+g3-016	2026-11-22	G	The report was written and checked and approved on Friday.	D:2026-11-20	D:2026-11-20

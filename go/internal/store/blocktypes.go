@@ -230,8 +230,11 @@ type BlockTypeWrite struct {
 // stamp, and its thresholds count while no model is named — as before 202.
 // The stamp lives in the row's metadata, not in its config: an older binary
 // decodes config strictly (blocktype.DecodePolicy) and would refuse the key.
+// The model read is the one that serves at the commit: the write holds the
+// stamp gate (embedmigration.ServingModelForStamp, issue #651, point 10),
+// taken before it locks the row it writes.
 func stampThresholdsModel(ctx context.Context, tx pgx.Tx) (string, error) {
-	model, err := embedmigration.ReadServingModel(ctx, tx)
+	model, err := embedmigration.ServingModelForStamp(ctx, tx)
 	if err != nil {
 		return "", fmt.Errorf("store: block type: serving model for the thresholds stamp: %w", err)
 	}
@@ -247,7 +250,7 @@ func CreateBlockType(ctx context.Context, pool *pgxpool.Pool, in BlockTypeWrite,
 		pgxdb.Stages{Begin: "store: create block type begin", Commit: "store: create block type commit"},
 		func(tx pgx.Tx) error {
 			// The request's key first (issue #555, holdRequestKey): the row names a scope.
-			if err := holdRequestKey(ctx, tx); err != nil {
+			if err := holdRequestKey(ctx, tx, in.Scope); err != nil {
 				return err
 			}
 			if err := stampBlockTypeTx(ctx, tx, by, requestID); err != nil {
@@ -363,8 +366,9 @@ func UpdateBlockType(ctx context.Context, pool *pgxpool.Pool, id string, scopes 
 				// The row's old stamp is read in the UPDATE itself (the
 				// right-hand side sees the row before it), under the row
 				// lock the UPDATE takes. Without a serving model nothing is
-				// stamped or removed: a write that read "none" and commits
-				// after a first confirm stamped the row keeps that stamp.
+				// stamped or removed: a first confirm that waited for this
+				// write stamps the row, and one that a write of an older
+				// release did not wait for has, and the row keeps its stamp.
 				cfgIdx, stampIdx := idx, idx+1
 				kept := fmt.Sprintf("$%d::jsonb", cfgIdx)
 				bound := kept

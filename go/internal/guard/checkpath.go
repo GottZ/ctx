@@ -38,7 +38,9 @@ type Search struct {
 	// exactly instead of through the HNSW index; 0 checks every block
 	// through the index. The circle is counted in live blocks of every type
 	// (the block counters, store.BlockCountRowsSQL), an upper bound of the
-	// candidates the exact statement reads.
+	// candidates the exact statement reads. It also bounds the second
+	// candidate source of a block checked through the index (secondsource.go,
+	// issue #783); at 0 the index is the only source.
 	ExactMaxCandidates int
 	// LLMVerdict is guard.verdict=llm: the batch archives nothing and flags
 	// every block whose nearest neighbour reaches the type's review
@@ -115,7 +117,8 @@ func (c candidateCircle) exact(sameScopeOnly bool, maxCandidates int) bool {
 // candidate circles of the picked blocks and marks each block whose circle is
 // small enough (by its type's candidate policy) to be checked exactly. A
 // block missing from the answer is checked through the index; with a limit
-// of 0 every block is, and the circles are not read.
+// of 0 every block is, and the circles are not read. The limit is also the
+// budget of the second candidate source (secondsource.go).
 func prepareChecks(ctx context.Context, tx pgx.Tx, blocks []pendingBlock, set *blocktype.Set, search Search) error {
 	for i := range blocks {
 		blocks[i].llmVerdict = search.LLMVerdict
@@ -124,7 +127,7 @@ func prepareChecks(ctx context.Context, tx pgx.Tx, blocks []pendingBlock, set *b
 		return fmt.Errorf("guard: set hnsw.ef_search: %w", err)
 	}
 	if search.ExactMaxCandidates == 0 {
-		// Every block goes through the index; the counters are not read.
+		// Every block goes through the index alone; the counters are not read.
 		return nil
 	}
 	ids := make([]string, len(blocks))
@@ -153,6 +156,7 @@ func prepareChecks(ctx context.Context, tx pgx.Tx, blocks []pendingBlock, set *b
 	for i := range blocks {
 		c, known := circles[blocks[i].id]
 		blocks[i].exact = known && c.exact(set.GuardSameScopeOnly(blocks[i].typeName), search.ExactMaxCandidates)
+		blocks[i].secondBudget = search.ExactMaxCandidates
 	}
 	return nil
 }
@@ -277,14 +281,19 @@ var guardNotSupersededSQL = `(
 	       )`
 
 // guardCheckSourceExact is the same check computed exactly, with the same
-// parameters and the same six output columns as the function of migration
-// 201: the same candidate predicates (no block another block supersedes,
-// guardNotSupersededSQL, since that migration; the scope disjunction as the array of
-// the circle's scopes: the own scope, plus the tenant's scopes unless
-// p_same_scope_only is not false), the same similarity expression and
-// thresholds compared with the same types, clean with similarity 0 and no
-// match when the block has no vector or no candidate exists, and the whole
-// title of the match. The distance ordering carries "+ 0", which no index can
+// parameters and the same six output columns as the function (migrations 201
+// and 207): the same candidate predicates (no block another block
+// supersedes, guardNotSupersededSQL, since 201; the scope disjunction as the
+// array of the circle's scopes: the own scope, plus the tenant's scopes
+// unless p_same_scope_only is not false), the same similarity expression,
+// the same comparison — the full cosine against each threshold cast to
+// numeric, the decimal a real keeps rather than the float8 it widens to —,
+// the cosine rounded to four decimals in the answer only (207, issue #764
+// point 7: until then both rounded first and compared numeric with real, so
+// a cosine in [t, t + 0.00005) missed a threshold t of four decimals whose
+// real lies above its decimal), clean with similarity 0 and no match when the
+// block has no vector or no candidate exists, and the whole title of the
+// match. The distance ordering carries "+ 0", which no index can
 // serve, so the statement reads no HNSW block under any plan (a custom plan
 // as well as the generic one a prepared statement switches to); it reads the
 // candidates through the circle's scopes. Ties in distance are as open as in
@@ -297,22 +306,24 @@ var guardNotSupersededSQL = `(
 // candidate has) counts as no candidate: clean, similarity 0, no match — the
 // rule the function follows since migration 188 (issue #396). The guard sits
 // on the one row LIMIT 1 keeps, so it adds nothing per candidate.
-var guardCheckSourceExact = guardCheckSourceExactWith("")
+var guardCheckSourceExact = guardCheckSourceExactWith("context_blocks", "")
 
 // guardCheckSourceExactModel is guardCheckSourceExact among the blocks of one
 // embedding model ($6), the exact twin of guardCheckSourceIndexModel.
-var guardCheckSourceExactModel = guardCheckSourceExactWith(`
+var guardCheckSourceExactModel = guardCheckSourceExactWith("context_blocks", `
 	       AND cb.embed_model = ANY($6::text[])`)
 
-// guardCheckSourceExactWith is the exact statement with cond (code-owned
-// SQL, "" or a line that starts with AND) among the candidate predicates.
-func guardCheckSourceExactWith(cond string) string {
+// guardCheckSourceExactWith is the exact statement over the candidates of
+// from (code-owned SQL: context_blocks, or a subquery with its columns) with
+// cond (code-owned SQL, "" or a line that starts with AND) among the
+// candidate predicates.
+func guardCheckSourceExactWith(from, cond string) string {
 	return `(SELECT
 	    CASE WHEN h.id IS NULL THEN 'clean'
-	         WHEN h.sim >= $2::real THEN 'near_duplicate'
-	         WHEN h.sim >= $3::real THEN 'needs_review'
+	         WHEN h.sim >= $2::real::numeric THEN 'near_duplicate'
+	         WHEN h.sim >= $3::real::numeric THEN 'needs_review'
 	         ELSE 'clean' END::varchar AS decision,
-	    coalesce(h.sim, 0) AS top_similarity,
+	    coalesce(round(h.sim, 4), 0) AS top_similarity,
 	    h.id AS matched_id,
 	    h.title::varchar AS matched_title,
 	    h.scope::varchar AS matched_scope,
@@ -331,8 +342,8 @@ func guardCheckSourceExactWith(cond string) string {
 	  ) b ON true
 	  LEFT JOIN LATERAL (
 	    SELECT cb.id, cb.title, cb.scope,
-	           round((1 - (cb.embedding::halfvec(1024) <=> b.embedding::halfvec(1024)))::numeric, 4) AS sim
-	      FROM context_blocks cb
+	           (1 - (cb.embedding::halfvec(1024) <=> b.embedding::halfvec(1024)))::numeric AS sim
+	      FROM ` + from + ` cb
 	     WHERE cb.id != $1::uuid
 	       AND NOT cb.is_archived
 	       AND cb.embedding IS NOT NULL

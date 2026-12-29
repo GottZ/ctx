@@ -54,7 +54,7 @@ func (b *builder) routedResponse(rt string, body []byte) bool {
 	case opChat:
 		return b.chatResponse(o)
 	case opRerank:
-		res, ok := o.get("results")
+		res, ok := o.get(keyResults)
 		if ok {
 			b.jsonBlock("response/results", res, false)
 		}
@@ -66,58 +66,46 @@ func (b *builder) routedResponse(rt string, body []byte) bool {
 // chatResponse: an object with an array "choices", each choice's message at
 // response/choices/{idx}.
 func (b *builder) chatResponse(o object) bool {
-	v, ok := o.get("choices")
-	if !ok {
+	v, ok := o.get(keyChoices)
+	if !ok || !isArray(v) {
 		return false
 	}
-	raws, ok := parseArray(v)
-	if !ok {
-		return false
-	}
-	choices := make([]object, len(raws))
-	isObj := make([]bool, len(raws))
-	for c, raw := range raws {
-		choices[c], isObj[c] = parseObject(raw)
-	}
-	idx := choiceIndexes(choices, isObj)
-	for c, raw := range raws {
-		base := "response/choices/" + strconv.Itoa(idx[c])
-		if !isObj[c] {
-			b.jsonBlock(base, raw, true)
-			continue
+	indexed := distinctIndexes(v)
+	walkArray(v, func(c int, raw []byte) bool {
+		choice, isObj := parseObject(raw)
+		idx := c
+		if indexed {
+			i, _ := choice.get(keyIndex)
+			idx, _ = plainIndex(i)
 		}
-		if msg, ok := choices[c].get("message"); ok && !isNull(msg) {
+		base := "response/choices/" + strconv.Itoa(idx)
+		if !isObj {
+			b.jsonBlock(base, raw, true)
+			return true
+		}
+		if msg, ok := choice.get(keyMessage); ok && !isNull(msg) {
 			b.message(base, base+"/content", msg)
 		}
-	}
+		return true
+	})
 	return true
 }
 
-// choiceIndexes are the address indices of an answer's choices: their
-// "index" values when every choice is an object with a distinct plain
-// index, else their positions — an address is unique either way.
-func choiceIndexes(choices []object, isObj []bool) []int {
-	idx := make([]int, len(choices))
-	positions := make([]int, len(choices))
-	for c := range positions {
-		positions[c] = c
-	}
-	seen := make(map[int]bool, len(choices))
-	for c := range choices {
-		if !isObj[c] {
-			return positions
-		}
-		v, ok := choices[c].get("index")
-		if !ok {
-			return positions
-		}
+// distinctIndexes reports whether the choices of an answer are addressed by
+// their "index" values — every choice is an object with a plain index of its
+// own — and not by their positions; an address is unique either way.
+func distinctIndexes(choices []byte) bool {
+	seen := map[int]bool{}
+	distinct := true
+	walkArray(choices, func(_ int, raw []byte) bool {
+		c, _ := parseObject(raw)
+		v, _ := c.get(keyIndex)
 		n, ok := plainIndex(v)
-		if !ok || seen[n] {
-			return positions
-		}
-		seen[n], idx[c] = true, n
-	}
-	return idx
+		distinct = ok && !seen[n]
+		seen[n] = true
+		return distinct
+	})
+	return distinct
 }
 
 // streamCall is one tool call assembled from a stream's deltas.
@@ -205,31 +193,27 @@ func walkStream(body []byte, fn func(payload []byte, chunk object, ok bool)) {
 // number say there is none). Its choices, if any, are not assembled — the
 // event's block holds the whole chunk.
 func isErrorEvent(chunk object) bool {
-	e, ok := chunk.get("error")
+	e, ok := chunk.get(keyError)
 	return ok && len(e) > 0 && (e[0] == '{' || (e[0] == '"' && len(e) > 2))
 }
 
 // assembleChunk adds one chunk's deltas to their choices.
 func assembleChunk(choices map[int]*streamChoice, chunk object) {
-	v, ok := chunk.get("choices")
+	v, ok := chunk.get(keyChoices)
 	if !ok {
 		return
 	}
-	raws, _ := parseArray(v)
-	for _, raw := range raws {
-		c, ok := parseObject(raw)
-		if !ok {
-			continue
-		}
+	walkArray(v, func(_ int, raw []byte) bool {
+		c, _ := parseObject(raw)
 		idx := 0
-		if v, ok := c.get("index"); ok {
+		if v, ok := c.get(keyIndex); ok {
 			if n, ok := plainIndex(v); ok {
 				idx = n
 			}
 		}
-		delta, ok := c.obj("delta")
+		delta, ok := c.obj(keyDelta)
 		if !ok {
-			continue
+			return true
 		}
 		sc := choices[idx]
 		if sc == nil {
@@ -237,39 +221,40 @@ func assembleChunk(choices map[int]*streamChoice, chunk object) {
 			choices[idx] = sc
 		}
 		sc.addDelta(delta)
-	}
+		return true
+	})
 }
 
 // addDelta appends a delta's strings, byte for byte.
 func (sc *streamChoice) addDelta(d object) {
 	if sc.role == "" {
-		sc.role = d.text("role")
+		sc.role = d.text(keyRole)
 	}
-	if s, ok := d.str("content"); ok {
+	if s, ok := d.str(keyContent); ok {
 		sc.content, sc.contentSeen = append(sc.content, s...), true
 	}
 	if s, ok := reasoningOf(d); ok {
 		sc.reasoning, sc.reasoningSeen = append(sc.reasoning, s...), true
 	}
-	if s, ok := d.str("refusal"); ok {
+	if s, ok := d.str(keyRefusal); ok {
 		sc.refusal, sc.refusalSeen = append(sc.refusal, s...), true
 	}
-	if fc, ok := d.obj("function_call"); ok {
+	if fc, ok := d.obj(keyFunctionCall); ok {
 		if sc.function == nil {
 			sc.function = &streamCall{}
 		}
 		sc.function.addFunction(fc)
 	}
-	v, ok := d.get("tool_calls")
+	v, ok := d.get(keyToolCalls)
 	if !ok {
 		return
 	}
-	raws, _ := parseArray(v)
-	for p, raw := range raws {
+	walkArray(v, func(p int, raw []byte) bool {
 		if tc, ok := parseObject(raw); ok {
 			sc.addCallDelta(p, tc)
 		}
-	}
+		return true
+	})
 }
 
 // addCallDelta adds one tool call delta at position p of its chunk: keyed by
@@ -278,7 +263,7 @@ func (sc *streamChoice) addDelta(d object) {
 // written).
 func (sc *streamChoice) addCallDelta(p int, tc object) {
 	k := p
-	if v, ok := tc.get("index"); ok {
+	if v, ok := tc.get(keyIndex); ok {
 		if n, ok := plainIndex(v); ok {
 			k = n
 		}
@@ -289,9 +274,9 @@ func (sc *streamChoice) addCallDelta(p int, tc object) {
 		sc.calls[k] = call
 	}
 	if call.id == "" {
-		call.id = tc.text("id")
+		call.id = tc.text(keyId)
 	}
-	if fn, ok := tc.obj("function"); ok {
+	if fn, ok := tc.obj(keyFunction); ok {
 		call.addFunction(fn)
 	}
 }
@@ -301,9 +286,9 @@ func (sc *streamChoice) addCallDelta(p int, tc object) {
 // the arguments concatenated (a non-string value as written).
 func (call *streamCall) addFunction(fn object) {
 	if call.name == "" {
-		call.name = fn.text("name")
+		call.name = fn.text(keyName)
 	}
-	args, ok := fn.get("arguments")
+	args, ok := fn.get(keyArguments)
 	if !ok || isNull(args) {
 		return
 	}

@@ -16,7 +16,9 @@ import (
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/GottZ/ctx/internal/redact"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/util"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -50,6 +52,13 @@ const (
 	// caused over-hedging to 'none'. Marginal causal/factual/none gains (+1 each) did not
 	// compensate. V6 reverted in commit ce8e8f6 — V5 is production again. V7 prompt iteration
 	// must protect topical-recall while improving causal precision.
+	//
+	// 2026-12-21 (v5.1, issue #605): the supersedes line says "source replaces
+	// target", the direction the code enforces since Welle 46
+	// (enforceSupersedesDirection, acceptSupersedes: the source is the newer
+	// block, the target becomes the snapshot). V5 said the opposite, so an
+	// answer that followed it was downgraded to topical. The 62.3% above were
+	// measured on the V5 wording.
 	dreamSystemPrompt = `Classify relationships between a source block and candidate blocks.
 
 For each candidate, decide which type applies — or skip it.
@@ -57,7 +66,7 @@ For each candidate, decide which type applies — or skip it.
 Default: if a candidate shares meaningful content with source but doesn't clearly fit a stronger type, use "topical".
 
 Types:
-- supersedes: source contains a concrete specific fact that target explicitly corrects or replaces. VERY RARE — requires the source fact to be concretely wrong/obsolete AND target to state the authoritative replacement. Thematic update, newer timestamp, or general progress is NOT supersedes.
+- supersedes: source explicitly corrects or replaces a concrete specific fact that target contains. VERY RARE — requires source to be the newer block and to state the authoritative replacement AND the target fact to be concretely wrong/obsolete. Thematic update, newer timestamp, or general progress is NOT supersedes.
 - causal: source describes a concrete event, decision, or change whose occurrence enabled target to exist or take its current form. Source must meaningfully predate target. A decision followed by its implementation qualifies. Parallel activity or shared timeline alone does NOT.
 - factual: source SPECIFIES a concrete thing (parameter, rule, config, contract, spec) that target directly implements or uses. One-way SPEC→IMPL direction required. Peer-level blocks at the same abstraction are NOT factual — they are topical.
 - topical: both blocks treat the same specific topic substantively. This is the common case for genuinely related blocks that aren't in a spec→impl or cause→effect relationship.
@@ -66,11 +75,12 @@ Output a JSON array of {target_id, type, confidence}. Empty [] when no candidate
 )
 
 // promptEval is the identity of the relationship classifier (E04-5). Version
-// v5 is the body's OWN word: the comment above is a version log (V5 shipped,
-// V6 measured net-worse on stable gold, V6 reverted), so the row names the
-// generation that log talks about instead of a date nobody has written down.
+// v5.1 is the body's OWN word: the comment above is a version log (V5 shipped,
+// V6 measured net-worse on stable gold, V6 reverted, v5.1 turned the
+// supersedes line round), so the row names the generation that log talks
+// about.
 var promptEval = prompts.Register(
-	"dream.dreamSystemPrompt", "v5", "github.com/GottZ/ctx/internal/dream")
+	"dream.dreamSystemPrompt", "v5.1", "github.com/GottZ/ctx/internal/dream")
 
 // DefaultNumPredict is the PACKAGE default for the output cap of the dream
 // chat calls that share DreamOptions (link evaluation + recurrence confirm).
@@ -141,9 +151,71 @@ type Link struct {
 	// the parser assigned the built-in write gate of its type as a
 	// provisional value (absent confidence, string-map drift form — PR #12).
 	// applyLinkFloor sets such links to the configured
-	// dream.link_floor_confidence, never below the router's write gate of the
-	// type, before filtering.
+	// dream.link_floor_confidence before the gates are read.
 	Floored bool `json:"-"`
+	// Read is the pair of texts the verdict was given on (issue #452):
+	// WriteLinks writes the link only while both blocks hold them. The zero
+	// value binds nothing; every link of a dream cycle carries it.
+	Read LinkRead `json:"-"`
+	// gate is the write gate per type of the path and the row the verdict was
+	// given on (WriteGates.generating or .decided). WriteLinks holds the link
+	// to it at the type it writes, which can differ from the one the
+	// evaluation gated when a category changed in between. nil: the caller
+	// gave none (the recurrence confirm gates its verdicts itself).
+	gate func(rel string) float64
+}
+
+// LinkRead names the source's and the target's text a link's verdict was
+// given on.
+type LinkRead struct{ Source, Target store.TextVersion }
+
+// bindLinks names, on every link, the texts the evaluation read: the source as
+// the cycle picked it, the target as the candidate search returned it. A
+// target outside candidates (the answer filter leaves none) stays without a
+// text, which no block holds, so WriteLinks drops the link.
+func bindLinks(links []Link, source BlockInfo, candidates []BlockInfo) {
+	if len(links) == 0 {
+		return
+	}
+	read := make(map[string]store.TextVersion, len(candidates))
+	for _, c := range candidates {
+		read[c.ID] = c.textVersion()
+	}
+	src := source.textVersion()
+	for i := range links {
+		links[i].Read = LinkRead{Source: src, Target: read[links[i].TargetID]}
+	}
+}
+
+// rewrittenCandidates names the candidates that hold another title or content
+// than the cycle read. "No link" is a verdict on the text the model saw as
+// well: for such a candidate the cycle has none on the text it holds now, so
+// the write keeps its existing link like an unevaluated candidate's instead
+// of sweeping it (issue #452). A read that fails names none and is logged:
+// the sweep then runs as for unchanged candidates.
+func rewrittenCandidates(ctx context.Context, pool *pgxpool.Pool, candidates []BlockInfo) []string {
+	read := make(map[string]store.TextVersion, len(candidates))
+	ids := make([]string, len(candidates))
+	for i, c := range candidates {
+		ids[i], read[c.ID] = c.ID, c.textVersion()
+	}
+	var rewritten []string
+	var id string
+	var holds store.TextVersion
+	rows, err := pool.Query(ctx, `SELECT id::text, title, content_hash FROM context_blocks WHERE id = ANY($1::uuid[])`, ids)
+	if err == nil {
+		_, err = pgx.ForEachRow(rows, []any{&id, &holds.Title, &holds.ContentHash}, func() error {
+			if holds != read[id] {
+				rewritten = append(rewritten, id)
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		slog.Warn("dream: candidate text lookup failed, their earlier links are swept as usual", "error", err)
+		return nil
+	}
+	return rewritten
 }
 
 // ErrOutputCapHit marks an evaluation whose answer was truncated at the
@@ -154,7 +226,7 @@ type Link struct {
 // re-picked in five minutes, because a prompt that overruns twice the cap will
 // overrun it again unchanged. A SINGLE cap hit never carries this sentinel —
 // neither with the retry off (the key is a kill switch) nor when the retry
-// cannot take effect (an extra_body.max_tokens row) — so nothing escalates on
+// cannot take effect (a row that pins its output cap) — so nothing escalates on
 // a path that has not actually been retried.
 var ErrOutputCapHit = errors.New("dream: eval output cap hit")
 
@@ -167,7 +239,7 @@ var ErrOutputCapHit = errors.New("dream: eval output cap hit")
 // builder renders the same prompt from them, its budget pass included);
 // prompted are the first of them the prompt shows. Everything that reads the
 // answer reads prompted: a candidate the budget left out is one the model
-// never saw, so a link to it is no answer (candidateIDs), the llmlog row
+// never saw, so a link to it is no answer (finishGeneratedLinks), the llmlog row
 // does not name it (blockIDs), and the write keeps its existing link
 // (omitted). archiveIDs name every block the inputs hold.
 type evalRequest struct {
@@ -179,7 +251,6 @@ type evalRequest struct {
 	source       BlockInfo
 	candidates   []BlockInfo
 	prompted     []BlockInfo
-	candidateIDs map[string]bool
 	capped       int
 	budget       promptguard.Report
 }
@@ -191,11 +262,15 @@ type evalRequest struct {
 // error when it will not be retried (retry off, or a row the retry cannot
 // affect) and as ErrOutputCapHit only after the retry was actually spent.
 // Only the caller knows which of the two it is, so only the caller wraps.
+//
+// sentCap is the output cap the attempt was sent (llm.ChatResponse.OutputCap),
+// set with capHit; 0 where the row states none that can be read.
 type attemptResult struct {
-	links  []Link
-	served *backends.Backend
-	capHit bool
-	err    error
+	links   []Link
+	served  *backends.Backend
+	capHit  bool
+	sentCap int
+	err     error
 }
 
 // EvaluateRelationships asks the LLM to classify relationships between a source block
@@ -232,17 +307,20 @@ func EvaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 //   - a cap hit with CapRetryFactor <= 1 returns the PLAIN parse error — the
 //     key is a kill switch, and with it off this function behaves exactly as
 //     it did before the retry existed;
-//   - a cap hit on a row whose extra_body pins a numeric max_tokens ALSO
-//     returns the plain parse error: that value outbids Options.NumPredict on
-//     the wire (applyOpenAIBodyExtras merges last-write-wins, which is why
-//     autowindow.resolveMaxOut ranks it higher too), so the retry would send
-//     the identical cap, hit it again and book the block inert for a row
-//     setting. Skipping keeps "no escalation on a retry that cannot work";
+//   - a cap hit on a row whose cap the scale cannot move ALSO returns the
+//     plain parse error: a max_tokens its extra_body pins, or a
+//     max_completion_tokens in its extra_body or params, holds on the openai
+//     wire (the former on the anthropic one too) whatever Options.NumPredict
+//     says (llm.OutputCapFor), so the retry would send the identical cap, hit
+//     it again and book the block inert for a row setting. Skipping keeps "no
+//     escalation on a retry that cannot work";
 //   - otherwise ONE retry at NumPredictScale = CapRetryFactor. The scaling is
 //     applied inside the chain walk, on the cap that attempt RESOLVES to
 //     (llm.applyModelParams), so a model_map num_predict override is scaled
 //     rather than bypassed;
-//   - a cap hit on that retry — and only then — returns ErrOutputCapHit.
+//   - a cap hit on that retry — and only then — returns ErrOutputCapHit,
+//     unless the row that answered it was sent no larger cap than the first
+//     attempt (a failover): the plain parse error again.
 func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, candidates []BlockInfo, capped int) ([]Link, []string, error) {
 	if len(candidates) == 0 {
 		return nil, nil, nil
@@ -258,11 +336,12 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 		if err == nil || !errors.Is(err, errDecideFallback) {
 			return links, nil, err
 		}
-		slog.Info("dream: decide mode unavailable on the serving backend — falling back to the generating prompt for this block",
+		slog.Info("dream: decide mode gave no decision for this block — falling back to the generating prompt",
 			"block_id", source.ID, "error", err)
 	}
 
-	req, err := buildEvalRequest(source, candidates, capped)
+	budget := r.promptBudget(backends.RoleDream, foldSensitivity(source, candidates), promptguard.BudgetDreamEval)
+	req, err := buildEvalRequest(source, candidates, capped, budget)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -274,22 +353,27 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 		return res.links, req.omitted(), res.err
 	}
 
+	retryOpts := opts
+	retryOpts.NumPredictScale = r.CapRetryFactor
 	switch {
 	case r.CapRetryFactor <= 1 || opts.NumPredict <= 0:
 		// Retry disabled (or an uncapped call site, which cannot be scaled):
 		// today's behaviour, plain parse error, transient cooldown.
 		return nil, nil, res.err
-	case rowPinsMaxTokens(res.served):
-		slog.Warn("dream: output cap hit on a backend row that pins extra_body.max_tokens — retry skipped, it would send the same cap",
+	case res.sentCap > 0 && llm.OutputCapFor(res.served, backends.RoleDream, retryOpts) <= res.sentCap:
+		slog.Warn("dream: output cap hit on a backend row that pins its output cap — retry skipped, it would send the same cap",
 			"block_id", source.ID, "backend", backendName(res.served),
-			"num_predict", opts.NumPredict, "factor", r.CapRetryFactor)
+			"output_cap", res.sentCap, "factor", r.CapRetryFactor)
 		return nil, nil, res.err
 	}
 
-	retryOpts := opts
-	retryOpts.NumPredictScale = r.CapRetryFactor
 	retry := evalAttempt(ctx, pool, r, req, retryOpts, true)
 	if retry.capHit {
+		if retry.sentCap > 0 && retry.sentCap <= res.sentCap {
+			// Another row answered the retry (a failover), at a cap no larger
+			// than the one that was hit: no larger cap has been tried.
+			return nil, nil, retry.err
+		}
 		return nil, nil, fmt.Errorf("%w: %w", ErrOutputCapHit, retry.err)
 	}
 	return retry.links, req.omitted(), retry.err
@@ -299,14 +383,24 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 // the output cap.
 var errEmptyCutAnswer = errors.New("empty answer cut at the output cap")
 
-// ErrEvalNoRoom marks an evaluation whose prompt the budget
-// (promptguard.BudgetDreamEval) cannot hold: the source block alone outgrows
-// it, or no candidate fits beside it. No call is made. A block of the store
-// cannot get here: its title is cut to promptTitleRunes, its category column
-// holds 100 characters and its content is cut to MaxContentLen, so the
-// source part stays near 10 000 runes and the first candidate fits beside
-// it. The error is the guard for the day a cap grows past the ceiling.
+// ErrEvalNoRoom marks an evaluation whose prompt the budget (promptBudget
+// under promptguard.BudgetDreamEval) cannot hold: the source block alone
+// outgrows it, or no candidate fits beside it. No call is made. At the
+// pipeline's ceiling a block of the store cannot get here: its title is cut to
+// promptTitleRunes, its category column holds 100 characters and its content
+// is cut to MaxContentLen, so the source part stays near 10 000 runes and the
+// first candidate fits beside it. Dream rows none of whose windows holds that
+// part can get a block here (#745).
+// RunDreamCycle books it like a second cap hit (evalEndsInert), unless the
+// windows are the reason (ErrEvalNoWindow), not as a
+// transient failure: the same prompt has no more room five minutes later.
 var ErrEvalNoRoom = errors.New("dream: the eval prompt does not fit its budget")
+
+// ErrEvalNoWindow is ErrEvalNoRoom where the windows of the dream rows are the
+// bound and not the block: the pipeline's ceiling holds the source block and a
+// candidate (#745). RunDreamCycle lets the block wait one base step of the
+// back-off curve without counting an evaluation (bookEvalWithoutAnswer).
+var ErrEvalNoWindow = fmt.Errorf("%w: no window of its rows holds it", ErrEvalNoRoom)
 
 // foldSensitivity is the chain sensitivity of a source-plus-candidates call
 // (max over all, zero folds to credentials) — the same fold buildEvalRequest
@@ -332,50 +426,54 @@ func foldSensitivity(source BlockInfo, candidates []BlockInfo) backends.Sensitiv
 // over every candidate: the call archive keeps them all as the builder's
 // inputs, and a chain at least as strict as before costs nothing a prompt
 // without them could save. ErrEvalNoRoom when the prompt shows no candidate.
-func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped int) (*evalRequest, error) {
+// budget is the call's (promptBudget).
+func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped, budget int) (*evalRequest, error) {
 	nonce := promptguard.NewNonce()
-	system, user, shown, budget := evalPrompt(nonce, source, candidates)
-	if budget.Err != nil || shown == 0 {
+	system, user, shown, rep := evalPrompt(nonce, source, candidates, budget)
+	if rep.Err != nil || shown == 0 {
+		noRoom := ErrEvalNoRoom
+		if budget < promptguard.BudgetDreamEval {
+			if _, _, atCeiling, _ := evalPrompt(nonce, source, candidates, promptguard.BudgetDreamEval); atCeiling > 0 {
+				noRoom = ErrEvalNoWindow
+			}
+		}
 		err := fmt.Errorf("%w (%d runes): the source block and %d candidates leave no candidate in the prompt",
-			ErrEvalNoRoom, promptguard.BudgetDreamEval, len(candidates))
-		if budget.Err != nil {
+			noRoom, budget, len(candidates))
+		if rep.Err != nil {
 			err = fmt.Errorf("%w (%d runes): the source block alone outgrows it: %w",
-				ErrEvalNoRoom, promptguard.BudgetDreamEval, budget.Err)
+				noRoom, budget, rep.Err)
 		}
 		slog.Warn("dream: eval prompt over its budget, no call",
-			"block_id", source.ID, "candidates", len(candidates), "dropped", budget.Dropped,
-			"budget", promptguard.BudgetDreamEval, "error", err)
+			"block_id", source.ID, "candidates", len(candidates), "dropped", rep.Dropped,
+			"budget", budget, "error", err)
 		return nil, err
 	}
-	if budget.Cut() {
+	if rep.Cut() {
 		slog.Warn("dream: eval prompt cut to its budget",
 			"block_id", source.ID, "candidates", len(candidates), "shown", shown,
-			"truncated", budget.Truncated, "dropped", budget.Dropped, "budget", promptguard.BudgetDreamEval)
+			"truncated", rep.Truncated, "dropped", rep.Dropped, "budget", budget)
 	}
 	prompted := candidates[:shown]
 	blockIDs := make([]string, 0, 1+len(prompted))
 	blockIDs = append(blockIDs, source.ID)
 	archiveIDs := make([]string, 0, 1+len(candidates))
 	archiveIDs = append(archiveIDs, source.ID)
-	candidateIDs := make(map[string]bool, len(prompted))
 	for i, c := range candidates {
 		archiveIDs = append(archiveIDs, c.ID)
 		if i < shown {
 			blockIDs = append(blockIDs, c.ID)
-			candidateIDs[c.ID] = true
 		}
 	}
 	return &evalRequest{
 		system: system, user: user, nonce: nonce,
-		blockIDs:     blockIDs,
-		archiveIDs:   archiveIDs,
-		required:     foldSensitivity(source, candidates),
-		source:       source,
-		candidates:   candidates,
-		prompted:     prompted,
-		candidateIDs: candidateIDs,
-		capped:       capped,
-		budget:       budget,
+		blockIDs:   blockIDs,
+		archiveIDs: archiveIDs,
+		required:   foldSensitivity(source, candidates),
+		source:     source,
+		candidates: candidates,
+		prompted:   prompted,
+		capped:     capped,
+		budget:     rep,
 	}, nil
 }
 
@@ -422,7 +520,7 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	if callarchive.Enabled() { // the inputs' copy only while the archive records
-		ctx = archiveCall(ctx, "dream-eval", promptEval, evalInputsOf(req.source, req.candidates),
+		ctx = archiveCall(ctx, "dream-eval", promptEval, evalInputsOf(req.source, req.candidates, req.budget.Budget),
 			req.nonce, evalScopes(req.source, req.candidates), req.archiveIDs, req.required, entry)
 	}
 
@@ -453,7 +551,7 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 
 	links, format, err := parseLinks(resp.Message.Content)
-	if err == nil && strings.TrimSpace(resp.Message.Content) == "" && capHit(entry, resp, opts) {
+	if err == nil && strings.TrimSpace(resp.Message.Content) == "" && capHit(entry, resp) {
 		// An empty answer cut at the output cap is no "no candidate relates"
 		// verdict, on any row: a call that thinks (a row's thinking.callers)
 		// ran out in its trace, which never becomes the content, and a call
@@ -470,16 +568,16 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 	if err != nil {
 		entry.Err = fmt.Errorf("parse: %w", err)
-		hit := capHit(entry, resp, opts)
+		hit := capHit(entry, resp)
 		if hit {
 			slog.Warn("dream: response hit the output cap — truncated JSON",
-				"num_predict", effectiveCap(opts), "completion_tokens", resp.EvalCount,
+				"output_cap", resp.OutputCap, "completion_tokens", resp.EvalCount,
 				"finish_reason", resp.FinishReason, "cap_retry", retry,
 				"error", err, "raw", resp.Message.Content)
 		} else {
 			slog.Warn("dream: failed to parse LLM response", "error", err, "raw", resp.Message.Content)
 		}
-		return attemptResult{served: served, capHit: hit, err: fmt.Errorf("dream: parse links: %w", err)}
+		return attemptResult{served: served, capHit: hit, sentCap: resp.OutputCap, err: fmt.Errorf("dream: parse links: %w", err)}
 	}
 	// Zero-link verdicts are a real answer ("no candidate relates"), not a
 	// failure, and until now they were indistinguishable in context_llm_log
@@ -491,27 +589,14 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 	entry.Metadata["links_parsed"] = len(links)
 
-	// Operator floor for links the model named without a strength signal
-	// (Floored, PR #12): set to dream.link_floor_confidence (default 0.9,
-	// hot via the per-iteration router), never below the type's write gate,
-	// before direction enforcement and filtering, so downstream gates and the
-	// write path see the final value. Both read the router's generating
-	// gates (dream.min_confidence_<type>).
-	gates := r.writeGates()
-	links = applyLinkFloor(links, r.LinkFloor, gates.generating)
-
-	// Welle 46 (2026-05-22): post-parse hard-constraint on supersedes
-	// direction. Downgrades inverted supersedes links to topical. The old
-	// len-diff telemetry here was structurally dead (downgrade never changes
-	// the count) — the function now reports the downgrade count itself.
-	var dirDowngraded int
-	links, dirDowngraded = enforceSupersedesDirection(links, req.source.CreatedAt, req.prompted)
-	if dirDowngraded > 0 {
-		entry.Metadata["supersedes_direction_downgraded"] = dirDowngraded
+	// The post-parse steps, at the gates of the row that answered: the
+	// confidence of a type-only link, the supersedes direction (Welle 46: an
+	// inverted link becomes topical), the answer filter with the gates, the cap.
+	kept, n := finishGeneratedLinks(req.source, req.prompted, links, r.linkFloor(), r.writeGates().forRow(served))
+	if n.downgraded > 0 {
+		entry.Metadata["supersedes_direction_downgraded"] = n.downgraded
 	}
-
-	valid := filterValidCandidates(links, req.candidateIDs, gates.generating)
-	if noteDroppedInvalid(entry, len(links), len(valid)) && len(valid) == 0 {
+	if noteDroppedInvalid(entry, len(links), n.valid) && n.valid == 0 {
 		// Every link the model named was rejected. The function still returns
 		// a zero-link success, which the cycle books as "nothing to link" and
 		// answers with the multi-day inert back-off — so this line is the only
@@ -519,56 +604,11 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 		slog.Warn("dream: every parsed link dropped by the candidate filter",
 			"block_id", req.source.ID, "links_parsed", len(links), "parse_format", format)
 	}
-
-	if capped, dropped := applyHardCap(valid, MaxLinksPerCycle); dropped > 0 {
-		entry.Metadata["links_capped"] = dropped
-		valid = capped
+	if n.capped > 0 {
+		entry.Metadata["links_capped"] = n.capped
 	}
 
-	return attemptResult{links: valid, served: served}
-}
-
-// effectiveCap is the output cap the attempt carrying opts actually SENDS —
-// the base cap times the scale, matching what applyModelParams computes inside
-// the chain walk. The distinction is load-bearing on the retry: opts.NumPredict
-// there is still the BASE cap (the scaling happens on a chain-local copy, which
-// this package never sees), so a token heuristic against it would classify any
-// retry answer whose length lands between the two caps as a second cap hit —
-// and book the block inert for what is an ordinary parse failure.
-//
-// Still only an approximation of the wire cap on a row that overrides
-// num_predict in its model_map: that value is scaled by the same factor, so the
-// ratio holds while the absolute number does not. Which is precisely why the
-// token heuristic below runs ONLY where the provider reports no stop reason.
-func effectiveCap(opts llm.Options) int {
-	if opts.NumPredictScale <= 1 {
-		return opts.NumPredict
-	}
-	return int(float64(opts.NumPredict) * opts.NumPredictScale)
-}
-
-// rowPinsMaxTokens reports whether the serving backend row carries a positive
-// numeric extra_body.max_tokens — the one configuration a scaled NumPredict
-// cannot outbid, because ExtraBody is merged over the marshalled body last
-// (llm.applyOpenAIBodyExtras) and therefore wins on the wire.
-//
-// The two accepted shapes mirror llm's numericValue: a settings/JSONB round
-// trip yields float64, a Go-built row int. Anything else (a string "4096", a
-// nested object) is not a cap this check can reason about, so it does not
-// suppress the retry — the retry is the conservative branch, the skip is the
-// exception.
-func rowPinsMaxTokens(b *backends.Backend) bool {
-	if b == nil {
-		return false
-	}
-	switch n := b.ExtraBody["max_tokens"].(type) {
-	case float64:
-		return n > 0
-	case int:
-		return n > 0
-	default:
-		return false
-	}
+	return attemptResult{links: kept, served: served}
 }
 
 // backendName is the log-safe name of the row that answered; served is nil on
@@ -613,12 +653,20 @@ func noteCandidatesCapped(entry *llmlog.Entry, capped int) {
 // silent zero-link cycle: the model answered, nothing survived, and the block
 // went into the inert back-off anyway.
 //
-// Observability only: the caller still returns (valid, nil) in that case; no
-// cooldown, retry or error path changes here. Whether a fully dropped parse
-// should instead become a transient error is a separate decision that needs
-// the rate this counter measures — the transient path has no attempt counter,
-// so a backend answering deterministically with hallucinated ids would re-burn
-// one eval on the same block every five minutes forever.
+// Observability only: the caller still returns (valid, nil) in that case, and
+// the block is booked as after an empty answer, with commentary behind the
+// JSON or without (issue #619). The transient cooldown was the alternative.
+// Against it: the transient path has no attempt counter, so a model that
+// repeats its answer would have the block evaluated every five minutes for
+// good. And the answers are verdicts, no failures: 287 of the 293 links of the
+// recorded answers that lost every link stood below their gate, 6 named no
+// UUID (#603). On the reference instance 84 of 11 478 generated answers lost
+// every link (2026-08-19 to 2026-12-22); the next eval of such a block, eight
+// days later at the median, kept a link in 62 % of them, against 74 % after an
+// answer that named none — nothing that sets these blocks apart. A model that
+// keeps answering with ids the prompt did not show would be the case for the
+// other booking; links_dropped_invalid = links_parsed on many of its rows is
+// the sign.
 //
 // Split out for the reachability reason capHit documents: the llmlog entry
 // is function-local, so the stamp is only testable as its own function.
@@ -639,7 +687,8 @@ func noteDroppedInvalid(entry *llmlog.Entry, parsed, valid int) bool {
 // signals stay distinguishable in the log) and reports it. Returns false and
 // touches nothing for every other parse failure.
 //
-// Two signals, in strict precedence:
+// Two signals, in strict precedence (llm.ChatResponse.CutBy, which the query
+// path reads too, #950):
 //
 //  1. The PROVIDER's own stop reason. Since issue #26 the non-streaming path
 //     decodes done_reason (Ollama) / choices[0].finish_reason (OpenAI), and
@@ -655,26 +704,26 @@ func noteDroppedInvalid(entry *llmlog.Entry, parsed, valid int) bool {
 //
 // The heuristic is gated on an EMPTY stop reason rather than merely ranked
 // below it: a provider that says "stop" has answered the question, and letting
-// the token count overrule that would misclassify exactly the case the retry
-// makes expensive — a malformed answer on the RETRY attempt, whose length
-// naturally lands between the base and the scaled cap, would be read as a
-// second cap hit and book the block inert (see effectiveCap).
+// the token count overrule that would book a malformed answer of the cap's
+// length as a cut.
 //
-// NumPredict <= 0 means uncapped — nothing for the heuristic to compare
-// against, and unreachable from config: 0 on dream.num_predict is the
-// package-default sentinel, so the options this sees always carry a positive
-// cap. A stated "length" is honoured even then; the provider knows its own cap.
-func capHit(entry *llmlog.Entry, resp *llm.ChatResponse, opts llm.Options) bool {
+// The cap it compares against is the one THIS attempt was sent
+// (ChatResponse.OutputCap, issue #631): the serving row's params and pins and
+// the retry's scale are in it. Against the caller's cap a row's lower one was
+// never reached, so its cut answers skipped the retry, a row's higher one made
+// a cut of an answer that merely ran past the caller's, and on the retry an
+// answer between the base and the scaled cap would book the block inert for
+// an ordinary parse failure.
+//
+// OutputCap 0 means no cap the request states as a number — nothing for the
+// heuristic to compare against. A stated "length" is honoured even then; the
+// provider knows its own cap.
+func capHit(entry *llmlog.Entry, resp *llm.ChatResponse) bool {
 	if entry == nil || resp == nil {
 		return false
 	}
-	var source string
-	switch {
-	case strings.EqualFold(resp.FinishReason, "length"):
-		source = "finish_reason"
-	case resp.FinishReason == "" && opts.NumPredict > 0 && resp.EvalCount >= effectiveCap(opts):
-		source = "tokens"
-	default:
+	source := resp.CutBy()
+	if source == "" {
 		return false
 	}
 	if entry.Metadata == nil {
@@ -706,16 +755,19 @@ func capHit(entry *llmlog.Entry, resp *llm.ChatResponse, opts llm.Options) bool 
 // The ids stay raw: they are DB uuids, not foreign text, and the answer path
 // re-checks them against the candidate set anyway (filterValidCandidates) —
 // the guard reduces the surface, that filter is the defence.
+//
+// It renders at the pipeline's ceiling: the prompt of a call whose rows hold
+// it (buildEvalPromptWith takes the budget).
 func buildEvalPrompt(source BlockInfo, candidates []BlockInfo) (system, user string) {
-	return buildEvalPromptWith(promptguard.NewNonce(), source, candidates)
+	return buildEvalPromptWith(promptguard.NewNonce(), source, candidates, promptguard.BudgetDreamEval)
 }
 
-// buildEvalPromptWith is buildEvalPrompt with the nonce handed in: a pure
-// function of its arguments, which the call archive keeps as the call's
-// inputs (#680). Its budget pass is part of it (evalPrompt): the same inputs
-// render the same prompt.
-func buildEvalPromptWith(nonce string, source BlockInfo, candidates []BlockInfo) (system, user string) {
-	system, user, _, _ = evalPrompt(nonce, source, candidates)
+// buildEvalPromptWith is buildEvalPrompt with the nonce and the budget handed
+// in: a pure function of its arguments, which the call archive keeps as the
+// call's inputs (#680). Its budget pass is part of it (evalPrompt): the same
+// inputs render the same prompt.
+func buildEvalPromptWith(nonce string, source BlockInfo, candidates []BlockInfo, budget int) (system, user string) {
+	system, user, _, _ = evalPrompt(nonce, source, candidates, budget)
 	return system, user
 }
 
@@ -727,9 +779,10 @@ func buildEvalPromptWith(nonce string, source BlockInfo, candidates []BlockInfo)
 // with its rule, the source block and the frame of the candidate list are
 // fixed; each candidate counts as its element as rendered (renderEvalCandidate:
 // the header line with the guarded title and category, the content through
-// GuardText in its nonce block), and the whole is held to
-// promptguard.BudgetDreamEval by promptguard.Fit, from the last candidate.
-// The budget used to be a static product of the raw content cap and the
+// GuardText in its nonce block), and the whole is held to budget
+// (promptguard.BudgetDreamEval, or what the largest window of the call's
+// rows holds below it, promptBudget) by promptguard.Fit, from the last
+// candidate. The budget used to be a static product of the raw content cap and the
 // candidate count; the prompt carries the content through GuardText (six
 // runes for a quote) and titles nobody counted: 25 candidates at the caps
 // rendered 17 628 runes of prose with one-rune titles and 165 206 of quotes
@@ -739,7 +792,7 @@ func buildEvalPromptWith(nonce string, source BlockInfo, candidates []BlockInfo)
 //
 // A cut the budget gives a candidate ends in the truncation marker; the cut
 // at MaxContentLen/2 still shows none (truncate).
-func evalPrompt(nonce string, source BlockInfo, candidates []BlockInfo) (system, user string, shown int, rep promptguard.Report) {
+func evalPrompt(nonce string, source BlockInfo, candidates []BlockInfo, budget int) (system, user string, shown int, rep promptguard.Report) {
 	system = dreamSystemPrompt + "\n\n" + promptguard.Rule(nonce)
 	var b strings.Builder
 	b.WriteString("<source>\n")
@@ -763,7 +816,7 @@ func evalPrompt(nonce string, source BlockInfo, candidates []BlockInfo) (system,
 		}
 	}
 	fixed := utf8.RuneCountInString(system) + utf8.RuneCountInString(head) + utf8.RuneCountInString(tail)
-	fitted, rep := promptguard.Fit(fixed, items, promptguard.BudgetDreamEval)
+	fitted, rep := promptguard.Fit(fixed, items, budget)
 	if rep.Err != nil {
 		return system, head + tail, 0, rep
 	}

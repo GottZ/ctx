@@ -76,7 +76,7 @@ def test_a_read_scope_the_bound_fields_would_refuse_creates_nothing(ctx, tmp_pat
     assert rc != 0 and "--read" in out and "nothing was" in out, out
     assert _sets(ctx) == [], "a key set whose fields cannot bind was sent"
     assert not (home / ".env").exists()
-    assert "hermes:discord:111:members" not in cli._stopped_runs(str(home))
+    assert cli._stopped_runs(str(home)) == {}
 
 
 def test_distinct_read_scopes_in_either_form_give_fields_that_bind(ctx, tmp_path, capsys):

@@ -34,6 +34,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 const llmlogImportPath = "github.com/GottZ/ctx/internal/llmlog"
@@ -69,7 +71,7 @@ type censusFile struct {
 func productionFiles(t *testing.T, fset *token.FileSet, root string) []censusFile {
 	t.Helper()
 	var out []censusFile
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

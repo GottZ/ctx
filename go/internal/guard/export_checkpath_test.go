@@ -36,6 +36,9 @@ func pickPending(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int)
 	return pickPendingOf(ctx, tx, checkTypes, nil, limit)
 }
 
+// IndexPlanOnForTest is the plan pin of the check through the HNSW index.
+const IndexPlanOnForTest = guardIndexPlanOn
+
 // SearchDefaultForTest is the guard.ef_search and guard.exact_max_candidates
 // defaults, for the tests of this package (internal/config may not be
 // imported here: depguard config-layering; config pins the defaults in
@@ -55,3 +58,17 @@ var GuardNotSupersededSQLForTest = guardNotSupersededSQL
 // ClaimArchivePairForTest is the archive verdict's claim of a block against
 // its matched neighbour (issue #359, migration 201).
 var ClaimArchivePairForTest = claimArchivePair
+
+// CheckSecondSourceForTest is the second candidate source behind the index's
+// answer (issue #783).
+var CheckSecondSourceForTest = checkSecondSource
+
+// GuardKeysMaxForTest is the most probes of a check.
+const GuardKeysMaxForTest = guardKeysMax
+
+// SecondSourceOnForTest is what the source's statement runs with.
+var SecondSourceOnForTest = secondSourceOn
+
+// SecondSourceSQLForTest is the source's statement and the exact statement
+// among named blocks.
+func SecondSourceSQLForTest() (source, among string) { return secondSourceSQL, guardCheckAmongSQL }

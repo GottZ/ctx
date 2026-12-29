@@ -38,10 +38,12 @@ func TestSecondTenantDeleteLeavesTheNextOwnersRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The second delete stands right before its first scope lock: it has
-	// read the tenant's scope names and holds nothing.
+	// The second delete stands right before the turn of its first pass, after
+	// its key step: it has read the tenant's scope names and holds nothing.
+	keys := false
 	h := newPruneHold(func(sql string) bool {
-		return strings.Contains(sql, "pg_advisory_xact_lock(hashtext('ctx:supersedes:'")
+		keys = keys || strings.Contains(sql, "DELETE FROM context_api_keys")
+		return keys && isPruneTurn(sql)
 	})
 	second := make(chan error, 1)
 	go func() { second <- store.PruneTenant(ctx, pruneHoldPool(t, f.dsn, h), tenantID, store.AuditStamp{}) }()
@@ -100,7 +102,7 @@ func TestSecondTenantDeleteLeavesTheNextOwnersRows(t *testing.T) {
 
 // closingRoundWriter is the prune pool's tracer of the closing-round tests: a
 // writer that holds no gate (an older instance beside this one) writes one
-// block into scope right after the prune's last pass statement (the projects)
+// block into scope right after the prune's last pass (the projects) committed
 // and after the commit of every closing round for which after says so, and
 // one more right after the count the closing rounds run once they are
 // pruneClosingRounds deep, when late is set — or after each of the first
@@ -114,6 +116,7 @@ type closingRoundWriter struct {
 	lateCounts int
 	lateWrote  int
 	mu         sync.Mutex
+	projects   bool
 	closing    bool
 	round      int
 	wrote      int
@@ -140,11 +143,14 @@ func (w *closingRoundWriter) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ p
 	write := false
 	switch what {
 	case "projects":
-		w.closing, write = true, true
+		w.projects = true
 	case "commit":
-		if w.closing {
+		switch {
+		case w.closing:
 			w.round++
 			write = w.after(w.round)
+		case w.projects:
+			w.closing, write = true, true
 		}
 	case "count":
 		if w.late && !w.counted {

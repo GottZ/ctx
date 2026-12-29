@@ -34,6 +34,12 @@ func TestBackendTestWindowReadsTheModelListRule(t *testing.T) {
 		}
 		return body
 	}
+	// withNull sends the key with null, which backend-update stores as empty
+	// metadata.
+	withNull := func(body map[string]any) map[string]any {
+		body["data"].(map[string]any)["metadata"] = nil
+		return body
+	}
 	exactRow := chatRow("swapper", srv.URL, backends.ProtocolOpenAI, "row-model")
 	exactRow.Metadata = map[string]any{"model_list": backends.ModelListExact, "note": "kept"}
 	for _, c := range []struct {
@@ -49,6 +55,7 @@ func TestBackendTestWindowReadsTheModelListRule(t *testing.T) {
 			"data": map[string]any{"probe": "window"}}, 0, "not_listed"},
 		{"edit draft without metadata keeps the row's rule", standInPool(exactRow), spec("swapper", nil), 0, "not_listed"},
 		{"edit draft that drops the rule", standInPool(exactRow), spec("swapper", map[string]any{"note": "kept"}), 65536, ""},
+		{"edit draft that clears the metadata with null", standInPool(exactRow), withNull(spec("swapper", nil)), 65536, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := probeManage(t, c.pool, nil, c.body)

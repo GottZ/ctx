@@ -140,7 +140,7 @@ func (s *Scheduler) classifyTenantScope(ctx context.Context, bt backgroundTenant
 	}
 	slog.Info("scheduler: credentials classify started", "dry_run", dryRun, "limit", limit, "scope", scope)
 
-	afterID := ""
+	var after store.ClassifyCursor
 	scanned := 0
 	for {
 		if ctx.Err() != nil {
@@ -154,7 +154,7 @@ func (s *Scheduler) classifyTenantScope(ctx context.Context, bt backgroundTenant
 		if batch <= 0 {
 			return false
 		}
-		blocks, err := store.PickClassifyCandidates(ctx, s.pool, scope, afterID, batch)
+		blocks, err := store.PickClassifyCandidates(ctx, s.pool, scope, after, batch)
 		if err != nil {
 			s.classifyAbort(fmt.Sprintf("pick: %v", err))
 			return true
@@ -163,7 +163,7 @@ func (s *Scheduler) classifyTenantScope(ctx context.Context, bt backgroundTenant
 			return false
 		}
 		for _, blk := range blocks {
-			afterID = blk.ID
+			after = store.ClassifyCursor{CreatedAt: blk.CreatedAt, ID: blk.ID}
 			scanned++
 			m, hit := sensitivity.Scan(blk.Content)
 			if !hit {

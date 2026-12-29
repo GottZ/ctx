@@ -81,13 +81,19 @@ type healthResponse struct {
 	// per-object drifts — is admin-only behind GET /api/contract.
 	SchemaContract string `json:"schema_contract"`
 	// SensitivityFloor is "ok" or "unreadable" (issue #750,
-	// sensitivity_floor_state.go): a _global row on one of the sensitivity
-	// bound keys did not take effect, or the start did not read the settings:
-	// the sends on the scope floor and the audit floor stand for every tenant,
+	// sensitivity_floor_state.go): a row on one of the sensitivity bound keys
+	// did not take effect, or the start did not read the settings: the sends
+	// on the scope floor and the audit floor stand (for every tenant where the
+	// row is at _global, else for its tenant and the passes over every scope),
 	// a default sensitivity holds credentials where it is refused. Name-free:
 	// no key, no scope, no value; those are in /api/status and the settings
 	// API.
 	SensitivityFloor string `json:"sensitivity_floor"`
+	// ChatWindow is "ok" or "undeclared" (issue #708, chat_window_state.go):
+	// a row of the synthesis chain declares no context window and nothing
+	// resolves one, so the questions walked over it are refused although the
+	// chat is reachable. Name-free: no row, no model.
+	ChatWindow string `json:"chat_window"`
 	// Version names the build that answers (FOLGE-X, LOOP Queue 72):
 	// provenance.BuildVersion — the release stamp the image build sets
 	// (build-arg CTX_VERSION), the same value the boot line "starting HTTP
@@ -96,6 +102,11 @@ type healthResponse struct {
 	// shape (G33); omitempty only for the tenant view's deliberately zero
 	// health block. Name-free like the rest: a version string, no host.
 	Version string `json:"version,omitempty"`
+
+	// floors is what the round read of the tenants' floor rows, for
+	// SensitivityFloor and the status frame; it names scopes and stays out of
+	// this body.
+	floors tenantFloorRows
 }
 
 // HealthStatus computes the service-class health aggregate from ONE pool
@@ -122,12 +133,13 @@ type healthResponse struct {
 // service as "error" and leaves the round to finish and record what it finds.
 // backendPool may be nil: no backend, every role without one.
 func HealthStatus(ctx context.Context, pool *pgxpool.Pool, backendPool *backends.Pool, dreamEnabled bool, blocktypeRegistry string) healthResponse {
-	services := healthLines.observe(ctx, pool, backendPool, dreamEnabled)
+	services, floors := healthLines.observe(ctx, pool, backendPool, dreamEnabled)
 	return healthResponse{
 		Status:            aggregateHealthStatus(services, blocktypeRegistry),
 		Services:          services,
 		BlocktypeRegistry: blocktypeRegistry,
 		Version:           provenance.BuildVersion(),
+		floors:            floors,
 	}
 }
 
@@ -216,8 +228,10 @@ func (h *HealthHandler) Health(w http.ResponseWriter, r *http.Request) {
 	resp.Status = foldSchemaContractStatus(resp.Status, resp.SchemaContract)
 	// Issue #750: the base generation's sensitivity bound keys, the same
 	// post-pass as the status collector's.
-	resp.SensitivityFloor = sensitivityFloorHealthValue(cfg)
+	resp.SensitivityFloor = sensitivityFloorHealthValue(cfg, resp.floors)
 	resp.Status = foldSensitivityFloorStatus(resp.Status, resp.SensitivityFloor)
+	resp.ChatWindow = chatWindowHealthValue(cfg, h.backendPool)
+	resp.Status = foldChatWindowStatus(resp.Status, resp.ChatWindow)
 
 	statusCode := http.StatusOK
 	if resp.Status == "unhealthy" {

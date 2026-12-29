@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -170,6 +171,43 @@ func SettingRowsForKeys(ctx context.Context, pool *pgxpool.Pool, keys []string) 
 	return refs, rows.Err()
 }
 
+// ScopedSettingRows returns the context_settings rows on keys at every scope but
+// _global, with their values, ordered by key then scope: what a check of the
+// tenants' rows reads (settings.RefusedTenantRows). The size of the rows
+// written on the keys, by the unique index on (key, scope).
+func ScopedSettingRows(ctx context.Context, pool *pgxpool.Pool, keys []string) ([]SettingOverride, error) {
+	rows, err := pool.Query(ctx,
+		`SELECT key, scope, value FROM context_settings
+		  WHERE key = ANY($1::text[]) AND scope <> $2
+		  ORDER BY key, scope`, keys, GlobalScope)
+	if err != nil {
+		return nil, fmt.Errorf("settings: scoped rows: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (SettingOverride, error) {
+		var o SettingOverride
+		err := r.Scan(&o.Key, &o.Scope, &o.Value)
+		return o, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("settings: scoped rows: %w", err)
+	}
+	return out, nil
+}
+
+// ScopedSettingRowsVersion changes with every write to the rows
+// ScopedSettingRows returns, also one beside the API: the row versions, without
+// their values (a floor map can be as large as a request body).
+func ScopedSettingRowsVersion(ctx context.Context, pool *pgxpool.Pool, keys []string) (string, error) {
+	var v string
+	err := pool.QueryRow(ctx,
+		`SELECT COALESCE(md5(string_agg(ctid::text || ' ' || xmin::text, ',' ORDER BY ctid)), '')
+		   FROM context_settings WHERE key = ANY($1::text[]) AND scope <> $2`, keys, GlobalScope).Scan(&v)
+	if err != nil {
+		return "", fmt.Errorf("settings: scoped rows version: %w", err)
+	}
+	return v, nil
+}
+
 // AllowSharedSecretsKey is the global-only opt-in flag a tenant's _global
 // secret fallback is gated on (03-W5 / D2). It is read DIRECTLY at the TENANT
 // scope, NOT through the config snapshot: the registry classifies it
@@ -271,7 +309,30 @@ type SettingAudit struct {
 	ActorLabel *string         `json:"actor_label,omitempty"`
 	Via        string          `json:"via,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
+	// MaskActor: the entry has an actor, and nothing proves that it was no
+	// server-admin (settingAuditMaskSQL). Not on the wire: the handler masks
+	// the label for a reader below server-admin.
+	MaskActor bool `json:"-"`
 }
+
+// settingAuditMaskSQL is SettingAudit.MaskActor of the audit row a. The proof
+// that the acting key was never a server-admin's is the key's own history in
+// the same table (audit_api_keys_write, migration 160: one row for its
+// creation, or a snapshot, and one for every change of its admin bit, with
+// the state before and after): there is such a row, and every state it holds
+// says is_admin false. The history outlives the key, so a hard-deleted
+// server-admin's label stays masked, as does one whose bit was taken away
+// since, and a tenant's own deleted key keeps its name. A key deleted before
+// that migration has no history and is masked. The bit of a live key counts
+// as well.
+const settingAuditMaskSQL = `(a.api_key_id IS NOT NULL OR a.actor_label IS NOT NULL) AND (
+	            EXISTS (SELECT 1 FROM context_api_keys k WHERE k.id = a.api_key_id AND k.is_admin)
+	            OR NOT COALESCE((SELECT bool_and(COALESCE(
+	                       COALESCE(h.old_value, h.new_value) IS NOT NULL
+	                       AND (h.old_value IS NULL OR h.old_value->'is_admin' = 'false'::jsonb)
+	                       AND (h.new_value IS NULL OR h.new_value->'is_admin' = 'false'::jsonb), false))
+	                     FROM context_settings_audit h
+	                    WHERE h.entity_type = 'api_key' AND h.entity_key = a.api_key_id::text), false))`
 
 // ListSettingAudit returns the newest audit rows for one settings key.
 func ListSettingAudit(ctx context.Context, pool *pgxpool.Pool, key, scope string, limit int) ([]SettingAudit, error) {
@@ -279,10 +340,11 @@ func ListSettingAudit(ctx context.Context, pool *pgxpool.Pool, key, scope string
 		limit = 10
 	}
 	rows, err := pool.Query(ctx,
-		`SELECT action, old_value, new_value, actor_label, COALESCE(metadata->>'via', ''), created_at
-		 FROM context_settings_audit
-		 WHERE entity_type = 'setting' AND entity_key = $1 AND scope = $2
-		 ORDER BY created_at DESC
+		`SELECT a.action, a.old_value, a.new_value, a.actor_label, COALESCE(a.metadata->>'via', ''), a.created_at,
+		        `+settingAuditMaskSQL+`
+		 FROM context_settings_audit a
+		 WHERE a.entity_type = 'setting' AND a.entity_key = $1 AND a.scope = $2
+		 ORDER BY a.created_at DESC
 		 LIMIT $3`,
 		key, scope, limit)
 	if err != nil {
@@ -293,7 +355,7 @@ func ListSettingAudit(ctx context.Context, pool *pgxpool.Pool, key, scope string
 	var out []SettingAudit
 	for rows.Next() {
 		var a SettingAudit
-		if err := rows.Scan(&a.Action, &a.OldValue, &a.NewValue, &a.ActorLabel, &a.Via, &a.CreatedAt); err != nil {
+		if err := rows.Scan(&a.Action, &a.OldValue, &a.NewValue, &a.ActorLabel, &a.Via, &a.CreatedAt, &a.MaskActor); err != nil {
 			return nil, fmt.Errorf("settings: scan audit: %w", err)
 		}
 		out = append(out, a)
@@ -368,10 +430,11 @@ type DisplacedSetting struct {
 // UpsertSettingStampedDisplacing is UpsertSetting for a cosine-scale key
 // (migration 202, config.IsCosineScale): in the same statement the row is
 // stamped with the serving embedding model read in tx (metadata.embed_model)
-// — the value counts only for the model it was written under. While no model
-// serves the stamp is left as it is: a write that read "none" and commits
-// after a first confirm stamped the row keeps that stamp (the value was
-// written for the model the column held). One statement, so the write leaves
+// — the value counts only for the model it was written under, the one that
+// serves at the commit: tx holds the stamp gate from here on
+// (embedmigration.ServingModelForStamp, issue #651, point 10). While no model
+// serves the stamp is left as it is; a first confirm that waited for this
+// write then stamps the row. One statement, so the write leaves
 // one audit row. It returns the value it replaced when that was written under
 // another model than the one it stamps now: a row holds one value per (key,
 // scope), so that model's value is gone from it — after a rollback to the
@@ -383,7 +446,13 @@ type DisplacedSetting struct {
 // old.*): the row the upsert met, also one another write inserted after this
 // one read the serving model (issue #660, point 4).
 func UpsertSettingStampedDisplacing(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) (*DisplacedSetting, error) {
-	model, err := embedmigration.ReadServingModel(ctx, tx)
+	// The request's key before the stamp gate, as in every write that names a
+	// scope (holdRequestKey): a write that waits for a key step then keeps no
+	// confirm waiting. upsertSetting's own call finds it held.
+	if err := holdRequestKey(ctx, tx, scope); err != nil {
+		return nil, err
+	}
+	model, err := embedmigration.ServingModelForStamp(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
 	}
@@ -426,7 +495,7 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 		return nil, fmt.Errorf("settings: value must be valid JSON")
 	}
 	// The request's key first (issue #555, holdRequestKey): the row names a scope.
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, scope); err != nil {
 		return nil, err
 	}
 
@@ -488,6 +557,49 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 		return nil, fmt.Errorf("settings: upsert %s: %w", key, err)
 	}
 	return prior, nil
+}
+
+// ErrSettingChanged: a row a write was decided on is not the one the decision
+// saw any more (HoldSettingRows). Nothing was written.
+var ErrSettingChanged = errors.New("settings: the setting changed while the request ran; nothing was written")
+
+// settingLockSQL is taken by every write of a setting that is decided on its
+// rows (HoldSettingRows): a row that is not there yet has no lock of its own.
+const settingLockSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:setting'), hashtext($1::text))`
+
+// HoldSettingRows is the first step of a write of key that was decided on seen,
+// the rows it held at scopes: until tx ends no other write changes them, and
+// ErrSettingChanged says that one did since they were read. A write that does
+// not take this step (SQL) is waited for by the row; one that inserts a row is
+// not.
+func HoldSettingRows(ctx context.Context, tx pgx.Tx, key string, scopes []string, seen []SettingOverride) error {
+	// The request's key first, as in every write that names a scope
+	// (holdRequestKey, issue #555).
+	if err := holdRequestKey(ctx, tx, scopes...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, settingLockSQL, key); err != nil {
+		return fmt.Errorf("settings: hold %s: %w", key, err)
+	}
+	rows, err := tx.Query(ctx, `SELECT scope, value::text FROM context_settings WHERE key = $1 AND scope = ANY($2::text[]) FOR UPDATE`, key, scopes)
+	if err != nil {
+		return fmt.Errorf("settings: read %s again: %w", key, err)
+	}
+	now := map[string]string{}
+	var scope, value string
+	if _, err := pgx.ForEachRow(rows, []any{&scope, &value}, func() error { now[scope] = value; return nil }); err != nil {
+		return fmt.Errorf("settings: read %s again: %w", key, err)
+	}
+	was := map[string]string{}
+	for _, row := range seen {
+		if row.Key == key {
+			was[row.Scope] = string(row.Value)
+		}
+	}
+	if !maps.Equal(was, now) {
+		return ErrSettingChanged
+	}
+	return nil
 }
 
 // DeleteSetting removes one override row (revert to env/default). Returns

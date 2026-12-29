@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // The request headers of the call archive (issue #697): what the tap gets
@@ -320,16 +322,10 @@ func headerValue(reqs []SentRequest, name string) string {
 // TestTapSentNothingWithoutAWrite: a dial that fails writes nothing — the
 // attempt reports no request.
 func TestTapSentNothingWithoutAWrite(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
 	tap := &fakeTap{}
 	withTap(t, tap)
 	body := []byte(`{}`)
-	if _, err := DoRetryOnce(PooledClient(), newReq(t, context.Background(), "http://"+addr+"/x", body), body, WireOpenAIChat); err == nil {
+	if _, err := DoRetryOnce(PooledClient(), newReq(t, context.Background(), testrefused.URL(t)+"/x", body), body, WireOpenAIChat); err == nil {
 		t.Fatal("a closed port answered")
 	}
 	if len(tap.attempts) != 1 || tap.attempts[0].sentN != 1 || len(tap.attempts[0].sent) != 0 || tap.attempts[0].failed == "" {
@@ -344,21 +340,21 @@ func TestTapSentNothingWithoutAWrite(t *testing.T) {
 // or :authority (HTTP/2).
 func TestSentLogSplitsARepeatedWrite(t *testing.T) {
 	var l sentLog
-	l.begin("POST", "/v1/chat/completions")
+	h := l.begin("POST", "/v1/chat/completions")
 	for range 2 {
-		l.field("Host", []string{"h:1"})
-		l.field("User-Agent", []string{"Go-http-client/1.1"})
+		h.field("Host", []string{"h:1"})
+		h.field("User-Agent", []string{"Go-http-client/1.1"})
 	}
-	l.begin("POST", "/v1/next")
-	l.field(":authority", []string{"h:1"})
-	l.field(":method", []string{"POST"})
-	l.field(":authority", []string{"h:1"})
-	got := l.take()
+	next := l.begin("POST", "/v1/next")
+	next.field(":authority", []string{"h:1"})
+	next.field(":method", []string{"POST"})
+	next.field(":authority", []string{"h:1"})
+	got := l.take(true)
 	want := []SentRequest{
-		{"POST", "/v1/chat/completions", [][2]string{{"Host", "h:1"}, {"User-Agent", "Go-http-client/1.1"}}},
-		{"POST", "/v1/chat/completions", [][2]string{{"Host", "h:1"}, {"User-Agent", "Go-http-client/1.1"}}},
-		{"POST", "/v1/next", [][2]string{{":authority", "h:1"}, {":method", "POST"}}},
-		{"POST", "/v1/next", [][2]string{{":authority", "h:1"}}},
+		{Method: "POST", Target: "/v1/chat/completions", Header: [][2]string{{"Host", "h:1"}, {"User-Agent", "Go-http-client/1.1"}}},
+		{Method: "POST", Target: "/v1/chat/completions", Header: [][2]string{{"Host", "h:1"}, {"User-Agent", "Go-http-client/1.1"}}},
+		{Method: "POST", Target: "/v1/next", Header: [][2]string{{":authority", "h:1"}, {":method", "POST"}}},
+		{Method: "POST", Target: "/v1/next", Header: [][2]string{{":authority", "h:1"}}},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("%d entries %q, want %d", len(got), got, len(want))
@@ -368,8 +364,8 @@ func TestSentLogSplitsARepeatedWrite(t *testing.T) {
 			t.Errorf("entry %d: %q, want %q", i, got[i], want[i])
 		}
 	}
-	l.field("Late", []string{"x"})
-	if again := l.take(); len(again) != 0 {
+	next.field("Late", []string{"x"})
+	if again := l.take(true); len(again) != 0 {
 		t.Errorf("a field after take reached a later take: %q", again)
 	}
 }

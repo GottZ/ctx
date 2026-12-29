@@ -13,11 +13,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,52 @@ DEFAULT_MAX_PREFETCH_RESULTS = 5
 # ``session-digest`` adds up to this many of them behind the recalled blocks (0 = off). The type is
 # damped (0.8), so a digest or fact that alone answers a question can rank below the five.
 DEFAULT_PREFETCH_SESSION_DIGEST_RESULTS = 3
+# The recall's search text for a long turn (clip_query). ctx answers a query over 10 KB with HTTP 400
+# (go/internal/handler/query.go). Below that its embedding, its full-text ranking and, where they run, its
+# translation and temporal calls take longer with the text, while Hermes waits 8 s. Measured on 60 long
+# messages: 600 characters find fewer helpful blocks than 1000, 1700 take longer for no measurable gain.
+# 2500 characters stay below 10 KB in any script (4 bytes each); of 200, some 140 are the beginning and 55 the
+# end, and less than that is hardly a question.
+DEFAULT_PREFETCH_QUERY_CHARS = 1000
+MIN_PREFETCH_QUERY_CHARS = 200
+MAX_PREFETCH_QUERY_CHARS = 2500
+_QUERY_GAP = "\n…\n"
+# ctx raises a question that holds a credential to the level ``credentials`` (``Scan`` in ``go/internal/sensitivity``).
+# An excerpt can lose what ctx raises the message for, the name in front of a password, and still hold the password. So
+# when ctx raises the whole message, this line stands in the gap: ctx raises the excerpt for it, over REST and MCP, and
+# reads it again wherever it scans the stored text.
+_RAISED_GAP = "\n… password=left-out-of-this-excerpt …\n"
+# The rules of ``Scan``. ``memory/tests/test_prefetch_query_clip.py`` compares them with the Go code, one by one. The
+# same pattern does not mean the same in both languages: ``\s`` takes ``\v`` in Python, and ``(?i)`` with ``re.ASCII``
+# leaves out ``ſ`` for ``s``, which Go takes.
+_KNOWN_FORM_RE = re.compile(
+    r"\b(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}\b"
+    r"|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"
+    r"|\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{36}|ghu_[A-Za-z0-9]{36}|ghs_[A-Za-z0-9]{36}"
+    r"|github_pat_[A-Za-z0-9_]{50,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_\-]{35}|glpat-[A-Za-z0-9_\-]{20,})\b",
+    re.ASCII,
+)
+# A JWT; what follows its first part is optional here, or Python would begin anew at each ``-eyJ`` of a long run.
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}(\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b)?", re.ASCII)
+_SPACE = r"\t\n\f\r "
+_NAMED_VALUE_RE = re.compile(
+    r"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
+    rf"[\"']?[{_SPACE}]*[:=][{_SPACE}]*[\"']?([^{_SPACE}\"',;]+)"
+)
+_VALUE_MIN_LEN = 8
+_VALUE_MIN_ENTROPY = 3.0
+_PLACEHOLDERS = (
+    *("changeme", "password", "secret", "example", "redacted", "your_token"),
+    *("your-token", "yourtoken", "todo", "none", "null", "xxxxxxxx"),
+)
+_BASE64_BLOB_RE = re.compile(r"\b[A-Za-z0-9+/]{32,}={0,2}\b", re.ASCII)
+_BASE64_MIN_ENTROPY = 4.5
+_HEX_BLOB_RE = re.compile(r"\b[0-9a-fA-F]{64,}\b", re.ASCII)
+_HASH_LABEL_RE = re.compile(
+    r"(?i)(?:sha-?(?:224|256|384|512)|sha3-[0-9]{3}|blake[23][bs]?(?:-[0-9]{3})?|checksum|digest|fingerprint|hash)"
+    rf"(?:sum)?[{_SPACE}]*[:=]?[{_SPACE}]*[\"'`(<\[]*[{_SPACE}]*$"
+)
+_HASH_LABEL_WINDOW = 32
 DEFAULT_API_TIMEOUT = 10.0
 DEFAULT_SYNTHESIS_TIMEOUT = 90.0
 
@@ -118,6 +166,8 @@ CATEGORY_DIGEST = "agent-briefing"  # session-end digests
 # recall and marked untrusted, so every read surface frames their transcript text. A server without
 # it refuses the write (``unknown_type``); the plugin then stores without the type (store_typed).
 SESSION_DIGEST_TYPE = "session-digest"
+# What ctx's distiller draws from saved turns: marked untrusted, never ranked by ctx's query.
+INSIGHT_TYPE = "insight"
 
 # Saliency heuristic thresholds (on_pre_compress)
 SALIENT_MIN_LEN = 60
@@ -154,6 +204,7 @@ def _default_config() -> dict[str, Any]:
         "prefetch_mode": "query",  # "query" | "search"
         "max_prefetch_results": DEFAULT_MAX_PREFETCH_RESULTS,
         "prefetch_session_digest_results": DEFAULT_PREFETCH_SESSION_DIGEST_RESULTS,
+        "prefetch_query_chars": DEFAULT_PREFETCH_QUERY_CHARS,  # 0 = send the whole turn
         "auto_recall": True,
         "auto_capture": True,  # master switch for mirror + digest
         "auto_memory_mirror": True,  # on_memory_write → CTX (needs auto_capture)
@@ -241,6 +292,14 @@ def load_ctx_config(
         )
     except Exception:
         config["prefetch_session_digest_results"] = DEFAULT_PREFETCH_SESSION_DIGEST_RESULTS
+    try:
+        chars = config.get("prefetch_query_chars", DEFAULT_PREFETCH_QUERY_CHARS)
+        chars = DEFAULT_PREFETCH_QUERY_CHARS if chars is True else int(chars)  # false = 0 = off
+        config["prefetch_query_chars"] = (
+            max(MIN_PREFETCH_QUERY_CHARS, min(MAX_PREFETCH_QUERY_CHARS, chars)) if chars > 0 else 0
+        )
+    except Exception:
+        config["prefetch_query_chars"] = DEFAULT_PREFETCH_QUERY_CHARS
     config["auto_recall"] = _as_bool(config.get("auto_recall"), True)
     config["auto_capture"] = _as_bool(config.get("auto_capture"), True)
     config["auto_memory_mirror"] = _as_bool(config.get("auto_memory_mirror"), True)
@@ -482,6 +541,75 @@ def shorten(text: str, max_len: int) -> str:
     cut = flat[:max_len]
     boundary = cut.rfind(" ")
     return (cut[:boundary] + "…") if boundary > max_len // 2 else cut + "…"
+
+
+def _utf8(text: str) -> bytes:
+    """The bytes ctx reads: a lone surrogate reaches it as U+FFFD."""
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode("utf-8")
+
+
+def _entropy(value: str) -> float:
+    """``shannonEntropy``: bits per byte."""
+    data = _utf8(value)
+    return -sum(n / len(data) * math.log2(n / len(data)) for n in Counter(data).values())
+
+
+def _is_placeholder(value: str) -> bool:
+    """``placeholderValue``."""
+    bare = value.strip("<>{}[]()").lower()
+    return (
+        bare in _PLACEHOLDERS
+        or value.startswith(("$", "{{", "<"))
+        or bare.startswith("your")
+        or bare.endswith("_here")
+        or "" in (bare.strip("x"), bare.strip("*"), bare.strip("."))
+    )
+
+
+def _is_secret(value: str) -> bool:
+    return len(_utf8(value)) >= _VALUE_MIN_LEN and not _is_placeholder(value) and _entropy(value) >= _VALUE_MIN_ENTROPY
+
+
+def _is_unlabelled(text: str, stop: int) -> bool:
+    """``hexBlobUnlabelled`` for one blob, which begins at ``stop``. The window in front of it is counted in bytes."""
+    window = _utf8(text[max(0, stop - _HASH_LABEL_WINDOW) : stop])[-_HASH_LABEL_WINDOW:]
+    return not _HASH_LABEL_RE.search(window.decode("utf-8", "replace"))
+
+
+def _is_raised(text: str) -> bool:
+    """``Scan``: whether ctx raises a text to the level ``credentials``."""
+    names = text.translate({0x130: "Ł", 0x131: "ł"})  # Python's (?i) takes İ and ı for i, Go's does not
+    return (
+        bool(_KNOWN_FORM_RE.search(text))
+        or any(jwt[1] for jwt in _JWT_RE.finditer(text))
+        or any(_is_secret(text[slice(*name.span(1))]) for name in _NAMED_VALUE_RE.finditer(names))
+        or any(_entropy(blob[0]) >= _BASE64_MIN_ENTROPY for blob in _BASE64_BLOB_RE.finditer(text))
+        or any(_is_unlabelled(names, blob.start()) for blob in _HEX_BLOB_RE.finditer(text))
+    )
+
+
+def clip_query(text: str, max_chars: int) -> str:
+    """The recall's search text for a turn: unchanged up to ``max_chars``, else its beginning (~70 %)
+    and its end, cut at a space or a line break where one is near. When ctx raises the whole turn to the
+    level ``credentials``, a line in the gap has it raise the excerpt as well. ``max_chars`` caps the
+    result, ``0`` = never clip."""
+    text = (text or "").strip()
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    gap = _RAISED_GAP if _is_raised(text) else _QUERY_GAP
+    room = max_chars - len(gap)
+    if room < 2:  # no place for both ends
+        return text[:max_chars]
+    head_len = room * 5 // 7
+    tail_len = room - head_len
+    head, tail = text[:head_len], text[-tail_len:]
+    cut = max(head.rfind(" "), head.rfind("\n"))
+    if cut > head_len * 0.6:
+        head = head[:cut]
+    starts = [i for i in (tail.find(" "), tail.find("\n")) if i >= 0]
+    if starts and min(starts) < tail_len * 0.4:
+        tail = tail[min(starts) :]
+    return f"{head.rstrip()}{gap}{tail.lstrip()}"
 
 
 # ---------------------------------------------------------------------------

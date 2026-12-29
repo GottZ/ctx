@@ -31,6 +31,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/jsonl"
 	"github.com/GottZ/ctx/internal/safepath"
 )
@@ -43,11 +44,13 @@ var ErrJudgeIncomplete = errors.New("judgement run incomplete")
 // ------------------------------------------------------------------- seam.
 
 // JudgeCandidate is one candidate put before a judge: the same three fields the
-// blind template shows a human, and nothing else.
+// blind template shows a human, and the level the backend is held to, which no
+// prompt shows.
 type JudgeCandidate struct {
 	BlockID string
 	Title   string
 	Excerpt string
+	Level   backends.Sensitivity
 }
 
 // Judge is the verdict source of a run. Two methods, because a judge that
@@ -100,7 +103,7 @@ func (j *ChatJudge) Provenance() Generator { return j.gen }
 // that emits a leading space or newline would otherwise return an empty string
 // and turn every cell into an error.
 func (j *ChatJudge) Judge(ctx context.Context, query string, c JudgeCandidate) (bool, error) {
-	ans, err := j.client.Ask(ctx, judgeSystemPrompt,
+	ans, err := j.client.Ask(ctx, c.Level, judgeSystemPrompt,
 		fmt.Sprintf(judgeUserTemplate, query, c.Title, c.Excerpt), 4, 0)
 	if err != nil {
 		return false, err
@@ -134,6 +137,10 @@ type JudgeCell struct {
 	// Control marks a cell of the mandatory calibration sample. It is set from
 	// the SEPARATE key file, never from the template — the template stays blind.
 	Control bool
+	// Level is the highest effective level of the question and the block
+	// (Levels.Of), set by the caller of RunJudge: the template does not carry
+	// it. Unset it counts as credentials.
+	Level backends.Sensitivity
 	// Stratum, Weight and CoreQuery are the C3-4a draw facts (design/05a
 	// §C3-2-D05-8 a). Like Control they come from a key file and never from the
 	// template: a stratum name IS the machine verdict (S1/S2 mean "relevant"),
@@ -271,13 +278,22 @@ type JudgeStats struct {
 //
 // The provenance gate runs FIRST, before the journal is even created: an
 // external endpoint must abort before block excerpts leave the machine, and a
-// check placed after the first call would be a report, not a gate (§5 B6).
+// check placed after the first call would be a report, not a gate (§5 B6). So
+// does the trust gate: one cell above what the backend may receive ends the
+// run before the first (ErrAboveTrust).
 func RunJudge(ctx context.Context, j Judge, cells []JudgeCell, journalPath string) (JudgeStats, error) {
 	st := JudgeStats{Cells: len(cells)}
 	g := j.Provenance()
 	if err := RequireOnPrem(Backend{
 		Name: g.Backend, BaseURL: g.Endpoint, Locality: g.Locality, Trust: g.Trust,
 	}); err != nil {
+		return st, err
+	}
+	levels := make([]backends.Sensitivity, len(cells))
+	for i := range cells {
+		levels[i] = cells[i].Level
+	}
+	if err := admit(backends.Trust(g.Trust), levels...); err != nil {
 		return st, err
 	}
 	done, err := ReadJudgeJournal(journalPath)
@@ -300,7 +316,7 @@ func RunJudge(ctx context.Context, j Judge, cells []JudgeCell, journalPath strin
 			st.Resumed++
 			continue
 		}
-		rel, jerr := j.Judge(ctx, c.Query, JudgeCandidate{BlockID: c.BlockID, Title: c.Title, Excerpt: c.Excerpt})
+		rel, jerr := j.Judge(ctx, c.Query, JudgeCandidate{BlockID: c.BlockID, Title: c.Title, Excerpt: c.Excerpt, Level: c.Level})
 		if jerr != nil {
 			return st, fmt.Errorf("cell %s: %w", c.cellKey(), jerr)
 		}

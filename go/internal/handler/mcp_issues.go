@@ -29,6 +29,7 @@
 package handler
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -222,8 +223,12 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 	// Issue #547: a write that lost to concurrent writes (a deadlock of the
 	// comment's sequence lock and its issue row) is the retryable
 	// write_conflict, as on the REST issue writes.
-	if rej := writeConflictReject(err); rej != nil {
+	if rej := cmp.Or(writeConflictReject(err), issueMilestoneReject(err)); rej != nil {
 		return errResultReject(rej)
+	}
+	var bound *store.BlockBoundError
+	if errors.As(err, &bound) { // tags or metadata over the block's bound (issue #569)
+		return classSizeCap.errResult(bound.Error())
 	}
 	switch {
 	case errors.Is(err, errIssueRegistryUnavailable):
@@ -239,6 +244,8 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 		return errResult("comment requires an issue_id")
 	case errors.Is(err, store.ErrIssueBody):
 		return errResult("body exceeds 50 KB cap")
+	case errors.Is(err, store.ErrIssueTitle):
+		return errResult(issueTitleCapMsg)
 	case errors.Is(err, store.ErrTagOverCap):
 		return errResult(tagOverCapMsg)
 	case errors.Is(err, store.ErrReservedMetadata):
@@ -251,7 +258,7 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 		return errResult(err.Error()) // 422-equivalent: policy-validated transition
 	default:
 		noteToolStatement(ctx, err)
-		slog.Error("mcp "+tool+" error", "error", err, "write_outcome", statementOutcome(err))
+		logRequestError(ctx, "mcp "+tool+" error", "error", err, "write_outcome", statementOutcome(err))
 		return errResult("issue write failed")
 	}
 }

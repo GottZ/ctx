@@ -47,7 +47,8 @@ import (
 )
 
 // aeTap is a server in front of a listEmbedServer's handler that keeps the
-// bodies it received and sent, in order.
+// bodies it received and sent, in order, but for the text of a migration's
+// space reference: it carries no block's content and gets no row.
 type aeTap struct {
 	srv            *httptest.Server
 	mu             sync.Mutex
@@ -68,9 +69,11 @@ func (a *aeTap) wrap(h http.Handler) http.Handler {
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
-		a.mu.Lock()
-		a.received, a.sent = append(a.received, raw), append(a.sent, rec.Body.Bytes())
-		a.mu.Unlock()
+		if !asksReference(string(raw)) {
+			a.mu.Lock()
+			a.received, a.sent = append(a.received, raw), append(a.sent, rec.Body.Bytes())
+			a.mu.Unlock()
+		}
 		for k, vs := range rec.Header() {
 			w.Header()[k] = vs
 		}
@@ -350,7 +353,7 @@ func TestArchivePipelineEmbedMigrate(t *testing.T) {
 		bpool := backends.NewPool(nil, nil)
 		bpool.SeedSnapshotForTest([]backends.Backend{row})
 		router := backfillRouter(bpool, slotDispatcher(t, map[string]int{tap.srv.URL: 4}))
-		if _, err := s.embedOn(ctx, router, row, ids[0], "shared", backends.SensInternal, "blk-000\n\ncontent 0 of the block"); err != nil {
+		if _, err := s.embedOn(ctx, router, row, ids[:1], []string{"shared"}, backends.SensInternal, "blk-000\n\ncontent 0 of the block"); err != nil {
 			t.Fatalf("embedOn: %v", err)
 		}
 		aeSettle(t, pool, rec)
@@ -460,7 +463,8 @@ func TestArchiveEmbedSitesAskTheArchiveFirst(t *testing.T) {
 		return spy.take(), before, rec.Stats()
 	}
 	// migrate seeds three migratable blocks and runs one round: a list of
-	// three on four slots.
+	// three on four slots. The check of the row, whose reference names no block
+	// and no scope, has a cycle of its own before it.
 	migrate := func(t *testing.T) ([]*callarchive.Call, record.Stats, record.Stats) {
 		t.Helper()
 		for range 3 {
@@ -470,8 +474,14 @@ func TestArchiveEmbedSitesAskTheArchiveFirst(t *testing.T) {
 		srv := newListEmbedServer(t, nil)
 		bpool := backends.NewPool(nil, nil)
 		bpool.SeedSnapshotForTest([]backends.Backend{embedNextPoolRow("embed-a", srv.srv.URL, 100)})
+		router := backfillRouter(bpool, slotDispatcher(t, map[string]int{srv.srv.URL: 4}))
+		if err := s.runEmbedMigrationCycle(ctx, router, migCfg(0, 0)); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		aeSettle(t, pool, rec)
+		spy.take()
 		before := rec.Stats()
-		if err := s.runEmbedMigrationCycle(ctx, backfillRouter(bpool, slotDispatcher(t, map[string]int{srv.srv.URL: 4})), migCfg(3, 0)); err != nil {
+		if err := s.runEmbedMigrationCycle(ctx, router, migCfg(3, 0)); err != nil {
 			t.Fatalf("cycle: %v", err)
 		}
 		aeSettle(t, pool, rec)
@@ -528,11 +538,13 @@ func TestArchiveEmbedSitesAskTheArchiveFirst(t *testing.T) {
 }
 
 // TestArchiveMigrationSpaceCheckNamesTheAnchorsScope (#748, B2 of the
-// review): the space check of a row that moved (checkMigrationRowOnAnchor,
-// embedOn) embeds a block the migration stored from another configuration,
-// and its row names that block's scope — here a scope of a second tenant,
-// the only one that records: a row named under any other scope (the
-// default tenant's shared) would be refused, or name the wrong tenant.
+// review): the space check of a row that moved (checkMigrationRow, embedOn)
+// embeds a block the migration stored from another configuration, and its row
+// names that block's scope — here a scope of a second tenant, the only one
+// that records: a row named under any other scope (the default tenant's
+// shared) would be refused, or name the wrong tenant. The text of the space
+// reference carries no block's content: its call names no scope and gets
+// neither a call context nor a row.
 func TestArchiveMigrationSpaceCheckNamesTheAnchorsScope(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
@@ -542,7 +554,7 @@ func TestArchiveMigrationSpaceCheckNamesTheAnchorsScope(t *testing.T) {
 	only := arcEVPolicy("embed-migrate", backends.SensCredentials, second)
 	pol.Store(&only)
 	rec, spy := aeSpyRecorder(t, pool, &pol)
-	seedMigrationRow(t, pool, "running")
+	seedReference(t, pool, seedMigrationRow(t, pool, "running"), spaceVec(1))
 	seedMigrationModels(t, pool)
 	vec := make([]float32, embed.TargetDims)
 	for i := range vec {
@@ -574,7 +586,7 @@ func TestArchiveMigrationSpaceCheckNamesTheAnchorsScope(t *testing.T) {
 		}
 		aeSettle(t, pool, rec)
 	}
-	a, moved := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+	a, moved := newSpaceServer(t, 1), newSpaceServer(t, 1)
 	cycle(router(embedNextPoolRow("embed-a", a.url, 100)))
 	if got := countNextEmbedded(t, pool); got != 2 {
 		t.Fatalf("premise: stored after the first cycle = %d, want 2", got)
@@ -594,20 +606,19 @@ func TestArchiveMigrationSpaceCheckNamesTheAnchorsScope(t *testing.T) {
 	rs.Close()
 	spy.take()
 	stored := len(aeRows(t, pool, "embed-migrate"))
-	// The same row at another address: its first block waits for the
-	// row's check, the next cycle checks it on a block the migration
-	// stored from the old address, then the row stores.
-	r := router(embedNextPoolRow("embed-a", moved.url, 100))
-	cycle(r)
-	cycle(r)
+	// The same row at another address: the cycle checks it on the reference
+	// and on a block the migration stored from the old address, then the row
+	// stores.
+	cycle(router(embedNextPoolRow("embed-a", moved.url, 100)))
 	if got := countNextEmbedded(t, pool); got != 4 {
 		t.Fatalf("premise: stored after the moved row's check = %d, want 4", got)
 	}
 	attempts := spy.take()
-	checked := 0
+	checked, reference := 0, 0
 	for i, c := range attempts {
-		if c == nil {
-			t.Fatalf("attempt %d without a call context", i)
+		if c == nil { // no scope: nothing the archive could file the call under
+			reference++
+			continue
 		}
 		if len(c.BlockIDs) == 1 && anchors[c.BlockIDs[0]] {
 			checked++ // the space check: a block stored in the first cycle
@@ -616,12 +627,12 @@ func TestArchiveMigrationSpaceCheckNamesTheAnchorsScope(t *testing.T) {
 			t.Errorf("attempt %d over blocks %v names scopes %v, want the blocks' scope %s", i, c.BlockIDs, c.Scopes, scope)
 		}
 	}
-	if checked == 0 {
-		t.Fatal("premise: no space check embedded a block the first cycle stored")
+	if checked != 1 || reference != 1 {
+		t.Fatalf("premise: the check embedded %d blocks the first cycle stored and the reference %d times, want 1 and 1", checked, reference)
 	}
 	rows := aeRows(t, pool, "embed-migrate")[stored:]
-	if len(rows) != len(attempts) {
-		t.Fatalf("%d rows for %d wire calls, want one each (a row under another scope is refused: its tenant does not record)", len(rows), len(attempts))
+	if len(rows) != len(attempts)-reference {
+		t.Fatalf("%d rows for %d wire calls over blocks, want one each (a row under another scope is refused: its tenant does not record)", len(rows), len(attempts)-reference)
 	}
 	for i, row := range rows {
 		if !slices.Equal(row.scopes, []string{scope}) {

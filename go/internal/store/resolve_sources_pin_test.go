@@ -35,8 +35,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -45,6 +45,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // productionGoFiles returns every non-test .go file under the module root,
@@ -55,12 +56,12 @@ func productionGoFiles(t *testing.T) (root string, files []string) {
 	if err != nil {
 		t.Fatalf("resolve module root: %v", err)
 	}
-	err = filepath.Walk(root, func(path string, info os.FileInfo, werr error) error {
+	err = testtree.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		if info.IsDir() {
-			base := info.Name()
+		if d.IsDir() {
+			base := d.Name()
 			if base == "vendor" || base == ".git" || strings.HasPrefix(base, ".gocache") || strings.HasPrefix(base, ".gotmp") {
 				return filepath.SkipDir
 			}

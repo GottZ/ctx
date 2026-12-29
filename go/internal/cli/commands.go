@@ -313,7 +313,7 @@ func saveCmd(getClient func() (*Client, error)) *cobra.Command {
 func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	var lines bool
 	cmd := &cobra.Command{
-		Use:     "search [category] [query:text] [tags:a,b] [tags_all:a,b] [types:a,b] [cluster:handle] [limit:N] [compact:false]",
+		Use:     "search [category] [query:text] [title:text] [tags:a,b] [tags_all:a,b] [types:a,b] [root_session:id] [cluster:handle] [limit:N] [compact:false]",
 		Aliases: []string{"browse", "b"},
 		Short:   "Compact search (no LLM)",
 		Long: "Search the context store with compact results. Key-value args for filtering.\n\n" +
@@ -322,16 +322,24 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			"the ego annotation), never an internal id. The facet is server-gated\n" +
 			"(cluster.facet_enabled); while it is off the argument is ignored, so the\n" +
 			"answer is an ordinary unfiltered search.\n\n" +
+			"title:<text> answers only the blocks with exactly this title, of whatever\n" +
+			"type; several when more than one category or scope holds it, newest first.\n\n" +
 			"tags:<a,b> keeps the blocks that carry at least one of these tags,\n" +
 			"tags_all:<a,b> the blocks that carry all of them; both given, both apply.\n\n" +
 			"types:<a,b> restricts the result to these block types. With the server's\n" +
 			"search.leave_out_never_ranked on, a search with query: and without types:\n" +
 			"leaves out the types query never ranks (checkpoint, system-meta, the\n" +
-			"derived layers); name them here to search them by text.",
+			"derived layers); name them here to search them by text. A note on stderr\n" +
+			"then says which types were not searched.\n\n" +
+			"root_session:<id> with types:checkpoint keeps the checkpoint blocks of one\n" +
+			"saved conversation: with query: the passages that match, without it all of\n" +
+			"them, newest first. The id is root_session_id in the metadata of its head.",
 		Example: `  ctx search learnings query:prompt
   ctx search decisions query:guard tags:security limit:5
   ctx search tags_all:acme,invoice
-  ctx search index query:topic-map types:system-meta
+  ctx search decisions "title:Guard thresholds are per type"
+  ctx search "query:compaction checkpoint head" types:checkpoint
+  ctx search "query:rate limit" types:checkpoint root_session:20261201_101500_ab12cd
   ctx search cluster:019c9629-0000-7000-9000-00000000a001
   ctx search learnings query:prompt --lines | cut -f1`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -349,6 +357,23 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 				switch {
 				case strings.HasPrefix(arg, "query:"):
 					body["query"] = strings.TrimPrefix(arg, "query:")
+				case strings.HasPrefix(arg, "title:"):
+					// #343: the exact title, POST /api/search's title.
+					// An empty one is no filter to the server, and a script
+					// whose variable was empty would get the newest block.
+					title := strings.TrimPrefix(arg, "title:")
+					if title == "" {
+						return errors.New("title: needs the exact title of a block")
+					}
+					body["title"] = title
+				case strings.HasPrefix(arg, "root_session:"):
+					// #343: POST /api/search's root_session; an empty one is no
+					// filter to the server, as an empty title.
+					root := strings.TrimPrefix(arg, "root_session:")
+					if root == "" {
+						return errors.New("root_session: needs the root session id of a saved conversation")
+					}
+					body["root_session"] = root
 				case strings.HasPrefix(arg, "tags:"):
 					body["tags"] = strings.Split(strings.TrimPrefix(arg, "tags:"), ",")
 				case strings.HasPrefix(arg, "tags_all:"):
@@ -378,15 +403,48 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if lines {
-				return printSearchLines(resp)
+			if err := checkFiltersApplied(body, resp); err != nil {
+				return err
 			}
-			PrintJSON(resp)
-			return checkEnvelope(resp, envelopeRequired)
+			if lines {
+				err = printSearchLines(resp)
+			} else {
+				PrintJSON(resp)
+				err = checkEnvelope(resp, envelopeRequired)
+			}
+			if err == nil {
+				noteTypesLeftOut(resp, lines)
+			}
+			return err
 		},
 	}
 	cmd.Flags().BoolVar(&lines, "lines", false, "print one hit per line: id, category, title (tab-separated)")
 	return cmd
+}
+
+// checkFiltersApplied refuses the answer of a server that does not know the
+// `title` or the `root_session` filter (#343). Such a server drops the key and
+// answers what the other filters keep: a script would take the first block of
+// that for the one it named, and a passage of another conversation for one of
+// its own. A server that applied the filter echoes it in filters.
+func checkFiltersApplied(body map[string]any, resp []byte) error {
+	var answer struct {
+		Success bool           `json:"success"`
+		Filters map[string]any `json:"filters"`
+	}
+	_ = json.Unmarshal(resp, &answer) // a body that is no answer stays success false
+	if !answer.Success {
+		return nil // a failure the caller reports as it always did
+	}
+	for _, name := range []string{"title", "root_session"} {
+		if _, sent := body[name]; !sent {
+			continue
+		}
+		if applied, _ := answer.Filters[name].(string); applied == "" {
+			return fmt.Errorf("the server did not apply %s: (it is older than this ctx); its answer is not filtered by it", name)
+		}
+	}
+	return nil
 }
 
 // printSearchLines is the --lines answer of `ctx search` (#408): one hit per
@@ -418,6 +476,35 @@ func printSearchLines(resp []byte) error {
 		}
 	}
 	return nil
+}
+
+// noteTypesLeftOut says on stderr which types a text search did not look at
+// (filters.types_left_out, #342) and how to search them, below the answer.
+//
+// stdout stays the answer alone. Where stdout and stderr are one stream (`2>&1`)
+// the note would land in what a reader parses, so it stays away there: from the
+// JSON always, which names the types itself, and from hits of --lines in a pipe
+// (`| cut -f1`). It does stand below the hits in a file, since that is how an
+// agent's shell hands both streams to its model, and the lines name the types
+// nowhere else. Without a hit --lines always said it (v5.103.85).
+func noteTypesLeftOut(resp []byte, lines bool) {
+	var answer struct {
+		Results []json.RawMessage `json:"results"`
+		Filters struct {
+			TypesLeftOut []string `json:"types_left_out"`
+		} `json:"filters"`
+	}
+	if err := json.Unmarshal(resp, &answer); err != nil || len(answer.Filters.TypesLeftOut) == 0 {
+		return
+	}
+	lead := ""
+	if len(answer.Results) == 0 {
+		lead = "no hit; "
+	}
+	if shared, pipe := stderrIsStdout(); shared && (!lines || (pipe && lead == "")) {
+		return
+	}
+	Errorf("%snot searched: the types %s (name one with types:<a,b>)", lead, strings.Join(answer.Filters.TypesLeftOut, ", "))
 }
 
 // ── stats ────────────────────────────────────────────────────────────.
@@ -940,9 +1027,11 @@ func manageCmd(getClient func() (*Client, error)) *cobra.Command {
 			// The same call `ctx api POST /api/manage` makes — Post(endpoint) and
 			// Do(method, "/api/"+endpoint) build the identical URL, headers and
 			// body, so the two spellings are one request on the wire (E03-10 B).
-			// Only the client budget of a purge differs (purgeCallBudget).
+			// Only the client budget of a purge, of an embed-migration-abort,
+			// which may clear vectors for minutes, and of a forge-stamp-reset,
+			// which writes every mapping of a project, differs (purgeCallBudget).
 			get := getClient
-			if args[0] == "purge" {
+			if args[0] == "purge" || args[0] == "embed-migration-abort" || args[0] == "forge-stamp-reset" {
 				get = func() (*Client, error) {
 					c, err := getClient()
 					if err != nil {

@@ -61,6 +61,14 @@ type SelectorPolicy struct {
 	GreyMax        int           // grey-zone ceiling (pg_stats estimate, W02-4)
 	GreyScanTuples int           // hnsw.max_scan_tuples in the grey case (clamp §5.4)
 	StatsTTL       time.Duration // pg_stats snapshot age (W02-4)
+
+	// EfSearch is the hnsw.ef_search of the ann arm (query.ef_search, issue
+	// #694), whether Enabled or not: every ctx_rrf statement in ann mode runs
+	// with it set for its transaction only (queryRRFAtDepth). 0 sets nothing —
+	// the statement runs at the value its connection has. The exact arm reads
+	// no index and gets none. Not clamped: config refuses a value pgvector
+	// does not take (V80).
+	EfSearch int
 }
 
 // SelectorDecision is the logged decision — the correlation input for Achse 01.

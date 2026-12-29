@@ -35,6 +35,7 @@ func manageTableDispatch(t *testing.T, ar *auth.AuthResult, actions map[string]m
 	}
 
 	h := NewManageHandler(nil, nil, nil, nil, nil, nil, nil, nil)
+	h.ownsHome = homedInItsTenant
 	req := httptest.NewRequest(http.MethodPost, "/api/manage", bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(context.WithValue(req.Context(), authResultKey, ar))
@@ -277,6 +278,41 @@ func TestManageTable_TierIsEnforced(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestManageTable_HomeIsAsked: the dispatcher asks administersHome before every
+// writing action of a tenant admin whose row does not say that it stays in the
+// key's own tenant, so a row without the mark is the closed one. An action every
+// key or only a server-admin runs, and one that reads, is not asked.
+func TestManageTable_HomeIsAsked(t *testing.T) {
+	owner := tenantAdminAR(auth.RoleOwner)
+	for _, c := range []struct {
+		name  string
+		row   manageAction
+		ar    *auth.AuthResult
+		asked bool
+	}{
+		{"tenant-admin", manageAction{tier: tierTenantAdmin}, owner, true},
+		{"self-service", manageAction{tier: tierSelfService}, adminAR(), true},
+		{"tenant-admin that reads", manageAction{tier: tierTenantAdmin, reads: true}, owner, false},
+		{"tenant-admin in its own tenant", manageAction{tier: tierTenantAdmin, ownTenant: true}, owner, false},
+		{"server-admin", manageAction{tier: tierServerAdmin}, adminAR(), false},
+		{"open", manageAction{tier: tierOpen}, owner, false},
+	} {
+		asked, ran := false, false
+		c.row.handle = func(*ManageHandler, http.ResponseWriter, *http.Request, *auth.AuthResult, manageRequest) { ran = true }
+		h := NewManageHandler(nil, nil, nil, nil, nil, nil, nil, nil)
+		h.ownsHome = func(w http.ResponseWriter, _ *http.Request) bool {
+			asked = true
+			w.WriteHeader(http.StatusForbidden)
+			return false
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"probe"}`))
+		h.handleManage(httptest.NewRecorder(), req.WithContext(context.WithValue(req.Context(), authResultKey, c.ar)), map[string]manageAction{"probe": c.row})
+		if asked != c.asked || ran == asked {
+			t.Errorf("%s: asked %t and ran %t, want asked %t and the handler run only when it was not refused", c.name, asked, ran, c.asked)
+		}
 	}
 }
 

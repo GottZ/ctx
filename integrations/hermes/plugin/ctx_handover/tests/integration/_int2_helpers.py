@@ -147,7 +147,8 @@ def withhold_like_core(db, sid: str, row_id: int, typed: str, block_message: str
     from ctx_handover.tests.fakes.hoststore import agent_store_attrs, as_test_db
 
     db = as_test_db(db)
-    agent = SimpleNamespace(**agent_store_attrs(db), session_id=sid)
+    # v1.1.0 looks for the turn's message uid (a row merged from several messages); an ordinary turn has none here
+    agent = SimpleNamespace(**agent_store_attrs(db), session_id=sid, _current_turn_message_uid=None)
     turn_user_msg = {"role": "user", "content": typed, "_row_id": row_id, "_submit_row_session_id": sid}
     turn_context._withhold_blocked_prompt(agent, turn_user_msg, typed)
     db.append_message(sid, "assistant", content=block_message)

@@ -19,17 +19,13 @@ import (
 // (same_weights), which only create and confirm carry, and it says nothing
 // about the vectors a row stored before it was probed. What binds every
 // stored vector to one space is the space itself: a row may supply the
-// migration's vectors once it embeds a block the migration already stored
-// (an anchor) like the stored vector — the document under to_model's
-// document prefix, as the arm embeds it — at a cosine from
-// backends.EmbedEquivalenceThreshold on. A row that answers to_model's name
-// with another model, another quantization beyond that threshold or another
-// prefix fails it; the arm then pauses, and the confirm refuses.
-
-// AnchorWindow is how many of the oldest blocks the anchor lookups read
-// before they look at the whole table: the arm migrates the oldest blocks
-// first, so the stored vectors of a running migration lie among them.
-const AnchorWindow = 20000
+// migration's vectors once it lands on the migration's space reference
+// (reference.go) and embeds a block the migration already stored (an anchor)
+// like the stored vector — the document under to_model's document prefix, as
+// the arm embeds it — at a cosine from backends.EmbedEquivalenceThreshold on.
+// A row that answers to_model's name with another model, another quantization
+// beyond that threshold or another prefix fails it; the arm then pauses, and
+// the confirm refuses.
 
 // The lookups read their candidates (id, sensitivity, scope — no text) in
 // pages, oldest first: candidatePage at first, each further page
@@ -51,16 +47,12 @@ const (
 // otherwise fail every check on a long one (harrier wave 1c review).
 const anchorMaxBytes = 8192
 
-// trustedSensitivities are the sensitivities every row of rows admits before
-// a scope floor (a floor only raises them).
-func trustedSensitivities(rows ...*backends.Backend) []string {
+// trustedSensitivities are the sensitivities row b admits before a scope floor
+// (a floor only raises them).
+func trustedSensitivities(b *backends.Backend) []string {
 	var out []string
 	for _, s := range backends.SensitivityLevels {
-		ok := true
-		for _, b := range rows {
-			ok = ok && b.Trust.Allows(s)
-		}
-		if ok {
+		if b.Trust.Allows(s) {
 			out = append(out, string(s))
 		}
 	}
@@ -81,14 +73,13 @@ type Anchor struct {
 	Vec  []float32
 }
 
-// anchorWindowWhere picks stored vectors of $1 among the AnchorWindow oldest
-// blocks; anchorWholeWhere among all, oldest first (it stops at the first
-// ones, so it is cheap while anchors exist — whole is for a caller that knows
-// they do: the migration counted a stored vector, or it is verified).
+// anchorFrom picks stored vectors of $1 among all blocks, oldest first: the
+// lookup stops at the first ones, and where none is stored it reads the table
+// once per configuration. A lookup that kept to the oldest blocks saved a quarter
+// of that at 200 000 blocks and missed every stored block behind its bound (issue
+// #536).
 var (
-	anchorWindowFrom = `(SELECT id FROM context_blocks ORDER BY created_at LIMIT ` + strconv.Itoa(AnchorWindow) + `) w JOIN context_blocks b ON b.id = w.id
-		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
-	anchorWholeFrom = `context_blocks b
+	anchorFrom = `context_blocks b
 		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
 	// anchorFit keeps a candidate to the sensitivities the trust admits ($3)
 	// and to a text the checks can send (anchorMaxBytes).
@@ -155,31 +146,11 @@ func admittedOnPage(ctx context.Context, q Querier, stmt string, args []any,
 	return "", read, nil
 }
 
-// AnchorsExist reports whether the migration stored a vector of toModel —
-// in the window, and with whole in the whole table. It reads no vector (a
-// NULL test reads no TOAST).
-func AnchorsExist(ctx context.Context, q Querier, toModel string, whole bool) (bool, error) {
-	var ok bool
-	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+anchorWindowFrom+`)`, toModel).Scan(&ok); err != nil {
-		return false, fmt.Errorf("embedmigration: anchors: %w", err)
-	}
-	if ok || !whole {
-		return ok, nil
-	}
-	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+anchorWholeFrom+`)`, toModel).Scan(&ok); err != nil {
-		return false, fmt.Errorf("embedmigration: anchors: %w", err)
-	}
-	return ok, nil
-}
-
 // FindAnchor returns the oldest stored block of toModel whose block row b may
 // see — b's trust admits the block's sensitivity after floor (the scope's
 // sensitivity floor the arm applies when it sends the block): the space check
-// sends a block's text only where the arm would send it. Blocks in exclude
-// (the row's own stores before its check: a row is never its own anchor) are
-// left out. It looks at the window first, with whole at the whole table when
-// the window has none the row admits; it reads the text and the vector of
-// that one block only. nil when there is none.
+// sends a block's text only where the arm would send it. It reads the text and
+// the vector of that one block only. nil when there is none.
 //
 // The text is judged by the read that supplies it (review of #644): that
 // read takes the block's sensitivity and scope with its text and vector and
@@ -188,19 +159,14 @@ func AnchorsExist(ctx context.Context, q Querier, toModel string, whole bool) (b
 // that changed so — or lost its vector — between the lookup and the read is
 // passed over, and the lookup runs again; anchorRereads such blocks in a row
 // are an error (the check is not made this time).
-func FindAnchor(ctx context.Context, q Querier, toModel string, whole bool, b *backends.Backend,
-	floor func(backends.Sensitivity, string) backends.Sensitivity, exclude []string) (*Anchor, error) {
-	skip := append([]string{}, exclude...)
-	notOwn := ` AND NOT (b.id::text = ANY($2))` + anchorFit
+func FindAnchor(ctx context.Context, q Querier, toModel string, b *backends.Backend,
+	floor func(backends.Sensitivity, string) backends.Sensitivity) (*Anchor, error) {
+	skip := []string{}
+	notSkipped := ` AND NOT (b.id::text = ANY($2))` + anchorFit
 	for range anchorRereads {
-		id, err := admittedAnchor(ctx, q, anchorWindowFrom+notOwn, toModel, skip, b, floor)
-		if err != nil || (id == "" && !whole) {
+		id, err := admittedAnchor(ctx, q, anchorFrom+notSkipped, toModel, skip, b, floor)
+		if err != nil || id == "" {
 			return nil, err
-		}
-		if id == "" {
-			if id, err = admittedAnchor(ctx, q, anchorWholeFrom+notOwn, toModel, skip, b, floor); err != nil || id == "" {
-				return nil, err
-			}
 		}
 		a, err := readAnchor(ctx, q, id, toModel, b, floor)
 		if err != nil || a != nil {
@@ -256,82 +222,6 @@ func admittedAnchor(ctx context.Context, q Querier, from, toModel string, exclud
 		return "", fmt.Errorf("embedmigration: anchors: %w", err)
 	}
 	return id, nil
-}
-
-// SharedBlock is a live block two rows may both see, with what the arm
-// embeds of it.
-type SharedBlock struct {
-	BlockID  string
-	Scope    string // the block's scope, read with its text
-	Required backends.Sensitivity
-	Text     string
-}
-
-// FindSharedBlock returns the oldest live block with a vector that both a
-// and b may see (each one's trust admits its sensitivity after floor) and
-// whose text the checks can send — the block two rows embed to compare their
-// spaces when no stored block of another configuration is one the row to
-// check may see. It looks at the AnchorWindow oldest blocks first, then at
-// the whole table; nil when there is none. Its candidates carry no text; the
-// text is read with the sensitivity and scope it is judged by, as
-// FindAnchor's.
-func FindSharedBlock(ctx context.Context, q Querier, a, b *backends.Backend,
-	floor func(backends.Sensitivity, string) backends.Sensitivity) (*SharedBlock, error) {
-	both := func(s backends.Sensitivity) bool { return a.Trust.Allows(s) && b.Trust.Allows(s) }
-	where := ` WHERE b.embedding IS NOT NULL AND NOT b.is_archived AND b.sensitivity = ANY($1)
-		   AND NOT (b.id::text = ANY($2)) AND octet_length(b.title) + octet_length(b.content) <= ` + strconv.Itoa(anchorMaxBytes)
-	skip := []string{}
-	for range anchorRereads {
-		var id string
-		for _, from := range []string{
-			`(SELECT id FROM context_blocks ORDER BY created_at LIMIT ` + strconv.Itoa(AnchorWindow) + `) w JOIN context_blocks b ON b.id = w.id`,
-			`context_blocks b`,
-		} {
-			var err error
-			if id, err = firstAdmitted(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope, b.created_at FROM `+from+where,
-				[]any{trustedSensitivities(a, b), skip}, floor, both); err != nil {
-				return nil, fmt.Errorf("embedmigration: shared block: %w", err)
-			}
-			if id != "" {
-				break
-			}
-		}
-		if id == "" {
-			return nil, nil
-		}
-		blk, err := readSharedBlock(ctx, q, id, floor, both)
-		if err != nil || blk != nil {
-			return blk, err
-		}
-		skip = append(skip, id)
-	}
-	return nil, fmt.Errorf("embedmigration: shared block: %d blocks changed between their lookup and the read of their text — the check is made at the next look", anchorRereads)
-}
-
-// readSharedBlock reads block id's text with the sensitivity and scope it is
-// judged by, in one statement; nil when the block lost its vector, its text
-// grew past anchorMaxBytes (issue #650: an edit keeps the serving vector
-// while the indexes stand) or both no longer admit it after floor.
-func readSharedBlock(ctx context.Context, q Querier, id string,
-	floor func(backends.Sensitivity, string) backends.Sensitivity, both func(backends.Sensitivity) bool) (*SharedBlock, error) {
-	var sens, scope, title, content string
-	err := q.QueryRow(ctx,
-		`SELECT sensitivity, scope, title, content FROM context_blocks WHERE id = $1::uuid AND embedding IS NOT NULL AND NOT is_archived`+textFits, id,
-	).Scan(&sens, &scope, &title, &content)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("embedmigration: shared block %s: %w", id, err)
-	}
-	s := backends.Sensitivity(sens)
-	if floor != nil {
-		s = floor(s, scope)
-	}
-	if !both(s) {
-		return nil, nil
-	}
-	return &SharedBlock{BlockID: id, Scope: scope, Required: s, Text: title + "\n\n" + content}, nil
 }
 
 // SpaceCosine is the cosine between a row's vector of an anchor's text and

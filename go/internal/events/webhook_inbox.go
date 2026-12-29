@@ -40,7 +40,7 @@ const (
 // forge.SyncManager.StartSync in server.go, status discarded). A benign refusal
 // (already running / concurrency-saturated) is returned as an error and logged,
 // NOT fatal — the delivery is a non-authoritative trigger already marked done;
-// the next delivery or the periodic sync re-drives it, and syncs are idempotent.
+// the next delivery or a sync somebody starts re-drives it, and syncs are idempotent.
 type WebhookSyncTrigger func(ctx context.Context, project store.ProjectRow) error
 
 // SetWebhookSyncTrigger installs the inbox→sync callback. Unlike SetProjectHub/

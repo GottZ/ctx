@@ -8,6 +8,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/httpx"
 )
 
 // MT T37 (04-W5): per-tenant backend admin. These probes pin the handler-level
@@ -157,6 +158,48 @@ func TestBackendListHidesUnwritableKeyRefs(t *testing.T) {
 	sa := refs(serverAdminScopedAR())
 	if sa["shared-cloud"] != "operator-key" || sa["tenant-a-cloud"] != "tenant-a-key" {
 		t.Errorf("server-admin list must carry every ref: %v", sa)
+	}
+}
+
+// keylessPool holds a _global row and a row of tenant that were both refused
+// for want of the key their api_key_ref names.
+func keylessPool(tenant string) *backends.Pool {
+	bp := backends.NewPool(nil, nil)
+	bp.SeedSnapshotForTest([]backends.Backend{
+		{ID: "g1", Name: "shared-cloud", Scope: backends.GlobalScope, APIKeyRef: "operator-key", Trust: backends.TrustFull, Roles: []string{backends.RoleChat}, Enabled: true},
+		{ID: "a1", Name: "own-cloud", Scope: tenant, APIKeyRef: "own-key", Trust: backends.TrustFull, Roles: []string{backends.RoleChat}, Enabled: true},
+	})
+	for _, b := range bp.Snapshot() {
+		bp.ReportFailure(b.ID, b.Classify(&httpx.StatusError{Code: http.StatusUnauthorized}), 0)
+	}
+	return bp
+}
+
+// TestBackendListKeepsKeyStateToTheOwner (review of #807): that the
+// api_key_ref of a _global row did not resolve is the operator's to know. A
+// tenant-admin reads the refusal as auth, as that of a key the backend
+// refuses; on its own row it reads key_unresolved, and a server-admin on both.
+func TestBackendListKeepsKeyStateToTheOwner(t *testing.T) {
+	bp := keylessPool("tenant-a")
+	errorsOf := func(ar *auth.AuthResult) map[string]any {
+		t.Helper()
+		var resp struct {
+			Backends []map[string]any `json:"backends"`
+		}
+		if err := json.Unmarshal(manageReqWithPool(t, ar, bp, map[string]any{"action": "backend-list"}).Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]any{}
+		for _, b := range resp.Backends {
+			out[b["name"].(string)] = b["last_error"]
+		}
+		return out
+	}
+	if got := errorsOf(tenantAdminScopedAR("tenant-a")); got["shared-cloud"] != "auth" || got["own-cloud"] != "key_unresolved" {
+		t.Errorf("a tenant-admin reads %v, want auth on the _global row and key_unresolved on its own", got)
+	}
+	if got := errorsOf(serverAdminScopedAR()); got["shared-cloud"] != "key_unresolved" || got["own-cloud"] != "key_unresolved" {
+		t.Errorf("a server-admin reads %v, want key_unresolved on both", got)
 	}
 }
 

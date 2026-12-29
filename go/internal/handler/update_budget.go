@@ -26,19 +26,20 @@ import (
 // place the rule is applied: to stop booking single updates, the two
 // surfaces call store.UpdateBlock and store.StagePendingWrite again.
 
-// updateWriteBudget is the key's write budget of a single update, the limit
-// read from the request's snapshot (0 = no limit: nothing refused, every
-// changing update still booked); nil for an identity without a key, which
-// has no budget to book on.
-func updateWriteBudget(ctx context.Context, cfg ConfigStore, ar *auth.AuthResult) *store.WriteBudget {
+// updateWriteBudget is the key's write budget of a single update, with the
+// limit of requestWriteLimit (0 = no limit: nothing refused, every changing
+// update still booked); nil for an identity without a key, which has no
+// budget to book on. An error means that the limit could not be read: the
+// update is refused.
+func updateWriteBudget(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.AuthResult) (*store.WriteBudget, error) {
 	if ar.ApiKeyID == "" {
-		return nil
+		return nil, nil
 	}
-	limit := 0
-	if cfg != nil {
-		limit = cfg.SnapshotForRequest(ctx).Query.RateLimitWrite
+	limit, err := requestWriteLimit(ctx, pool, cfg, ar)
+	if err != nil {
+		return nil, err
 	}
-	return &store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit}
+	return &store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit}, nil
 }
 
 // updateBudgetReject is the refusal of an update the budget does not fit
@@ -52,22 +53,30 @@ func updateBudgetReject(err error) *writeReject {
 	return classRateLimit.reject(fmt.Sprintf("Rate limit exceeded: max %d writes per 60 seconds", over.Limit))
 }
 
-// stageWithIntent stages a card and books its write intent in one
-// transaction, under the key's budget lock (store.ReserveWriteIntents, the
-// stage of an MCP batch): no card without its booking, no booking without
-// its card, and two stages of one key count one after the other. A budget
-// that does not fit stages nothing (*store.WriteBudgetError).
-func stageWithIntent(ctx context.Context, pool *pgxpool.Pool, budget *store.WriteBudget, stage func(pgxdb.Rower) (*store.PendingWrite, error)) (*store.PendingWrite, error) {
+// stageWithIntent stages a card and books its write intents in one
+// transaction, under the key's budget lock (store.ReserveWriteIntents): no
+// card without its booking, no booking without its card, and two stages of
+// one key count one after the other. A budget that does not fit stages
+// nothing (*store.WriteBudgetError), and one that is used up already sends no
+// card (store.CheckWriteIntents, which takes no lock). The stage comes before
+// the booking: it takes the request key's gate, the first lock of the
+// transaction, and the budget lock is the last (store.StagePendingWriteTx,
+// issue #593).
+func stageWithIntent(ctx context.Context, pool *pgxpool.Pool, budget *store.WriteBudget, intents int, stage func(pgx.Tx) (*store.PendingWrite, error)) (*store.PendingWrite, error) {
 	var pw *store.PendingWrite
-	err := pgxdb.Write(ctx, pool, pgxdb.At("stage update"), func(tx pgx.Tx) error {
+	if err := pgxdb.Write(ctx, pool, pgxdb.At("stage write"), func(tx pgx.Tx) error {
 		if budget != nil {
-			if err := store.ReserveWriteIntents(ctx, tx, *budget, 1); err != nil {
+			if err := store.CheckWriteIntents(ctx, tx, *budget, intents); err != nil {
 				return err
 			}
 		}
 		var err error
-		pw, err = stage(tx)
-		return err
-	})
-	return pw, err
+		if pw, err = stage(tx); err != nil || budget == nil {
+			return err
+		}
+		return store.ReserveWriteIntents(ctx, tx, *budget, intents)
+	}); err != nil {
+		return nil, err
+	}
+	return pw, nil
 }

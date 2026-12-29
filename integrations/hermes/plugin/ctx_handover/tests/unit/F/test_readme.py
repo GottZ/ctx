@@ -23,7 +23,8 @@ SEC_7_5 = [
     "never in Hermes, credential, shell-startup, autostart, git or ssh configuration locations",
     # 3 — unredacted transcript and side files, unencrypted bundles
     # (review L22: every session file kind, terminal output and attached images included — test_rv_f_readme)
-    "transcripts, spillover, hook-output and terminal-output files and attached images go to the peer as they are",
+    "transcripts, spillover, hook-output, terminal-output, script-output and subagent-output files, the originals of "
+    "shortened tool results and attached images go to the peer as they are",
     "Bundles contain the raw transcript and workspace unencrypted",
     # 4 — committed history incl. tracked secret files
     "committed history travels with a repository, including tracked secret files",

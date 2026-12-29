@@ -11,35 +11,113 @@ import (
 // an element's value is a sub-slice of the decomposition's own copy of the
 // body (zero copies, its raw bytes exactly as written), and nothing recurses
 // — a container's end is found with a depth count, so no nesting reaches the
-// stack. The scanner trusts the validation (it is never handed anything
-// else) and is bounds-safe regardless: on malformed bytes it stops at the
-// end instead of panicking.
+// stack. Nothing lists a container either: an array's elements and an
+// object's members are met one by one (walkArray, walkObject), and an object
+// keeps only the members the walk can ask for (key), so a body of millions
+// of tiny pieces costs time, never a list of its size (issue #574;
+// TestSplitHoldsNoListOfItsPieces). The scanner trusts the validation (it is
+// never handed anything else) and is bounds-safe regardless: on malformed
+// bytes it stops at the end instead of panicking.
 
-// member is one member of a JSON object.
-type member struct {
-	key    string // the decoded key
-	rawKey []byte // the key as written, quotes included
-	val    []byte // the value as written
+// key is a member name the walk asks an object for.
+type key uint8
+
+const (
+	keyArguments key = iota
+	keyChoices
+	keyContent
+	keyData
+	keyDelta
+	keyDocuments
+	keyError
+	keyFile
+	keyFileData
+	keyFormat
+	keyFunction
+	keyFunctionCall
+	keyId
+	keyImageUrl
+	keyIndex
+	keyInput
+	keyInputAudio
+	keyMessage
+	keyMessages
+	keyName
+	keyQuery
+	keyReasoning
+	keyReasoningContent
+	keyRefusal
+	keyResults
+	keyRole
+	keyText
+	keyToolCallId
+	keyToolCalls
+	keyTools
+	keyType
+	keyUrl
+)
+
+// keyNames are the keys as a body writes them; parseObject drops every
+// member of another name.
+var keyNames = map[string]key{
+	"arguments":         keyArguments,
+	"choices":           keyChoices,
+	"content":           keyContent,
+	"data":              keyData,
+	"delta":             keyDelta,
+	"documents":         keyDocuments,
+	"error":             keyError,
+	"file":              keyFile,
+	"file_data":         keyFileData,
+	"format":            keyFormat,
+	"function":          keyFunction,
+	"function_call":     keyFunctionCall,
+	"id":                keyId,
+	"image_url":         keyImageUrl,
+	"index":             keyIndex,
+	"input":             keyInput,
+	"input_audio":       keyInputAudio,
+	"message":           keyMessage,
+	"messages":          keyMessages,
+	"name":              keyName,
+	"query":             keyQuery,
+	"reasoning":         keyReasoning,
+	"reasoning_content": keyReasoningContent,
+	"refusal":           keyRefusal,
+	"results":           keyResults,
+	"role":              keyRole,
+	"text":              keyText,
+	"tool_call_id":      keyToolCallId,
+	"tool_calls":        keyToolCalls,
+	"tools":             keyTools,
+	"type":              keyType,
+	"url":               keyUrl,
 }
 
-// object is a JSON object's members in document order.
+// member is one member of a JSON object the walk can ask for.
+type member struct {
+	key key
+	val []byte // the value as written
+}
+
+// object is a JSON object's members under a key — each once, the last
+// occurrence when the object names it twice (as encoding/json reads it).
 type object []member
 
-// get returns the value of key, the last occurrence when the object names it
-// twice (as encoding/json reads it).
-func (o object) get(key string) ([]byte, bool) {
-	for i := len(o) - 1; i >= 0; i-- {
-		if o[i].key == key {
+// get returns the value of k.
+func (o object) get(k key) ([]byte, bool) {
+	for i := range o {
+		if o[i].key == k {
 			return o[i].val, true
 		}
 	}
 	return nil, false
 }
 
-// str returns the decoded string value of key; ok=false when the key is
+// str returns the decoded string value of k; ok=false when the key is
 // absent or its value is not a string.
-func (o object) str(key string) ([]byte, bool) {
-	v, ok := o.get(key)
+func (o object) str(k key) ([]byte, bool) {
+	v, ok := o.get(k)
 	if !ok {
 		return nil, false
 	}
@@ -47,15 +125,15 @@ func (o object) str(key string) ([]byte, bool) {
 }
 
 // text is str as a Go string, "" when absent or not a string.
-func (o object) text(key string) string {
-	s, _ := o.str(key)
+func (o object) text(k key) string {
+	s, _ := o.str(k)
 	return string(s)
 }
 
-// obj returns the object value of key; ok=false when the key is absent or
+// obj returns the object value of k; ok=false when the key is absent or
 // its value is not an object.
-func (o object) obj(key string) (object, bool) {
-	v, ok := o.get(key)
+func (o object) obj(k key) (object, bool) {
+	v, ok := o.get(k)
 	if !ok {
 		return nil, false
 	}
@@ -131,53 +209,79 @@ func valueEnd(b []byte, i int) int {
 	return j
 }
 
-// parseObject returns the members of v; ok=false when v is not an object.
-func parseObject(v []byte) (object, bool) {
+// span is a piece of a body by its position (a stored body is far under
+// 4 GiB: bytea ends at 1).
+type span struct{ from, to uint32 }
+
+func (s span) of(b []byte) []byte { return b[s.from:s.to:s.to] }
+
+// walkObject calls fn for every member of v in document order, where its key
+// (with the quotes) and its value stand in v; false when v is not an object.
+func walkObject(v []byte, fn func(rawKey, val span)) bool {
 	if len(v) == 0 || v[0] != '{' {
-		return nil, false
+		return false
 	}
-	var o object
 	i := skipWS(v, 1)
 	for i < len(v) && v[i] == '"' {
 		ke := stringEnd(v, i)
-		m := member{rawKey: v[i:ke:ke]}
-		if k, ok := decodeString(m.rawKey); ok {
-			m.key = string(k)
-		}
+		rawKey := span{uint32(i), uint32(ke)} //nolint:gosec // G115: positions in a body, see span
 		i = skipWS(v, ke)
 		if i < len(v) && v[i] == ':' {
 			i = skipWS(v, i+1)
 		}
 		ve := valueEnd(v, i)
-		m.val = v[i:ve:ve]
-		o = append(o, m)
+		fn(rawKey, span{uint32(i), uint32(ve)}) //nolint:gosec // G115: as above
 		i = skipWS(v, ve)
 		if i < len(v) && v[i] == ',' {
 			i = skipWS(v, i+1)
 		}
 	}
-	return o, true
+	return true
 }
 
-// parseArray returns the elements of v; ok=false when v is not an array.
-func parseArray(v []byte) ([][]byte, bool) {
-	if len(v) == 0 || v[0] != '[' {
-		return nil, false
-	}
-	var out [][]byte
-	i := skipWS(v, 1)
-	for i < len(v) && v[i] != ']' {
-		ve := valueEnd(v, i)
-		if ve <= i {
-			break
+// parseObject returns the members of v under a key; ok=false when v is not
+// an object.
+func parseObject(v []byte) (object, bool) {
+	var o object
+	ok := walkObject(v, func(rawKey, value span) {
+		name, _ := decodeString(rawKey.of(v))
+		k, known := keyNames[string(name)]
+		if !known {
+			return
 		}
-		out = append(out, v[i:ve:ve])
+		val := value.of(v)
+		for i := range o {
+			if o[i].key == k {
+				o[i].val = val
+				return
+			}
+		}
+		o = append(o, member{key: k, val: val})
+	})
+	return o, ok
+}
+
+// isArray reports whether v is an array.
+func isArray(v []byte) bool { return len(v) > 0 && v[0] == '[' }
+
+// walkArray calls fn for every element of v in order, with its position and
+// its value as written, until fn returns false; nothing when v is not an
+// array.
+func walkArray(v []byte, fn func(i int, e []byte) bool) {
+	if !isArray(v) {
+		return
+	}
+	i := skipWS(v, 1)
+	for n := 0; i < len(v) && v[i] != ']'; n++ {
+		ve := valueEnd(v, i)
+		if ve <= i || !fn(n, v[i:ve:ve]) {
+			return
+		}
 		i = skipWS(v, ve)
 		if i < len(v) && v[i] == ',' {
 			i = skipWS(v, i+1)
 		}
 	}
-	return out, true
 }
 
 // decodeString returns the string v encodes; ok=false when v is not a
@@ -204,14 +308,15 @@ func isNull(v []byte) bool { return string(v) == "null" }
 
 func isNumber(v []byte) bool { return len(v) > 0 && (v[0] == '-' || v[0] >= '0' && v[0] <= '9') }
 
-// allNumbers reports whether every element is a number (true for none).
-func allNumbers(elems [][]byte) bool {
-	for _, e := range elems {
-		if !isNumber(e) {
-			return false
-		}
-	}
-	return true
+// allNumbers reports whether every element of the array v is a number (true
+// for none).
+func allNumbers(v []byte) bool {
+	all := true
+	walkArray(v, func(_ int, e []byte) bool {
+		all = isNumber(e)
+		return all
+	})
+	return all
 }
 
 // plainIndex reads v as a choice's or a tool call's "index": a JSON number

@@ -23,7 +23,7 @@ func auditTestScheduler(answers map[string]struct {
 }) *Scheduler {
 	s := NewScheduler(nil, nil, nil, StartupConfig{})
 	s.classify = func(_ context.Context, _ *pgxpool.Pool, _ *backends.Pool,
-		question, _, _, _, _ string, _ llm.Admission) (bool, error) {
+		question, _, _, _, _ string, _ int, _ llm.Admission) (bool, error) {
 		a, ok := answers[question]
 		if !ok {
 			return false, fmt.Errorf("unexpected question: %s", question)
@@ -94,7 +94,7 @@ func TestAuditDecisionTable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := auditTestScheduler(tc.answers)
 			blk := auditBlockFixture()
-			sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg().Pool.LLMAuditMinSensitivity, blk, true)
+			sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg().Pool.LLMAuditMinSensitivity, 0, blk, true)
 			if abort != tc.wantAbort {
 				t.Fatalf("abort = %v, want %v", abort, tc.wantAbort)
 			}
@@ -123,7 +123,7 @@ func TestAuditCredentialsSkipsPersonalQuestion(t *testing.T) {
 		llm.QuestionCredentials: {val: true},
 		llm.QuestionPersonal:    {err: errors.New("must not be asked")},
 	})
-	sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg().Pool.LLMAuditMinSensitivity, auditBlockFixture(), true)
+	sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg().Pool.LLMAuditMinSensitivity, 0, auditBlockFixture(), true)
 	if abort {
 		t.Fatal("credentials-ja aborted — the personal question must be skipped, not asked")
 	}

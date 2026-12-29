@@ -92,7 +92,7 @@ func TestDistillBudgetChargesTheNeutralizedText(t *testing.T) {
 			name := fmt.Sprintf("%d tokens %s", tokens, place.name)
 			items := dvItems(5, 4700)
 			items[4].Text = place.put(items[4].Text, tokens)
-			system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+			system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 			if err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
@@ -121,7 +121,7 @@ func TestDistillBudgetChargesTheNeutralizedTextOfAnUncutChunk(t *testing.T) {
 	n := promptguard.BudgetDistill - rule - len("\n\n") - markup
 	it.Text = drWithTokens(dvItems(1, n)[0].Text, 40)
 	items := []distillsource.Item{it}
-	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}

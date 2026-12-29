@@ -42,7 +42,8 @@ def test_manifest_fields():
     assert manifest["author"] == "Jan-Stefan Janetzky"
     assert manifest["requires_hermes"].startswith(">=")
     assert set(manifest["provides_hooks"]) == {"pre_llm_call", "pre_tool_call", "transform_llm_output",
-                                               "pre_gateway_dispatch"}
+                                               "pre_gateway_dispatch", "pre_api_request", "post_api_request", "on_stream_end"}
+    assert manifest["provides_middleware"] == ["llm_request"]
     assert manifest["provides_tools"] == ["policy_channel_history"]
     schema = manifest["config_schema"]
     # #268: Hermes' form edits a ``list`` field as JSON; without a type the list setting is a text field
@@ -155,9 +156,10 @@ def test_readme_names_every_public_registration_and_no_change_to_hermes():
         from dsp.policy.hooks import hook_names
     finally:
         sys.path.remove(str(ROOT))
-    bot = Instance(plugin_id="ctx_discord_policy", profile="default", home=ROOT, root=ROOT)
+    member = Instance(plugin_id="ctx_discord_policy", profile="members", home=ROOT, root=ROOT)
+    manifest = _load_yaml((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
     section = " ".join(_readme_section("Safety in short").split())
-    for name in hook_names(bot):
+    for name in {*hook_names(member), *manifest["provides_hooks"], *manifest["provides_middleware"]}:
         assert f"`{name}`" in section, name
     assert "`policy_channel_history`" in section and "No Hermes code is changed" in section
     assert "sys.modules" not in _runtime_sources()      # Hermes' own core-override lint: tests/contract/test_lint.py
@@ -191,14 +193,34 @@ def test_readme_names_the_reads_outside_the_published_api():
                    "`hermes_cli.left_core_migration.feature_in_use`",
                "from hermes_cli.left_core_migration import retired_platform_keys":
                    "`hermes_cli.left_core_migration.retired_platform_keys`",
-               "from hermes_cli.left_core_migration import migrate": "`hermes_cli.left_core_migration.migrate`"}
+               "from hermes_cli.left_core_migration import migrate": "`hermes_cli.left_core_migration.migrate`",
+               "from gateway.run import _profile_runtime_scope, load_gateway_config_for_runner":
+                   "`gateway.run.load_gateway_config_for_runner`",
+               "from plugins.platforms.discord.adapter import DiscordAdapter":
+                   "`plugins.platforms.discord.adapter.DiscordAdapter`",
+               "from tui_gateway.launch_profile_policy import owner_secret_scope":
+                   "`tui_gateway.launch_profile_policy.owner_secret_scope`",
+               "from tui_gateway.launch_profile_policy import capture_launch_env":
+                   "`tui_gateway.launch_profile_policy.capture_launch_env`",
+               "from hermes_cli.env_loader import get_secret_source_values, has_nonblank_dotenv_value":
+                   "`hermes_cli.env_loader.has_nonblank_dotenv_value`",
+               "from gateway.config_loader import bridged_allow_all_users":
+                   "`gateway.config_loader.bridged_allow_all_users`",
+               "from hermes_cli.managed_scope import get_managed_dir": "`hermes_cli.managed_scope.get_managed_dir`",
+               "from hermes_cli.managed_scope import _DEFAULT_MANAGED_DIR": "`hermes_cli.managed_scope._DEFAULT_MANAGED_DIR`",
+               "from gateway.run_sessions_only import": "`gateway.run_sessions_only.running_gateway_is_sessions_only`",
+               "from agent.agent_runtime_helpers import strip_think_blocks": "`agent.agent_runtime_helpers.strip_think_blocks`",
+               "from hermes_cli.fallback_config import get_fallback_chain":
+                   "`hermes_cli.fallback_config.get_fallback_chain`",
+               "from hermes_cli.runtime_provider_custom import named_custom_provider_config_path":
+                   "`hermes_cli.runtime_provider_custom.named_custom_provider_config_path`"}
     for statement, named in private.items():
         assert statement in sources, statement
         assert named in section, named
     assert "`hermes_cli.config_backups.list_config_backups`" in section
     assert "`hermes_cli.left_core_migration.LEFT_CORE`" in section
-    # the count the README gives is the number of names (the install contract test pins the same eighteen)
-    assert "Eighteen names outside Hermes' published plugin API" in section
+    # the count the README gives is the number of names (the install contract test pins the same ones)
+    assert "Thirty-five names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():
@@ -222,7 +244,7 @@ def test_readme_names_every_key_the_plugin_writes():
     desired = Desired(operators=("1" * 18,), general_profile="members", caps=Capabilities(),
                       servers=(Server("2" * 18, "active", "members", member_roles=("3" * 18,)),))
     keys = set(default_wish(desired, {"2" * 18}).lists) | set(default_wish(desired, {"2" * 18}).scalars)
-    member = member_wish("members", "/srv/hermes/profiles/members", ["a-skill"])
+    member = member_wish("members", "/srv/hermes/profiles/members", ["a-skill"], defaults=None)      # every key it can write
     keys |= set(member.scalars) | set(member.lists) | set(owner_wish("owner").scalars) | {"profile_routes"}
     section = _readme_section("What the plugin writes into Hermes' configuration")
     for key in keys:
@@ -243,14 +265,17 @@ def test_readme_says_each_member_has_an_own_session_until_hermes_shares_one():
     assert "`discord.shared_session_channels`" in text
 
 
-def _update_order(text: str) -> tuple[int, int, int, str]:
+def _update_order(text: str) -> tuple[int, int, int, int, str]:
     """In ``text`` (whitespace folded, lower case): where it first names ``check-profile``, where it says to fix
-    (from shortly before that on), where it first restarts the gateway after it, and what follows the restart."""
+    (from shortly before that on), where it says to go on until the profile passes, where it first restarts the
+    gateway after it, and what follows the restart."""
     low = " ".join(text.split()).lower()
     check = low.find("check-profile")
     fix = low.find("fix", max(0, check - 40)) if check >= 0 else -1
+    passes = re.search(r"until (?:it|the profile) passes", low[check:]) if check >= 0 else None
     restart = low.find("restart the gateway", check) if check >= 0 else -1
-    return check, fix, restart, low[restart:restart + 200] if restart >= 0 else ""
+    return (check, fix, check + passes.start() if passes else -1, restart,
+            low[restart:restart + 200] if restart >= 0 else "")
 
 
 def test_the_update_order_has_member_profiles_pass_their_check_before_the_restart():
@@ -265,16 +290,43 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     texts = {
         "README Install": _readme_section("Install"),
+        "README Upgrading from 4.2.14": _readme_section("Upgrading from 4.2.14"),
+        "README Upgrading from 4.2.13": _readme_section("Upgrading from 4.2.13"),
+        "README Upgrading from 4.2.12": _readme_section("Upgrading from 4.2.12"),
+        "README Upgrading from 4.2.10": _readme_section("Upgrading from 4.2.10"),
+        "README Upgrading from 4.2.9": _readme_section("Upgrading from 4.2.9"),
+        "README Upgrading from 4.2.8": _readme_section("Upgrading from 4.2.8"),
+        "README Upgrading from 4.2.6": _readme_section("Upgrading from 4.2.6"),
+        "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.25": changelog[changelog.index("## 4.2.25"):changelog.index("\n## ", changelog.index("## 4.2.25"))],
+        "CHANGELOG 4.2.24": changelog[changelog.index("## 4.2.24"):changelog.index("\n## ", changelog.index("## 4.2.24"))],
+        "CHANGELOG 4.2.23": changelog[changelog.index("## 4.2.23"):changelog.index("\n## ", changelog.index("## 4.2.23"))],
+        "CHANGELOG 4.2.20": changelog[changelog.index("## 4.2.20"):changelog.index("\n## ", changelog.index("## 4.2.20"))],
+        "CHANGELOG 4.2.19": changelog[changelog.index("## 4.2.19"):changelog.index("\n## ", changelog.index("## 4.2.19"))],
+        "CHANGELOG 4.2.18": changelog[changelog.index("## 4.2.18"):changelog.index("\n## ", changelog.index("## 4.2.18"))],
+        "CHANGELOG 4.2.17": changelog[changelog.index("## 4.2.17"):changelog.index("\n## ", changelog.index("## 4.2.17"))],
+        "CHANGELOG 4.2.16": changelog[changelog.index("## 4.2.16"):changelog.index("\n## ", changelog.index("## 4.2.16"))],
+        "CHANGELOG 4.2.15": changelog[changelog.index("## 4.2.15"):changelog.index("\n## ", changelog.index("## 4.2.15"))],
+        "CHANGELOG 4.2.14": changelog[changelog.index("## 4.2.14"):changelog.index("\n## ", changelog.index("## 4.2.14"))],
+        "CHANGELOG 4.2.13": changelog[changelog.index("## 4.2.13"):changelog.index("\n## ", changelog.index("## 4.2.13"))],
+        "CHANGELOG 4.2.12": changelog[changelog.index("## 4.2.12"):changelog.index("\n## ", changelog.index("## 4.2.12"))],
+        "CHANGELOG 4.2.11": changelog[changelog.index("## 4.2.11"):changelog.index("\n## ", changelog.index("## 4.2.11"))],
+        "CHANGELOG 4.2.10": changelog[changelog.index("## 4.2.10"):changelog.index("\n## ", changelog.index("## 4.2.10"))],
+        "CHANGELOG 4.2.9": changelog[changelog.index("## 4.2.9"):changelog.index("\n## ", changelog.index("## 4.2.9"))],
+        "CHANGELOG 4.2.8": changelog[changelog.index("## 4.2.8"):changelog.index("\n## ", changelog.index("## 4.2.8"))],
+        "CHANGELOG 4.2.7": changelog[changelog.index("## 4.2.7"):changelog.index("\n## ", changelog.index("## 4.2.7"))],
+        "CHANGELOG 4.2.6": changelog[changelog.index("## 4.2.6"):changelog.index("\n## ", changelog.index("## 4.2.6"))],
         "CHANGELOG 4.2.5": changelog[changelog.index("## 4.2.5"):changelog.index("\n## ", changelog.index("## 4.2.5"))],
         "CHANGELOG 4.2.4": changelog[changelog.index("## 4.2.4"):changelog.index("\n## ", changelog.index("## 4.2.4"))],
         "the apply's note": apply_mod.version_note("4.2.4", "4.2.5"),
         "the gateway's log line": (ROOT / "dsp" / "managed" / "withdraw.py").read_text(encoding="utf-8"),
     }
     for name, text in texts.items():
-        check, fix, restart, after = _update_order(text)
+        check, fix, passes, restart, after = _update_order(text)
         assert 0 <= check < restart and 0 <= fix < restart, (name, check, fix, restart)
+        assert check < passes < restart, (name, passes, restart)      # again after the fix: a finding can hide another
         assert "then apply" in after, (name, after)                   # the apply after the restart stays
 
 
@@ -345,6 +397,29 @@ def test_scanner_finds_disguised_values(tmp_path):
         assert scan.scan_text("t", text, KEY, pats, generic=False), text
     for text in ("zebra quokka", "zqx", "98765432109876543", "/opt/zz-public", "1999-12-30", "1.2.3"):
         assert not scan.scan_text("t", text, KEY, pats, generic=False), text
+
+
+def test_a_text_read_before_costs_nothing_again_and_is_reported_again(tmp_path, monkeypatch):
+    """The history holds every version of every file, and a version repeats nearly all of the one before it. A keyed
+    digest for each substring of each version took the scan to 216 s of its job's 300 at 1083 versions, more with every
+    commit. What a chunk was found to be is kept, for the key it was read with."""
+    scan = _scanner()
+    pats = _patterns(scan, tmp_path, ("word", "zebraquokka"), ("word", "zq"))
+    hmac, asked = scan.hmac, []
+
+    class Counted:
+        def __getattr__(self, name):
+            asked.append(name)
+            return getattr(hmac, name)
+
+    monkeypatch.setattr(scan, "hmac", Counted())
+    text = "".join(f"line{n} of a file: my-ZebraQuokka{n}\nand zq\n" for n in range(50))
+    first = scan.scan_text("a", text, KEY, pats, generic=False)
+    cost = len(asked)
+    second = scan.scan_text("b", "a line more\n" + text, KEY, pats, generic=False)
+    assert len(first) == len(second) == 100 and all(f.startswith("b:") for f in second)
+    assert cost > 100 and len(asked) - cost < cost / 10, (cost, len(asked) - cost)
+    assert not scan.scan_text("c", text, b"another-key-that-is-long-enough-000", pats, generic=False)
 
 
 def test_hermes_defaults_skip_only_the_generic_id_rules(tmp_path):

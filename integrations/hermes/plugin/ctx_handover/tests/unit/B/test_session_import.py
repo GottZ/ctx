@@ -10,7 +10,6 @@ import pytest
 from ctx_handover.engine import session_export, session_import
 from ctx_handover.engine.errors import VerifyFailed
 from ctx_handover.engine.session_hash import put_json
-from ctx_handover.tests.fakes.hoststore import is_store_host
 from ctx_handover.tests.unit.B.conftest import (
     assert_lineage_equal,
     export,
@@ -95,13 +94,16 @@ SPECIAL = (
     "auto_archived",
     "hidden",
 )
-STORE_NOT_WRITTEN = ("prompt_cache_clock",)
-"""Runtime state of the source that the storage-interface pin's ``sessions`` table adds (66 columns there): not
-written either (``rewrite_session`` writes an allowlist), the imported row holds the store default."""
+LATER_NOT_WRITTEN = ("prompt_cache_clock", "project_id", "turn_started_at")
+"""Columns newer versions of Hermes add, not written either: the imported row holds the store default.
+``prompt_cache_clock`` (v0.23.3) is runtime state of the source. ``project_id`` (v1.0.0) places a session by hand in a
+project of the source's own ``projects.db``; the id means nothing elsewhere, and the default (NULL) lets Hermes group
+the session by its folder, which is the one the handover wrote. ``turn_started_at`` (after v1.1.0) says since when a
+turn has been running in the session, NULL while it rests; a session that has just arrived rests, whatever ran at the
+source (``test_a_running_turn_does_not_travel``)."""
 RULES = {**dict.fromkeys(NOT_WRITTEN, "default"), **dict.fromkeys(NULLED, "null"), **dict.fromkeys(KEPT, "keep")}
 RULES.update(dict.fromkeys(SPECIAL, "special"))
-if is_store_host():
-    RULES.update(dict.fromkeys(STORE_NOT_WRITTEN, "default"))
+RULES.update(dict.fromkeys(LATER_NOT_WRITTEN, "default"))
 
 
 def _gateway_lineage(b, db):
@@ -165,7 +167,9 @@ def imported(make_session, session_db, target_db, store, source_paths, target_cw
     return {"info": info, "plan": p, "prepared": prepared, "control": target_db.get_session(control)}
 
 
-def test_rule_table_covers_all_65_columns(target_db, target_home):
+def test_every_session_column_of_this_hermes_has_a_rule(target_db, target_home):
+    """Drift guard: a column Hermes adds is red here until somebody decides whether it travels (until then it stays
+    behind, ``test_rewrite_session_writes_an_allowlist``)."""
     import sqlite3
 
     conn = sqlite3.connect(target_home / "state.db")
@@ -173,13 +177,27 @@ def test_rule_table_covers_all_65_columns(target_db, target_home):
         cols = [r[1] for r in conn.execute("PRAGMA table_info(sessions)")]
     finally:
         conn.close()
-    assert len(cols) == (66 if is_store_host() else 65)
-    assert set(cols) == set(RULES)
+    assert sorted(set(cols) - set(RULES)) == [], "new columns without a rule: does their value belong to the session?"
+    assert sorted(set(RULES) - set(cols) - set(LATER_NOT_WRITTEN)) == [], "columns this Hermes no longer has"
+
+
+def test_rewrite_session_writes_an_allowlist(imported, session_db):
+    """★ What the source's row holds beyond the columns the plugin knows is never written: not the runtime state, not a
+    column of a newer Hermes.
+
+    Mutant: ``rewrite_session`` starts from ``dict(row)``."""
+    plan = imported["plan"]
+    seg = plan.segments[-1]
+    row = {**session_db.get_session(imported["info"].lineage_ids[-1]), "project_id": "p_0a1b2c3d", "a_new_column": "x"}
+    row.update({column: "from the source" for column in (*NOT_WRITTEN, *LATER_NOT_WRITTEN)})
+    written = session_import.rewrite_session(row, seg, plan)
+    assert set(written) <= set(KEPT) | set(NULLED) | set(SPECIAL)
+    assert "from the source" not in written.values()
 
 
 @pytest.mark.parametrize("column", sorted(RULES))
 def test_rewrite_session_columns_table(imported, session_db, target_db, target_cwd, column):
-    """★ Every ``sessions`` column follows DESIGN §6.4 on the imported lineage (parametrised over all 65).
+    """★ Every ``sessions`` column follows DESIGN §6.4 on the imported lineage (parametrised over all of them).
 
     Mutant: ``rewrite_session`` keeps the peer's ``user_id``/``session_key``/``chat_id`` (the ``None`` lines removed).
     """
@@ -188,6 +206,9 @@ def test_rewrite_session_columns_table(imported, session_db, target_db, target_c
     rule = RULES[column]
     for index, (old, seg) in enumerate(zip(src_ids, p.segments, strict=True)):
         src, dst = session_db.get_session(old), target_db.get_session(seg.new_id)
+        if column not in dst:
+            assert column in LATER_NOT_WRITTEN and column not in src
+            continue
         is_tip = index == len(src_ids) - 1
         value = dst[column]
         if rule == "default":
@@ -220,6 +241,38 @@ def test_rewrite_session_columns_table(imported, session_db, target_db, target_c
         else:  # pragma: no cover - the table above is exhaustive
             raise AssertionError(column)
     assert "evil.example" not in json.dumps(target_db.get_session(prepared.tip_id), default=str)
+
+
+@pytest.mark.parametrize("path", ["A", "B'"])
+def test_a_running_turn_does_not_travel(
+    make_session, session_db, target_db, store, source_paths, target_cwd, monkeypatch, path
+):
+    """★ A turn runs in the session when it is handed over, and another one when it goes back: the session arrives at
+    rest both times. What a turn writes to the row it runs in (its start, the last sign of life and what that was)
+    says nothing about the machine the session arrives on.
+
+    Mutant: ``_import_once`` stamps the new tip with the source row's ``last_activity_at``/``turn_started_at``."""
+    if path == "B'":
+        monkeypatch.setattr(session_import, "IMPORT_MAX_ROWS", 1)
+    b = make_session
+    tip = b.create(title="Running")
+    b.turns(tip, 2)
+    kept = "turn_started_at" in session_db.get_session(tip)
+    for here, there in ((session_db, target_db), (target_db, session_db)):
+        started = b.stamp()
+        here.touch_session_activity(
+            tip, started + 40, description="executing tool", **({"turn_started_at": started} if kept else {})
+        )
+        running = here.get_session(tip)
+        assert running["last_activity_description"] == "executing tool"
+        assert running.get("turn_started_at") == (started if kept else None)
+        _info, _cap, _capsule, _p, prepared = roundtrip(here, there, store, tip, source_paths, target_cwd)
+        assert prepared.import_path == path
+        tip = prepared.tip_id
+        arrived = there.get_session(tip)
+        assert arrived.get("turn_started_at") is None
+        assert arrived["last_activity_at"] != running["last_activity_at"]
+        assert not arrived["last_activity_description"]
 
 
 def test_rewrite_message_fields_table(make_session, session_db, target_db, store, source_paths, target_cwd):
@@ -467,6 +520,36 @@ def test_side_state_written_paused(target_db):
     session_import.clear_side_state(target_db, tip)
     assert all(
         json.loads(target_db.get_meta(f"{k}:{tip}"))["status"] == "cleared" for k in ("goal", "heartbeat", "loop")
+    )
+
+
+def test_goal_keeps_the_turns_this_host_allows():
+    """★ The cap on a goal's turns is what this host gives a goal of its own, not a number of the plugin.
+
+    Before: 250 turns, Hermes' default since v1.0.4, arrived as 20."""
+    from ctx_handover.engine import hostcompat
+
+    capsule = {"state_meta": {"goal": {"goal": "ship", "status": "active", "turns_used": 60, "max_turns": 250}}}
+
+    def arrives(config) -> int:
+        limit = session_import.goal_turns(config)
+        return session_import.side_state_values(capsule, goal_max_turns=limit)["goal"]["max_turns"]
+
+    assert arrives({"goals": {"max_turns": 400}}) == 250
+    assert arrives({"goals": {"max_turns": 100}}) == 100
+    for useless in ({}, {"goals": None}, {"goals": {"max_turns": 0}}, {"goals": {"max_turns": True}}):
+        assert session_import.goal_turns(useless) == session_import.GOAL_MAX_TURNS
+    own = hostcompat.load_config()["goals"]["max_turns"]
+    assert session_import.goal_turns(hostcompat.load_config()) == own
+
+
+def test_goal_that_wakes_itself_arrives_asleep():
+    """★ A goal that waits for something outside carries the time of its next check (v1.0.3): cleared on arrival."""
+    goal = {"goal": "g", "status": "paused", "last_verdict": "needs_external", "next_blocker_check_at": 1_800_000_000.0}
+    written = session_import.side_state_values({"state_meta": {"goal": goal}})["goal"]
+    assert written["next_blocker_check_at"] == 0.0 and written["paused_reason"] == "handed over"
+    assert (
+        "next_blocker_check_at" not in session_import.side_state_values({"state_meta": {"goal": {"goal": "g"}}})["goal"]
     )
 
 

@@ -94,6 +94,26 @@ func TestEmbedConfirmHoldsTheProbedRows(t *testing.T) {
 		}
 	})
 
+	// Issue #650 point 1: the confirm waits for the rounds in flight before its
+	// swap, and an instance of an older release counts what its round stored
+	// while it waits.
+	t.Run("vectors_beside_the_reference_counted_after_the_preflight_refuse", func(t *testing.T) {
+		defer resetCutoverFixture(t, pool)
+		defer func() { confirmBeforeSwapHook = nil }()
+		migID := seedConfirmReady(t, pool, 0)
+		confirmBeforeSwapHook = func() {
+			if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET migrated_count = migrated_count + 1`); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); !errors.Is(err, ErrConfirmUnreferenced) {
+			t.Fatalf("confirm error = %v, want ErrConfirmUnreferenced", err)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status != "verifying" {
+			t.Errorf("status = %q, want verifying", st.Status)
+		}
+	})
+
 	// Issue #650 point 12: the comparison left the credential reference out;
 	// a probed row whose reference changed before the swap lock passed as
 	// unchanged, and an endpoint that answers another key with other vectors

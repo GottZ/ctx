@@ -99,7 +99,7 @@ There are four ways in:
   bge-reranker-v2-m3 reranker. None of them is required.
 - **For the CLI:** Linux or macOS on amd64 or arm64, or Windows on amd64. To check the download, the GitHub CLI
   (`gh`), signed in with `gh auth login`, or the provenance file of the release (below). Building from source
-  needs Go 1.27.
+  needs Go 1.27.2 or later.
 
 What does not work, or only partly:
 
@@ -337,7 +337,7 @@ Three plugins for [Hermes](https://github.com/NousResearch/hermes-agent) live in
 |---|---|---|
 | [`ctx_checkpoint`](integrations/hermes/README.md) | The ctx memory provider. Before Hermes shortens (compacts) a long conversation, it archives the direct transcript in ctx; on request, no compaction runs without that copy. Afterwards the agent's system prompt names that copy and how to read it. With `memory: true` also recall before each turn, `ctx_*` agent tools, a mirror of Hermes' memory files, fact extraction, session digests and the skill `ctx-memory`. Talks to ctx through Hermes' own MCP connection. On a Hermes with access groups, each group of a governed server can get its own ctx key, scopes and base blocks, narrowed per request (needs a ctx server with per-request scope narrowing, 5.95.0 or later). Its memory engine was contributed by derLonius (W4-NERF) as [hermes-ctx-plugin](https://github.com/W4-NERF/hermes-ctx-plugin). | `hermes plugins install ctx_checkpoint`, then `hermes memory setup ctx_checkpoint` or the forms in Hermes Desktop (Settings → Memory and Settings → Plugins); `hermes memory status` shows whether checkpoints work |
 | [`ctx_handover`](integrations/hermes/plugin/ctx_handover/README.md) | Moves a running Hermes session, with its conversation and project folder, from one of your machines to another and back. Works without ctx. | `hermes plugins install ctx_handover` and `hermes plugins enable ctx_handover`, on both machines |
-| [`ctx_discord_policy`](integrations/hermes/plugin/ctx_discord_policy/README.md) | Lets the members of your Discord servers talk to a Hermes bot in a restricted Hermes profile while your own messages run in yours; it writes Hermes' own routing configuration for that, and each server is set up inside Discord with `/policy`. Works without ctx. | `hermes plugins install GottZ/ctx/integrations/hermes/plugin/ctx_discord_policy --enable` in the default profile, the member profile and every profile your own turns run in, then restart the gateway |
+| [`ctx_discord_policy`](integrations/hermes/plugin/ctx_discord_policy/README.md) | Lets the members of your Discord servers talk to a Hermes bot in a restricted Hermes profile while your own messages run in yours; it writes Hermes' own routing configuration for that, and each server is set up inside Discord with `/policy`. Members' turns can run in a Hermes process of their own (off by default). Works without ctx. | `hermes plugins install GottZ/ctx/integrations/hermes/plugin/ctx_discord_policy --enable` in the default profile, the member profile and every profile your own turns run in, then restart the gateway |
 
 `ctx_checkpoint` ([catalog page](https://hermes-agent.nousresearch.com/docs/plugins/ctx_checkpoint)) and
 `ctx_handover` are listed in the Hermes plugin catalog; `ctx_discord_policy` is installed from this repository.
@@ -375,8 +375,11 @@ Three plugins for [Hermes](https://github.com/NousResearch/hermes-agent) live in
   and rerank calls (the texts of the blocks they embed and the vectors), and, for a `/v1` consumer whose requests are
   recorded (`record_bodies`), of every call ctx makes to a backend for it (what ctx sent and what the backend
   answered, vectors included), byte for byte and backend keys included, for 30 days (`archive.retention_days`);
-  deleting a web chat session leaves its calls there
-  ([operations](docs/operations.md#the-call-archive-context_call_archive-and-ctx-callarchive)).
+  deleting a web chat session leaves its calls there; on a server admin's command a day of it is
+  packed into a file, in a directory you name (`CTX_ARCHIVE_COLD_DIR`; unset, there is none), and on a second command
+  taken out of the table; such a file stays until you delete it, and a deletion reaches it on a further command
+  ([operations](docs/operations.md#the-call-archive-context_call_archive-and-ctx-callarchive)). Of every purge, archive
+  clear and tenant delete, the ids of the deleted blocks and the names of the scopes, kept as the record of the deletion.
 - **Background work, server:** embeddings and duplicate checks for new blocks; on days with new activity, a daily
   report at 03:00 per tenant, written by the chat model and saved as a block; Dream Mode, on a new installation from
   the start, on an upgraded one as it was.

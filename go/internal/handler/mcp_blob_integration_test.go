@@ -335,7 +335,7 @@ func TestMCPBlobTools(t *testing.T) {
 			t.Errorf("the refused call still wrote %d blob(s)", got)
 		}
 
-		// Fallback VALUE semantics (config.go BlobWriteLimit): 0 does NOT mean
+		// Fallback VALUE semantics (requestBlobWriteLimit): 0 does NOT mean
 		// unlimited — it means query.rate_limit_write. The window is filled
 		// with booked rows rather than 100 uploads: the gate reads exactly this
 		// population (store.ActionBlobWrite rows), so seeding it probes the

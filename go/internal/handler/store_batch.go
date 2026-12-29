@@ -31,13 +31,14 @@ import (
 	"github.com/GottZ/ctx/internal/store"
 )
 
-// storeBatchLimits is what one batch reads from the request's config
-// snapshot: the per-item sensitivity default, the per-key write budget and the
-// batch cap (writes.batch_max_items).
+// storeBatchLimits is what one batch is held to: the per-item sensitivity
+// default and the batch cap (writes.batch_max_items) of the request's config
+// snapshot, and where the key's write budget is read from when the batch
+// spends it (requestWriteLimit; nil = no limit).
 type storeBatchLimits struct {
-	DefaultSens    backends.Sensitivity
-	RateLimitWrite int
-	MaxItems       int
+	DefaultSens backends.Sensitivity
+	Budget      ConfigStore
+	MaxItems    int
 }
 
 // storeBatchEntry is one item of a batch as its surface decoded it: a store
@@ -126,8 +127,8 @@ func (p *storeBatchPlan) upserts() []store.BatchUpsert {
 // runStoreBatch is the shared core of the direct path: the gates, then the one
 // transaction — every item locked, the no-op items decided on their locked
 // rows, the budget checked and booked for the items that write — then the
-// afterwork of each written block. A non-nil reject means nothing was written
-// and nothing was booked.
+// afterwork of each written block. A non-nil reject means nothing was written;
+// booked are then at most the writes it rolled back (store.BookRefusedWrites).
 func runStoreBatch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, ar *auth.AuthResult,
 	items []storeBatchEntry, lim storeBatchLimits, reqID string,
 ) ([]storeBatchItem, *writeReject) {
@@ -135,8 +136,12 @@ func runStoreBatch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	if rej != nil {
 		return nil, rej
 	}
+	limit, err := requestWriteLimit(ctx, pool, lim.Budget, ar)
+	if err != nil {
+		return nil, writeLimitReject(ctx, err, reqID)
+	}
 	results, err := store.UpsertBlocks(ctx, pool, plan.upserts(), ar.ApiKeyID, set,
-		&store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: lim.RateLimitWrite})
+		&store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit})
 	if err != nil {
 		return nil, storeBatchFailureReject(ctx, err, reqID)
 	}
@@ -214,7 +219,7 @@ func storeBatchFailureReject(ctx context.Context, err error, reqID string) *writ
 // an issue (constraint), the supersedes classes, an update's identity
 // collision and edit mismatch, an update target that is gone (unknown_block),
 // a parent it cannot hang under (unknown_parent), two items on one block
-// (constraint), a tag over the cap the store refused (size_cap, through
+// (constraint), a size the store refused (size_cap, through
 // updateFailureReject) — named by its position in the caller's list. nil when
 // err is no such refusal (a fault).
 func storeBatchRefusal(err error) *writeReject {
@@ -336,8 +341,8 @@ func gateStoreItem(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 		req.ParentID = batchItemPrefix(*e.ParentItem)
 	}
 	// The rate limit is checked once for the whole batch, in its
-	// transaction: rateLimitWrite 0 here skips the chain's per-call check.
-	return runStageWriteGates(ctx, pool, set, ar, req, lim.DefaultSens, 0, reqID)
+	// transaction: no budget here skips the chain's per-call check.
+	return runStageWriteGates(ctx, pool, set, ar, req, lim.DefaultSens, nil, reqID)
 }
 
 // gateUpdateItem is the gate chain of a single update over one update item,
@@ -480,7 +485,7 @@ func confirmBatchReject(ctx context.Context, pool *pgxpool.Pool, blocktypes *blo
 	return nil
 }
 
-// executeConfirmedStoreBatch runs op 'store_batch' AFTER the consume: the
+// executeConfirmedStoreBatch runs op 'store_batch': the
 // card's items through store.UpsertBlocks, the transaction of the direct path
 // — an item whose row then already holds what it asks for is left as it is,
 // decided on the locked row; an update item pinned to the updated_at its card
@@ -491,7 +496,7 @@ func confirmBatchReject(ctx context.Context, pool *pgxpool.Pool, blocktypes *blo
 // of a comment or an issue, a supersedes target that changed, an update's
 // identity collision) writes nothing and answers behind the prefix that says
 // the token is spent, as a confirmed single write does.
-func executeConfirmedStoreBatch(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, cw store.CanonicalWrite, pendingID string) confirmOutcome {
+func executeConfirmedStoreBatch(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry, ar *auth.AuthResult, cw store.CanonicalWrite, card stagedCard) confirmOutcome {
 	var set *blocktype.Set
 	if blocktypes != nil {
 		set = blocktypes.SnapshotForRequest(ctx)
@@ -499,13 +504,13 @@ func executeConfirmedStoreBatch(ctx context.Context, pool *pgxpool.Pool, blockty
 	batch, entries, err := confirmedBatchItems(cw, writableBlockScopes(ar))
 	if err != nil {
 		noteToolWrite(ctx, err)
-		slog.Error("confirm: staged update base unreadable", "error", err, "pending_id", pendingID)
-		return confirmOutcome{Kind: confirmExecErr, Op: cw.Op, Err: err}
+		slog.Error("confirm: staged update base unreadable", "error", err, "pending_id", card.ID)
+		return confirmOutcome{Kind: confirmUnreadable, Op: cw.Op}
 	}
 	noteToolCount(ctx, len(batch))
-	results, err := store.UpsertBlocks(ctx, pool, batch, ar.ApiKeyID, set, nil)
+	results, err := store.UpsertBlocks(card.spend(ctx), pool, batch, ar.ApiKeyID, set, nil)
 	if err != nil {
-		return confirmedBatchFailure(ctx, cw, err, pendingID)
+		return confirmedBatchFailure(ctx, cw, err, card.ID)
 	}
 	out := storeBatchOutcome(results, entries)
 	if batchWrote(out) {
@@ -563,12 +568,15 @@ func confirmedBatchItems(cw store.CanonicalWrite, writable []string) ([]store.Ba
 	return batch, entries, nil
 }
 
-// confirmedBatchFailure renders a confirmed batch the store refused or failed
-// after the consume: a block of an update item that moved since the drift
+// confirmedBatchFailure renders a confirmed batch the store refused or
+// failed: a card another confirm took (confirmNotOpen), a block of an update item that moved since the drift
 // check (confirmExecDrift) or left the writable scopes (confirmExecGone),
 // named by its item; any other refusal behind the token-spent prefix; a fault
 // as the opaque execute error.
 func confirmedBatchFailure(ctx context.Context, cw store.CanonicalWrite, err error, pendingID string) confirmOutcome {
+	if out := confirmNotOpen(err, cw.Op); out != nil {
+		return *out
+	}
 	var itemErr *store.BatchItemError
 	if errors.As(err, &itemErr) {
 		item, id := batchItemPrefix(itemErr.Index), cw.Items[itemErr.Index].ID
@@ -793,9 +801,9 @@ func (h *StoreHandler) HandleStoreBatch(w http.ResponseWriter, r *http.Request) 
 
 	snap := h.cfg.SnapshotForRequest(ctx)
 	results, rej := runStoreBatch(ctx, h.pool, h.classifySet(ctx), ar, items, storeBatchLimits{
-		DefaultSens:    snap.Pool.DefaultBlockSensitivity,
-		RateLimitWrite: snap.Query.RateLimitWrite,
-		MaxItems:       snap.Writes.BatchMaxItems,
+		DefaultSens: snap.Pool.DefaultBlockSensitivity,
+		Budget:      h.cfg,
+		MaxItems:    snap.Writes.BatchMaxItems,
 	}, reqID)
 	if rej != nil {
 		h.rejectLog.record(ctx, ar.ApiKeyID, "", "", rej)

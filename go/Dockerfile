@@ -14,7 +14,7 @@ RUN bun install --frozen-lockfile
 COPY web/ .
 RUN bun run check && bun run build
 
-FROM golang:1.27-alpine@sha256:d530cf60723abf1ffae0cd16bb546b379ec0550d2f3815e5b16ed69dbc00fba4 AS build
+FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
@@ -34,7 +34,7 @@ COPY --from=frontend /web/dist ./web/dist
 ARG CTX_VERSION=dev
 RUN CGO_ENABLED=0 go build -ldflags "-X github.com/GottZ/ctx/internal/provenance.version=${CTX_VERSION}" -o /ctx ./cmd/ctxd
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:d62067879de890a1def9da0e7766b7d20810a5e5555cef8506b752437d7a3e88
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /ctx /ctx
 ENV GOMEMLIMIT=768MiB
 ENV GOGC=100

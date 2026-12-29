@@ -9,7 +9,9 @@
 //     number is the identity, §3.5) and TRUNCATES an over-cap body + flags
 //     metadata.truncated (issue bodies are attacker-controlled markdown, §5.5 —
 //     GitHub allows 65 536 chars, the ctx cap is 50 KB; the pull must not fail
-//     the whole run on one huge body).
+//     the whole run on one huge body). What it writes into the metadata is cut
+//     the same way, at the operator's bound on a block's metadata
+//     (CapForgeMeta).
 //
 // The canonical hash projection (§3.6) reads title (prefix-stripped), body,
 // state, labels, assignees, milestone; the forge path stores state as
@@ -26,6 +28,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -53,10 +59,115 @@ func CapForgeBody(s string) (string, bool) {
 	return cut, true
 }
 
+// FillsForgeBodyCap says whether s is as long as what CapForgeBody leaves of a
+// longer body: the only text that can be the start of one.
+func FillsForgeBodyCap(s string) bool {
+	return len(s) > MaxForgeBodyBytes-utf8.UTFMax
+}
+
+// ForgeTruncated is the metadata key of a pulled issue or comment that says
+// whether its body is the start of a longer one (CapForgeBody).
+const ForgeTruncated = "truncated"
+
+// ForgeTruncatedFields is the metadata key of a pulled issue that names the
+// fields CapForgeMeta cut, absent when it cut none. The push never sends such
+// a field (forge.cutFieldDiverged): the forge's list would lose what ctx cut.
+const ForgeTruncatedFields = "truncated_fields"
+
+// forgeMetadataKeys are the metadata keys the pull of an issue writes, sorted
+// (forgeIssueMeta).
+var forgeMetadataKeys = slices.Sorted(maps.Keys(forgeIssueMeta(ForgeIssueContent{TruncatedFields: []string{""}})))
+
+// CapForgeMeta cuts the values a pull takes from the forge into the metadata
+// of an issue's block, and its title, which no other cap holds, and names what
+// it cut in c.TruncatedFields. The forge is the tenant's choice
+// (forge.api_base), and one answer carries up to 32 MiB: without the cut a
+// tenant wrote past the bound the operator set (issue #569, review of PR
+// #804), and a refusal would hold up the pull of the whole project instead.
+//
+// most is writes.block_metadata_max_bytes, 0 for no bound: the keys the pull
+// writes take no more than that, counted as the bound counts (jsonbTextBytes).
+// The state, the milestone, the assignees and the labels are given room in
+// this order; a list keeps what comes before the first name that does not fit.
+// The empty document and a state of GitHub's stay whatever the bound is, about
+// 200 bytes: the status of the block hangs on the state. What local writes
+// keep in the same block is held to the bound by itself (BlockBounds.check).
+//
+// A title is cut at MaxTagBytes, the most an index entry of it takes: above,
+// the unique index refused the block and the pull stood still. GitHub's titles
+// end at 256 characters.
+//
+// Like CapForgeBody it runs before the hash projection (§3.6), so the block,
+// the base and the next fetch of the same version agree.
+func CapForgeMeta(c *ForgeIssueContent, most int) {
+	c.TruncatedFields = nil
+	if len(c.Title) > MaxTagBytes {
+		c.Title = cutAtRune(c.Title, MaxTagBytes)
+		c.TruncatedFields = append(c.TruncatedFields, "title")
+	}
+	if most <= 0 || jsonbTextBytes(forgeIssueMeta(*c)) <= most {
+		return
+	}
+	empty := ForgeIssueContent{Number: c.Number, TruncatedFields: []string{"title", "state", "milestone", "assignees", "labels"}}
+	room := most - jsonbTextBytes(forgeIssueMeta(empty))
+	cutText := func(field string, s *string, least int) {
+		whole := *s
+		if *s = cutJSON(whole, max(room, least)); *s != whole {
+			c.TruncatedFields = append(c.TruncatedFields, field)
+		}
+		room -= jsonbTextBytes(*s) - len(`""`)
+	}
+	cutList := func(field string, names *[]string) {
+		for i, name := range *names {
+			n := jsonbTextBytes(name) + len(", ")
+			if n > room {
+				*names = (*names)[:i:i]
+				c.TruncatedFields = append(c.TruncatedFields, field)
+				return
+			}
+			room -= n
+		}
+	}
+	cutText("state", &c.ForgeState, len("closed"))
+	cutText("milestone", &c.Milestone, 0)
+	cutList("assignees", &c.Assignees)
+	cutList("labels", &c.Labels)
+}
+
+// cutAtRune is s cut to at most n bytes, on a rune boundary: PostgreSQL's text
+// is valid UTF-8.
+func cutAtRune(s string, n int) string {
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// cutJSON is the longest start of s whose JSON text takes at most room bytes
+// between its quotes.
+func cutJSON(s string, room int) string {
+	for i, r := range s {
+		switch {
+		case r == '"' || r == '\\' || r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
+			room -= 2
+		case r < ' ':
+			room -= 6
+		default:
+			room -= utf8.RuneLen(r)
+		}
+		if room < 0 {
+			return s[:i]
+		}
+	}
+	return s
+}
+
 // ForgeIssueContent is the resolved shape of one fetched issue, ready to persist.
 // Title is the PREFIX-FREE forge title; the primitive derives the "#<nr>" block
 // title. Body is ALREADY capped by the caller (CapForgeBody) so the stored body
-// and the base_hash agree. WorkflowStatus "" ⇒ NULL (the §4.5.4 fallback).
+// and the base_hash agree; so are the title and the values of the metadata
+// (CapForgeMeta, which fills TruncatedFields). WorkflowStatus "" ⇒ NULL (the
+// §4.5.4 fallback).
 //
 // KeepWorkflowStatus makes PullUpdateIssueBlock leave workflow_status as the
 // row holds it instead of writing WorkflowStatus (issue #486): the caller sets
@@ -67,6 +178,7 @@ type ForgeIssueContent struct {
 	Title              string
 	Body               string
 	Truncated          bool
+	TruncatedFields    []string
 	ForgeState         string
 	Labels             []string
 	Assignees          []string
@@ -91,14 +203,27 @@ func forgeIssueMeta(c ForgeIssueContent) map[string]any {
 	if assignees == nil {
 		assignees = []string{}
 	}
-	return map[string]any{
-		"forge":       map[string]any{"number": c.Number},
-		"forge_state": c.ForgeState,
-		"labels":      labels,
-		"assignees":   assignees,
-		"milestone":   c.Milestone,
-		"truncated":   c.Truncated,
+	meta := map[string]any{
+		"forge":        map[string]any{"number": c.Number},
+		"forge_state":  c.ForgeState,
+		"labels":       labels,
+		"assignees":    assignees,
+		"milestone":    c.Milestone,
+		ForgeTruncated: c.Truncated,
 	}
+	if len(c.TruncatedFields) > 0 {
+		meta[ForgeTruncatedFields] = c.TruncatedFields
+	}
+	return meta
+}
+
+// forgeTitle is the title of issue number, the nth it can take: "#6 <title>",
+// then "#06 <title>", "#006 <title>" and on. It is the same number, and every
+// release strips it for the projection and keeps it over a local rename
+// (issuePrefixRe): none of it is pushed as the forge's title, by one before this
+// either.
+func forgeTitle(number int64, n int, title string) string {
+	return fmt.Sprintf("#%0*d %s", len(strconv.FormatInt(number, 10))+n-1, number, title)
 }
 
 // PullCreateIssueBlock inserts a forge-pulled issue as a new block (§4.5.2
@@ -106,23 +231,33 @@ func forgeIssueMeta(c ForgeIssueContent) map[string]any {
 // 'manual' so the auto-classifier never re-types it; embedding stays NULL for the
 // scheduler backfill. Tx-bound (the caller couples it with InsertSyncMap in the
 // SAME Tx so a block can not exist without its mapping row).
+//
+// The title can be taken: any write may store a block under category issue. The
+// number is the forge's, so the issue takes the next title beside it
+// (forgeTitle).
 func PullCreateIssueBlock(ctx context.Context, tx pgx.Tx, scope string, c ForgeIssueContent) (*Block, error) {
-	title := fmt.Sprintf("#%d %s", c.Number, c.Title)
 	var status any
 	if c.WorkflowStatus != "" {
 		status = c.WorkflowStatus
 	}
-	row := tx.QueryRow(ctx, `
-		INSERT INTO context_blocks
-		  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status)
-		VALUES ($1, '{}', $2, $3, $4, $5, '`+IssueTypeName+`', 'manual', $6)
-		RETURNING `+issueScanCols,
-		IssueTypeName, title, c.Body, forgeIssueMeta(c), scope, status)
-	b, err := scanIssue(row)
-	if err != nil {
-		return nil, fmt.Errorf("store: pull-create issue: %w", err)
+	times := temporalExtraction(c.Body)
+	for n := 1; ; n++ {
+		title := forgeTitle(c.Number, n, c.Title)
+		b, err := scanIssue(tx.QueryRow(ctx, `
+			INSERT INTO context_blocks
+			  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status, content_times)
+			VALUES ($1, '{}', $2, $3, $4, $5, '`+IssueTypeName+`', 'manual', $6, $7::timestamptz[])
+			ON CONFLICT (category, title, scope) WHERE NOT is_archived DO NOTHING
+			RETURNING `+issueScanCols,
+			IssueTypeName, title, c.Body, forgeIssueMeta(c), scope, status, times))
+		if err == nil {
+			b.handDates(c.Body, times)
+			return b, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("store: pull-create issue: %w", err)
+		}
 	}
-	return b, nil
 }
 
 // LockPulledBlock reads an issue or comment block of scopes inside the pull's
@@ -167,8 +302,7 @@ func LockPulledBlock(ctx context.Context, tx pgx.Tx, blockID string, scopes, tar
 }
 
 // PullUpdateIssueBlock applies a forge-ahead update to an existing issue block
-// (§4.5.2 pull row): title (the "#<nr>" prefix re-derived from the stable
-// number), content, the metadata patch (JSONB-merged so forge/local_seq survive),
+// (§4.5.2 pull row): title (pulledTitle), content, the metadata patch (JSONB-merged so forge/local_seq survive),
 // workflow_status (unless c.KeepWorkflowStatus: then the status the row holds
 // stays — the caller holds the row locked, LockPulledBlock, so that is the
 // status it decided on), and — when the title or the body now differs — the vector
@@ -179,27 +313,31 @@ func LockPulledBlock(ctx context.Context, tx pgx.Tx, blockID string, scopes, tar
 //
 // The guard's check mark, which the invalidation drops for a changed title or
 // body (issue #452), is stripped in the metadata expression this statement
-// writes anyway, the way UpdateBlock strips it for a content write
-// (updateMetadataExpr): the invalidation then finds no mark and passes the
+// writes anyway, the way UpsertBlock strips it for a content change
+// (prepareUpsert): the invalidation then finds no mark and passes the
 // document through, so the row's metadata is written once, not twice (one
 // TOAST value instead of two for a large document). title and content in the
 // SET expression are the stored row's values.
 func PullUpdateIssueBlock(ctx context.Context, tx pgx.Tx, blockID string, c ForgeIssueContent) (*Block, error) {
-	title := fmt.Sprintf("#%d %s", c.Number, c.Title)
+	title, err := pulledTitle(ctx, tx, blockID, c)
+	if err != nil {
+		return nil, fmt.Errorf("store: pull-update issue: %w", err)
+	}
 	var status any
 	if c.WorkflowStatus != "" {
 		status = c.WorkflowStatus
 	}
+	times := temporalExtraction(c.Body)
 	row := tx.QueryRow(ctx, `
 		UPDATE context_blocks
-		   SET title = $2, content = $3,
+		   SET title = $2, content = $3, content_times = $7::timestamptz[],
 		       metadata = CASE WHEN title IS DISTINCT FROM $2 OR content IS DISTINCT FROM $3
-		                       THEN (metadata || $4::jsonb) - 'guard_checked_at'
-		                       ELSE metadata || $4::jsonb END,
+		                       THEN (metadata - '`+ForgeTruncatedFields+`' || $4::jsonb) - 'guard_checked_at'
+		                       ELSE metadata - '`+ForgeTruncatedFields+`' || $4::jsonb END,
 		       workflow_status = CASE WHEN $6 THEN workflow_status ELSE $5 END, updated_at = now()
 		 WHERE id = $1::uuid
 		RETURNING `+issueScanCols+`, `+textChangedCol,
-		blockID, title, c.Body, forgeIssueMeta(c), status, c.KeepWorkflowStatus)
+		blockID, title, c.Body, forgeIssueMeta(c), status, c.KeepWorkflowStatus, times)
 	var textChanged bool
 	b, err := scanIssue(row, &textChanged)
 	if err != nil {
@@ -211,7 +349,29 @@ func PullUpdateIssueBlock(ctx context.Context, tx pgx.Tx, blockID string, c Forg
 		}
 		dropInvalidatedMarks(b)
 	}
+	b.handDates(c.Body, times)
 	return b, nil
+}
+
+// pulledTitle is the title a pull-update gives the block: the one it has where
+// that is the forge's behind the issue's number, however that is written, and
+// otherwise the first of forgeTitle no active block has.
+func pulledTitle(ctx context.Context, tx pgx.Tx, blockID string, c ForgeIssueContent) (string, error) {
+	var category, title, scope string
+	if err := tx.QueryRow(ctx, `SELECT category, title, scope FROM context_blocks WHERE id = $1::uuid`, blockID).Scan(&category, &title, &scope); err != nil {
+		return "", err
+	}
+	if m := issuePrefixRe.FindStringSubmatch(title); m != nil && title == m[1]+" "+c.Title && strings.TrimLeft(m[1], "#0") == strconv.FormatInt(c.Number, 10) {
+		return title, nil
+	}
+	for n := 1; ; n++ {
+		title = forgeTitle(c.Number, n, c.Title)
+		var taken bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_blocks
+			WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`)`, category, title, scope).Scan(&taken); err != nil || !taken {
+			return title, err
+		}
+	}
 }
 
 // StampForgeState writes the state of a base snapshot (the "state" field of
@@ -253,15 +413,31 @@ func StampForgeState(ctx context.Context, tx pgx.Tx, blockID string, baseFields 
 	return nil
 }
 
+// StampForgeTruncated writes metadata.truncated where a pull or a resolution
+// records a base without writing the block, as StampForgeState does the state:
+// only when it changes, and with updated_at as it stands.
+func StampForgeTruncated(ctx context.Context, tx pgx.Tx, blockID string, truncated bool) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE context_blocks
+		   SET metadata = metadata || jsonb_build_object('`+ForgeTruncated+`', $2::boolean)
+		 WHERE id = $1::uuid AND metadata->'`+ForgeTruncated+`' IS DISTINCT FROM to_jsonb($2::boolean)`, blockID, truncated); err != nil {
+		return fmt.Errorf("store: stamp forge truncated: %w", err)
+	}
+	return nil
+}
+
 // PullUpdateCommentBlock applies a forge-ahead body change to a comment block
-// (comment projection is {body} only, §3.6). Tx-bound; the vector is
+// (comment projection is the body alone, §3.6), with the note whether the body
+// is cut. Tx-bound; the vector is
 // invalidated (InvalidateEmbeddingTx) when the body differs (issue #236).
-func PullUpdateCommentBlock(ctx context.Context, tx pgx.Tx, blockID, body string) (*Block, error) {
+func PullUpdateCommentBlock(ctx context.Context, tx pgx.Tx, blockID, body string, truncated bool) (*Block, error) {
+	times := temporalExtraction(body)
 	row := tx.QueryRow(ctx, `
 		UPDATE context_blocks
-		   SET content = $2, updated_at = now()
+		   SET content = $2, content_times = $4::timestamptz[],
+		       metadata = metadata || jsonb_build_object('`+ForgeTruncated+`', $3::boolean), updated_at = now()
 		 WHERE id = $1::uuid
-		RETURNING `+issueScanCols+`, `+textChangedCol, blockID, body)
+		RETURNING `+issueScanCols+`, `+textChangedCol, blockID, body, truncated, times)
 	var textChanged bool
 	b, err := scanIssue(row, &textChanged)
 	if err != nil {
@@ -273,5 +449,6 @@ func PullUpdateCommentBlock(ctx context.Context, tx pgx.Tx, blockID, body string
 		}
 		dropInvalidatedMarks(b)
 	}
+	b.handDates(body, times)
 	return b, nil
 }

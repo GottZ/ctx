@@ -27,6 +27,8 @@ package testalloc
 import (
 	"reflect"
 	"runtime"
+	"slices"
+	"sync"
 	"testing"
 )
 
@@ -71,11 +73,50 @@ func In[T any](t testing.TB, frame string, f func() T) (Alloc, T) {
 	}
 	before := profiled(frame)
 	last := f()
-	after := profiled(frame)
+	return profiled(frame).minus(before), last
+}
+
+// Own is what f allocated itself, at any depth of its calls: on the goroutine
+// that runs it, and under one of the frames also names on any other (the
+// loops of a client's transport, HTTPClientFrames). It takes the place of a
+// difference of runtime.MemStats' TotalAlloc around f, which counts whatever
+// the rest of the process allocates meanwhile (issue #369). Allocations whose
+// recorded stack is cut are in Bytes and Objects here, and in CutBytes and
+// CutObjects as well: a recursive decoder's are f's, and the goroutines a test
+// binary has beside it do not nest 32 frames deep.
+// Unlike In it needs no EveryAllocation: it records every allocation while it
+// measures.
+func Own(f func(), also ...string) Alloc {
+	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
+	runtime.MemProfileRate = 1
+	frames := append([]string{Frame(own)}, also...)
+	before := profiled(frames...)
+	own(f)
+	a := profiled(frames...).minus(before)
+	a.Bytes += a.CutBytes
+	a.Objects += a.CutObjects
+	return a
+}
+
+// own is the frame Own looks for on f's goroutine.
+//
+//go:noinline
+func own(f func()) { f() }
+
+// HTTPClientFrames are the goroutines net/http's transport runs for a request
+// of a client: what they allocate belongs to the call as what its own
+// goroutine allocates does. A server in the same process has none of them.
+var HTTPClientFrames = []string{
+	"net/http.(*persistConn).readLoop",
+	"net/http.(*persistConn).writeLoop",
+	"net/http.(*Transport).dialConnFor",
+}
+
+func (a Alloc) minus(b Alloc) Alloc {
 	return Alloc{
-		Bytes: after.Bytes - before.Bytes, Objects: after.Objects - before.Objects,
-		CutBytes: after.CutBytes - before.CutBytes, CutObjects: after.CutObjects - before.CutObjects,
-	}, last
+		Bytes: a.Bytes - b.Bytes, Objects: a.Objects - b.Objects,
+		CutBytes: a.CutBytes - b.CutBytes, CutObjects: a.CutObjects - b.CutObjects,
+	}
 }
 
 // Frame is the name the runtime gives the function fn points to (a func
@@ -96,9 +137,9 @@ func Frame(fn any) string {
 }
 
 // profiled is what the memory profile has seen allocated by a stack through
-// frame, and by stacks it cut. runtime.GC publishes the allocations made up
-// to it (the profile is as of the last completed collection).
-func profiled(frame string) Alloc {
+// one of frames, and by stacks it cut. runtime.GC publishes the allocations
+// made up to it (the profile is as of the last completed collection).
+func profiled(frame ...string) Alloc {
 	runtime.GC()
 	n, _ := runtime.MemProfile(nil, true)
 	var recs []runtime.MemProfileRecord
@@ -112,28 +153,42 @@ func profiled(frame string) Alloc {
 	}
 	var sum Alloc
 	for i := range recs {
-		stack := recs[i].Stack()
-		frames := runtime.CallersFrames(stack)
-		in, rooted := false, false
-		for {
-			f, more := frames.Next()
-			if f.Function == frame {
-				in = true
-				break
-			}
-			rooted = f.Function == "runtime.goexit" || f.Function == "runtime.main"
-			if !more {
-				break
-			}
-		}
+		calls := functions(&recs[i])
+		outermost := calls[len(calls)-1]
 		switch {
-		case in:
+		case slices.ContainsFunc(calls, func(f string) bool { return slices.Contains(frame, f) }):
 			sum.Bytes += recs[i].AllocBytes
 			sum.Objects += recs[i].AllocObjects
-		case len(stack) == len(recs[i].Stack0) && !rooted:
+		case len(recs[i].Stack()) == len(recs[i].Stack0) && outermost != "runtime.goexit" && outermost != "runtime.main":
 			sum.CutBytes += recs[i].AllocBytes
 			sum.CutObjects += recs[i].AllocObjects
 		}
 	}
 	return sum
+}
+
+// symbolized holds the functions of every stack the profile showed so far:
+// its records stay from one measurement to the next, and to look their
+// functions up anew took longer than what a gate over some hundred bodies
+// measures.
+var symbolized = struct {
+	sync.Mutex
+	calls map[[32]uintptr][]string
+}{calls: map[[32]uintptr][]string{}}
+
+// functions are the functions of r's stack, the innermost first.
+func functions(r *runtime.MemProfileRecord) []string {
+	symbolized.Lock()
+	defer symbolized.Unlock()
+	calls, ok := symbolized.calls[r.Stack0]
+	if !ok {
+		frames := runtime.CallersFrames(r.Stack())
+		for more := true; more; {
+			var f runtime.Frame
+			f, more = frames.Next()
+			calls = append(calls, f.Function)
+		}
+		symbolized.calls[r.Stack0] = calls
+	}
+	return calls
 }

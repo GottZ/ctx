@@ -44,6 +44,17 @@ func TestARefusedForgeConfigShowsOnTheProject(t *testing.T) {
 		}
 		return st, got
 	}
+	// The project has synced its forge, and the sync recorded the repository: a
+	// repair that leads back to it is not asked about (issue #619; one without a
+	// record is, TestForgeHistoryOfAProjectWithoutARecordAndAnUnreadForge).
+	e.gh.setRepository(repositoryA)
+	valid := json.RawMessage(`{"kind":"github","owner":"o","repo":"r","api_base":"` + fakeRowAPIBase + `"}`)
+	if _, _, err := store.UpdateProject(ctx, e.pool, e.proj.ID, nil, valid, store.ForgeHistoryKeep); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := run(t); st.LastError != "" {
+		t.Fatalf("first sync: %q", st.LastError)
+	}
 	for _, c := range []struct {
 		name              string
 		owner, repo, base string
@@ -88,8 +99,7 @@ func TestARefusedForgeConfigShowsOnTheProject(t *testing.T) {
 			// The PATCH that sets forge right (store.UpdateProject is what PATCH
 			// /api/project/{id} writes after validateForge) lets the next run
 			// leave the error state: a run that syncs clears it.
-			valid := json.RawMessage(`{"kind":"github","owner":"o","repo":"r","api_base":"` + fakeRowAPIBase + `"}`)
-			if _, _, err := store.UpdateProject(ctx, e.pool, e.proj.ID, nil, valid); err != nil {
+			if _, _, err := store.UpdateProject(ctx, e.pool, e.proj.ID, nil, valid, ""); err != nil {
 				t.Fatal(err)
 			}
 			st, got = run(t)

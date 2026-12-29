@@ -56,11 +56,24 @@ const SupersedesSnapshotConfidence = 0.7
 // ApplySupersedes semantics (the writer of the supersedes link becomes the
 // pointer) that used to run as a separate per-link UPDATE.
 func ReconcileSupersedesTargets(ctx context.Context, tx pgx.Tx, targetIDs []string, preferredSource string) (restored []string, err error) {
+	return ReconcileSupersedesVerdicts(ctx, tx, targetIDs, preferredSource, nil)
+}
+
+// ReconcileSupersedesVerdicts is ReconcileSupersedesTargets for a batch whose
+// links are verdicts on texts read before its transaction (dream.WriteLinks).
+// read names, per target id, the text the batch's verdict was given on (issue
+// #452). The lock pass may wait for a write of a target and then holds the row
+// that write left: when it carries another title or content than read names,
+// the verdict is not about it, and the call answers ErrTextChanged before any
+// lifecycle write. The caller rolls back, its link rows with it. The locks
+// taken here keep the text as compared until the commit. A target read does
+// not name (a link the batch deleted) is reconciled whatever it holds.
+func ReconcileSupersedesVerdicts(ctx context.Context, tx pgx.Tx, targetIDs []string, preferredSource string, read map[string]TextVersion) (restored []string, err error) {
 	if len(targetIDs) == 0 {
 		return nil, nil
 	}
 	rows, err := tx.Query(ctx,
-		`SELECT id::text
+		`SELECT id::text, title, content_hash
 		 FROM context_blocks
 		 WHERE id = ANY($1::uuid[])
 		 ORDER BY id
@@ -68,9 +81,21 @@ func ReconcileSupersedesTargets(ctx context.Context, tx pgx.Tx, targetIDs []stri
 	if err != nil {
 		return nil, fmt.Errorf("store: lock supersedes targets: %w", err)
 	}
-	locked, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
+	var locked []string
+	changed := false
+	var id string
+	var holds TextVersion
+	if _, err := pgx.ForEachRow(rows, []any{&id, &holds.Title, &holds.ContentHash}, func() error {
+		locked = append(locked, id)
+		if v, ok := read[id]; ok && v != holds {
+			changed = true
+		}
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("store: lock supersedes targets: %w", err)
+	}
+	if changed {
+		return nil, fmt.Errorf("store: reconcile supersedes: %w", ErrTextChanged)
 	}
 	for _, targetID := range locked {
 		wasRestored, err := reconcileSupersedesState(ctx, tx, targetID, preferredSource)

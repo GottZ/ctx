@@ -4,11 +4,10 @@ package handler
 // reads another counter family, so the sample of the old one is no start for
 // the new one's hour — the history is dropped, the hour not compared, never
 // compared falsely, and a round of the old kind that ends after the change
-// writes nothing. A row that leaves the origin keeps the hour: its calls of
-// the hour stay in the rollup under its keys, and the hour is read with
-// every key the origin had since the hour's boundary sample. Driven through
-// the production path: rows → foreignLoadTargets → kick (sync and the async
-// round) → status row.
+// writes nothing. Rows that join or leave the origin change nothing: the
+// engine is the same, and ctx's side counts the calls to the origin, whatever
+// row made them. Driven through the production path: rows →
+// foreignLoadTargets → kick (sync and the async round) → status row.
 
 import (
 	"context"
@@ -17,7 +16,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -66,16 +64,17 @@ func (e *kindEngine) serve(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "sglang:http_responses_total{endpoint=\"/v1/chat/completions\",method=\"POST\",status_code=\"200\"} %d\n", resp)
 }
 
-// kindRig is a detector over one engine, a stepped clock and an injected
-// rollup that counts per rollup key.
+// kindRig is a detector over one engine, a stepped clock and calls, the
+// injected count of ctx's logged calls to the engine per hour.
 type kindRig struct {
 	t      *testing.T
 	eng    *kindEngine
 	srv    *httptest.Server
+	origin string
 	d      *foreignLoadDetector
 	logs   *flCapture
 	clock  time.Time
-	rollup map[string]int64
+	calls  int64
 	reads  []string
 	set    foreignLoadSettings
 	mu     sync.Mutex
@@ -83,9 +82,13 @@ type kindRig struct {
 
 func newKindRig(t *testing.T) *kindRig {
 	t.Helper()
-	r := &kindRig{t: t, eng: &kindEngine{q4body: readQ4BatchFixture(t, "idle")}, logs: &flCapture{}, rollup: map[string]int64{}}
+	r := &kindRig{t: t, eng: &kindEngine{q4body: readQ4BatchFixture(t, "idle")}, logs: &flCapture{}}
 	r.srv = httptest.NewServer(http.HandlerFunc(r.eng.serve))
 	t.Cleanup(r.srv.Close)
+	var err error
+	if r.origin, err = dispatch.NormalizeOrigin(r.srv.URL); err != nil {
+		t.Fatal(err)
+	}
 	r.d = newForeignLoadDetector(nil, nil)
 	r.d.logger = slog.New(r.logs)
 	r.d.now = func() time.Time {
@@ -93,15 +96,11 @@ func newKindRig(t *testing.T) *kindRig {
 		defer r.mu.Unlock()
 		return r.clock
 	}
-	r.d.hourlySum = func(_ context.Context, hour time.Time, keys []string) (int64, error) {
+	r.d.hourlyCalls = func(_ context.Context, hour time.Time) (map[string]int64, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.reads = append(r.reads, hour.Format("15:04"))
-		var n int64
-		for _, k := range keys {
-			n += r.rollup[k]
-		}
-		return n, nil
+		return map[string]int64{r.origin: r.calls}, nil
 	}
 	r.set = foreignLoadSettings{timeout: 2 * time.Second, hysteresis: 2, minAbs: 5, minRatio: 0.01, grace: 7 * time.Second}
 	return r
@@ -168,7 +167,7 @@ func TestForeignLoadKindChangeDropsTheHistory(t *testing.T) {
 	r := newKindRig(t)
 	sg := []backends.Backend{r.row("engine-chat", "sglang")}
 	q4 := []backends.Backend{r.row("engine-chat", "q4_batch")}
-	r.rollup["engine-chat"] = 5
+	r.calls = 5
 
 	r.round("10:00:03", sg, false, 100) // the sglang counter stands for 10:00
 	// The engine behind the origin is replaced and the row's marker follows
@@ -202,7 +201,7 @@ func TestForeignLoadOldKindRoundEndsAfterTheChange(t *testing.T) {
 	r := newKindRig(t)
 	sg := []backends.Backend{r.row("engine-chat", "sglang")}
 	q4 := []backends.Backend{r.row("engine-chat", "q4_batch")}
-	r.rollup["engine-chat"] = 5
+	r.calls = 5
 
 	r.round("10:00:03", sg, false, 100)
 	// 11:00:01: a round of the sglang kind starts and its GET hangs.
@@ -230,44 +229,29 @@ func TestForeignLoadOldKindRoundEndsAfterTheChange(t *testing.T) {
 	}
 }
 
-// A row that leaves the origin during the hour (#732 point 8): its calls of
-// that hour stay in the rollup under its key, so the hour is read with the
-// keys of every row the origin had since the boundary sample and compared.
-// The next hour reads the keys the origin has. Rows that join the origin
-// only add keys and keep the history.
-func TestForeignLoadRowLeavingTheOriginKeepsTheHour(t *testing.T) {
+// Rows that leave the origin (renamed, moved, deleted) or join it, within
+// the hour or while the hour waits for its read, keep the history: the hour
+// is compared.
+func TestForeignLoadRowsLeavingAndJoiningKeepTheHour(t *testing.T) {
 	r := newKindRig(t)
 	two := []backends.Backend{r.row("engine-a", "q4_batch"), r.row("engine-b", "q4_batch")}
 	one := two[:1]
-	r.rollup["engine-a"], r.rollup["engine-b"] = 50, 50
-	keys := r.recordKeys()
+	r.calls = 100
 
 	r.round("10:00:03", two, true, 1000)
-	r.round("10:30:00", one, true, 1060) // engine-b is renamed, moved or deleted
+	r.round("10:30:00", one, true, 1060) // engine-b leaves within the hour
 	r.round("11:00:02", one, true, 1100)
-	got := r.round("11:00:10", one, true, 1100)
-	if kindHourly(got) != "10:00 engine=100 ctx=100 suspected=false" || r.readHours() != "10:00" {
-		t.Fatalf("hour 10 after a row left the origin: %s, reads %q — want 10:00 engine=100 ctx=100 (engine-b's 50 under its key)",
-			kindHourly(got), r.readHours())
+	if got := r.round("11:00:10", one, true, 1100); kindHourly(got) != "10:00 engine=100 ctx=100 suspected=false" || r.readHours() != "10:00" {
+		t.Fatalf("hour 10 after a row left: %s, reads %q", kindHourly(got), r.readHours())
 	}
-	if k := keys(); !slices.Contains(k, "engine-b") || !slices.Contains(k, "engine-a") {
-		t.Fatalf("hour 10 read with keys %v, want engine-a and engine-b", k)
+	r.round("11:30:00", two, true, 1160) // it joins again
+	r.round("12:00:02", two, true, 1200)
+	r.round("12:00:04", one, true, 1200) // and leaves while hour 11 waits for its read
+	if got := r.round("12:00:10", one, true, 1200); kindHourly(got) != "11:00 engine=100 ctx=100 suspected=false" {
+		t.Fatalf("hour 11 after a row joined and left: %s", kindHourly(got))
 	}
 	if n := r.logs.count("WARN status: foreign load hourly mismatch"); n != 0 {
 		t.Fatalf("%d hourly mismatch WARNs, want 0", n)
-	}
-	r.round("12:00:02", one, true, 1150)
-	if got = r.round("12:00:10", one, true, 1150); kindHourly(got) != "11:00 engine=50 ctx=50 suspected=false" {
-		t.Fatalf("hour 11: %s", kindHourly(got))
-	}
-	if k := keys(); slices.Contains(k, "engine-b") {
-		t.Fatalf("hour 11 read with keys %v: engine-b left before the hour began", k)
-	}
-	// A row joining the origin keeps the history.
-	r.round("12:30:00", two, true, 1160)
-	r.round("13:00:02", two, true, 1250)
-	if got = r.round("13:00:10", two, true, 1250); kindHourly(got) != "12:00 engine=100 ctx=100 suspected=false" {
-		t.Fatalf("hour 12 after a row joined: %s", kindHourly(got))
 	}
 }
 
@@ -277,7 +261,7 @@ func TestForeignLoadKindChangeClearsASuspicion(t *testing.T) {
 	r := newKindRig(t)
 	sg := []backends.Backend{r.row("engine-chat", "sglang")}
 	q4 := []backends.Backend{r.row("engine-chat", "q4_batch")}
-	r.rollup["engine-chat"] = 5
+	r.calls = 5
 	r.round("10:00:03", sg, false, 100)
 	r.round("11:00:02", sg, false, 200)
 	if got := r.round("11:00:10", sg, false, 200); !got.SuspectedHourly {
@@ -291,70 +275,6 @@ func TestForeignLoadKindChangeClearsASuspicion(t *testing.T) {
 	}
 }
 
-// A row that leaves the origin after the boundary round, while the hour
-// waits for its read (grace), keeps the pending hour: the read takes the
-// keys the hour had, the row's among them (#732 point 8).
-func TestForeignLoadRowLeavingWhileTheHourIsPending(t *testing.T) {
-	r := newKindRig(t)
-	two := []backends.Backend{r.row("engine-a", "q4_batch"), r.row("engine-b", "q4_batch")}
-	one := two[:1]
-	r.rollup["engine-a"], r.rollup["engine-b"] = 50, 50
-
-	r.round("10:00:03", two, true, 1000)
-	r.round("11:00:02", two, true, 1100) // hour 10 pending: 100 engine requests
-	r.round("11:00:04", one, true, 1100) // engine-b leaves inside the grace
-	got := r.round("11:00:10", one, true, 1100)
-	if kindHourly(got) != "10:00 engine=100 ctx=100 suspected=false" || r.readHours() != "10:00" {
-		t.Fatalf("pending hour 10 after a row left: %s, reads %q — want it read over engine-a and engine-b",
-			kindHourly(got), r.readHours())
-	}
-}
-
-// A row renamed within the hour (#732 point 8): the calls before the rename
-// are in the rollup under the old name, those after under the new one. The
-// hour is read with both and compared; the next hour with the new name only.
-func TestForeignLoadRowRenamedWithinTheHour(t *testing.T) {
-	r := newKindRig(t)
-	before := []backends.Backend{r.row("engine-old", "q4_batch")}
-	after := []backends.Backend{r.row("engine-new", "q4_batch")}
-	after[0].ID = before[0].ID // the same row, renamed
-	r.rollup["engine-old"], r.rollup["engine-new"] = 60, 40
-	keys := r.recordKeys()
-
-	r.round("10:00:03", before, true, 1000)
-	r.round("10:20:00", before, true, 1060)
-	r.round("10:20:05", after, true, 1060) // the rename
-	r.round("11:00:02", after, true, 1100)
-	if got := r.round("11:00:10", after, true, 1100); kindHourly(got) != "10:00 engine=100 ctx=100 suspected=false" {
-		t.Fatalf("hour 10 across the rename: %s, reads %q — want 10:00 engine=100 ctx=100", kindHourly(got), r.readHours())
-	}
-	r.round("12:00:02", after, true, 1140)
-	if got := r.round("12:00:10", after, true, 1140); kindHourly(got) != "11:00 engine=40 ctx=40 suspected=false" {
-		t.Fatalf("hour 11 under the new name: %s", kindHourly(got))
-	}
-	if k := keys(); slices.Contains(k, "engine-old") {
-		t.Fatalf("hour 11 read with keys %v: the old name is gone before the hour began", k)
-	}
-}
-
-// recordKeys wraps the rig's rollup read: the returned func gives the keys
-// of the last read.
-func (r *kindRig) recordKeys() func() []string {
-	var last []string
-	inner := r.d.hourlySum
-	r.d.hourlySum = func(ctx context.Context, hour time.Time, keys []string) (int64, error) {
-		r.mu.Lock()
-		last = append([]string(nil), keys...)
-		r.mu.Unlock()
-		return inner(ctx, hour, keys)
-	}
-	return func() []string {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return last
-	}
-}
-
 // The round check (a) has its suspicion cleared in the log by a kind change
 // too, and the change itself is logged once: it also ends a probe failure of
 // the old kind, which the fresh state does not carry.
@@ -362,11 +282,7 @@ func TestForeignLoadKindChangeClearsARoundSuspicion(t *testing.T) {
 	r := newKindRig(t)
 	disp := dispatch.New(slog.New(slog.DiscardHandler), dispatch.DefaultSettings())
 	t.Cleanup(disp.Close)
-	origin, err := dispatch.NormalizeOrigin(r.srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	disp.UpdatePolicy(dispatch.Policy{Targets: map[string]dispatch.TargetPolicy{origin: {Slots: 6, InternalReserved: 1}}})
+	disp.UpdatePolicy(dispatch.Policy{Targets: map[string]dispatch.TargetPolicy{r.origin: {Slots: 6, InternalReserved: 1}}})
 	r.d.dispatch = disp
 	sg := []backends.Backend{r.row("engine-chat", "sglang")}
 	q4 := []backends.Backend{r.row("engine-chat", "q4_batch")}

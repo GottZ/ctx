@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/clientkey"
 	"github.com/GottZ/ctx/internal/llm"
 )
@@ -62,7 +63,7 @@ func TestTransportErrorsDoNotAbort(t *testing.T) {
 	t.Cleanup(home.Close)
 	for _, key := range []string{"", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"} {
 		jobs, runs := transportErrorJobs(6)
-		cfg := Config{Endpoint: home.URL, Model: "m", APIKey: key, Concurrency: 2, Seed: 1, TimeoutSec: 5, TempOverride: -1}
+		cfg := Config{Endpoint: home.URL, Trust: backends.TrustFull, Model: "m", APIKey: key, Concurrency: 2, Seed: 1, TimeoutSec: 5, TempOverride: -1}
 		if err := executeJobs(context.Background(), cfg, jobs, runs, nil); err != nil {
 			t.Errorf("key %t: the run ended on an ordinary transport error: %v", key != "", err)
 		}

@@ -33,12 +33,46 @@ func TestCheck_FreshDB_NoDrift(t *testing.T) {
 	if len(report.Drifts) != 0 {
 		t.Errorf("want 0 drifts against a fresh DB, got %d: %+v", len(report.Drifts), report.Drifts)
 	}
+	if len(report.Notes) != 0 {
+		t.Errorf("want 0 notes against a fresh DB, whichever image it runs on, got %+v", report.Notes)
+	}
 	if report.ExcludedSnapshotTables != 0 {
 		t.Errorf("ExcludedSnapshotTables = %d, want 0 on a fresh DB with no hand-added tables", report.ExcludedSnapshotTables)
 	}
 	m := Embedded()
 	if report.LiveMax != m.GeneratedAgainst.MigrationMax {
 		t.Errorf("LiveMax = %d, want %d (manifest max) — testdb should apply the full chain", report.LiveMax, m.GeneratedAgainst.MigrationMax)
+	}
+}
+
+// TestCheck_BeforeTheEmbedMigrationsTable: a database before migration 114
+// has no context_embed_migrations; the check still runs and expects no
+// rollback anchor (issue #693).
+func TestCheck_BeforeTheEmbedMigrationsTable(t *testing.T) {
+	report, err := Check(context.Background(), testdb.SetupTestDBUpTo(t, 113))
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if report.Status != StatusDrift || report.RollbackAnchor != nil || findDrift(report.Drifts, "table:context_embed_migrations") == nil {
+		t.Errorf("status %s, anchor %+v; want drift that names the missing table, and no anchor", report.Status, report.RollbackAnchor)
+	}
+}
+
+// TestCheck_WithoutTheVerifyReport: a column the read of the confirmed
+// migration names is missing. That is a finding of the check and does not
+// keep it from running.
+func TestCheck_WithoutTheVerifyReport(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	if _, err := pool.Exec(ctx, `ALTER TABLE context_embed_migrations DROP COLUMN verify_report`); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Check(ctx, pool)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if d := findDrift(report.Drifts, "table:context_embed_migrations.verify_report"); report.Status != StatusDrift || d == nil || d.Class != ClassMissingObject {
+		t.Errorf("status %s, finding %+v; want drift with the missing column", report.Status, d)
 	}
 }
 
@@ -228,6 +262,47 @@ func TestCheck_HandAddedObjects_ClassificationAndSnapshotExceptionScope(t *testi
 	}
 	if snapFunc.Class != ClassUnknownActiveObject || snapFunc.Severity != SeverityBreaking {
 		t.Errorf("snapshot-named function: got class=%s severity=%s, want unknown_active_object/breaking", snapFunc.Class, snapFunc.Severity)
+	}
+}
+
+// TestCheck_RoutinesOfEveryKind: whatever kind of routine somebody creates in
+// public, the check runs and names it, breaking. An aggregate has no
+// pg_get_functiondef (42809), and the read that asked for it ended the check as
+// unchecked, with nothing named.
+func TestCheck_RoutinesOfEveryKind(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	want := map[string]bool{}
+	for _, r := range [][2]string{
+		{"aggregate:zz_sum(integer)", `CREATE AGGREGATE zz_sum(int) (SFUNC = int4pl, STYPE = int)`},
+		{"aggregate:zz_all()", `CREATE AGGREGATE zz_all(*) (SFUNC = int8inc, STYPE = bigint, INITCOND = '0')`},
+		{"aggregate:zz_disc(double precision ORDER BY anyelement)", `CREATE AGGREGATE zz_disc(float8 ORDER BY anyelement)
+			(SFUNC = ordered_set_transition, STYPE = internal, FINALFUNC = percentile_disc_final, FINALFUNC_EXTRA)`},
+		{"function:zz_row_number()", `CREATE FUNCTION zz_row_number() RETURNS bigint LANGUAGE internal WINDOW AS 'window_row_number'`},
+		{"function:zz_atomic()", `CREATE FUNCTION zz_atomic() RETURNS int BEGIN ATOMIC SELECT 1; END`},
+		{"function:zz_proc(IN a integer, OUT b integer)", `CREATE PROCEDURE zz_proc(a int, OUT b int) LANGUAGE sql AS 'SELECT a'`},
+	} {
+		want[r[0]] = true
+		if _, err := pool.Exec(ctx, r[1]); err != nil {
+			t.Fatalf("%s: %v", r[1], err)
+		}
+	}
+
+	report, err := Check(ctx, pool)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if report.Status != StatusDrift {
+		t.Errorf("Status = %s, want drift", report.Status)
+	}
+	for _, d := range report.Drifts {
+		if !want[d.Object] || d.Class != ClassUnknownActiveObject || d.Severity != SeverityBreaking {
+			t.Errorf("finding %+v, want only unknown_active_object/breaking of the created routines", d)
+		}
+		delete(want, d.Object)
+	}
+	if len(want) != 0 {
+		t.Errorf("not named: %v", want)
 	}
 }
 

@@ -117,14 +117,18 @@ class World:
             (Path(home) / "config.yaml").write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
             world.writes.append(name)
 
+        def config_as_written(home, document):
+            return yaml.safe_dump(document, sort_keys=False).encode("utf-8")
+
         def profile_exists(name, root=None):
             return name == "default" or (world.home(name).is_dir())
 
         monkeypatch.setattr(api, "default_root", lambda: world.root)
         monkeypatch.setattr(api, "read_config_raw", read_config_raw)
         monkeypatch.setattr(api, "write_config_raw", write_config_raw)
+        monkeypatch.setattr(api, "config_as_written", config_as_written)
         monkeypatch.setattr(api, "profile_exists", profile_exists)
-        monkeypatch.setattr(api, "env_value", lambda home, key: world.env.get(key))
+        monkeypatch.setattr(api, "env_values", lambda home, keys: {k: world.env[k] for k in keys if k in world.env})
         monkeypatch.setattr(api, "managed_system", lambda: world.managed)
         monkeypatch.setattr(api, "live_gateway_pid", lambda home: world.pid)
         monkeypatch.setattr(api, "gateway_record", lambda home: None if world.pid is None else {

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/schemacontract"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -193,5 +194,103 @@ func TestSchemaContractBoot_Enforce_StartsWhileALeftoverIsReindexed(t *testing.T
 	out, exitCode = runContractBootHelper(t, dsn, schemacontract.ModeEnforce)
 	if exitCode != 0 {
 		t.Fatalf("exit code after the repair = %d, want 0\noutput:\n%s", exitCode, out)
+	}
+}
+
+// TestSettleIndexesMarksTheParkedBlocks: the step a start runs in the
+// background marks what is parked without its mark (migration 212, issue #536),
+// also where it builds no index.
+func TestSettleIndexesMarksTheParkedBlocks(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, s := range []string{
+		`INSERT INTO context_blocks (category, title, content, scope) VALUES ('c', 'parked', 'x', 'private'), ('c', 'free', 'x', 'private')`,
+		`ALTER TABLE context_embed_failures DISABLE TRIGGER USER`,
+		`INSERT INTO context_embed_failures (block_id, last_error, last_class, next_attempt_at) SELECT id, 'x', 'oversize', 'infinity' FROM context_blocks WHERE title = 'parked'`,
+		`ALTER TABLE context_embed_failures ENABLE TRIGGER USER`,
+	} {
+		if _, err := pool.Exec(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settleIndexes(ctx, pool, false)
+	var marked string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(title, ','), '') FROM context_blocks WHERE embed_parked`).Scan(&marked); err != nil || marked != "parked" {
+		t.Errorf("marked %q, %v; want the parked block", marked, err)
+	}
+
+	// A mark without a park while the index it is looked for on is missing: the
+	// start builds the index and then takes the mark.
+	for _, s := range []string{`UPDATE context_blocks SET embed_parked = true WHERE title = 'free'`, `DROP INDEX idx_blocks_embed_parked`} {
+		if _, err := pool.Exec(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settleIndexes(ctx, pool, true)
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(title, ','), '') FROM context_blocks WHERE embed_parked`).Scan(&marked); err != nil || marked != "parked" {
+		t.Errorf("after the index was built again marked %q, %v; want the parked block alone", marked, err)
+	}
+}
+
+// TestSchemaContractBoot_Warn_TheIndexesOfAMigrationAreNoError: the first start
+// on a store with blocks finds the indexes migration 212 leaves to the daemon
+// missing or of the definition before. It builds them, so it logs no error and
+// tells nobody to rename one. With contract.build_indexes off the missing one
+// stays an error.
+func TestSchemaContractBoot_Warn_TheIndexesOfAMigrationAreNoError(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 211)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO context_blocks (category, title, content, scope) VALUES ('c', 't', 'x', 'private')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RunMigrations(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BackfillChecksums(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	const missing = "index:idx_blocks_embed_parked"
+
+	out, exitCode := runContractBootHelper(t, dsn, schemacontract.ModeWarn)
+	if exitCode != 0 || !strings.Contains(out, "breaking drift") || !strings.Contains(out, missing) {
+		t.Errorf("exit code %d, want 0 and %s as a breaking drift while nothing is built:\n%s", exitCode, missing, out)
+	}
+
+	t.Setenv(contractBootHelperBuildEnv, "1")
+	out, exitCode = runContractBootHelper(t, dsn, schemacontract.ModeWarn)
+	if exitCode != 0 || strings.Contains(out, "ERROR") || strings.Contains(out, "breaking drift") || strings.Contains(out, "RENAME") {
+		t.Errorf("exit code %d, want 0, no error and no advice to rename:\n%s", exitCode, out)
+	}
+	for _, want := range []string{"is built now", "idx_blocks_embed_parked", "Nothing to rename or build"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not contain %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestSettleIndexesComputesTheMarksOfTheMappings: a start has the marks of
+// migration 213 computed, also where it builds no index: the one the file left at
+// true goes, and one a write past the triggers left at false comes back, or its
+// block would never be pushed.
+func TestSettleIndexesComputesTheMarksOfTheMappings(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO context_tenant_scopes (scope, tenant_id) SELECT 'm213', id FROM context_tenants ORDER BY created_at LIMIT 1;
+		INSERT INTO context_projects (tenant_id, scope, identity) SELECT tenant_id, scope, 'manual:m213' FROM context_tenant_scopes WHERE scope = 'm213';
+		INSERT INTO context_blocks (category, title, content, scope, type_name) VALUES ('c', 'in sync', 'x', 'm213', 'issue'), ('c', 'written', 'x', 'm213', 'issue');
+		SET session_replication_role = replica;
+		INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash, synced_at, ahead)
+		  SELECT p.id, 'issue', 1, b.id, 'base', CASE b.title WHEN 'written' THEN '-infinity' ELSE b.updated_at END, b.title <> 'written'
+		    FROM context_blocks b JOIN context_projects p ON p.scope = b.scope;
+		SET session_replication_role = origin`); err != nil {
+		t.Fatal(err)
+	}
+	settleIndexes(ctx, pool, false)
+	var ahead string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(b.title, ','), '') FROM context_project_sync_map m JOIN context_blocks b ON b.id = m.block_id WHERE m.ahead`).Scan(&ahead); err != nil || ahead != "written" {
+		t.Errorf("ahead: %q, %v; want the written one alone", ahead, err)
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -209,14 +210,14 @@ func TestBlockTextWritersMarkTheVector(t *testing.T) {
 		cm := newComment(t, b.ID, "dana")
 		i236Embed(t, pool, cm.ID)
 		if err := i236Tx(t, pool, func(tx pgx.Tx) error {
-			_, err := store.PullUpdateCommentBlock(ctx, tx, cm.ID, "comment body")
+			_, err := store.PullUpdateCommentBlock(ctx, tx, cm.ID, "comment body", false)
 			return err
 		}); err != nil {
 			t.Fatalf("pull update comment (same): %v", err)
 		}
 		wantKept(t, "comment pull update with the same body", i236Read(t, pool, cm.ID))
 		if err := i236Tx(t, pool, func(tx pgx.Tx) error {
-			_, err := store.PullUpdateCommentBlock(ctx, tx, cm.ID, "comment body, edited")
+			_, err := store.PullUpdateCommentBlock(ctx, tx, cm.ID, "comment body, edited", false)
 			return err
 		}); err != nil {
 			t.Fatalf("pull update comment (edited): %v", err)
@@ -228,7 +229,7 @@ func TestBlockTextWritersMarkTheVector(t *testing.T) {
 		issue := newIssue(t, "i236 pushed")
 		cm := newComment(t, issue.ID, "erin")
 		i236Embed(t, pool, issue.ID, cm.ID)
-		if err := store.FinalizePushCreateIssue(ctx, pool, issue.ID, 77, "h", []byte(`{}`), nil); err != nil {
+		if err := store.FinalizePushCreateIssue(ctx, pool, uuid.Nil.String(), issue.ID, 77, "h", []byte(`{}`), nil, func(*store.Block) string { return "h" }); err != nil {
 			t.Fatalf("finalize push create: %v", err)
 		}
 		is, cs := i236Read(t, pool, issue.ID), i236Read(t, pool, cm.ID)

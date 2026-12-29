@@ -39,6 +39,7 @@ import (
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 const (
@@ -196,7 +197,7 @@ func TestEmbedMigrationServingNamesTheModelOfAFreshStore(t *testing.T) {
 	t.Run("a second naming only shows: no probe, no lock, no write", func(t *testing.T) {
 		// A row on the model whose endpoint is gone, and a round of the embed
 		// arms in flight: a write would probe the row and wait for the round.
-		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), servModel)
+		servSeedRow(t, pool, "row-gone", testrefused.URL(t), servModel)
 		round := servRoundInFlight(t, pool)
 		defer func() { _ = round.Rollback(ctx) }()
 		start := time.Now()
@@ -252,7 +253,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 	t.Run("an unregistered model", func(t *testing.T) {
 		pool, h := servSetup(t)
 		// A row on the name whose endpoint is gone: the check comes first.
-		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), "nobody-registered-this")
+		servSeedRow(t, pool, "row-gone", testrefused.URL(t), "nobody-registered-this")
 		refused(t, pool, h, "nobody-registered-this", http.StatusNotFound, "not registered")
 	})
 	t.Run("a model without calibration", func(t *testing.T) {
@@ -292,7 +293,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 		}
 		// A row on the model whose endpoint is gone: the stored vector is
 		// the reason, before any wire call.
-		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), servModel)
+		servSeedRow(t, pool, "row-gone", testrefused.URL(t), servModel)
 		refused(t, pool, h, servModel, http.StatusBadRequest, "holds vectors of another model or without a model label",
 			`context_blocks.embedding holds 1 vector(s) of \"serv-other\"`, `every vector is \"serv-other\"'s`, "create --from serv-other --to serv-harrier")
 	})
@@ -317,17 +318,6 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 		refused(t, pool, h, servModel, http.StatusBadRequest, "the columns of a re-embed migration hold vectors", "embedding_old 1", "embed-migration cleanup")
-	})
-	t.Run("a centroid", func(t *testing.T) {
-		pool, h := servSetup(t)
-		if _, err := pool.Exec(ctx,
-			`WITH t AS (INSERT INTO graph_cluster_topic (scope) VALUES ('shared') RETURNING topic_id)
-			 INSERT INTO graph_cluster_centroid (topic_id, scope, cluster_id, centroid, member_n, embedded_n, member_hash)
-			 SELECT t.topic_id, 'shared', uuidv7(), ('[' || array_to_string(array_fill(0.03::real, ARRAY[1024]), ',') || ']')::halfvec(1024),
-			        3, 3, '\x00'::bytea FROM t`); err != nil {
-			t.Fatal(err)
-		}
-		refused(t, pool, h, servModel, http.StatusBadRequest, "graph_cluster_centroid holds centroids while no vector is stored", "1 centroid(s)")
 	})
 	t.Run("an active migration", func(t *testing.T) {
 		pool, h := servSetup(t)
@@ -360,7 +350,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 	})
 	t.Run("a row that does not answer", func(t *testing.T) {
 		pool, h := servSetup(t)
-		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), servModel)
+		servSeedRow(t, pool, "row-gone", testrefused.URL(t), servModel)
 		refused(t, pool, h, servModel, http.StatusBadRequest, "does not answer it as its register row says", "row-gone")
 	})
 	t.Run("a row that answers is probed", func(t *testing.T) {
@@ -393,15 +383,6 @@ func servSeedRow(t *testing.T, pool *pgxpool.Pool, name, host, model string) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// servDeadEndpoint is the address of an embed endpoint that is gone.
-func servDeadEndpoint(t *testing.T) string {
-	t.Helper()
-	srv := httptest.NewServer(http.NotFoundHandler())
-	url := srv.URL
-	srv.Close()
-	return url
 }
 
 // servRoundInFlight opens a transaction that holds the embed arms' round lock
@@ -654,7 +635,7 @@ func TestEmbedMigrationServingHoldsAgainstConcurrentWrites(t *testing.T) {
 		}
 	})
 
-	t.Run("a centroid write in flight is waited for and seen", func(t *testing.T) {
+	t.Run("a centroid write in flight is waited for, and its centroid goes with the others", func(t *testing.T) {
 		pool, h := servSetup(t)
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -677,20 +658,21 @@ func TestEmbedMigrationServingHoldsAgainstConcurrentWrites(t *testing.T) {
 		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if rec := <-res; rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "graph_cluster_centroid holds centroids while no vector is stored") {
-			t.Errorf("naming after the centroid committed = %d %s, want 400 naming graph_cluster_centroid", rec.Code, rec.Body.String())
+		// No vector is stored: the centroid is a mean of vectors that are
+		// gone. Before issue #706 the naming refused it.
+		if rec := <-res; rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"centroids_cleared":1`) || servCentroids(t, pool) != 0 {
+			t.Errorf("naming after the centroid committed = %d %s (%d centroids left), want 200 with it deleted", rec.Code, rec.Body.String(), servCentroids(t, pool))
 		}
 	})
 
 	t.Run("a guard batch bound before the naming is waited for", func(t *testing.T) {
 		pool, h := servSetup(t)
-		// A real batch, stopped after its bind lock and its binding (no model
+		// A real batch, stopped after its locks and its binding (no model
 		// yet), before its pick: had the naming not waited for it, it would
 		// pick the first vectors of the named model after the commit and
-		// compare them with the shipped thresholds (issue #706: the bind lock
-		// is the one the batch's writes take, which SHARE conflicts with).
-		// What such a batch decides is checked on a store of the model's
-		// vectors (embed_model_serving_own_integration_test.go).
+		// compare them with the shipped thresholds. What such a batch decides
+		// is checked on a store of the model's vectors
+		// (embed_model_serving_own_integration_test.go).
 		pp := servPause(t, pool, "SAVEPOINT ")
 		batch := servBatchAsync(t, pool, pp)
 		servAwaitPaused(t, pp, batch)
@@ -700,7 +682,7 @@ func TestEmbedMigrationServingHoldsAgainstConcurrentWrites(t *testing.T) {
 			t.Fatalf("the naming answered %d %s while a batch bound to no model ran, want it to wait", rec.Code, rec.Body.String())
 		case <-time.After(servQuiet):
 		}
-		servAwaitLockWait(t, pool, "ShareLock")
+		servAwaitRoundWait(t, pool)
 		pp.resume()
 		if err := <-batch; err != nil {
 			t.Fatalf("the batch bound before the naming = %v", err)

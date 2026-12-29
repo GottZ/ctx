@@ -91,16 +91,16 @@ type axisDef struct {
 	score       func(runs []caseRun) (AxisResult, []CaseScore)
 }
 
-// axisRegistry mappt Achsen-Namen auf ihre Definition, die Decide-Achsen bei
+// axisRegistry mappt Achsen-Namen auf ihre Definition, die Dream-Achsen bei
 // den eingebauten Schreib-Gates (Registry-Defaults).
 func axisRegistry() map[string]axisDef {
 	return axisRegistryFor(dream.DefaultWriteGates(), nil)
 }
 
 // axisRegistryFor ist axisRegistry mit den Schreib-Gates g, bei denen die
-// Decide-Achsen links-decide und recurrence-decide werten (Config.WriteGates).
-// Die generierenden Achsen links und recurrence werten die geparste Antwort
-// ohne Gate und lesen g nicht. pv sind die Prompt-Fassungen eines -prompts-
+// Decide-Achsen links-decide und recurrence-decide werten und die
+// generierenden Achsen links und recurrence ihre …_gated-Werte bilden
+// (Config.WriteGates; ihre Primärmetrik liest kein Gate). pv sind die Prompt-Fassungen eines -prompts-
 // Laufs (Body-ID → Fassung, ParsePromptVariants): links-decide, translate und
 // synthesis senden die Fassung ihres Bodys, die anderen Achsen sind davon
 // unberührt; nil ⇒ jede Achse sendet den Body.
@@ -111,8 +111,8 @@ func axisRegistryFor(g dream.WriteGates, pv map[string]string) map[string]axisDe
 		axisKeywords(),
 		axisTagging(),
 		axisTitle(),
-		axisLinks(),
-		axisRecurrence(),
+		axisLinks(g),
+		axisRecurrence(g),
 		axisSensitivity(),
 		axisClusterLabel(),
 		axisRerank(),

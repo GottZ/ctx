@@ -68,7 +68,7 @@ func TestArchiveTemporalInputsKeepTheClocksZone(t *testing.T) {
 	p := seedPool(backends.Backend{ID: "w", Name: "w", Host: b.srv.URL, Protocol: backends.ProtocolOpenAI, Model: "m",
 		Trust: backends.TrustFull, Enabled: true, Roles: []string{backends.RoleTranslate}})
 	if _, err := llm.NormalizeTemporal(owner(f.a, "al-a1"), f.pool, p, nil, "al-a1", backends.SensPersonal,
-		"Was ist nächsten Sonntag?", now, "", integrationAdmission(t)); err != nil {
+		"Was ist nächsten Sonntag?", now, "", 0, integrationAdmission(t)); err != nil {
 		t.Fatalf("NormalizeTemporal: %v", err)
 	}
 	f.settle(t)

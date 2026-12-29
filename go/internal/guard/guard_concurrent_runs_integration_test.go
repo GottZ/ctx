@@ -690,11 +690,23 @@ func typedBlock(t *testing.T, pool *pgxpool.Pool, title, typ string, vec []float
 // has one verdict and one audit row, no two blocks are archived as each
 // other's duplicate (#364), no run fails and the deadlock counter does not
 // move.
+//
+// The table keeps its empty pages (vacuum_truncate). A VACUUM that finds the
+// last pages empty gives them back under ACCESS EXCLUSIVE, and a run that
+// starts in that moment does nothing (guard.ErrHeldBack; the scheduler looks
+// again soon): right for the run, but nothing this test is about. What VACUUM
+// is here for, freeing row versions inside a run's window, it does all the
+// same; the lock cannot come inside a run, which holds ROW EXCLUSIVE from its
+// first statement on. So a run that is held back here is held back by another
+// run, and that is a failure.
 func TestConcurrentGuardRuns_FreeRunningAcrossTypes(t *testing.T) {
 	for _, tc := range []struct{ runs, limit, rounds int }{{2, 3, 6}, {4, 2, 6}} {
 		t.Run(fmt.Sprintf("%d_runs", tc.runs), func(t *testing.T) {
 			f := newConcurrentFixture(t)
 			ctx := context.Background()
+			if _, err := f.pool.Exec(ctx, `ALTER TABLE context_blocks SET (vacuum_truncate = off)`); err != nil {
+				t.Fatal(err)
+			}
 			widened := tracedPool(t, f.pool, windowWidener{max: 3 * time.Millisecond})
 			dl0 := deadlockCount(t, f.pool)
 			var stop atomic.Bool
@@ -710,6 +722,10 @@ func TestConcurrentGuardRuns_FreeRunningAcrossTypes(t *testing.T) {
 					vacuums.Add(1)
 					time.Sleep(5 * time.Millisecond)
 				}
+			}()
+			defer func() { // a round that ends the test ends VACUUM before its pool
+				stop.Store(true)
+				<-vacDone
 			}()
 			var errs, verdicts int
 			var pairs [][2]string

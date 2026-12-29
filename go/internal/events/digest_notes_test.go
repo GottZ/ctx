@@ -1,6 +1,15 @@
 package events
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/GottZ/ctx/internal/config"
+)
 
 // TestDigestNotesDecideEveryOrder is the decision table of the background
 // digest's notes (issue #525) for the orders a notification and a run can
@@ -38,9 +47,9 @@ func TestDigestNotesDecideEveryOrder(t *testing.T) {
 		s := &Scheduler{}
 		for _, id := range c.known {
 			if s.digestMaps == nil {
-				s.digestMaps = map[string]struct{}{}
+				s.digestMaps = map[string]digestMap{}
 			}
-			s.digestMaps[id] = struct{}{}
+			s.digestMaps[id] = digestMap{}
 		}
 		var notes *digestRunNotes
 		for _, st := range c.steps {
@@ -48,7 +57,11 @@ func TestDigestNotesDecideEveryOrder(t *testing.T) {
 			case st.begin > 0:
 				notes = s.beginDigestRun(st.begin)
 			case st.end != nil:
-				s.endDigestRun(notes, st.end)
+				wrote := map[string][]string{}
+				for _, id := range st.end {
+					wrote[id] = nil
+				}
+				s.endDigestRun(notes, wrote)
 			case st.panic:
 				s.endDigestRun(notes, nil)
 			default:
@@ -67,5 +80,73 @@ func TestDigestNotesDecideEveryOrder(t *testing.T) {
 		if s.digestRun != nil {
 			t.Errorf("%s: the run's notes are still open", c.name)
 		}
+	}
+}
+
+// TestDigestMapReportedDuringTheRunThatWroteIt (#525): a digest through
+// the API wrote the map the background run under way wrote first, before that
+// run reported it. The notifications of both name the run's own map; the report
+// of the API's tells them apart, so a map over other scopes is written again.
+func TestDigestMapReportedDuringTheRunThatWroteIt(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		id      string
+		window  []string
+		pending bool
+	}{
+		{"over fewer scopes", "M", []string{"a"}, true},
+		{"over the same", "M", []string{"b", "a"}, false},
+		{"a map the run did not write, whose notification says nothing of its window", "other", []string{"a"}, true},
+	} {
+		s := &Scheduler{}
+		notes := s.beginDigestRun(1)
+		s.NotifyBlockWrite("M")
+		s.DigestMapWritten(c.id, c.window)
+		s.endDigestRun(notes, map[string][]string{"M": {"a", "b"}})
+		if s.digestPending != c.pending || (s.writeGen != 0) != c.pending {
+			t.Errorf("%s: pending %v, write generation %d; want pending %v", c.name, s.digestPending, s.writeGen, c.pending)
+		}
+	}
+}
+
+// TestDigestHoldTriesAFailedBuildAgainAfterADebounce (#525): the generation of
+// a held tenant that cannot be built is tried once a debounce, and the tenant
+// is released once it can be.
+func TestDigestHoldTriesAFailedBuildAgainAfterADebounce(t *testing.T) {
+	store := config.NewStore(config.Defaults())
+	builds, broken := 0, true
+	store.SetOverlay(func(_ context.Context, base *config.Config, _ string) (*config.Config, error) {
+		builds++
+		if broken {
+			return nil, errors.New("the tenant's settings cannot be read")
+		}
+		own := *base
+		return &own, nil
+	})
+	ctx := context.Background()
+	h := &digestHold{}
+	bt := backgroundTenant{scope: "held:main", id: "1"}
+	h.settle(bt, bt.scope, 1, store.Snapshot(), &pgconn.PgError{Code: "22021"})
+	now := time.Now()
+	for _, c := range []struct {
+		after    time.Duration
+		mended   bool
+		builds   int
+		released bool
+	}{
+		{0, false, 1, false},
+		{digestDebounce - time.Second, false, 1, false},
+		{digestDebounce, false, 2, false},
+		{2*digestDebounce - time.Second, true, 2, false},
+		{2 * digestDebounce, true, 3, true},
+	} {
+		broken = !c.mended
+		released := h.release(ctx, store, now.Add(c.after))
+		if released != c.released || builds != c.builds {
+			t.Errorf("%v after the failure: released %v after %d builds, want %v after %d", c.after, released, builds, c.released, c.builds)
+		}
+	}
+	if h.settledAt(bt, 1) {
+		t.Error("the released tenant is still settled")
 	}
 }

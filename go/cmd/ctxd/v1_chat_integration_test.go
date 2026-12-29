@@ -181,6 +181,8 @@ type v1ChatFixture struct {
 	policy                dispatch.Policy
 	urgentKey             string
 	urgentID, urgentKeyID string
+	// stop ends the context the router was built with, as SIGTERM does.
+	stop context.CancelFunc
 }
 
 func newV1ChatFixture(t *testing.T, rows []backends.Backend) *v1ChatFixture {
@@ -194,7 +196,7 @@ func newV1ChatFixture(t *testing.T, rows []backends.Backend) *v1ChatFixture {
 		t.Fatalf("env fixture invalid: %v", issues)
 	}
 	cfgStore := config.NewStore(cc)
-	f := &v1ChatFixture{seed: seed, limiter: &v1ChatLimiter{}}
+	f := &v1ChatFixture{seed: seed, limiter: &v1ChatLimiter{}, stop: cancel}
 	insertAlias(t, seed, "_global", v1ChatAlias, "chat", `{}`, true)
 	admin, _, err := store.CreateApiKey(ctx, seed, "w02-07-chat", "private", nil, "")
 	if err != nil {

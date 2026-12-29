@@ -1069,7 +1069,7 @@ def test_concurrent_outcome_writers_keep_the_newest_failure(hermes_home, monkeyp
     status = _submodule("memory.status")
     home = str(hermes_home)
     status.record_checkpoint(home, status.checkpoint_outcome(required=False, error=RuntimeError("older failure")))
-    real_read = status.read_state
+    real_read = status._read_object
     has_read, go = threading.Event(), threading.Event()
 
     def slow_read(path):
@@ -1079,7 +1079,7 @@ def test_concurrent_outcome_writers_keep_the_newest_failure(hermes_home, monkeyp
             go.wait(5)
         return state
 
-    monkeypatch.setattr(status, "read_state", slow_read)
+    monkeypatch.setattr(status, "_read_object", slow_read)
     success = status.checkpoint_outcome(required=False, receipt=types.SimpleNamespace(head_id="h1", part_ids=["p1"]))
     newer = status.checkpoint_outcome(required=False, error=RuntimeError("newer failure"))
     succeeding = threading.Thread(target=status.record_checkpoint, args=(home, success), name="succeeding-session")
@@ -1092,7 +1092,7 @@ def test_concurrent_outcome_writers_keep_the_newest_failure(hermes_home, monkeyp
     succeeding.join(5)
     failing.join(5)
 
-    state = real_read(home)
+    state = status.read_state(home)
     assert "newer failure" in state["last_failure"]["error"]
 
 

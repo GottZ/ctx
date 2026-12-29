@@ -20,7 +20,8 @@ SECRET=ghs_nightly-report-test-sentinel
 # ({number, title, state, labels, pull_request?}), $STUB_LABELS one label per
 # line. `api repos/o/r/issues?…` answers the open ones with the label the
 # query names, as the REST list does (pull requests included), and fails when
-# $STUB_LIST_FAIL is set or the query is not the one the script must send;
+# $STUB_LIST_FAIL is set or the query is not the one the script must send, and
+# answers nothing at all, with exit 0, when $STUB_LIST_EMPTY is set;
 # `issue create` adds an open issue, `issue close` closes one, `label create`
 # fails on an existing label without --force as gh does, `issue edit` fails
 # when $STUB_EDIT_FAIL is set. Bodies of create and comment go to the log.
@@ -39,6 +40,7 @@ flag() { # value of --name in the arguments
 case "$1 ${2:-}" in
   "api repos/o/r/issues?state=open&labels=nightly-red&per_page=100")
     [ -z "${STUB_LIST_FAIL:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+    [ -z "${STUB_LIST_EMPTY:-}" ] || exit 0
     jq '[.[] | select(.state == "open" and (.labels | index("nightly-red")))]' "$STUB_STATE"
     ;;
   "api "*) echo "stub gh: unexpected query: $2" >&2; exit 64 ;;
@@ -96,7 +98,7 @@ case_no=0
 # replaced (which also forgets the labels). Sets $rc, $out (stdout+stderr),
 # $log (the stub's calls), $summary.
 night() {
-  local state=$1 needs=$2 mode=${3:-write}
+  local state=$1 needs=$2 mode=${3-write}
   if [ "$state" != keep ]; then
     printf '%s' "$state" >"$WORK/state.json"
     : >"$WORK/labels"
@@ -200,6 +202,16 @@ case10() {
   [ $rc = 0 ] && [ "$(calls "issue create")" = 1 ] && [ "$(calls "issue comment")" = 0 ]
 }
 check "another title, no label or a pull request is not the report's issue" case10
+
+# A list that comes back with no answer at all stops the script before a write.
+STUB_LIST_EMPTY=1 night "[$(open_issue 9 "$OURS")]" "$RED"
+case10b() { [ $rc != 0 ] && [ "$(writes)" = 0 ] && grep -q "::error::nightly-report: the list of open issues" <<<"$out"; }
+check "an empty answer to the list is no list without issues" case10b
+
+# Without MODE the script reads and writes nothing (ci.yml always sets it).
+night '[]' "$RED" ""
+case10c() { [ $rc = 0 ] && [ "$(writes)" = 0 ] && grep -q "nightly-report (dry-run): 1 red job(s): .*action: open an issue" <<<"$out"; }
+check "without MODE it is a dry run" case10c
 
 # An assignment that fails leaves the issue and a warning, not a red job.
 STUB_EDIT_FAIL=1 night '[]' "$RED"

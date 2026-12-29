@@ -131,7 +131,7 @@ func CreateSession(ctx context.Context, pool *pgxpool.Pool, scope string, readSc
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: create chat session"), func(tx pgx.Tx) error {
 		// The request's key first (issue #555, holdRequestKey): a session
 		// carries its scope and read scopes.
-		if err := holdRequestKey(ctx, tx); err != nil {
+		if err := holdRequestKey(ctx, tx, append([]string{scope}, readScopes...)...); err != nil {
 			return err
 		}
 		var err error
@@ -173,6 +173,21 @@ func GetSession(ctx context.Context, pool *pgxpool.Pool, id string, callerReadSc
 		return nil, fmt.Errorf("store: get chat session: %w", err)
 	}
 	return s, nil
+}
+
+// SessionLevel is the level a session has reached (its high-water mark). For a
+// session that is gone it is credentials: what it had reached cannot be read.
+// The caller names a session it staged a write from; its scopes are not asked.
+func SessionLevel(ctx context.Context, q pgxdb.Rower, id string) (backends.Sensitivity, error) {
+	var level backends.Sensitivity
+	err := q.QueryRow(ctx, `SELECT max_sensitivity FROM context_chat_sessions WHERE id = $1::uuid`, id).Scan(&level)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return backends.SensCredentials, nil
+	case err != nil:
+		return "", fmt.Errorf("store: session level: %w", err)
+	}
+	return level, nil
 }
 
 // ListSessions returns the home-scope's non-archived sessions, newest first
@@ -346,6 +361,24 @@ func AppendMessage(ctx context.Context, pool *pgxpool.Pool, sessionID string, m 
 		return nil, "", err
 	}
 	return msg, newHWM, nil
+}
+
+// NoteStagedStored records on the tool results of session sessionID that carry
+// the staged write payloadHash the level its confirm stored the block at
+// (metadata.stored_sensitivity, issue #750): the card is written before it and
+// the conversation can rise after it, so neither says it. The content stays
+// what the model was sent. The card is found by its JSON member, which a text
+// inside the content cannot be (its quotes are escaped), and a card that has
+// its level keeps it when the same write is staged and confirmed again.
+func NoteStagedStored(ctx context.Context, pool *pgxpool.Pool, sessionID, payloadHash string, level backends.Sensitivity) error {
+	return pgxdb.Write(ctx, pool, pgxdb.At("chat: note stored card"), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE context_chat_messages
+			   SET metadata = COALESCE(metadata, '{}') || jsonb_build_object('stored_sensitivity', $3::text)
+			 WHERE session_id = $1::uuid AND role = 'tool' AND position($2 IN content) > 0
+			   AND NOT COALESCE(metadata, '{}') ? 'stored_sensitivity'`,
+			sessionID, `"payload_hash":"`+payloadHash+`"`, string(level))
+		return err
+	})
 }
 
 // ListMessages returns a session's messages with seq > afterSeq, ordered by seq

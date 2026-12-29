@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // The generic commit-less exit of this package is pgxdb.ErrRollback, not a
@@ -23,7 +25,8 @@ import (
 // commit texts, so the branch sends its own COMMIT with its own error text and
 // raises this to stop the helper from committing a second time. The helper's
 // deferred rollback then runs on a committed transaction: the same no-op the
-// deferred rollback in these functions always was.
+// deferred rollback in these functions always was. A refusal sends its own
+// COMMIT for its context (refusalContext): the helper commits on the request's.
 //
 // Every raise site is guarded by TestTxSentinelsAreTranslated (tx_test.go):
 // it must have a matching errors.Is translation in the same function, so
@@ -40,4 +43,14 @@ func commitThenStop(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	return errTxCommitted
+}
+
+// refusalContext is the context a refused grant is finished on, its COMMIT
+// included, once the refusal is decided: what it takes from the one it refuses
+// (the authorization code, the family of a replayed refresh token) is taken
+// whether or not the client is still there. On the request's context a client
+// that left before the COMMIT kept both. A client that stays sets no bound: the
+// followUp runs from the moment it leaves.
+func refusalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return pgxdb.Outlive(ctx, followUp)
 }

@@ -14,10 +14,13 @@
 package guard
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 func TestCtxGuardCheckCallSitesPassAllFiveArgs(t *testing.T) {
@@ -30,13 +33,13 @@ func TestCtxGuardCheckCallSitesPassAllFiveArgs(t *testing.T) {
 	const marker = "ctx_guard_check("
 	callSites := 0
 
-	err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	err = testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if info.IsDir() {
+		if d.IsDir() {
 			// Skip the test-vendor / build caches if present.
-			base := info.Name()
+			base := d.Name()
 			if base == "vendor" || base == ".git" || strings.HasPrefix(base, ".gocache") {
 				return filepath.SkipDir
 			}

@@ -12,16 +12,14 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
+// folgeSAlloc is what f allocates with the pools it uses empty.
 func folgeSAlloc(f func()) uint64 {
-	runtime.GC()
-	runtime.GC()
-	var a, b runtime.MemStats
-	runtime.ReadMemStats(&a)
-	f()
-	runtime.ReadMemStats(&b)
-	return b.TotalAlloc - a.TotalAlloc
+	runtime.GC() // with the one Own begins with
+	return uint64(testalloc.Own(f).Bytes)
 }
 
 // TestReadSSELineIntoReusesItsBuffer: k lines of F bytes read through one

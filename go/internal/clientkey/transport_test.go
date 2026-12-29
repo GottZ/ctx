@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 const fixtureKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -548,7 +550,7 @@ func keyedSources(t *testing.T) []string {
 		dirs[abs(r)] = true
 	}
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(module, func(p string, d os.DirEntry, err error) error {
+	err := testtree.WalkDir(module, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -579,7 +581,7 @@ func keyedSources(t *testing.T) []string {
 	seen := map[string]bool{}
 	perRoot := map[string]int{}
 	for dir := range dirs {
-		err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		err := testtree.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}

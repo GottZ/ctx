@@ -132,17 +132,14 @@ func (h *StoreHandler) HandleStore(w http.ResponseWriter, r *http.Request) {
 	// values (mcp.go does the same at its own call site) — reading req.Metadata
 	// again would drop the detector's annotation for a caller that sent none.
 	//
-	// ONE config snapshot for the whole chain — still per tenant, resolved from
-	// the request context (MT 06-C5), so a tenant's own default sensitivity and
-	// its own RateLimitWrite override still apply. What changes is the COUNT:
-	// the two values used to be read at two points (F3 §2.3b precedence for the
-	// default, the limit further down), so a settings Replace in between could
-	// serve them from two generations — the rule context_search.go states for
-	// its own surface, now held here too.
+	// ONE config snapshot for the whole request — per tenant, resolved from
+	// the request context (MT 06-C5), so a tenant's own default sensitivity
+	// applies. The write limit is not in it: the chain reads the key's budget
+	// from the settings rows where it counts against it (requestWriteLimit).
 	snap := h.cfg.SnapshotForRequest(ctx)
 	classifySet := h.classifySet(ctx)
 	res, rej := runStageWriteGates(ctx, h.pool, classifySet, authResult, req,
-		snap.Pool.DefaultBlockSensitivity, snap.Query.RateLimitWrite, reqID)
+		snap.Pool.DefaultBlockSensitivity, h.cfg, reqID)
 	if rej != nil {
 		h.reject(w, ctx, authResult, req, rej)
 		return
@@ -216,6 +213,7 @@ func (h *StoreHandler) HandleStore(w http.ResponseWriter, r *http.Request) {
 	} else {
 		block, err = upsertStoreBlockWithParent(ctx, h.pool, classifySet, authResult.ApiKeyID, req, res)
 	}
+	store.BookRefusedWrites(ctx, h.pool, authResult.ApiKeyID, err)
 	if errors.Is(err, store.ErrLinkScopeViolation) {
 		h.reject(w, ctx, authResult, req, classUnknownParent.reject(parentNotLinkableMsg))
 		return
@@ -388,15 +386,26 @@ func blockSizeLimit(category, title, content string, tags []string) string {
 // entry limit and answered 500).
 var tagOverCapMsg = fmt.Sprintf("Tag exceeds %d bytes", store.MaxTagBytes)
 
-// tagCapReject maps store.ErrTagOverCap — the store's own refusal of a tag
-// over the cap, met by a write no gate checked (a confirm card staged before
-// the cap) — onto the answer of the gates: 413 size_cap, tagOverCapMsg. nil =
-// err is not that refusal.
-func tagCapReject(err error) *writeReject {
-	if !errors.Is(err, store.ErrTagOverCap) {
-		return nil
+// issueTitleCapMsg is the refusal of store.ErrIssueTitle on the issue verbs.
+var issueTitleCapMsg = fmt.Sprintf("title or author exceeds %d bytes", store.MaxTagBytes)
+
+// sizeCapReject maps the store's own size refusals of a write (issue #569)
+// onto the answer of the gates, 413 size_cap: a tag over the cap that no gate
+// checked (store.ErrTagOverCap, a confirm card staged before the cap), a title
+// over the index's (store.ErrTitleOverCap, the same), and
+// tags or metadata over the block's bounds (store.BlockBoundError). nil = err
+// is neither.
+func sizeCapReject(err error) *writeReject {
+	var bound *store.BlockBoundError
+	switch {
+	case errors.Is(err, store.ErrTagOverCap):
+		return classSizeCap.reject(tagOverCapMsg)
+	case errors.Is(err, store.ErrTitleOverCap):
+		return classSizeCap.reject(fmt.Sprintf("Title exceeds %d bytes", store.MaxTitleBytes))
+	case errors.As(err, &bound):
+		return classSizeCap.reject(bound.Error())
 	}
-	return classSizeCap.reject(tagOverCapMsg)
+	return nil
 }
 
 // applyWriteDetector is the request-scoped wrapper around the ONE detector
@@ -558,8 +567,8 @@ func (h *StoreHandler) classifySet(ctx context.Context) *blocktype.Set {
 // becomes 403 provenance_protected, an explicit type on the conflict row of a
 // comment or an issue 409 constraint (retypeBoundReject,
 // issue #280), a refused supersedes declaration its own
-// class (supersedesReject, issue #197), a tag over the cap the store refused
-// 413 size_cap (tagCapReject, issue #569), every other fault stays the opaque 500
+// class (supersedesReject, issue #197), a size the store refused
+// 413 size_cap (sizeCapReject, issue #569), every other fault stays the opaque 500
 // and is logged. Split out of HandleStore so the refusal and the fault do not share
 // a branch at the call site — and so the MCP arm can answer the identical class
 // through provenanceRejectOr.
@@ -574,7 +583,7 @@ func upsertFailureReject(ctx context.Context, err error, reqID string) *writeRej
 	if rej := supersedesReject(err); rej != nil {
 		return rej
 	}
-	if rej := tagCapReject(err); rej != nil {
+	if rej := sizeCapReject(err); rej != nil {
 		return rej
 	}
 	logRequestError(ctx, "store: upsert error", "error", err, "request_id", reqID, "write_outcome", writeOutcome(err))

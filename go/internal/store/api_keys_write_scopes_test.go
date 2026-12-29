@@ -58,7 +58,7 @@ func TestValidateWriteScopes(t *testing.T) {
 // would fall through to q.QueryRow(nil) and panic.
 func TestInsertApiKeyTx_RejectsBlindWriterBeforeDB(t *testing.T) {
 	ctx := context.Background()
-	_, _, err := insertApiKeyTx(ctx, nil, "lbl", "private", []string{"shared"}, []string{"work"}, "", "member", auth.ScopeNarrowingOptional)
+	_, _, err := insertApiKeyTx(ctx, nil, "lbl", "private", []string{"shared"}, []string{"work"}, "", "member", auth.ScopeNarrowingOptional, "")
 	if !errors.Is(err, ErrWriteScopeNotAllowed) {
 		t.Fatalf("insertApiKeyTx blind-writer err = %v, want ErrWriteScopeNotAllowed", err)
 	}

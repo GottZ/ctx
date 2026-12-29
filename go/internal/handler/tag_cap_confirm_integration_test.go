@@ -95,11 +95,11 @@ func TestTagOverTheCapOnACardStagedBeforeTheCap(t *testing.T) {
 				hash := stage(t, cw)
 				confirm(t, hash)
 				var open int
-				if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM context_pending_writes WHERE payload_hash = $1 AND consumed_at IS NULL`, hash).Scan(&open); err != nil {
+				if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM context_pending_writes WHERE payload_hash = $1 AND consumed_at IS NULL AND (expires_at IS NULL OR expires_at > now())`, hash).Scan(&open); err != nil {
 					t.Fatalf("card: %v", err)
 				}
 				if open != 0 {
-					t.Errorf("the card is still open — the refusal is decided after the consume, the token is spent")
+					t.Errorf("the card is still open — the store refused it, the token is spent")
 				}
 			})
 		}

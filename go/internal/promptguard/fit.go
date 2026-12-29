@@ -59,7 +59,7 @@ type Fitted struct {
 // the longest prefix whose rendering fits the room the others leave it, or
 // left out when even that keeps less than its Floor; the items in front of
 // it stay as they are. The kept items are therefore always a prefix of
-// items, the first of them at most cut, so an ordinal a caller renders into
+// items, the last of them at most cut, so an ordinal a caller renders into
 // an item stays the item's position.
 //
 // A fixed part over the budget is ErrRuleOverBudget: nothing in it may be

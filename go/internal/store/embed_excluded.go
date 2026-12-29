@@ -36,17 +36,21 @@ const EmbedExcludedReconcileBatch = 1000
 //     builds it (embedExcludedPendingIndexReadySQL) the reconcile sends
 //     markEmbedExcludedBefore193SQL instead: the scope's range of
 //     idx_embedding_pending_scope_sens (scope, sensitivity, created_at, id)
-//     from the keyset cursor ($3, $4, $5) on, which holds every pending block
-//     of the scope, so each of its statements reads the scope's pending
+//     from the keyset cursor ($3, $4, $5) on while that index has the
+//     definition of migration 175, and since 212, which leaves parked blocks
+//     out of it, what other index holds the scope's pending blocks, with a
+//     sort. Each of its statements reads the scope's pending
 //     blocks of every other name and checks the name on the heap — linear in
 //     them (a scope whose sensitivity floor keeps its blocks pending for
 //     good, a long embedding backlog). created_at is NOT NULL since
 //     migration 186, so its row comparison never holds a NULL.
 //   - markEmbedExcludedStaleSQL: answer true. The scope's blocks of the name
 //     marked stale (a vector kept over a content change, issue #198 part B),
-//     on idx_embedding_stale_scope_sens (scope, sensitivity, created_at, id)
-//     as a range of the scope from a keyset cursor like the pending pass,
-//     with sorts off (embedExcludedBatchNoSort): no reader ranks their vector, the
+//     on idx_embedding_stale_type_scope (type_name, scope, id) (migration 210,
+//     issue #536) as a range of the name and the scope from the keyset cursor
+//     $3 on, with sorts off (embedExcludedBatchNoSort), the form of the pending
+//     pass: it reads no stale block of another name, and locks in id order as
+//     that pass does. No reader ranks their vector, the
 //     backfill would never replace it, and the stale-pick indexes of 173 know
 //     no marker, so such a block would stay in them for good and every pick
 //     of its class would filter it row by row. The batch flips the marker
@@ -101,9 +105,7 @@ const EmbedExcludedReconcileBatch = 1000
 // idx_embedding_pending, at either value and on the generic plan; for the
 // clear, on its generic plan at 4, over the name's range of
 // idx_blocks_type_name in every tenant (4 710 buffers at 100 000 marked
-// blocks of another tenant); for the stale pass and the stale half of the
-// mark's left check, over the stale blocks of the name in every tenant
-// (6 177 buffers at 100 000 stale blocks of another tenant). So each batch,
+// blocks of another tenant). So each batch,
 // and the mark's left check, runs in a transaction of its own with sorts off
 // (embedExcludedBatchNoSort), where the range of its index is the only path
 // without a sort.
@@ -172,19 +174,14 @@ var (
 		UPDATE context_blocks SET embed_excluded = NOT embed_excluded
 		 WHERE id = ANY(ARRAY(SELECT id FROM context_blocks
 		               WHERE embedding_stale AND NOT is_archived
-		                 AND type_name = $1
-		                 AND (scope, sensitivity, created_at, id) > ($2::text, $3::text, $4::timestamptz, $5::uuid)
-		                 AND scope <= $2::text
-		               ORDER BY scope, sensitivity, created_at, id
-		               LIMIT $6
+		                 AND (type_name, scope, id) > ($1::text, $2::text, $3::uuid)
+		                 AND (type_name, scope) <= ($1::text, $2::text)
+		               ORDER BY type_name, scope, id
+		               LIMIT $4
 		               FOR NO KEY UPDATE))
 		   AND embedding_stale
-		RETURNING embed_excluded, sensitivity, created_at, id)
-		SELECT (SELECT count(*) FROM u), (SELECT count(*) FROM u WHERE embed_excluded),
-		       l.sensitivity, l.created_at, l.id
-		  FROM (SELECT 1) one
-		  LEFT JOIN LATERAL (SELECT sensitivity, created_at, id FROM u
-		                      ORDER BY sensitivity DESC, created_at DESC, id DESC LIMIT 1) l ON true`
+		RETURNING embed_excluded, id)
+		SELECT (SELECT count(*) FROM u), (SELECT count(*) FROM u WHERE embed_excluded), (SELECT id FROM u ORDER BY id DESC LIMIT 1)`
 	clearEmbedExcludedSQL = `WITH u AS (
 		UPDATE context_blocks SET embed_excluded = false
 		 WHERE id = ANY(ARRAY(SELECT id FROM context_blocks
@@ -201,16 +198,14 @@ var (
 	// embedExcludedMarkLeftSQL reads the first unmarked pending block of the
 	// name and the scope in the order of idx_embedding_pending_type_scope
 	// (migration 193) and the first stale one in the order of
-	// idx_embedding_stale_scope_sens (ORDER BY their key LIMIT 1, name and
-	// scope, or the scope, as a range), with sorts off: an unordered EXISTS
+	// idx_embedding_stale_type_scope (migration 210; ORDER BY their key LIMIT 1,
+	// name and scope as a range), with sorts off: an unordered EXISTS
 	// with equalities was planned at random_page_cost 4 on idx_context_scope
 	// or idx_embedding_pending and read the whole scope or every pending block
-	// of the table (972 and 884 buffers on the cost pin, 1-2 on the range),
-	// and its stale half read the stale blocks of the name in every tenant.
+	// of the table (972 and 884 buffers on the cost pin, 1-2 on the range).
 	// embedExcludedMarkLeftBefore193SQL is the check while the index of 193
-	// does not stand: its pending half reads the scope's range of
-	// idx_embedding_pending_scope_sens, every pending block of the scope when
-	// none of the name is left.
+	// does not stand: its pending half reads every pending block of the scope
+	// when none of the name is left.
 	embedExcludedMarkLeftSQL = `SELECT EXISTS (SELECT 1 FROM (
 		              SELECT id FROM context_blocks
 		               WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded
@@ -220,8 +215,8 @@ var (
 		    OR EXISTS (SELECT 1 FROM (
 		              SELECT id FROM context_blocks
 		               WHERE embedding_stale AND NOT is_archived
-		                 AND type_name = $1 AND scope >= $2::text AND scope <= $2::text
-		               ORDER BY scope, sensitivity, created_at, id
+		                 AND (type_name, scope) >= ($1::text, $2::text) AND (type_name, scope) <= ($1::text, $2::text)
+		               ORDER BY type_name, scope, id
 		               LIMIT 1) first_stale)`
 	embedExcludedMarkLeftBefore193SQL = `SELECT EXISTS (SELECT 1 FROM (
 		              SELECT id FROM context_blocks
@@ -232,8 +227,8 @@ var (
 		    OR EXISTS (SELECT 1 FROM (
 		              SELECT id FROM context_blocks
 		               WHERE embedding_stale AND NOT is_archived
-		                 AND type_name = $1 AND scope >= $2::text AND scope <= $2::text
-		               ORDER BY scope, sensitivity, created_at, id
+		                 AND (type_name, scope) >= ($1::text, $2::text) AND (type_name, scope) <= ($1::text, $2::text)
+		               ORDER BY type_name, scope, id
 		               LIMIT 1) first_stale)`
 	// embedExcludedClearLeftSQL reads the first block in the order of the
 	// clear (ORDER BY its key LIMIT 1), so it is planned on the scope's range
@@ -273,9 +268,9 @@ var (
 	// statement before, the pending half was planned on idx_context_scope by
 	// the production image's generic plan at random_page_cost 4 and read every
 	// pending block of the table's scopes (46 884 buffers at 1 000 000 pending
-	// blocks of another type). The stale half has no index carrying the name
-	// and reads the stale blocks of every name (idx_embedding_stale_sens), as
-	// before; the marked blocks of a name leave both halves.
+	// blocks of another type). The stale half walks its scopes the same way on
+	// idx_embedding_stale_type_scope (migration 210); the marked blocks of a
+	// name leave both halves.
 	embedExcludedStarScopesSQL = `WITH RECURSIVE p(scope) AS (
 		  (SELECT scope FROM context_blocks
 		    WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded
@@ -288,11 +283,23 @@ var (
 		     WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded
 		       AND (type_name, scope) > ($1::text, p.scope) AND type_name <= $1::text
 		     ORDER BY type_name, scope
+		     LIMIT 1) n),
+		st(scope) AS (
+		  (SELECT scope FROM context_blocks
+		    WHERE embedding_stale AND NOT is_archived
+		      AND type_name >= $1::text AND type_name <= $1::text
+		    ORDER BY type_name, scope
+		    LIMIT 1)
+		  UNION ALL
+		  SELECT n.scope FROM st CROSS JOIN LATERAL (
+		    SELECT scope FROM context_blocks
+		     WHERE embedding_stale AND NOT is_archived
+		       AND (type_name, scope) > ($1::text, st.scope) AND type_name <= $1::text
+		     ORDER BY type_name, scope
 		     LIMIT 1) n)
 		SELECT scope::text FROM p
 		UNION
-		SELECT scope::text FROM context_blocks
-		 WHERE embedding_stale AND NOT is_archived AND type_name = $1
+		SELECT scope::text FROM st
 		ORDER BY 1`
 	// embedExcludedStarScopesBefore193SQL is embedExcludedStarScopesSQL while
 	// idx_embedding_pending_type_scope does not stand: both halves select the
@@ -323,10 +330,10 @@ const embedExcludedPendingIndexReadySQL = `SELECT EXISTS (SELECT 1 FROM pg_index
 // mark's left check and the scopes of a '*' entry (embedExcludedEntryScopes),
 // in the statement's own transaction (embedExcludedBatch):
 // every path of its selection besides its index range in key order (the
-// name's and scope's range of idx_embedding_pending_type_scope or of
-// idx_blocks_embed_excluded, the scope's range of
-// idx_embedding_stale_scope_sens or, before 193, of
-// idx_embedding_pending_scope_sens) needs a sort, and with sorts off the planner
+// name's and scope's range of idx_embedding_pending_type_scope, of
+// idx_embedding_stale_type_scope or of idx_blocks_embed_excluded, or, before
+// 193, the scope's range of idx_embedding_pending_scope_sens as migration 175
+// built it) needs a sort, and with sorts off the planner
 // takes a path without a disabled node whenever one exists (PostgreSQL 18
 // compares the count of disabled nodes before the cost; the guard pick does
 // the same, guard.guardPickNoSort). The sort of the batch's own rows for the
@@ -647,28 +654,27 @@ func markEmbedExcludedScope(ctx context.Context, pool *pgxpool.Pool, name, scope
 	if typeIndex {
 		n, ok, err = embedExcludedIDPass(ctx, pool, markEmbedExcludedSQL, "mark", name, scope)
 	} else {
-		n, ok, err = markEmbedExcludedKeyset(ctx, pool, markEmbedExcludedBefore193SQL, name, scope)
+		n, ok, err = markEmbedExcludedKeyset(ctx, pool, name, scope)
 	}
 	updated += n
 	if err != nil || !ok {
 		return updated, false, err
 	}
-	n, ok, err = markEmbedExcludedKeyset(ctx, pool, markEmbedExcludedStaleSQL, name, scope)
+	n, ok, err = embedExcludedIDPass(ctx, pool, markEmbedExcludedStaleSQL, "mark", name, scope)
 	return updated + n, ok && err == nil, err
 }
 
 // markEmbedExcludedKeyset runs a mark pass on the keyset (sensitivity,
-// created_at, id) of one scope — markEmbedExcludedBefore193SQL or
-// markEmbedExcludedStaleSQL — batch by batch from the start of the scope's
-// range. settled=false as for markEmbedExcludedScope.
-func markEmbedExcludedKeyset(ctx context.Context, pool *pgxpool.Pool, sql, name, scope string) (updated int, settled bool, err error) {
+// created_at, id) of one scope — markEmbedExcludedBefore193SQL — batch by batch
+// from the start of the scope's range. settled=false as for markEmbedExcludedScope.
+func markEmbedExcludedKeyset(ctx context.Context, pool *pgxpool.Pool, name, scope string) (updated int, settled bool, err error) {
 	cursor := embedExcludedKeyStart
 	for {
 		var wrote, reached int
 		var sens *string
 		var at *time.Time
 		var id *string
-		if err := embedExcludedBatch(ctx, pool, sql, []any{name, scope,
+		if err := embedExcludedBatch(ctx, pool, markEmbedExcludedBefore193SQL, []any{name, scope,
 			cursor.sens, cursor.at, cursor.id, EmbedExcludedReconcileBatch}, &wrote, &reached, &sens, &at, &id); err != nil {
 			return updated, false, fmt.Errorf("store: embed-excluded mark %q %q: %w", name, scope, err)
 		}
@@ -699,8 +705,9 @@ func embedExcludedBatch(ctx context.Context, pool *pgxpool.Pool, sql string, arg
 
 // embedExcludedIDPass runs a pass on the keyset id of one name and scope —
 // clearEmbedExcludedSQL (what "clear": the name's marked blocks of a scope
-// that answered false) or markEmbedExcludedSQL ("mark": its unmarked pending
-// blocks of a scope that answered true) — batch by batch from the start of
+// that answered false), markEmbedExcludedSQL ("mark": its unmarked pending
+// blocks of a scope that answered true) or markEmbedExcludedStaleSQL (its stale
+// ones) — batch by batch from the start of
 // the range. settled=false as for markEmbedExcludedScope.
 func embedExcludedIDPass(ctx context.Context, pool *pgxpool.Pool, sql, what, name, scope string) (updated int, settled bool, err error) {
 	from := embedExcludedKeyStart.id

@@ -45,10 +45,12 @@ type RouteMark struct {
 
 // sitsOutAfter reports whether a failure of class c is one about the row's
 // health: every failure except the request-specific bad request, the
-// capacity signal busy, a loop of the request and a cancel of the caller's own.
+// capacity signal busy, a loop of the request, a cancel of the caller's own
+// and the row's missing key, whose cooldown is the whole of its window
+// (Pool.keyCooldown).
 func sitsOutAfter(c ErrClass) bool {
 	switch c {
-	case ClassOK, ClassBadRequest, ClassBusy, ClassLoop, ClassCanceled:
+	case ClassOK, ClassBadRequest, ClassBusy, ClassLoop, ClassCanceled, ClassKeyUnresolved:
 		return false
 	}
 	return true

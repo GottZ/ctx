@@ -49,7 +49,7 @@ func TestAuditTitleSwap_Integration(t *testing.T) {
 	var once sync.Once
 	var askedTitle string
 	s.classify = func(_ context.Context, _ *pgxpool.Pool, _ *backends.Pool,
-		_, title, _, _, _ string, _ llm.Admission) (bool, error) {
+		_, title, _, _, _ string, _ int, _ llm.Admission) (bool, error) {
 		once.Do(func() {
 			askedTitle = title
 			nt := "title written while the classifier was answering"

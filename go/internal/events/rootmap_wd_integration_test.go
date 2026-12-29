@@ -197,7 +197,9 @@ func TestRootMapBlockShape(t *testing.T) {
 // pages; at the target scale a 6-hourly rewrite of an identical map is a
 // recurring cost for zero information. The comparison is only decidable because
 // no wall clock reaches the text (R3) — a `generated_at` line would make part
-// (i) fail by construction.
+// (i) fail by construction. The head does print the minute the partition was
+// computed in, and a minute may turn between two runs: the comparison leaves
+// it out (TestRootMapLeftAloneWhenOnlyItsTimesMove).
 //
 // RED against a version without the content comparison: updated_at moves on the
 // second run. RED against a renderer that prints the render time: same.

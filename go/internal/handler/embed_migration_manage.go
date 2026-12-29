@@ -24,10 +24,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/events"
 	"github.com/jackc/pgx/v5"
@@ -182,6 +185,10 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrReuseModelMismatch),
 		errors.Is(err, embedmigration.ErrReuseAfterRollback),
 		errors.Is(err, embedmigration.ErrReuseRequiresAborted),
+		errors.Is(err, embedmigration.ErrReuseUnreferenced),
+		errors.Is(err, embedmigration.ErrReuseOtherSpace),
+		errors.Is(err, embedmigration.ErrMigrationSinceChecks),
+		errors.Is(err, embedmigration.ErrOlderArm),
 		errors.Is(err, embedmigration.ErrDiskCheckFailed),
 		errors.Is(err, embedmigration.ErrDiskInsufficient),
 		errors.Is(err, embedmigration.ErrTransitionNotAllowed),
@@ -192,6 +199,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrConfirmVerifyReportMissing),
 		errors.Is(err, events.ErrConfirmVerifyNotGreen),
 		errors.Is(err, events.ErrConfirmWatermarkMissing),
+		errors.Is(err, events.ErrConfirmUnreferenced),
 		errors.Is(err, events.ErrConfirmNoFlipTarget),
 		errors.Is(err, events.ErrConfirmEmbedKeyNotFlippable),
 		errors.Is(err, events.ErrConfirmEmbedNextForeign),
@@ -204,10 +212,12 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrEndpointServesOneModel),
 		errors.Is(err, embedmigration.ErrEndpointNotSameWeights),
 		errors.Is(err, embedmigration.ErrEndpointNotStoredSpace),
+		errors.Is(err, embedmigration.ErrEndpointOffReference),
 		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
 		errors.Is(err, embedmigration.ErrProbedRowsChanged),
 		errors.Is(err, events.ErrConfirmGatewayConsumers),
 		errors.Is(err, events.ErrConfirmTenantEmbedRows),
+		errors.Is(err, events.ErrConfirmOlderInstance),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
 		errors.Is(err, events.ErrConfirmIncomplete),
 		errors.Is(err, events.ErrConfirmRuntimeIndexBusy),
@@ -218,6 +228,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrRollbackNotDone),
 		errors.Is(err, events.ErrRollbackActiveMigration),
 		errors.Is(err, events.ErrRollbackOldResourcesMissing),
+		errors.Is(err, events.ErrRollbackAnchorChanged),
 		errors.Is(err, events.ErrRollbackNextDataPresent),
 		errors.Is(err, events.ErrCleanupNotDone),
 		errors.Is(err, events.ErrCleanupOldResourcesMissing),
@@ -258,7 +269,7 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		// row is written.
 		Probe: func(ctx context.Context) error {
 			var perr error
-			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel, storedWindow)
+			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel, storedAny, nil)
 			if err := probeRefusal(probes, perr, d.SameWeights); err != nil {
 				return err
 			}
@@ -266,6 +277,11 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 				createBeforeLockHook()
 			}
 			return nil
+		},
+		// The space reference every row is held to before it stores (issue
+		// #650), from the row the probe tested.
+		Reference: func(ctx context.Context, text string) ([]float32, error) {
+			return h.referenceEmbed(ctx, d.ToBackend, d.FromModel, firstProbe(probes), text)
 		},
 		// Under the insert's lock on context_backends (PR #638 review): the
 		// enabled _global embed rows embed with from_model, or prove their
@@ -471,11 +487,21 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 		if !probe {
 			break
 		}
-		look := storedWindow
+		look := storedAny
 		if v.MigratedCount > 0 {
-			look = storedWhole
+			look = storedOrText
 		}
-		if ps, perr := h.endpointProbes(ctx, v.ToBackend, v.FromModel, v.ToModel, look); perr != nil {
+		// A migration the confirm refuses for its reference (none, or vectors
+		// beside it) is probed without one.
+		ref, perr := embedmigration.ReadReference(ctx, h.pool, id)
+		if errors.Is(perr, embedmigration.ErrNoReference) || errors.Is(perr, embedmigration.ErrVectorsBesideReference) {
+			perr = nil
+		}
+		var ps []*embedmigration.EndpointProbe
+		if perr == nil {
+			ps, perr = h.endpointProbes(ctx, v.ToBackend, v.FromModel, v.ToModel, look, ref)
+		}
+		if perr != nil {
 			msg := perr.Error()
 			v.EndpointProbeError = &msg
 		} else {
@@ -625,6 +651,21 @@ func (h *ManageHandler) loadMigrationStatus(w http.ResponseWriter, r *http.Reque
 // handleEmbedMigrationAbort transitions the active migration to aborted from its
 // CURRENT status (allowed from pending/running/paused/verifying). abort_reason is
 // mandatory (WithAbortReason → ErrReasonRequired when empty, surfaced verbatim).
+// After the abort of the store's first migration it clears the vectors of
+// another space than from_model's that a write beside the create left in the
+// serving column (embedmigration.ClearUncheckedVectors); the answer counts
+// them as unchecked_cleared, per model in unchecked_cleared_models, and those
+// it did not get to as unchecked_left with a warning, as a failure of the step
+// is one: the migration is aborted either way. An aborted migration named by
+// its id repeats the step alone — the reason is not written again — and goes
+// on where the last one stopped.
+//
+// The step runs to its end whatever the client does, as a confirmed purge
+// does, and its answer goes out through the keepalive (query_keepalive.go):
+// http.Server's WriteTimeout (120 s) is fixed when the request was read, a
+// reverse proxy gives up on a silent answer sooner, and a column with vectors
+// of two models at the target scale takes minutes. The keepalive bytes commit
+// a 200 after its first interval, which is this answer's status from here on.
 func (h *ManageHandler) handleEmbedMigrationAbort(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	ctx := r.Context()
 	d := parseEmbedMigrationData(req)
@@ -636,17 +677,62 @@ func (h *ManageHandler) handleEmbedMigrationAbort(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	if err := embedmigration.Transition(ctx, h.pool, id, cur, embedmigration.StatusAborted,
-		embedmigration.WithAbortReason(d.Reason)); err != nil {
-		// A reason the database cannot store is the caller's mistake (issue
-		// #505); the transition is one statement and wrote nothing.
-		if writeCallerDataError(w, http.StatusBadRequest, err) {
+	if cur != embedmigration.StatusAborted {
+		if err := embedmigration.Transition(ctx, h.pool, id, cur, embedmigration.StatusAborted,
+			embedmigration.WithAbortReason(d.Reason)); err != nil {
+			// A reason the database cannot store is the caller's mistake (issue
+			// #505); the transition is one statement and wrote nothing.
+			if writeCallerDataError(w, http.StatusBadRequest, err) {
+				return
+			}
+			embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
 			return
 		}
-		embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
-		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "status": string(embedmigration.StatusAborted)})
+	ka := armQueryKeepalive(ctx, w, true)
+	defer ka.close()
+	resp := map[string]any{"success": true, "id": id, "status": string(embedmigration.StatusAborted)}
+	u, err := embedmigration.ClearUncheckedVectors(context.WithoutCancel(ctx), h.pool, id, h.abortSlice(ctx))
+	if n := u.Total(); n > 0 {
+		slog.Warn("manage: embed-migration-abort: vectors of another model than from_model cleared, their blocks are embedded again",
+			"migration_id", id, "count", n, "models", u.Cleared, "left", u.Left)
+		resp["unchecked_cleared"], resp["unchecked_cleared_models"] = n, u.Cleared
+	}
+	if u.Left > 0 {
+		resp["unchecked_left"] = u.Left
+	}
+	repeat := " — repeat it: abort the same migration again by its id (" + id + ")"
+	switch {
+	case err != nil:
+		how := "failed at its first look"
+		if u.Found > 0 {
+			how = fmt.Sprintf("failed after %d of %d", u.Total(), u.Found)
+		}
+		logRequestError(ctx, "manage: embed-migration-abort: the vectors a write beside the create may have left were not all looked for", "migration_id", id,
+			"cleared", u.Total(), "found", u.Found, "error", err)
+		resp["warnings"] = []string{"the migration is aborted; the step after it, which clears vectors of another model than from_model from the serving column, " +
+			how + " (the server log has the error)" + repeat}
+	case u.Left > 0:
+		resp["warnings"] = []string{fmt.Sprintf("the migration is aborted; %d vector(s) of another model than from_model are still in the serving column: another write held their blocks, or wrote them meanwhile", u.Left) + repeat}
+	}
+	writeJSON(ka, http.StatusOK, resp)
+}
+
+// abortSlice is the number of blocks one transaction of the abort's clearing
+// takes: the default of the migration's own bound for the blocks of one step
+// (embed_migration.batch_per_cycle), or the setting where it is lower. A
+// higher setting lets the embed calls of one cycle go on for longer; here it
+// would only hold the backend writes back for longer, and the create, the swap
+// and the register give up on that lock after 5 s: a cleared block costs a
+// millisecond or more, as every index of the table takes the new row version.
+func (h *ManageHandler) abortSlice(ctx context.Context) int {
+	n := config.Defaults().EmbedMigration.BatchPerCycle
+	if h.cfg != nil {
+		if set := h.cfg.SnapshotForTenant(ctx, backends.GlobalScope).EmbedMigration.BatchPerCycle; set > 0 {
+			n = min(n, set)
+		}
+	}
+	return n
 }
 
 // handleEmbedMigrationConfirm runs the cutover (events.ConfirmEmbedMigration) and
@@ -667,7 +753,11 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		).Scan(&toBackend, &fromModel, &toModel); err != nil {
 			return nil, err
 		}
-		return h.endpointProbes(ctx, toBackend, fromModel, toModel, storedWhole)
+		ref, err := embedmigration.ReadReference(ctx, h.pool, id)
+		if err != nil {
+			return nil, err
+		}
+		return h.endpointProbes(ctx, toBackend, fromModel, toModel, storedOrText, ref)
 	})
 	opts := []events.ConfirmOption{probe}
 	d := parseEmbedMigrationData(req)

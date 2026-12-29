@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/backends"
 )
 
 // The chat call of ctx-goldset carries private block content — the G-Q
@@ -27,7 +29,7 @@ const goldsetAnswer = `{"choices":[{"message":{"content":"What does the note say
 
 func goldsetClient(t *testing.T, baseURL string) *ChatClient {
 	t.Helper()
-	c, err := NewChatClient(Backend{Name: "local-test", BaseURL: baseURL, Locality: "local",
+	c, err := NewChatClient(Backend{Name: "local-test", BaseURL: baseURL, Locality: "local", Trust: "full-trust",
 		ModelMap: json.RawMessage(`{"default":{"model":"m"}}`)}, "", 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +66,7 @@ func TestChatClientNeverFollowsARedirectToAnotherOrigin(t *testing.T) {
 				}))
 				t.Cleanup(home.Close)
 
-				_, err := goldsetClient(t, home.URL).Ask(context.Background(), "s", goldsetPrompt, 8, 0)
+				_, err := goldsetClient(t, home.URL).Ask(context.Background(), backends.SensInternal, "s", goldsetPrompt, 8, 0)
 
 				if n := secondSeen.Load(); n != 0 {
 					t.Errorf("the second server got %d requests, %d of them with the block content", n, withBody.Load())
@@ -93,7 +95,7 @@ func TestChatClientRefusalNamesTargetAndBackend(t *testing.T) {
 		http.Redirect(w, r, second.URL+r.URL.RequestURI(), http.StatusPermanentRedirect)
 	}))
 	t.Cleanup(home.Close)
-	_, err := goldsetClient(t, home.URL).Ask(context.Background(), "s", goldsetPrompt, 8, 0)
+	_, err := goldsetClient(t, home.URL).Ask(context.Background(), backends.SensInternal, "s", goldsetPrompt, 8, 0)
 	if err == nil {
 		t.Fatal("no error")
 	}
@@ -112,7 +114,7 @@ func TestChatClientRefusalNamesTargetAndBackend(t *testing.T) {
 	}))
 	t.Cleanup(upgrading.Close)
 	u, _ := url.Parse(upgrading.URL)
-	_, err = goldsetClient(t, upgrading.URL+"/").Ask(context.Background(), "s", goldsetPrompt, 8, 0)
+	_, err = goldsetClient(t, upgrading.URL+"/").Ask(context.Background(), backends.SensInternal, "s", goldsetPrompt, 8, 0)
 	if want := "set the base_url of the -backend row to https://" + u.Host + " if"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("err = %v, want it to say %q", err, want)
 	}
@@ -136,7 +138,7 @@ func TestChatClientFollowsARedirectWithinItsOrigin(t *testing.T) {
 				_, _ = io.WriteString(w, goldsetAnswer)
 			}))
 			t.Cleanup(srv.Close)
-			ans, err := goldsetClient(t, srv.URL).Ask(context.Background(), "s", goldsetPrompt, 8, 0)
+			ans, err := goldsetClient(t, srv.URL).Ask(context.Background(), backends.SensInternal, "s", goldsetPrompt, 8, 0)
 			if err != nil || ans != "What does the note say?" {
 				t.Fatalf("ans=%q err=%v, want the answer of the moved path", ans, err)
 			}

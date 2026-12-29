@@ -13,12 +13,8 @@ package oai_test
 import (
 	"encoding/json"
 	"fmt"
-	"runtime"
-	"runtime/debug"
-	"runtime/metrics"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -228,48 +224,13 @@ func TestScanTwiceHoldsOneScanAtOnce(t *testing.T) {
 	}
 }
 
-// scanHeldAtOnce is the largest live heap the collector marks while
-// ScanRaise runs over body, above the live heap before it (the largest of
-// three runs): the collector runs at GOGC=1, and a finalizer re-armed at
-// every cycle reads /gc/heap/live:bytes, the heap the last cycle marked. A
-// cycle missed by the finalizer can only lower the reading.
+// scanHeldAtOnce is what ScanRaise over body holds at once (heldPeak, the
+// largest of three runs).
 func scanHeldAtOnce(body []byte) int64 {
-	defer debug.SetGCPercent(debug.SetGCPercent(1))
 	var most int64
 	for range 3 {
-		runtime.GC()
-		runtime.GC()
-		base := liveHeap()
-		var peak atomic.Int64
-		var stop atomic.Bool
-		var arm func()
-		arm = func() {
-			s := &scanSentinel{}
-			runtime.SetFinalizer(s, func(*scanSentinel) {
-				memMaxInt(&peak, liveHeap())
-				if !stop.Load() {
-					arm()
-				}
-			})
-		}
-		arm()
-		federation.ScanRaise(backends.SensPublic, body)
-		stop.Store(true)
-		most = max(most, peak.Load()-base)
+		held, _ := heldPeak(func() { federation.ScanRaise(backends.SensPublic, body) })
+		most = max(most, held)
 	}
 	return most
-}
-
-// scanSentinel carries a pointer so the allocator never folds it into a tiny
-// block (a finalizer there could wait for its neighbours).
-type scanSentinel struct {
-	_ *int
-	_ [8]int
-}
-
-// liveHeap is the heap the last collection marked.
-func liveHeap() int64 {
-	s := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
-	metrics.Read(s)
-	return int64(s[0].Value.Uint64())
 }

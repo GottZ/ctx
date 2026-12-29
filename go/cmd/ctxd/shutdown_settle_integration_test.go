@@ -89,7 +89,7 @@ func TestShutdownWithoutSettleLosesRows(t *testing.T) {
 // running dream cycle — SIGTERM does not cancel it — still writes llmlog rows.
 type drainingScheduler struct{ wait func() }
 
-func (s drainingScheduler) Wait() { s.wait() }
+func (s drainingScheduler) Wait(context.Context) { s.wait() }
 
 // TestShutdownSequenceSettlesLLMLog is W06-1 gate (c): the daemon's teardown
 // waits for the llmlog writes before the pool goes. 50 rows recorded before

@@ -11,8 +11,11 @@ package guard
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/store"
@@ -28,6 +31,30 @@ const baseFlaggedAtSQL = `CASE WHEN pg_input_is_valid(metadata->>'guard_checked_
 			THEN (metadata->>'guard_checked_at')::timestamptz
 			ELSE updated_at END
 		ELSE updated_at END`
+
+// TestFlaggedSQLJudgesTheStampOnce (review of #538): the stamp's text is read,
+// tested and cast in one place of the plan, however often a reader names
+// flagged_at. Without one of the two OFFSET 0 the planner writes the
+// expression back into every place, and each row pays for it again; the
+// answers stay the same, so only the plan shows it.
+func TestFlaggedSQLJudgesTheStampOnce(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	rows, err := pool.Query(context.Background(), `EXPLAIN (VERBOSE, COSTS OFF)
+		SELECT f.id, f.flagged_at, now() - f.flagged_at FROM `+FlaggedSQL("")+` AS f WHERE f.flagged_at < now()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := strings.Join(lines, "\n")
+	for _, once := range []string{"'guard_checked_at'", "pg_input_is_valid(", "flag_text)::timestamp with time zone"} {
+		if n := strings.Count(plan, once); n != 1 {
+			t.Errorf("%q stands %d times in the plan, want once:\n%s", once, n, plan)
+		}
+	}
+}
 
 // TestFlaggedSQLMatchesTheBaseRowByRow writes flagged blocks through the
 // production path (store.UpsertBlock, store.StoreEmbedding, RunGuardBatch),

@@ -214,13 +214,19 @@ func TestEvictWriteLogMeasure(t *testing.T) {
 			}
 			// The rest in one run of the production function.
 			var wal0, wal1 string
-			_ = pool.QueryRow(ctx, `SELECT pg_current_wal_lsn()::text`).Scan(&wal0)
+			if err := pool.QueryRow(ctx, `SELECT pg_current_wal_lsn()::text`).Scan(&wal0); err != nil {
+				t.Fatalf("WAL position before the run: %v", err)
+			}
 			st := time.Now()
 			got, err := store.EvictWriteLog(ctx, pool, 30)
 			el := time.Since(st)
-			_ = pool.QueryRow(ctx, `SELECT pg_current_wal_lsn()::text`).Scan(&wal1)
+			if err := pool.QueryRow(ctx, `SELECT pg_current_wal_lsn()::text`).Scan(&wal1); err != nil {
+				t.Fatalf("WAL position after the run: %v", err)
+			}
 			var walBytes int64
-			_ = pool.QueryRow(ctx, `SELECT pg_wal_lsn_diff($1::pg_lsn, $2::pg_lsn)::bigint`, wal1, wal0).Scan(&walBytes)
+			if err := pool.QueryRow(ctx, `SELECT pg_wal_lsn_diff($1::pg_lsn, $2::pg_lsn)::bigint`, wal1, wal0).Scan(&walBytes); err != nil {
+				t.Fatalf("WAL of the run: %v", err)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

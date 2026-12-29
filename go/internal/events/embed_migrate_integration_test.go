@@ -34,6 +34,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,9 +62,13 @@ const (
 
 // migrateEmbedServer serves the ollama /api/embed wire shape and records
 // (model, input) per request — the model recording is the wire-side proof
-// that the worker resolved via the embed_next model_map key.
+// that the worker resolved via the embed_next model_map key. The call that
+// holds the row to the migration's space reference is not recorded: the tests
+// that count calls are about the blocks'. wire counts every request, for the
+// tests that want none at all.
 type migrateEmbedServer struct {
 	srv  *httptest.Server
+	wire atomic.Int64
 	mu   sync.Mutex
 	reqs []struct{ Model, Input string }
 }
@@ -87,9 +92,12 @@ func newMigrateEmbedServer(t *testing.T) *migrateEmbedServer {
 			Input string `json:"input"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		es.mu.Lock()
-		es.reqs = append(es.reqs, struct{ Model, Input string }{req.Model, req.Input})
-		es.mu.Unlock()
+		es.wire.Add(1)
+		if !asksReference(req.Input) {
+			es.mu.Lock()
+			es.reqs = append(es.reqs, struct{ Model, Input string }{req.Model, req.Input})
+			es.mu.Unlock()
+		}
 		switch {
 		case strings.Contains(req.Input, migOversizeWireMarker):
 			w.WriteHeader(http.StatusBadRequest)
@@ -171,7 +179,34 @@ func seedMigrationRow(t *testing.T, pool *pgxpool.Pool, status string) string {
 	if err := pool.QueryRow(context.Background(), sql, migFromModel, migToModel, status).Scan(&id); err != nil {
 		t.Fatalf("seed migration row: %v", err)
 	}
+	seedReference(t, pool, id, migReferenceVec())
 	return id
+}
+
+// migReferenceVec is the one vector newMigrateEmbedServer answers with: the
+// space reference of a migration whose rows are on it.
+func migReferenceVec() []float32 {
+	vec := make([]float32, embed.TargetDims)
+	for i := range vec {
+		vec[i] = float32((i % 2) * 2)
+	}
+	return vec
+}
+
+// asksReference reports whether input is the text of the space reference: the
+// arm's check of a row, before the row stores.
+func asksReference(input string) bool {
+	return strings.Contains(input, embedmigration.ReferenceText)
+}
+
+// seedReference writes the space reference of migration id, as its create does
+// from to_backend's answer.
+func seedReference(t *testing.T, pool *pgxpool.Pool, id string, vec []float32) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `UPDATE context_embed_migrations SET reference_text = $2, reference_vector = $3 WHERE id = $1::uuid`,
+		id, embedmigration.ReferenceText, pgvec.NewVector(vec)); err != nil {
+		t.Fatalf("seed the space reference: %v", err)
+	}
 }
 
 // seedMigratableBlock inserts a block that already carries an OLD-space
@@ -296,7 +331,7 @@ func TestEmbedMigrate_Integration(t *testing.T) {
 			!strings.Contains(*st.LastErr, migToModel) {
 			t.Errorf("last_error = %v, want model-guard message naming expected %q", st.LastErr, migToModel)
 		}
-		if got := len(srv.recorded()); got != 0 {
+		if got := srv.wire.Load(); got != 0 {
 			t.Errorf("wire calls = %d, want 0 (guard fires BEFORE any wire call)", got)
 		}
 		if got := countNextEmbedded(t, pool); got != 0 {
@@ -377,6 +412,9 @@ func TestEmbedMigrate_Integration(t *testing.T) {
 			if r.Model != migToModel {
 				t.Errorf("wire call %d used model %q, want %q (embed_next resolution)", i, r.Model, migToModel)
 			}
+		}
+		if got := srv.wire.Load(); got <= int64(len(ids)) {
+			t.Errorf("%d requests for %d blocks: the call for the space reference is not among them, so no test sees one", got, len(ids))
 		}
 		if got := len(srv.recorded()); got != len(ids) {
 			t.Errorf("wire calls = %d, want %d", got, len(ids))
@@ -596,9 +634,9 @@ func TestEmbedMigrate_Integration(t *testing.T) {
 			t.Fatalf("cycle: %v", err)
 		}
 		st := readMigrationRow(t, pool, migID)
-		if st.Migrated != 0 || len(srv.recorded()) != 0 || countNextEmbedded(t, pool) != 0 {
+		if st.Migrated != 0 || srv.wire.Load() != 0 || countNextEmbedded(t, pool) != 0 {
 			t.Errorf("paused migration did work: migrated=%d wire=%d next=%d, want all 0",
-				st.Migrated, len(srv.recorded()), countNextEmbedded(t, pool))
+				st.Migrated, srv.wire.Load(), countNextEmbedded(t, pool))
 		}
 	})
 

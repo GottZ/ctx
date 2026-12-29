@@ -48,8 +48,12 @@ var pruneScopeSweeps = []struct{ table, rel, sql string }{
 	// owning tenant is gone.
 	{"context_secrets", "context_secrets", `DELETE FROM context_secrets WHERE scope IN ` + pruneOwnedSQL},
 	// A stage of a key of another tenant whose lists named the scope (the
-	// tenant's own keys' stages go with them in the key step).
-	{"context_pending_writes", "context_pending_writes", `DELETE FROM context_pending_writes WHERE scope IN ` + pruneOwnedSQL},
+	// tenant's own keys' stages go with them in the key step) — also a staged
+	// batch with an item in it: the row binds the first of its items' scopes
+	// (OpStoreBatch), its payload carries the content of all, and its confirm
+	// writes all or none.
+	{"context_pending_writes", "context_pending_writes", `DELETE FROM context_pending_writes WHERE scope IN ` + pruneOwnedSQL + `
+	    OR (op = '` + OpStoreBatch + `' AND EXISTS (SELECT 1 FROM jsonb_path_query(payload, '$.items[*].scope') AS i(scope) WHERE i.scope #>> '{}' IN ` + pruneOwnedSQL + `))`},
 	// A chat session of another tenant that read one of the scopes (through
 	// a cross-tenant grant): its messages carry what it read there, and its
 	// gate (read_scopes) names a scope the next owner of the name gets.
@@ -106,17 +110,12 @@ func pruneSweepRels() []string {
 	return rels
 }
 
-// pruneQuerier is what pruneSweep runs on: the pool (the pass) or the closing
-// round's transaction.
-type pruneQuerier interface {
-	pgxdb.Execer
-	pgxdb.Rower
-}
-
-// pruneSweep runs pruneScopeSweeps in q (a pool for the pass, the closing
-// round's transaction) and returns the rows they deleted.
-func pruneSweep(ctx context.Context, q pruneQuerier, tenantID string, scopes []string) (int64, error) {
-	have, err := pruneExisting(ctx, q, pruneSweepRels())
+// pruneSweep runs pruneScopeSweeps in tx (the pass's transaction or a closing
+// round's, which holds the erase lock) and returns the rows they deleted. What
+// it deletes from the call archive has its erasure order, whether or not the
+// table still held a row of it (call_archive_erasure.go).
+func pruneSweep(ctx context.Context, tx pgx.Tx, d archiveDeletion, scopes []string) (int64, error) {
+	have, err := pruneExisting(ctx, tx, append(pruneSweepRels(), "context_call_archive_erasures"))
 	if err != nil {
 		return 0, err
 	}
@@ -125,11 +124,16 @@ func pruneSweep(ctx context.Context, q pruneQuerier, tenantID string, scopes []s
 		if !have[s.rel] {
 			continue
 		}
-		tag, err := q.Exec(ctx, s.sql, scopes, tenantID)
+		tag, err := tx.Exec(ctx, s.sql, scopes, d.tenantID)
 		if err != nil {
 			return n, fmt.Errorf("%s: %w", s.table, err)
 		}
 		n += tag.RowsAffected()
+	}
+	if have["context_call_archive_erasures"] {
+		if err := d.orderScopes(ctx, tx, scopes); err != nil {
+			return n, err
+		}
 	}
 	return n, nil
 }

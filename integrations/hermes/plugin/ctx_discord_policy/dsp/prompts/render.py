@@ -117,7 +117,7 @@ def channel_mention(value: Any) -> str:
 
 def render(template: str, values: Mapping[str, Any]) -> Rendered:
     """Substitute whitelisted placeholders with sanitised values; leave every other field literal."""
-    unknown: list[str] = []
+    unknown: dict[str, None] = {}
 
     def token(match: "re.Match[str]") -> str:
         whole = match.group(0)
@@ -128,8 +128,7 @@ def render(template: str, values: Mapping[str, Any]) -> Rendered:
         name = match.group(1)
         if name is not None:
             return sanitize_value(values.get(name, ""), limit=VALUE_LIMITS.get(name, VALUE_LIMIT))
-        if whole not in unknown:
-            unknown.append(whole)
+        unknown.setdefault(whole)
         return whole
 
     text = _TOKEN.sub(token, str(template))

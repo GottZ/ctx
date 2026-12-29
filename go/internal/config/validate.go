@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -127,6 +128,10 @@ func Validate(c *Config) []Issue {
 	issues = append(issues, validateQuerySynthesisCuts(c)...)
 	// V65 (#210): query.translate is auto or off.
 	issues = append(issues, validateQueryTranslate(c)...)
+	// V80 (#694): query.ef_search is 0 or a depth pgvector takes.
+	issues = append(issues, validateQueryEfSearch(c)...)
+	// V81 (#342): search.work_mem_max is auto, off or a size with its unit.
+	issues = append(issues, validateSearchWorkMemMax(c)...)
 	// V66 (#381): guard.ef_search in [guard.EfSearchMin, guard.EfSearchMax].
 	issues = append(issues, validateGuardEfSearch(c)...)
 	// V77 (F-W10): federation.busy_failover is ctx, local or any.
@@ -518,7 +523,7 @@ const (
 //
 // It charges what the budget pass of events.distillBuildPromptWith charges,
 // not the row text alone (#733). Until then it charged rows x max_row_runes
-// plus promptguard.RuleReserve (400) for a system part that renders 2 062
+// plus a rule reserve of 400 runes for a system part that renders 2 062
 // runes and markup it did not count, and accepted max_row_runes up to 4 720 at
 // rows_per_call 5, where a batch of prose is cut from 4 263 on.
 //
@@ -551,7 +556,9 @@ const (
 // distill.rows_per_call alone left a stored override of max_row_runes
 // unattributable, and Build then withdrew every DB override of the
 // generation. That matters since #733: a max_row_runes the earlier
-// arithmetic accepted (4 189 to 4 720 at 5 rows) is refused now.
+// arithmetic accepted (4 189 to 4 720 at 5 rows) is refused now. With both
+// keys overridden, Build withdraws the one that breaks the budget alone, and
+// both only when each holds alone and their pair does not (failsAlone).
 func validateDistillBudget(d *DistillConfig) []Issue {
 	if d.RowsPerCall < 1 || d.MaxRowRunes < 1 {
 		return nil // the range check below owns this shape; no product to take
@@ -1106,6 +1113,63 @@ func validateQueryTranslate(c *Config) []Issue {
 	return issues
 }
 
+// validateQueryEfSearch is V80 (#694): query.ef_search is 0 (nothing set, the
+// connection's value applies) or at most guard.EfSearchMax, the largest
+// hnsw.ef_search pgvector takes; its smallest is 1, so every positive value
+// up to there is a depth. Fatal: pgvector refuses a larger one, and the search
+// that sets it fails. A negative value is V35's report alone.
+func validateQueryEfSearch(c *Config) []Issue {
+	ef := c.Query.EfSearch
+	if ef <= guard.EfSearchMax {
+		return nil
+	}
+	return []Issue{{Field: "query.ef_search", Severity: SeverityError,
+		Msg: fmt.Sprintf("query.ef_search (%d) must be 0 (not set: the database's hnsw.ef_search applies) or between 1 and %d (pgvector's range; it refuses a larger value and the search fails)",
+			ef, guard.EfSearchMax)}}
+}
+
+// validateSearchWorkMemMax is V81 (#342), the form of search.work_mem_max.
+func validateSearchWorkMemMax(c *Config) []Issue {
+	if _, ok := parseWorkMemMax(c.Search.WorkMemMax); ok {
+		return nil
+	}
+	return []Issue{{Field: "search.work_mem_max", Severity: SeverityError,
+		Msg: fmt.Sprintf("search.work_mem_max %q must be auto (as far as a search needs), off (never over the server's work_mem) or a size with its unit, kB, MB or GB (64MB)",
+			c.Search.WorkMemMax)}}
+}
+
+var workMemSize = regexp.MustCompile(`^([0-9]{1,9}) ?(kb|mb|gb)$`)
+
+// parseWorkMemMax reads a value of search.work_mem_max: nil without a bound
+// (auto, empty), else the bound in kB, 0 for off. ok is false for any other
+// text.
+func parseWorkMemMax(s string) (kB *int64, ok bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	switch s {
+	case "", "auto":
+		return nil, true
+	case "off", "0":
+		return new(int64), true
+	}
+	m := workMemSize.FindStringSubmatch(s)
+	if m == nil {
+		return nil, false
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	n <<= map[string]int{"kb": 0, "mb": 10, "gb": 20}[m[2]]
+	return &n, true
+}
+
+// WorkMemMaxKB is search.work_mem_max for store.SearchWorkMemMax: nil sets no
+// bound, 0 is off.
+func (c SearchConfig) WorkMemMaxKB() *int64 {
+	kB, _ := parseWorkMemMax(c.WorkMemMax)
+	return kB
+}
+
 func validateRerankGraph(c *Config) []Issue {
 	var issues []Issue
 
@@ -1264,9 +1328,8 @@ func validateDream(c *Config) []Issue {
 	// pipeline) or claim impossible certainty. Same fatal class as the other
 	// out-of-range knobs (e.g. _BLEND_WEIGHT outside [0,1]).
 	// NaN-safe like V74: NaN fails both comparisons of "f < 0 || f > 1" and
-	// passed, and a NaN floor loses to every write gate in applyLinkFloor, so
-	// a type-only link would be written at its type's gate instead of being
-	// dropped as the NaN confidence it had before the gates were settings.
+	// passed, and a NaN floor meets no write gate, so every type-only link
+	// would be dropped under a floor that reads as configured.
 	if f := c.Dream.LinkFloorConfidence; !(f >= 0 && f <= 1) {
 		issues = append(issues, Issue{Field: "dream.link_floor_confidence", Severity: SeverityError,
 			Msg: fmt.Sprintf("link floor confidence %g must be within [0,1]", f)})
@@ -2459,6 +2522,12 @@ func validateArchive(c *Config) []Issue {
 			issues = append(issues, Issue{Field: "archive.tenants", Severity: SeverityError,
 				Msg: fmt.Sprintf("archive.tenants: %q is not a tenant id (a uuid, as tenant-list shows it)", id)})
 		}
+	}
+	// A comma is refused, not taken for part of a name: a later release reads
+	// several places there.
+	if d := c.Archive.ColdDir; d != "" && (!filepath.IsAbs(d) || strings.Contains(d, ",")) {
+		issues = append(issues, Issue{Field: "archive.cold_dir", Severity: SeverityError,
+			Msg: fmt.Sprintf("archive.cold_dir %q must be one absolute path without a comma, or empty (packing is off)", d)})
 	}
 	if s := c.Archive.PipelineShare; !(s >= 0 && s <= 1) {
 		issues = append(issues, Issue{Field: "archive.pipeline_share", Severity: SeverityError,

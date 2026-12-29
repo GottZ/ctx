@@ -24,7 +24,7 @@ these):
   ``run_foreground``), ``resume`` (``JobRunner.resume``) or ``janitor`` (``Runtime.janitor``: adopts stale jobs),
   optionally with conductor-side fault rules; returns a ``ChildRun`` (``killed`` when a crash rule SIGKILLed it).
   The process composes its participants exactly like the product (``JobRunner._default_apis``); only the poll and
-  backoff intervals are shorter (``FAST_POLL``, ``WIRE_SLEEP_SCALE``) — staleness (60 s) and heartbeats stay real.
+  backoff intervals are shorter (``FAST_POLL``, ``WIRE_SLEEP_SCALE``); the stale window and the heartbeats stay.
 * ``rules_for(mode, side, method, kind)`` — where one fault of the matrix is injected (``SEAMS`` in the docstring of
   that function): conductor-side rules (crash = SIGKILL of the conductor process, cancel = the cancel verb run in a
   separate process, link faults in an httpx transport under the real ``WireClient``, errors of a local
@@ -34,8 +34,12 @@ these):
   target shows a new visible session while the source session lacks one of the four primary-lock marks.
 * ``FaultWorld`` (fixture ``fault_world`` in ``conftest.py``) — ``run_case(mode, side, method, kind)`` runs one
   matrix case end to end (git workspace with uncommitted state + session at the source, faults armed, conductor
-  started, then driven like the product — resume a suspended job, janitor adoption after the stale window, retries
-  — until DONE or ABORTED) and returns a ``CaseResult``; ``CaseResult.problems()`` lists every broken promise.
+  started, then driven like the product — resume a suspended job, janitor adoption, retries — until DONE or ABORTED)
+  and returns a ``CaseResult``; ``CaseResult.problems()`` lists every broken promise.
+* **Waiting.** The stale window (``ledger.STALE_OWNER_S``, 60 s) is how the product tells a dead process from a slow
+  one when it cannot ask the system (another container, another host). The processes here share a host and a PID
+  namespace, so a dead one is recognised at once (``ledger.owner_dead``), as in the product. ``run_case(…,
+  real_time=True)`` takes the stamps away (``unstamp_owners``): then the window passes in real time.
 * ``cancel_job(home, job_id)`` — the cancel verb (``JobRunner.cancel``, what ``/handover cancel`` runs) in a
   separate process; ``dirty_repo(root)``, ``make_session(home, cwd, title)`` — fixtures through the real paths.
 """
@@ -64,6 +68,7 @@ from types import SimpleNamespace
 import httpx
 
 from ctx_handover.engine import crypto, hostcompat, jobs, pairing, wire
+from ctx_handover.engine.ledger import owner_dead
 from ctx_handover.engine.model import GateAuth, GateMode, Mode, Options, Peer, Right, Role, SessionRef
 
 PLUGIN_PARENT = Path(__file__).resolve().parents[3]
@@ -197,6 +202,8 @@ class Listener:
         self, home: Home, *, proxy_limit: int | None = None, faults: bool = False, supervise: bool = False
     ) -> None:
         self.home = home
+        self.ledger_path = home.data_dir() / "ledger.sqlite3"  # here: the supervisor thread must not switch homes
+        self.unstamp = False
         self.token = secrets.token_urlsafe(16)
         self.control = home.root / "listener"
         self.control.mkdir(parents=True, exist_ok=True)
@@ -250,6 +257,8 @@ class Listener:
             with self._lock:
                 if self._stopping.is_set() or self.proc is not proc:
                     continue
+                if self.unstamp:
+                    unstamp_owners(self.ledger_path)
                 for _ in range(10):
                     try:
                         self._spawn()
@@ -493,6 +502,12 @@ FAST_POLL = {
 """``PollPolicy`` intervals of the conductor processes (only waits shrink; attempts, heartbeats, staleness stay)."""
 WIRE_SLEEP_SCALE = 0.2
 """The ``WireClient``'s backoff sleeps are scaled by this (its six attempts and their order stay)."""
+WIRE_SLEEP_SCALE_DOWN = 0.02
+"""The same once the link is down for good (fault ``down``): every attempt fails until this process gives up, so nothing
+can happen while it sleeps."""
+DOWN_STALL_S = 5
+"""``stall_timeout_s`` of a ``down`` case: how long the conductor asks a target it cannot reach what became of the
+commit."""
 
 _START_OPS = {
     "start_plan": "plan",
@@ -537,6 +552,17 @@ _API_METHODS = (
 )
 _BLOCK_METHODS = ("manifests", "read_blocks", "missing", "write_blocks", "put_manifests")
 TERMINAL_OPS = frozenset({"done", "failed"})
+
+
+def unstamp_owners(ledger_path: Path) -> None:
+    """The owner strings of a ledger without their host stamp: all a process in another PID namespace can judge by."""
+    conn = sqlite3.connect(ledger_path, timeout=30)
+    try:
+        with conn:
+            for table in ("jobs", "ops"):
+                conn.execute(f"UPDATE {table} SET owner = substr(owner, 1, instr(owner || '@', '@') - 1)")  # noqa: S608
+    finally:
+        conn.close()
 
 
 def remote_role(mode: Mode) -> str:
@@ -872,8 +898,8 @@ class FaultTransport(httpx.BaseTransport):
         self._inner.close()
 
 
-def _wire_sleep(seconds: float) -> None:
-    time.sleep(float(seconds) * WIRE_SLEEP_SCALE)
+def _wire_sleep(faults: ChildFaults, seconds: float) -> None:
+    time.sleep(float(seconds) * (WIRE_SLEEP_SCALE_DOWN if faults.down else WIRE_SLEEP_SCALE))
 
 
 def _cancel_in_process_of_env(env: dict[str, str], job_id: str) -> str:
@@ -902,7 +928,9 @@ def _conduct(spec: dict) -> int:
     control = Path(spec["control"])
     faults = ChildFaults(spec.get("rules") or (), control)
     faults.install_ops(ops.OpRunner)
-    client = functools.partial(wire.WireClient, transport=FaultTransport(faults), sleep=_wire_sleep)
+    client = functools.partial(
+        wire.WireClient, transport=FaultTransport(faults), sleep=functools.partial(_wire_sleep, faults)
+    )
     transport = SimpleNamespace(bundle=bundle, remote=remote, wire=SimpleNamespace(WireClient=client))
     jobs._default_transport = lambda: transport
     prof = jobs._profile()
@@ -1223,8 +1251,8 @@ class FaultWorld:
         self.base = Path(base)
         self.cases = 0
 
-    def options(self, **kw) -> Options:
-        return Options(refine="off", yes=True, stall_timeout_s=20, **kw)
+    def options(self, *, stall_timeout_s: int = 20, **kw) -> Options:
+        return Options(refine="off", yes=True, stall_timeout_s=stall_timeout_s, **kw)
 
     def _job_id(self) -> str | None:
         rows = self.laptop.ledger().jobs(role=Role.CONDUCTOR, limit=1)
@@ -1234,15 +1262,30 @@ class FaultWorld:
     def _adoptable_at(row: dict) -> float:
         """When the product's janitor takes this job over (DESIGN §3.6, ``janitor``/``stale_jobs``)."""
         if row.get("owner") is not None:
+            if owner_dead(row["owner"]):
+                return 0.0
             return float(row.get("owner_heartbeat_at") or 0.0) + STALE_S + 1.0
         if row["state"] in ("committed", "retiring", "in_doubt", "aborting"):
             return 0.0
         return float(row.get("updated_at") or 0.0) + STALE_S + 1.0
 
     def run_case(
-        self, mode: Mode, side: str, method: str, kind: str, *, options: Options | None = None, timeout: float = 720.0
+        self,
+        mode: Mode,
+        side: str,
+        method: str,
+        kind: str,
+        *,
+        options: Options | None = None,
+        timeout: float = 720.0,
+        real_time: bool = False,
     ) -> CaseResult:
+        """``real_time``: the processes cannot tell that another one died (as from another container), and the stale
+        window passes by itself."""
         mode = Mode(mode)
+        if options is None:
+            options = self.options(stall_timeout_s=DOWN_STALL_S) if kind == "down" else self.options()
+        self.listener.unstamp = real_time
         self.cases += 1
         started = time.monotonic()
         res = CaseResult(mode=mode, side=side, method=method, kind=kind)
@@ -1266,11 +1309,13 @@ class FaultWorld:
                     mode=mode,
                     peer=self.peer,
                     session_id=sid,
-                    options=options or self.options(),
+                    options=options,
                     rules=crules,
                 )
             )
             res.job_id = self._job_id()
+            if real_time:
+                unstamp_owners(self.laptop.data_dir() / "ledger.sqlite3")
             self._drive(res, control, started + timeout)
         finally:
             res.violations = monitor.stop()

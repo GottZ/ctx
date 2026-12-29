@@ -1,0 +1,19 @@
+# Holdout of the bare month (issue #487), d-en-ahead: an English clause ahead or in the present; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+d-001	2026-11-22	F	What will happen in March?	W:2027-03-01..2027-03-31	NIL
+d-002	2026-11-22	F	What's due in February?	W:2027-02-01..2027-02-28	NIL
+d-003	2026-11-22	F	Are we moving in January?	W:2027-01-01..2027-01-31	NIL
+d-004	2026-11-22	F	Will the API be removed in June?	W:2027-06-01..2027-06-30	NIL
+d-005	2026-11-22	F	What are we doing in December?	W:2026-12-01..2026-12-31	NIL
+d-006	2026-11-22	F	Should we upgrade in May?	W:2027-05-01..2027-05-31	NIL
+d-007	2026-11-22	F	Is anything scheduled in April?	W:2027-04-01..2027-04-30	NIL
+d-008	2026-11-22	F	When does the certificate expire in March?	W:2027-03-01..2027-03-31	NIL
+d-009	2026-11-22	F	Who is on call in December?	W:2026-12-01..2026-12-31	NIL
+d-010	2026-11-22	F	What is planned in January?	W:2027-01-01..2027-01-31	NIL
+d-011	2026-03-20	F	What are we going to release in May?	W:2026-05-01..2026-05-31	NIL
+d-012	2026-11-22	F	Can we migrate in February?	W:2027-02-01..2027-02-28	NIL
+d-013	2026-11-22	F	What do we have to renew in March?	W:2027-03-01..2027-03-31	NIL
+d-014	2026-12-22	F	What's coming up in January?	W:2027-01-01..2027-01-31	NIL
+d-015	2026-11-22	F	Which licenses run out in December?	W:2026-12-01..2026-12-31	NIL
+d-016	2026-11-22	F	We want to refactor in June, what is missing?	W:2027-06-01..2027-06-30	NIL

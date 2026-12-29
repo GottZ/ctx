@@ -102,7 +102,7 @@ func TestArchiveJudgeShowsItsDocumentsScopes(t *testing.T) {
 		}
 	}
 
-	if _, err := rrf.Rerank(caller, pool, bpool, nil, "rr-a1", backends.SensInternal, "Welcher Port?", docsA, "", adm); err != nil {
+	if _, err := rrf.Rerank(caller, pool, bpool, nil, "rr-a1", backends.SensInternal, "Welcher Port?", docsA, "", 0, adm); err != nil {
 		t.Fatalf("Rerank: %v", err)
 	}
 	settle()
@@ -135,6 +135,7 @@ func TestArchiveJudgeShowsItsDocumentsScopes(t *testing.T) {
 		Docs  []struct {
 			ID, Scope, Category, Title, Content string
 		} `json:"docs"`
+		Budget int `json:"budget"`
 	}
 	if err := json.Unmarshal(in, &inputs); err != nil {
 		t.Fatal(err)
@@ -143,7 +144,7 @@ func TestArchiveJudgeShowsItsDocumentsScopes(t *testing.T) {
 	for _, d := range inputs.Docs {
 		docs = append(docs, rrf.SearchResult{ID: d.ID, Scope: d.Scope, Category: d.Category, Title: d.Title, Content: d.Content})
 	}
-	system, user := rrf.BuildRerankJudgePromptWithForTest(nonces[0], inputs.Query, docs)
+	system, user := rrf.BuildRerankJudgePromptWithForTest(nonces[0], inputs.Query, docs, inputs.Budget)
 	var sent struct {
 		Messages []struct{ Content string } `json:"messages"`
 	}
@@ -155,7 +156,7 @@ func TestArchiveJudgeShowsItsDocumentsScopes(t *testing.T) {
 	}
 
 	before := calls.Load()
-	if _, err := rrf.Rerank(caller, pool, bpool, nil, "rr-a1", backends.SensInternal, "Welcher Port?", docsB, "", adm); err != nil {
+	if _, err := rrf.Rerank(caller, pool, bpool, nil, "rr-a1", backends.SensInternal, "Welcher Port?", docsB, "", 0, adm); err != nil {
 		t.Fatalf("Rerank: %v", err)
 	}
 	settle()
@@ -181,7 +182,7 @@ func TestArchiveJudgeShowsItsDocumentsScopes(t *testing.T) {
 	noScope.Scope = ""
 	before = calls.Load()
 	if _, err := rrf.Rerank(caller, pool, bpool, nil, "rr-a1", backends.SensInternal, "Welcher Port?",
-		[]rrf.SearchResult{docsA[0], docsA[1], noScope}, "", adm); err != nil {
+		[]rrf.SearchResult{docsA[0], docsA[1], noScope}, "", 0, adm); err != nil {
 		t.Fatalf("Rerank: %v", err)
 	}
 	settle()

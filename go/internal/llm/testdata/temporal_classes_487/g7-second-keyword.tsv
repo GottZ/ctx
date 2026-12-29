@@ -1,0 +1,19 @@
+# Holdout of issue #487, g7-second-keyword: the second day keyword of a conjunction and the greeting or compound that is none (point 7); written with its expectations and hashed before any rule changed (2026-12-22T15:01:28Z, sha256 of the source list 008837051fdb0f7c).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule; @H the hour of that date, no mark not judged.
+g7-001	2026-11-22	F	Guten Morgen! Was steht heute an und wer übernimmt?	D:2026-11-22	W:2026-11-22..2026-11-23
+g7-002	2026-11-25	F	Guten Morgen, was ist gestern passiert und wer war dabei?	D:2026-11-24	W:2026-11-24..2026-11-26
+g7-003	2026-11-25	F	Guten Morgen zusammen, was war heute und was fehlt noch?	D:2026-11-25	W:2026-11-25..2026-11-26
+g7-004	2026-11-25	F	Was steht heute im Morgen-Report und wer liest ihn?	D:2026-11-25	W:2026-11-25..2026-11-26
+g7-005	2026-11-22	F	Wer hat gestern den Morgen-Job und den Import gestartet?	D:2026-11-21	W:2026-11-21..2026-11-23
+g7-006	2026-11-25	F	Wer hat heute den Morgenkaffee und die Kekse geholt?	D:2026-11-25	W:2026-11-25..2026-11-26
+g7-007	2026-11-22	F	Ist heute das Morgenmeeting und der Review?	D:2026-11-22	W:2026-11-22..2026-11-23
+g7-008	2026-11-22	G	Was steht heute und morgen an?	W:2026-11-22..2026-11-23	W:2026-11-22..2026-11-23
+g7-009	2026-11-25	G	Was war gestern und vorgestern?	W:2026-11-23..2026-11-24	W:2026-11-23..2026-11-24
+g7-010	2026-11-25	G	What happened yesterday and today?	W:2026-11-24..2026-11-25	W:2026-11-24..2026-11-25
+g7-011	2026-11-25	G	Was ist für morgen und übermorgen geplant?	W:2026-11-26..2026-11-27	W:2026-11-26..2026-11-27
+g7-012	2026-11-25	G	Compare yesterday's and today's deploys	W:2026-11-24..2026-11-25	W:2026-11-24..2026-11-25
+g7-013	2026-11-22	G	Guten Morgen, was steht heute und morgen an?	W:2026-11-22..2026-11-23	W:2026-11-22..2026-11-23
+g7-014	2026-11-25	G	Was passiert heute oder morgen?	W:2026-11-25..2026-11-26	W:2026-11-25..2026-11-26
+g7-015	2026-11-25	G	Was ist heute und übermorgen?	W:2026-11-25..2026-11-27 | D:2026-11-25;D:2026-11-27	W:2026-11-25..2026-11-27
+g7-016	2026-11-22	G	Gestern und heute: was lief?	W:2026-11-21..2026-11-22	W:2026-11-21..2026-11-22

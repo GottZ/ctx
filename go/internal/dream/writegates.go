@@ -1,5 +1,7 @@
 package dream
 
+import "github.com/GottZ/ctx/internal/backends"
+
 // WriteGates are the strength gates on the write side of the dream pipeline:
 // a link or recurrence verdict whose confidence is below the gate of its type
 // is not handed to WriteLinks. They are the dream.min_confidence_* and
@@ -7,7 +9,8 @@ package dream
 // router (scheduler: per iteration, so the keys are hot) and carried by the
 // router into the cycle — never package state, so a changed setting takes
 // effect at the next cycle and two routers with different gates do not see
-// each other's.
+// each other's. A row of role dream can set its own for the model it serves
+// (forRow).
 //
 // The two paths have their own gates because they gate different numbers.
 // The generating prompts report a confidence of their own, whose scale is a
@@ -79,6 +82,67 @@ func DefaultWriteGates() WriteGates {
 	}
 }
 
+// field is the gate of the setting key, nil for any other key. The keys are
+// the settings' own (backends.WriteGateKeys), so a measured value goes
+// unchanged into the settings, a row or a bench flag.
+func (g *WriteGates) field(key string) *float64 {
+	switch key {
+	case "dream.min_confidence_topical":
+		return &g.Topical
+	case "dream.min_confidence_factual":
+		return &g.Factual
+	case "dream.min_confidence_causal":
+		return &g.Causal
+	case "dream.min_confidence_supersedes":
+		return &g.Supersedes
+	case "dream.min_confidence_recurrent":
+		return &g.Recurrent
+	case "dream.decide_min_confidence_link":
+		return &g.DecideLink
+	case "dream.decide_min_confidence_supersedes":
+		return &g.DecideSupersedes
+	case "dream.decide_min_confidence_recurrent":
+		return &g.DecideRecurrent
+	default:
+		return nil
+	}
+}
+
+// Set gives the gate of the setting key the value v; false for a key that is
+// no gate.
+func (g *WriteGates) Set(key string, v float64) bool {
+	f := g.field(key)
+	if f == nil {
+		return false
+	}
+	*f = v
+	return true
+}
+
+// ByKey is every gate under its setting key.
+func (g WriteGates) ByKey() map[string]float64 {
+	out := make(map[string]float64, len(backends.WriteGateKeys))
+	for _, key := range backends.WriteGateKeys {
+		out[key] = *g.field(key)
+	}
+	return out
+}
+
+// forRow is g with the gates the row that answered sets for its model
+// (model_map entry of role dream, backends.WriteGateOverrides): a confidence
+// is on the scale of the model that reports it, and the rows of one chain can
+// serve different models — a fallback, a tenant's own backend (issue #625). A
+// row that sets none, and every gate it does not name, keeps g's.
+func (g WriteGates) forRow(served *backends.Backend) WriteGates {
+	if served == nil {
+		return g
+	}
+	for key, v := range served.ModelFor(backends.RoleDream).Gates {
+		g.Set(key, v)
+	}
+	return g
+}
+
 // generating is the gate of a generated link or verdict of type rel. An
 // unknown type gets 0; validRelationships rejects it before any gate is read.
 func (g WriteGates) generating(rel string) float64 {
@@ -127,7 +191,7 @@ func (g WriteGates) recurrence(decided bool, verdict string) float64 {
 
 // defaultGenerating is the built-in generating gate of rel: the parser's
 // provisional confidence of a link named without a strength signal (Floored),
-// which applyLinkFloor replaces with the router's own gate before any gate
+// which applyLinkFloor replaces with the configured floor before any gate
 // reads it. Kept at the built-in value so parseLinks — and BenchParseLinks on
 // top of it — answer exactly what they answered before the gates were
 // settings.

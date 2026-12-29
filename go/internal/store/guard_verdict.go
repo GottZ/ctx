@@ -53,15 +53,15 @@ const GuardStatusArchivedVerdict = "archived_verdict"
 // check it was given on (review B3: after a re-check against another block
 // the old verdict still named its candidate, which the redaction, keyed on
 // the new guard_matched_id, did not judge).
-const GuardVerdictTextKeysSQL = `'{guard_verdict,guard_verdict_attempts,guard_verdict_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
+const GuardVerdictTextKeysSQL = `'{guard_verdict,guard_verdict_attempts,guard_verdict_waits,guard_verdict_window_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
 
 // GuardVerdictWaitKeysSQL are the keys of the wait for the LLM verdict — the
 // counted attempts, the uncounted waits, the pause and its reason — as a
 // text[] literal: a written verdict and guard-resolve retry drop them.
-const GuardVerdictWaitKeysSQL = `'{guard_verdict_attempts,guard_verdict_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
+const GuardVerdictWaitKeysSQL = `'{guard_verdict_attempts,guard_verdict_waits,guard_verdict_window_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
 
 // guardVerdictTextKeys is GuardVerdictTextKeysSQL as a list.
-var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "guard_verdict_waits", "guard_verdict_retry_at", "guard_verdict_deferred"}
+var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "guard_verdict_waits", "guard_verdict_window_waits", "guard_verdict_retry_at", "guard_verdict_deferred"}
 
 // GuardVerdictDeferCodes are the values metadata.guard_verdict_deferred may
 // hold (guard.VerdictDeferReason): why a block still waits for the guard's
@@ -114,6 +114,14 @@ func GuardVerdictWaitsSQL(m string) string {
 	              THEN (` + m + `->>'guard_verdict_waits')::int ELSE 0 END)`
 }
 
+// GuardVerdictWindowWaitsSQL is how many of the waits of the metadata
+// expression m were for a row whose window holds a pair
+// (guard.AwaitVerdictWindow); 0 for a missing or unreadable value.
+func GuardVerdictWindowWaitsSQL(m string) string {
+	return `(CASE WHEN pg_input_is_valid(` + m + `->>'guard_verdict_window_waits', 'integer')
+	              THEN (` + m + `->>'guard_verdict_window_waits')::int ELSE 0 END)`
+}
+
 // GuardVerdictExhaustedSQL is true when the metadata expression m has used
 // up its attempts (GuardVerdictAttemptsMax), or carries the code that no pair
 // of the block could be asked (GuardVerdictDeferNoRoom): the verdict pass
@@ -124,6 +132,21 @@ func GuardVerdictWaitsSQL(m string) string {
 func GuardVerdictExhaustedSQL(m string) string {
 	return `(` + GuardVerdictAttemptsSQL(m) + ` >= ` + strconv.Itoa(GuardVerdictAttemptsMax) +
 		` OR ` + m + `->>'guard_verdict_deferred' IS NOT DISTINCT FROM '` + GuardVerdictDeferNoRoom + `')`
+}
+
+// GuardVerdictPersonSQL is true when the metadata expression m of a flagged
+// block (guard_status needs_review) leaves it to a person: the LLM verdict
+// does not judge it. That is a block with a guard-resolve trace
+// (guard_resolution), but for one a person kept and the guard flagged again:
+// keep makes the block active, so needs_review beside it means that its text
+// was written since and the guard checked it again (issue #481). Such a block
+// is judged once — a text change and every check of the guard batch drop
+// guard_verdict (GuardVerdictTextKeysSQL) — and never archived for it
+// (guard.ApplyVerdict). The pick and the write of the verdict pass,
+// guard-resolve retry and guard-stats verdict_waiting read this one rule.
+func GuardVerdictPersonSQL(m string) string {
+	return `(COALESCE(` + m + `, '{}'::jsonb) ? 'guard_resolution'
+		AND (` + m + `->>'guard_resolution' IS DISTINCT FROM 'keep' OR ` + m + ` ? 'guard_verdict'))`
 }
 
 // guardDeferLegacySQL is true when the metadata expression m carries a
@@ -255,7 +278,7 @@ const GuardResolutionRetry = "retry"
 // every id is accounted for, as in GuardResolveBatch — resolved, or skipped
 // as invalid_id, not_found (absent or outside writeScopes, no existence
 // oracle), already_archived, or not_flagged (not waiting for the verdict: a
-// state other than needs_review, or a person's guard_resolution).
+// state other than needs_review, or left to a person, GuardVerdictPersonSQL).
 func guardRetryVerdicts(ctx context.Context, pool *pgxpool.Pool, ids, writeScopes []string) ([]Block, []GuardSkip, error) {
 	if err := RequireScopes(writeScopes); err != nil { // T07 fail-closed
 		return nil, nil, err
@@ -276,7 +299,7 @@ func guardRetryVerdicts(ctx context.Context, pool *pgxpool.Pool, ids, writeScope
 		skipped = slices.Clone(invalid)
 		resolved = resolved[:0]
 		rows, err := tx.Query(ctx, `SELECT id::text, is_archived,
-				guard_status IS NOT DISTINCT FROM 'needs_review' AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
+				guard_status IS NOT DISTINCT FROM 'needs_review' AND NOT `+GuardVerdictPersonSQL("metadata")+`
 			  FROM context_blocks WHERE id = ANY($1::uuid[]) AND scope = ANY($2::text[])
 			 ORDER BY id FOR NO KEY UPDATE`, valid, writeScopes)
 		if err != nil {

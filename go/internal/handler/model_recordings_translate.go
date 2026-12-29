@@ -125,7 +125,7 @@ func (h *ManageHandler) handleModelRecordingTranslate(w http.ResponseWriter, r *
 	})
 }
 
-// recordingTranslateCut takes, under the content slot, what a translation
+// recordingTranslateCut takes, under the content share, what a translation
 // sends: the block at d.Address — refused when it holds no text, is empty or
 // is larger than one translation takes — and its chunk d.Chunk, copied, so
 // the body is not held while the model answers. False when it wrote the

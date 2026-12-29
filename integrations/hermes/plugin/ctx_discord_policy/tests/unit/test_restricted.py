@@ -15,9 +15,9 @@ import pytest
 from fakes.hermes_homes import install_plugin
 from fakes.managed_world import World, member_profile_config
 
-from dsp import hermes_api
+from dsp import hermes_api, manage
 from dsp.managed import ledger as ledger_mod
-from dsp.managed import restricted, workspace
+from dsp.managed import admission, restricted, workspace
 from dsp.managed.apply import Refused, apply, release_profiles
 from dsp.managed.desired import Desired, Server
 from dsp.capabilities import Capabilities
@@ -37,7 +37,10 @@ def world(tmp_path, monkeypatch):
     return w
 
 
-def check(world, name="members", **kw):
+def check(world, name="members", *, prepared=False, **kw):
+    """The rules for the profile as it is, or as the plugin would prepare it (the door every chooser asks)."""
+    if prepared:
+        return manage.check_member_profile(name, world.root, prepared=True, unlocked=tuple(kw.get("unlocked") or ()))
     return restricted.check(name, world.root, **kw)
 
 
@@ -144,7 +147,7 @@ def test_the_copy_counts_as_hermes_loads_the_profile(world, monkeypatch):
     loader reads the merged configuration); where Hermes can say how it loads the file, that counts too."""
     home, doc = world.home("members"), world.read("members")
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, "plugins": {"enabled": []}})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, "plugins": {"enabled": []}})
     problems = restricted.second_line_problems(home, doc)
     assert problems and all("as Hermes loads it" in p for p in problems), problems
     monkeypatch.setattr(hermes_api, "effective_config",
@@ -152,12 +155,12 @@ def test_the_copy_counts_as_hermes_loads_the_profile(world, monkeypatch):
     assert any("plugins.disabled names the plugin as Hermes loads it" in p
                for p in restricted.second_line_problems(home, doc))
     # negative: the same as written, or Hermes cannot say (effective_findings names that), adds nothing
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     assert restricted.second_line_problems(home, doc) == []
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: None)
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: None)
     assert restricted.second_line_problems(home, doc) == []
     # negative: where the file as written lacks it, that is the finding, with the file's remedy, once
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, "plugins": {"enabled": []}})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, "plugins": {"enabled": []}})
     problems = restricted.second_line_problems(home, {**doc, "plugins": {"enabled": []}})
     assert len(problems) == 1 and "as Hermes loads it" not in problems[0] and "plugins enable" in problems[0], problems
 
@@ -973,9 +976,9 @@ def test_the_skill_check_reads_skills_disabled_as_hermes_loads_it_too(world, ski
     world.write("members", cfg)
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: config)              # no overlay
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: config)              # no overlay
     assert not [p for p in check(world).problems if "skill" in p], check(world).problems
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, "skills": {"disabled": ["deploy"]}})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {**config, "skills": {"disabled": ["deploy"]}})
     found = [p for p in check(world).problems if "skill" in p]
     assert found == ["skill notes is not disabled in skills.disabled as Hermes loads it (the administrator's managed "
                      "overlay replaces the list): a member could load it by typing /<skill> or a bundle's /<name>; "
@@ -1021,7 +1024,7 @@ def _hermes(monkeypatch, *, known=("terminal", "web", "x_search"), plugin=("oper
     state = {"known": set(known), "plugin": set(plugin), "names_known": True}
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     monkeypatch.setattr(hermes_api, "toolset_names",
                         lambda: frozenset(state["known"] | state["plugin"]) if state["names_known"] else None)
 
@@ -1122,6 +1125,7 @@ def test_a_list_written_as_text_is_not_added_to_and_keeps_members_out(world, mon
 
 def test_where_hermes_cannot_name_its_toolsets_the_check_fails_and_apply_keeps_its_entries(world, monkeypatch):
     state = _hermes(monkeypatch)
+    monkeypatch.setattr(admission, "ask", admission._by_rule)          # a stand-in for Hermes names toolsets, not who gets in
     _admit(world)
     state["names_known"] = False
     assert any("cannot be known" in p for p in check(world).problems), check(world).problems
@@ -1293,6 +1297,7 @@ def test_a_gateway_json_with_settings_is_a_problem(world, text, ok):
 
 def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, monkeypatch):
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "default_config", dict)
     monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
 
@@ -1308,14 +1313,18 @@ def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, mo
     assert found["terminal.cwd"].kind == "required" and found["mcp_servers.files.command"].kind == "unclassified"
     assert not any("/srv/secret-place" in p for p in result.problems)
     assert all("as Hermes loads it" in found[k].text for k in ("terminal.cwd", "mcp_servers.files.command"))
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     assert check(world).ok, check(world).problems
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: None)
+    for defaults in ({"session_search": {"allow_cross_profile": True}}, None):          # (a Hermes with that setting; one that cannot say)
+        monkeypatch.setattr(hermes_api, "default_config", lambda defaults=defaults: defaults)
+        assert [f.path for f in check(world).findings] == ["session_search.allow_cross_profile"], defaults
+    monkeypatch.setattr(hermes_api, "default_config", dict)
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: None)
     assert any("cannot say how it loads" in p for p in check(world).problems)
 
 
 def test_without_hermes_only_the_file_as_written_is_read(world, monkeypatch):
-    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {"hooks": {"x": [{"command": "y"}]}})
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: {"hooks": {"x": [{"command": "y"}]}})
     assert check(world).ok                                               # hermes_available() is False here
 
 
@@ -2100,8 +2109,7 @@ def test_the_files_of_hermes_left_core_reading_are_only_looked_at_where_hermes_h
 
 
 def test_the_saved_weixin_logins_are_looked_at_as_hermes_names_them(tmp_path):
-    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot); a folder that cannot be listed
-    is given itself."""
+    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot)."""
     home = tmp_path / "members"
     (home / "weixin" / "accounts").mkdir(parents=True)
     for name in ("a.json", ".hidden.json", "b.txt"):
@@ -2120,23 +2128,62 @@ def test_a_left_core_finding_from_the_discord_row_on_disk_says_apply_writes_the_
     """The review bot's point 5 on PR #714 at 118a66f9: ``platform_toolsets.discord: [spotify]`` on disk is Spotify to
     Hermes, which installs the plugin at its next start (executed on 1.0.5). From 4.2.5 on an apply writes the plugin's
     list there before it decides anything and asks Hermes again (#730): the finding names the list and says so; for
-    the choice of a member profile (``row_replaced``) it is no finding."""
+    the choice of a member profile (``as_written``: the file an apply writes) it is none where that row was the only
+    reason."""
     home = world.home("members")
     config = world.read("members")
     config["platform_toolsets"] = {"discord": row}
     world.write("members", config)
     module = _left_core_module(monkeypatch)
-    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify"
+    # as Hermes, by the files of the home it is asked about: a toolset in the row, or a login
+    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify" and (
+        "spot" in (home_ / "config.yaml").read_text(encoding="utf-8") or (home_ / "auth.json").is_file())
+    if not named:
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+    written = {**config, "platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp"]}}
     problems = restricted.left_core_problems(home)
     assert len(problems) == 1 and "'spotify' plugin" in problems[0], problems
     if named:
         assert problems[0].endswith(f"; its config.yaml's platform_toolsets.discord names {named}: apply writes the "
                                     "plugin's own list there first and asks Hermes again before it lets members in"), \
             problems
-        assert restricted.left_core_problems(home, row_replaced=True) == []
+        assert restricted.left_core_problems(home, as_written=written) == []
+        # and a login beside it (#738, point 3): a finding still, as the apply's check of the written file will say; it was
+        # none here through 4.2.8, so the choice, ``plan`` and ``/policy`` passed what the apply then kept out
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+        still = restricted.left_core_problems(home, as_written=written)
+        assert len(still) == 1 and still[0].endswith("and Hermes counts the profile as using it even then"), still
+        assert not list(hermes_api.plugin_data_dir(world.root).glob("as-written-*"))          # nothing is left behind
+        monkeypatch.setattr(hermes_api, "left_core_installs_as_written", lambda *_a: (_ for _ in ()).throw(OSError("no")))
+        assert restricted.left_core_problems(home, as_written=written) == problems            # not asked: it stays
     else:
         assert "apply writes" not in problems[0], problems
-        assert restricted.left_core_problems(home, row_replaced=True) == problems
+        assert restricted.left_core_problems(home, as_written=written) == problems
+
+
+def test_the_choice_and_the_dry_run_judge_the_discord_row_as_the_apply_will(world, monkeypatch):
+    """#738, point 3: a profile whose Discord row names ``spotify`` and that has a Spotify login too. The apply writes its
+    own row, asks Hermes about the written home and keeps the server out; the choice of the profile and the dry run
+    (``plan``, the preview of ``/policy``) passed it. All three name it now, and none does without the login. Red on
+    4.2.8: the choice and the dry run find nothing."""
+    module = _left_core_module(monkeypatch)
+    module.feature_in_use = lambda feature, home, process_env=False: feature.plugin == "spotify" and (
+        "spotify" in (home / "config.yaml").read_text(encoding="utf-8") or (home / "auth.json").is_file())
+
+    def verdicts():
+        config = world.read("members")
+        config["platform_toolsets"] = {"discord": ["spotify"]}
+        world.write("members", config)
+        found = [manage.check_member_profile("members", world.root, prepared=True).problems]
+        for dry_run in (True, False):
+            try:
+                found.append(apply(desired(), root=world.root, now=world.now, dry_run=dry_run).checks["members"].problems)
+            except Refused as refused:
+                found.append(tuple(refused.problems))
+        return ["'spotify' plugin" in "; ".join(problems) for problems in found]
+    assert verdicts() == [False, False, False]
+    (world.home("members") / "auth.json").write_text("{}", encoding="utf-8")
+    assert verdicts() == [True, True, True]
 
 
 # The same question for the whole check: beside the left-core reading, Hermes' toolset resolver (credentials in .env
@@ -2199,3 +2246,230 @@ def test_a_catalog_entry_larger_than_the_plugin_reads_of_a_profile_file_is_read_
         "  requires_env: [BIG_CATALOG_KEY]\n", encoding="utf-8")
     assert (catalog / "chatbot.yaml").stat().st_size > hermes_api.SMALL_FILE_LIMIT
     assert "BIG_CATALOG_KEY" in hermes_api._catalog_platform_default_env(catalog)
+
+
+# ── #672, point 1: a model provider that comes from a plugin turned off for members ────────────────────────────────
+
+GOOGLE = frozenset({"gemini", "google", "google-ai-ultra"})
+
+
+@pytest.fixture
+def providers(world, monkeypatch):
+    """Hermes there, with the two model providers that left its core (``hermes_api.left_core_providers``); a home's
+    ``used`` is what the case says, its .env names ``env``."""
+    def put(config, *, used=False, env=None, own=(), chain=(), auth=None, root_auth=None, channels=None):
+        rows = [hermes_api.PluginProvider("google", "Google (Gemini & Google AI Ultra)", GOOGLE,
+                                          frozenset({"GOOGLE_API_KEY", "GEMINI_API_KEY"}), used),
+                hermes_api.PluginProvider("github-copilot", "GitHub Copilot", frozenset({"copilot", "github"}),
+                                          frozenset(), False)]
+        monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+        monkeypatch.setattr(hermes_api, "left_core_providers", lambda home: rows)
+        monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: config)
+        monkeypatch.setattr(hermes_api, "names_own_endpoint", lambda name, config: name in own)
+        monkeypatch.setattr(hermes_api, "fallback_providers", lambda config: list(chain))
+        monkeypatch.setattr(hermes_api, "env_classification", lambda: (
+            {n: "provider" for n in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY")}, {}))
+        home = world.home("members")
+        (home / ".env").write_text("".join(f"{k}={v}\n" for k, v in (env or {}).items()), encoding="utf-8")
+        if auth is not None:
+            (home / "auth.json").write_text(auth, encoding="utf-8")
+        if root_auth is not None:
+            (world.root / "auth.json").write_text(root_auth, encoding="utf-8")
+        document = {"model": config} if config is not None else {}
+        if channels is not None:
+            document["discord"] = {"channel_overrides": channels}
+        return restricted.model_provider_problems(home, document)
+    return put
+
+
+@pytest.mark.parametrize("model, env, name", [
+    ({"provider": "gemini", "default": "gemini-3-pro"}, {}, "gemini"),
+    ({"provider": " Google "}, {}, "google"),
+    ({"provider": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta"}, {}, "gemini"),
+    ({"default": {"provider": "google-ai-ultra", "model": "m"}}, {}, "google-ai-ultra"),
+    ({"provider": "copilot"}, {}, "copilot"),
+    ({"default": "m"}, {"HERMES_INFERENCE_PROVIDER": "gemini"}, "gemini"),
+])
+def test_a_main_provider_from_a_plugin_no_member_profile_runs_is_a_problem(providers, model, env, name):
+    """Since Hermes 1.0.0 Google is a plugin Hermes installs into every new profile, and the plugin turns it off in a
+    member profile: Hermes then knows no provider ``gemini`` there. Such a profile passed and answered no one. Red on
+    4.2.6: no such finding."""
+    problems = providers(model, env=env)
+    assert len(problems) == 1 and repr(name) in problems[0] and "would get no answer" in problems[0], problems
+    assert "name a provider of Hermes' core" in problems[0]
+
+
+@pytest.mark.parametrize("model, kw", [
+    ({"provider": "anthropic"}, {}), ({"provider": "openrouter", "default": "google/gemini-3-pro"}, {}),
+    ({"provider": "gemini"}, {"own": ("gemini",)}),                          # an endpoint of the profile's own
+    ({"provider": "gemini"}, {"chain": ("anthropic",)}),                     # a fallback answers
+    ({"provider": "anthropic"}, {"env": {"HERMES_INFERENCE_PROVIDER": "gemini"}}),    # model.provider wins
+    ({"provider": "anthropic"}, {"used": True, "env": {"GEMINI_API_KEY": "k"}}),     # a Gemini side route
+    ({"default": "m"}, {"used": True, "env": {"GEMINI_API_KEY": "k", "ANTHROPIC_API_KEY": "k"}}),   # another key
+    ({"default": "m"}, {"used": True, "env": {"GEMINI_API_KEY": "k"}, "auth": '{"active_provider": "nous"}'}),
+    ({"default": "m"}, {"used": True, "env": {"GEMINI_API_KEY": "k"},
+                        "auth": '{"credential_pool": {"gemini": [{}], "openrouter": [{"api_key": "k"}]}}'}),
+    ({"default": "m"}, {"used": True, "env": {"GEMINI_API_KEY": "k"},                 # every profile falls back to it
+                        "root_auth": '{"credential_pool": {"openrouter": [{"access_token": "k"}]}}'}),
+    ({"default": "m", "base_url": "http://127.0.0.1:1234/v1"}, {"used": True, "env": {"GEMINI_API_KEY": "k"}}),
+    ({"provider": "anthropic"}, {"channels": {"1": {"provider": "openrouter"}, "2": {"model": "m"}, "3": "x"}}),
+    ({"provider": "anthropic"}, {"channels": {"1": {"provider": "gemini"}}, "own": ("gemini",)}),
+    ({"default": "m"}, {}), (None, {}),                                      # nothing to say: no provider at all
+])
+def test_a_model_that_answers_without_such_a_plugin_is_none(providers, model, kw):
+    assert providers(model, **kw) == []
+
+
+def test_a_fallback_from_a_plugin_no_member_profile_runs_does_not_answer_either(providers):
+    assert len(providers({"provider": "gemini"}, chain=("google", "copilot"))) == 1
+
+
+def test_a_key_of_such_a_provider_alone_is_a_problem_where_no_provider_is_named(providers):
+    """Hermes picks the main provider by the key it finds where ``model.provider`` names none; the only one is for a
+    provider of a plugin turned off for members."""
+    pooled = '{"version": 1, "providers": {}, "credential_pool": {"gemini": [{"source": "env:GEMINI_API_KEY"}]}}'
+    for model, auth in (({"default": "m"}, None), ({"default": "m", "provider": "auto"}, None), ({"default": "m"}, pooled)):
+        problems = providers(model, used=True, env={"GEMINI_API_KEY": "k"}, auth=auth)
+        assert len(problems) == 1 and "the only credential Hermes could pick one by" in problems[0], problems
+
+
+def test_the_check_names_such_a_provider_once(world, monkeypatch, providers):
+    """The check has the finding; where Hermes would install the plugin, that finding names what selects it already."""
+    providers({"provider": "gemini"})
+    config = {**world.read("members"), "model": {"provider": "gemini", "default": "m"}}
+    world.write("members", config)
+    monkeypatch.setattr(hermes_api, "left_core_installs", lambda home: [])
+    problems = restricted.home_problems("members", world.home("members"), config=config)
+    assert len([p for p in problems if "would get no answer" in p]) == 1, problems
+    monkeypatch.setattr(hermes_api, "left_core_installs", lambda home: [("google", "Google")])
+    problems = restricted.home_problems("members", world.home("members"), config=config)
+    assert not [p for p in problems if "would get no answer" in p] and any("'google' plugin" in p for p in problems)
+
+
+def test_a_channels_own_provider_from_such_a_plugin_is_a_problem_beside_a_main_one_that_answers(providers):
+    """``discord.channel_overrides.<id>.provider``: Hermes resolves it without a fallback
+    (gateway/run_turn_prepare.py:_resolve_channel_runtime), so members of that channel get no answer though the rest of
+    the profile answers (the fremd review of 4.2.7)."""
+    problems = providers({"provider": "anthropic"}, chain=("openrouter",),
+                         channels={"111": {"provider": "Gemini", "model": "m"}, "222": {"provider": "gemini"},
+                                   "333": {"provider": "anthropic"}})
+    assert len(problems) == 1 and "111, 222" in problems[0] and "333" not in problems[0], problems
+    assert "members in those channels would get no answer" in problems[0]
+
+
+# ── the folder of the profile's browser ──────────────────────────────────────────────────────────────
+
+def _with_browser_folder(world, monkeypatch, value) -> Path:
+    """The member profile with ``value`` as ``browser.user_data_dir``, its Hermes root reached through a link too (as
+    ``~/.hermes`` often is) and a link in the user's home into a cache folder."""
+    home = world.home("members")
+    monkeypatch.setenv("HOME", str(world.root.parent))
+    (world.root.parent / "hermes").symlink_to(world.root)
+    (world.root.parent / "pictures").symlink_to(home / "cache")
+    if isinstance(value, str):
+        value = value.format(home=home, root=world.root)
+    world.write("members", {**world.read("members"), "browser": {"user_data_dir": value}})
+    return home
+
+
+@pytest.mark.parametrize("folder", [
+    "cache/documents/browser", "cache/documents", "./cache/../cache/images", "attachments/b", "images", "composer-pastes",
+    "cache/a-folder-hermes-adds", "{home}/document_cache/b", "~/hermes/profiles/members/cache/audio",
+    "{home}/downloads/connectors/b", "../../cache/documents/b", "../other/cache/videos", "{root}/kanban/attachments/b",
+    "{root}/kanban/boards/b1/attachments", "ctx_discord_policy/workspace/browser", "~/pictures", "  cache/documents ",
+    # around one: the profile's home, the root, a folder with both, the profiles' folder and a new one in it, which Hermes
+    # takes for a profile's home
+    "{home}", ".", "{root}", "{root}/..", "{root}/profiles", "{root}/profiles/browser"])
+def test_the_browsers_folder_is_refused_where_its_files_could_reach_members(world, monkeypatch, folder):
+    """``browser.user_data_dir`` holds the logins of the browser on the profile's Bot Desktop, and Hermes attaches a file
+    from its media caches to a member's answer that names it, whatever ``gateway.strict`` says. Red on 4.2.12: each passed.
+    No entry of the operator opens it."""
+    _with_browser_folder(world, monkeypatch, folder)
+    for unlocked in ((), ("browser.user_data_dir", "browser")):
+        result = check(world, unlocked=unlocked)
+        assert [(f.path, f.kind) for f in result.findings] == [("browser.user_data_dir", "locked")], result.problems
+        assert "remove the key" in result.problems[0] and not result.findings[0].unlockable
+
+
+@pytest.mark.parametrize("folder", [
+    "", None, "browser", "bot-desktop/browser-profile", "~/browser", "~/cache/documents", "/srv/browser", "{home}/cache-of-mine",
+    "{root}/browser", "../other/browser", "ctx_discord_policy-browser", [], False])
+def test_the_browsers_folder_elsewhere_passes(world, monkeypatch, folder):
+    _with_browser_folder(world, monkeypatch, folder)
+    assert check(world).ok, check(world).problems
+
+
+def test_a_browsers_folder_that_is_no_path_is_refused(world, monkeypatch):
+    _with_browser_folder(world, monkeypatch, "a" + chr(0) + "b")
+    assert len(check(world).problems) == 1 and "is no path of a folder" in check(world).problems[0]
+
+
+@pytest.mark.parametrize("link, folder", [
+    ("{home}/cache", "cache/documents/b"), ("{home}/cache", "{disk}/documents/b"), ("{home}/cache/images", "{disk}/b"),
+    ("{home}/downloads/connectors", "{disk}"), ("{root}/cache", "{disk}/videos/b"), ("{root}/profiles/third", "../third/cache/audio/b"),
+    ("{root}/profiles/third", "{disk}/cache/audio/b"), ("{root}/kanban/boards/b1/attachments", "{disk}/b")])
+def test_a_folder_hermes_hands_out_that_is_a_link_is_followed(world, monkeypatch, tmp_path, link, folder):
+    """A cache or a profile kept on another disk (the fresh review of 4.2.13): Hermes follows both sides
+    (gateway/platforms/base.py:validate_media_delivery_path)."""
+    home, disk = world.home("members"), tmp_path / "disk"
+    disk.mkdir()
+    where = Path(link.format(home=home, root=world.root))
+    shutil.rmtree(where, ignore_errors=True)
+    where.parent.mkdir(parents=True, exist_ok=True)
+    where.symlink_to(disk)
+    folder = folder.format(disk=disk)
+    assert restricted.browser_folder_problem(home, folder) is not None
+    assert restricted.browser_folder_problem(home, str(tmp_path / "elsewhere")) is None
+
+
+@pytest.mark.parametrize("link", [
+    "{root}/image_cache", "{home}/cache", "{home}/cache/images", "{home}/images", "{home}/downloads/connectors",
+    "{root}/profiles/third/cache/documents", "{root}/kanban/attachments", "{root}/kanban/boards",
+    "{root}/kanban/boards/b1/attachments", "{home}/ctx_discord_policy"])
+@pytest.mark.parametrize("inside", ["", "/Default", "/Default/deep/er"])
+def test_a_folder_hermes_hands_out_that_leads_into_the_browsers_folder_is_refused(world, tmp_path, link, inside):
+    """The review bot on PR #871: with ``image_cache`` a link to ``<browser's folder>/Default``, Hermes attaches
+    ``Default/Cookies`` though the browser's folder is in none of its own."""
+    home, browser = world.home("members"), tmp_path / "private" / "browser"
+    (tmp_path / "private" / ("browser" + inside)).mkdir(parents=True)
+    where = Path(link.format(home=home, root=world.root))
+    shutil.rmtree(where, ignore_errors=True)
+    where.parent.mkdir(parents=True, exist_ok=True)
+    where.symlink_to(f"{browser}{inside}")
+    problem = restricted.browser_folder_problem(home, str(browser))
+    assert problem is not None and "remove the key" in problem
+    assert restricted.browser_folder_problem(home, str(tmp_path / "private" / "browser-2")) is None
+
+
+def test_a_boards_folder_not_there_yet_behind_a_link_is_refused(world, tmp_path):
+    """The browser makes its folder: ``kanban/boards`` kept on another disk, a board without attachments so far."""
+    disk = tmp_path / "disk"
+    (disk / "b1").mkdir(parents=True)
+    (world.root / "kanban").mkdir()
+    (world.root / "kanban" / "boards").symlink_to(disk)
+    assert restricted.browser_folder_problem(world.home("members"), str(disk / "b1" / "attachments" / "browser")) is not None
+
+
+@pytest.mark.parametrize("target, refused", [("{home}/cache/documents", True), ("{root}/image_cache/b", True),
+                                             ("{tmp}/elsewhere", False), ("{home}/bot-desktop", False)])
+def test_a_link_in_the_browsers_folder_into_one_hermes_hands_out_is_refused(world, tmp_path, target, refused):
+    """The other way round: the browser's ``Default`` is the link. Chromium's own ``SingletonLock``, a link to no file, is
+    none."""
+    home, browser = world.home("members"), tmp_path / "private" / "browser"
+    browser.mkdir(parents=True)
+    (browser / "SingletonLock").symlink_to("a-host-4711")
+    (browser / "Default").symlink_to(target.format(home=home, root=world.root, tmp=tmp_path))
+    assert (restricted.browser_folder_problem(home, str(browser)) is not None) == refused
+
+
+@pytest.mark.parametrize("platform, refused", [("linux", False), ("darwin", True), ("win32", True)])
+def test_a_folder_written_in_another_case_is_the_same_where_the_system_finds_it_by_any(world, monkeypatch, platform, refused):
+    """The review bot on PR #871: on Linux ``Cache/Documents`` is another folder than ``cache/documents``."""
+    monkeypatch.setattr(sys, "platform", platform)
+    assert (restricted.browser_folder_problem(world.home("members"), "Cache/Documents/b") is not None) == refused
+
+
+def test_the_browsers_folder_of_a_root_that_is_a_profile_of_none_is_looked_at_in_that_home(world):
+    """A home outside ``profiles/`` (a custom HERMES_HOME) is a root of its own."""
+    assert restricted.browser_folder_problem(world.root, "cache/documents") is not None
+    assert restricted.browser_folder_problem(world.root, "browser") is None

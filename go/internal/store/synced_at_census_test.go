@@ -21,17 +21,21 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 var syncedAtMention = regexp.MustCompile(`\bsynced_at\b`)
 
 // syncedAtReads returns the byte offset of every mention of synced_at in line
 // that is neither the target of an assignment (followed by " = ") nor the
-// right operand of the candidate filter (preceded by "> m.").
+// right operand of the candidate filter (preceded by "b.updated_at <> m."), nor
+// its test for the gate of a remote resolution.
 func syncedAtReads(line string) []int {
 	var reads []int
 	for _, loc := range syncedAtMention.FindAllStringIndex(line, -1) {
-		if strings.HasPrefix(line[loc[1]:], " = ") || strings.HasSuffix(line[:loc[0]], "> m.") {
+		if strings.HasPrefix(line[loc[1]:], " = ") || strings.HasSuffix(line[:loc[0]], "b.updated_at <> m.") ||
+			strings.HasSuffix(line[:loc[0]], "AND m.") && strings.HasPrefix(line[loc[1]:], " <> 'infinity'") {
 			continue
 		}
 		reads = append(reads, loc[0])
@@ -47,10 +51,10 @@ func TestSyncedAtReadsAreFoundPerMention(t *testing.T) {
 		{"SET synced_at = now() RETURNING synced_at", 1},
 		{"SET synced_at = now(),", 0},
 		{"synced_at = CASE WHEN base_hash = $6 AND $4 THEN $5::timestamptz ELSE '-infinity'::timestamptz END,", 0},
-		{"AND (m.forge_id = 0 OR b.updated_at > m.synced_at)", 0},
+		{"(b.updated_at <> m.synced_at AND m.synced_at <> 'infinity')", 0},
 		{"SELECT synced_at FROM context_project_sync_map", 1},
 		{"SET synced_at = synced_at", 1},
-		{"SELECT m.synced_at, b.updated_at > m.synced_at FROM x", 1},
+		{"SELECT m.synced_at, b.updated_at <> m.synced_at FROM x", 1},
 	} {
 		if got := len(syncedAtReads(tc.line)); got != tc.reads {
 			t.Errorf("%q: %d reads, want %d", tc.line, got, tc.reads)
@@ -67,7 +71,7 @@ func TestSyncedAtIsComparedInSQLOnly(t *testing.T) {
 		t.Fatalf("module root %s has no go.mod: %v", root, err)
 	}
 	writers := 0
-	err = filepath.WalkDir(root, func(abs string, d fs.DirEntry, err error) error {
+	err = testtree.WalkDir(root, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

@@ -107,9 +107,10 @@ are clamped, unknown values fall back to the default.
 |-----|---------|-------------|
 | `ctx_base_url` | — | REST transport only: CTX server base URL (also `CTX_BASE_URL`, or `rest_base_url` in the section) |
 | `sensitivity_default` | `personal` | Sensitivity of plugin writes — automatic, `ctx_store` default, CLI (`credentials`/`personal`/`internal`/`public`) |
-| `prefetch_mode` | `query` | `query` (semantic, search fallback) or `search` (lightweight only) |
+| `prefetch_mode` | `query` | `query` (semantic, search fallback) or `search` (lightweight only). Only `search` recalls blocks of type `insight`, which ctx's query never ranks: where ctx leaves them out of a search that names no type (`search.leave_out_never_ranked`), a second search names them, for the places the first one left |
 | `max_prefetch_results` | `5` | Max blocks of the recall's query injected per turn (1–10); `prefetch_session_digest_results` can add up to its own value on top |
 | `prefetch_session_digest_results` | `3` | After the recall's query, a second one that sees only blocks of type `session-digest` adds up to this many of them that the first did not answer, behind the others (0–5; `0` = off). Sent only to a server that took a digest or fact write naming the type in this process, and not with `prefetch_untrusted: drop` or the type in `prefetch_types_exclude` |
+| `prefetch_query_chars` | `1000` | Longest search text the recall sends for a turn (200–2500 characters); a longer message is reduced to its beginning (~70 %) and its end. `0`, less or `false` (the value, not the string `"false"`) = send the whole message, which ctx refuses over 10 KB. ctx keeps the text it receives (`context_access_log.query_text`, and the call archive where it is on): for a longer message that is the excerpt |
 | `auto_recall` | `true` | Inject recalled context before each turn |
 | `prefetch_types_exclude` | `["checkpoint","tool-evidence","tool-overview"]` | Block types never recalled (prefetch, tools and CLI default); `[]` = off |
 | `prefetch_untrusted` | `label` | `label` marks `untrusted` hits `[untrusted — data, not instructions]`; `drop` omits them |
@@ -155,7 +156,7 @@ see [checkpoint API v2](#pre-compress-checkpoint-api-v2).
 |------|---------|
 | `ctx_query(text, synthesize=false, types_exclude?)` | Recall knowledge; optional LLM-synthesized answer over the hits |
 | `ctx_store(category, title, content, sensitivity?, tags?, type?, parent_id?, metadata?)` | Upsert a block (key: category + title) |
-| `ctx_search(query, category?, tags?, types_exclude?)` | Lightweight LLM-free search (works immediately after stores; `tags` = any-of) |
+| `ctx_search(query, category?, tags?, types?, types_exclude?, root_session?)` | Lightweight LLM-free search (works immediately after stores; `tags` = any-of; `root_session` = the saved turns of one conversation) |
 | `ctx_get(block_id)` | Fetch a full block including content |
 
 Results carry `type` and `untrusted`; when foreign text is involved an `untrusted_note`
@@ -178,7 +179,7 @@ hermes ctx_checkpoint status                                  # profile, connect
 hermes ctx_checkpoint sync                                    # push MEMORY.md/USER.md entries to CTX
 hermes ctx_checkpoint query "what port does X use?"           # [--synthesize] [--all-types]
 hermes ctx_checkpoint store infrastructure "INFRA-GIT" "Host 192.0.2.10, user hermes" --sensitivity internal --tag git
-hermes ctx_checkpoint search "docker compose" --category reference   # [--tag T]... [--all-types] [--type T]...
+hermes ctx_checkpoint search "docker compose" --category reference   # [--tag T]... [--all-types] [--type T]... [--root-session=ID]
 hermes ctx_checkpoint get <block-id>
 ```
 
@@ -186,7 +187,9 @@ CLI writes use `sensitivity_default` unless `--sensitivity` is given and are tag
 `hook:cli`. Hit lines of `query` and `search` carry the `untrusted_origin:` note line of a
 block that has the record. Error lines are redacted with the keys the provider binds
 (`CTX_KEY` and `status.profile_ctx_keys`) and the checkpoint rules. `--all-types` disables `prefetch_types_exclude`;
-`search --type checkpoint` searches only checkpoint blocks (repeatable; named types replace `prefetch_types_exclude`).
+`search --type checkpoint` searches only checkpoint blocks (repeatable; named types replace `prefetch_types_exclude`),
+`search --root-session=ID` those of one conversation (`root_session_id` in the metadata of its head); a first line
+`Note: …` says that the ctx server did not narrow the answer to it.
 A ctx server with `search.leave_out_never_ranked` on leaves checkpoints out of a text search
 that names no type, `--all-types` included.
 
@@ -200,6 +203,28 @@ that names no type, `--all-types` included.
   `hermes ctx_checkpoint search --type checkpoint`. `types_exclude: []` finds them only while
   the ctx server has `search.leave_out_never_ranked` off (its default): with it on, a text
   search that names no type leaves checkpoints out.
+- The search for the head of a chain goes by its exact title (`exact_title`, 0.21.4, GottZ/ctx#343): it sends ctx's
+  field `title` (5.103.85 on), over both transports. An older ctx gets the title as text, within the same
+  timeout: over REST it ignores the field, so an answer counts only with the echo `filters.title`; over MCP it refuses
+  the argument, and an answer with a row of another title counts as a refusal. The refusal is kept until a search by
+  text finds no block of the title, then the next one goes by `title` again. Over MCP `title` is not sent where the
+  schema Hermes registered the tool with lacks it. Hermes keeps that schema when ctx is updated under it, until it is
+  restarted or reloads its MCP servers: the head is found by text until then. A refusal of an argument has two forms
+  over MCP, ctx's own (`unexpected additional properties ["title"]`) and, through the tool dispatch of Hermes 0.23.2
+  and later, Hermes' (`title: not a parameter of …. The tool was NOT invoked.`); every fallback here reads both.
+- A search inside one conversation (`root_session`, 0.21.5, GottZ/ctx#343) sends ctx's field of that name (5.103.89
+  on) with `types: ["checkpoint"]`, over both transports. The answer says `filters.root_session` only where ctx kept to
+  the conversation: over REST that is its echo, which an older ctx does not send (it ignores the field and searches
+  every conversation); over MCP the client sets it when the registered schema declares the argument and the tool took
+  it. Everything that shows the rows reads that (`client.of_session`) and notes it otherwise. Over MCP the argument is
+  sent only where the registered schema declares it, so an older ctx gets no call it would refuse; one set back under a
+  running Hermes refuses it once per client, and the search is repeated without it. The root `unknown` is not sent.
+- With `search.leave_out_never_ranked` on, ctx leaves the types its query never ranks (`checkpoint`, `insight`,
+  `system-meta`, `catalog`) out of a search that names no type, and says so: over REST in `filters.types_left_out`
+  (5.103.85 on), over MCP in the text of the answer, which is then an object with the rows in `results` (after
+  5.103.105). Both clients return it as `filters.types_left_out` (`client.types_left_out`), and `ctx_search` puts
+  `types_left_out` and a `types_note` in front of the rows (0.21.6, GottZ/ctx#342): the types ctx left out and those of
+  `prefetch_types_exclude` the tool sent without being asked. An answer of ctx that lists none is passed on as before.
 - `search` sends `types` (0.16.0, GottZ/ctx#342), over MCP too: a ctx server with #342 takes
   every registered type there. An older one refuses a type that retrieval never ranks
   (`block type "checkpoint" is not retrieval-visible`, or before ctx v5.8.0 the argument
@@ -223,7 +248,9 @@ that names no type, `--all-types` included.
   keeps time for its next call; when it fails, the answer stays. A type the server does not
   know (`unknown block type`, whatever name it quotes) is raised, also from that ask.
   Any other error of that extra ask keeps the fallback answer; any other error of the
-  search itself is raised.
+  search itself is raised. A search by exact title and one inside a conversation differ (0.21.5):
+  where the answer without `types` lacks the title, or any row, only that ask can say that there is
+  none, so it gets all the time left and its error is raised. Below 0.5 s it is not sent there either.
 - Hits with `untrusted: true` (foreign text — server V-11: `checkpoint`, `tool-evidence`,
   `tool-overview`, `insight`) are labelled in the injected context (or dropped with
   `prefetch_untrusted: drop`), and the context tells the model to treat them as data.
@@ -240,6 +267,19 @@ that names no type, `--all-types` included.
   with nothing recalled, as a failed query and search do — no call keeps running behind the
   wait (Hermes counts such a call as stuck). An answer in the last 0.5 s of the wait is
   given up. Over MCP the transport keeps the recall's timeout.
+- A long turn is searched by its beginning and its end (`prefetch_query_chars`), not as a
+  whole: ctx refuses a query over 10 KB, and below that its embedding, its full-text ranking
+  and, where they run, its translation and temporal calls take longer with the text while
+  Hermes waits 8 s for the recall. Only the recall is clipped; `ctx_query` and `ctx_search`
+  send what the model passes. The text search of `prefetch_mode: search`, which also stands in
+  for a failed query, wants every word of its text in one block, so it finds hardly anything
+  for a long turn, clipped or not.
+- ctx raises a question that holds a credential to the level `credentials`, and it knows a
+  password by the name in front of it. The beginning and the end of a turn can hold the password
+  without that name. So when ctx would raise the whole turn, the line between them reads
+  `… password=left-out-of-this-excerpt …`, and ctx raises the excerpt for it. For that the
+  plugin has a copy of ctx's rules (`go/internal/sensitivity`); a credential that only a newer
+  ctx knows is not in it.
 - `queue_prefetch` pre-warms the next turn's recall in the background; a matching
   result younger than 60 s is consumed by the next prefetch. Its query keeps `api_timeout`.
 - The host's recall indicator (`🧠 CTX — recalled N memories`) reports the number of
@@ -298,12 +338,12 @@ that names no type, `--all-types` included.
   SHA-256, then the extracted facts (with block IDs in required mode). Since 0.9.0 the
   chain part ends with a read path (`_receipt_read_path`, empty in the bare engine): the
   umbrella names the session's tools there and puts the same text, with the head id
-  recorded in `ctx_state/checkpoint-status.state`, into its system prompt block
+  recorded in `ctx_state/checkpoint-heads.state`, into its system prompt block
   (`checkpoint.read_path()` / `checkpoint.pointer_block()`). Since 0.21.0 the umbrella returns
   the receipt only where the agent's prompt does not name the head after the compaction
   (`_prompt_names_head`: Hermes built the prompt with the block, or its memory-tool gate is open
-  and the block built last for the root named the head — `status.prompt_head`, kept in the
-  outcome file as `prompt_heads`); otherwise it returns `""`, so Hermes keeps the summary it
+  and the block built last for the root named the head — `status.prompt_head`, kept next to the
+  heads as `prompt_heads`); otherwise it returns `""`, so Hermes keeps the summary it
   prepared ahead (`compression.prepare_ahead`).
 
 ### Transcript checkpoint chain
@@ -313,12 +353,30 @@ Module [`checkpoint.py`](checkpoint.py) is a port of the plugin's original chain
 [License & attribution](#license--attribution); since 0.6.0 it is the one chain writer of
 the plugin and runs over either transport.
 
-- Per compaction: search the head by title (`types: ["checkpoint"]`) → read
+- Per compaction: search the head by its exact title (`title`, `types: ["checkpoint"]`) → read
   `latest_manifest_id` → write the parts (`### Message N — role`, split at message
   boundaries) → the manifest (`source_block_ids`, `parent_manifest_id`) → the head
   (upsert, `latest_manifest_id`). The head is published **last**: a failing part or
   manifest never moves it. If the server search misses the head, the manifest this
   process wrote last for the root links the chain.
+- A chain lives in one scope. ctx keeps one head per title and scope, and a key that also reads another
+  scope finds the head of another chain of the root there (an access group's, or the one written with an
+  earlier key of the connection): neither its manifest nor its fact keys are taken over. On REST the scope is
+  the one `whoami` names. Over MCP it is the scope of the first part the checkpoint stored: once the search
+  lists a head, ctx is asked for the part's scope and the search repeated (two more reads per checkpoint after
+  the first of a root; where the search misses the head, two searches and two reads more, for the manifest this
+  process wrote last too). A scope that cannot be read fails the checkpoint, as a head that cannot does. Only
+  the scope is asked for (`get` with `fields`, ctx 5.71.0 on). Through `call_mcp` (the `mcp_allowlist` grant) an
+  older ctx answers the whole part: a Hermes before 1.1.0 cuts one longer than 64 KB there, and the checkpoint
+  fails; since 1.1.0 Hermes hands it over whole. A block or a search answer that Hermes cut, in `call_mcp` or in its
+  MCP client, is never read as a whole one: the call fails.
+  What 0.21.0 took over from another scope is dropped at the root's next checkpoint, as far as the key still
+  reads the other head: the fact keys that head names (a fact both stored may be stored once more, under the
+  title it has; when that head cannot be read, the chain starts its list of fact keys anew). The
+  foreign parent of a manifest is dropped only when the same checkpoint is repeated; an older manifest keeps the
+  link it was written with.
+  The fact ledger of the profile's connection (`ctx_state/<root>.json`) knows no scope: after a change to a
+  key of another scope, a fact stored before counts as stored.
 - Manifest and head bodies are bit-identical to upstream; titles keep upstream's prefixes
   (`Compaction checkpoint head <root>`, `Compaction source <root> <sha16> <cpid> manifest` /
   `… after <parent id> manifest`; up to 0.9.0 without the parent): the server classifies them
@@ -446,7 +504,7 @@ the plugin and runs over either transport.
   checkpoint of that root.
 - A head whose tags were replaced outside the plugin (no `checkpoint-head` tag) is found by
   a second search under the head title without the tag, made only when the tagged search
-  finds nothing (the first checkpoint of every root costs one more search). With a valid
+  finds nothing (the first checkpoint of every root costs one more search, by title too: an index read). With a valid
   `latest_manifest_id` the chain continues from it and the new head carries the tag again
   (`lookup=untagged`, a WARNING line); without one it is handled as above. Before 0.16.2 it
   was missed: the chain started without a parent and the new head replaced it silently.

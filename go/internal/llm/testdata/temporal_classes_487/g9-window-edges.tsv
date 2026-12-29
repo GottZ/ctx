@@ -1,0 +1,21 @@
+# Holdout of issue #487, g9-window-edges: "since the", a quoted date and the running month at a window's edge (point 5 of the issue); written with its expectations and hashed before any rule changed (2026-12-22T15:01:28Z, sha256 of the source list 008837051fdb0f7c).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule; @H the hour of that date, no mark not judged.
+g9-001	2026-11-22	F	What changed since the 15.03.2024?	W:2024-03-15..2026-11-22	D:2024-03-15
+g9-002	2026-11-22	F	What changed since the 2026-11-02?	W:2026-11-02..2026-11-22	D:2026-11-02
+g9-003	2026-11-22	F	What held until the 15.03.2024?	U:2024-03-15	D:2024-03-15
+g9-004	2026-11-22	F	Was hat sich seit „15.03.2024“ geändert?	W:2024-03-15..2026-11-22	D:2024-03-15
+g9-005	2026-11-22	F	What changed since "2024-03-15"?	W:2024-03-15..2026-11-22	D:2024-03-15
+g9-006	2026-11-22	F	Was galt bis „15.03.2024“?	U:2024-03-15	D:2024-03-15
+g9-007	2026-11-22	F	Was muss bis November fertig sein?	W:2026-11-22..2026-11-30	W:2026-11-22..2027-11-30
+g9-008	2026-11-22	F	What has to be done until November?	W:2026-11-22..2026-11-30	W:2026-11-22..2027-11-30
+g9-009	2026-11-22	F	Was muss bis Ende November fertig sein?	W:2026-11-22..2026-11-30	W:2026-11-22..2027-11-30
+g9-010	2026-11-25	F	Was läuft bis November noch?	W:2026-11-25..2026-11-30	W:2026-11-25..2027-11-30
+g9-011	2026-11-22	G	Was muss bis Dezember fertig sein?	W:2026-11-22..2026-12-31	W:2026-11-22..2026-12-31
+g9-012	2026-11-22	G	Was muss bis Oktober fertig sein?	W:2026-11-22..2027-10-31	W:2026-11-22..2027-10-31
+g9-013	2026-11-22	G	Was lief seit November?	W:2026-11-01..2026-11-22	W:2026-11-01..2026-11-22
+g9-014	2026-11-22	G	What changed since the release?	NONE	NIL
+g9-015	2026-11-22	G	Was hat sich seit dem 15.03.2024 geändert?	W:2024-03-15..2026-11-22	W:2024-03-15..2026-11-22
+g9-016	2026-11-22	G	Was steht in „15.03.2024“?	D:2024-03-15	D:2024-03-15
+g9-017	2026-11-22	G	What happened on the 15.03.2024?	D:2024-03-15	D:2024-03-15
+g9-018	2026-11-22	G	Was galt bis März 2024?	U:2024-03-31	U:2024-03-31

@@ -13,11 +13,11 @@ package handler
 
 import (
 	"log/slog"
-	"net"
 	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // roleServedLines returns the records of role at level that carry no backend
@@ -35,22 +35,10 @@ func roleServedLines(logs *rejectLogCapture, level slog.Level, role string) []re
 	return out
 }
 
-// closedURL returns the URL of a port nothing listens on.
-func closedURL(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	u := "http://" + l.Addr().String()
-	_ = l.Close()
-	return u
-}
-
 func TestHealthLogsARoleThatNoBackendServes(t *testing.T) {
 	up := slowBackend(t, 0, nil)
 	e := operatorRow("i504-served-e", up, backends.RoleEmbed, backends.RoleDream)
-	x := operatorRow("i504-served-x", closedURL(t), backends.RoleSynthesis)
+	x := operatorRow("i504-served-x", testrefused.URL(t), backends.RoleSynthesis)
 	y := operatorRow("i504-served-y", up, backends.RoleSynthesis)
 	yOff := y
 	yOff.Enabled = false

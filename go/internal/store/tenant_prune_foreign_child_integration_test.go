@@ -21,6 +21,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 func TestTenantPruneLeavesAnotherTenantsChild(t *testing.T) {
@@ -83,6 +84,43 @@ func TestTenantPruneLeavesAnotherTenantsChild(t *testing.T) {
 				t.Errorf("B's dream link: %d, want it kept", links)
 			}
 		})
+	}
+}
+
+// TestTenantPruneDetachesUnderTheForeignScopesLock (second review of #554):
+// the detach writes a row of another tenant's scope, so it takes that scope's
+// supersedes lock, before any row. While a writer of the scope holds it the
+// prune waits for it; without it the two met in a lock cycle in 31 of 60
+// prunes beside a dream batch of the scope, against 21 of 100 with it.
+func TestTenantPruneDetachesUnderTheForeignScopesLock(t *testing.T) {
+	f := newP547Fixture(t)
+	ctx := testdb.HangGuard(t)
+	pruned := f.tenant(t, "fl-a", "fl-a1", "fl-a2")
+	f.tenant(t, "fl-b", "fl-b", "")
+	parent := f.block(t, "fl-a1", "fl parent")
+	child := f.c547Moved(t, "fl-a1", "fl-b", "fl child", parent)
+	writer, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Rollback(ctx) }()
+	var pid uint32
+	if err := writer.QueryRow(ctx, `SELECT pg_backend_pid() FROM (SELECT pg_advisory_xact_lock(hashtext('ctx:supersedes:' || 'fl-b'))) l`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var pruneErr error
+	go func() { defer close(done); pruneErr = store.PruneTenant(ctx, f.pool, pruned, store.AuditStamp{}) }()
+	testdb.WaitBlockedBy(t, f.pool, pid, done, "the prune", "advisory")
+	if _, err := writer.Exec(ctx, `SELECT 1 FROM context_blocks WHERE id = $1::uuid FOR UPDATE NOWAIT`, child); err != nil {
+		t.Errorf("the waiting prune holds the child it detaches: %v", err)
+	}
+	if err := writer.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if pruneErr != nil || f.c547Count(t, "fl-b") != 1 {
+		t.Errorf("prune %v, %d blocks in the other tenant's scope, want none lost", pruneErr, f.c547Count(t, "fl-b"))
 	}
 }
 

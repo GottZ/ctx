@@ -15,13 +15,11 @@ package oai_test
 
 import (
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
-	"github.com/GottZ/ctx/internal/federation"
 	"github.com/GottZ/ctx/internal/oai"
 )
 
@@ -83,20 +81,15 @@ func cgScanBoundaryBodies() ([]string, map[string][]byte) {
 	return names, bodies
 }
 
-// scanAllocMost is the larger TotalAlloc of two ScanRaise calls over body
+// scanAllocMost is the larger allocation of two ScanRaise calls over body
 // (cold pattern pools, as scanAlloc): the boundary part reads the larger of
 // two calls, not the smaller — what lies past the boundary is not noise
 // but a call's allocation, and the base is sized for the largest call.
 func scanAllocMost(body []byte) int64 {
 	var most int64
 	for range 2 {
-		runtime.GC()
-		runtime.GC()
-		var a, b runtime.MemStats
-		runtime.ReadMemStats(&a)
-		federation.ScanRaise(backends.SensPublic, body)
-		runtime.ReadMemStats(&b)
-		most = max(most, int64(b.TotalAlloc-a.TotalAlloc))
+		alloc, _ := scanAlloc(backends.SensPublic, body)
+		most = max(most, alloc)
 	}
 	return most
 }
@@ -149,12 +142,13 @@ func TestClassGateBytesPerScan(t *testing.T) {
 			}
 			// A body the scanner takes for a credential (a long run of one
 			// letter, say) ends the scan at the hit; the booking holds either way.
-			alloc, raised := scanAlloc(backends.SensPublic, body)
+			booked := oai.ScanBooking(body, oai.JSONDepth(body))
+			alloc, raised := scanAllocWithin(booked, backends.SensPublic, body)
 			if raised != backends.SensPublic {
 				raisedTo++
 			}
 			scanned += alloc
-			if booked := oai.ScanBooking(body, oai.JSONDepth(body)); alloc > booked {
+			if alloc > booked {
 				red++
 				t.Errorf("%s at %d B (body %d, %d deep), public alias: the scan allocates %d bytes, the route books %d",
 					combo, size, len(body), oai.JSONDepth(body), alloc, booked)
@@ -162,7 +156,7 @@ func TestClassGateBytesPerScan(t *testing.T) {
 			if size != sizes[0] {
 				continue
 			}
-			if alloc, raised := scanAlloc(backends.SensCredentials, body); alloc != 0 || raised != backends.SensCredentials {
+			if alloc, raised := scanAllocWithin(0, backends.SensCredentials, body); alloc != 0 || raised != backends.SensCredentials {
 				t.Errorf("%s at %d B, credentials alias: the scan allocates %d bytes and answers %s, want 0 and credentials", combo, size, alloc, raised)
 			}
 		}

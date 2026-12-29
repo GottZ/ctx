@@ -25,8 +25,10 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from . import hostcompat
 from . import settings as settings_rules
 
 logger = logging.getLogger(__name__)
@@ -56,13 +58,22 @@ CHECKPOINT_TYPE = "checkpoint"
 retrieval never ranks out of a search that names no type."""
 HEAD_TAG = "checkpoint-head"
 """The tag every ctx_checkpoint head carries (its ``HEAD_TAGS``); the head search names it (GottZ/ctx#342)."""
+HEAD_CATEGORY = "compaction-checkpoints"
+"""ctx_checkpoint's default category (its ``DEFAULT_CHECKPOINT_CATEGORY``), see :func:`head_category`."""
 _TYPE_NOT_VISIBLE_RE = re.compile(r"\bblock type\W+([A-Za-z0-9_.:-]+)\W+is not retrieval-visible\b")
-_UNKNOWN_ARGS_MARKER = "unexpected additional properties"
-_TYPES_ARG_RE = re.compile(r"\btypes\b")
-_types_refused: dict[str, bool] = {}
-"""MCP servers (by ``mcp_servers`` name) that refused the head search's ``types`` in this process: a ctx server before
-GottZ/ctx#342. They are searched without it until such a search finds no head (see :func:`_checkpoint_head`)."""
-_types_refused_lock = threading.Lock()
+# How an argument the search tool does not declare is refused: by ctx's go-sdk (``… unexpected additional properties
+# ["title" "types"]``) or by Hermes' own argument check (since v0.23.2: ``title: not a parameter of mcp__ctx__search.
+# The tool was NOT invoked. Valid parameters: …, types``), which lists the declared names behind the refused ones.
+_UNDECLARED_BY_CTX_RE = re.compile(r"unexpected additional properties([^\]]*)", re.IGNORECASE)
+_UNDECLARED_BY_HERMES, _NOT_INVOKED = ": not a parameter of ", " The tool was NOT invoked"
+_ARG_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
+_BY_TITLE, _BY_TEXT, _BY_TEXT_UNTYPED = 0, 1, 2
+"""The forms of the head search, for ctx from v5.103.85 on (its field ``title``, GottZ/ctx#343), from v5.53.0 on
+(the title as text) and before (without ``types``, GottZ/ctx#342)."""
+_older_servers: dict[str, int] = {}
+"""MCP servers (by ``mcp_servers`` name) that refused a form of the head search in this process, with the first form
+after it. They are searched in that form until such a search finds no head (see :func:`_checkpoint_head`)."""
+_older_servers_lock = threading.Lock()
 
 
 def head_token(root: str) -> str:
@@ -95,6 +106,24 @@ def detect(config: dict) -> str | None:
     server = section.get("mcp_server") if isinstance(section, Mapping) else None
     server = DEFAULT_SERVER if server in (None, "") else server
     return server if isinstance(server, str) and _SERVER_RE.fullmatch(server) else None
+
+
+def head_category(config: dict, home: str | Path) -> str:
+    """The category ctx_checkpoint files its heads in, read the way it reads it: ``memory.ctx_checkpoint`` of
+    ``config`` (its engine name ``checkpoint_category`` before ``category``), else ``checkpoint_category`` of
+    ``ctx.json`` in the Hermes home, else :data:`HEAD_CATEGORY`. A ``ctx.json`` that is no JSON object counts as none,
+    as it does there."""
+    memory = config.get("memory") if isinstance(config, Mapping) else None
+    section = memory.get(PROVIDER) if isinstance(memory, Mapping) else None
+    section = section if isinstance(section, Mapping) else {}
+    value = next((section[key] for key in ("checkpoint_category", "category") if section.get(key) is not None), None)
+    if value is None:
+        try:
+            stored = json.loads((Path(home) / "ctx.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            stored = None
+        value = stored.get("checkpoint_category") if isinstance(stored, Mapping) else None
+    return str(value or "").strip() or HEAD_CATEGORY
 
 
 def allowed(config: dict, server: str) -> bool:
@@ -253,17 +282,36 @@ def _rows_of(result: Any) -> list[dict]:
     return [r for r in result if isinstance(r, Mapping)] if isinstance(result, list) else []
 
 
-def _refuses_types(envelope: Any) -> bool:
-    """True when a search envelope is an older ctx server's refusal of ``types=["checkpoint"]``: the type is not
-    retrieval-visible there (v5.8.0 to v5.52.x), or the server does not know the argument (before v5.8.0). Any other
-    failure is not."""
-    if not isinstance(envelope, Mapping) or envelope.get("ok") is True:
-        return False
+def _undeclared(text: str) -> set[str]:
+    """The arguments a tool error refuses because the search tool does not declare them; empty for any other error.
+    Only the refused names count: Hermes' text names the declared ones as well."""
+    match = _UNDECLARED_BY_CTX_RE.search(text)
+    if match is not None:
+        return set(_ARG_NAME_RE.findall(match.group(1)))
+    before, _marker, after = text.partition(_UNDECLARED_BY_HERMES)
+    return set(_ARG_NAME_RE.findall(before.rsplit(":", 1)[-1])) if _NOT_INVOKED in after else set()
+
+
+def _next_form(form: int, envelope: Any, title: str) -> int | None:
+    """The form of the head search this server takes instead of ``form``, when ``envelope`` says that it does not take
+    that one; None for every other answer.
+
+    A server without ``title`` refuses the argument, and one that dropped it on the way answers rows of other titles:
+    that none of them is the head does not say that there is none. ``types=["checkpoint"]`` is refused because the type
+    is not retrieval-visible (v5.8.0 to v5.52.x) or because the server does not know the argument (before v5.8.0)."""
+    if not isinstance(envelope, Mapping):
+        return None
+    if envelope.get("ok") is True:
+        others = form == _BY_TITLE and any(row.get("title") != title for row in _rows_of(envelope.get("result")))
+        return _BY_TEXT if others else None
     text = str(envelope.get("error") or "")
     match = _TYPE_NOT_VISIBLE_RE.search(text)
     if match is not None:
-        return match.group(1) == CHECKPOINT_TYPE
-    return _UNKNOWN_ARGS_MARKER in text.lower() and _TYPES_ARG_RE.search(text) is not None
+        return _BY_TEXT_UNTYPED if form < _BY_TEXT_UNTYPED and match.group(1) == CHECKPOINT_TYPE else None
+    refused = _undeclared(text)
+    if form < _BY_TEXT_UNTYPED and "types" in refused:
+        return _BY_TEXT_UNTYPED
+    return _BY_TEXT if form == _BY_TITLE and "title" in refused else None
 
 
 def _head_search(call_mcp: Callable[..., dict], server: str, args: dict, timeout: float) -> Any:
@@ -283,44 +331,62 @@ def _head_in(envelope: Any, title: str) -> str | None:
     return None
 
 
-def _checkpoint_head(call_mcp: Callable[..., dict], server: str, root: str, timeout: float) -> str | None:
-    """The checkpoint head of ``root``, searched by title and head tag with ``types=["checkpoint"]``.
+def _checkpoint_head(
+    call_mcp: Callable[..., dict], server: str, root: str, timeout: float, category: str = HEAD_CATEGORY
+) -> str | None:
+    """The checkpoint head of ``root``: the block of type checkpoint in ``category`` (:func:`head_category`) with the
+    head tag and exactly the head's title, searched by ctx's field ``title`` (GottZ/ctx#343).
 
-    A server that refuses the type (before GottZ/ctx#342) is searched without it, within the same ``timeout``, and the
-    refusal is remembered for that MCP server name in this process. A later search without the type that finds no head
-    drops the memory, so the next record's search asks with the type again: a server updated meanwhile may leave
-    checkpoints out of a search that names no type. A lookup keeps a memory it has just set, so on a server before #342
-    records without a head in a row cost two calls and one call in turn, not two each. After such an update, every
-    record whose search still ran without the type goes without the link: the first one; one more per flush that ran
-    such a search at the same time (the memory is read under the lock and the search runs outside it, so no flush
+    An older server does not declare that field (``hostcompat.mcp_tool_arguments``) or refuses it, and is searched by
+    the title as text, and one before GottZ/ctx#342 refuses the type and is searched without it, all within the same
+    ``timeout``; the form it takes after a refusal is remembered for that MCP server name in this process. A later
+    search in a remembered form that finds no head drops the memory, so the next record's search starts with ``title``
+    again: a server updated meanwhile finds a head by its title for sure, and may leave checkpoints out of a search
+    that names no type. A lookup keeps a memory it has just set, so on an older server records without a head in a row
+    cost the refused calls every other time, not each time. After an update to a server that leaves checkpoints out,
+    every record whose search still ran without the type goes without the link: the first one; one more per flush that
+    ran such a search at the same time (the memory is read under the lock and the search runs outside it, so no flush
     waits for another's network call); and the next one as well when the update fell between a lookup's refused search
-    and its search without the type. The search is not repeated within the same record: the flush budget leaves no
-    room for a third call before the store."""
+    and its last one. An answered search is not repeated within the same record: the time belongs to the store."""
     if not root:
         return None
     title = HEAD_TITLE.format(root=head_token(root))
-    # Every head carries the tag (ctx_checkpoint HEAD_TAGS): the tag index finds the heads, where the title words alone
-    # read the text vectors of every checkpoint part.
-    args = {"query": title, "tags": [HEAD_TAG], "limit": 5}
     deadline = time.monotonic() + timeout
-    with _types_refused_lock:
-        remembered = _types_refused.get(server, False)
-    if not remembered:
-        envelope = _head_search(call_mcp, server, {**args, "types": [CHECKPOINT_TYPE]}, timeout)
-        if not _refuses_types(envelope):
-            return _head_in(envelope, title)
-        with _types_refused_lock:
-            _types_refused[server] = True
-        logger.info("ctx_handover: ctx server %s refuses the checkpoint type in search; searching without it", server)
-    remaining = deadline - time.monotonic()
-    if remaining < MIN_CALL_S:
-        return None
-    envelope = _head_search(call_mcp, server, args, remaining)
+    with _older_servers_lock:
+        form = _older_servers.get(server, _BY_TITLE)
+    remembered, remaining = form != _BY_TITLE, timeout
+    declared = hostcompat.mcp_tool_arguments(server, "search")
+    if declared is not None and "title" not in declared:
+        # Not so for ``types``: Hermes can hold the schema of a server that was updated since, and one that takes the
+        # type may leave checkpoints out of a search that names none.
+        form = max(form, _BY_TEXT)
+    while True:
+        # Every head carries the tag (ctx_checkpoint HEAD_TAGS): in a search as text the tag index finds the heads,
+        # where the title words alone read the text vectors of every checkpoint part.
+        args: dict[str, Any] = {"title" if form == _BY_TITLE else "query": title, "category": category}
+        args.update({"tags": [HEAD_TAG], "limit": 5})
+        if form != _BY_TEXT_UNTYPED:
+            args["types"] = [CHECKPOINT_TYPE]
+        envelope = _head_search(call_mcp, server, args, remaining)
+        older = _next_form(form, envelope, title)
+        if older is None:
+            break
+        form, remembered = older, False
+        with _older_servers_lock:
+            _older_servers[server] = form
+        logger.info(
+            "ctx_handover: ctx server %s is older than this search for a checkpoint head; searching by text %s",
+            server,
+            "with the checkpoint type" if form == _BY_TEXT else "without a type",
+        )
+        remaining = deadline - time.monotonic()
+        if remaining < MIN_CALL_S:
+            return None
     head = _head_in(envelope, title)
     answered = isinstance(envelope, Mapping) and envelope.get("ok") is True
     if head is None and remembered and answered:
-        with _types_refused_lock:
-            _types_refused.pop(server, None)
+        with _older_servers_lock:
+            _older_servers.pop(server, None)
     return head
 
 
@@ -331,10 +397,13 @@ def flush(
     category: str,
     now: float,
     *,
+    checkpoint_category: str = HEAD_CATEGORY,
     budget_s: float = FLUSH_BUDGET_S,
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     """Store due outbox rows in ctx within ``budget_s`` seconds; returns how many were stored. Never raises.
+    ``category`` is the records' own, ``checkpoint_category`` the one ctx_checkpoint files its heads in
+    (:func:`head_category`).
 
     A failed row is reported back with ``ok=False`` (the ledger backs it off); the first failure of a row is
     logged at warning level, repeats at debug level. A row the budget does not reach (or whose ``store`` it does not
@@ -365,7 +434,10 @@ def flush(
             metadata = dict(payload.get("metadata") or {})
             content = str(payload.get("content") or "")
             root = str(payload.get("source_root") or "")
-            head = _checkpoint_head(call_mcp, server, root, left(SEARCH_TIMEOUT_S) or MIN_CALL_S) if root else None
+            head = None
+            if root:
+                search_s = left(SEARCH_TIMEOUT_S) or MIN_CALL_S
+                head = _checkpoint_head(call_mcp, server, root, search_s, checkpoint_category)
             store_timeout = left(CALL_TIMEOUT_S)
             if store_timeout is None:
                 _release(ledger, row_id, until, row.get("next_try_at", now))

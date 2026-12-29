@@ -105,8 +105,9 @@ type anthropicRedactedThinkingBlock struct {
 // tool's result — client gone, context cancelled). The API rejects an
 // assistant tool_use that is not followed by its tool_result, and the
 // orphan sits in the persisted history for the rest of the session, so
-// without this repair every later turn of that session would 400.
-const orphanToolResult = "no result recorded: the turn was interrupted before this tool ran"
+// without this repair every later turn of that session would 400. The OpenAI
+// wire gives the same answer (answeredToolCalls).
+const orphanToolResult = "no result recorded: the turn was interrupted before this tool's result was stored"
 
 // anthropicMessages converts the multi-turn history: the joined system text
 // and the alternating message list. Blank text (empty or whitespace-only,
@@ -428,13 +429,9 @@ func chatStreamAnthropic(ctx context.Context, b backends.Backend, model string,
 	}
 
 	res, err := parseAnthropicSSE(resp.Body, onEvent)
-	if err == nil {
-		// Read to its end (message_stop, or its end of file after the stop
-		// reason): the call archive's copy holds it whole (#680).
-		httpx.StreamEnded(resp.Body)
-	}
+	archiveStreamEnd(resp.Body, err)
 	if err == nil && outputLimitWithoutText(opts, res.FinishReason, res.Content, len(res.ToolCalls)) {
-		return nil, errOutputLimitNoText(req.MaxTokens, effort, res.CompletionTokens)
+		return nil, errOutputLimitNoText(outputCap(opts, &b), effort, res.CompletionTokens)
 	}
 	return res, err
 }

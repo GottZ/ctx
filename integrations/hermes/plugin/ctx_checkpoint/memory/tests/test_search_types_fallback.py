@@ -17,14 +17,14 @@ from types import SimpleNamespace
 import pytest
 
 from ctx_plugin import tools
-from ctx_plugin.checkpoint import ChainWriter, _ChainRun
+from ctx_plugin.checkpoint import ChainWriter, _ChainRun, window_writes
 from ctx_plugin.client import CtxApiError
 from ctx_plugin.mcp_client import McpClient
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "mcp_answers.json").read_text(encoding="utf-8"))
 REFUSED = FIXTURE["search"]["types_refused"]
 # The go-sdk's refusal of an argument a tool does not declare (a ctx server before v5.8.0), in the
-# form the plugin already reads for the query tool (mcp_client.py, ``_UNKNOWN_ARGS_MARKER``).
+# form the plugin already reads for the query tool (mcp_client.py, ``_undeclared``).
 UNKNOWN_ARG = 'validating "arguments": validating root: unexpected additional properties ["types"]'
 HEAD_TITLE = "Compaction checkpoint head r1"
 HEAD = {"id": "019f6000-0000-7000-8000-000000000001", "title": HEAD_TITLE, "category": "compaction-checkpoints"}
@@ -452,7 +452,7 @@ def test_the_chain_writer_finds_its_head(server):
     """With #342, after the later step that leaves never-ranked types out of a search without types,
     and on a server before #342: the head lookup finds the head on all three."""
     writer = ChainWriter(client=McpClient(server.dispatch))
-    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=writer._window_writes())
+    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
     manifest_id, _hashes, _cp = writer.load_previous_head(HEAD_TITLE, run)
     assert manifest_id == "019f6000-0000-7000-8000-000000000201"
 

@@ -28,7 +28,7 @@ _ABSENT = {"present": False}
 class Change:
     profile: str
     key: str
-    kind: str                     # add | remove | set | restore | routes | drift | mkdir | rmdir
+    kind: str                     # add | remove | set | restore | routes | drift | mkdir | rmdir | front
     before: Any = None
     after: Any = None
 
@@ -40,6 +40,8 @@ class Change:
         if self.kind == "drift":
             return (f"{self.profile}: {self.key} was changed by someone else since the plugin wrote it; left as is "
                     f"({self.after!r})")
+        if self.kind == "front":
+            return f"{self.profile}: writes {self.key} of the front members' messages pass through"
         if self.kind == "mkdir":
             return f"{self.profile}: creates its empty working directory {self.after}"
         if self.kind == "rmdir":

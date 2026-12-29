@@ -131,12 +131,22 @@ func unz(t *testing.T, b []byte) []byte {
 }
 
 func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
+	t.Run("short", func(t *testing.T) { callArchiveRecordsTheGuardVerdict(t, false) })
+	t.Run("long, shown whole", func(t *testing.T) { callArchiveRecordsTheGuardVerdict(t, true) })
+}
+
+func callArchiveRecordsTheGuardVerdict(t *testing.T, long bool) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
-	gvSeed(t, pool)
+	answer := sglangVerdict("A")
+	if long {
+		gvLongSeed(t, pool, gvLongText(60, "Absatz"), gvLongText(60, "Abschnitt"))
+		answer = bytes.Replace(answer, []byte(`"prompt_tokens":1200`), []byte(`"prompt_tokens":12000`), 1) // what reading it whole takes
+	} else {
+		gvSeed(t, pool)
+	}
 
 	const key = "sk-archive-test-0123456789"
-	answer := sglangVerdict("A")
 	var mu sync.Mutex
 	var received [][]byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -155,6 +165,7 @@ func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
 
 	row := thinkingDreamRow(srv.URL, map[string]string{GuardVerdictPipeline: "low"})
 	row.APIKey = key
+	row.NumCtx = 131072
 	p := backends.NewPool(nil, nil)
 	p.SeedSnapshotForTest([]backends.Backend{row})
 	r := &Router{Pool: p, Admit: testAdmit()}
@@ -261,10 +272,13 @@ func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
 		if err := json.Unmarshal(unz(t, a.inZ), &in); err != nil || in.N == nil || in.C == nil {
 			t.Fatalf("row %d: inputs %v", i, err)
 		}
-		sys, usr := BenchBuildGuardVerdictPrompt(in.N, in.C, in.NFirst, a.nonces[0])
+		sys, usr, _, _ := guardVerdictPrompt(in.N, in.C, in.NFirst, a.nonces[0], in.Whole, in.Budget)
 		msgs, _ := wire["messages"].([]any)
 		if len(msgs) != 2 || msgs[0].(map[string]any)["content"] != sys || msgs[1].(map[string]any)["content"] != usr {
 			t.Errorf("row %d: the archived inputs do not render the archived prompt", i)
+		}
+		if in.Whole != long {
+			t.Errorf("row %d: whole %v, want %v", i, in.Whole, long)
 		}
 		if in.NFirst != (i == 0) {
 			t.Errorf("row %d: n_first %v", i, in.NFirst)
@@ -322,9 +336,7 @@ func TestCallArchiveSkipsAnUnlistedTenantOfABackgroundRun(t *testing.T) {
 		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
 		t.Fatalf("guard batch: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, bOld); err != nil {
-		t.Fatal(err)
-	}
+	gvKeep(t, pool, bOld)
 
 	var calls atomic.Int64
 	answer := sglangVerdict("C")
@@ -437,6 +449,11 @@ func TestCallArchivePromptIdentityPerAttempt(t *testing.T) {
 	src := BlockInfo{ID: srcID, Title: "Quelle", Content: "Die Schwelle liegt bei 0,98.", Scope: "private", Sensitivity: backends.SensInternal}
 	cand := BlockInfo{ID: candID, Title: "Kandidat", Content: "Gemessen: Schwelle 0,98.", Scope: "private", Sensitivity: backends.SensInternal}
 
+	// Body and variant changed on one day and share its version since; the
+	// body gets another for this test, so a row says whose version it carries.
+	stamped := promptDecideEval
+	promptDecideEval.Version = "the-body"
+	t.Cleanup(func() { promptDecideEval = stamped })
 	variant, ok := prompts.LookupVariant(promptDecideEval.ID, "none-by-default")
 	if !ok || variant.Version == promptDecideEval.Version {
 		t.Fatalf("fixture: variant %+v (found %v) must have a version of its own beside the body's %s", variant, ok, promptDecideEval.Version)
@@ -585,7 +602,7 @@ func TestCallArchiveRecordsTheRequestHeaders(t *testing.T) {
 		t.Fatalf("the backend got %d calls, want 2", len(got))
 	}
 	rows, err := pool.Query(ctx, `SELECT request_headers, header_level, credential_headers, stored_bytes,
-	    octet_length(request_z) + octet_length(response_z) + coalesce(octet_length(inputs_z), 0), headers
+	    octet_length(request_z) + octet_length(response_z) + coalesce(octet_length(inputs_z), 0) + 16 * cardinality(block_ids), headers
 	  FROM context_call_archive ORDER BY created_at, id`)
 	if err != nil {
 		t.Fatal(err)
@@ -639,10 +656,10 @@ func TestCallArchiveRecordsTheRequestHeaders(t *testing.T) {
 		var respM map[string]*[]string
 		_ = json.Unmarshal(respRaw, &respM)
 		respJSON, _ := json.Marshal(respM)
-		t.Logf("row %d: request headers %d fields, %d B as JSON; response headers %d B; stored_bytes %d (compressed columns %d)",
+		t.Logf("row %d: request headers %d fields, %d B as JSON; response headers %d B; stored_bytes %d (bodies and block ids %d)",
 			i, len(reqs[0].Headers), len(reqJSON), len(respJSON), stored, compressed)
 		if stored != compressed+int64(len(reqJSON)+len(respJSON)) {
-			t.Errorf("row %d: stored_bytes %d, want %d + %d + %d", i, stored, compressed, len(reqJSON), len(respJSON))
+			t.Errorf("row %d: stored_bytes %d, want %d for the bodies and the block ids + %d + %d", i, stored, compressed, len(reqJSON), len(respJSON))
 		}
 		i++
 	}

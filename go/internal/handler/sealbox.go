@@ -78,9 +78,9 @@ func NewSecretsHandler(pool *pgxpool.Pool, cfg *config.Store) *SecretsHandler {
 func MountSecrets(r chi.Router, h *SecretsHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireAdminOrTenantAdmin)
-		r.Get("/api/secrets", h.HandleList)
-		r.Put("/api/secrets/{name}", h.HandlePut)
-		r.Delete("/api/secrets/{name}", h.HandleDelete)
+		r.With(EndsWithAnswer).Get("/api/secrets", h.HandleList)
+		r.With(configuresHome(h.pool)).Put("/api/secrets/{name}", h.HandlePut)
+		r.With(configuresHome(h.pool)).Delete("/api/secrets/{name}", h.HandleDelete)
 	})
 }
 

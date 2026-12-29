@@ -220,6 +220,12 @@ def test_collisions():
         ("src/a.py", "src/a.py"),
     ]
     assert paths.collisions(rels, LINUX) == [("src/a.py", "src/a.py")]
+    # a file and a folder of one name have one place as well; two folders share theirs
+    rels = ["Build/x/a", "Build/x/b", "Docs/a", "docs/b", "build", "Src/Lib/a", "src/lib"]
+    assert paths.collisions(rels, MAC) == [("build", "Build/x/a"), ("src/lib", "Src/Lib/a")]
+    assert paths.collisions(rels, LINUX) == []
+    assert paths.collisions(["Docs", "Docs/a", "Build", "Build/x", "build"], MAC) == [("Build", "build")]
+    assert paths.collisions(["build", "Build", "Build/x"], MAC) == [("build", "Build")]
 
 
 def test_strip_hfs_ignorable():

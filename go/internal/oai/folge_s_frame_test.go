@@ -31,8 +31,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"runtime/debug"
 	"runtime/metrics"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,6 +43,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // folgeSFrameMax is S1's sollwert: allocation per relayed frame byte.
@@ -244,7 +245,13 @@ func folgeSAnswer(size int) string {
 	return mk(strings.Repeat("a", size-len(mk(""))))
 }
 
-// folgeSNonStream runs one non-streamed request answered with answer.
+// folgeSNonStream runs one non-streamed request answered with answer: the
+// growth of HeapInuse when sampled, else what the route allocated for it.
+// The process's TotalAlloc moved by up to 15 KB from run to run against a
+// slack of 16 KB: the fake engine, the transport, and the decoder and encoder
+// pools a collection had emptied (issue #632). Under the route's frame, with
+// the pools in one state, it moves by half a KB. A test that does not sample
+// has called testalloc.EveryAllocation.
 func folgeSNonStream(t *testing.T, answer string, sample bool) folgeSResult {
 	return folgeSNonStreamCL(t, answer, sample, false)
 }
@@ -268,28 +275,34 @@ func folgeSNonStreamCL(t *testing.T, answer string, sample, contentLength bool) 
 	rig := folgeSRig(t, u, 4, 1<<20, &held)
 	body := chatBody("chat")
 	folgeSPost(rig, body)
-	held = heldSum{}
-	runtime.GC()
-	runtime.GC()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	a0, base := ms.TotalAlloc, ms.HeapInuse
-	var peak atomic.Uint64
-	stop, done := make(chan struct{}), make(chan struct{})
+	held.reset()
+	var r folgeSResult
+	var w *folgeSDiscard
 	if sample {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		var peak atomic.Uint64
+		stop, done := make(chan struct{}), make(chan struct{})
 		go folgeSSample(&peak, stop, done)
+		w = folgeSPost(rig, body)
+		close(stop)
+		<-done
+		r.growth = int64(peak.Load()) - int64(ms.HeapInuse)
 	} else {
-		close(done)
+		// Every request finds the sync.Pools empty (two collections: this one
+		// and In's) and keeps what it fills them with (no collection, one P:
+		// a pool is per P), so what they cost is the same for each.
+		defer debug.SetGCPercent(debug.SetGCPercent(-1))
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+		runtime.GC()
+		var got testalloc.Alloc
+		got, w = testalloc.In(t, routeFrame(t, oai.ChatCompletions(rig.deps)), func() *folgeSDiscard { return folgeSPost(rig, body) })
+		r.alloc = uint64(got.Bytes + got.CutBytes)
 	}
-	w := folgeSPost(rig, body)
-	close(stop)
-	<-done
-	runtime.ReadMemStats(&ms)
-	s, _ := held.sum()
-	r := folgeSResult{alloc: ms.TotalAlloc - a0, held: s, wrote: w.n.Load(), code: w.code}
-	if sample {
-		r.growth = int64(peak.Load()) - int64(base)
-	}
+	r.held, _ = held.sum()
+	r.wrote, r.code = w.n.Load(), w.code
 	if w.code != http.StatusOK {
 		t.Errorf("non-stream answered %d", w.code)
 	}
@@ -313,8 +326,8 @@ const folgeSChunkedSlack = 9 * (8 << 10)
 // replaces the S1 cell "≤ 2.0 × with a chunked engine", which no read of an
 // answer of unknown length meets: the read doubles to the answer, ≈ 2 × L,
 // before the rewrite's 1 × L). A non-streamed answer of 1 MiB and at
-// max_response_bytes (4 MiB − 4 KiB), beyond a 300-byte answer, median of
-// three:
+// max_response_bytes (4 MiB − 4 KiB), beyond a 300-byte answer, by what the
+// route allocated (folgeSNonStream):
 //
 //   - S4, from an engine that sends Content-Length (the production case):
 //     at most 2 × its bytes + folgeSAnswerSlack (the read in one buffer of
@@ -326,6 +339,7 @@ const folgeSChunkedSlack = 9 * (8 << 10)
 //     folgeSChunkedSlack (the pages' rounding, which no booking names).
 func TestNonStreamWorkAtTheCap(t *testing.T) {
 	folgeSSkip(t)
+	testalloc.EveryAllocation(t)
 	tiny := folgeSAnswer(300)
 	for _, cell := range []struct {
 		name          string
@@ -335,22 +349,12 @@ func TestNonStreamWorkAtTheCap(t *testing.T) {
 	}{{"S4 content-length", true, 2, folgeSAnswerSlack}, {"S4' chunked", false, 3, folgeSChunkedSlack}} {
 		for _, size := range []int{1 << 20, memRespCap - 4096} {
 			big := folgeSAnswer(size)
-			var fs []float64
-			var deltas []int64
-			var held int64
-			for range 3 {
-				rb := folgeSNonStreamCL(t, big, false, cell.contentLength)
-				rt := folgeSNonStreamCL(t, tiny, false, cell.contentLength)
-				d := int64(rb.alloc) - int64(rt.alloc)
-				deltas = append(deltas, d)
-				fs = append(fs, float64(d)/float64(len(big)-len(tiny)))
-				held = max(held, rb.held)
-			}
-			f := folgeSMedian(fs)
-			slices.Sort(deltas)
-			d := deltas[len(deltas)/2]
+			rb := folgeSNonStreamCL(t, big, false, cell.contentLength)
+			rt := folgeSNonStreamCL(t, tiny, false, cell.contentLength)
+			d, held := int64(rb.alloc)-int64(rt.alloc), rb.held
+			f := float64(d) / float64(len(big)-len(tiny))
 			bound := int64(cell.copies)*int64(len(big)-len(tiny)) + cell.slack
-			t.Logf("FOLGE-S %s: answer=%d B resp_cap=%d ⇒ %.3f × (runs %.3f), Δ %d B against %d B; held %d B", cell.name, len(big), memRespCap, f, fs, d, bound, held)
+			t.Logf("FOLGE-S %s: answer=%d B resp_cap=%d ⇒ %.3f ×, Δ %d B against %d B; held %d B", cell.name, len(big), memRespCap, f, d, bound, held)
 			if d > bound {
 				t.Errorf("%s: a non-streamed answer of %d B allocates %d B beyond a small one (%.3f ×), want at most %d × its bytes + %d B (FOLGE-S S4)", cell.name, len(big), d, f, cell.copies, cell.slack)
 			}

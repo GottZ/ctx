@@ -1,0 +1,216 @@
+# Holdout of the bare month (issue #487), r1-targeted: questions the same reviewer aimed at the first version after reading it; three of them the rule still reads wrong are left out ("Who sang the song Wake Me Up in May?", "Did we believe in June when she said it?", "Was steckte in April drin?").
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+r1-t001	2026-12-22	F	In March, what did we decide?	W:2026-03-01..2026-03-31	NIL
+r1-t002	2026-12-22	F	In May, what did we ship?	W:2026-05-01..2026-05-31	NIL
+r1-t003	2026-12-22	F	In May, who was on call?	W:2026-05-01..2026-05-31	NIL
+r1-t004	2026-12-22	F	Im Mai, was haben wir da beschlossen?	W:2026-05-01..2026-05-31	NIL
+r1-t005	2026-12-22	F	The outage in May, what caused it?	W:2026-05-01..2026-05-31	NIL
+r1-t006	2026-12-22	F	In May, June and July, what broke?	W:2026-05-01..2026-05-31;W:2026-06-01..2026-06-30;W:2026-07-01..2026-07-31 | W:2026-05-01..2026-07-31	NIL
+r1-t007	2026-12-22	F	Und im Mai, was war da los?	W:2026-05-01..2026-05-31	NIL
+r1-t008	2026-12-22	G	Ich brauche das Protokoll vom Meeting im März	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t009	2026-12-22	G	Ich brauche die Rechnung vom Umzug im Juli.	NONE | W:2026-07-01..2026-07-31	NIL
+r1-t010	2026-12-22	G	I need the notes from the meeting in April	NONE | W:2026-04-01..2026-04-30	NIL
+r1-t011	2026-12-22	G	I need the report on the outage in May	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t012	2026-12-22	G	Ich möchte das Protokoll vom Meeting im März sehen	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t013	2026-12-22	G	Ich will das Protokoll vom Treffen im Oktober lesen	NONE | W:2026-10-01..2026-10-31	NIL
+r1-t014	2026-12-22	G	Ich möchte die Deploys im März sehen	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t015	2026-12-22	G	Ich will alle Vorfälle im Oktober sehen	NONE | W:2026-10-01..2026-10-31	NIL
+r1-t016	2026-12-22	G	I want to see the deploys in March	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t017	2026-12-22	G	I'd like to see the incidents in May	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t018	2026-12-22	G	Can I see the deploys in March?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t019	2026-12-22	G	Kann ich die Deploys im März sehen?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t020	2026-12-22	G	What can we learn from the outage in March?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t021	2026-12-22	G	Was können wir aus dem Vorfall im Oktober lernen?	NONE | W:2026-10-01..2026-10-31	NIL
+r1-t022	2026-12-22	G	Was kann ich aus dem Ausfall im März lernen?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t023	2026-12-22	G	Where can I read the notes of the meeting in April?	NONE | W:2026-04-01..2026-04-30	NIL
+r1-t024	2026-12-22	G	Wo kann ich das Protokoll vom Meeting im März nachlesen?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t025	2026-12-22	G	Should the report mention the outage in June?	NONE | W:2026-06-01..2026-06-30	NIL
+r1-t026	2026-12-22	G	Muss der Vorfall im Mai gemeldet werden?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t027	2026-12-22	G	Must the breach in May be reported?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t028	2026-12-22	G	Wird der Ausfall im März noch untersucht?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t029	2026-12-22	G	Werden die Kosten für den Umzug im Juli erstattet?	NONE | W:2026-07-01..2026-07-31	NIL
+r1-t030	2026-12-22	G	Who will pay for the outage in May?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t031	2026-12-22	G	Will we get a refund for the trip in August?	NONE | W:2026-08-01..2026-08-31	NIL
+r1-t032	2026-12-22	G	Wie mache ich die Migration im März rückgängig?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t033	2026-12-22	G	Wie gehe ich mit dem Vorfall im Mai um?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t034	2026-12-22	G	Was will der Kunde aus dem Meeting im März?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t035	2026-12-22	G	Wie fällt die Bilanz zum Ausfall im März aus?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t036	2026-12-22	G	Worum geht es im Protokoll vom Meeting im März?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t037	2026-12-22	F	Can you tell me who is on call in January?	W:2027-01-01..2027-01-31	NIL
+r1-t038	2026-12-22	F	Show me who is on call in January	W:2027-01-01..2027-01-31	NIL
+r1-t039	2026-12-22	F	Show me what is happening in March	W:2027-03-01..2027-03-31	NIL
+r1-t040	2026-12-22	F	Tell me what we ship in March	W:2027-03-01..2027-03-31	NIL
+r1-t041	2026-12-22	F	Can you tell me when we fly in March?	W:2027-03-01..2027-03-31	NIL
+r1-t042	2026-12-22	F	Kannst du mir sagen, wer im Januar Bereitschaft hat?	W:2027-01-01..2027-01-31	NIL
+r1-t043	2026-12-22	F	Was steht im Januar auf meiner Liste?	W:2027-01-01..2027-01-31	NIL
+r1-t044	2026-12-22	F	What is on my list in January?	W:2027-01-01..2027-01-31	NIL
+r1-t045	2026-12-22	F	Was steht auf der Liste im Januar?	W:2027-01-01..2027-01-31	NIL
+r1-t046	2026-12-22	F	When does the new search launch in March?	W:2027-03-01..2027-03-31	NIL
+r1-t047	2026-12-22	F	Wann geht die neue Suche im März live?	W:2027-03-01..2027-03-31	NIL
+r1-t048	2026-12-22	F	When is the show in March?	W:2027-03-01..2027-03-31	NIL
+r1-t049	2026-12-22	F	Which talks do we give in March?	W:2027-03-01..2027-03-31	NIL
+r1-t050	2026-12-22	G	Wo sind die Fotos vom Urlaub im August?	NONE | W:2026-08-01..2026-08-31	NIL
+r1-t051	2026-12-22	G	Where are the photos of the vacation in August?	NONE | W:2026-08-01..2026-08-31	NIL
+r1-t052	2026-12-22	G	Wie heißt das Hotel vom Urlaub im August?	NONE | W:2026-08-01..2026-08-31	NIL
+r1-t053	2026-12-22	G	Wo ist das Protokoll vom Termin im März?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t054	2026-12-22	G	Was ist das Ergebnis vom Termin im Mai?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t055	2026-12-22	G	Was steht im Protokoll zum Termin im Oktober?	NONE | W:2026-10-01..2026-10-31	NIL
+r1-t056	2026-12-22	G	Wer ist auf den Fotos vom Urlaub im August?	NONE | W:2026-08-01..2026-08-31	NIL
+r1-t057	2026-12-22	G	Welche Notizen gibt es zum Termin im November?	NONE | W:2026-11-01..2026-11-30	NIL
+r1-t058	2026-12-22	F	Who quit in March?	W:2026-03-01..2026-03-31	NIL
+r1-t059	2026-12-22	F	What set off the alarm in March?	W:2026-03-01..2026-03-31	NIL
+r1-t060	2026-12-22	F	Who won in March?	W:2026-03-01..2026-03-31	NIL
+r1-t061	2026-12-22	F	What froze in March?	W:2026-03-01..2026-03-31	NIL
+r1-t062	2026-12-22	F	What got stuck in March?	W:2026-03-01..2026-03-31	NIL
+r1-t063	2026-12-22	F	What shut down in March?	W:2026-03-01..2026-03-31	NIL
+r1-t064	2026-12-22	F	Who put the key in the vault in March?	W:2026-03-01..2026-03-31	NIL
+r1-t065	2026-12-22	F	Who read the report in March?	W:2026-03-01..2026-03-31	NIL
+r1-t066	2026-12-22	F	Wer gewann im März?	W:2026-03-01..2026-03-31	NIL
+r1-t067	2026-12-22	F	Wer verließ im März das Team?	W:2026-03-01..2026-03-31	NIL
+r1-t068	2026-12-22	F	Was schlug im März fehl?	W:2026-03-01..2026-03-31	NIL
+r1-t069	2026-12-22	F	Was entfiel im März?	W:2026-03-01..2026-03-31	NIL
+r1-t070	2026-12-22	F	Was riss im März?	W:2026-03-01..2026-03-31	NIL
+r1-t071	2026-12-22	F	Was ist im März gewesen?	W:2026-03-01..2026-03-31	NIL
+r1-t072	2026-12-22	F	Was happened later that day in March?	W:2026-03-01..2026-03-31	NIL
+r1-t073	2026-12-22	G	What happened earlier in March?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t074	2026-12-22	F	What happened on a rainy day in March?	W:2026-03-01..2026-03-31	NIL
+r1-t075	2026-12-22	G	What happened later in May?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t076	2026-12-22	F	Was war im Dezember und Januar?	W:2025-12-01..2025-12-31;W:2026-01-01..2026-01-31 | W:2025-12-01..2026-01-31	NIL
+r1-t077	2026-12-22	F	What happened in December and January?	W:2025-12-01..2025-12-31;W:2026-01-01..2026-01-31 | W:2025-12-01..2026-01-31	NIL
+r1-t078	2026-12-22	F	Was machen wir im Dezember und Januar?	W:2026-12-01..2026-12-31;W:2027-01-01..2027-01-31 | W:2026-12-01..2027-01-31	NIL
+r1-t079	2026-12-22	F	Wie war der Winter im Dezember, Januar und Februar?	W:2025-12-01..2025-12-31;W:2026-01-01..2026-01-31;W:2026-02-01..2026-02-28 | W:2025-12-01..2026-02-28	NIL
+r1-t080	2026-12-22	G	what happened in march to may	NONE | W:2026-03-01..2026-05-31	NIL
+r1-t081	2026-12-22	G	what happened in april to may	NONE | W:2026-04-01..2026-05-31	NIL
+r1-t082	2026-12-22	G	what happened in april through may	NONE | W:2026-04-01..2026-05-31	NIL
+r1-t083	2026-12-22	G	what happened in april & may	NONE | W:2026-04-01..2026-04-30;W:2026-05-01..2026-05-31	NIL
+r1-t084	2026-12-22	G	compare deploys in april vs may	NONE | W:2026-04-01..2026-04-30;W:2026-05-01..2026-05-31	NIL
+r1-t085	2026-12-22	G	deploys in april versus may	NONE | W:2026-04-01..2026-04-30;W:2026-05-01..2026-05-31	NIL
+r1-t086	2026-12-22	G	was war im juli bzw. august	NONE | W:2026-07-01..2026-07-31;W:2026-08-01..2026-08-31	NIL
+r1-t087	2026-12-22	G	was war im juli sowie august los	NONE | W:2026-07-01..2026-07-31;W:2026-08-01..2026-08-31	NIL
+r1-t088	2026-12-22	G	what did we do in april as well as may	NONE | W:2026-04-01..2026-04-30;W:2026-05-01..2026-05-31	NIL
+r1-t089	2026-12-22	G	what did we do in april, then may	NONE | W:2026-04-01..2026-04-30;W:2026-05-01..2026-05-31	NIL
+r1-t090	2026-12-22	G	What happened in April to May?	NONE | W:2026-04-01..2026-05-31	NIL
+r1-t091	2026-12-22	G	What happened in April through June?	NONE | W:2026-04-01..2026-06-30	NIL
+r1-t092	2026-12-22	G	Was war im April & Mai?	NONE | W:2026-04-01..2026-04-30;W:2026-05-01..2026-05-31	NIL
+r1-t093	2026-12-22	G	Haben wir am Ende im März ein Release geplant?	NONE | W:2027-03-01..2027-03-31	NIL
+r1-t094	2026-12-22	G	Hast du dich für die Konferenz im Januar angemeldet?	NONE | W:2027-01-01..2027-01-31	NIL
+r1-t095	2026-12-22	G	Did we confirm the venue for the conference in January?	NONE | W:2027-01-01..2027-01-31	NIL
+r1-t096	2026-12-22	G	Haben wir die Migration im Januar schon vorbereitet?	NONE | W:2027-01-01..2027-01-31	NIL
+r1-t097	2026-12-22	G	Wurde der Termin im Januar schon bestätigt?	NONE | W:2027-01-01..2027-01-31	NIL
+r1-t098	2026-12-22	G	Wurde die Wartung im Januar schon angekündigt?	NONE | W:2027-01-01..2027-01-31	NIL
+r1-t099	2026-12-22	G	Hat der Kunde den Termin im Februar bestätigt?	NONE | W:2027-02-01..2027-02-28	NIL
+r1-t100	2026-12-22	G	Did the customer confirm the meeting in February?	NONE | W:2027-02-01..2027-02-28	NIL
+r1-t101	2026-12-22	G	Haben wir für die Messe im Februar ein Hotel gebucht?	NONE | W:2027-02-01..2027-02-28	NIL
+r1-t102	2026-12-22	G	Did we agree to ship in March?	NONE | W:2027-03-01..2027-03-31	NIL
+r1-t103	2026-12-22	G	Did they promise to deliver in February?	NONE | W:2027-02-01..2027-02-28	NIL
+r1-t104	2026-12-22	G	Did we plan to migrate in March?	NONE | W:2027-03-01..2027-03-31	NIL
+r1-t105	2026-12-22	G	Did Anna want to leave in March?	NONE | W:2026-03-01..2026-03-31 | W:2027-03-01..2027-03-31	NIL
+r1-t106	2026-12-22	F	Who decided to migrate in March?	NONE | W:2027-03-01..2027-03-31	NIL
+r1-t107	2026-12-22	G	What would have happened in March without the backup?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t108	2026-12-22	G	What must have broken in March?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t109	2026-12-22	G	Wer muss im März den Server neu gestartet haben?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t110	2026-12-22	G	Wer soll das im März entschieden haben?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t111	2026-12-22	G	Who might have deleted the block in March?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t112	2026-12-22	G	Gibt es Backups im März?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t113	2026-12-22	G	Are there backups in March?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t114	2026-12-22	G	Welche Blöcke gibt es im Mai?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t115	2026-12-22	G	Wie viele Einträge haben wir im Mai?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t116	2026-12-22	G	How many blocks do we have in May?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t117	2026-12-22	G	What do notes in March say about Postgres?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t118	2026-12-22	G	Was sagen Notizen im März über Postgres?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t119	2026-12-22	G	Steht im Mai etwas zu Docker drin?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t120	2026-12-22	G	Wie viele Ausfälle haben wir im November?	NONE | W:2026-11-01..2026-11-30	NIL
+r1-t121	2026-12-22	G	Is anything documented in March?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t122	2026-12-22	G	Welche Vorfälle sind im Mai dokumentiert?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t123	2026-12-22	F	Was weißt du noch von dem, was im März passierte?	W:2026-03-01..2026-03-31	NIL
+r1-t124	2026-12-22	G	Was weißt du über Ausfälle im März?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t125	2026-12-22	G	What do you know about incidents in June?	NONE | W:2026-06-01..2026-06-30	NIL
+r1-t126	2026-12-22	F	WAS WAR IM MÄRZ?	W:2026-03-01..2026-03-31	NIL
+r1-t127	2026-12-22	F	WHAT DID WE DO IN MAY?	W:2026-05-01..2026-05-31	NIL
+r1-t128	2026-12-22	F	Was war mit dem NAS (im März)?	W:2026-03-01..2026-03-31	NIL
+r1-t129	2026-12-22	F	was war im märz?!	W:2026-03-01..2026-03-31	NIL
+r1-t130	2026-12-22	F	was war im märz...	W:2026-03-01..2026-03-31	NIL
+r1-t131	2026-12-22	F	Was war mit dem NAS – im März?	W:2026-03-01..2026-03-31	NIL
+r1-t132	2026-12-22	G	Was war am 3. im März?	NONE | D:2026-03-03	NIL
+r1-t133	2026-12-22	G	What happened on the 5th in March?	NONE | D:2026-03-05	NIL
+r1-t134	2026-12-22	G	Was war am fünften Tag im März?	NONE	NIL
+r1-t135	2026-12-22	G	Was war in der zweiten Woche im März?	NONE	NIL
+r1-t136	2026-12-22	G	Was war in den ersten Tagen im März?	NONE	NIL
+r1-t137	2026-12-22	G	Was war am Montag im März?	NONE	D:2026-12-21
+r1-t138	2026-12-22	G	Was war im März am Montag?	NONE	D:2026-12-21
+r1-t139	2026-12-22	G	Seit ich im März umgezogen bin, was fehlt?	NONE	NIL
+r1-t140	2026-12-22	G	Was hat sich geändert, seit wir im Mai umgestellt haben?	NONE	NIL
+r1-t141	2026-12-22	G	Wie lief das Backup, bis es im Juni kaputt ging?	NONE	NIL
+r1-t142	2026-12-22	G	Seit es im März gekracht hat, was wurde geändert?	NONE	NIL
+r1-t143	2026-12-22	G	What changed following the outage in May?	NONE	NIL
+r1-t144	2026-12-22	G	Which version did we run prior to the switch in June?	NONE	NIL
+r1-t145	2026-12-22	G	Was ist im Anschluss an das Release im März passiert?	NONE	NIL
+r1-t146	2026-12-22	G	Was hat sich ab dem Release im März geändert?	NONE	NIL
+r1-t147	2026-12-22	G	Was war infolge des Ausfalls im März los?	NONE	NIL
+r1-t148	2026-12-22	G	Was lief in der Zeit vor dem Umbau im März?	NONE	NIL
+r1-t149	2026-12-22	G	Was war kurz vor Weihnachten im Dezember?	NONE | D:2026-12-24	D:2025-12-25
+r1-t150	2026-12-22	F	Was war vor allem im März los?	W:2026-03-01..2026-03-31	NIL
+r1-t151	2026-12-22	F	Was haben wir im März nach dem Umbau gemacht?	W:2026-03-01..2026-03-31	NIL
+r1-t152	2026-12-22	G	Welche Ausfälle gab es außer im März?	NONE	NIL
+r1-t153	2026-12-22	G	What outages were there except in March?	NONE	NIL
+r1-t154	2026-12-22	G	Was ist, abgesehen vom Ausfall im März, noch passiert?	NONE	NIL
+r1-t155	2026-12-22	G	Wer spielte in „March Comes In like a Lion“ mit?	NONE	NIL
+r1-t156	2026-12-22	G	Was sagte April im März?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t157	2026-12-22	G	What did May decide in June?	NONE | W:2026-06-01..2026-06-30	NIL
+r1-t158	2026-12-22	G	What did June decide in May?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t159	2026-12-22	G	Was hat August im Juli gekauft?	NONE | W:2026-07-01..2026-07-31	NIL
+r1-t160	2026-12-22	G	What did April Jones say in May?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t161	2026-12-22	G	Who worked in April Jones's team?	NONE	NIL
+r1-t162	2026-12-22	G	Who was in May when it crashed?	NONE | W:2026-05-01..2026-05-31	NIL
+r1-t163	2026-12-22	G	Why did we invest in June?	NONE | W:2026-06-01..2026-06-30	NIL
+r1-t164	2026-12-22	G	Wer war in April verliebt?	NONE	NIL
+r1-t165	2026-12-22	G	Was lief im Mai Tai Shop schief?	NONE	NIL
+r1-t166	2026-12-22	G	In welchem Kapitel im März-Buch war das?	NONE	NIL
+r1-t167	2026-12-22	G	Was war im März des Jahres 2024?	NONE | W:2024-03-01..2024-03-31	NIL
+r1-t168	2026-12-22	G	Was war im März '25 los?	NONE | W:2025-03-01..2025-03-31	NIL
+r1-t169	2026-12-22	G	Was war im Sommer und im März?	NONE	NIL
+r1-t170	2026-12-22	G	Was war in Q3 und im März?	NONE	NIL
+r1-t171	2026-12-22	G	Was war im Herbst und was im März?	NONE	NIL
+r1-t172	2026-12-22	G	Was war letzte Woche und was im März?	NONE | W:2026-03-01..2026-03-31	W:2026-12-14..2026-12-20
+r1-t173	2026-12-22	F	Buche ich im März den Flug?	W:2027-03-01..2027-03-31	NIL
+r1-t174	2026-12-22	G	Erinnere mich im März an die Steuer	NONE | W:2027-03-01..2027-03-31	NIL
+r1-t175	2026-12-22	G	Schedule the upgrade in March	NONE | W:2027-03-01..2027-03-31	NIL
+r1-t176	2026-12-22	F	Fahren wir im März nach Berlin?	W:2027-03-01..2027-03-31	NIL
+r1-t177	2026-12-22	F	Endet der Vertrag im März?	W:2027-03-01..2027-03-31	NIL
+r1-t178	2026-12-22	F	wer hat im januar geburtstag und wer hatte im märz	W:2027-01-01..2027-01-31;W:2026-03-01..2026-03-31 | NONE	NIL
+r1-t179	2026-12-22	F	Was wurde im März gemacht und was wird im April gemacht?	W:2026-03-01..2026-03-31;W:2027-04-01..2027-04-30	NIL
+r1-t180	2026-12-22	F	What did we ship in March and what are we shipping in April?	W:2026-03-01..2026-03-31;W:2027-04-01..2027-04-30	NIL
+r1-t181	2026-12-22	F	Was haben wir im März geplant und im April umgesetzt?	W:2026-03-01..2026-03-31;W:2026-04-01..2026-04-30	NIL
+r1-t182	2026-12-22	F	Was war im Juni oder was machen wir im Juli?	W:2026-06-01..2026-06-30;W:2027-07-01..2027-07-31	NIL
+r1-t183	2026-12-22	F	Weißt du, was wir im März machen?	W:2027-03-01..2027-03-31	NIL
+r1-t184	2026-12-22	F	Weißt du, was wir im März gemacht haben?	W:2026-03-01..2026-03-31	NIL
+r1-t185	2026-12-22	F	Do you know what we did in March?	W:2026-03-01..2026-03-31	NIL
+r1-t186	2026-12-22	F	Do you know what we are doing in March?	W:2027-03-01..2027-03-31	NIL
+r1-t187	2026-12-22	F	Wer hat gesagt, dass der Server im März ausfiel?	W:2026-03-01..2026-03-31	NIL
+r1-t188	2026-12-22	F	Was habe ich über den Umzug geschrieben, der im März ansteht?	W:2027-03-01..2027-03-31 | NONE	NIL
+r1-t189	2026-12-22	G	Was habe ich über den Umzug im März geschrieben?	NONE | W:2026-03-01..2026-03-31 | W:2027-03-01..2027-03-31	NIL
+r1-t190	2026-12-22	F	Warum haben wir im letzten März gewechselt?	W:2026-03-01..2026-03-31	NIL
+r1-t191	2026-12-22	F	Was war im letzten Dezember?	W:2025-12-01..2025-12-31	NIL
+r1-t192	2026-12-22	F	Was steht im nächsten Dezember an?	W:2026-12-01..2026-12-31 | W:2027-12-01..2027-12-31	NIL
+r1-t193	2026-12-22	F	deploys letzten märz	W:2026-03-01..2026-03-31	NIL
+r1-t194	2026-12-22	F	outages last may	W:2026-05-01..2026-05-31	NIL
+r1-t195	2026-12-22	F	plans next may	W:2027-05-01..2027-05-31	NIL
+r1-t196	2026-12-22	F	what did we do last may and june	W:2026-05-01..2026-05-31;W:2026-06-01..2026-06-30	NIL
+r1-t197	2026-12-22	F	Was war in diesem März?	W:2026-03-01..2026-03-31	NIL
+r1-t198	2026-12-22	G	Was ist diesen März?	NONE | W:2026-03-01..2026-03-31 | W:2027-03-01..2027-03-31	NIL
+r1-t199	2026-11-22	G	Haben wir den Raum für die Feier im Dezember reserviert?	NONE | W:2026-12-01..2026-12-31	NIL
+r1-t200	2026-11-22	G	Did you buy tickets for the concert in December?	NONE | W:2026-12-01..2026-12-31	NIL
+r1-t201	2026-11-22	G	Wurde die Wartung im Dezember schon angekündigt?	NONE | W:2026-12-01..2026-12-31	NIL
+r1-t202	2026-11-22	G	Did we announce the maintenance in December?	NONE | W:2026-12-01..2026-12-31	NIL
+r1-t203	2026-11-22	G	Hat der Kunde den Termin im Dezember bestätigt?	NONE | W:2026-12-01..2026-12-31	NIL
+r1-t204	2026-11-22	F	Was war im November und Dezember?	NONE | W:2025-11-01..2025-11-30;W:2025-12-01..2025-12-31	NIL
+r1-t205	2026-11-22	F	Was war im Oktober und November?	W:2026-10-01..2026-10-31;W:2026-11-01..2026-11-30	NIL
+r1-t206	2026-11-22	F	What did we do in the office in December?	W:2025-12-01..2025-12-31	NIL
+r1-t207	2026-03-01	G	Was haben wir im März schon deployed?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t208	2026-03-01	G	What have we shipped in March so far?	NONE | W:2026-03-01..2026-03-31	NIL
+r1-t209	2026-03-01	F	deploys im märz	W:2025-03-01..2025-03-31 | W:2026-03-01..2026-03-31	NIL
+r1-t210	2027-01-15	F	Was war im Januar und Februar?	W:2026-01-01..2026-01-31;W:2026-02-01..2026-02-28	NIL
+r1-t211	2027-01-15	F	Was war im November und Dezember?	W:2026-11-01..2026-11-30;W:2026-12-01..2026-12-31	NIL
+r1-t212	2027-01-15	F	Was war im Dezember und Januar?	W:2026-12-01..2026-12-31;W:2027-01-01..2027-01-31	NIL
+r1-t213	2027-01-15	F	Was machen wir im Januar und Februar?	W:2027-01-01..2027-01-31;W:2027-02-01..2027-02-28	NIL

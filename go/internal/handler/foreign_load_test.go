@@ -2,7 +2,7 @@ package handler
 
 // W06-8 unit gates of the foreign-load detector (foreign_load.go): the
 // Prometheus parser contract, the 2-round hysteresis of check (a), the hourly
-// comparison of check (b) with injected counter values and an injected rollup
+// comparison of check (b) with injected counter values and an injected log
 // sum, and the target derivation from the pool snapshot. The collector-level
 // gates (status latency, Bearer, tenant exposure) run against a real database
 // in foreign_load_integration_test.go.
@@ -304,8 +304,8 @@ func (c *flCounter) serve(w http.ResponseWriter, _ *http.Request) {
 }
 
 // TestForeignLoadHourly is the hourly gate (check b) with injected values:
-// counter samples at the hour boundaries, the rollup sum injected. Δ 110 vs.
-// rollup 100 ⇒ suspected_hourly with one WARN — and a second suspected hour
+// counter samples at the hour boundaries, the count of ctx's logged calls
+// injected. Δ 110 vs. 100 ⇒ suspected_hourly with one WARN — and a second suspected hour
 // adds no WARN; Δ 102 vs. 100 ⇒ false with one "cleared" WARN (tolerance
 // max(5, 1 %)). The read waits one grace past the boundary. Six requests in
 // flight across a boundary are not foreign load: the engine counter that
@@ -319,19 +319,18 @@ func TestForeignLoadHourly(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(fake.serve))
 	defer srv.Close()
 	origin, _ := dispatch.NormalizeOrigin(srv.URL)
-	targets := []foreignLoadTarget{{origin: origin, kind: backends.ForeignLoadProbeSGLang, names: []string{"spark-chat"},
-		rollupKeys: []string{"spark-chat", srv.URL}}}
+	targets := []foreignLoadTarget{{origin: origin, kind: backends.ForeignLoadProbeSGLang, names: []string{"spark-chat"}}}
 
 	logs := &flCapture{}
 	var clock time.Time
-	var rollup int64
+	var logged int64
 	var reads []string
 	d := newForeignLoadDetector(nil, nil)
 	d.logger = slog.New(logs)
 	d.now = func() time.Time { return clock }
-	d.hourlySum = func(_ context.Context, hour time.Time, keys []string) (int64, error) {
-		reads = append(reads, hour.Format("15:04")+" "+strings.Join(keys, ","))
-		return rollup, nil
+	d.hourlyCalls = func(_ context.Context, hour time.Time) (map[string]int64, error) {
+		reads = append(reads, hour.Format("15:04"))
+		return map[string]int64{origin: logged, "http://other:9": 7}, nil
 	}
 	set := foreignLoadSettings{timeout: 2 * time.Second, hysteresis: 2, minAbs: 5, minRatio: 0.01, grace: 7 * time.Second}
 	d.mu.Lock()
@@ -361,7 +360,7 @@ func TestForeignLoadHourly(t *testing.T) {
 		}
 	}
 
-	rollup = 100
+	logged = 100
 	at("10:00:03", 1000, 0)
 	at("10:30:00", 1050, 0)
 	at("11:00:02", 1110, 0) // hour 10 pending: Δ 110
@@ -369,10 +368,10 @@ func TestForeignLoadHourly(t *testing.T) {
 		t.Fatalf("hour 10 read 5 s after the boundary, inside the 7 s grace: %s, reads %v", hourly(r), reads)
 	}
 	r := at("11:00:10", 1111, 0)
-	t.Logf("Δ110 vs rollup 100: %s", hourly(r))
+	t.Logf("Δ110 vs 100 logged: %s", hourly(r))
 	expect(r, "10:00 engine=110 ctx=100 suspected=true")
-	if len(reads) != 1 || reads[0] != "10:00 spark-chat,"+srv.URL {
-		t.Fatalf("rollup reads %v, want one read of hour 10 over the origin's rollup keys", reads)
+	if len(reads) != 1 || reads[0] != "10:00" {
+		t.Fatalf("reads %v, want one of hour 10", reads)
 	}
 	at("12:00:01", 1220, 0) // hour 11: Δ 110 again
 	expect(at("12:00:09", 1220, 0), "11:00 engine=110 ctx=100 suspected=true")
@@ -382,7 +381,7 @@ func TestForeignLoadHourly(t *testing.T) {
 
 	at("13:00:01", 1322, 0) // hour 12: Δ 102
 	r = at("13:00:09", 1322, 0)
-	t.Logf("Δ102 vs rollup 100: %s", hourly(r))
+	t.Logf("Δ102 vs 100 logged: %s", hourly(r))
 	expect(r, "12:00 engine=102 ctx=100 suspected=false")
 	if n := logs.count("WARN status: foreign load hourly mismatch cleared"); n != 1 {
 		t.Fatalf("cleared WARNs = %d, want 1", n)
@@ -395,7 +394,7 @@ func TestForeignLoadHourly(t *testing.T) {
 	t.Logf("boundary in flight: %s", hourly(r))
 	expect(r, "13:00 engine=100 ctx=100 suspected=false")
 
-	rollup = 1000 // ratio term binds: tolerance max(5, 10) = 10
+	logged = 1000 // ratio term binds: tolerance max(5, 10) = 10
 	at("15:00:01", 2433, 6)
 	expect(at("15:00:09", 2433, 6), "14:00 engine=1011 ctx=1000 suspected=true")
 	at("16:00:01", 3443, 6)
@@ -406,28 +405,28 @@ func TestForeignLoadHourly(t *testing.T) {
 	at("18:00:01", 5000, 0) // hour 17 has no start mark ⇒ not comparable
 	at("18:00:09", 5000, 0)
 	if len(reads) != before {
-		t.Fatalf("a late boundary sample still produced a rollup read: %v", reads[before:])
+		t.Fatalf("a late boundary sample still produced a read: %v", reads[before:])
 	}
 	at("19:00:01", 10, 0) // counter went backwards: engine restart, hour 18 skipped
 	at("19:00:09", 10, 0)
 	if len(reads) != before {
-		t.Fatalf("a counter reset still produced a rollup read: %v", reads[before:])
+		t.Fatalf("a counter reset still produced a read: %v", reads[before:])
 	}
 
 	set.minAbs = 20 // the floor is a setting: Δ110 vs 100 is now inside the tolerance
-	rollup = 100
+	logged = 100
 	at("20:00:01", 120, 0) // hour 19: 120 - 10 = 110
 	expect(at("20:00:09", 120, 0), "19:00 engine=110 ctx=100 suspected=false")
 
 	// A deficit is not foreign load: ctx logged 150 calls the engine counted
 	// only 90 of (refused before its HTTP layer) — far outside the tolerance,
 	// and still no suspicion.
-	rollup = 150
+	logged = 150
 	at("21:00:01", 210, 0) // hour 20: 210 - 120 = 90
 	expect(at("21:00:09", 210, 0), "20:00 engine=90 ctx=150 suspected=false")
 }
 
-// TestForeignLoadHourlyReadFailureWarnsOnce: a rollup read that keeps
+// TestForeignLoadHourlyReadFailureWarnsOnce: a read that keeps
 // failing logs ONE WARN, not one per round, keeps the hour pending, and the
 // first successful read logs the recovery and settles the hour.
 func TestForeignLoadHourlyReadFailureWarnsOnce(t *testing.T) {
@@ -435,18 +434,18 @@ func TestForeignLoadHourlyReadFailureWarnsOnce(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(fake.serve))
 	defer srv.Close()
 	origin, _ := dispatch.NormalizeOrigin(srv.URL)
-	targets := []foreignLoadTarget{{origin: origin, kind: backends.ForeignLoadProbeSGLang, rollupKeys: []string{"spark-chat"}}}
+	targets := []foreignLoadTarget{{origin: origin, kind: backends.ForeignLoadProbeSGLang}}
 	logs := &flCapture{}
 	var clock time.Time
 	failing := true
 	d := newForeignLoadDetector(nil, nil)
 	d.logger = slog.New(logs)
 	d.now = func() time.Time { return clock }
-	d.hourlySum = func(context.Context, time.Time, []string) (int64, error) {
+	d.hourlyCalls = func(context.Context, time.Time) (map[string]int64, error) {
 		if failing {
-			return 0, fmt.Errorf("pool closed")
+			return nil, fmt.Errorf("pool closed")
 		}
-		return 100, nil
+		return map[string]int64{origin: 100}, nil
 	}
 	set := foreignLoadSettings{timeout: time.Second, hysteresis: 2, minAbs: 5, minRatio: 0.01, grace: 7 * time.Second}
 	d.mu.Lock()
@@ -463,7 +462,7 @@ func TestForeignLoadHourlyReadFailureWarnsOnce(t *testing.T) {
 	for _, ts := range []string{"11:00:10", "11:00:15", "11:00:20", "11:00:25"} {
 		at(ts, 110)
 	}
-	if n := logs.count("WARN status: foreign load hourly rollup read failed"); n != 1 {
+	if n := logs.count("WARN status: foreign load hourly read failed"); n != 1 {
 		t.Fatalf("%d read-failure WARNs over 4 failing rounds, want 1", n)
 	}
 	if r := (*d.section())[0]; r.Hourly != nil {
@@ -472,16 +471,16 @@ func TestForeignLoadHourlyReadFailureWarnsOnce(t *testing.T) {
 	failing = false
 	at("11:00:30", 110)
 	r := (*d.section())[0]
-	if logs.count("INFO status: foreign load hourly rollup read recovered") != 1 || r.Hourly == nil || !r.SuspectedHourly {
+	if logs.count("INFO status: foreign load hourly read recovered") != 1 || r.Hourly == nil || !r.SuspectedHourly {
 		t.Fatalf("recovery: hourly=%+v suspected=%v logs=%v", r.Hourly, r.SuspectedHourly, logs.recs)
 	}
 }
 
-// TestForeignLoadSettleBindsReadHour (Fremd-Review 2, F2): a rollup read
+// TestForeignLoadSettleBindsReadHour (Fremd-Review 2, F2): a read
 // settles ONLY the hour it read. If the pending hour moved on in between — the
 // state no longer holds the hour the read was for — the read is discarded and
 // the newer pending hour stays, instead of comparing hour 11's engine delta
-// with hour 10's rollup.
+// with hour 10's calls.
 func TestForeignLoadSettleBindsReadHour(t *testing.T) {
 	logs := &flCapture{}
 	set := foreignLoadSettings{minAbs: 5, minRatio: 0.01}
@@ -500,26 +499,26 @@ func TestForeignLoadSettleBindsReadHour(t *testing.T) {
 }
 
 // TestForeignLoadReadFailureAcrossBoundary (Fremd-Review 2, F2 scenario): the
-// rollup stays unreadable from 11:00:10 past the 12:00 boundary. The first
+// log stays unreadable from 11:00:10 past the 12:00 boundary. The first
 // successful read (12:00:01) still belongs to hour 10 and must be compared
-// with hour 10's rollup; hour 11 follows in the next due round with its own.
+// with hour 10's calls; hour 11 follows in the next due round with its own.
 func TestForeignLoadReadFailureAcrossBoundary(t *testing.T) {
 	fake := &flCounter{}
 	srv := httptest.NewServer(http.HandlerFunc(fake.serve))
 	defer srv.Close()
 	origin, _ := dispatch.NormalizeOrigin(srv.URL)
-	targets := []foreignLoadTarget{{origin: origin, kind: backends.ForeignLoadProbeSGLang, rollupKeys: []string{"spark-chat"}}}
+	targets := []foreignLoadTarget{{origin: origin, kind: backends.ForeignLoadProbeSGLang}}
 	var clock time.Time
 	failing := true
-	rollupByHour := map[string]int64{"10:00": 500, "11:00": 100}
+	callsByHour := map[string]int64{"10:00": 500, "11:00": 100}
 	d := newForeignLoadDetector(nil, nil)
 	d.logger = slog.New(&flCapture{})
 	d.now = func() time.Time { return clock }
-	d.hourlySum = func(_ context.Context, hour time.Time, _ []string) (int64, error) {
+	d.hourlyCalls = func(_ context.Context, hour time.Time) (map[string]int64, error) {
 		if failing {
-			return 0, fmt.Errorf("pool closed")
+			return nil, fmt.Errorf("pool closed")
 		}
-		return rollupByHour[hour.Format("15:04")], nil
+		return map[string]int64{origin: callsByHour[hour.Format("15:04")]}, nil
 	}
 	set := foreignLoadSettings{timeout: time.Second, hysteresis: 2, minAbs: 5, minRatio: 0.01, grace: 7 * time.Second}
 	d.mu.Lock()
@@ -604,8 +603,8 @@ func TestFetchForeignLoadBodyCap(t *testing.T) {
 
 // TestForeignLoadTargets pins the target derivation: only enabled, not
 // profile-disabled, shared rows with a known probe kind are probed; rows
-// sharing an origin collapse into one target whose rollup keys cover every
-// row on that origin (any scope, any state) by name and raw base_url; the
+// sharing an origin collapse into one target that names every row on that
+// origin (any scope, any state); the
 // Bearer comes from a keyed marked row only, an unresolved ref is reported.
 func TestForeignLoadTargets(t *testing.T) {
 	marked := func(id, name, host, scope string) backends.Backend {
@@ -640,9 +639,6 @@ func TestForeignLoadTargets(t *testing.T) {
 	}
 	if strings.Join(s.names, ",") != "acme-direct,spark-chat,spark-digest" {
 		t.Fatalf("names = %v", s.names)
-	}
-	if strings.Join(s.rollupKeys, ",") != "acme-direct,http://Spark:30000,http://spark:30000,http://spark:30000/,spark-chat,spark-digest" {
-		t.Fatalf("rollup keys = %v", s.rollupKeys)
 	}
 	if u := got[1]; u.origin != "http://unres:1" || !u.unresolvedRef || u.bearer != "" {
 		t.Fatalf("unresolved target = %+v", u)

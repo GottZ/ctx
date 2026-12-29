@@ -40,3 +40,15 @@ func TestRerankOutcomeBooksOnlyAnAskedRow(t *testing.T) {
 		t.Fatalf("asked row failed: booked %v, fails %d — want booked and counted", booked, fails())
 	}
 }
+
+// A rerank row refused for want of its key is booked as such (issue #785):
+// that class is what starts the pool reload (backends.ReportFailure).
+func TestRerankOutcomeOfARowWithoutItsKey(t *testing.T) {
+	head := backends.Backend{ID: "ce", Name: "ce", Host: "http://ce:1", Roles: []string{backends.RoleRerank}, Enabled: true, Trust: backends.TrustFull, Scope: backends.GlobalScope, APIKeyRef: "ce-key"}
+	pool := backends.NewPool(nil, nil)
+	pool.SeedSnapshotForTest([]backends.Backend{head})
+	reportRerankOutcome(pool, []backends.Backend{head}, &head, errors.Join(&httpx.StatusError{Code: 401}))
+	if got := pool.Status()[0].LastErrorClass; got != "key_unresolved" {
+		t.Errorf("last error class %q, want key_unresolved", got)
+	}
+}

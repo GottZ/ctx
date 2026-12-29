@@ -43,7 +43,7 @@ func TestTenantPruneUnderRepeatableReadDefault(t *testing.T) {
 	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StagePendingWrite(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "p547-rr", time.Minute); err != nil {
+	if _, err := store.StagePendingWriteTx(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "p547-rr", time.Minute); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	done := make(chan struct{})

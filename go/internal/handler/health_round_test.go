@@ -40,6 +40,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // setHealthBudget sets healthProbeBudget for the test.
@@ -300,7 +301,7 @@ func newReloadFixture(t *testing.T, id string) *reloadFixture {
 	up := slowBackend(t, 0, nil)
 	e := operatorRow(id+"-e", up, backends.RoleEmbed, backends.RoleDream)
 	f.x = operatorRow(id+"-x", gateBackend(t, &f.hold, &f.xHits), backends.RoleSynthesis)
-	f.y = operatorRow(id+"-y", closedPortHost(t), backends.RoleSynthesis)
+	f.y = operatorRow(id+"-y", testrefused.URL(t), backends.RoleSynthesis)
 	f.s2 = []backends.Backend{e, f.y}
 	f.bp = seededBackends(e, f.x)
 	f.h = roundHandler(brokenPool(t), f.bp)
