@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Collection, Iterable, Mapping, Optional
 
 from ..capabilities import Capabilities
 
@@ -202,9 +202,11 @@ PLUGINS_OFF_KEY = "plugins.disabled"
 
 
 def member_wish(profile: str, home: Any, skills: Iterable[str] = (), toolsets_off: Iterable[str] = (),
-                plugins_off: Iterable[str] = (), defaults: Optional[Mapping[str, Any]] = MappingProxyType({})) -> FileWish:
+                plugins_off: Iterable[str] = (), defaults: Optional[Mapping[str, Any]] = MappingProxyType({}),
+                written: Collection[str] = ()) -> FileWish:
     """A member profile's file: the values the allowlist requires (``allowed.REQUIRED_VALUES``) of the Hermes whose own
-    defaults are ``defaults`` (``hermes_api.default_config``; ``allowed.asked_for``), its working
+    defaults are ``defaults`` (``hermes_api.default_config``; ``allowed.asked_for``) and those the plugin has ``written``
+    there before, whichever Hermes runs now, its working
     directory being ``home``'s (``workspace.path``; the configuration manager creates the folder), every skill of
     the profile (``skills``) disabled, in Hermes' global list and in its list for Discord, and every toolset Hermes
     could give a member's Discord turn but :data:`ALLOWED_TOOLSETS` (``toolsets_off``,
@@ -230,4 +232,4 @@ def member_wish(profile: str, home: Any, skills: Iterable[str] = (), toolsets_of
     plugins = {str(p).strip() for p in plugins_off if str(p).strip()} - {PLUGIN}
     return FileWish(profile, lists={SKILLS_DISABLED_KEY: set(names), SKILLS_OFF_KEY: set(names),
                                     TOOLSETS_OFF_KEY: off, PLUGINS_OFF_KEY: plugins},
-                    scalars=allowed.required_values(workspace.path(home), defaults))
+                    scalars=allowed.required_values(workspace.path(home), defaults, written))

@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from .. import hermes_api
-from .desired import PLUGINS_OFF_KEY, TOOLSETS_OFF_KEY, FileWish, member_wish
+from .desired import (PLUGINS_OFF_KEY, SKILLS_DISABLED_KEY, SKILLS_OFF_KEY, TOOLSETS_OFF_KEY, FileWish,
+                      member_wish)
 from .reconcile import Change, reconcile
 from .restricted import defaults_to_turn_off, prepared_blocked, toolsets_off_form_problem, toolsets_to_disable
 
@@ -48,18 +49,25 @@ def member(profile: str, home: Path, record: dict) -> Prepared:
 
 def _wish(profile: str, home: Path, doc: Any, entry: dict) -> FileWish:
     """The member profile's wish (``member_wish``) for its file as read (``doc``): its skills, and the toolsets
-    Hermes could give a member's Discord turn but the plugin's (``restricted.toolsets_to_disable``). Where Hermes
-    cannot say which those are, the entries the plugin wrote before stay (``entry``, the profile's ledger record), and
-    the check reports it. Raises ``ValueError`` for an ``agent.disabled_toolsets`` the plugin cannot add to."""
+    Hermes could give a member's Discord turn but the plugin's (``restricted.toolsets_to_disable``). What the plugin wrote
+    before stays (``entry``, the profile's ledger record), also where the running Hermes does not know the toolset or the
+    setting: after a way back to an older Hermes the profile is still right for the newer one, and turning more off is never
+    wrong in a member profile. Where Hermes cannot name the toolsets or the skills, the check reports it. Raises
+    ``ValueError`` for an ``agent.disabled_toolsets`` the plugin cannot add to."""
     plain = hermes_api.to_plain(doc)
     problem = toolsets_off_form_problem(plain)
     if problem:
         raise ValueError(problem)
-    off = toolsets_to_disable(home, plain)
-    if off is None:
-        off = frozenset(((entry.get("lists") or {}).get(TOOLSETS_OFF_KEY) or {}).get("added") or ())
-    return member_wish(profile, home, hermes_api.skill_names(home) or (), off, plugins_off(home, entry),
-                       hermes_api.default_config())
+
+    def before(key: str) -> frozenset[str]:
+        return frozenset(((entry.get("lists") or {}).get(key) or {}).get("added") or ())
+
+    off = before(TOOLSETS_OFF_KEY) | (toolsets_to_disable(home, plain) or frozenset())
+    skills = hermes_api.skill_names(home)
+    if skills is None:
+        skills = before(SKILLS_DISABLED_KEY) | before(SKILLS_OFF_KEY)
+    return member_wish(profile, home, skills, off, plugins_off(home, entry),
+                       hermes_api.default_config(), entry.get("scalars") or {})
 
 
 def plugins_off(home: Path, entry: dict) -> frozenset[str]:

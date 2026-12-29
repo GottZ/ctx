@@ -108,7 +108,7 @@ def test_a_folder_the_check_cannot_list_is_named_wherever_hermes_opens_a_file_by
     monkeypatch.setattr(os, "scandir", scandir)
     assert hermes_api.home_unreadable(home) == [(folder, hermes_api.UNLISTED)]
     text, = restricted.home_blocked(home)
-    assert text.startswith(f"{folder} is a folder the check cannot list: Hermes opens a file in it by its name"), text
+    assert text.startswith(f"{folder} is a folder the check cannot list: the check cannot see what kind of files are in it"), text
     assert text.endswith("let the gateway's user list the folder, or remove it"), text
 
 

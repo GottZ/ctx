@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Optional
 
 from .. import __version__, hermes_api
+from ..plain import same
 from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
@@ -723,7 +724,8 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
                 own = name in wanted_routes
                 name = name if own else route_name("catch-all")
                 record = route_times.get(name) or {}
-                if not (record.get("entry") == current_routes.get(name) == wanted_routes.get(name)):
+                in_file = current_routes.get(name)
+                if not (same(record.get("entry"), in_file) and same(in_file, wanted_routes.get(name))):
                     why.append(("the server's route" if own else "the catch-all route, which takes the server's "
                                 "members to the general member profile,")
                                + " is new or changed and takes effect at the next gateway start; restart the "
@@ -752,7 +754,7 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
             kept = []
             for entry in default.routes:
                 if desired.behind.get(entry["profile"], entry["profile"]) not in unprepared \
-                        or current_routes.get(entry["name"]) == entry:
+                        or same(current_routes.get(entry["name"]), entry):
                     kept.append(entry)
                     continue
                 if entry["name"] in current_routes:
@@ -767,7 +769,7 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
             if target == "default" or entry.get("user_id") or target in desired.owner_profiles():
                 continue
             result = check_of(target)
-            if not result.ok and current_routes.get(entry["name"]) != entry:
+            if not result.ok and not same(current_routes.get(entry["name"]), entry):
                 refusals.append(f"route {entry['name']} would send members to profile {target!r}: "
                                 + "; ".join(result.problems))
         if refusals:
@@ -1170,7 +1172,7 @@ def _routing_changed(current_routes: dict, default: FileWish) -> bool:
             return parts[:1] == ("server",) and parts[2:] == ("members",) and entry.get("profile") == general
         return {name: entry for name, entry in entries.items() if not traces(name, entry)}
 
-    return routing(current_routes) != routing({e["name"]: e for e in default.routes or []})
+    return not same(routing(current_routes), routing({e["name"]: e for e in default.routes or []}))
 
 
 def _entry_of(wish: FileWish, name: str) -> dict:
@@ -1183,7 +1185,7 @@ def _changed_routes(route_times: dict, current_routes: dict, default: FileWish) 
     out = []
     for entry in default.routes or []:
         record = route_times.get(entry["name"]) or {}
-        if (current_routes.get(entry["name"]) != entry or record.get("entry") != entry
+        if (not same(current_routes.get(entry["name"]), entry) or not same(record.get("entry"), entry)
                 or record.get("written_at") is None):
             out.append(entry["name"])
     return out

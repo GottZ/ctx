@@ -1133,9 +1133,10 @@ def test_red_a_fifo_in_the_member_home_stalls_hermes_and_the_whole_check_names_i
         answered = not checking.is_alive()        # before anything opens the FIFO for writing: that lets a reader go
         hermes.write_report(f"whole-check-stall-{name.replace('/', '_')}", {"hermes_waits": _waits_on(hermes_reading, path)})
         assert answered, "the check waited on the FIFO"
-        assert box["value"].problems == (f"{path} is a FIFO, not a regular file: Hermes opens it when it reads the "
-                                         "profile's home, and a FIFO there stalls that reading, so the profile cannot "
-                                         "be checked; make it a regular file or remove it",), box["value"].problems
+        assert box["value"].problems == (f"{path} is a FIFO, not a regular file: the check takes only regular files there, "
+                                         "as reading anything else can fail or wait without end, and has Hermes read "
+                                         "nothing of the profile's home while it is there, so the profile cannot be "
+                                         "checked; make it a regular file or remove it",), box["value"].problems
     finally:
         deadline = clock.monotonic() + 10
         while (hermes_reading.is_alive() or checking.is_alive()) and clock.monotonic() < deadline:
@@ -1614,7 +1615,10 @@ def test_a_members_turn_has_no_session_search_and_with_one_reads_no_other_profil
 
 def test_the_session_search_of_a_member_profile_that_passes_is_off_across_profiles_as_hermes_reads_it(hermes, tmp_path, monkeypatch):
     """``session_search.allow_cross_profile`` (Hermes main 08aa349033, after 1.1.2) as Hermes' own reader takes it from the member
-    profile's file, beside what the check says to it. On a Hermes without the setting the plugin writes and asks for nothing."""
+    profile's file, beside what the check says to it. On a Hermes without the setting the plugin asks for
+    nothing and writes only over a line it wrote before."""
+    from dsp import hermes_api
+    from dsp.managed import prepare
     from gateway.run import _profile_runtime_scope
     from hermes_cli.config import DEFAULT_CONFIG
     from tools import session_search_tool
@@ -1633,7 +1637,7 @@ def test_the_session_search_of_a_member_profile_that_passes_is_off_across_profil
     if has_it:
         assert key in json.loads(the_operator_names_it())["error"]
     _member_dotenv(w, "SEARCH_ALL=false\n")
-    seen = {}
+    seen, applied = {}, {}
     for name, section in {"false": {key: False}, "true": {key: True}, "no section": None, "an empty one": {}, "null": {key: None},
                           "a text": {key: "false"}, "a number": {key: 0}, "a reference": {key: "${SEARCH_ALL}"}, "a list": {key: []},
                           "a mapping": {key: {"enabled": False}}, "a list for it all": [key], "off for it all": False}.items():
@@ -1642,14 +1646,39 @@ def test_the_session_search_of_a_member_profile_that_passes_is_off_across_profil
             if section is not None:
                 doc["session_search"] = section
         _edit_member_config(w, put)
-        found = {f.path for f in _check(w, unlocked=["session_search", "env:SEARCH_ALL"]).findings}
+        texts = {f.path: f.text for f in _check(w, unlocked=["session_search", "env:SEARCH_ALL"]).findings}
+        found = set(texts)
         assert found <= {"session_search", f"session_search.{key}"}, (name, found)
+        # what the finding says an apply does there is what it does with the file as Hermes' own reader and writer handle it
+        try:
+            made = hermes_api.to_plain(prepare.member("members", home, {}).doc).get("session_search")
+        except ValueError as exc:
+            made = str(exc)
+        text = texts.get(f"session_search.{key}", "")
+        assert ("an apply does not replace it" in text) == (has_it and "refusing to replace it" in str(made)), (name, made, text)
+        assert ("; an apply writes it" in text) == (has_it and bool(found)), (name, made, text)
+        assert ("an apply leaves it as it is" in text) == (not has_it and f"session_search.{key}" in found), (name, made, text)
+        if not isinstance(made, str):
+            assert repr(made) == repr({key: False} if has_it else section), (name, made)
+        kept = prepare.member("members", home, {"scalars": {f"session_search.{key}": {
+            "path": ["session_search", key], "previous": {"present": False}, "created": [], "written": False}}}) \
+            if section is None or isinstance(section, dict) else None                 # an earlier apply wrote the line
+        assert kept is None or hermes_api.to_plain(kept.doc)["session_search"][key] is False, (name, kept)
+        applied[name] = repr(made)
         seen[name] = (not found, session_search_tool._allows_cross_profile(home) if has_it else None)
-    hermes.write_report("session-search-setting", {"has_it": has_it, "passes, hermes lets it": seen})
+    hermes.write_report("session-search-setting", {"has_it": has_it, "passes, hermes lets it": seen, "after an apply": applied})
     passes = {name for name, (ok, _lets) in seen.items() if ok}
     assert passes == ({"false"} if has_it else {"false", "no section", "an empty one"}), seen
     if has_it:
         assert not seen["false"][1] and seen["true"][1] and seen["no section"][1], seen
+    # a switch with an anchor of the operator's comes from Hermes' reader as a switch: an apply leaves it
+    _member_dotenv(w, "")
+    _edit_member_config(w, lambda doc: doc.update(session_search={key: False}))
+    file = home / "config.yaml"
+    file.write_text(file.read_text(encoding="utf-8").replace(f"{key}: false", f"{key}: &off false"), encoding="utf-8")
+    assert f"{key}: &off false" in file.read_text(encoding="utf-8") and _check(w).ok, _check(w).problems
+    ready = prepare.member("members", home, {})
+    assert ready.changes == [] and ready.doc["session_search"][key] is False, ready.changes
 
 
 def _below(where, *homes) -> str:
