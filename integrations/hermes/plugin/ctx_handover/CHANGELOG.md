@@ -9,8 +9,8 @@
   folders of a home.
 - **The plugin also protects what the running Hermes lists as credential folders of a home**, besides its own list. Such
   a folder counts below your home (and below a Hermes home), not anywhere in a path: `~/.codex` stays here when it is on
-  that list, also a project that lies in it, and the `.codex` of a project travels. What stays is named like every other
-  secret. When there is no such list, or an entry is of no use, the plugin's own list holds.
+  that list, also when it is a link and also a project that lies in it, and the `.codex` of a project travels. What stays
+  is named like every other secret. When there is no such list, or an entry is of no use, the plugin's own list holds.
 
 ## 0.1.23
 

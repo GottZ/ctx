@@ -1178,12 +1178,19 @@ class SourceCheckCache:
 
     def _listed_keys(self) -> tuple[tuple[str, ...], ...]:
         """Keys of the folders the running Hermes lists as credential folders (``cfg.credential_dirs``) below ``$HOME``,
-        as given and resolved, without those ``SOURCE_DENY_DIRS`` finds anywhere."""
+        as given and resolved, and of the place a link leads such a folder to: a path of a conversation is known by its
+        realpath only (``collector``). A link to the home or above it does not count. Without the folders that
+        ``SOURCE_DENY_DIRS`` finds anywhere."""
         if self._listed is None:
             cfg = self._cfg
+            ci = cfg.case_insensitive
+            home = Path(self._resolve(cfg.home))
             specs = [spec.split("/") for spec in cfg.credential_dirs if spec not in SOURCE_DENY_DIRS]
-            homes = (Path(os.path.normpath(cfg.home)), Path(self._resolve(cfg.home)))
-            keys = (_root_key(home.joinpath(*spec), cfg.case_insensitive) for home in homes for spec in specs)
+            named = [base.joinpath(*spec) for base in (Path(os.path.normpath(cfg.home)), home) for spec in specs]
+            places = [
+                p for p in (self._resolve(home.joinpath(*spec)) for spec in specs) if not _inside(home, Path(p), ci)
+            ]
+            keys = (_root_key(folder, ci) for folder in (*named, *places))
             self._listed = tuple(dict.fromkeys(k for k in keys if k is not None))
         return self._listed
 

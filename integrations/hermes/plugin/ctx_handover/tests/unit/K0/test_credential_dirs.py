@@ -212,7 +212,31 @@ def test_a_listed_folder_that_is_a_link(lay):
             cfg = PolicyConfig.from_options(
                 wide, case_insensitive=False, target_os="linux", credential_dirs=listed, **kwargs
             )
-            assert policy.check_source_file(named, cfg, explicit=True) == verdict, (home, listed)
+            for path in (named, of_disk):  # by its name, and by where it lies
+                assert policy.check_source_file(path, cfg, explicit=True) == verdict, (home, listed, path)
+    lifted = lay.cfg(credential_dirs=(".codex",), include_secret=[str(lay.home / ".codex" / "config.toml")])
+    assert policy.check_source_file(lay.home / ".codex" / "config.toml", lifted, explicit=True) != SECRET
+
+
+@pytest.mark.parametrize("target", ["", ".."])
+def test_a_listed_folder_that_leads_to_the_home_holds_nothing_else(target, lay):
+    """★ A link of that name to the home, or above it, does not turn everything there into a secret."""
+    os.symlink(lay.home / target, lay.home / ".codex")
+    cfg = lay.cfg(credential_dirs=(".codex",))
+    assert policy.check_source_file(_write(lay.home / "notes" / "a.txt"), cfg, explicit=True) == OK
+    assert lay.in_project(_write(lay.project / "a.txt"), cfg) == OK
+    assert policy.check_source_file(lay.home / ".codex", cfg, explicit=True) == SECRET
+
+
+def test_a_link_in_a_listed_folder_stays_by_its_name(lay):
+    """★ In the spelling of the home the policy has, and in the resolved one, also when the folder is a link itself."""
+    os.symlink(_write(lay.home / "notes" / "a.txt"), _write(lay.home / "store" / "x").parent / "link")
+    os.symlink(lay.home / "store", lay.home / ".codex")
+    other = lay.home.parent / "other-way"
+    os.symlink(lay.home, other)
+    for home, base in ((lay.home, lay.home), (other, other), (other, lay.home)):
+        cfg = lay.cfg(home=home, credential_dirs=(".codex",))
+        assert policy.check_source_file(base / ".codex" / "link", cfg, explicit=True) == SECRET, (home, base)
 
 
 def test_a_listed_folder_folds_case_where_the_file_system_does(lay):
