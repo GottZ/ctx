@@ -2,6 +2,24 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.27
+
+The file system is told to set no room aside in the folder of a second Hermes, so that what is weighed there is what was written,
+where it can be told (XFS). This concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as
+you have not switched it on: for everybody else nothing changes. No setting changed, and what passed under 4.2.26 passes. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again
+until the profile passes, restart the gateway, then apply.
+
+### Fixed
+
+- **A second Hermes is no longer ended for room that XFS set aside behind the end of its new files.** Some file systems set room
+  aside behind the end of a file while it grows (XFS: up to twice as much as was written), and that room was weighed with the folder.
+  So a second Hermes could be ended for a folder larger than `member_folder_mb` allows, or pictures be left out, well before that much
+  was written. The plugin now has the file system set none aside in this folder, where it can be told (XFS). What one may hold did not
+  change: room behind the end of a file still counts where there is some, as in files that were in the folder before this version and
+  still grow, or on a file system that sets room aside and cannot be told. Where it cannot be told, the log of the plugin's
+  process says so once for each start of a second Hermes, and `status` shows it.
+
 ## 4.2.26
 
 An apply writes a switch also where the file holds a number, and what it wrote into a member profile for a newer Hermes stays there

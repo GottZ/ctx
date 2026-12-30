@@ -1513,8 +1513,13 @@ What there is on your machine then:
   take a quarter of the space there is, shared between the member profiles, or what `member_folder_mb` says, and a
   quarter of the files the disk has room for, or `member_folder_files`. It is weighed every few seconds, and at once
   when the disk loses much, so what is written in between comes on top. A deleted file that it has open counts with
-  it. One that has more is ended. The logs take 16 MB for each second Hermes and as much for the plugin's process
-  (`member_log_mb`).
+  it. One that has more is ended. Some file systems set room aside behind the end of a growing file (XFS: up to twice as
+  much as was written). Where the file system can be told not to, as XFS can, the plugin does that for this folder and
+  all that is made in it (an extent size hint of one block), so what is weighed is what was written. Room that is set
+  aside all the same counts for as long as it is taken: behind a file that was there before 4.2.27, or on a file system
+  that cannot be told. Where it cannot be told, the log of the plugin's process says so once for each start of a
+  second Hermes, and `status` shows it. The logs take 16 MB for each second Hermes and as much for the plugin's
+  process (`member_log_mb`).
 - **When the disk runs full.** A start needs 118 MB and room for 5 400 files: that is the most a new folder was seen to
   have (`member_disk_free_mb`, `member_disk_free_files`). With less than that left, every second Hermes is ended and none
   is started. There are also ways to keep a file
