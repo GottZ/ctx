@@ -72,7 +72,7 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `attachments/` and the like of any Hermes home, links followed: it holds the logins of the browser on the profile's Bot
   Desktop; a kanban folder you moved with `HERMES_KANBAN_HOME` or `HERMES_KANBAN_ATTACHMENTS_ROOT` in the gateway's
   environment is not seen, keep the browser's folder out of it yourself), more than one level of
-  subagents (`delegation.max_spawn_depth`) and an infinite number in `delegation`, anything but a switch at
+  subagents (`delegation.max_spawn_depth`) and an infinite number in `delegation`, anything but a switch or an empty value at
   `approvals.ask_in_local_turns.execute_code` and `approvals.ask_in_local_turns.browser_exec` (whether a turn typed into a local
   session of the profile asks for the whole script: `true` and `false` both pass, and so does a profile without them; members'
   turns read neither),

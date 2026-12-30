@@ -8,8 +8,8 @@ The file system is told to set no room aside in the folder of a second Hermes, s
 where it can be told (XFS). This concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as
 you have not switched it on. And the member-profile check knows one more block of settings, `approvals.ask_in_local_turns` of Hermes'
 main branch. It asks for nothing there. No setting of the plugin changed, and what passed under 4.2.26 passes, but for two things an entry of
-`member_profile_keys` could let through: a value in that block that is no switch, and
-something in the place of the block that is no block of settings. As after every update: update the plugin in each profile, run
+`member_profile_keys` could let through: a value in that block that is neither a switch nor empty, and
+something in the place of the block that is neither a block of settings nor `null`. As after every update: update the plugin in each profile, run
 `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
 
 ### Fixed
