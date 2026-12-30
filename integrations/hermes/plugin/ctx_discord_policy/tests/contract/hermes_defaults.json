@@ -1,6 +1,6 @@
 {"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300", "a223631c1d15", "v1.1.0", "ccf7a54a5d31", "ce69b19d5a11", "v1.1.1", "03c5a0cdb689", "v1.1.2", "d59eeca537cb", "be67ceb3adc1", "f1b2c07f9c24"],
  "defaults": {
-  "_config_version": [55, 53, 59, 60, 61, 63, 64],
+  "_config_version": [55, 53, 59, 60, 61, 63, 64, 65],
   "agent.agent_cache.idle_ttl_secs": [3600],
   "agent.agent_cache.max_evictions_per_pass": [16],
   "agent.agent_cache.max_size": [128],
