@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -71,6 +72,11 @@ _HERMES_NAMES = frozenset({"hermes", "hermes.exe"})
 _DETACHED_PROCESS = 0x00000008
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def _number(value: object, *kinds: type) -> int | float | None:
+    """None for what the sidecar never has: somebody has changed it."""
+    return value if type(value) in kinds and (type(value) is int or math.isfinite(value)) else None
 
 
 def job_files(log_dir: Path, job_id: str) -> tuple[Path, Path]:
@@ -176,11 +182,19 @@ class Spawner:
 
     @staticmethod
     def _read_json(path: Path) -> dict | None:
+        """None: there is no sidecar. Empty: there is one, and nobody can read it."""
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
-        return data if isinstance(data, dict) else None
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _pid(meta: dict) -> int | None:
+        """None: the sidecar is damaged. There was a child all the same."""
+        return _number(meta["pid"], int)
 
     # -- spawn ----------------------------------------------------------------------------------------
     def spawn(
@@ -193,13 +207,15 @@ class Spawner:
         verified: bool = True,
         cwd: str | None = None,
     ) -> ContinueResult:
-        """Start the detached continuation child once per job (a repeat returns the recorded child).
+        """Start the detached continuation child once per job (a repeat returns the recorded child). The sidecar is
+        written when a child was started. So one that is there and does not name its child keeps a second one from
+        starting (``ContinueRefused``, reason ``maybe_started``).
 
         ``requested_by`` names the paired device that asked (push ``--continue``); such a request runs only when
         this gateway's ``allow_remote_continue`` (the ``allow_remote`` callable) is on. Raises ``ContinueRefused``
-        (``details.reason`` = ``unverified`` | ``not_allowed`` | ``approvals_off`` | ``approvals_unchecked``; the last
-        two carry ``session_id`` and ``profile`` — what a person needs to start the turn by hand, ``surfaces``
-        builds the command from them) when the turn must not run unattended here,
+        (``details.reason`` = ``unverified`` | ``not_allowed`` | ``approvals_off`` | ``approvals_unchecked`` |
+        ``maybe_started``; the last three carry ``session_id`` and ``profile`` — what a person needs to start the turn
+        by hand, ``surfaces`` builds the command from them) when the turn must not run unattended here,
         ``CapabilityMissing`` without a ``hermes`` executable, ``HandoverError`` for invalid ids or a failed start.
         """
         if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
@@ -234,11 +250,20 @@ class Spawner:
             text = f"[continuation requested by {_clean_peer(requested_by)}] {text}"
         log_path, meta_path = self._paths(job_id)
         with self._lock:
+            self._ensure_log_dir()  # first: in a folder that is shut every sidecar looks like one nobody can read
             recorded = self._read_json(meta_path)
             if recorded and recorded.get("pid"):
-                return ContinueResult(started=True, pid=int(recorded["pid"]), log=str(log_path), via="subprocess")
+                return ContinueResult(started=True, pid=self._pid(recorded), log=str(log_path), via="subprocess")
+            if recorded is not None:
+                raise ContinueRefused(
+                    f"The agent has been started here before, or may have been: {meta_path} cannot be read or does "
+                    "not say so. It is not started a second time. Open the session and look whether it went on; if it "
+                    "did not, send a message.",
+                    reason="maybe_started",
+                    path=str(meta_path),
+                    **way_out,
+                )
             argv = [*self.hermes_argv(), "chat", "--resume", session_id, "--query=" + text]
-            self._ensure_log_dir()
             kwargs: dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
                 "stderr": subprocess.STDOUT,
@@ -321,11 +346,11 @@ class Spawner:
         if not meta or not meta.get("pid"):
             return {"started": False}
         exit_code = meta.get("exit_code")
-        pid = int(meta["pid"])
+        pid = self._pid(meta)
         running: bool | None
         if exit_code is not None:
             running = False
-        elif self._windows:
+        elif self._windows or pid is None:
             running = None
         else:
             try:
@@ -333,7 +358,7 @@ class Spawner:
                 running = True
             except ProcessLookupError:
                 running = False
-            except PermissionError:
+            except (PermissionError, OverflowError):
                 running = None
         if exit_code is None and running is False:
             exit_code = self._trailer_code(log_path)  # the reaping process ended before it recorded the code
@@ -342,8 +367,8 @@ class Spawner:
             "pid": pid,
             "log": str(log_path),
             "running": running,
-            "exit_code": exit_code,
-            "started_at": meta.get("started_at"),
+            "exit_code": _number(exit_code, int),
+            "started_at": _number(meta.get("started_at"), int, float),
         }
 
     @staticmethod

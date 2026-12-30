@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.1.23
+
+- **A damaged number or field in the notes of a handover does not hold it up any more.** When the plugin finds it in
+  the list of what the handover had put into a new folder, that folder stays, or goes back to its place, with everything
+  in it, and the message says that nothing shows any more what was put there. When the plugin finds a damaged field in
+  another note of the staging folder, the handover ends, is marked `needs_attention`, and names the note; for the one
+  about the files it was moving, the message says where the files from before are, too. The undo ended with the error
+  of Python, and when the new folder had left its place by then, it did so at every try. A handover that hangs like that
+  ends at the next try.
+- **The message says where a new folder is that is not at its place** (`.ctxh-…` beside it): when something else holds
+  the end of the handover up, when the handover ends and needs you, and when what was only prepared cannot be deleted.
+  It stayed there without a word. What the message had to say of another new folder that stays is no longer lost when
+  the handover stops after that. When Hermes may not look there, the message names every place where the folder can be,
+  and one that Hermes finds gone at the next try is not named any more. While a handover waits because Hermes may not
+  use a folder, the message can leave out a new folder that could not be put back.
+- **On Windows the plugin asks for a link at every folder on the way when a new folder is taken back**, not only at the
+  last one: before it goes through a folder, and once more before it deletes a file. It can follow a link that is put in
+  place between that question and the step. A `git status` that writes the index anew is no change there either. (None
+  of this has run on Windows. It was tested on Linux with the other separator.)
+- **A project that has an entry of its own named `.ctxh-gone` goes too when nothing in it was changed.** The new folder
+  stayed, and the message called that entry new. The plugin takes a name now that the project does not have.
+- **An empty folder that you make under a hidden name of a new folder while that is taken back stays, and the message
+  names it.** When Hermes was stopped while it took a new folder back, the next try deleted an empty `.ctxh-gone` in
+  that folder, or an empty `.ctxh-….gone` beside its place, also when it was yours. The plugin's own folder for the last
+  look has a mark in its name now that is drawn for every new folder, and an empty folder counts for the new one only
+  when it has its inode and was made when that one was. When Hermes was stopped right after the new folder had got its
+  place, an empty folder with the hidden name is not taken for the project any more either. What lies under `.ctxh-…` is
+  still deleted by its name when the new folder never was at its place, or stays there because it was changed. (For a
+  new folder that 0.1.22 had prepared, and for file systems that do not say when a folder was made, see
+  `docs/limits.md`.)
+- **When the record of a started agent is there and cannot be read, the agent is not started a second time**
+  (`--continue`; the record is empty, damaged or closed to Hermes). The message says so, and how you go on by hand. An
+  empty or damaged record counted as none, and a second agent could start for the same handover.
+- **How often the conversation was summarized travels with the session**, for each part of it, where the Hermes on both
+  machines keeps that number (`compression_count`). When only one of them does, the session travels as before, and the
+  number starts at 0 on the machine that keeps it.
+- `docs/limits.md` says what the plugin cannot tell apart: other permissions of `.git/index` after git has written that
+  file anew.
+
 ## 0.1.22
 
 - **What you put into a new folder of a handover stays when the handover is taken back.** A handover, or a return, can

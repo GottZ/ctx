@@ -15,10 +15,13 @@ import hashlib
 import itertools
 import json
 import os
+import re
+import secrets
 import stat
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Protocol
 
@@ -33,7 +36,12 @@ _LINK = (errno.ENOTDIR, errno.ELOOP)
 _FOLDER = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 _LAST = b".ctxh-gone"
+_MARK = re.compile(r"([0-9a-f]{16})?")  # as it is drawn, or none: a list of 0.1.22
 _JUST_MADE = (-1, -1)
+_OURS = 0o700
+"""The permissions of that folder. Without a mark in its name nothing else tells it from an empty one of somebody's."""
+_HELD = re.compile(r"([0-9a-f]{64}|sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64})?")
+"""What a ``Laid`` says of a file (``_read``); empty: it was written to while it was read."""
 
 Entry = tuple[str, int | None, int, str]
 """``dir``, ``link`` or ``file``, permissions (None: not known), size, and content: sha256, or where a link leads."""
@@ -42,15 +50,32 @@ Seen = dict[bytes, tuple[Stamp, str]]
 """What each file held when it was read, and its stamp then."""
 Listing = Callable[[Path], str]
 """What git has staged in a repository. ``git status`` may write ``.git/index`` anew, and that is no change."""
+Tell = Callable[[str, Path], None]
+"""Gets what the user has to know of a new folder, and where that folder is then."""
 
 
 @dataclass(frozen=True)
 class Laid:
-    """What a handover has put into a new folder: every file, link and folder, by its name below that folder."""
+    """What a handover has put into a new folder: every file, link and folder, by its name below that folder (with ``/``
+    on every system)."""
 
     entries: Mapping[bytes, Entry] = field(default_factory=dict)
     staged: str | None = None
     """A repository's ``Listing``."""
+    mark: str = ""
+    """Drawn when the folder was prepared, for ``last``. Empty: 0.1.22 has prepared it."""
+    which: tuple[int, int] | None = None
+    """The folder itself: its inode, and when it was made (``companions.made``). None: 0.1.22 has prepared it."""
+
+    @cached_property
+    def last(self) -> bytes:
+        """The folder for the last look: a name that nothing of the project has, also not on a disk that takes ``A`` and
+        ``a`` for the same. After a process died it is the same again, and with ``mark`` in it nobody else has made that
+        folder: which one it is could only be written down when it is there, and a process can die in between."""
+        taken = {rel.lower() for rel in self.entries if b"/" not in rel}
+        first = _LAST + b"-" + self.mark.encode("ascii") if self.mark else _LAST
+        names = itertools.chain([first], (first + b"-%d" % n for n in itertools.count(2)))
+        return next(name for name in names if name not in taken)
 
 
 class State(Protocol):
@@ -86,7 +111,7 @@ def lay(
             elif what == "link":
                 content = os.fsdecode(os.readlink(path, dir_fd=at))
             entries[rel] = (what, _mode(st), st.st_size if what == "file" else 0, content)
-    return Laid(entries, staged)
+        return Laid(entries, staged, secrets.token_hex(8), _number(held))  # short: Windows has paths of 260 characters
 
 
 def keep(laid: Laid, record: Path | None) -> Laid | Path:
@@ -108,7 +133,7 @@ def write(record: Path, laid: Laid) -> Path:
 
 
 def read(laid: Laid | Path | None) -> Laid | None:
-    """None: nobody knows."""
+    """None: nobody knows. A list that is damaged says nothing, whatever is wrong in it."""
     if not isinstance(laid, Path):
         return laid
     try:
@@ -129,15 +154,35 @@ def _name(key: str) -> bytes:
 
 
 def _plain(laid: Laid) -> dict:
-    return {"staged": laid.staged, "entries": {_text_of(rel): list(e) for rel, e in laid.entries.items()}}
+    entries = {_text_of(rel): list(e) for rel, e in laid.entries.items()}
+    return {"staged": laid.staged, "mark": laid.mark, "which": laid.which, "entries": entries}
 
 
 def _laid(data: dict) -> Laid:
-    return Laid({_name(key): _entry(*e) for key, e in data["entries"].items()}, data["staged"])
+    """``ValueError`` and the like for anything ``_plain`` does not write."""
+    staged, mark, which = data["staged"], data.get("mark", ""), data.get("which")
+    if not isinstance(staged, str | None):
+        raise ValueError("no hash")
+    if not _MARK.fullmatch(mark) or (which is not None and [type(n) for n in which] != [int, int]):
+        raise ValueError("no folder")
+    entries = {_below(key): _entry(*e) for key, e in data["entries"].items()}
+    return Laid(entries, staged, mark, which and (which[0], which[1]))
+
+
+def _below(key: str) -> bytes:
+    """A name that stays below the folder."""
+    name = _name(key).replace(os.fsencode(os.sep), b"/")  # 0.1.22 wrote it with the one of the system
+    if b"\0" in name or not {b"", b".", b".."}.isdisjoint(name.split(b"/")):
+        raise ValueError("no name")
+    return name
 
 
 def _entry(what: str, mode: int | None, size: int, held: str) -> Entry:
-    return str(what), None if mode is None else int(mode), int(size), str(held)
+    if type(size) is not int or type(mode) not in (int, type(None)) or not isinstance(held, str):
+        raise ValueError("no entry")
+    if what not in ("dir", "link", "file", "other") or (what == "file" and not _HELD.fullmatch(held)):
+        raise ValueError("no entry")
+    return what, mode, size, held
 
 
 def to_dict(laid: Laid | Path | None) -> dict | None:
@@ -175,6 +220,12 @@ class _Open:
 
     def names(self) -> list[bytes]:
         return sorted(map(os.fsencode, os.listdir(self.before or self.at)))
+
+
+def _join(rel: bytes, name: bytes) -> bytes:
+    """The name of what is in the folder ``rel``, with ``/`` also where the system has another separator: every folder
+    on the way is opened, or looked at, by itself (``_Held.folder``)."""
+    return rel + b"/" + name if rel else name
 
 
 def _which(st: os.stat_result) -> tuple[int, int]:
@@ -218,6 +269,8 @@ class _Held:
         way: list[tuple[bytes, int | None, tuple[int, int]]] = [(path, None, self.which)]
         opened: list[int] = []
         at = self.top
+        if at is None and _step(path, None)[1] != self.which:
+            raise NotADirectoryError(errno.ENOTDIR, "another folder by now", os.fsdecode(path))
         try:
             for part in rel.split(b"/") if rel else ():
                 path += os.fsencode(os.sep) + part
@@ -234,6 +287,25 @@ class _Held:
         finally:
             for fd in opened:
                 os.close(fd)
+
+
+def _number(held: _Held) -> tuple[int, int]:
+    """Which folder it is. The inode alone does not say so: that of a folder that is gone can be the next one's."""
+    return held.which[1], companions.made(held.path)
+
+
+def _prepared(held: _Held, laid: Laid) -> bool:
+    """Is it the folder the handover had prepared?"""
+    if laid.which is None:
+        return True
+    (inode, made), (was, made_then) = _number(held), laid.which
+    return inode == was and (made == made_then or 0 in (made, made_then))
+
+
+def _somebodys(held: _Held, laid: Laid) -> bool:
+    """Is it an empty folder that somebody has made? What is in any other says whose it is."""
+    with held.folder(b"") as here:
+        return not here.names() and not _prepared(held, laid)
 
 
 def _kind(st: os.stat_result) -> str:
@@ -263,7 +335,7 @@ def _walk(
         try:
             with held.folder(rel) as here:
                 for name in here.names():
-                    child = os.path.join(rel, name) if rel else name
+                    child = _join(rel, name)
                     try:
                         st = os.lstat(here.before + name, dir_fd=here.at)
                     except FileNotFoundError:
@@ -348,7 +420,7 @@ def _look(held: _Held, laid: Laid, seen: Seen, listing: Listing | None, *, partl
                 same = os.fsdecode(os.readlink(path, dir_fd=at)) == content
             elif what == "file":
                 same = st.st_size == size and _content(path, at, rel, st, seen, since, content) == content
-                if not same and laid.staged and rel == _GIT + b"/index":
+                if not same and laid.staged and rel == _GIT + b"/index":  # git gives it the permissions of its caller
                     index = _content(path, at, rel, st, seen, since)
                     continue
             else:
@@ -416,20 +488,19 @@ def undo(state: State, laid: Laid | None, listing: Listing | None = None) -> str
 
 
 def drop(
-    state: State, laid: Laid | None, listing: Listing | None = None, *, tell: Callable[[str], None] = lambda _: None
+    state: State, laid: Laid | None, listing: Listing | None = None, *, tell: Tell = lambda _, at: None
 ) -> str | None:
     """Delete a folder that has been at its place and is at ``state.partial`` now: what the handover put there, and only
     while there is nothing else in it. Otherwise it goes back to its place, or to a free one beside it. Returns what the
-    user has to know; ``tell`` gets it before the folder moves."""
+    user has to know; ``tell`` gets it before the folder moves, and where the folder is then."""
     partial = state.partial
     if partial is None:
         return None
     told = None
     try:
         begun, whole = companions.there(going(partial)), companions.there(partial)
-    except PermissionError:  # it is there, or it is gone: nobody can look
-        tell(told := _stays(state.dest, {b"": _SHUT}, at=partial))
-        return told
+    except PermissionError:  # nobody can look. ``tell`` does not get it: what a process that died has said is better
+        return aside(state.dest, partial, going(partial), sure=False)
     if begun:  # a process died that had begun with it
         told = _drop(state, going(partial), laid, listing, tell)
     if whole:
@@ -437,9 +508,7 @@ def drop(
     return told
 
 
-def _drop(
-    state: State, folder: Path, laid: Laid | None, listing: Listing | None, tell: Callable[[str], None]
-) -> str | None:
+def _drop(state: State, folder: Path, laid: Laid | None, listing: Listing | None, tell: Tell) -> str | None:
     begun = folder != state.partial
 
     def back(found: Mapping[bytes, str] | None, *, rest: bool = begun) -> str:
@@ -449,6 +518,9 @@ def _drop(
         return back(None, rest=False)
     try:
         with contextlib.closing(_Held(folder)) as held:
+            if _somebodys(held, laid):
+                tell(told := _taken(state.dest, folder, laid), folder)
+                return told
             seen: Seen = {}
             if begun:
                 _all_named_again(held, laid)
@@ -456,8 +528,9 @@ def _drop(
                 return back(found)
             if not begun:
                 with contextlib.suppress(OSError):  # as it is when the folder it lies in may not be changed
-                    os.rename(folder, going(folder))
-                    folder = held.path = going(folder)
+                    if not companions.there(going(folder)):  # a rename takes the place of an empty one
+                        os.rename(folder, going(folder))
+                        folder = held.path = going(folder)
             for _ in range(2):  # what was closed for a moment only
                 if found := _delete(held, laid, seen):
                     return back(found, rest=True)
@@ -474,7 +547,7 @@ def _drop(
     with contextlib.suppress(PermissionError):
         if not companions.there(folder):
             return None
-    tell(told := _left(state.dest, folder))
+    tell(told := _left(state.dest, folder), folder)
     return told
 
 
@@ -514,13 +587,15 @@ def _named_again(name: bytes, here: _Open, last: _Open, rel: bytes) -> None:
 def _all_named_again(held: _Held, laid: Laid) -> None:
     """After a process died in ``_delete``."""
     with contextlib.suppress(OSError):
-        with held.folder(_LAST) as last:
+        with held.folder(laid.last) as last:
             for rel in laid.entries:
                 above, name = os.path.split(rel)
                 with contextlib.suppress(OSError), held.folder(above) as here:
                     _named_again(name, here, last, rel)
         with held.folder(b"") as here:
-            os.rmdir(here.before + _LAST, dir_fd=here.at)
+            st = os.lstat(here.before + laid.last, dir_fd=here.at)
+            if laid.mark or _mode(st) is None or stat.S_IMODE(st.st_mode) & 0o777 == _OURS:
+                os.rmdir(here.before + laid.last, dir_fd=here.at)
 
 
 def _delete(held: _Held, laid: Laid, seen: Seen) -> dict[bytes, str]:
@@ -529,18 +604,19 @@ def _delete(held: _Held, laid: Laid, seen: Seen) -> dict[bytes, str]:
     not let go stays where it is."""
     with contextlib.suppress(OSError), held.folder(b"") as here:
         with contextlib.suppress(FileExistsError):
-            os.mkdir(here.before + _LAST, 0o700, dir_fd=here.at)
+            os.mkdir(here.before + laid.last, _OURS, dir_fd=here.at)
             held.last = _JUST_MADE
-        there = _which(os.lstat(here.before + _LAST, dir_fd=here.at))
+        there = _which(os.lstat(here.before + laid.last, dir_fd=here.at))
         held.last = there if held.last == _JUST_MADE else held.last
         if there != held.last:
-            return {_LAST: _NEW}
+            return {laid.last: _NEW}
         try:
-            with held.folder(_LAST) as last:
+            with held.folder(laid.last) as last:
                 return _delete_all(held, last, laid, seen)
         finally:
             with contextlib.suppress(OSError):
-                os.rmdir(here.before + _LAST, dir_fd=here.at)
+                if _which(os.lstat(here.before + laid.last, dir_fd=here.at)) == there:
+                    os.rmdir(here.before + laid.last, dir_fd=here.at)
     return {}
 
 
@@ -549,8 +625,8 @@ def _delete_all(held: _Held, last: _Open, laid: Laid, seen: Seen) -> dict[bytes,
     for rel in folders:
         with contextlib.suppress(OSError), held.folder(rel, way_open=True) as here:
             for name in here.names():
-                child = os.path.join(rel, name) if rel else name
-                if child == _LAST:
+                child = _join(rel, name)
+                if child == laid.last:
                     continue
                 was = laid.entries.get(child)
                 try:
@@ -577,8 +653,8 @@ def _came(held: _Held, rel: bytes, laid: Laid) -> dict[bytes, str]:
     """What is in a folder that was emptied, and was not put there by the handover."""
     with contextlib.suppress(OSError), held.folder(rel) as here:
         for name in here.names():
-            child = os.path.join(rel, name) if rel else name
-            if child not in laid.entries and child != _LAST:
+            child = _join(rel, name)
+            if child not in laid.entries and child != laid.last:
                 return {child: _NEW}
     return {}
 
@@ -600,14 +676,14 @@ def _go(name: bytes, here: _Open, last: _Open, rel: bytes, was: Entry, seen: tup
     return True
 
 
-def _back(state: State, folder: Path, say: Callable[[Path], str], tell: Callable[[str], None] = lambda _: None) -> str:
+def _back(state: State, folder: Path, say: Callable[[Path], str], tell: Tell = lambda _, at: None) -> str:
     """Put something of somebody's back to the place of the new folder, or to a free one beside it. ``say``: what the
     user is told when it is there."""
     beside = (state.dest.with_name(f"{state.dest.name}-handover-{n}") for n in itertools.count(2))
     for place in itertools.chain([state.dest], [state.fallback] if state.fallback else [], beside):
         if os.path.lexists(place):
             continue
-        tell(told := say(place))
+        tell(told := say(place), place)
         try:
             if companions.is_folder(folder):
                 os.rename(folder, place)
@@ -618,7 +694,7 @@ def _back(state: State, folder: Path, say: Callable[[Path], str], tell: Callable
                 continue
             break  # nothing can be put there now: it stays where it is, and nobody deletes it
         return told
-    tell(told := say(folder))
+    tell(told := say(folder), folder)
     return told
 
 
@@ -631,6 +707,32 @@ def another(dest: Path, at: Path | None = None) -> str:
     do = "(delete it if you do not want it)"
     now = f" (it is {at} now)" if at not in (None, dest) else ""
     return f"{dest} stays{now}: it is not the folder any more that the handover had put there {do}"
+
+
+def _taken(dest: Path, folder: Path, laid: Laid) -> str:
+    """Of an empty folder of somebody's that has a hidden name of the new one, which can still be at its place then."""
+    with contextlib.suppress(OSError), contextlib.closing(_Held(dest)) as held:
+        if _prepared(held, laid):
+            why = f"another one is at {folder}, where the handover would have put it to delete it"
+            return f"the new folder {dest} stays, with everything in it, because {why} (delete those you do not want)"
+    return another(folder)
+
+
+def unknown(dest: Path) -> str:
+    """Of a folder at its place, when nothing shows any more what the handover had put there."""
+    return _stays(dest, None)
+
+
+def aside(dest: Path, *at: Path, waits: bool = False, sure: bool = True) -> str:
+    """Of a folder that is not at its place, and that nobody deletes now. ``waits``: the handover does when it ends.
+    ``sure``: False when nobody can look whether it is there. One that was at its place can have either name then
+    (``going``), and a process that died can have put it back."""
+    here = f"{'is' if sure else 'can still be'} in {' or in '.join(map(str, at))}"
+    if len(at) > 1:
+        here += ", or be back at its place or beside it"
+    if waits:
+        return f"until the handover has ended, what it had prepared for the new folder {dest} {here}"
+    return f"what the handover had prepared for the new folder {dest} {here} (delete it if you do not want it)"
 
 
 def _left(dest: Path, at: Path) -> str:
