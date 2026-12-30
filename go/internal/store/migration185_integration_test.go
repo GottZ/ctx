@@ -199,6 +199,12 @@ func m185SeedRest(t *testing.T, pool *pgxpool.Pool, restKeys []string, wlFrom, w
 // entry there, 52 buffers on top of 36; an ANALYZE of that table there costs
 // it twice. The scan and its reference are read with the statistics of the
 // four tables held (m184HoldStatistics).
+//
+// The writes are held by what makes them dear, not by their buffers: no
+// trigger of the table runs in a lookup, and each table carries the index of
+// its lookup and nothing else that it did not carry before the migration
+// (m184OneIndexMore). Indexes and constraints from before the migration are
+// not judged.
 func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 	ctx := context.Background()
 	schema := m184CostSchema(t, "CTX_M185_COST_SCHEMA", 185)
@@ -219,6 +225,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 	for _, tbl := range tables {
 		m182Exec(t, pool, `VACUUM ANALYZE `+tbl)
 	}
+	before := m184Attached(t, pool, tables)
 	if err := store.RunMigrationsUpTo(ctx, pool, schema); err != nil {
 		t.Fatalf("migrate to %d: %v", schema, err)
 	}
@@ -229,6 +236,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 		{"context_write_log", "api_key_id", "idx_write_log_api_key"},
 		{"context_chat_sessions", "created_by", "idx_chat_sessions_created_by"},
 	}
+	m184OneIndexMore(t, before, m184Attached(t, pool, tables), lookups)
 	holder := testdb.OwnConn(t, pool)
 	cell := 0
 	for _, st := range m184States {
@@ -290,6 +298,9 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 				}
 				if len(s.bad) > 0 {
 					t.Errorf("%s/%s: lookups on %s.%s not served by %s, or by a sequential scan: %v", st.name, mode, l.table, l.col, l.index, s.bad)
+				}
+				if len(s.triggers) > 0 {
+					t.Errorf("%s/%s: the lookups on %s.%s ran triggers of the table, want none: %v calls", st.name, mode, l.table, l.col, s.triggers)
 				}
 				if s.maxScan > byPrimaryKey[l.table] {
 					t.Errorf("%s/%s: a lookup on %s.%s read %d buffers to find the key's row, reading it by primary key costs %d", st.name, mode, l.table, l.col, s.maxScan, byPrimaryKey[l.table])

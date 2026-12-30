@@ -769,6 +769,7 @@ func m184ExplainPool(t *testing.T, dsn, planCacheMode string) (*pgxpool.Pool, *m
 			`SET auto_explain.log_buffers = on`,
 			`SET auto_explain.log_timing = off`,
 			`SET auto_explain.log_nested_statements = on`,
+			`SET auto_explain.log_triggers = on`,
 			`SET auto_explain.log_format = 'json'`,
 			`SET auto_explain.log_level = 'notice'`,
 			`SET plan_cache_mode = ` + planCacheMode,
@@ -797,6 +798,7 @@ type m184LookupStat struct {
 	sumBuffers       int64
 	maxScan          int64 // of the scan that finds the rows alone
 	shapes           map[string]int
+	triggers         map[string]int64 // calls inside the lookups, by trigger name
 	bad              []string
 }
 
@@ -888,6 +890,9 @@ func m184HoldStatistics(t *testing.T, conn *pgx.Conn, tables []string) (release 
 // index node on its index, no sequential scan. maxBuffers is the shared
 // buffers (hit + read) of the whole trigger query with its writes, maxScan
 // those below the query's ModifyTable, the scan without the writes.
+// triggers are the triggers of the table that ran in the lookup: its BEFORE
+// triggers, since the AFTER triggers of a foreign-key query run in the
+// statement that deletes the parent.
 func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup) map[string]*m184LookupStat {
 	t.Helper()
 	rec.mu.Lock()
@@ -895,15 +900,22 @@ func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup) map[strin
 	rec.mu.Unlock()
 	out := map[string]*m184LookupStat{}
 	for _, l := range lookups {
-		out[l.table] = &m184LookupStat{shapes: map[string]int{}}
+		out[l.table] = &m184LookupStat{shapes: map[string]int{}, triggers: map[string]int64{}}
 	}
 	for _, raw := range plans {
 		var p struct {
-			Query string         `json:"Query Text"`
-			Plan  map[string]any `json:"Plan"`
+			Query    string         `json:"Query Text"`
+			Plan     map[string]any `json:"Plan"`
+			Triggers *[]struct {
+				Name  string `json:"Trigger Name"`
+				Calls int64  `json:"Calls"`
+			} `json:"Triggers"`
 		}
 		if err := json.Unmarshal([]byte(raw), &p); err != nil {
 			t.Fatalf("auto_explain json: %v: %s", err, raw)
+		}
+		if p.Triggers == nil {
+			t.Fatalf("auto_explain reports no triggers, not even that none ran: %s", raw)
 		}
 		for _, l := range lookups {
 			if !strings.Contains(p.Query, `"public"."`+l.table+`"`) || !strings.Contains(p.Query, `$1 OPERATOR(pg_catalog.=) "`+l.col+`"`) {
@@ -911,6 +923,9 @@ func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup) map[strin
 			}
 			s := out[l.table]
 			s.n++
+			for _, tr := range *p.Triggers {
+				s.triggers[tr.Name] += tr.Calls
+			}
 			buf := m184Buffers(p.Plan)
 			scan := buf
 			if kids, ok := p.Plan["Plans"].([]any); ok && len(kids) == 1 {
@@ -949,6 +964,39 @@ func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup) map[strin
 		}
 	}
 	return out
+}
+
+// m184Attached is what depends on each table in the catalog, by kind and name:
+// indexes, triggers, constraints, rules, foreign keys that point at it.
+func m184Attached(t *testing.T, pool *pgxpool.Pool, tables []string) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	for _, tbl := range tables {
+		rows, err := pool.Query(context.Background(), `
+			SELECT DISTINCT o.type || ' ' || o.identity
+			  FROM pg_depend d, pg_identify_object(d.classid, d.objid, 0) o
+			 WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::regclass ORDER BY 1`, tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out[tbl], err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil || len(out[tbl]) == 0 {
+			t.Fatalf("nothing depends on %s: %v", tbl, err)
+		}
+	}
+	return out
+}
+
+// m184OneIndexMore checks that each looked-up table carries what it carried
+// before the migration (m184Attached) and the index that serves its lookup,
+// nothing else: every row a lookup writes pays for what the table carries.
+func m184OneIndexMore(t *testing.T, before, now map[string][]string, lookups []m184Lookup) {
+	t.Helper()
+	for _, l := range lookups {
+		added := slices.DeleteFunc(slices.Clone(now[l.table]), func(o string) bool { return slices.Contains(before[l.table], o) })
+		if want := []string{"index public." + l.index}; !slices.Equal(added, want) {
+			t.Errorf("%s carries %v that it did not carry before the migration, want %v alone: every row a lookup on %s writes pays for it", l.table, added, want, l.col)
+		}
+	}
 }
 
 // m184StatsState is a statistics state of the tables under test.
@@ -1089,6 +1137,12 @@ func m184SeedDue(t *testing.T, pool *pgxpool.Pool, keys []string, cell int) {
 // a system catalog it cannot be turned off) that ends inside the first lookup
 // that writes adds 20 buffers to 57. The scan and its reference are read with
 // the statistics of the tables held (m184HoldStatistics).
+//
+// The writes are held by what makes them dear, not by their buffers: no
+// trigger of the table runs in a lookup, and each table carries the index of
+// its lookup and nothing else that it did not carry before the migration
+// (m184OneIndexMore). Indexes and constraints from before the migration are
+// not judged.
 func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 	ctx := context.Background()
 	schema := m184CostSchema(t, "CTX_M184_COST_SCHEMA", 184)
@@ -1110,6 +1164,7 @@ func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 	for _, tbl := range tables {
 		m182Exec(t, pool, `VACUUM ANALYZE `+tbl)
 	}
+	before := m184Attached(t, pool, tables)
 	if err := store.RunMigrationsUpTo(ctx, pool, schema); err != nil {
 		t.Fatalf("migrate to %d: %v", schema, err)
 	}
@@ -1118,6 +1173,7 @@ func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 		{"context_access_tokens", "parent_id", "idx_access_tokens_parent"},
 		{"context_web_sessions", "access_token_id", "idx_web_sessions_access_token"},
 	}
+	m184OneIndexMore(t, before, m184Attached(t, pool, tables), lookups)
 	holder := testdb.OwnConn(t, pool)
 	cell := 0
 	for _, st := range m184States {
@@ -1170,6 +1226,9 @@ func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 				}
 				if len(s.bad) > 0 {
 					t.Errorf("%s/%s: lookups on %s.%s not served by %s, or by a sequential scan: %v", st.name, mode, l.table, l.col, l.index, s.bad)
+				}
+				if len(s.triggers) > 0 {
+					t.Errorf("%s/%s: the lookups on %s.%s ran triggers of the table, want none: %v calls", st.name, mode, l.table, l.col, s.triggers)
 				}
 				if s.maxScan > byPrimaryKey[l.table] {
 					t.Errorf("%s/%s: a lookup on %s.%s read %d buffers to find the token's rows, reading them by primary key costs %d", st.name, mode, l.table, l.col, s.maxScan, byPrimaryKey[l.table])
