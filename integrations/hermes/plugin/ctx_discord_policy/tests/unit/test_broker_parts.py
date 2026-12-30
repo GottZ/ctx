@@ -566,32 +566,62 @@ def test_a_folder_is_weighed_as_the_disk_does(tmp_path):
     assert keeper.weigh([str(tmp_path)], most_entries=10)[1] == 11 and keeper.weigh([str(tmp_path)], 10)[0] < 200_000
 
 
+@pytest.fixture(autouse=True)
+def _nothing_known_of_any_disk(monkeypatch):
+    """As in a process that has just started: what the disk under one test does says nothing about the next one's."""
+    monkeypatch.setattr(keeper, "_STAYS", {})
+
+
 class SetsRoomAside:
     """A file system that has twice as much as was written ready behind the end of each file, but in folders where it was
-    told to give out one block at a time. As XFS, which the disk under a test seldom is."""
+    told to give out one block at a time. As XFS, which the disk under a test seldom is.
 
-    def __init__(self, monkeypatch, folder) -> None:
-        self.told, self.asked, self.block = set(), 0, os.statvfs(folder).f_bsize
+    ``others``: folders on the way down that belong to another file system, and what that does: ``refuses`` (as most), or
+    ``ignores``, which is to take the call and leave the folder as it was (as ext4). ``trouble``: folders with an error of
+    their own, or 0: somebody takes it back at once."""
+
+    def __init__(self, monkeypatch, folder, does="stays", others=(), trouble=None) -> None:
+        self.size, self.asked, self.written, self.block = {}, 0, [], os.statvfs(folder).f_bsize
+        self.does, self.others, self.trouble = does, dict(others), trouble or {}
+        self._fstat = os.fstat
         monkeypatch.setattr(keeper.fcntl, "ioctl", self.ioctl)
         monkeypatch.setattr(keeper, "_looked_at", self.look)
+        monkeypatch.setattr(keeper.os, "fstat", lambda fd: self.on_its_disk(self._fstat(fd), os.readlink(f"/proc/self/fd/{fd}")))
+
+    @property
+    def told(self) -> set:
+        return {folder for folder, size in self.size.items() if size == self.block}
+
+    def on_its_disk(self, info, place):
+        """The number of each disk is made up."""
+        there = next((n for n, other in enumerate(self.others, 1) if f"{place}/".startswith(f"{other}/")), 0)
+        return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_blocks=info.st_blocks, st_ino=info.st_ino,
+                               st_dev=1000 + there)
 
     def ioctl(self, fd, call, said) -> None:
         self.asked += 1
-        folder = os.fstat(fd).st_ino
+        folder, place = self._fstat(fd).st_ino, os.readlink(f"/proc/self/fd/{fd}")
+        does = next((does for other, does in self.others.items() if f"{place}/".startswith(f"{other}/")), self.does)
+        if does == "refuses":
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
         if call == 0x801C581F:                          # what is set there
-            told = folder in self.told
-            struct.pack_into("=5I", said, 0, 0x1080 if told else 0x80, self.block if told else 0, 0, 7, 0)
+            size = self.size.get(folder, 0)
+            struct.pack_into("=5I", said, 0, 0x1080 if size else 0x80, size, 0, 7, 0)
         elif call == 0x401C5820:                        # one flag more, one block, and the rest as it was
             assert struct.unpack("=5I8x", said) == (0x1080, self.block, 0, 7, 0)
-            self.told.add(folder)
+            if self.trouble.get(place):
+                raise OSError(self.trouble[place], os.strerror(self.trouble[place]))
+            self.written.append(folder)
+            if does == "stays" and place not in self.trouble:
+                self.size[folder] = self.block
         else:
             raise OSError(errno.ENOTTY, "no such call")
 
     def look(self, entry, _place):
-        info = entry.stat(follow_symlinks=False)
-        ahead = stat.S_ISREG(info.st_mode) and os.stat(os.path.dirname(entry.path)).st_ino not in self.told
-        return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
-                               st_blocks=info.st_blocks + (2 * info.st_size // 512 if ahead else 0))
+        info = self.on_its_disk(entry.stat(follow_symlinks=False), entry.path)
+        if stat.S_ISREG(info.st_mode) and os.stat(os.path.dirname(entry.path)).st_ino not in self.told:
+            info.st_blocks += 2 * info.st_size // 512
+        return info
 
 
 @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
@@ -614,28 +644,158 @@ def test_a_disk_is_told_once_and_never_of_what_lies_elsewhere(tmp_path, monkeypa
     (own / "in").mkdir(parents=True)
     (others / "in").mkdir(parents=True)
     keeper.weigh([str(own)])
-    assert disk.told == {own.stat().st_ino, (own / "in").stat().st_ino} and disk.asked == 4
+    assert disk.told == {own.stat().st_ino, (own / "in").stat().st_ino} == set(disk.written) and len(disk.written) == 2
+    assert disk.asked == 6                              # each: what there is, the call, and whether it stayed
     keeper.weigh([str(own)])
-    assert disk.asked == 6                              # it is only asked whether that still holds
+    assert disk.asked == 8 and len(disk.written) == 2   # it is only asked whether that still holds
     (own / "link").symlink_to(others)                   # in the place of a folder, right after that was looked at
     assert keeper.only_as_written(str(own / "link"), str(own)) and keeper.only_as_written(str(own / "link" / "in"), str(own))
     assert not disk.told & {others.stat().st_ino, (others / "in").stat().st_ino}
 
 
 @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
-def test_a_disk_that_cannot_be_told_is_weighed_as_it_is(tmp_path, monkeypatch):
+@pytest.mark.parametrize("says", ["ENOTTY", "EOPNOTSUPP", "EINVAL", "ENOSYS"])
+def test_a_disk_that_cannot_be_told_is_weighed_as_it_is(tmp_path, monkeypatch, says):
     """Most: they set nothing aside. Each is asked once for all that is weighed, not for every folder."""
     asked = []
 
     def cannot(fd, call, said):
         asked.append(call)
-        raise OSError(errno.ENOTTY, "Inappropriate ioctl for device")
+        raise OSError(getattr(errno, says), "Inappropriate ioctl for device")
 
     (tmp_path / "a" / "b" / "c").mkdir(parents=True)
     (tmp_path / "a" / "b" / "file").write_bytes(b"x" * 100_000)
     monkeypatch.setattr(keeper.fcntl, "ioctl", cannot)
     size, count = keeper.weigh([str(tmp_path)])
     assert 100_000 <= size < 200_000 and count == 4 and len(asked) == 1
+    assert keeper.weigh([str(tmp_path)]) == (size, count) and len(asked) == 1
+    assert not keeper.only_as_written(str(tmp_path / "a"), str(tmp_path)) and len(asked) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+def test_a_disk_that_takes_the_call_and_does_nothing_is_written_to_once(tmp_path, monkeypatch):
+    """As ext4: each call that it takes is a write to the folder, and the folder is weighed every few seconds."""
+    for name in "abc":
+        (tmp_path / name / "in").mkdir(parents=True)
+    (tmp_path / "a" / "file").write_bytes(b"x" * 100_000)
+    disk = SetsRoomAside(monkeypatch, tmp_path, does="ignores")
+    weighs = keeper.weigh([str(tmp_path)])
+    assert disk.written == [tmp_path.stat().st_ino] and disk.asked == 3 and weighs[0] >= 300_000 and weighs[1] == 7
+    looked_at, tell = [], keeper.only_as_written
+    monkeypatch.setattr(keeper, "only_as_written", lambda folder, place: looked_at.append(folder) or tell(folder, place))
+    assert keeper.weigh([str(tmp_path)]) == weighs and len(disk.written) == 1 and disk.asked == 3
+    assert looked_at == [str(tmp_path)]                 # the others are not even opened for that
+    assert not tell(str(tmp_path / "a"), str(tmp_path)) and disk.asked == 3
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+@pytest.mark.parametrize("does, asked", [("refuses", 1), ("ignores", 3)])
+def test_what_one_disk_does_says_nothing_about_another(tmp_path, monkeypatch, does, asked):
+    """Neither of the two: the folder that is weighed, and one in it on another disk."""
+    (tmp_path / "other" / "in").mkdir(parents=True)
+    (tmp_path / "own" / "in").mkdir(parents=True)
+    own = {tmp_path.stat().st_ino, (tmp_path / "own").stat().st_ino, (tmp_path / "own" / "in").stat().st_ino}
+    disk = SetsRoomAside(monkeypatch, tmp_path, others={str(tmp_path / "other"): does})
+    keeper.weigh([str(tmp_path)])
+    assert disk.told == own and len(disk.written) == 3 + (does == "ignores") and disk.asked == 9 + asked
+    keeper.weigh([str(tmp_path)])
+    assert len(disk.written) == 3 + (does == "ignores") and disk.asked == 9 + asked + 3
+    monkeypatch.setattr(keeper, "_STAYS", {})           # the other way round
+    disk = SetsRoomAside(monkeypatch, tmp_path, does=does, others={str(tmp_path / "own"): "stays"})
+    keeper.weigh([str(tmp_path)])
+    assert disk.told == own - {tmp_path.stat().st_ino} and disk.asked == asked + 6
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+@pytest.mark.parametrize("which,trouble", [("", errno.EPERM), ("", errno.ENOSPC), ("a", errno.EPERM), ("a", errno.ENOSPC),
+                                           ("a", errno.EINVAL), ("a", 0), ("a/in", errno.EPERM)])
+def test_a_folder_with_a_trouble_of_its_own_leaves_the_others_out_of_it(tmp_path, monkeypatch, which, trouble):
+    """It is another user's, say. The next time it is asked again: a disk that was full may have room by then. (``EINVAL``
+    from the first folder there is would count for all of them.)"""
+    for name in "abc":
+        (tmp_path / name / "in").mkdir(parents=True)
+    disk = SetsRoomAside(monkeypatch, tmp_path, trouble={str(tmp_path / which): trouble})
+    keeper.weigh([str(tmp_path)])
+    every = {folder.stat().st_ino for folder in (tmp_path, *tmp_path.rglob("*"))}
+    assert disk.told == every - {(tmp_path / which).stat().st_ino}
+    assert not keeper.only_as_written(str(tmp_path / which), str(tmp_path))
+    disk.trouble.clear()
+    keeper.weigh([str(tmp_path)])
+    assert disk.told == every
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+def test_a_size_somebody_else_set_is_taken_back(tmp_path, monkeypatch):
+    """That a folder was told once is not enough: it is asked each time it is weighed."""
+    (tmp_path / "in").mkdir()
+    disk = SetsRoomAside(monkeypatch, tmp_path)
+    keeper.weigh([str(tmp_path)])
+    inside = (tmp_path / "in").stat().st_ino
+    disk.size[inside] = 1 << 30
+    keeper.weigh([str(tmp_path)])
+    assert disk.size[inside] == disk.block and disk.written[2:] == [inside]
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+def test_a_folder_that_was_weighed_is_not_written_to_again(tmp_path):
+    """On the disk there is, whatever that does. Where it does not hold, one folder is tried and no other."""
+    folders = [tmp_path, *(tmp_path / str(n) for n in range(300))]
+    for folder in folders[1:]:
+        folder.mkdir()
+
+    def written_to() -> int:
+        before = [folder.stat().st_ctime_ns for folder in folders]
+        time.sleep(0.05)                                # more than the clock of a disk takes from one time to the next
+        keeper.weigh([str(tmp_path)])
+        return sum(folder.stat().st_ctime_ns != was for folder, was in zip(folders, before))
+
+    first = written_to()
+    assert first <= (len(folders) if keeper.only_as_written(str(tmp_path), str(tmp_path)) else 1)
+    assert written_to() == 0 == written_to()
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+@pytest.mark.parametrize("does, posix", [("stays", True), ("refuses", True), ("ignores", True), ("refuses", False)])
+def test_the_keeper_says_once_where_the_disk_cannot_be_told(tmp_path, monkeypatch, does, posix):
+    """However often it weighs. Nothing of the folder for sockets, in which no file grows, and nothing where only the
+    length of a file is weighed, which no room behind it adds to (Windows)."""
+    monkeypatch.setattr(keeper, "POSIX", posix)
+    (tmp_path / "run").mkdir()
+    (tmp_path / "sockets").mkdir()
+    SetsRoomAside(monkeypatch, tmp_path, does=does)
+    run, weighed, weigh = str(tmp_path / "run"), [], keeper.weigh
+    watcher, said, watch = _watched(monkeypatch, "watch_folder", {"places": [run], "way": [], "open_files": 9}, WEIGH=0,
+                                    weigh=lambda places, *most: weighed.extend(places) or weigh(places, *most))
+    watcher.sockets, watcher.disk = str(tmp_path / "sockets"), keeper.Room((1 << 30, 1000), (None, None, None), (0, 0), LEAST_FREE)
+    monkeypatch.setattr(keeper, "unnamed", lambda: weighed.count(run) > 2 and watcher.gone.set() or 0)
+    watch()
+    assert weighed.count(run) == 3 <= weighed.count(watcher.sockets)
+    assert said == ([{"not_told": run}] if does != "stays" and posix else [])
+
+
+def test_what_the_keeper_says_of_the_disk_is_logged_and_in_the_state(tmp_path, caplog):
+    """``status`` reads that from there (``limits``) and weighs nothing itself."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    second._after, seen = lambda life, outside: None, []
+    lines = [json.dumps(word).encode() + b"\n" for word in ({"limits": {"confined": 1}}, {"not_told": "/f/run"}, {"exit": 0})] + [b""]
+
+    async def said():
+        return lines.pop(0)
+
+    async def nothing():
+        return 0
+
+    async def lives():
+        life = SimpleNamespace(limits={}, ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=0, full=False,
+                               close=nothing, process=SimpleNamespace(stdout=SimpleNamespace(readline=said), wait=nothing, pid=0))
+        life.killed = lambda: second_hermes.Life.killed(life)
+        second.changed = lambda: seen.append(dict(life.limits))
+        await second._listen(life)
+
+    with caplog.at_level("INFO"):
+        asyncio.run(lives())
+    assert seen[:2] == [{"confined": 1}, {"confined": 1, "not_told": "/f/run"}]
+    assert [r.getMessage() for r in caplog.records if "/f/run" in r.getMessage()] == [f"m: {second_hermes.NOT_TOLD} (/f/run)"]
 
 
 @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")

@@ -991,6 +991,26 @@ def test_status_names_what_is_held_and_too_little_room(world, monkeypatch):
     assert needs.lines(world.root, world.pid) == []
 
 
+def test_status_says_where_the_disk_cannot_be_told(world, monkeypatch):
+    """As its keeper said it. Nothing is weighed or asked for that, and nothing is there without a second Hermes."""
+    from dsp.broker import keeper, second_hermes
+
+    applied(world)
+    for name in ("weigh", "only_as_written"):
+        monkeypatch.setattr(keeper, name, lambda *_: pytest.fail("status looks at no folder"))
+    folder = profiles.broker_folder(world.root)
+    folder.mkdir(parents=True)
+    said = {}
+    for limits in ({"not_told": "/f/run"}, {"first_out_of_memory": True}, None):
+        (folder / "broker.json").write_text(json.dumps({"pid": os.getpid(), "gateway_pid": world.pid, "members": {"members": {
+            "state": "up", "folder": "/f/run", "starts": 1, "confined": True, "limits": limits}}}), encoding="utf-8")
+        said[str(limits)] = needs.lines(world.root, world.pid)
+    told, *others = said.values()
+    assert told[-1] == f"    {second_hermes.NOT_TOLD}" and others == [told[:-1]] * 2
+    settle(world, None)
+    assert needs.lines(world.root, world.pid) == []
+
+
 def test_what_helps_is_told_whole(world):
     """It is the last sentence of a reason."""
     reason = ("its folder has grown too large: 5120 MB, and it may have 4096. No other one is begun beside it: that is not "
