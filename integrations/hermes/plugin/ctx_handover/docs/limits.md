@@ -120,13 +120,16 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   last commit travels and your changes stay. A folder in `~/.codex` that is a link (`~/.codex/skills/x`) says nothing
   about the project it leads to; a file in there that is one counts. And a link has to be seen: the check reads at most
   4096 entries of the top of your home, `~/.config` and the credential folders of your home and of every Hermes profile
-  together, eight levels deep, and only folders Hermes may read (see **Unredacted**). When one of these folders is a link
-  to your home or to a folder above it, what the check reads there counts toward the 4096, too. When 4096 entries are
-  not enough for all of these places, a file with a second name (hard link) that the check cannot compare stays here and
-  is named, unless git tracks it. What a link it did not come to leads to counts by its own name and content, and so
-  does a file in such a home that it did not come to. When you have such a link, let git ignore the file, or hand the
-  session over with `--no-workspace`. Ignoring does not take back what git has stored: drop the stash entry
-  (`git stash drop`) or unstage the file (`git rm --cached <path>`) first.
+  together, eight levels deep, and only folders Hermes may read (see **Unredacted**). When one of these folders is a
+  link to your home or to a folder above it, what the check reads there counts toward the 4096, too, once for each such
+  link. When 4096 entries are not enough for all of these places, a file with a second name (hard link) that the check
+  cannot compare stays here and is named, unless git tracks it. The folders that links in your home's credential folders
+  lead to, those that only the running Hermes lists, and a home that one of those is a link to share 4096 more; no file
+  stays here because these were not enough. What the check did not come to counts by its own name, place and content:
+  what a link leads to (the plugin does not ask about a project there), a file in such a home, and a changed file that
+  git tracks and that has a second name. When you have such a link, let git ignore the file, or hand the session over
+  with `--no-workspace`. Ignoring does not take back what git has stored: drop the stash entry (`git stash drop`) or
+  unstage the file (`git rm --cached <path>`) first.
 - **A pairing code is all a pairing needs.** Redeeming a code does not prove that the device holds the private key of
   the public key it registers: whoever has a valid, unused pairing code can pair a public key that is not theirs
   (public keys are no secret — every bundle names its exporter's). That pairing gets no access, because every later
