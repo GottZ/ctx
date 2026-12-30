@@ -201,8 +201,11 @@ def test_one_that_is_full_is_started_anew(turns):
     """All of its memory is taken, twice. The message that finds that out gets an honest word, and at once, and it is not a picture
     that is to blame. One that has room again once that message is gone goes on; where that is too little for the next one, that
     gets an honest word as well, and then it ends, by itself or, where it cannot even do that, by its broker at the time limit. So
-    the one after that is answered whatever came before."""
+    the one after that is answered whatever came before. And however each of them ended, by its own exit, by one of a library that
+    got no memory or by the broker, it is counted as one that ended for want of memory; where one is not, this says how it did."""
     said = [turn for turn in turns if turn["scenario"] == FULL]
+    ends = said[-1]["ends"]
+    print(*ends, sep="\n")                              # to be read wherever this fails
     assert len(said) == 8
     for before, during, after, later in (said[:4], said[4:]):
         assert before["said"].startswith("heard") and before["state"] == "up"
@@ -213,7 +216,9 @@ def test_one_that_is_full_is_started_anew(turns):
         assert later["said"].startswith("heard") and later["state"] == "up", (during, after, later)
         assert LEFT_OUT not in later["said"]
     assert said[-1]["starts"] > said[0]["starts"]
-    assert turns[0]["ran_out"] == said[0]["ran_out"] == 0 and said[-1]["ran_out"] == said[-1]["starts"] - said[0]["starts"], said
+    counted, ended = said[-1]["ran_out"], said[-1]["starts"] - said[0]["starts"]
+    assert turns[0]["ran_out"] == said[0]["ran_out"] == 0
+    assert counted == ended == len(ends), f"{counted} of {ended} were counted, and they ended like this:\n" + "\n".join(ends)
 
 
 def test_hermes_own_function_around_the_plugins_holds_no_request(source, tmp_path):

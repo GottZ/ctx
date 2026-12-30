@@ -1594,9 +1594,13 @@ What there is on your machine then:
   first. One that has used up what it may have itself, so that it can start no thread or hold no message any more, ends once no
   other answer is being worked on in it: whoever still waits for one is asked to try again, and the next one is started. One that has
   so little left that it cannot even do that may stand still, also for everybody else in it, until the plugin's process ends it
-  (`member_silence_seconds`). The log of that process says so in both cases, and `out_of_memory` in its `broker.json` counts both: how
-  many ended themselves for want of memory, and how many were ended, for their silence or for an answer that did not stop, after
-  they had had less left than a message takes. (The second is counted on Linux only.) What a request leaves in memory is taken away after it, so many pictures alone
+  (`member_silence_seconds`). And one can break off where it gets no memory, in whatever way: with an error, or by a signal. The log
+  of that process says which it was, and `out_of_memory` in its `broker.json` counts them all: how many ended themselves for want of
+  memory; how many were ended, for their silence or for an answer that did not stop, after they had had less left than a message takes;
+  how many broke off within 10 seconds (`member_end_seconds`) after that; and how many the system ended because the machine or the
+  container had no memory left. One that somebody else ends is not counted. (All but the first are counted on Linux only, the last
+  where the system keeps such a count: cgroup v2. How much one has left is looked at ten times a second: one that is full and gone
+  between two looks is not counted, and the log says how it ended.) What a request leaves in memory is taken away after it, so many pictures alone
   do not bring that about.
   One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are

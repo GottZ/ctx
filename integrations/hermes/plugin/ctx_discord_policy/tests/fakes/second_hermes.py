@@ -7,13 +7,14 @@ nothing from then on, ``SPIN`` the same while using a processor, ``SLOW <s>`` ta
 ``LATE`` ends two seconds after it was stopped and uses a processor until then, ``WORK <s>`` uses one for that long and does not
 stop, ``DIE`` ends the process, ``LEAVE``
 starts a process in a session of its own, ``HOP <n>`` so many that start another and end, over and over (each writes a
-byte into ``hops``), ``PRINT <n>`` prints and ``FILL <n>`` keeps so many MiB, ``CROWD <n>`` starts so many processes, ``OPEN <n>`` opens so many ports, ``STUFF``
+byte into ``hops``), ``BREAK <how> <when>`` ends the process in the way of one that gets no memory (:func:`break_off`), ``PRINT <n>`` prints and ``FILL <n>`` keeps so many MiB, ``CROWD <n>`` starts so many processes, ``OPEN <n>`` opens so many ports, ``STUFF``
 puts a file and 1100 folders into the folder for sockets and closes one, ``DO <code>`` runs that Python in a process of
 its own (what somebody who got that far could do) and goes on when it has printed a line, ``FAIL`` fails. A file ``start`` in its home says how it starts: ``stuck``,
 ``slow <s>``, ``exit``, or ``port`` (another process answers there, and writes down whether it was shown a key). A file
 ``trouble`` holds the end of a path: the next question for it is answered with HTTP 500, once."""
 
 import json
+import mmap
 import os
 import re
 import signal
@@ -72,6 +73,8 @@ def work(run_id):
         busy(int(text.split()[1]))
     elif text == "DIE":
         os._exit(3)
+    elif text.startswith("BREAK "):
+        break_off(*text.split()[1:])
     elif text == "FAIL":
         status = "failed"
     elif text == "LEAVE":
@@ -186,6 +189,29 @@ class Api(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802 -- http.server's name
         self.handle_one(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}"))
+
+
+def break_off(how, when):
+    """``how``: ``abort``, as a library does that gets no memory; ``crash``, as where a stack cannot grow; ``error``, as with one that
+    nobody caught; ``wait`` for somebody else. ``when``: it is ``full`` by then, ``was`` so a while ago, or was ``never``."""
+    if when != "never":
+        full, kept, size = HOME / "full", [], 1 << 30
+        while size >= 1 << 22:                          # less than a message takes, and enough for the few lines here
+            try:
+                kept.append(mmap.mmap(-1, size))
+            except (OSError, MemoryError):
+                size //= 2
+        full.touch()
+        time.sleep(0.5)
+        if when == "was":
+            for each in kept:
+                each.close()
+            time.sleep(2)
+    if how == "wait":
+        time.sleep(3600)
+    elif how == "error":
+        os._exit(1)
+    os.kill(os.getpid(), signal.SIGABRT if how == "abort" else signal.SIGSEGV)
 
 
 def busy(seconds):
