@@ -1564,8 +1564,12 @@ What there is on your machine then:
   With `member_new_folders` the plugin does the last of these by itself, for as many folders as you say (one that you
   remove counts no more): where the folder grew too large, and where three in a row answered nobody
   (`member_lives_before_new_folder`). In the second case the new folder is on trial: if it does no better, the old one comes
-  back. An end counts only where nothing outside of the folder is seen to be the reason: not where a signal, one of the
-  plugin's own limits, a full disk, the number of processes, the processor or its port is seen to have had a part in it.
+  back. An end counts only where nothing outside of the folder is seen to be the reason. One that breaks off by itself
+  counts, with an error or by a signal of its own (SIGABRT, SIGSEGV), also where its memory (`member_memory_mb`) was
+  full; so does one that is ended because it stands still. One does not count that somebody else kills (SIGKILL), or the
+  system where no memory is left; one that ends itself because its memory is used up; one that is ended because it has
+  more processes or open files than it may; and one where a full disk, the number of processes that can be started, the
+  processor or its port is seen to have had a part in it.
   What is not seen can still cost a profile its conversations then, and another member profile can be behind it: it can
   fill a disk with little room for moments that fall between two looks. The old conversations are in `set-aside`. Each
   new folder can grow as large as the limit says, so each takes more of the disk; where that has less than twice what a
