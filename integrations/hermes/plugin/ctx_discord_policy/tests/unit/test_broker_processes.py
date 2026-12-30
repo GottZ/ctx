@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -1027,8 +1028,10 @@ def _port_of(pid: int) -> int:
 def test_what_others_do_costs_no_conversation(make, disk, left):
     """Another program, or another member profile, fills the disk or opens connections to it, while somebody waits for an
     answer, again and again. The answer is lost, the conversation is not: nobody takes it for a fault of the folder."""
+    # The stand-in has a thread for each call, and one can take 72 MiB of addresses: how many of them do depends on how many processors
+    # the machine has. So its memory is no limit here, but more than there are addresses, and it is ended for its open files.
     world = make({"member_folder_mb": 256, "member_open_files": 256, "member_turn_seconds": 60,
-                  "member_memory_mb": 8192})            # the stand-in has a thread for each call
+                  "member_memory_mb": sys.maxsize >> 20})
     world.broker.start()
     first = world.until("up", 20)["pid"]
     assert world.ask("one")["text"] == "heard 1"
@@ -1052,6 +1055,7 @@ def test_what_others_do_costs_no_conversation(make, disk, left):
     assert world.ask("two")["text"] == "heard 2", world.log()
     assert "new folder" not in (log := (world.folder / "broker.log").read_text()) and world.aside() == []
     assert log.count("ending process") == 3 and log.count("nearly full: it has 100 MiB left") >= 3 * (left == 100)
+    assert len(re.findall(r"ending process \d+: it had more than the 256 open files it may", log)) == 3 * (left == 0)
 
 
 @pytest.mark.parametrize("then", ["room", "less in it"])
