@@ -2,6 +2,27 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.28
+
+`out_of_memory` in the state of the plugin's process also counts a second Hermes that ended for want of memory and did not say so
+itself. This concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as you have not switched
+it on. No setting of the plugin changed, what passed under 4.2.27 passes, and members read the same. As after every update: update the
+plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
+restart the gateway, then apply.
+
+### Fixed
+
+- **`out_of_memory` in `broker.json` also counts a second Hermes that broke off with its memory full**, by an error or by a signal, as a
+  program does that gets no memory where it needs some, and one that the system ended because the machine or the container had no
+  memory left. The log of the plugin's process says which it was, with the exit, and so does the state until the next one is up. What
+  counts is how much memory the process had left in the last 10 seconds (`member_end_seconds`) before it ended, which is looked at ten
+  times a second, not the exit alone: one that breaks off with room left, and had it for that long, is not counted, nor is one that
+  somebody else kills. On Linux; the system's own ends where it keeps a count of them (cgroup v2). The README says what the number does
+  not tell apart, and that it and the log can be wrong about an end where what they go by cannot be read at a moment or the system's
+  count begins again ("Memory, processes, processor").
+- It is a number and a word in the log and nothing more: for `member_new_folders` one that breaks off with its memory full counts
+  like one that breaks off for another reason.
+
 ## 4.2.27
 
 The file system is told to set no room aside in the folder of a second Hermes, so that what is weighed there is what was written,

@@ -498,9 +498,8 @@ def test_the_broker_knows_what_that_exit_means(tmp_path):
     second.starts, second.ran_out = 3, 1
     second._after = lambda life, outside: after.append((life.why, outside))
     for code in (second_hermes.NO_MEMORY, 1):
-        life = SimpleNamespace(ended=SimpleNamespace(is_set=lambda: False, set=lambda: None), exit=code, why="", watch=None)
-        life.killed = lambda life=life: second_hermes.Life.killed(life)
-        second.life = life
+        second.life = life = second_hermes.Life(second.member, second.settings, 0, None, 0)
+        life.exit = code
         second._ended_by_itself(life)
     assert after == [("it had used up the memory it may have (member_memory_mb), 1 of 3 did", True),
                      ("it ended by itself (exit 1)", False)]
@@ -508,7 +507,7 @@ def test_the_broker_knows_what_that_exit_means(tmp_path):
 
 @pytest.mark.parametrize("ended", [False, True])
 def test_each_end_for_want_of_memory_is_counted_once(tmp_path, ended):
-    """Also of one that the broker was ending just then, for something else."""
+    """Also of one that the broker was ending just then, for something else: where it says so itself, and not because it was full."""
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
     second._after = lambda life, outside: None
 
@@ -520,11 +519,11 @@ def test_each_end_for_want_of_memory_is_counted_once(tmp_path, ended):
 
         async def nothing():
             return 0
-        life = SimpleNamespace(ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=0, full=False, close=nothing,
-                               process=SimpleNamespace(stdout=SimpleNamespace(readline=line), wait=nothing, pid=0))
-        life.killed = lambda: second_hermes.Life.killed(life)
+        life = second_hermes.Life(second.member, second.settings, 0,
+                                  SimpleNamespace(stdout=SimpleNamespace(readline=line), wait=nothing, pid=0), 0)
         if ended:
             life.ended.set()
+            life._full_at = time.monotonic()
         await second._listen(life)
     for code in (second_hermes.NO_MEMORY, 1, second_hermes.NO_MEMORY):
         asyncio.run(lives(code))
@@ -558,10 +557,9 @@ def test_one_that_is_ended_for_its_silence_with_its_memory_full_is_counted_as_we
 
         async def nothing():
             return 0
-        life = SimpleNamespace(ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=os.getpid(), full=False,
-                               limits={} if left is None else {"memory_bytes": of_this_process() + left}, close=nothing,
-                               process=SimpleNamespace(stdout=SimpleNamespace(readline=line), stdin=SimpleNamespace(write=written.append),
-                                                       wait=nothing, pid=0))
+        life = second_hermes.Life(second.member, second.settings, 0, SimpleNamespace(
+            stdout=SimpleNamespace(readline=line), stdin=SimpleNamespace(write=written.append), wait=nothing, pid=0), os.getpid())
+        life.limits = {} if left is None else {"memory_bytes": of_this_process() + left}
         listens = asyncio.ensure_future(second._listen(life))
         second.end(life, "it neither answered nor worked for 30 s", **{"hard": True, **how})
         second.end(life, "again", hard=True)            # said once is enough
@@ -571,3 +569,83 @@ def test_one_that_is_ended_for_its_silence_with_its_memory_full_is_counted_as_we
     why = asyncio.run(lives())
     assert second.ran_out == counts and why.startswith("it neither answered nor worked for 30 s") and len(written) == 1
     assert ("member_memory_mb" in why) is counts
+
+
+def test_the_kernel_says_how_many_it_ended_for_want_of_memory(tmp_path):
+    """Of the container or service this process is in, or the first one around it that has such a count."""
+    (tmp_path / "mine").write_text("12:cpu:/x\n0::/a.slice/b.service\n")
+    here = tmp_path / "groups" / "a.slice" / "b.service"
+    here.mkdir(parents=True)
+
+    def kills():
+        return second_hermes.kills_for_memory(second_hermes.memory_events(str(tmp_path / "mine"), str(tmp_path / "groups")))
+    assert kills() == 0
+    (here.parent / "memory.events").write_text("low 0\noom 7\noom_kill 2\noom_group_kill 1\n")
+    assert kills() == 2
+    (here / "memory.events").write_text("oom 0\noom_kill 1\n")
+    assert kills() == 1
+    for text in ("oom 1\n", "oom_kill many\n", ""):
+        (here / "memory.events").write_text(text)
+        assert kills() == 0
+    (tmp_path / "mine").write_text("12:memory:/x\n")
+    assert kills() == 0 and second_hermes.memory_events(str(tmp_path / "none")) is None
+
+
+def test_it_is_full_for_as_long_as_it_is_and_an_end_takes(tmp_path, monkeypatch):
+    """Also where it was for a moment between two looks, as one that gives everything back on its way out. The most it ever had says
+    nothing later on: one that has room again and ends for something else did not end for that."""
+    now, said, may = [1000.0], [(100, 100)], 1000 * memory.MOST
+    monkeypatch.setattr(second_hermes, "address_space", lambda pid: said[0])
+    monkeypatch.setattr(second_hermes, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def after(seconds, *has, exit=None):
+        now[0] += seconds
+        said[0] = has or None
+        life.look()
+        life.exit, before = exit or -6, life.exit
+        full = life.broke_off_full()
+        life.exit = before
+        return full
+    life = second_hermes.Life(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings(), 0, None, 0)
+    assert life.settings.member_end_seconds == 10
+    assert not after(0, may, may)                       # nobody has said yet how much it may have
+    life.limits["memory_bytes"] = may
+    assert not after(1, 100, 100) and not after(1, may - 3 * memory.MOST, may - 3 * memory.MOST)
+    assert after(1, 100, may - memory.MOST)             # for a moment
+    assert after(9, 100, may - memory.MOST) and not after(2, 100, may - memory.MOST)
+    assert after(60, may, may) and after(60, may, may) and after(9) and not after(2)
+    assert after(1, may, may) and not after(0, may, may, exit=-15) and not after(0, may, may, exit=-9)
+
+
+@pytest.mark.parametrize("exit, kernel, ago, counts", [
+    (-9, True, 0, True), (-9, True, 20, False), (-9, False, 0, False), (-15, True, 0, False), (-6, True, 0, False)])
+def test_one_that_the_kernel_ended_for_want_of_memory_is_counted(tmp_path, monkeypatch, exit, kernel, ago, counts):
+    """The machine's or the container's: this one need not have had much itself. Anybody can end one the same way, so it is one only
+    where the kernel says that it has just done that."""
+    kills, now = [3], [1000.0]
+    monkeypatch.setattr(second_hermes, "kills_for_memory", lambda events: kills[0])
+    monkeypatch.setattr(second_hermes, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    life = second_hermes.Life(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings(), 0, None, 0)
+    life.look()
+    kills[0] += kernel
+    if ago:
+        life.look()
+        now[0] += ago
+    life.exit = exit
+    assert life.broke_off_full() is counts
+
+
+@pytest.mark.parametrize("then, counts", [(3, False), (4, True)])
+def test_a_count_that_cannot_be_read_for_a_moment_is_no_end_for_want_of_memory(tmp_path, monkeypatch, then, counts):
+    """Where the kernel's count cannot be read it says nothing: that it is back is no end it has just made, and one more is."""
+    kills, now = [3], [1000.0]
+    monkeypatch.setattr(second_hermes, "kills_for_memory", lambda events: kills[0])
+    monkeypatch.setattr(second_hermes, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    life = second_hermes.Life(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings(), 0, None, 0)
+    life.look()
+    kills[0] = 0                                        # what kills_for_memory answers where the file cannot be read
+    life.look()
+    life.exit = -9
+    assert not life.broke_off_full()
+    kills[0] = then
+    assert life.broke_off_full() is counts

@@ -1564,8 +1564,12 @@ What there is on your machine then:
   With `member_new_folders` the plugin does the last of these by itself, for as many folders as you say (one that you
   remove counts no more): where the folder grew too large, and where three in a row answered nobody
   (`member_lives_before_new_folder`). In the second case the new folder is on trial: if it does no better, the old one comes
-  back. An end counts only where nothing outside of the folder is seen to be the reason: not where a signal, one of the
-  plugin's own limits, a full disk, the number of processes, the processor or its port is seen to have had a part in it.
+  back. An end counts only where nothing outside of the folder is seen to be the reason. One that breaks off by itself
+  counts, with an error or by a signal of its own (SIGABRT, SIGSEGV), also where its memory (`member_memory_mb`) was
+  full; so does one that is ended because it stands still. One does not count that somebody else kills (SIGKILL), or the
+  system where no memory is left; one that ends itself because its memory is used up; one that is ended because it has
+  more processes or open files than it may; and one where a full disk, the number of processes that can be started, the
+  processor or its port is seen to have had a part in it.
   What is not seen can still cost a profile its conversations then, and another member profile can be behind it: it can
   fill a disk with little room for moments that fall between two looks. The old conversations are in `set-aside`. Each
   new folder can grow as large as the limit says, so each takes more of the disk; where that has less than twice what a
@@ -1594,10 +1598,22 @@ What there is on your machine then:
   first. One that has used up what it may have itself, so that it can start no thread or hold no message any more, ends once no
   other answer is being worked on in it: whoever still waits for one is asked to try again, and the next one is started. One that has
   so little left that it cannot even do that may stand still, also for everybody else in it, until the plugin's process ends it
-  (`member_silence_seconds`). The log of that process says so in both cases, and `out_of_memory` in its `broker.json` counts both: how
-  many ended themselves for want of memory, and how many were ended, for their silence or for an answer that did not stop, after
-  they had had less left than a message takes. (The second is counted on Linux only.) What a request leaves in memory is taken away after it, so many pictures alone
-  do not bring that about.
+  (`member_silence_seconds`). And one can break off where it gets no memory, in whatever way: with an error, or by a signal. The log
+  of that process says which it was, and `out_of_memory` in its `broker.json` counts them all: how many ended themselves for want of
+  memory; how many were ended, for their silence or for an answer that did not stop, after they had had less left than a message takes;
+  how many broke off within 10 seconds (`member_end_seconds`) after that; and how many the system ended because the machine or the
+  container had no memory left. One that somebody else kills is not counted; one that is asked to end (SIGTERM) ends by itself, so it
+  is counted where it is full by then. Two others are counted that did not end for want of memory: one that breaks off for another
+  reason within those 10 seconds, and one that somebody else kills within 10 seconds after the system ended something else in the same
+  container or service because there was no memory left. (All but the first are counted on Linux only, the last where the system keeps
+  such a count: cgroup v2. How much one has left is looked at ten times a second: one that is full and gone between two looks is not
+  counted, and the log says how it ended. Where what one has left or the system's count cannot be read at a moment, or that count
+  begins again, the number can be too low or too high: an end for want of memory can be missing in it, and one that somebody else
+  kills can be in it. What the log says of such an end can be wrong in the same way. The numbers begin again with the plugin's
+  process.) It is a number and nothing more:
+  one that breaks off with its memory full is started again like one that breaks off for another reason, and where
+  `member_new_folders` is above 0 it is one of those in a row after which a new folder is tried (above). What a request leaves in
+  memory is taken away after it, so many pictures alone do not bring that about.
   One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are
   counted twice a second, and until then it can use up what a container allows the gateway to start (measured with
