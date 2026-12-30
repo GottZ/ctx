@@ -331,37 +331,40 @@ def test_a_secret_in_a_home_a_store_of_hermes_leads_to_is_of_hermes(lay):
         assert [_opened(p, cfg) for p in (folder, file)] == ["hermes"] * 2
 
 
-def test_a_large_home_behind_a_link_takes_nothing_from_the_rest(lay, monkeypatch):
-    """★ ``~/.kube`` leads to a home with more entries than a walk reads. What a link deep in another store leads to is
-    known all the same. A file with two names could be one of those it did not come to, and stays. ``~/.codex``, that
-    only Hermes lists, leads to a home, too, and has a bound of its own."""
-    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 500)
-    for n in range(300):
-        for m in range(5):
-            _write(lay.home.parent / f"n{n}" / f"{m}.txt")
-    deep = _file(".gnupg/a/b/c")(lay, lay.project)
-    two = _second_name(_write(lay.project / "a.txt"), lay.project / "b.txt")
-    single = _write(lay.home / "zz" / "t.json")
-    cfg = lay.cfg(credential_dirs=(".codex",))
-    assert [lay.in_project(p, cfg) for p in (deep, two)] == [SECRET, OK]
-    assert _opened(single, cfg) is None
-    _link(lay.home / ".kube", lay.home.parent)
-    assert [lay.in_project(p, cfg) for p in (deep, two)] == [SECRET, SECRET]
-    _link(lay.home / ".codex", lay.home)
-    assert _opened(single, cfg) == "secret"
-
-
-@pytest.mark.parametrize("link", [".kube", ".codex"])
-def test_large_stores_take_nothing_from_a_home_behind_a_link(link, lay, monkeypatch):
-    """★ ``~/.aws`` and a folder ``~/.ssh/x`` leads to hold more entries than a walk reads: the home is read still."""
-    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 300)
-    for n in range(400):
-        _write(lay.home / ".aws" / f"{n}.txt")
-        _write(lay.home.parent / "disk" / f"{n}.txt")
-    _link(lay.home / ".ssh" / "x", lay.home.parent / "disk")
+@pytest.mark.parametrize(("link", "reason"), [(".kube", "secret"), (PROFILE_HOME, "hermes")])
+@pytest.mark.parametrize(
+    "credential", ["a link leads to a large folder", "a folder that cannot be listed", "a link in a store of Hermes"]
+)
+def test_a_home_behind_a_link_counts_in_the_bound_of_the_places(credential, link, reason, lay, monkeypatch):
+    """★ The home and the stores hold more together than a walk reads. A second name, in a project outside the home, of
+    a file no walk comes to is held: it could be a credential, and here it is one."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 1000)
+    disk = lay.home.parent / "disk"
+    for n in range(600):
+        _write(disk / "gnupg" / f"{n}.txt")
+        _write(lay.home / "notes" / f"{n}.txt")
+    _link(lay.home / ".gnupg", disk / "gnupg")
     _link(lay.home / link, lay.home)
-    file = _write(lay.home / "hosts.yml")
-    assert _opened(file, lay.cfg(credential_dirs=(".codex",))) == "secret"
+    if credential == "a link leads to a large folder":
+        for n in range(1100):
+            _write(disk / "ssh" / f"{n}.txt")
+        file = _write(disk / "ssh" / "work" / "k")
+        _link(lay.home / ".ssh" / "config.d", disk / "ssh")
+    elif credential == "a link in a store of Hermes":
+        file = _write(disk / "tokens" / "k")
+        _link(lay.profile / "mcp-tokens" / "x", disk / "tokens")
+    else:
+        file = _write(lay.home / ".aws" / "k")
+    project = disk / "proj"
+    project.mkdir()
+    alias = _second_name(file, project / "a.txt")
+    if credential == "a folder that cannot be listed":
+        file.parent.chmod(0o311)
+    try:
+        verdict = policy.check_source_file(alias, lay.cfg(), explicit=False, item_root=project)
+    finally:
+        file.parent.chmod(0o755)
+    assert verdict == Verdict(False, reason)
 
 
 @pytest.mark.parametrize(("link", "reason"), [(".kube", "secret"), (PROFILE_HOME, "hermes")])

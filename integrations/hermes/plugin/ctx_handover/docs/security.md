@@ -119,9 +119,8 @@ to a destination from the name service (`getpwuid`); once in each scan of files 
 identities — not the contents — of the entries in the credential places of the hard-link check under **Unredacted**
 (at most 4096 per scan), at most as many again in the folders that links in your home's credential folders lead to
 and in the credential folders that only the running Hermes lists, and as many in the folders that links in `~/.config`
-lead to; when a credential folder is a link to a home or to a folder above one, also at most as many there, and once
-more as many when only the running Hermes lists that folder; before that, for a session file of Hermes, of its own
-folder and for an attached image of `files` beside it; `/etc/os-release` (OS name and version for the environment facts); on Linux the boot id
+lead to; before that, for a session file of Hermes, of its own folder and for an attached image of `files` beside it;
+`/etc/os-release` (OS name and version for the environment facts); on Linux the boot id
 and the own PID-namespace link under `/proc` (owner stamps for the turn lease and for handover jobs, so a dead
 process on this host is recognised at once) and `/proc/self/status` (the process umask for the modes of received
 files); before a
@@ -276,9 +275,9 @@ places per scan: first the fixed files (Hermes' credential stores, the names at 
 `~/.config`), then the folders level by level, browser profiles last. When it cannot read them all (a large
 `~/.kube/cache` or browser profile), every file with more than one link it could not compare is left out as well — as
 a secret (`--include-secret` on its path releases it) once all of Hermes' places were read, otherwise like Hermes' own
-files (nothing releases it). A home, or a folder above one, that one of these folders is a link to is read after them,
-with at most as many entries again, and when it cannot read all of that, the same goes. The folders that links in your
-home's credential folders lead to and the credential folders
+files (nothing releases it). A home, or a folder above one, that one of these folders is a link to is read with them,
+and its entries count toward the same 4096. The folders that links in your home's credential folders lead to and the
+credential folders
 that only the running Hermes lists come after all these places, with at most as many entries again, and at last the
 files with a secret name in folders that links in `~/.config` lead to; no file is left out because that was not enough to
 read them all. What a link at one of these places leads to, a file or everything in a folder, is known by its place, read

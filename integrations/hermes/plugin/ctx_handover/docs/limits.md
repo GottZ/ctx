@@ -110,8 +110,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   home that is a link, and for a file in such a folder; nothing releases those. A folder in one that is a link itself
   (`mcp-tokens/x`) does not count. A credential folder that is a link to your home, or to a folder above it, is read
   there, as far as the check goes: files the conversation read, and those of a project without git, stay here then,
-  ordinary ones too. `--include-secret` releases them one by one, unless the link lies in a Hermes home. Session files
-  of a Hermes home there stay, too. A git project there travels, but for new and changed files with a second name (hard
+  ordinary ones too. The summary before the handover does not count those of a project without git; the final message
+  names them. `--include-secret` releases them one by one, unless the link lies in a Hermes home. Session files of a
+  Hermes home there stay, too. A git project there travels, but for new and changed files with a second name (hard
   link). For a credential folder of a Hermes home, a link to a Hermes home or above it is the same. Remove the link, and
   what lies there counts by its own name, content and place. A folder in a credential folder that is such a link
   (`~/.ssh/x`) does not count. Three things travel all the same. What git has stored of such a file goes with the
@@ -119,10 +120,13 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   last commit travels and your changes stay. A folder in `~/.codex` that is a link (`~/.codex/skills/x`) says nothing
   about the project it leads to; a file in there that is one counts. And a link has to be seen: the check reads at most
   4096 entries of the top of your home, `~/.config` and the credential folders of your home and of every Hermes profile
-  together, eight levels deep, and only folders Hermes may read (see **Unredacted**). What a link it did not come to
-  leads to counts by its own name and content. When you have such a link, let git ignore the file, or hand the session
-  over with `--no-workspace`. Ignoring does not take back what git has stored: drop the stash entry (`git stash drop`)
-  or unstage the file (`git rm --cached <path>`) first.
+  together, eight levels deep, and only folders Hermes may read (see **Unredacted**). When one of these folders is a link
+  to your home or to a folder above it, what the check reads there counts toward the 4096, too. When 4096 entries are
+  not enough for all of these places, a file with a second name (hard link) that the check cannot compare stays here and
+  is named, unless git tracks it. What a link it did not come to leads to counts by its own name and content, and so
+  does a file in such a home that it did not come to. When you have such a link, let git ignore the file, or hand the
+  session over with `--no-workspace`. Ignoring does not take back what git has stored: drop the stash entry
+  (`git stash drop`) or unstage the file (`git rm --cached <path>`) first.
 - **A pairing code is all a pairing needs.** Redeeming a code does not prove that the device holds the private key of
   the public key it registers: whoever has a valid, unused pairing code can pair a public key that is not theirs
   (public keys are no secret — every bundle names its exporter's). That pairing gets no access, because every later
