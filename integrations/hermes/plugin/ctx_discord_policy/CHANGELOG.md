@@ -2,6 +2,25 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.29
+
+What the plugin's process says of a second Hermes that was killed, and which pictures count as on their way to the model there. This
+concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as you have not switched it on. No
+setting of the plugin changed, and what passed under 4.2.28 passes. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Fixed
+
+- **Where the system's count of those it ended for want of memory cannot be read, that is not taken for a count of 0.** A second Hermes
+  that was killed counts in `out_of_memory` (`broker.json`) as ended by the system where two readings of that count say so, also where
+  the count began again in between. Where there are no two, it is not counted, and the log of the plugin's process says that the count
+  could not be read. The README says what the number does not tell apart ("Memory, processes, processor"). When the next one is started,
+  whether a new folder is tried and what members read does not depend on it.
+- **A picture is on its way to the model only until there is an answer, or a word from the provider.** Hermes tells the plugin in a
+  thread of its own that the model has begun to write, so that can be later. What is known of the picture is the same whenever it is
+  told: one whose request came to nothing has that held against it once. So where the word came late and the turn ended without an
+  answer, members have the picture in more of the answers after it.
+
 ## 4.2.28
 
 `out_of_memory` in the state of the plugin's process also counts a second Hermes that ended for want of memory and did not say so
