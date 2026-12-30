@@ -507,7 +507,7 @@ def test_the_broker_knows_what_that_exit_means(tmp_path):
 
 @pytest.mark.parametrize("ended", [False, True])
 def test_each_end_for_want_of_memory_is_counted_once(tmp_path, ended):
-    """Also of one that the broker was ending just then, for something else."""
+    """Also of one that the broker was ending just then, for something else: where it says so itself, and not because it was full."""
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
     second._after = lambda life, outside: None
 
@@ -523,6 +523,7 @@ def test_each_end_for_want_of_memory_is_counted_once(tmp_path, ended):
                                   SimpleNamespace(stdout=SimpleNamespace(readline=line), wait=nothing, pid=0), 0)
         if ended:
             life.ended.set()
+            life._full_at = time.monotonic()
         await second._listen(life)
     for code in (second_hermes.NO_MEMORY, 1, second_hermes.NO_MEMORY):
         asyncio.run(lives(code))
