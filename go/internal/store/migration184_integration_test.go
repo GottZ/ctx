@@ -966,16 +966,32 @@ func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup) map[strin
 	return out
 }
 
-// m184Attached is what depends on each table in the catalog, by kind and name:
-// indexes, triggers, constraints, rules, foreign keys that point at it.
+// m184Hangs is what hangs on the table $1 in the catalog: what depends on it
+// (indexes, triggers, constraints, rules, defaults, foreign keys that point at
+// it), the indexes behind its constraints, and the table with its columns.
+const m184Hangs = `WITH hangs AS (
+	SELECT classid, objid FROM pg_depend WHERE refclassid = 'pg_class'::regclass AND refobjid = $1::regclass
+	UNION SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = $1::regclass
+	UNION SELECT 'pg_class'::regclass, $1::regclass) `
+
+// m184Attached is what hangs on each table (m184Hangs) by kind, name and
+// definition, and its columns with their types.
 func m184Attached(t *testing.T, pool *pgxpool.Pool, tables []string) map[string][]string {
 	t.Helper()
 	out := map[string][]string{}
 	for _, tbl := range tables {
-		rows, err := pool.Query(context.Background(), `
-			SELECT DISTINCT o.type || ' ' || o.identity
-			  FROM pg_depend d, pg_identify_object(d.classid, d.objid, 0) o
-			 WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::regclass ORDER BY 1`, tbl)
+		rows, err := pool.Query(context.Background(), m184Hangs+`
+			SELECT o.type || ' ' || o.identity || coalesce(': ' || CASE h.classid
+			         WHEN 'pg_class'::regclass THEN pg_get_indexdef(h.objid)
+			         WHEN 'pg_trigger'::regclass THEN pg_get_triggerdef(h.objid)
+			         WHEN 'pg_constraint'::regclass THEN pg_get_constraintdef(h.objid)
+			         WHEN 'pg_rewrite'::regclass THEN pg_get_ruledef(h.objid)
+			         WHEN 'pg_attrdef'::regclass THEN (SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE oid = h.objid) END, '')
+			  FROM hangs h, pg_identify_object(h.classid, h.objid, 0) o
+			UNION ALL
+			SELECT 'column ' || attname || ': ' || format_type(atttypid, atttypmod)
+			  FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
+			ORDER BY 1`, tbl)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -987,14 +1003,41 @@ func m184Attached(t *testing.T, pool *pgxpool.Pool, tables []string) map[string]
 }
 
 // m184OneIndexMore checks that each looked-up table carries what it carried
-// before the migration (m184Attached) and the index that serves its lookup,
-// nothing else: every row a lookup writes pays for what the table carries.
+// before the migration (m184Attached), in the same form, and the index that
+// serves its lookup, nothing else: every row a lookup writes pays for what the
+// table carries. The index is a plain B-tree on the lookup's column alone; it
+// may be partial, which only spares rows.
 func m184OneIndexMore(t *testing.T, before, now map[string][]string, lookups []m184Lookup) {
 	t.Helper()
 	for _, l := range lookups {
 		added := slices.DeleteFunc(slices.Clone(now[l.table]), func(o string) bool { return slices.Contains(before[l.table], o) })
-		if want := []string{"index public." + l.index}; !slices.Equal(added, want) {
-			t.Errorf("%s carries %v that it did not carry before the migration, want %v alone: every row a lookup on %s writes pays for it", l.table, added, want, l.col)
+		want := fmt.Sprintf("index public.%[1]s: CREATE INDEX %[1]s ON public.%[2]s USING btree (%[3]s)", l.index, l.table, l.col)
+		if len(added) != 1 || added[0] != want && !strings.HasPrefix(added[0], want+" WHERE ") {
+			t.Errorf("%s carries %q that it did not carry before the migration, want %q alone (or partial): every row a lookup on %s writes pays for it", l.table, added, want, l.col)
+		}
+	}
+}
+
+// m184NoOwnCode checks that nothing that hangs on the tables (m184Hangs) uses
+// a function, an operator, an operator class or a type that is not built in,
+// whenever it was attached: such code can read a table for every row a lookup
+// writes. What is built in leaves no entry in pg_depend.
+func m184NoOwnCode(t *testing.T, pool *pgxpool.Pool, tables []string) {
+	t.Helper()
+	for _, tbl := range tables {
+		rows, err := pool.Query(context.Background(), m184Hangs+`
+			SELECT DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid) || ' uses ' || pg_describe_object(d.refclassid, d.refobjid, 0)
+			  FROM hangs h JOIN pg_depend d ON d.classid = h.classid AND d.objid = h.objid
+			 WHERE d.refclassid NOT IN ('pg_class'::regclass, 'pg_constraint'::regclass, 'pg_namespace'::regclass) ORDER BY 1`, tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		own, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(own) > 0 {
+			t.Errorf("a write on %s may run code that is not built in, want none: %q", tbl, own)
 		}
 	}
 }
@@ -1139,10 +1182,11 @@ func m184SeedDue(t *testing.T, pool *pgxpool.Pool, keys []string, cell int) {
 // the statistics of the tables held (m184HoldStatistics).
 //
 // The writes are held by what makes them dear, not by their buffers: no
-// trigger of the table runs in a lookup, and each table carries the index of
-// its lookup and nothing else that it did not carry before the migration
-// (m184OneIndexMore). Indexes and constraints from before the migration are
-// not judged.
+// trigger of the table runs in a lookup, nothing on the table uses code that is
+// not built in (m184NoOwnCode), and each table carries the index of its lookup
+// and nothing else that it did not carry in the same form before the migration
+// (m184OneIndexMore). How much a table carried before the migration is not
+// judged.
 func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 	ctx := context.Background()
 	schema := m184CostSchema(t, "CTX_M184_COST_SCHEMA", 184)
@@ -1174,6 +1218,7 @@ func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 		{"context_web_sessions", "access_token_id", "idx_web_sessions_access_token"},
 	}
 	m184OneIndexMore(t, before, m184Attached(t, pool, tables), lookups)
+	m184NoOwnCode(t, pool, tables)
 	holder := testdb.OwnConn(t, pool)
 	cell := 0
 	for _, st := range m184States {

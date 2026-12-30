@@ -201,10 +201,11 @@ func m185SeedRest(t *testing.T, pool *pgxpool.Pool, restKeys []string, wlFrom, w
 // four tables held (m184HoldStatistics).
 //
 // The writes are held by what makes them dear, not by their buffers: no
-// trigger of the table runs in a lookup, and each table carries the index of
-// its lookup and nothing else that it did not carry before the migration
-// (m184OneIndexMore). Indexes and constraints from before the migration are
-// not judged.
+// trigger of the table runs in a lookup, nothing on the table uses code that is
+// not built in (m184NoOwnCode), and each table carries the index of its lookup
+// and nothing else that it did not carry in the same form before the migration
+// (m184OneIndexMore). How much a table carried before the migration is not
+// judged.
 func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 	ctx := context.Background()
 	schema := m184CostSchema(t, "CTX_M185_COST_SCHEMA", 185)
@@ -237,6 +238,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 		{"context_chat_sessions", "created_by", "idx_chat_sessions_created_by"},
 	}
 	m184OneIndexMore(t, before, m184Attached(t, pool, tables), lookups)
+	m184NoOwnCode(t, pool, tables)
 	holder := testdb.OwnConn(t, pool)
 	cell := 0
 	for _, st := range m184States {
