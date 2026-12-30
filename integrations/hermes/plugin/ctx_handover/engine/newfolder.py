@@ -36,7 +36,7 @@ _LINK = (errno.ENOTDIR, errno.ELOOP)
 _FOLDER = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 _LAST = b".ctxh-gone"
-_MARK = re.compile(r"[0-9a-f]*")
+_MARK = re.compile(r"([0-9a-f]{16})?")  # as it is drawn, or none: a list of 0.1.22
 _JUST_MADE = (-1, -1)
 _OURS = 0o700
 """The permissions of that folder. Without a mark in its name nothing else tells it from an empty one of somebody's."""

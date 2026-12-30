@@ -2,13 +2,13 @@
 
 ## 0.1.23
 
-- **A damaged number or field in the notes of a handover does not hold it up any more.** When it is in the list of what
-  the handover had put into a new folder, that folder stays, or goes back to its place, with everything in it, and the
-  message says that nothing shows any more what was put there. When the plugin finds a damaged field in another note of
-  the staging folder, the handover ends, is marked `needs_attention`, and names the note; for the one about the files it
-  was moving, the message says where the files from before are, too. The undo ended with the error of Python, and when
-  the new folder had left its place by then, it did so at every try. A handover that hangs like that ends at the next
-  try.
+- **A damaged number or field in the notes of a handover does not hold it up any more.** When the plugin finds it in
+  the list of what the handover had put into a new folder, that folder stays, or goes back to its place, with everything
+  in it, and the message says that nothing shows any more what was put there. When the plugin finds a damaged field in
+  another note of the staging folder, the handover ends, is marked `needs_attention`, and names the note; for the one
+  about the files it was moving, the message says where the files from before are, too. The undo ended with the error
+  of Python, and when the new folder had left its place by then, it did so at every try. A handover that hangs like that
+  ends at the next try.
 - **The message says where a new folder is that is not at its place** (`.ctxh-…` beside it): when something else holds
   the end of the handover up, when the handover ends and needs you, and when what was only prepared cannot be deleted.
   It stayed there without a word. What the message had to say of another new folder that stays is no longer lost when

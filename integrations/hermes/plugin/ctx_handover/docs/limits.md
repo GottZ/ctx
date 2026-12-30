@@ -396,8 +396,9 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   down: then an empty `.ctxh-gone` that only its owner may enter counts for the plugin's, and an empty `.ctxh-….gone`
   for the new folder.
   The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or
-  older, or the notes about it in the staging folder are gone, damaged (also a single number in them) or cannot be
-  read. A copy that was only prepared and never was at its place (`.ctxh-…` beside it) is deleted without a look, as
+  older, or the notes about it in the staging folder are gone, cannot be read, or are damaged in a way the plugin can
+  tell (also a single number in them). Damage that still reads like a right value is not noticed: the folder goes only
+  when everything in it is as the list says. A copy that was only prepared and never was at its place (`.ctxh-…` beside it) is deleted without a look, as
   before.
   Reading takes time. In our test a folder of 10 000 files needed about a second and a half longer to go away.
 - **Single files beside the project, and files of the Hermes folder,** need a disk that can give a file two names. On

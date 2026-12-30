@@ -369,6 +369,9 @@ DAMAGED = {
     "another index": _with(lambda data, entry, raw: data.update(staged=raw("1e1000"))),
     "a mark that is no text": _with(lambda data, entry, raw: data.update(mark=5)),
     "a mark that leads elsewhere": _with(lambda data, entry, raw: data.update(mark="/../dir")),
+    "a mark that is too short": _with(lambda data, entry, raw: data.update(mark="a" * 15)),
+    "a mark that is too long": _with(lambda data, entry, raw: data.update(mark="a" * 17)),
+    "a mark that is no name of a file": _with(lambda data, entry, raw: data.update(mark="a" * 256)),
     "another folder": _with(lambda data, entry, raw: data.update(which=[1, raw("1e1000")])),
     "half a folder": _with(lambda data, entry, raw: data.update(which=[1])),
 }
