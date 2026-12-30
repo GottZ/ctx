@@ -301,7 +301,7 @@ class _Builder:
         self.home = _real(str(cfg.home))
         own = [str(p) for p in (cfg.hermes_home, cfg.hermes_root) if p is not None and str(p) != ""]
         self.homes = collector.HomeRule.for_host(str(cfg.home), cfg, own_hermes=own, real=_real)
-        self.session_files = SourceCheckCache()  # one plan, one look at the credential files
+        self.cache = SourceCheckCache()  # one plan, one look at the credential files
 
     # -- bookkeeping -------------------------------------------------------------------------------------
     def refuse(self, path: str, why: str) -> None:
@@ -364,11 +364,11 @@ class _Builder:
         except OSError:
             is_dir = False
         if is_dir:
-            return check_source_file(p, self.cfg, explicit=explicit), False
+            return check_source_file(p, self.cfg, explicit=explicit, cache=self.cache), False
         if self.redact is None:
-            verdict = check_source_file(p, self.cfg, explicit=explicit)
+            verdict = check_source_file(p, self.cfg, explicit=explicit, cache=self.cache)
             return verdict, verdict.allowed and not lifted
-        verdict = check_extra(p, self.cfg, explicit=explicit, redact=self.redact)
+        verdict = check_extra(p, self.cfg, explicit=explicit, redact=self.redact, cache=self.cache)
         return verdict, verdict.reason == "suspected_secret"
 
     def released(self, *spellings: str) -> bool:
@@ -441,7 +441,7 @@ class _Builder:
             return
         if d.kind in {ItemKind.GIT_REPO, ItemKind.FILE_TREE}:
             item_root = Path(d.path) if d.role is ItemRole.PRIMARY else None
-            verdict = check_source_file(Path(d.path), self.cfg, explicit=True, item_root=item_root)
+            verdict = check_source_file(Path(d.path), self.cfg, explicit=True, item_root=item_root, cache=self.cache)
             suspected = False
         else:
             verdict, suspected = self.check_extra_path(d.path, explicit=d.explicit)
@@ -463,7 +463,7 @@ class _Builder:
         if rejected is not None:  # refused by the session-file discovery (W040): named, never an item
             self.deny(d, _WHY_BY_REASON.get(rejected, "hermes"))
             return
-        verdict = check_session_file(Path(d.path), d.hermes_kind or "", self.cfg, cache=self.session_files)
+        verdict = check_session_file(Path(d.path), d.hermes_kind or "", self.cfg, cache=self.cache)
         try:
             d.size = os.lstat(d.path).st_size
         except OSError:
