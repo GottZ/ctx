@@ -555,15 +555,16 @@ def _seq(spec: str, case_insensitive: bool) -> tuple[str, ...]:
 def _listed_dirs(listed: object) -> tuple[str, ...]:
     """The usable entries of a list of folders below a home, each as ``a/b``, sorted. Whatever is no list of texts is an
     empty one, and an entry that is no text or names no folder below a home (absolute, with a drive, empty, ``.`` or
-    ``..`` on the way, a control character) is left out: the lists of the plugin hold without it."""
+    ``..`` on the way, a control character) is left out: the lists of the plugin hold without it. ``~/`` before an entry
+    says what it is relative to anyway."""
     if not isinstance(listed, (tuple, list, set, frozenset)):
         return ()
     out = set()
     for entry in listed:
         if not isinstance(entry, str) or any(unicodedata.category(ch) in {"Cc", "Cs"} for ch in entry):
             continue
-        comps = entry.replace("\\", "/").removesuffix("/").split("/")
-        if ":" not in comps[0] and not any(not c.strip(". ") for c in comps):
+        comps = entry.replace("\\", "/").removeprefix("~/").removesuffix("/").split("/")
+        if comps != ["~"] and ":" not in comps[0] and not any(not c.strip(". ") for c in comps):
             out.add("/".join(comps))
     return tuple(sorted(out))
 
@@ -904,15 +905,14 @@ _BROWSER_DENY_DIRS = (
 class _Listing(NamedTuple):
     """One directory the identity walk still has to list: ``reason`` of its credential place, ``depth`` how many
     levels below it are still walked, ``names`` True when only files with a denied name count (the top of the home,
-    ``~/.config``), ``leads`` True when a folder in it that is a link counts by where it leads (``SOURCE_DENY_DIRS``),
-    ``wide`` True when a link leads the place to a home or above one: then a link in it says nothing."""
+    ``~/.config``), ``leads`` True when a folder in it that is a link counts by where it leads (``SOURCE_DENY_DIRS``).
+    """
 
     path: Path
     reason: str
     depth: int
     names: bool = False
     leads: bool = False
-    wide: bool = False
 
 
 def _entry_stat(entry: os.DirEntry, *, follow: bool) -> os.stat_result:
@@ -928,9 +928,9 @@ class _IdentityWalk:
     full (R3-M2): empty means the walk saw everything. ``led`` maps where a link at a credential place or in a store
     leads, a file or a folder, to its reason: what lies there belongs to the store, read or not. The folders are read
     after all places (``later``, ``_walk_listed``), those a link in ``~/.config`` leads to at last and only for the
-    names (``named``). ``wide``: a place leads to a home or above one, so ``found`` holds files that are no secret."""
+    names (``named``)."""
 
-    __slots__ = ("bases", "budget", "ci", "found", "home", "later", "led", "named", "resolve", "seen", "unread", "wide")
+    __slots__ = ("bases", "budget", "ci", "found", "home", "later", "led", "named", "resolve", "seen", "unread")
 
     def __init__(self, home: Path, case_insensitive: bool, resolve: Callable[[str], str]) -> None:
         self.home, self.ci, self.resolve = home, case_insensitive, resolve
@@ -939,7 +939,6 @@ class _IdentityWalk:
         self.seen: set[Path] = set()
         self.later: deque[_Listing] = deque()
         self.named: deque[_Listing] = deque()
-        self.wide = False
         self.budget = LINKED_SCAN_MAX
         self.found: dict[tuple[int, int], str] = {}
         self.unread: set[str] = set()
@@ -968,7 +967,9 @@ class _IdentityWalk:
 
     def place(self, base: Path, spec: str, reason: str, queue: deque[_Listing], *, leads: bool = False) -> None:
         """The credential place ``spec`` below ``base``: a file is noted, a directory queued for the walk. A link at the
-        place or on the way to it is followed: its target is the credential, unless it is a home or lies above one."""
+        place or on the way to it is followed: its target is the credential. Not when that is a home or a Hermes home or
+        lies above one: what is there is no credential for that, and the places in it are asked for themselves. A store
+        of the plugin's lists that leads above the Hermes home alone does count (``_listed_keys``)."""
         if not self.spend(reason):
             return
         path = base.joinpath(*spec.split("/"))
@@ -977,15 +978,15 @@ class _IdentityWalk:
         except (OSError, ValueError):
             return
         real = Path(self.resolve(str(path))) if _behind_link(base, spec) else path
-        wide = False
-        if stat.S_ISDIR(st.st_mode):
-            home = self.above_home(real)
-            wide = home or (reason == "hermes" and any(_inside(b, real, self.ci) for b in self.bases))
-            self.wide |= wide
-            queue.append(_Listing(path, reason, _LINKED_DEPTH, leads=leads and not home, wide=wide))
-        else:
+        if not stat.S_ISDIR(st.st_mode):
             self.note(st, reason)
-        if real != path and not wide:
+        elif real != path and (
+            self.above_home(real) or (reason == "hermes" and any(_inside(b, real, self.ci) for b in self.bases))
+        ):
+            return
+        else:
+            queue.append(_Listing(path, reason, _LINKED_DEPTH, leads=leads))
+        if real != path or reason == "hermes":  # a profile that is a link lies in no Hermes home by its path
             self.leads_to(real, reason)
 
     def lead(self, link: str) -> None:
@@ -1035,7 +1036,7 @@ class _IdentityWalk:
                         elif not job.names or _name_denied(entry.name):
                             st = _entry_stat(entry, follow=True)
                             self.note(st, job.reason)
-                            if entry.is_symlink() and stat.S_ISREG(st.st_mode) and not job.wide:
+                            if entry.is_symlink() and stat.S_ISREG(st.st_mode):
                                 self.leads_to(Path(os.path.realpath(entry.path)), job.reason)
                         elif job.depth > 0 and entry.is_dir():
                             self.named.append(job._replace(path=Path(entry.path), depth=0))
@@ -1050,13 +1051,11 @@ class _Identities(NamedTuple):
     """What ``_credential_identities`` learnt: ``found`` maps ``(st_dev, st_ino)`` to ``"secret" | "hermes"``;
     ``unknown`` is the verdict for a linked file not in ``found`` — None when the walk saw every place, ``"secret"``
     when the bound stopped it after every Hermes place was read in full, ``"hermes"`` while one was not (it may be a
-    Hermes credential: never released, R19). ``led``: the keys of what links at the places lead to, with the reason.
-    ``wide``: ``found`` holds more than the credentials, one of the places leads to a home."""
+    Hermes credential: never released, R19). ``led``: the keys of what links at the places lead to, with the reason."""
 
     found: dict[tuple[int, int], str]
     unknown: str | None
     led: dict[tuple[str, ...] | None, str]
-    wide: bool
 
 
 def _walk_listed(w: _IdentityWalk, cfg: PolicyConfig) -> None:
@@ -1117,7 +1116,7 @@ def _credential_identities(cfg: PolicyConfig, resolve: Callable[[str], str]) -> 
     w.run(queue)
     unknown = "hermes" if "hermes" in w.unread else ("secret" if w.unread else None)
     _walk_listed(w, cfg)
-    return _Identities(w.found, unknown, w.led, w.wide)
+    return _Identities(w.found, unknown, w.led)
 
 
 def _behind_link(home: Path, spec: str) -> bool:
@@ -1151,6 +1150,7 @@ class SourceCheckCache:
     __slots__ = (
         "_cfg",
         "_credential",
+        "_credential_seqs",
         "_item_roots",
         "_liftable",
         "_linked",
@@ -1170,6 +1170,7 @@ class SourceCheckCache:
         self._listed: tuple[tuple[str, ...], ...] | None = None
         self._protected: tuple[tuple[str, ...], ...] | None = None
         self._credential: tuple[tuple[str, ...], ...] | None = None
+        self._credential_seqs: tuple[tuple[str, ...], ...] | None = None
         self._locations: tuple[tuple[str, ...] | None, ...] | None = None
         self._reserved: tuple[tuple[str, ...], ...] | None = None
         self._liftable: frozenset[tuple[str, ...]] | None = None
@@ -1235,6 +1236,13 @@ class SourceCheckCache:
             self._credential = tuple(keys)
         return self._credential
 
+    def _stores_of_hermes(self) -> tuple[tuple[str, ...], ...]:
+        """The folded components of the credential stores of a Hermes home, relative to it: the plugin's list and what
+        the running Hermes lists."""
+        if self._credential_seqs is None:
+            self._credential_seqs = (*_CREDENTIAL_SEQS, *(_seq(spec, True) for spec in self._cfg.credential_dirs))
+        return self._credential_seqs
+
     def _location_keys(self) -> tuple[tuple[str, ...] | None, ...]:
         """Keys of the resolved ``$HOME`` and export roots (where a file without item root must lie)."""
         if self._locations is None:
@@ -1288,10 +1296,8 @@ class SourceCheckCache:
     def _stays_like_a_store(self, st: os.stat_result, real: _Cand) -> str | None:
         """``_led_to``, or the regular file ``st`` is one the walk found at a credential place all the same (a mount
         shows it a second time). ``"hermes"`` wins."""
-        led, linked = self._led_to(real), self._identities()
-        known = linked.found.get((st.st_dev, st.st_ino)) if stat.S_ISREG(st.st_mode) else None
-        if led is None and linked.wide:
-            return None
+        led = self._led_to(real)
+        known = self._identities().found.get((st.st_dev, st.st_ino)) if stat.S_ISREG(st.st_mode) else None
         return known if known == "hermes" else led or known
 
     def _item_root_key(self, item_root: Path) -> tuple[str, ...] | None:
@@ -1323,14 +1329,15 @@ def _memo(cache: SourceCheckCache | None, cfg: PolicyConfig) -> SourceCheckCache
 
 def _credential_in(cand: _Cand, memo: SourceCheckCache) -> bool:
     """``cand`` lies in a Hermes credential store of the active home or the Hermes root (also of any profile
-    below the root)."""
+    below the root): one of the plugin's list or of the running Hermes' (``_stores_of_hermes``)."""
+    stores = memo._stores_of_hermes()
     for base in memo._credential_keys():
         if not _under(cand.key, base):
             continue
         rel = tuple(_fold(p, True) for p in cand.parts[len(base) :])
-        if len(rel) >= 2 and rel[0] == "profiles" and any(rel[2 : 2 + len(c)] == c for c in _CREDENTIAL_SEQS):
+        if len(rel) >= 2 and rel[0] == "profiles" and any(rel[2 : 2 + len(c)] == c for c in stores):
             return True
-        if any(rel[: len(c)] == c for c in _CREDENTIAL_SEQS):
+        if any(rel[: len(c)] == c for c in stores):
             return True
     return False
 

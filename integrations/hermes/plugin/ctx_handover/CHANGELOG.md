@@ -11,7 +11,12 @@
 - **When the project lies where a folder in a credential folder leads** (`~/.ssh/work` is a link to `~/src`), with git or
   without, it stays here, and the plugin asks before it hands over the session without it. `--yes` does not confirm
   that; `--no-workspace` hands over the conversation alone. `--include-secret` releases the project folder and, one by
-  one, the files in it that git does not track. A link to your home or to a folder above it asks nothing.
+  one, the files in it that git does not track.
+- **A credential folder that is a link to your home, or to a folder above it, holds no ordinary file back.** What is a
+  credential for itself stays: a file in `~/.ssh`, one in a store of Hermes, and a second name (hard link) of either.
+- **The credential folders that the running Hermes lists count in every Hermes home**, also when a link leads the folder
+  of a session's files into one, and however many files lie there. Nothing releases those. An entry of that list that
+  begins with `~/` is the folder below your home.
 - `docs/limits.md` says which links the plugin does not see, and what git has stored of such a file.
 
 ## 0.1.24

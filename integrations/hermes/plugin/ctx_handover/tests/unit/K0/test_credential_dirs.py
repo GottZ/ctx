@@ -538,6 +538,12 @@ def test_a_list_that_is_none_leaves_the_own_lists(listed, lay):
         "a\x00b",
         "a\nb",
         "a\ud800",
+        "~",
+        "~/",
+        "~\\",
+        "~//.tool",
+        "~/..",
+        "~/C:/x",
     ],
     ids=repr,
 )
@@ -552,6 +558,18 @@ def test_an_entry_that_names_no_folder_below_a_home_is_left_out(entry, lay):
 
 def test_entries_in_another_form_count():
     assert policy._listed_dirs(["b/c/", "a\\d", ".x", ".x"]) == (".x", "a/d", "b/c")
+
+
+@pytest.mark.parametrize("entry", ["~/.some-tool/keys", "~\\.some-tool\\keys", "~/.some-tool/keys/"])
+def test_an_entry_that_begins_with_the_home_is_the_folder_below_it(entry, lay):
+    """★ In the home and in a Hermes home, and as a destination; a folder named ``~`` in the home is none of it."""
+    cfg = lay.cfg(credential_dirs=(entry,))
+    assert cfg.credential_dirs == (".some-tool/keys",)
+    assert policy.check_source_file(_write(lay.home / ".some-tool" / "keys" / "f"), cfg, explicit=True) == SECRET
+    link = _second_name(_write(lay.profile / ".some-tool" / "keys" / "f"), lay.project / "a.bin")
+    assert lay.in_project(link, cfg) == HERMES
+    assert policy.check_target_dest(lay.home / ".some-tool" / "keys", cfg, recorded=True, local_choice=True) == DENIED
+    assert policy.check_source_file(_write(lay.home / "~" / ".some-tool" / "keys" / "f"), cfg, explicit=True) == OK
 
 
 def _raising(name: str):

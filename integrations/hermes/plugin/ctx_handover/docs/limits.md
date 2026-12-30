@@ -107,13 +107,14 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   can be links. What they lead to stays here and is named, in a project with git and in one without, and
   `--include-secret` releases it file by file. The same goes for the credentials of a Hermes home, and nothing releases
   those. A project that lies where such a folder leads stays here as a whole; the plugin asks before it hands the
-  session over without it. Three things travel all the same. What git has stored of such a file goes with the project:
-  committed, stashed, or in the index when the file itself is gone; of a file git tracks, the version of the last commit
-  travels and your changes stay. A folder in `~/.codex` that is a link (`~/.codex/skills/x`) says nothing about the
-  project it leads to; a file in there that is one counts. And a link has to be seen: the check reads at most 4096
-  entries of the credential folders, eight levels deep, and only folders Hermes may read (see **Unredacted**). What a
-  link it did not come to leads to counts by its own name and content. When you have such a link, let git ignore the
-  file, or hand the session over with `--no-workspace`.
+  session over without it. A link to your home or to a folder above it does not count: what lies there counts by its own
+  place. Three things travel all the same. What git has stored of such a file goes with the project: committed, stashed,
+  or in the index when the file itself is gone; of a file git tracks, the version of the last commit travels and your
+  changes stay. A folder in `~/.codex` that is a link (`~/.codex/skills/x`) says nothing about the project it leads to;
+  a file in there that is one counts. And a link has to be seen: the check reads at most 4096 entries of the credential
+  folders, eight levels deep, and only folders Hermes may read (see **Unredacted**). What a link it did not come to
+  leads to counts by its own name and content. When you have such a link, let git ignore the file, or hand the session
+  over with `--no-workspace`.
 - **A pairing code is all a pairing needs.** Redeeming a code does not prove that the device holds the private key of
   the public key it registers: whoever has a valid, unused pairing code can pair a public key that is not theirs
   (public keys are no secret — every bundle names its exporter's). That pairing gets no access, because every later
