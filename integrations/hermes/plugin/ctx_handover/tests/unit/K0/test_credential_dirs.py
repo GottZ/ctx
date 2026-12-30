@@ -7,6 +7,7 @@ module behind it, whose list gets an entry nobody has heard of.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from ctx_handover.engine import hostcompat, jobs, policy
+from ctx_handover.engine.errors import PolicyDenied
 from ctx_handover.engine.model import Options
 from ctx_handover.engine.policy import PolicyConfig, SourceCheckCache, Verdict
 from ctx_handover.tests.conftest import require_upstream
@@ -237,6 +239,208 @@ def test_a_link_in_a_listed_folder_stays_by_its_name(lay):
     for home, base in ((lay.home, lay.home), (other, other), (other, lay.home)):
         cfg = lay.cfg(home=home, credential_dirs=(".codex",))
         assert policy.check_source_file(base / ".codex" / "link", cfg, explicit=True) == SECRET, (home, base)
+
+
+@dataclass
+class Led:
+    """A folder of ``SOURCE_DENY_DIRS`` below the home that links lead into ``project``: ``file`` lies there, by its
+    realpath."""
+
+    project: Path
+    file: Path
+
+
+def _led(lay: Lay, form: str) -> Led:
+    dots = (lay.home.parent / "disk" if form == "outside the home" else lay.home) / "dots"
+    if form == "a link on the way":
+        store, links = dots / "config" / "gh", [(lay.home / ".config", dots / "config")]
+    elif form == "a chain of links":
+        store = dots / "aws"
+        links = [(lay.home / "l1", store), (lay.home / "l2", lay.home / "l1"), (lay.home / ".aws", lay.home / "l2")]
+    else:
+        store = dots if form == "the project itself" else dots / "aws"
+        links = [(lay.home / ".aws", store)]
+    file = _write(store / "st.db")
+    for link, target in links:
+        os.symlink(target, link)
+    return Led(dots, file)
+
+
+LED_FORMS = ("the folder itself", "a link on the way", "a chain of links", "outside the home", "the project itself")
+
+
+@pytest.mark.parametrize("form", LED_FORMS)
+def test_a_folder_of_the_own_list_stays_by_where_a_link_leads_it(form, lay):
+    """★ ``~/.aws`` is a link into a project: what lies there stays like what is reached by its name, as a file of that
+    project, as one the conversation read, and when it is opened. The rest of the project travels, unless the link leads
+    to the project itself; ``--include-secret`` releases one file."""
+    led = _led(lay, form)
+    beside = _write(led.project / "notes" / "a.txt")
+    cfg = lay.cfg()
+    wide = dataclasses.replace(cfg, export_roots=(led.project,))
+
+    def in_it(path: Path, c: PolicyConfig) -> Verdict:
+        return policy.check_source_file(path, c, explicit=False, item_root=led.project)
+
+    assert in_it(led.file, cfg) == SECRET
+    assert in_it(led.file.parent, cfg) == SECRET
+    assert policy.check_source_file(led.file, wide, explicit=True) == SECRET
+    with pytest.raises(PolicyDenied) as refused:
+        policy.open_source_file(led.file, cfg, item_root=led.project)
+    assert refused.value.details["reason"] == "secret"
+    whole = form == "the project itself"
+    assert in_it(led.project, cfg) == (SECRET if whole else OK)
+    assert in_it(beside, cfg) == (SECRET if whole else OK)
+    assert lay.in_project(_write(lay.project / "a.txt"), cfg) == OK
+    lifted = dataclasses.replace(cfg, include_secret=frozenset({str(led.file)}))
+    assert in_it(led.file, lifted) == OK
+    assert in_it(_write(led.file.parent / "other.db"), lifted) == SECRET
+
+
+@pytest.mark.parametrize("spec", policy.SOURCE_DENY_DIRS)
+def test_every_folder_of_the_own_list_counts_by_where_a_link_leads_it(spec, lay):
+    """★ In both spellings of a home that is a link itself, and with the case rule of the file system."""
+    file = _write(lay.home / "store" / "st.db")
+    (lay.home / spec).parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(file.parent, lay.home / spec)
+    other = lay.home.parent / "other-way"
+    os.symlink(lay.home, other)
+    for home in (lay.home, other):
+        assert policy.check_source_file(file, lay.cfg(home=home), explicit=False) == SECRET, home
+    shouted = _write(lay.home / "STORE" / "st.db")
+    assert policy.check_source_file(shouted, lay.cfg(), explicit=False) == OK
+    assert policy.check_source_file(shouted, lay.cfg(case_insensitive=True), explicit=False) == SECRET
+
+
+@pytest.mark.parametrize("target", ["", "..", "/", ".aws", "gone"])
+def test_a_link_of_the_own_list_that_leads_nowhere_of_its_own_holds_nothing_else(target, lay):
+    """★ To the home, above it, to the root, to itself, to nothing: what lies in the home and in a project travels."""
+    os.symlink(lay.home / target, lay.home / ".aws")
+    cfg = lay.cfg()
+    assert policy.check_source_file(_write(lay.home / "notes" / "a.txt"), cfg, explicit=False) == OK
+    assert lay.in_project(_write(lay.project / "a.txt"), cfg) == OK
+    assert policy.check_source_file(lay.project, cfg, explicit=True, item_root=lay.project) == OK
+
+
+def _opened(path: Path, cfg: PolicyConfig, cache: SourceCheckCache | None = None) -> str | None:
+    """Why the policy does not open ``path``, None when it does."""
+    try:
+        os.close(policy.open_source_file(path, cfg, explicit=True, cache=cache))
+    except PolicyDenied as exc:
+        return exc.details["reason"]
+    return None
+
+
+@pytest.mark.parametrize("inner", [".ssh/config.d", ".config/gcloud/a/b", ".mozilla/x"])
+def test_a_folder_in_a_store_that_is_a_link_belongs_to_it(inner, lay):
+    """★ What the link leads to is not opened, nor what a link in there leads to; ``--include-secret`` releases one."""
+    file, further = _write(lay.home / "Store" / "k" / "st.db"), _write(lay.home / "more" / "st.db")
+    (lay.home / inner).parent.mkdir(parents=True)
+    os.symlink(file.parent, lay.home / inner)
+    os.symlink(further.parent, file.parent / "l")
+    beside = _write(lay.home / "Store" / "a.txt")
+    cfg = lay.cfg()
+    assert [_opened(p, cfg) for p in (file, further, beside)] == ["secret", "secret", None]
+    assert _opened(file, dataclasses.replace(cfg, include_secret=frozenset({str(file)}))) is None
+    shouted = _write(lay.home / "STORE" / "K" / "st.db")
+    assert (_opened(shouted, cfg), _opened(shouted, lay.cfg(case_insensitive=True))) == (None, "secret")
+
+
+@pytest.mark.parametrize(
+    ("link", "target"),
+    [
+        (".ssh/x", ""),
+        (".ssh/x", ".."),
+        (".ssh/x", "gone"),
+        (".aws", "/"),
+        (".config/x", "notes"),
+        (".codex/skills/x", "notes"),
+        (".hermes/profiles/work/home/x", "notes"),
+    ],
+)
+def test_a_link_that_leads_to_no_part_of_a_store_holds_nothing(link, target, lay):
+    """★ To the home, above it, to nothing; a store that leads to the root; a link in no store of the plugin's own list
+    (a folder in ``~/.codex`` that leads to a project says nothing about that project)."""
+    file = _write(lay.home / "notes" / "a.txt")
+    os.symlink(lay.home / "notes", lay.home / "again")
+    (lay.home / link).parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(lay.home / target, lay.home / link)
+    assert _opened(file, lay.cfg(credential_dirs=(".codex",))) is None
+
+
+def test_the_folders_links_in_a_store_lead_to_are_read_last_and_once(lay, monkeypatch):
+    """★ A large one, and links that lead round in a ring, take nothing from what is read of the places themselves, and
+    hold back no file nothing is known of."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 200)
+    for n in range(400):
+        _write(lay.home / "big" / f"{n}.txt", str(n))
+    deep = _write(lay.home / ".aws" / "a" / "b" / "c" / "st.db")
+    listed = _write(lay.home / ".codex" / "a" / "b" / "c" / "d" / "st.db")
+    (lay.home / ".ssh").mkdir()
+    for name in ("r1", "r2", "r3"):
+        os.symlink(lay.home / ".ssh", lay.home / ".ssh" / name)
+    ordinary = _second_name(_write(lay.project / "a.txt"), lay.project / "b.txt")
+    of_a_tool = _second_name(_write(lay.home / ".config" / "tool" / "a.txt"), lay.project / "e.txt")
+    second, of_listed = _second_name(deep, lay.project / "c.txt"), _second_name(listed, lay.project / "d.txt")
+    cfg = lay.cfg(credential_dirs=(".codex",))
+    assert [lay.in_project(p, cfg) for p in (ordinary, of_a_tool, second, of_listed)] == [OK, OK, SECRET, SECRET]
+    os.symlink(lay.home / "big", lay.home / ".ssh" / "big")
+    assert [lay.in_project(p, cfg) for p in (ordinary, second)] == [OK, SECRET]
+    # half of the files there cannot be read by then: what lies there stays by its place, one with two names there too
+    for n in range(400):
+        _second_name(lay.home / "big" / f"{n}.txt", lay.home / "big" / f"again-{n}.txt")
+    cache = SourceCheckCache()
+    assert {_opened(p, cfg, cache) for p in (lay.home / "big").iterdir()} == {"secret"}
+    assert _opened(lay.project / "a.txt", cfg, cache) is None
+
+
+def test_a_folder_a_link_in_a_store_leads_to_holds_also_when_it_cannot_be_listed(lay):
+    """★ It can be passed but not read: its files are known by their place only."""
+    file = _write(lay.home / "store" / "k" / "st.db")
+    (lay.home / ".ssh").mkdir()
+    os.symlink(file.parent, lay.home / ".ssh" / "config.d")
+    file.parent.chmod(0o311)
+    try:
+        if os.access(file.parent, os.R_OK):
+            pytest.skip("this account reads every folder")
+        assert _opened(file, lay.cfg()) == "secret"
+    finally:
+        file.parent.chmod(0o755)
+
+
+def test_where_the_folders_of_the_home_lead_is_asked_once_in_a_scan(lay, monkeypatch):
+    """Only of those that are links, each of them once; the others cost no resolution."""
+    (lay.home / ".config" / "gh").mkdir(parents=True)
+    held = [_write(lay.project / name / "st.db") for name in ("one", "two", "three")]
+    for file, folder in zip(held, (".aws", ".kube", ".mozilla"), strict=True):
+        os.symlink(file.parent, lay.home / folder)
+    files = [_write(lay.project / f"{n}.txt") for n in range(20)]
+    asked: list[str] = []
+    real = os.path.realpath
+    monkeypatch.setattr(policy.os.path, "realpath", lambda p, **kw: asked.append(os.fspath(p)) or real(p, **kw))
+    cfg, cache = lay.cfg(), SourceCheckCache()
+    assert {lay.in_project(f, cfg, cache) for f in files} == {OK}
+    assert [lay.in_project(f, cfg, cache) for f in held] == [SECRET] * 3
+    specs = {str(lay.home / spec) for spec in policy.SOURCE_DENY_DIRS}
+    assert sorted(p for p in asked if p in specs) == [str(lay.home / name) for name in (".aws", ".kube", ".mozilla")]
+
+
+def test_a_junction_counts_like_a_link(lay, monkeypatch):
+    """★ Windows says of a junction that it is a folder with a reparse tag, and resolves it."""
+    file = _write(lay.home / "store" / "st.db")
+    (lay.home / ".aws").mkdir()
+    junction, real, lstat = str(lay.home / ".aws"), os.path.realpath, os.lstat
+
+    def seen(path, **kw):
+        st = lstat(path, **kw)
+        if os.fspath(path) == junction:
+            return SimpleNamespace(st_mode=st.st_mode, st_reparse_tag=0xA0000003)
+        return st
+
+    monkeypatch.setattr(policy.os, "lstat", seen)
+    resolved = {junction: str(file.parent)}
+    monkeypatch.setattr(policy.os.path, "realpath", lambda p, **kw: resolved.get(os.fspath(p)) or real(p, **kw))
+    assert policy.check_source_file(file, lay.cfg(), explicit=False) == SECRET
 
 
 def test_a_listed_folder_folds_case_where_the_file_system_does(lay):

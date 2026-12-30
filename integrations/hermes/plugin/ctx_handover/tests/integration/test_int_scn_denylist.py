@@ -8,7 +8,8 @@ Visible results: no secret byte arrives anywhere on the server (work tree, index
 store), ``.env.example`` and the harmless stash entry do; the exclusions are named in the target's note and in the
 job status. With a local ``--include-secret`` (confirmed) exactly the named files travel — but Hermes' own
 credential file never, and a suspected secret only through that single release (never through a blanket yes).
-The credential folders of ``%APPDATA%`` and those the running Hermes lists stay behind too, and are named."""
+The credential folders of ``%APPDATA%`` and those the running Hermes lists stay behind too, and are named, and so does
+what lies where a link leads a credential folder of the home, or a folder in one."""
 
 from __future__ import annotations
 
@@ -203,4 +204,67 @@ def test_int_scn_credential_folders_of_the_running_hermes_stay_behind(online, mo
     assert "secrets excluded: " in note and _named(note, reads[0].name), note  # the first ones; the report has them all
     listed = " ".join(str(e.get("path")) for e in _status(laptop, res.job_id)["exclusions"])
     for name in (*(p.name for p in held), *(f"second{n}.db" for n in range(4))):
+        assert _named(listed, name), (f"{name} is not listed in the job status", listed)
+
+
+def test_int_scn_a_credential_folder_that_is_a_link_stays_behind(online):
+    """★ Scenario 8d: ``~/.aws`` leads into the git project of the session, ``~/.config`` to a folder of the home with
+    ``gh`` in it. Neither has a name or a content a rule knows where it lies. What git does not track in the project
+    stays, and the file the conversation read; the status names both. What git tracks there travels with the project."""
+    server, laptop, _listener, peer = online
+    r = RepoBuilder.init(laptop.home / "proj-d")
+    r.write("README.md", "# app\n")
+    r.write("cloud/tracked.db", "tracked\n")
+    r.add_all()
+    r.commit("first")
+    r.write("cloud/untracked.db", b"\x00ctxh-int3-d-0")
+    r.write("notes.txt", "new\n")
+    os.symlink(r.root / "cloud", laptop.home / ".aws")
+    read = laptop.home / "settings" / "gh" / "read.db"
+    read.parent.mkdir(parents=True)
+    read.write_bytes(b"\x00ctxh-int3-d-1")
+    os.symlink(laptop.home / "settings", laptop.home / ".config")
+    b = builder(laptop)
+    sid = b.create(title="Secrets d", cwd=str(r.root))
+    b.user(sid, "look at this")
+    b.assistant(sid, "reading it", tool_calls=[b.tool_call("read_file", {"path": str(read)}, call_id="c0")])
+    b.tool(sid, "c0", "binary", name="read_file")
+    b.assistant(sid, "done")
+    options = Options(refine="off", yes=True, extra_paths="auto")
+    res = run_job(laptop, Mode.PUSH, peer, SessionRef(id=sid), options=options)
+    assert res.rc == 0, res.why()
+    assert {n: hits for n in range(2) if (hits := _files_with(server.root, b"\x00ctxh-int3-d-%d" % n))} == {}
+    dest = server.home / "hermes-handover" / "proj-d"
+    assert sorted(p.name for p in (dest / "cloud").iterdir()) == ["tracked.db"]
+    assert (dest / "notes.txt").read_text() == "new\n"
+    listed = " ".join(str(e.get("path")) for e in _status(laptop, res.job_id)["exclusions"])
+    for name in ("untracked.db", "read.db"):
+        assert _named(listed, name), (f"{name} is not listed in the job status", listed)
+
+
+def test_int_scn_a_folder_in_a_credential_folder_that_is_a_link_stays_behind(online):
+    """★ Scenario 8e: ``~/.ssh/config.d`` leads into the project of the session, which has no git, and ``~/.gnupg/k`` to
+    a folder of the home. The file in the project and the one the conversation read stay, and the status names both."""
+    server, laptop, _listener, peer = online
+    root = laptop.home / "proj-e"
+    held = [root / "hosts" / "one.db", laptop.home / "elsewhere" / "two.db"]
+    for n, (path, link) in enumerate(zip(held, (".ssh/config.d", ".gnupg/k"), strict=True)):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"\x00ctxh-int3-e-%d" % n)
+        (laptop.home / link).parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(path.parent, laptop.home / link)
+    (root / "notes.txt").write_text("new\n")
+    b = builder(laptop)
+    sid = b.create(title="Secrets e", cwd=str(root))
+    b.user(sid, "look at this")
+    b.assistant(sid, "reading it", tool_calls=[b.tool_call("read_file", {"path": str(held[1])}, call_id="c0")])
+    b.tool(sid, "c0", "binary", name="read_file")
+    b.assistant(sid, "done")
+    options = Options(refine="off", yes=True, extra_paths="auto")
+    res = run_job(laptop, Mode.PUSH, peer, SessionRef(id=sid), options=options)
+    assert res.rc == 0, res.why()
+    assert {n: hits for n in range(2) if (hits := _files_with(server.root, b"\x00ctxh-int3-e-%d" % n))} == {}
+    assert (server.home / "hermes-handover" / "proj-e" / "notes.txt").read_text() == "new\n"
+    listed = " ".join(str(e.get("path")) for e in _status(laptop, res.job_id)["exclusions"])
+    for name in ("one.db", "two.db"):
         assert _named(listed, name), (f"{name} is not listed in the job status", listed)

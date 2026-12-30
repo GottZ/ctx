@@ -330,6 +330,28 @@ def test_collector_a_listed_folder_that_is_a_link(transcript, lay, monkeypatch):
     assert files & {i.source_path for i in lifted.items} == {one}
 
 
+def test_collector_a_folder_of_the_own_list_that_is_a_link(transcript, lay, monkeypatch):
+    """★ The same for ``~/.aws``, which the plugin lists itself, and when the conversation read the file by the path the
+    link leads to. A session that works in that folder: the plan leaves the folder out and names it."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 5)
+    store = lay.home / "store"
+    for n in range(20):
+        write(store / f"{n}.jsonl")
+    (lay.home / ".aws").symlink_to(store)
+    t = transcript(lay.project)
+    t.tool("read_file", {"path": str(lay.home / ".aws" / "3.jsonl")}, {"content": "…"})
+    t.tool("read_file", {"path": str(store / "4.jsonl")}, {"content": "…"})
+    options = Options(extra_paths="auto")
+    now = _plan(_collect(t, lay), lay, options=options)
+    assert [i.source_path for i in now.items] == [str(lay.project)]
+    named = {(n.path, n.why) for n in now.not_transferred}
+    assert (str(store / "4.jsonl"), "secret") in named
+    assert {why for path, why in named if path.endswith("3.jsonl")} == {"secret"}
+    there = _plan(_collect(transcript(store), lay), lay, options=options)
+    assert [i.include for i in there.items] in ([], [Include.NO])
+    assert (str(store), "secret") in {(n.path, n.why) for n in there.not_transferred}
+
+
 def test_collector_hermes_files_via_discover(transcript, lay):
     spill = lay.hermes_home / "cache" / "spillover" / "out-1.txt"
     write(spill, "big output\n")

@@ -4,9 +4,11 @@
 
 - **These paths do not travel with a handover:** `GitHub CLI`, `gcloud` and `gnupg` in `AppData/Roaming`, where these
   programs keep their sign-ins and keys on Windows. That goes for your home and for folders of these names in a project,
-  and for a second name (hard link) of a file that lies in them in your home. `--include-secret <path>` releases a file,
-  as with `~/.ssh`; nothing releases one from a Hermes home. On the other machine a handover writes nothing into these
-  folders of a home.
+  and for a second name (hard link) of a file that lies in them in your home. A credential folder of your home
+  (`~/.aws`, `~/.config/gh` and the others of the list) that is a link stays here by where it leads, too. So does a
+  folder in one of them that is a link (`~/.ssh/config.d`), except in a git project, where a file counts by its own name
+  and content (see [Limits](docs/limits.md)). `--include-secret <path>` releases a file, as with `~/.ssh`; nothing
+  releases one from a Hermes home. On the other machine a handover writes nothing into these folders of a home.
 - **The plugin also protects what the running Hermes lists as credential folders of a home**, besides its own list. Such
   a folder counts below your home (and below a Hermes home), not anywhere in a path: `~/.codex` stays here when it is on
   that list, also when it is a link and also a project that lies in it, and the `.codex` of a project travels. What stays
