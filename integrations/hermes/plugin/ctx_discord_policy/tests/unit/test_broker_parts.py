@@ -786,9 +786,8 @@ def test_what_the_keeper_says_of_the_disk_is_logged_and_in_the_state(tmp_path, c
         return 0
 
     async def lives():
-        life = SimpleNamespace(limits={}, ended=asyncio.Event(), over=asyncio.Event(), exit=None, why="", watch=None, pid=0, full=False,
-                               close=nothing, process=SimpleNamespace(stdout=SimpleNamespace(readline=said), wait=nothing, pid=0))
-        life.killed = lambda: second_hermes.Life.killed(life)
+        life = second_hermes.Life(second.member, second.settings, 0,
+                                  SimpleNamespace(stdout=SimpleNamespace(readline=said), wait=nothing, pid=0), 0)
         second.changed = lambda: seen.append(dict(life.limits))
         await second._listen(life)
 
@@ -1516,9 +1515,12 @@ def test_the_operator_takes_a_folder_back(tmp_path, on_trial):
     (None, False, True), (-9, False, True), (-15, False, True), (-11, True, False), (1, True, False), (0, True, False),
     (75, True, True), (75, False, False)])
 def test_which_exits_are_not_its_own(code, works, from_outside):
-    """Hermes' own watchdog ends it with 75 where its event loop stands still: for want of a processor, or held up."""
-    ended = SimpleNamespace(exit=code, watch=SimpleNamespace(works=works))
+    """Hermes' own watchdog ends it with 75 where its event loop stands still: for want of a processor, or held up. Whichever it is,
+    one that ended for want of memory says nothing about its folder."""
+    ended = SimpleNamespace(exit=code, full=False, watch=SimpleNamespace(works=works))
     assert second_hermes.Life.killed(ended) is from_outside
+    ended.full = True
+    assert second_hermes.Life.killed(ended) is True
 
 
 def test_what_it_did_while_it_was_silent_is_known_after_its_end():

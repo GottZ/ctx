@@ -211,7 +211,8 @@ def break_off(how, when):
         time.sleep(3600)
     elif how == "error":
         os._exit(1)
-    os.kill(os.getpid(), signal.SIGABRT if how == "abort" else signal.SIGSEGV)
+    # To this very thread: it goes no further and gives nothing back, however long the system takes to write its core.
+    signal.raise_signal(signal.SIGABRT if how == "abort" else signal.SIGSEGV)
 
 
 def busy(seconds):
