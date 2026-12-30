@@ -64,18 +64,23 @@ func bootStore(t *testing.T, f *tfrFixture, unread, armOn bool) *config.Store {
 	return cs
 }
 
-// bootQuery is lbQuery over the store cs: one POST /api/query as ar against
-// a public-only embed backend on rec. The question counts as credentials while
-// the settings are unread, whatever level the request names, and as personal
-// (the default) after that: it goes to an embed backend behind the public-only
-// one, which takes everything and is not recorded.
-func bootQuery(t *testing.T, f *tfrFixture, rec *ownfRecorder, cs *config.Store, ar *auth.AuthResult, q string) {
+// bootQuery is lbQuery over the store cs: one POST /api/query as ar, which
+// names level for the question q, against a public-only embed backend on rec
+// and, behind it, the two it returns: one that takes everything but
+// credentials and one that takes everything. The question counts as
+// credentials while the settings are unread, whatever level the request names,
+// and as personal (the default) or the higher level it names after that.
+func bootQuery(t *testing.T, f *tfrFixture, rec *ownfRecorder, cs *config.Store, ar *auth.AuthResult, q string, level backends.Sensitivity) (noCred, full *ownfRecorder) {
 	t.Helper()
+	noCred, full = ownfNewRecorder(t), ownfNewRecorder(t)
 	rows := []backends.Backend{
 		{ID: "e", Name: "boot-embed", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
-			Model: "test-embed", Trust: backends.TrustPublic, Enabled: true, Priority: 2,
+			Model: "test-embed", Trust: backends.TrustPublic, Enabled: true, Priority: 3,
 			Roles: []string{backends.RoleEmbed}},
-		{ID: "f", Name: "boot-embed-full", Host: ownfNewRecorder(t).srv.URL, Protocol: backends.ProtocolOllama,
+		{ID: "n", Name: "boot-embed-nocred", Host: noCred.srv.URL, Protocol: backends.ProtocolOllama,
+			Model: "test-embed", Trust: backends.TrustNoCredentials, Enabled: true, Priority: 2,
+			Roles: []string{backends.RoleEmbed}},
+		{ID: "f", Name: "boot-embed-full", Host: full.srv.URL, Protocol: backends.ProtocolOllama,
 			Model: "test-embed", Trust: backends.TrustFull, Enabled: true, Priority: 1,
 			Roles: []string{backends.RoleEmbed}},
 		{ID: "t", Name: "boot-translate", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
@@ -85,7 +90,7 @@ func bootQuery(t *testing.T, f *tfrFixture, rec *ownfRecorder, cs *config.Store,
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest(rows)
 	h := NewQueryHandler(f.pool, cs, bpool, nil, f.reg, snapshotTestAdmitter(t))
-	raw, _ := json.Marshal(map[string]any{"query": q, "synthesize": false, "sensitivity": "public"})
+	raw, _ := json.Marshal(map[string]any{"query": q, "synthesize": false, "sensitivity": level})
 	keyCtx := context.WithValue(context.Background(), authResultKey, ar)
 	req := httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(string(raw))).WithContext(keyCtx)
 	req.Header.Set("Content-Type", "application/json")
@@ -93,6 +98,28 @@ func bootQuery(t *testing.T, f *tfrFixture, rec *ownfRecorder, cs *config.Store,
 	h.HandleQuery(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("query as %s: status %d, body %s", ar.HomeScope, w.Code, w.Body.String())
+	}
+	return noCred, full
+}
+
+// bootAboveTheDefault asks a question as ar at credentials, a level above the
+// default of the settings cs has read: the question is embedded at the level
+// its request names, not at the default. Only settings that are read tell the
+// two apart: before that the default is credentials, and no level is above it.
+func bootAboveTheDefault(t *testing.T, f *tfrFixture, rec *ownfRecorder, cs *config.Store, ar *auth.AuthResult) {
+	t.Helper()
+	keyCtx := context.WithValue(context.Background(), authResultKey, ar)
+	if level := cs.SnapshotForRequest(keyCtx).Pool.DefaultQuerySensitivity; !backends.TrustNoCredentials.Allows(level) {
+		t.Fatalf("premise: the default is %s, want a level below credentials", level)
+	}
+	// Not the question asked before: its vector is cached and goes to no backend.
+	const q = bw2GoldenQuery + " above the default"
+	noCred, full := bootQuery(t, f, rec, cs, ar, q, backends.SensCredentials)
+	if rec.received(q) || noCred.received(q) {
+		t.Error("an embed backend that takes no credentials received a question its request names credentials")
+	}
+	if !full.received(q) {
+		t.Error("the embed backend that takes credentials did not receive the question")
 	}
 }
 
@@ -115,11 +142,12 @@ func TestStartWithoutSettingsOnTheRequestPath(t *testing.T) {
 				}
 				reader := f.key(t, "tfr-boot-reader", tfrFirst, []string{tfrFloored}, f.tenant, auth.RoleMember)
 				cs := bootStore(t, f, c.unread, !m.everyScope)
-				bootQuery(t, f, rec, cs, reader, bw2GoldenQuery)
+				bootQuery(t, f, rec, cs, reader, bw2GoldenQuery, backends.SensPublic)
 				if !c.global {
 					if !rec.received(tfrTitle) {
 						t.Fatal("premise: a start that read the settings and found no floor row sends the block on this path")
 					}
+					bootAboveTheDefault(t, f, rec, cs, reader)
 					return
 				}
 				if rec.received(tfrTitle) || f.embedded(t, tfrTitle) {
@@ -129,13 +157,14 @@ func TestStartWithoutSettingsOnTheRequestPath(t *testing.T) {
 				if err := settings.Reload(context.Background(), f.pool, cs); err != nil {
 					t.Fatal(err)
 				}
-				bootQuery(t, f, rec, cs, reader, bw2GoldenQuery)
+				bootQuery(t, f, rec, cs, reader, bw2GoldenQuery, backends.SensPublic)
 				if rec.received(tfrTitle) {
 					t.Errorf("after the reload a public-only backend received %q, which the operator floored to internal", tfrTitle)
 				}
 				if !f.embedded(t, tfrTitle) {
 					t.Errorf("after the reload %q has no vector although a backend takes its level", tfrTitle)
 				}
+				bootAboveTheDefault(t, f, rec, cs, reader)
 			})
 		}
 	}
