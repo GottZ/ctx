@@ -166,6 +166,46 @@ def test_rv_a_a_folder_that_is_closed_holds_up_the_end_and_not_for_good(env, end
     assert not [e for e in env.ledger.events(env.job.job_id, Role.TARGET) if e["kind"] == "needs_attention"]
 
 
+@pytest.mark.parametrize("waits", [True, False], ids=["waits", "marked"])
+@pytest.mark.parametrize("ends", ["commit", "abort"])
+def test_rv_a_a_new_folder_under_its_hidden_name_is_named(env, ends, waits):  # noqa: F811
+    """★ What holds the end up is somewhere else. Until then, or for good, the new folder is not at its place: the
+    message says where, and once. Mutant: the message is only that of what holds it up."""
+
+    class StoppedTxn(WorkspaceTxn):
+        def discard(self) -> None:
+            self.warnings = ["/other stays"]
+            why = {"reason": "permissions"} if waits else {"needs_attention": True}
+            raise ConflictError("the handover cannot read or change what is in /p", kind="foreign", **why)
+
+        def aside(self, said: str = "", *, waits: bool = False) -> list[str]:
+            assert "/other stays" in said and "is in /p" in said
+            return [f"it is in /hidden ({waits})"]
+
+        def commit_steps(self):
+            def fails() -> None:
+                raise ConflictError("a file at the destination changed", kind="foreign")
+
+            return [("c1:w0", fails, lambda *_: None)]
+
+    env.target.ports.materialize.WorkspaceTxn = StoppedTxn
+    env.target.ports.materialize.only_copies = materialize.only_copies
+    env.prepared()
+    if ends == "commit":
+        told = env.wait(env.target.start_commit(env.job)).error["message"]
+    elif waits:
+        with pytest.raises(ConflictError, match="is in /p") as got:
+            env.target.abort(env.job, "cancelled")
+        told = got.value.message
+    else:
+        env.target.abort(env.job, "cancelled")
+        told = env.ledger.job(env.job.job_id, Role.TARGET)["last_error"]["message"]
+    row = env.ledger.job(env.job.job_id, Role.TARGET)
+    assert row["last_error"]["message"] == told and told.count(f"it is in /hidden ({waits})") == 1, told
+    assert "is in /p" in told and ("/other stays" in told) is not waits
+    assert row["state"] == ({"commit": "committing", "abort": "aborting"}[ends] if waits else "aborted")
+
+
 def test_rv_a_the_base_of_a_return_is_the_folder_it_comes_from(env):  # noqa: F811
     """One folder here went into two folders there. What comes back from one is compared with what went into that one,
     and what a row of an older plugin leaves open is read from the hold of its handover."""

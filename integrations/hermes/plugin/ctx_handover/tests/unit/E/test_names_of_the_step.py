@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from ctx_handover.engine import companions, exchange, filetree, gitapply, materialize
+from ctx_handover.engine.errors import ConflictError
 from ctx_handover.tests.unit.E import test_programs_that_stay
 from ctx_handover.tests.unit.E.test_another_kind import _Kinds, _put, no_fork
 from ctx_handover.tests.unit.E.test_database_moves import DISKS, FOLDER, REPO, _outcome
@@ -360,6 +361,56 @@ def test_one_that_appears_meanwhile_is_not_replaced(tmp_path, monkeypatch, since
     assert os.fsencode(mine) in map(os.fsencode, filter(None, (told.value.filename, told.value.filename2)))
     assert mine.read_text() == MINE and place.read_text() == "before"
     assert not list(slot.parent.iterdir())
+
+
+@pytest.mark.parametrize("text", [b"a\x001e1000", b"a\0", b"a\0one", b"a", b"a\x001\0b"])
+def test_a_record_that_is_damaged_is_named(tmp_path, text):
+    """★ Each of its numbers. Nobody takes a file for one of the step's then, and the handover ends, marked."""
+    root, record = os.fsencode(tmp_path / "proj"), os.fsencode(tmp_path / "begun")
+    (tmp_path / "begun").write_bytes(text)
+    for ask in (exchange.claimed, lambda r: exchange.release(r, root), lambda r: exchange.elsewhere(r, root)):
+        with pytest.raises(ConflictError, match="notes of the handover") as told:
+            ask(record)
+        assert told.value.details["needs_attention"] is True and str(tmp_path / "begun") in told.value.message
+    (tmp_path / "begun").write_bytes(b"")
+    assert exchange.claimed(record) == {} and exchange.release(record, root) == []
+
+
+@no_fork
+@pytest.mark.parametrize("kind", [FOLDER, REPO])
+def test_a_step_whose_record_is_damaged_says_where_the_files_from_before_are(trip, tmp_path, monkeypatch, kind):  # noqa: F811
+    """★ The process dies in the step, and then somebody changes a number in its record. Neither the undo nor the end
+    goes on with that: both say which record it is, and where what is from before lies, and need a person. When it is
+    as it was, the undo goes on. Mutant: the error of Python, at every try."""
+    here = {"d/f": "here\n", "app.db": "db, log", "app.db-wal": "log"}
+    there = {"d/f": "there\n", "app.db": "db, other", "app.db-wal": "other"}
+    way, at, found = _Kinds(trip, tmp_path, kind, False, here, there), 0, 0
+    while found < 2:
+        at += 1
+        t = way.ready(at)
+        before, txn = tree_digest(t.a), t.prepare_back()
+        snap, ((_, forward, _),) = txn.snapshot(), txn.commit_steps()
+        with monkeypatch.context() as patch:
+            assert _dies(patch, "one disk", forward, at), "no step has both"
+        places = [Path(p) for p in (snap["items"][0]["state"].get("record"),) if p]
+        records = [p for p in [*places, *(t.a / ".git").glob("ctxh-step-*/begun")] if p.exists() and p.read_bytes()]
+        if not records or ((t.a / "d/f").exists() and (t.a / "app.db").exists()):
+            shutil.rmtree(t.tmp)
+            continue
+        (record,) = records
+        whole = record.read_bytes()
+        record.write_bytes(whole + b"\0another\0" + b"1e1000")
+        for end in (lambda txn: txn.commit_steps()[0][2](), *([lambda txn: txn.discard()] if kind is FOLDER else [])):
+            with pytest.raises(ConflictError, match="notes of the handover") as told:
+                end(_resumed(t, snap, txn.staging))
+            assert told.value.details["needs_attention"] is True and str(record) in told.value.message
+            assert "from before" in told.value.message or "as they were before" in told.value.message, (
+                told.value.message
+            )
+        record.write_bytes(whole)
+        _resumed(t, snap, txn.staging).commit_steps()[0][2]()
+        assert tree_digest(t.a) == before
+        found += 1
 
 
 def test_the_record(tmp_path):

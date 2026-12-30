@@ -778,11 +778,11 @@ def _cache_key(state: GitState, refs: dict, stash: list[dict], basis: Sequence[s
 def _load_cache(workdir: Path, key: str, store: BlockSink) -> dict | None:
     try:
         data = json.loads((workdir / _CACHE_FILE).read_text("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or data.get("key") != key:
         return None
-    if not all(k in data for k in _CACHE_KEYS):
+    if not all(k in data for k in _CACHE_KEYS) or not _as_saved(data):
         return None
     # a hit needs the blocks of every object it names, known and present (an unknown list is not "nothing")
     needed: list[str] = []
@@ -796,6 +796,18 @@ def _load_cache(workdir: Path, key: str, store: BlockSink) -> dict | None:
     if needed and store.missing(needed):
         return None
     return data
+
+
+def _as_saved(data: dict) -> bool:
+    """Is each field of the kind ``_save_cache`` was given? One that somebody has changed is no cache."""
+    lists = [data["lfs_files"], data["lfs_warnings"], data.get("blocks") or [], data.get("lfs_blocks") or []]
+    if not all(isinstance(some, list) for some in lists):
+        return False
+    if not all(isinstance(pair, list) and len(pair) == 2 for pair in lists[0]):
+        return False
+    texts = [data["index_commit"], data["worktree_commit"], data["pack_object"] or "", data["lfs_manifest"] or ""]
+    texts += [text for some in (*lists[0], *lists[1:]) for text in some]
+    return all(isinstance(text, str) for text in texts)
 
 
 _CACHE_KEYS = ("index_commit", "worktree_commit", "pack_object", "lfs_manifest", "lfs_files", "lfs_warnings")

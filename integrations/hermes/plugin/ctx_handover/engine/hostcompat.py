@@ -684,6 +684,12 @@ class StoreSessionDB:
         """``coordination.get_compression_lock_holder``."""
         return self._store.coordination.get_compression_lock_holder(session_id=session_id)
 
+    def set_compression_count(self, session_id: str, count: int) -> None:
+        """``lineage.set_compression_count`` (after v1.1.2); an older store keeps no such number."""
+        put = getattr(self._store.lineage, "set_compression_count", None)
+        if put is not None:
+            put(session_id, count)
+
     # -- busy signals (``lock.probe_busy``) ------------------------------------------------------------------
     # Two reads, one per signal, so a failing one never takes the other's answer with it (``lock._busy_from_store``
     # reads each on its own, as the SQL path of the old host reads each table on its own).
