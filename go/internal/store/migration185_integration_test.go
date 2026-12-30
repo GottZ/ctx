@@ -6,9 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -179,22 +177,6 @@ func m185SeedRest(t *testing.T, pool *pgxpool.Pool, restKeys []string, wlFrom, w
 		    SELECT 'm185r ' || g FROM generate_series($3::int + 1, $3::int + $4::int) g)`, store.DefaultTenantID, restKeys, from, other)
 }
 
-// m185PrimaryKeyBuffers is what reading the row of l.table that names key
-// costs by the table's primary key, in shared buffers: one descent of a tree
-// over every row, and the row's page.
-func m185PrimaryKeyBuffers(t *testing.T, pool *pgxpool.Pool, l m184Lookup, key string) int64 {
-	t.Helper()
-	var id string
-	if err := pool.QueryRow(context.Background(), `SELECT id::text FROM `+l.table+` WHERE `+l.col+` = $1::uuid`, key).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
-	pc := testdb.ExplainCustom(t, pool, `SELECT * FROM `+l.table+` WHERE id = $1::uuid`, id)
-	if !strings.Contains(pc.Plan, `"Index Name": "`+l.table+`_pkey"`) {
-		t.Fatalf("the reference on %s is not read by its primary key:\n%s", l.table, pc.Plan)
-	}
-	return pc.Buffers
-}
-
 // TestMigration185KeyDeleteUsesTheIndexes pins the cost of deleting API keys
 // through the tenant prune (store.PruneTenant, the production path that
 // deletes keys) beside 300 000 write-log rows and 20 000 rows of each other
@@ -204,7 +186,7 @@ func m185PrimaryKeyBuffers(t *testing.T, pool *pgxpool.Pool, l m184Lookup, key s
 // context_oauth_codes.api_key_id (ON DELETE CASCADE), and auto_explain
 // reports every one served by its index of 185 — no sequential scan, and to
 // find the key's one row no more buffers than reading that row by the
-// table's primary key costs in the same cell (m185PrimaryKeyBuffers), so it
+// table's primary key costs in the same cell (m184PrimaryKeyBuffers), so it
 // grows with the height of a tree, not with the table — in every
 // plan_cache_mode and with fresh, stale and absent statistics. On schema 184
 // (CTX_M185_COST_SCHEMA=184) every lookup is a sequential scan and the test
@@ -271,7 +253,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 			}
 			byPrimaryKey := map[string]int64{}
 			for _, l := range lookups {
-				byPrimaryKey[l.table] = m185PrimaryKeyBuffers(t, pool, l, keys[0])
+				byPrimaryKey[l.table] = m184PrimaryKeyBuffers(t, pool, l, keys[0])
 			}
 			epool, rec := m184ExplainPool(t, dsn, mode)
 			t0 := time.Now()
@@ -293,8 +275,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 			if left != 0 {
 				t.Errorf("%s/%s: %d rows still name the pruned keys", st.name, mode, left)
 			}
-			// No bound on the whole trigger query, the scan is bounded below.
-			stats := m184Lookups(t, rec, lookups, math.MaxInt64)
+			stats := m184Lookups(t, rec, lookups)
 			for _, l := range lookups {
 				s := stats[l.table]
 				t.Logf("MEASURE|185 key delete|schema=%d|stats=%s|mode=%s|lookup=%s.%s|n=%d|generic=%d|hits=%d|max_scan=%d|by_primary_key=%d|max_buffers=%d|avg_buffers=%.1f|prune=%s|shapes=%v",
