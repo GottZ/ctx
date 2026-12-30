@@ -210,12 +210,79 @@ def test_a_store_of_hermes_that_leads_above_the_hermes_home_holds_no_project(lay
     assert policy.check_source_file(file.parent, cfg, explicit=True, item_root=file.parent) == OK
 
 
+HOMEWARD = ("", "..", "the chain")
+TO_A_HOME = [
+    (link, to, "secret")
+    for link in (".config/gh", ".kube", ".aws", ".gnupg", ".docker", ".azure", ".codex", ".mozilla")
+    for to in HOMEWARD
+] + [
+    (link, to, "hermes")
+    for link in (".hermes/pairing", ".hermes/.codex", ".hermes/tool/keys", PROFILE_HOME)
+    for to in (*HOMEWARD, ".hermes", ".hermes/profiles/work")
+]
+
+
+def _homeward(lay: Lay, link: str, target: str) -> None:
+    if target == "the chain":
+        _link(lay.home / "l1", lay.home)
+        target = "l1"
+    _link(lay.home / link, lay.home / target)
+
+
+@pytest.mark.parametrize(("link", "target", "reason"), TO_A_HOME)
+def test_a_store_that_is_a_link_to_a_home_or_above_it_keeps_its_files(link, target, reason, lay):
+    """★ They lie at the top of that home and below it, and their names say nothing. They are not opened, a second name
+    of one stays, too, and what a link leads to there; ``--include-secret`` releases one of the home. The home is no
+    place for that: a project there, new and changed files in it, and what lies there when it is asked for are allowed
+    (``test_a_link_to_a_home_or_above_it_or_to_nothing_holds_no_project``)."""
+    top = lay.home if not target.startswith(".hermes") else lay.home / target
+    names = ("hosts.yml", "config", "sso/cache/t.json", "sessions/a/b.jsonl", "secring.gpg")
+    files = [*(_write(top / name) for name in names), _write(lay.project / "a.txt")]
+    other = _write(lay.home.parent / "disk" / "msal.json")
+    _link(top / "msal_token_cache.json", other)
+    _homeward(lay, link, target)
+    verdict = Verdict(False, reason)
+    second = [_second_name(f, lay.project / f"{n}.bin") for n, f in enumerate((files[0], files[2], other))]
+    single = files[1::2]
+    lifted = [str(p) for p in (*files, *second)]
+    dirs = (".codex", "tool/keys")
+    wide = dataclasses.replace(lay.cfg(credential_dirs=dirs), export_roots=(lay.home, other.parent))
+    for cfg, held in ((wide, True), (dataclasses.replace(wide, include_secret=frozenset(lifted)), reason == "hermes")):
+        cache = SourceCheckCache()
+        if top == lay.home:  # nothing is taken out of a Hermes home anyway
+            assert [_opened(p, cfg, cache) for p in files] == [reason if held else None] * len(files)
+        else:
+            assert _opened(files[-1], cfg, cache) is None
+        assert [lay.in_project(p, cfg, cache) for p in second] == [verdict if held else OK] * len(second)
+        assert [_changed(p, lay.project, cfg) for p in second] == [verdict if held else OK] * len(second)
+        if top == lay.home:
+            assert [_changed(p, lay.home, cfg) for p in single] == [OK] * len(single)
+            assert {policy.check_source_file(p, cfg, explicit=False, item_root=lay.home) for p in single} == {OK}
+    assert _opened(other, wide) == reason
+    away = _write(other.parent / "beside.txt")
+    assert _opened(away, wide) == (None if target != ".." else reason)
+
+
+@pytest.mark.parametrize(
+    ("link", "reason"), [(".aws", "secret"), (".hermes/pairing", "hermes"), (PROFILE_HOME, "hermes")]
+)
+def test_a_store_that_is_a_link_to_the_root_keeps_a_file_with_two_names(link, reason, lay):
+    """★ It could be one of the many the walk did not come to. One with a single name in a project is not asked."""
+    two = _second_name(_write(lay.home / "d.txt"), lay.project / "d.txt")
+    _link(lay.home / link, "/")
+    cfg, cache = lay.cfg(), SourceCheckCache()
+    assert lay.in_project(two, cfg, cache) == Verdict(False, reason)
+    assert _opened(two, cfg, cache) == reason
+    assert lay.in_project(_write(lay.project / "a.txt"), cfg, cache) == OK
+
+
 @pytest.mark.parametrize(
     ("link", "target"),
-    [(link, to) for link in (".aws", ".codex", ".ssh/x", ".hermes/pairing", PROFILE_HOME) for to in ("", "..", "/")]
+    [(".ssh/x", to) for to in ("", "..", "/")]
+    + [(".codex", "/")]
     + [(link, to) for link in (".hermes/pairing", PROFILE_HOME) for to in (".hermes", ".hermes/profiles/work")],
 )
-def test_a_store_that_leads_to_a_home_or_above_it_holds_no_ordinary_file(link, target, lay):
+def test_a_link_to_a_home_in_a_store_or_to_a_hermes_home_holds_no_ordinary_file(link, target, lay):
     """★ When a file is opened, in a project and beside it, and under a second name. What is a credential for itself
     stays: a file in ``~/.ssh`` and one in a store of Hermes, by a second name, and what ``~/.netrc`` leads to."""
     ordinary = [_write(lay.project / "a.txt"), _write(lay.home / "notes" / "b.txt"), _write(lay.home / "c.txt")]
@@ -234,6 +301,85 @@ def test_a_store_that_leads_to_a_home_or_above_it_holds_no_ordinary_file(link, t
     assert [lay.in_project(p, cfg, cache) for p in ordinary[::3]] == [OK, OK]
     assert {p: _opened(p, cfg, cache) for p in held} == held
     assert {p: lay.in_project(p, cfg, cache).reason for p in held} == held
+
+
+def test_a_key_of_the_home_is_of_hermes_where_its_store_leads_there(lay):
+    """★ ``home`` of a profile is a link to the home: a second name of ``~/.ssh/k`` is Hermes' then, never released,
+    also when ``~/.kube`` leads there, too."""
+    alias = _second_name(_write(lay.home / ".ssh" / "k"), lay.project / "a.txt")
+    assert lay.in_project(alias, lay.cfg()) == SECRET
+    for link in (PROFILE_HOME, ".kube"):
+        _link(lay.home / link, lay.home)
+        for include in ([], [str(alias)]):
+            assert lay.in_project(alias, lay.cfg(include_secret=include)) == HERMES
+
+
+def test_a_secret_in_a_home_a_store_of_hermes_leads_to_is_of_hermes(lay):
+    """★ Where a link in ``~/.ssh`` leads, and ``~/.netrc``: the reason is Hermes' at once, not only when the user has
+    released the file."""
+    folder, file = _write(lay.home / "dots" / "ssh" / "st.db"), _write(lay.project / "net.db")
+    _link(lay.home / ".ssh" / "config.d", folder.parent)
+    _link(lay.home / ".netrc", file)
+    assert [lay.in_project(file, lay.cfg()), policy.check_source_file(folder, lay.cfg(), explicit=False)] == [
+        SECRET
+    ] * 2
+    _link(lay.home / PROFILE_HOME, lay.home)
+    for include in ([], [str(folder), str(file)]):
+        cfg = lay.cfg(include_secret=include)
+        assert lay.in_project(file, cfg) == HERMES
+        assert policy.check_source_file(folder, cfg, explicit=False) == HERMES
+        assert [_opened(p, cfg) for p in (folder, file)] == ["hermes"] * 2
+
+
+def test_a_large_home_behind_a_link_takes_nothing_from_the_rest(lay, monkeypatch):
+    """★ ``~/.kube`` leads to a home with more entries than a walk reads. What a link deep in another store leads to is
+    known all the same. A file with two names could be one of those it did not come to, and stays. ``~/.codex``, that
+    only Hermes lists, leads to a home, too, and has a bound of its own."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 500)
+    for n in range(300):
+        for m in range(5):
+            _write(lay.home.parent / f"n{n}" / f"{m}.txt")
+    deep = _file(".gnupg/a/b/c")(lay, lay.project)
+    two = _second_name(_write(lay.project / "a.txt"), lay.project / "b.txt")
+    single = _write(lay.home / "zz" / "t.json")
+    cfg = lay.cfg(credential_dirs=(".codex",))
+    assert [lay.in_project(p, cfg) for p in (deep, two)] == [SECRET, OK]
+    assert _opened(single, cfg) is None
+    _link(lay.home / ".kube", lay.home.parent)
+    assert [lay.in_project(p, cfg) for p in (deep, two)] == [SECRET, SECRET]
+    _link(lay.home / ".codex", lay.home)
+    assert _opened(single, cfg) == "secret"
+
+
+@pytest.mark.parametrize("link", [".kube", ".codex"])
+def test_large_stores_take_nothing_from_a_home_behind_a_link(link, lay, monkeypatch):
+    """★ ``~/.aws`` and a folder ``~/.ssh/x`` leads to hold more entries than a walk reads: the home is read still."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 300)
+    for n in range(400):
+        _write(lay.home / ".aws" / f"{n}.txt")
+        _write(lay.home.parent / "disk" / f"{n}.txt")
+    _link(lay.home / ".ssh" / "x", lay.home.parent / "disk")
+    _link(lay.home / link, lay.home)
+    file = _write(lay.home / "hosts.yml")
+    assert _opened(file, lay.cfg(credential_dirs=(".codex",))) == "secret"
+
+
+@pytest.mark.parametrize(("link", "reason"), [(".kube", "secret"), (PROFILE_HOME, "hermes")])
+def test_a_session_file_in_a_home_a_store_leads_to_is_not_opened(link, reason, lay):
+    """★ The Hermes home lies in it, and Hermes' folder of session files in that."""
+    file = _write(lay.profile / "cache" / "spillover" / "one.txt")
+
+    def opened(cfg: PolicyConfig) -> str | None:
+        try:
+            os.close(policy.open_source_file(file, cfg, explicit=True, session_file_kind="spillover"))
+        except PolicyDenied as exc:
+            return exc.details["reason"]
+        return None
+
+    assert opened(lay.cfg()) is None
+    _link(lay.home / link, lay.home)
+    assert opened(lay.cfg()) == reason
+    assert opened(lay.cfg(include_secret=[str(file)])) == (None if reason == "secret" else reason)
 
 
 def test_a_store_that_leads_above_the_hermes_home_alone_counts(lay):

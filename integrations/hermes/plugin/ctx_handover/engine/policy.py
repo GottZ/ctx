@@ -49,7 +49,7 @@ import re
 import stat
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import NamedTuple
@@ -905,14 +905,15 @@ _BROWSER_DENY_DIRS = (
 class _Listing(NamedTuple):
     """One directory the identity walk still has to list: ``reason`` of its credential place, ``depth`` how many
     levels below it are still walked, ``names`` True when only files with a denied name count (the top of the home,
-    ``~/.config``), ``leads`` True when a folder in it that is a link counts by where it leads (``SOURCE_DENY_DIRS``).
-    """
+    ``~/.config``), ``leads`` True when a folder in it that is a link counts by where it leads (``SOURCE_DENY_DIRS``),
+    ``wide`` True for a home, or a folder above one, that a store is a link to (``_IdentityWalk.homes``)."""
 
     path: Path
     reason: str
     depth: int
     names: bool = False
     leads: bool = False
+    wide: bool = False
 
 
 def _entry_stat(entry: os.DirEntry, *, follow: bool) -> os.stat_result:
@@ -928,9 +929,24 @@ class _IdentityWalk:
     full (R3-M2): empty means the walk saw everything. ``led`` maps where a link at a credential place or in a store
     leads, a file or a folder, to its reason: what lies there belongs to the store, read or not. The folders are read
     after all places (``later``, ``_walk_listed``), those a link in ``~/.config`` leads to at last and only for the
-    names (``named``)."""
+    names (``named``). A store that is a link to a home or above one (``homes``) makes no place of it: its files are
+    known by their identity alone, apart from the others (``wide``), and are read with a bound of their own."""
 
-    __slots__ = ("bases", "budget", "ci", "found", "home", "later", "led", "named", "resolve", "seen", "unread")
+    __slots__ = (
+        "bases",
+        "budget",
+        "ci",
+        "found",
+        "home",
+        "homes",
+        "later",
+        "led",
+        "named",
+        "resolve",
+        "seen",
+        "unread",
+        "wide",
+    )
 
     def __init__(self, home: Path, case_insensitive: bool, resolve: Callable[[str], str]) -> None:
         self.home, self.ci, self.resolve = home, case_insensitive, resolve
@@ -939,18 +955,20 @@ class _IdentityWalk:
         self.seen: set[Path] = set()
         self.later: deque[_Listing] = deque()
         self.named: deque[_Listing] = deque()
+        self.homes: deque[_Listing] = deque()
         self.budget = LINKED_SCAN_MAX
         self.found: dict[tuple[int, int], str] = {}
+        self.wide: dict[tuple[int, int], str] = {}
         self.unread: set[str] = set()
 
     def above_home(self, folder: Path) -> bool:
         return _inside(self.home, folder, self.ci)
 
-    def note(self, st: os.stat_result, reason: str) -> None:
+    def note(self, st: os.stat_result, reason: str, *, wide: bool = False) -> None:
         if stat.S_ISREG(st.st_mode):
-            key = (st.st_dev, st.st_ino)
-            if self.found.get(key) != "hermes":
-                self.found[key] = reason
+            found, key = self.wide if wide else self.found, (st.st_dev, st.st_ino)
+            if found.get(key) != "hermes":
+                found[key] = reason
 
     def spend(self, reason: str) -> bool:
         """One entry of the bound; False — and ``reason`` remembered as not read in full — once it is used up."""
@@ -967,9 +985,10 @@ class _IdentityWalk:
 
     def place(self, base: Path, spec: str, reason: str, queue: deque[_Listing], *, leads: bool = False) -> None:
         """The credential place ``spec`` below ``base``: a file is noted, a directory queued for the walk. A link at the
-        place or on the way to it is followed: its target is the credential. Not when that is a home or a Hermes home or
-        lies above one: what is there is no credential for that, and the places in it are asked for themselves. A store
-        of the plugin's lists that leads above the Hermes home alone does count (``_listed_keys``)."""
+        place or on the way to it is followed: its target is the credential. When that is a home or a Hermes home or
+        lies above one, no project there counts by its place, but the files the walk reads there are known (``homes``):
+        a credential of the store can be one of them. A store of the home that leads above the Hermes home alone does
+        count (``_listed_keys``)."""
         if not self.spend(reason):
             return
         path = base.joinpath(*spec.split("/"))
@@ -983,6 +1002,7 @@ class _IdentityWalk:
         elif real != path and (
             self.above_home(real) or (reason == "hermes" and any(_inside(b, real, self.ci) for b in self.bases))
         ):
+            self.homes.append(_Listing(path, reason, _LINKED_DEPTH, wide=True))
             return
         else:
             queue.append(_Listing(path, reason, _LINKED_DEPTH, leads=leads))
@@ -1013,6 +1033,7 @@ class _IdentityWalk:
             job = queue.popleft()
             if not self._list(job, queue):
                 self.unread.update(left.reason for left in queue)
+                queue.clear()
                 return
 
     def _list(self, job: _Listing, queue: deque[_Listing]) -> bool:
@@ -1035,8 +1056,8 @@ class _IdentityWalk:
                             self.lead(entry.path)
                         elif not job.names or _name_denied(entry.name):
                             st = _entry_stat(entry, follow=True)
-                            self.note(st, job.reason)
-                            if entry.is_symlink() and stat.S_ISREG(st.st_mode):
+                            self.note(st, job.reason, wide=job.wide)
+                            if entry.is_symlink() and stat.S_ISREG(st.st_mode) and not job.wide:
                                 self.leads_to(Path(os.path.realpath(entry.path)), job.reason)
                         elif job.depth > 0 and entry.is_dir():
                             self.named.append(job._replace(path=Path(entry.path), depth=0))
@@ -1051,20 +1072,22 @@ class _Identities(NamedTuple):
     """What ``_credential_identities`` learnt: ``found`` maps ``(st_dev, st_ino)`` to ``"secret" | "hermes"``;
     ``unknown`` is the verdict for a linked file not in ``found`` — None when the walk saw every place, ``"secret"``
     when the bound stopped it after every Hermes place was read in full, ``"hermes"`` while one was not (it may be a
-    Hermes credential: never released, R19). ``led``: the keys of what links at the places lead to, with the reason."""
+    Hermes credential: never released, R19). ``led``: the keys of what links at the places lead to, with the reason.
+    ``wide``: like ``found``, the files in a home that a store is a link to."""
 
     found: dict[tuple[int, int], str]
     unknown: str | None
     led: dict[tuple[str, ...] | None, str]
+    wide: dict[tuple[int, int], str]
 
 
 def _walk_listed(w: _IdentityWalk, cfg: PolicyConfig) -> None:
     """The rest of ``_credential_identities``: the folders that links in the stores of the home lead to (``w.later``)
     and those only the running Hermes lists (``cfg.credential_dirs``), below the home and below the Hermes homes, with a
-    bound of their own; after them, with one more, the names in the folders links in ``~/.config`` lead to. When it ends
-    this walk, that changes nothing for a file nothing is known of: a folder a link leads to, or one that comes to
-    Hermes' list, can be large (``~/.codex`` holds the sessions of a program), and the plugin's own places were read
-    before."""
+    bound of their own; after them, with one more each, the names in the folders links in ``~/.config`` lead to and the
+    homes such a folder is a link to. When it ends this walk, that changes nothing for a file nothing is known of: a
+    folder a link leads to, or one that comes to Hermes' list, can be large (``~/.codex`` holds the sessions of a
+    program), and the plugin's own places were read before."""
     w.budget = LINKED_SCAN_MAX
     queue = w.later  # what a link in one of these folders leads to comes to its end
     for spec in cfg.credential_dirs:
@@ -1073,9 +1096,9 @@ def _walk_listed(w: _IdentityWalk, cfg: PolicyConfig) -> None:
                 w.place(base, spec, "hermes", queue)
         if spec not in SOURCE_DENY_DIRS:
             w.place(w.home, spec, "secret", queue)
-    w.run(queue)
-    w.budget = LINKED_SCAN_MAX
-    w.run(w.named)
+    for last in (queue, w.named, w.homes):
+        w.run(last)
+        w.budget = LINKED_SCAN_MAX
 
 
 def _credential_identities(cfg: PolicyConfig, resolve: Callable[[str], str]) -> _Identities:
@@ -1085,9 +1108,10 @@ def _credential_identities(cfg: PolicyConfig, resolve: Callable[[str], str]) -> 
     ``SOURCE_DENY_DIRS`` stores (``secret``). Order (R3-M2): the fixed places first (Hermes' credential paths, the
     stores' own entries, the names at the top of the home and of ``~/.config``), then the directories breadth first,
     Hermes' before the home's, browser profiles queued last — so the files a credential lives in are read before the
-    caches that fill a store, and the bound (``LINKED_SCAN_MAX``) cuts the deep and large places. Other accounts'
-    homes are not looked at (a named limit). What links in the stores lead to and what only the running Hermes lists
-    comes after that (``_walk_listed``)."""
+    caches that fill a store, and the bound (``LINKED_SCAN_MAX``) cuts the deep and large places. A home that a store is
+    a link to comes next, with a bound of its own (``_IdentityWalk.homes``). Other accounts' homes are not looked at (a
+    named limit). What links in the stores lead to and what only the running Hermes lists comes after that
+    (``_walk_listed``)."""
     home = Path(resolve(str(cfg.home)))
     w = _IdentityWalk(home, cfg.case_insensitive, resolve)
     for base in (cfg.hermes_home, cfg.hermes_root):
@@ -1114,9 +1138,16 @@ def _credential_identities(cfg: PolicyConfig, resolve: Callable[[str], str]) -> 
     for spec in _BROWSER_DENY_DIRS:
         w.place(home, spec, "secret", queue, leads=True)
     w.run(queue)
+    w.budget = LINKED_SCAN_MAX
+    w.run(w.homes)
     unknown = "hermes" if "hermes" in w.unread else ("secret" if w.unread else None)
     _walk_listed(w, cfg)
-    return _Identities(w.found, unknown, w.led)
+    return _Identities(w.found, unknown, w.led, w.wide)
+
+
+def _strongest(reasons: Collection[str | None]) -> str | None:
+    """``"hermes"`` wins over ``"secret"``."""
+    return "hermes" if "hermes" in reasons else ("secret" if "secret" in reasons else None)
 
 
 def _behind_link(home: Path, spec: str) -> bool:
@@ -1273,13 +1304,8 @@ class SourceCheckCache:
         L9) — or may be one: the bounded walk did not see everything (``_Identities.unknown``, R3-M2) — else None;
         ``"hermes"`` wins (a known home credential may also be linked from a Hermes place left unread). ``proven_only``:
         known ones only."""
-        linked = self._identities()
-        known = linked.found.get((st.st_dev, st.st_ino))
-        if proven_only:
-            return known
-        if "hermes" in (known, linked.unknown):
-            return "hermes"
-        return known or linked.unknown
+        linked, key = self._identities(), (st.st_dev, st.st_ino)
+        return _strongest((linked.found.get(key), linked.wide.get(key), None if proven_only else linked.unknown))
 
     def _identities(self) -> _Identities:
         if self._linked is None:
@@ -1290,15 +1316,16 @@ class SourceCheckCache:
         """``"secret"``/``"hermes"`` when a link at a credential place or in a store of the home leads to ``real`` or to
         a folder it lies in: known by its place, whether the bounded walk read that folder or not."""
         led, key = self._identities().led, real.key or ()
-        reasons = {led.get(key[:n]) for n in range(1, len(key) + 1)} if led else set()
-        return "hermes" if "hermes" in reasons else ("secret" if "secret" in reasons else None)
+        return _strongest({led.get(key[:n]) for n in range(1, len(key) + 1)} if led else ())
 
     def _stays_like_a_store(self, st: os.stat_result, real: _Cand) -> str | None:
         """``_led_to``, or the regular file ``st`` is one the walk found at a credential place all the same (a mount
-        shows it a second time). ``"hermes"`` wins."""
-        led = self._led_to(real)
-        known = self._identities().found.get((st.st_dev, st.st_ino)) if stat.S_ISREG(st.st_mode) else None
-        return known if known == "hermes" else led or known
+        shows it a second time). ``"hermes"`` wins, also when only a home that a store of Hermes is a link to says it.
+        Such a home alone is no reason here: it is one when a file is opened, and for a second name
+        (``_linked_reason``)."""
+        linked, key = self._identities(), (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) else None
+        reasons = (self._led_to(real), linked.found.get(key))
+        return _strongest((*reasons, linked.wide.get(key))) if any(reasons) else None
 
     def _item_root_key(self, item_root: Path) -> tuple[str, ...] | None:
         text = os.fspath(item_root)

@@ -355,3 +355,35 @@ def test_int_scn_a_project_where_a_folder_of_a_store_leads_is_asked_about(git, o
     assert res.rc == 0, res.why()
     assert _files_with(server.root, b"\x00ctxh-int3-g-0") == []
     assert not (server.home / "hermes-handover" / "proj-g").exists()
+
+
+@pytest.mark.parametrize("link", [".config/gh", ".kube", ".hermes-home"])
+@pytest.mark.parametrize("to", ["the home", "above it"])
+def test_int_scn_a_credential_folder_that_is_a_link_to_the_home(link, to, online):
+    """★ Scenario 8h: a credential folder is a link to the home, or to the folder above it. What the conversation read
+    there and what lies there in the folder of the session, without git, stays, is named, and is not on the other
+    machine; so it is when ``home`` of the Hermes home is that link."""
+    server, laptop, _listener, peer = online
+    root = laptop.home / "sso"
+    held = [laptop.home / "hosts.yml", laptop.home / "cli" / "cache" / "t.json", root / "cache" / "token.json"]
+    for n, path in enumerate(held):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x00ctxh-int3-h-%d" % n)
+    at = laptop.hermes_home / "home" if link == ".hermes-home" else laptop.home / link
+    at.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(laptop.home if to == "the home" else laptop.home.parent, at)
+    b = builder(laptop)
+    sid = b.create(title="Secrets h", cwd=str(root))
+    b.user(sid, "look at this")
+    calls = [b.tool_call("read_file", {"path": str(p)}, call_id=f"c{n}") for n, p in enumerate(held[:2])]
+    b.assistant(sid, "reading", tool_calls=calls)
+    for n in range(2):
+        b.tool(sid, f"c{n}", "contents", name="read_file")
+    b.assistant(sid, "done")
+    options = Options(refine="off", yes=True, extra_paths="auto")
+    res = run_job(laptop, Mode.PUSH, peer, SessionRef(id=sid), options=options)
+    assert res.rc == 0, res.why()
+    assert {n: hits for n in range(3) if (hits := _files_with(server.root, b"\x00ctxh-int3-h-%d" % n))} == {}
+    # a file of the project is named with the folder of the project, everything else with its path
+    listed = {laptop.home / str(e.get("path")): e.get("why") for e in _status(laptop, res.job_id)["exclusions"]}
+    assert {listed.get(p) for p in held} == {"hermes" if link == ".hermes-home" else "secret"}, listed
