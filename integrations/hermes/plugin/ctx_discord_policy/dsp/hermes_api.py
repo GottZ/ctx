@@ -1462,11 +1462,12 @@ def bundled_platforms() -> tuple[frozenset[str], dict[str, str]]:
 
 def left_core_platforms() -> Optional[frozenset[str]]:
     """The platforms that left the running Hermes' core for a catalog plugin
-    (``hermes_cli.left_core_migration.LEFT_CORE``). Empty where this Hermes has no such table (or no Hermes), None where it
-    has one and cannot say."""
+    (``hermes_cli.left_core_migration.LEFT_CORE``, ``platform`` of each row: empty for a feature that is no platform). Empty
+    where this Hermes has no such table (or no Hermes), None where it has one and cannot say: also where a row has no field
+    of that name, which says nothing about its platform."""
     try:
         from hermes_cli.left_core_migration import LEFT_CORE
-        return frozenset(str(row.platform) for row in LEFT_CORE if getattr(row, "platform", ""))
+        return frozenset(str(row.platform) for row in LEFT_CORE if row.platform)
     except ModuleNotFoundError as exc:
         return frozenset() if exc.name in ("hermes_cli", "hermes_cli.left_core_migration") else None
     except Exception:

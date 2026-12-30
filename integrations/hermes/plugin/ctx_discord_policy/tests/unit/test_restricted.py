@@ -1627,17 +1627,53 @@ def test_the_check_takes_the_platforms_that_left_core_from_the_running_hermes(mo
     assert hermes_api.left_core_platforms() == frozenset() == restricted.context(tmp_path).left_core     # no Hermes here
     _left_core_modules(monkeypatch)
     module = sys.modules["hermes_cli.left_core_migration"]
-    assert hermes_api.left_core_platforms() == frozenset()                          # rows without a platform
+    for row in module.LEFT_CORE:                                    # features that are no platform: the field is empty
+        row.platform = ""
+    assert hermes_api.left_core_platforms() == frozenset()
     module.LEFT_CORE += (types.SimpleNamespace(plugin="sms", label="SMS", left_at=66, platform="sms"),
                          types.SimpleNamespace(plugin="wecom", label="WeCom", left_at=55, platform="wecom_callback"))
     assert hermes_api.left_core_platforms() == {"sms", "wecom_callback"} == restricted.context(tmp_path).left_core
     config = {"toolsets": ["hermes-sms"], "platform_toolsets": {"cli": ["hermes-raft"]}}
     refused = allowed.findings(config, context=restricted.context(tmp_path), unlocked=["toolsets"])
     assert "toolsets" in {f.path for f in refused} and "platform_toolsets.cli" not in {f.path for f in refused}
-    del module.LEFT_CORE                                                            # it has the table, by another name
-    assert hermes_api.left_core_platforms() is None and restricted.context(tmp_path).left_core is None
-    module.LEFT_CORE = 5
-    assert hermes_api.left_core_platforms() is None
+
+
+@pytest.mark.parametrize("break_it", ["the table has another name", "no table", "a row without the field", "the field has another name",
+                                      "a part of it is missing", "a package it needs is missing", "it fails"])
+def test_where_hermes_cannot_say_which_platforms_left_its_core_the_three_toolsets_are_refused(monkeypatch, tmp_path, break_it):
+    """Hermes has the module and the plugin cannot read from it which platforms left core: None, not "none left", and the
+    three names are refused whatever the operator allows. Only the module itself missing means that nothing left."""
+    from dsp.managed import allowed
+
+    hermes = types.ModuleType("hermes_cli")
+    folder = tmp_path / "hermes_cli" / "left_core_migration"
+    folder.mkdir(parents=True)
+    hermes.__path__ = [str(folder.parent)]
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes)
+    monkeypatch.delitem(sys.modules, "hermes_cli.left_core_migration", raising=False)
+    row = "from types import SimpleNamespace as Row\n"
+    (folder / "__init__.py").write_text({
+        "the table has another name": "ROWS = ()\n",
+        "no table": "LEFT_CORE = 5\n",
+        "a row without the field": row + "LEFT_CORE = (Row(plugin='sms', platform='sms'), Row(plugin='spotify'))\n",
+        "the field has another name": row + "LEFT_CORE = (Row(plugin='sms', platform_id='sms'),)\n",
+        "a part of it is missing": "from hermes_cli.left_core_migration.rows import LEFT_CORE\n",
+        "a package it needs is missing": "import no_package_of_this_name\nLEFT_CORE = ()\n",
+        "it fails": "raise RuntimeError('no')\n"}[break_it], encoding="utf-8")
+    try:
+        assert hermes_api.left_core_platforms() is None
+        context = restricted.context(tmp_path)
+    finally:
+        sys.modules.pop("hermes_cli.left_core_migration", None)
+    assert context.left_core is None
+    names = ["hermes-raft", "hermes-simplex", "hermes-sms"]
+    found = {f.path: f for f in allowed.findings({"toolsets": names, "platform_toolsets": {"cli": names}}, context=context,
+                                                 unlocked=["toolsets", "platform_toolsets", "platform_toolsets.cli"])}
+    for path in ("toolsets", "platform_toolsets.cli"):
+        assert found[path].kind == allowed.LOCKED and all(name in found[path].text for name in names), found
+    (folder / "__init__.py").unlink()                                               # and without the module nothing left
+    folder.rmdir()
+    assert hermes_api.left_core_platforms() == frozenset()
 
 
 @pytest.mark.parametrize("installer, config, expected", [
