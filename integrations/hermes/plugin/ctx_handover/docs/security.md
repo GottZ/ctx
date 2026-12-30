@@ -116,15 +116,16 @@ the password database (`pwd`), once per process, for the destination denylist un
 the home of the owner of each folder on the way to a destination from the name service (`getpwuid`); once in each scan
 of files to send, the names and file identities — not the contents — of the entries in the credential places of the
 hard-link check under **Unredacted** (at most 4096 per scan), at most as many again in the folders that links in your
-home's credential folders lead to and in the credential folders that only the running Hermes lists, and as many in the
-folders that links in `~/.config` lead to; beyond that the names in these folders, all of them, to find the links;
-before that, for a session file of Hermes, of its own folder and for an attached image of `files` beside it;
-`/etc/os-release` (OS name and version for the environment facts); on Linux the boot id and the own PID-namespace link
-under `/proc` (owner stamps for the turn lease and for handover jobs, so a dead process on this host is recognised at
-once) and `/proc/self/status` (the process umask for the modes of received files); before a continuation starts and in
-`doctor`, the identity of the gateway that runs this profile's turns through Hermes' own `gateway.status` (`gateway.pid`
-and `gateway_state.json` of this profile and of the Hermes root, where one gateway may serve every profile; the
-gateway's command line and start time) — to see a `--yolo` on its command line, never its environment.
+home's credential folders lead to and in the credential folders that only the running Hermes lists, once more for each
+further round of such folders that was found past a bound, and as many in the folders that links in `~/.config` lead to;
+beyond that the names in these folders, all of them, to find the links, and where each link leads; before that, for a
+session file of Hermes, of its own folder and for an attached image of `files` beside it; `/etc/os-release` (OS name and
+version for the environment facts); on Linux the boot id and the own PID-namespace link under `/proc` (owner stamps for
+the turn lease and for handover jobs, so a dead process on this host is recognised at once) and `/proc/self/status` (the
+process umask for the modes of received files); before a continuation starts and in `doctor`, the identity of the
+gateway that runs this profile's turns through Hermes' own `gateway.status` (`gateway.pid` and `gateway_state.json` of
+this profile and of the Hermes root, where one gateway may serve every profile; the gateway's command line and start
+time) — to see a `--yolo` on its command line, never its environment.
 
 **Writes:** on the target — a new session, workspace copies under `allow_roots` (default: `~/hermes-handover`) or,
 outside it, in a repository returning to the folder this machine handed it away from, a `--dest`/`--map` typed here,
@@ -275,26 +276,27 @@ compare is left out as well — as a secret (`--include-secret` on its path rele
 compared, otherwise like Hermes' own files (nothing releases it). A home, or a folder above one, that one of these
 folders is a link to is read with them, and its entries count toward the same 4096. The folders that links in your
 home's credential folders lead to and the credential folders that only the running Hermes lists come after all these
-places, with at most as many entries again, and at last the files with a secret name in folders that links in
-`~/.config` lead to; no file is left out because that was not enough for them all. A home that a credential folder is a
-link to is the exception: when it was not read to its end, every file with a second name stays here, one that git
-tracks, too, and every file that the plugin reads itself. What a link at one of these places leads to, a file or
-everything in a folder, is known by its place, in every project, and the plugin looks for these links in the credential
-folders without a bound (see [Limits](limits.md)). All of this holds for session files too; one whose names all lie in
-its own folder, or for an attached image also in `files` beside it, where Hermes itself gives it a second name, travels
-without that check. What is left out is named in the plan or the report, and the names of everything that stays behind
-in a project folder (also of files git ignores there; an ignored folder counts as one name) go to the other machine,
-which keeps its own copies of them. Files are judged once more when they are open for reading, so a link put in a file's
-place after the plan does not travel, unless Hermes wrote that credential anew while the files were being packed; git
-reads a repository by itself, there the check runs before and after it, and a link that is there only in between is not
-seen. A changed file that git tracks is left out only for a credential the plugin knows, not for one it could not
-compare: without it the last commit's version would arrive. Such a file travels with a warning. The block cache keeps
-copies up to 3 days / 5 GiB (`/handover gc --all` empties it). With `allow_remote_continue` or `allow_agent_start`, a
-turn runs without a person present (single-query approval policy; refused when approvals are off as far as the starting
-process can tell), and refused when that process cannot identify the gateway that runs it. Under `plugins.isolation:
-host` the core buffers request bodies before the plugin's size limit applies. The plugin never updates itself and never
-writes into Hermes plugin, skill, memory or config directories other than its own entry `plugins.entries.ctx_handover`.
-Administrative commands run only in the local CLI, TUI or Desktop.
+places, with as many entries again for each round of them, and at last the files with a secret name in folders that
+links in `~/.config` lead to; no file is left out because that was not enough for them all: a second name of a file in
+there that was not compared travels. A home that a credential folder is a link to is the exception: when it was not read
+to its end, every new or changed file with a second name stays here, one that git tracks, too, and every file that the
+plugin reads itself. What a link at one of these places leads to, a file or everything in a folder, is known by its
+place, in every project, and the plugin looks for these links in the credential folders without a bound (see
+[Limits](limits.md)). All of this holds for session files too; one whose names all lie in its own folder, or for an
+attached image also in `files` beside it, where Hermes itself gives it a second name, travels without that check, unless
+a credential folder is a link to a home that was not read to its end. What is left out is named in the plan or the
+report, and the names of everything that stays behind in a project folder (also of files git ignores there; an ignored
+folder counts as one name) go to the other machine, which keeps its own copies of them. Files are judged once more when
+they are open for reading, so a link put in a file's place after the plan does not travel, unless Hermes wrote that
+credential anew while the files were being packed; git reads a repository by itself, there the check runs before and
+after it, and a link that is there only in between is not seen. A changed file that git tracks is left out only for a
+credential the plugin knows, not for one it could not compare: without it the last commit's version would arrive. Such a
+file travels with a warning. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all` empties it). With
+`allow_remote_continue` or `allow_agent_start`, a turn runs without a person present (single-query approval policy;
+refused when approvals are off as far as the starting process can tell), and refused when that process cannot identify
+the gateway that runs it. Under `plugins.isolation: host` the core buffers request bodies before the plugin's size limit
+applies. The plugin never updates itself and never writes into Hermes plugin, skill, memory or config directories other
+than its own entry `plugins.entries.ctx_handover`. Administrative commands run only in the local CLI, TUI or Desktop.
 
 **Not moved:** running processes, subagents, cron jobs. **Limits:** gateways reachable only through Desktop's SSH,
 OAuth/Nous or Hermes-Cloud connections need the bundle path in this version; images attached before the handover

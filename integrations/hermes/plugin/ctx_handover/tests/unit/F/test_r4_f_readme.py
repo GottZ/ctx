@@ -101,13 +101,13 @@ def test_secret_names_bullet_names_what_counts():
 
 def test_secret_names_bullet_file_tree_stays_here_and_is_named_afterwards(user_home, hermes_home):
     """★ Without git the folders stay here as a whole (the scan's ``secret``); the summary before the handover counts
-    them (``PlanItem.secrets_left``), its size goes by the ignore rules only (``plan._tree_count``: the folder's bytes
-    are in it); afterwards ``secret`` is left behind (``materialize._LEFT_BEHIND``), recorded as ``excluded_secrets``
+    the tree by its ignore rules only (``plan._tree_count``: the folder's bytes are in the size, nothing is listed);
+    afterwards ``secret`` is left behind (``materialize._LEFT_BEHIND``), recorded as ``excluded_secrets``
     (``jobs``), shown as "Secrets left out" and in the note as "secrets excluded"."""
     bullet = _secret_bullet()
     assert (
-        "In a workspace without git such a folder stays here as a whole, the summary before the handover counts it, "
-        'and the final message ("Secrets left out") and the note name it.' in bullet
+        "In a workspace without git such a folder stays here as a whole, and you learn it from the final message "
+        '("Secrets left out") and the note, not from the summary before the handover.' in bullet
     ), bullet
     src = user_home / "proj"
     _lay(src)

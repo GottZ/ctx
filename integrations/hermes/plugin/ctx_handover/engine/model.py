@@ -536,9 +536,6 @@ class PlanItem:
     """Whether that working folder holds files the repository tracks (R36a; set with ``rel_cwd``): True = a tracked
     folder of the user's own repository (the repository is the workspace without a question), False = none (typically
     somebody else's checkout: confirmation reason ``workspace_differs``), None = unknown (asked as well)."""
-    secrets_left: int = added_field(0)
-    """How many files and folders of an item without git stay behind as a secret, as the source counted them while
-    planning. 0 for a git item, whose files the pack step judges, and from a source before this field."""
 
 
 @dataclass(frozen=True)

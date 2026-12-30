@@ -861,7 +861,8 @@ def home_links_text(links: Sequence[str]) -> str:
     """Why ordinary files stay here while a credential folder is a link to a home (``plan.WHY_HOME_LINK``)."""
     return (
         f"{', '.join(links)} leads to a home folder, and the plugin did not read all of it: files that the "
-        "conversation read, those of a project without git, session files, and files with a second name stay here"
+        "conversation read, those of a project without git, session files, and files with a second name stay here; "
+        "remove the link to take them along"
     )
 
 

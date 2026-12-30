@@ -58,7 +58,6 @@ kind), ``PlanItem.instruction_files`` (``(rel, sha256)`` of the instruction file
 
 from __future__ import annotations
 
-import contextlib
 import fnmatch
 import hashlib
 import json
@@ -70,7 +69,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
-from . import collector, filetree, note, refine
+from . import collector, note, refine
 from .contracts import BusyReportLike
 from .errors import InsufficientStorage, PolicyDenied
 from .ignore import IgnoreMatcher
@@ -251,7 +250,6 @@ class _Draft:
     cwd_bytes: int | None = None
     cwd_tracked: bool | None = None
     inner: bool = False
-    secrets_left: int = 0
 
 
 @dataclass(frozen=True)
@@ -622,10 +620,6 @@ class _Builder:
                     else f"more than {_size_text(cap)} ({setting})"
                 )
                 self.over_limit(d, limit)
-            elif matcher is not None:  # judged as the pack step does, so both name the same number
-                with contextlib.suppress(PolicyDenied, OSError):
-                    left = filetree.scan(Path(d.path), matcher, self.cfg, cache=self.cache)[1]
-                    d.secrets_left = sum(_is_secret_why(n.why) for n in left)
         elif d.kind is ItemKind.EXTRA_FILE:
             try:
                 d.size = os.lstat(d.path).st_size
@@ -878,7 +872,6 @@ def _to_item(d: _Draft, suggest_dest: Callable[[str], str | None] | None) -> Pla
         instruction_files=tuple(d.instructions),
         cwd_bytes=d.cwd_bytes if d.role is ItemRole.PRIMARY and d.rel_cwd else None,
         cwd_tracked=d.cwd_tracked if d.role is ItemRole.PRIMARY and d.rel_cwd else None,
-        secrets_left=d.secrets_left,
     )
 
 
@@ -1631,8 +1624,7 @@ def presend_summary(
     it (``PRESEND_KEYS``; ``include`` additive — the job's local ``--include`` and ``--include-secret`` paths):
 
     * ``items_count`` and ``total_bytes`` of the included items; ``item_list`` names each of them;
-    * ``excluded_secrets``: how many secrets stay behind (refusals for a secret, an ignored peer ``include_secret``,
-      the files in an included folder without git: ``PlanItem.secrets_left``);
+    * ``excluded_secrets``: how many secrets stay behind (refusals for a secret, an ignored peer ``include_secret``);
     * ``denied_tracked``: tracked files on the secrets list inside included repositories;
     * ``withheld_stash``: stash entries the pack step withheld (known after packing; additive keyword);
     * ``outside_workspace``: included items outside the primary workspace;
@@ -1677,8 +1669,7 @@ def presend_summary(
     return {
         "items_count": len(included),
         "total_bytes": sum(i.size_estimate for i in included),
-        "excluded_secrets": sum(1 for n in final.plan.not_transferred if _is_secret_why(n.why))
-        + sum(i.secrets_left for i in included),
+        "excluded_secrets": sum(1 for n in final.plan.not_transferred if _is_secret_why(n.why)),
         "denied_tracked": _denied_tracked(final),
         "withheld_stash": [str(s) for s in withheld_stash],
         "outside_workspace": outside,

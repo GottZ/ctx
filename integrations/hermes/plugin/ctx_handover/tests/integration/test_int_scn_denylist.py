@@ -392,10 +392,10 @@ def test_int_scn_a_credential_folder_that_is_a_link_to_the_home(link, to, online
 @pytest.mark.parametrize("git", [True, False], ids=["git", "no git"])
 @pytest.mark.parametrize("link", ["", ".kube", ".hermes-home"], ids=["no link", "a link", "a link of Hermes"])
 def test_int_scn_the_first_message_says_what_stays(link, git, online, monkeypatch, capsys):
-    """★ Scenario 8i: the message before anything is sent counts the files the final one names: those of a project
-    without git, what the conversation read, and a session file. While a credential folder is a link to a home that is
-    larger than the check reads, every file the plugin opens stays, and that message names the link. The new and the
-    changed file of a git project that a link deep in a credential folder leads to, or that has a second name, stay."""
+    """★ Scenario 8i: while a credential folder is a link to a home that is larger than the check reads, every file the
+    plugin opens stays, and the message before anything is sent names the link; the final one names the files. The new
+    and the changed file of a git project that a link deep in a credential folder leads to, or that has a second name,
+    stay."""
     server, laptop, _listener, peer = online
     monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 400)
     root = laptop.home.parent / "disk" / "proj-i"
@@ -440,6 +440,5 @@ def test_int_scn_the_first_message_says_what_stays(link, git, online, monkeypatc
     )
     named = {str(e.get("path")).rsplit("/", 1)[-1] for e in status["exclusions"]}
     assert named >= {"led.db", "n.db", "a.txt", ".env"} | ({"t.json"} if link else set())
-    if not git:
-        assert f"{len(status['excluded_secrets'])} secret files left out" in first, (first, status["excluded_secrets"])
-    assert ("leads to a home folder, and the plugin did not read all of it" in first) == bool(link)
+    for says in ("leads to a home folder, and the plugin did not read all of it", "remove the link to take them along"):
+        assert (says in first) == bool(link), first

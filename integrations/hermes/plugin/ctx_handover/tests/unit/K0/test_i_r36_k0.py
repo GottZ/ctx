@@ -39,7 +39,7 @@ def test_plan_item_cwd_bytes_is_an_added_field():
     by_name = {f.name: f for f in dataclasses.fields(PlanItem)}
     f = by_name["cwd_bytes"]
     assert f.default is None and f.metadata.get(WIRE_OMIT_DEFAULT) is True
-    assert "cwd_bytes" in [x.name for x in dataclasses.fields(PlanItem)][-3:]
+    assert "cwd_bytes" in [x.name for x in dataclasses.fields(PlanItem)][-2:]
 
 
 def test_cwd_bytes_keeps_old_ids_and_round_trips():
@@ -101,7 +101,7 @@ def test_plan_item_cwd_tracked_is_an_added_field_after_cwd_bytes():
 
     Red on ``08cfe0f0``: no field ``cwd_tracked``."""
     names = [x.name for x in dataclasses.fields(PlanItem)]
-    assert names[-3:-1] == ["cwd_bytes", "cwd_tracked"]
+    assert names[-2:] == ["cwd_bytes", "cwd_tracked"]
     f = {x.name: x for x in dataclasses.fields(PlanItem)}["cwd_tracked"]
     assert f.default is None and f.metadata.get(WIRE_OMIT_DEFAULT) is True
     final = sample_final_plan()
