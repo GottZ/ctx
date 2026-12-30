@@ -863,7 +863,7 @@ func m184PrimaryKeyBuffers(t *testing.T, pool *pgxpool.Pool, l m184Lookup, key s
 	return sum
 }
 
-// m184HoldStatistics keeps ANALYZE, VACUUM and index DDL off the tables until
+// m184HoldStatistics keeps ANALYZE, VACUUM and index builds off the tables until
 // the returned func runs: conn holds SHARE UPDATE EXCLUSIVE, which conflicts
 // with their locks and lets rows be read and written. A session has a copy of
 // an index's metapage in its relcache entry of the index. When one of these
@@ -1021,7 +1021,9 @@ func m184OneIndexMore(t *testing.T, before, now map[string][]string, lookups []m
 // m184NoOwnCode checks that nothing that hangs on the tables (m184Hangs) uses
 // a function, an operator, an operator class or a type that is not built in,
 // whenever it was attached: such code can read a table for every row a lookup
-// writes. What is built in leaves no entry in pg_depend.
+// writes. What is built in leaves no entry in pg_depend. A CHECK runs for every
+// row written and, unlike an index, may call a function that is not immutable,
+// a built-in one that reads tables as well (query_to_xml): it calls none.
 func m184NoOwnCode(t *testing.T, pool *pgxpool.Pool, tables []string) {
 	t.Helper()
 	for _, tbl := range tables {
@@ -1038,6 +1040,19 @@ func m184NoOwnCode(t *testing.T, pool *pgxpool.Pool, tables []string) {
 		}
 		if len(own) > 0 {
 			t.Errorf("a write on %s may run code that is not built in, want none: %q", tbl, own)
+		}
+		if rows, err = pool.Query(context.Background(), `
+			SELECT DISTINCT c.conname || ' calls ' || p.oid::regprocedure
+			  FROM pg_constraint c, regexp_matches(c.conbin::text, ':(?:op)?funcid ([0-9]+)', 'g') f
+			  JOIN pg_proc p ON p.oid = f[1]::oid
+			 WHERE c.conrelid = $1::regclass AND c.contype = 'c' AND p.provolatile <> 'i' ORDER BY 1`, tbl); err != nil {
+			t.Fatal(err)
+		}
+		if own, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			t.Fatal(err)
+		}
+		if len(own) > 0 {
+			t.Errorf("a CHECK of %s calls a function that is not immutable, which may read a table for every row written, want none: %q", tbl, own)
 		}
 	}
 }
