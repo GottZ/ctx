@@ -14,6 +14,8 @@ import os
 import stat as stat_mod
 from pathlib import Path
 
+import pytest
+
 from ctx_handover.engine import collector, plan, policy
 from ctx_handover.engine.model import (
     GitInfo,
@@ -350,6 +352,36 @@ def test_collector_a_folder_of_the_own_list_that_is_a_link(transcript, lay, monk
     there = _plan(_collect(transcript(store), lay), lay, options=options)
     assert [i.include for i in there.items] in ([], [Include.NO])
     assert (str(store), "secret") in {(n.path, n.why) for n in there.not_transferred}
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["git", "no git"])
+def test_collector_a_project_where_a_folder_of_a_store_leads(git, transcript, lay, monkeypatch):
+    """★ ``~/.ssh/x`` leads to the folder above the project: the plan leaves the project out and names it, and a yes to
+    everything does not confirm that. The files the conversation read there are named, and the credential places are
+    looked at once for the whole plan."""
+    src = lay.home / "work"
+    root = src / "app"
+    read = [write(root / f"{n}.dat") for n in range(5)]
+    if git:
+        (root / ".git").mkdir()
+    (lay.home / ".ssh").mkdir()
+    (lay.home / ".ssh" / "x").symlink_to(src)
+    walks = []
+    real = policy._credential_identities
+    monkeypatch.setattr(policy, "_credential_identities", lambda *a: walks.append(1) or real(*a))
+    options = Options(extra_paths="auto", yes=True)
+    there = _plan(_collect(transcript(root), lay), lay, options=options)
+    assert (str(root), "secret") in {(n.path, n.why) for n in there.not_transferred}
+    assert plan.workspace_excluded(there) == {"path": str(root), "reason": "secret", "why": "secret"}
+    assert plan.CONFIRM_WORKSPACE_EXCLUDED in plan.YES_EXEMPT
+    walks.clear()
+    t = transcript(lay.project)
+    for path in read:
+        t.tool("read_file", {"path": str(path)}, {"content": "…"})
+    beside = _plan(_collect(t, lay), lay, options=options)
+    assert {str(p) for p in read} <= {n.path for n in beside.not_transferred if n.why == "secret"}
+    assert [i.source_path for i in beside.items] == [str(lay.project)]
+    assert len(walks) == 1
 
 
 def test_collector_hermes_files_via_discover(transcript, lay):

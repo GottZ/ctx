@@ -278,14 +278,14 @@ def test_unredacted_names_the_hard_link_check(k0_lay):  # noqa: F811
 
 def test_reads_name_the_owner_lookup_and_the_identity_walk():
     """★ Reads discloses the two reads behind H5 rest and L9: the name-service lookup of each folder owner's home
-    (``pwd.getpwuid``) and, when a file to send has more than one link, names and identities — never contents — of
+    (``pwd.getpwuid``) and, once in each scan of files to send, names and identities — never contents — of
     the entries at the credential places, at most ``LINKED_SCAN_MAX`` per scan."""
     reads = _between("**Reads:**", "**Writes:**")
     assert (
         "the home of the owner of each folder on the way to a destination from the name service (`getpwuid`)" in reads
     )
     assert (
-        "when a file to send has more than one link, the names and file identities — not the contents — of the "
+        "once in each scan of files to send, the names and file identities — not the contents — of the "
         "entries in the credential places of the hard-link check under **Unredacted** "
         f"(at most {policy.LINKED_SCAN_MAX} per scan)" in reads
     )

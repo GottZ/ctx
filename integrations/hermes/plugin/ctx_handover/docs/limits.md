@@ -99,19 +99,37 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   message ("Secrets left out") and the note, not from the summary before the handover. In a git workspace a folder named
   like a secret file travels like any other, and the tracked files below a credential folder name are listed before the
   handover ("Tracked files on the secrets list", see **Unredacted**). To send such a folder anyway, name it with
-  `--include-secret <path>` — below a credential folder name each file as well. A credential folder of your home that is
-  a link there counts by where it leads, too, and a project that lies there stays here with it. A folder that only the
-  running Hermes lists counts below your home, also when it is a link there, and below a Hermes home as far as the check
-  reads it, and nowhere else: `~/.codex`, when it is on that list, stays here with everything in it, a project in it
-  too; the `.codex` of a project travels. When such a link leads into a git project, the files there that git tracks
-  travel with the project. A folder in a credential folder of the plugin's own list that is a link itself
-  (`~/.ssh/config.d`) and a single secret file that is one (`~/.netrc`, `~/.config/gh/hosts.yml`) count by where they
-  lead for what the conversation read and in a workspace without git, as far as the check reads the credential folders
-  (at most 4096 entries, eight levels deep, and only folders Hermes may read; see **Unredacted**). In a git project
-  neither does: a file there counts by its own name and content. Until that changes, let git ignore such a file, then it
-  stays here, or hand the session over with `--no-workspace`. When a project without git lies where such a folder leads,
-  its files stay here without a question before the handover; the final message names them, and `--include-secret`
-  releases them one by one.
+  `--include-secret <path>` — below a credential folder name each file as well. A folder that only the running Hermes
+  lists counts below your home and below a Hermes home, and nowhere else: `~/.codex`, when it is on that list, stays
+  here with everything in it, a project in it too; the `.codex` of a project travels.
+- **A link counts by where it leads.** A credential folder of your home (`~/.aws`), a folder or a file in one
+  (`~/.ssh/config.d`, `~/.config/gh/hosts.yml`) and a secret file at the top of your home or in `~/.config` (`~/.netrc`)
+  can be links. What they lead to stays here and is named, in a project with git and in one without, and
+  `--include-secret` releases it file by file. A project that lies where such a folder leads stays here as a whole; the
+  plugin asks before it hands the session over without it. The same goes for a credential file or folder of a Hermes
+  home that is a link, and for a file in such a folder; nothing releases those. A folder in one that is a link itself
+  (`mcp-tokens/x`) does not count. A credential folder that is a link to your home, or to a folder above it, is read
+  there, as far as the check goes: files the conversation read, and those of a project without git, stay here then,
+  ordinary ones too. The summary before the handover does not count those of a project without git; the final message
+  names them. `--include-secret` releases them one by one, unless the link lies in a Hermes home. Session files of a
+  Hermes home there stay, too. A git project there travels, but for new and changed files with a second name (hard
+  link). For a credential folder of a Hermes home, a link to a Hermes home or above it is the same. Remove the link, and
+  what lies there counts by its own name, content and place. A folder in a credential folder that is such a link
+  (`~/.ssh/x`) does not count. Three things travel all the same. What git has stored of such a file goes with the
+  project: committed, stashed, or in the index when the file itself is gone; of a file git tracks, the version of the
+  last commit travels and your changes stay. A folder in `~/.codex` that is a link (`~/.codex/skills/x`) says nothing
+  about the project it leads to; a file in there that is one counts. And a link has to be seen: the check reads at most
+  4096 entries of the top of your home, `~/.config` and the credential folders of your home and of every Hermes profile
+  together, eight levels deep, and only folders Hermes may read (see **Unredacted**). When one of these folders is a
+  link to your home or to a folder above it, what the check reads there counts toward the 4096, too, once for each such
+  link. When 4096 entries are not enough for all of these places, a file with a second name (hard link) that the check
+  cannot compare stays here and is named, unless git tracks it. The folders that links in your home's credential folders
+  lead to, those that only the running Hermes lists, and a home that one of those is a link to share 4096 more; no file
+  stays here because these were not enough. What the check did not come to counts by its own name, place and content:
+  what a link leads to (the plugin does not ask about a project there), a file in such a home, and a changed file that
+  git tracks and that has a second name. When you have such a link, let git ignore the file, or hand the session over
+  with `--no-workspace`. Ignoring does not take back what git has stored: drop the stash entry (`git stash drop`) or
+  unstage the file (`git rm --cached <path>`) first.
 - **A pairing code is all a pairing needs.** Redeeming a code does not prove that the device holds the private key of
   the public key it registers: whoever has a valid, unused pairing code can pair a public key that is not theirs
   (public keys are no secret — every bundle names its exporter's). That pairing gets no access, because every later
@@ -467,9 +485,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)
   counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to a
   folder whose path ends in the same names (`cache/spillover`), in this or another profile, is followed. When that
-  folder lies in a credential folder of a Hermes home that only the running Hermes lists, the files the check has read
-  stay behind (at most 4096 entries for all such folders, eight levels deep; see **Unredacted**); one it has not read
-  travels.
+  folder lies in a credential folder of a Hermes home, one of the plugin's list or one that only the running Hermes
+  lists, its files stay behind, too, and no option releases them.
 - **Your own git filters run without your environment.** git runs with a small fixed set of environment variables
   (see **Commands** under [Disclosure](security.md#disclosure)). A clean filter from your own git configuration that takes its keys from
   environment variables (for example an encryption filter for sops) runs without them while the plugin packs a
