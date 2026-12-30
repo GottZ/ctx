@@ -1517,8 +1517,9 @@ What there is on your machine then:
   much as was written). Where the file system can be told not to, as XFS can, the plugin does that for this folder and
   all that is made in it (an extent size hint of one block), so what is weighed is what was written. Room that is set
   aside all the same counts for as long as it is taken: behind a file that was there before 4.2.27, or on a file system
-  that cannot be told. The logs take 16 MB for each second Hermes and as much for the plugin's process
-  (`member_log_mb`).
+  that cannot be told. Where it cannot be told, the log of the plugin's process says so once for each start of a
+  second Hermes, and `status` shows it. The logs take 16 MB for each second Hermes and as much for the plugin's
+  process (`member_log_mb`).
 - **When the disk runs full.** A start needs 118 MB and room for 5 400 files: that is the most a new folder was seen to
   have (`member_disk_free_mb`, `member_disk_free_files`). With less than that left, every second Hermes is ended and none
   is started. There are also ways to keep a file

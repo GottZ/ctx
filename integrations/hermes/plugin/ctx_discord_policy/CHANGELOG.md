@@ -17,7 +17,8 @@ until the profile passes, restart the gateway, then apply.
   So a second Hermes could be ended for a folder larger than `member_folder_mb` allows, or pictures be left out, well before that much
   was written. The plugin now has the file system set none aside in this folder, where it can be told (XFS). What one may hold did not
   change: room behind the end of a file still counts where there is some, as in files that were in the folder before this version and
-  still grow, or on a file system that sets room aside and cannot be told.
+  still grow, or on a file system that sets room aside and cannot be told. Where it cannot be told, the log of the plugin's
+  process says so once for each start of a second Hermes, and `status` shows it.
 
 ## 4.2.26
 
