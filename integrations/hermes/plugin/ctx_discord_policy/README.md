@@ -1607,7 +1607,10 @@ What there is on your machine then:
   reason within those 10 seconds, and one that somebody else kills within 10 seconds after the system ended something else in the same
   container or service because there was no memory left. (All but the first are counted on Linux only, the last where the system keeps
   such a count: cgroup v2. How much one has left is looked at ten times a second: one that is full and gone between two looks is not
-  counted, and the log says how it ended. The numbers begin again with the plugin's process.) It is a number and nothing more:
+  counted, and the log says how it ended. Where what one has left or the system's count cannot be read at a moment, or that count
+  begins again, the number can be too low or too high: an end for want of memory can be missing in it, and one that somebody else
+  kills can be in it. What the log says of such an end can be wrong in the same way. The numbers begin again with the plugin's
+  process.) It is a number and nothing more:
   one that breaks off with its memory full is started again like one that breaks off for another reason, and where
   `member_new_folders` is above 0 it is one of those in a row after which a new folder is tried (above). What a request leaves in
   memory is taken away after it, so many pictures alone do not bring that about.
