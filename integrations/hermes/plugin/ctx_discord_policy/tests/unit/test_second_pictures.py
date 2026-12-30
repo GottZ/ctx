@@ -5,6 +5,7 @@ the places it does; with a real one: ``tests/second_hermes/test_refused_pictures
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import json
 import logging
@@ -1123,6 +1124,42 @@ def test_what_is_heard_of_another_request_says_nothing_of_this_one(tmp_path, of)
         hermes.ask("look", A)
     hermes.provider, hermes.said = lambda request: good(), {"unanswered": True}
     assert hermes.ask("text").endswith(pictures.told(1))
+
+
+@pytest.mark.parametrize("what, waits, failed", [
+    ("fine", {}, 0), ("a refusal", {}, 0), ("an outage", {}, 0), *((none, {}, 1) for none in NONE),
+    ("the connection breaks", {pictures.BEGUN: "Ann"}, 1), ("the time limit", {pictures.BEGUN: "Ann"}, 1)])
+def test_it_is_all_the_same_when_the_plugin_hears_what_the_model_wrote(tmp_path, what, waits, failed):
+    """Hermes tells it in a thread of its own, so that can be when the request is over. Once there is an answer, or a word from the
+    provider, no picture is on its way, and what came of it is held against it once. Where nothing came, the model has begun all the same:
+    the picture is not out for good. ``waits``: what is written down as on its way; ``failed``: how often it came to nothing, for a
+    Hermes that hears that the turn had no answer."""
+    ends = {"a refusal": Refused(400), "an outage": Refused(503), "the connection breaks": Refused(None), "the time limit": Stopped()}
+
+    def told(late):
+        home, asked = tmp_path / str(late), {"turn_id": "t", "session_id": "s", "provider": "p", "model": "m"}
+
+        def hears():
+            here.heard(turn_id="t", iteration=0, delta="half of")
+
+        def next_call(request):
+            if not late:
+                hears()
+            if what in ends:
+                raise ends[what]
+            return copy.deepcopy(NONE.get(what)) or good()
+        here = pictures.Pictures(home, lambda: {"pictures": 1, "by": "Ann"})
+        here.request(request=(request := {"messages": [user("look", A)]}), **asked)
+        with contextlib.suppress(Refused, Stopped):
+            here.execution(request=request, next_call=next_call, api_call_count=0, **asked)
+        if late:
+            hears()
+        on_the_way = json.loads(here.file.read_text(encoding="utf-8"))["on_the_way"]
+        here = pictures.Pictures(home, lambda: {"pictures": 0, "by": "Ben", "unanswered": "Ann"})
+        here.request(request={"messages": [user("look", A), user("text")]}, **{**asked, "turn_id": "t2"})
+        return {sign[0]: by for sign, by in on_the_way.items()}, [*here._known.values()]
+    assert told(late=True) == (in_time := told(late=False))
+    assert in_time[0] == waits and sum(state.failed for state in in_time[1]) == failed
 
 
 def test_one_there_was_no_answer_to_is_no_reason_where_a_text_is_met_with_silence(tmp_path):

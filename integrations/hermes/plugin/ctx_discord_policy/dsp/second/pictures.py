@@ -320,7 +320,7 @@ class Pictures:
                 self._carried -= size
         with self._lock:
             before = self._now()
-            self._heard_of(_signed(keys) | turn.on_the_way, turn.by)
+            self._came(turn, keys)
             self._answered(turn, keys, answer, where)
             if keys and turn.answered:
                 self._takes.add(_where(route, {}))
@@ -529,6 +529,12 @@ class Pictures:
             if by is None or self._on_the_way.get(sign) == by:
                 self._on_the_way.pop(sign, None)
 
+    def _came(self, turn: Turn, keys: Iterable[str]) -> None:
+        """There is an answer to the request with these, or a word from the provider: none is on its way any more. Hermes tells what
+        the model wrote in a thread of its own, and that can be later than this: then :meth:`heard` has nothing to enter."""
+        self._heard_of(_signed(keys) | turn.on_the_way, turn.by)
+        turn.on_the_way = set()
+
     def _over(self, turn: Optional[Turn]) -> None:
         if turn is None:
             return
@@ -638,7 +644,7 @@ class Pictures:
             self._blind.add(where)
             turn.missing |= set(turn.failed) - turn.names(keys)
         if isinstance(getattr(error, "status_code", None), int):    # that is a word from the provider
-            self._heard_of(_signed(keys) | turn.on_the_way, turn.by)
+            self._came(turn, keys)
         self._keep(before)
         turn.failed, turn.error, turn.failures = keys, object(), turn.failures + 1
         turn.failed_at.add(where)
