@@ -1783,6 +1783,14 @@ def render_error(err: HandoverError, peer: str | None, *, here: bool = False) ->
         )
     if code == "continue_refused" and _d(err, "reason") == "approvals_unchecked":
         return _unchecked_text(err, p, here)
+    if code == "continue_refused" and _d(err, "reason") == "maybe_started":
+        where, there = ("here", "") if here else (f"on {p}", " there")
+        cmd = manual_command(_d(err, "session_id"), _d(err, "profile"))
+        return (
+            f"Handed over. The agent may have started working {where} before, and its record cannot be read, so it was "
+            f"not started a second time. Open the session{there} (in a terminal: `{cmd}`) and look whether it went on. "
+            "If it did not, send a message."
+        )
     if code == "continue_refused" and here:
         if _d(err, "reason") == "source_given_back":
             return (

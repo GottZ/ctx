@@ -341,16 +341,17 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   field in them (for the list of what it had put into a new folder see the next point), and for a file that seemed to
   be changed or could not be read because its folder was closed at that moment. The handover ends then, says which
   folder or file it was and where the files from before are, and needs you.
-  What the handover had only prepared for a new folder (a hidden folder `.ctxh-…` beside its place) can stay when it
-  is dropped while the folder it is in may not be changed or entered. The message says where it is. It says that too
-  when something else holds the end of the handover up, or when the handover ends and needs you: until then, or until
-  you delete it, a new folder that was taken back is under that name, or under `.ctxh-….gone` when its deletion had
-  begun. While Hermes may not enter the folder it is in, nobody can look which it is: then the message names both, and
-  says that it can be back at its place or beside it. Two things can stay without a word. A single
-  prepared file (`.notes.txt.ctxh-…`) does when it is dropped while its folder may be read and not changed. And a new
-  file of a return does when it cannot be read for a moment while the return is dropped or taken back. Delete them if
-  you do not want them. In a repository that was there before, git works on the files and says itself what it could
-  not do, and taking a return back there can still end with the error of the system.
+  What the handover had only prepared for a new folder (a hidden folder `.ctxh-…` beside its place) can stay when it is
+  dropped while the folder it is in may not be changed or entered. The message says where it is. It says that too when
+  something else holds the end of the handover up, or when the handover ends and needs you: until then, or until you
+  delete it, a new folder that was taken back is under that name, or under `.ctxh-….gone` when its deletion had begun.
+  While Hermes may not enter the folder it is in, nobody can look which it is: then the message names both, and says
+  that it can be back at its place or beside it. While a handover waits because Hermes may not use a folder, the message
+  can leave out a new folder that could not be put back. Two other things can stay without a word. A single prepared
+  file (`.notes.txt.ctxh-…`) does when it is dropped while its folder may be read and not changed. And a new file of a
+  return does when it cannot be read for a moment while the return is dropped or taken back. Delete them if you do not
+  want them. In a repository that was there before, git works on the files and says itself what it could not do, and
+  taking a return back there can still end with the error of the system.
   The undo reads what came before it takes it from its place, and once more when the files from before are back. A file
   somebody has changed in between is kept, also when its size and its time are the same, and so is one that cannot be
   read by then. The message says where it lies, at every try: move it away and try again.
@@ -383,14 +384,17 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   file, and can follow a link that is put in place between that question and the step. None of this has ever run on
   Windows; on Linux it was tested with the other separator and without the calls that Windows lacks.
   While it is deleted, the plugin has a folder of its own in it: `.ctxh-gone-…`, with a mark that is drawn for every new
-  folder. When Hermes is stopped then, the next try deletes that one when it is empty. An empty folder of another name
-  that did not come with the project is yours, also `.ctxh-gone`: it stays, and what is left goes back to its place with
-  it. An empty folder that you make beside that place, under the hidden name the new folder has while it is taken back
-  (`.ctxh-…` or `.ctxh-….gone`), stays too, and the message names it. When it has the first of these names before the
-  new folder is taken back, that one stays at its place. The plugin tells yours from the new folder by the inode and by
-  the time it was made. Where the file system does not say that time and gives the same inode again, it cannot. When
-  0.1.22 had prepared the new folder, none of that is written down: then an empty `.ctxh-gone` that only its owner may
-  enter counts for the plugin's, and an empty `.ctxh-….gone` for the new folder.
+  folder. When Hermes is stopped then, the next try deletes that one when it is empty. The plugin knows it by its name:
+  an empty folder that you make with just that name can go too. An empty folder of another name that did not come with
+  the project is yours, also `.ctxh-gone`: it stays, and what is left goes back to its place with it. An empty folder
+  that you make beside that place, under the hidden name the new folder has while it is taken back (`.ctxh-…` or
+  `.ctxh-….gone`), stays too, and the message names it. Not when the new folder stays at its place because it was
+  changed, or never was there: then what lies under `.ctxh-…` is deleted by its name, with what is in it, and nothing is
+  said. When yours has the first of these names before the new folder is taken back, that one stays at its place. The
+  plugin tells yours from the new folder by the inode and by the time it was made. Where the file system does not say
+  that time and gives the same inode again, it cannot. When 0.1.22 had prepared the new folder, none of that is written
+  down: then an empty `.ctxh-gone` that only its owner may enter counts for the plugin's, and an empty `.ctxh-….gone`
+  for the new folder.
   The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or
   older, or the notes about it in the staging folder are gone, damaged (also a single number in them) or cannot be
   read. A copy that was only prepared and never was at its place (`.ctxh-…` beside it) is deleted without a look, as

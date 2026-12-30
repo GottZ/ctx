@@ -182,11 +182,14 @@ class Spawner:
 
     @staticmethod
     def _read_json(path: Path) -> dict | None:
+        """None: there is no sidecar. Empty: there is one, and nobody can read it."""
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
+        except FileNotFoundError:
             return None
-        return data if isinstance(data, dict) else None
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     @staticmethod
     def _pid(meta: dict) -> int | None:
@@ -204,13 +207,15 @@ class Spawner:
         verified: bool = True,
         cwd: str | None = None,
     ) -> ContinueResult:
-        """Start the detached continuation child once per job (a repeat returns the recorded child).
+        """Start the detached continuation child once per job (a repeat returns the recorded child). The sidecar is
+        written when a child was started. So one that is there and does not name its child keeps a second one from
+        starting (``ContinueRefused``, reason ``maybe_started``).
 
         ``requested_by`` names the paired device that asked (push ``--continue``); such a request runs only when
         this gateway's ``allow_remote_continue`` (the ``allow_remote`` callable) is on. Raises ``ContinueRefused``
-        (``details.reason`` = ``unverified`` | ``not_allowed`` | ``approvals_off`` | ``approvals_unchecked``; the last
-        two carry ``session_id`` and ``profile`` — what a person needs to start the turn by hand, ``surfaces``
-        builds the command from them) when the turn must not run unattended here,
+        (``details.reason`` = ``unverified`` | ``not_allowed`` | ``approvals_off`` | ``approvals_unchecked`` |
+        ``maybe_started``; the last three carry ``session_id`` and ``profile`` — what a person needs to start the turn
+        by hand, ``surfaces`` builds the command from them) when the turn must not run unattended here,
         ``CapabilityMissing`` without a ``hermes`` executable, ``HandoverError`` for invalid ids or a failed start.
         """
         if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
@@ -245,11 +250,20 @@ class Spawner:
             text = f"[continuation requested by {_clean_peer(requested_by)}] {text}"
         log_path, meta_path = self._paths(job_id)
         with self._lock:
+            self._ensure_log_dir()  # first: in a folder that is shut every sidecar looks like one nobody can read
             recorded = self._read_json(meta_path)
             if recorded and recorded.get("pid"):
                 return ContinueResult(started=True, pid=self._pid(recorded), log=str(log_path), via="subprocess")
+            if recorded is not None:
+                raise ContinueRefused(
+                    f"The agent has been started here before, or may have been: {meta_path} cannot be read or does "
+                    "not say so. It is not started a second time. Open the session and look whether it went on; if it "
+                    "did not, send a message.",
+                    reason="maybe_started",
+                    path=str(meta_path),
+                    **way_out,
+                )
             argv = [*self.hermes_argv(), "chat", "--resume", session_id, "--query=" + text]
-            self._ensure_log_dir()
             kwargs: dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
                 "stderr": subprocess.STDOUT,
