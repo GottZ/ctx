@@ -72,7 +72,9 @@ func (p *pickTracer) take() []pickStmt {
 
 // pickCost is what a pick statement of the fixture may cost, in the state it is
 // measured in. A pick has a branch per class for the unembedded set and one for
-// the stale set, and may cost, per branch, the block the pass picked, read by
+// the stale set. The classes are the fixture's, whatever the statement was sent
+// with: every level but credentials, of the one owned scope that takes blocks or
+// of all. A pick may cost, per branch, the block the pass picked, read by
 // primary key, with what decides on it: its memo, the rows of its type in the
 // registry, the tenant of its scope. Most branches find no block and read less,
 // one descent of an index of fewer rows; one that walks rows it does not return
@@ -90,7 +92,7 @@ func pickCost(t *testing.T, pool *pgxpool.Pool, st pickStmt, picked string) (buf
 	for _, ix := range []string{store.StaleSensIndex, store.StaleScopeSensIndex} {
 		if strings.Contains(st.sql, ix) {
 			buffers += testdb.IndexDefinitionBuffers(t, pool, ix)
-			reads = 2 * (len(st.args[0].([]string)) + len(st.args[2].([]string)))
+			reads = 2 * (len(backfillSensLevels) - 1)
 		}
 	}
 	testdb.ExplainCustom(t, pool, read, picked) // unmeasured: what the connection has not cached yet
