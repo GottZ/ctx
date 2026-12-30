@@ -137,17 +137,6 @@ const (
 	// m185CellKeys keys per pruned tenant: more than the five custom plans of
 	// plan_cache_mode auto, so the generic plan is reached.
 	m185CellKeys = 8
-	// m185LookupMaxBuffers bounds one foreign-key lookup of a key delete with
-	// the index, its writes included (two rows per key and table; SET NULL is
-	// a non-HOT update with a new entry in every other index of the table).
-	// Measured (2026-11-19, 300 000 write-log rows, 20 000 of each other
-	// table, every plan mode and statistics state): at most 36 buffers on the
-	// write log, 23 on the grants, 19 on the chats, 4 on the codes. Without
-	// the indexes (schema 184) every lookup scanned its table: 18 768-18 784
-	// buffers on the write log, 271-293 on the grants, 573-575 on the codes,
-	// 369-386 on the chats; the prune of 8 keys took 375-566 ms instead of
-	// 42-80 ms.
-	m185LookupMaxBuffers = 64
 )
 
 // m185SeedRest adds rows that do not name the deleted keys: write-log rows
@@ -195,16 +184,36 @@ func m185SeedRest(t *testing.T, pool *pgxpool.Pool, restKeys []string, wlFrom, w
 // context_write_log.api_key_id, context_block_grants.granted_by,
 // context_chat_sessions.created_by (ON DELETE SET NULL) and
 // context_oauth_codes.api_key_id (ON DELETE CASCADE), and auto_explain
-// reports every one served by its index of 185 — no sequential scan, at most
-// m185LookupMaxBuffers buffers — in every plan_cache_mode and with fresh,
-// stale and absent statistics. On schema 184 (CTX_M185_COST_SCHEMA=184)
-// every lookup is a sequential scan and the test fails.
+// reports every one served by its index of 185 — no sequential scan, and to
+// find the key's one row no more buffers than reading that row by the
+// table's primary key costs in the same cell (m184PrimaryKeyBuffers), so it
+// grows with the height of a tree, not with the table — in every
+// plan_cache_mode and with fresh, stale and absent statistics. On schema 184
+// (CTX_M185_COST_SCHEMA=184) every lookup is a sequential scan and the test
+// fails.
+//
+// The bound is on the scan, not on the whole trigger query (logged as
+// max_buffers): that one also counts index pages it splits and catalog pages
+// the session reads while it runs. A relcache invalidation of context_api_keys
+// that arrives inside the first lookup makes the session rebuild the table's
+// entry there, 52 buffers on top of 36; an ANALYZE of that table there costs
+// it twice. The scan and its reference are read with the statistics of the
+// four tables held (m184HoldStatistics).
+//
+// The writes are held by what makes them dear, not by their buffers: no
+// trigger of the table runs in a lookup, nothing on the table uses code that is
+// not built in (m184NoOwnCode), and each table carries the index of its lookup
+// and nothing else that it did not carry in the same form before the migration
+// (m184OneIndexMore). How much a table carried before the migration is not
+// judged.
 func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 	ctx := context.Background()
 	schema := m184CostSchema(t, "CTX_M185_COST_SCHEMA", 185)
 	pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 184)
 	tables := []string{"context_block_grants", "context_oauth_codes", "context_write_log", "context_chat_sessions"}
-	for _, tbl := range tables {
+	// context_api_keys too: every cell adds and deletes keys, and an ANALYZE
+	// beside the prune would show in the logged max_buffers (see above).
+	for _, tbl := range append([]string{"context_api_keys"}, tables...) {
 		m182Exec(t, pool, `ALTER TABLE `+tbl+` SET (autovacuum_enabled = false)`)
 	}
 	var restKeys []string
@@ -217,6 +226,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 	for _, tbl := range tables {
 		m182Exec(t, pool, `VACUUM ANALYZE `+tbl)
 	}
+	before := m184Attached(t, pool, tables)
 	if err := store.RunMigrationsUpTo(ctx, pool, schema); err != nil {
 		t.Fatalf("migrate to %d: %v", schema, err)
 	}
@@ -227,6 +237,9 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 		{"context_write_log", "api_key_id", "idx_write_log_api_key"},
 		{"context_chat_sessions", "created_by", "idx_chat_sessions_created_by"},
 	}
+	m184OneIndexMore(t, before, m184Attached(t, pool, tables), lookups)
+	m184NoOwnCode(t, pool, tables)
+	holder := testdb.OwnConn(t, pool)
 	cell := 0
 	for _, st := range m184States {
 		st.apply(t, pool, tables)
@@ -251,11 +264,17 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 				m185SeedKeyRows(t, pool, k.ID, principal)
 				keys = append(keys, k.ID)
 			}
+			release := m184HoldStatistics(t, holder, tables)
+			byPrimaryKey := map[string]int64{}
+			for _, l := range lookups {
+				byPrimaryKey[l.table] = m184PrimaryKeyBuffers(t, pool, l, keys[0])
+			}
 			epool, rec := m184ExplainPool(t, dsn, mode)
 			t0 := time.Now()
 			err = store.PruneTenant(ctx, epool, tn.ID, store.AuditStamp{})
 			took := time.Since(t0)
 			epool.Close()
+			release()
 			if err != nil {
 				t.Fatalf("%s/%s: prune: %v", st.name, mode, err)
 			}
@@ -271,16 +290,22 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 			if left != 0 {
 				t.Errorf("%s/%s: %d rows still name the pruned keys", st.name, mode, left)
 			}
-			stats := m184Lookups(t, rec, lookups, m185LookupMaxBuffers)
+			stats := m184Lookups(t, rec, lookups)
 			for _, l := range lookups {
 				s := stats[l.table]
-				t.Logf("MEASURE|185 key delete|schema=%d|stats=%s|mode=%s|lookup=%s.%s|n=%d|generic=%d|hits=%d|max_buffers=%d|avg_buffers=%.1f|prune=%s|shapes=%v",
-					schema, st.name, mode, l.table, l.col, s.n, s.generic, s.hits, s.maxBuffers, float64(s.sumBuffers)/float64(max(s.n, 1)), took.Round(time.Millisecond), s.shapes)
+				t.Logf("MEASURE|185 key delete|schema=%d|stats=%s|mode=%s|lookup=%s.%s|n=%d|generic=%d|hits=%d|max_scan=%d|by_primary_key=%d|max_buffers=%d|avg_buffers=%.1f|prune=%s|shapes=%v",
+					schema, st.name, mode, l.table, l.col, s.n, s.generic, s.hits, s.maxScan, byPrimaryKey[l.table], s.maxBuffers, float64(s.sumBuffers)/float64(max(s.n, 1)), took.Round(time.Millisecond), s.shapes)
 				if s.n != m185CellKeys {
 					t.Errorf("%s/%s: auto_explain reported %d lookups on %s.%s, want one per deleted key (%d)", st.name, mode, s.n, l.table, l.col, m185CellKeys)
 				}
 				if len(s.bad) > 0 {
-					t.Errorf("%s/%s: lookups on %s.%s not served by %s within %d buffers: %v", st.name, mode, l.table, l.col, l.index, m185LookupMaxBuffers, s.bad)
+					t.Errorf("%s/%s: lookups on %s.%s not served by %s, or by a sequential scan: %v", st.name, mode, l.table, l.col, l.index, s.bad)
+				}
+				if len(s.triggers) > 0 {
+					t.Errorf("%s/%s: the lookups on %s.%s ran triggers of the table, want none: %v calls", st.name, mode, l.table, l.col, s.triggers)
+				}
+				if s.maxScan > byPrimaryKey[l.table] {
+					t.Errorf("%s/%s: a lookup on %s.%s read %d buffers to find the key's row, reading it by primary key costs %d", st.name, mode, l.table, l.col, s.maxScan, byPrimaryKey[l.table])
 				}
 			}
 		}
