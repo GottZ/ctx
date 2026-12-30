@@ -14,11 +14,11 @@ restart the gateway, then apply.
 
 - **`out_of_memory` in `broker.json` also counts a second Hermes that broke off with its memory full**, by an error or by a signal, as a
   program does that gets no memory where it needs some, and one that the system ended because the machine or the container had no
-  memory left. The log of the plugin's process and the state say which it was, with the exit. What counts is how much memory the process
-  had left in the last 10 seconds (`member_end_seconds`) before it ended, which is looked at ten times a second, not the exit alone: one
-  that breaks off with room left, and had it for that long, is not counted, nor is one that somebody else kills. On Linux; the system's
-  own ends where it keeps a count of them (cgroup v2). The README says what the number does not tell apart ("Memory, processes,
-  processor").
+  memory left. The log of the plugin's process says which it was, with the exit, and so does the state until the next one is up. What
+  counts is how much memory the process had left in the last 10 seconds (`member_end_seconds`) before it ended, which is looked at ten
+  times a second, not the exit alone: one that breaks off with room left, and had it for that long, is not counted, nor is one that
+  somebody else kills. On Linux; the system's own ends where it keeps a count of them (cgroup v2). The README says what the number does
+  not tell apart ("Memory, processes, processor").
 - Such an end says nothing about the member profile's folder: it is not one of those in a row after which a new folder is begun
   (`member_new_folders`), as an end for want of memory that the second Hermes says itself is none.
 
