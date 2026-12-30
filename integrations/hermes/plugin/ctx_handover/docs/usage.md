@@ -146,8 +146,9 @@ Stays here:
 
 - Running programs, subagents and scheduled (cron) jobs. The note names them, with the command to pause a cron job that
   still belongs to the old session.
-- Secret files: `.env` files, keys and credential folders such as `~/.ssh` or `~/.aws` — unless you name one with
-  `--include-secret <path>`. Hermes' own credentials never move.
+- Secret files: `.env` files, keys and credential folders such as `~/.ssh` or `~/.aws`, also `GitHub CLI`, `gcloud` and
+  `gnupg` in `AppData/Roaming`, and what the running Hermes lists as credential folders of a home — unless you name one
+  with `--include-secret <path>`. Hermes' own credentials never move.
 - Other git repositories inside the project (submodules, other checkouts). The plugin asks you first; a submodule
   travels only as the commit your project records.
 - The session itself, locked (see section 1). `/handover reclaim` unlocks it.

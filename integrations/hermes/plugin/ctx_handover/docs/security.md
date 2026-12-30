@@ -117,8 +117,9 @@ from the profile `.env` — only whether one is set; the value is neither used n
 for the destination denylist under **Rights**, and for the same list the home of the owner of each folder on the way
 to a destination from the name service (`getpwuid`); when a file to send has more than one link, the names and file
 identities — not the contents — of the entries in the credential places of the hard-link check under **Unredacted**
-(at most 4096 per scan), before that, for a session file of Hermes, of its own folder and for an attached image of
-`files` beside it; `/etc/os-release` (OS name and version for the environment facts); on Linux the boot id
+(at most 4096 per scan), and at most as many again in the folders that links in your home's credential folders lead to
+and in the credential folders that only the running Hermes lists, before that, for a session file of Hermes, of its own
+folder and for an attached image of `files` beside it; `/etc/os-release` (OS name and version for the environment facts); on Linux the boot id
 and the own PID-namespace link under `/proc` (owner stamps for the turn lease and for handover jobs, so a dead
 process on this host is recognised at once) and `/proc/self/status` (the process umask for the modes of received
 files); before a
@@ -220,7 +221,7 @@ never needed for a handover, a ctx failure never stops one, and a job start wait
 go out on a thread of their own).
 
 **Core modules used:** `hermes_state`, `hermes_constants`, `hermes_cli.config`, `hermes_cli.version_info` (the
-release of this Hermes), `agent.secret_scope`,
+release of this Hermes), `agent.context_references` (its list of credential folders), `agent.secret_scope`,
 `agent.plugin_llm`, `agent.redact`, `plugins.plugin_storage`, `gateway.platforms.base`, `gateway.status`,
 `providers`, `tools.registry`; on Hermes v0.23.3 and later also `persistence_assembly`, `persistence`,
 `persistence.conversation.messages`, `persistence.conversation.sessions` and `storage_limits` (the storage
@@ -273,7 +274,10 @@ places per scan: first the fixed files (Hermes' credential stores, the names at 
 `~/.config`), then the folders level by level, browser profiles last. When it cannot read them all (a large
 `~/.kube/cache` or browser profile), every file with more than one link it could not compare is left out as well — as
 a secret (`--include-secret` on its path releases it) once all of Hermes' places were read, otherwise like Hermes' own
-files (nothing releases it). All of this holds for session files too; one whose names all lie in its own folder, or for
+files (nothing releases it). The folders that links in your home's credential folders lead to and the credential folders
+that only the running Hermes lists come after all these places, with at most as many entries again; no file is left out
+because that was not enough to read them all. A file that lies in a folder such a link leads to is known by its place,
+read or not (see [Limits](limits.md) for git projects). All of this holds for session files too; one whose names all lie in its own folder, or for
 an attached image also in `files` beside it, where Hermes itself gives it a second name, travels without that check.
 What is left out is named in the plan or the report, and the names of everything that stays behind in a project folder
 (also of files git ignores there; an ignored folder counts as one name) go to the other machine, which keeps its own

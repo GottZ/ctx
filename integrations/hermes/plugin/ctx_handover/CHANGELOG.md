@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.24
+
+- **These paths do not travel with a handover:** `GitHub CLI`, `gcloud` and `gnupg` in `AppData/Roaming`, where these
+  programs keep their sign-ins and keys on Windows. That goes for your home and for folders of these names in a project,
+  and for a second name (hard link) of a file that lies in them in your home. A credential folder of your home
+  (`~/.aws`, `~/.config/gh` and the others of the list) that is a link stays here by where it leads, too. So does a
+  folder in one of them that is a link (`~/.ssh/config.d`), except in a git project, where a file counts by its own name
+  and content (see [Limits](docs/limits.md)). `--include-secret <path>` releases a file, as with `~/.ssh`; nothing
+  releases one from a Hermes home. On the other machine a handover writes nothing into the credential folders of a
+  home; the place a link leads one of them to does not count there.
+- **The plugin also protects what the running Hermes lists as credential folders of a home**, besides its own list. Such
+  a folder counts below your home, and below a Hermes home as far as the check reads it (see [Limits](docs/limits.md)),
+  not anywhere in a path: `~/.codex` stays here when it is on that list, also when it is a link and also a project that
+  lies in it, and the `.codex` of a project travels. What stays is named like every other secret. When the project
+  itself lies in such a folder, the plugin asks before it hands over the session without it; `--yes` does not confirm
+  that. When there is no such list, or an entry is of no use, the plugin's own list holds.
+
 ## 0.1.23
 
 - **A damaged number or field in the notes of a handover does not hold it up any more.** When the plugin finds it in

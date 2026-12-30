@@ -2,11 +2,11 @@
 
 Every Hermes import is lazy (inside a function) and names only modules of the published plugin API
 (``hermes_cli/data/plugin_api.json`` of main): ``hermes_state``, ``hermes_constants``, ``hermes_cli.config``,
-``agent.secret_scope``, ``agent.plugin_llm``, ``agent.redact`` (``redact_sensitive_text``),
-``plugins.plugin_storage``, ``gateway.platforms.base``, ``gateway.status``, ``providers``, and on a host with the
-storage interface ``persistence``, ``persistence.conversation.messages``, ``persistence.conversation.sessions``,
-``persistence_assembly`` and ``storage_limits``. A missing module or name degrades to ``CapabilityMissing`` (code
-``capability_missing``) instead of ``ImportError``.
+``agent.context_references``, ``agent.secret_scope``, ``agent.plugin_llm``, ``agent.redact``
+(``redact_sensitive_text``), ``plugins.plugin_storage``, ``gateway.platforms.base``, ``gateway.status``, ``providers``,
+and on a host with the storage interface ``persistence``, ``persistence.conversation.messages``,
+``persistence.conversation.sessions``, ``persistence_assembly`` and ``storage_limits``. A missing module or name
+degrades to ``CapabilityMissing`` (code ``capability_missing``) instead of ``ImportError``.
 
 Two session stores (``session_db``): Hermes up to v0.23.2 has the ``hermes_state.SessionDB`` class; from v0.23.3 on
 sessions sit behind the storage interface (``persistence_assembly.open_persistence``) and ``hermes_state`` is a
@@ -925,6 +925,18 @@ def plugin_dir() -> Path:
     path = Path(plugin_data_dir(PLUGIN_ID))
     os.chmod(path, 0o700)
     return path
+
+
+def credential_dirs() -> object:
+    """The folders of a home that the running Hermes lists as holding credentials (``HOME_CREDENTIAL_DIRS`` of the
+    public module ``agent.context_references``), or ``()`` where it has no such list or it cannot be had. Handed on as
+    it is: ``policy.PolicyConfig.from_options`` takes what can be used of it and adds it to the plugin's own lists."""
+    try:
+        from agent.context_references import HOME_CREDENTIAL_DIRS
+
+        return HOME_CREDENTIAL_DIRS
+    except Exception:
+        return ()
 
 
 def load_config() -> dict:

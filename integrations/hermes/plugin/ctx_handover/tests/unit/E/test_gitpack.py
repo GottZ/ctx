@@ -137,6 +137,27 @@ def test_pack_denied_untracked_staged_and_stash_secret(git, user_home, staging, 
     assert not (dest / ".env").exists() and not (dest / ".env.local").exists()
 
 
+def test_pack_what_a_credential_folder_of_the_home_leads_to(git, user_home, staging, cfg, store):
+    """★ ``~/.aws`` is a link into the repository: the untracked file there stays and is named, and so do the changes of
+    the one git tracks, whose committed version travels, as in a folder of that name."""
+    r = RepoBuilder.init(user_home / "dots")
+    r.write("README", "x\n")
+    r.write("aws/tracked.db", "committed\n")
+    r.write("aws/changed.db", "committed\n")
+    r.commit_all("c1")
+    r.write("aws/changed.db", "changed\n")
+    r.write("aws/untracked.db", "new\n")
+    r.write("other.txt", "new\n")
+    os.symlink(r.root / "aws", user_home / ".aws")
+    res, item = pack(git, r.root, staging, cfg, store)
+    assert {(n.path, n.why) for n in res.excluded} == {("aws/changed.db", "secret"), ("aws/untracked.db", "secret")}
+    assert any(w.startswith("aws/changed.db looks like a secret file, but git tracks it") for w in res.warnings)
+    dest = apply_fresh(git, store, item, user_home / "there" / "dots", cfg)
+    here = {p.name: p.read_text() for p in (dest / "aws").iterdir()}
+    assert here == {"tracked.db": "committed\n", "changed.db": "committed\n"}
+    assert (dest / "other.txt").read_text() == "new\n"
+
+
 def test_pack_include_secret_releases_named_path(git, user_home, staging, hermes_home, store):
     """A path released locally with --include-secret travels; nothing else does."""
     r = RepoBuilder.init(user_home / "src")

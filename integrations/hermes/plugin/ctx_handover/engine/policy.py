@@ -168,8 +168,13 @@ SOURCE_DENY_DIRS: tuple[str, ...] = (
     "AppData/Roaming/Microsoft/Credentials",
     "AppData/Roaming/Microsoft/Protect",
     "AppData/Local/Microsoft/Credentials",
+    "AppData/Roaming/GitHub CLI",
+    "AppData/Roaming/gcloud",
+    "AppData/Roaming/gnupg",
 )
-"""Credential directories (component sequences, matched anywhere in a path; DESIGN §10.1)."""
+"""Credential directories (component sequences, matched anywhere in a path; DESIGN §10.1), and where a link leads one of
+``$HOME`` to (``SourceCheckCache._listed_keys``). What the running Hermes lists beyond them counts below the home only
+(``PolicyConfig.credential_dirs``)."""
 
 TARGET_DENY: tuple[str, ...] = (
     *SOURCE_DENY_DIRS,
@@ -320,6 +325,9 @@ HERMES_CREDENTIAL_PATHS: tuple[str, ...] = (
     ".kube",
     ".op.env",
     ".ssh",
+    "AppData/Roaming/GitHub CLI",
+    "AppData/Roaming/gcloud",
+    "AppData/Roaming/gnupg",
     "auth.json",
     "auth/google_oauth.json",
     "backend_migration",
@@ -372,9 +380,11 @@ HERMES_CREDENTIAL_PATHS: tuple[str, ...] = (
     "whatsapp/session",
     "workspace/meetings/node_token.json",
 )
-"""Copy of the core's private ``hermes_cli.profiles.PROFILE_CREDENTIAL_PATHS`` (v1.1.0; not in ``plugin_api.json``, so
-the plugin does not import it), relative to a profile home. A K0 test fails when the core list grows beyond this copy;
-the daily run against Hermes' latest release and main shows it there first."""
+"""Copy of the core's private ``hermes_cli.profiles.PROFILE_CREDENTIAL_PATHS`` (not in ``plugin_api.json``, so the
+plugin does not import it), relative to a profile home. A K0 test fails when the core list grows beyond this copy; the
+daily run against Hermes' latest release and main shows it there first. A path below a Hermes home stays here without
+this list too: it is for a second name (hard link) of such a file, and for the folders of the session files. The part of
+the core list about credential folders of a home is public and read at run time (``PolicyConfig.credential_dirs``)."""
 
 SYSTEM_DENY: tuple[tuple[str, ...], ...] = (
     ("etc", "shadow"),
@@ -458,6 +468,12 @@ class PolicyConfig:
     case_insensitive: bool
     target_os: str
     document_cache: Path | None = None
+    credential_dirs: tuple[str, ...] = ()
+    """What the running Hermes lists as credential folders of a home (``hostcompat.credential_dirs``), as far as an
+    entry can be used (``_listed_dirs``). It adds to the lists above and takes nothing from them: below ``$HOME`` such a
+    folder is a secret like one of ``SOURCE_DENY_DIRS``, below a home of the target nothing is written there, and in a
+    Hermes home it is a credential store. Relative to a home, not anywhere in a path: Hermes means them so, and a
+    project may have a folder of the same name (``.codex``)."""
 
     @classmethod
     def from_options(
@@ -472,12 +488,14 @@ class PolicyConfig:
         target_os: str,
         include_secret: Iterable[str] = (),
         document_cache: Path | None = None,
+        credential_dirs: object = (),
     ) -> PolicyConfig:
         """Build the policy from resolved options. ``include_secret`` must hold only flags typed locally for this
         job; ``o.hints.include_secret`` is deliberately NOT read (a remote peer's hints may carry it, R18).
         ``plugin_dir`` is the plugin's data directory (``hostcompat.plugin_dir``). ``allow_roots`` expand through
         ``paths.expand_handover_root``: the default ``~/hermes-handover`` is ``<HERMES_HOME>/handover-workspaces``
-        when it lies in the Hermes home or root (R29)."""
+        when it lies in the Hermes home or root (R29). ``credential_dirs`` is what the running Hermes lists, in
+        whatever form."""
         home = Path(home)
         lifted = frozenset(os.path.normpath(str(expand_root(p, home))) for p in include_secret if str(p).strip())
         ci = bool(case_insensitive)
@@ -501,6 +519,7 @@ class PolicyConfig:
             case_insensitive=ci,
             target_os=target_os,
             document_cache=Path(document_cache) if document_cache is not None else None,
+            credential_dirs=_listed_dirs(credential_dirs),
         )
 
     def platform_rules(self) -> PlatformRules:
@@ -531,6 +550,22 @@ def _components(rel_or_path: str) -> list[str]:
 
 def _seq(spec: str, case_insensitive: bool) -> tuple[str, ...]:
     return tuple(_fold(c, case_insensitive) for c in spec.split("/"))
+
+
+def _listed_dirs(listed: object) -> tuple[str, ...]:
+    """The usable entries of a list of folders below a home, each as ``a/b``, sorted. Whatever is no list of texts is an
+    empty one, and an entry that is no text or names no folder below a home (absolute, with a drive, empty, ``.`` or
+    ``..`` on the way, a control character) is left out: the lists of the plugin hold without it."""
+    if not isinstance(listed, (tuple, list, set, frozenset)):
+        return ()
+    out = set()
+    for entry in listed:
+        if not isinstance(entry, str) or any(unicodedata.category(ch) in {"Cc", "Cs"} for ch in entry):
+            continue
+        comps = entry.replace("\\", "/").removesuffix("/").split("/")
+        if ":" not in comps[0] and not any(not c.strip(". ") for c in comps):
+            out.add("/".join(comps))
+    return tuple(sorted(out))
 
 
 def _seq_index(specs: Iterable[str], case_insensitive: bool) -> dict[str, tuple[tuple[str, ...], ...]]:
@@ -789,8 +824,9 @@ def homes_of(path: Path, cfg: PolicyConfig, *, windows: bool) -> tuple[Path, ...
 
 def _home_denied(path: Path, home: Path, cfg: PolicyConfig, windows: bool, ci: bool | None = None) -> bool:
     """The home rules of the target denylist for one home: the home itself and its ancestors, ``TARGET_DENY`` (plus
-    ``TARGET_DENY_WINDOWS`` for a Windows home: on a Windows target, or through WSL) and every dot entry directly
-    under the home that no allow-root opens. ``ci`` overrides the host's case rule (a WSL drive is case-insensitive)."""
+    ``TARGET_DENY_WINDOWS`` for a Windows home: on a Windows target, or through WSL), the credential folders the running
+    Hermes lists (``cfg.credential_dirs``) and every dot entry directly under the home that no allow-root opens. ``ci``
+    overrides the host's case rule (a WSL drive is case-insensitive)."""
     ci = cfg.case_insensitive if ci is None else bool(ci)
     if _inside(home, path, ci):
         return True
@@ -799,6 +835,9 @@ def _home_denied(path: Path, home: Path, cfg: PolicyConfig, windows: bool, ci: b
     depth = len(PurePath(home).parts) - 1
     rel = _parts_abs(path, ci)[depth:]
     if _seq_hits(rel, _TARGET_DENY_SEQS[ci]):
+        return True
+    listed = (_seq(spec, ci) for spec in cfg.credential_dirs)
+    if any(rel[: len(seq)] == seq[: len(rel)] for seq in listed):  # the folder, below it, or on the way to it
         return True
     if windows and _seq_hits(_parts_abs(path, True)[depth:], _TARGET_DENY_WINDOWS_SEQS):
         return True
@@ -865,12 +904,14 @@ _BROWSER_DENY_DIRS = (
 class _Listing(NamedTuple):
     """One directory the identity walk still has to list: ``reason`` of its credential place, ``depth`` how many
     levels below it are still walked, ``names`` True when only files with a denied name count (the top of the home,
-    ``~/.config``)."""
+    ``~/.config``), ``leads`` True when a folder in it that is a link counts by where it leads (``SOURCE_DENY_DIRS``).
+    """
 
     path: Path
     reason: str
     depth: int
     names: bool = False
+    leads: bool = False
 
 
 def _entry_stat(entry: os.DirEntry, *, follow: bool) -> os.stat_result:
@@ -883,11 +924,15 @@ class _IdentityWalk:
     """Collects ``(st_dev, st_ino) → reason`` of the regular files at the credential places a policy knows
     (``_credential_identities``); bounded by ``LINKED_SCAN_MAX`` entries. Files with a single name are kept too: one can
     get its second name after the walk. ``unread`` holds the reasons of the places the bound kept it from reading in
-    full (R3-M2): empty means the walk saw everything."""
+    full (R3-M2): empty means the walk saw everything. ``led`` are the folders that links in the home's stores lead to:
+    what lies there belongs to the store, read or not. They are read after all places (``later``, ``_walk_listed``)."""
 
-    __slots__ = ("budget", "found", "unread")
+    __slots__ = ("above_home", "budget", "found", "later", "led", "unread")
 
-    def __init__(self) -> None:
+    def __init__(self, above_home: Callable[[Path], bool]) -> None:
+        self.above_home = above_home
+        self.led: set[Path] = set()
+        self.later: deque[_Listing] = deque()
         self.budget = LINKED_SCAN_MAX
         self.found: dict[tuple[int, int], str] = {}
         self.unread: set[str] = set()
@@ -906,7 +951,7 @@ class _IdentityWalk:
         self.budget -= 1
         return True
 
-    def place(self, path: Path, reason: str, queue: deque[_Listing]) -> None:
+    def place(self, path: Path, reason: str, queue: deque[_Listing], *, leads: bool = False) -> None:
         """A credential place: a file is noted, a directory queued for the walk. A link at the place is followed: its
         target is the credential."""
         if not self.spend(reason):
@@ -916,9 +961,17 @@ class _IdentityWalk:
         except (OSError, ValueError):
             return
         if stat.S_ISDIR(st.st_mode):
-            queue.append(_Listing(path, reason, _LINKED_DEPTH))
+            leads = leads and not self.above_home(Path(os.path.realpath(path)))
+            queue.append(_Listing(path, reason, _LINKED_DEPTH, leads=leads))
         else:
             self.note(st, reason)
+
+    def lead(self, link: str) -> None:
+        """A folder in a store of the home is a link to a folder that is not the home and does not lie above it."""
+        real = Path(os.path.realpath(link))
+        if real not in self.led and not self.above_home(real):
+            self.led.add(real)
+            self.later.append(_Listing(real, "secret", _LINKED_DEPTH, leads=True))
 
     def entries(self, directory: Path) -> list[os.DirEntry]:
         try:
@@ -951,9 +1004,11 @@ class _IdentityWalk:
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             if job.depth > 0:
-                                queue.append(_Listing(Path(entry.path), job.reason, job.depth - 1, job.names))
+                                queue.append(job._replace(path=Path(entry.path), depth=job.depth - 1))
                             elif not job.names:  # deeper than _LINKED_DEPTH below a store: not read either
                                 self.unread.add(job.reason)
+                        elif job.leads and entry.is_symlink() and entry.is_dir():
+                            self.lead(entry.path)
                         elif not job.names or _name_denied(entry.name):
                             self.note(_entry_stat(entry, follow=True), job.reason)
                     except OSError:
@@ -967,10 +1022,28 @@ class _Identities(NamedTuple):
     """What ``_credential_identities`` learnt: ``found`` maps ``(st_dev, st_ino)`` to ``"secret" | "hermes"``;
     ``unknown`` is the verdict for a linked file not in ``found`` — None when the walk saw every place, ``"secret"``
     when the bound stopped it after every Hermes place was read in full, ``"hermes"`` while one was not (it may be a
-    Hermes credential: never released, R19)."""
+    Hermes credential: never released, R19). ``led``: keys of the folders that links in a store of the home lead to."""
 
     found: dict[tuple[int, int], str]
     unknown: str | None
+    led: tuple[tuple[str, ...] | None, ...]
+
+
+def _walk_listed(w: _IdentityWalk, cfg: PolicyConfig, home: Path, bases: Iterable[Path]) -> None:
+    """The rest of ``_credential_identities``: the folders that links in the stores of the home lead to (``w.later``)
+    and those only the running Hermes lists (``cfg.credential_dirs``), below the home and below the Hermes homes, with a
+    bound of their own. When it ends this walk, that changes nothing for a file nothing is known of: a folder a link
+    leads to, or one that comes to Hermes' list, can be large (``~/.codex`` holds the sessions of a program), and the
+    plugin's own places were read before."""
+    w.budget = LINKED_SCAN_MAX
+    queue = w.later  # what a link in one of these folders leads to comes to its end
+    for spec in cfg.credential_dirs:
+        if spec not in HERMES_CREDENTIAL_PATHS:
+            for base in bases:
+                w.place(base.joinpath(*spec.split("/")), "hermes", queue)
+        if spec not in SOURCE_DENY_DIRS:
+            w.place(home.joinpath(*spec.split("/")), "secret", queue)
+    w.run(queue)
 
 
 def _credential_identities(cfg: PolicyConfig, resolve: Callable[[str], str]) -> _Identities:
@@ -981,9 +1054,10 @@ def _credential_identities(cfg: PolicyConfig, resolve: Callable[[str], str]) -> 
     stores' own entries, the names at the top of the home and of ``~/.config``), then the directories breadth first,
     Hermes' before the home's, browser profiles queued last — so the files a credential lives in are read before the
     caches that fill a store, and the bound (``LINKED_SCAN_MAX``) cuts the deep and large places. Other accounts'
-    homes are not looked at (a named limit)."""
-    w = _IdentityWalk()
+    homes are not looked at (a named limit). What links in the stores lead to and what only the running Hermes lists
+    comes after that (``_walk_listed``)."""
     home = Path(resolve(str(cfg.home)))
+    w = _IdentityWalk(lambda folder: _inside(home, folder, cfg.case_insensitive))
     bases: dict[Path, None] = {}
     for base in (cfg.hermes_home, cfg.hermes_root):
         bases[Path(resolve(str(base)))] = None
@@ -1002,15 +1076,31 @@ def _credential_identities(cfg: PolicyConfig, resolve: Callable[[str], str]) -> 
     stores: deque[_Listing] = deque()
     for spec in SOURCE_DENY_DIRS:
         if spec not in _BROWSER_DENY_DIRS:
-            w.place(home.joinpath(*spec.split("/")), "secret", stores)
+            w.place(home.joinpath(*spec.split("/")), "secret", stores, leads=True)
     queue.appendleft(_Listing(home / ".config", "secret", 1, names=True))
     queue.appendleft(_Listing(home, "secret", 0, names=True))
     queue.extend(stores)
     for spec in _BROWSER_DENY_DIRS:
-        w.place(home.joinpath(*spec.split("/")), "secret", queue)
+        w.place(home.joinpath(*spec.split("/")), "secret", queue, leads=True)
     w.run(queue)
     unknown = "hermes" if "hermes" in w.unread else ("secret" if w.unread else None)
-    return _Identities(w.found, unknown)
+    _walk_listed(w, cfg, home, bases)
+    return _Identities(w.found, unknown, tuple(_root_key(folder, cfg.case_insensitive) for folder in w.led))
+
+
+def _behind_link(home: Path, spec: str) -> bool:
+    """A link (on Windows any reparse point: a junction too) is at ``spec`` below the resolved ``home`` or on the way to
+    it. Most homes have none: then nothing is resolved."""
+    at = os.fspath(home)
+    for comp in spec.split("/"):
+        at = os.path.join(at, comp)
+        try:
+            st = os.lstat(at)
+        except (OSError, ValueError):
+            return False
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0):
+            return True
+    return False
 
 
 class SourceCheckCache:
@@ -1032,6 +1122,7 @@ class SourceCheckCache:
         "_item_roots",
         "_liftable",
         "_linked",
+        "_listed",
         "_locations",
         "_protected",
         "_real",
@@ -1044,6 +1135,7 @@ class SourceCheckCache:
 
     def _clear(self) -> None:
         self._linked: _Identities | None = None
+        self._listed: tuple[tuple[str, ...], ...] | None = None
         self._protected: tuple[tuple[str, ...], ...] | None = None
         self._credential: tuple[tuple[str, ...], ...] | None = None
         self._locations: tuple[tuple[str, ...] | None, ...] | None = None
@@ -1119,6 +1211,23 @@ class SourceCheckCache:
             self._locations = tuple(_root_key(self._resolve(r), cfg.case_insensitive) for r in roots)
         return self._locations
 
+    def _listed_keys(self) -> tuple[tuple[str, ...], ...]:
+        """Keys of the credential folders below ``$HOME`` that their name does not say: those the running Hermes lists
+        (``cfg.credential_dirs``), as given and resolved, and the place a link leads one of them or one of
+        ``SOURCE_DENY_DIRS`` to: a path of a conversation is known by its realpath only (``collector``), and a project
+        can lie there. A link to the home or above it does not count."""
+        if self._listed is None:
+            cfg = self._cfg
+            ci = cfg.case_insensitive
+            home = Path(self._resolve(cfg.home))
+            listed = [spec for spec in cfg.credential_dirs if spec not in SOURCE_DENY_DIRS]
+            named = [base / spec for base in (Path(os.path.normpath(cfg.home)), home) for spec in listed]
+            linked = [home / spec for spec in (*SOURCE_DENY_DIRS, *listed) if _behind_link(home, spec)]
+            places = [place for folder in linked if not _inside(home, place := Path(self._resolve(folder)), ci)]
+            keys = (_root_key(folder, ci) for folder in (*named, *places))
+            self._listed = tuple(dict.fromkeys(k for k in keys if k is not None))
+        return self._listed
+
     def _linked_reason(self, st: os.stat_result, *, proven_only: bool = False) -> str | None:
         """``"secret"``/``"hermes"`` when the regular file ``st`` is another name of a known credential file (hard link,
         L9) — or may be one: the bounded walk did not see everything (``_Identities.unknown``, R3-M2) — else None;
@@ -1133,6 +1242,13 @@ class SourceCheckCache:
         if "hermes" in (known, self._linked.unknown):
             return "hermes"
         return known or self._linked.unknown
+
+    def _led_to(self, real: _Cand) -> bool:
+        """A link in a store of the home leads to the folder ``real`` lies in, or above it: known by its place, whether
+        the bounded walk read that folder or not."""
+        if self._linked is None:
+            self._linked = _credential_identities(self._cfg, self._resolve)
+        return any(_under(real.key, folder) for folder in self._linked.led)
 
     def _item_root_key(self, item_root: Path) -> tuple[str, ...] | None:
         text = os.fspath(item_root)
@@ -1418,6 +1534,11 @@ def check_source_file(
     )
 
 
+def _in_listed_dir(cand: _Cand, memo: SourceCheckCache) -> bool:
+    """``cand`` is or lies in a credential folder of ``$HOME`` that its name does not say (``_listed_keys``)."""
+    return any(_under(cand.key, folder) for folder in memo._listed_keys())
+
+
 def _judge_place(lexical: _Cand, real: _Cand, cfg: PolicyConfig, memo: SourceCheckCache) -> Verdict | None:
     """The never-releasable rules of ``check_source_file``: system paths, the Hermes root and its credential stores."""
     spellings = (lexical,) if real.text == lexical.text else (lexical, real)
@@ -1445,9 +1566,8 @@ def _judge_file(
     if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
         return Verdict(False, "special")
     lifted = _lifted(cfg, lexical.text, real.text)
-    denied = is_denied_name(lexical.text, case_insensitive=ci) or (
-        real.text != lexical.text and is_denied_name(real.text, case_insensitive=ci)
-    )
+    spellings = (lexical,) if real.text == lexical.text else (lexical, real)
+    denied = any(is_denied_name(c.text, case_insensitive=ci) or _in_listed_dir(c, memo) for c in spellings)
     if denied and not lifted:
         return Verdict(False, "secret")
     if item_root is not None:
@@ -1526,7 +1646,11 @@ def _judge_session_file(
         not lifted
         and real.text != lexical.text
         and not _protected((real,), cfg, memo, None)
-        and (is_denied_name(judged, case_insensitive=cfg.case_insensitive) or _system_denied_parts(real.parts))
+        and (
+            is_denied_name(judged, case_insensitive=cfg.case_insensitive)
+            or _in_listed_dir(real, memo)
+            or _system_denied_parts(real.parts)
+        )
     ):
         return Verdict(False, "secret")
     if st.st_nlink > 1 and not _all_names_ordinary(st, Path(real.text), kind):
@@ -1627,6 +1751,8 @@ def open_source_file(
         if verdict.allowed and st.st_nlink < 2:  # the other name of a credential file may be gone again by now
             lifted = _lifted(cfg, lexical.text, resolved.text)
             verdict = _judge_linked(st, memo, lifted=lifted, proven_only=True) or verdict
+        if verdict.allowed and memo._led_to(resolved) and not _lifted(cfg, lexical.text, resolved.text):
+            verdict = Verdict(False, "secret")
         if not verdict.allowed:
             raise PolicyDenied(
                 "the file is not what it was when it was checked", reason=str(verdict.reason), path=str(path)[:300]
