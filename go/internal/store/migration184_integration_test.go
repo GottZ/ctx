@@ -861,6 +861,29 @@ func m184PrimaryKeyBuffers(t *testing.T, pool *pgxpool.Pool, l m184Lookup, key s
 	return sum
 }
 
+// m184HoldStatistics keeps ANALYZE, VACUUM and index DDL off the tables until
+// the returned func runs: conn holds SHARE UPDATE EXCLUSIVE, which conflicts
+// with their locks and lets rows be read and written. A session has a copy of
+// an index's metapage in its relcache entry of the index. When one of these
+// commands changes the catalog row of the index and not the one of the table,
+// the entry goes and a kept plan stays valid, so the next lookup reads the
+// metapage in its scan: one page more than the reference on a correct plan.
+//
+// The tests are about the cost of a lookup. Maintenance of its tables while it
+// runs is not part of that cost, and this holds it off.
+func m184HoldStatistics(t *testing.T, conn *pgx.Conn, tables []string) (release func()) {
+	t.Helper()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := conn.Exec(context.Background(), sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	exec(`BEGIN`)
+	exec(`LOCK TABLE ` + strings.Join(tables, ", ") + ` IN SHARE UPDATE EXCLUSIVE MODE`)
+	return func() { t.Helper(); exec(`COMMIT`) }
+}
+
 // m184Lookups sorts the plans of a run into the lookups and checks each: an
 // index node on its index, no sequential scan. maxBuffers is the shared
 // buffers (hit + read) of the whole trigger query with its writes, maxScan
@@ -1064,7 +1087,8 @@ func m184SeedDue(t *testing.T, pool *pgxpool.Pool, keys []string, cell int) {
 // max_buffers): that one also counts the writes and the catalog pages the
 // session reads while it runs. An ANALYZE of pg_constraint by autovacuum (on
 // a system catalog it cannot be turned off) that ends inside the first lookup
-// that writes adds 20 buffers to 57.
+// that writes adds 20 buffers to 57. The scan and its reference are read with
+// the statistics of the tables held (m184HoldStatistics).
 func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 	ctx := context.Background()
 	schema := m184CostSchema(t, "CTX_M184_COST_SCHEMA", 184)
@@ -1094,6 +1118,7 @@ func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 		{"context_access_tokens", "parent_id", "idx_access_tokens_parent"},
 		{"context_web_sessions", "access_token_id", "idx_web_sessions_access_token"},
 	}
+	holder := testdb.OwnConn(t, pool)
 	cell := 0
 	for _, st := range m184States {
 		st.apply(t, pool, tables)
@@ -1104,6 +1129,7 @@ func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 			if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_web_sessions`).Scan(&sessionsBefore); err != nil {
 				t.Fatal(err)
 			}
+			release := m184HoldStatistics(t, holder, tables)
 			byPrimaryKey := map[string]int64{}
 			for _, l := range lookups {
 				var due string // the due token that the most rows of the table name
@@ -1118,6 +1144,7 @@ func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 			n, err := store.EvictExpiredOAuthTokens(ctx, epool)
 			took := time.Since(t0)
 			epool.Close()
+			release()
 			if err != nil {
 				t.Fatalf("%s/%s: sweep: %v", st.name, mode, err)
 			}

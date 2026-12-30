@@ -194,9 +194,11 @@ func m185SeedRest(t *testing.T, pool *pgxpool.Pool, restKeys []string, wlFrom, w
 //
 // The bound is on the scan, not on the whole trigger query (logged as
 // max_buffers): that one also counts index pages it splits and catalog pages
-// the session reads while it runs. An ANALYZE of context_api_keys by
-// autovacuum that ends inside the first lookup makes the session rebuild the
-// table's relcache entry there, 52 buffers on top of 36.
+// the session reads while it runs. A relcache invalidation of context_api_keys
+// that arrives inside the first lookup makes the session rebuild the table's
+// entry there, 52 buffers on top of 36; an ANALYZE of that table there costs
+// it twice. The scan and its reference are read with the statistics of the
+// four tables held (m184HoldStatistics).
 func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 	ctx := context.Background()
 	schema := m184CostSchema(t, "CTX_M185_COST_SCHEMA", 185)
@@ -227,6 +229,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 		{"context_write_log", "api_key_id", "idx_write_log_api_key"},
 		{"context_chat_sessions", "created_by", "idx_chat_sessions_created_by"},
 	}
+	holder := testdb.OwnConn(t, pool)
 	cell := 0
 	for _, st := range m184States {
 		st.apply(t, pool, tables)
@@ -251,6 +254,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 				m185SeedKeyRows(t, pool, k.ID, principal)
 				keys = append(keys, k.ID)
 			}
+			release := m184HoldStatistics(t, holder, tables)
 			byPrimaryKey := map[string]int64{}
 			for _, l := range lookups {
 				byPrimaryKey[l.table] = m184PrimaryKeyBuffers(t, pool, l, keys[0])
@@ -260,6 +264,7 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 			err = store.PruneTenant(ctx, epool, tn.ID, store.AuditStamp{})
 			took := time.Since(t0)
 			epool.Close()
+			release()
 			if err != nil {
 				t.Fatalf("%s/%s: prune: %v", st.name, mode, err)
 			}
