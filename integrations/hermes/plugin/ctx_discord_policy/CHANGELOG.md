@@ -7,8 +7,8 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 The file system is told to set no room aside in the folder of a second Hermes, so that what is weighed there is what was written,
 where it can be told (XFS). This concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as
 you have not switched it on. And the member-profile check knows one more block of settings, `approvals.ask_in_local_turns` of Hermes'
-main branch. It asks for nothing there, so for everybody else nothing changes. No setting of the plugin changed, and what passed under
-4.2.26 passes, but for two things an entry of `member_profile_keys` could let through: a value in that block that is no switch, and
+main branch. It asks for nothing there. No setting of the plugin changed, and what passed under 4.2.26 passes, but for two things an entry of
+`member_profile_keys` could let through: a value in that block that is no switch, and
 something in the place of the block that is no block of settings. As after every update: update the plugin in each profile, run
 `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
 
@@ -24,13 +24,14 @@ something in the place of the block that is no block of settings. As after every
 
 ### Changed
 
-- **The member-profile check knows `approvals.ask_in_local_turns`** (Hermes' main branch since 2026-12-30): two switches, for
+- **The member-profile check knows `approvals.ask_in_local_turns`**: two switches, for
   `execute_code` and for `browser_exec`, that say whether a turn typed into a local session of the profile (command line, terminal
   client, Desktop app, editor) asks for the whole script. A member profile passes without them and with `true` or `false` at either:
-  members' turns have neither tool and read neither switch. A value that is no switch is a finding there, which says to write `true` or
+  members' turns have neither tool and read neither switch. An empty value passes too. Any other value is a finding there,
+  which says to write `true` or
   `false` or to take the line out, and no entry of `member_profile_keys` lets it through. The block itself passes only as a block of
-  settings or `null`, and another key in it is a finding, as in every block the check reads key by key. On a Hermes without the block,
-  which does not read it, the check says the same.
+  settings or `null`, and another key in it is a finding, as in every block the check reads key by key. The check says the
+  same on every supported Hermes.
 - The list of settings a member profile may carry was compared with the defaults of Hermes' main branch of 2026-12-30.
 
 ## 4.2.26
