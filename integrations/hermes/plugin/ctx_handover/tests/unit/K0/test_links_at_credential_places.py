@@ -264,22 +264,23 @@ def test_a_store_that_is_a_link_to_a_home_or_above_it_keeps_its_files(link, targ
 
 
 @pytest.mark.parametrize(
-    ("link", "reason"), [(".aws", "secret"), (".hermes/pairing", "hermes"), (PROFILE_HOME, "hermes")]
+    ("link", "reason"),
+    [(".aws", "secret"), (".codex", "secret"), (".hermes/pairing", "hermes"), (PROFILE_HOME, "hermes")],
 )
-def test_a_store_that_is_a_link_to_the_root_keeps_a_file_with_two_names(link, reason, lay):
-    """★ It could be one of the many the walk did not come to. One with a single name in a project is not asked."""
-    two = _second_name(_write(lay.home / "d.txt"), lay.project / "d.txt")
+def test_a_store_that_is_a_link_to_the_root_keeps_what_the_plugin_opens(link, reason, lay):
+    """★ It could be one of the many the walk did not come to, with a second name, too. One with a single name in a git
+    project is not asked."""
+    one, two = _write(lay.home / "notes" / "b.txt"), _second_name(_write(lay.home / "d.txt"), lay.project / "d.txt")
     _link(lay.home / link, "/")
-    cfg, cache = lay.cfg(), SourceCheckCache()
+    cfg, cache = lay.cfg(credential_dirs=(".codex",)), SourceCheckCache()
     assert lay.in_project(two, cfg, cache) == Verdict(False, reason)
-    assert _opened(two, cfg, cache) == reason
+    assert [_opened(p, cfg, cache) for p in (one, two)] == [reason] * 2
     assert lay.in_project(_write(lay.project / "a.txt"), cfg, cache) == OK
 
 
 @pytest.mark.parametrize(
     ("link", "target"),
     [(".ssh/x", to) for to in ("", "..", "/")]
-    + [(".codex", "/")]
     + [(link, to) for link in (".hermes/pairing", PROFILE_HOME) for to in (".hermes", ".hermes/profiles/work")],
 )
 def test_a_link_to_a_home_in_a_store_or_to_a_hermes_home_holds_no_ordinary_file(link, target, lay):
@@ -365,6 +366,332 @@ def test_a_home_behind_a_link_counts_in_the_bound_of_the_places(credential, link
     finally:
         file.parent.chmod(0o755)
     assert verdict == Verdict(False, reason)
+
+
+def test_a_large_home_behind_a_link_takes_nothing_from_the_rest(lay, monkeypatch):
+    """★ ``~/.kube`` leads to a home with more entries than a walk asks. What a link deep in another store leads to is
+    known all the same. A file with two names could be one of those it did not come to, and stays, and so does what the
+    plugin opens. ``~/.codex``, that only Hermes lists, leads to a home, too."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 500)
+    for n in range(300):
+        for m in range(5):
+            _write(lay.home.parent / f"n{n}" / f"{m}.txt")
+    deep = _file(".gnupg/a/b/c")(lay, lay.project)
+    two = _second_name(_write(lay.project / "a.txt"), lay.project / "b.txt")
+    single = _write(lay.home / "zz" / "t.json")
+    cfg = lay.cfg(credential_dirs=(".codex",))
+    assert [lay.in_project(p, cfg) for p in (deep, two)] == [SECRET, OK]
+    assert _opened(single, cfg) is None
+    _link(lay.home / ".kube", lay.home.parent)
+    assert [lay.in_project(p, cfg) for p in (deep, two)] == [SECRET, SECRET]
+    assert _opened(single, cfg) == "secret"
+    (lay.home / ".kube").unlink()
+    _link(lay.home / ".codex", lay.home.parent)
+    assert [lay.in_project(p, cfg) for p in (deep, two)] == [SECRET, SECRET]
+    assert _opened(single, cfg) == "secret"
+
+
+@pytest.mark.parametrize("link", [".kube", ".codex"])
+def test_large_stores_take_nothing_from_a_home_behind_a_link(link, lay, monkeypatch):
+    """★ ``~/.aws`` and a folder ``~/.ssh/x`` leads to hold more entries than a walk asks: a file of the home stays
+    still."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 300)
+    for n in range(400):
+        _write(lay.home / ".aws" / f"{n}.txt")
+        _write(lay.home.parent / "disk" / f"{n}.txt")
+    _link(lay.home / ".ssh" / "x", lay.home.parent / "disk")
+    _link(lay.home / link, lay.home)
+    file = _write(lay.home / "hosts.yml")
+    assert _opened(file, lay.cfg(credential_dirs=(".codex",))) == "secret"
+
+
+def _tracked(file: Path, where: Path, cfg: PolicyConfig, cache: SourceCheckCache) -> str | None:
+    return policy.check_source_file(
+        file, cfg, explicit=True, item_root=where, cache=cache, follow_link=False, proven_only=True
+    ).reason
+
+
+@pytest.mark.parametrize("full", ["the home", "the stores", "what a link leads to"])
+@pytest.mark.parametrize(("link", "reason"), [(".kube", "secret"), (".codex", "secret"), (PROFILE_HOME, "hermes")])
+def test_the_bound_lets_nothing_go_while_a_store_is_a_link_to_the_home(link, reason, full, lay, monkeypatch):
+    """★ Whichever part of the credential places uses the bound up, and whatever a file is to them: it stays, and the
+    way it would leave by names it. A git project beside the home keeps its ordinary files."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 400)
+    disk = lay.home.parent / "disk"
+    crowd = {"the home": lay.home / "voll", "the stores": disk / "gnupg" / "many", "what a link leads to": disk / "ssh"}
+    for n in range(600):
+        _write(crowd[full] / f"{n}.txt")
+    _write(disk / "gnupg" / "one.txt")
+    _write(disk / "ssh" / "one.txt")
+    _link(lay.home / ".gnupg", disk / "gnupg")
+    _link(lay.home / ".ssh" / "config.d", disk / "ssh")
+    project = disk / "proj"
+    by_file, in_folder = _write(project / "l.db"), _write(project / "sub" / "u.db")
+    _link(lay.home / ".aws" / "a" / "b" / "c" / "l", by_file)
+    _link(lay.home / ".aws" / "a" / "b" / "c" / "d", in_folder.parent)
+    behind = disk / "src" / "p"
+    behind.mkdir(parents=True)
+    _link(lay.home / ".aws" / "a" / "b" / "c" / "work", behind.parent)
+    key = _write(lay.home / ".aws" / "a" / "b" / "c" / "k")
+    new, changed = _second_name(key, project / "n.db"), _second_name(key, project / "t.db")
+    of_home = _second_name(_write(lay.home / "x" / "y" / "z.json"), project / "h.db")
+    ordinary = _write(project / "a.txt")
+    opened = [_write(lay.home / name) for name in ("sso/cache/t.json", "config", "sessions/a")]
+    session = _write(lay.profile / "cache" / "spillover" / "one.txt")
+    _link(lay.home / link, lay.home)
+    cfg, cache = lay.cfg(credential_dirs=(".codex",)), SourceCheckCache()
+
+    def in_git(file: Path) -> str | None:
+        return policy.check_source_file(file, cfg, explicit=False, item_root=project, cache=cache).reason
+
+    held = {p: in_git(p) for p in (by_file, in_folder, new, of_home)}
+    assert None not in held.values(), held
+    assert None not in {_tracked(p, project, cfg, cache) for p in (by_file, new, changed, of_home)}
+    assert policy.check_source_file(behind, cfg, explicit=True, item_root=behind, cache=cache).allowed is False
+    assert (in_git(ordinary), policy.check_source_file(project, cfg, explicit=True, item_root=project).reason) == (
+        None,
+        None,
+    )
+    for file in opened:
+        assert _opened(file, cfg, cache) == reason
+        assert policy.check_extra(file, cfg, explicit=False, redact=str, cache=cache).reason == reason
+        assert policy.check_source_file(file, cfg, explicit=False, item_root=file.parent, cache=cache, opened=True) == (
+            Verdict(False, reason)
+        )
+    assert policy.check_session_file(session, "spillover", cfg, cache=cache) == Verdict(False, reason)
+
+
+def test_what_a_store_of_hermes_leads_to_is_of_hermes_past_the_bound(lay, monkeypatch):
+    """★ ``pairing`` of the Hermes home is a link to the home, which is large: a file that a link in ``~/.ssh`` leads to
+    is a secret of the home, and one of Hermes, so ``--include-secret`` does not release it."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 200)
+    for n in range(300):
+        _write(lay.home / "voll" / f"{n}.txt")
+    file = _write(lay.home / "x" / "y" / "z" / "t.db")
+    _link(lay.home / ".ssh" / "x" / "l", file)
+    assert _opened(file, lay.cfg(include_secret=[str(file)])) is None
+    _link(lay.profile / "pairing", lay.home)
+    cfg = lay.cfg(include_secret=[str(file)])
+    assert policy.check_source_file(file, cfg, explicit=False, item_root=file.parent) == HERMES
+
+
+@pytest.mark.parametrize("where", ["a browser profile", "deeper than eight levels", "a folder a link leads to"])
+def test_a_link_is_seen_however_much_lies_before_it(where, lay, monkeypatch):
+    """★ No bound ends the search for links in the credential folders: a file, a folder and a project they lead to stay.
+    The files beside such a link are not asked for what they are."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 100)
+    if where == "a browser profile":
+        crowd = at = lay.home / ".mozilla" / "firefox" / "p"
+    elif where == "deeper than eight levels":
+        at = lay.home.joinpath(".gnupg", *"abcdefghijk")
+        crowd = at.parent
+    else:
+        crowd = at = lay.home.parent / "disk"
+        _link(lay.home / ".ssh" / "config.d", crowd)
+    for n in range(300):
+        _write(crowd / f"{n}.txt")
+    file, below = _write(lay.project / "l.db"), _write(lay.project / "sub" / "u.db")
+    _link(at / "zz" / "file", file)
+    _link(at / "zz" / "folder", below.parent)
+    behind = lay.home / "src" / "p"
+    behind.mkdir(parents=True)
+    _link(at / "zz" / "work", behind.parent)
+    cfg, cache = lay.cfg(), SourceCheckCache()
+    assert [lay.in_project(p, cfg, cache) for p in (file, below)] == [SECRET] * 2
+    assert policy.check_source_file(behind, cfg, explicit=True, item_root=behind, cache=cache) == SECRET
+    assert lay.in_project(_write(lay.project / "a.txt"), cfg, cache) == OK
+
+
+def test_a_long_look_at_the_credential_places_says_that_it_goes_on(lay, monkeypatch):
+    """★ Nothing in the first second, then the number of folders read so far, once a second, until it ends. Nobody who
+    does not ask is told. A cancel ends it."""
+    for n in range(20):
+        _write(lay.home / ".ssh" / f"d{n}" / "k")
+    clock = iter(range(0, 1000))
+    told: list[int] = []
+    file = _write(lay.project / "a.txt")
+    monkeypatch.setattr(policy.time, "monotonic", lambda: next(clock) / 4)
+    with policy.telling(told.append):
+        assert lay.in_project(file, lay.cfg()) == OK
+    assert told == list(range(4, told[-1] + 1, 4)), "a quarter of a second passes for each folder"
+    assert told[-1] >= 20
+    with pytest.raises(ZeroDivisionError), policy.telling(lambda n: n / 0):
+        lay.in_project(file, lay.cfg())
+    told.clear()
+    assert lay.in_project(file, lay.cfg()) == OK
+    assert told == []
+
+
+def test_links_that_lead_round_end(lay, monkeypatch):
+    """★ Two folders outside that lead to each other, to folders in themselves and to a store, more of them than the
+    bound: each is read once past it, and what a link beside them leads to is known."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 50)
+    a, b = lay.home.parent / "disk" / "a", lay.home.parent / "disk" / "b"
+    for n in range(100):
+        _write(a / f"d{n}" / "k")
+        _link(a / f"l{n}", a / f"d{n}")
+    file = _write(lay.project / "l.db")
+    _link(a / "zz", b)
+    _link(b / "back", a)
+    _link(b / "self", b)
+    _link(b / "store", lay.home / ".ssh")
+    _link(b / "x" / "l", file)
+    _link(lay.home / ".ssh" / "x", a)
+    read: list[Path] = []
+    listed = policy._IdentityWalk._list
+    monkeypatch.setattr(policy._IdentityWalk, "_list", lambda w, job, q: read.append(job.path) or listed(w, job, q))
+    assert lay.in_project(file, lay.cfg()) == SECRET
+    assert len(read) < 400, len(read)
+
+
+def test_a_link_far_down_is_seen_and_one_that_leads_up_ends(lay):
+    """★ Two hundred folders deep, beside links to folders above it: the walk ends, and what lies there is known."""
+    at = lay.home / ".gnupg"
+    for _ in range(200):
+        at = at / "d"
+        _link(at / "up", at.parent)
+    file = _write(lay.project / "l.db")
+    _link(at / "l", file)
+    cfg, cache = lay.cfg(), SourceCheckCache()
+    assert lay.in_project(file, cfg, cache) == SECRET
+    assert lay.in_project(_write(lay.project / "a.txt"), cfg, cache) == OK
+
+
+def test_a_junction_that_leads_up_ends(lay, monkeypatch):
+    """★ A listing of Windows calls a junction a folder and no link. (A stand-in: this has not run on Windows.)"""
+    real = os.scandir
+
+    class Entry:
+        def __init__(self, entry: os.DirEntry) -> None:
+            self.name, self.path, self.stat, self._entry = entry.name, entry.path, entry.stat, entry
+
+        def is_junction(self) -> bool:
+            return self._entry.is_symlink()
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_dir(follow_symlinks=follow_symlinks or self.is_junction())
+
+    class Listing:
+        def __init__(self, path) -> None:
+            self._it = real(path)
+
+        def __enter__(self):
+            return map(Entry, self._it)
+
+        def __exit__(self, *exc) -> None:
+            self._it.close()
+
+    folder = _write(lay.home.parent / "disk" / "st.db").parent
+    for at in (".ssh", ".hermes/pairing"):
+        _write(lay.home / at / "a" / "k")
+        _link(lay.home / at / "a" / "up", lay.home / at)
+    _link(lay.home / ".ssh" / "a" / "b" / "to", folder)
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 300)
+    monkeypatch.setattr(policy.os, "scandir", Listing)
+    walk = policy._credential_identities(lay.cfg(), os.path.realpath)
+    assert walk.led[tuple(folder.parts)] == "secret"
+    assert walk.unknown == "hermes", "what lies more than eight levels down is not compared"
+
+
+@pytest.mark.parametrize("change", ["a folder goes", "a folder becomes a link", "a link comes"])
+def test_the_places_may_change_while_they_are_read(change, lay, monkeypatch):
+    """★ The walk goes on past what is gone. A link that comes after its folder was read is known to the next look, and
+    to the one when the file is opened."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 50)
+    store, file = lay.home / ".ssh", _write(lay.project / "l.db")
+    for n in range(80):
+        _write(store / "a" / f"{n}.txt")
+    _write(store / "a" / "deep" / "k")
+    _link(store / "z" / "l", file)
+    listed, done = policy._IdentityWalk._list, []
+
+    def change_it(walk, job, queue):
+        listed(walk, job, queue)
+        if job.path == store / "a" and not done:
+            done.append(1)
+            if change == "a link comes":
+                _link(store / "a" / "new", lay.project / "b.db")
+                return
+            (store / "a" / "deep" / "k").unlink()
+            (store / "a" / "deep").rmdir()
+            if change == "a folder becomes a link":
+                _link(store / "a" / "deep", lay.home)
+
+    monkeypatch.setattr(policy._IdentityWalk, "_list", change_it)
+    late, cfg, cache = _write(lay.project / "b.db"), lay.cfg(), SourceCheckCache()
+    assert lay.in_project(file, cfg, cache) == SECRET
+    assert done and lay.in_project(late, cfg, cache) == OK
+    if change == "a link comes":
+        assert (lay.in_project(late, cfg), _opened(late, cfg)) == (SECRET, "secret")
+
+
+def test_the_reason_of_hermes_wins_over_a_doubt(lay, monkeypatch):
+    """★ ``~/.kube`` leads to the home, which was not read to its end, so every file here is in doubt. One that lies
+    where a store of Hermes leads is Hermes' at once, though the walk did not ask it either: when git tracks it, with a
+    second name, and as a session file."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 200)
+    kept, session = lay.home.parent / "disk" / "kept", _write(lay.profile / "cache" / "spillover" / "one.txt")
+    for n in range(300):
+        _write(kept / "many" / f"{n}.txt")
+    file = _write(kept / "x" / "y" / "l.db")
+    _second_name(file, file.parent / "again.db")
+    _link(lay.profile / "pairing", kept)
+    _link(lay.profile / "vault", lay.profile / "cache")
+    _link(lay.home / ".kube", lay.home)
+    cfg, cache = lay.cfg(), SourceCheckCache()
+    walk = cache._bind(cfg)._identities()
+    assert walk.opened == "secret"
+    assert not {(os.stat(p).st_dev, os.stat(p).st_ino) for p in (file, session)} & walk.found.keys()
+    assert _tracked(file, kept, cfg, cache) == "hermes"
+    assert policy.check_source_file(file, cfg, explicit=False, item_root=kept, cache=cache, opened=True) == HERMES
+    assert policy.check_session_file(session, "spillover", cfg, cache=cache) == HERMES
+
+
+def test_what_is_found_past_the_bound_takes_nothing_from_the_folders_hermes_lists(lay, monkeypatch):
+    """★ ``~/.gnupg`` uses the bound up, and a link in a browser profile, past it, leads to a large folder. The folders
+    that only Hermes lists are asked before that one: a changed file git tracks that is a second name of a file there
+    is known, and stays."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 300)
+    for n in range(400):
+        _write(lay.home / ".gnupg" / "many" / f"{n}.txt")
+        _write(lay.home.parent / "disk" / "large" / f"{n}.txt")
+    _link(lay.home / ".mozilla" / "p" / "l", lay.home.parent / "disk" / "large")
+    alias = _second_name(_write(lay.home / ".codex" / "k"), lay.project / "t.db")
+    cfg = lay.cfg(credential_dirs=(".codex",))
+    assert _tracked(alias, lay.project, cfg, SourceCheckCache()) == "secret"
+
+
+def test_the_places_the_bound_did_not_come_to_say_whose_they_are(lay, monkeypatch):
+    """★ The top of the home alone uses the bound up. A folder of Hermes still waits to be read, an empty one: a file
+    with a second name could have been Hermes' until then, and nothing releases it."""
+    (lay.profile / "pairing").mkdir(parents=True)
+    alias = _second_name(_write(lay.home.parent / "o.txt"), lay.project / "a.txt")
+    assert lay.in_project(alias, lay.cfg()) == OK
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 2 * len(policy.HERMES_CREDENTIAL_PATHS) + 40)
+    for n in range(200):
+        _write(lay.home / f"{n}.txt")
+    assert lay.in_project(alias, lay.cfg(include_secret=[str(alias)])) == HERMES
+
+
+@pytest.mark.parametrize("spec", [".netrc", ".config/gh/hosts.yml", ".ssh/config.d/k"])
+def test_a_secret_is_released_by_the_name_of_its_link(spec, lay):
+    """★ ``--include-secret ~/.netrc`` means the file ``~/.netrc`` leads to, and nothing beside it. For one of Hermes'
+    links it releases nothing, and a link that leads elsewhere by then releases nothing either."""
+    file, beside = _write(lay.project / "kept" / "k"), _write(lay.project / "kept" / "b")
+    if spec.endswith("/k"):
+        _link(lay.home / ".ssh" / "config.d", file.parent)
+    else:
+        _link(lay.home / spec, file)
+        _link(lay.home / ".ssh" / "b", beside)
+    assert lay.in_project(file, lay.cfg()) == SECRET
+    cfg = lay.cfg(include_secret=[f"~/{spec}"])
+    assert [lay.in_project(p, cfg) for p in (file, beside)] == [OK, SECRET]
+    assert _opened(file, cfg) is None
+    _link(lay.profile / "honcho.json", file)
+    assert lay.in_project(file, lay.cfg(include_secret=[f"~/{spec}"])) == HERMES
 
 
 @pytest.mark.parametrize(("link", "reason"), [(".kube", "secret"), (PROFILE_HOME, "hermes")])

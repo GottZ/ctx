@@ -585,6 +585,28 @@ def test_what_was_withheld_once_stays_withheld(pack, user_home, monkeypatch):
     assert {(n.path, n.why) for n in packed.excluded} == {("0.pem", "secret"), ("1.pem", "secret")}
 
 
+def test_a_pack_looks_at_the_credential_places_before_and_after_git_reads(pack, user_home, monkeypatch):
+    """★ Once for the new and the changed files together, and once more when git has read them: what became a credential
+    in between is known then."""
+    r = RepoBuilder.init(user_home / "proj")
+    r.write("a.txt", "a\n")
+    r.commit_all("one")
+    r.write("a.txt", "b\n")
+    late = r.write("n.txt", "x\n")
+    (user_home / ".ssh").mkdir()
+    real, state, walks = policy._credential_identities, gitpack.compute_state, []
+    monkeypatch.setattr(policy, "_credential_identities", lambda *a: walks.append(1) or real(*a))
+
+    def read(*args, **kwargs):
+        result = state(*args, **kwargs)
+        (user_home / ".ssh" / "k").symlink_to(late)
+        return result
+
+    monkeypatch.setattr(gitpack, "compute_state", read)
+    packed = pack(ItemKind.GIT_REPO, r.root)
+    assert ({(n.path, n.why) for n in packed.excluded}, len(walks)) == ({("n.txt", "secret")}, 2)
+
+
 def test_a_tracked_folder_that_became_a_link_is_not_held_back(pack, git, user_home, tmp_path):
     """git reads nothing through the link: the files are deleted, the link travels as one, whatever it leads to."""
     r = RepoBuilder.init(user_home / "proj")

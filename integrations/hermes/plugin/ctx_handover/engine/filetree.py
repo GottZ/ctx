@@ -296,12 +296,14 @@ def scan(
     cancelled: Callable[[], bool] = _never,
     *,
     names: dict[bytes, str] | None = None,
+    cache: SourceCheckCache | None = None,
 ) -> tuple[list[TreeEntry], list[NotTransferred]]:
     """Walk ``root`` (DESIGN §9.6): ignored entries pruned (one report per pruned directory or file), denied and
     special files reported, symlinks recorded as links (only relative targets inside the tree; a link whose target
     leads through a link left out goes too, reported ``symlink`` — ``links_through_left_out``, L3-F27), at most
     ``cfg.max_files`` entries (``PolicyDenied(reason=max_files)`` beyond). Entries are sorted by raw name. ``names``
-    (when given) takes the raw name and the reason of everything left out (``gitops.LeftOut``)."""
+    (when given) takes the raw name and the reason of everything left out (``gitops.LeftOut``). ``cache``: that of the
+    plan, which counts what will stay; the scan of the pack step looks at everything anew."""
     root = Path(root)
     base = os.fsencode(root)
     entries: list[TreeEntry] = []
@@ -314,7 +316,7 @@ def scan(
 
     gone_links: set[str] = set()
     stack: list[bytes] = [b""]
-    policy_cache = SourceCheckCache()  # one scan, one cache (never across scans)
+    policy_cache = cache or SourceCheckCache()  # one scan, one cache (never across scans)
     while stack:
         if cancelled():
             from .errors import Cancelled
@@ -364,7 +366,7 @@ def scan(
                     continue
                 entries.append(entry)
             elif is_dir or stat.S_ISREG(st.st_mode):
-                verdict = check_source_file(path, cfg, explicit=False, item_root=root, cache=policy_cache)
+                verdict = check_source_file(path, cfg, explicit=False, item_root=root, cache=policy_cache, opened=True)
                 if not verdict.allowed:
                     leave(rel, verdict.reason or "special")
                     continue

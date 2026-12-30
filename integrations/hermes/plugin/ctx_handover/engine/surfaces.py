@@ -857,6 +857,14 @@ def workspace_excluded_text(entry: Mapping) -> str:
     return f"the working folder {entry.get('path')} stays here ({_workspace_why(entry)})"
 
 
+def home_links_text(links: Sequence[str]) -> str:
+    """Why ordinary files stay here while a credential folder is a link to a home (``plan.WHY_HOME_LINK``)."""
+    return (
+        f"{', '.join(links)} leads to a home folder, and the plugin did not read all of it: files that the "
+        "conversation read, those of a project without git, session files, and files with a second name stay here"
+    )
+
+
 def workspace_entry(value: Any) -> dict | None:
     """D's ``presend_summary["workspace"]`` (R36) when it has its form — a mapping with a non-empty string ``path`` —
     else None: the surface invents no folder. ``cwd`` defaults to ``path``; ``bytes`` and ``cwd_bytes`` keep only
@@ -1142,6 +1150,7 @@ def plan_summary(final: Any, presend: Mapping | None = None, *, instruction_file
         "include_refused": include_refused_entries(pre.get("include_refused")),
         "include_refused_more": _count(pre.get("include_refused_more")),
         "older_plugin": older_plugin_entry(pre.get("older_plugin")),
+        "home_links": _texts(pre.get("home_links")),
         "item_list": item_list,
         "proposed": int(full.get("proposed") or 0),
         "conflicts": int(full.get("conflicts") or 0),
@@ -1324,6 +1333,8 @@ def render_presend(summary: dict, peer: str | None, mode: Mode | str) -> str:
     unknown = context_unknown_entry(s.get("context_unknown"))
     if unknown:
         extras.append(context_unknown_text(unknown))
+    if s.get("home_links"):
+        extras.append(home_links_text(s["home_links"]))
     refused = include_refused_entries(s.get("include_refused"))
     if refused:
         extras.append(include_refused_text(refused, _count(s.get("include_refused_more"))))

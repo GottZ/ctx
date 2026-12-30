@@ -11,13 +11,23 @@ equal the laptop's, the source carries the primary lock."""
 from __future__ import annotations
 
 import os
+import signal
+
+import pytest
 
 from ctx_handover.engine import jobs, remote
 from ctx_handover.engine.jsonutil import to_wire
 from ctx_handover.engine.ledger import STALE_OWNER_S
-from ctx_handover.engine.model import Options, Role
+from ctx_handover.engine.model import Mode, Options, Role, SessionRef
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
-from ctx_handover.tests.integration._int3_helpers import STALL_S, ParkedPush, arrival, repo_view, session_in
+from ctx_handover.tests.integration._int3_helpers import (
+    STALL_S,
+    ParkedPush,
+    arrival,
+    repo_view,
+    run_job,
+    session_in,
+)
 from ctx_handover.tests.integration.harness import lineage_hashes, session_marks, wait_for
 
 
@@ -94,3 +104,47 @@ def test_int_scn_kill_mid_upload_then_resume_sends_only_missing_blocks(online, m
     assert repo_view(server.home / "hermes-handover" / "big") == view
     marks = session_marks(laptop.db(), sid)
     assert marks["ended"] and marks["archived"] and marks["hidden"], marks
+
+
+@pytest.mark.parametrize("by", ["Ctrl+C", "SIGTERM", "SIGHUP", "cancel"])
+@pytest.mark.parametrize("look", [1, 2, 3], ids=["the plan", "before git reads", "after git has read"])
+def test_int_scn_a_stop_in_a_long_look_at_the_credential_places_leaves_nothing(online, look, by):
+    """★ With very many files in the credential folders a look can take a minute, and the user may not wait for its end.
+    Nothing was moved then, on neither machine, nothing of the plugin lies beside the project, and the next handover of
+    the same session goes through, once it is seen that nobody works on the first one any more."""
+    server, laptop, _listener, peer = online
+    repo = RepoBuilder.init(laptop.home / "proj")
+    repo.write("a.txt", "committed\n")
+    repo.commit_all("one")
+    repo.write("a.txt", "of today\n")
+    repo.write("n.txt", "new\n")
+    view, sid = repo_view(repo.root), session_in(laptop, repo.root, "Stopped in a look")
+    there = server.home / "hermes-handover" / "proj"
+    laptop.write_settings({"refine": "off"})
+
+    def plugin_folders() -> list[str]:
+        return [str(p) for home in (laptop.home, server.home) for p in home.rglob(".ctxh-*")]
+
+    parked = ParkedPush(laptop, sid, "server", {}, look=look)
+    ledger = laptop.ledger()
+    try:
+        parked.wait_parked()
+        (row,) = ledger.jobs(role=Role.CONDUCTOR)
+        if by == "cancel":
+            with laptop.active():
+                jobs.runner_for(None).cancel(row["job_id"])
+        else:
+            parked.proc.send_signal({"Ctrl+C": signal.SIGINT, "SIGTERM": signal.SIGTERM, "SIGHUP": signal.SIGHUP}[by])
+        parked.proc.wait(30)
+    finally:
+        parked.kill()
+    assert repo_view(repo.root) == view
+    assert not there.exists() and plugin_folders() == []
+    assert session_marks(laptop.db(), sid)["ended"] is False
+    if ledger.job(row["job_id"], Role.CONDUCTOR)["state"] not in {"aborted", "suspended"}:
+        assert wait_for(lambda: _stale(ledger, row["job_id"]), timeout=STALE_OWNER_S + 60, interval=1.0)
+        with laptop.active():
+            jobs.ensure_started().runner.cancel(row["job_id"])
+    again = run_job(laptop, Mode.PUSH, peer, SessionRef(id=sid))
+    assert again.rc == 0, again.why()
+    assert repo_view(there) == view and plugin_folders() == []

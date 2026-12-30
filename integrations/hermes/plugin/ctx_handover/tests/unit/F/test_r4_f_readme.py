@@ -101,13 +101,13 @@ def test_secret_names_bullet_names_what_counts():
 
 def test_secret_names_bullet_file_tree_stays_here_and_is_named_afterwards(user_home, hermes_home):
     """★ Without git the folders stay here as a whole (the scan's ``secret``); the summary before the handover counts
-    the tree by its ignore rules only (``plan._tree_count``: the folder's bytes are in the size, nothing is listed);
-    afterwards ``secret`` is left behind (``materialize._LEFT_BEHIND``), recorded as ``excluded_secrets``
+    them (``PlanItem.secrets_left``), its size goes by the ignore rules only (``plan._tree_count``: the folder's bytes
+    are in it); afterwards ``secret`` is left behind (``materialize._LEFT_BEHIND``), recorded as ``excluded_secrets``
     (``jobs``), shown as "Secrets left out" and in the note as "secrets excluded"."""
     bullet = _secret_bullet()
     assert (
-        "In a workspace without git such a folder stays here as a whole, and you learn it from the final message "
-        '("Secrets left out") and the note, not from the summary before the handover.' in bullet
+        "In a workspace without git such a folder stays here as a whole, the summary before the handover counts it, "
+        'and the final message ("Secrets left out") and the note name it.' in bullet
     ), bullet
     src = user_home / "proj"
     _lay(src)
@@ -312,11 +312,11 @@ def test_unredacted_names_the_bound_of_the_hard_link_check():
     unredacted = FLAT.split("**Unredacted:**", 1)[1].split("**Not moved:**", 1)[0]
     assert "beyond the first" not in unredacted, unredacted
     assert (
-        f"The check reads at most {policy.LINKED_SCAN_MAX} entries of the credential places per scan: first the fixed "
-        "files (Hermes' credential stores, the names at the top of your home and of `~/.config`), then the folders "
-        "level by level, browser profiles last. When it cannot read them all (a large `~/.kube/cache` or browser "
-        "profile), every file with more than one link it could not compare is left out as well — as a secret "
-        "(`--include-secret` on its path releases it) once all of Hermes' places were read, otherwise like Hermes' "
+        f"The check asks at most {policy.LINKED_SCAN_MAX} entries of the credential places per scan which file they "
+        "are: first the fixed files (Hermes' credential stores, the names at the top of your home and of `~/.config`), "
+        "then the folders level by level, browser profiles last. When there are more (a large `~/.kube/cache` or "
+        "browser profile), every file with more than one link it could not compare is left out as well — as a secret "
+        "(`--include-secret` on its path releases it) once all of Hermes' places were compared, otherwise like Hermes' "
         "own files (nothing releases it)." in unredacted
     ), unredacted
     walk = inspect.getsource(policy._credential_identities)

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.26
+
+- **The plugin reads the credential folders to their end for links.** What a link in `~/.ssh`, `~/.gnupg` or a browser
+  profile leads to stays here and is named, however many files lie in these folders and however deep the link lies: a
+  file, a folder, and the project itself, about which the plugin asks. The same goes for a file that a link in a
+  credential folder of a Hermes home leads to. When that takes longer than a second, the progress line says so and
+  counts the folders, in a chat only while the files are packed.
+- **When a credential folder is a link to your home, or to a folder above it, and there is more than the check
+  compares**, every file that the plugin reads itself stays here and is named: what the conversation read, the files of
+  a project without git, and session files. So does a new or changed file with a second name (hard link), one that git
+  tracks, too. The first message of the handover names the link and says so. A git project travels with its other files.
+- **The summary before the handover counts the secret files of a folder without git**, as the final message does.
+- **`--include-secret` takes the name of the link, too:** `--include-secret ~/.netrc` releases the file `~/.netrc` leads
+  to.
+- **Not covered:** a folder in a credential folder that Hermes may not read says nothing about its links and files. A
+  file with a second name is compared with at most 4096 entries of the credential places (see
+  [Limits](docs/limits.md)); when there are more, a new one stays here, and a changed one that git tracks travels with a
+  warning, unless a credential folder is a link to a home as above. In a git project the summary before the handover
+  does not count the secret files that stay; the final message names them. None of this has run on Windows or macOS.
+
 ## 0.1.25
 
 - **A secret file or a folder in a credential folder that is a link counts by where it leads, in a git project too.**

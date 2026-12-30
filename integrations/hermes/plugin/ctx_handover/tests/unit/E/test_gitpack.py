@@ -215,7 +215,7 @@ def test_pack_a_changed_file_a_link_at_a_credential_place_leads_to(git, user_hom
 
 
 def test_pack_looks_at_the_credential_places_a_fixed_number_of_times(git, user_home, staging, cfg, store, monkeypatch):
-    """★ However many files are new or changed: once in each look of the scan."""
+    """★ However many files are new or changed: once in each look at the repository."""
     walks = []
     real = policy._credential_identities
     monkeypatch.setattr(policy, "_credential_identities", lambda *a: walks.append(1) or real(*a))
@@ -231,7 +231,7 @@ def test_pack_looks_at_the_credential_places_a_fixed_number_of_times(git, user_h
         walks.clear()
         pack(git, r.root, staging / str(files), cfg, store)
         counts.append(len(walks))
-    assert counts == [4, 4]  # the new and the changed files, before git reads them and after
+    assert counts == [2, 2]  # before git reads the files, and after
 
 
 def test_pack_include_secret_releases_named_path(git, user_home, staging, hermes_home, store):
