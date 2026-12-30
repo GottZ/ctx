@@ -582,6 +582,36 @@ def test_an_end_that_is_not_for_want_of_memory_is_not_counted(make, what):
     assert status["out_of_memory"] == 0 and "had been full" not in world.log(), world.log()
 
 
+def test_a_killed_one_is_counted_by_the_kernels_count_or_the_log_says_that_nobody_can_tell(make, tmp_path, monkeypatch):
+    """That count in a file that is written here, or is not there. It cannot be read when the first is killed, nor when the second is
+    started: what the first has read counts then. Members read the same each time, and the next one is there at once."""
+    said, code = tmp_path / "count", tmp_path / "dsp"
+    shutil.copytree(TESTS.parent / "dsp", code, ignore=shutil.ignore_patterns("__pycache__"))
+    place = code / "broker" / "second_hermes.py"
+    before, head, after = place.read_text().partition("def kills_for_memory(")
+    place.write_text(f"{before}def memory_events():\n    return Path({str(said)!r})\n\n\n{head}{after}")
+    monkeypatch.setattr("dsp.broker.launch.MAIN", code / "broker" / "main.py")
+    said.write_text("oom_kill 3\n")
+    world = make({"member_lives_before_new_folder": 1, "member_turn_seconds": 60})
+    world.broker.start()
+    for starts, (then, counted, unsure) in enumerate([(None, 0, 1), (4, 1, 1), (4, 1, 1), (5, 2, 1)], 1):
+        pid = world.until("up", 20, starts=starts)["pid"]
+        asked = world.ask_meanwhile("SLOW 60", f"s{starts}")
+        time.sleep(0.5)                                 # it is looked at in the meantime
+        if then is None:
+            said.unlink()
+        else:
+            said.with_suffix(".new").write_text(f"oom_kill {then}\n")
+            os.replace(said.with_suffix(".new"), said)
+        os.kill(pid, signal.SIGKILL)
+        assert "interrupted" in asked.answer(5)["text"]
+        assert world.until("up", 20, starts=starts + 1)["out_of_memory"] == counted, world.log()
+        log = (world.folder / "broker.log").read_text()
+        assert log.count("its count of such ends could not be read; not counted") == unsure, log
+        assert log.count("is gone: the system ended it, as this machine or container had no memory left (exit -9)") == counted, log
+    assert world.aside() == []
+
+
 def test_the_runs_go_with_the_folder_they_are_in(make):
     world = make({"member_lives_before_new_folder": 1}, start="exit")
     left = {"runs": {"k": {"session": "s9", "by": "m", "run_id": "run_of_the_old_folder"}}, "names": {}}
