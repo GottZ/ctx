@@ -1020,6 +1020,8 @@ class Conductor:
             if cancellable:
                 self._check_cancel()
             st = api.op_status(self.job, st.op_id)
+            if st.state is OpState.RUNNING and st.progress is not None and st.progress.message:
+                self._report(st.progress)
         if st.state is not OpState.DONE:  # only an operation that says ``done`` succeeded
             raise error_from(st.error)
         return dict(st.result or {})

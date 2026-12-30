@@ -364,7 +364,7 @@ def scan(
                     continue
                 entries.append(entry)
             elif is_dir or stat.S_ISREG(st.st_mode):
-                verdict = check_source_file(path, cfg, explicit=False, item_root=root, cache=policy_cache)
+                verdict = check_source_file(path, cfg, explicit=False, item_root=root, cache=policy_cache, opened=True)
                 if not verdict.allowed:
                     leave(rel, verdict.reason or "special")
                     continue

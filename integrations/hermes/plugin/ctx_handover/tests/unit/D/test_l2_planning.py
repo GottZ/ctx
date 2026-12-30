@@ -324,6 +324,7 @@ def test_presend_summary_has_the_keys_the_surfaces_read(lay):
         "include_refused",
         "include_refused_more",
         "older_plugin",
+        "home_links",
     }
     assert set(plan.PRESEND_KEYS) <= set(summary)
     included = [i for i in rp.items if i.include is Include.YES]
