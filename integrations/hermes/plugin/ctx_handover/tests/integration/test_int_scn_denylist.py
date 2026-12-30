@@ -7,7 +7,8 @@ the harmless ``.env.example``; the transcript read an SSH key ``~/keys/id_ed2551
 Visible results: no secret byte arrives anywhere on the server (work tree, index, stash, extras, Hermes home, block
 store), ``.env.example`` and the harmless stash entry do; the exclusions are named in the target's note and in the
 job status. With a local ``--include-secret`` (confirmed) exactly the named files travel — but Hermes' own
-credential file never, and a suspected secret only through that single release (never through a blanket yes)."""
+credential file never, and a suspected secret only through that single release (never through a blanket yes).
+The credential folders of ``%APPDATA%`` and those the running Hermes lists stay behind too, and are named."""
 
 from __future__ import annotations
 
@@ -159,3 +160,47 @@ def test_int_scn_include_secret_releases_exactly_the_named_files(online):
     assert _files_with(server.root, s["auth.json"]) == [], "Hermes' own credential file left the machine (R19)"
     for name in (".env.local", "stash .env", "notes.txt", "id_ed25519"):
         assert _files_with(server.root, s[name]) == [], f"{name} arrived although it was not released"
+
+
+def test_int_scn_credential_folders_of_the_running_hermes_stay_behind(online, monkeypatch):
+    """★ Scenario 8c: what lies in ``AppData/Roaming/GitHub CLI``, ``gcloud`` and ``gnupg``, in the project and in the
+    home, and in a folder that only the running Hermes lists. None of it has a name or a content a rule knows. It stays,
+    under a second name in the project too, and the status names it all. The ``.codex`` of a project travels."""
+    import agent.context_references as public
+
+    monkeypatch.setattr(public, "HOME_CREDENTIAL_DIRS", (*public.HOME_CREDENTIAL_DIRS, "Some Tool/keys", ".codex"))
+    server, laptop, _listener, peer = online
+    r = RepoBuilder.init(laptop.home / "proj-c")
+    r.write("README.md", "# app\n")
+    r.add_all()
+    r.commit("first")
+    r.write(".codex/config.toml", "model = 'x'\n")
+    held: dict[Path, bytes] = {}
+    for n, folder in enumerate(
+        ("AppData/Roaming/GitHub CLI", "AppData/Roaming/gcloud", "AppData/Roaming/gnupg", "Some Tool/keys")
+    ):
+        for m, base in enumerate((laptop.home, r.root) if folder.startswith("AppData") else (laptop.home,)):
+            path = base / folder / f"store{n}{m}.db"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"\x00ctxh-int3-c-%d%d" % (n, m))
+            held[path] = path.read_bytes()
+        os.link(laptop.home / folder / f"store{n}0.db", r.root / f"second{n}.db")
+    b = builder(laptop)
+    sid = b.create(title="Secrets c", cwd=str(r.root))
+    b.user(sid, "look at these")
+    reads = [p for p in held if not p.is_relative_to(r.root)]
+    calls = [b.tool_call("read_file", {"path": str(p)}, call_id=f"c{i}") for i, p in enumerate(reads)]
+    b.assistant(sid, "reading them", tool_calls=calls)
+    for i, _path in enumerate(reads):
+        b.tool(sid, f"c{i}", "binary", name="read_file")
+    b.assistant(sid, "done")
+    options = Options(refine="off", yes=True, extra_paths="auto")
+    res = run_job(laptop, Mode.PUSH, peer, SessionRef(id=sid), options=options)
+    assert res.rc == 0, res.why()
+    assert {str(p): hits for p, data in held.items() if (hits := _files_with(server.root, data))} == {}
+    assert (server.home / "hermes-handover" / "proj-c" / ".codex" / "config.toml").read_text() == "model = 'x'\n"
+    note = (arrival(server, res.job_id) or {}).get("note") or ""
+    assert "secrets excluded: " in note and _named(note, reads[0].name), note  # the first ones; the report has them all
+    listed = " ".join(str(e.get("path")) for e in _status(laptop, res.job_id)["exclusions"])
+    for name in (*(p.name for p in held), *(f"second{n}.db" for n in range(4))):
+        assert _named(listed, name), (f"{name} is not listed in the job status", listed)
