@@ -795,6 +795,7 @@ type m184LookupStat struct {
 	n, generic, hits int
 	maxBuffers       int64
 	sumBuffers       int64
+	maxScan          int64 // of the scan that finds the rows alone
 	shapes           map[string]int
 	bad              []string
 }
@@ -830,9 +831,16 @@ func m184Num(pl map[string]any, k string) int64 {
 	return int64(v)
 }
 
+// m184Buffers is the shared buffers (hit + read) of a plan node and what is
+// below it.
+func m184Buffers(pl map[string]any) int64 {
+	return m184Num(pl, "Shared Hit Blocks") + m184Num(pl, "Shared Read Blocks")
+}
+
 // m184Lookups sorts the plans of a run into the lookups and checks each: an
 // index node on its index, no sequential scan, at most maxBuffers shared
-// buffers (hit + read, the whole trigger query with its writes).
+// buffers (hit + read, the whole trigger query with its writes). maxScan
+// counts what is below the query's ModifyTable, the scan without the writes.
 func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup, maxBuffers int64) map[string]*m184LookupStat {
 	t.Helper()
 	rec.mu.Lock()
@@ -856,7 +864,12 @@ func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup, maxBuffer
 			}
 			s := out[l.table]
 			s.n++
-			buf := m184Num(p.Plan, "Shared Hit Blocks") + m184Num(p.Plan, "Shared Read Blocks")
+			buf := m184Buffers(p.Plan)
+			scan := buf
+			if kids, ok := p.Plan["Plans"].([]any); ok && len(kids) == 1 {
+				scan = m184Buffers(kids[0].(map[string]any))
+			}
+			s.maxScan = max(s.maxScan, scan)
 			s.sumBuffers += buf
 			if buf > s.maxBuffers {
 				s.maxBuffers = buf
