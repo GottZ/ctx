@@ -24,8 +24,8 @@ from fakes.hermes_homes import PLUGIN, gateway_says, install_plugin, link_plugin
 from contract.test_without_plugin import GUILD, MEMBER, OP, _enable, build_world, event_for, message
 
 
-def loaded_world(hermes, tmp_path, monkeypatch):
-    w = build_world(hermes, tmp_path, monkeypatch)
+def loaded_world(hermes, tmp_path, monkeypatch, *, extra_default: str = ""):
+    w = build_world(hermes, tmp_path, monkeypatch, extra_default=extra_default)
     plugin_dir = install_plugin(w.root / "plugins" / PLUGIN)
     member_home = w.root / "profiles" / "members"
     shutil.rmtree(member_home / "plugins" / PLUGIN)        # build_world's copy; the member profile loads a link here
@@ -672,6 +672,25 @@ def test_the_gateway_drops_a_members_command_of_hermes_essential_skill(loaded, m
         assert result is None, text
     plain = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 219, "/hermes agents are fun"))
     assert _dispatch_and_replies(loaded, plain, monkeypatch)[0] is plain
+
+
+def test_a_skill_command_the_operator_lets_everyone_run_brings_no_skill_into_a_members_turn(hermes, tmp_path, monkeypatch):
+    """``discord.group_user_allowed_commands`` names the command, so Hermes' own lists let the member run it: the plugin drops the
+    message, and one sent while a turn runs, which never passes that hook, loads nothing. The operator's own goes on."""
+    from contract.test_member_profile import _essential_skill, _type_skill
+
+    loaded = loaded_world(hermes, tmp_path, monkeypatch, extra_default="  group_user_allowed_commands: [hermes-agent]\n")
+    _store_activate(loaded)
+    line = _essential_skill(loaded, hermes)
+    _disable_skills(loaded.member_home, ["hermes-agent"])
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 222, "/hermes-agent help"))
+    assert loaded.runner._check_slash_access(member.source, "hermes-agent") is None
+    result, sent = _dispatch_and_replies(loaded, member, monkeypatch)
+    assert result is None and len(sent) == 1 and "not passed on" in sent[0][1]
+    operator = event_for(loaded, message(loaded, loaded.d.operator, loaded.d.channel, 223, "/hermes-agent help"))
+    assert _dispatch_and_replies(loaded, operator, monkeypatch) == (operator, [])
+    _result, turn = _type_skill(loaded, monkeypatch, 224, "/hermes-agent help", busy=True)
+    assert line not in turn, turn[:300]
 
 
 def _disable_skills(home, names):

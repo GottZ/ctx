@@ -14,9 +14,9 @@
   one, the files in it that git does not track.
 - **A credential folder that is a link to your home, or to a folder above it, holds no ordinary file back.** What is a
   credential for itself stays: a file in `~/.ssh`, one in a store of Hermes, and a second name (hard link) of either.
-- **The credential folders that the running Hermes lists count in every Hermes home**, also when a link leads the folder
-  of a session's files into one, and however many files lie there. Nothing releases those. An entry of that list that
-  begins with `~/` is the folder below your home.
+- **The credential folders that the running Hermes lists count in the Hermes home and in each of its profiles**, also
+  when a link leads the folder of a session's files into one, and however many files lie there. Nothing releases those.
+  An entry of that list that begins with `~/` is the folder below your home.
 - `docs/limits.md` says which links the plugin does not see, and what git has stored of such a file.
 
 ## 0.1.24
@@ -30,11 +30,11 @@
   releases one from a Hermes home. On the other machine a handover writes nothing into the credential folders of a
   home; the place a link leads one of them to does not count there.
 - **The plugin also protects what the running Hermes lists as credential folders of a home**, besides its own list. Such
-  a folder counts below your home (and below a Hermes home), not anywhere in a path: `~/.codex` stays here when it is on
-  that list, also when it is a link and also a project that lies in it, and the `.codex` of a project travels. What stays
-  is named like every other secret. When the project itself lies in such a folder, the plugin asks before it hands over
-  the session without it; `--yes` does not confirm that. When there is no such list, or an entry is of no use, the
-  plugin's own list holds.
+  a folder counts below your home, and below a Hermes home as far as the check reads it (see [Limits](docs/limits.md)),
+  not anywhere in a path: `~/.codex` stays here when it is on that list, also when it is a link and also a project that
+  lies in it, and the `.codex` of a project travels. What stays is named like every other secret. When the project
+  itself lies in such a folder, the plugin asks before it hands over the session without it; `--yes` does not confirm
+  that. When there is no such list, or an entry is of no use, the plugin's own list holds.
 
 ## 0.1.23
 

@@ -92,16 +92,16 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   turn there by hand, `hermes chat --resume <id>` (or open the session there and send a message). `/handover
   doctor` says per process what it could check ("not checked" where it could not, and whether a continuation
   started there is refused).
-- **Secret names are matched broadly, on purpose.** The secrets list counts wherever a name lies, also inside a
-  project: a folder named like a secret file (`credentials`, for instance a Go package of that name) and every
-  credential folder name (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure` and the others of
-  `policy.SOURCE_DENY_DIRS`) with everything below it. In a workspace without git such a folder stays here as a
-  whole, and you learn it from the final message ("Secrets left out") and the note, not from the summary before the
-  handover. In a git workspace a folder named like a secret file travels like any other, and the tracked files below
-  a credential folder name are listed before the handover ("Tracked files on the secrets list", see **Unredacted**).
-  To send such a folder anyway, name it with `--include-secret <path>` — below a credential folder name each file as
-  well. A folder that only the running Hermes lists counts below your home, and nowhere else: `~/.codex`, when it is on
-  that list, stays here with everything in it, a project in it too; the `.codex` of a project travels.
+- **Secret names are matched broadly, on purpose.** The secrets list counts wherever a name lies, also inside a project:
+  a folder named like a secret file (`credentials`, for instance a Go package of that name) and every credential folder
+  name (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure` and the others of `policy.SOURCE_DENY_DIRS`) with
+  everything below it. In a workspace without git such a folder stays here as a whole, and you learn it from the final
+  message ("Secrets left out") and the note, not from the summary before the handover. In a git workspace a folder named
+  like a secret file travels like any other, and the tracked files below a credential folder name are listed before the
+  handover ("Tracked files on the secrets list", see **Unredacted**). To send such a folder anyway, name it with
+  `--include-secret <path>` — below a credential folder name each file as well. A folder that only the running Hermes
+  lists counts below your home and below a Hermes home, and nowhere else: `~/.codex`, when it is on that list, stays
+  here with everything in it, a project in it too; the `.codex` of a project travels.
 - **A link counts by where it leads.** A credential folder of your home (`~/.aws`), a folder or a file in one
   (`~/.ssh/config.d`, `~/.config/gh/hosts.yml`) and a secret file at the top of your home or in `~/.config` (`~/.netrc`)
   can be links. What they lead to stays here and is named, in a project with git and in one without, and
@@ -468,8 +468,10 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   takes the files away. One you marked there by hand and deleted looks the same: it is not named, and uncommitted
   changes to it on the machine that gets the project back are lost.
 - **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)
-  counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to
-  the folder of the same name in another profile, is followed.
+  counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to a
+  folder whose path ends in the same names (`cache/spillover`), in this or another profile, is followed. When that
+  folder lies in a credential folder of a Hermes home, one of the plugin's list or one that only the running Hermes
+  lists, its files stay behind, too, and no option releases them.
 - **Your own git filters run without your environment.** git runs with a small fixed set of environment variables
   (see **Commands** under [Disclosure](security.md#disclosure)). A clean filter from your own git configuration that takes its keys from
   environment variables (for example an encryption filter for sops) runs without them while the plugin packs a

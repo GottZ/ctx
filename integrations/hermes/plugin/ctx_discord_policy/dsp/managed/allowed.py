@@ -46,7 +46,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to be67ceb3adc1).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to f1b2c07f9c24).
 """
 
 from __future__ import annotations
@@ -600,6 +600,17 @@ def _tool_rule(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
             "read today, and a newer Hermes may read it")
 
 
+_SWITCH_TEXTS = frozenset({"true", "yes", "on", "1", "false", "no", "off", "0"})
+
+
+def _switch(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # approval/context.py:448-453 (main f1b2c07f9c24): on is true or one of the texts true, yes, on and 1; a list, a mapping, a
+    # number and any other text are off there
+    if isinstance(value, bool) or (isinstance(value, str) and _text(value) in _SWITCH_TEXTS):
+        return None
+    return "only a switch passes there: write true or false, or take the line out"
+
+
 # The four keys Hermes main added after 1.0.8 that decide approvals, account detail in chats and the Webapp's listener
 # (#765; lines at main 77ab3783930, hermes_cli/config_defaults.py:975,1047,1628-1632). The rule of each is the decision
 # for it, made here and nowhere else; the CHANGELOG of 4.2.6 names the more open alternative of each. Hermes' default
@@ -620,6 +631,21 @@ RULES += _rules(ALLOWED, "approvals.shared_chat_always",
 RULES += _rules(ALLOWED, "approvals.tools",
                 f"{_N} for deny and ask: they only narrow the member's tools; every other rule is refused",
                 "approval/tool_policy.py:49-50,170-213,290-315", refuse=_tool_rule, refuse_empty=True)
+# - approvals.ask_in_local_turns (Hermes main 63e85f945084, after 1.1.2; lines at f1b2c07f9c24): one switch for execute_code and
+#   one for browser_exec, both off by default. On, a turn somebody typed into a local session (command line, terminal client,
+#   Desktop app, editor) asks for the whole script, as a turn from a chat does whatever stands here. It is read only there
+#   (approval/gate.py:1890-1899,1959): a turn from Discord has no launch policy of a local session (gateway/session_policy.py:
+#   policy_for_source), and nobody submitted it as such a session's viewer. A member's turn has neither tool besides. So on only
+#   narrows, and off, which is what Hermes does without the key, opens nothing: both pass, and a profile without the block does.
+#   Nothing else does: the block is read key by key, so a tool Hermes adds to it is a finding until it is read, and a value that
+#   is no switch is refused, so that one a newer Hermes gives a meaning finds none in a member profile (as approvals.tools).
+#   tests/contract/test_member_profile_reach.py pins that a member's turn reads nothing of it; should it turn red, only what asks
+#   may pass here.
+RULES += _block("approvals.ask_in_local_turns", f"{_N}: read in a local session's own turns only",
+                "approval/context.py:448-453; approval/gate.py:1890-1899,1959 (main f1b2c07f9c24)")
+RULES += _rules(ALLOWED, _under("approvals.ask_in_local_turns", "execute_code browser_exec"),
+                f"{_N} as a switch: whether a turn typed into a local session asks for the whole script, which only narrows",
+                "approval/context.py:448-453; approval/gate.py:1890-1899,1959 (main f1b2c07f9c24)", refuse=_switch)
 # - privacy.private_account_usage (default false): true, or any value that is no boolean, keeps account plan, spend
 #   and resets out of /usage and /billing outside the owner's private chat (gateway/slash_commands_status.py:909-941).
 #   Under the admin list the plugin writes, a member runs neither unless the operator's user_allowed_commands names it

@@ -1393,6 +1393,136 @@ def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_member
     assert not read & set(REAL_PROFILE), read
 
 
+# ── a script in a turn that was typed into a local session ─────────────────────────────────────────────────
+# approvals.ask_in_local_turns says for execute_code and for browser_exec whether a turn somebody typed into a local session of
+# the profile (command line, terminal client, Desktop app, editor) asks for the whole script, as a turn from a chat does. Both
+# values are allowed because a member's turn is none of those turns and has neither tool; all three are pinned here. Red here:
+# read in Hermes which turns ask for it now; if a member's is one, only what asks may pass.
+
+ASK, SCRIPT_TOOLS = "ask_in_local_turns", ("execute_code", "browser_exec")
+SCRIPT_TOOLSETS = ("code_execution", "browser", "terminal")              # (browser_exec is there only beside the terminal)
+
+
+@contextlib.contextmanager
+def _in_the_chat_of(w, source):
+    """The turn's session as the gateway binds it for a message from Discord, in the routed profile's scope."""
+    from gateway.run import _profile_runtime_scope
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    with _profile_runtime_scope(_home(w)):
+        tokens = set_session_vars(platform="discord", chat_id=str(source.chat_id), user_id=str(source.user_id), message_id="1")
+        try:
+            yield
+        finally:
+            clear_session_vars(tokens)
+
+
+@pytest.mark.parametrize("twin, asks", [("uninvited", False), ("red_with_the_two_tools", False), ("red_with_the_two_tools", True)])
+def test_no_members_turn_asks_what_a_local_turn_does_with_a_script(hermes, tmp_path, monkeypatch, twin, asks):
+    """The model calls execute_code and browser_exec, without having been given them; and, the red half, in a turn that has them:
+    there the script waits for an approval whatever stands in the block, and the block is not asked for."""
+    import model_tools                                                   # noqa: F401  registers Hermes' tools
+    from hermes_cli.config import DEFAULT_CONFIG
+    from tools.registry import registry
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _check(w).ok, _check(w).problems                              # a profile without the block: as before
+    _edit_member_config(w, lambda doc: doc.setdefault("approvals", {}).update(
+        {"mode": "manual", ASK: {tool: asks for tool in SCRIPT_TOOLS}}))
+    assert _check(w).ok, _check(w).problems
+    for name in SCRIPT_TOOLS:                                            # plumbing (by hand): what they need is installed
+        monkeypatch.setattr(registry.get_entry(name), "check_fn", None)
+    red, has_it = twin == "red_with_the_two_tools", ASK in DEFAULT_CONFIG["approvals"]      # (1.1.2 and older do not)
+    if red:
+        def with_the_two_tools(doc: dict) -> None:
+            doc["agent"]["disabled_toolsets"] = [n for n in doc["agent"]["disabled_toolsets"] if n not in SCRIPT_TOOLSETS]
+            doc["platform_toolsets"]["discord"] = [*SCRIPT_TOOLSETS, "no_mcp"]
+        _edit_member_config(w, with_the_two_tools)
+        assert {f.path for f in _check(w).findings} == {"agent.disabled_toolsets", "platform_toolsets.discord"}
+    home, source = _home(w), _member_source(w, 464)
+    _toolsets, tools = _turn_tools(w, source)
+    assert tools & set(SCRIPT_TOOLS) == (set(SCRIPT_TOOLS) if red else set()), tools
+    try:
+        from gateway.session_policy import policy_for_source             # what makes a turn one of a local session
+        assert policy_for_source(w.runner, source) is None
+    except ImportError:                                                  # 0.23.2 has no such sessions
+        pass
+    fake = _fake_llm(hermes, monkeypatch)
+    ran = tmp_path / "the-script-ran"
+    text, code = "tidy up the folder", f"open({str(ran)!r}, 'w').close()"
+    called = SCRIPT_TOOLS if has_it or not red else SCRIPT_TOOLS[:1]     # (there a browser would be started first)
+
+    def answer(request: dict):
+        if _last(request).get("role") != "user" or text not in str(_last(request).get("content")):
+            return fake.Text("done")
+        return fake.ToolCall(called[0], {"code": code}, parallel=[(name, {"code": code}) for name in called[1:]])
+    monkeypatch.setenv("HERMES_EXEC_ASK", "1")                           # as the gateway sets it when it starts
+    read = _keys_read(monkeypatch, "approvals")
+    with fake.FakeLLMServer(answer, aux=answer) as srv:
+        store, agent = _member_agent(w, source, srv, home)
+        with _in_the_chat_of(w, source):
+            history, _system = _session_turn(home, srv, agent, text, [])
+        agent.close()
+        store.close()
+    results = [str(m.get("content")) for m in history if m.get("role") == "tool"]
+    hermes.write_report(f"script-in-a-turn-{twin}-{asks}", {"read": sorted(read), "results": results})
+    assert len(results) == len(called) and not ran.exists(), results
+    assert all(("Asking the user for approval" if red else "' does not exist") in r for r in results), results
+    assert ASK not in read and ("mode" in read) == red, read             # (Hermes judges the script by the block's other keys)
+    if not has_it:
+        return
+    from approval import context, gate
+    monkeypatch.setattr(gate, "_is_local_viewer_turn", lambda: True)     # a local session's own turn: the reading is seen
+    with _in_the_chat_of(w, source):
+        approved = {tool: gate.check_execute_code_guard(code, "local", tool=tool)["approved"] for tool in SCRIPT_TOOLS}
+        assert ASK in read and {tool: context.asks_in_local_turns(tool) for tool in SCRIPT_TOOLS} == dict.fromkeys(SCRIPT_TOOLS, asks)
+    assert approved == dict.fromkeys(SCRIPT_TOOLS, not asks), approved
+
+
+def test_what_the_check_lets_stand_for_local_turns_is_what_hermes_reads_there(hermes, tmp_path, monkeypatch):
+    """Each form of the block beside Hermes' own reader of it: a switch that passes is read as it is written, and what Hermes takes
+    for no setting is a finding. The check says the same on a Hermes without the block, where nothing reads it."""
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    has_it = ASK in DEFAULT_CONFIG["approvals"]
+    assert ASK not in (_member_plain(w).get("approvals") or {}) and _check(w).ok, _check(w).problems     # the plugin writes none
+    _member_dotenv(w, "ASK=true\n")
+    on, off, none = [True, "on", " Yes "], [False, "off"], [None, "", {}]
+    refused = ["${ASK}", [True], {"enabled": True}, 1, "ask"]            # (every form: tests/unit/test_allowed.py)
+    seen = {}
+
+    def put(section):
+        def edit(doc):
+            doc.setdefault("approvals", {}).pop(ASK, None)
+            if section is not None:
+                doc["approvals"][ASK] = section
+        _edit_member_config(w, edit)
+        found = {f.path for f in _check(w, unlocked=["approvals", f"approvals.{ASK}", "env:ASK"]).findings}
+        if not has_it:
+            return found, None
+        from approval.context import asks_in_local_turns
+        with _profile_runtime_scope(_home(w)):
+            return found, asks_in_local_turns("execute_code")
+    for value in on + off + none + refused:
+        found, asks = seen[repr(value)] = put({"execute_code": value})
+        assert found == ({f"approvals.{ASK}.execute_code"} if any(value is v for v in refused) else set()), (value, found)
+        if has_it and value != "${ASK}":                                 # (that one is the finding of every reference)
+            assert asks is any(value is v for v in on), (value, asks)
+    for section in (None, {}):
+        assert put(section) == (set(), False if has_it else None), section
+    for section in (True, ["execute_code"]):
+        found, asks = seen[f"block {section!r}"] = put(section)
+        assert found == {f"approvals.{ASK}"} and not asks, (section, found, asks)
+    found, asks = put({"terminal": True})
+    assert found == set() and not asks                                   # the operator named the block: left to them
+    assert {f.path for f in _check(w, unlocked=["env:ASK"]).findings} == {f"approvals.{ASK}.terminal"}
+    hermes.write_report("local-turns-setting", {"has_it": has_it, "findings, hermes asks": {k: [sorted(f), a] for k, (f, a) in seen.items()}})
+
+
 # ── the server of the dashboard, the Desktop app and the terminal client ────────────────────────────────────
 # dashboard.* is allowed as a whole because only that server and those clients ask for it: here a whole turn asks for none of
 # it, also where the profile sets keys of the block, and what the gateway took from its own profile as it started stands.

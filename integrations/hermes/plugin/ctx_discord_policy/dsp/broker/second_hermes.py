@@ -64,6 +64,9 @@ MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOT
 PROCESSES = 71          # of one with ten answers at once (settings.py)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
 TRY_AGAIN = 75          # how Hermes ends itself where its event loop got nowhere for long: "restart me" (EX_TEMPFAIL)
+# What the operator is told where ``keeper.only_as_written`` does not hold, in the log and by ``status``.
+NOT_TOLD = ("the file system of its folder could not be told to set no room aside behind growing files; where it does set some "
+            "aside, that counts as part of the folder")
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
 
@@ -866,6 +869,10 @@ class SecondHermes:
                     continue
                 if "limits" in word:
                     life.limits.update(word["limits"])
+                    self.changed()
+                if "not_told" in word:
+                    life.limits["not_told"] = word["not_told"]
+                    logger.info("%s: %s (%s)", self.member.name, NOT_TOLD, word["not_told"])
                     self.changed()
                 if "too_much" in word:                  # its keeper has ended it already
                     if word.get("folder"):

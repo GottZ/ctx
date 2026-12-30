@@ -1298,11 +1298,11 @@ SKILL = "probe-skill"
 SKILL_MARK = "MEMBER-SKILL-BODY-4718"
 
 
-def _member_skill(w) -> None:
-    folder = w.root / "profiles" / "members" / "skills" / "probe" / SKILL
+def _member_skill(w, name: str = SKILL, mark: str = SKILL_MARK) -> None:
+    folder = w.root / "profiles" / "members" / "skills" / "probe" / name
     folder.mkdir(parents=True)
-    (folder / "SKILL.md").write_text(f"---\nname: {SKILL}\ndescription: A skill of the profile.\n---\n\n"
-                                     f"# Probe\n\n{SKILL_MARK}\n", encoding="utf-8")
+    (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: A skill of the profile.\n---\n\n"
+                                     f"# Probe\n\n{mark}\n", encoding="utf-8")
 
 
 def _type_skill(w, monkeypatch, mid: int, text: str = f"/{SKILL} tell me", *, busy: bool = False) -> tuple[object, str]:
@@ -1338,9 +1338,57 @@ def _type_skill(w, monkeypatch, mid: int, text: str = f"/{SKILL} tell me", *, bu
     return result, str(turn.get("text") or event.text or "")
 
 
-def test_a_member_cannot_load_a_skill_of_the_prepared_profile(hermes, tmp_path, monkeypatch):
+# Hermes can ask the operator's lists before it loads a skill for ``/<name>``, or not ask. With the command in
+# ``discord.group_user_allowed_commands`` a member may run it either way, and what keeps the skill out is what the plugin writes.
+LISTED = pytest.mark.parametrize("listed", [False, True], ids=["not_listed", "the_operator_lists_it"])
+
+
+def _world(hermes, tmp_path, monkeypatch, listed: bool, *commands: str):
+    """The world, with ``commands`` in the default profile's ``discord.group_user_allowed_commands`` when ``listed``."""
+    lists = f"  group_user_allowed_commands: [{', '.join(commands)}]\n" if listed else ""
+    return build_world(hermes, tmp_path, monkeypatch, extra_default=lists)
+
+
+def _refusal(w, mid: int, command: str) -> Optional[str]:
+    """What Hermes answers a member whom the operator's lists do not let run ``/<command>``; None where they do."""
+    return w.runner._check_slash_access(event_for(w, message(w, w.d.member, w.d.channel, mid, f"/{command} go")).source, command)
+
+
+ASKED = "asked-probe"
+ASKED_MARK = "ASKED-SKILL-BODY-4728"
+
+
+@pytest.fixture(scope="module")
+def skills_need_the_list(hermes, tmp_path_factory) -> bool:
+    """Whether this Hermes asks the operator's lists before it loads a skill for a member, asked once with a skill of its own:
+    the refusal, or the skill. A third answer is a failure here. Each red test below holds to the one form this Hermes has."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = tmp_path_factory.mktemp("asked")
+        _test_home(tmp_path, monkeypatch)
+        w = build_world(hermes, tmp_path, monkeypatch)
+        _member_skill(w, ASKED, ASKED_MARK)
+        refusal = _refusal(w, 367, ASKED)
+        result, text = _type_skill(w, monkeypatch, 368, f"/{ASKED} go")
+    refused = bool(refusal) and result == (True, refusal) and ASKED_MARK not in text
+    loaded = result == (True, None) and ASKED_MARK in text
+    assert refused is not loaded, (refusal, result, text[:300])
+    hermes.write_report("skill-commands", {"the_operators_lists_are_asked": refused})
+    return refused
+
+
+def _loads_unless_refused(outcome: tuple[object, str], refusal: Optional[str], *marks: str) -> None:
+    """``marks`` of the skill are in the turn; with ``refusal``, that is the whole answer and none of them is."""
+    result, turn = outcome
+    if refusal is None:
+        assert result == (True, None) and all(mark in turn for mark in marks), (result, turn[:300])
+    else:
+        assert result == (True, refusal) and not any(mark in turn for mark in marks), (result, turn[:300])
+
+
+@LISTED
+def test_a_member_cannot_load_a_skill_of_the_prepared_profile(hermes, tmp_path, monkeypatch, listed):
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
+    w = _world(hermes, tmp_path, monkeypatch, listed, SKILL)
     _member_skill(w)
     from dsp.managed import restricted
 
@@ -1361,15 +1409,16 @@ def test_a_member_cannot_load_a_skill_of_the_prepared_profile(hermes, tmp_path, 
     assert SKILL_MARK not in text and "disabled" in str(result).lower(), (result, text[:200])
 
 
-def test_red_a_member_loads_a_skill_by_typing_its_name(hermes, tmp_path, monkeypatch):
-    """Hermes asks no admin right for a skill command (the admin gate covers built-in, quick and plugin commands)."""
+@LISTED
+def test_red_a_member_loads_a_skill_by_typing_its_name(hermes, tmp_path, monkeypatch, skills_need_the_list, listed):
+    """Without the plugin's lists. Where the operator lets everyone run the command, the skill is in the turn at every Hermes;
+    where not, a Hermes that asks for that refuses the command, and one that does not ask loads the skill."""
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
+    w = _world(hermes, tmp_path, monkeypatch, listed, SKILL)
     _member_skill(w)
-    event = event_for(w, message(w, w.d.member, w.d.channel, 371, f"/{SKILL} tell me"))
-    assert w.runner._check_slash_access(event.source, SKILL) is not None       # it would be refused if asked
-    _result, text = _type_skill(w, monkeypatch, 372)
-    assert SKILL_MARK in text
+    refusal = _refusal(w, 371, SKILL)
+    assert (refusal is None) is listed
+    _loads_unless_refused(_type_skill(w, monkeypatch, 372), refusal if skills_need_the_list else None, SKILL_MARK)
 
 
 # ── B2/B8/B9: Hermes' essential skill, bundles and a command mid-run, without the plugin ────────────────
@@ -1406,13 +1455,15 @@ def _only_the_discord_list(w) -> None:
 @pytest.mark.parametrize("text, busy", [(f"/{ESSENTIAL} help", False), (f"@image:x\n/{ESSENTIAL} help", False),
                                         (f"/{SKILL} /{ESSENTIAL} go", False), (f"/{ESSENTIAL} help", True),
                                         (f"/{SKILL} tell me", True)])
+@LISTED
 def test_no_skill_of_the_prepared_profile_reaches_a_members_turn_not_even_hermes_essential_one(
-        hermes, tmp_path, monkeypatch, text, busy):
+        hermes, tmp_path, monkeypatch, text, busy, listed):
     """Without the plugin: the profile's ``skills.disabled`` holds every skill, and Hermes' loader then refuses
     each of them, its essential skill included, on the idle dispatch, behind a Desktop attachment line, stacked,
-    and for a command that arrives while the session runs a turn."""
+    and for a command that arrives while the session runs a turn; also where the operator lets everyone run the
+    commands."""
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
+    w = _world(hermes, tmp_path, monkeypatch, listed, SKILL, ESSENTIAL)
     _member_skill(w)
     line = _essential_skill(w, hermes)
     _apply_again(w, monkeypatch)
@@ -1420,32 +1471,40 @@ def test_no_skill_of_the_prepared_profile_reaches_a_members_turn_not_even_hermes
     assert SKILL_MARK not in turn and line not in turn, (result, turn[:300])
 
 
-def test_red_with_only_the_discord_list_a_member_loads_hermes_essential_skill(hermes, tmp_path, monkeypatch):
+@LISTED
+def test_red_with_only_the_discord_list_a_member_loads_hermes_essential_skill(hermes, tmp_path, monkeypatch,
+                                                                               skills_need_the_list, listed):
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
+    w = _world(hermes, tmp_path, monkeypatch, listed, ESSENTIAL)
     line = _essential_skill(w, hermes)
     _apply_again(w, monkeypatch)
     _only_the_discord_list(w)
-    _result, turn = _type_skill(w, monkeypatch, 381, f"/{ESSENTIAL} help")
-    assert line in turn
+    refusal = _refusal(w, 386, ESSENTIAL)
+    assert (refusal is None) is listed
+    _loads_unless_refused(_type_skill(w, monkeypatch, 381, f"/{ESSENTIAL} help"), refusal if skills_need_the_list else None, line)
 
 
-def test_red_with_only_the_discord_list_a_member_loads_hermes_essential_skill_mid_run(hermes, tmp_path,
-                                                                                       monkeypatch):
+@LISTED
+def test_red_with_only_the_discord_list_a_member_loads_hermes_essential_skill_mid_run(hermes, tmp_path, monkeypatch,
+                                                                                       skills_need_the_list, listed):
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
+    w = _world(hermes, tmp_path, monkeypatch, listed, ESSENTIAL)
     line = _essential_skill(w, hermes)
     _apply_again(w, monkeypatch)
     _only_the_discord_list(w)
-    _result, turn = _type_skill(w, monkeypatch, 382, f"/{ESSENTIAL} help", busy=True)
-    assert line in turn
+    refusal = _refusal(w, 387, ESSENTIAL)
+    assert (refusal is None) is listed
+    _loads_unless_refused(_type_skill(w, monkeypatch, 382, f"/{ESSENTIAL} help", busy=True),
+                          refusal if skills_need_the_list else None, line)
 
 
-def test_a_bundle_in_the_member_home_is_reported_and_loads_no_skill(hermes, tmp_path, monkeypatch):
+@LISTED
+def test_a_bundle_in_the_member_home_is_reported_and_loads_no_skill(hermes, tmp_path, monkeypatch, listed):
     """A bundle the operator left in the member home: the check reports the folder, and even so no skill of the
-    prepared profile reaches the turn through it (the bundle's own instruction is the operator's text)."""
+    prepared profile reaches the turn through it (the bundle's own instruction is the operator's text), also where
+    the operator lets everyone run the bundle's command."""
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
+    w = _world(hermes, tmp_path, monkeypatch, listed, "helpme")
     _member_skill(w)
     line = _essential_skill(w, hermes)
     _apply_again(w, monkeypatch)
@@ -1462,16 +1521,20 @@ def test_a_bundle_in_the_member_home_is_reported_and_loads_no_skill(hermes, tmp_
         assert SKILL_MARK not in turn and line not in turn, turn[:300]
 
 
-def test_red_without_skills_disabled_a_bundle_loads_the_profiles_skills(hermes, tmp_path, monkeypatch):
+@LISTED
+def test_red_without_skills_disabled_a_bundle_loads_the_profiles_skills(hermes, tmp_path, monkeypatch, skills_need_the_list,
+                                                                        listed):
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
+    w = _world(hermes, tmp_path, monkeypatch, listed, "helpme")
     _member_skill(w)
     line = _essential_skill(w, hermes)
     _apply_again(w, monkeypatch)
     _only_the_discord_list(w)
     _bundle(w)
-    _result, turn = _type_skill(w, monkeypatch, 385, "/helpme now")
-    assert line in turn and BUNDLE_MARK in turn
+    refusal = _refusal(w, 388, "helpme")
+    assert (refusal is None) is listed
+    _loads_unless_refused(_type_skill(w, monkeypatch, 385, "/helpme now"), refusal if skills_need_the_list else None, line,
+                          BUNDLE_MARK)
 
 
 # ── B1: the channel history Hermes backfills into a turn ────────────────────────────────────────────
@@ -1686,19 +1749,22 @@ def test_the_check_reads_the_managed_overlay_hermes_lays_over_the_member_profile
     assert not any(str(home) in p or "elsewhere.invalid" in p for p in result.problems), result.problems
 
 
-def test_the_skill_check_reads_skills_disabled_as_hermes_loads_it(hermes, tmp_path, monkeypatch):
+@LISTED
+def test_the_skill_check_reads_skills_disabled_as_hermes_loads_it(hermes, tmp_path, monkeypatch, skills_need_the_list, listed):
     """A managed overlay that replaces the profile's skills.disabled: Hermes' skill loader reads the list as loaded
-    (``tools/skills_tool.py:_is_skill_disabled``, ``load_config``), so a member loads Hermes' essential skill again,
-    which only that list stops. The check reads the list as written and as loaded, and reports it (red before:
-    the list as written covered every skill, the check passed)."""
+    (``tools/skills_tool.py:_is_skill_disabled``, ``load_config``), so a member who may run the command loads Hermes'
+    essential skill again, which only that list stops. The check reads the list as written and as loaded, and reports
+    it, whoever may run the command (red before: the list as written covered every skill, the check passed)."""
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
+    w = _world(hermes, tmp_path, monkeypatch, listed, ESSENTIAL)
     line = _essential_skill(w, hermes)
     _apply_again(w, monkeypatch)
     assert _check(w).ok
     _managed(tmp_path, monkeypatch, config="skills:\n  disabled: [some-other-skill]\n")
-    _result, turn = _type_skill(w, monkeypatch, 402, f"/{ESSENTIAL} help")
-    assert line in turn, turn[:300]                                        # the gap: the skill reaches the turn
+    refusal = _refusal(w, 403, ESSENTIAL)
+    assert (refusal is None) is listed
+    _loads_unless_refused(_type_skill(w, monkeypatch, 402, f"/{ESSENTIAL} help"),         # the gap: the skill reaches the turn
+                          refusal if skills_need_the_list else None, line)
     result = _check(w)
     assert any(ESSENTIAL in p and "skills.disabled" in p and "as Hermes loads it" in p for p in result.problems), \
         result.problems
