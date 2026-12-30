@@ -633,3 +633,19 @@ def test_one_that_the_kernel_ended_for_want_of_memory_is_counted(tmp_path, monke
         now[0] += ago
     life.exit = exit
     assert life.broke_off_full() is counts
+
+
+@pytest.mark.parametrize("then, counts", [(3, False), (4, True)])
+def test_a_count_that_cannot_be_read_for_a_moment_is_no_end_for_want_of_memory(tmp_path, monkeypatch, then, counts):
+    """Where the kernel's count cannot be read it says nothing: that it is back is no end it has just made, and one more is."""
+    kills, now = [3], [1000.0]
+    monkeypatch.setattr(second_hermes, "kills_for_memory", lambda events: kills[0])
+    monkeypatch.setattr(second_hermes, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    life = second_hermes.Life(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings(), 0, None, 0)
+    life.look()
+    kills[0] = 0                                        # what kills_for_memory answers where the file cannot be read
+    life.look()
+    life.exit = -9
+    assert not life.broke_off_full()
+    kills[0] = then
+    assert life.broke_off_full() is counts

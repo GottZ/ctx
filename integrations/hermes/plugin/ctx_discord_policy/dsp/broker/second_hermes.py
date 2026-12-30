@@ -567,7 +567,7 @@ class Life:
             if may - (peak if peak > self._peak else has) < takes_of():
                 self._full_at = now
             self._peak = peak
-        if (kills := kills_for_memory(self._events)) != self._kills:
+        if (kills := kills_for_memory(self._events)) > self._kills:      # none where it cannot be read just now
             self._kills, self._kill_at = kills, now
 
     def broke_off_full(self) -> bool:
