@@ -331,6 +331,45 @@ def test_red_what_hermes_counts_as_use_of_a_feature_that_left_its_core_is_refuse
     assert any(f"'{plugin}' plugin" in p for p in result.problems), result.problems
 
 
+@pytest.mark.parametrize("stamp", ["before", "current"])
+@pytest.mark.parametrize("place", ["another platform's row", "toolsets"])
+@pytest.mark.parametrize("platform", ["raft", "simplex", "sms"])
+def test_the_toolset_of_a_platform_is_refused_where_the_platform_left_hermes_core_and_only_there(
+        hermes, tmp_path, monkeypatch, platform, place, stamp):
+    """``hermes-<platform>`` selected for the command line or in ``toolsets``. Where Hermes' core ships the platform (0.23.2
+    to 1.1.2) that is a toolset of its own: a member profile with it passes. Where the platform left core (main since
+    config version 66), Hermes counts it as use of the platform's plugin: refused, whatever the operator allows, also
+    where the profile's stamp rules out that Hermes installs the plugin."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    row = _rows().get(platform)
+    name = f"hermes-{platform}"
+    number = _latest_stamp() if stamp == "current" else (row.left_at if row is not None else _latest_stamp()) - 1
+    path = "toolsets" if place == "toolsets" else "platform_toolsets.cli"
+
+    def select(doc):
+        doc["_config_version"] = number
+        if place == "toolsets":
+            doc["toolsets"] = [name]
+        else:
+            doc.setdefault("platform_toolsets", {})["cli"] = [name]
+    _edit_member_config(w, select)
+    result = _check(w, [path, path.split(".")[0]])
+    if row is None:
+        assert result.ok, result.problems
+        return
+    assert platform in _in_use(_home(w))
+    assert (path, "locked") in {(f.path, f.kind) for f in result.findings}, result.problems
+    assert any(f"names {name}" in f.text for f in result.findings if f.path == path), result.problems
+    # its own platform's row is no use, for Hermes and for the check
+    _edit_member_config(w, lambda doc: (doc.pop("toolsets", None),
+                                        doc.update(platform_toolsets={"discord": doc["platform_toolsets"]["discord"],
+                                                                      platform: [name]})))
+    assert platform not in _in_use(_home(w))
+    result = _check(w)
+    assert result.ok, result.problems
+
+
 def _left_core_reads_toolset_text() -> bool:
     """Whether Hermes' left-core reader takes a toolset list saved as text (``homes._toolset_listed`` parses it with
     ``parse_platform_toolsets_value``, 1.0.4 and newer); 0.23.2's reads a YAML list only (the parser exists there,

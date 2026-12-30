@@ -6,9 +6,10 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 `out_of_memory` in the state of the plugin's process also counts a second Hermes that ended for want of memory and did not say so
 itself. This concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as you have not switched
-it on. No setting of the plugin changed, what passed under 4.2.27 passes, and members read the same. As after every update: update the
-plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
-restart the gateway, then apply.
+it on. And the member-profile check knows three more toolsets. No setting of the plugin changed, what passed under 4.2.27 passes, but
+for a member profile that names one of those three where Hermes' core does not have the platform, and members read the same. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until
+the profile passes, restart the gateway, then apply.
 
 ### Fixed
 
@@ -22,6 +23,14 @@ restart the gateway, then apply.
   count begins again ("Memory, processes, processor").
 - It is a number and a word in the log and nothing more: for `member_new_folders` one that breaks off with its memory full counts
   like one that breaks off for another reason.
+
+### Changed
+
+- **The member-profile check knows the toolsets `hermes-raft`, `hermes-simplex` and `hermes-sms`.** Where the running Hermes' own
+  table says that the platform is not in its core, a member profile that names its toolset in `toolsets`, or in `platform_toolsets` in
+  the row of another platform, is refused, like one that names `hermes-qqbot`. No entry of `member_profile_keys` allows it: take
+  the name out, and with it a `_left_core_used` in the profile's `config.yaml` that names the platform. Where Hermes' core has
+  the platform, the name is no finding there.
 
 ## 4.2.27
 
