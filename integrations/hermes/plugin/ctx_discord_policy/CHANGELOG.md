@@ -19,7 +19,8 @@ the profile passes, restart the gateway, then apply.
   counts is how much memory the process had left in the last 10 seconds (`member_end_seconds`) before it ended, which is looked at ten
   times a second, not the exit alone: one that breaks off with room left, and had it for that long, is not counted, nor is one that
   somebody else kills. On Linux; the system's own ends where it keeps a count of them (cgroup v2). The README says what the number does
-  not tell apart ("Memory, processes, processor").
+  not tell apart, and that it and the log can be wrong about an end where what they go by cannot be read at a moment or the system's
+  count begins again ("Memory, processes, processor").
 - It is a number and a word in the log and nothing more: for `member_new_folders` one that breaks off with its memory full counts
   like one that breaks off for another reason.
 
