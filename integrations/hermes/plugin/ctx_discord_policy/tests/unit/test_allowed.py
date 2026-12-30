@@ -1324,10 +1324,11 @@ def test_env_names_hermes_reads_as_a_platform_a_left_core_feature_or_a_locked_ke
 # ── Hermes main after 1.0.8 (77ab3783930, #765): the keys that decide approvals, account detail and the Webapp's
 # listener, one decision each, and the three blocks read key by key ──────────────────────────────────────────────
 
-# Every key of approvals, privacy and webapp in tests/contract/hermes_defaults.json (Hermes 0.23.2 to main 77ab3783930)
+# Every key of approvals, privacy and webapp in tests/contract/hermes_defaults.json (Hermes 0.23.2 to main f1b2c07f9c24)
 # but the one that is locked.
 APPROVALS_PRIVACY_WEBAPP_KEYS = (
-    "approvals.approvers approvals.approvers_only approvals.cron_mode approvals.denial_breaker_threshold "
+    "approvals.approvers approvals.approvers_only approvals.ask_in_local_turns.browser_exec "
+    "approvals.ask_in_local_turns.execute_code approvals.cron_mode approvals.denial_breaker_threshold "
     "approvals.deny approvals.destructive_slash_confirm approvals.discord_prompt_timeout approvals.mcp_reload_confirm "
     "approvals.mode approvals.shared_chat_always approvals.single_query_mode approvals.smart_policy approvals.timeout "
     "approvals.tools approvals.unattended_mode privacy.private_account_usage privacy.redact_pii webapp.enabled "
@@ -1417,6 +1418,68 @@ def test_the_webapps_isolated_listener_passes_only_as_hermes_default(value, unlo
     for default in (False, None, "", [], {}):            # false, empty or absent: part of the key's class
         assert findings(base(webapp={"enabled": True, "isolate_listener": default}), context=CTX,
                         unlocked=unlocked) == [], default
+
+
+# ── Hermes main 63e85f945084 after 1.1.2: whether a turn typed into a local session asks for a whole script (4.2.27) ──
+
+LOCAL = "approvals.ask_in_local_turns"
+ENTRIES_FOR_LOCAL = [[], ["approvals"], [LOCAL], [f"{LOCAL}.execute_code", f"{LOCAL}.browser_exec"]]
+
+
+def _local(section, unlocked=()):
+    return findings(base(approvals={"mode": "manual", "ask_in_local_turns": section}), context=CTX, unlocked=unlocked)
+
+
+def test_every_key_of_the_three_blocks_in_the_reviewed_defaults_is_one_named_here():
+    reviewed = json.loads((Path(__file__).parents[1] / "contract" / "hermes_defaults.json").read_text(encoding="utf-8"))["defaults"]
+    named = {key for key in reviewed if key.startswith(("approvals.", "privacy.", "webapp."))}
+    assert named == {*APPROVALS_PRIVACY_WEBAPP_KEYS, "webapp.isolate_listener"}
+
+
+@pytest.mark.parametrize("tool", ["execute_code", "browser_exec"])
+@pytest.mark.parametrize("unlocked", ENTRIES_FOR_LOCAL, ids=len)
+def test_whether_a_local_turn_asks_for_a_whole_script_passes_as_a_switch_and_as_nothing_else(tool, unlocked):
+    """On only adds a question to the turns somebody types into a local session of the profile, and off is Hermes' default: a
+    member's turn has neither tool and reads neither switch (``tests/contract/test_member_profile_reach.py``). So both pass,
+    and what is no switch does not, whatever the operator allows. Red before: every value was a finding."""
+    for value in (True, False, "true", "Yes", " on ", "1", "false", "No", "off", "0", None, "", [], {}):
+        assert _local({tool: value}, unlocked) == [], value
+    for value in (1, 0, 2, 1.0, [True], [False], ["true"], {"enabled": True}, {"enabled": False}, {"enabled": None}, "ask",
+                  "smart", "y", "true false"):
+        (found,) = _local({tool: value}, unlocked)
+        assert (found.path, found.kind) == (f"{LOCAL}.{tool}", LOCKED) and not found.unlockable, (value, found)
+        assert "only a switch passes there: write true or false, or take the line out" in found.text, (value, found)
+    for value in ("${ASK}", "${env:ASK}", "tr${ASK}"):
+        assert paths(_local({tool: value}, unlocked)) == [(f"{LOCAL}.{tool}", LOCKED)], value
+
+
+def test_a_profile_without_the_block_passes_and_both_switches_may_stand_together():
+    assert findings(base(approvals={"mode": "manual"}), context=CTX) == []
+    for one in (True, False):
+        assert _local({"execute_code": one, "browser_exec": not one}) == []
+
+
+@pytest.mark.parametrize("unlocked", ENTRIES_FOR_LOCAL, ids=len)
+def test_the_block_of_local_turns_passes_as_a_block_of_settings_or_as_nothing(unlocked):
+    """Hermes puts any other value in place of both defaults, and reads neither switch in it."""
+    for section in (None, {}):
+        assert _local(section, unlocked) == [], section
+    for section in (True, False, "true", "", "${ASK}", 1, 0, [], ["execute_code"]):
+        (found,) = _local(section, unlocked)
+        assert (found.path, found.kind) == (LOCAL, LOCKED) and not found.unlockable, (section, found)
+        assert "only a block of settings or null passes" in found.text, (section, found)
+
+
+@pytest.mark.parametrize("value", [True, False, None, "", [], {}, {"deeper": True}], ids=repr)
+@pytest.mark.parametrize("tool", ["terminal", "Execute_Code", "execute_code ", "*"])
+def test_a_tool_hermes_adds_to_the_block_of_local_turns_is_a_finding(tool, value):
+    """The block is read key by key: Hermes knows two tools there. (Hermes compares the key as it is written.)"""
+    assert classify(f"{LOCAL}.terminal") == UNCLASSIFIED == classify(f"{LOCAL}.brand_new_tool")
+    found = _local({"execute_code": True, tool: value})
+    assert len(found) == 1 and found[0].keys[:3] == ("approvals", "ask_in_local_turns", tool), found
+    assert found[0].kind == UNCLASSIFIED, found
+    if tool == "terminal":
+        assert _local({tool: value}, [f"{LOCAL}.terminal"]) == []             # left to the operator, as any key nobody has read
 
 
 # ── the review of 4.2.6 (#787): empty values in approvals, privacy and webapp. Hermes lays a profile's file over its
@@ -1511,7 +1574,7 @@ def test_approvals_privacy_or_webapp_as_null_or_an_empty_block_passes(block, val
 KEY_BY_KEY = ["agent", "browser", "context", "display", "gateway", "memory", "platform_toolsets", "plugins", "providers",
               "security", "session_search", "skills", "stt", "telemetry", "terminal", "tts", "voice", "plugins.entries",
               "plugins.entries.other", "providers.corp", "security.website_blocklist", "voice.gpt_live",
-              "voice.grok_live", "voice.gemini_live", "voice.elevenlabs_live", "tts.streaming",
+              "voice.grok_live", "voice.gemini_live", "voice.elevenlabs_live", "tts.streaming", "approvals.ask_in_local_turns",
               *(f"stt.{name}" for name in sorted(allowed.STT_PROVIDERS)),
               *(f"tts.{name}" for name in sorted(allowed.TTS_PROVIDERS))]
 
