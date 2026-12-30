@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.25
+
+- **A secret file or a folder in a credential folder that is a link counts by where it leads, in a git project too.**
+  When `~/.netrc`, `~/.config/gh/hosts.yml`, `~/.ssh/config.d` or another entry of the list is a link in your home, what
+  it leads to stays here and is named: in a project with git, in one without, and when the conversation read it. The
+  plan names what the conversation read there. `--include-secret <path>` releases a file; name the file where it lies,
+  as the message does. The same goes for a credential file or folder of a Hermes home that is a link, and for a file in
+  such a folder; nothing releases those. Of a file that git tracks, the version of the last commit travels; your changes
+  to it stay here, and a warning says so.
+- **When the project lies where a folder in a credential folder leads** (`~/.ssh/work` is a link to `~/src`), with git or
+  without, it stays here, and the plugin asks before it hands over the session without it. `--yes` does not confirm
+  that; `--no-workspace` hands over the conversation alone. `--include-secret` releases the project folder and, one by
+  one, the files in it that git does not track.
+- **The credential folders that the running Hermes lists count in the Hermes home and in each of its profiles**, also
+  when a link leads the folder of a session's files into one, and however many files lie there. Nothing releases those.
+  An entry of that list that begins with `~/` is the folder below your home.
+- `docs/limits.md` says which links the plugin does not see, and what git has stored of such a file.
+
 ## 0.1.24
 
 - **These paths do not travel with a handover:** `GitHub CLI`, `gcloud` and `gnupg` in `AppData/Roaming`, where these
