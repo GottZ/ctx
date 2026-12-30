@@ -84,7 +84,8 @@ def test_int_a_file_the_server_does_not_send_back_stays_on_the_laptop(online, gi
 
 def _rows_of_an_older_version(*homes) -> None:
     """The workspace maps as a plugin before 0.1.9 leaves them: no word on what was put in place there, nor on how the
-    state was read."""
+    state was read. The session was locked long after the files were last saved: a file saved while they are packed is
+    another matter (``test_return_keeps.py``), and how fast a test runs must not make it one."""
     for home in homes:
         with home.ledger()._w() as c:
             for key, raw in c.execute("SELECT rowid, state FROM workspace_map").fetchall():
@@ -94,6 +95,7 @@ def _rows_of_an_older_version(*homes) -> None:
                 if "tree" in state:
                     state["tree"].pop("packed", None)
                 c.execute("UPDATE workspace_map SET state=? WHERE rowid=?", (json.dumps(state), key))
+            c.execute("UPDATE source_handovers SET at = at + 3600")
 
 
 def _no_rows(home) -> None:
