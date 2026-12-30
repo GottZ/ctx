@@ -1515,12 +1515,12 @@ def test_the_operator_takes_a_folder_back(tmp_path, on_trial):
     (None, False, True), (-9, False, True), (-15, False, True), (-11, True, False), (1, True, False), (0, True, False),
     (75, True, True), (75, False, False)])
 def test_which_exits_are_not_its_own(code, works, from_outside):
-    """Hermes' own watchdog ends it with 75 where its event loop stands still: for want of a processor, or held up. Whichever it is,
-    one that ended for want of memory says nothing about its folder."""
+    """Hermes' own watchdog ends it with 75 where its event loop stands still: for want of a processor, or held up. That
+    one was full when it ended changes nothing about it: something in its folder may be what fills it."""
     ended = SimpleNamespace(exit=code, full=False, watch=SimpleNamespace(works=works))
     assert second_hermes.Life.killed(ended) is from_outside
     ended.full = True
-    assert second_hermes.Life.killed(ended) is True
+    assert second_hermes.Life.killed(ended) is from_outside
 
 
 def test_what_it_did_while_it_was_silent_is_known_after_its_end():

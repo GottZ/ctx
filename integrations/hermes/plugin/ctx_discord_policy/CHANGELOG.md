@@ -19,8 +19,8 @@ restart the gateway, then apply.
   times a second, not the exit alone: one that breaks off with room left, and had it for that long, is not counted, nor is one that
   somebody else kills. On Linux; the system's own ends where it keeps a count of them (cgroup v2). The README says what the number does
   not tell apart ("Memory, processes, processor").
-- Such an end says nothing about the member profile's folder: it is not one of those in a row after which a new folder is begun
-  (`member_new_folders`), as an end for want of memory that the second Hermes says itself is none.
+- It is a number and a word in the log and nothing more: for `member_new_folders` one that breaks off with its memory full counts
+  like one that breaks off for another reason.
 
 ## 4.2.27
 

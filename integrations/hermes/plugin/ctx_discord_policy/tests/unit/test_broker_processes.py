@@ -540,19 +540,22 @@ def test_deaths_from_outside_say_nothing_about_the_folder(make, which):
 
 
 @pytest.mark.parametrize("how, exit", [("abort", -6), ("crash", -11), ("error", 1)])
-def test_one_that_breaks_off_with_its_memory_full_is_counted_and_its_folder_is_not_blamed(make, how, exit):
+def test_one_that_breaks_off_with_its_memory_full_is_counted(make, how, exit):
     """However it does: a library that gets none aborts the process, a stack that cannot grow ends it, and so does an error nobody
-    caught. What a member reads is what one reads whenever it ends, and one after the other is started in the same folder."""
-    world = make({"member_lives_before_new_folder": 1, "member_memory_mb": 1024})
+    caught. What a member reads is what one reads whenever it ends. Something in its folder may be what fills it: after so many in a
+    row that answered nobody a new one is tried, where the operator allows that, as after any other end of its own."""
+    world = make({"member_lives_before_new_folder": 3, "member_memory_mb": 1024})
     world.broker.start()
     assert world.until("up", 20)["out_of_memory"] == 0
     for ends in range(1, 4):
+        assert "trying a new folder" not in world.log()
         said = world.ask(f"BREAK {how} full", f"s{ends}")
         assert "interrupted" in said["text"] and said["done"]
         status = world.until("up", 20, starts=ends + 1)
         assert status["out_of_memory"] == ends, world.log()
         assert world.log().count(f"is gone: it ended by itself (exit {exit}); its memory (member_memory_mb) had been full") == ends
-    assert world.ask("next", "after")["text"] == "heard 1" and "new folder" not in world.log()
+    assert "3 in a row answered nobody; trying a new folder" in world.log()
+    assert world.ask("next", "after")["text"] == "heard 1" and len(world.aside()) == 1
 
 
 @pytest.mark.parametrize("what", ["abort never", "abort was", "error never", "wait full"])

@@ -554,9 +554,9 @@ class Life:
     def killed(self) -> bool:
         """Whether it went by a signal from outside, or its keeper did (then nobody has said how it went), or because it
         got too little of a processor: it wanted to work to the last. One that something in its folder holds up ends the
-        same way, but wants none. One that has used up its memory has not got too much in its folder, either."""
-        return self.exit is None or self.full or self.exit in (*FROM_OUTSIDE, NO_MEMORY) \
-            or self.exit == TRY_AGAIN and self.watch.works
+        same way, but wants none. One that says itself that it has used up its memory has not got too much in its folder,
+        either. One that broke off with its memory full (``full``) is counted, and no more: its folder may be what fills it."""
+        return self.exit is None or self.exit in (*FROM_OUTSIDE, NO_MEMORY) or self.exit == TRY_AGAIN and self.watch.works
 
     def look(self) -> None:
         """How much of its memory it has left. Asked over and over while it runs: once it has ended nobody can say it. Less than a
