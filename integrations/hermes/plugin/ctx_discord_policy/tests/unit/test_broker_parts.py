@@ -798,6 +798,30 @@ def test_what_the_keeper_says_of_the_disk_is_logged_and_in_the_state(tmp_path, c
     assert [r.getMessage() for r in caplog.records if "/f/run" in r.getMessage()] == [f"m: {second_hermes.NOT_TOLD} (/f/run)"]
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="no port can be kept there")
+async def test_what_the_keeper_says_after_the_start_comes_into_the_state_too(tmp_path):
+    """The keeper weighs for the first time when Hermes may be up already. What it says then is written at once, not only
+    when something else of the state changes: what was written last is kept apart from what a second Hermes goes on
+    changing."""
+    orders = launch.Broker(port=0, folder=tmp_path, settings={}, shut=(), members=[
+        second_hermes.Member(name="m", folder=tmp_path / "m", key="k")])._orders
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        _, *handed, wrong = main.parse(json.dumps(dict(orders, listener=listener.fileno(), gateway_pid=os.getpid())))
+        broker = main.Broker(listener, *handed)
+        try:
+            second = broker.helpers["m"]
+            second.life = life = SimpleNamespace(pid=7, answered=0, limits={"confined": 1})
+            broker._write_status()
+            assert json.loads(broker.status.read_text(encoding="utf-8"))["members"]["m"]["limits"] == {"confined": 1}
+            life.limits["not_told"] = "/f/run"
+            broker._write_status()
+            assert json.loads(broker.status.read_text(encoding="utf-8"))["members"]["m"]["limits"] == {
+                "confined": 1, "not_told": "/f/run"}
+        finally:
+            second.life = None
+            second.port.let_go()
+
+
 @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
 def test_what_a_growing_file_weighs_is_what_was_written(tmp_path):
     """On the disk there is, whatever that does."""
