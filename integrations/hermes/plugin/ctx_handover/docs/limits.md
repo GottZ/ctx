@@ -107,8 +107,11 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   with the project. A folder in a credential folder of the plugin's own list that is a link itself (`~/.ssh/config.d`)
   and a single secret file that is one (`~/.netrc`, `~/.config/gh/hosts.yml`) count by where they lead for what the
   conversation read and in a workspace without git, as far as the check reads the credential folders (at most 4096
-  entries, see **Unredacted**). In a git project they do not: a file there counts by its own name and content. Until
-  that changes, let git ignore such a file, then it stays here, or hand the session over with `--no-workspace`.
+  entries, eight levels deep, and only folders Hermes may read; see **Unredacted**). When a project without git lies
+  where such a folder leads, its files stay here without a question before the handover; the final message names them,
+  and `--include-secret` releases them one by one. In a git project they do not: a file there counts by its own name and
+  content. Until that changes, let git ignore such a file, then it stays here, or hand the session over with
+  `--no-workspace`.
 - **A pairing code is all a pairing needs.** Redeeming a code does not prove that the device holds the private key of
   the public key it registers: whoever has a valid, unused pairing code can pair a public key that is not theirs
   (public keys are no secret — every bundle names its exporter's). That pairing gets no access, because every later
