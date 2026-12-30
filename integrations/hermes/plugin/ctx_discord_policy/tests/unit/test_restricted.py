@@ -1619,6 +1619,27 @@ def _left_core_modules(monkeypatch, *, installer: str = "1.0", config: dict | No
     return migrate
 
 
+def test_the_check_takes_the_platforms_that_left_core_from_the_running_hermes(monkeypatch, tmp_path):
+    """``hermes_api.left_core_platforms`` and ``restricted.context``: the platforms of Hermes' own rows, none where this
+    Hermes has no such table (or there is no Hermes), None where it has one and cannot say, so that the allowlist refuses."""
+    from dsp.managed import allowed
+
+    assert hermes_api.left_core_platforms() == frozenset() == restricted.context(tmp_path).left_core     # no Hermes here
+    _left_core_modules(monkeypatch)
+    module = sys.modules["hermes_cli.left_core_migration"]
+    assert hermes_api.left_core_platforms() == frozenset()                          # rows without a platform
+    module.LEFT_CORE += (types.SimpleNamespace(plugin="sms", label="SMS", left_at=66, platform="sms"),
+                         types.SimpleNamespace(plugin="wecom", label="WeCom", left_at=55, platform="wecom_callback"))
+    assert hermes_api.left_core_platforms() == {"sms", "wecom_callback"} == restricted.context(tmp_path).left_core
+    config = {"toolsets": ["hermes-sms"], "platform_toolsets": {"cli": ["hermes-raft"]}}
+    refused = allowed.findings(config, context=restricted.context(tmp_path), unlocked=["toolsets"])
+    assert "toolsets" in {f.path for f in refused} and "platform_toolsets.cli" not in {f.path for f in refused}
+    del module.LEFT_CORE                                                            # it has the table, by another name
+    assert hermes_api.left_core_platforms() is None and restricted.context(tmp_path).left_core is None
+    module.LEFT_CORE = 5
+    assert hermes_api.left_core_platforms() is None
+
+
 @pytest.mark.parametrize("installer, config, expected", [
     # nothing recorded, stamped below camofox's left_at: Hermes installs every plugin, DingTalk (a Labs row) too
     ("1.0", {"_config_version": 51}, ["camofox", "dingtalk", "google", "spotify"]),

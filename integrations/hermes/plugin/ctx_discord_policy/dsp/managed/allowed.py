@@ -46,7 +46,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to f1b2c07f9c24).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to 6cc1b6f55310).
 """
 
 from __future__ import annotations
@@ -113,9 +113,10 @@ class Context:
     speech providers (``stt_providers``, ``tts_providers``: None where Hermes cannot say, then the plugin's reviewed
     lists alone count), Hermes' ``DEFAULT_CONFIG`` (``defaults``, for what an empty value at a deliberately
     unclassified key leaves standing, :func:`_as_absent`, and for the settings not every Hermes has,
-    ``Required.where_known``; empty without Hermes, None where Hermes cannot say), and what
+    ``Required.where_known``; empty without Hermes, None where Hermes cannot say), what
     says why the folder ``browser.user_data_dir`` names is refused (``browser_folder``: ``restricted.browser_folder_problem``
-    for the profile's home; None: the folder is not looked at)."""
+    for the profile's home; None: the folder is not looked at), and the platforms that left this Hermes' core
+    (``left_core``, for :data:`LEFT_CORE_LATER`; None where it is not known: then each of those names counts)."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
     platforms: frozenset[str] = frozenset()
@@ -129,6 +130,7 @@ class Context:
     plugins_disabled: frozenset[str] = frozenset()
     defaults: Optional[Mapping[str, Any]] = field(default_factory=dict, compare=False, repr=False)
     browser_folder: Optional[Callable[[Any], Optional[str]]] = field(default=None, compare=False, repr=False)
+    left_core: Optional[frozenset[str]] = None
 
 
 # ── value tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -301,13 +303,17 @@ _INSTALLS = ("Hermes counts that as use of a feature that left its core and inst
              "itself at the next agent or gateway start (hermes_cli/left_core_migration), code and tools no operator "
              "moved there")
 # Toolsets whose selection Hermes counts as use (``spotify_in_use``, ``homeassistant_in_use``, ``platform_in_use``'s
-# ``toolsets``, main 6e1207a8890; 0.23.2 and 1.0.4 to 1.0.6 a subset): selected in a row of ``platform_toolsets`` or in
+# ``toolsets``, main 6cc1b6f55310; 0.23.2 to 1.1.2 a subset): selected in a row of ``platform_toolsets`` or in
 # the top-level ``toolsets`` list. Name -> the platform whose own row Hermes does not count ("" for none:
 # ``_toolset_listed(own_platform=...)``).
 LEFT_CORE_TOOLSETS: dict[str, str] = {
     "spotify": "", "homeassistant": "homeassistant", "hermes-homeassistant": "homeassistant",
     "yuanbao": "yuanbao", "hermes-yuanbao": "yuanbao", "hermes-qqbot": "qqbot", "hermes-dingtalk": "dingtalk",
-    "feishu_doc": "feishu", "feishu_drive": "feishu", "hermes-feishu": "feishu"}
+    "feishu_doc": "feishu", "feishu_drive": "feishu", "hermes-feishu": "feishu",
+    "hermes-raft": "raft", "hermes-simplex": "simplex", "hermes-sms": "sms"}
+# Those of platforms that left core after 1.1.2 (main 2f7ebc8b332e, ``_labs_platform``). Where the running Hermes' core still
+# ships the platform the name is a toolset of its own and passes: counted only where its rows name it (``Context.left_core``).
+LEFT_CORE_LATER = frozenset({"hermes-raft", "hermes-simplex", "hermes-sms"})
 _NAME_PART = re.compile(r"[A-Za-z0-9_.-]+")
 
 
@@ -338,7 +344,7 @@ def _toolset_names(value: Any) -> Optional[list[str]]:
     return names
 
 
-def _left_core_toolsets(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+def _left_core_toolsets(path: Path_, value: Any, ctx: Context) -> Optional[str]:
     # hermes_cli/left_core_migration/homes.py:_toolset_listed; feature_use.py:spotify_in_use;
     # platform_use.py:homeassistant_in_use, platform_in_use
     row = path[1] if len(path) > 1 and path[0] == "platform_toolsets" else None
@@ -347,7 +353,8 @@ def _left_core_toolsets(path: Path_, value: Any, _ctx: Context) -> Optional[str]
         return ("is text Hermes' toolset parser cannot take apart (a list literal it fails on): whether it names a "
                 "toolset of a feature that left Hermes' core, whose plugin Hermes then installs into the profile by "
                 "itself, cannot be known; write it as a YAML list")
-    hit = sorted({n for n in (_text(v) for v in names) if n in LEFT_CORE_TOOLSETS and LEFT_CORE_TOOLSETS[n] != row})
+    hit = sorted({n for n in (_text(v) for v in names) if n in LEFT_CORE_TOOLSETS and LEFT_CORE_TOOLSETS[n] != row
+                  and (n not in LEFT_CORE_LATER or ctx.left_core is None or LEFT_CORE_TOOLSETS[n] in ctx.left_core)})
     return f"names {', '.join(hit)}: {_INSTALLS}" if hit else None
 
 
