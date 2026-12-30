@@ -573,7 +573,8 @@ class Life:
     def broke_off_full(self) -> bool:
         """Whether it has just ended for want of memory without saying so. A library that gets none aborts the process, a stack that
         cannot grow ends it as well, and an error nobody caught does: so not by how it ended, but by what was seen right before. An end
-        takes ``member_end_seconds`` at the most. One that somebody else has ended is none, but where that is the kernel, for that."""
+        takes ``member_end_seconds`` at the most. One that somebody else has killed is none, but where that is the kernel, for that: which
+        of the two it was is not said, so any SIGKILL right after the kernel ended something here for that counts."""
         self.look()
         lately = time.monotonic() - max(self.settings.member_end_seconds, 1.0)
         if self.exit == KILLED:

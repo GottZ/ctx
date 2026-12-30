@@ -1598,10 +1598,13 @@ What there is on your machine then:
   of that process says which it was, and `out_of_memory` in its `broker.json` counts them all: how many ended themselves for want of
   memory; how many were ended, for their silence or for an answer that did not stop, after they had had less left than a message takes;
   how many broke off within 10 seconds (`member_end_seconds`) after that; and how many the system ended because the machine or the
-  container had no memory left. One that somebody else ends is not counted. (All but the first are counted on Linux only, the last
-  where the system keeps such a count: cgroup v2. How much one has left is looked at ten times a second: one that is full and gone
-  between two looks is not counted, and the log says how it ended.) What a request leaves in memory is taken away after it, so many pictures alone
-  do not bring that about.
+  container had no memory left. One that somebody else kills is not counted; one that is asked to end (SIGTERM) ends by itself, so it
+  is counted where it is full by then. Two others are counted that did not end for want of memory: one that breaks off for another
+  reason within those 10 seconds, and one that somebody else kills within 10 seconds after the system ended something else in the same
+  container or service because there was no memory left. (All but the first are counted on Linux only, the last where the system keeps
+  such a count: cgroup v2. How much one has left is looked at ten times a second: one that is full and gone between two looks is not
+  counted, and the log says how it ended. The numbers begin again with the plugin's process.) What a request leaves in memory is taken
+  away after it, so many pictures alone do not bring that about.
   One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are
   counted twice a second, and until then it can use up what a container allows the gateway to start (measured with

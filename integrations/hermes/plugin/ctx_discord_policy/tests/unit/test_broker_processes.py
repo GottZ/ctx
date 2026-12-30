@@ -557,7 +557,7 @@ def test_one_that_breaks_off_with_its_memory_full_is_counted_and_its_folder_is_n
 
 @pytest.mark.parametrize("what", ["abort never", "abort was", "error never", "wait full"])
 def test_an_end_that_is_not_for_want_of_memory_is_not_counted(make, what):
-    """One that never had too little, or not for longer than an end takes; and one that somebody else ends while it is full."""
+    """One that never had too little, or not for longer than an end takes; and one that a signal of somebody else ends while it is full."""
     world = make({"member_memory_mb": 1024})
     world.broker.start()
     pid = world.until("up", 20)["pid"]
