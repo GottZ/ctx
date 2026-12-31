@@ -793,7 +793,8 @@ type m184Lookup struct{ table, col, index string }
 
 // m184LookupStat is what auto_explain reported for one lookup in one run.
 type m184LookupStat struct {
-	n, generic, hits int
+	n, generic       int
+	found, indexRows int64 // see m184Found
 	maxBuffers       int64
 	sumBuffers       int64
 	maxScan          int64 // of the scan that finds the rows alone
@@ -863,7 +864,7 @@ func m184PrimaryKeyBuffers(t *testing.T, pool *pgxpool.Pool, l m184Lookup, key s
 	return sum
 }
 
-// m184HoldStatistics keeps ANALYZE, VACUUM and index DDL off the tables until
+// m184HoldStatistics keeps ANALYZE, VACUUM and index builds off the tables until
 // the returned func runs: conn holds SHARE UPDATE EXCLUSIVE, which conflicts
 // with their locks and lets rows be read and written. A session has a copy of
 // an index's metapage in its relcache entry of the index. When one of these
@@ -929,7 +930,9 @@ func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup) map[strin
 			buf := m184Buffers(p.Plan)
 			scan := buf
 			if kids, ok := p.Plan["Plans"].([]any); ok && len(kids) == 1 {
-				scan = m184Buffers(kids[0].(map[string]any))
+				kid := kids[0].(map[string]any)
+				scan = m184Buffers(kid)
+				s.found += m184Num(kid, "Actual Rows")
 			}
 			s.maxScan = max(s.maxScan, scan)
 			s.sumBuffers += buf
@@ -948,9 +951,7 @@ func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup) map[strin
 					if strings.Contains(fmt.Sprint(n["Index Cond"]), "$1") {
 						generic = true
 					}
-					if m184Num(n, "Actual Rows") > 0 {
-						s.hits++
-					}
+					s.indexRows += m184Num(n, "Actual Rows")
 				}
 			})
 			if generic {
@@ -964,6 +965,23 @@ func m184Lookups(t *testing.T, rec *m184Explain, lookups []m184Lookup) map[strin
 		}
 	}
 	return out
+}
+
+// m184Found checks what the lookups of a run found against the rows the fixture
+// has for them: alive rows name a parent that is deleted, gone more went with
+// theirs in the same statement. A statement beside the lookups that clears such
+// rows leaves them less to find, one that rewrites them leaves the index more
+// entries. found is the same in every plan; indexRows is not, since a bitmap
+// index scan also returns the entries of dead rows. A statement that only
+// reads, or that writes other rows, shows in neither.
+func m184Found(t *testing.T, label string, l m184Lookup, s *m184LookupStat, alive, gone int64) {
+	t.Helper()
+	if s.found != alive {
+		t.Errorf("%s: the lookups on %s.%s found %d rows, want the %d the fixture has for them", label, l.table, l.col, s.found, alive)
+	}
+	if s.indexRows > alive+gone {
+		t.Errorf("%s: %s returned %d rows to the lookups, the fixture has %d", label, l.index, s.indexRows, alive+gone)
+	}
 }
 
 // m184Hangs is what hangs on the table $1 in the catalog: what depends on it
@@ -1021,7 +1039,9 @@ func m184OneIndexMore(t *testing.T, before, now map[string][]string, lookups []m
 // m184NoOwnCode checks that nothing that hangs on the tables (m184Hangs) uses
 // a function, an operator, an operator class or a type that is not built in,
 // whenever it was attached: such code can read a table for every row a lookup
-// writes. What is built in leaves no entry in pg_depend.
+// writes. What is built in leaves no entry in pg_depend. A CHECK runs for every
+// row written and, unlike an index, may call a function that is not immutable,
+// a built-in one that reads tables as well (query_to_xml): it calls none.
 func m184NoOwnCode(t *testing.T, pool *pgxpool.Pool, tables []string) {
 	t.Helper()
 	for _, tbl := range tables {
@@ -1038,6 +1058,19 @@ func m184NoOwnCode(t *testing.T, pool *pgxpool.Pool, tables []string) {
 		}
 		if len(own) > 0 {
 			t.Errorf("a write on %s may run code that is not built in, want none: %q", tbl, own)
+		}
+		if rows, err = pool.Query(context.Background(), `
+			SELECT DISTINCT c.conname || ' calls ' || p.oid::regprocedure
+			  FROM pg_constraint c, regexp_matches(c.conbin::text, ':(?:op)?funcid ([0-9]+)', 'g') f
+			  JOIN pg_proc p ON p.oid = f[1]::oid
+			 WHERE c.conrelid = $1::regclass AND c.contype = 'c' AND p.provolatile <> 'i' ORDER BY 1`, tbl); err != nil {
+			t.Fatal(err)
+		}
+		if own, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			t.Fatal(err)
+		}
+		if len(own) > 0 {
+			t.Errorf("a CHECK of %s calls a function that is not immutable, which may read a table for every row written, want none: %q", tbl, own)
 		}
 	}
 }
@@ -1262,13 +1295,16 @@ func TestMigration184TokenSweepUsesTheIndexes(t *testing.T) {
 				t.Errorf("%s/%s: the sweep removed %d sessions (want %d) and left %d dangling parent_id", st.name, mode, sessionsBefore-sessionsAfter, m184DueDead, orphans)
 			}
 			stats := m184Lookups(t, rec, lookups)
+			alive := map[string]int64{"context_access_tokens": 2 * m184DueRotated, "context_web_sessions": m184DueDead}
+			gone := map[string]int64{"context_access_tokens": 2 * m184DueDead}
 			for _, l := range lookups {
 				s := stats[l.table]
-				t.Logf("MEASURE|184 sweep|schema=%d|stats=%s|mode=%s|lookup=%s.%s|n=%d|generic=%d|max_scan=%d|by_primary_key=%d|max_buffers=%d|avg_buffers=%.1f|took=%s|shapes=%v",
-					schema, st.name, mode, l.table, l.col, s.n, s.generic, s.maxScan, byPrimaryKey[l.table], s.maxBuffers, float64(s.sumBuffers)/float64(max(s.n, 1)), took.Round(time.Millisecond), s.shapes)
+				t.Logf("MEASURE|184 sweep|schema=%d|stats=%s|mode=%s|lookup=%s.%s|n=%d|generic=%d|found=%d|index_rows=%d|max_scan=%d|by_primary_key=%d|max_buffers=%d|avg_buffers=%.1f|took=%s|shapes=%v",
+					schema, st.name, mode, l.table, l.col, s.n, s.generic, s.found, s.indexRows, s.maxScan, byPrimaryKey[l.table], s.maxBuffers, float64(s.sumBuffers)/float64(max(s.n, 1)), took.Round(time.Millisecond), s.shapes)
 				if int64(s.n) != wantDue {
 					t.Errorf("%s/%s: auto_explain reported %d lookups on %s.%s, want one per deleted token (%d)", st.name, mode, s.n, l.table, l.col, wantDue)
 				}
+				m184Found(t, st.name+"/"+mode, l, s, alive[l.table], gone[l.table])
 				if len(s.bad) > 0 {
 					t.Errorf("%s/%s: lookups on %s.%s not served by %s, or by a sequential scan: %v", st.name, mode, l.table, l.col, l.index, s.bad)
 				}

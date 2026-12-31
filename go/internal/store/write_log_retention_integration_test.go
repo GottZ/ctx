@@ -172,6 +172,42 @@ func wlKeysetRange(plan string) bool {
 	return walk(doc[0].Plan)
 }
 
+// wlRowVisits is how often a batch comes to the page of a row it deletes: the
+// index scan reads the row, its lock reads it again, and where the page is
+// all-visible the lock reads the visibility map too; the delete finds the row
+// by its ctid, deletes it, and reads it for RETURNING. Beside that a batch
+// reads its range of the index, and the delete the visibility map once per page
+// of the table: no more than the two have pages.
+const wlRowVisits = 6
+
+// wlVacuumed vacuums and analyzes the write log until every page of it is
+// all-visible, and returns with maintenance held off (testdb.HoldMaintenance)
+// until release runs. A VACUUM leaves a page unmarked while a snapshot older
+// than one of its rows is open in the database, and an ANALYZE of any table,
+// autovacuum's included, holds one while it runs. The first batch after such a
+// VACUUM reads a buffer less per row than after one that marked every page, a
+// difference no batch makes. INDEX_CLEANUP is on because a VACUUM that finds
+// dead entries on a few pages only leaves them there by itself, and those pages
+// unmarked, however often it runs.
+func wlVacuumed(t *testing.T, pool *pgxpool.Pool) (release func()) {
+	t.Helper()
+	ctx := testdb.HangGuard(t)
+	unmarked := 0
+	for {
+		if _, err := pool.Exec(ctx, `VACUUM (ANALYZE, INDEX_CLEANUP ON) context_write_log`); err != nil {
+			t.Fatalf("vacuum, with %d pages not all-visible after the one before: %v", unmarked, err)
+		}
+		release = testdb.HoldMaintenance(t, pool)
+		if err := pool.QueryRow(ctx, `SELECT relpages - relallvisible FROM pg_class WHERE oid = 'context_write_log'::regclass`).Scan(&unmarked); err != nil {
+			t.Fatal(err)
+		}
+		if unmarked == 0 {
+			return release
+		}
+		release()
+	}
+}
+
 // TestEvictWriteLogBatchCostIndependentOfTableSize: a batch reads the same
 // buffers beside 10 000 and beside 100 000 rows inside the horizon, and the
 // third batch of a run (after two batches whose dead index entries are still
@@ -182,6 +218,13 @@ func wlKeysetRange(plan string) bool {
 // an open snapshot, under which no scan may mark those entries dead — and
 // reads the index as the range from its keyset to the horizon. Custom and
 // generic plan, both random_page_cost values.
+//
+// The first batches compare only when each finds its pages as a VACUUM leaves
+// them (wlVacuumed), and the batches of a run only under one set of
+// statistics: an ANALYZE between two of them turns the third, of the small
+// table at random_page_cost 4, to a sequential scan, which reads less there.
+// Maintenance is held off a run for that (testdb.HoldMaintenance); what it does
+// beside a batch is not part of what the batch reads.
 func TestEvictWriteLogBatchCostIndependentOfTableSize(t *testing.T) {
 	ctx := context.Background()
 	type cell struct{ first, third int64 }
@@ -213,9 +256,7 @@ func TestEvictWriteLogBatchCostIndependentOfTableSize(t *testing.T) {
 					  FROM generate_series(1, $1::int) g`, past); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := pool.Exec(ctx, `VACUUM (ANALYZE) context_write_log`); err != nil {
-					t.Fatal(err)
-				}
+				release := wlVacuumed(t, pool)
 				// A transaction with an older snapshot open beside the run (a
 				// backup, a long report): the entries a batch deletes stay
 				// visible to it, so no later scan may mark them dead, and a
@@ -246,6 +287,10 @@ func TestEvictWriteLogBatchCostIndependentOfTableSize(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				var pages int64
+				if err := pool.QueryRow(ctx, `SELECT (pg_relation_size('context_write_log') + pg_relation_size('idx_write_log_created')) / current_setting('block_size')::int`).Scan(&pages); err != nil {
+					t.Fatal(err)
+				}
 				var costs [3]testdb.PlanCost
 				for i := 0; i < 3; i++ {
 					args := []any{horizon, keys[i], store.WriteLogRetentionBatch}
@@ -258,10 +303,9 @@ func TestEvictWriteLogBatchCostIndependentOfTableSize(t *testing.T) {
 					if got, want := wlCount(t, pool, "created_at < $1", horizon), past-(i+1)*store.WriteLogRetentionBatch; got != want {
 						t.Fatalf("rpc %s %s: %d rows past the horizon after batch %d, want %d", rpc, mode, got, i+1, want)
 					}
-					// About five to six buffers per deleted row (measured
-					// 50 010-60 575 per batch of 10 000): the bound is seven.
-					if bound := int64(7*store.WriteLogRetentionBatch + 500); costs[i].Buffers > bound {
-						t.Errorf("rpc %s %s: batch %d read %d buffers, more than %d", rpc, mode, i+1, costs[i].Buffers, bound)
+					if bound := wlRowVisits*int64(store.WriteLogRetentionBatch) + pages; costs[i].Buffers > bound {
+						t.Errorf("rpc %s %s: batch %d read %d buffers, more than %d: %d per row and the %d pages of the table and the index",
+							rpc, mode, i+1, costs[i].Buffers, bound, wlRowVisits, pages)
 					}
 					// The selection is a range of the index from the keyset to
 					// the horizon: a batch starts where the one before ended,
@@ -277,6 +321,7 @@ func TestEvictWriteLogBatchCostIndependentOfTableSize(t *testing.T) {
 					_ = snap.Rollback(ctx)
 					snap = nil
 				}
+				release()
 				if got := wlCount(t, pool, "created_at < $1", horizon); got != 0 {
 					t.Fatalf("rpc %s %s: %d rows past the horizon left after three batches", rpc, mode, got)
 				}
@@ -289,6 +334,9 @@ func TestEvictWriteLogBatchCostIndependentOfTableSize(t *testing.T) {
 	}
 	small := measure(10000)
 	large := measure(100000)
+	// Two batches in one state differ by the leaf pages their range of the index
+	// starts and ends on and by the pages their rows share; 5 % and 50 is above
+	// that and below one more read of every second row.
 	for k, s := range small {
 		l := large[k]
 		for _, c := range []struct {

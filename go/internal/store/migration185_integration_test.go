@@ -293,11 +293,12 @@ func TestMigration185KeyDeleteUsesTheIndexes(t *testing.T) {
 			stats := m184Lookups(t, rec, lookups)
 			for _, l := range lookups {
 				s := stats[l.table]
-				t.Logf("MEASURE|185 key delete|schema=%d|stats=%s|mode=%s|lookup=%s.%s|n=%d|generic=%d|hits=%d|max_scan=%d|by_primary_key=%d|max_buffers=%d|avg_buffers=%.1f|prune=%s|shapes=%v",
-					schema, st.name, mode, l.table, l.col, s.n, s.generic, s.hits, s.maxScan, byPrimaryKey[l.table], s.maxBuffers, float64(s.sumBuffers)/float64(max(s.n, 1)), took.Round(time.Millisecond), s.shapes)
+				t.Logf("MEASURE|185 key delete|schema=%d|stats=%s|mode=%s|lookup=%s.%s|n=%d|generic=%d|found=%d|index_rows=%d|max_scan=%d|by_primary_key=%d|max_buffers=%d|avg_buffers=%.1f|prune=%s|shapes=%v",
+					schema, st.name, mode, l.table, l.col, s.n, s.generic, s.found, s.indexRows, s.maxScan, byPrimaryKey[l.table], s.maxBuffers, float64(s.sumBuffers)/float64(max(s.n, 1)), took.Round(time.Millisecond), s.shapes)
 				if s.n != m185CellKeys {
 					t.Errorf("%s/%s: auto_explain reported %d lookups on %s.%s, want one per deleted key (%d)", st.name, mode, s.n, l.table, l.col, m185CellKeys)
 				}
+				m184Found(t, st.name+"/"+mode, l, s, m185CellKeys, 0)
 				if len(s.bad) > 0 {
 					t.Errorf("%s/%s: lookups on %s.%s not served by %s, or by a sequential scan: %v", st.name, mode, l.table, l.col, l.index, s.bad)
 				}
