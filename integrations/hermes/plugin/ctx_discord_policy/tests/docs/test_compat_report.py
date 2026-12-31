@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
 import pytest
+
+from docs.test_workflow_scope import _load_yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -177,6 +180,51 @@ def test_an_incomplete_run_never_closes_a_drift_issue(report, tmp_path):
     assert "Not tested in this run: the ref selection" in body
 
 
+SECOND = "tests.second_hermes.test_refused_pictures"
+
+
+def test_what_the_suite_of_the_second_hermes_finds_is_a_category_of_its_own(report, tmp_path, capsys):
+    """It opens an issue as the others do and does not turn the run red; and nothing of it is taken for a finding of the contract suite,
+    nor for a gap in that one."""
+    _junit(tmp_path / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "passed")])
+    _junit(tmp_path / "second-main", [(SECOND, "test_a", "passed"), (SECOND, "test_b[webp, transparent]", "failed"), (SECOND, "test_c", "skipped"),
+                                      ("tests.second_hermes.test_second_hermes", "test_d_comfort", "error")])
+    out = tmp_path / "report.json"
+    assert report.main(["summarize", str(tmp_path), "--expect", "main", "--second", "main", "--out", str(out)]) == 0
+    assert "`main`: 1/1 contract tests passed" in (said := capsys.readouterr().out) and "`main`: 1/4 second-Hermes tests passed" in said
+    rep = json.loads(out.read_text(encoding="utf-8"))
+    assert _findings(rep, "second") == sorted([
+        ("main", f"test:{SECOND}::test_b[webp, transparent]:failed"), ("main", f"test:{SECOND}::test_c:skipped"),
+        ("main", "test:tests.second_hermes.test_second_hermes::test_d_comfort:error")])
+    assert {f["category"] for f in rep["findings"]} == {"second"} and report.untested(rep) == []
+    assert report.main(["verdict", str(out)]) == 0 and "::warning::second main" in capsys.readouterr().out
+    # The same set again says nothing, another one does, and none closes it: also in a run in which a contract job died.
+    issue = {"number": 1, "texts": [report.render_issue("second", rep["findings"], rep, "")]}
+    assert report.plan("second", rep["findings"], None) == "create" and report.plan("second", rep["findings"], issue) is None
+    assert report.plan("second", rep["findings"][:1], issue) == "comment" and report.plan("second", [], issue, complete=False) == "close"
+
+
+@pytest.mark.parametrize("there, key", [("nothing", "no-results"), ("no tests", "no-tests"), ("half a file", "junit")])
+def test_a_job_of_the_second_hermes_without_results_is_a_finding_there(report, tmp_path, there, key):
+    _junit(tmp_path / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "passed")])
+    if there != "nothing":
+        _junit(tmp_path / "second-main", [])
+    if there == "half a file":
+        (tmp_path / "second-main" / "junit.xml").write_text("<testsuites>", encoding="utf-8")
+    rep = report.summarize(tmp_path, ["main"], second=["main"])
+    assert _findings(rep, "second") == [("main", key)] and len(rep["findings"]) == 1
+
+
+@pytest.mark.parametrize("second, asked", [([], 3), (["main"], 4)])
+def test_an_issue_of_the_second_hermes_is_left_alone_where_its_suite_was_not_to_run(report, tmp_path, monkeypatch, second, asked):
+    _junit(tmp_path / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "passed")])
+    path, titles = tmp_path / "report.json", []
+    path.write_text(json.dumps(report.summarize(tmp_path, ["main"], second=second)), encoding="utf-8")
+    monkeypatch.setattr(report, "_gh", lambda *args: titles.append(args[args.index("--title") + 1] if "--title" in args else "") or "[]")
+    assert report.main(["issues", str(path), "--repo", "o/r"]) == 0
+    assert [title for title in titles if title] == ["Upstream drift: second Hermes"] * len(second) and titles.count("") == asked
+
+
 def test_text_from_upstream_runs_is_neutralised(report):
     hostile = "ping @everyone and @maintainer ```\n# Heading\n<img src=x> [link](https://x) #12"
     text = report.neutral(hostile)
@@ -232,12 +280,28 @@ def test_workflow_wires_the_report(report):
     # artifact (the other jobs died before pytest) download-artifact would otherwise unpack it flat.
     assert "name: compat-${{ matrix.ref }}-${{ matrix.part }}\n" in text
     assert "path: out/" in text and "merge-multiple: true" in text
-    assert "--parts tests/contract/parts.json\n" in text       # a part whose job died is a finding
+    assert "--parts tests/contract/parts.json --second main\n" in text        # a part whose job died is a finding
     assert "concurrency:" in text and "REFS_RESULT: ${{ needs.refs.result }}" in text
     assert text.count("issues: write") == 1
     assert '--label ctx_discord_policy --title-prefix "ctx_discord_policy: "' in text
     for step in ("summarize", "issues", "verdict"):
         assert f"ci/compat_report.py {step}" in text
+
+
+def test_the_daily_run_has_the_suite_of_the_second_hermes_at_main(report):
+    """All of it; what it says is in the file the report reads, and neither a red test nor one without an end makes the job red."""
+    jobs = _load_yaml(_workflow().read_text(encoding="utf-8"))["jobs"]
+    job = jobs["second-hermes"]
+    assert "second-hermes" in jobs["report"]["needs"] and "strategy" not in job and "if" not in job
+    steps = {step["name"]: step for step in job["steps"] if "name" in step}
+    checkout, tests = steps["Check out Hermes at main"], steps["The broker with a real second Hermes"]
+    assert checkout["env"]["HERMES_REF"] == "main" and tests["env"]["DSP_CONTRACT_REQUIRED"] == "1" and "if" not in tests
+    assert checkout["run"] == next(step["run"] for step in jobs["contract"]["steps"] if "Check out Hermes" in step.get("name", ""))
+    assert tests["env"]["SECOND_OUT"].endswith("/out/second-main") and '--junitxml="$SECOND_OUT/junit.xml"' in tests["run"]
+    assert " -m pytest -q -rfEs --durations=20 tests/second_hermes " in tests["run"] and "|| rc=$?" in tests["run"]
+    seconds = int(re.search(r"^timeout (\d+) ", tests["run"], re.MULTILINE)[1])
+    assert seconds < job["timeout-minutes"] * 60
+    assert steps["Upload results"]["if"] == "${{ always() }}" and steps["Upload results"]["with"]["path"] == "out/"
 
 
 def _forge_setup(report):

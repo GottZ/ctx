@@ -1,7 +1,7 @@
 # ctx_discord_policy (hermes-agent plugin) — daily compatibility run against Hermes upstream main and the
 # last three published releases: the whole contract suite per ref, a job for each part of it
 # (tests/contract/parts.json; JUnit results and the end-to-end status matrices as artifacts), one summary, and an
-# issue per finding category (security, comfort, infrastructure)
+# issue per finding category (security, comfort, infrastructure, and what the suite of the optional second Hermes finds at main)
 # that is only updated when its findings change. The issues carry the label ctx_discord_policy and a title
 # prefix, so they stand apart from the rest of the ctx repository; the label has to exist (gh refuses to
 # create an issue with an unknown label, and the run then turns red at the issues step). Security or
@@ -78,7 +78,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HERMES_AGENT_REPO: NousResearch/hermes-agent
           HERMES_REF: ${{ matrix.ref }}
-        run: |
+        run: &checkout-hermes |
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
           GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           export GIT_CONFIG_VALUE_0
@@ -134,9 +134,60 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
+  # The optional second Hermes for members' turns (off by default), against upstream main alone: what fails there is a category of its
+  # own, which has an issue and does not turn the run red.
+  second-hermes:
+    name: ctx_discord_policy · second hermes@main
+    runs-on: ubuntu-latest
+    # The suite below has 2550 seconds: three runs of it at main took 2179 to 2197 on a machine slower than this runner, and here the longest
+    # of twelve runs took 1.16 times as long as the shortest. The checkout may take 560 (three tries), and the rest took 38 at the most.
+    timeout-minutes: 53
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out Hermes at main
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERMES_AGENT_REPO: NousResearch/hermes-agent
+          HERMES_REF: main
+        run: *checkout-hermes
+
+      - name: Hermes environment (locked dependencies + discord extra)
+        working-directory: hermes-agent
+        run: |
+          uv sync --frozen --no-install-project --extra discord
+          uv pip install --python .venv/bin/python pytest==9.1.1 pytest-asyncio==1.4.0
+
+      # The junit.xml alone says what failed: a red step here would turn the run red.
+      - name: The broker with a real second Hermes
+        env:
+          HERMES_SRC: ${{ github.workspace }}/hermes-agent
+          DSP_CONTRACT_REQUIRED: "1"
+          SECOND_OUT: ${{ github.workspace }}/out/second-main
+        run: |
+          mkdir -p "$SECOND_OUT"
+          rc=0
+          timeout 2550 "$HERMES_SRC/.venv/bin/python" -m pytest -q -rfEs --durations=20 tests/second_hermes \
+            --junitxml="$SECOND_OUT/junit.xml" --basetemp="$RUNNER_TEMP/pytest-second" || rc=$?
+          [ "$rc" = 0 ] || echo "::warning::tests/second_hermes ended with $rc"
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: second-main
+          path: out/
+          retention-days: 30
+          if-no-files-found: warn
+
   report:
     name: ctx_discord_policy · report
-    needs: [refs, contract]
+    needs: [refs, contract, second-hermes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -162,7 +213,7 @@ jobs:
         run: |
           python3 ci/compat_report.py summarize "$GITHUB_WORKSPACE/artifacts" --expect "$EXPECT" \
             --refs-result "$REFS_RESULT" --out "$RUNNER_TEMP/report.json" --summary "$RUNNER_TEMP/summary.md" \
-            --parts tests/contract/parts.json
+            --parts tests/contract/parts.json --second main
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Issues (opened, updated on change, closed when resolved)
