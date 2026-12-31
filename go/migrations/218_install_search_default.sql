@@ -24,7 +24,8 @@
 -- for those of every other (store.freshInstallSetting). What the tables hold
 -- does not count. An installation without a single block has a history, and so
 -- has a restored dump. The cases, and those of a first boot that stops halfway
--- or runs beside a second one, are those of migration 192 (its header).
+-- or runs beside a second one, are those of migration 192 (its header), except
+-- for a dump restored over a new installation: see below.
 --
 -- Restored over a database this release installed, a dump of an earlier release
 -- counts as an upgrade only if its rows replace those of _migrations
@@ -36,12 +37,12 @@
 --
 -- Cost and locks. ACCESS EXCLUSIVE on context_install, a table of one row that
 -- only a booting ctxd and a dump read. Beside a running pg_dump the file gives
--- up after 3 s; the next start applies it.
+-- up after 3 s; the next start after the dump has ended applies it.
 --
 -- Idempotent: ADD COLUMN IF NOT EXISTS; the UPDATE leaves the one row.
 --
--- Way back: docs/operations.md, "Migration 218". An older binary ignores the
--- column.
+-- Way back: docs/operations.md, "Migration 218". An older binary does not read
+-- the column; in contract.mode enforce it does not start beside it.
 -- =============================================================================
 
 SET LOCAL lock_timeout = '3s';
