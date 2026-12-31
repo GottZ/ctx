@@ -363,8 +363,8 @@ ends with one line `gates: stufe=… pakete=N gates=[…] ausgelassen=[… with 
 the exit code is the first red tier (1 quick, 2 wave, 3 full; 4/5 for `mutant`; 6
 when an integration package found no room on the host, see below),
 and a red tier stops the run unless `--keep-going`. A step whose tool is missing
-is red: without `deadcode`, `uv` (the Python half), `shellcheck` (`selfcheck`) or
-`bun` its console line (for `deadcode` only while `CI` is unset) ends with `… not on PATH`. A missing tool of the selection
+is red: without `deadcode`, `uv` (the Python half), `shellcheck` (`selfcheck`),
+`seq` (`streamheap`) or `bun` its console line (for `deadcode` only while `CI` is unset) ends with `… not on PATH`. A missing tool of the selection
 itself (`awk`, `sort`, …) ends the run with 64 before any step. Logs go to
 `${CTX_GATES_LOG:-$TMPDIR/gates}`. The local `-race` and integration runs use a
 60 m timeout (a loaded dev host); CI's unit job allows 12 m per test binary (18 m at night), and

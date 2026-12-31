@@ -371,7 +371,7 @@ same "no bun: red, and said" "$r $out" "1 bun not on PATH"
 
 echo "== a tool that is missing: the step is red and names it, and nothing is selected without the tools of the selection"
 mkdir -p "$T/tools" "$T/fakes" "$T/fakerepo" "$T/fakego"
-for t in bash $SELECT_TOOLS; do ln -s "$(command -v "$t")" "$T/tools/$t"; done # no deadcode, uv, shellcheck
+for t in bash $SELECT_TOOLS; do ln -s "$(command -v "$t")" "$T/tools/$t"; done # no deadcode, uv, shellcheck, seq
 printf '#!/usr/bin/env bash\necho "deadcode.sh ran $*"\n' > "$T/fakerepo/deadcode.sh"
 for t in deadcode uv shellcheck; do printf '#!/usr/bin/env bash\n' > "$T/fakes/$t"; chmod +x "$T/fakes/$t"; done
 for m in "" testonly; do
@@ -393,9 +393,16 @@ out=$(GO_DIR="$T/fakego" PATH="$T/tools" step_self 2>&1); r=$?
 same "the self-check without shellcheck: red, no self-test" "$r $out" "1 shellcheck not on PATH"
 out=$(GO_DIR="$T/fakego" PATH="$T/fakes:$T/tools" step_self 2>&1); r=$?
 same "the self-check with shellcheck: the self-test's result" "$r $out" "0 self-test ran"
+RUN_DIR="$T/streamheap"; mkdir -p "$RUN_DIR/bin" "$T/fakego/internal/oai"
+printf '#!/usr/bin/env bash\necho "--- PASS: TestStream"\n' > "$RUN_DIR/bin/oai.test"; chmod +x "$RUN_DIR/bin/oai.test"
+build_bin() { :; } # the test binary above is already there
+out=$(GO_DIR="$T/fakego" PATH="$T/tools" step_streamheap final 2>&1); r=$?
+same "the stream heap gates without seq: red, no run" "$r $out" "1 seq not on PATH"
+out=$(GO_DIR="$T/fakego" step_streamheap final 2>&1); r=$?
+same "the stream heap gates with seq: three runs in the long form" "$r $(grep -c '^stream heap run [123]: rc=0 pass=1 ' <<<"$out")" "0 3"
 out=$(PATH="$T/tools" select_tools 2>&1); r=$?
 same "every tool of the selection is there: silent" "$r $out" "0 "
-for t in awk sort xargs; do
+for t in awk cat mv sort xargs; do
   rm "$T/tools/$t"; out=$(PATH="$T/tools" bash "$GATES" quick 2>&1); r=$?
   same "no $t: usage error 64 before anything is selected" "$r $out" "64 gates: not on PATH: $t"
   ln -s "$(command -v "$t")" "$T/tools/$t"
