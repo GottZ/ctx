@@ -324,7 +324,7 @@ Lightweight search without an LLM call. Read-only.
 `types` takes every type of the key's registry, including the types that `query` never
 ranks (`checkpoint`, `system-meta`): the tool returns their blocks without a type filter,
 so naming one narrows the answer to them. With the server's settings key
-`search.leave_out_never_ranked` on (default off), a search with a `query` and without
+`search.leave_out_never_ranked` on (the default of a new installation), a search with a `query` and without
 `types` leaves out every type `query` never ranks (`checkpoint`, `system-meta` and the
 derived layers `insight` and `catalog` on a stock registry); naming the type is then the
 only way to find such blocks by text. The answer of such a search says so in its text,
