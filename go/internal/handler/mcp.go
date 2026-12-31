@@ -166,7 +166,8 @@ type queryInput struct {
 	IncludeContent bool  `json:"include_content,omitempty" jsonschema:"with synthesize false: attach each source's content (up to 1500 characters by default, settings key query.max_source_runes; a cut one carries truncated true, get the id for the full text); an error otherwise"`
 	// Sensitivity raises the level the question is handled at and never lowers
 	// it (questionRaise), unlike /api/query's field of the same name, which
-	// replaces the default in either direction. Empty is no level, as there.
+	// replaces the tenant's default in either direction (questionLevel). Empty
+	// is no level, as there.
 	Sensitivity string `json:"sensitivity,omitempty" jsonschema:"raise the sensitivity the question is handled at: credentials|personal|internal|public; only backends trusted with that level receive it. ctx works out a level itself (settings default, credentials found in the text); a lower value here changes nothing"`
 }
 

@@ -201,7 +201,7 @@ that names no type, `--all-types` included.
   `tool-evidence`, `tool-overview`); excluded types are also dropped client-side for
   older servers. Checkpoints stay browseable: `ctx_search` with `types: ["checkpoint"]` or
   `hermes ctx_checkpoint search --type checkpoint`. `types_exclude: []` finds them only while
-  the ctx server has `search.leave_out_never_ranked` off (its default): with it on, a text
+  the ctx server has `search.leave_out_never_ranked` off (new installations have it on): with it on, a text
   search that names no type leaves checkpoints out.
 - The search for the head of a chain goes by its exact title (`exact_title`, 0.21.4, GottZ/ctx#343): it sends ctx's
   field `title` (5.103.85 on), over both transports. An older ctx gets the title as text, within the same

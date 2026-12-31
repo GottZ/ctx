@@ -352,14 +352,13 @@ def test_a_folder_in_a_store_that_is_a_link_belongs_to_it(inner, lay):
         (".ssh/x", ""),
         (".ssh/x", ".."),
         (".ssh/x", "gone"),
-        (".aws", "/"),
         (".config/x", "notes"),
         (".codex/skills/x", "notes"),
         (".hermes/profiles/work/home/x", "notes"),
     ],
 )
 def test_a_link_that_leads_to_no_part_of_a_store_holds_nothing(link, target, lay):
-    """★ To the home, above it, to nothing; a store that leads to the root; a link in no store of the plugin's own list
+    """★ To the home, above it, to nothing; a link in no store of the plugin's own list
     (a folder in ``~/.codex`` that leads to a project says nothing about that project)."""
     file = _write(lay.home / "notes" / "a.txt")
     os.symlink(lay.home / "notes", lay.home / "again")

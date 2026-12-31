@@ -90,7 +90,20 @@ from .model import (
     SessionRef,
 )
 from .ops import JobLock, OpRunner, object_closure
-from .policy import PolicyConfig, SourceCheckCache
+from .policy import PolicyConfig, SourceCheckCache, telling
+
+
+def _at_the_folders(job: JobContext, report: Callable[[Progress], None], step: str) -> Callable[[int], None]:
+    """Says why a step takes long: the credential folders are read to their end (``policy.telling``). A cancel ends
+    that."""
+
+    def tell(folders: int) -> None:
+        if job.cancelled():
+            raise Cancelled("cancelled")
+        report(Progress(step=step, message=f"looking for links in the credential folders, {folders} so far"))
+
+    return tell
+
 
 LOCK_WAIT_S = 20
 """Longest a ``lock`` call waits for a running turn's lease (route ``source/lock`` stays below the request timeout,
@@ -469,6 +482,10 @@ class LocalSource:
 
     def start_plan(self, job: JobContext, target_facts: EnvFacts, session_ref: SessionRef) -> OpStatus:
         def fn(report) -> dict:
+            with telling(_at_the_folders(job, report, "planning")):
+                return plan_it()
+
+        def plan_it() -> dict:
             p = self.ports
             db = self.db_factory()
             info = self._describe(db, job, session_ref)
@@ -719,7 +736,8 @@ class LocalSource:
         states = self._git_states(final_plan)
 
         def fn(report) -> dict:
-            return self._pack(job, final_plan, report)
+            with telling(_at_the_folders(job, report, "packing")):
+                return self._pack(job, final_plan, report)
 
         return self._start(job, "pack", _digest(plan_id, states), fn, exclusive=True)
 

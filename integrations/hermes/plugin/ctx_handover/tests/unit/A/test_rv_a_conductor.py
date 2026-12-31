@@ -7,6 +7,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +15,7 @@ from ctx_handover.engine import plan as planning
 from ctx_handover.engine.conductor import Conductor, PollPolicy
 from ctx_handover.engine.contracts import JobContext
 from ctx_handover.engine.errors import ListenerMissing, PeerUnreachable
-from ctx_handover.engine.model import FinalPlan, Include, Mode, Role
+from ctx_handover.engine.model import FinalPlan, Include, Mode, OpState, OpStatus, Progress, Role
 from ctx_handover.tests.fakes.apis_fake import make_item
 from ctx_handover.tests.unit.A.harness import FAST, Harness
 
@@ -266,3 +267,20 @@ def test_rv_a_import_does_not_ask_repos_left_again(tmp_path, clock, monkeypatch)
     c = h.conductor(confirm=confirm)
     final = c.run_until_negotiated()
     assert final is not None and asked == []
+
+
+def test_what_a_long_step_says_is_shown_while_it_runs():
+    """★ A step of the other side that has something to say about the wait is passed on; a bare count is not."""
+    said = [Progress(step="planning", message="looking, 7 so far"), Progress(step="packing", items_done=1), None]
+    left = [OpStatus("o", OpState.RUNNING, progress=p) for p in said] + [OpStatus("o", OpState.DONE, result={"a": 1})]
+    shown: list[Progress] = []
+    conductor = SimpleNamespace(
+        poll=SimpleNamespace(op_first_s=0, op_max_s=0),
+        job=None,
+        _sleep=lambda _s: None,
+        _check_cancel=lambda: None,
+        _report=shown.append,
+    )
+    api = SimpleNamespace(op_status=lambda _job, _op: left.pop(0))
+    assert Conductor._await(conductor, api, OpStatus("o", OpState.RUNNING)) == {"a": 1}
+    assert shown == said[:1]

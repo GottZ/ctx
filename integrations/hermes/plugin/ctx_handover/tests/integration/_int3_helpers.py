@@ -362,9 +362,12 @@ def child_env(home: Home) -> dict[str, str]:
 class ParkedPush:
     """A push conductor in its own process that parks (sleeps, holding the only upload slot) once the listener
     acknowledged at least ``min_blocks`` blocks. ``sent`` = block ids acknowledged before the park, ``announced`` =
-    block ids of every manifest the conductor put on the target (the job's need-set as far as it got)."""
+    block ids of every manifest the conductor put on the target (the job's need-set as far as it got). With ``look`` it
+    is the command of the user, and parks in that look at the credential places instead (the first is the plan's)."""
 
-    def __init__(self, home: Home, sid: str, peer_name: str, options: dict, *, min_blocks: int = 4) -> None:
+    def __init__(
+        self, home: Home, sid: str, peer_name: str, options: dict, *, min_blocks: int = 4, look: int | None = None
+    ) -> None:
         self.dir = home.root / "parked-push"
         self.dir.mkdir(parents=True, exist_ok=True)
         cfg = {
@@ -372,6 +375,7 @@ class ParkedPush:
             "peer_name": peer_name,
             "options": options,
             "min_blocks": min_blocks,
+            "look": look,
             "sent_log": str(self.dir / "sent.log"),
             "announced_log": str(self.dir / "announced.log"),
         }
@@ -379,7 +383,13 @@ class ParkedPush:
         path.write_text(json.dumps(cfg), encoding="utf-8")
         self._err = (self.dir / "child.log").open("ab")
         self.proc = subprocess.Popen(  # noqa: S603 - fixed argv: this interpreter and a module of the test tree
-            [sys.executable, "-m", "ctx_handover.tests.integration._int3_helpers", "push-until-batch", str(path)],
+            [
+                sys.executable,
+                "-m",
+                "ctx_handover.tests.integration._int3_helpers",
+                "push-until-batch" if look is None else "push-until-look",
+                str(path),
+            ],
             stdout=subprocess.PIPE,
             stderr=self._err,
             env=child_env(home),
@@ -470,9 +480,37 @@ def _push_until_batch(cfg_path: str) -> int:
     return runner.run_foreground(job_id)
 
 
+def _push_until_look(cfg_path: str) -> int:
+    """``hermes handover to``, with credential folders that take for ever from the look ``cfg["look"]`` on."""
+    from ctx_handover.engine import commands, policy
+    from ctx_handover.tests.fakes.hostcompat_fake import FakeCtx
+
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    look, looks = policy._credential_identities, []
+
+    def for_ever(*args):
+        looks.append(1)
+        if len(looks) < int(cfg["look"]):
+            return look(*args)
+        print("PARKED", flush=True)
+        for folders in range(10**9):
+            if tell := policy._TELL.get():
+                tell(folders)
+            time.sleep(0.05)
+        return look(*args)
+
+    policy._credential_identities = for_ever
+    raw = f"to {cfg['peer_name']} --session {cfg['session_id']} --yes"
+    call = commands.Call(platform="cli", session_id=None, session_key=None, asker=None, cli=True)
+    commands.Plugin(FakeCtx()).run(raw, call)
+    return int(call.exit_code or 0)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "push-until-batch":
         return _push_until_batch(argv[1])
+    if len(argv) == 2 and argv[0] == "push-until-look":
+        return _push_until_look(argv[1])
     print(f"usage: {Path(__file__).name} push-until-batch <cfg.json>", file=sys.stderr)
     return 2
 

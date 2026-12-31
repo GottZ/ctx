@@ -23,9 +23,17 @@
 #       the part>/{ran,listed,attempt}.txt) and the parts together ran every
 #       listed test exactly once
 #   bash .github/scripts/test-parts.sh budget <shard or part> <-timeout> <go-test.log>
-#       says how much of its -timeout each package took; an annotation when it
-#       was more than half, with the tests that are slower than recorded. With
-#       OVER_BUDGET=error it fails then (the nightly run, ci.yml)
+#       says how much of its -timeout each package took, and how fast the runner
+#       was against the record. An annotation when a package has grown past half
+#       of it, measured without the speed of the runner, with the tests that are
+#       slower than recorded; another one when this run came near the -timeout.
+#       With OVER_BUDGET=error it fails then (the nightly run, ci.yml)
+#   bash .github/scripts/test-parts.sh took <-timeout> <go-test.log>
+#       the seconds of the longest package of a log and its budget
+#   bash .github/scripts/test-parts.sh together <dir>
+#       the same for a shard as a whole, from the took.txt of its parts: an
+#       annotation when they took more than half of their budgets together, and
+#       with OVER_BUDGET=error it fails then
 #   bash .github/scripts/test-parts.sh record <dir>...
 #       writes test-parts.seconds from runs of ci.yml, one directory per run
 #       with the artifacts integration-tests-* somewhere below it
@@ -52,7 +60,9 @@ set -euo pipefail
 # compared with the list (complete).
 declare -A PARTS=(
   [handler]=3
-  [store]=4
+  # Five since 2026-12-31: with the record written anew, four parts are about
+  # 300 s each, and 1.5 times that is past half of the 15m.
+  [store]=5
   [guard]=2
   [events]=2
   [oai]=2
@@ -168,41 +178,113 @@ cmd_complete() {
   echo "ok: the $n parts of $shard ran every test of the shard exactly once"
 }
 
-# Half of the budget is where to act: the same tests take up to 1.5 times as
-# long from one runner to the next (handler-1 in 111 runs of 2026-12-24: 272 to
-# 405 s), so a part past half on one is at three quarters on another. go test
-# prints a package's seconds when it ran into its -timeout too, and so do the
-# tests that ended before that; the ones still running are in its panic.
+# speed prints how many times its recorded seconds a test took on this runner,
+# the median over the tests with a row, and the number of those tests. A test
+# without a row says nothing about the runner, and the median does not follow
+# one that grew. Under three tests it is no measure, and the factor is 0: the
+# median of two follows either of them. (27 runs, 2026-12-25 to 31: a factor
+# from two tests is off by 8 % on average, from three by 6 %, and seconds taken
+# as they are by 10 %.)
+speed() { # <shard>, the seconds of the tests on stdin
+  awk -v shard="$1" '
+      from == "record" { if ($1 == shard && $3 > 0) seconds[$2] = $3; next }
+      $1 in seconds && $2 > 0 { print $2 / seconds[$1] }' from=record "$RECORD" from=log - | LC_ALL=C sort -g |
+    awk '{ v[NR] = $1 } END { print NR < 3 ? 0 : (v[int((NR + 1) / 2)] + v[int((NR + 2) / 2)]) / 2, NR }'
+}
+
+# packages_of prints "<seconds> <package>", the longest first. go test prints a
+# package's seconds when it ran into its -timeout too, and so do the tests that
+# ended before that; the ones still running are in its panic.
+packages_of() { # <go-test.log>
+  awk '($1 == "ok" || $1 == "FAIL") && $3 ~ /^[0-9.]+s$/ { print substr($3, 1, length($3) - 1), $2 }' "$1" | LC_ALL=C sort -k1,1gr -k2,2
+}
+
+budget_seconds() { # <-timeout>
+  [[ "$1" =~ ^[1-9][0-9]*m$ ]] || fail "budget $1: want whole minutes, 15m"
+  echo $((${1%m} * 60))
+}
+
+# Two questions, and the title of an annotation says which one it answers.
+#
+# Has the package grown? Past half of the budget is where to act, and its
+# seconds count without the speed of the runner: a part of store takes 0.69 to
+# 1.65 times its recorded seconds, by the runner alone. In the night of
+# 2026-12-31 that took store-3 past half, 454 s at 1.34 times the record.
+#
+# Did this run come near the -timeout? Its seconds count as they are, and the
+# runners say what near is: a package that takes budget / S on a usual runner
+# runs into the -timeout on the slowest runner measured so far, which is S times as slow (the largest row `Slowest`, which cmd_record
+# writes).
 cmd_budget() {
-  local name=${1:?shard or part} budget=${2:?-timeout} log=${3:?go test log} level=${OVER_BUDGET:-warning} packages over slower line
-  [[ "$budget" =~ ^[1-9][0-9]*m$ ]] || fail "budget $budget: want whole minutes, 15m"
-  budget=$((${budget%m} * 60))
+  local name=${1:?shard or part} budget log=${3:?go test log} level=${OVER_BUDGET:-warning} shard=${1%-[0-9]*} packages factor tests slowest slower
+  budget=$(budget_seconds "${2:?-timeout}")
   [ -f "$log" ] || { echo "$name: no test ran"; return 0; } # the step before is red
-  packages=$(awk -v budget="$budget" '($1 == "ok" || $1 == "FAIL") && $3 ~ /^[0-9.]+s$/ {
-    s = substr($3, 1, length($3) - 1)
-    printf "%.1f %s took %.0f s of the %d s of go test -timeout (%.0f %%)\n", 100 * s / budget, $2, s, budget, 100 * s / budget }' "$log" | LC_ALL=C sort -k1,1gr)
-  [ -n "$packages" ] || packages="0 no package ran to an end"
-  echo "$name: $(head -n 1 <<<"${packages#* }")"
-  over=$(awk '$1 > 50 { sub(/^[^ ]* /, ""); print }' <<<"$packages")
-  [ -n "$over" ] || return 0
-  slower=$(cmd_seconds "$log" | awk -v shard="${name%-[0-9]*}" '
+  packages=$(packages_of "$log")
+  [ -n "$packages" ] || { echo "$name: no package ran to an end"; return 0; }
+  read -r factor tests < <(cmd_seconds "$log" | speed "$shard")
+  slowest=$(awk '$2 == "Slowest" && $3 > s { s = $3 } END { print s + 0 }' "$RECORD")
+  slower=$(cmd_seconds "$log" | awk -v shard="$shard" -v factor="$factor" '
       from == "record" { if ($1 == shard) seconds[$2] = $3; next }
       !("*" in seconds) { next } # a shard without a record
-      { known = $1 in seconds; was = known ? seconds[$1] : seconds["*"]
-        if ($2 > was) printf "%.2f %s %.0f s (%s)\n", $2 - was, $1, $2, known ? sprintf("%.0f s recorded", was) : "not recorded" }' from=record "$RECORD" from=log - |
+      { known = $1 in seconds; more = (factor > 0 ? $2 / factor : $2) - (known ? seconds[$1] : seconds["*"])
+        if (more > 0) printf "%.2f %s %.0f s (%s)\n", more, $1, $2, known ? sprintf("%.0f s recorded", seconds[$1]) : "not recorded" }' from=record "$RECORD" from=log - |
     LC_ALL=C sort -k1,1gr | awk 'NR <= 5 { sub(/^[^ ]* /, ""); printf "%s%s", sep, $0; sep = ", " }')
-  while read -r line; do
-    echo "::$level title=$name is past half of its time budget::$line.${slower:+ Slower than recorded: $slower.} What to do: docs/development.md, A package in parts"
-  done <<<"$over"
-  [ "$level" != error ]
+  awk -v name="$name" -v budget="$budget" -v level="$level" -v factor="$factor" -v tests="$tests" -v slowest="$slowest" -v slower="${slower:+ Slower than recorded: $slower.}" '
+    BEGIN { todo = "What to do: docs/development.md, A package in parts" }
+    { took = sprintf("%s took %.0f s of the %d s of go test -timeout (%.0f %%)", $2, $1, budget, 100 * $1 / budget)
+      own = factor > 0 ? $1 / factor : $1
+      without = factor > 0 ? sprintf(", %.0f s without the speed of the runner", own) : "" }
+    NR == 1 {
+      print name ": " took without
+      if (factor > 0) printf "%s: a test took %.2f times its recorded seconds on this runner (the median of %d tests)\n", name, factor, tests
+      else print name ": too few tests with recorded seconds (" tests ") to know the speed of this runner, the seconds count as they are"
+    }
+    own > budget / 2 { red = 1; print "::" level " title=" name " is past half of its time budget::" took without "." slower " " todo }
+    slowest > 0 && $1 > budget / slowest {
+      red = 1
+      printf "::%s title=%s is near its time limit::%s. The slowest runner measured takes %.2f times the recorded seconds, so what takes %.0f s on a usual one runs into the limit there. %s\n", level, name, took, slowest, budget / slowest, todo
+    }
+    END { exit (red && level == "error") }' <<<"$packages"
+}
+
+cmd_took() {
+  local budget
+  budget=$(budget_seconds "${1:?-timeout}")
+  packages_of "${2:?go test log}" | awk -v budget="$budget" 'NR == 1 { print $1, budget }'
+}
+
+# What one part cannot tell: tests that all got slower by the same factor look
+# like a slow runner there. The parts have a runner each, so one slow runner is
+# one slow part, and past half of the budgets together the shard has grown.
+cmd_together() {
+  local dir=${1:?directory} level=${OVER_BUDGET:-warning} shard n took red=0
+  [ -d "$dir" ] || { echo "no part left its time"; return 0; } # the step before is red
+  while read -r shard n; do
+    took=$(find "$dir" -path "*/integration-tests-$shard-[0-9]*/took.txt" -exec cat {} +)
+    [ -n "$took" ] || continue
+    awk -v shard="$shard" -v n="$n" -v level="$level" '
+      { s += $1; budget += $2 }
+      END {
+        if (NR != n) { print shard ": the time of " NR " of its " n " parts, nothing to say of them together"; exit }
+        took = sprintf("its %d parts took %.0f s of the %d s they have together (%.0f %%)", n, s, budget, 100 * s / budget)
+        print shard ": " took
+        if (s <= budget / 2) exit
+        print "::" level " title=" shard " is past half of its time budget in all its parts::" took ". What to do: docs/development.md, A package in parts"
+        exit (level == "error")
+      }' <<<"$took" || red=1
+  done < <(cmd_parts)
+  return "$red"
 }
 
 # A run counts for a shard when the seconds of its parts cover every listed
 # test, in however many parts it ran; a shard without such a run keeps its
 # rows. Per test the median of the runs. The tests slower than the average of
-# the shard get a row, the others share the row `*`, their average.
+# the shard get a row, the others share the row `*`, their average. The row
+# `Slowest` is the slowest runner of these runs, as `budget` measures it: the
+# largest factor of their parts (no test has a name like that). A larger one that
+# is there stays: these runs may all have had faster runners.
 cmd_record() {
-  local shard run d tmp runs
+  local shard run d tmp runs factor slowest
   [ $# -gt 0 ] || fail "record: no directory"
   tmp=$(mktemp -d)
   # shellcheck disable=SC2064
@@ -210,6 +292,7 @@ cmd_record() {
   sed -n '/^#/p' "$RECORD" >"$tmp/new"
   for shard in $(printf '%s\n' "${!PARTS[@]}" | LC_ALL=C sort); do
     : >"$tmp/all"
+    : >"$tmp/dirs"
     runs=0
     for run in "$@"; do
       : >"$tmp/run"
@@ -224,6 +307,7 @@ cmd_record() {
         continue
       fi
       cat "$tmp/run" >>"$tmp/all"
+      find "$run" -path "*/integration-tests-$shard-[0-9]*/seconds.txt" >>"$tmp/dirs"
       runs=$((runs + 1))
     done
     if [ "$runs" = 0 ]; then
@@ -244,7 +328,14 @@ cmd_record() {
         printf "%s * %.3f\n", shard, rest / others
       }' | LC_ALL=C sort >"$tmp/shard"
     cat "$tmp/shard" >>"$tmp/new"
-    echo "$shard: $runs run(s), $(($(wc -l <"$tmp/shard") - 1)) tests with a row" >&2
+    slowest=$(awk -v shard="$shard" '$1 == shard && $2 == "Slowest" { print $3 }' "$RECORD")
+    slowest=${slowest:-0}
+    while read -r d; do
+      factor=$(RECORD="$tmp/shard" speed "$shard" <"$d")
+      slowest=$(awk -v a="$slowest" -v b="${factor% *}" 'BEGIN { print (a > b ? a : b) }')
+    done <"$tmp/dirs"
+    [ "$slowest" = 0 ] || printf '%s Slowest %.2f\n' "$shard" "$slowest" >>"$tmp/new"
+    echo "$shard: $runs run(s), $(($(wc -l <"$tmp/shard") - 1)) tests with a row, slowest runner $slowest" >&2
   done
   cat "$tmp/new" >"$RECORD"
 }
@@ -257,9 +348,11 @@ case "${1:-}" in
   listed) cmd_listed "${2:-}" ;;
   complete) cmd_complete "${2:-}" "${3:-}" ;;
   budget) cmd_budget "${2:-}" "${3:-}" "${4:-}" ;;
+  took) cmd_took "${2:-}" "${3:-}" ;;
+  together) cmd_together "${2:-}" ;;
   record) cmd_record "${@:2}" ;;
   *)
-    echo "usage: $0 parts | flags <part> <list.log> | ran <go-test.log> | seconds <go-test.log> | listed <list.log> | complete <shard> <dir> | budget <shard or part> <-timeout> <go-test.log> | record <dir>..." >&2
+    echo "usage: $0 parts | flags <part> <list.log> | ran <go-test.log> | seconds <go-test.log> | listed <list.log> | complete <shard> <dir> | budget <shard or part> <-timeout> <go-test.log> | took <-timeout> <go-test.log> | together <dir> | record <dir>..." >&2
     exit 2
     ;;
 esac

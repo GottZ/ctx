@@ -312,11 +312,11 @@ def test_unredacted_names_the_bound_of_the_hard_link_check():
     unredacted = FLAT.split("**Unredacted:**", 1)[1].split("**Not moved:**", 1)[0]
     assert "beyond the first" not in unredacted, unredacted
     assert (
-        f"The check reads at most {policy.LINKED_SCAN_MAX} entries of the credential places per scan: first the fixed "
-        "files (Hermes' credential stores, the names at the top of your home and of `~/.config`), then the folders "
-        "level by level, browser profiles last. When it cannot read them all (a large `~/.kube/cache` or browser "
-        "profile), every file with more than one link it could not compare is left out as well — as a secret "
-        "(`--include-secret` on its path releases it) once all of Hermes' places were read, otherwise like Hermes' "
+        f"The check asks at most {policy.LINKED_SCAN_MAX} entries of the credential places per scan which file they "
+        "are: first the fixed files (Hermes' credential stores, the names at the top of your home and of `~/.config`), "
+        "then the folders level by level, browser profiles last. When there are more (a large `~/.kube/cache` or "
+        "browser profile), every file with more than one link it could not compare is left out as well — as a secret "
+        "(`--include-secret` on its path releases it) once all of Hermes' places were compared, otherwise like Hermes' "
         "own files (nothing releases it)." in unredacted
     ), unredacted
     walk = inspect.getsource(policy._credential_identities)

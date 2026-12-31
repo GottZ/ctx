@@ -17,8 +17,11 @@ import (
 // default for a question. The query handler is the real one (chatToolQuery), and
 // the runner is the one NewChatHandler wires, with the store the default is in;
 // the pool holds an embed backend of each trust, the least trusted first, so
-// the one that gets the question is the lowest it was allowed to go to.
+// the one that gets the question is the lowest it was allowed to go to. The
+// tenant's default stands above the key's _global value, down to which a
+// request may lower its question (questionLevel): ctx_query may not.
 func TestChatQueryGoesOutAtTheConversationsLevel(t *testing.T) {
+	t.Setenv("CONTEXT_DB_PASSWORD", "test-password")
 	trusts := []backends.Trust{backends.TrustPublic, backends.TrustNonPersonal, backends.TrustNoCredentials, backends.TrustFull}
 	hits := make([]*atomic.Int32, len(trusts))
 	rows := make([]backends.Backend, len(trusts))
@@ -31,9 +34,7 @@ func TestChatQueryGoesOutAtTheConversationsLevel(t *testing.T) {
 		}
 	}
 	st := &countingStore{}
-	cfg := snapshotTestConfig()
-	cfg.Pool.DefaultQuerySensitivity = backends.SensInternal
-	st.cfg.Store(cfg)
+	st.cfg.Store(qlConfig(t, "public", "internal"))
 
 	for _, tc := range []struct {
 		name  string
