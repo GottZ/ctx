@@ -69,6 +69,7 @@ func RegisterCommands(root *cobra.Command) {
 	root.AddCommand(initCmd())
 	root.AddCommand(contractCmd(getClient))
 	root.AddCommand(adminCmd(getClient))
+	root.AddCommand(packCmd())
 }
 
 // simpleCmd builds the shape that eleven commands shared verbatim: resolve the
