@@ -56,10 +56,12 @@ jobs:
           - { suite: integration, part: 3/4 }
           - { suite: integration, part: 4/4 }
     steps:
+      # The whole history: tests/integration/test_int_versions.py takes older versions of the plugin from it.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       # The release GitHub calls the latest: published, no pre-release (Hermes also publishes canaries).
       - name: Pick the Hermes ref
         id: hermes
@@ -130,6 +132,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent:${{ github.workspace }}/integrations/hermes/plugin
           TMPDIR: ${{ runner.temp }}/tmp
           CTXH_SHARD: ${{ matrix.run.part }}
+          CTXH_REQUIRE_HISTORY: "1"
           SUITE: ${{ matrix.run.suite }}
         run: |
           mkdir -p "$TMPDIR"

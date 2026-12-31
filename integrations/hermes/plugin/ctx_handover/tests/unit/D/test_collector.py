@@ -22,6 +22,7 @@ from ctx_handover.engine.model import (
     HermesPaths,
     Include,
     ItemKind,
+    ItemRole,
     Options,
     Origin,
     PlanHints,
@@ -357,13 +358,13 @@ def test_collector_a_folder_of_the_own_list_that_is_a_link(transcript, lay, monk
 @pytest.mark.parametrize("git", [True, False], ids=["git", "no git"])
 def test_collector_a_project_where_a_folder_of_a_store_leads(git, transcript, lay, monkeypatch):
     """★ ``~/.ssh/x`` leads to the folder above the project: the plan leaves the project out and names it, and a yes to
-    everything does not confirm that. The files the conversation read there are named, and the credential places are
+    everything does not confirm that. What the conversation read there is named, and the credential places are
     looked at once for the whole plan."""
     src = lay.home / "work"
     root = src / "app"
     read = [write(root / f"{n}.dat") for n in range(5)]
     if git:
-        (root / ".git").mkdir()
+        git_init(root)
     (lay.home / ".ssh").mkdir()
     (lay.home / ".ssh" / "x").symlink_to(src)
     walks = []
@@ -379,9 +380,22 @@ def test_collector_a_project_where_a_folder_of_a_store_leads(git, transcript, la
     for path in read:
         t.tool("read_file", {"path": str(path)}, {"content": "…"})
     beside = _plan(_collect(t, lay), lay, options=options)
-    assert {str(p) for p in read} <= {n.path for n in beside.not_transferred if n.why == "secret"}
+    left = {str(root)} if git else {str(p) for p in read}  # a repository is one thing the conversation worked in
+    assert left <= {n.path for n in beside.not_transferred if n.why == "secret"}
     assert [i.source_path for i in beside.items] == [str(lay.project)]
     assert len(walks) == 1
+
+
+def test_collector_a_secret_named_by_its_link_is_named_once(transcript, lay):
+    """★ ``--include-secret ~/.netrc``: the file it leads to comes along. Where that may not leave, the plan names the
+    link, and not the file beside it as if the user had asked for two."""
+    here, elsewhere = write(lay.home / "dots" / "netrc"), write(lay.home.parent / "disk" / "npmrc")
+    (lay.home / ".netrc").symlink_to(here)
+    (lay.home / ".npmrc").symlink_to(elsewhere)
+    cfg = lay.cfg(include_secret=("~/.netrc", "~/.npmrc"))
+    made = _plan(_collect(transcript(lay.project), lay), lay, cfg=cfg)
+    assert [(i.source_path, i.include) for i in made.items if i.role is ItemRole.EXTRA] == [(str(here), Include.YES)]
+    assert [n.path for n in made.not_transferred if n.path.endswith("npmrc")] == [str(lay.home / ".npmrc")]
 
 
 def test_collector_hermes_files_via_discover(transcript, lay):
