@@ -1,0 +1,474 @@
+//go:build integration
+
+package cold
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/GottZ/ctx/internal/callarchive/record"
+	"github.com/GottZ/ctx/internal/store"
+)
+
+// start is the first run of a server that has the directory, up to its janitor: the catalog
+// gets the directory, and then it is opened.
+func (f *packFixture) start(t *testing.T, dir string) error {
+	t.Helper()
+	if err := store.IntendArchiveStore(context.Background(), f.pool, dir); err != nil {
+		t.Fatal(err)
+	}
+	o := f.options(testHooks{})
+	o.Dir, o.first = dir, true
+	_, err := Tidy(context.Background(), o)
+	return err
+}
+
+// rows are the ids of a query.
+func (f *packFixture) ids(t *testing.T, sql string, args ...any) []string {
+	t.Helper()
+	found, err := f.pool.Query(context.Background(), sql, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := pgx.CollectRows(found, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// places are the entries of the directories that are not retired: what each is, and where.
+func (f *packFixture) places(t *testing.T) []string {
+	t.Helper()
+	return f.ids(t, `SELECT CASE WHEN `+store.IntendedStore("s")+` THEN 'wanted ' ELSE 'place ' END || s.place FROM context_call_archive_stores s WHERE s.retired_at IS NULL ORDER BY 1`)
+}
+
+// swap exchanges the directories a and b, as mounting a disk over one does.
+func swap(t *testing.T, a, b string) {
+	t.Helper()
+	if err := errors.Join(os.Rename(a, a+".swap"), os.Rename(b, a), os.Rename(a+".swap", b)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func subdir(t *testing.T, dir, name string) string {
+	t.Helper()
+	sub := filepath.Join(dir, name)
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+// TestADirectoryThatNeverOpenedKeepsTheDays (#698, W1b): a ctxd was started once with a
+// directory that nothing can open, and is gone, or has the setting no more. An instance without a
+// directory keeps the days all the same, and says how to take the word back. That works, for as
+// long as no ctxd is started with it again; and the first directory that can be opened
+// takes the place of every one that could not.
+func TestADirectoryThatNeverOpenedKeepsTheDays(t *testing.T) {
+	ctx := context.Background()
+	for name, p := range due(t) {
+		t.Run(name, func(t *testing.T) {
+			f := newPackFixture(t)
+			f.seed(t, 4)
+			f.alone(t)
+			table := f.table(t)
+			typo := filepath.Join(f.dir, "nope") // there is none
+			keeps := func(when, dir string) {
+				t.Helper()
+				s := f.janitor(t, false, p)
+				if s.DaysKept != 1 || s.ChunksDropped != 0 || f.table(t) != table {
+					t.Fatalf("%s: %+v", when, s)
+				}
+				if why := s.KeptDays[0].Reason; !strings.Contains(why, "nothing could open that directory yet") || !strings.Contains(why, store.RetireCommand(dir)) || !strings.Contains(why, store.PackCommand(packDay)) {
+					t.Errorf("%s: %s", when, why)
+				}
+			}
+			for range 2 {
+				if err := f.start(t, typo); err == nil {
+					t.Fatal("it was opened")
+				}
+			}
+			if got := f.places(t); !slices.Equal(got, []string{"wanted " + typo}) {
+				t.Fatalf("%q", got)
+			}
+			keeps("after the start", typo)
+			if _, err := store.RetireArchiveStore(ctx, f.pool, typo); err != nil {
+				t.Fatalf("the command of the reason: %v", err)
+			}
+			if err := f.start(t, typo); err == nil || !slices.Equal(f.places(t), []string{"wanted " + typo}) {
+				t.Fatalf("started with it again: %v, %q", err, f.places(t))
+			}
+			keeps("started with it again", typo)
+
+			// The path is repaired, beside another ctxd that has a directory (first is not set).
+			// Nothing is left of the wrong one.
+			if err := store.IntendArchiveStore(ctx, f.pool, f.dir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Tidy(ctx, f.options(testHooks{})); err != nil || !slices.Equal(f.places(t), []string{"place " + f.dir}) {
+				t.Fatalf("the right one: %v, %q", err, f.places(t))
+			}
+			if s := f.janitor(t, false, p); s.DaysKept != 1 || f.table(t) != table || !strings.Contains(s.KeptDays[0].Reason, "the catalog knows "+f.dir) {
+				t.Errorf("with a place: %+v", s)
+			}
+			// While there is a place, no other directory is entered: the place keeps the days.
+			if err := f.start(t, typo); err == nil || !slices.Equal(f.places(t), []string{"place " + f.dir}) {
+				t.Errorf("beside a place: %v, %q", err, f.places(t))
+			}
+			if _, err := store.RetireArchiveStore(ctx, f.pool, f.dir); err != nil {
+				t.Fatal(err)
+			}
+			// Started with it all the same: it is refused, and keeps the days until it is taken back.
+			if err := f.start(t, f.dir); err == nil || !strings.Contains(err.Error(), "the catalog has retired") || !slices.Equal(f.places(t), []string{"wanted " + f.dir}) {
+				t.Fatalf("a retired place: %v, %q", err, f.places(t))
+			}
+			keeps("started with a retired place", f.dir)
+			if _, err := store.RetireArchiveStore(ctx, f.pool, f.dir); err != nil {
+				t.Fatal(err)
+			}
+			if s := f.janitor(t, false, p); s.DaysKept != 0 || s.ChunksDropped != 1 {
+				t.Errorf("retired: %+v", s)
+			}
+		})
+	}
+}
+
+// TestADirectoryIsWantedWhileADayGoes: a janitor without a directory has listed a day that
+// is due, and waits for a reader of it, when a ctxd is started that has one. The day stays.
+func TestADirectoryIsWantedWhileADayGoes(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	f.alone(t)
+	table := f.table(t)
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	chunk := f.chunkName(t)
+	if _, err := tx.Exec(ctx, `LOCK TABLE `+chunk+` IN ACCESS SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan record.Stats, 1)
+	go func() { done <- f.janitor(t, false, due(t)["by age"]) }()
+	until(t, "the janitor waits for the day", func() (waits bool) {
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND relation = $1::text::regclass)`, chunk).Scan(&waits); err != nil {
+			t.Fatal(err)
+		}
+		return waits
+	})
+	if err := store.IntendArchiveStore(ctx, f.pool, "/nowhere"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := <-done; s.DaysKept != 1 || f.table(t) != table {
+		t.Errorf("%+v", s)
+	}
+}
+
+// TestADirectoryIsWantedWhileThePlaceIsRetired: the place is being retired when a ctxd is
+// started with a directory. That one waits for it, and the days have it to stay for.
+func TestADirectoryIsWantedWhileThePlaceIsRetired(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	if err := f.start(t, f.dir); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE context_call_archive_stores SET retired_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- store.IntendArchiveStore(ctx, f.pool, "/nowhere") }()
+	select {
+	case err := <-done:
+		t.Fatalf("it did not wait: %v", err)
+	case <-time.After(record.LockWait / 10):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || !slices.Equal(f.places(t), []string{"wanted /nowhere"}) {
+		t.Errorf("%v, %q", err, f.places(t))
+	}
+}
+
+// TestAWantedDirectoryIsNoPlace: nothing takes a directory that nothing could open for one
+// that has files. The attempt that began since it was entered is in the place before it, and
+// neither the report nor the check of the files asks for it.
+func TestAWantedDirectoryIsNoPlace(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	a := f.stopped(t)
+	f.exec(t, `UPDATE context_call_archive_stores SET retired_at = now()`) // by hand: the command refuses it
+	if err := store.IntendArchiveStore(ctx, f.pool, "/nowhere"); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(t, `UPDATE context_call_archive_cold SET created_at = now()`)
+	if c, err := Check(ctx, f.options(testHooks{}), nil); err == nil && c.File != "" {
+		t.Errorf("a file was checked: %+v", c)
+	}
+	if _, err := store.RetireArchiveStore(ctx, f.pool, "/nowhere"); err != nil {
+		t.Errorf("the attempt is taken to be there: %v", err)
+	}
+	other := subdir(t, f.dir, "other")
+	o := f.options(testHooks{})
+	o.Dir, o.first = other, true
+	kept, err := Tidy(ctx, o)
+	if err != nil || kept[a.id].Retired != f.dir {
+		t.Errorf("the attempt is in %s: %v, %+v", f.dir, err, kept)
+	}
+}
+
+// TestAPlaceWithoutAFileGivesWay (#698, W1b, L3): at the first start the disk is not mounted,
+// and the empty directory below it becomes the place. Once the disk is there, a run that
+// is to write a file refuses it, and the next start takes it. Whichever of the two is
+// there at a start is taken, as long as neither ever had a file. With a file nothing
+// gives way any more, and a directory of another database is never taken.
+func TestAPlaceWithoutAFileGivesWay(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	disk := subdir(t, filepath.Dir(f.dir), filepath.Base(f.dir)+"-disk")
+	t.Cleanup(func() { _ = os.RemoveAll(disk) })
+	place := func(when string) string {
+		t.Helper()
+		ids := f.ids(t, `SELECT id::text FROM context_call_archive_stores`)
+		b, err := os.ReadFile(filepath.Join(f.dir, markerName))
+		var m marker
+		if err := errors.Join(err, json.Unmarshal(b, &m)); err != nil {
+			t.Fatal(when, err)
+		}
+		if len(ids) != 1 || ids[0] != m.ID {
+			t.Fatalf("%s: the catalog has %q, the directory is %s", when, ids, m.ID)
+		}
+		return m.ID
+	}
+	refused := func(when, says string, err error) {
+		t.Helper()
+		var no *Refusal
+		if !errors.As(err, &no) || !strings.Contains(no.Reason, says) {
+			t.Fatalf("%s: %v, want %q", when, err, says)
+		}
+	}
+	const hint = "it takes the place of that one when ctxd is started with it"
+	pack := func() error { _, err := Pack(ctx, f.options(testHooks{}), packDay); return err }
+
+	if err := f.start(t, f.dir); err != nil {
+		t.Fatal(err)
+	}
+	below := place("without the disk")
+	swap(t, f.dir, disk)
+	refused("packing, the disk is there", "Is the disk mounted? Nothing was written. The catalog never had a file there: if this is the right directory, "+hint, pack())
+	if _, err := Tidy(ctx, f.options(testHooks{})); err != nil { // another run of the janitor's
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(f.dir); err != nil || len(entries) != 0 {
+		t.Fatalf("something was written: %v (%v)", entries, err)
+	}
+	if err := f.start(t, f.dir); err != nil {
+		t.Fatal(err)
+	}
+	right := place("with the disk")
+	if right == below {
+		t.Fatal("the same place")
+	}
+	swap(t, f.dir, disk)
+	refused("packing, the disk is gone", hint, pack())
+	if err := f.start(t, f.dir); err != nil || place("the disk is gone") != below {
+		t.Fatal(err)
+	}
+	swap(t, f.dir, disk)
+	if err := f.start(t, f.dir); err != nil || place("the disk is back") != right {
+		t.Fatal(err)
+	}
+
+	// A run that is over has left nothing, one that is open has: the place stays.
+	a := f.stopped(t)
+	swap(t, f.dir, disk)
+	refused("a run was stopped in it", "is not the place the catalog knows", f.start(t, f.dir))
+	swap(t, f.dir, disk)
+	if _, err := Tidy(ctx, f.options(testHooks{})); err != nil || slices.Contains(f.files(t), a.file()) {
+		t.Fatalf("%v, %q", err, f.files(t))
+	}
+	if err := pack(); err != nil {
+		t.Fatal(err)
+	}
+	swap(t, f.dir, disk)
+	open := func() error {
+		o := f.options(testHooks{})
+		o.first = true
+		_, _, err := openPlace(ctx, o)
+		if err != nil && strings.Contains(err.Error(), hint) {
+			t.Errorf("a hint that does not help: %v", err)
+		}
+		return err
+	}
+	if err := f.start(t, f.dir); err != nil { // as before, a start does not look at a place with files
+		t.Fatal(err)
+	}
+	refused("it has a file", "is not the place the catalog knows", open())
+	if err := os.Remove(filepath.Join(f.dir, markerName)); err != nil {
+		t.Fatal(err)
+	}
+	refused("it has a file, and there is no marker", "Is the disk mounted? Nothing was written", open())
+	if ids := f.ids(t, `SELECT id::text FROM context_call_archive_stores`); !slices.Equal(ids, []string{right}) {
+		t.Errorf("the catalog has %q, not %s", ids, right)
+	}
+}
+
+// TestNoOtherDatabasesDirectoryIsTaken: a place that gives way does so to a directory of
+// this database, or to one that is nobody's.
+func TestNoOtherDatabasesDirectoryIsTaken(t *testing.T) {
+	f := newPackFixture(t)
+	if err := f.start(t, f.dir); err != nil {
+		t.Fatal(err)
+	}
+	before := f.places(t)
+	other := subdir(t, f.dir, "other")
+	for name, change := range map[string]func(*marker){
+		"another database": func(m *marker) { m.Database++ },
+		"another cluster":  func(m *marker) { m.Cluster = "1" },
+	} {
+		var m marker
+		if err := json.Unmarshal(must(os.ReadFile(filepath.Join(f.dir, markerName))), &m); err != nil {
+			t.Fatal(err)
+		}
+		change(&m)
+		if err := os.WriteFile(filepath.Join(other, markerName), must(json.Marshal(m)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.start(t, other); err == nil || !strings.Contains(err.Error(), "belongs to another database") || !slices.Equal(f.places(t), before) {
+			t.Errorf("%s: %v, %q", name, err, f.places(t))
+		}
+	}
+}
+
+// TestAPlaceGivesWayToNoneBesideAnotherCtxd: while another ctxd has a directory, or may
+// have one, nobody can tell which of the two is the right one, and nothing changes. One that
+// has none does not count.
+func TestAPlaceGivesWayToNoneBesideAnotherCtxd(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	w := &Worker{}
+	for name, want := range map[string]bool{
+		"":                            true,
+		"ctxd nBCD2345 v218 env=":     true,
+		"ctxd dBCD2345 v218 env=":     false,
+		"ctxd ABCD2345 v217 env=":     false,
+		"ctxd nBCD2345 v218 env= -d-": true,
+	} {
+		end := func() {}
+		if name != "" {
+			end = f.called(t, name)
+		}
+		if got, err := w.first(ctx, f.pool); err != nil || got != want {
+			t.Errorf("beside %q: %v, %v", name, got, err)
+		}
+		end()
+		until(t, "its session is gone", func() bool {
+			return len(f.ids(t, `SELECT pid::text FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1 AND $1 <> ''`, name)) == 0
+		})
+	}
+	w.opened.Store(true)
+	if got, err := w.first(ctx, f.pool); err != nil || got {
+		t.Errorf("once it was opened: %v, %v", got, err)
+	}
+}
+
+// TestAdoptTakesTheStead: the database was restored, and ctxd was started before the disk
+// with the files was mounted. The empty directory it took does not shut the files out.
+func TestAdoptTakesTheStead(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	f.pack(t, testHooks{})
+	disk := f.dir
+	f.exec(t, `DELETE FROM context_call_archive_copies`)
+	f.exec(t, `DELETE FROM context_call_archive_cold`)
+	f.exec(t, `DELETE FROM context_call_archive_stores`)
+	if err := f.start(t, subdir(t, disk, "below")); err != nil {
+		t.Fatal(err)
+	}
+	for _, apply := range []bool{false, true} {
+		res, err := Adopt(ctx, f.options(testHooks{}), AdoptRequest{Apply: apply, DeletionsRepeated: true})
+		if err != nil {
+			t.Fatalf("apply %v: %v", apply, err)
+		}
+		if got := f.places(t); (got[0] == "place "+disk) != apply || len(got) != 1 {
+			t.Errorf("apply %v: %q, %+v", apply, got, res)
+		}
+	}
+}
+
+// givesUp gives the day up while the run holds the entry of its attempt and waits for the
+// erase lock, to publish.
+func (f *packFixture) givesUp(t *testing.T) func() {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const keys = `hashtext('ctx:archive-erase'), 0`
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(`+keys+`)`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer conn.Release()
+		until(t, "the run waits to publish", func() bool {
+			return len(f.ids(t, `SELECT pid::text FROM pg_locks WHERE NOT granted AND locktype = 'advisory'`)) == 1
+		})
+		attempt := f.ids(t, `SELECT attempt::text FROM context_call_archive_cold`)[0]
+		if _, err := conn.Exec(ctx, store.GiveUpSQL(packDay, "= '"+attempt+"'"), pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Error(err)
+		}
+		if _, err := conn.Exec(ctx, `SELECT pg_advisory_unlock(`+keys+`)`); err != nil {
+			t.Error(err)
+		}
+	}()
+	return func() { <-done }
+}
+
+// TestARunWhoseDayIsGivenUp leaves neither a file nor an entry, and does not say that the
+// day stays.
+func TestARunWhoseDayIsGivenUp(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	f.alone(t)
+	wait := func() {}
+	_, err := Pack(ctx, f.options(testHooks{after: func(n int, _ attempt) error {
+		if n == 5 {
+			wait = f.givesUp(t)
+		}
+		return nil
+	}}), packDay)
+	wait()
+	if err == nil || !strings.Contains(err.Error(), "were deleted") || strings.Contains(err.Error(), DayStays) {
+		t.Errorf("the run says: %v", err)
+	}
+	if n := len(f.dayIDs(t)); n != 0 || len(f.catalog(t)) != 0 || len(f.files(t)) != 0 {
+		t.Errorf("%d rows, the catalog %q, the files %q", n, f.catalog(t), f.files(t))
+	}
+}

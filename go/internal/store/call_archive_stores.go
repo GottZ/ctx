@@ -8,9 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/instances"
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
@@ -19,6 +21,44 @@ import (
 // retired, no day leaves the archive's table unless a file has it (internal/callarchive/
 // record, directory). A directory that is not mounted, or that an instance is not given any
 // more, changes nothing about that: only RetireArchiveStore does.
+//
+// A directory that a ctxd was started with and that has not become a place yet, because
+// nothing could open it, is there as well (IntendArchiveStore). It keeps the days as a place
+// does, and is none: no marker has its id, and no file and no run is ever looked for in it.
+
+// IntendedStore is the condition that the row of context_call_archive_stores is such a
+// directory. Its id is made of its path (version 5). That of a place is the one in its marker,
+// which ctx makes up from the clock (version 7).
+func IntendedStore(row string) string {
+	return `coalesce(uuid_extract_version(` + row + `.id) = 5, false)`
+}
+
+// IntendArchiveStore enters the directory dir, which this ctxd is started with, before
+// anything tries to open it, unless the catalog knows a place. Once it is there, no day
+// leaves the table without a file, whatever becomes of dir, of the setting and of this
+// process. It goes when a directory has become the place (cold, enterPlace), or is retired as
+// one is. A ctxd that is started with dir after that enters it anew.
+//
+// The table is closed to writers first: a place that is being retired is one, and none
+// any more once that is done.
+func IntendArchiveStore(ctx context.Context, pool *pgxpool.Pool, dir string) error {
+	err := pgxdb.Write(ctx, pool, pgxdb.At("store: enter the directory for the call archive's files"), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, callarchive.LockWait.Milliseconds())); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `LOCK TABLE context_call_archive_stores IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO context_call_archive_stores AS i (id, place) SELECT $1::uuid, $2
+		  WHERE NOT EXISTS (SELECT 1 FROM context_call_archive_stores s WHERE s.retired_at IS NULL AND NOT `+IntendedStore("s")+`)
+		  ON CONFLICT (id) DO UPDATE SET retired_at = NULL, created_at = now() WHERE i.retired_at IS NOT NULL`, uuid.NewSHA1(uuid.NameSpaceURL, []byte("file://"+dir)).String(), dir)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("store: enter the directory for the call archive's files: %w", err)
+	}
+	return nil
+}
 
 // RetireCommand takes the place out of the catalog. The JSON stands between single quotes
 // of the shell, so one in the place is written as JSON can say it without.
@@ -79,15 +119,24 @@ var (
 	ErrNoSuchStore = errors.New("the catalog knows no such place that is not retired")
 )
 
-// attemptOf: the attempt of c is in one of the places $1, or can be. Places follow one
+// attemptOf: the attempt of c is in one of the places ids, or can be. Places follow one
 // another, and its files are in the last that had been entered when it began (cold,
 // clearStopped).
-const attemptOf = `c.attempt IS NOT NULL AND coalesce((SELECT x.id FROM context_call_archive_stores x WHERE x.created_at <= c.created_at ORDER BY x.created_at DESC LIMIT 1) = ANY($1::uuid[]), true)`
+func attemptOf(ids string) string {
+	return `c.attempt IS NOT NULL AND coalesce((SELECT x.id FROM context_call_archive_stores x WHERE x.created_at <= c.created_at AND NOT ` + IntendedStore("x") + ` ORDER BY x.created_at DESC LIMIT 1) = ANY(` + ids + `), true)`
+}
+
+// UnusedStore is the condition that the row of context_call_archive_stores is a place that
+// the catalog has never had a file in, and no run that is open or was stopped.
+func UnusedStore(row string) string {
+	return `NOT EXISTS (SELECT 1 FROM context_call_archive_copies p WHERE p.store_id = ` + row + `.id) AND NOT EXISTS (SELECT 1 FROM context_call_archive_cold c WHERE ` + attemptOf(`ARRAY[`+row+`.id]`) + `)`
+}
 
 // RetireArchiveStore takes a place of the archive's files, by the name that the catalog has
 // of it, out of the catalog for good, and returns since when. It is refused while the place
 // is needed for anything (StoreInUseError). The run lock is held: nothing packs, writes
-// anew or clears beside it, and no directory is entered.
+// anew or clears beside it, and no directory is opened. One that nothing could open yet is
+// taken out as well, until a ctxd is started with it again.
 func RetireArchiveStore(ctx context.Context, pool *pgxpool.Pool, place string) (at time.Time, err error) {
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: retire a place of the call archive's files"), func(tx pgx.Tx) error {
 		var free bool
@@ -130,7 +179,7 @@ func archiveStoreUse(ctx context.Context, tx pgx.Tx, ids []string) (use ArchiveS
 	if use.Files, err = pgx.CollectRows(found, pgx.RowToStructByPos[ArchiveStoreFile]); err != nil {
 		return use, err
 	}
-	if found, err = tx.Query(ctx, `SELECT c.attempt::text, c.range_start FROM context_call_archive_cold c WHERE `+attemptOf+` ORDER BY c.range_start, c.part`, ids); err != nil {
+	if found, err = tx.Query(ctx, `SELECT c.attempt::text, c.range_start FROM context_call_archive_cold c WHERE `+attemptOf(`$1::uuid[]`)+` ORDER BY c.range_start, c.part`, ids); err != nil {
 		return use, err
 	}
 	if use.Attempts, err = pgx.CollectRows(found, pgx.RowToStructByPos[ArchiveStoreAttempt]); err != nil {

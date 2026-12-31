@@ -21,6 +21,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/cold"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/GottZ/ctx/internal/testtree"
 )
@@ -323,5 +324,59 @@ func TestADirectoryThatHangs(t *testing.T) {
 		if _, err := os.Lstat(name); err != nil {
 			t.Error(err)
 		}
+	}
+}
+
+// TestTheStartEntersTheDirectory (#698, W1b): the catalog has the directory before a
+// janitor runs, before anything tries to open it, and also when nothing can. The janitor makes
+// up for an entry that failed. The first directory that can be opened becomes the place, and
+// while it has no file, the next start takes the directory that is there by then.
+func TestTheStartEntersTheDirectory(t *testing.T) {
+	ctx := context.Background()
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	dir := filepath.Join(testtree.Scratch(t), "archive")
+	t.Setenv("CTX_ARCHIVE_COLD_DIR", dir)
+	cfg := config.NewStore(archiveConfig(t, nil))
+	workerEnv(t, dsn) // archiveConfig has set another database's
+	server := func() record.Options { return coldOptions(ctx, record.Options{Pool: pool}, cfg) }
+	entry := func(want string) (id string) {
+		t.Helper()
+		var is string
+		if err := pool.QueryRow(ctx, `SELECT s.id::text, CASE WHEN `+store.IntendedStore("s")+` THEN 'wanted' ELSE 'place' END FROM context_call_archive_stores s WHERE s.place = $1 AND s.retired_at IS NULL`, dir).Scan(&id, &is); err != nil || is != want {
+			t.Fatalf("it is %q, not %q (%v)", is, want, err)
+		}
+		return id
+	}
+	mount := func() {
+		t.Helper()
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o := server()
+	entry("wanted")
+	for range 2 {
+		if _, err := pool.Exec(ctx, `DELETE FROM context_call_archive_stores`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.Tidy(ctx); err == nil || !strings.Contains(err.Error(), "no such file") {
+			t.Fatalf("a directory that is not there: %v", err)
+		}
+		entry("wanted")
+	}
+	mount()
+	if kept, err := o.Tidy(ctx); err != nil || kept == nil {
+		t.Fatal(kept, err)
+	}
+	first := entry("place")
+	if err := os.Rename(dir, dir+"-before"); err != nil {
+		t.Fatal(err)
+	}
+	mount()
+	if _, err := o.Tidy(ctx); err != nil || entry("place") != first {
+		t.Fatalf("a run in the middle changes the place (%v)", err)
+	}
+	if _, err := server().Tidy(ctx); err != nil || entry("place") == first {
+		t.Errorf("the next start does not take the directory (%v)", err)
 	}
 }

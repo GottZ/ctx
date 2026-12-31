@@ -57,8 +57,11 @@ func (a attempt) names() []string {
 // table until it is packed (record, fileOwed). A stopped attempt can also be one of a
 // restored dump, whose day was in a file for good, and the file that goes here the last
 // trace of that. Without the entry the day would be one that nobody wanted packed, and
-// the first run that finds it due would drop the only copy that is left.
-func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (published bool, err error) {
+// the first run that finds it due would drop the only copy that is left. Only a run that
+// takes back its own attempt (own) leaves none when the table has no chunk of the day any
+// more: it had one when the run began, so the day was given up beside it
+// (store.GiveUpSQL), or every row of it was deleted.
+func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt, own bool) (published bool, err error) {
 	err = pgxdb.Write(ctx, pool, pgxdb.At("call archive: discard an attempt"), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_call_archive_cold WHERE id = $1::uuid FOR UPDATE`, a.archive); err != nil {
 			return err
@@ -76,7 +79,8 @@ func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (publis
 			return err
 		}
 		_, err := tx.Exec(ctx, `WITH gone AS (DELETE FROM context_call_archive_cold WHERE id = $1::uuid AND attempt = $2::uuid AND state = 'packing' RETURNING range_start, range_end, part)
-		  INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state) SELECT $3::uuid, range_start, range_end, part, 'packing' FROM gone`, a.archive, a.id, newID())
+		  INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state) SELECT $3::uuid, range_start, range_end, part, 'packing' FROM gone
+		  WHERE NOT $4 OR EXISTS (SELECT 1 FROM timescaledb_information.chunks k WHERE k.hypertable_schema = current_schema() AND k.hypertable_name = 'context_call_archive' AND k.range_start = gone.range_start)`, a.archive, a.id, newID(), own)
 		return err
 	})
 	if err != nil {
@@ -86,13 +90,13 @@ func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (publis
 }
 
 // toTidy: stoppedAttempts, or the catalog knows no place for files yet, and the directory
-// is to be entered as one: then no instance drops a day that no file has (record,
-// directory), also while this one is down.
-func toTidy(ctx context.Context, pool *pgxpool.Pool) (some bool, err error) {
+// is to be entered as one. For the first run of a server (Options.first) also: the one that
+// it knows never had a file, and may have to give way.
+func toTidy(ctx context.Context, pool *pgxpool.Pool, first bool) (some bool, err error) {
 	if some, err = stoppedAttempts(ctx, pool); err != nil || some {
 		return some, err
 	}
-	if err := pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM context_call_archive_stores WHERE retired_at IS NULL)`).Scan(&some); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT coalesce(bool_and($1 AND `+store.UnusedStore("s")+`), true) FROM context_call_archive_stores s WHERE s.retired_at IS NULL AND NOT `+store.IntendedStore("s"), first).Scan(&some); err != nil {
 		return false, fmt.Errorf("call archive: the places of the files: %w", err)
 	}
 	return some, nil
@@ -117,7 +121,7 @@ func stoppedAttempts(ctx context.Context, pool *pgxpool.Pool) (some bool, err er
 // It returns the finished files that stay, by their attempts; nil when it did not come
 // to look at every one. An error about something else comes beside them.
 func Tidy(ctx context.Context, o Options) (map[string]callarchive.KeptFile, error) {
-	left, err := toTidy(ctx, o.Pool)
+	left, err := toTidy(ctx, o.Pool, o.first)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +164,7 @@ func Tidy(ctx context.Context, o Options) (map[string]callarchive.KeptFile, erro
 // somebody has removed it. It holds up no other day.
 func (r *run) clearStopped(ctx context.Context, p *place) error {
 	rows, err := r.Pool.Query(ctx, `SELECT c.id::text, c.attempt::text, c.range_start, c.part, c.generation + 1, c.packed_at,
-	    coalesce((SELECT CASE WHEN s.id <> $1::uuid THEN s.place END FROM context_call_archive_stores s WHERE s.created_at <= c.created_at ORDER BY s.created_at DESC LIMIT 1), '')
+	    coalesce((SELECT CASE WHEN s.id <> $1::uuid THEN s.place END FROM context_call_archive_stores s WHERE s.created_at <= c.created_at AND NOT `+store.IntendedStore("s")+` ORDER BY s.created_at DESC LIMIT 1), '')
 	   FROM context_call_archive_cold c WHERE c.state = 'packing' AND c.attempt IS NOT NULL ORDER BY c.range_start, c.part`, p.id)
 	if err != nil {
 		return fmt.Errorf("call archive: stopped attempts: %w", err)
@@ -202,7 +206,7 @@ func (r *run) clearStopped(ctx context.Context, p *place) error {
 				continue
 			}
 		}
-		published, e := discard(ctx, r.Pool, p, a.attempt)
+		published, e := discard(ctx, r.Pool, p, a.attempt, false)
 		err = errors.Join(err, e)
 		if e == nil {
 			r.cleared(ctx, a.attempt, published)

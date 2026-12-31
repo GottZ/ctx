@@ -157,8 +157,10 @@ type Options struct {
 	// default; below 0: there is not enough to pack at all (LimitMemory).
 	Memory int64
 
-	life *life // what the run does to Dir, for who watches it
-	test testHooks
+	// first: the server was started with Dir, and no run has opened it since (openPlace).
+	first bool
+	life  *life // what the run does to Dir, for who watches it
+	test  testHooks
 }
 
 // testHooks are the places where a test steps in; nil in ctxd.

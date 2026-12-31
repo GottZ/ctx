@@ -531,6 +531,10 @@ func TestWorkerTidies(t *testing.T) {
 		t.Error("a directory that the catalog does not know is not entered")
 	}
 	f.exec(t, `INSERT INTO context_call_archive_stores (id, place) VALUES (gen_random_uuid(), '/archive')`)
+	if _, err := none.Tidy(ctx, f.pool); err == nil {
+		t.Error("a place that never had a file is not looked at when the server starts")
+	}
+	none.opened.Store(true)
 	if kept, err := none.Tidy(ctx, f.pool); err != nil || kept == nil || len(kept) != 0 {
 		t.Errorf("with nothing left: %v %v", kept, err)
 	}
@@ -539,6 +543,7 @@ func TestWorkerTidies(t *testing.T) {
 		t.Error("a child that cannot be started")
 	}
 	w := &Worker{Argv: []string{os.Args[0], "-test.run=^TestWorkerChild$"}, Life: ctx}
+	w.opened.Store(true)
 	var no *Refusal
 	for mode, c := range map[string]struct {
 		right func(error) bool

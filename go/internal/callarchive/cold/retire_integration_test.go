@@ -131,6 +131,7 @@ func TestAPlaceIsRetired(t *testing.T) {
 				t.Fatal(err)
 			}
 			table := f.table(t)
+			t.Cleanup(f.called(t, "ctxd nBCD2345 v218 env=")) // a ctxd that has none holds nothing up
 			// No directory at this instance: a setting that is gone switches nothing off.
 			if s := f.janitor(t, false, p); s.DaysKept != 1 || f.table(t) != table {
 				t.Errorf("the catalog knows a place: %+v", s)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // markerName is the file that says whose a directory is.
@@ -52,6 +54,13 @@ type place struct {
 // marker and enters it in the catalog; the run lock is held, so two instances do
 // not do that at once. Once the catalog knows a place, only a directory with
 // the marker of that place is taken.
+//
+// But a place that never had a file gives way to the directory that ctxd is started with
+// (Options.first): it can be the empty directory below a disk that was not mounted at the
+// first start, or a path that somebody mistyped. Nothing is looked for in it, so nothing is
+// lost with its entry, and should the other one have been right, it is taken again at
+// the next start by the marker that it still has. A run that is to write a file does not
+// change places: it would write it below a disk that has just gone.
 func openPlace(ctx context.Context, o Options) (*place, func(), error) {
 	var d directory
 	if err := o.life.call("open", o.Dir, func() (err error) { d, err = openDirectory(o.Dir); return err }); err != nil {
@@ -89,22 +98,29 @@ func writeMarker(out disk, m marker) (err error) {
 	return errors.Join(out.Publish(tmp, markerName), out.Sync())
 }
 
+// places are those that the catalog knows and has not retired. A directory that a ctxd was
+// started with, and that nothing could open yet, is none (store.IntendedStore).
+type places struct {
+	ids    []string
+	at     *string // where the first of them is
+	unused bool    // none of them ever had a file (store.UnusedStore)
+}
+
 // thisDatabase is the marker of a directory that belongs to this database, without an
-// id, and the ids of the places that the catalog knows and has not retired; at is where
-// the first of them is.
-func thisDatabase(ctx context.Context, pool *pgxpool.Pool) (want marker, known []string, at *string, err error) {
+// id, and the places that its catalog knows.
+func thisDatabase(ctx context.Context, pool *pgxpool.Pool) (want marker, known places, err error) {
 	want = marker{Format: markerFormat, Version: markerVersion, About: markerAbout, CreatedAt: time.Now().UTC()}
 	if err := pgxdb.Read(ctx, pool, pgxdb.At("call archive: place"), func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `SELECT (SELECT system_identifier::text FROM pg_control_system()), oid::bigint, datname
 		  FROM pg_database WHERE datname = current_database()`).Scan(&want.Cluster, &want.Database, &want.Name); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `SELECT coalesce(array_agg(id::text ORDER BY created_at, id), '{}'), (array_agg(place ORDER BY created_at, id))[1]
-		  FROM context_call_archive_stores WHERE retired_at IS NULL`).Scan(&known, &at)
+		return tx.QueryRow(ctx, `SELECT coalesce(array_agg(s.id::text ORDER BY s.created_at, s.id), '{}'), (array_agg(s.place ORDER BY s.created_at, s.id))[1], coalesce(bool_and(`+store.UnusedStore("s")+`), true)
+		  FROM context_call_archive_stores s WHERE s.retired_at IS NULL AND NOT `+store.IntendedStore("s")).Scan(&known.ids, &known.at, &known.unused)
 	}); err != nil {
-		return want, nil, nil, fmt.Errorf("call archive: place: %w", err)
+		return want, places{}, fmt.Errorf("call archive: place: %w", err)
 	}
-	return want, known, at, nil
+	return want, known, nil
 }
 
 // readMarker reads the marker b of dir.
@@ -116,32 +132,54 @@ func readMarker(b []byte, dir string) (m marker, err error) {
 }
 
 // enterPlace enters the directory dir with the marker id in the catalog, unless it is
-// there.
-func enterPlace(ctx context.Context, pool *pgxpool.Pool, id, dir string) error {
-	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive_stores (id, place) VALUES ($1::uuid, $2) ON CONFLICT DO NOTHING`, id, dir); err != nil {
-		return fmt.Errorf("call archive: enter the place: %w", err)
-	}
+// there. With a place, the directories that nothing could open go (store.IntendArchiveStore),
+// in the same transaction: at no time does the catalog know of none. So does what gives
+// way to it: these places have no file, or the catalog would not let go of them (the key of
+// context_call_archive_copies).
+func enterPlace(ctx context.Context, pool *pgxpool.Pool, id, dir string, instead []string) error {
 	var retired bool
-	if err := pool.QueryRow(ctx, `SELECT retired_at IS NOT NULL FROM context_call_archive_stores WHERE id = $1::uuid`, id).Scan(&retired); err != nil {
+	if err := pgxdb.Write(ctx, pool, pgxdb.At("call archive: enter the place"), func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `WITH e AS (INSERT INTO context_call_archive_stores (id, place) VALUES ($1::uuid, $2) ON CONFLICT DO NOTHING)
+		  SELECT EXISTS (SELECT 1 FROM context_call_archive_stores WHERE id = $1::uuid AND retired_at IS NOT NULL)`, id, dir).Scan(&retired); err != nil || retired {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM context_call_archive_stores s WHERE s.id = ANY($1::uuid[]) OR s.retired_at IS NULL AND `+store.IntendedStore("s"), instead)
+		return err
+	}); err != nil {
 		return fmt.Errorf("call archive: enter the place: %w", err)
 	}
 	if retired {
 		return refuse("the catalog has retired %s: give this instance a new, empty directory, or unset CTX_ARCHIVE_COLD_DIR", dir)
 	}
+	if len(instead) > 0 {
+		slog.Warn("call archive: this directory is the place for the archive's files from now on, in the stead of the one that the catalog knew, which never had a file. If that one is on a disk that is not mounted now, mount it and restart ctxd before a day is packed", "archive.cold_dir", dir)
+	}
 	return nil
+}
+
+// notYet is what an operator can do about a place that never had a file.
+func (p places) notYet() string {
+	if !p.unused {
+		return ""
+	}
+	return ". The catalog never had a file there: if this is the right directory, it takes the place of that one when ctxd is started with it and no other ctxd that has one is running"
 }
 
 func settleMarker(ctx context.Context, o Options, d directory, out disk) (string, error) {
 	pool, dir := o.Pool, o.Dir
-	want, known, at, err := thisDatabase(ctx, pool)
+	want, known, err := thisDatabase(ctx, pool)
 	if err != nil {
 		return "", err
+	}
+	var instead []string // the places that give way
+	if o.first && known.unused {
+		instead = known.ids
 	}
 	var b []byte
 	_, err = o.life.during("read", markerName, func() (n int, err error) { b, err = d.root.ReadFile(markerName); return len(b), err })
 	switch {
-	case errors.Is(err, fs.ErrNotExist) && len(known) > 0:
-		return "", refuse("%s has no %s, and the catalog already knows a place for the archive's files (%s). Is the disk mounted? Nothing was written", dir, markerName, *at)
+	case errors.Is(err, fs.ErrNotExist) && len(known.ids) > len(instead):
+		return "", refuse("%s has no %s, and the catalog already knows a place for the archive's files (%s). Is the disk mounted? Nothing was written%s", dir, markerName, *known.at, known.notYet())
 	case errors.Is(err, fs.ErrNotExist):
 		want.ID = uuid.Must(uuid.NewV7()).String()
 		if err := writeMarker(out, want); err != nil {
@@ -157,13 +195,13 @@ func settleMarker(ctx context.Context, o Options, d directory, out disk) (string
 		if m.Cluster != want.Cluster || m.Database != want.Database {
 			return "", refuse("%s belongs to another database (%q, cluster %s, oid %d; this one is %q, cluster %s, oid %d). Nothing was written", dir, m.Name, m.Cluster, m.Database, want.Name, want.Cluster, want.Database)
 		}
-		if slices.Contains(known, m.ID) {
+		if slices.Contains(known.ids, m.ID) {
 			return m.ID, nil
 		}
-		if len(known) > 0 {
-			return "", refuse("%s is not the place the catalog knows for the archive's files (%s). Nothing was written", dir, *at)
+		if len(known.ids) > len(instead) {
+			return "", refuse("%s is not the place the catalog knows for the archive's files (%s). Nothing was written%s", dir, *known.at, known.notYet())
 		}
-		want.ID = m.ID // written by a run that stopped before the next statement
+		want.ID = m.ID // written by a run that stopped before the next statement, or a place that has given way
 	}
-	return want.ID, enterPlace(ctx, pool, want.ID, dir)
+	return want.ID, enterPlace(ctx, pool, want.ID, dir, instead)
 }

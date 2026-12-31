@@ -186,7 +186,7 @@ func (e *catalogEntry) published() bool { return e != nil && e.State != "packing
 // report of a run without Apply: that the database is a copy of the other one, and that
 // the other one does not use the directory any more, nothing in either of them says.
 func (a *adoption) claim(ctx context.Context, d directory) error {
-	want, known, at, err := thisDatabase(ctx, a.options.Pool)
+	want, known, err := thisDatabase(ctx, a.options.Pool)
 	if err != nil {
 		return err
 	}
@@ -198,8 +198,11 @@ func (a *adoption) claim(ctx context.Context, d directory) error {
 	if err != nil {
 		return err
 	}
-	if len(known) > 0 && !slices.Contains(known, m.ID) {
-		return refuse("%s is not the place the catalog knows for the archive's files (%s). Nothing was written", a.place.dir, *at)
+	var instead []string
+	if !slices.Contains(known.ids, m.ID) {
+		if instead = known.ids; !known.unused {
+			return refuse("%s is not the place the catalog knows for the archive's files (%s). Nothing was written", a.place.dir, *known.at)
+		}
 	}
 	if a.q.Store != "" && a.q.Store != m.ID {
 		return refuse("the marker of %s has the id %s, not %s. Nothing was written", a.place.dir, m.ID, a.q.Store)
@@ -230,7 +233,7 @@ func (a *adoption) claim(ctx context.Context, d directory) error {
 	} else if uid != os.Geteuid() {
 		return refuse("%s belongs to uid %d, and this is uid %d: ctxd could not read what this run writes there. Run it as that user. Nothing was written", a.place.dir, uid, os.Geteuid())
 	}
-	if err := enterPlace(ctx, a.options.Pool, m.ID, a.place.dir); err != nil {
+	if err := enterPlace(ctx, a.options.Pool, m.ID, a.place.dir, instead); err != nil {
 		return err
 	}
 	if other {
