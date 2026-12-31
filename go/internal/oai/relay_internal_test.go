@@ -13,11 +13,12 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // relayChunk is chunk number i of length n: the number in its first 8 bytes,
@@ -542,8 +543,10 @@ func waitRelay(rl *streamRelay, cond func() bool) bool {
 // the capAt seam between taking a record and writing it; close() must not
 // return while it is parked, and once it is released close() returns with no
 // goroutine left in the writer's run. Red with close() without the join: it
-// returns at once, the writer still parked.
+// returns at once, the writer still parked. Only a writer this test started
+// counts (relayRuns).
 func TestRelayCloseJoinsTheWriter(t *testing.T) {
+	base := testgoroutine.Take()
 	rec := httptest.NewRecorder()
 	sw := newStreamWriter(rec, Settings{}, func(error) {}, func() http.Header { return http.Header{} })
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -560,7 +563,7 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-entered
-	if n := relayRuns(); n != 1 {
+	if n := relayRuns(base); n != 1 {
 		close(release)
 		t.Fatalf("%d goroutines in the relay's run while its writer is parked, want 1 (the count sees it)", n)
 	}
@@ -569,7 +572,7 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 	go func() { c.close(); close(closed) }()
 	select {
 	case <-closed:
-		n := relayRuns()
+		n := relayRuns(base)
 		close(release)
 		t.Fatalf("close() returned while the relay's writer is parked (%d goroutines in its run) — no join", n)
 	case <-time.After(500 * time.Millisecond):
@@ -582,9 +585,9 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 	}
 	// The writer's last act in run is to say that it is done; on a busy core it
 	// stands in run a moment longer (issue #369).
-	for deadline := time.Now().Add(5 * time.Second); relayRuns() != 0; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); relayRuns(base) != 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d goroutines in the relay's run after close(), want 0", relayRuns())
+			t.Fatalf("%d goroutines in the relay's run after close(), want 0", relayRuns(base))
 		}
 	}
 	if strings.Contains(rec.Body.String(), `"parked"`) {
@@ -592,13 +595,14 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 	}
 }
 
-// relayRuns counts the goroutines inside the relay writer's run.
-func relayRuns() int {
-	buf := make([]byte, 1<<22)
-	buf = buf[:runtime.Stack(buf, true)]
+// relayRuns counts the goroutines inside the relay writer's run that the test
+// started since base. A relay's wait returns on the last statement of the
+// writer, and the writer stands in run a moment longer: that of an earlier
+// test's relay is in base and never counts.
+func relayRuns(base testgoroutine.Baseline) int {
 	n := 0
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(g, "oai.(*streamRelay).run(") {
+	for _, g := range base.New(testgoroutine.Dump()) {
+		if strings.Contains(g.Stack, "oai.(*streamRelay).run(") {
 			n++
 		}
 	}
