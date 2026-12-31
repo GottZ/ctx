@@ -77,7 +77,7 @@ func TestQueryQuestionOverTheSynthesisWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			base := bw2Config()
+			base := qlNamedPublic(t, bw2Config())
 			base.EmbedBackfill.SyncCap = 4
 			base.EmbedBackfill.Interval = 15 * time.Second
 			cs := config.NewStore(base)

@@ -148,7 +148,7 @@ func ownfQuery(t *testing.T, f *bfsFixture, rec *ownfRecorder, keyCtx context.Co
 // is built for the request's config.Store, so that it can reload it.
 func ownfQueryOverlay(t *testing.T, f *bfsFixture, rec *ownfRecorder, keyCtx context.Context, callerFloor config.ScopeFloor, armOn bool, overlay func(*config.Store) config.TenantOverlay) {
 	t.Helper()
-	base := bw2Config()
+	base := qlNamedPublic(t, bw2Config())
 	base.EmbedBackfill.SyncCap = 4
 	if armOn {
 		base.EmbedBackfill.Interval = 15 * time.Second
@@ -168,8 +168,8 @@ func ownfQueryOverlay(t *testing.T, f *bfsFixture, rec *ownfRecorder, keyCtx con
 			Roles: []string{backends.RoleTranslate}},
 	})
 	h := NewQueryHandler(f.pool, ownfConfigStore{Store: cs, request: &request}, bpool, nil, f.reg, snapshotTestAdmitter(t))
-	// The question itself is public: the embed backend takes no credentials,
-	// and an unset query sensitivity counts as credentials.
+	// The question itself is public: what the backend gets is decided by the
+	// levels of the blocks.
 	raw, _ := json.Marshal(map[string]any{"query": bw2GoldenQuery, "synthesize": false, "sensitivity": "public"})
 	req := httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(string(raw))).WithContext(keyCtx)
 	req.Header.Set("Content-Type", "application/json")

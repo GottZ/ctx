@@ -180,11 +180,32 @@ func (f *tfrFixture) setFloor(t *testing.T, ar *auth.AuthResult, floor map[strin
 func (f *tfrFixture) configStore(armOn bool) *config.Store {
 	base := bw2Config()
 	base.EmbedBackfill.SyncCap = 4
+	base.Pool.DefaultQuerySensitivity = backends.SensPublic // as publicQuestions; a tenant's generation reads the row
 	if armOn {
 		base.EmbedBackfill.Interval = 15 * time.Second
 	}
 	cs := config.NewStore(base)
 	cs.SetOverlay(settings.TenantOverlay(f.pool))
+	return cs
+}
+
+// publicQuestions sets the operator's default level of a question to public. A
+// test about the levels of the blocks asks its question at public, and no
+// request goes below the _global value. A store that builds its base from the
+// rows (lbStore) has to be made after it.
+func (f *tfrFixture) publicQuestions(t *testing.T) {
+	t.Helper()
+	qlSetDefault(t, f.pool, store.GlobalScope, backends.SensPublic)
+}
+
+// askedPublic gives cs, a store of configStore, the base of a request that
+// names public (qlNamedPublic). A key whose home scope has no row reads that
+// base, its arm mode included; a generation built from rows has neither.
+func askedPublic(t *testing.T, cs *config.Store) *config.Store {
+	t.Helper()
+	if err := cs.Replace(qlNamedPublic(t, cs.Snapshot())); err != nil {
+		t.Fatal(err)
+	}
 	return cs
 }
 
@@ -216,6 +237,7 @@ var armModes = []struct {
 // rec. It returns the decoded answer; the request has to answer 200.
 func (f *tfrFixture) query(t *testing.T, rec *ownfRecorder, ar *auth.AuthResult, armOn bool, q string, embedTrust, synthTrust backends.Trust) map[string]any {
 	t.Helper()
+	f.publicQuestions(t)
 	rows := []backends.Backend{
 		{ID: "e", Name: "tfr-embed", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
 			Model: "test-embed", Trust: embedTrust, Enabled: true, Priority: 1,
@@ -231,7 +253,7 @@ func (f *tfrFixture) query(t *testing.T, rec *ownfRecorder, ar *auth.AuthResult,
 	}
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest(rows)
-	h := NewQueryHandler(f.pool, f.configStore(armOn), bpool, nil, f.reg, snapshotTestAdmitter(t))
+	h := NewQueryHandler(f.pool, askedPublic(t, f.configStore(armOn)), bpool, nil, f.reg, snapshotTestAdmitter(t))
 	raw, _ := json.Marshal(map[string]any{"query": q, "synthesize": synthTrust != "", "sensitivity": "public"})
 	keyCtx := context.WithValue(context.Background(), authResultKey, ar)
 	req := httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(string(raw))).WithContext(keyCtx)
@@ -538,6 +560,7 @@ func TestTenantFloorFailsClosedWhenARowDoesNotBuild(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f, rec := tfrSetup(t), tfrNewWire(t)
+			f.publicQuestions(t)
 			title := word + " block of " + tfrFloored
 			if _, err := store.UpsertBlock(context.Background(), f.pool, "tfr", title, "body "+word+" "+title, nil, nil, tfrFloored, true,
 				store.SensitivityWrite{Value: backends.SensPublic}, ""); err != nil {
@@ -547,7 +570,7 @@ func TestTenantFloorFailsClosedWhenARowDoesNotBuild(t *testing.T) {
 			reader := f.key(t, "tfr-x", tfrFloored, nil, f.tenant, auth.RoleMember)
 
 			var builds atomic.Int64
-			cs := f.configStore(armOn)
+			cs := askedPublic(t, f.configStore(armOn))
 			ov := settings.TenantOverlay(f.pool)
 			cs.SetOverlay(func(ctx context.Context, base *config.Config, scope string) (*config.Config, error) {
 				if scope == tfrHome {

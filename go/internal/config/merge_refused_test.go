@@ -138,6 +138,86 @@ func TestRefusedSensitivityIsCredentials(t *testing.T) {
 	}
 }
 
+// TestGlobalSensitivityIsTheValueWithoutTheTenantRow: a generation names the
+// value a sensitivity key has at _global next to the one the tenant's row makes
+// of it: the _global row's, else the default. credentials where the _global row
+// did not take effect; a tenant row that did not leaves the value known.
+func TestGlobalSensitivityIsTheValueWithoutTheTenantRow(t *testing.T) {
+	resetBuildEnv(t)
+	tenant := func(o Override) Override {
+		o.Key, o.Source, o.Raise = defaultQueryKey, SourceTenant, true
+		return o
+	}
+	global := func(v string) Override { return Override{Key: defaultQueryKey, Value: v} }
+	for _, c := range []struct {
+		name        string
+		overrides   []Override
+		want, value backends.Sensitivity
+	}{
+		{"no_row", nil, backends.SensPersonal, backends.SensPersonal},
+		{"global_row", []Override{global("public")}, backends.SensPublic, backends.SensPublic},
+		{"tenant_above_the_default", []Override{tenant(Override{Value: "credentials"})}, backends.SensPersonal, backends.SensCredentials},
+		{"tenant_above", []Override{global("public"), tenant(Override{Value: "personal"})}, backends.SensPublic, backends.SensPersonal},
+		{"tenant_below", []Override{global("internal"), tenant(Override{Value: "public"})}, backends.SensInternal, backends.SensInternal},
+		{"tenant_unknown_level", []Override{global("internal"), tenant(Override{Value: "bogus"})}, backends.SensInternal, backends.SensCredentials},
+		{"tenant_empty", []Override{global("internal"), tenant(Override{Value: ""})}, backends.SensInternal, backends.SensCredentials},
+		{"tenant_refused_by_the_caller", []Override{global("internal"), tenant(Override{Refused: true})}, backends.SensInternal, backends.SensCredentials},
+		{"tenant_refused_without_a_global_row", []Override{tenant(Override{Refused: true})}, backends.SensPersonal, backends.SensCredentials},
+		{"global_unknown_level", []Override{global("bogus")}, backends.SensCredentials, backends.SensCredentials},
+		{"global_empty", []Override{global("")}, backends.SensCredentials, backends.SensCredentials},
+		{"global_unknown_level_beside_a_tenant_row", []Override{global("bogus"), tenant(Override{Value: "public"})}, backends.SensCredentials, backends.SensCredentials},
+		{"global_refused_by_the_caller", []Override{{Key: defaultQueryKey, Refused: true}, tenant(Override{Value: "internal"})}, backends.SensCredentials, backends.SensCredentials},
+		{"both_refused", []Override{global("bogus"), tenant(Override{Refused: true})}, backends.SensCredentials, backends.SensCredentials},
+		{"both_refused_the_other_way_round", []Override{tenant(Override{Refused: true}), global("bogus")}, backends.SensCredentials, backends.SensCredentials},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, issues := Build(c.overrides, nil)
+			if HasErrors(issues) {
+				t.Fatalf("issues: %v", issues)
+			}
+			if got := cfg.GlobalSensitivity(defaultQueryKey); got != c.want || cfg.Pool.DefaultQuerySensitivity != c.value {
+				t.Errorf("at _global %q, value %q; want %q, %q", got, cfg.Pool.DefaultQuerySensitivity, c.want, c.value)
+			}
+			// The row of one key says nothing of another.
+			if got := cfg.GlobalSensitivity(auditMinKey); got != cfg.Pool.LLMAuditMinSensitivity {
+				t.Errorf("%s at _global = %q, want its value %q", auditMinKey, got, cfg.Pool.LLMAuditMinSensitivity)
+			}
+		})
+	}
+	for _, key := range []string{"no.such.key", "rerank.blend_weight", floorKey} {
+		if got := Defaults().GlobalSensitivity(key); got != backends.SensCredentials {
+			t.Errorf("%s, which holds no sensitivity: %q, want credentials", key, got)
+		}
+	}
+}
+
+// TestGlobalSensitivityOnTheWithdrawalOfAllOverrides: a generation that
+// withdrew every override does not hold the _global row's level, so its value
+// at _global is credentials; with a tenant row alone it is still the default.
+func TestGlobalSensitivityOnTheWithdrawalOfAllOverrides(t *testing.T) {
+	resetBuildEnv(t)
+	t.Setenv("CTX_SCORE_THRESHOLD", "0.001")
+	t.Setenv("CTX_CONFIDENT_THRESHOLD", "0.02")
+	withdrawn := Override{Key: "query.confident_threshold", Value: "0.0005"}
+	tenant := Override{Key: defaultQueryKey, Value: "credentials", Source: SourceTenant, Raise: true}
+	for _, c := range []struct {
+		name      string
+		overrides []Override
+		want      backends.Sensitivity
+	}{
+		{"a_global_row", []Override{withdrawn, {Key: defaultQueryKey, Value: "internal"}, tenant}, backends.SensCredentials},
+		{"a_tenant_row_alone", []Override{withdrawn, tenant}, backends.SensPersonal},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, issues := Build(c.overrides, nil)
+			warnFor(t, issues, "settings", "withdrawing all")
+			if got := cfg.GlobalSensitivity(defaultQueryKey); got != c.want || cfg.Pool.DefaultQuerySensitivity != backends.SensCredentials {
+				t.Errorf("at _global %q, value %q; want %q, credentials", got, cfg.Pool.DefaultQuerySensitivity, c.want)
+			}
+		})
+	}
+}
+
 // TestRowRefusedRecordsEveryRefusal: a row that does not take effect is
 // recorded on the generation, whichever stage refused it; a readable row is
 // not. RED before: the generation had no record, and an unknown level read

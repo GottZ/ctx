@@ -92,7 +92,10 @@ func mqsPool(t *testing.T) (*backends.Pool, *mqsWire) {
 // and a question with and without a credential in its text. The question goes
 // to the backends of the highest of the three, for the translation and for the
 // embedding. The rows without the field are the behaviour before it existed.
+// The default is the tenant's, above a _global value of public: a request on
+// /api/query may lower its question that far, the field may not.
 func TestMCPQuerySensitivityOnlyRaises(t *testing.T) {
+	t.Setenv("CONTEXT_DB_PASSWORD", "test-password")
 	const (
 		plain = "wie ist der status der datenbank"
 		// The line ctx_checkpoint puts into the excerpt of a long message
@@ -110,9 +113,7 @@ func TestMCPQuerySensitivityOnlyRaises(t *testing.T) {
 	bpool, wire := mqsPool(t)
 	for def, tier := range mqsTiers {
 		st := &countingStore{}
-		cfg := snapshotTestConfig()
-		cfg.Pool.DefaultQuerySensitivity = backends.Sensitivity(tier.level)
-		st.cfg.Store(cfg)
+		st.cfg.Store(qlConfig(t, "public", tier.level))
 		h := NewQueryHandler(brokenPool(t), st, bpool, nil, blocktype.NewRegistry(), snapshotTestAdmitter(t))
 		tool := mcpQueryHandler(MCPConfig{QueryHandler: http.HandlerFunc(h.HandleQuery)})
 		for _, field := range fields {
