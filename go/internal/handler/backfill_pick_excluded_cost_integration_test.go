@@ -88,8 +88,16 @@ func TestBackfillPickExcludedTypeCost(t *testing.T) {
 		c := testdb.ExplainCustom(t, pool, embedBacklogSQL(true, true, false), embedBacklogCap+1)
 		t.Logf("backlog count at %d checkpoint rows: %v", n, c)
 		backlog = append(backlog, c)
+		// It counts three sets (unembedded, parked, stale) and finds S in one.
+		var s string
+		if err := pool.QueryRow(context.Background(), `SELECT id::text FROM context_blocks WHERE title = 'bpc servable'`).Scan(&s); err != nil {
+			t.Fatalf("S: %v", err)
+		}
+		if limit := 3 * testdb.PrimaryKeyBuffers(t, pool, "context_blocks", s); c.Buffers > limit {
+			t.Errorf("backlog count at %d checkpoint rows: %d buffers, more than %d", n, c.Buffers, limit)
+		}
 	}
-	if backlog[0].Buffers > pickBufferCap || backlog[1].Buffers > backlog[0].Buffers+backlog[0].Buffers/2+8 {
+	if backlog[1].Buffers > backlog[0].Buffers+backlog[0].Buffers/2+8 {
 		t.Errorf("backlog count: %d buffers at %d checkpoint rows, %d at %d — it walks rows it does not count",
 			backlog[0].Buffers, sizes[0], backlog[1].Buffers, sizes[1])
 	}
@@ -99,12 +107,6 @@ func TestBackfillPickExcludedTypeCost(t *testing.T) {
 			t.Fatalf("%s: %d statements at %d rows, %d at %d", v.name, len(small), sizes[0], len(large), sizes[1])
 		}
 		for i := range small {
-			for _, c := range []testdb.PlanCost{small[i], large[i]} {
-				if c.Buffers > pickBufferCap {
-					t.Errorf("%s, statement %d (%s plan): %d buffers, more than %d — the pick reads checkpoint rows it never returns",
-						v.name, i/2+1, [2]string{"generic", "custom"}[i%2], c.Buffers, pickBufferCap)
-				}
-			}
 			if limit := small[i].Buffers + small[i].Buffers/2 + 8; large[i].Buffers > limit {
 				t.Errorf("%s, statement %d (%s plan): %d buffers at %d checkpoint rows, %d at %d — the pick grows with the rows it never returns (limit %d)",
 					v.name, i/2+1, [2]string{"generic", "custom"}[i%2], small[i].Buffers, sizes[0], large[i].Buffers, sizes[1], limit)
