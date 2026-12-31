@@ -664,7 +664,11 @@ func (c m184Contract) run(t *testing.T) {
 			return r
 		}
 		for k, tg := range c.targets {
-			r := beside(tg)
+			var r besideRun
+			testdb.MeasureWait(t, m18xLockTimeout, func() (_, _ time.Duration) {
+				r = beside(tg)
+				return r.took, r.server
+			})
 			held := slices.Clone(r.held)
 			slices.Sort(held)
 			wantHeld := slices.Clone(tables[:k])
@@ -674,8 +678,8 @@ func (c m184Contract) run(t *testing.T) {
 			if !errors.As(r.ferr, &pgErr) || pgErr.Code != "55P03" {
 				t.Errorf("writer on %s: the file ended with %v, want lock_not_available (55P03)", tg.table, r.ferr)
 			}
-			if r.server < m18xLockTimeout || r.took > 10*time.Second {
-				t.Errorf("writer on %s: the file gave up after %s, %s by the server's clock, want about the %s of its lock_timeout and by that clock no less", tg.table, r.took, r.server, m18xLockTimeout)
+			if r.took < m18xLockTimeout || r.took > 10*time.Second {
+				t.Errorf("writer on %s: the file gave up after %s, %s by the server's clock, want about the %s of its lock_timeout and no less", tg.table, r.took, r.server, m18xLockTimeout)
 			}
 			switch {
 			case !r.seen:

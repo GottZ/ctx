@@ -23,8 +23,8 @@ const migration183File = "183_guard_pending_dropped.sql"
 
 // m18xLockTimeout is how long the migration files wait for a lock: the `SET
 // LOCAL lock_timeout = '3s'` of 183 to 187 and 212, and the 3 seconds in all of
-// the loops of 213 and 215. The tests hold the files to it by the server's
-// clock (testdb.ServerClock).
+// the loops of 213 and 215. The tests hold the files to it by their own clock and
+// the server's (testdb.MeasureWait).
 const m18xLockTimeout = 3 * time.Second
 
 // m18xRun is what one application of a migration file in a transaction
@@ -429,15 +429,18 @@ func TestMigration183(t *testing.T) {
 		if _, err := hold.Exec(ctx, m183Write); err != nil {
 			t.Fatal(err)
 		}
-		since := testdb.ServerClock(t, pool)
-		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, "", "")
-		waited := since()
+		var run m18xRun
+		took, waited := testdb.MeasureWait(t, m18xLockTimeout, func() (_, _ time.Duration) {
+			since := testdb.ServerClock(t, pool)
+			run = m18xApply(t, dsn, pool, body, "context_blocks", 0, "", "")
+			return run.took, since()
+		})
 		var pgErr *pgconn.PgError
 		if !errors.As(run.err, &pgErr) || pgErr.Code != "55P03" {
 			t.Fatalf("the file beside an open writer: %v, want 55P03", run.err)
 		}
-		if waited < m18xLockTimeout || run.took > 10*time.Second {
-			t.Errorf("the file failed after %s, %s by the server's clock, want about the %s of lock_timeout and by that clock no less", run.took, waited, m18xLockTimeout)
+		if took < m18xLockTimeout || took > 10*time.Second {
+			t.Errorf("the file failed after %s, %s by the server's clock, want about the %s of lock_timeout and no less", took, waited, m18xLockTimeout)
 		}
 		_ = hold.Rollback(ctx)
 		if ix := m182Index(t, pool, "idx_guard_pending"); !ix.found {
