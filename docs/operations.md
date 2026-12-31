@@ -927,7 +927,8 @@ The `DELETE` finds a row only for a day that was to be packed. `drop_chunks` nam
 
 - A file has the day by now, or had it. The statement leaves such a day alone, because rows that came after the file are in no file. To give it up all the same, set the `state` of the file's row in `context_call_archive_cold` to `expired`: then the day goes for its age or size.
 - The day is in `owed_days` with an `attempt`: a run is at it, or nothing has cleared that run yet, so its files stay, or this instance has no directory. Look at them first, they can be the only copy of rows, and remove them; then put `= '<attempt>'` for `IS NULL` at both places, as the day's `reason` does.
-- The day lies in a chunk that is longer than a day (`range_start` and `range_end` in `timescaledb_information.chunks`), which `drop_chunks` takes only as a whole. Then put `DELETE FROM context_call_archive WHERE created_at >= '2026-12-10Z' AND created_at < '2026-12-11Z';` in the place of the `SELECT drop_chunks` statement: it takes the rows of that day alone.
+- The day lies in a chunk that is longer than a day (`range_start` and `range_end` in `timescaledb_information.chunks`), which `drop_chunks` takes only as a whole. Then put `DELETE FROM context_call_archive WHERE created_at >= '2026-12-10Z' AND created_at < '2026-12-11Z' AND` in the place of `SELECT drop_chunks(…) WHERE`, and keep the rest, which asks the catalog first: it takes the rows of that day alone.
+- The day is gone already, or the run whose `attempt` the statement names was cleared since. In the second case the day is in `owed_days` without an `attempt`, and its `reason` has the statement as it is now.
 
 ##### The archive is to have no directory any more: manage call-archive-store-retire
 
