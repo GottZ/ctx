@@ -664,6 +664,59 @@ func TestRelayCloseReturnsInRealTime(t *testing.T) {
 	}
 }
 
+// TestRelayCloseJoinsTheWriterParkedInRealTime is TestRelayCloseJoinsTheWriter
+// outside the bubble: its writer stays parked for 500 ms of real time, which
+// the bubble's clock skips.
+func TestRelayCloseJoinsTheWriterParkedInRealTime(t *testing.T) {
+	base := testgoroutine.Take()
+	rec := httptest.NewRecorder()
+	sw := newStreamWriter(rec, Settings{}, func(error) {}, func() http.Header { return http.Header{} })
+	ctx, cancel := context.WithCancelCause(context.Background())
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	capAt := func(at time.Time) {
+		if !at.IsZero() {
+			once.Do(func() { close(entered); <-release })
+		}
+		sw.capWrites(at)
+	}
+	rl := newStreamRelay(time.Time{}, make([]byte, 1<<10), sw.frame, ctx.Done(), cancel, drainMeter{rate: 1024, window: time.Second}, capAt)
+	if err := rl.put([]byte(`{"parked":"chunk"}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	if n := relayRuns(base); n != 1 {
+		close(release)
+		t.Fatalf("%d goroutines in the relay's run while its writer is parked, want 1 (the count sees it)", n)
+	}
+	c := &chatCall{ctx: ctx, cancel: cancel, relay: rl, sse: sw}
+	closed := make(chan struct{})
+	go func() { c.close(); close(closed) }()
+	select {
+	case <-closed:
+		n := relayRuns(base)
+		close(release)
+		t.Fatalf("close() returned while the relay's writer is parked (%d goroutines in its run) — no join", n)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close() did not return after the writer was released")
+	}
+	// The writer's last act in run is to say that it is done; on a busy core it
+	// stands in run a moment longer (issue #369).
+	for deadline := time.Now().Add(5 * time.Second); relayRuns(base) != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines in the relay's run after close(), want 0", relayRuns(base))
+		}
+	}
+	if strings.Contains(rec.Body.String(), `"parked"`) {
+		t.Fatal("the parked record was written after close()")
+	}
+}
+
 // relayRuns counts the goroutines inside the relay writer's run that the test
 // started since base. A relay's wait returns on the last statement of the
 // writer, and the writer stands in run a moment longer: that of an earlier
