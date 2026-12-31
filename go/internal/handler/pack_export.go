@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -41,11 +42,26 @@ type PackExportHandler struct {
 	pool       *pgxpool.Pool
 	cfg        ConfigStore
 	blocktypes *blocktype.Registry
+	// slots holds one place for every export that may run at a time.
+	slots chan struct{}
 }
 
 // NewPackExportHandler creates the handler.
 func NewPackExportHandler(pool *pgxpool.Pool, cfg ConfigStore, blocktypes *blocktype.Registry) *PackExportHandler {
-	return &PackExportHandler{pool: pool, cfg: cfg, blocktypes: blocktypes}
+	return &PackExportHandler{pool: pool, cfg: cfg, blocktypes: blocktypes, slots: make(chan struct{}, packExportSlots(pool))}
+}
+
+// packExportSlots is how many exports run at a time. An export holds one
+// connection of the pool, and its snapshot, until its client has read the
+// last line, and the client sets that pace: as many slow readers as the pool
+// has connections would leave none to any other request. A quarter of the
+// pool, as the embedding arms take (events.Scheduler.armWorkerCap), leaves
+// the rest to them; the next export is answered 429.
+func packExportSlots(pool *pgxpool.Pool) int {
+	if pool == nil {
+		return 1
+	}
+	return max(1, int(pool.Config().MaxConns)/4)
 }
 
 // packExportBodyCap bounds the request: a name, a scope and a few filters.
@@ -116,19 +132,21 @@ func (h *PackExportHandler) HandleExport(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	// The floor of every read scope, as a search under a ceiling takes it. No
-	// level lies above credentials, so no floor is resolved under it.
-	var floor config.ScopeFloor
-	if ceiling != backends.SensCredentials {
-		var err error
-		if floor, err = searchCeilingFloor(ctx, h.cfg, h.pool, cfgSnap, ar.ReadScopes); err != nil {
-			internalError(w, ctx, "pack export: sensitivity ceiling floor", err)
-			return
-		}
+	// The floor of every read scope, as a search under a ceiling takes it. It
+	// is resolved under a ceiling of credentials as well: no block lies above
+	// that ceiling, but a block is written at the higher of its own level and
+	// the floor of its scope.
+	floor, err := searchCeilingFloor(ctx, h.cfg, h.pool, cfgSnap, ar.ReadScopes)
+	if err != nil {
+		internalError(w, ctx, "pack export: sensitivity ceiling floor", err)
+		return
 	}
 	q := store.PackExportQuery{
 		Scope: req.Scope, Ceiling: store.SearchSensitivityCeiling{Max: ceiling, Floor: floor},
 		Tags: req.Tags, TagsAll: req.TagsAll, Category: req.Category, Types: req.Types,
+		// Every end the key reads: the links and parents that go there travel
+		// with links_outward and are counted without it.
+		OutwardScopes: ar.ReadScopes,
 	}
 	// The types marked untrusted hold text an agent produced; a block header
 	// has no line for that mark, so such a block would arrive as the
@@ -148,8 +166,28 @@ func (h *PackExportHandler) HandleExport(w http.ResponseWriter, r *http.Request)
 	if !req.IncludeIssues {
 		q.IssueTypes = []string{store.IssueTypeName, store.CommentTypeName}
 	}
-	if req.LinksOutward {
-		q.OutwardScopes = ar.ReadScopes
+
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		w.Header().Set("Retry-After", "30")
+		packExportRefuse(w, http.StatusTooManyRequests, fmt.Sprintf("%d exports are running, which is as many as this instance runs at a time; try again when one has ended", cap(h.slots)))
+		return
+	}
+	// One row for the export, written before the answer: it is the trace of
+	// the export and what it spends of the read budget.
+	meta, _ := json.Marshal(map[string]any{"pack_export": map[string]any{
+		"name": req.Name, "scope": req.Scope, "ceiling": ceiling, "dry_run": req.DryRun,
+		"include_derived": req.IncludeDerived, "include_issues": req.IncludeIssues, "links_outward": req.LinksOutward,
+	}})
+	if err := store.BookPackExport(ctx, h.pool, ar.ApiKeyID, meta); err != nil {
+		if reject := requestKeyGoneReject(err); reject != nil {
+			writeJSONReject(w, reject)
+			return
+		}
+		internalError(w, ctx, "pack export: book the export", err)
+		return
 	}
 
 	// From here on the answer is the stream: a failure is its error line.
@@ -157,14 +195,30 @@ func (h *PackExportHandler) HandleExport(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
+	var end packexport.End
 	emit := func(line packexport.Line) error {
 		_ = rc.SetWriteDeadline(time.Now().Add(packExportWriteWindow))
-		return packexport.Encode(w, line)
+		if err := packexport.Encode(w, line); err != nil {
+			return err
+		}
+		switch line.Kind {
+		case packexport.KindHead:
+			// The status and the head reach the client before the first
+			// statement over the blocks runs, not when a buffer is full.
+			return rc.Flush()
+		case packexport.KindEnd:
+			end = *line.End
+		}
+		return nil
 	}
-	err := ExportPack(ctx, h.pool, q, packExportIdentity{Name: req.Name, Tenant: tenant, DryRun: req.DryRun}, emit)
+	err = ExportPack(ctx, h.pool, q, packExportIdentity{Name: req.Name, Tenant: tenant, DryRun: req.DryRun, LinksOutward: req.LinksOutward}, emit)
 	if err != nil {
 		logRequestError(ctx, "pack export: failed", "error", err, "request_id", RequestIDFromContext(ctx))
 		_ = emit(packexport.Line{Kind: packexport.KindError, Error: "the export failed on the server; its log has the cause"})
+	} else {
+		slog.InfoContext(ctx, "pack export: answered", "api_key_id", ar.ApiKeyID, "scope", req.Scope, "name", req.Name,
+			"ceiling", string(ceiling), "dry_run", req.DryRun, "blocks", end.Blocks, "links", end.Links, "left_out", end.LeftOut,
+			"request_id", RequestIDFromContext(ctx))
 	}
 	_ = rc.Flush()
 }
@@ -202,6 +256,9 @@ type packExportIdentity struct {
 	// scope, "" for a scope no tenant owns.
 	Name, Tenant string
 	DryRun       bool
+	// LinksOutward lets the links and parents travel whose other block is
+	// outside the pack; without it they are counted.
+	LinksOutward bool
 }
 
 // The namespaces of the two identities a pack carries. Both are UUIDs of
@@ -258,6 +315,13 @@ func ExportPack(ctx context.Context, pool *pgxpool.Pool, q store.PackExportQuery
 				refused[row.ID] = true
 				return refuse(*refusal)
 			}
+			// The level a block has on this instance is the higher of its own
+			// and the floor of its scope; the target has no such floor.
+			block.Sensitivity = string(config.ScopeFloor(q.Ceiling.Floor).Apply(backends.Sensitivity(row.Sensitivity), q.Scope))
+			if row.ParentOutside && !id.LinksOutward {
+				block.Parent = ""
+				end.LeftOut[packexport.CodeParentOutside]++
+			}
 			if id.DryRun {
 				block.Content = ""
 			}
@@ -268,7 +332,12 @@ func ExportPack(ctx context.Context, pool *pgxpool.Pool, q store.PackExportQuery
 			return err
 		}
 		err = snap.Links(ctx, func(row store.PackExportLink) error {
+			if row.Outside && !id.LinksOutward {
+				end.LeftOut[packexport.CodeLinkOutside]++
+				return nil
+			}
 			if refused[row.Source] || refused[row.Target] {
+				end.LeftOut[packexport.CodeLinkOfRefused]++
 				return nil
 			}
 			link, detail := packExportLink(row)

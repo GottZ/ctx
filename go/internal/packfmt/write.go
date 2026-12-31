@@ -95,6 +95,7 @@ type Writer struct {
 	base, tmp string
 	created   bool
 	done      bool
+	private   bool
 	entries   []ManifestEntry
 	ids       map[string]bool
 	links     *os.File
@@ -129,22 +130,37 @@ func NewWriter(outPath string) (*Writer, error) {
 	return w, nil
 }
 
+// Private makes the pack its user's alone: its directories are created
+// 0700 and its files 0600, whatever the umask would leave of more. It is for
+// a pack whose ceiling is above public, and is called before the first block.
+// Without it the modes are what the umask leaves of 0755 and 0644.
+func (w *Writer) Private() { w.private = true }
+
+func (w *Writer) modes() (dir, file fs.FileMode) {
+	if w.private {
+		return 0o700, 0o600
+	}
+	return 0o755, 0o644
+}
+
 func (w *Writer) ensure() error {
 	if w.created {
 		return nil
 	}
-	if err := w.root.Mkdir(w.tmp, 0o755); err != nil {
+	dir, _ := w.modes()
+	if err := w.root.Mkdir(w.tmp, dir); err != nil {
 		return err
 	}
 	w.created = true
-	return w.root.Mkdir(w.tmp+"/"+blocksDir, 0o755)
+	return w.root.Mkdir(w.tmp+"/"+blocksDir, dir)
 }
 
 func (w *Writer) writeFile(name string, data []byte) error {
 	path := w.tmp + "/" + name
-	// The modes of a pack are the ones the user's umask leaves of 0755 and
-	// 0644: a user who keeps their files to themselves keeps a pack so.
-	return w.root.WriteFile(path, data, 0o644)
+	// No mode is forced: the umask narrows what modes names, so a user who
+	// keeps their files to themselves keeps a public pack so as well.
+	_, file := w.modes()
+	return w.root.WriteFile(path, data, file)
 }
 
 // AddBlock writes one block file. The order of the calls is the order of the
@@ -181,7 +197,8 @@ func (w *Writer) AddLink(link Link) error {
 		if err := w.ensure(); err != nil {
 			return err
 		}
-		f, err := w.root.OpenFile(w.tmp+"/"+linksFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		_, file := w.modes()
+		f, err := w.root.OpenFile(w.tmp+"/"+linksFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, file)
 		if err != nil {
 			return err
 		}

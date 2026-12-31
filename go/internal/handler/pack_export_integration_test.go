@@ -36,8 +36,10 @@ type packFixture struct {
 }
 
 const (
-	packScope  = "packexp-a"
-	packBeside = "packexp-b"
+	packAdminKey  = "00000000-0000-7000-8000-000000000000"
+	packTenantKey = "00000000-0000-7000-8000-000000000001"
+	packScope     = "packexp-a"
+	packBeside    = "packexp-b"
 	// A key in the shape the credentials detector knows.
 	packSecret = "AKIAIOSFODNN7EXAMPLE and aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 )
@@ -63,6 +65,12 @@ func (f *packFixture) exec(t *testing.T, sql string, args ...any) {
 func newPackFixture(t *testing.T) *packFixture {
 	t.Helper()
 	f := &packFixture{pool: testdb.SetupTestDB(t), ids: map[string]string{}}
+	// The keys of the tests: an export books a row for its key.
+	for _, id := range []string{packAdminKey, packTenantKey} {
+		f.exec(t, `WITH p AS (INSERT INTO context_principals (display_name) VALUES ('packexp') RETURNING id)
+			INSERT INTO context_api_keys (id, key_hash, label, home_scope, allowed_scopes, principal_id)
+			SELECT $1::uuid, 'packexp-hash-'||$1::text, 'packexp', $2, $3, p.id FROM p`, id, packScope, []string{packScope})
+	}
 	// Metadata with keys that stay on the instance, a number whose text must
 	// survive, and characters a line of a pack never holds raw.
 	f.put(t, packScope, "first", "public", []string{"keep", "a, b"}, map[string]any{
@@ -141,7 +149,7 @@ func (f *packFixture) export(t *testing.T, ar *auth.AuthResult, cfg *config.Conf
 }
 
 func packAdmin() *auth.AuthResult {
-	return &auth.AuthResult{IsValid: true, IsAdmin: true, ApiKeyID: "00000000-0000-7000-8000-000000000000",
+	return &auth.AuthResult{IsValid: true, IsAdmin: true, ApiKeyID: packAdminKey,
 		HomeScope: packScope, ReadScopes: []string{packScope, packBeside}}
 }
 
@@ -244,6 +252,11 @@ func TestPackExportDefault_Integration(t *testing.T) {
 	wantLeft := map[string]int{
 		packexport.CodeAboveCeiling: 2, packexport.CodeDerived: 2, packexport.CodeIssueDomain: 1,
 		packexport.CodeUntrustedOrigin: 3, packexport.CodeDetectorHit: 1, packexport.CodeUnrepresentable: 2,
+		// What links_outward would have added (first>beside and the parent of
+		// first, beside), and the link of the refused leaky. The links to
+		// blocks above the ceiling and to the archived one are not counted:
+		// no flag admits them.
+		packexport.CodeLinkOutside: 1, packexport.CodeParentOutside: 1, packexport.CodeLinkOfRefused: 1,
 	}
 	for code, n := range wantLeft {
 		if res.End.LeftOut[code] != n {
@@ -376,6 +389,30 @@ func TestPackExportSelection_Integration(t *testing.T) {
 			t.Errorf("err %v, left out %v, want no block and all twelve above the ceiling", err, res.End.LeftOut)
 		}
 	})
+	t.Run("a_floor_at_the_ceiling_is_the_level_the_blocks_are_written_at", func(t *testing.T) {
+		// The operator declared the scope personal. Its public and internal
+		// blocks go in under a ceiling of personal, and the pack says personal
+		// for them: the target has no such floor.
+		for _, ceiling := range []string{"personal", "credentials"} {
+			cfg := &config.Config{
+				Pack: config.PackConfig{ExportCeiling: backends.SensPublic},
+				Pool: config.PoolConfig{ScopeSensitivityFloor: config.ScopeFloor{packScope: backends.SensPersonal}},
+			}
+			code, answer := f.export(t, packAdmin(), cfg, map[string]any{"name": "runbooks", "scope": packScope, "sensitivity": ceiling})
+			if code != http.StatusOK {
+				t.Fatalf("status %d: %s", code, answer)
+			}
+			_, blocks, _, _ := f.receive(t, answer)
+			for title, want := range map[string]string{"first": "personal", "second": "personal", "inner": "personal"} {
+				if got := blocks[title].Sensitivity; got != want {
+					t.Errorf("ceiling %s: %s is written as %q, want %q", ceiling, title, got, want)
+				}
+			}
+			if got, in := blocks["secret"].Sensitivity, ceiling == "credentials"; in && got != "credentials" || !in && got != "" {
+				t.Errorf("ceiling %s: the credentials block is written as %q", ceiling, got)
+			}
+		}
+	})
 	t.Run("derived_and_issue_blocks_by_flag", func(t *testing.T) {
 		_, got, _ := run(t, nil, map[string]any{"include_derived": true, "include_issues": true})
 		if want := []string{"first", "insight", "issue", "second", "sourced"}; !slices.Equal(got, want) {
@@ -400,7 +437,9 @@ func TestPackExportSelection_Integration(t *testing.T) {
 		if !slices.Equal(links, want) {
 			t.Errorf("links %v, want %v", links, want)
 		}
-		_ = res
+		if res.End.LeftOut[packexport.CodeLinkOutside] != 0 || res.End.LeftOut[packexport.CodeParentOutside] != 0 || res.End.LeftOut[packexport.CodeLinkOfRefused] != 1 {
+			t.Errorf("left out %v, want nothing outside and the one link of the refused block", res.End.LeftOut)
+		}
 		_, answer := f.export(t, packAdmin(), nil, map[string]any{"name": "runbooks", "scope": packScope, "links_outward": true})
 		_, blocks, _, _ := f.receive(t, answer)
 		if blocks["first"].Parent != f.ids["beside"] {
@@ -432,7 +471,7 @@ func TestPackExportRefusals_Integration(t *testing.T) {
 	f := newPackFixture(t)
 	f.put(t, "private", "owned", "public", nil, nil)
 	const defaultTenant = "00000000-0000-0000-0000-0000000d3fa0"
-	member := &auth.AuthResult{IsValid: true, ApiKeyID: "00000000-0000-7000-8000-000000000001", TenantID: defaultTenant,
+	member := &auth.AuthResult{IsValid: true, ApiKeyID: packTenantKey, TenantID: defaultTenant,
 		TenantRole: auth.RoleMember, HomeScope: "private", ReadScopes: []string{"private", packScope}}
 	admin := *member
 	admin.TenantRole = auth.RoleAdmin
@@ -465,5 +504,123 @@ func TestPackExportRefusals_Integration(t *testing.T) {
 				t.Errorf("a refusal that is no envelope: %s", answer)
 			}
 		})
+	}
+}
+
+// An export holds a connection of the pool until its client has read it, so
+// only so many run at a time; the next is answered 429. Each one books a row
+// that the read budget counts.
+func TestPackExportBoundAndBooking_Integration(t *testing.T) {
+	f := newPackFixture(t)
+	cfg := &config.Config{Pack: config.PackConfig{ExportCeiling: backends.SensPublic}, Query: config.QueryConfig{RateLimitRead: 2}}
+	h := NewPackExportHandler(f.pool, staticConfigStore{cfg: cfg}, blocktype.NewRegistry())
+	if want := max(1, int(f.pool.Config().MaxConns)/4); cap(h.slots) != want {
+		t.Fatalf("%d exports at a time, want a quarter of the pool's %d connections", cap(h.slots), f.pool.Config().MaxConns)
+	}
+	call := func() (int, string) {
+		raw, _ := json.Marshal(map[string]any{"name": "runbooks", "scope": packScope, "sensitivity": "internal", "dry_run": true})
+		req := httptest.NewRequest(http.MethodPost, "/api/pack/export", bytes.NewReader(raw))
+		req = req.WithContext(context.WithValue(req.Context(), authResultKey, packAdmin()))
+		rec := httptest.NewRecorder()
+		h.HandleExport(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	booked := func() (n int) {
+		t.Helper()
+		if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM context_access_log
+			WHERE api_key_id = $1::uuid AND action = 'query' AND block_id IS NULL
+			  AND metadata->'pack_export'->>'scope' = $2 AND metadata->'pack_export'->>'ceiling' = 'internal'`, packAdminKey, packScope).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Every place taken: the export is refused and books nothing.
+	for range cap(h.slots) {
+		h.slots <- struct{}{}
+	}
+	if code, body := call(); code != http.StatusTooManyRequests || strings.Contains(body, `"kind"`) {
+		t.Fatalf("with every place taken: %d %s", code, body)
+	}
+	if n := booked(); n != 0 {
+		t.Fatalf("a refused export booked %d rows", n)
+	}
+	for range cap(h.slots) {
+		<-h.slots
+	}
+
+	// Two exports are the key's read budget of two; the third is refused, and
+	// every place is free again.
+	for i := range 2 {
+		if code, body := call(); code != http.StatusOK {
+			t.Fatalf("export %d: %d %s", i+1, code, body)
+		}
+	}
+	if n := booked(); n != 2 {
+		t.Errorf("two exports booked %d rows", n)
+	}
+	if code, body := call(); code != http.StatusTooManyRequests {
+		t.Errorf("past the read budget: %d %s", code, body)
+	}
+	if len(h.slots) != 0 {
+		t.Errorf("%d places still taken after the exports ended", len(h.slots))
+	}
+}
+
+// The three statements of an export read one snapshot: a block written while
+// the export runs is in none of them.
+func TestPackExportOneSnapshot_Integration(t *testing.T) {
+	f := newPackFixture(t)
+	q := store.PackExportQuery{Scope: packScope, Ceiling: store.SearchSensitivityCeiling{Max: backends.SensPublic}}
+	var titles []string
+	var end packexport.End
+	err := ExportPack(context.Background(), f.pool, q, packExportIdentity{Name: "runbooks"}, func(line packexport.Line) error {
+		switch line.Kind {
+		case packexport.KindHead:
+			// After the snapshot was taken and before the blocks are read.
+			f.put(t, packScope, "arrived-meanwhile", "public", nil, nil)
+			f.exec(t, `UPDATE context_blocks SET sensitivity = 'credentials' WHERE id = $1`, f.ids["second"])
+		case packexport.KindBlock:
+			titles = append(titles, line.Block.Title)
+		case packexport.KindEnd:
+			end = *line.End
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(titles)
+	if want := []string{"first", "foreign", "second"}; !slices.Contains(titles, "second") || slices.Contains(titles, "arrived-meanwhile") {
+		t.Errorf("blocks %v: want second as it was and no block that arrived meanwhile (of %v)", titles, want)
+	}
+	if end.LeftOut[packexport.CodeAboveCeiling] != 2 {
+		t.Errorf("above the ceiling %d, want the two of the snapshot", end.LeftOut[packexport.CodeAboveCeiling])
+	}
+}
+
+// A type row of another scope of the same tenant marks its type untrusted
+// for every scope of the tenant, as trg_block_retype reads it.
+func TestPackExportUntrustedByTheTenantsOtherScope_Integration(t *testing.T) {
+	f := newPackFixture(t)
+	const tenant = "00000000-0000-7000-8000-0000000a11ce"
+	f.exec(t, `INSERT INTO context_tenants (id, slug, display_name) VALUES ($1::uuid, 'packexp', 'packexp')`, tenant)
+	f.exec(t, `INSERT INTO context_tenant_scopes (tenant_id, scope) VALUES ($1::uuid, $2), ($1::uuid, 'packexp-sibling')`, tenant, packScope)
+	f.exec(t, `INSERT INTO context_block_types (name, scope, config) VALUES ('pack-sibling', 'packexp-sibling', '{"retrieval": {"untrusted": true}}'),
+		('pack-stranger', 'packexp-stranger', '{"retrieval": {"untrusted": true}}')`)
+	f.exec(t, `UPDATE context_blocks SET type_name = 'pack-sibling' WHERE id = $1`, f.ids["first"])
+	// A row of a scope of no tenant of the block marks nothing for it.
+	f.exec(t, `UPDATE context_blocks SET type_name = 'pack-stranger' WHERE id = $1`, f.ids["second"])
+
+	_, answer := f.export(t, packAdmin(), nil, map[string]any{"name": "runbooks", "scope": packScope})
+	res, blocks, _, _ := f.receive(t, answer)
+	if _, in := blocks["first"]; in {
+		t.Errorf("a block of a type a sibling scope marks untrusted is in the pack")
+	}
+	if _, in := blocks["second"]; !in {
+		t.Errorf("a block of a type only a foreign scope marks untrusted is not in the pack: %v", res.End.LeftOut)
+	}
+	if res.End.LeftOut[packexport.CodeUntrustedOrigin] != 4 {
+		t.Errorf("untrusted %d, want the three of the fixture and first", res.End.LeftOut[packexport.CodeUntrustedOrigin])
 	}
 }

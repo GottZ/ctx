@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GottZ/ctx/internal/packexport"
 	"github.com/GottZ/ctx/internal/packfmt"
@@ -221,5 +223,57 @@ func TestPackExportCommandUsage(t *testing.T) {
 	}
 	if !packfmt.ValidName("demo") {
 		t.Fatal("fixture name")
+	}
+}
+
+// TestPackExportCommandInterrupted: an export that ends while its answer
+// runs (an interrupt ends the command's context) leaves nothing behind, not
+// the directory and not the tree it was writing beside it.
+func TestPackExportCommandInterrupted(t *testing.T) {
+	written := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", packexport.ContentType)
+		for _, line := range packExportLines(false)[:2] { // the head and one block, no end
+			_ = packexport.Encode(w, line)
+		}
+		w.(http.Flusher).Flush()
+		close(written)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	parent := t.TempDir()
+	out := filepath.Join(parent, "pack")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := packExportCmd(func() (*Client, error) { return NewClient(Config{BaseURL: srv.URL, Key: "fixture-key"}), nil })
+	cmd.SilenceErrors = true
+	var sink bytes.Buffer
+	cmd.SetOut(&sink)
+	cmd.SetErr(&sink)
+	cmd.SetArgs([]string{"--name", "runbooks", "--scope", "main", "--out", out})
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(ctx) }()
+
+	<-written
+	// The block is on its way; give the receiver a moment to write it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if entries, _ := os.ReadDir(parent); len(entries) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("an interrupted export ended without an error")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the command did not end with its context")
+	}
+	if entries, _ := os.ReadDir(parent); len(entries) != 0 {
+		t.Errorf("left behind: %v", entries)
 	}
 }

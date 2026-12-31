@@ -52,6 +52,15 @@ const (
 	// block or link (a time outside the years 0001 to 9999, a confidence
 	// outside 0 to 1, a class or origin that is no name).
 	CodeUnrepresentable = "unrepresentable"
+	// CodeLinkOutside: a link with one block in the pack and the other
+	// outside it, which the export with outward links would have written.
+	CodeLinkOutside = "link_outside"
+	// CodeParentOutside: a block of the pack whose parent is outside it and
+	// which the export with outward links would have named.
+	CodeParentOutside = "parent_outside"
+	// CodeLinkOfRefused: a link that stays behind because a block at one of
+	// its ends was refused.
+	CodeLinkOfRefused = "link_of_refused"
 )
 
 // Head is the first line: what the server fixes for the pack.
@@ -236,6 +245,10 @@ func (st *reading) take(line Line, n int) error {
 		return fmt.Errorf("the server ended the export: %s", line.Error)
 	case line.Kind == KindHead && !st.headed && line.Head != nil:
 		st.res.Head, st.headed = *line.Head, true
+		// A pack that may hold more than public text is its user's alone.
+		if st.w != nil && line.Head.Ceiling != "public" {
+			st.w.Private()
+		}
 	case !st.headed && line.Kind == "" && line.Error != "":
 		// The envelope of a refusal where the lines belong.
 		return errors.New(line.Error)

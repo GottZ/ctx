@@ -13,8 +13,11 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/signal"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/GottZ/ctx/internal/packexport"
 	"github.com/GottZ/ctx/internal/packfmt"
@@ -128,7 +131,11 @@ func packExportRun(cmd *cobra.Command, f packExportFlags, getClient func() (*Cli
 	if f.sensitivity != "" {
 		body["sensitivity"] = f.sensitivity
 	}
-	answer, err := client.Stream(cmd.Context(), "/api/pack/export", body)
+	// An interrupt ends the answer, and with it the receiver, which removes
+	// what it has written so far.
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	answer, err := client.Stream(ctx, "/api/pack/export", body)
 	if err != nil {
 		return exitErr(1, "pack export: %s", packLine(err.Error()))
 	}

@@ -100,3 +100,31 @@ func TestPackExportDetectorReadsEveryText(t *testing.T) {
 		t.Errorf("a link without text: %q", got)
 	}
 }
+
+// TestPackIdentities: a pack's id is its name under its tenant, so two
+// tenants of one instance that export a pack of one name export two packs;
+// the source is the instance's, whoever exports.
+func TestPackIdentities(t *testing.T) {
+	const instance = "0b0e7a52-0000-4000-8000-0000000000aa"
+	idA, srcA, err := packIdentities(instance, "tenant-a", "runbooks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, srcB, _ := packIdentities(instance, "tenant-b", "runbooks")
+	idNone, _, _ := packIdentities(instance, "", "runbooks")
+	idOther, _, _ := packIdentities(instance, "tenant-a", "notes")
+	if idA == idB || idA == idNone || idB == idNone {
+		t.Errorf("one name under two tenants and under none: %s %s %s", idA, idB, idNone)
+	}
+	if idA == idOther || srcA != srcB || srcA == idA || srcA == instance || idA == instance {
+		t.Errorf("ids %s %s, sources %s %s", idA, idOther, srcA, srcB)
+	}
+	// The label has a separator: tenant "a" with name "b/c" is not tenant
+	// "a/b" with name "c". A pack name holds no slash (packfmt.ValidName).
+	if again, _, _ := packIdentities(instance, "tenant-a", "runbooks"); again != idA {
+		t.Errorf("the same pack twice: %s and %s", idA, again)
+	}
+	if _, _, err := packIdentities("no uuid", "t", "n"); err == nil {
+		t.Error("an instance id that is no UUID was taken")
+	}
+}

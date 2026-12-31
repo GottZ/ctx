@@ -39,9 +39,10 @@ type PackExportQuery struct {
 	// types, which have a flag of their own).
 	TrustJudgedApart []string
 	// OutwardScopes are the scopes in which the other end of a link, or a
-	// parent, may lie outside the pack: the caller's read scopes for an export
-	// with outward links, none otherwise. Such an end is a live block at or
-	// below the ceiling.
+	// parent, may lie outside the pack: the caller's read scopes. Such an end
+	// is a live block at or below the ceiling. The snapshot hands out every
+	// link and parent with such an end and says which they are (Outside,
+	// ParentOutside); whether they travel or are counted is the export's.
 	OutwardScopes []string
 }
 
@@ -53,6 +54,9 @@ type PackExportBlock struct {
 	CreatedAt, UpdatedAt         pgtype.Timestamptz
 	// Metadata is the column as PostgreSQL writes it, every key included.
 	Metadata []byte
+	// ParentOutside says that Parent is no block of the pack: a block of the
+	// outward scopes.
+	ParentOutside bool
 }
 
 // PackExportLink is one row of context_dream_links (Dream) or of
@@ -69,6 +73,9 @@ type PackExportLink struct {
 	Origin                    string
 	Metadata                  []byte
 	CreatedAt                 pgtype.Timestamptz
+	// Outside says that one end of the link is no block of the pack: a block
+	// of the outward scopes.
+	Outside bool
 }
 
 // PackExportSnapshot is one read-only snapshot of the store that an export
@@ -201,17 +208,20 @@ func (s *PackExportSnapshot) LeftOut(ctx context.Context) (map[string]int, error
 }
 
 // Blocks hands fn the blocks of the pack in the order of their ids. A parent
-// is named when it is a block of the pack or one an outward link could name.
+// is named when it is a block of the pack or one an outward link could name
+// (ParentOutside).
 func (s *PackExportSnapshot) Blocks(ctx context.Context, fn func(PackExportBlock) error) error {
 	rows, err := s.tx.Query(ctx, `SELECT a.id::text, a.category, a.title, a.content, COALESCE(a.type_name, ''), a.sensitivity,
-		COALESCE((SELECT p.id::text FROM context_blocks p WHERE p.id = a.parent_id AND (`+packIn("p")+` OR `+packOutward("p")+`)), ''),
+		COALESCE(p.id::text, ''), p.id IS NOT NULL AND NOT `+packIn("p")+`,
 		COALESCE(a.tags, '{}'), a.created_at, a.updated_at, COALESCE(a.metadata, '{}')::text
-		FROM context_blocks a WHERE `+packIn("a")+` ORDER BY a.id`, s.args...)
+		FROM context_blocks a
+		LEFT JOIN context_blocks p ON p.id = a.parent_id AND (`+packIn("p")+` OR `+packOutward("p")+`)
+		WHERE `+packIn("a")+` ORDER BY a.id`, s.args...)
 	if err != nil {
 		return fmt.Errorf("store: pack export: blocks: %w", err)
 	}
 	var b PackExportBlock
-	_, err = pgx.ForEachRow(rows, []any{&b.ID, &b.Category, &b.Title, &b.Content, &b.Type, &b.Sensitivity, &b.Parent,
+	_, err = pgx.ForEachRow(rows, []any{&b.ID, &b.Category, &b.Title, &b.Content, &b.Type, &b.Sensitivity, &b.Parent, &b.ParentOutside,
 		&b.Tags, &b.CreatedAt, &b.UpdatedAt, &b.Metadata}, func() error {
 		return fn(b)
 	})
@@ -233,7 +243,7 @@ func (s *PackExportSnapshot) Links(ctx context.Context, fn func(PackExportLink) 
 	dream := PackExportLink{Dream: true}
 	rows, err := s.tx.Query(ctx, `SELECT l.source_block_id::text, l.target_block_id::text, l.relationship,
 		l.confidence::text, l.raw_confidence::text, l.pinned, l.rationale, l.dream_version,
-		COALESCE(l.metadata, '{}')::text, l.created_at
+		COALESCE(l.metadata, '{}')::text, l.created_at, NOT (`+packIn("s")+` AND `+packIn("t")+`)
 		FROM context_dream_links l
 		JOIN context_blocks s ON s.id = l.source_block_id
 		JOIN context_blocks t ON t.id = l.target_block_id
@@ -242,7 +252,7 @@ func (s *PackExportSnapshot) Links(ctx context.Context, fn func(PackExportLink) 
 		return fmt.Errorf("store: pack export: dream links: %w", err)
 	}
 	_, err = pgx.ForEachRow(rows, []any{&dream.Source, &dream.Target, &dream.Relationship, &dream.Confidence,
-		&dream.RawConfidence, &dream.Pinned, &dream.Rationale, &dream.DreamVersion, &dream.Metadata, &dream.CreatedAt}, func() error {
+		&dream.RawConfidence, &dream.Pinned, &dream.Rationale, &dream.DreamVersion, &dream.Metadata, &dream.CreatedAt, &dream.Outside}, func() error {
 		return fn(dream)
 	})
 	if err != nil {
@@ -250,7 +260,7 @@ func (s *PackExportSnapshot) Links(ctx context.Context, fn func(PackExportLink) 
 	}
 	var structural PackExportLink
 	rows, err = s.tx.Query(ctx, `SELECT l.source_block_id::text, l.target_block_id::text, l.link_class, l.origin,
-		COALESCE(l.metadata, '{}')::text, l.created_at
+		COALESCE(l.metadata, '{}')::text, l.created_at, NOT (`+packIn("s")+` AND `+packIn("t")+`)
 		FROM context_structural_links l
 		JOIN context_blocks s ON s.id = l.source_block_id
 		JOIN context_blocks t ON t.id = l.target_block_id
@@ -259,11 +269,36 @@ func (s *PackExportSnapshot) Links(ctx context.Context, fn func(PackExportLink) 
 		return fmt.Errorf("store: pack export: structural links: %w", err)
 	}
 	_, err = pgx.ForEachRow(rows, []any{&structural.Source, &structural.Target, &structural.Relationship,
-		&structural.Origin, &structural.Metadata, &structural.CreatedAt}, func() error {
+		&structural.Origin, &structural.Metadata, &structural.CreatedAt, &structural.Outside}, func() error {
 		return fn(structural)
 	})
 	if err != nil {
 		return fmt.Errorf("store: pack export: structural links: %w", err)
+	}
+	return nil
+}
+
+// PackExportAction is the context_access_log action of an export. It is the
+// action of the read budget (CheckRateLimitByAction), so an export spends of
+// the budget it is checked against.
+const PackExportAction = "query"
+
+// BookPackExport records that the key started an export, with meta as the
+// row's metadata (what was asked for: name, scope, ceiling, flags). It is
+// written before the answer, as the row of a graph read is, because the read
+// rate limit counts it: the key's next request must find it. One row for an
+// export, none for its blocks. A key deleted since it authenticated is
+// ErrRequestKeyGone, and nothing is exported for it.
+func BookPackExport(ctx context.Context, pool *pgxpool.Pool, apiKeyID string, meta []byte) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), blockReadInsertTimeout)
+	defer cancel()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO context_access_log (api_key_id, block_id, action, metadata, principal_id)
+		 VALUES ($1::uuid, NULL, $2, $3::jsonb,
+		         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))`,
+		apiKeyID, PackExportAction, meta,
+	); err != nil {
+		return fmt.Errorf("store: book pack export: %w", requestKeyGoneOr(err))
 	}
 	return nil
 }

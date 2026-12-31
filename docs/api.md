@@ -82,7 +82,7 @@ PostgreSQL stores a NUL character (U+0000) neither in text nor in JSON, so no va
 
 The one route on which the blocks of a scope leave an instance as a [pack](cli.md#packs). It reads **one snapshot** of the store (a read-only transaction at repeatable read) and answers with one JSON object per line (`application/x-ndjson`); what receives the lines writes the directory, verifies it and renames it into place (`internal/packexport.Receive`, which `ctx pack export` calls).
 
-**Who.** A key that reads the scope (`read_scopes` after any narrowing) and is an admin of the tenant that owns it; a scope no tenant owns takes a server admin. Anything else is `403` with one text, whether the scope exists or not. The route is refused with `429` while the key's read budget (`query.rate_limit_read`) is spent; an export itself spends none of it.
+**Who.** A key that reads the scope (`read_scopes` after any narrowing) and is an admin of the tenant that owns it; a scope no tenant owns takes a server admin. Anything else is `403` with one text, whether the scope exists or not. The route is refused with `429` while the key's read budget (`query.rate_limit_read`) is spent, and an export spends one read of it. It is also refused with `429` (and `Retry-After`) while as many exports run as the instance runs at a time, a quarter of its database pool: an export holds one connection and its snapshot until its client has read the last line. Every export leaves one row in the access log (action `query`, no block, `metadata.pack_export` with name, scope, ceiling and flags) and one log line with its counts; its blocks are not booked one by one.
 
 **Request.** `{"name", "scope", "sensitivity"?, "tags"?, "tags_all"?, "category"?, "types"?, "include_derived"?, "include_issues"?, "links_outward"?, "dry_run"?}`. `name` is a pack name (lowercase `[a-z0-9-]`, at most 19 characters) and `scope` one scope; both are required (`400`). `sensitivity` is the ceiling of this export; absent, the settings key `pack.export_ceiling` (default `public`, tenant-overridable) decides; a name that is none of the four levels is `400`. The filters and flags mean what the flags of [`ctx pack export`](cli.md#packs) say. A refusal before the first line is the usual envelope (`{"success": false, "error": …}`) with its status.
 
@@ -91,13 +91,13 @@ The one route on which the blocks of a scope leave an instance as a [pack](cli.m
 | `kind` | Carries | Meaning |
 |--------|---------|---------|
 | `head` | `head`: `pack_id`, `source`, `ceiling`, `ctx_version`, `generated_at`, `scope` | First line. The identities are derived from the instance id on the server (UUID version 5), which itself is not sent |
-| `block` | `block`: `id`, `category`, `title`, `tags`, `type`, `sensitivity`, `created_at`, `updated_at`, `parent`, `metadata`, `content`, `bytes` | One block of the pack, in the order of the ids. Under `dry_run` `content` is empty and `bytes` still its length |
+| `block` | `block`: `id`, `category`, `title`, `tags`, `type`, `sensitivity`, `created_at`, `updated_at`, `parent`, `metadata`, `content`, `bytes` | One block of the pack, in the order of the ids. `sensitivity` is the higher of the block's level and the floor of its scope. Under `dry_run` `content` is empty and `bytes` still its length |
 | `refused` | `refused`: `id`, `title`, `code`, `detail` | A selected block or link that is not written: `detector_hit` or `unrepresentable`. A `detector_hit` carries no title and names the rule, never the text |
 | `link` | `link`: a line of `links.jsonl` | After the blocks: the dream links, then the structural links |
-| `end` | `end`: `blocks`, `links`, `left_out` (count by code) | Last line. An answer without it was cut and is no pack |
+| `end` | `end`: `blocks`, `links`, `left_out` (count by code) | Last line. An answer without it was cut and is no pack. The codes: `above_ceiling`, `untrusted_origin`, `derived_block`, `issue_domain`, the two of `refused`, and for what stays behind of the links `link_outside`, `parent_outside` (what `links_outward` would have added) and `link_of_refused` |
 | `error` | `error` | Ends the answer in place of `end`: the export failed after the status was sent. The cause is in the server's log |
 
-A receiver that counts other numbers of blocks and links than `end` names has lost a line and writes nothing. The route moves its write deadline with every line, so an answer of any length ends; a client that reads no line for two minutes loses the connection.
+A receiver that counts other numbers of blocks and links than `end` names has lost a line and writes nothing. The route moves its write deadline with every line, so the length of an answer has no bound; two minutes without a line end it with the `error` line, and a client that reads nothing for two minutes loses the connection. The head is sent before the blocks are read.
 
 ## Manage actions
 
