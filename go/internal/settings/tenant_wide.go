@@ -97,14 +97,14 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	// of the scopes read it all the same.
 	base, _ := gens.SnapshotForTenantResolved(ctx, store.GlobalScope)
 	globalUnread := base.RowRefused(key) || slices.ContainsFunc(rows, func(row store.SettingOverride) bool {
-		_, ok := rowValue(key, row)
+		_, ok := RowValue(key, row)
 		return row.Scope == store.GlobalScope && !ok
 	})
 	for _, row := range rows {
 		if row.Scope == store.GlobalScope {
 			continue
 		}
-		value, ok := rowValue(key, row)
+		value, ok := RowValue(key, row)
 		if ok && !globalUnread {
 			// What the folds read: they send nothing when it refused the row. One
 			// that does not build is their error.
@@ -158,9 +158,9 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	return v, nil
 }
 
-// rowValue is the value of a row on key; ok is false when it is none this binary
+// RowValue is the value of a row on key; ok is false when it is none this binary
 // reads.
-func rowValue(key string, row store.SettingOverride) (value any, ok bool) {
+func RowValue(key string, row store.SettingOverride) (value any, ok bool) {
 	raw, err := ScalarValue(row.Value)
 	if err != nil {
 		return nil, false
@@ -199,7 +199,7 @@ func RefusedTenantRows(ctx context.Context, pool *pgxpool.Pool) ([]store.Setting
 	}
 	var out []store.SettingRowRef
 	for _, row := range rows {
-		if _, ok := rowValue(row.Key, row); !ok {
+		if _, ok := RowValue(row.Key, row); !ok {
 			out = append(out, store.SettingRowRef{Key: row.Key, Scope: row.Scope})
 		}
 	}

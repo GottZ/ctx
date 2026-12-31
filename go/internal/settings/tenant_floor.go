@@ -263,14 +263,14 @@ func newOwnerFold(ctx context.Context, gens Generations, key string, from config
 }
 
 // now is the value of the row on the key at scope as a statement of this fold
-// read it (rowValue): what the row's generation holds once its notification is
+// read it (RowValue): what the row's generation holds once its notification is
 // through. One that cannot be read is an error, as in a generation built from
 // it.
 func (r *ownerFold) now(scope string, raw json.RawMessage) (any, error) {
 	if v, ok := r.rows[scope]; ok {
 		return v, nil
 	}
-	v, ok := rowValue(r.key, store.SettingOverride{Key: r.key, Scope: scope, Value: raw})
+	v, ok := RowValue(r.key, store.SettingOverride{Key: r.key, Scope: scope, Value: raw})
 	if !ok {
 		return nil, fmt.Errorf("%w (%s): a settings row on %s cannot be read", ErrOwnerConfigFallback, scope, r.key)
 	}

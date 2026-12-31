@@ -21,14 +21,6 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// embedExcludedEntryBound is the bound of the cost pin below on the buffers
-// of all statements of a tenant's entry: a few pages per statement on the
-// ranges of the entry's own scope. A clear that reaches the scope's marked
-// blocks through another index (the scope's whole range, or the name's
-// marked blocks in every tenant on the definition of migration 175) reads
-// thousands.
-const embedExcludedEntryBound = 200
-
 var indexNames = regexp.MustCompile(`"Index Name": "[^"]+"`)
 
 // entryReplay reads the statements of a traced reconcile pass again, with
@@ -51,7 +43,12 @@ func newEntryReplay(t *testing.T, pool *pgxpool.Pool) *entryReplay {
 // SET LOCAL settings, one per combination: a fresh connection reads the
 // catalog on its first statements, which a replay would count.
 func (r *entryReplay) planner(rpc string, local map[string]string) *pgxpool.Pool {
-	settings := map[string]string{"random_page_cost": rpc}
+	// The generic plan of ctx_block_type_never_embedded, which the clear asks:
+	// its first five executions on a connection would each be planned anew,
+	// and read the catalog for it, within the statement that asks. EXPLAIN
+	// plans the statement itself with its arguments either way
+	// (testdb.TestExplainCustomStaysCustom).
+	settings := map[string]string{"random_page_cost": rpc, "plan_cache_mode": "force_generic_plan"}
 	for k, v := range local {
 		settings[k] = v
 	}
@@ -67,12 +64,30 @@ func (r *entryReplay) planner(rpc string, local map[string]string) *pgxpool.Pool
 	return r.pools[key]
 }
 
-// buffers replays every traced statement on context_blocks that keep admits
-// and returns the buffers per plan ("custom random_page_cost=4", …).
-func (r *entryReplay) buffers(label string, traced []reviewStmt, keep func(sql string) bool) map[string]int64 {
+// assertOwnRange replays every traced statement on context_blocks that keep
+// admits. None of them may read more than the entry's own blocks of the name,
+// those of typeName in scope, cost by primary key, one at a time, in the same
+// state: each reads one short range of an index over fewer rows. The clear and
+// its left check may read the registry on top, to ask whether the name is still
+// never embedded (registryBuffers). One that comes to the blocks another way
+// (the scope's whole range, the name's blocks in every tenant) reads hundreds
+// and more. The check of the index of migration 193 reads no block; it may read
+// what the definition of that index costs. The entry's blocks fit in one batch,
+// so a statement runs at most twice: once for them and once to find none left.
+//
+// Maintenance is held off meanwhile (testdb.HoldMaintenance): the pins are
+// about what the entry's statements read, and an ANALYZE or a VACUUM beside
+// them is not part of that.
+func (r *entryReplay) assertOwnRange(label, scope, typeName string, traced []reviewStmt, keep func(sql string) bool) {
 	t, ctx := r.t, context.Background()
 	t.Helper()
-	sums := map[string]int64{}
+	defer testdb.HoldMaintenance(t, r.pool)()
+	var own []string
+	if err := r.pool.QueryRow(ctx, `SELECT array_agg(id::text ORDER BY id) FROM context_blocks WHERE scope = $1 AND type_name = $2`,
+		scope, typeName).Scan(&own); err != nil {
+		t.Fatalf("%s: the entry's own blocks: %v", label, err)
+	}
+	ran := map[string]int{}
 	var local map[string]string
 	for _, st := range traced {
 		switch {
@@ -89,6 +104,9 @@ func (r *entryReplay) buffers(label string, traced []reviewStmt, keep func(sql s
 		if len(head) > 60 {
 			head = head[:60]
 		}
+		if ran[st.sql]++; ran[st.sql] > 2 {
+			t.Errorf("%s: %s ran %d times for %d blocks", label, head, ran[st.sql], len(own))
+		}
 		for _, rpc := range testdb.RandomPageCosts {
 			p := r.planner(rpc, local)
 			// One unmeasured execution first, as the stats pin does: the rows
@@ -104,15 +122,37 @@ func (r *entryReplay) buffers(label string, traced []reviewStmt, keep func(sql s
 			if !strings.Contains(st.sql, "created_at IS NULL") {
 				plans["generic"] = testdb.ExplainGeneric(t, p, st.sql, st.args...)
 			}
+			limit, of := testdb.PrimaryKeyBuffers(t, p, "context_blocks", own...), fmt.Sprintf("its %d blocks by primary key", len(own))
+			if strings.Contains(st.sql, "ctx_block_type_never_embedded(") {
+				limit, of = limit+registryBuffers(t, p, typeName, scope), of+" and the registry"
+			}
+			if strings.Contains(st.sql, "pg_get_indexdef(") {
+				limit, of = testdb.IndexDefinitionBuffers(t, p, pendingTypeIndex), "the definition of "+pendingTypeIndex
+			}
 			for form, c := range plans {
-				plan := form + " random_page_cost=" + rpc
-				sums[plan] += c.Buffers
-				t.Logf("   %-60s %-26s %5d buffers on %v", head, plan, c.Buffers, indexNames.FindAllString(c.Plan, -1))
+				t.Logf("   %-60s %-7s random_page_cost=%-3s %3d buffers, %s %d, on %v", head, form, rpc, c.Buffers, of, limit, indexNames.FindAllString(c.Plan, -1))
+				if c.Buffers > limit {
+					t.Errorf("%s (%s, random_page_cost %s): %s reads %d buffers, %s cost %d: it does not read its scope's range of the name",
+						label, form, rpc, head, c.Buffers, of, limit)
+				}
 			}
 		}
 	}
-	t.Logf("%s: buffers over the entry's statements %v", label, sums)
-	return sums
+	if len(ran) == 0 {
+		t.Fatalf("%s: no statement of the entry was traced", label)
+	}
+}
+
+// registryBuffers is what the rows cost that ctx_block_type_never_embedded
+// answers from, asked without it: the name's rows in the scopes of the tenant
+// that owns the scope. The function comes to them twice, for a row of the name
+// and for one that is not excluded.
+func registryBuffers(t *testing.T, pool *pgxpool.Pool, typeName, scope string) int64 {
+	t.Helper()
+	const rows = `SELECT count(*) FROM context_block_types t WHERE t.name = $1 AND t.scope IN
+		(SELECT o.scope FROM context_tenant_scopes b JOIN context_tenant_scopes o ON o.tenant_id = b.tenant_id WHERE b.scope = $2)`
+	testdb.ExplainGeneric(t, pool, rows, typeName, scope) // unmeasured: what the connection has not cached yet
+	return 2 * testdb.ExplainGeneric(t, pool, rows, typeName, scope).Buffers
 }
 
 // batchSettingsHook records, for every statement that updates embed_excluded,
@@ -160,10 +200,10 @@ func assertBatchesRanWithoutSorts(t *testing.T, pool *pgxpool.Pool, label string
 // entry, read again on their custom and on their generic plans, each under
 // random_page_cost 1.1 and 4 (testdb.RandomPageCosts; at 4, a deployment's
 // value, the batches walked the primary key and the whole scope before issue
-// #513), stay flat in both directions and within embedExcludedEntryBound:
-// A's entry reads the ranges of A's marked and pending blocks of the name and
-// none of B's blocks. B's rows are not rewritten. Every batch statement of
-// the pass ran with sorts off.
+// #513), are held to what A's three blocks cost by primary key, at either size
+// and in both directions (assertOwnRange): A's entry reads the ranges of A's
+// marked and pending blocks of the name and none of B's blocks. B's rows are
+// not rewritten. Every batch statement of the pass ran with sorts off.
 func TestEmbedExcludedTenantEntryCostBothDirections(t *testing.T) {
 	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	traced, tracer := r3Traced(t, dsn)
@@ -182,9 +222,7 @@ func TestEmbedExcludedTenantEntryCostBothDirections(t *testing.T) {
 	reconcile(t, pool)
 	batchSettingsHook(t, pool)
 	replay := newEntryReplay(t, pool)
-	// entryCost returns the entry's buffers per plan (random_page_cost and
-	// plan form).
-	entryCost := func(label string) map[string]int64 {
+	assertEntry := func(label string) {
 		t.Helper()
 		var grp string
 		if err := pool.QueryRow(ctx, `SELECT string_agg(grp, ',') FROM context_embed_excluded_queue WHERE name = 'fc-x'`).Scan(&grp); err != nil {
@@ -210,10 +248,9 @@ func TestEmbedExcludedTenantEntryCostBothDirections(t *testing.T) {
 			t.Fatalf("%s: reconcile: %v", label, err)
 		}
 		assertBatchesRanWithoutSorts(t, pool, label)
-		return replay.buffers(label, tracer.take(), func(string) bool { return true })
+		replay.assertOwnRange(label, "fc-a", "fc-x", tracer.take(), func(string) bool { return true })
 	}
 	var row *store.BlockTypeRow
-	var marks, clears []map[string]int64
 	from := 0
 	for _, n := range []int{10_000, 100_000} {
 		if _, err := pool.Exec(ctx,
@@ -236,36 +273,18 @@ func TestEmbedExcludedTenantEntryCostBothDirections(t *testing.T) {
 		} else {
 			updateType(t, pool, row.ID, "fc-a", "excluded")
 		}
-		marks = append(marks, entryCost(fmt.Sprintf("mark: A's fc-x excluded, B holds %d marked", n)))
+		assertEntry(fmt.Sprintf("mark: A's fc-x excluded, B holds %d marked", n))
 		if got := markedCount(t, pool, "fc-a", "fc-x"); got != 3 {
 			t.Errorf("%d/3 of A's fc-x marked after A's excluded row", got)
 		}
 
 		updateType(t, pool, row.ID, "fc-a", "full-pass")
-		clears = append(clears, entryCost(fmt.Sprintf("clear: A's fc-x full-pass, B holds %d marked", n)))
+		assertEntry(fmt.Sprintf("clear: A's fc-x full-pass, B holds %d marked", n))
 		if got := markedCount(t, pool, "fc-a", "fc-x"); got != 0 {
 			t.Errorf("%d/3 of A's fc-x still marked after A's full-pass row", got)
 		}
 		if scopeState(t, pool, "fc-b") != stB {
 			t.Errorf("A's entries rewrote B's rows")
-		}
-	}
-	for _, d := range []struct {
-		dir  string
-		sums []map[string]int64
-	}{{"mark", marks}, {"clear", clears}} {
-		for plan := range d.sums[0] {
-			small, large := d.sums[0][plan], d.sums[1][plan]
-			if large > small+small/2+50 {
-				t.Errorf("%s (%s): A's entry reads %d buffers with 10 000 marked blocks of B and %d with 100 000: it walks B's rows",
-					d.dir, plan, small, large)
-			}
-			for _, sum := range []int64{small, large} {
-				if sum > embedExcludedEntryBound {
-					t.Errorf("%s (%s): A's entry reads %d buffers, above %d: it does not read its scope's range of the name",
-						d.dir, plan, sum, embedExcludedEntryBound)
-				}
-			}
 		}
 	}
 }
@@ -277,9 +296,9 @@ func TestEmbedExcludedTenantEntryCostBothDirections(t *testing.T) {
 // first mark drops A's stale vectors; for the second size the row is lifted
 // and excluded again). The stale statements of A's entry (the stale pass and
 // the mark's left check),
-// read again under random_page_cost 1.1 and 4, custom and generic plan, stay
-// flat and within embedExcludedEntryBound: they read A's scope's range of
-// idx_embedding_stale_scope_sens, not B's stale blocks of the name (before,
+// read again under random_page_cost 1.1 and 4, custom and generic plan, are held
+// to what A's three blocks cost by primary key, at either size (assertOwnRange):
+// they read A's scope's range of the name, not B's stale blocks of it (before,
 // 488 -> 6 177 buffers at 10 000 -> 100 000 of B's). B's rows are not
 // rewritten; every batch ran with sorts off.
 func TestEmbedExcludedStaleCostAgainstForeignStale(t *testing.T) {
@@ -303,7 +322,6 @@ func TestEmbedExcludedStaleCostAgainstForeignStale(t *testing.T) {
 	replay := newEntryReplay(t, pool)
 	stale := func(sql string) bool { return strings.Contains(sql, "embedding_stale AND NOT is_archived") }
 	var row *store.BlockTypeRow
-	var sums []map[string]int64
 	from := 0
 	for _, n := range []int{2_000, 20_000} {
 		if _, err := pool.Exec(ctx,
@@ -344,23 +362,12 @@ func TestEmbedExcludedStaleCostAgainstForeignStale(t *testing.T) {
 			t.Fatalf("%s: reconcile: %v", label, err)
 		}
 		assertBatchesRanWithoutSorts(t, pool, label)
-		sums = append(sums, replay.buffers(label, tracer.take(), stale))
+		replay.assertOwnRange(label, "sc-a", "sc-x", tracer.take(), stale)
 		if got := markedCount(t, pool, "sc-a", "sc-x"); got != 3 {
 			t.Errorf("%s: %d/3 of A's sc-x blocks marked", label, got)
 		}
 		if scopeState(t, pool, "sc-b") != stB {
 			t.Errorf("%s: A's entry rewrote B's rows", label)
-		}
-	}
-	for plan := range sums[0] {
-		small, large := sums[0][plan], sums[1][plan]
-		if large > small+small/2+50 {
-			t.Errorf("stale (%s): A's entry reads %d buffers with 2 000 stale blocks of B and %d with 20 000: it walks B's rows", plan, small, large)
-		}
-		for _, sum := range []int64{small, large} {
-			if sum > embedExcludedEntryBound {
-				t.Errorf("stale (%s): A's entry reads %d buffers, above %d: it does not read its scope's range of the name", plan, sum, embedExcludedEntryBound)
-			}
 		}
 	}
 }
