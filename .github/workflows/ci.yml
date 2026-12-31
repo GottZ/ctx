@@ -806,8 +806,9 @@ jobs:
   # the parts together ran every test. Its jobs carry the shards' names, which
   # the ruleset requires.
   # Every row says how much of its package budget it took (the last step). Past
-  # half of it that is an annotation, and in the nightly run it is red, so
-  # nightly-report opens an issue while there is still room: a migration made
+  # half of it without the speed of its runner, or near the -timeout with it,
+  # that is an annotation, and in the nightly run it is red, so nightly-report
+  # opens an issue while there is still room: a migration made
   # one test of handler-2 fifteen times as slow on 2026-12-23, 340s became 720s
   # of 900, and nothing said so before it ran into its 15m four times the day
   # after (runs 51575000660, 51631256838, 51639422040, 51647453661).
@@ -1073,6 +1074,7 @@ jobs:
           bash .github/scripts/test-parts.sh ran "$RUNNER_TEMP/go-test.log" > "$lists/ran.txt"
           bash .github/scripts/test-parts.sh seconds "$RUNNER_TEMP/go-test.log" > "$lists/seconds.txt"
           bash .github/scripts/test-parts.sh listed "$RUNNER_TEMP/list.log" > "$lists/listed.txt"
+          bash .github/scripts/test-parts.sh took "${{ matrix.pkg_timeout }}" "$RUNNER_TEMP/go-test.log" > "$lists/took.txt"
           echo "$GITHUB_RUN_ATTEMPT" > "$lists/attempt.txt"
           wc -l "$lists"/*.txt
 
@@ -1121,8 +1123,7 @@ jobs:
 
       # After a red run too: of a package that ran into its -timeout it names
       # the tests that ended slower than recorded. On a push and a pull request
-      # no more than an annotation: the runner may be a slow one, the change not
-      # the cause.
+      # no more than an annotation: the change need not be the cause.
       - name: The time against the package budget
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         env:
@@ -1170,6 +1171,14 @@ jobs:
         env:
           PARTS_RESULT: ${{ needs.integration-tests.result }}
         run: bash .github/scripts/test-parts.sh complete "${{ matrix.shard }}" "$RUNNER_TEMP/parts"
+
+      # Every test slower by the same factor looks like a slow runner in each
+      # part. The parts have a runner each: together they tell the two apart.
+      - name: The time of the parts together against their budgets
+        if: ${{ !cancelled() }}
+        env:
+          OVER_BUDGET: ${{ github.event_name == 'schedule' && 'error' || 'warning' }}
+        run: bash .github/scripts/test-parts.sh together "$RUNNER_TEMP/parts"
 
   # ─── Nightly: miss rate of the guard's vector search (#783, not required) ────
   # A graph search misses a neighbour now and then, and the graph is random:
@@ -1423,6 +1432,7 @@ jobs:
           bash .github/scripts/test-parts.sh ran "$RUNNER_TEMP/go-test.log" > "$lists/ran.txt"
           bash .github/scripts/test-parts.sh seconds "$RUNNER_TEMP/go-test.log" > "$lists/seconds.txt"
           bash .github/scripts/test-parts.sh listed "$RUNNER_TEMP/list.log" > "$lists/listed.txt"
+          bash .github/scripts/test-parts.sh took "${{ matrix.pkg_timeout }}" "$RUNNER_TEMP/go-test.log" > "$lists/took.txt"
           echo "$GITHUB_RUN_ATTEMPT" > "$lists/attempt.txt"
           wc -l "$lists"/*.txt
 
@@ -1471,6 +1481,13 @@ jobs:
         env:
           PARTS_RESULT: ${{ needs.integration-production-image.result }}
         run: bash .github/scripts/production-image.sh complete "$RUNNER_TEMP/parts"
+
+      # As in integration-tests-complete.
+      - name: The time of the parts together against their budgets
+        if: ${{ !cancelled() }}
+        env:
+          OVER_BUDGET: ${{ github.event_name == 'schedule' && 'error' || 'warning' }}
+        run: bash .github/scripts/test-parts.sh together "$RUNNER_TEMP/parts"
 
   # ─── Nightly: one issue while the nightly is red (#514, not required) ────────
   # A red scheduled run used to reach nobody but the account that last changed
