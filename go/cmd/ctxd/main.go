@@ -591,7 +591,7 @@ func main() {
 	//
 	// The sessions get their name first: another instance's confirm or naming
 	// reads from it what this process is (issue #651, points 5 and 7).
-	instances.NameSessions(migrations.Latest(), config.CosineEnvOverrides())
+	instances.NameSessions(migrations.Latest(), config.CosineEnvOverrides(), config.EnvSets("archive.cold_dir"))
 	var issues []config.Issue
 	sess, ok := toolboot.Open(ctx, func(found []config.Issue, aborting bool) {
 		issues = found

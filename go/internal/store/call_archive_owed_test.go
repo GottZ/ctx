@@ -12,7 +12,7 @@ import (
 // only copy of it, and names the way that leads out.
 func TestExplainNamesTheWayOut(t *testing.T) {
 	attempt := "a1"
-	const giveUp = "NO copy of it is left that the catalog knows: DELETE FROM context_call_archive_cold WHERE state = 'packing' AND "
+	const giveUp = "NO copy of it is left that the catalog knows: BEGIN; SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0); SELECT drop_chunks('context_call_archive', newer_than => timestamptz '2026-12-10Z', older_than => timestamptz '2026-12-11Z'); DELETE FROM context_call_archive_cold WHERE state = 'packing' AND "
 	for name, tc := range map[string]struct {
 		day       OwedArchiveDay
 		directory bool
@@ -41,10 +41,10 @@ func TestExplainNamesTheWayOut(t *testing.T) {
 			day: OwedArchiveDay{inTable: true}, has: "its packing has come to no file, and this instance has no archive.cold_dir", lack: "was stopped",
 		},
 		"a directory, and it cannot be packed any more": {
-			day: OwedArchiveDay{inTable: true}, directory: true, has: giveUp + "attempt IS NULL AND part = 1 AND range_start = '2026-12-10Z'", lack: "left anywhere",
+			day: OwedArchiveDay{inTable: true}, directory: true, has: giveUp + "attempt IS NULL AND part = 1 AND range_start = '2026-12-10Z'; COMMIT", lack: "left anywhere",
 		},
 		"a directory, and what a run left there cannot be cleared": {
-			day: OwedArchiveDay{Attempt: &attempt, inTable: true}, directory: true, has: giveUp + "attempt = 'a1' AND part = 1 AND range_start = '2026-12-10Z'", lack: "attempt IS NULL",
+			day: OwedArchiveDay{Attempt: &attempt, inTable: true}, directory: true, has: giveUp + "attempt = 'a1' AND part = 1 AND range_start = '2026-12-10Z'; COMMIT", lack: "attempt IS NULL",
 		},
 		// It can have failed as well, and with it the removal of its files.
 		"a directory, and a run that ended with its attempt open": {

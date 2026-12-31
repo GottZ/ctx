@@ -3754,7 +3754,8 @@ type ArchiveConfig struct {
 	// whatever this says.
 	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit,web-chat,query-embed,embed-backfill,dream-keyword-embed,embed-migrate,query-rerank,gateway-chat,gateway-embeddings,gateway-rerank,recording-translate" mut:"hot" tenancy:"global-only"`
 	// RetentionDays drops a day's chunk once it is older (0: no time limit,
-	// the budget alone bounds the table).
+	// the budget alone bounds the table). With a directory for the archive's
+	// files a day goes only when a file has it, for its age as for MaxBytes.
 	RetentionDays int `key:"archive.retention_days" env:"-" default:"30" mut:"hot" tenancy:"global-only"`
 	// MaxBytes bounds the stored (compressed) bytes of the whole archive,
 	// enforced when a row is admitted; 0: no byte limit.

@@ -172,7 +172,7 @@ func gamingModeTier(req manageRequest) adminTier {
 	return tierOpen
 }
 
-// manageActions is the dispatch table: 129 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202 + embed-migration-serving of #669 + call-archive-clear of #677 + the two date pass actions of #451 + call-archive-report, call-archive-offload, call-archive-apply and call-archive-offline of #698), alphabetical, one row each.
+// manageActions is the dispatch table: 130 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202 + embed-migration-serving of #669 + call-archive-clear of #677 + the two date pass actions of #451 + call-archive-report, call-archive-offload, call-archive-apply, call-archive-offline and call-archive-store-retire of #698), alphabetical, one row each.
 //
 // The tiers are the pre-table behaviour, action for action — this wave routes
 // differently, it does not re-cut permissions.
@@ -240,18 +240,21 @@ var manageActions = map[string]manageAction{
 	"call-archive-offload": {tier: tierServerAdmin, handle: (*ManageHandler).handleCallArchiveOffload},
 	// call-archive-report (#698): the index of a file names everybody whose
 	// calls are in it — server-admin only.
-	"call-archive-report":    {tier: tierServerAdmin, reads: true, handle: (*ManageHandler).handleCallArchiveReport},
-	"delete":                 {tier: tierOpen, handle: (*ManageHandler).handleDelete},
-	"disable-profile-create": {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileCreate},
-	"disable-profile-delete": {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileDelete},
-	"disable-profile-list":   {tier: tierTenantAdmin, reads: true, handle: dropReq((*ManageHandler).handleDisableProfileList)},
-	"disable-profile-toggle": {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileToggle},
-	"disable-profile-update": {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileUpdate},
-	"dream-backoff-restamp":  {tier: tierTenantAdmin, handle: dropReq((*ManageHandler).handleDreamBackoffRestamp)},
-	"dream-link-resolve":     {tier: tierOpen, handle: (*ManageHandler).handleDreamLinkResolve},
-	"dream-mode":             {tierFn: dreamModeTier, handle: dropAuth((*ManageHandler).handleDreamMode)},
-	"dream-review":           {tier: tierOpen, reads: true, handle: dropReq((*ManageHandler).handleDreamReview)},
-	"dream-stats":            {tier: tierOpen, reads: true, handle: dropReq((*ManageHandler).handleDreamStats)},
+	"call-archive-report": {tier: tierServerAdmin, reads: true, handle: (*ManageHandler).handleCallArchiveReport},
+	// call-archive-store-retire (#698): from then on days of every tenant's calls leave
+	// the table without a file again — server-admin only.
+	"call-archive-store-retire": {tier: tierServerAdmin, handle: (*ManageHandler).handleCallArchiveStoreRetire},
+	"delete":                    {tier: tierOpen, handle: (*ManageHandler).handleDelete},
+	"disable-profile-create":    {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileCreate},
+	"disable-profile-delete":    {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileDelete},
+	"disable-profile-list":      {tier: tierTenantAdmin, reads: true, handle: dropReq((*ManageHandler).handleDisableProfileList)},
+	"disable-profile-toggle":    {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileToggle},
+	"disable-profile-update":    {tier: tierTenantAdmin, handle: (*ManageHandler).handleDisableProfileUpdate},
+	"dream-backoff-restamp":     {tier: tierTenantAdmin, handle: dropReq((*ManageHandler).handleDreamBackoffRestamp)},
+	"dream-link-resolve":        {tier: tierOpen, handle: (*ManageHandler).handleDreamLinkResolve},
+	"dream-mode":                {tierFn: dreamModeTier, handle: dropAuth((*ManageHandler).handleDreamMode)},
+	"dream-review":              {tier: tierOpen, reads: true, handle: dropReq((*ManageHandler).handleDreamReview)},
+	"dream-stats":               {tier: tierOpen, reads: true, handle: dropReq((*ManageHandler).handleDreamStats)},
 	// eject-mode is the canonical shim surface, gaming-mode its shape-compatible
 	// alias (AM-7) — one handler, two names, one shape-dependent tier rule.
 	"eject-mode":                {tierFn: gamingModeTier, handle: dropAuth((*ManageHandler).handleGamingMode)},

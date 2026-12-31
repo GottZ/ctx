@@ -202,7 +202,7 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 // TestADirectoryThatHangs (L2 of the reviews of #913 and #927): the file of a packed day
 // that is due cannot be opened, the call does not come back (a pipe that nobody writes
 // to). The janitor leaves the child to itself and does what needs no file: the day that
-// nobody packed goes, the archive is measured, a day that is owed a file is named. The
+// has no row any more goes, the archive is measured, a day that is owed a file is named. The
 // status says since when and at which file. The run after it starts no second child, and
 // when the directory answers nothing has gone: neither the day nor the file.
 func TestADirectoryThatHangs(t *testing.T) {
@@ -212,7 +212,7 @@ func TestADirectoryThatHangs(t *testing.T) {
 	dir := testtree.Scratch(t)
 	today := time.Now().UTC().Truncate(24 * time.Hour)
 	day := func(back int) time.Time { return today.AddDate(0, 0, -back) }
-	for _, back := range []int{40, 39, 38, 0} { // packed, not packed, owed a file, young
+	for _, back := range []int{40, 39, 38, 0} { // packed, without a row since, owed a file, young
 		if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) SELECT $1::timestamptz + make_interval(secs => i), 'pk', '{private}' FROM generate_series(1, 3) i`, day(back)); err != nil {
 			t.Fatal(err)
 		}
@@ -222,6 +222,9 @@ func TestADirectoryThatHangs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, part, state) VALUES (gen_random_uuid(), $1, $2, 1, 'packing')`, day(38), day(37)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM context_call_archive WHERE created_at >= $1 AND created_at < $2`, day(39), day(38)); err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(dir, packed.File)
@@ -271,7 +274,7 @@ func TestADirectoryThatHangs(t *testing.T) {
 		return s.LastJanitor != nil && s.SilentRun != nil && s.SilentRun.File != ""
 	})
 	if got := left(); !slices.Equal(got, []int{40, 38, 0}) {
-		t.Errorf("the days %v are left: the one that nobody packed goes, no other", got)
+		t.Errorf("the days %v are left: the one without a row goes, no other", got)
 	}
 	if r := s.SilentRun; r == nil || r.Doing != "open" || r.File != packed.File || time.Since(r.Since) > time.Minute {
 		t.Errorf("the status about the run: %+v", r)

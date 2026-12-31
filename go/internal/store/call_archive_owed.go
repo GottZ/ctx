@@ -77,6 +77,15 @@ func PackCommand(day time.Time) string {
 	return fmt.Sprintf(`ctx manage call-archive-offload '' '{"day":"%s","drop":false}'`, day.UTC().Format(time.DateOnly))
 }
 
+// GiveUpSQL takes the UTC day that begins at day out of the table for good, and its entry
+// as one that is owed a file, whose attempt is as said, out of the catalog. The erase lock
+// comes first, as for everything that moves a day, and the entry last: the janitor asks for
+// it behind the chunk (record, dropUnpacked).
+func GiveUpSQL(day time.Time, attempt string) string {
+	from, to := day.UTC().Format(time.DateOnly), day.UTC().AddDate(0, 0, 1).Format(time.DateOnly)
+	return fmt.Sprintf(`BEGIN; SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0); SELECT drop_chunks('context_call_archive', newer_than => timestamptz '%[1]sZ', older_than => timestamptz '%[2]sZ'); DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt %[3]s AND part = 1 AND range_start = '%[1]sZ'; COMMIT`, from, to, attempt)
+}
+
 // adoptCommand says what a directory has that the catalog does not know, and with -apply
 // enters it there (cold.Adopt).
 const adoptCommand = `ctx-callarchive adopt -cold-dir <its directory>`
@@ -100,7 +109,7 @@ func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.Kep
 	}
 	// The way of docs/operations.md for a day that cannot be packed any more.
 	giveUp := func(attempt string) string {
-		return fmt.Sprintf("To give the day up, so that it goes for its age or size and NO copy of it is left that the catalog knows: DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt %s AND part = 1 AND range_start = '%sZ'", attempt, d.Day.UTC().Format(time.DateOnly))
+		return "To give the day up, so that it leaves the table now and NO copy of it is left that the catalog knows: " + GiveUpSQL(d.Day, attempt)
 	}
 	switch file := kept[attempt]; {
 	case file.File != "" && !d.inTable:

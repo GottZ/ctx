@@ -37,3 +37,18 @@ func TestCosineEnvOverrides(t *testing.T) {
 		}
 	}
 }
+
+// TestEnvSets: a key that has no variable, or an empty one, is not set by the environment.
+func TestEnvSets(t *testing.T) {
+	for value, want := range map[string]bool{"": false, " ": false, "/archive": true} {
+		t.Setenv("CTX_ARCHIVE_COLD_DIR", value)
+		if got := EnvSets("archive.cold_dir"); got != want {
+			t.Errorf("CTX_ARCHIVE_COLD_DIR=%q: %v", value, got)
+		}
+	}
+	for _, key := range []string{"archive.max_bytes", "archive.nothing"} {
+		if EnvSets(key) {
+			t.Errorf("%s is set by the environment", key)
+		}
+	}
+}

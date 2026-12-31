@@ -15,20 +15,21 @@ import (
 )
 
 // TestSessionsSayWhatTheInstanceIs boots ctxd with every cosine-scale
-// variable set and reads its sessions as another instance's confirm does
-// (package instances, issue #651, points 5 and 7): the pool's and the
-// listener's carry one id, the schema and the variables, uncut.
+// variable and a directory for the call archive's files set, and reads its
+// sessions as another instance does (package instances, issue #651, points 5 and
+// 7, and #698): the pool's and the listener's carry one id, the schema, the
+// variables and the word about the directory, uncut.
 func TestSessionsSayWhatTheInstanceIs(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	ctx := context.Background()
-	c := startDreamBootChild(t, dsn, map[string]string{"CTX_SEMANTIC_FLOOR": "0.42", "CTX_RECALL_CHECK_EPSILON": "0.01"})
+	c := startDreamBootChild(t, dsn, map[string]string{"CTX_SEMANTIC_FLOOR": "0.42", "CTX_RECALL_CHECK_EPSILON": "0.01", "CTX_ARCHIVE_COLD_DIR": "/nowhere/ctx"})
 	if keys := config.CosineScaleKeys(); len(keys) != 2 {
 		t.Errorf("cosine-scale keys = %v: set the variable of each here", keys)
 	}
-	want := regexp.MustCompile(`^ctxd [A-Z2-7]{8} v[0-9]+ env=SEMANTIC_FLOOR,RECALL_CHECK_EPSILON$`)
+	want := regexp.MustCompile(`^ctxd [A-Z2-7]{8} v[0-9]+ env=SEMANTIC_FLOOR,RECALL_CHECK_EPSILON dir$`)
 	var names map[string]int
 	var listens int
 	for deadline := time.Now().Add(30 * time.Second); listens == 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {

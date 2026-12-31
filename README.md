@@ -374,7 +374,8 @@ Three plugins for [Hermes](https://github.com/NousResearch/hermes-agent) live in
   call archive of the non-streamed model calls of ctx's own pipelines, of the web chat's streams and of its embedding
   and rerank calls (the texts of the blocks they embed and the vectors), and, for a `/v1` consumer whose requests are
   recorded (`record_bodies`), of every call ctx makes to a backend for it (what ctx sent and what the backend
-  answered, vectors included), byte for byte and backend keys included, for 30 days (`archive.retention_days`);
+  answered, vectors included), byte for byte and backend keys included, for 30 days (`archive.retention_days`; once you name a directory for
+  its files, a day stays until it is in one);
   deleting a web chat session leaves its calls there; on a server admin's command a day of it is
   packed into a file, in a directory you name (`CTX_ARCHIVE_COLD_DIR`; unset, there is none), and on a second command
   taken out of the table; such a file stays until you delete it, and a deletion reaches it on a further command
