@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GottZ/ctx/internal/testgoroutine"
@@ -546,6 +547,10 @@ func waitRelay(rl *streamRelay, cond func() bool) bool {
 // returns at once, the writer still parked. Only a writer this test started
 // counts (relayRuns).
 func TestRelayCloseJoinsTheWriter(t *testing.T) {
+	synctest.Test(t, testRelayCloseJoinsTheWriter)
+}
+
+func testRelayCloseJoinsTheWriter(t *testing.T) {
 	base := testgoroutine.Take()
 	rec := httptest.NewRecorder()
 	sw := newStreamWriter(rec, Settings{}, func(error) {}, func() http.Header { return http.Header{} })
@@ -583,12 +588,11 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("close() did not return after the writer was released")
 	}
-	// The writer's last act in run is to say that it is done; on a busy core it
-	// stands in run a moment longer (issue #369).
-	for deadline := time.Now().Add(5 * time.Second); relayRuns(base) != 0; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d goroutines in the relay's run after close(), want 0", relayRuns(base))
-		}
+	// Wait returns once every goroutine of the bubble has ended or is blocked,
+	// one that a due timer started included: a writer still in run now stays.
+	synctest.Wait()
+	if n := relayRuns(base); n != 0 {
+		t.Fatalf("%d goroutines in the relay's run after close(), want 0", n)
 	}
 	if strings.Contains(rec.Body.String(), `"parked"`) {
 		t.Fatal("the parked record was written after close()")
